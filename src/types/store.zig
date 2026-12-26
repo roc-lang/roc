@@ -8100,6 +8100,50 @@ test "poisoning an occurrence does work independent of the variables outside its
     try std.testing.expect(large <= small);
 }
 
+test "rank notes hold each older live class a merge takes in, with its rank" {
+    const gpa = std.testing.allocator;
+    var store = try Store.init(gpa);
+    defer store.deinit();
+    const At = struct {
+        fn rank(types_store: *Store, at: Rank) Allocator.Error!Var {
+            const var_ = try types_store.fresh();
+            try types_store.setDescRank(types_store.resolveDescIdx(var_), at);
+            return var_;
+        }
+    };
+    const inner = Rank.outermost.next();
+    const enclosing = try At.rank(&store, .outermost);
+    const local = try At.rank(&store, inner);
+    const quantified = try At.rank(&store, .generalized);
+    const untouched = try At.rank(&store, .outermost);
+    const merged: Desc = .{ .content = .{ .flex = Flex.init() }, .rank = .generalized };
+
+    const notes = store.beginRankNotes();
+    // A probe's merges are noted only if it is kept.
+    const mark = store.beginProbe();
+    try store.unifierUnion(untouched, quantified, merged);
+    store.endProbeNo(&mark);
+    try std.testing.expectEqual(notes.start, store.merged_ranks.items.len);
+
+    // A variable made since is no enclosing scope's.
+    const new = try At.rank(&store, inner);
+    try store.union_(local, new, .{ .content = .{ .flex = Flex.init() }, .rank = inner });
+    try store.union_(new, quantified, merged);
+    {
+        const nested = store.beginRankNotes();
+        defer store.endRankNotes(nested);
+        try store.union_(enclosing, quantified, merged);
+    }
+    try std.testing.expectEqualSlices(MergedRank, &.{
+        .{ .var_ = local, .rank = inner },
+        .{ .var_ = enclosing, .rank = .outermost },
+    }, store.merged_ranks.items[notes.start..]);
+    store.endRankNotes(notes);
+    try std.testing.expectEqual(@as(usize, 0), store.merged_ranks.items.len);
+    try store.union_(untouched, quantified, merged);
+    try std.testing.expectEqual(@as(usize, 0), store.merged_ranks.items.len);
+}
+
 test "a discarded probe forgets the classes frozen in it" {
     const gpa = std.testing.allocator;
     var store = try Store.init(gpa);

@@ -59441,6 +59441,36 @@ test "receiver measure counts a settled-required presence variable like a concre
     try std.testing.expect(!big.exceeds(small));
 }
 
+test "receiver measure stays the same when a row's tail closes" {
+    const TestEnv = @import("test/TestEnv.zig");
+    var test_env = try TestEnv.initExprOpen("ReceiverMeasureTail", "1.U64");
+    defer test_env.deinit();
+    const checker = &test_env.checker;
+    const store = checker.types;
+    const field_name = try test_env.module_env.insertIdent(Ident.for_text("a"));
+    const tail = try store.fresh();
+    const record = try store.freshFromContent(.{ .structure = .{ .record = .{
+        .fields = try store.appendRecordFields(&.{.{ .name = field_name, .presence = .required(try store.fresh()) }}),
+        .ext = tail,
+    } } });
+    checker.scratch_size_memo.clearRetainingCapacity();
+    const open = (try checker.dispatchReceiverSize(record)).acyclic;
+    try store.setVarContent(tail, .{ .structure = .empty_record });
+    checker.scratch_size_memo.clearRetainingCapacity();
+    const closed = (try checker.dispatchReceiverSize(record)).acyclic;
+    try std.testing.expectEqual(open, closed);
+
+    // The empty record is a row of no fields, however it is written.
+    const no_fields = try store.freshFromContent(.{ .structure = .{ .record = .{
+        .fields = try store.appendRecordFields(&.{}),
+        .ext = tail,
+    } } });
+    try std.testing.expectEqual(
+        (try checker.dispatchReceiverSize(tail)).acyclic,
+        (try checker.dispatchReceiverSize(no_fields)).acyclic,
+    );
+}
+
 test "receiver measure orders shared structure whose tree is too large to count" {
     // Each level is a pair of the level below, so 80 levels are a tree of
     // more than 2^80 nodes over 81 variables. The counts saturate; the

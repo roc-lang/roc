@@ -1899,6 +1899,52 @@ test "dispatch state keys kept while changes are logged are those of a fresh wal
     try Expect.fresh(&writer, &store, &env, &all);
 }
 
+test "a logged change forgets only the state keys built on the changed type" {
+    const allocator = std.testing.allocator;
+    var env = try ModuleEnv.init(allocator, "");
+    defer env.deinit();
+    const label = try env.insertIdent(Ident.for_text("a"));
+    var store = try TypeStore.initCapacity(allocator, 32, 16);
+    defer store.deinit();
+
+    // Each level is a record around the level inside it, and ends in a tail of
+    // its own.
+    var levels: [6]Var = undefined;
+    var tails: [6]Var = undefined;
+    var inside = try store.fresh();
+    for (&levels, &tails) |*level, *tail| {
+        tail.* = try store.fresh();
+        level.* = try store.freshFromContent(.{ .structure = .{ .record = .{
+            .fields = try store.appendRecordFields(&.{.{ .name = label, .presence = .required(inside) }}),
+            .ext = tail.*,
+        } } });
+        inside = level.*;
+    }
+
+    var writer = TypeWriter.init(allocator, &store, &env);
+    defer writer.deinit();
+    _ = store.beginClassLog();
+    defer store.endClassLog();
+    const engine = &writer.state_digester.engine;
+    _ = try writer.dispatchStateKey(inside);
+
+    // Closing the outermost levels first, as checking them one by one does,
+    // leaves the key of everything inside standing.
+    var level: usize = levels.len;
+    while (level > 1) {
+        level -= 1;
+        try store.setVarContent(tails[level], .{ .structure = .empty_record });
+        const work = engine.work;
+        const kept = try writer.dispatchStateKey(levels[level - 1]);
+        try std.testing.expectEqual(work, engine.work);
+        try std.testing.expectEqual(try dispatchStateKey(allocator, &store, &env, levels[level - 1]), kept);
+    }
+    try store.setVarContent(tails[0], .{ .structure = .empty_record });
+    for (levels) |var_| {
+        try std.testing.expectEqual(try dispatchStateKey(allocator, &store, &env, var_), try writer.dispatchStateKey(var_));
+    }
+}
+
 test "scheme identity enumeration reuses scratch and recovers from every allocation failure" {
     const gpa = std.testing.allocator;
     // Zig 0.17 SafeAllocator can grow a buffer in place depending on its

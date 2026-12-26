@@ -16507,6 +16507,15 @@ test "issue 14379 - a top-level value comparing a tag in a tag whose payload's i
     try expectNestedComparisonRejected("y = same(R(Ok(w)), R(Ok(w)))");
 }
 
+test "issue 14379 - an operator on lists nested in tags rejects a function at any depth" {
+    inline for (.{ "T([{s}])", "T([U([{s}])])", "T([U([V([{s}])])])" }) |shape| {
+        const value = std.fmt.comptimePrint(shape, .{"|x| x + 1"});
+        var test_env = try TestEnv.init("Test", "check = |_| " ++ value ++ " == " ++ value);
+        defer test_env.deinit();
+        try test_env.assertOneTypeError("Type Does Not Support Equality");
+    }
+}
+
 /// How a nested comparison's checking grows: the classes its walks visit, the
 /// work of keying its dispatch states, and the type variables it makes.
 const NestedComparisonWork = struct {
