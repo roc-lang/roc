@@ -13451,7 +13451,7 @@ test "issue 14088: two declared positions of one type wait" {
 }
 
 // `p` stands at the declared position and at the hole, so the hole has the
-// declared type. A use can widen both, as it can when both are declared.
+// declared type.
 test "issue 14088: a value at a declared position and at a hole waits" {
     const source =
         \\AB : [A, B]
@@ -13464,8 +13464,7 @@ test "issue 14088: a value at a declared position and at a hole waits" {
         \\    (match inner({}) {
         \\        T(A, A) => 10.U8
         \\        T(B, B) => 20
-        \\        T(C, C) => 30
-        \\        _ => 40
+        \\        _ => 30
         \\    }, n)
         \\}
     ;
@@ -13528,6 +13527,19 @@ test "issue 14088: branches that fill one hole share its type" {
         \\        T(A) => 10.U8
         \\        T(B) => 20
         \\    }, n)
+        \\}
+    ;
+    try checkTypesModule(source, .fail, "Type Mismatch");
+}
+
+// Rejected side: `a` promises every type, and the body returns `p` as one. The
+// branches give the hole the type `a`, so this is the mistake `a -> a` reports.
+test "issue 14088: a hole given a declared variable keeps its promise" {
+    const source =
+        \\outer = |p, c| {
+        \\    inner : a -> _
+        \\    inner = |x| if c p else x
+        \\    inner(p)
         \\}
     ;
     try checkTypesModule(source, .fail, "Type Mismatch");
