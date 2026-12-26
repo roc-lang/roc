@@ -469,7 +469,9 @@ pub const Constants = struct {
     /// inside its expression.
     /// 225: each module lists the declarations in its function bodies that
     /// have no implementation, separately from its definitions.
-    pub const CACHE_VERSION = 225;
+    /// 226: each module lists the variables a scope around a nested binding
+    /// owns that the binding's type mentions.
+    pub const CACHE_VERSION = 226;
 };
 
 /// Configuration for the Roc cache system.
