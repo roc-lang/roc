@@ -12939,10 +12939,11 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// null when the statement must call the layout's RC helper.
         ///
         /// Only plans whose helper performs one count update on one allocation
-        /// qualify: Str, List and Box. Struct and tag-union plans walk several
-        /// children, queued drops run a teardown queue, erased callables run
-        /// their `on_drop`, and `free` deallocates without consulting the
-        /// count, so those keep the call.
+        /// qualify: Str, List and Box. Struct, tag-union and closure plans walk
+        /// several children, queued drops run a teardown queue, an erased
+        /// callable's count word may be a frame or slot word
+        /// (`REFCOUNT_FRAME`) and its release runs its `on_drop`, and `free`
+        /// deallocates without consulting the count, so those keep the call.
         fn inlineRcShape(self: *const Self, helper: RcHelperVariant) ?InlineRcShape {
             if (runtime_builtins_have_checks) return null;
             return switch (self.layout_store.rcHelperPlan(helper.key)) {
