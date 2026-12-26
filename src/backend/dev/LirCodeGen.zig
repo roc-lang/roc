@@ -396,6 +396,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
     comptime std.debug.assert(str_small_bit == std.math.minInt(@TypeOf(str_small_bit)));
 
     const roc_list_size: u32 = RocList.word_count * target_ptr_size;
+    // Widest element `list_append_unsafe` copies inline: `copyChunked` copies
+    // up to this many bytes with straight-line loads and stores.
+    const inline_list_append_max_elem_size: u32 = 32;
     const list_bytes_offset: i32 = @intCast(RocList.targetFieldOffset(.bytes, target_ptr_size));
     const list_len_offset: i32 = @intCast(RocList.targetFieldOffset(.length, target_ptr_size));
     const list_capacity_offset: i32 = @intCast(RocList.targetFieldOffset(.capacity_or_alloc_ptr, target_ptr_size));
@@ -2374,21 +2377,54 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     // one only bumps the length.
                     if (is_zst) return self.emitZstListOneLonger(list_offset);
 
-                    const elem_offset: i32 = try self.ensureOnStack(elem_loc, elem_size_align.size);
+                    const elem_size: u32 = elem_size_align.size;
+                    const elem_offset: i32 = try self.ensureOnStack(elem_loc, elem_size);
 
                     // Allocate result slot (RocList)
                     const result_offset = self.codegen.allocStackSlot(roc_list_size);
 
-                    // roc_builtins_list_append_unsafe(out, list_bytes, list_len, list_cap, element, element_width, roc_ops)
-                    var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-                    defer builder.deinit();
-                    try builder.addLeaArg(frame_ptr, result_offset);
-                    try builder.addListBytesLenCapMemArgs(frame_ptr, list_offset);
-                    try builder.addLeaArg(frame_ptr, elem_offset);
-                    try builder.addImmArg(@as(i64, @intCast(elem_size_align.size)));
-                    try self.callBuiltin(&builder, LowLevelBuiltins.listOp(.list_append_unsafe));
+                    // Elements wider than `inline_list_append_max_elem_size`
+                    // would need a word-at-a-time copy loop, which loses to
+                    // the builtin's `memmove`; those keep the builtin call.
+                    if (elem_size > inline_list_append_max_elem_size) {
+                        // roc_builtins_list_append_unsafe(out, list_bytes, list_len, list_cap, element, element_width, roc_ops)
+                        var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+                        defer builder.deinit();
+                        try builder.addLeaArg(frame_ptr, result_offset);
+                        try builder.addListBytesLenCapMemArgs(frame_ptr, list_offset);
+                        try builder.addLeaArg(frame_ptr, elem_offset);
+                        try builder.addImmArg(@as(i64, @intCast(elem_size)));
+                        try self.callBuiltin(&builder, LowLevelBuiltins.listOp(.list_append_unsafe));
 
-                    // Return as .list_stack so recursive calls properly detect this as a list argument
+                        // Return as .list_stack so recursive calls properly detect this as a list argument
+                        return listStackAt(result_offset);
+                    }
+
+                    // Inline `listAppendUnsafe`: ARC proved the list uniquely
+                    // owns an allocation with a spare slot, so the element's
+                    // bytes go to `bytes + len * elem_size` and the result is
+                    // the same data pointer and capacity word (copied through
+                    // unchanged, slice tag included) with the length plus one.
+                    const word_reg, const len_reg, const addr_reg = try self.allocTempGenerals(3);
+                    defer self.freeGenerals(.{ addr_reg, len_reg, word_reg });
+
+                    try self.emitLoad(widths.word_width, word_reg, frame_ptr, list_offset + list_capacity_offset);
+                    try self.emitStore(widths.word_width, frame_ptr, result_offset + list_capacity_offset, word_reg);
+                    try self.emitLoad(widths.word_width, word_reg, frame_ptr, list_offset + list_bytes_offset);
+                    try self.emitStore(widths.word_width, frame_ptr, result_offset + list_bytes_offset, word_reg);
+                    try self.emitLoad(widths.word_width, len_reg, frame_ptr, list_offset + list_len_offset);
+
+                    if (std.math.isPowerOfTwo(elem_size)) {
+                        try self.emitShiftImm(.shl, widths.word_width, addr_reg, len_reg, std.math.log2_int(u32, elem_size));
+                    } else {
+                        try self.emitLoadImm(widths.word_width, addr_reg, elem_size);
+                        try self.codegen.emitMul(widths.word_width, addr_reg, addr_reg, len_reg);
+                    }
+                    try self.codegen.emitAdd(widths.word_width, addr_reg, addr_reg, word_reg);
+                    try self.copyChunked(word_reg, frame_ptr, elem_offset, addr_reg, 0, elem_size);
+
+                    try self.emitAddImm(widths.word_width, len_reg, len_reg, 1);
+                    try self.emitStore(widths.word_width, frame_ptr, result_offset + list_len_offset, len_reg);
                     return listStackAt(result_offset);
                 },
                 .num_from_le_bytes_unchecked => {
@@ -2843,29 +2879,19 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     expectArgCount(ll.op, args, 1);
                     if ((ll.unique_args & 1) != 0) return .{ .immediate_i64 = 1 };
                     const list_loc = try self.emitValueLocal(GuardedList.at(args, 0));
+                    // The empty list has a null data pointer.
+                    if (list_loc == .immediate_i64 and list_loc.immediate_i64 == 0) return .{ .immediate_i64 = 0 };
                     const list_off = try self.ensureOnStack(list_loc, roc_list_size);
-                    {
-                        // wrap(list_bytes, list_len, list_cap, roc_ops)
-                        var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-                        defer builder.deinit();
-                        try builder.addListBytesLenCapMemArgs(frame_ptr, list_off);
-                        try self.callBuiltin(&builder, LowLevelBuiltins.listOp(.list_owned_unique));
-                    }
-                    return try self.scalarRetReg();
+                    return .{ .general_reg = try self.emitListUniqueMeasure(list_off, .owned) };
                 },
                 .list_slack_unique => {
                     // list_slack_unique(list) -> U64
                     expectArgCount(ll.op, args, 1);
                     const list_loc = try self.emitValueLocal(GuardedList.at(args, 0));
+                    // The empty list has a null data pointer.
+                    if (list_loc == .immediate_i64 and list_loc.immediate_i64 == 0) return .{ .immediate_i64 = 0 };
                     const list_off = try self.ensureOnStack(list_loc, roc_list_size);
-                    {
-                        // wrap(list_bytes, list_len, list_cap, roc_ops)
-                        var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-                        defer builder.deinit();
-                        try builder.addListBytesLenCapMemArgs(frame_ptr, list_off);
-                        try self.callBuiltin(&builder, LowLevelBuiltins.listOp(.list_slack_unique));
-                    }
-                    return try self.scalarRetReg();
+                    return .{ .general_reg = try self.emitListUniqueMeasure(list_off, .slack) };
                 },
                 .list_append_le_bytes, .list_append_le_bytes_unsafe => {
                     // list_append_le_bytes(list, value, count) -> List
@@ -16385,6 +16411,62 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             defer self.codegen.freeGeneral(len_reg);
             try self.emitLoad(widths.word_width, len_reg, frame_ptr, list_off + list_len_offset);
             return self.emitZstListKeeping(list_off, len_reg);
+        }
+
+        /// Inline `listOwnedUnique` (`.owned`) or `listSlackUnique`
+        /// (`.slack`) on the RocList at `list_off`. Both answer 0 for a
+        /// seamless slice or a null data pointer. Otherwise the list is
+        /// unique when its capacity is zero (`RocList.refcount` reports 1) or
+        /// when the count word just before the data, read with acquire
+        /// ordering as `utils.loadRefcountForUniqueness` does, equals 1, so a
+        /// static-data count of 0 is never unique. A unique list answers 1
+        /// (`.owned`) or capacity minus length (`.slack`); any other answers
+        /// 0. Returns the result register.
+        fn emitListUniqueMeasure(self: *Self, list_off: i32, comptime measure: enum { owned, slack }) Allocator.Error!GeneralReg {
+            const result_reg = try self.allocTempGeneral();
+            const cap_reg, const temp_reg = try self.allocTempGenerals(2);
+            defer self.freeGenerals(.{ temp_reg, cap_reg });
+
+            try self.emitLoadImm(widths.word_width, result_reg, 0);
+            try self.emitLoad(widths.word_width, cap_reg, frame_ptr, list_off + list_capacity_offset);
+            try self.emitLoadImm(widths.word_width, temp_reg, seamless_slice_tag);
+            try self.codegen.emitAnd(widths.word_width, temp_reg, temp_reg, cap_reg);
+            try self.emitCmpImm(widths.word_width, temp_reg, 0);
+            const slice_patch = try self.emitCondJump(condCode(.not_equal));
+
+            try self.emitLoad(widths.word_width, temp_reg, frame_ptr, list_off + list_bytes_offset);
+            try self.emitCmpImm(widths.word_width, temp_reg, 0);
+            const null_patch = try self.emitCondJump(condCode(.equal));
+
+            try self.emitShiftImm(.shr, widths.word_width, cap_reg, cap_reg, RocList.capacity_shift);
+            try self.emitCmpImm(widths.word_width, cap_reg, 0);
+            const zero_cap_patch = try self.emitCondJump(condCode(.equal));
+
+            // The count word sits one word below the data pointer in `temp_reg`.
+            switch (isa) {
+                .x86_64 => try self.emitLoad(widths.word_width, temp_reg, temp_reg, -@as(i32, target_ptr_size)),
+                .aarch64 => {
+                    try self.emitSubImm(widths.word_width, temp_reg, temp_reg, target_ptr_size);
+                    try self.codegen.emit.ldarRegMem(widths.word_width, temp_reg, temp_reg);
+                },
+            }
+            try self.emitCmpImm(widths.word_width, temp_reg, 1);
+            const shared_patch = try self.emitCondJump(condCode(.not_equal));
+
+            try self.codegen.patchJump(zero_cap_patch, self.codegen.currentOffset());
+            switch (measure) {
+                .owned => try self.emitLoadImm(widths.word_width, result_reg, 1),
+                .slack => {
+                    try self.emitLoad(widths.word_width, temp_reg, frame_ptr, list_off + list_len_offset);
+                    try self.codegen.emitSub(widths.word_width, result_reg, cap_reg, temp_reg);
+                },
+            }
+
+            const done = self.codegen.currentOffset();
+            try self.codegen.patchJump(slice_patch, done);
+            try self.codegen.patchJump(null_patch, done);
+            try self.codegen.patchJump(shared_patch, done);
+            return result_reg;
         }
 
         /// Allocate `n` temporary general registers, in order.
