@@ -18722,6 +18722,77 @@ test "a callable worker's body inlines a call that builds the worker's source" {
     try std.testing.expect(program.getExpr(refused.value.expr).data == .call_proc);
 }
 
+test "a function inlines inside itself only when it is passed a different known function" {
+    // `apply(f)` is `f()`, `outer()` is `apply(inner)`, `inner()` is `{}` and
+    // `again()` is `apply(again)`.
+    const allocator = std.testing.allocator;
+    var program = emptyLiftedProgramForTest(allocator);
+    defer program.deinit();
+    const ty = try program.types.add(.zst);
+    const fn_ty = try program.types.add(.{ .func = .{ .args = Type.Span.empty(), .ret = ty } });
+
+    const Build = struct {
+        program: *Ast.Program,
+        ty: Type.TypeId,
+        fn_ty: Type.TypeId,
+
+        fn function(self: @This(), symbol: u32, args: []const Ast.TypedLocal, body: Ast.ExprId) Allocator.Error!Ast.FnId {
+            return self.program.addFn(.{
+                .shapes = self.program.finishFnShapes(.{}),
+                .symbol = @fromBackingInt(symbol),
+                .args = try self.program.addTypedLocalSpan(args),
+                .captures = .empty(),
+                .body = .{ .roc = body },
+                .ret = self.ty,
+            });
+        }
+
+        fn applyCall(self: @This(), apply: Ast.FnId, passed: Ast.FnId) Allocator.Error!Ast.ExprId {
+            const passed_ref = try self.program.addExpr(.{ .ty = self.fn_ty, .data = .{ .fn_ref = .{ .fn_id = passed, .captures = .empty() } } });
+            return self.program.addExpr(.{ .ty = self.ty, .data = .{ .call_proc = .{
+                .callee = .{ .lifted = apply },
+                .args = try self.program.addExprSpan(&.{passed_ref}),
+            } } });
+        }
+    };
+    const build = Build{ .program = &program, .ty = ty, .fn_ty = fn_ty };
+
+    const f = try program.addLocal(@fromBackingInt(1), fn_ty);
+    const f_ref = try program.addExpr(.{ .ty = fn_ty, .data = .{ .local = f } });
+    const apply = try build.function(2, &.{.{ .local = f, .ty = fn_ty }}, try program.addExpr(.{ .ty = ty, .data = .{ .call_value = .{ .callee = f_ref, .args = .empty() } } }));
+    const inner = try build.function(3, &.{}, try program.addExpr(.{ .ty = ty, .data = .unit }));
+    const outer = try build.function(4, &.{}, try build.applyCall(apply, inner));
+    const again = try program.reserveFnSlot();
+    program.setFn(again, .{
+        .shapes = program.finishFnShapes(.{}),
+        .symbol = @fromBackingInt(5),
+        .args = .empty(),
+        .captures = .empty(),
+        .body = .{ .roc = try build.applyCall(apply, again) },
+        .ret = ty,
+    });
+    const apply_outer = try build.applyCall(apply, outer);
+    const apply_again = try build.applyCall(apply, again);
+
+    var pass = try Pass.init(allocator, &program);
+    defer pass.deinit();
+    var cloner = Cloner.initForRewrite(&pass);
+    defer cloner.deinit();
+
+    // The nested `apply` is passed `inner` rather than `outer`, so nothing
+    // stays a call.
+    const nested = try cloner.cloneExprValue(apply_outer);
+    if (nested.value != .expr) return error.TestUnexpectedResult;
+    try std.testing.expect(program.getExpr(nested.value.expr).data == .unit);
+
+    // The nested `apply` is passed `again` once more, so it stays a call.
+    const repeated = try cloner.cloneExprValue(apply_again);
+    if (repeated.value != .expr) return error.TestUnexpectedResult;
+    const residual = program.getExpr(repeated.value.expr).data;
+    try std.testing.expect(residual == .call_proc);
+    try std.testing.expectEqual(apply, residual.call_proc.callee.lifted);
+}
+
 test "a known record entering a loop is productive only through the parts the loop consumes" {
     // `run(state)` is `loop (s = state) { body }`. Calls pass the record
     // `{ mode: A }`, directly or as the result of `make()`. Join
