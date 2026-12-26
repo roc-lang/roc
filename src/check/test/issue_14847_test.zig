@@ -151,6 +151,8 @@ test "a growing chain is rejected whatever other call reaches its states first" 
         "(r.small(x), y)",
         "(r.small(x), r.big(y))",
         "(r.big(y), r.small(x))",
+        "[0.U64, r.small(x), r.big(y)]",
+        "[0.U64, r.big(y), r.small(x)]",
     }) |both| {
         var env = try TestEnv.init("Test", growingChainSource(both));
         defer env.deinit();
@@ -348,12 +350,13 @@ fn exposedGrowingChainSource(comptime both: []const u8) []const u8 {
 }
 
 test "a module whose methods a late recursion judgment rejects publishes when checking ends" {
-    // Every definition the interface needs is checked before it is published,
-    // and only the end of inference judges the chain through a shared state.
+    // With the calls' results known to be `U64`, the chain from `small` joins
+    // the one from `big` when that comes first, so nothing is wrong until the
+    // end of inference judges the chain through the state they share.
     inline for (.{
-        .{ "(r.small(x), y)", false },
-        .{ "(r.small(x), r.big(y))", false },
-        .{ "(x, r.big(y))", true },
+        .{ "[0.U64, r.big(y), r.small(x)]", false },
+        .{ "[0.U64, r.small(x), r.big(y)]", false },
+        .{ "(x, [0.U64, r.big(y)])", true },
     }) |case| {
         var env = try TestEnv.init("A", exposedGrowingChainSource(case[0]));
         defer env.deinit();
