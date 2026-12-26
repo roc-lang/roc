@@ -15118,8 +15118,19 @@ a distinct variable identity. Raw `types.Alias` records
 `source_arg_count`: source arguments precede the hidden suffix. The reserved
 name cannot be written by a user; binding and substitution use variable
 identity, so equal generated names in different declarations never capture
-one another. Every hidden parameter is reachable from the alias backing graph,
-including source argument storage in a nested phantom alias.
+one another. Every hidden parameter of a valid alias is reachable from its
+backing graph, including source argument storage in a nested phantom alias.
+
+An invalid alias has no such guarantee: checking discards the part of a body it
+rejects (a type application with the wrong number of arguments, say), along
+with any marker standing in it, and an alias can pass a marker to a formal whose
+only occurrence was discarded. Invalid declarations are poisoned only once every
+type declaration has been generated, so another declaration can reference one
+before that. Such a reference closes the invalid declaration's markers
+(`Check.declarationMarkerBehavior`), which needs no occurrence, and records the
+referencing declaration as invalid at once, so references to it follow the same
+rule. The rest of the invalid declaration's structure is copied as usual, so the
+referencing declaration's own errors are still reported.
 
 Declaration construction gives every extensionless tag union in the alias
 body a hidden marker: whether the row opens depends on where the alias is
@@ -15392,7 +15403,8 @@ solved graph. First-visited occurrence order cannot choose a shared binder's
 meaning. Alias argument storage is not a second backing occurrence; an
 explicitly unused source formal retains its actual solely as source bookkeeping,
 with inherited polarity and no adapter reach. Every reserved rigid in a hidden
-suffix must be reached by this analysis. Nominal actual positions come from the
+suffix must be reached by this analysis; it never runs on a declaration known to
+be invalid, whose markers close without it. Nominal actual positions come from the
 same CIR declaration equations, filed only within the checker instance;
 this never traverses or opens nominal literal backing rows during instantiation.
 An actual substituted for an invariant nominal formal is visited at both

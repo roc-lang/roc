@@ -2658,6 +2658,11 @@ fn markTypeDeclInvalid(self: *Self, decl_idx: CIR.Statement.Idx) void {
     self.type_decl_invalid.items[dense_idx] = true;
 }
 
+fn typeDeclInvalid(self: *const Self, decl_idx: CIR.Statement.Idx) bool {
+    const dense_idx = self.type_decl_dense_indices.items[nodeSlot(decl_idx)].get().?;
+    return self.type_decl_invalid.items[dense_idx];
+}
+
 fn recordTypeDeclDependency(
     self: *Self,
     dependent_idx: CIR.Statement.Idx,
@@ -28686,6 +28691,25 @@ fn recordTypeDeclDependencyFromContext(
     }
 }
 
+/// How a reference generated in `ctx` instantiates the row markers of the
+/// generated local declaration it names.
+///
+/// A declaration already known to be invalid closes its markers. The checker
+/// discards the part of an alias body it rejects, so such an alias can hold
+/// hidden parameters that no occurrence in its backing decides (design.md
+/// "Polarity: Output-Position Tag Unions Are Implicitly Open"). A declaration
+/// that references an invalid one is invalid too. It is marked here, before
+/// any other declaration can instantiate it, because it can hold a marker it
+/// passed to a formal whose only occurrence the invalid declaration discarded.
+fn declarationMarkerBehavior(self: *Self, ctx: GenTypeAnnoCtx, decl_idx: CIR.Statement.Idx) PolarityVarBehavior {
+    if (!self.typeDeclInvalid(decl_idx)) return ctx.polarityVarBehavior();
+    switch (ctx) {
+        .annotation => {},
+        .type_decl => |decl| self.markTypeDeclInvalid(decl.idx),
+    }
+    return .close;
+}
+
 fn recordTypeDeclAnnoResult(self: *Self, ctx: GenTypeAnnoCtx, anno_var: Var) void {
     switch (ctx) {
         .annotation => {},
@@ -32421,7 +32445,7 @@ fn stepAnnoGen(self: *Self, frame: *AnnoGenFrame, input: ?TypeGenResult, env: *E
                 ModuleEnv.varFrom(local.decl_idx),
                 env,
                 .{ .explicit = anno_region },
-                ctx.polarityVarBehavior(),
+                self.declarationMarkerBehavior(ctx, local.decl_idx),
                 polarity,
                 ctx.instantiationReach(),
                 ctx.hostFixed(),
@@ -33058,7 +33082,7 @@ fn stepApplyAnnoGen(self: *Self, frame: *AnnoGenFrame, a: CIR.TypeAnno.Apply, in
         &self.rigid_var_substitutions,
         env,
         .{ .explicit = anno_region },
-        ctx.polarityVarBehavior(),
+        self.declarationMarkerBehavior(ctx, local.decl_idx),
         polarity,
         ctx.instantiationReach(),
         ctx.hostFixed(),
