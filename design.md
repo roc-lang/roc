@@ -13733,7 +13733,16 @@ and meets a consumer that gains from it on the other side:
   than merging the callee's body and loops into the caller; a callee whose
   return type can hold a tag union or function still inlines so any tag or
   callable derived from its known arguments remains visible in the caller's
-  continuation;
+  continuation. The call also inlines when some path through the callee that
+  returns does not read some operand that can hold refcounted data
+  (`InlineCrossing.Session.readsOnEveryPath`, which follows the operand through
+  direct calls). Each field of a record operand and item of a tuple operand is
+  judged by itself, and the known tags and callables of a crossing argument,
+  which the worker takes apart, are not counted. A call, to a worker or not, keeps every operand alive until it
+  is made, while an inlined body drops the operand on the paths that do not
+  read it. `Try.ok_or` reads its default only for an `Err`, so left as a call
+  in `list.set(i, x).ok_or(list)` it would hold `list` across the `set`, which
+  would copy the whole list;
 - a part of the result that the callee constructs on every path that returns
   (or passes through from an argument or capture the clone knows) reaches a
   `match`, a call, or a loop entry with a tag or callable in the caller's
