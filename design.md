@@ -7943,7 +7943,12 @@ it.
 Post-check stages read an uncommitted tag tail as the empty tag union it
 is (`CheckedTypeStoreView.payload`); the checked read form exposes the mark
 separately (`CheckedTypeStoreView.uncommittedTagTail`), and type keys ignore
-it, so `.lss` specializes nothing for it. It is no identity variable of a
+it, so `.lss` specializes nothing for the mark, only for the nominal types its
+uses lift unions into. Within one specialization each occurrence of a type
+that reaches such a tail is its own cell, since the specialization's request
+can lift two equal unions into two nominal types, and a resolved dispatch
+whose callable reaches one is `direct_parametric` (Synthesized Types, Decided
+Variables). It is no identity variable of a
 scheme, so a worker takes no descriptor for the tail under `.boxy`; each tag
 union of its signature with a tag whose row ends in one is a row node instead
 (Methods On Open Rows), described by one hidden descriptor of the whole value
@@ -8899,20 +8904,34 @@ are equal keep two ids, and creating a synthesized type computes no key, so
 two synthesized entries may hold one type too. Creation shares an entry only
 by in-workspace identity: an immediate payload over the same child ids, or
 the same imported type (importing module and imported id) projected again.
-A type that reaches no identity variable is one type wherever it occurs, so a
-consumer that needs one entry per type asks the module's view for the one id
-its key index holds for the type's key (`canonicalId`) or compares two ids
-with `sameType`. A type that reaches an identity variable is identified by
-its id alone, because its key names its variables only by position. Whether
-a type reaches an identity variable is stored with the type, never read
-through its key: publication marks it on each source type when it first
-reaches that type (`SealedVarFacts.identity_variables`), and a synthesized
-type settles it from its children once its payload is filled
-(`CheckedTypeRoot.identity`).
-Publication marks in the same pass whether a source type reaches an
-uncommitted tag tail (`SealedVarFacts.uncommitted_tag_tail`). A scheme whose
-type reaches no variable quantifies nothing and carries no dispatch
-requirement, so evidence publication reads both facts instead of walking it.
+A type that no use varies is one type wherever it occurs, so a consumer that
+needs one entry per type asks the module's view for the one id its key index
+holds for the type's key (`canonicalId`) or compares two ids with `sameType`.
+Uses vary two kinds of type (`rootVariesByUse`), and each is identified by its
+id alone:
+
+- a type that reaches an identity variable, because its key names its
+  variables only by position;
+- a type that reaches a quantified uncommitted tag tail (Uncommitted Tag
+  Tails), because each use may lift the union ending in it into a nominal type
+  of its own. In `|c, d| (show(c), show(d))` over a `show` that matches
+  `[Red, Blue]` exhaustively, the types of `c` and `d` have one key, and a
+  call may make them two nominal types. Reading them as one type would relate
+  those nominal types to each other.
+
+The key of a type ending in such a tail is also that of the closed type it
+renders as, so a key index answers with the tailed type only when no other
+type has the key. A question about how checking wrote two types, and not about
+what a use makes of them, compares them with `equalAsWritten`.
+
+Whether a type reaches an identity variable or a quantified tag tail is
+stored with the type, never read through its key: publication marks both on
+each source type when it first reaches that type
+(`SealedVarFacts.identity_variables`, `SealedVarFacts.uncommitted_tag_tail`),
+and a synthesized type settles them from its children once its payload is
+filled (`CheckedTypeRoot.identity`). A scheme whose type reaches no variable
+quantifies nothing and carries no dispatch requirement, so evidence
+publication reads both facts instead of walking it.
 
 A synthesized type's key is computed on first demand through its own key
 slot, like a source type's. A synthesized function type records that its key
@@ -24170,9 +24189,12 @@ placeholder; completion joins that placeholder to the built node. Acyclic
 construction caches the built node directly. Checked aliases instantiate their
 parameter cells and cache their explicit backing cell: alias spelling is a
 checked view, never a separate value identity established by a placeholder
-unification. A closed checked type is cached under its canonical id, so equal
-closed types in a context share one cell, except in two occurrence roles that
-are cells of their own, exactly as in an imported Monotype: a record or tag
+unification. A checked type that no use varies (Synthesized Types) is cached
+under its canonical id, so equal ones in a context share one cell, and any
+other type under its own id: two equal unions ending in quantified tag tails
+are two cells, which the specialization's request can lift into two nominal
+types. Two occurrence roles of a closed type are cells of their own whatever
+its id, exactly as in an imported Monotype: a record or tag
 union's row tail, and a nominal's backing. Relating an anonymous structure to a
 nominal lifts the structure's class into the nominal, so a row tail sharing
 that class would become a nominal, and a backing sharing it would come to name
@@ -26941,7 +26963,10 @@ construction asks whether a type depends on an instance:
   of its structure, the kind variables of its record fields among them; the
   signatures of the constraints a variable carries are not structure. This
   holds for every plan: method calls, type dispatches,
-  method equality, iterator `for` plans, and literal conversions alike.
+  method equality, iterator `for` plans, and literal conversions alike. A
+  quantified uncommitted tag tail (Uncommitted Tag Tails) is no variable, but
+  a callable that reaches one is `direct_parametric` too: each use of the
+  enclosing scheme may lift the union ending in it into another nominal type.
 - Literal conversion roots: a literal whose conversion plan is
   `direct_closed` has a `numeral_conversion`/`quote_conversion` root,
   whether checking recorded the literal as `custom_dispatch` or as

@@ -36714,7 +36714,10 @@ pub const CheckedModuleArtifact = struct {
     /// cannot observe (e.g. a semantic change to how a field is interpreted).
     /// Version 119 stores each type's identity-variable fact
     /// (`SealedVarFacts.identity_variables`, `CheckedTypeRoot.identity`).
-    const serialized_layout_version: u32 = 119;
+    /// Version 120 stores whether a synthesized type that reaches no variable
+    /// reaches a quantified tag tail (`CheckedRootIdentity.tag_tail`), and
+    /// evidence nodes that tell apart equal types ending in one.
+    const serialized_layout_version: u32 = 120;
 
     /// Comptime fingerprint of `Serialized`'s layout. It is appended to the baked
     /// builtin artifact blob and checked on load in Debug builds

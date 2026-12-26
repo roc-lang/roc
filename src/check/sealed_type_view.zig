@@ -1008,6 +1008,12 @@ fn expectViewRendersPublishedTypes(source: []const u8) ViewTestError!void {
 /// `expectViewRendersPublishedTypes` for a source whose checking reports
 /// exactly the type problems titled `expected_type_errors`, in order.
 fn expectViewRendersPublishedTypesAfterErrors(source: []const u8, expected_type_errors: []const []const u8) ViewTestError!void {
+    _ = try countPublishedTailedUnions(source, expected_type_errors);
+}
+
+/// `expectViewRendersPublishedTypesAfterErrors`, returning how many published
+/// tag unions of tags end in a quantified uncommitted tag tail.
+fn countPublishedTailedUnions(source: []const u8, expected_type_errors: []const []const u8) ViewTestError!usize {
     const TestEnv = @import("test/TestEnv.zig");
     const compiled_builtins = @import("compiled_builtins");
     const CheckedModuleArtifact = checked_artifact.CheckedModuleArtifact;
@@ -1051,6 +1057,8 @@ fn expectViewRendersPublishedTypesAfterErrors(source: []const u8, expected_type_
     defer publication.deinit(allocator);
 
     const view = publication.store.sealedView(module.moduleEnvConst());
+    var tailed: std.ArrayList(CheckedTypeId) = .empty;
+    defer tailed.deinit(allocator);
     var rendered: usize = 0;
     for (view.var_facts, 0..) |facts, raw| {
         if (!facts.reached) continue;
@@ -1060,10 +1068,51 @@ fn expectViewRendersPublishedTypesAfterErrors(source: []const u8, expected_type_
         // The published identity-variable fact agrees with a walk of the
         // rendered types.
         const id = type_ids.fromVar(var_);
-        try std.testing.expectEqual(try publication.store.view().walkIdentityVariablesForTest(id), try publication.store.rootContainsIdentityVariables(id));
+        const types_view = publication.store.view();
+        try std.testing.expectEqual(try types_view.walkIdentityVariablesForTest(id), try publication.store.rootContainsIdentityVariables(id));
+        // A type a use varies is only itself, and one no use varies is never
+        // read as one a use does, though the two can have one key.
+        const canonical_id = try types_view.canonicalId(id);
+        if (try types_view.rootVariesByUse(id)) {
+            try std.testing.expectEqual(id, canonical_id);
+        } else {
+            try std.testing.expect(!try types_view.rootVariesByUse(canonical_id));
+            try std.testing.expect(try types_view.sameType(id, canonical_id));
+        }
+        switch (view.payload(var_)) {
+            .tag_union => |tag_union| if (types_view.uncommittedTagTail(tag_union.ext)) try tailed.append(allocator, id),
+            .pending, .field_kind, .err, .flex, .rigid, .alias, .record, .tuple, .nominal, .function, .empty_record, .empty_tag_union => {},
+        }
         rendered += 1;
     }
     try std.testing.expect(rendered != 0);
+    for (tailed.items) |id| {
+        try std.testing.expect(!try publication.store.rootContainsIdentityVariables(id));
+        try std.testing.expect(try publication.store.view().rootVariesByUse(id));
+    }
+    if (tailed.items.len != 0) try expectSynthesizedTypesReachTail(&publication.store, tailed.items[0]);
+    return tailed.items.len;
+}
+
+/// Expect types synthesized over `tailed`, a union ending in a quantified tag
+/// tail that reaches no variable, to settle as reaching the tail: at once
+/// over settled children, and through a cycle once its last root is filled.
+fn expectSynthesizedTypesReachTail(store: *CheckedTypeStore, tailed: CheckedTypeId) ViewTestError!void {
+    const allocator = std.testing.allocator;
+    const empty = try store.appendSyntheticPayloadRoot(allocator, .empty_record);
+    const settled = try store.appendSyntheticPayloadRoot(allocator, .{ .tuple = try allocator.dupe(CheckedTypeId, &.{ empty, tailed }) });
+    const first = try store.reserveSyntheticTypeRoot(allocator);
+    const second = try store.reserveSyntheticTypeRoot(allocator);
+    const apart = try store.reserveSyntheticTypeRoot(allocator);
+    try store.fillSyntheticTypeRoot(allocator, first, .{ .tuple = try allocator.dupe(CheckedTypeId, &.{ second, tailed }) });
+    try store.fillSyntheticTypeRoot(allocator, apart, .{ .tuple = try allocator.dupe(CheckedTypeId, &.{ apart, empty }) });
+    // A type that reaches a reserved root can still reach a variable.
+    try std.testing.expect(try store.rootContainsIdentityVariables(first));
+    try store.fillSyntheticTypeRoot(allocator, second, .{ .tuple = try allocator.dupe(CheckedTypeId, &.{first}) });
+    for ([_]CheckedTypeId{ settled, first, second, empty, apart }, [_]bool{ true, true, true, false, false }) |id, reaches_tail| {
+        try std.testing.expect(!try store.rootContainsIdentityVariables(id));
+        try std.testing.expectEqual(reaches_tail, try store.view().rootVariesByUse(id));
+    }
 }
 
 fn expectChild(view: SealedTypeView, child: CheckedTypeId) error{ TestUnexpectedResult, TestExpectedEqual }!void {
@@ -1133,6 +1182,24 @@ test "sealed type view renders published types: open tag unions" {
         \\
         \\tagged = |n| if n > 0.I64 Positive(n) else NotPositive
     );
+}
+
+test "each union ending in a quantified tag tail is a type of its own" {
+    // `code`, `both` twice, and neither the annotated `plain` nor the value
+    // `held`, whose unions no use can lift, though they have one key.
+    try std.testing.expectEqual(@as(usize, 3), try countPublishedTailedUnions(
+        \\code = |c| match c {
+        \\    Red => 1.U64
+        \\    Blue => 2.U64
+        \\}
+        \\
+        \\both = |c, d| code(c) + code(d)
+        \\
+        \\plain : [Red, Blue] -> [Red, Blue]
+        \\plain = |c| c
+        \\
+        \\held = plain(Red)
+    , &.{}));
 }
 
 test "sealed type view renders published types: row tails constrained only by equality" {
