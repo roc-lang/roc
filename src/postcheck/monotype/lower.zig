@@ -18084,10 +18084,9 @@ const Builder = struct {
             if (!capture.id.isCanonical() or !constCaptureFillsSlot(capture)) continue;
             const binder = capture.id.binder();
             const lowered_ty = try fn_ctx.lowerConstCaptureType(store_view, capture.ty);
-            // Like a stored root, a capture restores through its checked
-            // value witness. Its stored callable representation can carry
-            // rows joined by Lambda Solved; those rows are not the checked
-            // producer contract at which its body must be instantiated.
+            // Like a stored root, a capture restores at its checked type, the
+            // contract its body is instantiated at, related to the type it
+            // is stored at as a produced value is.
             const node: ?NodeId = if (at_graph_nodes) blk: {
                 const checked_node = try fn_ctx.instNode(checkedBinderType(fn_view, binder));
                 const stored_node = try fn_ctx.graph.importMonoIndependent(lowered_ty);
