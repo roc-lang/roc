@@ -2779,9 +2779,10 @@ test "a record holds a struct's one field a later segment reads, not the struct"
                 saved_structs += @intFromBool(stored == wide);
             }
         }
-        // The walk's result goes to whoever started it.
-        try testing.expectEqual(@as(usize, if (later == .whole_name) 1 else 2), saved_fields);
-        try testing.expectEqual(@as(usize, if (later == .whole_name) 1 else 0), saved_structs);
+        // An activation is saved where it leaves the native stack and where it
+        // waits on a frame stack. The walk's result goes to whoever started it.
+        try testing.expectEqual(@as(usize, if (later == .whole_name) 1 else 3), saved_fields);
+        try testing.expectEqual(@as(usize, if (later == .whole_name) 2 else 0), saved_structs);
     }
 }
 
