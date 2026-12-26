@@ -4654,6 +4654,9 @@ construct as a declaration. Identifier references do not report this warning.
 Record field labels and package shorthands may never be spelled with `$` or
 `_$`; the parser reports `record_field_name_cannot_be_var` for such a label and
 parses on as if it were spelled normally, so each one gives exactly one error.
+A method or module member name after `.` is never declared with `var` either,
+so the parser reports `dot_name_cannot_be_var` for one spelled that way and
+parses on the same way.
 Neither parsing nor identifier interning treats `$` as a mutability marker.
 Lowering reads a binder's reassignability directly from its CIR pattern tag.
 
