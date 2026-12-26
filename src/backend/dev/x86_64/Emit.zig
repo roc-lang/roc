@@ -1571,6 +1571,17 @@ test "imul reg64, reg64 - all combinations" {
     }
 }
 
+test "mul r64 encodes the widening unsigned multiply" {
+    var emit = LinuxEmit.init(std.testing.allocator);
+    defer emit.deinit();
+
+    // mul rcx = 48 F7 E1; mul r9 = 49 F7 E1; mul rsi = 48 F7 E6
+    try emit.mulReg(.w64, .RCX);
+    try emit.mulReg(.w64, .R9);
+    try emit.mulReg(.w64, .RSI);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0x48, 0xF7, 0xE1, 0x49, 0xF7, 0xE1, 0x48, 0xF7, 0xE6 }, emit.buf.items);
+}
+
 test "cmp reg64, reg64 - all combinations" {
     var emit = LinuxEmit.init(std.testing.allocator);
     defer emit.deinit();

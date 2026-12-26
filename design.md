@@ -9957,10 +9957,14 @@ that capture nothing; a reference to any other name bound in an enclosing
 function body, or to a local function whose body reaches one (directly or
 through further local functions), is a capture. Enclosing type variables are
 not values: a method naming one is an unpromoted local procedure with no
-runtime captures. Ordinary local functions and closures may still capture.
+runtime captures. A declaration with no implementation
+(`ModuleEnv.bodyless_local_defs`) names no value either, so a reference to one
+is no capture. Ordinary local functions and closures may still capture.
 
 Checking enforces the rule once solving settles (`rejectCapturingMethods`,
-before promotion is decided): it walks each method's right-hand side, reports
+before promotion is decided): it walks each method's right-hand side as
+written in source (`NodeStore.TreeForm.source`), so a reference inside an
+expression that checking rejected is a capture like any other, reports
 each captured name once at its first use (`capturing_method`), naming the value
 a local function reaches when the reference is to one, and replaces the
 method's right-hand side with a checked error. An associated binding whose
@@ -9971,6 +9975,13 @@ its declaration evaluates nothing, so lowering omits it from its block. A
 rejected method is never promoted, and checking treats it as
 its own local procedure, so no dispatch selecting it is available at compile
 time.
+
+A closure's capture list, which canonicalization writes, names a binding only
+for a reference the closure's body keeps in its source form: a runtime error
+canonicalization writes in place of an expression reads no variable of the
+operands it drops. The walk therefore finds every value a method's closures
+list, and a method calling a rejected method no longer lists it, since
+checking removes captures of binders whose every use it retires.
 
 Every method is therefore promoted to a procedure, or is a local procedure
 whose only declaration context is type variables, or is rejected. No later
@@ -13728,7 +13739,16 @@ and meets a consumer that gains from it on the other side:
   than merging the callee's body and loops into the caller; a callee whose
   return type can hold a tag union or function still inlines so any tag or
   callable derived from its known arguments remains visible in the caller's
-  continuation;
+  continuation. The call also inlines when some path through the callee that
+  returns does not read some operand that can hold refcounted data
+  (`InlineCrossing.Session.readsOnEveryPath`, which follows the operand through
+  direct calls). Each field of a record operand and item of a tuple operand is
+  judged by itself, and the known tags and callables of a crossing argument,
+  which the worker takes apart, are not counted. A call, to a worker or not, keeps every operand alive until it
+  is made, while an inlined body drops the operand on the paths that do not
+  read it. `Try.ok_or` reads its default only for an `Err`, so left as a call
+  in `list.set(i, x).ok_or(list)` it would hold `list` across the `set`, which
+  would copy the whole list;
 - a part of the result that the callee constructs on every path that returns
   (or passes through from an argument or capture the clone knows) reaches a
   `match`, a call, or a loop entry with a tag or callable in the caller's
@@ -19488,7 +19508,15 @@ src/postcheck/monotype/lower.zig; boxy mirrors it). Each materialization lowers
 the declaring module's checked default expression under its own FRESH
 `TypeInstantiationContext`: a default is its own instantiation, so two
 omission sites in one body may demand different specializations and must
-never share the consuming body's memoized checked-type nodes. Boxy
+never share the consuming body's memoized checked-type nodes. That
+instantiation first relates the default's checked type to the site's field
+type (`lowerDefaultExprAtCell`), exactly as checking unified the two, so
+every type inside the default that mentions a parameter copy denotes the
+site's argument for it, even where a value only flows into the field, as a
+call's function-typed result does (`?? Fns.const("yes")` on a `ctx -> Str`
+field). For the same reason checking never grounds a parameter copy the
+default's type mentions as an unreachable literal parameter
+(`groundUnquantifiedLiteralParameters`): each omission fixes it. Boxy
 materialization is likewise BINDER-ISOLATED: every materialization gets
 fresh binder and lambda state for the declaring module's pattern-binder
 space, so even a same-module default materialized twice in one procedure
@@ -19500,10 +19528,13 @@ by content identity, and an unresolvable origin is an invariant violation,
 never a fallback. Boxy lowers a default as one worker of its declaring
 module whose scheme variables are the variables of the default
 expression's checked type (the fresh instantiation of the declaration's
-parameters): each construction relates that type to its field's type and
-passes the resulting types' descriptors, exactly as a call passes a
-template's, so a parametric default such as `Pair(x) := { items : List(x)
-?? [] }` builds `items` at `List(U8)` for a `Pair(U8)`. There is no archived
+parameters, `DefaultScheme.scheme_vars`): each construction relates that
+type to its field's type and passes the resulting types' descriptors, then
+the literal arguments of its omission edge ("Literal Arguments"), exactly
+as a call passes a template's, so a parametric default such as `Pair(x) :=
+{ items : List(x) ?? [] }` builds `items` at `List(U8)` for a `Pair(U8)`,
+and `?? "Save"` on a `Sig(ctx)` field receives its conversion at the
+construction's `Sig`. There is no archived
 VALUE, no `field_default` compile-time root, and no cross-root ordering:
 the inlined expression evaluates as part of whatever body consumes it—a
 comptime root's own evaluation for top-level constants, a runtime body
@@ -22011,6 +22042,32 @@ is filed per strategy only because of its stored images, Stored Images).
   template's `literal_argument_demand` lists the
   roots its edges read, so compile-time evaluation orders them before any
   evaluation of the template.
+- A defaulted field's expression is a scheme of its own ("Defaulted
+  Fields"): it is checked once, at a fresh copy of its field's type, so its
+  type's variables (`DefaultScheme.scheme_vars`) are quantified by the
+  default exactly as a template's are by its function type, and a literal
+  in it whose type mentions one (`?? "Save"` on a `Sig(ctx)` field) is one
+  of the default's literal requirements. Each construction that omits the
+  field is an edge (`LiteralEdge.omission`, by the omission's index in
+  `record_omitted_defaults`) instantiating that scheme at the field's type
+  at the construction: the image of each variable is the type at its
+  position there (`defaultInstanceSubstitution`), and the image of a row
+  variable is the construction's row less the fields or tags the default's
+  type lists. The checked module records the substitution with the omission
+  (`omission_defaults`) so `.boxy` can enter the default's frame along a
+  literal chain. A construction inside a generic body forwards, as any
+  edge does. The checked module records the default's literal requirements
+  with its scheme (`default_schemes`), so a construction in another module
+  instantiates them as it does an imported template's. A template holding
+  a construction that omits the field reads the roots of the default's
+  edges as its own (`literal_argument_demand`), since every evaluation of
+  the template materializes the default, and each omission names the
+  checked module declaring its default (`omission_defaults`) so the
+  compile-time root graph walks the default's references there. Under
+  `.boxy` the default's worker takes its literal arguments after its
+  descriptors, and a construction passes its edge's; a derived parser
+  materializing the default for a missing field, which checking recorded
+  no edge for, derives them from the field's type.
 - A use of an exact procedure alias is an edge to the alias's entry wrapper,
   whose literal requirements are those its forwarded lookup, itself an edge,
   gives it. Boxy passes each alias's arguments down the chain as it does
@@ -27138,11 +27195,14 @@ that instantiates a scheme) exactly when all four of these hold:
 4. No scheme enclosing the site quantifies it. For a dispatch plan, the
    enclosing schemes are those of every template whose body references the
    plan and of every generalized-local scope between such a template and the
-   plan; a scheme quantifies the variable when the variable is an identity
+   plan, or the defaulted-field expression holding the plan, whose own type
+   is its scheme's root ("Defaulted Fields"); a scheme quantifies the
+   variable when the variable is an identity
    variable of the scheme's root or of a where-clause signature that root
    reaches (`EnclosingDispatchIdentity.quantifies`). For an edge, they are
    the scheme of the scope the edge is in, every scope enclosing that one,
-   and their template (`literalRequirementVariableIsBound`). A variable reached
+   and their template or defaulted-field expression
+   (`literalRequirementVariableIsBound`). A variable reached
    through substitution clones is compared by its identity origin
    (`CheckedTypeStore.identityOrigin`).
 
