@@ -63,11 +63,38 @@ T := [T].{
 
 	wrap = |t| |c| t.step(c)
 
-	# Mutually recursive.
-	ping = |t, n, c, d| if n == 0 "${show(c)}, ${show(d)}" else t.pong(n - 1, c, d)
+	keep = |_t, c| {
+		_ = code(c)
+		c
+	}
 
-	pong = |t, n, c, d| if n == 0 "${show(d)}, ${show(c)}" else t.ping(n - 1, c, d)
+	# Returns a function that captures the union.
+	maker = |_t, c| {
+		_ = code(c)
+		|| show(c)
+	}
+
+	# Mutually recursive.
+	ping = |t, n, c, d| if (n == 0) "${show(c)}, ${show(d)}" else t.pong(n - 1, c, d)
+
+	pong = |t, n, c, d| if (n == 0) "${show(d)}, ${show(c)}" else t.ping(n - 1, c, d)
 }
+
+Named := [Named].{
+	label = |_| "named"
+}
+
+# A literal's type mentions the type of the value beside it.
+Amount(k) := { n : U64, k : List(k) }.{
+	from_numeral : Numeral -> Try(Amount(k), [InvalidNumeral(Str)])
+	from_numeral = |_| Ok({ n: 5, k: [] })
+
+	with : Amount(k), k -> Str
+	with = |amount, k| "${amount.n.to_str()} ${Str.inspect(k)}"
+}
+
+with_amount : Amount(k), k -> Str
+with_amount = |amount, k| amount.with(k)
 
 direct = |c, d| "${show(c)}, ${show(d)}"
 
@@ -90,6 +117,26 @@ returned = |c, d| {
 }
 
 recursive = |t, n, c, d| t.ping(n, c, d)
+
+literals = |c, d| {
+	_ = code(c) + code(d)
+	"${with_amount(5, c)}, ${with_amount(6, d)}"
+}
+
+in_payloads = |c, d| match (c, d) {
+	(Ok(Red), Err(Blue)) => (Str.inspect(c), Str.inspect(d))
+	(Ok(_), _) => ("", "")
+	(Err(_), Ok(_)) => ("", "")
+	(Err(_), Err(_)) => ("", "")
+}
+
+with_label = |v, c, d| "${v.label()} ${show(c)}, ${show(d)}"
+
+with_label_twice = |v, c, d| "${with_label(v, c, d)}, ${with_label(v, d, c)}"
+
+kept = |c, d| "${Str.inspect(T.T.keep(c))}, ${Str.inspect(T.T.keep(d))}"
+
+captured = |c, d| "${(T.T.maker(c))()}, ${(T.T.maker(d))()}"
 
 expect direct(paint, light) == "paint red, light blue"
 
@@ -130,6 +177,24 @@ expect {
 	f = T.T.wrap()
 	(f(paint))(light) == 1
 }
+
+expect literals(paint, light) == "5 paint red, 5 light blue"
+
+expect literals(Red, light) == "5 Red, 5 light blue"
+
+expect {
+	good : Try(Paint, Light)
+	good = Ok(paint)
+	bad : Try(Paint, Light)
+	bad = Err(light)
+	in_payloads(good, bad) == ("Ok(paint red)", "Err(light blue)")
+}
+
+expect with_label_twice(Named.Named, paint, light) == "named paint red, light blue, named light blue, paint red"
+
+expect kept(paint, light) == "paint red, light blue"
+
+expect captured(paint, light) == "paint red, light blue"
 
 # A constant computed through such a function.
 stored = direct(paint, light)
