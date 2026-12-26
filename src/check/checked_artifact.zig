@@ -16239,14 +16239,19 @@ const EvidencePass = struct {
     /// expression, which the root of every name the destructure binds shares,
     /// so that body's evidence resolves against no one name's params: a
     /// requirement the root's instantiation fixes resolves as an unpinned one
-    /// does at that read.
+    /// does at that read. A valueless binding's own root likewise shares its
+    /// body with the valueless-binding root, the only one of the two that
+    /// runs, which takes no params.
     fn templateChainLevel(
         self: *EvidencePass,
         template: CheckedProcedureTemplate,
         template_defs: *const collections.DenseMap(u32, Var),
     ) Allocator.Error!ChainLevel {
         switch (template.body) {
-            .entry_wrapper => |wrapper_id| if (self.compile_time_roots.root(self.entry_wrappers.get(wrapper_id).root).source_pattern != .none) return .empty,
+            .entry_wrapper => |wrapper_id| {
+                const root = self.compile_time_roots.root(self.entry_wrappers.get(wrapper_id).root);
+                if (root.source_pattern != .none or root.completion == .valueless) return .empty;
+            },
             .checked_body, .intrinsic_wrapper, .unimplemented => {},
         }
         const scheme_var = self.templateEvidenceSchemeVar(template, template_defs) orelse return .empty;
@@ -24628,31 +24633,25 @@ fn publishLiteralArgumentRoots(
     const PolymorphicConstant = struct { template: u32, requirement: u32, root: ComptimeRootId, ty: CheckedTypeId, owner_expr: CIR.Expr.Idx };
     var polymorphic_constants = std.ArrayListUnmanaged(PolymorphicConstant).empty;
     defer polymorphic_constants.deinit(allocator);
-    // An unannotated top-level value that always crashes binds nothing: its
-    // valueless-binding root is the one evaluation of its right-hand side,
-    // so the value has no instance to evaluate.
-    var valueless_bindings = collections.DenseMapUnmanaged(CIR.Pattern.Idx, void).empty;
-    defer valueless_bindings.deinit(allocator);
-    for (roots.roots.items()) |root| {
-        const body = root.hoisted_body orelse continue;
-        if (body == .valueless_binding) try valueless_bindings.put(allocator, body.valueless_binding, {});
-    }
-    // The entry wrappers of valueless bindings' constant roots, in template
-    // order. Such a root is never requested, so its wrapper's body is never
-    // lowered: the right-hand side's one evaluation is its valueless-binding
-    // root, whose wrapper holds the right-hand side's edges at that root's
-    // closed instance. The constant's wrapper quantifies the right-hand
-    // side's variables, so holding the same edges would forward their
-    // literal arguments to a scheme no caller instantiates.
+    // The entry wrappers of valueless bindings' own roots
+    // (`CompileTimeRootCompletion.valueless`), in template order. Such a root
+    // is never requested, so its wrapper's body is never lowered and the
+    // binding has no instance to evaluate: the right-hand side's one
+    // evaluation is its valueless-binding root, whose wrapper holds the
+    // right-hand side's edges at that root's closed instance. The binding's
+    // wrapper quantifies the right-hand side's variables, so holding the same
+    // edges would forward their literal arguments to a scheme no caller
+    // instantiates.
     var valueless_wrappers = std.ArrayListUnmanaged(u32).empty;
     defer valueless_wrappers.deinit(allocator);
     for (roots.roots.items()) |root| {
+        if (root.completion == .valueless) {
+            const wrapper = wrappers.lookupByRoot(root.id) orelse checkedArtifactInvariant("a valueless binding's own root has no entry wrapper", .{});
+            if (wrapper.template.artifact.eql(owner_artifact)) try valueless_wrappers.append(allocator, @backingInt(wrapper.template.template));
+            continue;
+        }
         switch (root.kind) {
-            .constant => if (root.pattern.get()) |pattern| if (valueless_bindings.contains(pattern)) {
-                const wrapper = wrappers.lookupByRoot(root.id) orelse checkedArtifactInvariant("a valueless binding's constant root has no entry wrapper", .{});
-                if (wrapper.template.artifact.eql(owner_artifact)) try valueless_wrappers.append(allocator, @backingInt(wrapper.template.template));
-                continue;
-            },
+            .constant => {},
             .callable_binding => if (callableEvalTemplateIsAlias(callable_eval_templates, root.id)) continue,
             // A hoisted constant is a local value binding, which is weak
             // (design.md "Value Bindings Generalize By Expression"): every
@@ -28353,6 +28352,12 @@ pub const CompileTimeRootCompletion = enum(u8) {
     /// The root's checked expression is in value form: the checked-value
     /// writer stores it from the expression, and nothing runs.
     write_value,
+    /// Nothing completes the root. It is the own root of a top-level binding
+    /// that always crashes, which binds nothing: the binding's
+    /// valueless-binding root (`hoist_roots.Body.valueless_binding`) is the
+    /// one evaluation of its right-hand side, and this root is never
+    /// requested.
+    valueless,
 };
 
 /// Whether a selected compile-time root may become a root request.
@@ -29064,6 +29069,20 @@ pub const CompileTimeRootTable = struct {
             });
         }
 
+        // The bindings of the selected roots: a selected data constant that
+        // only reads one is no root unless needed, as checking decided
+        // when it withheld the read from `read_by_root`.
+        var selected_bindings = collections.DenseMapUnmanaged(CIR.Pattern.Idx, void).empty;
+        defer selected_bindings.deinit(allocator);
+        // The top-level bindings that bind nothing
+        // (`CompileTimeRootCompletion.valueless`).
+        var valueless_bindings = collections.DenseMapUnmanaged(CIR.Pattern.Idx, void).empty;
+        defer valueless_bindings.deinit(allocator);
+        for (selected_hoisted_roots) |selected| {
+            if (selected.pattern.get()) |pattern| try selected_bindings.put(allocator, pattern, {});
+            if (selected.body == .valueless_binding) try valueless_bindings.put(allocator, selected.body.valueless_binding, {});
+        }
+
         for (value_binding_defs) |def_idx| {
             const def = module.def(def_idx);
             if (def.expr.data == .e_derived_method) {
@@ -29075,6 +29094,7 @@ pub const CompileTimeRootTable = struct {
             // const template already records that the value is missing.
             if (def.expr.data == .e_anno_only) continue;
 
+            const valueless = valueless_bindings.contains(def.pattern.idx);
             const source_ty = module.defType(def_idx);
             if (sourceTypeIsFunction(module, source_ty)) {
                 if (def.expr.data == .e_runtime_error) continue;
@@ -29086,10 +29106,11 @@ pub const CompileTimeRootTable = struct {
                     .expr = reachedRootExpr(module_index, def.expr.idx),
                     .checked_type = try checkedTypeIdForVar(allocator, module, checked_types, source_ty),
                     .payload = .pending,
+                    .completion = if (valueless) .valueless else .evaluate,
                 });
             } else {
                 const expr = reachedRootExpr(module_index, def.expr.idx);
-                const shape = try valueFormWalk(allocator, bodies, expr, &value_form_stack, null);
+                const shape: ValueFormShape = if (valueless) .other else try valueFormWalk(allocator, bodies, expr, &value_form_stack, null);
                 if (shape == .reads_constants) try constant_readers.append(allocator, @intCast(roots.items.len));
                 try appendCompileTimeRoot(&roots, allocator, .{
                     .module_idx = module.moduleIndex(),
@@ -29099,7 +29120,7 @@ pub const CompileTimeRootTable = struct {
                     .expr = expr,
                     .checked_type = try checkedTypeIdForVar(allocator, module, checked_types, source_ty),
                     .payload = .pending,
-                    .completion = if (shape == .value_form) .write_value else .evaluate,
+                    .completion = if (valueless) .valueless else if (shape == .value_form) .write_value else .evaluate,
                 });
             }
         }
@@ -29110,14 +29131,6 @@ pub const CompileTimeRootTable = struct {
         defer scope.deinit(allocator);
         try scope.addLocalRoots(allocator, roots.items, 0);
         var eligibility_published: usize = 0;
-        // The bindings of the selected roots: a selected data constant that
-        // only reads one is no root unless needed, as checking decided
-        // when it withheld the read from `read_by_root`.
-        var selected_bindings = collections.DenseMapUnmanaged(CIR.Pattern.Idx, void).empty;
-        defer selected_bindings.deinit(allocator);
-        for (selected_hoisted_roots) |selected| {
-            if (selected.pattern.get()) |pattern| try selected_bindings.put(allocator, pattern, {});
-        }
 
         var validations = std.ArrayList(u32).empty;
         defer validations.deinit(allocator);
@@ -29264,6 +29277,7 @@ pub const CompileTimeRootTable = struct {
                 switch (published.completion) {
                     .evaluate => evaluated += 1,
                     .write_value => written += 1,
+                    .valueless => {},
                 }
             }
             std.debug.print("hoist-roots: {s} selected={d} evaluated={d} written={d} inline={d}\n", .{
@@ -29523,6 +29537,12 @@ fn publishCompileTimeRootRequestEligibility(
     defer callable.deinit();
     for (roots) |*root| {
         base.dev_diagnostics.countTestWork(.checked_root_eligibility_queries, 1);
+        // A valueless binding's right-hand side is evaluated by its
+        // valueless-binding root alone.
+        if (root.completion == .valueless) {
+            root.request_eligibility = .ineligible;
+            continue;
+        }
         // A sealed literal argument root is evaluated at a type whose
         // variables no use fixes: always requested, although its type is not
         // concrete.
