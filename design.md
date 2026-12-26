@@ -36217,6 +36217,9 @@ root's identity, and the marshaller reads the entrypoint's host boundary
 (below), which is the host ABI the plugin's wrapper was compiled against
 under either strategy (`InstalledGlueSpec`).
 
+However it runs, a spec's `dbg` and failed `expect` output is written to stderr
+once the call ends, before its crash message if it crashed (`runGenerator`).
+
 However it would run, a spec with error diagnostics is refused once they are
 rendered (`checkGlueSpec`, `UnitImageGlueGenerator.prepare`): `roc glue` runs
 none of it and writes no file, and `roc install` installs no plugin.
