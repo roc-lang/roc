@@ -66,25 +66,18 @@ pub fn validateAllTargetFilesExist(
     std_io: std.Io,
     config: TargetsConfig,
     platform_dir_path: []const u8,
-) ?ValidationResult {
+) std.mem.Allocator.Error!?ValidationResult {
     var platform_dir = std.Io.Dir.cwd().openDir(std_io, platform_dir_path, .{}) catch {
         return .{
             .missing_files_directory = .{
                 .platform_path = platform_dir_path,
-                .files_dir = config.inputs_dir orelse "targets",
+                .files_dir = config.inputsDir(),
             },
         };
     };
     defer platform_dir.close(std_io);
 
-    const result = targets_validator.validateTargetFilesExist(allocator, std_io, config, platform_dir) catch {
-        return .{
-            .missing_files_directory = .{
-                .platform_path = platform_dir_path,
-                .files_dir = config.inputs_dir orelse "targets",
-            },
-        };
-    };
+    const result = try targets_validator.validateTargetFilesExist(allocator, std_io, config, platform_dir);
 
     return if (result == .valid) null else result;
 }

@@ -49,7 +49,7 @@ pub const max_methods: usize = 128;
 pub const max_method_arity: usize = 3;
 const max_top_level_values: u8 = 2;
 const max_pool_types: usize = 40;
-const max_nested_nominals: usize = 5;
+const max_nested_nominals: usize = 6;
 const max_shared_fields: usize = 6;
 const max_shared_tags: usize = 6;
 
@@ -59,6 +59,7 @@ const top_value_window_bytes: usize = 16;
 const expect_window_bytes: usize = 10;
 const method_sig_window_bytes: usize = 10;
 const method_body_window_bytes: usize = 28;
+const inferred_row_window_bytes: usize = 16;
 
 // Deterministic ID layout so symbol allocation inside one declaration never
 // shifts symbol IDs of any subsequent declaration or module.
@@ -73,6 +74,8 @@ const method_id_offset: u32 = 10_000;
 const method_id_stride: u32 = 2_000;
 const mutual_method_id_offset: u32 = 70_000;
 const ctor_id_offset: u32 = 80_000;
+const inferred_row_method_id_offset: u32 = 90_000;
+const inferred_row_uses_id_offset: u32 = 95_000;
 const wrapper_id_base: u32 = 500_000;
 
 pub const WhereKind = enum {
@@ -91,10 +94,19 @@ pub const Method = struct {
     where_kind: WhereKind = .none,
     is_recursive: bool = false,
     has_open_row: bool = false,
+    /// Every parameter is a closed row the body infers, so an argument can be
+    /// a value of any nominal type declared over that row (`RowShape`).
+    infers_rows: bool = false,
     param_types: [max_method_arity]TypeId,
     arity: u8,
     result_type: TypeId,
 };
+
+/// A structural row every module declares a nominal type over, and whose
+/// values a function without an annotation can take apart. One inferred row
+/// then meets the nominal types of several modules.
+const RowShape = enum { tag_union, record };
+const row_shapes = std.enums.values(RowShape);
 
 const ModuleInfo = struct {
     root_symbol: Symbol = undefined,
@@ -102,6 +114,8 @@ const ModuleInfo = struct {
     root_type: TypeId = @fromBackingInt(@intCast(0)),
     nested_nominals: [max_nested_nominals]NominalId = undefined,
     nested_count: usize = 0,
+    /// This module's nominal type over each `RowShape`.
+    row_nominals: [row_shapes.len]TypeId = undefined,
     pool: [max_pool_types]TypeId = undefined,
     pool_len: usize = 0,
 };
@@ -357,6 +371,11 @@ fn generateModule(self: *Self, index: u8) std.mem.Allocator.Error!void {
         var meth_syms = SymbolGen.initAt(module_base + method_id_offset + @as(u32, @intCast(k)) * method_id_stride);
         try self.generateMethod(&sig_win, &body_win, &meth_syms);
     }
+    {
+        var row_win = self.reader.subWindow(inferred_row_window_bytes);
+        var row_syms = SymbolGen.initAt(module_base + inferred_row_method_id_offset);
+        try self.writeInferredRowMethod(&row_win, &row_syms);
+    }
     try self.maybeEmitMutualMethodPair(module_base);
     try self.writeOpaqueCtorMethods(index, module_base);
 
@@ -374,6 +393,11 @@ fn generateModule(self: *Self, index: u8) std.mem.Allocator.Error!void {
         try self.writeMutualTopLevelValues(&mut_win, &mut_syms);
     }
     try self.maybeEmitMutualTopLevelFuncs(module_base, mutual_top_val_id_offset);
+    {
+        var use_win = self.reader.subWindow(inferred_row_window_bytes);
+        var use_syms = SymbolGen.initAt(module_base + inferred_row_uses_id_offset);
+        try self.writeInferredRowUses(&use_win, &use_syms);
+    }
     if (self.errors.wantsFocus(.effectful_top_level_value, index)) {
         var eff_win = self.reader.subWindow(8);
         var eff_syms = SymbolGen.initAt(module_base + post_val_id_offset + (max_top_level_values + 1) * top_val_id_stride);
@@ -689,6 +713,27 @@ fn buildModuleTypes(self: *Self, reader: *FuzzReader, syms: *SymbolGen, module: 
         try self.addGenericNominalInstances(module, extra_id, extra_params, reader);
     }
 
+    // A nominal type over each row shape an unannotated method can infer.
+    for (row_shapes) |shape| {
+        const row = self.types.get(try self.rowShapeType(shape));
+        const row_nominal = try self.types.addNominalDef(.{
+            .module = module,
+            .owner_root = info.root_symbol,
+            .name = syms.fresh(.type),
+            .is_root = false,
+            .type_param_count = 0,
+            .kind = switch (shape) {
+                .tag_union => .{ .tag_union = row.tag_union.tags },
+                .record => .{ .record = row.record.fields },
+            },
+        });
+        info.nested_nominals[info.nested_count] = row_nominal;
+        info.nested_count += 1;
+        const row_nominal_type = try self.types.makeNominal(row_nominal, &.{});
+        info.row_nominals[@backingInt(shape)] = row_nominal_type;
+        self.addPoolType(module, row_nominal_type);
+    }
+
     // Compose arbitrary nested compound TypeTerms into the frozen module pool.
     // Includes closures inside lists/records/tags/tuples, composite Dict/Set,
     // refcounted Lists, Try, Box, records, tuples, and tag unions.
@@ -698,6 +743,20 @@ fn buildModuleTypes(self: *Self, reader: *FuzzReader, syms: *SymbolGen, module: 
         const t = try self.composePoolType(module, reader);
         self.addPoolType(module, t);
     }
+}
+
+/// The structural type of `shape`, the same in every module.
+fn rowShapeType(self: *Self, shape: RowShape) std.mem.Allocator.Error!TypeId {
+    return switch (shape) {
+        .tag_union => self.types.makeTagUnion(&.{
+            .{ .name = self.shared_tags[2], .payloads = .{} },
+            .{ .name = self.shared_tags[3], .payloads = .{} },
+        }, false),
+        .record => self.types.makeRecord(&.{
+            .{ .name = self.shared_fields[1], .typ = self.types.u64_id, .optional = false },
+            .{ .name = self.shared_fields[2], .typ = self.types.str_id, .optional = false },
+        }),
+    };
 }
 
 fn addGenericNominalInstances(self: *Self, module: u8, def_id: NominalId, param_count: u8, reader: *FuzzReader) std.mem.Allocator.Error!void {
@@ -1485,6 +1544,123 @@ fn writeUnannotatedMethodBody(
         },
         else => unreachable,
     }
+}
+
+/// A method without an annotation whose one or two parameters are closed rows
+/// its body infers, by matching on every tag or on every field.
+fn writeInferredRowMethod(self: *Self, reader: *FuzzReader, syms: *SymbolGen) std.mem.Allocator.Error!void {
+    if (self.method_count >= self.methods.len) return;
+    const arity = reader.intRangeAtMost(u8, 1, 2);
+    var method: Method = .{
+        .symbol = syms.fresh(.function),
+        .module = self.current_module,
+        .effectful = false,
+        .generic_var_count = 0,
+        .infers_rows = true,
+        .param_types = undefined,
+        .arity = arity,
+        .result_type = self.types.str_id,
+    };
+    var params: [max_method_arity]Symbol = undefined;
+    var shapes: [max_method_arity]RowShape = undefined;
+    try self.writeIndent(1);
+    try self.writeMethodSymbol(method);
+    try self.write(" = |");
+    for (0..arity) |i| {
+        if (i > 0) try self.write(", ");
+        params[i] = syms.fresh(.value);
+        shapes[i] = row_shapes[reader.intRangeLessThan(usize, 0, row_shapes.len)];
+        method.param_types[i] = try self.rowShapeType(shapes[i]);
+        try self.writeSymbol(params[i]);
+    }
+    try self.write("| ");
+    if (arity == 2) try self.write("Str.concat(");
+    for (0..arity) |i| {
+        if (i > 0) try self.write(", ");
+        try self.writeInferredRowMatch(params[i], shapes[i], reader, syms);
+    }
+    if (arity == 2) try self.write(")");
+    try self.write("\n");
+
+    self.methods[self.method_count] = method;
+    self.method_count += 1;
+}
+
+/// A `Str` match on `param` that determines the whole row of `shape`.
+fn writeInferredRowMatch(self: *Self, param: Symbol, shape: RowShape, reader: *FuzzReader, syms: *SymbolGen) std.mem.Allocator.Error!void {
+    try self.write("match ");
+    try self.writeSymbol(param);
+    try self.write(" {\n");
+    const row = self.types.get(try self.rowShapeType(shape));
+    switch (shape) {
+        .tag_union => for (self.types.tagsOf(row.tag_union.tags)) |tag| {
+            try self.writeIndent(2);
+            try self.writeSymbol(tag.name);
+            try self.write(" => ");
+            try Literals.writePrimitiveLiteral(&self.types, self.currentOutput(), self.allocator, reader, self.types.str_id);
+            try self.write("\n");
+        },
+        .record => {
+            const fields = self.types.fieldsOf(row.record.fields);
+            var names: [Types.max_record_fields]Symbol = undefined;
+            try self.writeIndent(2);
+            try self.write("{ ");
+            for (fields, 0..) |field, i| {
+                if (i > 0) try self.write(", ");
+                names[i] = syms.fresh(.value);
+                try self.writeSymbol(field.name);
+                try self.write(": ");
+                try self.writeSymbol(names[i]);
+            }
+            // The body fixes each field's type, `U64` or `Str`.
+            try self.write(" } => Str.concat(");
+            for (fields, 0..) |field, i| {
+                if (i > 0) try self.write(", ");
+                if (field.typ == self.types.str_id) {
+                    try self.writeSymbol(names[i]);
+                } else {
+                    try self.write("U64.to_str(");
+                    try self.writeSymbol(names[i]);
+                    try self.write(")");
+                }
+            }
+            try self.write(")\n");
+        },
+    }
+    try self.writeIndent(1);
+    try self.write("}");
+}
+
+/// For each method that infers its rows and is visible here, a list of calls
+/// that each choose their arguments' types.
+fn writeInferredRowUses(self: *Self, reader: *FuzzReader, syms: *SymbolGen) std.mem.Allocator.Error!void {
+    const visible_methods = self.method_count;
+    for (0..visible_methods) |index| {
+        const method = self.methods[index];
+        if (!method.infers_rows or !self.methodAccessible(method)) continue;
+        try self.writeSymbol(syms.fresh(.value));
+        try self.write(" = [");
+        for (0..reader.intRangeAtMost(usize, 2, 3)) |i| {
+            if (i > 0) try self.write(", ");
+            try self.writeAssociatedCallWithTypes(method, method.param_types[0..method.arity], self.module_values, 0, visible_methods, reader, syms);
+        }
+        try self.write("]\n");
+    }
+}
+
+/// The type to give an argument whose parameter is the inferred row
+/// `row_type`: the row itself, or a visible module's nominal type over it.
+fn chooseRowArgumentType(self: *Self, row_type: TypeId, reader: *FuzzReader) TypeId {
+    const shape: RowShape = if (self.types.get(row_type) == .record) .record else .tag_union;
+    var choices: [max_modules + 1]TypeId = undefined;
+    choices[0] = row_type;
+    var count: usize = 1;
+    for (self.modules[0 .. @as(usize, self.current_module) + 1], 0..) |info, module| {
+        if (module != self.current_module and (self.current_imports & moduleBit(module)) == 0) continue;
+        choices[count] = info.row_nominals[@backingInt(shape)];
+        count += 1;
+    }
+    return choices[reader.intRangeLessThan(usize, 0, count)];
 }
 
 /// Emit a body for a `where`-constrained generic method that actively uses its
@@ -2662,6 +2838,10 @@ pub fn writeAssociatedCallWithTypes(
         // for param 0 so every recursive call strictly terminates!
         if (method.is_recursive and i == 0) {
             try self.currentOutput().print(self.allocator, "{d}.U64", .{reader.intRangeAtMost(u8, 0, 3)});
+            continue;
+        }
+        if (method.infers_rows) {
+            try self.writeTypedExpr(self.chooseRowArgumentType(ptyp, reader), ctx, fuel, visible_methods, reader, syms);
             continue;
         }
         const pvars = self.types.collectTypeVars(method.param_types[i]);

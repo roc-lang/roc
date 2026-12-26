@@ -25,12 +25,10 @@ pub const Context = struct {
     allocator: Allocator,
     key: CheckedArtifact.CheckedModuleArtifactKey,
     scope: check.CheckingDependencies.Scope,
-    owner_envs: []const *const ModuleEnv,
     cached: ?CacheData = null,
     pub fn deinit(self: *Context) void {
         if (self.cached) |data| data.deinit(self.allocator);
         self.scope.deinit();
-        self.allocator.free(self.owner_envs);
         self.allocator.destroy(self);
     }
 };

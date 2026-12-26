@@ -1039,6 +1039,44 @@ test "live concrete extraction and validation remain candidates until request pu
     try std.testing.expectEqual(roots[0].body.pattern_extraction.scrutinee_pattern, roots[1].body.pattern_validation.scrutinee_pattern);
 }
 
+test "refutable destructure needing its enclosing function's evidence selects no validation root" {
+    var test_env = try TestEnv.init("Test",
+        \\mk : List(a) -> Try(List(a), [Bad]) where [a.to_str : a -> Str]
+        \\mk = |xs| {
+        \\    _ = List.map(xs, |x| x.to_str())
+        \\    Ok(xs)
+        \\}
+        \\
+        \\f = |_x| {
+        \\    Try.Ok(v) = mk([])
+        \\    v
+        \\}
+    );
+    defer test_env.deinit();
+
+    for (test_env.checker.selectedHoistedRoots()) |root| {
+        try std.testing.expect(root.body != .pattern_validation);
+    }
+}
+
+test "refutable destructure inside a function whose value needs no evidence selects a validation root" {
+    // `f`'s type does not mention the list item's numeral, so `f` supplies
+    // no evidence for it and every call sees the same value.
+    var test_env = try TestEnv.init("Test",
+        \\f = |_x| {
+        \\    Ok(_) = List.get([1], 0)
+        \\    0
+        \\}
+    );
+    defer test_env.deinit();
+
+    var validations: usize = 0;
+    for (test_env.checker.selectedHoistedRoots()) |root| {
+        if (root.body == .pattern_validation) validations += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), validations);
+}
+
 test "non-concrete extraction retains refutable destructure validation root" {
     var test_env = try TestEnv.init("Test",
         \\main = |arg| {

@@ -591,3 +591,107 @@ test "cross-module - ambiguous instantiation of an imported where-clause scheme 
 
     try test_env_b.assertOneTypeError("Missing Method");
 }
+
+test "cross-module - a codec relation for a format declared in the imported body checks in the importer" {
+    const source_a =
+        \\A := [A].{
+        \\    encode : a -> Try(U64, [])
+        \\    encode = |_| {
+        \\        Format := [Default].{
+        \\            rename_field : Format, Str -> Str
+        \\            rename_field = |_, name| name
+        \\
+        \\            encode_record : U64, U64, (U64, (U64, Str, (U64 -> Try(U64, [])) -> Try(U64, [])) -> Try(U64, [])) -> Try(U64, [])
+        \\            encode_record = |state, _, write_fields|
+        \\                write_fields(state, |field_state, _, write_value| write_value(field_state))
+        \\
+        \\            encode_u64 : U64, U64 -> Try(U64, [])
+        \\            encode_u64 = |value, state| Ok(state + value)
+        \\        }
+        \\        encode_local : value -> Try(U64, [])
+        \\            where [value.encoder_for : Format -> (value, U64 -> Try(U64, []))]
+        \\        encode_local = |value| {
+        \\            Shape : value
+        \\            encode_value = Shape.encoder_for(Format.Default)
+        \\            encode_value(value, 0)
+        \\        }
+        \\        encode_local({ count: 7.U64 })
+        \\    }
+        \\}
+    ;
+    var test_env_a = try TestEnv.init("A", source_a);
+    defer test_env_a.deinit();
+    try test_env_a.assertNoErrors();
+
+    const source_b =
+        \\import A
+        \\
+        \\out = A.encode("hi")
+    ;
+    var test_env_b = try TestEnv.initWithImport("B", source_b, "A", &test_env_a);
+    defer test_env_b.deinit();
+    try test_env_b.assertNoErrors();
+}
+
+const inferred_union_lib =
+    \\Lib := [].{
+    \\    describe = |c| match c {
+    \\        Red => "red"
+    \\        Green => "green"
+    \\    }
+    \\
+    \\    same = |a, b| describe(a) == describe(b)
+    \\}
+;
+
+const inferred_union_types =
+    \\import Lib
+    \\
+    \\Paint := [Red, Green]
+    \\
+    \\Light := [Green, Red]
+    \\
+    \\paint : Paint
+    \\paint = Red
+    \\
+    \\light : Light
+    \\light = Green
+    \\
+    \\
+;
+
+test "cross-module - each use of an inferred closed union lifts it into its own nominal type" {
+    var lib = try TestEnv.init("Lib", inferred_union_lib);
+    defer lib.deinit();
+
+    const source = inferred_union_types ++
+        \\one = Lib.describe(paint)
+        \\two = Lib.describe(light)
+        \\three = Lib.describe(paint)
+        \\four = Lib.same(Red, paint)
+        \\five = Lib.same(paint, light)
+        \\six = Lib.describe(Green)
+    ;
+    var test_env = try TestEnv.initWithImport("Main", source, "Lib", &lib);
+    defer test_env.deinit();
+    try test_env.assertNoErrors();
+}
+
+test "cross-module - each nested use of an inferred closed union lifts it into its own nominal type" {
+    var lib = try TestEnv.init("Lib", inferred_union_lib);
+    defer lib.deinit();
+
+    const source = inferred_union_types ++
+        \\show = |str| Str.concat(str, "!")
+        \\
+        \\all = |_| {
+        \\    one = show(Lib.describe(paint))
+        \\    two = show(Lib.describe(light))
+        \\    three = show(Lib.describe(paint))
+        \\    [one, two, three]
+        \\}
+    ;
+    var test_env = try TestEnv.initWithImport("Main", source, "Lib", &lib);
+    defer test_env.deinit();
+    try test_env.assertNoErrors();
+}
