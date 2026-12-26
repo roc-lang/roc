@@ -33603,11 +33603,11 @@ then costs nothing more. A member with a dynamic result makes it at its own
 entry instead, since the storage its result goes to belongs to one call. The
 procedure the rest of the program calls keeps its id and signature and starts a
 native form with `native_walk_bytes`. If some member's frame takes more than
-that, there are no native forms, and that procedure is the deep form itself. A
-frame counts as its locals plus a fixed overhead. A backend's own frame differs
-somewhat: it can share bytes between locals and add temporaries. A dynamic local
-counts as its address, so the bytes its value takes on the native stack come on
-top, at most once per activation. A value that fits costs one comparison and one
+that, or has a dynamic frame region, whose size only the running program knows,
+there are no native forms, and that procedure is the deep form itself. A frame
+counts as its locals plus a fixed overhead. A backend's own frame differs
+somewhat: it can share bytes between locals and add temporaries. The branch to a
+deep form is marked cold. A value that fits costs one comparison and one
 subtraction per waiting call more than native recursion, and never touches a
 frame stack. The budget is a share of a stack rather than all of it because the
 deep form's callees, such as a program's own `is_eq` for one field, run on the

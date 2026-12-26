@@ -7719,7 +7719,8 @@ fn addMainExe(
                         .target = cross_resolved_target,
                         .optimize = .fast,
                         .strip = true,
-                        .omit_frame_pointer = false,
+                        // Every copy of a few bytes calls these routines.
+                        .omit_frame_pointer = true,
                     }),
                 });
                 default_platform_compiler_rt_obj.bundle_compiler_rt = false;

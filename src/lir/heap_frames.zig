@@ -199,7 +199,8 @@ const Body = struct {
     entry: ProcId = undefined, // set once every member's segments are known
     /// The native form, and the deep form it leaves to when its frame would
     /// take more room than is left. Set once every member is analyzed; a cycle
-    /// with a frame too large for a walk to start with has neither.
+    /// with a frame too large for a walk to start with, or of a size only known
+    /// at runtime, has neither.
     forms: ?Forms = null,
     native_bytes: u64 = undefined, // set with `forms`
     nodes: []const Node,
@@ -383,11 +384,11 @@ const Cycle = struct {
         for (self.bodies) |*body| {
             for (0..body.heads.len + 1) |segment| try self.buildSegment(body, @intCast(segment));
         }
-        for (self.bodies) |*body| {
-            body.native_bytes = self.nativeBytes(body);
+        const fits = for (self.bodies) |*body| {
+            body.native_bytes = self.nativeBytes(body) orelse break false;
             self.largest_native_bytes = @max(self.largest_native_bytes, body.native_bytes);
-        }
-        if (self.largest_native_bytes > native_walk_bytes) {
+        } else self.largest_native_bytes <= native_walk_bytes;
+        if (!fits) {
             for (self.bodies) |*body| try self.buildDeep(body, body.source);
             return;
         }
@@ -402,10 +403,12 @@ const Cycle = struct {
         }
     }
 
-    /// The bytes a native activation of `body` is counted as. A backend may
-    /// give locals that are never live together the same bytes, so its frame
-    /// can be smaller.
-    fn nativeBytes(self: *const Cycle, body: *const Body) u64 {
+    /// The bytes a native activation of `body` is counted as, or null if it
+    /// has a dynamic frame region, whose size only the running program knows.
+    /// A backend may give locals that are never live together the same bytes,
+    /// so its frame can be smaller.
+    fn nativeBytes(self: *const Cycle, body: *const Body) ?u64 {
+        if (body.region_locals.len != 0) return null;
         var bytes = frame_overhead_bytes;
         const locals = self.store.getLocalSpan(self.store.getProcSpecImmediate(body.source).frame_locals);
         for (0..locals.len) |index| {
@@ -1249,21 +1252,23 @@ const Cycle = struct {
             var chain: Chain = .{ .cycle = self, .origin = origin };
             first = try self.pickForm(&chain, room, try self.callSame(body, body.forms.?.deep, spec.args, origin), first);
         }
-        try self.setBody(body.forms.?.native, try self.localsOf(try self.argsAnd(spec.args, room)), first, joins.items, body.region_locals);
+        try self.setBody(body.forms.?.native, try self.localsOf(try self.argsAnd(spec.args, room)), first, joins.items, &.{});
     }
 
-    /// After `chain`, continue at `deep` if `room` is less than the cycle's
-    /// largest frame takes, and at `native` otherwise.
+    /// After `chain`, continue at `native` if `room` is at least what the
+    /// cycle's largest frame takes, and at `deep`, which few activations
+    /// reach, otherwise.
     fn pickForm(self: *Cycle, chain: *Chain, room: LocalId, deep: CFStmtId, native: CFStmtId) Allocator.Error!CFStmtId {
         const store = self.store;
         const needed = try store.addLocal(.{ .layout_idx = .u64 });
-        const too_little = try store.addLocal(.{ .layout_idx = .bool });
+        const enough = try store.addLocal(.{ .layout_idx = .bool });
         try chain.literal(needed, self.largest_native_bytes);
-        try chain.lowLevel(too_little, .num_is_lt, &.{ room, needed }, 0);
+        try chain.lowLevel(enough, .num_is_gte, &.{ room, needed }, 0);
         return chain.finish(try store.addCFStmt(.{ .switch_stmt = .{
-            .cond = too_little,
-            .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = deep }}),
-            .default_branch = native,
+            .cond = enough,
+            .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = native }}),
+            .default_branch = deep,
+            .default_is_cold = true,
         } }, chain.origin));
     }
 
@@ -2384,6 +2389,29 @@ test "a procedure whose locals are too large for one level to wait natively star
     locals[1] = nested;
     for (locals[2..]) |*local| local.* = try f.local(.u64);
     f.store.getProcSpecPtr(proc).frame_locals = try f.store.addLocalSpan(locals);
+    const before = f.store.procSpecCount();
+
+    try testing.expectEqual(@as(usize, 1), try f.rewrite(arena.allocator()));
+
+    try f.expectConstantStack(arena.allocator(), before);
+    const calls = try f.callsOf(arena.allocator(), proc);
+    try testing.expectEqual(@as(usize, 1), calls.len);
+    try testing.expect(f.store.getProcSpecImmediate(calls[0].proc).tail_group != .none);
+}
+
+test "a procedure with a dynamic frame region starts on a frame stack" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const desc = try f.local(.opaque_ptr);
+    const param = try f.local(.u64);
+    const nested = try f.local(.u64);
+    const value = try f.store.addLocal(.{ .layout_idx = try f.layouts.dynamicLayout(), .dyn = .{ .desc = desc, .storage = .frame } });
+    const proc = try f.declare(&.{ desc, param }, .derived);
+    const recurse = try f.unlessZero(param, try f.call(nested, proc, &.{ desc, param }, .ordinary, try f.ret(param)));
+    f.define(proc, try f.stmt(.{ .dyn = .{ .target = null, .data = try f.store.addStmtRow(LIR.DynOp, .frame_alloc), .next = recurse } }));
+    f.store.getProcSpecPtr(proc).frame_locals = try f.store.addLocalSpan(&.{ desc, param, nested, value });
     const before = f.store.procSpecCount();
 
     try testing.expectEqual(@as(usize, 1), try f.rewrite(arena.allocator()));
