@@ -41,7 +41,7 @@ fn flushStderr() void {
 
 fn stderrWriter(io: std.Io) *std.Io.Writer {
     if (!stderr_initialized) {
-        stderr_writer = std.Io.File.stderr().writer(io, &stderr_buffer);
+        stderr_writer = std.Io.File.stderr().writerStreaming(io, &stderr_buffer);
         stderr_initialized = true;
     }
     return &stderr_writer.interface;

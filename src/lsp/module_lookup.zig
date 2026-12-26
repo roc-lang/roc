@@ -17,6 +17,8 @@ const ModuleEnv = can.ModuleEnv;
 const NodeStore = can.NodeStore;
 const Ident = base.Ident;
 const BuildEnv = compile.BuildEnv;
+const CompletionItemKind = @import("handlers/completion.zig").CompletionItemKind;
+const SymbolKind = @import("handlers/document_symbol.zig").SymbolKind;
 
 /// Parts extracted from a statement for common processing.
 /// Used to access pattern, expression(s), and annotation from any statement type.
@@ -28,6 +30,65 @@ pub const StatementParts = struct {
     /// Secondary expression for statements that have multiple (e.g., while has cond + body)
     expr2: ?CIR.Expr.Idx,
 };
+
+/// The kind of type a type declaration declares, as editors are told it.
+/// Completion and document symbols both report a declaration's kind from
+/// this, so the two always agree.
+pub const TypeDeclKind = enum {
+    /// A type alias (`Foo : ...`), nominal type (`Foo := ...`) or opaque
+    /// nominal type (`Foo :: ...`).
+    @"struct",
+    /// A where alias (`a.Foo : where [...]`), which names required methods.
+    interface,
+
+    pub fn completionKind(self: TypeDeclKind) CompletionItemKind {
+        return switch (self) {
+            .@"struct" => .@"struct",
+            .interface => .interface,
+        };
+    }
+
+    pub fn symbolKind(self: TypeDeclKind) SymbolKind {
+        return switch (self) {
+            .@"struct" => .@"struct",
+            .interface => .interface,
+        };
+    }
+};
+
+/// A statement that declares a type: its header and the kind of type it declares.
+pub const TypeDecl = struct {
+    header: CIR.TypeHeader.Idx,
+    kind: TypeDeclKind,
+};
+
+/// The type a statement declares, or null for a statement that declares no type.
+pub fn getTypeDecl(statement: CIR.Statement) ?TypeDecl {
+    return switch (statement) {
+        .s_alias_decl => |decl| .{ .header = decl.header, .kind = .@"struct" },
+        .s_nominal_decl => |decl| .{ .header = decl.header, .kind = .@"struct" },
+        .s_where_alias_decl => |decl| .{ .header = decl.header, .kind = .interface },
+        .s_decl,
+        .s_var,
+        .s_var_uninitialized,
+        .s_reassign,
+        .s_crash,
+        .s_dbg,
+        .s_expr,
+        .s_expect,
+        .s_for,
+        .s_while,
+        .s_infinite_loop,
+        .s_breakable_loop,
+        .s_break,
+        .s_return,
+        .s_import,
+        .s_type_anno,
+        .s_type_var_alias,
+        .s_runtime_error,
+        => null,
+    };
+}
 
 // Pattern Extraction Functions
 

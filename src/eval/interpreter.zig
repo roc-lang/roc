@@ -7990,7 +7990,11 @@ pub const Interpreter = struct {
                 }
                 break :blk if (av < 0) -%av else av;
             },
-            .abs_diff => if (av > bv) av -% bv else bv -% av,
+            .abs_diff => blk: {
+                const diff = if (av > bv) av -% bv else bv -% av;
+                if (diff < 0) return self.triggerCrash(CheckedArithmetic.decAbsDiffOverflowMessage());
+                break :blk diff;
+            },
             .mul => blk: {
                 const result = RocDec.mulWithOverflow(RocDec{ .num = av }, RocDec{ .num = bv });
                 if (result.has_overflowed) return self.triggerCrash("Decimal multiplication overflowed!");
