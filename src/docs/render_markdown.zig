@@ -1119,11 +1119,34 @@ const BracketMatches = struct {
         return .{
             .label_start = start + 1,
             .label_end = label_end,
-            .url = scope[url_start + 1 .. url_end],
+            .url = linkDestination(scope[url_start + 1 .. url_end]),
             .end = url_end + 1,
         };
     }
 };
+
+/// The destination of a link's `(...)` part: strips surrounding whitespace, the
+/// `<...>` destination delimiters, and an optional trailing title, so that
+/// `[label](url "title")` links to `url`. Anything after the destination that
+/// is not a quoted or parenthesized title is left alone, so obfuscated URLs
+/// still reach `linkUrlScheme` intact.
+fn linkDestination(raw: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, raw, " \t");
+    if (trimmed.len > 0 and trimmed[0] == '<') {
+        if (std.mem.findScalar(u8, trimmed, '>')) |close| return trimmed[1..close];
+    }
+    var end: usize = 0;
+    while (end < trimmed.len and trimmed[end] != ' ' and trimmed[end] != '\t') end += 1;
+    if (end == trimmed.len) return trimmed;
+    const title = std.mem.trim(u8, trimmed[end..], " \t");
+    const is_title = title.len >= 2 and switch (title[0]) {
+        '"' => title[title.len - 1] == '"',
+        '\'' => title[title.len - 1] == '\'',
+        '(' => title[title.len - 1] == ')',
+        else => false,
+    };
+    return if (is_title) trimmed[0..end] else trimmed;
+}
 
 const Emphasis = struct { content_start: usize, content_end: usize, strong: bool, end: usize };
 
@@ -1689,6 +1712,9 @@ test "renderInline rewrites relative links and preserves external ones" {
     try expectInline(gpa, "[home](README.md)", "<a href=\"./\">home</a>");
     try expectInline(gpa, "[here](#values)", "<a href=\"#values\">here</a>");
     try expectInline(gpa, "[ext](https://roc-lang.org)", "<a href=\"https://roc-lang.org\">ext</a>");
+    try expectInline(gpa, "[ext](https://roc-lang.org \"Home\")", "<a href=\"https://roc-lang.org\">ext</a>");
+    try expectInline(gpa, "[v](types.md 'Types')", "<a href=\"types/\">v</a>");
+    try expectInline(gpa, "[doc](<https://roc-lang.org/a b> \"Doc\")", "<a href=\"https://roc-lang.org/a b\">doc</a>");
 }
 
 test "headingInfo and listItemInfo" {
