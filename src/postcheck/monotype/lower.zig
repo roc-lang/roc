@@ -2995,7 +2995,8 @@ fn templateHasInterfaceRelations(view: ModuleView, template: *const checked.Chec
 }
 
 /// Whether a procedure template's checked function type is its complete
-/// specialization interface. With no type variables in that root, none
+/// specialization interface. With no type variables and no uncommitted tag
+/// tails in that root, no variables
 /// quantified by its scheme (hidden requirement receivers included), and no
 /// evidence supplied by its callers, a request is exactly the checked root:
 /// the template's relation table relates only cells private to its own body,
@@ -3003,7 +3004,7 @@ fn templateHasInterfaceRelations(view: ModuleView, template: *const checked.Chec
 fn templateInterfaceIsClosed(view: ModuleView, template: *const checked.CheckedProcedureTemplate) Allocator.Error!bool {
     return template.scheme_vars.len == 0 and
         template.evidence_params.len == 0 and
-        !try view.types.rootHasIdentityVariables(template.checked_fn_root);
+        try view.types.rootIsClosed(template.checked_fn_root);
 }
 
 /// A Roc template without evidence parameters cannot dispatch on its quantified
@@ -9838,7 +9839,8 @@ const Builder = struct {
     }
 
     /// Whether every type of a checked span is ground: no variable of any
-    /// kind, error, or pending payload is reachable from it.
+    /// kind, uncommitted tag tail, error, or pending payload is reachable
+    /// from it.
     fn checkedTypesGround(self: *Builder, view: ModuleView, tys: []const checked.CheckedTypeId) Allocator.Error!bool {
         if (tys.len == 0) return true;
         const key: CheckedSpanKey = .{ .view = @intFromPtr(view), .span = @intFromPtr(tys.ptr), .len = tys.len };
@@ -9852,7 +9854,8 @@ const Builder = struct {
             if ((try seen.getOrPut(ty)).found_existing) continue;
             switch (checkedPayload(view, ty)) {
                 .pending, .field_kind, .err, .flex, .rigid => break :walk false,
-                .empty_record, .empty_tag_union => {},
+                .empty_record => {},
+                .empty_tag_union => if (!try view.types.rootIsClosed(ty)) break :walk false,
                 .alias => |alias| {
                     try pending.append(self.allocator, alias.backing);
                     try pending.appendSlice(self.allocator, alias.args);
@@ -32058,7 +32061,13 @@ const BodyContext = struct {
                     break :built variable_node;
                 },
                 .empty_record => break :built try self.graph.newNode(.empty_record),
-                .empty_tag_union => break :built try self.graph.newNode(.empty_tag_union),
+                // Each instantiation decides an uncommitted tag tail for
+                // itself: its union may lift into a nominal type, so the tail
+                // stays open until relation freeze closes it (design.md
+                // "Uncommitted Tag Tails").
+                .empty_tag_union => break :built try self.graph.newNode(
+                    if (try self.checkedTypeIsClosed(task.checked_ty)) .empty_tag_union else .{ .unresolved = InstVariable.row(.empty_tag_union) },
+                ),
                 .nominal => |nominal| {
                     if (nominal.representation == .builtin and checked.builtinRuntimeEncoding(nominal.representation.builtin) == .primitive) {
                         break :built try self.graph.newNode(.{ .primitive = checked.builtinRuntimeEncoding(nominal.representation.builtin).primitive });
@@ -32151,7 +32160,8 @@ const BodyContext = struct {
 
     fn instantiatedNodeIsPure(self: *BodyContext, checked_ty: checked.CheckedTypeId) Allocator.Error!bool {
         return switch (self.view.types.payloadTag(checked_ty)) {
-            .empty_record, .empty_tag_union => true,
+            .empty_record => true,
+            .empty_tag_union => try self.checkedTypeIsClosed(checked_ty),
             .flex, .rigid, .alias, .record, .tag_union, .pending, .field_kind, .err => false,
             .function => {
                 const function = checkedPayload(self.view, checked_ty).function;
@@ -32699,7 +32709,8 @@ const BodyContext = struct {
     }
 
     /// Resolve a checked type's memoized instantiation node. A closed checked
-    /// type (no identity variables anywhere, field kinds included) means the
+    /// type (no identity variables anywhere, field kinds included, and no
+    /// uncommitted tag tail) means the
     /// same thing under every declaration scope, so it memoizes at the
     /// instantiation-context level; an open type's meaning depends on the
     /// innermost declaration scope's formal bindings, so it memoizes there
@@ -32715,11 +32726,11 @@ const BodyContext = struct {
         return scopes[scopes.len - 1];
     }
 
-    /// The id a scope's node map holds `checked_ty` under. A type that
-    /// reaches no identity variable is one type wherever it occurs, whichever
-    /// ids name it, so it is memoized under the one id its module's key index
-    /// holds for it and instantiates once per scope (design.md "Synthesized
-    /// Types").
+    /// The id a scope's node map holds `checked_ty` under. A closed type
+    /// (`CheckedTypeStoreView.rootIsClosed`) is one type wherever it occurs,
+    /// whichever ids name it, so it is memoized under the one id its module's
+    /// key index holds for it and instantiates once per scope (design.md
+    /// "Synthesized Types").
     fn nodeMapType(self: *BodyContext, checked_ty: checked.CheckedTypeId) Allocator.Error!checked.CheckedTypeId {
         return try self.view.types.canonicalId(checked_ty);
     }
@@ -51928,7 +51939,7 @@ const BodyContext = struct {
     }
 
     fn checkedTypeIsClosed(self: *const BodyContext, ty: checked.CheckedTypeId) Allocator.Error!bool {
-        return !try self.view.types.rootHasIdentityVariables(ty);
+        return try self.view.types.rootIsClosed(ty);
     }
 
     /// The scheme alias task a lookup of `maybe_ref` lowers through at
@@ -52148,7 +52159,8 @@ const BodyContext = struct {
             const payload = checkedPayload(self.view, next);
             switch (payload) {
                 .pending => Common.invariant("pending checked type reached Monotype sealing scan"),
-                .field_kind, .err, .empty_record, .empty_tag_union => {},
+                .field_kind, .err, .empty_record => {},
+                .empty_tag_union => if (!try self.checkedTypeIsClosed(next)) return false,
                 .flex, .rigid => if (!payload.variableSealsWithoutSpecialization()) return false,
                 .alias => |alias| {
                     try pending.appendSlice(self.allocator, alias.args);

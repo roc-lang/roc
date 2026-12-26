@@ -259,7 +259,7 @@ pub const SealedTypeKeys = struct {
                 const var_: Var = @fromBackingInt(@intCast(raw));
                 if (request.view.representative(var_) != var_) continue;
                 const entry = try index.getOrPut(allocator, (try keys.info(var_)).key.bytes);
-                if (!entry.found_existing) entry.value_ptr.* = var_;
+                if (!entry.found_existing or (request.view.isClosed(var_) and !request.view.isClosed(entry.value_ptr.*))) entry.value_ptr.* = var_;
             }
             return index;
         }

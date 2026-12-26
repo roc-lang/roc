@@ -7943,7 +7943,15 @@ it.
 Post-check stages read an uncommitted tag tail as the empty tag union it
 is (`CheckedTypeStoreView.payload`); the checked read form exposes the mark
 separately (`CheckedTypeStoreView.uncommittedTagTail`), and type keys ignore
-it, so `.lss` specializes nothing for it. It is no identity variable of a
+it. A type that reaches one is still not closed
+(`CheckedTypeStoreView.rootIsClosed`): each use decides whether its own copy
+lifts, so two types ending in different tails, or a use's copy and a closed
+type of the same tags, are never one type because their keys agree. `.lss`
+instantiates the tail as an open row that closes to the empty tag union when
+its relations freeze, as it does a record tail, so relating one use's copy to a
+nominal type reaches no other use's. A use that leaves its union plain has the
+plain union's Monotype, so the tail itself adds no specialization. It is no
+identity variable of a
 scheme, so a worker takes no descriptor for the tail under `.boxy`; each tag
 union of its signature with a tag whose row ends in one is a row node instead
 (Methods On Open Rows), described by one hidden descriptor of the whole value
@@ -8899,18 +8907,20 @@ are equal keep two ids, and creating a synthesized type computes no key, so
 two synthesized entries may hold one type too. Creation shares an entry only
 by in-workspace identity: an immediate payload over the same child ids, or
 the same imported type (importing module and imported id) projected again.
-A type that reaches no identity variable is one type wherever it occurs, so a
+A closed type, one that reaches neither an identity variable nor an
+uncommitted tag tail (`rootIsClosed`), is one type wherever it occurs, so a
 consumer that needs one entry per type asks the module's view for the one id
 its key index holds for the type's key (`canonicalId`) or compares two ids
 with `sameType`. A type that reaches an identity variable is identified by
-its id alone, because its key names its variables only by position. Whether
-a type reaches an identity variable is stored with the type, never read
-through its key: publication marks it on each source type when it first
-reaches that type (`SealedVarFacts.identity_variables`), and a synthesized
-type settles it from its children once its payload is filled
-(`CheckedTypeRoot.identity`).
-Publication marks in the same pass whether a source type reaches an
-uncommitted tag tail (`SealedVarFacts.uncommitted_tag_tail`). A scheme whose
+its id alone, because its key names its variables only by position, and so is
+a type that reaches an uncommitted tag tail, because its key does not show
+that each use decides the tail for itself. A key index prefers a closed type
+to one of the same key that reaches a tail. Whether a type reaches either is
+stored with the type, never read through its key: publication marks both in
+one pass on each source type when it first reaches that type
+(`SealedVarFacts.identity_variables`, `SealedVarFacts.uncommitted_tag_tail`),
+and a synthesized type settles both from its children once its payload is
+filled (`CheckedTypeRoot.identity`). A scheme whose
 type reaches no variable quantifies nothing and carries no dispatch
 requirement, so evidence publication reads both facts instead of walking it.
 
@@ -17460,7 +17470,13 @@ its actual function type (Bool, primitive or builtin nominal, as
 use through an exact procedure alias has one too: an alias has the type of
 its forwarded lookup, so the alias's type at the use is the procedure's
 there, whether the use is a call, a value, or a dispatch edge whose
-instantiation went through the alias (see "Procedure Aliases"). Only a use
+instantiation went through the alias (see "Procedure Aliases"). A node only a
+method requirement of the scheme mentions, as `ss.map(show)` alone mentions
+the item of `ss`, is no part of that function type: a call fills it from the
+requirement's own callable type at the use, which the use's checked evidence
+records (`CheckedEvidence.resolution`), and a use checking recorded no
+evidence for relates each requirement to the method its receiver's type has
+there. Only a use
 with no actual type there fills it with the node over the use's other
 bindings, the plain value: a dispatch edge checking instantiated no callable
 for (`EvidenceTargetInstantiation.monomorphic`), whose use is the target's

@@ -605,6 +605,8 @@ const Declaration = struct {
     const AliasUse = struct {
         first: AliasStep,
         evidence: []const static_dispatch.CheckedEvidence,
+        /// What `first`'s requirements are at the use (`Builder.usesOf`).
+        uses: []const lower.Related,
         literals: []const Word,
         literal_source: AliasLiterals,
         call_fn: TypeId,
@@ -709,6 +711,8 @@ const AliasChain = struct {
     callee: WorkerId,
     first: AliasStep,
     bound: []const TypeId,
+    /// What `first`'s requirements are at the use (`Builder.usesOf`).
+    uses: []const lower.Related,
     dicts: []const Word,
     literals: []const Word,
     literal_source: AliasLiterals,
@@ -3560,7 +3564,7 @@ pub const Builder = struct {
         const worker_id = try self.program.defaultWorker(default.module, try self.program.defaultAt(default.module, default.ordinal));
         const worker = self.program.worker(worker_id).*;
         const fn_ty = try self.program.store.intern(.{ .function = .{ .args = &.{}, .ret = field_ty, .effectful = false } });
-        const bound = try self.boundTypesAt(worker_id, &.{}, fn_ty);
+        const bound = try self.boundTypesAt(worker_id, &.{}, &.{}, fn_ty);
         defer self.allocator.free(bound);
         const args = try self.callArgs(&.{}, worker_id, try self.descWords(bound));
         defer self.allocator.free(args);
@@ -5662,6 +5666,8 @@ pub const Builder = struct {
         if (callee_worker.row_nodes.len != 0) {
             const related = try self.program.relateVariablesCapturing(self.allocator, &.{.{ callee_worker.ret, result_ty }}, callee_worker.scheme_vars.len, null, callee_worker.row_nodes, captured);
             self.allocator.free(related);
+            for (bound[row_node_start..]) |*slot| slot.* = try self.program.store.emptyRecord();
+            try self.program.captureThroughRequirements(callee, bound, captured);
         }
         try self.program.fillRowNodes(callee, bound, captured);
         const dictionaries = callee_worker.dictionary_params.len;
@@ -5727,7 +5733,7 @@ pub const Builder = struct {
                 const callee = try self.program.templateRefWorker(self.view.view.checked_procedure_templates.templateRef(self.view.key, template));
                 const wrapper_template = self.view.view.checked_procedure_templates.templates.items()[@backingInt(template)];
                 const sealed_fn = try self.program.converter().convert(self.module, wrapper_template.checked_fn_root, .{ .module = self.module, .vars = &.{}, .bound = &.{} });
-                const owned = try self.boundTypesAt(callee, &.{}, sealed_fn);
+                const owned = try self.boundTypesAt(callee, &.{}, &.{}, sealed_fn);
                 defer self.allocator.free(owned);
                 const bound = try self.program.arena.allocator().dupe(TypeId, owned);
                 try self.enterDerivedFrame(callee, bound);
@@ -5747,7 +5753,7 @@ pub const Builder = struct {
                     .procedure => invoked,
                     .entry_wrapper => try self.program.store.intern(.{ .function = .{ .args = &.{}, .ret = invoked, .effectful = false } }),
                 };
-                const owned = try self.boundTypesAt(callee, subst, call_fn);
+                const owned = try self.boundTypesAt(callee, subst, &.{}, call_fn);
                 defer self.allocator.free(owned);
                 const bound = try self.program.arena.allocator().dupe(TypeId, owned);
                 try self.enterDerivedFrame(callee, bound);
@@ -6276,7 +6282,7 @@ pub const Builder = struct {
         @memcpy(bound[scheme.scheme_vars.len..], self.env.bound);
         const evidence = self.view.view.static_dispatch_plans.siteEvidence(expr_id) orelse &.{};
         const dicts = try self.program.arena.allocator().alloc(Word, scheme.dictionaries.len);
-        const context: ParamContext = .{ .module = self.module, .params = self.scopeParams(scope_id), .env = .{ .module = self.module, .vars = vars, .bound = bound } };
+        const context: ParamContext = .{ .module = self.module, .params = self.scopeParams(scope_id), .env = .{ .module = self.module, .vars = vars, .bound = bound }, .uses = try self.usesOf(evidence) };
         for (scheme.dictionaries, dicts) |param_index, *dict| {
             if (param_index >= evidence.len) invariant("an alias use's evidence does not cover its dictionaries");
             dict.* = try self.paramDictionary(evidence, param_index, context);
@@ -6509,7 +6515,7 @@ pub const Builder = struct {
         for (related[0..outer_bound.len], outer_bound) |*slot, ty| {
             if (slot.* == .none) slot.* = .some(ty);
         }
-        try self.program.relateThroughRequirements(self.module, vars, scheme.params, related);
+        try self.program.relateThroughRequirements(self.module, vars, scheme.params, null, related);
         return .{ .generic_fn = generic_fn, .related = related };
     }
 
@@ -6692,6 +6698,7 @@ pub const Builder = struct {
                     .callee = declaration.worker,
                     .first = alias.first,
                     .bound = declaration.bound,
+                    .uses = alias.uses,
                     .dicts = dicts,
                     .literals = alias.literals,
                     .literal_source = alias.literal_source,
@@ -8226,7 +8233,7 @@ pub const Builder = struct {
 
     /// `hiddenArgsAt` with the instantiation it computed.
     pub fn callInstanceAt(self: *Builder, callee: WorkerId, subst: []const checked.CheckedTypeId, evidence: []const static_dispatch.CheckedEvidence, call_fn: ?TypeId, edge: checked.LiteralEdge) Allocator.Error!CallInstance {
-        const owned = try self.boundTypesAt(callee, subst, call_fn);
+        const owned = try self.boundTypesAt(callee, subst, evidence, call_fn);
         defer self.allocator.free(owned);
         const bound = try self.program.arena.allocator().dupe(TypeId, owned);
         return try self.callInstanceBound(callee, bound, evidence, edge);
@@ -8247,7 +8254,7 @@ pub const Builder = struct {
     /// complete scheme, captured codec requirements included (design.md
     /// "Platform/App Relation").
     pub fn requiredInstanceAt(self: *Builder, callee: WorkerId, required: checked.PlatformRequiredProcedureResolvedRef, subst: []const checked.CheckedTypeId, call_fn: ?TypeId, edge: checked.LiteralEdge) Allocator.Error!CallInstance {
-        const owned = try self.boundTypesAt(callee, subst, call_fn);
+        const owned = try self.boundTypesAt(callee, subst, &.{}, call_fn);
         defer self.allocator.free(owned);
         const bound = try self.program.arena.allocator().dupe(TypeId, owned);
         const span = required.root_evidence orelse return try self.callInstanceFrom(callee, bound, &.{}, null, edge);
@@ -8432,8 +8439,10 @@ pub const Builder = struct {
 
     /// The types the scheme variables of `callee` take at a call: the
     /// checked substitution's, where an erroneous entry takes what the call's
-    /// function type `call_fn` relates it to, or seals.
-    pub fn boundTypesAt(self: *Builder, callee: WorkerId, checked_subst: []const checked.CheckedTypeId, call_fn: ?TypeId) Allocator.Error![]TypeId {
+    /// function type `call_fn` relates it to, or seals. `evidence` is what
+    /// checking recorded for the callee's requirements at the call, empty
+    /// where it recorded none.
+    pub fn boundTypesAt(self: *Builder, callee: WorkerId, checked_subst: []const checked.CheckedTypeId, evidence: []const static_dispatch.CheckedEvidence, call_fn: ?TypeId) Allocator.Error![]TypeId {
         const target = self.program.worker(callee).*;
         const subst = try self.program.keptSubstitution(callee, checked_subst);
         // A use the checker recorded no instantiation for (a platform's use
@@ -8441,8 +8450,9 @@ pub const Builder = struct {
         // call's function type.
         const recorded = subst.len != 0;
         // The row nodes follow the variables; each takes the type at its
-        // position of the call's function type, or the plain value
-        // (`Program.fillRowNodes`).
+        // position of the call's function type, or, when only the callee's
+        // requirements mention it, of what those are at the call, or the
+        // plain value (`Program.fillRowNodes`).
         const first_node = target.scheme_vars.len - target.row_nodes.len;
         if (recorded and subst.len != first_node) invariant("a call's checked substitution differs from its target's scheme");
         const bound = try self.allocator.alloc(TypeId, target.scheme_vars.len);
@@ -8463,7 +8473,7 @@ pub const Builder = struct {
         defer self.allocator.free(related);
         // Without a recorded instantiation, a variable the function type
         // doesn't mention is one the target's own requirements fix.
-        if (!recorded and related.len != 0) try self.program.relateThroughTargetRequirementsDefaulting(callee, related);
+        if (!recorded and related.len != 0) try self.program.relateThroughTargetRequirementsDefaulting(callee, related, captured);
         for (bound, 0..) |*slot, index| {
             const ty = if (index < related.len) related[index].get() else null;
             if (row_vars[index] and ty != null) {
@@ -8490,9 +8500,92 @@ pub const Builder = struct {
             }
             slot.* = ty orelse try self.program.converter().sealedScheme(target.module, target.scheme_vars[index]);
         }
+        if (recorded and !try self.captureThroughEvidence(callee, evidence, captured)) {
+            try self.program.captureThroughRequirements(callee, bound, captured);
+        }
         try self.program.fillRowNodes(callee, bound, captured);
         try self.program.resolveKindSlots(target.kinds, bound);
         return bound;
+    }
+
+    /// Give each row node of template worker `callee` that `captured` leaves
+    /// out the whole value at its position in what `evidence` says the
+    /// callee's requirements are at the use: `ss.map(show)` in the callee is
+    /// `List(Secret), (Secret -> Str) -> List(Str)` there. Returns whether
+    /// every row node is decided: those `captured` still leaves out are the
+    /// plain values.
+    fn captureThroughEvidence(self: *Builder, callee: WorkerId, evidence: []const static_dispatch.CheckedEvidence, captured: []lower.Related) Allocator.Error!bool {
+        const left_out = for (captured) |whole| {
+            if (whole == .none) break true;
+        } else false;
+        if (!left_out) return true;
+        if (evidence.len == 0) return false;
+        const target = self.program.worker(callee).*;
+        if (target.dictionary_params.len == 0) return true;
+        const plain = try self.allocator.alloc(bool, captured.len);
+        defer self.allocator.free(plain);
+        @memset(plain, false);
+        const scope = (try self.program.scopeEnv(callee)).*;
+        const params = target.dict_scope_params[0];
+        for (target.dictionary_params) |param_index| {
+            if (param_index >= evidence.len) invariant("a use's evidence does not cover its target's dictionaries");
+            const use = (try self.requirementUse(&evidence[param_index])).get() orelse continue;
+            const own = try self.program.converter().convert(target.module, params[param_index].callable_ty, scope);
+            try self.program.captureWholeValues(callee, &.{.{ own, use }}, captured, plain);
+        }
+        for (captured, plain) |whole, is_plain| {
+            if (whole == .none and !is_plain) return false;
+        }
+        return true;
+    }
+
+    /// What the requirement that `evidence` answers is at the use holding
+    /// the evidence: the method's function type there, naming each value's
+    /// whole type. None where checking recorded no such type: the target
+    /// takes no instantiation, the evidence derives from the use's types, or
+    /// no value reaches the dispatch.
+    fn requirementUse(self: *Builder, evidence: *const static_dispatch.CheckedEvidence) Allocator.Error!lower.Related {
+        switch (evidence.resolution) {
+            .direct => |node_id| {
+                const node = self.view.view.static_dispatch_plans.evidenceNode(node_id);
+                return .of(try self.instantiationCallable(node.instantiation));
+            },
+            .structural => |structural| return .some(try self.convert(structural.callable_ty)),
+            .constraint => |constraint| {
+                // A literal chain enters no scope its literal's type is
+                // independent of.
+                if (!self.chainHoldsScope(constraint.index.depth)) return .none;
+                if (self.enteredScope(constraint.index.depth)) |position| {
+                    const uses = self.alias_scopes.get(position).requirements.uses;
+                    return if (uses.len == 0) .none else uses[constraint.index.index];
+                }
+                if (self.currentWorker().key == .codec) {
+                    const ref_index = self.checkedEvidenceRefIndex(evidence) orelse return .none;
+                    const slot = Codec.codecDictSlot(self.program, self.currentWorker().key.codec, ref_index) orelse return .none;
+                    return .of(slot.fn_ty);
+                }
+                return .some(try self.scopeInterface(constraint.index));
+            },
+            .from_callable, .from_scheme, .checked_error, .unreachable_value => return .none,
+        }
+    }
+
+    /// `requirementUse` of each entry of `evidence`, the evidence a use gives
+    /// the scope of an alias of a procedure, for the alias's forwarded
+    /// lookup, whose evidence names that scope's requirements.
+    fn usesOf(self: *Builder, evidence: []const static_dispatch.CheckedEvidence) Allocator.Error![]const lower.Related {
+        const uses = try self.program.arena.allocator().alloc(lower.Related, evidence.len);
+        for (evidence, uses) |*entry, *use| use.* = try self.requirementUse(entry);
+        return uses;
+    }
+
+    /// The evidence of `node`'s target's requirements, empty where the node
+    /// leaves them to its callable.
+    fn nodeEvidence(table: *const static_dispatch.StaticDispatchPlanTable, node: static_dispatch.EvidenceNode) []const static_dispatch.CheckedEvidence {
+        return switch (node.nested) {
+            .resolved => table.nestedEvidence(node),
+            .from_callable, .through_alias => &.{},
+        };
     }
 
     /// `own_types`, the types a generalized local scheme's variables take at
@@ -8627,7 +8720,7 @@ pub const Builder = struct {
                     defer self.allocator.free(hidden);
                     const dictionary = try self.composeDictionary(entry, hidden);
                     const expected = interface orelse callable orelse return dictionary;
-                    const bound = try self.boundTypesAt(wrapper, subst, wrapper_fn);
+                    const bound = try self.boundTypesAt(wrapper, subst, nodeEvidence(table, node), wrapper_fn);
                     defer self.allocator.free(bound);
                     return try self.adaptDictionary(dictionary, try self.program.signatureAt(wrapper, try self.program.entryFormal(entry), bound), expected);
                 }
@@ -8666,7 +8759,7 @@ pub const Builder = struct {
                 // Kinds", "Row Coercion Primitive").
                 const expected = interface orelse callable orelse return dictionary;
                 const target_worker = self.program.worker(target).*;
-                const bound = try self.boundTypesAt(target, subst, callable);
+                const bound = try self.boundTypesAt(target, subst, nodeEvidence(table, node), callable);
                 defer self.allocator.free(bound);
                 const own_fn = try self.program.store.intern(.{ .function = .{ .args = target_worker.params, .ret = target_worker.ret, .effectful = false } });
                 return try self.adaptDictionary(dictionary, try self.program.signatureAt(target, own_fn, bound), expected);
@@ -8696,7 +8789,20 @@ pub const Builder = struct {
         module: ModuleIndex,
         params: []const static_dispatch.EvidenceParamRecord,
         env: types.Env,
+        /// The template worker whose scheme this is, where `env` binds all of
+        /// its positions, row nodes included.
+        worker: ?WorkerId = null,
+        /// For an entered alias's scope: what each parameter's requirement is
+        /// at the use that entered it (`Builder.usesOf`), empty where the use
+        /// recorded no evidence.
+        uses: []const lower.Related = &.{},
     };
+
+    /// The type `ty` of a requirement of `context`, at the types it binds.
+    fn requirementTypeIn(self: *Builder, context: ParamContext, ty: checked.CheckedTypeId) Allocator.Error!TypeId {
+        if (context.worker) |id| return try self.program.requirementTypeAt(id, ty, context.env);
+        return try self.program.converter().convert(context.module, ty, context.env);
+    }
 
     /// The parameter context of template worker `callee` whose scheme takes
     /// `bound`.
@@ -8711,6 +8817,7 @@ pub const Builder = struct {
             .module = key.module,
             .params = lower.poolSlice(static_dispatch.EvidenceParamRecord, templates.evidence_params_pool.items(), templates.templates.items()[@backingInt(key.template)].evidence_params),
             .env = .{ .module = key.module, .vars = target.scheme_vars, .bound = bound },
+            .worker = callee,
         };
     }
 
@@ -8750,7 +8857,7 @@ pub const Builder = struct {
             },
             .direct, .structural, .from_scheme, .checked_error, .unreachable_value => {},
         }
-        const interface = if (index < context.params.len) try self.program.converter().convert(context.module, context.params[index].callable_ty, context.env) else null;
+        const interface = if (index < context.params.len) try self.requirementTypeIn(context, context.params[index].callable_ty) else null;
         return try self.dictionaryOfRef(self.checkedEvidenceRefIndex(&evidence[index]), evidence[index], interface);
     }
 
@@ -8767,13 +8874,12 @@ pub const Builder = struct {
     fn derivedParamDictionary(self: *Builder, index: u32, context: ParamContext) Allocator.Error!Word {
         if (index >= context.params.len) invariant("a dictionary parameter names a requirement its scheme does not have");
         const param = context.params[index];
-        const converter = self.program.converter();
         return try self.dictionaryFromType(.{
             .module = context.module,
             .method = param.method,
             .structural = param.structural.get(),
-            .dispatcher = try converter.convert(context.module, param.dispatcher_ty, context.env),
-            .callable = try converter.convert(context.module, param.callable_ty, context.env),
+            .dispatcher = try self.requirementTypeIn(context, param.dispatcher_ty),
+            .callable = try self.requirementTypeIn(context, param.callable_ty),
         });
     }
 
@@ -8977,11 +9083,13 @@ pub const Builder = struct {
             break :blk .{ .edge = literals };
         } else if (first.literal_requirements.len == 0) .scopes else .derived;
         const call_fn = try self.convert(node.instantiation.alias);
+        const uses = try self.usesOf(evidence);
         return try self.aliasChainInstance(.{
             .callee = callee,
             .first = first,
             .bound = bound,
-            .dicts = try self.aliasUseDictionaries(callee, bound, .{ .first = first, .evidence = evidence, .literals = &.{}, .literal_source = literal_source, .call_fn = call_fn }),
+            .uses = uses,
+            .dicts = try self.aliasUseDictionaries(callee, bound, .{ .first = first, .evidence = evidence, .uses = uses, .literals = &.{}, .literal_source = literal_source, .call_fn = call_fn }),
             .literals = &.{},
             .literal_source = literal_source,
             .call_fn = call_fn,
@@ -9017,6 +9125,7 @@ pub const Builder = struct {
         const alias: Declaration.AliasUse = .{
             .first = first,
             .evidence = evidence,
+            .uses = try self.usesOf(evidence),
             .literals = try self.aliasLiteralArgs(first, edge),
             .literal_source = if (edge == .literal) .derived else .scopes,
             .call_fn = call_fn,
@@ -9025,6 +9134,7 @@ pub const Builder = struct {
             .callee = target,
             .first = first,
             .bound = bound,
+            .uses = alias.uses,
             .dicts = try self.aliasUseDictionaries(target, bound, alias),
             .literals = alias.literals,
             .literal_source = alias.literal_source,
@@ -9044,6 +9154,7 @@ pub const Builder = struct {
             .callee = alias.target,
             .first = first,
             .bound = scope.bound,
+            .uses = &.{},
             .dicts = scope.dicts,
             .literals = &.{},
             .literal_source = .derived,
@@ -9121,6 +9232,7 @@ pub const Builder = struct {
         const callee = chain.callee;
         var alias_step = chain.first;
         var bound = chain.bound;
+        var uses = chain.uses;
         var dicts = chain.dicts;
         var literals = chain.literals;
         var literal_source = chain.literal_source;
@@ -9139,7 +9251,7 @@ pub const Builder = struct {
             self.alias_scopes.leaveTo(saved_scopes);
         }
         while (true) {
-            const requirements: ParamContext = .{ .module = alias_step.module, .params = alias_step.params, .env = .{ .module = alias_step.module, .vars = alias_step.vars, .bound = bound } };
+            const requirements: ParamContext = .{ .module = alias_step.module, .params = alias_step.params, .env = .{ .module = alias_step.module, .vars = alias_step.vars, .bound = bound }, .uses = uses };
             self.module = alias_step.module;
             self.view = self.program.module(alias_step.module);
             self.env = requirements.env;
@@ -9174,7 +9286,7 @@ pub const Builder = struct {
                     // The procedure the chain reaches: its substitution and
                     // evidence are the lookup's.
                     const target = self.program.worker(callee).*;
-                    const owned_bound = try self.boundTypesAt(callee, lookup_subst, chain.call_fn);
+                    const owned_bound = try self.boundTypesAt(callee, lookup_subst, evidence, chain.call_fn);
                     defer self.allocator.free(owned_bound);
                     const target_bound = try arena.dupe(TypeId, owned_bound);
                     const hidden = try self.allocator.alloc(Word, target_bound.len + target.dictionary_params.len + target.literal_params);
@@ -9202,6 +9314,7 @@ pub const Builder = struct {
             if (lookup_ref == .platform_required_proc) {
                 const scope = try self.requiredAliasScope(next, lookup_ref.platform_required_proc, chain.call_fn);
                 bound = scope.bound;
+                uses = &.{};
                 dicts = scope.dicts;
                 literals = &.{};
                 literal_source = .derived;
@@ -9211,6 +9324,7 @@ pub const Builder = struct {
             if (lookup_subst.len != next.vars.len) invariant("an alias's forwarded lookup's substitution differs from the next alias's scope");
             const next_bound = try arena.alloc(TypeId, lookup_subst.len);
             for (lookup_subst, next_bound) |checked_ty, *ty| ty.* = try self.convert(checked_ty);
+            uses = try self.usesOf(evidence);
             dicts = try self.scopeDictionaries(next, next_bound, evidence);
             literals = switch (literal_source) {
                 .scopes => try self.aliasLiteralArgs(next, .{ .use = alias_step.lookup }),
@@ -9322,7 +9436,7 @@ pub const Builder = struct {
 
     /// `callableDerivedHidden` with the instantiation it computed.
     pub fn callableDerivedInstance(self: *Builder, callee: WorkerId, subst: []const checked.CheckedTypeId, call_fn: ?TypeId) Allocator.Error!CallInstance {
-        const owned = try self.boundTypesAt(callee, subst, call_fn);
+        const owned = try self.boundTypesAt(callee, subst, &.{}, call_fn);
         defer self.allocator.free(owned);
         return try self.typesDerivedInstance(callee, try self.program.arena.allocator().dupe(TypeId, owned));
     }
@@ -9488,7 +9602,8 @@ pub const Builder = struct {
     }
 
     /// `relateVariables` for the scheme of worker `target`, whose row nodes
-    /// take the actual types at their positions (`Worker.row_nodes`).
+    /// take the actual types at their positions, or the whole values its
+    /// requirements relate (`Worker.row_nodes`).
     pub fn relateWorkerVariables(self: *Builder, target: WorkerId, formal: TypeId, actual: TypeId) Allocator.Error![]TypeId {
         const target_worker = self.program.worker(target).*;
         const captured = try self.allocator.alloc(lower.Related, target_worker.row_nodes.len);
@@ -9500,6 +9615,8 @@ pub const Builder = struct {
         const row_node_start = target_worker.scheme_vars.len - target_worker.row_nodes.len;
         for (related[0..row_node_start], result[0..row_node_start], 0..) |ty, *slot, index| slot.* = ty.get() orelse
             invariantFmt("a related type leaves variable {d} of {d} unrelated", .{ index, related.len });
+        for (result[row_node_start..]) |*slot| slot.* = try self.program.store.emptyRecord();
+        try self.program.captureThroughRequirements(target, result, captured);
         try self.program.fillRowNodes(target, result, captured);
         return result;
     }
@@ -9780,7 +9897,7 @@ pub const Builder = struct {
                 .function => |ty| try self.convert(ty),
                 .value => |ty| try self.program.store.intern(.{ .function = .{ .args = &.{}, .ret = try self.convert(ty), .effectful = false } }),
             };
-            const owned = try self.boundTypesAt(declaration.worker, deferred.substitution, callable);
+            const owned = try self.boundTypesAt(declaration.worker, deferred.substitution, &.{}, callable);
             defer self.allocator.free(owned);
             break :blk try self.program.arena.allocator().dupe(TypeId, owned);
         };
@@ -12009,7 +12126,7 @@ pub const Builder = struct {
                     if (try self.program.localScope(self.module, decl.expr)) |scope_id| {
                         const scheme = try self.localScheme(scope_id);
                         const scope = self.view.view.checked_procedure_templates.dispatch_scopes.items()[@backingInt(scope_id)];
-                        if (std.debug.runtime_safety) std.debug.assert(scope.holds_uncommitted_tag_tail == try self.program.holdsUncommittedTagTail(self.module, self.bodies().exprType(decl.expr)));
+                        if (std.debug.runtime_safety) std.debug.assert(scope.holds_uncommitted_tag_tail == try self.program.holdsUncommittedTagTail(self.module, self.bodies().exprType(decl.expr), self.scopeParams(scope_id)));
                         if (!scheme.isEmpty() or scope.holds_uncommitted_tag_tail) return;
                     }
                 }
