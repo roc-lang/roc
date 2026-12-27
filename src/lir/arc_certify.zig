@@ -6849,8 +6849,6 @@ const Certifier = struct {
                         .tag,
                         .list,
                         .box,
-                        .slot_alloc,
-                        .slot_store,
                         .eq,
                         .hash,
                         .inspect,

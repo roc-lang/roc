@@ -68,8 +68,6 @@ fn stmtReach(store: *const LirStore, stmt: LIR.CFStmt) Reach {
             .tag,
             .list,
             .box,
-            .slot_alloc,
-            .slot_store,
             .closure,
             .erased_slot,
             .view,
