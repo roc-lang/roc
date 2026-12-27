@@ -131,3 +131,39 @@ test "issue 15066: a generic function's instance whose hidden record type names 
         , dev_options, expectAppRunsSuccessfully);
     }
 }
+
+test "issue 15066: a hidden record type keeps each occurrence of its field through later uses of the row" {
+    // Each body relates the row variable again after `items` is already in it.
+    inline for (.{
+        \\strips : r -> List({ items : U64, ..r } -> r)
+        \\strips = |_| [|{ items: _, ..rest }| rest]
+        \\
+        \\count_strips = |{ n: _, ..rest }| {
+        \\    var $count = 0.U64
+        \\    for f in strips(rest) {
+        \\        g = f
+        \\        $count = $count + [g].len()
+        \\    }
+        \\    $count
+        \\}
+        ,
+        \\strips : r -> List((r, { items : U64, ..r } -> U64))
+        \\strips = |_| [|_, { items, .. }| items]
+        \\
+        \\count_strips = |{ n: _, ..rest }| strips(rest).map(|f| [f].len()).len()
+    }) |functions| {
+        inline for (.{ "3.U64", "\"three\", tag: \"t\"" }) |fields| {
+            try harness.runLoweredInspection(functions ++ "\n\n" ++
+                \\main! = |_| {
+                \\    if count_strips({ n: 1.U64, items:
+            ++ " " ++ fields ++
+                \\ }) == 1 {
+                \\        Ok({})
+                \\    } else {
+                \\        Err(Exit(1))
+                \\    }
+                \\}
+            , dev_options, expectAppRunsSuccessfully);
+        }
+    }
+}

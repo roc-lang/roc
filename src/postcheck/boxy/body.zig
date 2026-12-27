@@ -2095,14 +2095,83 @@ pub const Builder = struct {
 
     /// Bind `target`, of type `to`, to the rest of record `src`, of type
     /// `from`: `src` itself when the rest has its structure (the pattern
-    /// names no field), and otherwise the fields `adapt` copies by its plan.
-    /// Lowering never reads a shape's rest field
-    /// (`LIR.ProductShape.positions`): only a take projects it.
+    /// names no field). A record whose shape lists its fields gives the rest
+    /// the ones it keeps by one read each, as an update's base does
+    /// (`finishRecord`), so a dying record moves them. Any other record is
+    /// read whole, by a coercion plan.
     pub fn emitRecordRest(self: *Builder, target: LocalId, src: LocalId, from: TypeId, to: TypeId) Allocator.Error!void {
-        if (try self.structuralType(from) == try self.structuralType(to)) {
+        const from_structural = try self.structuralType(from);
+        const to_structural = try self.structuralType(to);
+        if (from_structural == to_structural) {
             return self.emitLinear(.{ .assign_ref = .{ .target = target, .op = LIR.RefOp.local(src), .next = undefined } });
         }
-        try self.emitAdapt(target, src, from, to);
+        const product = self.store.getLocal(src).product;
+        const from_record = switch (self.program.store.get(from_structural)) {
+            .record => |record| record,
+            .primitive, .empty_record, .tuple, .tag_union, .list, .box, .nominal, .function, .variable => return self.emitAdapt(target, src, from, to),
+        };
+        if (product == .none) return self.emitAdapt(target, src, from, to);
+
+        const from_fields = try self.allocator.dupe(types.Field, self.program.store.fieldSpan(from_record.fields));
+        defer self.allocator.free(from_fields);
+        const kept_fields = switch (self.program.store.get(to_structural)) {
+            .record => |record| try self.allocator.dupe(types.Field, self.program.store.fieldSpan(record.fields)),
+            .variable, .empty_record => try self.allocator.alloc(types.Field, 0),
+            .primitive, .tuple, .tag_union, .list, .box, .nominal, .function => invariant("a record pattern's rest is not a record"),
+        };
+        defer self.allocator.free(kept_fields);
+        var names: std.ArrayList(types.NameId) = .empty;
+        defer names.deinit(self.allocator);
+        var values: std.ArrayList(LocalId) = .empty;
+        defer values.deinit(self.allocator);
+        for (kept_fields) |field| {
+            const index = for (from_fields, 0..) |candidate, index| {
+                if (candidate.name == field.name) break index;
+            } else continue; // The plan reads it from the record's own rest.
+            try names.append(self.allocator, field.name);
+            try values.append(self.allocator, try self.readField(from_structural, src, @intCast(index), try self.program.layouts.fieldStorage(field)));
+        }
+        // Without a row variable, the rest is exactly the fields it names.
+        if (from_record.ext == .none) {
+            const kept = if (kept_fields.len == 0) try self.unitValue() else try self.buildStruct(to, values.items);
+            return self.emitLinear(.{ .assign_ref = .{ .target = target, .op = LIR.RefOp.local(kept), .next = undefined } });
+        }
+        try self.emitUpdateFromRest(target, src, from_structural, from_fields.len, to, names.items, values.items);
+    }
+
+    /// Build `target`, of the open row's record type `to`, from the fields
+    /// `names` with the values `values` and, for every other field, the rest
+    /// of `base`: a record of type `base_ty` whose shape lists the
+    /// `base_field_count` fields its row names and then that rest.
+    fn emitUpdateFromRest(
+        self: *Builder,
+        target: LocalId,
+        base_local: LocalId,
+        base_ty: TypeId,
+        base_field_count: usize,
+        to: TypeId,
+        names: []const types.NameId,
+        values: []const LocalId,
+    ) Allocator.Error!void {
+        // The rest is the base's own bytes, which its descriptor reads with
+        // the fields the row names as padding, so the plan reads the base's
+        // other fields where the base has them.
+        const shape = self.store.stmtRow(self.store.getLocal(base_local).product);
+        const rest_desc = collections.GuardedList.at(self.store.getLocalSpan(shape.descriptors), @intCast(base_field_count));
+        const rest = try self.addLocal(.{ .layout_idx = try self.program.result.layouts.dynamicLayout(), .dyn = .{ .desc = rest_desc, .storage = .frame } });
+        try self.emitLinear(.{ .assign_ref = .{ .target = rest, .op = LIR.RefOp.field(base_local, @intCast(base_field_count)), .next = undefined } });
+        const plan = try self.materialize(.{ .recipe = try self.recipes.intern(.{ .update_plan = .{
+            .base = try self.descWord(base_ty),
+            .result = try self.descWord(to),
+            .names = names,
+        } }) });
+        try self.emitDyn(target, .{ .record_update = .{
+            .base = rest,
+            .base_desc = rest_desc,
+            .desc = try self.descOf(to),
+            .plan = plan,
+            .values = try self.store.addLocalSpan(values),
+        } });
     }
 
     /// Convert `src`, of type `from`, into `target`, of type `to`, by their
@@ -12326,9 +12395,7 @@ pub const Builder = struct {
                     try names.append(self.allocator, field.name);
                     try updated.append(self.allocator, local);
                 }
-                var base_ty = try self.valueType(record.ext.?);
-                var base_local = base_value;
-                var base_desc: ?LocalId = null;
+                const base_ty = try self.valueType(record.ext.?);
                 // A base whose shape enumerates its row reads each field its
                 // row names that the update keeps, and builds from the rest of
                 // the record, so the update holds no field the base keeps
@@ -12350,15 +12417,9 @@ pub const Builder = struct {
                         try names.append(self.allocator, field.name);
                         try updated.append(self.allocator, try self.readField(base_structural, base_value, @intCast(index), try self.program.layouts.fieldStorage(field)));
                     }
-                    // The rest is the base's own bytes, which its descriptor
-                    // reads with the fields the row names as padding, so the
-                    // plan reads the base's other fields where the base has them.
-                    const rest_desc = collections.GuardedList.at(self.store.getLocalSpan(self.store.stmtRow(base_product).descriptors), @intCast(base_fields.len));
-                    const rest = try self.addLocal(.{ .layout_idx = try self.program.result.layouts.dynamicLayout(), .dyn = .{ .desc = rest_desc, .storage = .frame } });
-                    try self.emitLinear(.{ .assign_ref = .{ .target = rest, .op = LIR.RefOp.field(base_value, @intCast(base_fields.len)), .next = undefined } });
-                    base_local = rest;
-                    base_desc = rest_desc;
-                    base_ty = base_structural;
+                    const result = try self.localOf(ty, .frame);
+                    try self.emitUpdateFromRest(result, base_value, base_structural, base_fields.len, ty, names.items, updated.items);
+                    return try self.pushValue(result);
                 }
                 const plan = try self.materialize(.{ .recipe = try self.recipes.intern(.{ .update_plan = .{
                     .base = try self.descWord(base_ty),
@@ -12367,8 +12428,8 @@ pub const Builder = struct {
                 } }) });
                 const result = try self.localOf(ty, .frame);
                 try self.emitDyn(result, .{ .record_update = .{
-                    .base = base_local,
-                    .base_desc = base_desc orelse try self.descOf(base_ty),
+                    .base = base_value,
+                    .base_desc = try self.descOf(base_ty),
                     .desc = try self.descOf(ty),
                     .plan = plan,
                     .values = try self.store.addLocalSpan(updated.items),
@@ -12850,8 +12911,8 @@ pub const Builder = struct {
                 .record_destructure => {
                     const destruct_ids = self.bodies().patternDataOf(item.pattern, .record_destructure);
                     const ty = try self.structuralType(item.ty);
-                    // The rest is read first: a copy of it reads the record
-                    // whole, so the named fields' reads stay their last.
+                    // The rest is read first: a coercion reads the record
+                    // whole, and must not follow a named field's last read.
                     for (destruct_ids) |destruct_id| {
                         const rest = switch (self.bodies().recordDestruct(destruct_id).kind) {
                             .required, .sub_pattern => continue,

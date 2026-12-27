@@ -17550,15 +17550,19 @@ may pass a record that has it, and the instance of the body then substitutes
 row's type, since no record names a field twice, so such an instance holds no
 record of it and never runs a function that takes one; but the instance is
 compiled, and its rows still name each label once. The checked store's
-substitution omits the outer copy (`CheckedTypeSubstitution`), Boxy's type
-rewrite and conversion merge the two rows' fields into one run, and Monotype's
-flattened rows keep the outermost occurrence (`InstGraph.flattenRecordRow`,
-`flattenTagRow`). A record pattern in such an instance has a rest whose type
-names a field the pattern takes out; nothing supplies that field, and Monotype
-gives it a crash, which no value reaches
-(`BodyContext.recordRestFieldHasNoSource`). A tag row's occurrences are one tag
-when their payloads agree, and otherwise two variants of one label (One label,
-two payload types).
+substitution omits the outer copy (`CheckedTypeSubstitution`), and Boxy's type
+rewrite and conversion merge the two rows' fields into one run. Monotype solves
+an instance's row variables by relating rows, so it keeps both occurrences: a
+relation of `{ items : a, ..r }` to a row that had forgotten the inner `items`
+would solve `r` without it. A flattened row shadows the label of each inner
+occurrence by the number of outer ones
+(`NameStore.internShadowedRecordFieldLabel`), so every label in it is distinct,
+and a field that a relation moves into a row's tail loses the shadows of that
+row's own fields (`InstGraph.rowTailField`). A record pattern in such an
+instance takes out the outer occurrence and its rest holds the inner one. Later
+stages see an ordinary record whose labels are distinct. A tag row's occurrences
+are one tag when their payloads agree, and otherwise two variants of one label
+(One label, two payload types).
 
 Before checking seals the solver store, every tag and record row reachable
 from a type the checked module provides is checked once; rows that repeat a label
@@ -31429,16 +31433,19 @@ record reads the named fields it keeps and the rest, and builds from the
 rest by a plan over the record's own fields, so a dying record gives its
 fields to the update instead of retaining each of them.
 
-A `..rest` pattern binds a record of the row's remaining fields of its own
-type, which `adapt` copies out of the record: its descriptor can box a
-field the record stores inline, or the reverse, and the plan moves the
-value out of or into the box (`AdaptKind.unbox`, `AdaptKind.rebox`). The
-copy reads the record whole, so lowering reads it before any named field of
-the same record, leaving each named field's last read its own. A `..rest`
-pattern of the record's own structure, one that names no field, binds the
-record itself. `{ ..r, items: r.items.append(x) }` and
-`|{ tag, ..rest }, x| ({ ..rest, items: rest.items.append(x) }, tag)` on
-unannotated parameters thus append in place. An update copies a kept field between two
+A `..rest` pattern binds a record of the row's remaining fields of its own type.
+A pattern that names no field gives the rest the record's own structure, and it
+binds the record itself. Otherwise the rest is built as an update is
+(`Builder.emitRecordRest`): from one read of each field the row names that the
+pattern does not, and from the rest of the record. A dying record thus gives its
+fields to the rest instead of sharing them with it. A record without a product
+shape is read whole by `adapt`, whose plan copies a value out of or into a
+recursion box where the two descriptors box a field differently
+(`AdaptKind.unbox`, `AdaptKind.rebox`). Lowering reads the rest before any named
+field of the same record, leaving each named field's last read its own.
+`{ ..r, items: r.items.append(x) }` and
+`|{ tag: _, ..rest }, x| { ..rest, items: rest.items.append(x) }` on unannotated
+parameters thus append in place. An update copies a kept field between two
 records that box it differently the same way (`compiled.shareComponent`).
 
 A substitution can put a recursion box around a field. A field read opens

@@ -70919,20 +70919,20 @@ const BodyContext = struct {
         rest_node: NodeId,
         destructs: []const CIR.Pattern.RecordDestruct.Idx,
     ) Allocator.Error!DraftExprId {
+        var taken = try self.destructedFieldNames(destructs);
+        defer taken.deinit(self.allocator);
         const rest_fields = try self.allocator.dupe(InstField, (try self.graph.recordNodes(rest_node)).fields);
         defer self.allocator.free(rest_fields);
         std.mem.sort(InstField, rest_fields, self.nameStore(), instRecordFieldLessThan);
         const fields = try self.allocator.alloc(DraftFieldExpr, rest_fields.len);
         defer self.allocator.free(fields);
         for (rest_fields, 0..) |field, i| {
-            if (try self.recordRestFieldHasNoSource(destructs, field.name)) {
-                fields[i] = .{
-                    .name = field.name,
-                    .value = try self.runtimeCrashExprAtCell(DraftTypeCell.fromGraphNode(field.ty), "A record cannot have the same field twice."),
-                };
-                continue;
-            }
-            const source_field_node = try self.graph.recordFieldNode(value_node, field.name);
+            // The pattern's own fields shadow one with the same label.
+            const source_name = if (taken.contains(try self.unshadowedFieldName(field.name)))
+                try self.nameStoreMut().internShadowedRecordFieldLabel(field.name, 1)
+            else
+                field.name;
+            const source_field_node = try self.graph.recordFieldNode(value_node, source_name);
             try self.graph.unify(field.ty, source_field_node);
             fields[i] = .{
                 .name = field.name,
@@ -70940,7 +70940,7 @@ const BodyContext = struct {
                     DraftTypeCell.fromGraphNode(source_field_node),
                     .{ .field_access = .{
                         .receiver = value,
-                        .segments = try self.draft.addFieldAccessSegmentSpan(&.{.{ .field = field.name }}),
+                        .segments = try self.draft.addFieldAccessSegmentSpan(&.{.{ .field = source_name }}),
                     } },
                 ),
             };
@@ -70952,38 +70952,27 @@ const BodyContext = struct {
 
     /// The record a pattern's rest binder holds: the source's fields without
     /// the ones the pattern destructures. The binder's checked type is the
-    /// source row's extension. In an instance whose source row would name a
-    /// field twice (design.md "Hidden Row Instances"), that type names a
-    /// destructured field too, and the rest keeps the type's own field, which
-    /// no source value supplies (`recordRestFieldHasNoSource`).
+    /// source row's extension. In an instance whose source row names a field
+    /// twice (design.md "Hidden Row Instances"), the pattern destructures the
+    /// outer occurrence and the rest holds the inner one.
     fn recordRestNodeForPattern(
         self: *BodyContext,
         source_node: NodeId,
         destructs: []const CIR.Pattern.RecordDestruct.Idx,
         rest_pattern: CIR.Pattern.Idx,
     ) Allocator.Error!NodeId {
-        const checked_rest_node = try self.lowerTypeNode(self.view.bodies.patternType(rest_pattern));
-        var taken: collections.DenseMapUnmanaged(names.RecordFieldNameId, void) = .empty;
+        var taken = try self.destructedFieldNames(destructs);
         defer taken.deinit(self.allocator);
-        for (destructs) |destruct_idx| {
-            const destruct = self.view.bodies.recordDestruct(destruct_idx);
-            switch (destruct.kind) {
-                .required, .sub_pattern => {
-                    try taken.put(self.allocator, try recordFieldName(self.nameStoreMut(), self.view, destruct.label), {});
-                },
-                .rest => {},
-            }
-        }
-
         const source_fields = (try self.graph.recordNodes(source_node)).fields;
-        const named_fields = (try self.graph.recordRowNodes(checked_rest_node)).fields;
-        var remaining = try std.ArrayList(InstField).initCapacity(self.allocator, source_fields.len + named_fields.len);
+        var remaining = try std.ArrayList(InstField).initCapacity(self.allocator, source_fields.len);
         defer remaining.deinit(self.allocator);
         for (source_fields) |field| {
-            if (!taken.contains(field.name)) remaining.appendAssumeCapacity(field);
-        }
-        for (named_fields) |field| {
-            if (taken.contains(field.name)) remaining.appendAssumeCapacity(field);
+            if (taken.contains(field.name)) continue;
+            var rest_field = field;
+            if (taken.contains(try self.unshadowedFieldName(field.name))) {
+                rest_field.name = try self.nameStoreMut().internUnshadowedRecordFieldLabel(field.name, 1);
+            }
+            remaining.appendAssumeCapacity(rest_field);
         }
 
         const rest_node = if (remaining.items.len == 0)
@@ -70993,21 +70982,27 @@ const BodyContext = struct {
                 .fields = try self.graph.arena().dupe(InstField, remaining.items),
                 .ext = try self.graph.newNode(.empty_record),
             } });
-        try self.graph.unify(checked_rest_node, rest_node);
+        try self.graph.unify(try self.lowerTypeNode(self.view.bodies.patternType(rest_pattern)), rest_node);
         return rest_node;
     }
 
-    /// Whether a rest's field `name` is one its own pattern destructures. No
-    /// record names a field twice, so no value reaches such a pattern.
-    fn recordRestFieldHasNoSource(self: *BodyContext, destructs: []const CIR.Pattern.RecordDestruct.Idx, name: names.RecordFieldNameId) Allocator.Error!bool {
+    /// The names of the fields a record pattern destructures.
+    fn destructedFieldNames(self: *BodyContext, destructs: []const CIR.Pattern.RecordDestruct.Idx) Allocator.Error!collections.DenseMapUnmanaged(names.RecordFieldNameId, void) {
+        var taken: collections.DenseMapUnmanaged(names.RecordFieldNameId, void) = .empty;
+        errdefer taken.deinit(self.allocator);
         for (destructs) |destruct_idx| {
             const destruct = self.view.bodies.recordDestruct(destruct_idx);
             switch (destruct.kind) {
-                .required, .sub_pattern => if (try recordFieldName(self.nameStoreMut(), self.view, destruct.label) == name) return true,
+                .required, .sub_pattern => try taken.put(self.allocator, try recordFieldName(self.nameStoreMut(), self.view, destruct.label), {}),
                 .rest => {},
             }
         }
-        return false;
+        return taken;
+    }
+
+    /// The name every occurrence of a field in one row shares.
+    fn unshadowedFieldName(self: *BodyContext, name: names.RecordFieldNameId) Allocator.Error!names.RecordFieldNameId {
+        return try self.nameStoreMut().internUnshadowedRecordFieldLabel(name, self.nameStore().recordFieldLabelDepth(name));
     }
 
     fn runtimeCrashExpr(self: *BodyContext, ty: Type.TypeId, message: []const u8) Allocator.Error!DraftExprId {

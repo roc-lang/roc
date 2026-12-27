@@ -9,7 +9,7 @@ import pf.Host
 # A record update over an open row, on the record and on a pattern's rest.
 push_open = |r, x| { ..r, items: r.items.append(x) }
 
-push_rest = |{ tag, ..rest }, x| ({ ..rest, items: rest.items.append(x) }, tag)
+push_rest = |{ tag: _, ..rest }, x| { ..rest, items: rest.items.append(x) }
 
 # A generic helper returning a field of a nominal payload.
 Pair(a) := { first : a, items : List(a) }
@@ -45,8 +45,7 @@ rest_len = |n| {
     var $r = { count: 7.U64, items: [] }
     var $index = 0.U64
     while $index < n {
-        (next, _) = push_rest({ tag: "rest", count: $r.count, items: $r.items }, "Hello")
-        $r = next
+        $r = push_rest({ tag: "rest", count: $r.count, items: $r.items }, "Hello")
         $index = $index + 1
     }
     $r.items.len() + $r.count - 7

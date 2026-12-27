@@ -2273,7 +2273,7 @@ pub const InstGraph = struct {
     /// imported monotypes, active snapshots, and final sealing caches. Callers
     /// must relocate external ids before passing them to graph operations.
     types: *Type.Store,
-    name_store: *const names.NameStore,
+    name_store: *names.NameStore,
     diagnostics: ?*GraphDiagnostics,
     arena_impl: base.SingleThreadArena,
     nodes: std.ArrayList(InstNode),
@@ -2502,7 +2502,7 @@ pub const InstGraph = struct {
     pub fn create(
         allocator: Allocator,
         types: *Type.Store,
-        name_store: *const names.NameStore,
+        name_store: *names.NameStore,
     ) Allocator.Error!*InstGraph {
         const graph = try allocator.create(InstGraph);
         graph.* = .{
@@ -5501,7 +5501,10 @@ pub const InstGraph = struct {
 
         for (public_entries) |public_entry| {
             const position = private_positions.get(public_entry.name) orelse {
-                try only_public.append(self.allocator, public_entry);
+                try only_public.append(self.allocator, switch (kind) {
+                    .tag_union => public_entry,
+                    .record => try self.rowTailField(private_entries, public_entry),
+                });
                 continue;
             };
             private_shared[position] = true;
@@ -5541,7 +5544,10 @@ pub const InstGraph = struct {
                     Common.invariant("opaque interface row widening introduced unmatched generated-private record field");
                 },
             }
-            try only_private.append(self.allocator, private_entry);
+            try only_private.append(self.allocator, switch (kind) {
+                .tag_union => private_entry,
+                .record => try self.rowTailField(public_entries, private_entry),
+            });
         }
 
         const public_absorbs_private, const private_absorbs_public = switch (kind) {
@@ -6447,14 +6453,6 @@ pub const InstGraph = struct {
         if (structural_content == .record) return .{ .fields = (try self.flattenRecordRow(structural)).fields };
         if (structural_content == .empty_record) return .{ .fields = &.{} };
         Common.invariant("instantiation record read had a non-record node");
-    }
-
-    /// The fields a record row names so far: every field of a record, and none
-    /// for a row that is still a variable.
-    pub fn recordRowNodes(self: *InstGraph, raw_row: NodeId) Allocator.Error!RecordNodes {
-        const structural = try self.shapeRoot(raw_row, "record row", .inspectable);
-        if ((try self.content(structural)) == .unresolved) return .{ .fields = &.{} };
-        return try self.recordNodes(structural);
     }
 
     /// Project the explicit runtime backing fields needed to emit a checked
@@ -7726,9 +7724,9 @@ pub const InstGraph = struct {
         return .{ .tags = flat_tags, .ext = ext };
     }
 
-    /// The fields a record row names, each label once. In an instance whose
-    /// row names a label again along its chain (design.md "Hidden Row
-    /// Instances"), the flattened row keeps the outermost occurrence.
+    /// The fields a record row names. In an instance whose row names a field
+    /// again along its chain (design.md "Hidden Row Instances"), each inner
+    /// occurrence has its label shadowed by the number of outer ones.
     fn flattenRecordRow(self: *InstGraph, raw_root: NodeId) Allocator.Error!FlatRecordRow {
         const root = self.find(raw_root);
         const root_content = try self.rootContent(root);
@@ -7752,6 +7750,9 @@ pub const InstGraph = struct {
         var fields = std.ArrayList(InstField).empty;
         defer fields.deinit(row_allocator);
         try fields.appendSlice(row_allocator, row.fields);
+        // Where each part of the chain after the first starts in `fields`.
+        var part_starts = std.ArrayList(usize).empty;
+        defer part_starts.deinit(row_allocator);
 
         var seen = self.node_set_pool.acquire();
         defer self.node_set_pool.release(&seen);
@@ -7763,6 +7764,7 @@ pub const InstGraph = struct {
             }
             switch (try self.rootContent(ext)) {
                 .record => |tail| {
+                    try part_starts.append(row_allocator, fields.items.len);
                     try fields.appendSlice(row_allocator, tail.fields);
                     ext = self.find(tail.ext);
                 },
@@ -7795,19 +7797,50 @@ pub const InstGraph = struct {
             }
         }
 
+        // `row_label_left` holds the labels of the parts further out. A part
+        // that shadows a label also holds the label itself.
         try self.claimRowLabels(fields.items, &.{});
-        var unique: usize = 0;
-        for (fields.items) |field| {
-            const slot = @backingInt(field.name);
-            if (self.row_label_left.contains(slot)) continue;
-            self.row_label_left.insert(slot);
-            fields.items[unique] = field;
-            unique += 1;
+        for (fields.items[0..row.fields.len]) |field| self.row_label_left.insert(@backingInt(field.name));
+        for (part_starts.items, 0..) |start, part| {
+            const end = if (part + 1 < part_starts.items.len) part_starts.items[part + 1] else fields.items.len;
+            for (fields.items[start..end]) |*field| {
+                const depth = self.name_store.recordFieldLabelDepth(field.name);
+                const label = try self.name_store.internUnshadowedRecordFieldLabel(field.name, depth);
+                if (!self.row_label_left.contains(@backingInt(label))) continue;
+                field.name = try self.name_store.internShadowedRecordFieldLabel(label, depth + self.countRowLabel(fields.items[0..start], label));
+            }
+            // A renamed field's label is already in the column.
+            for (fields.items[start..end]) |field| {
+                if (self.name_store.recordFieldLabelDepth(field.name) == 0) self.row_label_left.insert(@backingInt(field.name));
+            }
         }
-        const flat_fields = try self.arena().dupe(InstField, fields.items[0..unique]);
+        const flat_fields = try self.arena().dupe(InstField, fields.items);
         const flattened: InstNode = .{ .record = .{ .fields = flat_fields, .ext = ext } };
         _ = try self.replaceContentWithoutSnapshotInvalidation(root, flattened);
         return .{ .fields = flat_fields, .ext = ext };
+    }
+
+    /// How many of `fields`, a flattened row's, are occurrences of `label`.
+    fn countRowLabel(self: *InstGraph, fields: []const InstField, label: names.RecordFieldNameId) usize {
+        const text = self.name_store.recordFieldLabelText(label);
+        var count: usize = 0;
+        for (fields) |field| {
+            const depth = self.name_store.recordFieldLabelDepth(field.name);
+            const field_text = self.name_store.recordFieldLabelText(field.name);
+            if (std.mem.eql(u8, field_text[0 .. field_text.len - depth], text)) count += 1;
+        }
+        return count;
+    }
+
+    /// `field` of a flattened row as the tail of a row with the fields `head`
+    /// holds it: the head's occurrences of its label no longer shadow it.
+    fn rowTailField(self: *InstGraph, head: []const InstField, field: InstField) Allocator.Error!InstField {
+        const depth = self.name_store.recordFieldLabelDepth(field.name);
+        if (depth == 0) return field;
+        const label = try self.name_store.internUnshadowedRecordFieldLabel(field.name, depth);
+        var tail_field = field;
+        tail_field.name = try self.name_store.internUnshadowedRecordFieldLabel(field.name, self.countRowLabel(head, label));
+        return tail_field;
     }
 
     fn fieldLabelText(self: *InstGraph, name: names.RecordFieldNameId) []const u8 {
@@ -8106,13 +8139,13 @@ pub const InstGraph = struct {
             }
             if (!shared) {
                 try merged.append(row_allocator, left_field);
-                try only_left.append(row_allocator, left_field);
+                try only_left.append(row_allocator, try self.rowTailField(flat_right.fields, left_field));
             }
         }
         for (flat_right.fields) |right_field| {
             if (self.row_label_left.contains(@backingInt(right_field.name))) continue;
             try merged.append(row_allocator, right_field);
-            try only_right.append(row_allocator, right_field);
+            try only_right.append(row_allocator, try self.rowTailField(flat_left.fields, right_field));
         }
 
         const left_absorbs_right = self.closedRecordAbsorbsFields(flat_left.ext, only_right.items, row_width);
@@ -12312,7 +12345,7 @@ test "record row follows an inspectable nominal record extension" {
     try std.testing.expectEqual(empty, flattened.ext);
 }
 
-test "flattened record row keeps the outermost occurrence of a label its chain repeats" {
+test "flattened record row shadows the inner occurrence of a label its chain repeats" {
     const gpa = std.testing.allocator;
 
     var type_store = Type.Store.init(gpa);
@@ -12326,8 +12359,9 @@ test "flattened record row keeps the outermost occurrence of a label its chain r
 
     const items = try name_store.internRecordFieldLabel("items");
     const count = try name_store.internRecordFieldLabel("count");
+    const shadowed = try name_store.internShadowedRecordFieldLabel(items, 1);
     const outer_items = try graph.newNode(.{ .primitive = .str });
-    const inner_items = try graph.newNode(.{ .primitive = .str });
+    const inner_items = try graph.newNode(.{ .primitive = .u64 });
     const count_node = try graph.newNode(.{ .primitive = .u64 });
     const empty = try graph.newNode(.empty_record);
     const tail = try graph.newNode(.{ .record = .{
@@ -12344,14 +12378,25 @@ test "flattened record row keeps the outermost occurrence of a label its chain r
 
     const flattened = try graph.flattenRecordRow(outer);
     try std.testing.expectEqual(empty, flattened.ext);
-    try std.testing.expectEqual(@as(usize, 2), flattened.fields.len);
+    try std.testing.expectEqual(@as(usize, 3), flattened.fields.len);
     try std.testing.expectEqual(items, flattened.fields[0].name);
     try std.testing.expectEqual(outer_items, flattened.fields[0].ty);
-    try std.testing.expectEqual(count, flattened.fields[1].name);
+    try std.testing.expectEqual(shadowed, flattened.fields[1].name);
+    try std.testing.expectEqual(inner_items, flattened.fields[1].ty);
+    try std.testing.expectEqual(count, flattened.fields[2].name);
 
-    try std.testing.expectEqual(@as(usize, 2), (try graph.recordRowNodes(tail)).fields.len);
-    const open_row = try graph.newNode(.{ .unresolved = InstVariable.row(.empty_record) });
-    try std.testing.expectEqual(@as(usize, 0), (try graph.recordRowNodes(open_row)).fields.len);
+    // A row `{ items : Str, ..r }` related to it leaves `r` the inner field.
+    const row_variable = try graph.newNode(.{ .unresolved = InstVariable.row(.empty_record) });
+    const open = try graph.newNode(.{ .record = .{
+        .fields = try graph.arena().dupe(InstField, &.{.{ .name = items, .ty = outer_items, .default = .none }}),
+        .ext = row_variable,
+    } });
+    try graph.unify(open, outer);
+    const solved = try graph.flattenRecordRow(row_variable);
+    try std.testing.expectEqual(@as(usize, 2), solved.fields.len);
+    try std.testing.expectEqual(items, solved.fields[0].name);
+    try std.testing.expect(graph.sameClass(inner_items, solved.fields[0].ty));
+    try std.testing.expectEqual(count, solved.fields[1].name);
 }
 
 test "opaque interface relation exchanges roles at a pair whose public side is the representation" {

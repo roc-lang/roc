@@ -36,6 +36,9 @@ pub const TypeNameId = enum(u32) { _ };
 pub const MethodNameId = enum(u32) { _ };
 /// Public `RecordFieldLabelId` declaration.
 pub const RecordFieldLabelId = enum(u32) { _ };
+/// Ends a record field label once per field further out in its row that has
+/// the same text (`CanonicalNameStore.internShadowedRecordFieldLabel`).
+const shadow_mark: u8 = 1;
 /// Public `TagLabelId` declaration.
 pub const TagLabelId = enum(u32) { _ };
 /// Public `ExportNameId` declaration.
@@ -534,6 +537,35 @@ pub const CanonicalNameStore = struct {
         self.assertMutable();
         if (self.record_field_text_rank == null) self.record_field_text_rank = try base.TextRankCache.create(self.allocator);
         return @fromBackingInt(@intCast(try self.insertName(&self.record_field_labels, text)));
+    }
+
+    /// The label of a record field that `depth` fields further out in its row
+    /// also name `label` (design.md "Hidden Row Instances"). `label` itself is
+    /// the outermost, at depth 0. The label is the field's text followed by one
+    /// `shadow_mark` per depth, which no source identifier contains.
+    pub fn internShadowedRecordFieldLabel(self: *CanonicalNameStore, label: RecordFieldLabelId, depth: usize) Allocator.Error!RecordFieldLabelId {
+        if (depth == 0) return label;
+        var text: std.ArrayListUnmanaged(u8) = .empty;
+        defer text.deinit(self.allocator);
+        try text.appendSlice(self.allocator, self.recordFieldLabelText(label));
+        try text.appendNTimes(self.allocator, shadow_mark, depth);
+        return self.internRecordFieldLabel(text.items);
+    }
+
+    /// How many fields further out in its row share the field text of `label`.
+    pub fn recordFieldLabelDepth(self: *const CanonicalNameStore, label: RecordFieldLabelId) usize {
+        const text = self.recordFieldLabelText(label);
+        return text.len - std.mem.trimEnd(u8, text, &.{shadow_mark}).len;
+    }
+
+    /// The label `depth` fields nearer the outside of its row than `label`.
+    pub fn internUnshadowedRecordFieldLabel(self: *CanonicalNameStore, label: RecordFieldLabelId, depth: usize) Allocator.Error!RecordFieldLabelId {
+        if (depth == 0) return label;
+        var text: std.ArrayListUnmanaged(u8) = .empty;
+        defer text.deinit(self.allocator);
+        const shadowed = self.recordFieldLabelText(label);
+        try text.appendSlice(self.allocator, shadowed[0 .. shadowed.len - depth]);
+        return self.internRecordFieldLabel(text.items);
     }
 
     pub fn internTagIdent(self: *CanonicalNameStore, idents: *const Ident.Store, ident: Ident.Idx) Allocator.Error!TagLabelId {
@@ -1065,6 +1097,27 @@ test "canonical names dedupe by text" {
     const a = try names.internModuleName("Main");
     const b = try names.internModuleName("Main");
     try std.testing.expectEqual(a, b);
+}
+
+test "a shadowed record field label is distinct per depth and unshadows to its field's label" {
+    var store = CanonicalNameStore.init(std.testing.allocator);
+    defer store.deinit();
+
+    const items = try store.internRecordFieldLabel("items");
+    const inner = try store.internShadowedRecordFieldLabel(items, 1);
+    const innermost = try store.internShadowedRecordFieldLabel(items, 2);
+    try std.testing.expect(inner != items);
+    try std.testing.expect(innermost != inner);
+
+    try std.testing.expectEqual(items, try store.internShadowedRecordFieldLabel(items, 0));
+    try std.testing.expectEqual(innermost, try store.internShadowedRecordFieldLabel(inner, 1));
+    try std.testing.expectEqual(@as(usize, 0), store.recordFieldLabelDepth(items));
+    try std.testing.expectEqual(@as(usize, 1), store.recordFieldLabelDepth(inner));
+    try std.testing.expectEqual(@as(usize, 2), store.recordFieldLabelDepth(innermost));
+
+    try std.testing.expectEqual(inner, try store.internUnshadowedRecordFieldLabel(innermost, 1));
+    try std.testing.expectEqual(items, try store.internUnshadowedRecordFieldLabel(innermost, 2));
+    try std.testing.expectEqual(items, try store.internUnshadowedRecordFieldLabel(items, 0));
 }
 
 test "canonical name relocation qualifies every text domain by owning stores" {
