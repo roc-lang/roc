@@ -347,12 +347,13 @@ const ContentDigester = struct {
     }
 
     /// A target is named by what identifies it in every artifact. Its
-    /// `module_idx` and `def_idx` index the module list of whichever artifact
-    /// registered it, and its `callable_ty` is its own declared type in the
-    /// target module's store, so none of them is written. A procedure is named
-    /// by its owning artifact's refs, a local procedure by its lexical site in
-    /// the recording artifact, and a structural target by its kind, which with
-    /// the edge's dispatcher fixes its implementation.
+    /// `def_idx` indexes the module that registered it, and its `callable_ty`
+    /// is its own declared type in the target module's store, so neither is
+    /// written. A procedure is named by its owning artifact's refs, a local
+    /// procedure by its lexical site in its declaring artifact and by the
+    /// recording artifact, whose uses build its function value, and a
+    /// structural target by its kind, which with the edge's dispatcher fixes
+    /// its implementation.
     fn writeTarget(self: *ContentDigester, target: dispatch.MethodTarget) void {
         self.writeU8(@backingInt(std.meta.activeTag(target.kind)));
         switch (target.kind) {
@@ -365,6 +366,7 @@ const ContentDigester = struct {
             },
             .local_proc => |local| {
                 self.hasher.update(&self.owner.bytes);
+                self.hasher.update(&local.module.bytes);
                 self.writeU32(@backingInt(local.binder));
                 self.writeU32(@backingInt(local.expr));
                 self.writeU32(@backingInt(local.context_anchor));

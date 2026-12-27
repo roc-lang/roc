@@ -3909,6 +3909,7 @@ const Solver = struct {
             .list_slack_unique,
             .list_set_in_place_unsafe,
             .list_sublist_borrowed,
+            .str_from_parts_borrowed,
             .box_unbox_borrowed,
             .box_prepare_update,
             .box_alloc_zeroed,

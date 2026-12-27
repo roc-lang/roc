@@ -3,6 +3,7 @@
 //! whose row a wider specialization of the reading body includes (design.md
 //! "Polymorphic Constants"). The CLI echo suite checks the output of such
 //! programs; these lower them with the compiler's invariants checked.
+const std = @import("std");
 const harness = @import("lower_to_lir_harness.zig");
 
 fn expectSpecializes(comptime app_body: []const u8) harness.LowerToLirHarnessError!void {
@@ -90,5 +91,111 @@ test "a method body specialized at a wider result row reads constants at their o
         \\    echo!(Str.inspect((describe(Job.Pending), describe(Job.Listed))))
         \\    Ok({})
         \\}
+    );
+}
+
+const platform_header =
+    \\platform ""
+    \\    requires {} { main : Str -> Str }
+    \\    exposes [Items]
+    \\    packages {}
+    \\    provides { "app_main": main_for_host }
+    \\    targets: { x64glibc: { inputs: [app] } }
+    \\
+    \\import Items
+    \\
+    \\main_for_host : Str -> Str
+    \\main_for_host = |t| main(t).concat(start)
+    \\
+    \\
+;
+
+const app_header =
+    \\app [main] { pf: platform "./platform/main.roc" }
+    \\
+    \\import pf.Items
+    \\
+    \\
+;
+
+/// How many orders of module keys each platform program is lowered in. The
+/// key order follows every module's bytes, so each variant ends its files in
+/// a comment of its own.
+const key_order_count = 12;
+
+/// Lower a platform whose compile-time evaluation reads constants of its
+/// module `Items` that the app also reads. The platform is evaluated first, so
+/// a root of the app's holds no value there, wherever its module's key sorts.
+fn expectSpecializesInEveryKeyOrder(comptime items: []const u8, comptime platform_body: []const u8, comptime app_body: []const u8) harness.LowerToLirHarnessError!void {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    for (0..key_order_count) |n| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "platform");
+        const files = [_][2][]const u8{
+            .{ "app.roc", app_header ++ app_body },
+            .{ "platform/main.roc", platform_header ++ platform_body },
+            .{ "platform/Items.roc", items },
+        };
+        for (files) |file| {
+            const data = try std.fmt.allocPrint(gpa, "{s}\n# {d}\n", .{ file[1], n });
+            defer gpa.free(data);
+            try tmp.dir.writeFile(io, .{ .sub_path = file[0], .data = data });
+        }
+        const app_path = try tmp.dir.realPathFileAlloc(io, "app.roc", gpa);
+        defer gpa.free(app_path);
+        try harness.expectAppPathLowersToLirWithOptions(app_path, .{ .specialization_strategy = .lss });
+    }
+}
+
+test "a platform and its app read one constant at the nominal type its own type lifts to" {
+    try expectSpecializesInEveryKeyOrder(
+        \\Items :: [].{
+        \\    Counter := { n : U64 }.{
+        \\        id = { f: |x| x.n }.f
+        \\    }
+        \\
+        \\    one : Counter
+        \\    one = { n: 1 }
+        \\}
+    ,
+        \\start : Str
+        \\start = Items.one.id().to_str()
+    ,
+        \\main : Str -> Str
+        \\main = |t| t.concat(Items.one.id().to_str())
+    );
+}
+
+test "a platform's wider specialization passes over the app's instances of a constant" {
+    try expectSpecializesInEveryKeyOrder(
+        \\Items :: [].{
+        \\    closed_value : [Ok(Str), Err(Str)]
+        \\    closed_value = Ok("cv")
+        \\
+        \\    Job := [Pending].{
+        \\        status : Job -> [Ok(Str), Err(Str)]
+        \\        status = |Pending| closed_value
+        \\    }
+        \\
+        \\    describe : a -> [Ok(Str), Err(Str), Extra] where [a.status : a -> [Ok(Str), Err(Str)]]
+        \\    describe = |x| x.status()
+        \\
+        \\    pending : Job
+        \\    pending = Pending
+        \\}
+    ,
+        \\start : Str
+        \\start = Str.inspect(Items.describe(Items.pending))
+    ,
+        \\narrow : [Ok(Str), Err(Str)]
+        \\narrow = Items.closed_value
+        \\
+        \\wide : [Ok(Str), Err(Str), Extra]
+        \\wide = Items.closed_value
+        \\
+        \\main : Str -> Str
+        \\main = |t| t.concat(Str.inspect((narrow, wide)))
     );
 }

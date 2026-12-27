@@ -895,6 +895,26 @@ pub const tests = [_]TestCase{
         .expected = .{ .inspect_str = "True" },
     },
     .{
+        .name = "low_level - Dec.abs_diff of Dec.lowest and zero crashes on overflow",
+        .source = "Dec.abs_diff(Dec.lowest, 0)",
+        .expected = .{ .crash = {} },
+    },
+    .{
+        .name = "low_level - Dec.abs_diff of Dec.highest and negative one crashes on overflow",
+        .source = "Dec.abs_diff(-1, Dec.highest)",
+        .expected = .{ .crash = {} },
+    },
+    .{
+        .name = "low_level - Dec.abs_diff of Dec.highest and zero is exact",
+        .source = "Dec.abs_diff(0, Dec.highest) == Dec.highest",
+        .expected = .{ .inspect_str = "True" },
+    },
+    .{
+        .name = "low_level - Dec.abs_diff just above lowest is exact",
+        .source = "Dec.abs_diff(Dec.from_attos(I128.lowest + 1), 0) == Dec.highest",
+        .expected = .{ .inspect_str = "True" },
+    },
+    .{
         .name = "low_level - Dec.lowest divided by negative one crashes on overflow",
         .source = "Dec.lowest / -1.0",
         .expected = .{ .crash = {} },
