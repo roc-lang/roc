@@ -17200,6 +17200,8 @@ const EvidencePass = struct {
                     .path_nodes = &.{},
                     .identity_vars = &.{},
                     .holds_uncommitted_tag_tail = holds_uncommitted_tag_tail,
+                    // Without a variable, no two rows end in one.
+                    .repeats_row_tail = false,
                 };
                 try self.schemas_by_root.put(owner, schema);
                 return schema;
