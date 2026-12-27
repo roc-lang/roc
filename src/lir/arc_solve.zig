@@ -4516,9 +4516,9 @@ fn isLentCallable(solver: *const Solver, index: u32) bool {
 }
 
 /// The single-unit aggregates, an erased procedure's captures, immortal
-/// values and join parameters: the bindings that borrow only because borrowing is optional for them, and
-/// that own their value at no extra cost when it is consumed. An immortal
-/// value's unit is one no runtime count observes, so owning it from its
+/// values and join parameters: the bindings that borrow only because
+/// borrowing is optional for them, and that own their value at no extra cost
+/// when it is consumed. An immortal value's unit is one no runtime count observes, so owning it from its
 /// definition lets a consumer move it instead of retaining it.
 fn mergedBorrowTargets(solver: *const Solver) SolveError!std.bit_set.DynamicBitSetUnmanaged {
     var targets = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(solver.allocator, solver.demand.len);

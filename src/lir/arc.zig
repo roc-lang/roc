@@ -28103,21 +28103,23 @@ test "ARC frame callables: a callable that calls its captured callable owns it" 
 }
 
 test "ARC frame callables: a value passed beside a callable that borrows it keeps the callable's unit" {
-    // use(g, s) = { g(); s }; f() = { s = fresh; g = || bytes(s); use(g, s) }
+    // use(g, s) = { g(); { s } }; f() = { s = fresh; g = || bytes(s); use(g, s) }
     var t = try FrameCallableTest.init();
     defer t.deinit();
     const reads = try t.lambda(t.capture, .reads);
     const param_g = try t.f.local(t.erased);
     const param_s = try t.f.local(.str);
     const count = try t.f.local(.u64);
-    const both = try t.f.addProc(&.{ param_g, param_s }, try t.callErased(count, param_g, &.{}, try t.f.ret(param_s)), .str);
+    const kept = try t.f.local(t.capture);
+    const keep = try t.f.assignStruct(kept, &.{param_s}, try t.f.ret(kept));
+    const both = try t.f.addProc(&.{ param_g, param_s }, try t.callErased(count, param_g, &.{}, keep), t.capture);
     const s = try t.f.local(.str);
     const record = try t.f.local(t.capture);
     const g = try t.f.local(t.erased);
-    const result = try t.f.local(.str);
+    const result = try t.f.local(t.capture);
     const use = try t.call(result, both, &.{ g, s }, try t.f.ret(result));
     const build = try t.f.assignStruct(record, &.{s}, try t.pack(g, reads, record, null, use));
-    const proc = try t.f.addProc(&.{}, try t.f.assignFreshStr(s, build), .str);
+    const proc = try t.f.addProc(&.{}, try t.f.assignFreshStr(s, build), t.capture);
     try t.run(&.{proc});
     try t.expectPlacement(proc, g, .frame);
     try t.f.expectRc(g, 0, 0, 0);
@@ -28143,24 +28145,34 @@ test "ARC frame callables: a value passed to the callable that borrows it keeps 
     try t.f.expectRc(s, 1, 1, 0);
 }
 
-test "ARC frame callables: a recursive call that ends the frame's units takes a callable that owns its captures" {
-    // f(h) = { h(); s = fresh; g = || bytes(s); f(g) }
-    var t = try FrameCallableTest.init();
-    defer t.deinit();
-    const reads = try t.lambda(t.capture, .reads);
-    const h = try t.f.local(t.erased);
-    const count = try t.f.local(.u64);
-    const s = try t.f.local(.str);
-    const record = try t.f.local(t.capture);
-    const g = try t.f.local(t.erased);
-    const result = try t.f.local(.u64);
-    const proc = try t.f.addProcPendingBody(&.{h}, .u64);
-    const recur = try t.call(result, proc, &.{g}, try t.f.ret(result));
-    const build = try t.f.assignStruct(record, &.{s}, try t.pack(g, reads, record, null, recur));
-    t.f.store.setProcSpecBody(proc, try t.callErased(count, h, &.{}, try t.f.assignFreshStr(s, build)));
-    try t.run(&.{proc});
-    try t.expectPlacement(proc, g, .counted_frame);
-    try t.f.expectRc(s, 0, 0, 0);
+test "ARC frame callables: a recursive tail call takes a callable that owns its captures" {
+    // f(h) = { h(); s = fresh; g = || bytes(s); f(g) }. A call that replaces
+    // f's frame needs g on the heap. One that only ends the frame's units, as
+    // an erased worker's call does, takes a frame callable with its own units.
+    for ([_]bool{ true, false }) |replaces_frame| {
+        var t = try FrameCallableTest.init();
+        defer t.deinit();
+        const reads = try t.lambda(t.capture, .reads);
+        const h = try t.f.local(t.erased);
+        const capture_ptr = try t.f.local(.opaque_ptr);
+        const callable = try t.f.local(t.erased);
+        const count = try t.f.local(.u64);
+        const s = try t.f.local(.str);
+        const record = try t.f.local(t.capture);
+        const g = try t.f.local(t.erased);
+        const result = try t.f.local(.u64);
+        const arity: usize = if (replaces_frame) 1 else 3;
+        const params = [_]LIR.LocalId{ h, capture_ptr, callable };
+        const args = [_]LIR.LocalId{ g, capture_ptr, callable };
+        const proc = try t.f.addProcPendingBody(params[0..arity], .u64);
+        if (!replaces_frame) try t.erasedWorker(proc, &.{t.erased}, capture_ptr, callable);
+        const recur = try t.call(result, proc, args[0..arity], try t.f.ret(result));
+        const build = try t.f.assignStruct(record, &.{s}, try t.pack(g, reads, record, null, recur));
+        t.f.store.setProcSpecBody(proc, try t.callErased(count, h, &.{}, try t.f.assignFreshStr(s, build)));
+        try t.run(&.{proc});
+        try t.expectPlacement(proc, g, if (replaces_frame) .heap else .counted_frame);
+        try t.f.expectRc(s, 0, 0, 0);
+    }
 }
 
 test "ARC erased captures: a body that only reads its captures counts nothing" {

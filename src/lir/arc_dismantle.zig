@@ -968,11 +968,11 @@ const Analysis = struct {
         try candidate.whole_uses.append(self.gpa, stmt);
     }
 
-    /// Records a call, low-level, or dynamic operation's result, an
-    /// aggregate over a single refcounted operand, or a callable that borrows
-    /// its captures, solved borrowed from a container as one value: a
-    /// later use of it reads every stored unit of the container, or of the view
-    /// once the view holds its slots. A result borrowed from a view or from a
+    /// Records a call, low-level, or dynamic operation's result, an aggregate
+    /// over a single refcounted operand, or a callable that borrows its
+    /// captures, solved borrowed from a container as one value: a later use of
+    /// it reads every stored unit of the container, or of the view once the
+    /// view holds its slots. A result borrowed from a view or from a
     /// field read's binding is also a member of that read's borrow forest.
     fn noteLentResult(self: *Analysis, target: LIR.LocalId) Error!void {
         if (!self.rc_local[@backingInt(target)] or !self.solution.isBorrowed(target)) return;
