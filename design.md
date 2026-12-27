@@ -3317,12 +3317,13 @@ consumer runs.
 A consumer costs what it lowers. Everything lowering reads about the whole
 Solved program, such as the digests that name its functions, is indexed once
 (`SolvedLirLower.ProgramIndex`), by the first consumer, and borrowed by every
-one, along with the digest of each solved type a consumer has rendered; the source-file and checked-module tables a lowered program carries are
-shared and counted (`Program.ModuleTables`), since a consumer's program can
-outlive the producer. Everything a consumer keeps for itself is keyed by what
-it reaches: no consumer allocates, clears, or walks a table sized by the
-producer program, so a chain of N compile-time values, one level each, costs
-N small consumers rather than N times the program.
+one, along with the digest of each solved type a consumer has rendered; the
+source-file and checked-module tables a lowered program carries are shared and
+counted (`Program.ModuleTables`), since a consumer's program can outlive the
+producer. Everything a consumer keeps for itself is keyed by what it reaches:
+no consumer allocates, clears, or walks a table sized by the producer program,
+so a chain of N compile-time values, one level each, costs N small consumers
+rather than N times the program.
 
 For a separate runtime consumer continuing the evaluation's Solved program,
 completed values are transcoded while that
