@@ -9955,10 +9955,8 @@ declaration is a local function by the parser's declaration form: its body is
 a lambda, with grouping parentheses transparent, so `f = (|x| x)` is one. This
 is the same classification the checked local-procedure role makes from the
 declaration's canonical lambda or closure. A candidate whose lambda checking
-discarded is never promoted. The strict value cycle and effectful `expect`
-rejections need the settled module, so they run after promotion and root
-pruning; when either discards an expression, both sets are decided again from
-the surviving tree, before any stage consumes them. A promoted
+discarded is never promoted, so promotion and root pruning are decided after
+the last rejection that can discard one. A promoted
 local procedure outputs a `promoted_proc` checked statement in place of its
 binding, its own procedure template (`ProcBaseKind.promoted_local`), and its
 pattern's scheme; references resolve to `promoted_top_level_proc`, so it
@@ -10287,7 +10285,12 @@ test/snapshots/local_annotation_undeclared_type.md.
 A local procedure candidate is not proof of compile-time availability before
 that greatest fixpoint settles. Conditional diagnostics retain any pending
 promotion dependency from the expression summary and emit only after the same
-promotion result used by root pruning is final. Recursive self references and
+promotion result used by root pruning is final. That result and root pruning
+are each decided once, after the last step that can replace rejected code with
+a runtime error: retired operands, rejected literals, value cycles, and
+effectful `expect` bodies are all settled first. A root or promoted procedure
+inside replaced code would name a body no checked body reaches, so nothing is
+replaced once they are decided. Recursive self references and
 references to an enclosing in-flight local function record the same dependencies
 before their type-checking paths return. Immutable binding summaries,
 including destructured bindings, preserve these dependencies at later lookups.
@@ -37573,11 +37576,14 @@ input by writing it as one ("`roc repl` Sessions").
 
 `expect!` is the effectful kind of the expect statement in the parse AST and
 in CIR; the kind is explicit data from the tokenizer onward and is never
-inferred from the body. Canonicalization accepts it only at the top level of a module and
-reports "Effectful Expect Not At Top Level" anywhere else. Checking gives its
-body the same `Bool` requirement and the same `?` treatment as a top-level
-`expect`, but in an effectful context, and records it as a root of kind
-`test_expect_effectful`.
+inferred from the body. Canonicalization accepts it only at the top level of a
+module and reports "Effectful Expect Not At Top Level" anywhere else. One inside
+a body keeps its effectful kind, so checking replaces a condition that runs
+effects with a runtime error, as it does in a plain `expect`, but does not
+report "Effectful Expect": its place is the only mistake. Checking gives the
+body of a top-level `expect!` the same `Bool` requirement and the same `?`
+treatment as a top-level `expect`, but in an effectful context, and records it
+as a root of kind `test_expect_effectful`.
 
 Publication records the positions of a module's `expect!` requests in
 `RootRequestTable.effectful_expect_orders` as it collects the module's other
