@@ -4644,8 +4644,14 @@ fn beginCheckedMonoRequestPair(
             },
             .redirect, .leaf, .unresolved, .primitive, .list, .box, .tuple, .tag_union, .record, .empty_tag_union, .empty_record, .named, .erased, .zst, .hole => break :structural false,
         },
-        .record => |checked_row| switch (request_content) {
-            .record => |request_row| {
+        .record => switch (request_content) {
+            .record => {
+                // As for tag rows below, an extension can name a field already
+                // present in the head (design.md "Hidden Row Instances").
+                try graph.normalizeRecordRow(checked_root);
+                try graph.normalizeRecordRow(request_root);
+                const checked_row = (try graph.content(checked_root)).record;
+                const request_row = (try graph.content(request_root)).record;
                 if (checked_row.fields.len != request_row.fields.len) break :structural false;
                 for (checked_row.fields, request_row.fields) |checked_field, request_field| {
                     if (checked_field.name != request_field.name) break :structural false;

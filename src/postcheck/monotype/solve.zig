@@ -6086,6 +6086,11 @@ pub const InstGraph = struct {
         _ = try self.flattenTagRow(row);
     }
 
+    /// `normalizeTagRow` for a structural record row.
+    pub fn normalizeRecordRow(self: *InstGraph, row: NodeId) Allocator.Error!void {
+        _ = try self.flattenRecordRow(row);
+    }
+
     /// Return whether a tag row's explicit extension is proven closed. This
     /// preserves the extension as graph-owned evidence while allowing callers
     /// to distinguish a closed marker union from an open row with the same
