@@ -77,10 +77,6 @@ pub const roc_default_start_main = "roc_default_start_main";
 pub const roc_default_exit = "roc_default_exit";
 /// The default platform's line-echo hosted function.
 pub const roc_default_echo_line = "roc_default_echo_line";
-/// Backtrace entry table emitted into default-platform executables.
-pub const roc_default_backtrace_table = "roc_default_backtrace_table";
-/// Number of entries in `roc_default_backtrace_table`.
-pub const roc_default_backtrace_count = "roc_default_backtrace_count";
 /// Synthetic default-platform crash callback with an exact virtual source-frame chain.
 pub const roc_default_crashed_with_frames = "roc_default_crashed_with_frames";
 /// The glue platform's entrypoint resolved by `roc glue`.
