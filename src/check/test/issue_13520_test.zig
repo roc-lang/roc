@@ -15,6 +15,11 @@
 //!   pass of a fixpoint over the whole module. Each definition here calls a
 //!   local function, so each expansion of its demand makes allocator calls,
 //!   and counting the analysis's allocator calls counts those expansions.
+//! - A chain of N value definitions that each read the next, hold a function
+//!   value, and call a function value they do not name must not gather, in
+//!   each definition, every function value held below it. Each gathered value
+//!   takes a set entry, so counting the bytes the analysis requests counts
+//!   those entries.
 
 const std = @import("std");
 const can = @import("can");
@@ -22,10 +27,12 @@ const TestEnv = @import("./TestEnv.zig");
 
 const DependencyGraph = can.DependencyGraph;
 
-/// Forwards to `child`, counting every allocation, resize and remap request.
+/// Forwards to `child`, counting every allocation, resize and remap request
+/// and the bytes it allocates.
 const CountingAllocator = struct {
     child: std.mem.Allocator,
     calls: usize = 0,
+    bytes: usize = 0,
 
     fn allocator(self: *CountingAllocator) std.mem.Allocator {
         return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
@@ -34,6 +41,7 @@ const CountingAllocator = struct {
     fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
         const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
         self.calls += 1;
+        self.bytes += len;
         return self.child.rawAlloc(len, alignment, ret_addr);
     }
 
@@ -60,6 +68,8 @@ const Measurement = struct {
     foreign_queries: usize,
     /// Allocator calls made by the analysis.
     allocator_calls: usize,
+    /// Bytes the analysis allocated.
+    allocated_bytes: usize,
 };
 
 fn countForeignQuery(context: *const anyopaque, _: DependencyGraph.ForeignCallee) std.mem.Allocator.Error!bool {
@@ -85,7 +95,7 @@ fn measure(source: []const u8) TestEnv.TestEnvError!Measurement {
         counting.allocator(),
     );
     demand.deinit(counting.allocator());
-    return .{ .foreign_queries = foreign_queries, .allocator_calls = counting.calls };
+    return .{ .foreign_queries = foreign_queries, .allocator_calls = counting.calls, .allocated_bytes = counting.bytes };
 }
 
 /// `x = apply(apply(...(leaf)...))`, `depth` calls deep, where `apply` calls
@@ -126,6 +136,24 @@ fn valueChainSource(gpa: std.mem.Allocator, n: usize) (std.Io.Writer.Error || st
     return out.toOwnedSlice();
 }
 
+/// `v0 = (if pred(0) f0 else g)(v1)`, ..., `v{n-1} = 0`: each value calls a
+/// computed function value on the next value in source order.
+fn invokingChainSource(gpa: std.mem.Allocator, n: usize) (std.Io.Writer.Error || std.mem.Allocator.Error)![]u8 {
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    const w = &out.writer;
+    try w.writeAll("pred = |_| True\ng = |x| x\n");
+    for (0..n) |i| try w.print("f{d} = |x| x\n", .{i});
+    for (0..n) |i| {
+        if (i + 1 == n) {
+            try w.print("v{d} = 0.U64\n", .{i});
+        } else {
+            try w.print("v{d} = (if pred(0.U64) f{d} else g)(v{d})\n", .{ i, i, i + 1 });
+        }
+    }
+    return out.toOwnedSlice();
+}
+
 test "issue 13520: nested higher-order calls walk the innermost argument a bounded number of times" {
     const gpa = std.testing.allocator;
     var queries: [2]usize = undefined;
@@ -161,6 +189,27 @@ test "issue 13520: function values propagate through a value chain in linear wor
         std.debug.print(
             "allocator calls for chains of 20, 40, 80 values: {d}, {d}, {d}\n",
             .{ calls[0], calls[1], calls[2] },
+        );
+        return error.TestExpectedLinearGrowth;
+    }
+}
+
+test "issue 15089: a chain of values that invoke function values takes linear work" {
+    const gpa = std.testing.allocator;
+    var bytes: [3]usize = undefined;
+    for ([_]usize{ 100, 200, 400 }, &bytes) |n, *count| {
+        const source = try invokingChainSource(gpa, n);
+        defer gpa.free(source);
+        count.* = (try measure(source)).allocated_bytes;
+    }
+    // Each step doubles the chain, so linear work doubles the increase and
+    // quadratic work quadruples it.
+    const first_increase = bytes[1] - bytes[0];
+    const second_increase = bytes[2] - bytes[1];
+    if (second_increase > 3 * first_increase) {
+        std.debug.print(
+            "bytes allocated for chains of 100, 200, 400 values: {d}, {d}, {d}\n",
+            .{ bytes[0], bytes[1], bytes[2] },
         );
         return error.TestExpectedLinearGrowth;
     }

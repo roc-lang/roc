@@ -67399,6 +67399,34 @@ test "a function value read out of another value demands its body where it is in
     , 1);
 }
 
+test "a function value passed along by values that only store it demands its body where it is invoked" {
+    try expectCircularValues(
+        \\fs : List(U64 -> U64)
+        \\fs = [|k| k + run_all]
+        \\
+        \\kept = { fs: fs, tag: "kept" }
+        \\
+        \\again = { kept: kept, tag: "again" }
+        \\
+        \\run_all : U64
+        \\run_all = again.kept.fs.map(|f| f(1)).len()
+    , 1);
+}
+
+test "function values handed over by a value that itself invokes complete a cycle" {
+    // `again` invokes, so `run_all` leaves the bodies of what it holds to it.
+    try expectCircularValues(
+        \\fs : List(U64 -> U64)
+        \\fs = [|k| k + run_all]
+        \\
+        \\again : List(U64 -> U64)
+        \\again = if List.map([1.U64], |x| x).is_empty() { [] } else { fs }
+        \\
+        \\run_all : U64
+        \\run_all = again.map(|f| f(1)).len()
+    , 2);
+}
+
 test "a dispatched method demands its body" {
     try expectCircularValues(
         \\Foo := [A].{

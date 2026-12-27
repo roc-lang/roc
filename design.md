@@ -9852,6 +9852,12 @@ an unnamed function value only stores the function values it builds, so a
 constant may hold a closure that reads that constant
 (`handlers = [Box.box(|k| List.len(handlers) + k)]`).
 
+A value that calls unnamed function values and reads another value that also
+does carries no edge of its own to the bodies of what that value holds: the
+edge to the value it reads already reaches them, so the relation has the same
+cycles and the same order, and a chain of such values has edges in proportion
+to its length.
+
 Whether calling a top-level definition can invoke a function value it does not
 name is durable checked data (`ModuleEnv.invoking_defs`): a function whose
 body can, and every definition holding a value, whose call invokes whatever

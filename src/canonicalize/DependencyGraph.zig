@@ -2079,6 +2079,106 @@ const Invoker = struct {
 /// `read_by` for a definition no invoker has read yet.
 const no_reader = std.math.maxInt(u32);
 
+/// Where the function values that reading a definition hands over are found,
+/// for the reads an invoking value gathers through: those of values that do
+/// not themselves invoke. Long runs of such values that hold nothing, or that
+/// only pass along what one other value holds, take one step to read.
+const HeldFunctionValues = struct {
+    /// For each definition by position: `nothing`; itself, when it holds a
+    /// function value or reads several values that hand some over; or the one
+    /// value it reads that does.
+    sources: []u32,
+
+    const nothing = std.math.maxInt(u32);
+
+    fn init(
+        allocator: std.mem.Allocator,
+        demands: []const DemandSummary,
+        is_value: []const bool,
+        position: *const std.AutoHashMapUnmanaged(CIR.Def.Idx, u32),
+    ) std.mem.Allocator.Error!HeldFunctionValues {
+        const sources = try allocator.alloc(u32, demands.len);
+        errdefer allocator.free(sources);
+        @memset(sources, nothing);
+        const self = HeldFunctionValues{ .sources = sources };
+
+        var pending = std.ArrayList(u32).empty;
+        defer pending.deinit(allocator);
+        for (demands, is_value, 0..) |*demand, value, index| {
+            if (!value or demand.invokes or demand.fn_values.count() == 0) continue;
+            sources[index] = @intCast(index);
+            try pending.append(allocator, @intCast(index));
+        }
+        if (pending.items.len == 0) return self;
+
+        // The values reading each value, both gathered through:
+        // `readers[reader_starts[i]..reader_starts[i + 1]]` read value `i`.
+        const reader_starts = try allocator.alloc(u32, demands.len + 1);
+        defer allocator.free(reader_starts);
+        @memset(reader_starts, 0);
+        var reads = std.ArrayList(Read).empty;
+        defer reads.deinit(allocator);
+        for (demands, is_value, 0..) |*demand, value, index| {
+            if (!value or demand.invokes) continue;
+            var deps = demand.deps.keyIterator();
+            while (deps.next()) |dep| {
+                const read = position.get(dep.*).?;
+                if (!is_value[read] or demands[read].invokes) continue;
+                try reads.append(allocator, .{ .reader = @intCast(index), .read = read });
+                reader_starts[read] += 1;
+            }
+        }
+        const readers = try allocator.alloc(u32, reads.items.len);
+        defer allocator.free(readers);
+        var end: u32 = 0;
+        for (reader_starts) |*start| {
+            end += start.*;
+            start.* = end;
+        }
+        for (reads.items) |read| {
+            reader_starts[read.read] -= 1;
+            readers[reader_starts[read.read]] = read.reader;
+        }
+
+        // Walk from the values holding function values to all that read them.
+        // A value reached once passes along what that one read hands over; one
+        // reached again reads several, and is a source of its own.
+        while (pending.pop()) |read| {
+            for (readers[reader_starts[read]..reader_starts[read + 1]]) |reader| {
+                if (sources[reader] == nothing) {
+                    sources[reader] = read;
+                    try pending.append(allocator, reader);
+                } else {
+                    sources[reader] = reader;
+                }
+            }
+        }
+        return self;
+    }
+
+    fn deinit(self: *HeldFunctionValues, allocator: std.mem.Allocator) void {
+        allocator.free(self.sources);
+    }
+
+    /// The first value at or below definition `index` to gather from, or null
+    /// when reading the definition hands over no function value to gather.
+    /// Every definition passed on the way then steps past half the rest. The
+    /// steps end, because each value steps to the one the walk in `init` first
+    /// reached it from.
+    fn nearest(self: *HeldFunctionValues, index: u32) ?u32 {
+        var current = index;
+        if (self.sources[current] == nothing) return null;
+        while (self.sources[current] != current) {
+            const next = self.sources[current];
+            self.sources[current] = self.sources[next];
+            current = next;
+        }
+        return current;
+    }
+
+    const Read = struct { reader: u32, read: u32 };
+};
+
 /// Build the strict-demand graph after checking. This is the same demand
 /// analysis `buildUncheckedGroupDependencyGraph` runs, over every definition
 /// and with checker-produced inputs: the selected
@@ -2142,7 +2242,10 @@ pub fn buildCheckedDependencyGraph(
     // the bodies of all it holds. Only those bodies' demands become edges,
     // so only a value that invokes gathers what it holds: everything held by
     // the values it reads, directly or through other values, and by the
-    // bodies it then reaches.
+    // bodies it then reaches. It gathers nothing through a value that itself
+    // invokes, whose own edges already reach everything that value holds.
+    var held = try HeldFunctionValues.init(allocator, demands, is_value, &position);
+    defer held.deinit(allocator);
     const read_by = try allocator.alloc(u32, defs_slice.len);
     defer allocator.free(read_by);
     @memset(read_by, no_reader);
@@ -2152,19 +2255,19 @@ pub fn buildCheckedDependencyGraph(
     defer new_deps.deinit(allocator);
     for (invokers.items) |*invoker| {
         const demand = &demands[invoker.index];
-        read_by[invoker.index] = invoker.index;
         var dep_iter = demand.deps.keyIterator();
         while (dep_iter.next()) |dep| try pending_reads.append(allocator, position.get(dep.*).?);
         while (pending_reads.items.len != 0) {
-            while (pending_reads.pop()) |read| {
-                if (!is_value[read] or read_by[read] == invoker.index) continue;
+            while (pending_reads.pop()) |dep| {
+                const read = held.nearest(dep) orelse continue;
+                if (read_by[read] == invoker.index) continue;
                 read_by[read] = invoker.index;
                 var values = demands[read].fn_values.keyIterator();
                 while (values.next()) |fn_value| {
                     if (try demand.addFnValue(allocator, fn_value.*)) try invoker.expansion.pending.append(allocator, fn_value.*);
                 }
                 var read_deps = demands[read].deps.keyIterator();
-                while (read_deps.next()) |dep| try pending_reads.append(allocator, position.get(dep.*).?);
+                while (read_deps.next()) |read_dep| try pending_reads.append(allocator, position.get(read_dep.*).?);
             }
             new_deps.clearRetainingCapacity();
             try analyzer.drainExpansion(demand, &invoker.expansion, &new_deps);

@@ -330,7 +330,6 @@ const ProgramPlanIndex = enum(u32) { _ };
 /// for. It holds the producers of one level, not the whole finalization's.
 const ProgramPlans = collections.DenseMap(u32, ProgramPlanIndex);
 const SlotSymbolColumn = collections.OptionalIndexColumn(static_data_exports.StaticDataSymbolId);
-const OptionalStaticData = collections.OptionalId(lir.LIR.StaticDataId);
 /// A position in a module's pending roots.
 const PendingPosition = enum(u32) { _ };
 const PendingPositionColumn = collections.OptionalIndexColumn(PendingPosition);
