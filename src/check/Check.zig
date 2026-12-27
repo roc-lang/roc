@@ -16284,10 +16284,10 @@ fn instantiateVarHelpFromScheme(
             if (effect_copies.contains(x.value_ptr.*) and self.varHasNonLiteralConstraint(x.value_ptr.*)) {
                 if (stated_vars == null) {
                     stated_vars = self.reach_marks.acquire();
-                    try self.collectReachableVars(var_to_instantiate, &stated_vars.?);
+                    _ = try self.collectReachableVarsWithin(var_to_instantiate, .scheme, &stated_vars.?);
                     for (self.instantiated_requirements_stack.items[requirements_start..]) |requirement| {
-                        try self.collectReachableVars(requirement.scheme_receiver_var, &stated_vars.?);
-                        try self.collectReachableVars(requirement.scheme_fn_var, &stated_vars.?);
+                        _ = try self.collectReachableVarsWithin(requirement.scheme_receiver_var, .scheme, &stated_vars.?);
+                        _ = try self.collectReachableVarsWithin(requirement.scheme_fn_var, .scheme, &stated_vars.?);
                     }
                 }
                 var_context.states_dispatches = stated_vars.?.contains(self.types.resolveVar(x.key_ptr.*).var_);
@@ -24789,6 +24789,9 @@ const ReachLimit = union(enum) {
     boundary: Rank,
     /// There, and at the class of `receiver_root`.
     relation: struct { receiver_root: Var, boundary: Rank },
+    /// At the requirements on a variable that is not generalized, which the
+    /// scope that owns the variable states.
+    scheme,
     /// At the requirements on every variable.
     requirements,
 };
@@ -24813,7 +24816,7 @@ fn collectReachableVarsWithin(
                 if ((try self.scheme_relation_reachability.getOrPut(visit)).found_existing) continue;
                 if (resolved.isRootedAt(relation.receiver_root)) continue;
             },
-            .everything, .boundary, .requirements => if (out.contains(resolved.var_)) continue,
+            .everything, .boundary, .scheme, .requirements => if (out.contains(resolved.var_)) continue,
         }
         try out.insert(resolved.var_);
         if (builtin.is_test) self.test_reachable_visits += 1;
@@ -24831,17 +24834,15 @@ fn collectReachableVarsWithin(
             // chain. (This is the spec's "recurse fully into arg structure".)
             .flex, .rigid => {
                 const constraints_range = contentConstraintRange(resolved.desc.content) orelse unreachable; // contentConstraintRange returns a range for flex and rigid content
-                const boundary: ?Rank = switch (limit) {
-                    .everything => .generalized,
-                    .boundary => |rank| rank,
-                    .relation => |relation| relation.boundary,
-                    .requirements => null,
+                const rank = resolved.desc.rank;
+                const outside = switch (limit) {
+                    .everything => false,
+                    .boundary => |boundary| rank != .generalized and @backingInt(rank) < @backingInt(boundary),
+                    .relation => |relation| rank != .generalized and @backingInt(rank) < @backingInt(relation.boundary),
+                    .scheme => rank != .generalized,
+                    .requirements => true,
                 };
-                const enclosing = if (boundary) |rank|
-                    resolved.desc.rank != .generalized and @backingInt(resolved.desc.rank) < @backingInt(rank)
-                else
-                    true;
-                if (enclosing) {
+                if (outside) {
                     if (constraints_range.len() != 0) left_out = true;
                     continue;
                 }
