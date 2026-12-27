@@ -111,7 +111,8 @@ test "issue 15066: a record rest holds, reads and updates the fields its pattern
 // counts take a record with a second `items`, so its callers can pass a record
 // that has one. No value has that record's type, so nothing can call them.
 test "issue 15066: a generic function's instance whose hidden record type names a field twice still runs" {
-    inline for (.{ "3.U64", "\"three\"" }) |items| {
+    // With no other field, the rest's own row is empty once `items` is taken.
+    inline for (.{ "3.U64", "\"three\"", "3.U64, tag: \"t\"", "\"three\", tag: \"t\"" }) |fields| {
         try harness.runLoweredInspection(
             \\strips : r -> List({ items : U64, ..r } -> r)
             \\strips = |_| [|{ items: _, ..rest }| rest]
@@ -119,8 +120,8 @@ test "issue 15066: a generic function's instance whose hidden record type names 
             \\count_strips = |{ n: _, ..rest }| strips(rest).len()
             \\
             \\main! = |_| {
-            \\    if count_strips({ n: 1.U64, tag: "t", items:
-        ++ " " ++ items ++
+            \\    if count_strips({ n: 1.U64, items:
+        ++ " " ++ fields ++
             \\ }) == 1 {
             \\        Ok({})
             \\    } else {
