@@ -3609,7 +3609,7 @@ const ModuleEvaluation = struct {
             for (groups.atLevel(level)) |group| {
                 if (!group.cyclic) continue;
                 batch.clearRetainingCapacity();
-                for (groups.membersOf(group)) |local| if (!batches.done(local)) try batch.append(allocator, @intCast(local));
+                for (groups.membersOf(group)) |local| if (!batches.done(@intCast(local))) try batch.append(allocator, @intCast(local));
                 if (batch.items.len != group.len) try batches.repeat(&batch, program, &retry);
             }
         }

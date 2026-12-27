@@ -24341,7 +24341,10 @@ in a `Boxy.ModuleSet` (`LoweredModules`) and each later one reads
 (`Input.shared_modules`): the modules by key, identity and link name, their
 source files, lowering ids and report owners, their hosted bindings, and the
 body metadata of each module a program has asked about. The set holds only
-what the checked modules alone decide. A program's types, workers, layouts and
+what the checked modules alone decide. A linked unit's function metadata is
+indexed once for the evaluation (`StoredFn.MetadataIndex`), and a program
+reads from it the types, capture nodes and function records its own values
+reach. A program's types, workers, layouts and
 the values its own roots complete are its own. Everything else a program looks
 up by module it reads from that module's published tables by id.
 
@@ -26911,8 +26914,9 @@ entry wrapper of its callable-eval root; a local alias's is its generalized
 dispatch scope. Checking records the forward explicitly: a local alias carries
 its final `alias_target`, and a callable-eval template carries its
 `forwarded_lookup` when the lookup reaches a directly callable procedure (an
-ordinary template, a hosted procedure, or another forwarding alias, to a fixed
-point). An alias of a function-valued constant is not a forward; calling it
+ordinary template, a hosted procedure, or another forwarding alias). A chain of
+aliases is decided from its end, and aliases that name each other in a cycle
+forward nowhere. An alias of a function-valued constant is not a forward; calling it
 calls the evaluated value. Root-request output and platform pairing omit
 evaluation only for this explicit forwarding proof, not for the lookup's
 procedure-reference shape: a computed callable alias still needs its value.
