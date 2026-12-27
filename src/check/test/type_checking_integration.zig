@@ -17091,6 +17091,7 @@ test "issue 14379 - a literal a decided comparison's is_eq passes on takes its d
             "[Foo(w)] == [Foo(w)] or [R({s})] == [R(w.get().{s}(w.get()))]",
             "[R({s})] == [R(w.get().{s}(w.get()))] or [Foo(w)] == [Foo(w)]",
             "[Foo(w)] == [Foo(w)] or [R([S([T({s})])])] == [R([S([T(w.get().{s}(w.get()))])])]",
+            "[Foo(v)] == [Foo(v)] or [R([S(w)])] == [R([S(w)])] or [R([S([T({s})])])] == [R([S([T(w.get().{s}(w.get()))])])]",
         }) |comparisons| {
             const declarations =
                 \\W(a) := [V(U64)].{
@@ -17103,7 +17104,7 @@ test "issue 14379 - a literal a decided comparison's is_eq passes on takes its d
                 \\    is_eq = |l, _| l.holds(5)
                 \\}
                 \\
-            ++ opening ++ "{\n    w = W.of({})\n    ";
+            ++ opening ++ "{\n    v = W.of({})\n    w = W.of({})\n    ";
             {
                 var test_env = try TestEnv.init("Test", declarations ++ std.fmt.comptimePrint(comparisons, .{ "Before", "order_relative_to" }) ++ "\n}");
                 defer test_env.deinit();
