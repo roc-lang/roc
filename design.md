@@ -8374,6 +8374,34 @@ makes the method's relation a template for each use to instantiate. A type varia
 enclosing function introduces is the one thing they take from around them: the
 type depends on it, and lists it.
 
+A local function is a binding group of one, and its boundary decides the same
+thing about the references to the function made in its body
+(`SharingBoundary.local`). In
+
+```roc
+outer = |_| {
+	show = |n, v| {
+		Local := [L].{
+			encoder_for = |encoding| |_local, state| Str.encoder_for(encoding)(show(0, 7), state)
+		}
+		if n == 0 Json.to_str({ v: v }) else Json.to_str(Local.L)
+	}
+	show(1, 3.U8)
+}
+```
+
+the `7` that the encoder passes is on `show`'s variable `v`, which the encoder's
+type does not reach. `show`'s boundary is the first to quantify it, and the
+only one that can answer for the encoder before `outer` uses it, so it gives the
+encoder's scheme the codec of `{ v: v }` and the conversion of the `7`, decided
+at each use of the encoder. The function stands where the group's definitions do:
+its scheme states every requirement a use of it must supply, and the other local
+functions in its body are judged as those of a definition's are. A reference
+that waits for nothing further out is finished at that boundary, and so is
+every local binding that held one (`InFlightLocal.leads_to`): a later use of
+them is an ordinary use. When the function also refers to something open around
+it, its references stay for that boundary to judge as well.
+
 A local binding with a type of its own is a step of the propagation between the
 definitions, because each use of it instantiates it separately. In
 
@@ -10301,20 +10329,13 @@ procedure's variables is the enclosing scheme's own
 
 A method can be reached from outside the function that declares its type, where
 no instance of the function exists to take a variable from: by a dispatch on a
-value of the type that left it, or by one that waits for a type only the
-function's callers know. So a method that shares a type variable with an
-enclosing top-level definition is not contextual for lacking it, and neither is
-any local function such a method refers to. The boundary of the definition's
-group decides what each of them needs of the variable, wherever the method is
+value of the type that left it, by one that waits for a type only the
+function's callers know, or by code the compiler derives. So a method that
+shares a type variable with an enclosing function is never contextual for
+lacking it, and neither is any local function such a method refers to. The
+boundary that quantifies the variable, a top-level group's or a local
+function's, decides what each of them needs of it, wherever the method is
 selected (Requirements Of A Recursive Group).
-
-A local function's boundary makes no such decision. When the variable is a local
-function's, the exception is for a method that code outside that function can
-reach, and every local function it refers to: a method whose type a top-level
-definition's type holds, or one that a dispatch outside the function selects.
-The variable is then one that no use of the method determines, as it is in a
-top-level function of a recursive group whose own type does not reach a variable
-the group shares.
 
 The captures canonicalization lists are not the proof of promotion: they omit
 local functions, globally resolvable patterns, declarations with no
