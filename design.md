@@ -27058,7 +27058,13 @@ method's alias names the lookup. A consumer that composes the alias's evidence
 closes that cycle itself, where the composition reaches the same alias at the
 same types: Monotype derives the repeated edge's evidence from its
 substitution (`BodyContext.repeatsAliasComposition`), and Boxy's dictionary
-captures itself (`Body.nodeDictionary`).
+captures itself (`Body.nodeDictionary`). Monotype instantiates the alias's
+quantified tag tails anew at each composition, so it compares the types as
+checking wrote them, any two undecided tails being alike
+(`InstGraph.equalAsWritten`). The repeated edge shares nothing with the
+composition it repeats, so its unions may still become other nominal types
+(Uncommitted Tag Tails). Pinned by
+`test/cli/printing_follows_use/RecursiveBoundMethods.roc`.
 
 The chain may leave the module that declares the method: `to_inspect =
 Other.render` forwards to another module's procedure, and that module's own

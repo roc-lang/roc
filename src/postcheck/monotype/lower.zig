@@ -32319,7 +32319,7 @@ const BodyContext = struct {
                 // share the union's cell with every equal union (design.md
                 // "Uncommitted Tag Tails").
                 .empty_tag_union => break :built try self.graph.newNode(if (try self.checkedTypeVariesByUse(task.checked_ty))
-                    .{ .unresolved = InstVariable.checkedVariable(null, .empty_tag_union) }
+                    .{ .unresolved = InstVariable.tagTail() }
                 else
                     .empty_tag_union),
                 .nominal => |nominal| {
@@ -61416,7 +61416,10 @@ const BodyContext = struct {
     };
 
     /// Whether the evidence being composed is that of a method bound to
-    /// `target_alias` at the types `subst`.
+    /// `target_alias` at the types `subst`. Each composition instantiates
+    /// its alias's quantified tag tails anew, so types that differ only in
+    /// those repeat too: the repeated edge derives its evidence from its own
+    /// substitution, whichever nominal types its unions become.
     fn repeatsAliasComposition(self: *BodyContext, target_alias: TargetAlias, subst: SpecSubstitution) Allocator.Error!bool {
         var next = self.draft.alias_compositions;
         while (next) |open| : (next = open.outer) {
@@ -61424,7 +61427,7 @@ const BodyContext = struct {
             for (open.subst, subst) |opened, repeated| {
                 const same = switch (opened) {
                     .node => |opened_node| switch (repeated) {
-                        .node => |repeated_node| try self.graph.sameType(opened_node, repeated_node),
+                        .node => |repeated_node| try self.graph.equalAsWritten(opened_node, repeated_node),
                         .checked_error => false,
                     },
                     .checked_error => repeated == .checked_error,

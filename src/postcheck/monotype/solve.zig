@@ -159,6 +159,15 @@ pub const InstVariable = struct {
     origin: InstVariableOrigin,
     numeric_default_phase: ?checked.NumericDefaultPhase = null,
     row_default: ?checked.RowDefault = null,
+    /// Whether the variable is one instance of a quantified tag tail, which
+    /// closes its row unless a use lifts the union it ends (design.md
+    /// "Uncommitted Tag Tails").
+    tag_tail: bool = false,
+
+    /// The variable an instance of a quantified tag tail is.
+    pub fn tagTail() InstVariable {
+        return .{ .origin = .checked_variable, .row_default = .empty_tag_union, .tag_tail = true };
+    }
 
     pub fn checkedVariable(
         numeric_default_phase: ?checked.NumericDefaultPhase,
@@ -4324,7 +4333,24 @@ pub const InstGraph = struct {
     /// down to unresolved cells, each of which denotes only its own class.
     /// Aliases are transparent, and nominal applications are the same when
     /// their declarations and arguments are. Nothing is related.
-    pub fn sameType(self: *InstGraph, raw_left: NodeId, raw_right: NodeId) Allocator.Error!bool {
+    pub fn sameType(self: *InstGraph, left: NodeId, right: NodeId) Allocator.Error!bool {
+        return try self.typesMatch(left, right, .by_cell);
+    }
+
+    /// Whether two live nodes are equal as checking wrote them: they denote
+    /// one type (`sameType`) but for undecided tag tails, of which any two
+    /// are alike, though uses may lift the unions they end into two nominal
+    /// types.
+    pub fn equalAsWritten(self: *InstGraph, left: NodeId, right: NodeId) Allocator.Error!bool {
+        return try self.typesMatch(left, right, .alike);
+    }
+
+    fn typesMatch(
+        self: *InstGraph,
+        raw_left: NodeId,
+        raw_right: NodeId,
+        comptime tag_tails: enum { by_cell, alike },
+    ) Allocator.Error!bool {
         const Pair = struct { left: NodeId, right: NodeId };
         var pending = std.ArrayList(Pair).empty;
         defer pending.deinit(self.allocator);
@@ -4341,7 +4367,11 @@ pub const InstGraph = struct {
             if (std.meta.activeTag(left) != std.meta.activeTag(right)) return false;
             switch (left) {
                 .redirect, .leaf => unreachable, // rootContent reads a class root and expands its leaf
-                .unresolved, .hole => return false,
+                .unresolved => |variable| switch (tag_tails) {
+                    .by_cell => return false,
+                    .alike => if (!variable.tag_tail or !right.unresolved.tag_tail) return false,
+                },
+                .hole => return false,
                 .primitive => |primitive| if (primitive != right.primitive) return false,
                 .erased => |digest| if (!std.mem.eql(u8, &digest.bytes, &right.erased.bytes)) return false,
                 .empty_tag_union, .empty_record, .zst => {},
@@ -7104,6 +7134,7 @@ pub const InstGraph = struct {
             .origin = mergeVariableOrigin(a.origin, b.origin),
             .numeric_default_phase = a.numeric_default_phase orelse b.numeric_default_phase,
             .row_default = a.row_default orelse b.row_default,
+            .tag_tail = a.tag_tail and b.tag_tail,
         };
     }
 
@@ -9881,6 +9912,7 @@ const OpenFunctionInterfaceShapeWriter = struct {
         try self.writeBytes(@tagName(variable.origin));
         try self.writeOptionalTagName(variable.numeric_default_phase);
         try self.writeOptionalTagName(variable.row_default);
+        try self.writeU8(@intFromBool(variable.tag_tail));
     }
 
     fn writeTypeDef(self: *OpenFunctionInterfaceShapeWriter, def: Type.TypeDef) Allocator.Error!void {
@@ -10072,6 +10104,33 @@ fn backingEql(left: ?InstBacking, right: ?InstBacking) bool {
             left_backing.authority == right_backing.authority;
     }
     return right == null;
+}
+
+test "undecided tag tails are alike as written and distinct as types" {
+    const gpa = std.testing.allocator;
+
+    var type_store = Type.Store.init(gpa);
+    defer type_store.deinit();
+    var name_store = names.NameStore.init(gpa);
+    defer name_store.deinit();
+    const graph = try InstGraph.create(gpa, &type_store, &name_store);
+    defer graph.destroy();
+
+    const tail = try graph.newNode(.{ .unresolved = InstVariable.tagTail() });
+    const other_tail = try graph.newNode(.{ .unresolved = InstVariable.tagTail() });
+    const open_row = try graph.newNode(.{ .unresolved = InstVariable.checkedVariable(null, .empty_tag_union) });
+    const other_open_row = try graph.newNode(.{ .unresolved = InstVariable.checkedVariable(null, .empty_tag_union) });
+    const tail_list = try graph.newNode(.{ .list = tail });
+    const other_tail_list = try graph.newNode(.{ .list = other_tail });
+
+    try std.testing.expect(!try graph.sameType(tail_list, other_tail_list));
+    try std.testing.expect(try graph.equalAsWritten(tail_list, other_tail_list));
+    try std.testing.expect(!try graph.equalAsWritten(open_row, other_open_row));
+    try std.testing.expect(!try graph.equalAsWritten(tail, open_row));
+
+    // A tail related to a variable the requester owns is that variable.
+    try graph.unify(other_tail, open_row);
+    try std.testing.expect(!try graph.equalAsWritten(tail_list, other_tail_list));
 }
 
 test "monotype solve declarations are referenced" {
