@@ -10651,17 +10651,17 @@ test "build output preparation reports a missing parent directory" {
 
     // https://github.com/roc-lang/roc/issues/12476: an absent parent must be
     // reported as an output-path failure before compilation or linking.
-    try testing.expectError(error.CliError, prepareBuildOutput(&ctx, output_path));
+    try testing.expectError(error.CliError, prepareBuildOutput(&ctx, output_path, .roc));
     try testing.expectEqual(@as(usize, 1), ctx.problems.items.len);
     const problem = ctx.problems.items[0].file_write_failed;
     try testing.expectEqualStrings(output_path, problem.path);
     try testing.expectEqual(error.FileNotFound, problem.err);
 
     try tmp.dir.createDir(testing.io, "missing", .default_dir);
-    try prepareBuildOutput(&ctx, output_path);
+    try prepareBuildOutput(&ctx, output_path, .roc);
 
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "missing/app", .data = "old output" });
-    try prepareBuildOutput(&ctx, output_path);
+    try prepareBuildOutput(&ctx, output_path, .roc);
     try tmp.dir.access(testing.io, "missing/app", .{});
     try testing.expectEqual(@as(usize, 1), ctx.problems.items.len);
 }
@@ -10685,7 +10685,7 @@ test "native output publication isolates concurrent writers and preserves comple
     try testing.expect(!std.mem.eql(u8, first.path, second.path));
     try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = first.path, .data = "first complete" });
     try first.publish();
-    try prepareBuildOutput(&ctx, destination);
+    try prepareBuildOutput(&ctx, destination, .roc);
     try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = second.path, .data = "second partial" });
     const before = try std.Io.Dir.cwd().readFileAlloc(testing.io, destination, arena.allocator(), .limited(128));
     try testing.expectEqualStrings("first complete", before);
