@@ -471,8 +471,10 @@ pub const Constants = struct {
     /// have no implementation, separately from its definitions.
     /// 226: a deferred import reference can ask whether an alias shadows an
     /// imported type, and records where that type's import is written.
-    /// 227: CommonIdents carries the builtin Hasher's qualified ident.
-    pub const CACHE_VERSION = 227;
+    /// 227: a read of a `var` from inside another function is a runtime error
+    /// with its own diagnostic, so no closure captures a `var`.
+    /// 228: CommonIdents carries the builtin Hasher's qualified ident.
+    pub const CACHE_VERSION = 228;
 };
 
 /// Configuration for the Roc cache system.
