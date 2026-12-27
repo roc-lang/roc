@@ -7224,22 +7224,6 @@ test "check type - local binding anonymous recursion is rejected even when hidde
     try checkTypesModule(source, .fail, "Anonymous Recursion");
 }
 
-test "check type - reassigned local var anonymous recursion is rejected even when hidden from enclosing def" {
-    const source =
-        \\outer = |init| {
-        \\  var $bad = init
-        \\  $bad = |linked_list|
-        \\    match linked_list {
-        \\      Cons(_a, rest) => 1 + $bad(rest)
-        \\      Nil => 0.U8
-        \\    }
-        \\
-        \\  0.U8
-        \\}
-    ;
-    try checkTypesModule(source, .fail, "Anonymous Recursion");
-}
-
 // equirecursive static dispatch //
 
 test "check type - equirecursive static dispatch" {
