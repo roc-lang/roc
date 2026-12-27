@@ -98,6 +98,7 @@ Held(a) := [H(a)].{
 Coin := [C].{
 	code : Coin -> U64
 	code = |_| 5
+	stop = |_| Stop.T
 }
 
 Word := [W].{
@@ -111,6 +112,14 @@ Relay := [R].{
 	first = |t, x| t.last(x)
 	coins = |t, n| if (n == 0) 0 else t.first(Coin.C) + t.coins(n - 1)
 	words = |t, n| if (n == 0) 0 else t.first(Word.W).count_utf8_bytes() + t.words(n - 1)
+}
+
+# `last` waits for what `made` returns, which only `inner` determines.
+Later := [Q].{
+	inner = |_| Coin.C
+	made = |t| t.inner()
+	last = |_, x| x.stop()
+	ping = |t, n| if (n == 0) 0 else t.last(t.made()).val() + t.ping(n - 1)
 }
 
 Literal := [I].{
@@ -140,6 +149,7 @@ main! = |args| {
 	held = Held.H(Holder.I(A.A))
 	echo!("generated equality ${Str.inspect({ held, n } == { held, n })}\n")
 	echo!("relayed ${Relay.R.coins(n).to_str()} ${Relay.R.words(n).to_str()}\n")
+	echo!("later ${Later.Q.ping(n).to_str()}\n")
 	echo!("literal ${Literal.I.other(n).to_str()}\n")
 	echo!("own literal ${Literal.I.own(n).to_str()}\n")
 	echo!("literal order ${Literal.I.order(n).to_str()}\n")

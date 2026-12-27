@@ -560,14 +560,14 @@ pub const InterfaceConstraints = struct {
     /// Capture the constraints a relation produced over `roots`, including
     /// the finished-type witness of each open class.
     pub fn capture(graph: *InstGraph, allocator: Allocator, roots: []const NodeId) Allocator.Error!InterfaceConstraints {
-        return try captureRoots(graph, allocator, roots, &.{}, &.{}, .record, null);
+        return try captureRoots(graph, allocator, roots, &.{}, .interfaceParameter(), &.{}, .record, null);
     }
 
     /// Capture a request's input interface. An open class's finished-type
     /// witness says how the requester's graph reached the class, not what
     /// the request constrains, so the input omits it.
     pub fn captureRequest(graph: *InstGraph, allocator: Allocator, roots: []const NodeId) Allocator.Error!InterfaceConstraints {
-        return try captureRoots(graph, allocator, roots, &.{}, &.{}, .omit, null);
+        return try captureRoots(graph, allocator, roots, &.{}, .interfaceParameter(), &.{}, .omit, null);
     }
 
     /// Capture a request's input interface, as `captureRequest` does, and the
@@ -578,7 +578,7 @@ pub const InterfaceConstraints = struct {
         roots: []const NodeId,
     ) Allocator.Error!struct { input: InterfaceConstraints, cells: RequestCells } {
         var cells: RequestCells.Builder = .{};
-        const input = try captureRoots(graph, allocator, roots, &.{}, &.{}, .omit, &cells);
+        const input = try captureRoots(graph, allocator, roots, &.{}, .interfaceParameter(), &.{}, .omit, &cells);
         return .{ .input = input, .cells = .{ .nodes = cells.nodes.items, .kinds = cells.kinds.items } };
     }
 
@@ -624,7 +624,7 @@ pub const InterfaceConstraints = struct {
     };
 
     /// Capture a request's input interface, as `captureRequest` does, with
-    /// each representation-neutral class in `holes` recorded as an
+    /// each representation-neutral class in `holes` recorded as `hole`, an
     /// unconstrained variable. `hole_classes[i]` receives the class a hole
     /// stood for, or null when `holes[i]` carries representation authority
     /// and was captured as itself. Structure reaching a hole stays open
@@ -634,9 +634,10 @@ pub const InterfaceConstraints = struct {
         allocator: Allocator,
         roots: []const NodeId,
         holes: []const NodeId,
+        hole: InstVariable,
         hole_classes: []MaybeNodeId,
     ) Allocator.Error!InterfaceConstraints {
-        return try captureRoots(graph, allocator, roots, holes, hole_classes, .omit, null);
+        return try captureRoots(graph, allocator, roots, holes, hole, hole_classes, .omit, null);
     }
 
     /// Whether a capture records each open class's finished-type witness.
@@ -647,6 +648,7 @@ pub const InterfaceConstraints = struct {
         allocator: Allocator,
         roots: []const NodeId,
         holes: []const NodeId,
+        hole: InstVariable,
         hole_classes: []MaybeNodeId,
         finished_witnesses: FinishedWitnesses,
         cells: ?*RequestCells.Builder,
@@ -654,7 +656,7 @@ pub const InterfaceConstraints = struct {
         std.debug.assert(holes.len == hole_classes.len);
         @memset(hole_classes, .none);
         const hole_roots = try allocator.alloc(NodeId, holes.len);
-        for (holes, hole_roots) |hole, *root| root.* = graph.find(hole);
+        for (holes, hole_roots) |node, *root| root.* = graph.find(node);
         // Every captured class asks whether it is a hole, so a request with
         // many holes indexes them; the first position of a class answers.
         const hole_positions = &graph.capture_scratch.hole_positions;
@@ -682,6 +684,7 @@ pub const InterfaceConstraints = struct {
             .allocator = allocator,
             .scratch = scratch,
             .holes = hole_roots,
+            .hole = hole,
             .hole_positions = hole_positions,
             .hole_classes = hole_classes,
             .finished_witnesses = finished_witnesses,
@@ -1102,6 +1105,8 @@ pub const InterfaceConstraints = struct {
         open_nodes: std.ArrayList(OpenNode) = .empty,
         kinds: std.ArrayList(Kind) = .empty,
         holes: []const NodeId = &.{},
+        /// The variable a hole is recorded as.
+        hole: InstVariable = .interfaceParameter(),
         /// `holes` indexed by class when there are more than
         /// `hole_scan_limit` of them.
         hole_positions: ?*const collections.DenseMapUnmanaged(NodeId, u32) = null,
@@ -1233,12 +1238,12 @@ pub const InterfaceConstraints = struct {
             if (entry.found_existing) return null;
             entry.value_ptr.* = id;
             try self.nodes.append(self.graph.allocator, undefined);
-            if (self.holeIndex(root)) |hole| {
+            if (self.holeIndex(root)) |hole_index| {
                 if ((try self.graph.content(root)) != .unresolved and try self.holeIsRepresentationNeutral(raw)) {
-                    self.hole_classes[hole] = .of(root);
+                    self.hole_classes[hole_index] = .of(root);
                     const open_index: u32 = @intCast(self.open_nodes.items.len);
                     self.nodes.items[@backingInt(id)] = .{ .open = open_index };
-                    try self.open_nodes.append(self.graph.allocator, .{ .content = .{ .unresolved = InstVariable.interfaceParameter() } });
+                    try self.open_nodes.append(self.graph.allocator, .{ .content = .{ .unresolved = self.hole } });
                     return null;
                 }
             }
@@ -13276,9 +13281,9 @@ test "interface constraints capture representation-neutral holes as variables" {
     const str_list = try graph.newNode(.{ .list = str_node });
 
     var u8_classes: [1]MaybeNodeId = undefined;
-    const u8_constraints = try InterfaceConstraints.captureRequestWithHoles(graph, graph.arena(), &.{ u8_list, u8_node }, &.{u8_node}, &u8_classes);
+    const u8_constraints = try InterfaceConstraints.captureRequestWithHoles(graph, graph.arena(), &.{ u8_list, u8_node }, &.{u8_node}, .interfaceParameter(), &u8_classes);
     var str_classes: [1]MaybeNodeId = undefined;
-    const str_constraints = try InterfaceConstraints.captureRequestWithHoles(graph, graph.arena(), &.{ str_list, str_node }, &.{str_node}, &str_classes);
+    const str_constraints = try InterfaceConstraints.captureRequestWithHoles(graph, graph.arena(), &.{ str_list, str_node }, &.{str_node}, .interfaceParameter(), &str_classes);
     try std.testing.expect(u8_classes[0] != .none);
     try std.testing.expect(str_classes[0] != .none);
     // Requests that differ only in a hole's settled instantiation share one identity.
@@ -13297,7 +13302,7 @@ test "interface constraints capture representation-neutral holes as variables" {
     graph.private_backing_roots.items[@backingInt(private_node)] = true;
     const private_list = try graph.newNode(.{ .list = private_node });
     var private_classes: [1]MaybeNodeId = undefined;
-    const private_constraints = try InterfaceConstraints.captureRequestWithHoles(graph, graph.arena(), &.{ private_list, private_node }, &.{private_node}, &private_classes);
+    const private_constraints = try InterfaceConstraints.captureRequestWithHoles(graph, graph.arena(), &.{ private_list, private_node }, &.{private_node}, .interfaceParameter(), &private_classes);
     try std.testing.expect(private_classes[0] == .none);
     try std.testing.expect(!try (try private_constraints.identity(graph)).eql(try u8_constraints.identity(graph), &types, &name_store));
 }

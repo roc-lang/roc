@@ -28180,8 +28180,11 @@ open, its own requirements therefore determine the same way
 (`TargetRequirementRelation`). They relate only once every selected signature
 has, and only where a requirement whose receiver is known, or can become
 known, names a variable of a position still open (`requirementsMayDetermine`):
-signatures decide most substitutions, and those consult no requirement. That
-relation is over instances, each a target
+signatures decide most substitutions, and those consult no requirement. Where
+every such receiver is itself an open argument or result, as for
+`last = |_, x| x.stop()` called with what another method returns, the target
+waits, and relates once another relation has determined the receiver
+(`OpenTargetRelations`). That relation is over instances, each a target
 and the callable a requirement reached it at, solved once however many
 requirements reach it; an instance that determines more relates its readers
 again, and a recursion among methods is an instance that reads itself. A

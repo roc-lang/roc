@@ -5844,6 +5844,8 @@ const RequirementVariables = struct {
     const Position = struct {
         /// The variable the position is, when it is one.
         variable: collections.OptionalU32,
+        /// Whether that variable is a requirement's receiver.
+        receiver: bool,
         names: []const u32,
     };
 
@@ -10116,6 +10118,7 @@ const Builder = struct {
             const ty = if (index < function.args.len) function.args[index] else function.ret;
             position.* = .{
                 .variable = .of(index_of.get(ty)),
+                .receiver = false,
                 .names = try self.variablesNamedBy(view, &index_of, &.{ty}),
             };
         }
@@ -10142,11 +10145,15 @@ const Builder = struct {
         const values = try valuePositionMask(self.allocator, self, view, callable_ty, schema.scheme_vars, null);
         defer self.allocator.free(values);
         const opaque_positions = try arena.alloc(bool, positions.len);
-        for (positions, opaque_positions) |position, *is_opaque| {
-            const variable = position.variable.get();
-            is_opaque.* = variable != null and values[variable.?] and for (requirements.items) |requirement| {
-                if (requirement.receiver == variable.?) break false;
-            } else true;
+        for (positions, opaque_positions) |*position, *is_opaque| {
+            const variable = position.variable.get() orelse {
+                is_opaque.* = false;
+                continue;
+            };
+            position.receiver = for (requirements.items) |requirement| {
+                if (requirement.receiver == variable) break true;
+            } else false;
+            is_opaque.* = values[variable] and !position.receiver;
         }
         const variables: RequirementVariables = .{ .positions = positions, .requirements = requirements.items, .opaque_positions = opaque_positions };
         try self.requirement_variables.put(key, variables);
@@ -34229,7 +34236,7 @@ const BodyContext = struct {
         };
         const holes = try self.parametricRequestHoles(input_arena.allocator(), template_ref, callee_view, &template, edge.subst);
         const hole_classes = try input_arena.allocator().alloc(solve.MaybeNodeId, holes.nodes.len);
-        const input = try InterfaceConstraints.captureRequestWithHoles(self.graph, input_arena.allocator(), request_roots, holes.nodes, hole_classes);
+        const input = try InterfaceConstraints.captureRequestWithHoles(self.graph, input_arena.allocator(), request_roots, holes.nodes, .interfaceParameter(), hole_classes);
         for (hole_classes) |hole_class| if (hole_class != .none) {
             self.builder.count("interface_parametric_requests");
             break;
@@ -60732,7 +60739,10 @@ const BodyContext = struct {
                     .from_callable, .from_scheme, .unreachable_value, .checked_error => {},
                 }
             }
-            if (progress) continue;
+            if (progress) {
+                open.determinations += 1;
+                continue;
+            }
             if (open.entries.items.len != 0 and try open.relateRequirements(self, &scheme_ctx.?)) continue;
             if (try self.defaultOwnLiteral(schema, subst, derived)) continue;
             break;
@@ -61046,10 +61056,11 @@ const BodyContext = struct {
     /// The selected targets of one requirement vector whose signatures leave
     /// open something their own requirements may determine. A signature relates
     /// once, and requirements only after every signature has: most vectors
-    /// have nothing left open by then.
+    /// have nothing left open by then. A target whose requirements wait for
+    /// their receivers relates once another relation has determined one.
     const OpenTargetRelations = struct {
         entries: std.ArrayList(Entry) = .empty,
-        /// How many relations determined something.
+        /// How many times relations have determined something.
         determinations: u32 = 0,
 
         const Entry = struct {
@@ -61058,6 +61069,9 @@ const BodyContext = struct {
             /// `determinations` when this target last related, or null before
             /// its requirements have.
             related_at: ?u32 = null,
+            /// How many open receivers its requirements wait for, or null when
+            /// one of them has a known receiver.
+            awaited: ?u32,
         };
 
         fn deinit(self: *OpenTargetRelations, allocator: Allocator) void {
@@ -61073,8 +61087,12 @@ const BodyContext = struct {
             scheme_ctx: *BodyContext,
             param: static_dispatch.EvidenceParamRecord,
         ) Allocator.Error!void {
-            if (try body.relateTargetToConstraint(target, scheme_ctx, param) == .determined) return;
-            try self.entries.append(body.allocator, .{ .target = target.*, .callable_ty = param.callable_ty });
+            const awaited: ?u32 = switch (try body.relateTargetToConstraint(target, scheme_ctx, param)) {
+                .nothing => return,
+                .awaits_receiver => try body.openReceivers(target, try scheme_ctx.instNode(param.callable_ty)),
+                .open => null,
+            };
+            try self.entries.append(body.allocator, .{ .target = target.*, .callable_ty = param.callable_ty, .awaited = awaited });
         }
 
         /// Relate each open target's requirements once. Returns whether that
@@ -61084,10 +61102,18 @@ const BodyContext = struct {
             var kept: usize = 0;
             for (self.entries.items) |entry| {
                 var next = entry;
-                if (entry.related_at != self.determinations) {
-                    const result = try body.relateTargetRequirements(&entry.target, try scheme_ctx.instNode(entry.callable_ty));
+                if (entry.related_at != self.determinations) related: {
+                    const callable = try scheme_ctx.instNode(entry.callable_ty);
+                    if (entry.awaited) |awaited| {
+                        if (try body.openReceivers(&entry.target, callable) == awaited) break :related;
+                    }
+                    const result = try body.relateTargetRequirements(&entry.target, callable);
                     if (result.determined_more) self.determinations += 1;
-                    if (!result.open) continue;
+                    next.awaited = switch (result.left) {
+                        .nothing => continue,
+                        .awaits_receiver => try body.openReceivers(&entry.target, callable),
+                        .open => null,
+                    };
                     next.related_at = self.determinations;
                 }
                 self.entries.items[kept] = next;
@@ -61109,7 +61135,7 @@ const BodyContext = struct {
         target: *const SpecEvidenceTarget,
         scheme_ctx: *BodyContext,
         param: static_dispatch.EvidenceParamRecord,
-    ) Allocator.Error!TargetRelationResult {
+    ) Allocator.Error!RequirementReach {
         const constraint_node = try scheme_ctx.instNode(param.callable_ty);
         const root_view = if (target.instantiation) |instantiation| instantiation.view else target.view;
         const root_fn_ty = if (target.instantiation) |instantiation| instantiation.callable_ty else target.target.callable_ty;
@@ -61172,7 +61198,7 @@ const BodyContext = struct {
                     break :blk constraints;
                 },
             };
-            return if (has_requirements and try self.requirementsMayDetermine(targetLookup(target), determined)) .open else .determined;
+            return if (has_requirements) try self.requirementsMayDetermine(targetLookup(target), determined) else .nothing;
         }
         // Relate an independent copy, so unrelated caller state cannot enter
         // the retained result. Open variables remain fresh on each replay.
@@ -61201,12 +61227,19 @@ const BodyContext = struct {
             .summary = summary,
         });
         try self.graph.unify(detached, constraint_node);
-        return if (has_requirements and try self.requirementsMayDetermine(targetLookup(target), constraints)) .open else .determined;
+        return if (has_requirements) try self.requirementsMayDetermine(targetLookup(target), constraints) else .nothing;
     }
 
-    /// Whether a target's requirements may determine something its signature
-    /// left open in the constraint it satisfies.
-    const TargetRelationResult = enum { determined, open };
+    /// What a target's requirements may determine of what its callable leaves
+    /// open.
+    const RequirementReach = enum {
+        nothing,
+        /// Nothing until something else determines the receiver of one, which
+        /// the callable names and leaves open.
+        awaits_receiver,
+        /// Something a requirement whose receiver is known names.
+        open,
+    };
 
     fn targetLookup(target: *const SpecEvidenceTarget) MethodLookup {
         return .{ .view = target.view, .target = target.target, .local_proc_context = target.local_proc_context };
@@ -61216,11 +61249,11 @@ const BodyContext = struct {
     /// `interface`, its callable, leaves open: a requirement whose receiver is
     /// known or a literal's default, or which another such requirement may
     /// determine, names a variable of an open position.
-    fn requirementsMayDetermine(self: *BodyContext, lookup: MethodLookup, interface: InterfaceConstraints) Allocator.Error!bool {
-        if (interface.open_nodes.len == 0) return false;
+    fn requirementsMayDetermine(self: *BodyContext, lookup: MethodLookup, interface: InterfaceConstraints) Allocator.Error!RequirementReach {
+        if (interface.open_nodes.len == 0) return .nothing;
         const schema = self.methodTargetSchema(lookup);
-        if (schema.params.len == 0) return false;
-        const callable = interface.openNode(interface.roots[0]) orelse return false;
+        if (schema.params.len == 0) return .nothing;
+        const callable = interface.openNode(interface.roots[0]) orelse return .nothing;
         const function = switch (callable.content) {
             .func => |function| function,
             .redirect, .leaf, .unresolved, .primitive, .list, .box, .tuple, .tag_union, .record, .empty_tag_union, .empty_record, .named, .erased, .zst, .hole => Common.invariant("a method's callable was not a function"),
@@ -61233,11 +61266,13 @@ const BodyContext = struct {
         defer self.graph.releaseArena(scratch);
         const known = try scratch.allocator().alloc(Known, schema.scheme_vars.len);
         @memset(known, .{});
+        var awaits_receiver = false;
         for (variables.positions, 0..) |position, index| {
             const node = interface.openNode(if (index < function.args.len) function.args[index] else function.ret);
             // Nothing determines a variable the interface leaves without a
             // head but a requirement.
             const headless = position.variable != .none and node != null and node.?.content == .unresolved;
+            if (headless and position.receiver) awaits_receiver = true;
             for (position.names) |variable| {
                 if (node != null) known[variable].open = true;
                 if (!headless) known[variable].known = true;
@@ -61253,17 +61288,33 @@ const BodyContext = struct {
                 is_related.* = true;
                 progress = true;
                 for (requirement.names) |variable| {
-                    if (known[variable].open) return true;
+                    if (known[variable].open) return .open;
                     known[variable].known = true;
                 }
             }
         }
-        return false;
+        return if (awaits_receiver) .awaits_receiver else .nothing;
+    }
+
+    /// How many positions of `callable`, a callable `target`'s signature is
+    /// related to, are open receivers of the target's requirements.
+    fn openReceivers(self: *BodyContext, target: *const SpecEvidenceTarget, callable: NodeId) Allocator.Error!u32 {
+        const lookup = targetLookup(target);
+        const variables = try self.builder.requirementVariables(self.methodTargetSchema(lookup), lookup.target.callable_ty);
+        const function = try self.graph.functionNodes(callable);
+        var count: u32 = 0;
+        for (variables.positions, 0..) |position, index| {
+            if (!position.receiver) continue;
+            const node = if (index < function.args.len) function.args[index] else function.ret;
+            if (try self.graph.content(node) == .unresolved) count += 1;
+        }
+        return count;
     }
 
     /// Relate what `target` determines through its own requirements to
     /// `constraint_node`, a constraint its signature is already related to.
-    fn relateTargetRequirements(self: *BodyContext, target: *const SpecEvidenceTarget, constraint_node: NodeId) Allocator.Error!struct { determined_more: bool, open: bool } {
+    /// Returns whether that determined anything, and what they may still.
+    fn relateTargetRequirements(self: *BodyContext, target: *const SpecEvidenceTarget, constraint_node: NodeId) Allocator.Error!struct { determined_more: bool, left: RequirementReach } {
         const lookup = targetLookup(target);
         var scratch = self.graph.acquireArena();
         defer self.graph.releaseArena(scratch);
@@ -61278,16 +61329,22 @@ const BodyContext = struct {
                 if (is_opaque) try holes.append(arena, if (index < function.args.len) function.args[index] else function.ret);
             }
             const hole_classes = try arena.alloc(solve.MaybeNodeId, holes.items.len);
-            const input = try InterfaceConstraints.captureRequestWithHoles(self.graph, arena, &.{constraint_node}, holes.items, hole_classes);
+            // The signature has a checked variable there, so a relation that
+            // determines nothing leaves the request as it is.
+            const input = try InterfaceConstraints.captureRequestWithHoles(self.graph, arena, &.{constraint_node}, holes.items, .checkedVariable(null, null), hole_classes);
             const request = try input.identityInto(self.graph, arena);
             if (try self.findRequirementRelation(lookup, request)) |found| switch (found.summary) {
-                .unchanged => return .{ .determined_more = false, .open = true },
+                .unchanged => return .{ .determined_more = false, .left = .open },
                 .constraints => |constraints| break (try self.instantiateFoundConstraints(found.domain, constraints))[0],
             };
             // Another requirement's target can have determined what this one
             // left open.
             const actual = try InterfaceConstraints.captureRequest(self.graph, arena, &.{constraint_node});
-            if (!try self.requirementsMayDetermine(lookup, actual)) return .{ .determined_more = false, .open = false };
+            const reach = try self.requirementsMayDetermine(lookup, actual);
+            switch (reach) {
+                .nothing, .awaits_receiver => return .{ .determined_more = false, .left = reach },
+                .open => {},
+            }
             // Relate an independent copy, so unrelated caller state cannot
             // enter the retained result.
             const detached = (try input.instantiate(self.graph))[0];
@@ -61300,14 +61357,14 @@ const BodyContext = struct {
             const constraints = try InterfaceConstraints.capture(self.graph, arena, &.{detached});
             const unchanged = try constraints.identityEql(self.graph, request);
             try self.insertRequirementRelation(lookup, request, waits, if (unchanged) .unchanged else .{ .constraints = constraints });
-            if (unchanged) return .{ .determined_more = false, .open = true };
+            if (unchanged) return .{ .determined_more = false, .left = .open };
             break detached;
         };
         const actual = try InterfaceConstraints.captureRequest(self.graph, arena, &.{constraint_node});
         const known = try actual.identityInto(self.graph, arena);
         try self.graph.unify(produced, constraint_node);
         const related = try InterfaceConstraints.captureRequest(self.graph, arena, &.{constraint_node});
-        return .{ .determined_more = !try related.identityEql(self.graph, known), .open = related.open_nodes.len != 0 };
+        return .{ .determined_more = !try related.identityEql(self.graph, known), .left = if (related.open_nodes.len != 0) .open else .nothing };
     }
 
     /// Where the relation of `lookup`'s target and requirements to a callable
@@ -61656,7 +61713,12 @@ const BodyContext = struct {
             const instance = &self.instances.items[id];
             instance.determined = determined;
             instance.determined_identity = try determined.identityInto(body.graph, arena);
-            if (try body.requirementsMayDetermine(lookup, determined)) try self.enqueue(id);
+            switch (try body.requirementsMayDetermine(lookup, determined)) {
+                .open => try self.enqueue(id),
+                // Its callable is the reader's, which reaches another instance
+                // once it determines the receiver.
+                .nothing, .awaits_receiver => {},
+            }
             return id;
         }
 
