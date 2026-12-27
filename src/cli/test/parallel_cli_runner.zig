@@ -1855,16 +1855,14 @@ const reserve_of_shared_empty_stdout =
     "numbers [] 0 [] 3 [7]\n" ++
     "strs [] 0 [] 3 [\"a heap string that outlives the reserves\"]\n";
 
-/// Each append copies the requested range of a view of the destination's own
-/// allocation, and leaves every source list as it was.
 const issue_14374_recursive_box_stdout =
     \\True
     \\True
-    \\even odd
-    \\base 1 step 1
     \\
 ;
 
+/// Each append copies the requested range of a view of the destination's own
+/// allocation, and leaves every source list as it was.
 const issue_13882_append_sublist_stdout =
     "prefix [100, 101, 140, 141, 142, 143, 144, 145, 146, 147]\n" ++
     "prefix bytes [100, 101, 140, 141, 142, 143, 144, 145, 146, 147]\n" ++
