@@ -276,8 +276,7 @@ test "a contained type that keeps a method from being derived names variables as
     try expectReportShows(keep, title,
         \\which does not have a method named `is_eq`:
         \\
-        \\    Box(c)
-        \\      where [c.from_numeral : Numeral -> Try(c, [InvalidNumeral(Str)])]
+        \\    Box(c) where [c.from_numeral : Numeral -> Try(c, [InvalidNumeral(Str)])]
     );
 }
 
@@ -319,15 +318,21 @@ test "a contained type in a declaration's backing is shown with the receiver's a
         \\f : Outer(U8), Outer(U8) -> Bool
         \\f = |x, y| x == y
     , equality, "which does not have a method named `is_eq`:\n\n    Box(List(U8))");
-    // The declaration refers to itself with other arguments.
+    // The declaration refers to itself before it reaches the box.
     try expectReportShows(
-        \\Nest(a) := [End(Box(a)), More(Nest(List(a)))].{
+        \\Nest(a) := [Deeper(Nest(a)), End(Box(a))].{
         \\    is_eq : _
         \\}
         \\
         \\f : Nest(U8), Nest(U8) -> Bool
         \\f = |x, y| x == y
     , equality, "which does not have a method named `is_eq`:\n\n    Box(U8)");
+}
+
+test "the contained type's explanation is its own paragraph after the parts and their hint" {
+    try expectReportShows(
+        \\x = |w| { a: |y| y, b: Box.box(3) } == w
+    , "Type Does Not Support Equality", " methods.\n\nThis type gets its `is_eq` method");
 }
 
 test "a row variable's note names it as the types above it do" {

@@ -3972,22 +3972,24 @@ pub const ReportBuilder = struct {
 
         // Get the content and explain which parts don't support equality
         const content = self.snapshots.?.getContentUnwrapAlias(data.dispatcher_snapshot);
+        var explained_parts = false;
         if (content == .structure) {
             switch (content.structure) {
                 .record => |record| {
-                    try self.explainRecordEqualityFailure(&report, record, &names);
+                    explained_parts = try self.explainRecordEqualityFailure(&report, record, &names);
                 },
                 .tuple => |tuple| {
-                    try self.explainTupleEqualityFailure(&report, tuple, &names);
+                    explained_parts = try self.explainTupleEqualityFailure(&report, tuple, &names);
                 },
                 .tag_union => |tag_union| {
-                    try self.explainTagUnionEqualityFailure(&report, tag_union, &names);
+                    explained_parts = try self.explainTagUnionEqualityFailure(&report, tag_union, &names);
                 },
                 .fn_pure, .fn_effectful, .fn_unbound => {
                     try D.renderSlice(&.{
                         D.bytes("Functions cannot be compared for equality."),
                     }, self, &report);
                     try report.document.addLineBreak();
+                    explained_parts = true;
                 },
                 .box,
                 .empty_record,
@@ -3998,6 +4000,7 @@ pub const ReportBuilder = struct {
         }
 
         if (data.derive_blocker) |blocker| {
+            if (explained_parts) try report.document.addLineBreak();
             _ = try self.addDeriveBlockerExplanation(&report, data.dispatcher_snapshot, self.can_ir.idents.is_eq, blocker, .shown);
         }
 
@@ -5258,7 +5261,7 @@ pub const ReportBuilder = struct {
     }
 
     /// Explain which positions of a structural type don't support equality.
-    /// Nothing is added when every position does. Otherwise `intro` names
+    /// Returns false, adding nothing, when every position does. Otherwise `intro` names
     /// the type and its positions, each failing position is explained by
     /// `positions.explain`, and the hint says the type has `is_eq` only when
     /// all of its `hint_positions` do.
@@ -5269,7 +5272,7 @@ pub const ReportBuilder = struct {
         intro: []const u8,
         hint_subject: []const u8,
         hint_positions: []const u8,
-    ) Allocator.Error!void {
+    ) Allocator.Error!bool {
         var has_problem = false;
         for (0..positions.len) |index| {
             if (!positions.supportsEquality(self, index)) {
@@ -5277,7 +5280,7 @@ pub const ReportBuilder = struct {
                 break;
             }
         }
-        if (!has_problem) return;
+        if (!has_problem) return false;
 
         try report.document.addReflowingText(intro);
         try report.document.addAnnotated(Ident.IS_EQ_METHOD_NAME, .emphasized);
@@ -5295,6 +5298,7 @@ pub const ReportBuilder = struct {
         try report.document.addAnnotated(Ident.IS_EQ_METHOD_NAME, .emphasized);
         try report.document.addReflowingText(" methods.");
         try report.document.addLineBreak();
+        return true;
     }
 
     /// Explain which record fields don't support equality
@@ -5303,7 +5307,7 @@ pub const ReportBuilder = struct {
         report: *Report,
         record: snapshot.SnapshotRecord,
         type_names: *const snapshot.Store.VariableNames,
-    ) Allocator.Error!void {
+    ) Allocator.Error!bool {
         const Fields = struct {
             type_names: *const snapshot.Store.VariableNames,
             names: []const Ident.Idx,
@@ -5330,7 +5334,7 @@ pub const ReportBuilder = struct {
             }
         };
         const fields = self.snapshots.?.sliceRecordFields(record.fields);
-        try self.explainEqualityFailure(
+        return self.explainEqualityFailure(
             report,
             Fields{ .type_names = type_names, .names = fields.items(.name), .contents = fields.items(.content), .len = fields.len },
             "This record does not support equality because these fields have types that don't support ",
@@ -5345,7 +5349,7 @@ pub const ReportBuilder = struct {
         report: *Report,
         tuple: snapshot.SnapshotTuple,
         type_names: *const snapshot.Store.VariableNames,
-    ) Allocator.Error!void {
+    ) Allocator.Error!bool {
         const Elems = struct {
             type_names: *const snapshot.Store.VariableNames,
             contents: []const snapshot.SnapshotContentIdx,
@@ -5369,7 +5373,7 @@ pub const ReportBuilder = struct {
             }
         };
         const elems = self.snapshots.?.sliceVars(tuple.elems);
-        try self.explainEqualityFailure(
+        return self.explainEqualityFailure(
             report,
             Elems{ .type_names = type_names, .contents = elems, .len = elems.len },
             "This tuple does not support equality because these elements have types that don't support ",
@@ -5384,7 +5388,7 @@ pub const ReportBuilder = struct {
         report: *Report,
         tag_union: snapshot.SnapshotTagUnion,
         type_names: *const snapshot.Store.VariableNames,
-    ) Allocator.Error!void {
+    ) Allocator.Error!bool {
         const Tags = struct {
             type_names: *const snapshot.Store.VariableNames,
             names: []const Ident.Idx,
@@ -5428,7 +5432,7 @@ pub const ReportBuilder = struct {
             }
         };
         const tags = self.snapshots.?.sliceTags(tag_union.tags);
-        try self.explainEqualityFailure(
+        return self.explainEqualityFailure(
             report,
             Tags{ .type_names = type_names, .names = tags.items(.name), .args = tags.items(.args), .len = tags.len },
             "This tag union does not support equality because these tags have payload types that don't support ",
