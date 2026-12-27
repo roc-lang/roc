@@ -6,7 +6,9 @@ const str = @import("str.zig");
 const float_bits = @import("float_bits.zig");
 const mem = std.mem;
 
-const primes = [_]u64{
+/// Wyhash's mixing constants. The dev backend's inline Hasher emission
+/// mixes with the same values.
+pub const primes = [_]u64{
     0xa0761d6478bd642f,
     0xe7037ed1a0b428db,
     0x8ebc6af09c88c6e3,

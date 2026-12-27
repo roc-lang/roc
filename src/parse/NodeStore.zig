@@ -2029,6 +2029,12 @@ pub fn typeAnnoRegion(store: *const NodeStore, ty_anno_idx: AST.TypeAnno.Idx) AS
     return node.region;
 }
 
+/// Whether nodes tagged `tag` are well-formed type annotations.
+pub fn isTypeAnnoTag(tag: Node.Tag) bool {
+    const type_tag = narrowNodeTag(TypeAnnoNodeTag, tag) orelse return false;
+    return type_tag != .malformed;
+}
+
 /// Returns whether a stored type annotation is malformed without reconstructing the full AST union.
 pub fn typeAnnoIsMalformed(store: *const NodeStore, ty_anno_idx: AST.TypeAnno.Idx) bool {
     const node = store.nodes.get(@fromBackingInt(@intCast(@backingInt(ty_anno_idx))));

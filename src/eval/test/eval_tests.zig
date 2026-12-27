@@ -1623,7 +1623,8 @@ const core_tests = [_]TestCase{
         \\        var $outer = [List.repeat(0.U64, len)]
         \\        var $i = 0.U64
         \\        while $i < count {
-        \\            $outer = $outer.update(0, |inner| inner.set(0, $i) ?? inner)?
+        \\            i = $i
+        \\            $outer = $outer.update(0, |inner| inner.set(0, i) ?? inner)?
         \\            $i = $i + 1
         \\        }
         \\        inner = $outer.get(0)?
