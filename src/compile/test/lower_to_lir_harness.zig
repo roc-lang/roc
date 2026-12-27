@@ -357,17 +357,9 @@ pub fn runLoweredInspection(app_body: []const u8, opts: LirLoweringOptions, insp
 const AppRunError = std.mem.Allocator.Error || eval.LirInterpreter.Error ||
     eval.RuntimeHostEnv.LeakError || error{ TestUnexpectedResult, TestExpectedEqual };
 
-/// What an app may leave allocated when it exits.
-const Leaks = enum {
-    none,
-    /// A recursive value holds the slot it is read from (design.md
-    /// `recursive_value`), and reference counting frees no such cycle.
-    recursive_value,
-};
-
 /// Run the app's `main!` in the LIR interpreter, expecting it to exit zero and
-/// to leave allocated no more than `leaks` allows.
-fn runApp(lowered: *const lir.CheckedPipeline.LoweredProgram, leaks: Leaks) AppRunError!void {
+/// to leave nothing allocated.
+fn runApp(lowered: *const lir.CheckedPipeline.LoweredProgram) AppRunError!void {
     var host = eval.RuntimeHostEnv.init(std.testing.allocator);
     defer host.deinit();
     const program = &lowered.lir_result;
@@ -402,21 +394,14 @@ fn runApp(lowered: *const lir.CheckedPipeline.LoweredProgram, leaks: Leaks) AppR
         .ret_ptr = @ptrCast(&exit_code),
     });
     try std.testing.expectEqual(@as(i8, 0), exit_code);
-    switch (leaks) {
-        .none => try host.checkForLeaks(),
-        .recursive_value => {},
-    }
+    try host.checkForLeaks();
 }
 
-fn expectAppRuns(comptime leaks: Leaks) LoweredInspectFn {
-    return struct {
-        fn run(lowered: *const lir.CheckedPipeline.LoweredProgram) LowerToLirHarnessError!void {
-            runApp(lowered, leaks) catch |err| {
-                std.log.err("app run failed: {s}", .{@errorName(err)});
-                return error.TestUnexpectedResult;
-            };
-        }
-    }.run;
+fn expectAppRuns(lowered: *const lir.CheckedPipeline.LoweredProgram) LowerToLirHarnessError!void {
+    runApp(lowered) catch |err| {
+        std.log.err("app run failed: {s}", .{@errorName(err)});
+        return error.TestUnexpectedResult;
+    };
 }
 
 /// Lower the app under each specialization strategy and run it, expecting it to
@@ -429,15 +414,7 @@ pub fn expectAppSucceedsUnderEveryStrategy(app_body: []const u8) LowerToLirHarne
 /// its own.
 pub fn expectAppWithModulesSucceedsUnderEveryStrategy(app_body: []const u8, modules: []const AppModule) LowerToLirHarnessError!void {
     for (std.enums.values(base.SpecializationStrategy)) |strategy| {
-        try runLoweredInspection(app_body, .{ .specialization_strategy = strategy, .modules = modules }, expectAppRuns(.none));
-    }
-}
-
-/// `expectAppSucceedsUnderEveryStrategy`, for an app that builds a recursive
-/// value.
-pub fn expectRecursiveValueAppSucceedsUnderEveryStrategy(app_body: []const u8) LowerToLirHarnessError!void {
-    for (std.enums.values(base.SpecializationStrategy)) |strategy| {
-        try runLoweredInspection(app_body, .{ .specialization_strategy = strategy }, expectAppRuns(.recursive_value));
+        try runLoweredInspection(app_body, .{ .specialization_strategy = strategy, .modules = modules }, expectAppRuns);
     }
 }
 

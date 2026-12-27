@@ -141,17 +141,51 @@ test "local associated values: an expect reads a later value" {
     );
 }
 
-test "local associated values: a value's own function calls that value again" {
-    try harness.expectRecursiveValueAppSucceedsUnderEveryStrategy(
-        \\offset = |m| {
+test "local associated values: a value's own function may not refer to that value" {
+    const programs = [_]struct { title: []const u8, body: []const u8 }{
+        // By its own name.
+        .{ .title = "Recursive Value", .body =
+        \\main! = |args| {
+        \\    m = args.len()
         \\    Counter := [Counter(U64)].{
         \\        a = { f: |n| if n == 0 { m } else { (Counter.a.f)(n - 1) } }
         \\    }
-        \\    (Counter.a.f)(3.U64)
+        \\    if (Counter.a.f)(3.U64) == m { Ok({}) } else { Err(Exit(1)) }
         \\}
-        \\
-        \\main! = |_args| if offset(7.U64) == 7 { Ok({}) } else { Err(Exit(1)) }
-    );
+        },
+        // Through an alias.
+        .{ .title = "Recursive Value", .body =
+        \\main! = |args| {
+        \\    m = args.len()
+        \\    Counter := [Counter(U64)].{
+        \\        Self : Counter
+        \\        a = { f: |n| if n == 0 { m } else { (Self.a.f)(n - 1) } }
+        \\    }
+        \\    if (Counter.a.f)(3.U64) == m { Ok({}) } else { Err(Exit(1)) }
+        \\}
+        },
+        // A function that a call makes.
+        .{ .title = "Invalid Recursion", .body =
+        \\same = |f| f
+        \\main! = |args| {
+        \\    m = args.len()
+        \\    Counter := [Counter(U64)].{
+        \\        Self : Counter
+        \\        a = same(|n| if n == 0 { m } else { Self.a(n - 1) })
+        \\    }
+        \\    if Counter.a(3.U64) == m { Ok({}) } else { Err(Exit(1)) }
+        \\}
+        },
+    };
+    for (programs) |program| {
+        for (std.enums.values(base.SpecializationStrategy)) |strategy| {
+            try harness.expectLowersToLirWithOptions(program.body, .{
+                .allow_user_errors = true,
+                .expected_report_title = program.title,
+                .specialization_strategy = strategy,
+            });
+        }
+    }
 }
 
 test "local associated values: a type's values and a nested type's values read each other" {

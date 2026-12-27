@@ -567,7 +567,7 @@ const DemandAnalyzer = struct {
                     const entry = try analyzer.scheme_use_by_node.getOrPut(@fromBackingInt(@intCast(record.node_idx)));
                     if (!entry.found_existing) entry.value_ptr.* = @intCast(record_index);
                 },
-                .nested_function_use, .dispatch_target, .recursive_dispatch_target, .recursive_reference, .recursive_value_reference, .where_method_use, .platform_requirement => {},
+                .nested_function_use, .dispatch_target, .recursive_dispatch_target, .recursive_reference, .where_method_use, .platform_requirement => {},
             }
         }
 
@@ -2575,8 +2575,9 @@ pub const LocalAssociatedOrder = struct {
 ///
 /// Functions may name each other in a cycle, and then keep their source
 /// order. A value may not: it cannot be built before a value it is built from,
-/// even when only a function it holds reads that value. The one exception is
-/// a value read by a function it holds itself.
+/// even when only a function it holds reads that value. A value that only its
+/// own functions read is no cycle here: checking rejects that reference where
+/// it resolves it (design.md "Recursive Definitions").
 pub fn orderLocalAssociatedStatements(
     cir: *const ModuleEnv,
     statements: []const LocalAssociatedStatement,
