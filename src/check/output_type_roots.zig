@@ -95,7 +95,7 @@ pub fn forEachStaticDispatchTypeRoot(module_env: *const ModuleEnv, expr_idx: CIR
 }
 
 /// The roots of recorded codec requirements, scheme uses, platform invocations,
-/// and generated codec derivations.
+/// generated codec derivations and derived method needs.
 pub fn forEachRecordedTypeRoot(module_env: *const ModuleEnv, visitor: anytype) Allocator.Error!void {
     for (module_env.platform_requirement_solutions.items()) |solution| {
         try forEachPlatformRequirementTypeRoot(solution.solved_var, module_env.platformRequirementIdentityVars(solution), visitor);
@@ -141,6 +141,7 @@ pub fn forEachRecordedTypeRoot(module_env: *const ModuleEnv, visitor: anytype) A
             try visitor.visit(@fromBackingInt(@intCast(renaming.copy_var)));
         }
     }
+    for (module_env.derived_method_needs.items()) |needs| try visitor.visit(needs.rootVar());
 }
 
 /// A platform invocation owns its solved type even when an empty substitution

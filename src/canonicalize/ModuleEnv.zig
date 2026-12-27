@@ -882,6 +882,85 @@ pub const InspectOverrideInstance = extern struct {
     }
 };
 
+/// What a method the module declares as compiler-derived needs from its
+/// callers, recorded by checking the derivation once at its owner's own type
+/// parameters (design.md "Derived Method Needs"). Every such method of a
+/// top-level type has one entry.
+pub const DerivedMethodNeeds = extern struct {
+    def_idx: u32,
+    /// 0 when no caller can satisfy the derivation, whatever types it chooses.
+    /// Such an entry names no parameters and no needs.
+    available: u32,
+    /// The type holding every type the entry names, as a function's arguments:
+    /// the parameters, then each need's types in order.
+    root_var: u32,
+    /// How many of `root_var`'s arguments are the variables a caller chooses:
+    /// the owner's type parameters and, for a codec, its encoding, state and
+    /// error. One the derivation determines is the type it determined.
+    parameters_len: u32,
+    /// Range of `derived_method_needs_items`.
+    needs_start: u32,
+    needs_len: u32,
+
+    pub const SafeList = collections.SafeList(@This());
+
+    pub fn def(self: DerivedMethodNeeds) CIR.Def.Idx {
+        return @fromBackingInt(@intCast(self.def_idx));
+    }
+
+    pub fn rootVar(self: DerivedMethodNeeds) TypeVar {
+        return @fromBackingInt(@intCast(self.root_var));
+    }
+
+    pub fn isAvailable(self: DerivedMethodNeeds) bool {
+        return self.available != 0;
+    }
+};
+
+/// One need of a `DerivedMethodNeeds`. Its types are the next arguments of
+/// the entry's root: the type the need is about and, for a kind that has one
+/// (`Kind.hasCallable`), the method's type.
+pub const DerivedMethodNeed = extern struct {
+    kind_raw: u32,
+    /// The method's name, unused for a payload.
+    method_ident: u32,
+
+    pub const SafeList = collections.SafeList(@This());
+
+    pub const Kind = enum(u32) {
+        /// The type has the method at that type.
+        method,
+        /// The type, a dict's key, has the codec a dict calls for its keys.
+        dict_key,
+        /// The type, a codec's format, has the method. The codec protocol
+        /// gives its type.
+        format,
+        /// One of the payload types a derived `map` chooses among.
+        payload,
+        /// The rest of the open tag union a derived `map` maps.
+        payload_row,
+
+        pub fn hasCallable(self: Kind) bool {
+            return switch (self) {
+                .method, .dict_key => true,
+                .format, .payload, .payload_row => false,
+            };
+        }
+    };
+
+    pub fn init(need_kind: Kind, method_name: Ident.Idx) DerivedMethodNeed {
+        return .{ .kind_raw = @backingInt(need_kind), .method_ident = @bitCast(method_name) };
+    }
+
+    pub fn kind(self: DerivedMethodNeed) Kind {
+        return @fromBackingInt(self.kind_raw);
+    }
+
+    pub fn method(self: DerivedMethodNeed) Ident.Idx {
+        return @bitCast(self.method_ident);
+    }
+};
+
 /// One record of the capture report a top-level `expect` builds when it
 /// fails (design.md "Expect Failure Diagrams"). Canonicalization appends a
 /// root's records in the order it creates their nodes, so the list is sorted
@@ -1476,6 +1555,10 @@ rejected_static_dispatches: RejectedStaticDispatch.SafeList,
 record_omitted_defaults: RecordOmittedDefault.SafeList,
 /// Checked `to_inspect` instances at result `Str`, one per method that has one.
 inspect_override_instances: InspectOverrideInstance.SafeList,
+/// What each compiler-derived method of a top-level type needs.
+derived_method_needs: DerivedMethodNeeds.SafeList,
+/// Flat pool backing `derived_method_needs.needs_start/needs_len`.
+derived_method_needs_items: DerivedMethodNeed.SafeList,
 
 /// A type alias mapping from a for-clause: [Model : model]
 /// Maps an alias name (Model) to a rigid variable name (model)
@@ -1916,6 +1999,8 @@ pub fn initWithSourceDigest(
         .rejected_static_dispatches = try RejectedStaticDispatch.SafeList.initCapacity(gpa, 4),
         .record_omitted_defaults = try RecordOmittedDefault.SafeList.initCapacity(gpa, 4),
         .inspect_override_instances = try InspectOverrideInstance.SafeList.initCapacity(gpa, 0),
+        .derived_method_needs = try DerivedMethodNeeds.SafeList.initCapacity(gpa, 0),
+        .derived_method_needs_items = try DerivedMethodNeed.SafeList.initCapacity(gpa, 0),
     };
 }
 
@@ -1986,6 +2071,8 @@ pub fn deinit(self: *Self) void {
     self.rejected_static_dispatches.deinit(self.gpa);
     self.record_omitted_defaults.deinit(self.gpa);
     self.inspect_override_instances.deinit(self.gpa);
+    self.derived_method_needs.deinit(self.gpa);
+    self.derived_method_needs_items.deinit(self.gpa);
     self.top_level_demand_dependencies.deinit(self.gpa);
     self.invoking_defs.deinit(self.gpa);
     self.callable_checking_facts.deinit(self.gpa);
@@ -4648,6 +4735,8 @@ pub const Serialized = extern struct {
     rejected_static_dispatches: RejectedStaticDispatch.SafeList.Serialized,
     record_omitted_defaults: RecordOmittedDefault.SafeList.Serialized,
     inspect_override_instances: InspectOverrideInstance.SafeList.Serialized,
+    derived_method_needs: DerivedMethodNeeds.SafeList.Serialized,
+    derived_method_needs_items: DerivedMethodNeed.SafeList.Serialized,
     // Reserved space (was is_lambda_lifted and is_defunctionalized, now unused)
     _reserved_flags: [2]u8 = .{ 0, 0 },
     _padding: [6]u8 = .{ 0, 0, 0, 0, 0, 0 },
@@ -4794,6 +4883,8 @@ pub const Serialized = extern struct {
         try self.rejected_static_dispatches.serialize(&env.rejected_static_dispatches, allocator, writer);
         try self.record_omitted_defaults.serialize(&env.record_omitted_defaults, allocator, writer);
         try self.inspect_override_instances.serialize(&env.inspect_override_instances, allocator, writer);
+        try self.derived_method_needs.serialize(&env.derived_method_needs, allocator, writer);
+        try self.derived_method_needs_items.serialize(&env.derived_method_needs_items, allocator, writer);
 
         self._reserved_flags = .{ 0, 0 };
     }
@@ -4919,6 +5010,8 @@ pub const Serialized = extern struct {
             .rejected_static_dispatches = self.rejected_static_dispatches.deserializeInto(base_addr),
             .record_omitted_defaults = self.record_omitted_defaults.deserializeInto(base_addr),
             .inspect_override_instances = self.inspect_override_instances.deserializeInto(base_addr),
+            .derived_method_needs = self.derived_method_needs.deserializeInto(base_addr),
+            .derived_method_needs_items = self.derived_method_needs_items.deserializeInto(base_addr),
         };
         errdefer env.checking_dependency.deinit(gpa);
         if (access == .writable) try env.store.ensureScratch();
@@ -5273,6 +5366,7 @@ pub fn visitSealHolders(self: *Self, visitor: anytype) void {
     }
     for (self.rejected_static_dispatches.items()) |*rejected| visitor.rawVar(&rejected.constraint_fn_var);
     for (self.inspect_override_instances.items()) |*instance| visitor.rawVar(&instance.callable_var);
+    for (self.derived_method_needs.items()) |*needs| visitor.rawVar(&needs.root_var);
     for (self.row_coerced_results.items()) |*result| visitor.rawVar(&result.wide_var);
     for (self.platform_requirement_solutions.items()) |*solution| visitor.typeVar(&solution.solved_var);
     for (self.platform_requirement_identity_vars.items()) |*var_| visitor.typeVar(var_);
@@ -5564,6 +5658,42 @@ pub fn inspectOverrideInstance(self: *const Self, def_idx: CIR.Def.Idx) ?TypeVar
         if (instance.def() == def_idx) return instance.callableVar();
     }
     return null;
+}
+
+/// Persist what one compiler-derived method needs. `needs` is empty when the
+/// derivation is unavailable.
+pub fn recordDerivedMethodNeeds(
+    self: *Self,
+    def_idx: CIR.Def.Idx,
+    available: bool,
+    root_var: TypeVar,
+    parameters_len: u32,
+    needs: []const DerivedMethodNeed,
+) std.mem.Allocator.Error!void {
+    std.debug.assert(available or (needs.len == 0 and parameters_len == 0));
+    const range = try self.derived_method_needs_items.appendSlice(self.gpa, needs);
+    _ = try self.derived_method_needs.append(self.gpa, .{
+        .def_idx = @backingInt(def_idx),
+        .available = @intFromBool(available),
+        .root_var = @backingInt(root_var),
+        .parameters_len = parameters_len,
+        .needs_start = @backingInt(range.start),
+        .needs_len = range.count,
+    });
+}
+
+/// What the compiler-derived method `def_idx` needs, or null when it derives
+/// for a type declared in a function body.
+pub fn derivedMethodNeeds(self: *const Self, def_idx: CIR.Def.Idx) ?DerivedMethodNeeds {
+    for (self.derived_method_needs.items()) |needs| {
+        if (needs.def() == def_idx) return needs;
+    }
+    return null;
+}
+
+/// The needs of `entry`, in the order of `root_var`'s arguments.
+pub fn derivedMethodNeedItems(self: *const Self, entry: DerivedMethodNeeds) []const DerivedMethodNeed {
+    return self.derived_method_needs_items.items()[entry.needs_start..][0..entry.needs_len];
 }
 
 /// Return the checked `from_quote` function for a string literal node.
