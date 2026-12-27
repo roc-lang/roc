@@ -28153,47 +28153,70 @@ test "ARC frame callables: a frame callable repacks no allocation" {
     try testing.expectEqual(@as(usize, 0), t.f.countRc(old, .incref));
 }
 
-test "ARC frame callables: a dynamic closure gets frame storage sized by its capture record" {
-    var d = try DynFixture.init();
-    defer d.deinit();
-    const erased = try d.f.layouts.insertErasedCallable();
-    const g_param = try d.f.local(erased);
-    const count = try d.f.local(.u64);
-    const zero = try d.f.local(.i64);
-    const plan = try d.f.store.internErasedCallArgsPlan(&d.f.layouts, &.{});
-    const call_param = try d.f.store.addCFStmt(.{ .assign_call_erased = .{
-        .target = count,
-        .data = try d.f.store.addStmtRow(LIR.ErasedCallData, .{ .closure = g_param, .args = LIR.LocalSpan.empty(), .arg_plan = plan }),
-        .next = try d.f.assignI64(zero, 0, try d.f.ret(zero)),
-    } }, .test_fixture);
-    const apply = try d.f.addProc(&.{g_param}, call_param, .i64);
-    const worker = try d.f.addBodylessProc(.u64);
-    const desc = try d.desc();
-    const record = try d.f.store.addLocal(.{ .layout_idx = d.dynamic, .dyn = .{ .desc = desc, .storage = .frame } });
-    const value = try d.f.store.addLocal(.{ .layout_idx = d.dynamic, .dyn = .{ .desc = desc, .storage = .param } });
-    const g = try d.f.local(erased);
-    const result = try d.f.local(.i64);
-    const use = try d.f.store.addCFStmt(.{ .assign_call = .{ .target = result, .proc = apply, .args = try d.f.span(&.{g}), .next = try d.f.ret(result) } }, .test_fixture);
-    const closure = try d.op(g, .{ .closure = .{ .proc = worker, .capture = record } }, use);
-    const proc = try d.proc(&.{ desc, value }, try d.op(record, .{ .copy = .{ .source = value } }, closure), .i64, null);
-    for (0..d.f.store.procSpecCount()) |index| {
-        d.f.store.getProcSpecPtr(@fromBackingInt(@intCast(index))).identity = LIR.ProcIdentity.forTest(@intCast(index + 1));
-    }
-    d.f.store.getProcSpecPtr(proc).shapes.erased_pack = true;
-    _ = try insert(&d.f.store, &d.f.layouts, .{ .roots = &.{proc}, .frame_callables = true });
-    var walk = try body_clone.ReachableStmts.initWithAllocator(&d.f.store, d.f.store.getProcSpec(proc).body.get().?, testing.allocator);
-    defer walk.deinit();
-    while (try walk.next()) |stmt_id| {
-        const stmt = d.f.store.getCFStmt(stmt_id);
-        if (stmt != .dyn) continue;
-        const op = d.f.store.stmtRow(stmt.dyn.data);
-        if (op != .closure) continue;
-        const storage = op.closure.frame orelse return error.TestUnexpectedResult;
+test "ARC frame callables: a dynamic closure gets frame storage sized by its capture record, and borrows what its body only reads" {
+    // f(desc, s) = { record = { s } as desc; g = worker over record; apply(g); s }
+    for ([_]bool{ true, false }) |has_body| {
+        var d = try DynFixture.init();
+        defer d.deinit();
+        const erased = try d.f.layouts.insertErasedCallable();
+        const g_param = try d.f.local(erased);
+        const count = try d.f.local(.u64);
+        const zero = try d.f.local(.i64);
+        const plan = try d.f.store.internErasedCallArgsPlan(&d.f.layouts, &.{});
+        const call_param = try d.f.store.addCFStmt(.{ .assign_call_erased = .{
+            .target = count,
+            .data = try d.f.store.addStmtRow(LIR.ErasedCallData, .{ .closure = g_param, .args = LIR.LocalSpan.empty(), .arg_plan = plan }),
+            .next = try d.f.assignI64(zero, 0, try d.f.ret(zero)),
+        } }, .test_fixture);
+        const apply = try d.f.addProc(&.{g_param}, call_param, .i64);
+        const capture_ptr = try d.f.local(.opaque_ptr);
+        const callable = try d.f.local(erased);
+        const answer = try d.f.local(.u64);
+        // A worker another object defines may take its captures.
+        const worker = if (has_body) try d.f.addProc(&.{ capture_ptr, callable }, try d.f.ret(answer), .u64) else try d.f.addBodylessProc(.u64);
+        {
+            const spec = d.f.store.getProcSpecPtr(worker);
+            spec.abi = .erased_record;
+            if (has_body) {
+                spec.erased_capture_arg = .some(capture_ptr);
+                spec.erased_reuse_arg = .some(callable);
+            }
+        }
+        const desc = try d.desc();
+        const s = try d.f.local(.str);
+        const record = try d.value(desc, .frame);
+        const g = try d.f.local(erased);
+        const result = try d.f.local(.i64);
+        const use = try d.f.store.addCFStmt(.{ .assign_call = .{ .target = result, .proc = apply, .args = try d.f.span(&.{g}), .next = try d.f.ret(s) } }, .test_fixture);
+        const closure = try d.op(g, .{ .closure = .{ .proc = worker, .capture = record } }, use);
+        const build = try d.op(record, .{ .record = .{ .desc = desc, .fields = try d.f.span(&.{s}) } }, closure);
+        const proc = try d.proc(&.{desc}, try d.f.assignFreshStr(s, build), .str, null);
+        for (0..d.f.store.procSpecCount()) |index| {
+            d.f.store.getProcSpecPtr(@fromBackingInt(@intCast(index))).identity = LIR.ProcIdentity.forTest(@intCast(index + 1));
+        }
+        d.f.store.getProcSpecPtr(proc).shapes.erased_pack = true;
+        _ = try insert(&d.f.store, &d.f.layouts, .{ .roots = &.{proc}, .frame_callables = true });
+
+        var walk = try body_clone.ReachableStmts.initWithAllocator(&d.f.store, d.f.store.getProcSpec(proc).body.get().?, testing.allocator);
+        defer walk.deinit();
+        var frame: ?LIR.LocalId = null;
+        while (try walk.next()) |stmt_id| {
+            const stmt = d.f.store.getCFStmt(stmt_id);
+            if (stmt != .dyn) continue;
+            const op = d.f.store.stmtRow(stmt.dyn.data);
+            if (op == .record) try testing.expectEqual(has_body, op.record.borrowed);
+            if (op != .closure) continue;
+            try testing.expectEqual(has_body, op.closure.borrows);
+            frame = op.closure.frame;
+        }
+        const storage = frame orelse return error.TestUnexpectedResult;
         try testing.expectEqual(LIR.DynLocal{ .desc = desc, .storage = .frame_callable }, d.f.store.localDyn(storage).?);
         const frame_locals = d.f.store.getLocalSpan(d.f.store.getProcSpecImmediate(proc).frame_locals);
-        for (0..GuardedList.borrowLen(frame_locals)) |index| {
-            if (GuardedList.at(frame_locals, index) == storage) return;
-        }
+        var placed = false;
+        for (0..GuardedList.borrowLen(frame_locals)) |index| placed = placed or GuardedList.at(frame_locals, index) == storage;
+        try testing.expect(placed);
+        // The string is returned after the callable's last use, so a callable
+        // that owns its captures holds a reference of its own.
+        try testing.expectEqual(@as(usize, @intFromBool(!has_body)), d.f.countRc(s, .incref));
     }
-    return error.TestUnexpectedResult;
 }

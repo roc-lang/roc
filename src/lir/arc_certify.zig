@@ -14107,3 +14107,102 @@ test "certify flags a read-slot row that omits a list field whose elements its b
     try testing.expectError(error.Certification, certifyListFieldUseOutsideRow(&f, .list_get_unsafe));
     try testing.expect(std.mem.find(u8, f.diag.message(), "read-slot row omits") != null);
 }
+
+/// `{ s = fresh; g = || ... over s, in this frame; r = g(...); ...; 0 }`,
+/// whose callable borrows its capture record, which borrows `s`.
+const FrameCallableProgram = enum {
+    /// Releases `s` after the call.
+    sound,
+    /// Releases `s` before the call.
+    lender_released,
+    /// Gives the call its own unit of `s` as an argument.
+    lender_consumed,
+    /// Releases the callable.
+    callable_released,
+    /// Leaves the call pending.
+    deferred,
+    /// Names an allocation to repack.
+    repacks,
+
+    fn certify(program: FrameCallableProgram, f: *CertifyTest) CertifyError!void {
+        const erased = try f.layouts.insertErasedCallable();
+        const capture_layout = try f.layouts.putStructFields(&.{.{ .index = 0, .layout = .str }});
+        const s = try f.local(.str);
+        const record = try f.local(capture_layout);
+        const g = try f.local(erased);
+        const old = try f.local(erased);
+        const result = try f.local(.i64);
+
+        const after = try f.ret(result);
+        const released = if (program == .lender_released or program == .lender_consumed) after else try f.decrefStmt(s, .str, after);
+        const called = if (program == .callable_released) try f.decrefStmt(g, erased, released) else released;
+        const args: []const LIR.LocalId = if (program == .lender_consumed) &.{s} else &.{};
+        const arg_layouts: []const layout_mod.Idx = if (program == .lender_consumed) &.{.str} else &.{};
+        const plan = try f.store.internErasedCallArgsPlan(&f.layouts, arg_layouts);
+        const call = try f.store.addCFStmt(.{ .assign_call_erased = .{
+            .target = result,
+            .data = try f.store.addStmtRow(LIR.ErasedCallData, .{
+                .closure = g,
+                .args = try f.store.addLocalSpan(args),
+                .arg_plan = plan,
+                .deferred = program == .deferred,
+            }),
+            .next = called,
+        } }, .test_fixture);
+        const before_call = if (program == .lender_released) try f.decrefStmt(s, .str, call) else call;
+
+        const worker = try f.store.addProcSpec(.{
+            .name = f.store.freshSyntheticSymbol(),
+            .identity = LIR.ProcIdentity.forTest(2),
+            .args = LIR.LocalSpan.empty(),
+            .body = .none,
+            .ret_layout = .i64,
+        }, .none);
+        const pack = try f.store.addCFStmt(.{ .assign_packed_erased_fn = .{
+            .target = g,
+            .data = try f.store.addStmtRow(LIR.PackedErasedFnData, .{
+                .proc = worker,
+                .capture = .some(record),
+                .capture_layout = .some(capture_layout),
+                .on_drop = .{ .rc_helper = .{ .op = .decref, .layout_idx = capture_layout } },
+                .reuse = if (program == .repacks) .some(old) else .none,
+                .placement = .frame,
+            }),
+            .next = before_call,
+        } }, .test_fixture);
+        const build = try f.store.addCFStmt(.{ .assign_struct = .{
+            .target = record,
+            .fields = try f.store.addLocalSpan(&.{s}),
+            .borrowed = true,
+            .next = pack,
+        } }, .test_fixture);
+        const params: []const LIR.LocalId = if (program == .repacks) &.{old} else &.{};
+        _ = try f.addProc(params, try f.assignStr(s, build), .i64);
+        try f.certify();
+    }
+};
+
+test "certify accepts a frame callable that borrows its captures and rejects every break of the borrow" {
+    for (std.enums.values(FrameCallableProgram)) |program| {
+        var f = try CertifyTest.init(testing.allocator);
+        defer f.deinit();
+        const message = switch (program) {
+            .sound => {
+                program.certify(&f) catch |err| {
+                    std.debug.print("{s}\n", .{f.diag.message()});
+                    return err;
+                };
+                continue;
+            },
+            .lender_released, .lender_consumed => "use of dead refcounted local",
+            .callable_released => "",
+            .deferred => "which is built in this frame",
+            .repacks => "repacks an allocation",
+        };
+        try testing.expectError(error.Certification, program.certify(&f));
+        testing.expect(std.mem.find(u8, f.diag.message(), message) != null) catch |err| {
+            std.debug.print("{s}: {s}\n", .{ @tagName(program), f.diag.message() });
+            return err;
+        };
+    }
+}
