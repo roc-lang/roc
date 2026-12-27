@@ -50,8 +50,9 @@ fn runApp(lowered: *const lir.CheckedPipeline.LoweredProgram) RunError!void {
         .arg_ptr = @ptrCast(&empty_args),
         .ret_ptr = @ptrCast(&exit_code),
     }) catch |err| {
-        if (err == error.Crash) {
-            std.debug.print("issue 14340 app crashed with message: \"{s}\"\n", .{interpreter.getCrashMessage()});
+        switch (err) {
+            error.Crash => std.debug.print("issue 14340 app crashed with message: \"{s}\"\n", .{interpreter.getCrashMessage()}),
+            else => {},
         }
         return err;
     };
