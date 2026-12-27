@@ -239,7 +239,6 @@ pub const SyntaxChecker = struct {
         env: *BuildEnv,
         absolute_path: []const u8,
         build_succeeded: bool,
-        has_reports: bool,
         reused: bool,
 
         fn deinit(self: *DocumentBuild) void {
@@ -451,14 +450,15 @@ pub const SyntaxChecker = struct {
         return null;
     }
 
-    fn documentHasReports(_: *SyntaxChecker, absolute_path: []const u8, drained_reports: ?[]BuildEnv.DrainedModuleReports) bool {
-        const drained = drained_reports orelse return true;
-        for (drained) |entry| {
-            if (std.mem.eql(u8, entry.abs_path, absolute_path) and entry.reports.len > 0) {
-                return true;
-            }
+    /// The errors `session` reported in its own document. Caller owns the result.
+    fn documentErrors(self: *SyntaxChecker, session: *const BuildSession) Allocator.Error![]source_symbols.ErrorSite {
+        var sites: std.ArrayList(source_symbols.ErrorSite) = .empty;
+        errdefer sites.deinit(self.allocator);
+        for (session.drained_reports orelse &.{}) |entry| {
+            if (!std.mem.eql(u8, entry.abs_path, session.absolute_path)) continue;
+            try source_symbols.ErrorSite.appendFromReports(self.allocator, &sites, entry.abs_path, entry.reports);
         }
-        return false;
+        return sites.toOwnedSlice(self.allocator);
     }
 
     fn prepareDocumentBuild(self: *SyntaxChecker, uri: []const u8, override_text: ?[]const u8) SyntaxPrepareDocumentError!DocumentBuild {
@@ -480,7 +480,6 @@ pub const SyntaxChecker = struct {
                     .env = env,
                     .absolute_path = abs_path,
                     .build_succeeded = documentParsedCleanly(env, document.absolute_path),
-                    .has_reports = handle.hasDocumentReports(),
                     .reused = true,
                 };
             }
@@ -501,7 +500,6 @@ pub const SyntaxChecker = struct {
                 .env = env,
                 .absolute_path = abs_path,
                 .build_succeeded = false,
-                .has_reports = false,
                 .reused = false,
             };
         }
@@ -512,10 +510,10 @@ pub const SyntaxChecker = struct {
         var session = try BuildSession.init(self.allocator, self.std_io, env, uri, override_text, self.workspace_root);
         errdefer session.deinit();
 
-        const has_reports = self.documentHasReports(session.absolute_path, session.drained_reports);
+        env_handle.setDocumentErrors(try self.documentErrors(&session));
 
         if (identity) |document| {
-            env_handle.setDocumentContent(document.absolute_path, document.content_hash, has_reports) catch |err| {
+            env_handle.setDocumentContent(document.absolute_path, document.content_hash) catch |err| {
                 self.logDebug(.build, "Failed to record document content: {s}", .{@errorName(err)});
             };
         }
@@ -529,7 +527,6 @@ pub const SyntaxChecker = struct {
             .env = env,
             .absolute_path = abs_path,
             .build_succeeded = session.build_succeeded and documentParsedCleanly(env, session.absolute_path),
-            .has_reports = has_reports,
             .reused = false,
         };
     }
@@ -680,8 +677,9 @@ pub const SyntaxChecker = struct {
         const absolute_path = session.absolute_path;
         try self.recordClientDocument(uri, absolute_path);
 
+        env_handle.setDocumentErrors(try self.documentErrors(&session));
         if (override_text) |text| {
-            env_handle.setDocumentContent(absolute_path, contentHash(text), self.documentHasReports(absolute_path, session.drained_reports)) catch |err| {
+            env_handle.setDocumentContent(absolute_path, contentHash(text)) catch |err| {
                 self.logDebug(.build, "Failed to record document content: {s}", .{@errorName(err)});
             };
         }
@@ -2984,18 +2982,31 @@ pub const SyntaxChecker = struct {
         declaration_not_isolated,
         /// Generic or implicit dispatch has no unambiguous editable name.
         ambiguous_method,
+        /// The app's platform finds this definition by its name.
+        required_by_platform,
         /// The edited document could not preserve the original binding graph.
         changes_resolution,
     };
 
     /// The edits a rename produces, all within the requested document.
     pub const RenameResult = struct {
+        /// The occurrences to replace.
         regions: []LspRange,
-        /// The name being replaced, owned by this result.
+        /// What replaces each of `regions`, in the same order. Every element
+        /// is `new_name` or `shorthand_field`.
+        new_texts: []const []const u8,
+        new_name: []u8,
+        /// What a shorthand record field becomes: the field keeps its name and
+        /// is given the renamed binding, as in `{ age: years }`.
+        shorthand_field: []u8,
+        /// The name being replaced.
         old_name: []u8,
 
         pub fn deinit(self: RenameResult, allocator: std.mem.Allocator) void {
             allocator.free(self.regions);
+            allocator.free(self.new_texts);
+            allocator.free(self.new_name);
+            allocator.free(self.shorthand_field);
             allocator.free(self.old_name);
         }
     };
@@ -3051,7 +3062,7 @@ pub const SyntaxChecker = struct {
         const symbols = try build.handle.sourceSymbols(module_env, resolveSourceMethod);
         const occurrence = symbols.at(target_offset) orelse return null;
         const binding = symbols.bindings.get(occurrence.pattern) orelse return null;
-        if (!symbols.complete(occurrence.pattern)) return null;
+        if (!symbols.complete(occurrence.pattern) or symbols.required_by_platform.contains(occurrence.pattern)) return null;
         return PrepareRenameResult{
             .range = cir_queries.regionToRange(module_env, occurrence.region) orelse return null,
             .placeholder = try self.allocator.dupe(u8, binding.name),
@@ -3093,60 +3104,99 @@ pub const SyntaxChecker = struct {
             return RenameOutcome{ .rejected = .not_a_local_binding };
         const binding = symbols.bindings.get(occurrence.pattern) orelse
             return RenameOutcome{ .rejected = .declaration_not_isolated };
+        if (symbols.required_by_platform.contains(occurrence.pattern)) return RenameOutcome{ .rejected = .required_by_platform };
         if (!symbols.complete(occurrence.pattern)) return RenameOutcome{ .rejected = .ambiguous_method };
         const old_name = binding.name;
         if (try rename_rules.checkNewName(self.allocator, old_name, new_name)) |rejection| {
             return RenameOutcome{ .rejected = .{ .bad_new_name = rejection } };
         }
 
-        if (binding.associated) {
-            if (!std.mem.eql(u8, old_name, new_name) and
-                !try self.validateAssociatedRename(&build, symbols, occurrence.pattern, uri, new_name))
-            {
-                return RenameOutcome{ .rejected = .changes_resolution };
-            }
-        } else {
+        if (!binding.associated) {
             switch (try checkNewNameAgainstScope(build.handle, module_env, occurrence.pattern, new_name)) {
                 .clear => {},
                 .taken => return RenameOutcome{ .rejected = .name_already_in_scope },
                 .scope_unavailable => return RenameOutcome{ .rejected = .scope_unavailable },
             }
         }
+        if (!std.mem.eql(u8, old_name, new_name)) {
+            switch (try self.checkRename(&build, symbols, occurrence.pattern, uri, new_name)) {
+                .preserved => {},
+                .captured => return RenameOutcome{ .rejected = if (binding.associated) .changes_resolution else .name_already_in_scope },
+                .changed => return RenameOutcome{ .rejected = .changes_resolution },
+            }
+        }
 
-        const regions = try symbols.ranges(occurrence.pattern, true);
-        errdefer self.allocator.free(regions);
-
-        return RenameOutcome{ .edits = .{
-            .regions = regions,
-            .old_name = try self.allocator.dupe(u8, old_name),
-        } };
+        return RenameOutcome{ .edits = try self.renameEdits(symbols, occurrence.pattern, old_name, new_name) };
     }
 
-    /// Checking the edit uses the compiler's real associated-name resolution,
-    /// including aliases and forward references. The speculative build is never
-    /// installed as the open document or published, and never edits source files.
-    fn validateAssociatedRename(
+    fn renameEdits(
         self: *SyntaxChecker,
-        original: *DocumentBuild,
+        symbols: *const source_symbols.Index,
+        pattern: CIR.Pattern.Idx,
+        old_name: []const u8,
+        new_name: []const u8,
+    ) Allocator.Error!RenameResult {
+        const old_text = try self.allocator.dupe(u8, old_name);
+        errdefer self.allocator.free(old_text);
+        const new_text = try self.allocator.dupe(u8, new_name);
+        errdefer self.allocator.free(new_text);
+        const shorthand_field = try source_symbols.shorthandFieldText(self.allocator, old_name, new_name);
+        errdefer self.allocator.free(shorthand_field);
+
+        var regions: std.ArrayList(LspRange) = .empty;
+        errdefer regions.deinit(self.allocator);
+        var new_texts: std.ArrayList([]const u8) = .empty;
+        errdefer new_texts.deinit(self.allocator);
+        const line_offsets = try pos.LineOffsets.init(self.allocator, symbols.env.common.source);
+        defer line_offsets.deinit();
+        for (symbols.occurrences.items) |item| {
+            if (item.pattern != pattern) continue;
+            const range = cir_queries.regionToRangeIn(&line_offsets, item.region) orelse continue;
+            try regions.append(self.allocator, range);
+            try new_texts.append(self.allocator, if (item.shorthand) shorthand_field else new_text);
+        }
+
+        const owned_regions = try regions.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(owned_regions);
+        return .{
+            .regions = owned_regions,
+            .new_texts = try new_texts.toOwnedSlice(self.allocator),
+            .new_name = new_text,
+            .shorthand_field = shorthand_field,
+            .old_name = old_text,
+        };
+    }
+
+    /// Checking the edited document uses the compiler's real name resolution,
+    /// including type members, imported names, aliases and forward references.
+    /// The speculative build is never installed as the open document or
+    /// published, and never edits source files.
+    fn checkRename(
+        self: *SyntaxChecker,
+        original: *const DocumentBuild,
         symbols: *const source_symbols.Index,
         pattern: CIR.Pattern.Idx,
         uri: []const u8,
         new_name: []const u8,
-    ) QueryError!bool {
+    ) QueryError!source_symbols.Preservation {
         var edit = try symbols.edit(pattern, new_name);
         defer edit.deinit();
         const candidate = try self.createBuildEnv();
         defer candidate.release(owner_build);
         var session = try BuildSession.init(self.allocator, self.std_io, candidate.envPtr(), uri, edit.text.items, self.workspace_root);
         defer session.deinit();
-        if (!session.build_succeeded or !documentParsedCleanly(candidate.envPtr(), session.absolute_path)) return false;
-        if (!original.has_reports and self.documentHasReports(session.absolute_path, session.drained_reports)) return false;
-        const env = session.getModuleEnv() orelse return false;
+        if (!session.build_succeeded or !documentParsedCleanly(candidate.envPtr(), session.absolute_path)) return .changed;
+        const env = session.getModuleEnv() orelse return .changed;
         const after = try candidate.sourceSymbols(env, resolveSourceMethod);
-        const declaration = symbols.bindings.get(pattern) orelse return false;
-        const renamed = after.at(edit.mapRegion(declaration.region).start.offset) orelse return false;
-        if (!after.complete(renamed.pattern)) return false;
-        return symbols.preservesBindings(after, &edit);
+        const declaration = symbols.bindings.get(pattern) orelse return .changed;
+        const renamed = after.at(edit.mapRegion(declaration.region).start.offset) orelse return .changed;
+        if (!after.complete(renamed.pattern)) return .changed;
+        const preservation = symbols.preservation(after, &edit, pattern, renamed.pattern);
+        if (preservation != .preserved) return preservation;
+
+        const errors = try self.documentErrors(&session);
+        defer self.allocator.free(errors);
+        return if (try symbols.addsErrors(after, &edit, original.handle.document_errors, errors)) .changed else .preserved;
     }
 
     fn resolveSourceMethod(env: *ModuleEnv, receiver: CIR.Expr.Idx, method: base.Ident.Idx) source_symbols.MethodTarget {
