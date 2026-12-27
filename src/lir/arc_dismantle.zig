@@ -4535,6 +4535,75 @@ fn projectionEdgeOf(
     return .{ .source = source, .target = assign.target, .stmt = stmt_id, .is_projection = is_projection, .in_box = readsPayloadInBox(store, solution, stmt_id) };
 }
 
+/// Traces each projected local to the root whose unit it denotes, to a
+/// fixpoint over `edges`. A local reached from several roots is ambiguous and
+/// has none.
+fn solveProjectedRoots(
+    solution: *const arc_solve.Solution,
+    is_param: []const bool,
+    boxed_payloads: *const BoxedPayloads,
+    edges: []const ProjectionEdge,
+    projected_root: []OptionalU32,
+    root_ambiguous: *std.DynamicBitSetUnmanaged,
+) void {
+    var projection_changed = true;
+    while (projection_changed) {
+        projection_changed = false;
+        for (edges) |edge| {
+            // A boxed payload is a root: what is read out of it moves the
+            // unit it holds, not the unit of the union around it.
+            if (edge.in_box) continue;
+            const source_index = @backingInt(edge.source);
+            const target_index = @backingInt(edge.target);
+            if (root_ambiguous.isSet(target_index)) continue;
+            const source_unit = solution.unitLocalOf(edge.source);
+            const source_owned = !solution.isBorrowed(source_unit);
+            if (!source_owned and root_ambiguous.isSet(source_index)) {
+                root_ambiguous.set(target_index);
+                projected_root[target_index] = .none;
+                projection_changed = true;
+                continue;
+            }
+            const source_root: OptionalU32 = if (source_owned)
+                (if (edge.is_projection) .some(@backingInt(source_unit)) else .none)
+            else if (projected_root[source_index] != .none)
+                projected_root[source_index]
+            else if (edge.is_projection and (is_param[@backingInt(source_unit)] or solution.isJoinParam(source_unit) or boxed_payloads.contains(@backingInt(source_unit))))
+                .some(@backingInt(source_unit))
+            else
+                .none;
+            if (source_root == .none) continue;
+            if (projected_root[target_index] == .none) {
+                projected_root[target_index] = source_root;
+                projection_changed = true;
+            } else if (projected_root[target_index] != source_root) {
+                root_ambiguous.set(target_index);
+                projected_root[target_index] = .none;
+                projection_changed = true;
+            }
+        }
+    }
+}
+
+/// Records the procedure and position that bind each tracked parameter.
+fn indexParams(gpa: Allocator, store: *const LirStore, param_info: *std.AutoHashMapUnmanaged(u32, ParamInfo)) Error!void {
+    for (0..store.procSpecCount()) |proc_index| {
+        const proc_id: LIR.LirProcSpecId = @fromBackingInt(@intCast(@as(u32, @intCast(proc_index))));
+        const params = store.getLocalSpan(store.getProcSpecImmediate(proc_id).args);
+        for (0..GuardedList.borrowLen(params)) |position| {
+            const param = GuardedList.at(params, position);
+            const param_index = @backingInt(param);
+            if (position >= arc_sig.tracked_param_count) continue;
+            const param_slot = try param_info.getOrPut(gpa, param_index);
+            if (param_slot.found_existing) {
+                param_slot.value_ptr.* = .{ .proc = 0, .position = 0, .ambiguous = true };
+                continue;
+            }
+            param_slot.value_ptr.* = .{ .proc = @intCast(proc_index), .position = @intCast(position) };
+        }
+    }
+}
+
 const PlaceEdgeKind = union(enum) {
     alias,
     projection: u32,
@@ -5147,43 +5216,7 @@ pub fn compute(
     for (projection_edges.items) |edge| {
         if (edge.in_box) try boxed_payloads.put(gpa, @backingInt(edge.target), @backingInt(edge.source));
     }
-    var projection_changed = true;
-    while (projection_changed) {
-        projection_changed = false;
-        for (projection_edges.items) |edge| {
-            // A boxed payload is a root: what is read out of it moves the
-            // unit it holds, not the unit of the union around it.
-            if (edge.in_box) continue;
-            const source_index = @backingInt(edge.source);
-            const target_index = @backingInt(edge.target);
-            if (root_ambiguous.isSet(target_index)) continue;
-            const source_unit = solution.unitLocalOf(edge.source);
-            const source_owned = !solution.isBorrowed(source_unit);
-            if (!source_owned and root_ambiguous.isSet(source_index)) {
-                root_ambiguous.set(target_index);
-                projected_root[target_index] = .none;
-                projection_changed = true;
-                continue;
-            }
-            const source_root: OptionalU32 = if (source_owned)
-                (if (edge.is_projection) .some(@backingInt(source_unit)) else .none)
-            else if (projected_root[source_index] != .none)
-                projected_root[source_index]
-            else if (edge.is_projection and (is_param[@backingInt(source_unit)] or solution.isJoinParam(source_unit) or boxed_payloads.contains(@backingInt(source_unit))))
-                .some(@backingInt(source_unit))
-            else
-                .none;
-            if (source_root == .none) continue;
-            if (projected_root[target_index] == .none) {
-                projected_root[target_index] = source_root;
-                projection_changed = true;
-            } else if (projected_root[target_index] != source_root) {
-                root_ambiguous.set(target_index);
-                projected_root[target_index] = .none;
-                projection_changed = true;
-            }
-        }
-    }
+    solveProjectedRoots(solution, is_param, &boxed_payloads, projection_edges.items, projected_root, &root_ambiguous);
     // Only ownership-complete projections have a source, and readers probe
     // single locals.
     var projection_source = try SparseIndexColumn.init(gpa, store.localCount());
@@ -5791,21 +5824,7 @@ pub fn compute(
     // when it is a parameter of several procedures.
     var param_info = std.AutoHashMapUnmanaged(u32, ParamInfo).empty;
     defer param_info.deinit(gpa);
-    for (0..proc_count) |proc_index| {
-        const proc_id: LIR.LirProcSpecId = @fromBackingInt(@intCast(@as(u32, @intCast(proc_index))));
-        const params = store.getLocalSpan(store.getProcSpecImmediate(proc_id).args);
-        for (0..GuardedList.borrowLen(params)) |position| {
-            const param = GuardedList.at(params, position);
-            const param_index = @backingInt(param);
-            if (position >= arc_sig.tracked_param_count) continue;
-            const param_slot = try param_info.getOrPut(gpa, param_index);
-            if (param_slot.found_existing) {
-                param_slot.value_ptr.* = .{ .proc = 0, .position = 0, .ambiguous = true };
-                continue;
-            }
-            param_slot.value_ptr.* = .{ .proc = @intCast(proc_index), .position = @intCast(position) };
-        }
-    }
+    try indexParams(gpa, store, &param_info);
 
     // Every committed write of the component being solved, so a recursive
     // component whose own benefits add demand can retract and solve again.
