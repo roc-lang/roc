@@ -2249,7 +2249,7 @@ pub const Builder = struct {
         // A record or tag union of the signature whose row ends in a row
         // variable is described as a whole, by its own input.
         const ty = try self.program.rowNodesAsVariables(self.worker_id, written);
-        if (try self.closed(ty) and !try self.program.composedInBody(self.worker_id, ty)) return .{ .static = .{ .desc = ty } };
+        if (try self.closed(ty) and !try self.program.composedInBody(ty)) return .{ .static = .{ .desc = ty } };
         switch (self.program.store.get(ty)) {
             .variable => |index| {
                 if (index >= self.scopeCounts().descs) invariant("a scope variable's descriptor is not among its worker's inputs");
@@ -2287,7 +2287,7 @@ pub const Builder = struct {
             if ((try seen.getOrPut(self.allocator, ty)).found_existing) continue;
             // A component with a static descriptor holds its own overrides,
             // so only those given matter inside it.
-            const static_component = ty != root and try self.closed(ty) and !try self.program.composedInBody(self.worker_id, ty);
+            const static_component = ty != root and try self.closed(ty) and !try self.program.composedInBody(ty);
             if (static_component and given.len == 0) continue;
             if (self.program.store.get(ty) == .nominal) {
                 var methods: [3]?Word = if (static_component) .{ null, null, null } else try self.overrideWords(ty) orelse .{ null, null, null };
@@ -2582,7 +2582,7 @@ pub const Builder = struct {
     /// override generic in its receiver captures `ty`'s descriptor.
     pub fn overrideWords(self: *Builder, ty: TypeId) Allocator.Error!?[3]?Word {
         if (self.override_words.get(ty)) |known| return known;
-        const overrides = try self.program.nominalOverrides(self.worker_id, ty);
+        const overrides = try self.program.nominalOverrides(ty);
         if (overrides[0] == null and overrides[1] == null and overrides[2] == null) return null;
         var reserved: [3]?Tables.RecipeId = .{ null, null, null };
         var words: [3]?Word = .{ null, null, null };
@@ -2599,7 +2599,7 @@ pub const Builder = struct {
                     const hidden = try self.program.arena.allocator().alloc(Word, procedure.bound.len + procedure.dicts.len + literal_count);
                     for (procedure.bound, hidden[0..procedure.bound.len]) |bound_ty, *desc| desc.* = try self.descWord(bound_ty);
                     for (procedure.dicts, hidden[procedure.bound.len..][0..procedure.dicts.len]) |requirement, *dict| dict.* = try self.dictionaryOfGraph(.{ .requirement = requirement }, .checked_error);
-                    try self.derivedLiteralArgs(procedure.target, procedure.bound, .checked_error, hidden[procedure.bound.len + procedure.dicts.len ..]);
+                    for (hidden[procedure.bound.len + procedure.dicts.len ..], 0..) |*literal, index| literal.* = try self.derivedLiteralArg(procedure.target, procedure.bound, @intCast(index));
                     try self.recipes.set(id.?, try self.dictionaryRecipe(procedure.entry, hidden));
                 },
                 // The local procedure's immortal callable is the override.
@@ -2656,14 +2656,12 @@ pub const Builder = struct {
     }
 
     /// Whether `inputs` are this worker's own table inputs, each read from
-    /// where the worker received it, in the order it received them. A recipe
-    /// reserved and not yet set is still being built here, so the worker did
-    /// not receive it.
+    /// where the worker received it, in the order it received them.
     fn isOwnInputs(self: *const Builder, inputs: []const Word) bool {
         if (inputs.len != self.layout.inputCount()) return false;
         for (inputs, 0..) |word, index| switch (word) {
             .static => return false,
-            .recipe => |id| switch (self.recipes.peek(id) orelse return false) {
+            .recipe => |id| switch (self.recipes.get(self.recipes.resolve(id))) {
                 .input => |input| if (input != index) return false,
                 .inherited, .scope_table, .desc, .args_desc, .callable, .table, .tag_index, .field_index, .update_plan, .rest_desc, .adapt_plan, .names_block => return false,
             },
@@ -3876,7 +3874,7 @@ pub const Builder = struct {
                 defer self.allocator.free(bound);
                 const hidden = try self.allocator.alloc(Word, bound.len + target_worker.dictionary_params.len + target_worker.literal_params);
                 defer self.allocator.free(hidden);
-                try self.derivedLiteralArgs(target, bound, .invariant, hidden[bound.len + target_worker.dictionary_params.len ..]);
+                try self.derivedLiteralArgs(target, bound, hidden[bound.len + target_worker.dictionary_params.len ..]);
                 var overrides: []const Tables.ScopedOverride = &.{};
                 if (target_worker.dictionary_params.len != 0) {
                     const span = request.root_evidence orelse invariant("a root whose target takes dictionaries has no root evidence");
@@ -3996,7 +3994,7 @@ pub const Builder = struct {
         if (edge) |omission| {
             try self.fillLiteralArgs(worker_id, omission, inputs[bound.len..]);
         } else {
-            try self.derivedLiteralArgs(worker_id, bound, .invariant, inputs[bound.len..]);
+            try self.derivedLiteralArgs(worker_id, bound, inputs[bound.len..]);
         }
         const args = try self.callArgs(&.{}, worker_id, inputs);
         defer self.allocator.free(args);
@@ -4618,7 +4616,7 @@ pub const Builder = struct {
                         // A read of the binding's value has no edge of its
                         // own, so the wrapper's literal arguments derive
                         // from this use's types.
-                        try self.derivedLiteralArgs(callee, bound, .invariant, hidden[bound.len..]);
+                        try self.derivedLiteralArgs(callee, bound, hidden[bound.len..]);
                         try self.finishCall(callee, hidden, bound, &.{}, try self.program.signatureAt(callee, callee_worker.ret, bound), eval.ty);
                     },
                     .discarded, .expect => invariant("a callable-eval binding's root holds a value, which no expect or discarded root does"),
@@ -5802,61 +5800,24 @@ pub const Builder = struct {
     }
 
     /// The literal arguments of `worker` whose scheme takes `bound`, for an
-    /// instantiation checking recorded no edge for, captured scopes' after
-    /// its own. A literal whose type there names this body's scope variables is
-    /// the argument the body's own scope takes for that literal at that type
-    /// (`scopeLiteralFor`), where it takes one. Any other is a thunk converting
-    /// it at those types (`WorkerKey.literal_thunk`).
-    pub fn derivedLiteralArgs(self: *Builder, worker_id: WorkerId, bound: []const TypeId, missing: MissingScopeEvidence, out: []Word) Allocator.Error!void {
+    /// instantiation checking recorded no edge for: a thunk per literal requirement
+    /// of each of its scopes, converting the literal at those types
+    /// (`WorkerKey.literal_thunk`), captured scopes' after its own.
+    pub fn derivedLiteralArgs(self: *Builder, worker_id: WorkerId, bound: []const TypeId, out: []Word) Allocator.Error!void {
         if (out.len == 0) return;
-        const owners = try self.scopeOwners(worker_id);
-        defer self.allocator.free(owners);
-        var position: usize = 0;
-        for (owners) |owner| {
-            const owner_worker = self.program.worker(owner).*;
-            const owner_bound = bound[0..owner_worker.scheme_vars.len];
-            const literal_requirements = owner_worker.literal_scopes[0];
-            if (literal_requirements.len > out.len - position) invariant("a worker's literal arguments differ from its scopes' literal_requirements");
-            for (literal_requirements, out[position..][0..literal_requirements.len], 0..) |requirement, *literal, index| {
-                const ty = try self.program.converter().convert(owner_worker.module, requirement.ty, .{ .module = owner_worker.module, .vars = owner_worker.scheme_vars, .bound = owner_bound });
-                if (!self.program.store.isVariableFree(ty)) {
-                    if (try self.scopeLiteralFor(requirement.site, ty)) |own| {
-                        literal.* = own;
-                        continue;
-                    }
-                    // A literal's conversion is its type's, so it has none at
-                    // a variable.
-                    if (requirement.site.kind != .constant_instance and self.program.store.get(ty) == .variable) {
-                        literal.* = switch (missing) {
-                            .invariant => invariant("a literal at a scope variable's type has no literal argument in its scope, which checking requires"),
-                            .checked_error => try self.composeDictionary(try self.program.crashDictionaryWorker(self.module, .checked_error), &.{}),
-                        };
-                        continue;
-                    }
-                }
-                literal.* = try self.composeLiteralThunk(try self.program.literalThunkWorker(owner, owner_bound, @intCast(index)), owner_bound);
-            }
-            position += literal_requirements.len;
-        }
-        if (position != out.len) invariant("a worker's literal arguments differ from its scopes' literal_requirements");
+        const entries = try self.program.literalThunks(self.allocator, worker_id, bound);
+        defer self.allocator.free(entries);
+        if (entries.len != out.len) invariant("a worker's literal arguments differ from its scopes' literal_requirements");
+        for (entries, out) |entry, *literal| literal.* = try self.composeLiteralThunk(entry, bound);
     }
 
-    /// The literal argument this body's scopes take for the literal at `site`
-    /// converted at `ty`, a type naming their variables, or null where they
-    /// take none (`MissingScopeEvidence`). A scheme's literal requirements
-    /// name each literal once per type its body reaches it at, whichever edge
-    /// reaches it (design.md "Literal Arguments").
-    fn scopeLiteralFor(self: *Builder, site: checked.LiteralSite, ty: TypeId) Allocator.Error!?Word {
-        const worker = self.currentWorker().*;
-        const env = (try self.program.scopeEnv(self.worker_id)).*;
-        var position: usize = 0;
-        for (worker.literal_scopes) |literal_requirements| {
-            for (literal_requirements) |requirement| {
-                if (requirement.site.eql(site) and try self.program.converter().convert(worker.module, requirement.ty, env) == ty) return try self.literalInputWord(position);
-                position += 1;
-            }
-        }
-        return null;
+    /// Literal argument `index` of `worker_id` whose scheme takes `bound`,
+    /// derived as `derivedLiteralArgs` derives every one.
+    fn derivedLiteralArg(self: *Builder, worker_id: WorkerId, bound: []const TypeId, index: u32) Allocator.Error!Word {
+        const entries = try self.program.literalThunks(self.allocator, worker_id, bound);
+        defer self.allocator.free(entries);
+        if (index >= entries.len) invariant("a worker's literal arguments differ from its scopes' literal_requirements");
+        return try self.composeLiteralThunk(entries[index], bound);
     }
 
     /// The callable of literal argument `thunk` of a worker whose scheme takes
@@ -7179,7 +7140,7 @@ pub const Builder = struct {
         for (related[0..outer_bound.len], outer_bound) |*slot, ty| {
             if (slot.* == .none) slot.* = .some(ty);
         }
-        try self.program.relateThroughRequirements(self.worker_id, self.module, vars, scheme.params, related);
+        try self.program.relateThroughRequirements(self.module, vars, scheme.params, related);
         return .{ .generic_fn = generic_fn, .related = related };
     }
 
@@ -9447,7 +9408,7 @@ pub const Builder = struct {
             // A call checking recorded no edge for (a platform requirement's
             // call of the app's binding) derives its literal arguments from
             // its instantiation, as it does its dictionaries.
-            try self.derivedLiteralArgs(callee, bound, .invariant, literals);
+            try self.derivedLiteralArgs(callee, bound, literals);
         } else {
             try self.fillLiteralArgs(callee, edge, literals);
         }
@@ -9650,7 +9611,7 @@ pub const Builder = struct {
         defer self.allocator.free(related);
         // Without a recorded instantiation, a variable the function type
         // doesn't mention is one the target's own requirements fix.
-        if (!recorded and related.len != 0) try self.program.relateThroughTargetRequirements(self.worker_id, callee, related);
+        if (!recorded and related.len != 0) try self.program.relateThroughTargetRequirementsDefaulting(callee, related);
         for (bound, 0..) |*slot, index| {
             const ty = if (index < related.len) related[index].get() else null;
             if (row_vars[index] and ty != null) {
@@ -10100,16 +10061,15 @@ pub const Builder = struct {
         return try self.dictionaryOfGraph(.{ .requirement = root }, .invariant);
     }
 
-    /// What a derived target takes for a requirement on a scope variable that
-    /// this body's scopes hold no dictionary for, or for a literal at a type
-    /// of the scope's that they take no argument for. A body's own dispatch
-    /// never names one, since checking requires the evidence in scope. A
+    /// What a dictionary graph holds for a requirement on a scope variable
+    /// that this body's scopes hold no dictionary for. A body's own dispatch
+    /// never names one, since checking requires the dictionary in scope. A
     /// nominal's override does where the body composes the nominal's
     /// descriptor at its own variables without the override's `where`
     /// clause in scope; checking reports a missing method at any dispatch
     /// from this body that reaches that override, so it crashes as that
     /// checked error.
-    const MissingScopeEvidence = enum { invariant, checked_error };
+    const MissingScopeDictionary = enum { invariant, checked_error };
 
     /// The dictionary of the requirement graph `root`: a target's dictionary
     /// is its entry capturing the descriptors of the types its scheme takes,
@@ -10120,8 +10080,8 @@ pub const Builder = struct {
     /// built for it. A target its own requirements lead back to is reserved
     /// before its children are built, so the dictionaries of a requirement
     /// that reaches itself capture one another (`materializeCallable`).
-    fn dictionaryOfGraph(self: *Builder, root: lower.DictionaryRoot, missing: MissingScopeEvidence) Allocator.Error!Word {
-        const graph = try self.program.dictionaryGraph(self.worker_id, root);
+    fn dictionaryOfGraph(self: *Builder, root: lower.DictionaryRoot, missing: MissingScopeDictionary) Allocator.Error!Word {
+        const graph = try self.program.dictionaryGraph(root);
         const nodes = graph.nodes;
         // Each entry's dictionary, at the callable its requirement names.
         const words = try self.allocator.alloc(?Word, nodes.len);
@@ -10162,7 +10122,7 @@ pub const Builder = struct {
                     const hidden = try self.program.arena.allocator().alloc(Word, bound.len + target.children.len + worker.literal_params);
                     for (bound, hidden[0..bound.len]) |ty, *desc| desc.* = try self.descWord(ty);
                     for (target.children, hidden[bound.len..][0..target.children.len]) |child, *dictionary| dictionary.* = words[child].?;
-                    try self.derivedLiteralArgs(target.target, bound, missing, hidden[bound.len + target.children.len ..]);
+                    try self.derivedLiteralArgs(target.target, bound, hidden[bound.len + target.children.len ..]);
                     const entry = try self.program.targetEntry(target);
                     if (targets[index]) |reserved| {
                         try self.recipes.set(reserved.recipe, try self.dictionaryRecipe(entry, hidden));
@@ -10194,16 +10154,31 @@ pub const Builder = struct {
 
     /// The dictionary this body's scopes hold for `requirement`'s method on
     /// scope variable `index`, as `requirement` calls it, or null when they
-    /// hold none (`MissingScopeEvidence`). The worker's scope
+    /// hold none (`MissingScopeDictionary`). The worker's scope
     /// holds the dictionary at the interface its own requirement names, so
     /// a requirement naming another storage of that signature (the wider
     /// result row of a nominal override's or a target's own requirement)
     /// takes it adapted, as evidence handing the dictionary on does
     /// (`dictionaryOfAt`, design.md "Sealed Result Rows").
     fn variableDictionary(self: *Builder, index: u32, requirement: lower.DictRequirement) Allocator.Error!?Word {
-        const held = try self.program.scopeRequirement(self.worker_id, index, requirement.module, requirement.method) orelse return null;
-        const own = try self.program.dictionaryTypeAtEdge(self.allocator, held.callable, requirement.callable);
-        return try self.adaptDictionary(try self.dictInputWord(held.position), own, requirement.callable);
+        const worker = self.currentWorker().*;
+        if (index >= worker.scheme_vars.len) invariant("a dispatcher variable is outside its worker's scope");
+        const variable = worker.scheme_vars[index];
+        const method_text = self.program.module(requirement.module).nameStore().methodNameText(requirement.method);
+        const names = self.program.module(worker.module).nameStore();
+        var offset: usize = 0;
+        for (worker.dict_scopes, worker.dict_scope_params) |scope, params| {
+            for (scope, 0..) |param_index, position| {
+                const param = params[param_index];
+                if (param.dispatcher_ty != variable or !std.mem.eql(u8, names.methodNameText(param.method), method_text)) continue;
+                const dictionary = try self.dictInputWord(offset + position);
+                const declared = try self.program.converter().convert(worker.module, param.callable_ty, (try self.program.scopeEnv(self.worker_id)).*);
+                const own = try self.program.dictionaryTypeAtEdge(self.allocator, declared, requirement.callable);
+                return try self.adaptDictionary(dictionary, own, requirement.callable);
+            }
+            offset += scope.len;
+        }
+        return null;
     }
 
     /// The dictionary of a derived map with the checked selection `plan`,
@@ -10480,7 +10455,7 @@ pub const Builder = struct {
                     switch (literal_source) {
                         .edge => |literal_args| @memcpy(target_literals, literal_args),
                         .scopes => try self.fillLiteralArgs(null, .{ .use = alias_step.lookup }, target_literals),
-                        .derived => try self.derivedLiteralArgs(callee, target_bound, .invariant, target_literals),
+                        .derived => try self.derivedLiteralArgs(callee, target_bound, target_literals),
                     }
                     const ret = try self.program.signatureAt(callee, target.ret, target_bound);
                     if (target.dictionary_params.len == 0) return .{ .hidden = hidden, .bound = target_bound, .ret = ret };
@@ -10634,7 +10609,7 @@ pub const Builder = struct {
         errdefer self.allocator.free(hidden);
         for (bound, hidden[0..bound.len]) |ty, *desc| desc.* = try self.descWord(ty);
         const ret = try self.program.signatureAt(callee, target.ret, bound);
-        try self.derivedLiteralArgs(callee, bound, .invariant, hidden[bound.len + target.dictionary_params.len ..]);
+        try self.derivedLiteralArgs(callee, bound, hidden[bound.len + target.dictionary_params.len ..]);
         if (target.dictionary_params.len == 0) return .{ .hidden = hidden, .bound = bound, .ret = ret };
         const instance = try self.program.targetRequirements(callee, bound);
         for (instance.requirements, hidden[bound.len..][0..target.dictionary_params.len]) |requirement, *dict| dict.* = try self.dictionaryFromType(requirement);

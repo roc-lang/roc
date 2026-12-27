@@ -921,9 +921,7 @@ fn nodeParamInfo(
                     .monomorphic => null,
                     .callable, .alias, .derived_from_callable => |ty| try convertIn(program, env, ty),
                 } orelse call_fn;
-                // A family's types name its own variables, which no worker's
-                // scope holds a dictionary for.
-                const bound = try program.boundTypesIn(module, env, callee, subst, node_fn, null);
+                const bound = try program.boundTypesIn(module, env, callee, subst, node_fn);
                 const key = target.key.template;
                 const templates = program.module(key.module).view.checked_procedure_templates;
                 const params = lower.poolSlice(

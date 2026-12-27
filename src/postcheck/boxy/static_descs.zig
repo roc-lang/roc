@@ -802,7 +802,7 @@ pub const StaticDescs = struct {
         const callable: ?ExportIndex = if (scoped) |word| switch (word) {
             .callable => |node| node,
             .desc, .scoped_desc, .table, .node, .zero, .int => types.invariant("an override scope's method is not a callable"),
-        } else if ((try self.program().nominalOverrides(null, key.ty))[index]) |override| switch (override) {
+        } else if ((try self.program().nominalOverrides(key.ty))[index]) |override| switch (override) {
             .procedure => |procedure| try self.staticCallable(owner, @as(u32, 4) + index, procedure),
             .local => types.invariant("a static descriptor's type holds a local-procedure override outside the override scope that supplies it"),
         } else null;
@@ -941,7 +941,7 @@ pub const StaticDescs = struct {
         if (self.dictionary_graphs.get(key.items)) |existing| return existing;
 
         const program_ = self.program();
-        const graph = (try program_.dictionaryGraph(null, root)).nodes;
+        const graph = (try program_.dictionaryGraph(root)).nodes;
         const nodes = try self.allocator.alloc(ExportIndex, graph.len);
         defer self.allocator.free(nodes);
         const thunks = try self.allocator.alloc([]const WorkerId, graph.len);

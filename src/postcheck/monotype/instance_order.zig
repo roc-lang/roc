@@ -1,11 +1,11 @@
 //! The order in which related method instances default their literals.
 //!
-//! Both lowerings derive a method's types from the methods its requirements
-//! select, over a table of instances where one reads another
-//! (design.md "Compiler-generated edges" and "Evidence the checker leaves to
-//! lowering"). A literal nothing determines takes checking's default, but an
-//! instance's literal can still be determined by an instance it reads, once
-//! that one's own literals have their defaults.
+//! Lowering derives a method's types from the methods its requirements select,
+//! over a table of instances where one reads another
+//! (`TargetRequirementRelation`; design.md "Compiler-generated edges"). A literal
+//! nothing determines takes checking's default, but an instance's literal can
+//! still be determined by an instance it reads, once that one's own literals
+//! have their defaults.
 
 const std = @import("std");
 const collections = @import("collections");

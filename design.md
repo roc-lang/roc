@@ -22815,53 +22815,24 @@ those types with dictionaries resolved from types
 (`Program.resolveRequirement`) and converts the literal there. Its frames
 compose their dictionaries at the first read too, so a derived codec or map
 requirement of a scope, which no conversion reads, is never resolved from a
-type.
-
-Where such an instantiation is derived in a generic body, a literal's type can
-name the body's own variables (`go = |x, n| Wrap.W(x).ping(n)`, whose `ping`
-calls itself and holds a literal of `n`'s type). The body's scheme has a
-literal requirement for that literal at that type when a checked edge reached
-the target and forwarded it, and the derived target then takes the body's own
-argument for it (`Body.scopeLiteralFor`), matched by the literal and its type.
-A literal at a scope variable itself has no other source, since its conversion
-is that variable's type's.
-
-Generic code also composes the descriptor of an open nominal type with the
+type. Generic code composes the descriptor of an open nominal type with the
 methods it carries, and a `to_inspect` among them can read a polymorphic
-constant at the type's own arguments (Polymorphic Constants), which no edge
-forwarded. The thunk of a value whose type is open there is generic over the
-worker's scheme: it is one worker for every such composition, and captures a
-type table of the descriptors the scheme's variables take, as any other generic
-entry does.
+constant at the type's own arguments (Polymorphic Constants). The thunk of a
+value whose type is open there is generic over the worker's scheme: it is one
+worker for every such composition, and captures a type table of the
+descriptors the scheme's variables take, as any other generic entry does.
 
 The types such an instantiation's scheme takes (`Program.instantiateTarget`)
 are first those its callable type relates, then those its own requirements
-determine (`requirement_relation.zig`): a requirement whose dispatcher's head
-is known resolves to a method, and the method's type unifies with the
-requirement's callable. The relation unifies types over cells, each standing for a type
-not yet determined, so what a method leaves open in part is related in part:
-`nil = |_| []` returns a `List` whose element another requirement can still
-determine, and a tag the method returns joins the open row the requirement
-names. `List.map` at `(List(Bool), (Bool -> b)) -> List(U8)` fixes `b` to
-`U8`. A variable of the method that the callable leaves open is one the
-method's own requirements determine, the same way: `inner = |Wrap.W(x)|
-x.deep()` returns whatever `deep` returns. The relation is therefore over
-instances, each a scheme with what was known of its variables when a
-requirement reached it, solved once however many requirements reach it; an
-instance that determines more relates its readers again, so a recursion among
-methods is an instance that reads itself. A
-requirement that a generated equality or hash answers relates at that method's
-interface (`T, T -> Bool`, `T, Hasher -> Hasher`), as an override does, so in
-`|p, h| p.up.to_hash(p.across.to_hash(h))` the inner call returns a `Hasher`. A
-requirement on a variable of the body's own scope relates at the type the
-scope's requirement names, whose dictionary answers it. A numeric variable
-nothing determines then takes its default, as checking defaults it, and the
-requirements determine what follows from it (the result of `map` with a
-function returning that literal is `List(Dec)`) before any remaining variable
-seals. A method's literal that its callable names is its caller's to determine,
-and a scheme's literals wait for those of the methods it reads, whose results
-can still determine them (`instance_order.zig`), so the defaults do not depend
-on which requirement was related first.
+determine: a requirement whose dispatcher is known resolves to a method, and
+each variable of the requirement's callable takes the type the method's type
+holds at its position. A method variable the callable names at two positions
+is one type, so a variable at one of them takes the type the other holds
+there: `List.map` at `(List(Bool), (Bool -> b)) -> List(U8)` fixes `b` to
+`U8`. A numeric variable nothing determines then takes its default, as
+checking defaults it, and the requirements determine what follows from it
+(the result of `map` with a function returning that literal is `List(Dec)`)
+before any remaining variable seals.
 
 Every evidence parameter is a runtime dictionary, a numeral requirement's
 included: a body converts a literal through its dictionary wherever no

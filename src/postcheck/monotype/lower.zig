@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const FixedPoint = @import("../fixed_point.zig");
-const InstanceOrder = @import("../instance_order.zig");
+const InstanceOrder = @import("instance_order.zig");
 const TypeDigestHasher = @import("base").TypeDigestHasher;
 const check = @import("check");
 const can = @import("can");
