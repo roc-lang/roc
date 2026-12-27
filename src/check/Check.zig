@@ -14494,6 +14494,13 @@ fn markWhereClauseBodyRequired(self: *Self, rigid: types_mod.Rigid, use: StaticD
     }
 }
 
+/// The where-method signature the body dispatch with the raw callable
+/// `constraint_fn_var` was matched to, once it has been.
+fn recordedWhereMethodSignature(self: *Self, constraint_fn_var: Var) ?Var {
+    const record_idx = self.where_method_use_record_by_fn_var.get(constraint_fn_var) orelse return null;
+    return @fromBackingInt(@intCast(self.cir.scheme_uses.items()[record_idx].scheme_root));
+}
+
 /// Return the already-minted copy for a body dispatch revisited by the
 /// constraint fixpoint. One raw body callable denotes one body-dispatch use, so a
 /// revisit must reuse its recorded copy rather than append a second edge.
@@ -62965,7 +62972,12 @@ inline fn processDeferredDispatchEntryRelations(
                 }
                 // Then, lookup the inferred constraint in the actual list of rigid constraints
                 const matched_rigid_var = if (annotated_row_value) |value|
-                    self.annotatedRowRequirementFor(rigid_constraints_range, constraint.fn_name, value)
+                    // The body can make two records the annotation states the
+                    // method on one type, and both statements are then about
+                    // `value`. A relation visited again keeps the one that
+                    // answered it.
+                    self.recordedWhereMethodSignature(constraint.fn_var) orelse
+                        self.annotatedRowRequirementFor(rigid_constraints_range, constraint.fn_name, value)
                 else
                     self.ident_to_var_map.get(constraint.fn_name);
                 if (matched_rigid_var) |rigid_var| {

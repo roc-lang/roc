@@ -17601,6 +17601,12 @@ standing for that record type. The binding holds one requirement, and
 publishes one evidence parameter, per method and per record type ending in
 the variable, and a body's method call is related to the one stated on the
 value it is called on.
+A body can make two of those record types one type, as `has = |items, item|
+items.contains(item)` does with `has : List({ id : U64, ..r }), { id : U64,
+..r } -> Bool where [r.is_eq : r, r -> Bool]`. Both statements are then about
+that type, so either answers a call on it, and a call one of them already
+answered keeps that one (`recordedWhereMethodSignature`). Pinned by
+`test/cli/methods_on_open_rows/TwoRowRecordsMadeOne.roc`.
 A requirement on `ρ` therefore never depends on which of those records the
 body called the method on.
 

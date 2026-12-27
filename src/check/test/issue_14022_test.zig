@@ -53,3 +53,25 @@ test "issue 14022 - an unannotated forward of a where requirement on two differe
         \\answer = forward({ id: "i", name: "x" }, { key: "k", name: "x" })
     );
 }
+
+test "issue 14022 - List.contains on two same-shaped open records sharing ..r checks cleanly" {
+    try expectNoProblems(
+        \\Repro :: [].{}
+        \\
+        \\has : List({ id : U64, ..r }), { id : U64, ..r } -> Bool where [r.is_eq : r, r -> Bool]
+        \\has = |items, item| items.contains(item)
+        \\
+        \\answer = has([{ id: 1, name: "x" }], { id: 1, name: "x" })
+    );
+}
+
+test "issue 14022 - Set.from_list on an open record sharing ..r with the result checks cleanly" {
+    try expectNoProblems(
+        \\Repro :: [].{}
+        \\
+        \\distinct : List({ id : U64, ..r }) -> Set({ id : U64, ..r }) where [r.is_eq : r, r -> Bool, r.to_hash : r, Hasher -> Hasher]
+        \\distinct = |items| Set.from_list(items)
+        \\
+        \\answer = distinct([{ id: 1, name: "x" }, { id: 1, name: "x" }]).len()
+    );
+}
