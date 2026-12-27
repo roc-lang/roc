@@ -449,7 +449,7 @@ fn followResponse(
     var decompress: std.http.Decompress = undefined;
     const decompress_len: usize = switch (head.content_encoding) {
         .identity => 0,
-        .zstd => std.compress.zstd.default_window_len,
+        .zstd => std.compress.zstd.default_window_len + std.compress.zstd.block_size_max,
         .deflate, .gzip => std.compress.flate.max_window_len,
         .compress => return error.HttpError,
     };
