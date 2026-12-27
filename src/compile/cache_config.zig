@@ -475,7 +475,10 @@ pub const Constants = struct {
     /// with its own diagnostic, so no closure captures a `var`.
     /// 228: each module records the component comparisons of its derived
     /// `is_eq`s and `to_hash`es whose evidence a type alone may not determine.
-    pub const CACHE_VERSION = 228;
+    /// 229: each module records which of its definitions a definition demands
+    /// as a graph with shared nodes, and finds a callable binding's template
+    /// by its compile-time root.
+    pub const CACHE_VERSION = 229;
 };
 
 /// Configuration for the Roc cache system.
