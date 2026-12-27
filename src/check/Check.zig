@@ -36701,6 +36701,7 @@ const ExprCheckFrame = struct {
             }, env);
             const roots = [_]BoundaryRoot{.{ .owner = self.expr_var_raw, .interface = self.expr_var, .annotation = .of(self.annotation) }};
             _ = try checker.relateBoundaryPredeclaredUses(&roots, env);
+            try checker.finalizeFunctionEffectsAtBoundary(&roots);
             try self.generalize(checker, env);
             checker.publishBoundaryPredeclaredSchemes(&roots);
         }
@@ -39682,7 +39683,12 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
             else
                 try self.unify(decl_pattern_var, decl_expr_var, env);
 
-            if (decl_pattern_result.isProblem() or self.types.resolveVar(decl_expr_var).desc.content == .err) {
+            // A declaration with no body evaluates nothing, so an erroneous
+            // annotation leaves nothing to retire: each reference to it is
+            // erroneous at the reference.
+            if (!exprStandsForNoBody(self.cir.store.exprKind(decl_stmt.expr)) and
+                (decl_pattern_result.isProblem() or self.types.resolveVar(decl_expr_var).desc.content == .err))
+            {
                 try self.markErroneousValueExpr(decl_stmt.expr);
                 try self.rejectStatement(stmt_idx, .some(decl_stmt.expr));
             }
@@ -39729,6 +39735,7 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
                     .binding = .some(decl_pattern_var),
                     .definition = .some(.{ .expr = decl_stmt.expr, .pattern = .some(decl_stmt.pattern) }),
                 }, env);
+                try self.finalizeFunctionEffectsAtBoundary(&.{.{ .owner = decl_pattern_var, .interface = decl_pattern_var }});
                 try self.judgePendingAccessesAtBoundary(env);
                 self.unify_scratch.clearPersistentOpenings();
                 try self.linkDeferredUsesFrom(env.rank());

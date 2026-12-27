@@ -24710,12 +24710,34 @@ own cells unifies the cell with that other node, so the expansion's interface
 is specific to that type and is stored for no other request.
 
 A generalized local function's relations are applied in a child scope frame
-at its use. A use inside that frame is a recursive use, which an annotated
+at its use, over detached inputs, and summarized like a dependency's, in their
+own key domain. Its input is wider than a dependency's: the use, the scope's
+own substitution cells, and those of every enclosing frame, because a local's
+relations can also constrain the variables of the frames around it. The key's
+evidence is the whole evidence chain, whose innermost frame names the scope.
+Local functions that each use the one before them several times are therefore
+related once per function and distinct input, not once per path between them
+(the pins are the compile tests in `src/compile/test/issue_14365_test.zig`).
+
+A use's summary is taken from its component before the use relates back, and
+only when the use is the component's root: a use inside a larger recursive
+component has already related its enclosing variables to that component's. Nor
+is a use summarized whose evidence names live cells or a declaration context of
+the requesting graph, which the key does not record. Such an expansion still
+answers a later use of the very same cells and evidence in its graph, since its
+relations reach exactly those cells. A local expansion's variables stand for
+its request's, as an expansion's hole cells do, so a recursive dependency
+request made inside a local function is recognized through the detached cells
+and joins the unfinished expansion it names.
+
+A use inside the scope's own frame is a recursive use, which an annotated
 local may make at another instantiation of its own variables, so it relates
 to a fresh instantiation of the scope's root that shares only the enclosing
 frames' variables. The active frame already applies the scope's relations,
 and what they imply about enclosing variables is the same at every
-instantiation.
+instantiation. Local functions cannot be mutually recursive, so the only scopes
+a use finds active are its own and its lexical ancestors', which are active at
+every use of it: a summary never depends on which other scopes were active.
 
 A component is complete when its root expansion finishes, before the root
 relates back to its request: every other member has related back only to a
@@ -28393,10 +28415,20 @@ environment reaches one of its own lambdas. Otherwise the scheme is every
 node of its function types (arguments, callable slots, results, and through
 the slots every member's captures and the images of the instantiations
 members name) that the group owns, that its environment does not reach, and
-that reaches a callable slot. Every callable-bearing lazy leaf the walk meets
-is expanded first, so a scheme holds no leaf: an image reproduces the ties a
-leaf's expansion would make, and finalization never gives an untouched
-scheme leaf a clone other leaves share. A delayed image (below) the group
+that reaches a callable slot. A callable-bearing lazy leaf the walk meets is
+expanded first when its expansion would tie it to another var: when it is in a
+clone context, or reads a binding of an argument scope it inherited. An image
+then reproduces those ties. Any other leaf stands for a fresh clone of its
+Monotype that nothing else references (Row Joins), so it stays a leaf and is a
+scheme node as it stands, and its image is a fresh leaf of the same Monotype,
+never a delayed image. A function type that repeats a type along many paths
+therefore costs its Monotype's graph, not its paths: the pin is the compile
+test "lambda-set solving a type that holds a shared type twice per level grows
+linearly" (`src/compile/test/issue_14365_test.zig`). Nothing expands a scheme
+leaf once the group finishes, so a reader without an instance reads it through
+a fresh leaf of its own, and finalization, which gives other untouched leaves
+one shared clone, stores the clone's content in the scheme node itself: scheme
+nodes are named by their vars, so no two are ever one class. A delayed image (below) the group
 never expanded is a scheme node as it stands: it stands for a scheme node of
 the group it instantiates, so it reaches a callable slot, and the walk does
 not expand it. Instead the walk visits every image made so far of every
@@ -34976,7 +35008,13 @@ LIR lowerer records each emitted `assign_ref` target's provenance from it, and
 the resolution in `lir/erased_owner.zig` follows it. A LIR transform that
 rewrites the definitions on such a chain, as join scalarization does when it
 turns field reads into aliases, re-resolves the reuse sources of the procedures
-it changes with that resolution. Both lowerings record the closure as every
+it changes with that resolution. ARC solves which local holds each unit from the
+resolved sources, so nothing re-resolves them afterwards: a committed reread
+(Field Takes From Dying Aggregates) becomes an alias that can hold a unit of its
+own, and a call through it still transfers that unit. Certification therefore
+requires the closure and the reuse source to resolve to one root, not the reuse
+source to be that root, and its ownership ledger checks that the reuse source
+holds the unit a transfer moves. Both lowerings record the closure as every
 erased call's reuse source, resolved to the allocation's root after lowering,
 and mark `result_reuse` when the call's result type holds exactly one
 erased-callable slot (`.boxy`: `types.Converter.erasedResultSlots`: a function
@@ -37669,6 +37707,13 @@ Preparation uses only parser state and releases it before compilation. It does
 not allocate a type store, run an extra checking pass, or retain dependency ASTs.
 Checking remains responsible for validating implementations and entrypoint types.
 
+A staged default app is compiled from generated sources: the user's file with
+its platform wiring, and the Echo platform. `check` and the interpreter's
+run-once path write no files of their own, so they serve those sources from
+memory (`CoreCtx.VirtualDir`) at paths below the user's file, and need no
+writable directory. Commands that link an executable write the sources into the
+scratch directory that already holds their link inputs.
+
 ## Isolated Effects
 
 A top-level `expect!` is a test whose body may perform effects. It is the only
@@ -39676,8 +39721,8 @@ procedures it generates, the payloads they pack, and the erased procedures they
 register all agree with the program's values.
 
 Headerless default apps never hot reload. They compile through synthetic
-temporary source files that are discarded after each run, so there is nothing
-stable to reload; they always run once, even where the shared-memory shim is
+sources that are discarded after each run, so there is nothing stable to
+reload; they always run once, even where the shared-memory shim is
 available. Hot loading therefore applies only to apps with a real platform
 header. Windows uses explicit shared-memory handle inheritance for both the host
 shim child and the internal rebuild worker.

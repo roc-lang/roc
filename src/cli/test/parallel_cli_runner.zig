@@ -831,6 +831,8 @@ const CustomCase = enum {
     install_run_roundtrip,
     install_hash_mismatch,
     issue_13451_bump_hash_mismatch_cache,
+    issue_14419_headerless_check_unwritable_cache,
+    default_app_commands_without_output_need_no_cache,
     url_bundle_expanded_limit,
     install_glue_roundtrip,
     glue_debug,
@@ -1162,6 +1164,8 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .install_run_roundtrip,
         .install_hash_mismatch,
         .issue_13451_bump_hash_mismatch_cache,
+        .issue_14419_headerless_check_unwritable_cache,
+        .default_app_commands_without_output_need_no_cache,
         .url_bundle_expanded_limit,
         .install_glue_roundtrip,
         .glue_debug,
@@ -3078,6 +3082,20 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "echo platform: boxy List.map result boxing preserves transform payloads (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{"--specialize=no"}, .roc_file = "test/echo/boxy_map_trim.roc", .stdout_exact = "Alice, Bob, Charlie\n" } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: deferred iterator request reuses an eagerly lowered wrapper callee (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{"--opt=interpreter"}, .roc_file = "test/echo/iterator_wrapper_reuse.roc", .stdout_exact = "3\n" } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: deferred iterator request reuses an eagerly lowered wrapper callee (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{"--opt=dev"}, .roc_file = "test/echo/iterator_wrapper_reuse.roc", .stdout_exact = "3\n" } } },
+    // Repro for https://github.com/roc-lang/roc/issues/14365: compiling cost
+    // the number of paths through nested local functions, which doubles per
+    // level, so at this program's depth it never finished.
+    .{ .id = 0, .suite = .echo, .name = "issue 14365: deeply nested local functions compile in proportion to the program (interpreter, --specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--no-cache", "--specialize=yes" }, .roc_file = "test/echo/issue_14365_deep_local_functions.roc", .stdout_exact = "0 types\n0 uses\n0 literals\n" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14365: deeply nested local functions compile in proportion to the program (interpreter, --specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--no-cache", "--specialize=no" }, .roc_file = "test/echo/issue_14365_deep_local_functions.roc", .stdout_exact = "0 types\n0 uses\n0 literals\n" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14365: deeply nested local functions compile in proportion to the program (dev, --specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache", "--specialize=yes" }, .roc_file = "test/echo/issue_14365_deep_local_functions.roc", .stdout_exact = "0 types\n0 uses\n0 literals\n" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14365: deeply nested local functions compile in proportion to the program (dev, --specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache", "--specialize=no" }, .roc_file = "test/echo/issue_14365_deep_local_functions.roc", .stdout_exact = "0 types\n0 uses\n0 literals\n" } } },
+    // Repro for https://github.com/roc-lang/roc/issues/14365: a literal reached
+    // through a sibling local function read its conversion from that sibling's
+    // scope, which crashed the compiler or converted at another type.
+    .{ .id = 0, .suite = .echo, .name = "issue 14365: a literal reached through a sibling local function converts at its declaring scope (interpreter, --specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--no-cache", "--specialize=yes" }, .roc_file = "test/echo/sibling_local_function_literals.roc", .stdout_exact = "ab\nab\nab\nabb\n" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14365: a literal reached through a sibling local function converts at its declaring scope (interpreter, --specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--no-cache", "--specialize=no" }, .roc_file = "test/echo/sibling_local_function_literals.roc", .stdout_exact = "ab\nab\nab\nabb\n" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14365: a literal reached through a sibling local function converts at its declaring scope (dev, --specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache", "--specialize=yes" }, .roc_file = "test/echo/sibling_local_function_literals.roc", .stdout_exact = "ab\nab\nab\nabb\n" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14365: a literal reached through a sibling local function converts at its declaring scope (dev, --specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache", "--specialize=no" }, .roc_file = "test/echo/sibling_local_function_literals.roc", .stdout_exact = "ab\nab\nab\nabb\n" } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: parametric interface summaries serve every unification-only instantiation (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{"--opt=interpreter"}, .roc_file = "test/echo/parametric_interface_summaries.roc", .stdout_exact = "[2, 3, 1]\nfirst 7\n21C <empty>\n" } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: parametric interface summaries serve every unification-only instantiation (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{"--opt=dev"}, .roc_file = "test/echo/parametric_interface_summaries.roc", .stdout_exact = "[2, 3, 1]\nfirst 7\n21C <empty>\n" } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: for loops over iterators built in the loop yield what collect yields (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--no-cache", "--specialize=no" }, .roc_file = "test/echo/for_chain_loops.roc", .stdout_exact = "exclusive range: [1, 2, 3, 4, 5]\ninclusive range: [1, 2, 3, 4]\nempty ranges: []\ninclusive range up to the largest U8: [250, 251, 252, 253, 254, 255]\nexclusive range up to the largest U8: [250, 251, 252, 253, 254]\nnegative range: [-3, -2, -1, 0, 1]\nevery I8: 256 items from Ok(-128) to Ok(127)\nlist: [1, 5, 2, 10, 3]\nreversed list: [3, 10, 2, 5, 1]\nstring bytes: [104, 195, 169, 108, 108, 111]\nmap, keep_if, with_index, take_first: [(0, 10), (1, 20), (2, 6)]\nrange, drop_if, drop_first, with_index: [(0, 4), (1, 5), (2, 7), (3, 8), (4, 10), (5, 11)]\nreversed list, with_index, keep_if, drop_first: [(2, 2), (4, 1)]\ntake_first(0) and drop_first past the end: []\ntake_first inside and outside other adapters: [2, 4]\nmap stops where take_first stops: [1, 2, 3]\nmapped bytes: bcd\nsum until it passes 20: 21\nstrings through keep_if and map: [\"a!\", \"ccc!\", \"dddd!\"]\n" } } },
@@ -3356,6 +3374,10 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "echo platform: a local function whose body is a rejected call evaluates its earlier operands when called (dev backend)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache" }, .roc_file = "test/echo/erroneous_local_function_body.roc", .exit = .{ .code = 1 }, .stdout_exact = "before\n", .contains = &.{.{ .stream = .stderr, .text = "[dbg] \"arg\"\nRoc application crashed with this message:\n\n\truntime error" }}, .occurrences = &.{.{ .stream = .stderr, .text = "Roc application crashed", .count = 1 }}, .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a local function whose body is a rejected call evaluates its earlier operands when called (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/erroneous_local_function_body.roc", .exit = .{ .code = 1 }, .stdout_exact = "before\n", .contains = &.{.{ .stream = .stderr, .text = "[dbg] \"arg\"\nRoc application crashed with this message:\n\n\truntime error" }}, .occurrences = &.{.{ .stream = .stderr, .text = "Roc application crashed", .count = 1 }}, .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a local function whose body is a rejected call evaluates its earlier operands when called (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/erroneous_local_function_body.roc", .exit = .{ .code = 1 }, .stdout_exact = "before\n", .contains = &.{.{ .stream = .stderr, .text = "[dbg] \"arg\"\nRoc application crashed with this message:\n\n\truntime error" }}, .occurrences = &.{.{ .stream = .stderr, .text = "Roc application crashed", .count = 1 }}, .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: an unused local declaration with no body and an erroneous type evaluates nothing (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--no-cache" }, .roc_file = "test/echo/unused_erroneous_declaration_without_body.roc", .exit = .{ .code = 1 }, .stdout_exact = "1 On\n", .contains = &.{.{ .stream = .stderr, .text = "undeclared type" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "runtime error" }, .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: an unused local declaration with no body and an erroneous type evaluates nothing (dev backend)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache" }, .roc_file = "test/echo/unused_erroneous_declaration_without_body.roc", .exit = .{ .code = 1 }, .stdout_exact = "1 On\n", .contains = &.{.{ .stream = .stderr, .text = "undeclared type" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "runtime error" }, .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: an unused local declaration with no body and an erroneous type evaluates nothing (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/unused_erroneous_declaration_without_body.roc", .exit = .{ .code = 1 }, .stdout_exact = "1 On\n", .contains = &.{.{ .stream = .stderr, .text = "undeclared type" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "runtime error" }, .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: an unused local declaration with no body and an erroneous type evaluates nothing (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/unused_erroneous_declaration_without_body.roc", .exit = .{ .code = 1 }, .stdout_exact = "1 On\n", .contains = &.{.{ .stream = .stderr, .text = "undeclared type" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "runtime error" }, .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: roc check reports a lambda argument whose body is a rejected call evaluates its earlier operands when called", .body = .{ .command = .{ .args = &.{ "check", "--no-cache", "--no-color" }, .roc_file = "test/echo/erroneous_lambda_argument_body.roc", .exit = .failure, .contains = &.{.{ .stream = .stderr, .text = "undefined_thing" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a lambda argument whose body is a rejected call evaluates its earlier operands when called (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--no-cache" }, .roc_file = "test/echo/erroneous_lambda_argument_body.roc", .exit = .{ .code = 1 }, .stdout_exact = "before\n", .contains = &.{.{ .stream = .stderr, .text = "[dbg] \"arg\"\nRoc application crashed with this message:\n\n\truntime error" }}, .occurrences = &.{.{ .stream = .stderr, .text = "Roc application crashed", .count = 1 }}, .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a lambda argument whose body is a rejected call evaluates its earlier operands when called (dev backend)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache" }, .roc_file = "test/echo/erroneous_lambda_argument_body.roc", .exit = .{ .code = 1 }, .stdout_exact = "before\n", .contains = &.{.{ .stream = .stderr, .text = "[dbg] \"arg\"\nRoc application crashed with this message:\n\n\truntime error" }}, .occurrences = &.{.{ .stream = .stderr, .text = "Roc application crashed", .count = 1 }}, .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
@@ -7063,6 +7085,9 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "URL and platform bundles enforce expanded-size limits during extraction", .body = .{ .custom = .url_bundle_expanded_limit } },
     .{ .id = 0, .suite = .subcommands, .name = "roc install rejects a hash mismatch and leaves no entry", .body = .{ .custom = .install_hash_mismatch } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13451: roc bump rejects an old bundle with a hash mismatch and leaves no package cache entry", .body = .{ .custom = .issue_13451_bump_hash_mismatch_cache } },
+    // https://github.com/roc-lang/roc/issues/14419: checking produces no output, so it needs no writable cache folder.
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14419: roc check on a headerless app succeeds when the cache folder cannot be created", .body = .{ .custom = .issue_14419_headerless_check_unwritable_cache } },
+    .{ .id = 0, .suite = .subcommands, .name = "a default app is interpreted without a writable cache folder and checked without a home folder", .body = .{ .custom = .default_app_commands_without_output_need_no_cache } },
     .{ .id = 0, .suite = .subcommands, .name = "roc install/glue roundtrip for a glue spec plugin", .body = .{ .custom = .install_glue_roundtrip } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test runs pure expects for a wasm-only platform (issue 9668)", .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--no-cache" }, .roc_file = "test/cli/issue_9668_wasm_only_platform.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "1 test passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "shared libraries" }, .{ .stream = .stderr, .text = ".so/.dylib/.dll" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc explains wasm-only Shared output as a wasm module (issue 9668)", .body = .{ .command = .{ .args = &.{"--no-cache"}, .roc_file = "test/cli/issue_9668_wasm_only_platform.roc", .exit = .failure, .contains = &.{ .{ .stream = .stderr, .text = "targets wasm32" }, .{ .stream = .stderr, .text = ".wasm module" }, .{ .stream = .stderr, .text = "roc build" }, .{ .stream = .stderr, .text = "wasm artifact" } }, .not_contains = &.{.{ .stream = .stderr, .text = ".so/.dylib/.dll" }} } } },
@@ -8762,6 +8787,8 @@ fn runCustomCase(
         .install_run_roundtrip => customInstallRunRoundtrip(io, allocator, &env, &timer, timeout_ms),
         .install_hash_mismatch => customInstallHashMismatch(io, allocator, &env, &timer, timeout_ms),
         .issue_13451_bump_hash_mismatch_cache => customIssue13451BumpHashMismatchCache(io, allocator, &env, &timer, timeout_ms),
+        .issue_14419_headerless_check_unwritable_cache => customIssue14419HeaderlessCheckUnwritableCache(io, allocator, &env, &timer, timeout_ms),
+        .default_app_commands_without_output_need_no_cache => customDefaultAppCommandsWithoutOutputNeedNoCache(io, allocator, &env, &timer, timeout_ms),
         .url_bundle_expanded_limit => customUrlBundleExpandedLimit(io, allocator, &env, &timer, timeout_ms),
         .install_glue_roundtrip => customInstallGlueRoundtrip(io, allocator, &env, &timer, timeout_ms),
         .glue_debug => customGlueDebug(io, allocator, &env, &timer, timeout_ms),
@@ -22469,6 +22496,73 @@ fn customIssue13451BumpHashMismatchCache(io: std.Io, allocator: Allocator, env: 
         return customFailure(allocator, timer, "bump of a hash-mismatched bundle left a package cache entry at {s}", .{cache_entry});
     } else |_| {}
     return null;
+}
+
+/// Repro for https://github.com/roc-lang/roc/issues/14419: `roc check` writes
+/// no output, so a headerless app checks cleanly, with and without
+/// `--no-cache`, when the cache folder cannot be created. The cache folder is
+/// a path below a regular file, which no user can create.
+fn customIssue14419HeaderlessCheckUnwritableCache(io: std.Io, allocator: Allocator, env: *const CaseEnv, timer: *harness.Timer, timeout_ms: u64) ?TestResult {
+    var isolated = CaseEnv{ .dirs = env.dirs, .env_map = env.env_map.clone(allocator) catch |err|
+        return customInfraFailure(allocator, timer, "failed to clone environment: {}", .{err}) };
+    defer isolated.env_map.deinit();
+
+    const regular_file = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "not_a_directory" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate file path: {}", .{err});
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = regular_file, .data = "" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to write {s}: {}", .{ regular_file, err });
+    const cache_root = std.fs.path.join(allocator, &.{ regular_file, "cache" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate cache path: {}", .{err});
+    for ([_][]const u8{ "ROC_CACHE_DIR", "XDG_CACHE_HOME" }) |key| {
+        isolated.env_map.put(key, cache_root) catch |err|
+            return customInfraFailure(allocator, timer, "failed to set {s}: {}", .{ key, err });
+    }
+
+    for ([_][]const []const u8{ &.{ "check", "--no-cache" }, &.{"check"} }) |args| {
+        if (runRocAndCheck(io, allocator, &isolated, timer, timeout_ms, .{
+            .args = args,
+            .roc_file = "test/cli/issue_14419_headerless_app.roc",
+            .exit = .success,
+            .contains = &.{.{ .stream = .stdout, .text = "No errors found" }},
+        })) |failure| return failure;
+    }
+    return null;
+}
+
+/// Neither command writes an output file, so neither needs a place to write.
+fn customDefaultAppCommandsWithoutOutputNeedNoCache(io: std.Io, allocator: Allocator, env: *const CaseEnv, timer: *harness.Timer, timeout_ms: u64) ?TestResult {
+    const cache_keys = [_][]const u8{ "ROC_CACHE_DIR", "XDG_CACHE_HOME" };
+
+    var unwritable = CaseEnv{ .dirs = env.dirs, .env_map = env.env_map.clone(allocator) catch |err|
+        return customInfraFailure(allocator, timer, "failed to clone environment: {}", .{err}) };
+    defer unwritable.env_map.deinit();
+    const regular_file = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "not_a_directory" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate file path: {}", .{err});
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = regular_file, .data = "" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to write {s}: {}", .{ regular_file, err });
+    const cache_root = std.fs.path.join(allocator, &.{ regular_file, "cache" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate cache path: {}", .{err});
+    for (cache_keys) |key| {
+        unwritable.env_map.put(key, cache_root) catch |err|
+            return customInfraFailure(allocator, timer, "failed to set {s}: {}", .{ key, err });
+    }
+    if (runRocAndCheck(io, allocator, &unwritable, timer, timeout_ms, .{
+        .args = &.{ "run", "--opt=interpreter", "--no-cache" },
+        .roc_file = "test/echo/effectful_expects.roc",
+        .exit = .success,
+        .contains = &.{.{ .stream = .stdout, .text = "hi" }},
+    })) |failure| return failure;
+
+    var homeless = CaseEnv{ .dirs = env.dirs, .env_map = env.env_map.clone(allocator) catch |err|
+        return customInfraFailure(allocator, timer, "failed to clone environment: {}", .{err}) };
+    defer homeless.env_map.deinit();
+    for (cache_keys ++ [_][]const u8{"HOME"}) |key| _ = homeless.env_map.swapRemove(key);
+    return runRocAndCheck(io, allocator, &homeless, timer, timeout_ms, .{
+        .args = &.{ "check", "--no-cache" },
+        .roc_file = "test/cli/issue_14419_headerless_app.roc",
+        .exit = .success,
+        .contains = &.{.{ .stream = .stdout, .text = "No errors found" }},
+    });
 }
 
 fn createWorkSubdir(io: std.Io, allocator: Allocator, env: *const CaseEnv, name: []const u8) CliRunnerError![]const u8 {
