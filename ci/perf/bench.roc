@@ -1740,7 +1740,10 @@ time_phases! = |benchmark, { slots, first_round }| {
 	phase_median = |runs, name|
 		median(runs.join_map(|run| run.keep_if(|t| t.name == name).map(|t| t.ms)))
 
-	first_head_run = $head_runs.first() ?? crash "time_phases!: each side has `timings_run_count` runs"
+	base_runs = $base_runs
+	head_runs = $head_runs
+
+	first_head_run = head_runs.first() ?? crash "time_phases!: each side has `timings_run_count` runs"
 
 	rows = first_head_run.join_map(
 		|timing| {
@@ -1750,7 +1753,7 @@ time_phases! = |benchmark, { slots, first_round }| {
 					Part => timing.name
 				}
 
-			match (phase_median($base_runs, timing.name), phase_median($head_runs, timing.name)) {
+			match (phase_median(base_runs, timing.name), phase_median(head_runs, timing.name)) {
 				(Ok(base_ms), Ok(head_ms)) =>
 					if timing.level == Part and base_ms < 1.0 and head_ms < 1.0 {
 						[]
