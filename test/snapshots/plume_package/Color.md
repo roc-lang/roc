@@ -1014,7 +1014,7 @@ is_named_color = |str| {
 			(e-block
 				(s-let
 					(p-assign (ident "rounded"))
-					(e-dispatch-call (method "div_by") (constraint-fn-var 594)
+					(e-dispatch-call (method "div_by") (constraint-fn-var 592)
 						(receiver
 							(e-runtime-error (tag "erroneous_value_expr")
 								(e-lookup-local
@@ -1047,7 +1047,7 @@ is_named_color = |str| {
 			(e-block
 				(s-let
 					(p-assign (ident "bytes"))
-					(e-dispatch-call (method "to_utf8") (constraint-fn-var 597)
+					(e-dispatch-call (method "to_utf8") (constraint-fn-var 595)
 						(receiver
 							(e-lookup-local
 								(p-assign (ident "str"))))
@@ -1063,13 +1063,13 @@ is_named_color = |str| {
 									(e-if
 										(if-branches
 											(if-branch
-												(e-dispatch-call (method "is_gte") (constraint-fn-var 601)
+												(e-dispatch-call (method "is_gte") (constraint-fn-var 599)
 													(receiver
 														(e-lookup-local
 															(p-assign (ident "b"))))
 													(args
 														(e-num (value "48"))))
-												(e-dispatch-call (method "is_lte") (constraint-fn-var 602)
+												(e-dispatch-call (method "is_lte") (constraint-fn-var 600)
 													(receiver
 														(e-lookup-local
 															(p-assign (ident "b"))))
@@ -1089,13 +1089,13 @@ is_named_color = |str| {
 											(e-if
 												(if-branches
 													(if-branch
-														(e-dispatch-call (method "is_gte") (constraint-fn-var 607)
+														(e-dispatch-call (method "is_gte") (constraint-fn-var 605)
 															(receiver
 																(e-lookup-local
 																	(p-assign (ident "b"))))
 															(args
 																(e-num (value "97"))))
-														(e-dispatch-call (method "is_lte") (constraint-fn-var 609)
+														(e-dispatch-call (method "is_lte") (constraint-fn-var 607)
 															(receiver
 																(e-lookup-local
 																	(p-assign (ident "b"))))
@@ -1112,13 +1112,13 @@ is_named_color = |str| {
 										(e-if
 											(if-branches
 												(if-branch
-													(e-dispatch-call (method "is_gte") (constraint-fn-var 614)
+													(e-dispatch-call (method "is_gte") (constraint-fn-var 612)
 														(receiver
 															(e-lookup-local
 																(p-assign (ident "b"))))
 														(args
 															(e-num (value "65"))))
-													(e-dispatch-call (method "is_lte") (constraint-fn-var 615)
+													(e-dispatch-call (method "is_lte") (constraint-fn-var 613)
 														(receiver
 															(e-lookup-local
 																(p-assign (ident "b"))))
@@ -1225,7 +1225,7 @@ is_named_color = |str| {
 																		(p-assign (ident "#interp_0"))
 																		(e-lookup-local
 																			(p-assign (ident "str"))))
-																	(e-interpolation (constraint-fn-var 669) (dispatcher-var 174)
+																	(e-interpolation (constraint-fn-var 667) (dispatcher-var 174)
 																		(first
 																			(e-literal (string "Expected Hex to be in the range 0-9, a-f, A-F, got ")))
 																		(parts
@@ -1246,7 +1246,7 @@ is_named_color = |str| {
 															(p-assign (ident "#interp_1"))
 															(e-lookup-local
 																(p-assign (ident "str"))))
-														(e-interpolation (constraint-fn-var 692) (dispatcher-var 190)
+														(e-interpolation (constraint-fn-var 690) (dispatcher-var 190)
 															(first
 																(e-literal (string "Expected Hex must start with # and be 7 characters long, got ")))
 															(parts
@@ -1347,7 +1347,7 @@ is_named_color = |str| {
 											(p-assign (ident "#interp_9"))
 											(e-lookup-local
 												(p-assign (ident "str"))))
-										(e-interpolation (constraint-fn-var 718) (dispatcher-var 354)
+										(e-interpolation (constraint-fn-var 716) (dispatcher-var 354)
 											(first
 												(e-literal (string "Unknown color ")))
 											(parts
@@ -1370,7 +1370,7 @@ is_named_color = |str| {
 			(e-block
 				(s-let
 					(p-assign (ident "colors"))
-					(e-call (constraint-fn-var 738)
+					(e-call (constraint-fn-var 736)
 						(e-lookup-external
 							(builtin))
 						(e-list
@@ -1381,7 +1381,7 @@ is_named_color = |str| {
 									(e-literal (string "AntiqueWhite")))
 								(e-string
 									(e-literal (string "Aqua")))))))
-				(e-dispatch-call (method "contains") (constraint-fn-var 739)
+				(e-dispatch-call (method "contains") (constraint-fn-var 737)
 					(receiver
 						(e-lookup-local
 							(p-assign (ident "colors"))))
@@ -1408,7 +1408,7 @@ is_named_color = |str| {
 		(e-method-eq (negated "false")
 			(lhs
 				(e-runtime-error (tag "erroneous_value_expr")
-					(e-call (constraint-fn-var 762)
+					(e-call (constraint-fn-var 760)
 						(e-lookup-local
 							(p-assign (ident "rgb")))
 						(e-num (value "124"))
@@ -1421,7 +1421,7 @@ is_named_color = |str| {
 		(e-method-eq (negated "false")
 			(lhs
 				(e-runtime-error (tag "erroneous_value_expr")
-					(e-call (constraint-fn-var 767)
+					(e-call (constraint-fn-var 765)
 						(e-lookup-local
 							(p-assign (ident "rgba")))
 						(e-num (value "124"))
@@ -1434,9 +1434,9 @@ is_named_color = |str| {
 	(s-expect
 		(e-method-eq (negated "false")
 			(lhs
-				(e-dispatch-call (method "map_ok") (constraint-fn-var 776)
+				(e-dispatch-call (method "map_ok") (constraint-fn-var 774)
 					(receiver
-						(e-call (constraint-fn-var 775)
+						(e-call (constraint-fn-var 773)
 							(e-lookup-local
 								(p-assign (ident "hex")))
 							(e-string

@@ -9,7 +9,7 @@ test "a from_numeral body cannot open Numeral's backing" {
         \\MyNum := [Wrapped(Bool)].{
         \\    from_numeral : Numeral -> Try(MyNum, [InvalidNumeral(Str)])
         \\    from_numeral = |numeral| match numeral {
-        \\        Literal(parts) => Ok(Wrapped(parts.is_negative))
+        \\        { is_negative, .. } => Ok(Wrapped(is_negative))
         \\    }
         \\}
         \\

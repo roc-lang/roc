@@ -168,7 +168,7 @@ NO CHANGE
 				(e-block
 					(s-reassign
 						(p-var-assign (ident "sum_"))
-						(e-dispatch-call (method "plus") (constraint-fn-var 276)
+						(e-dispatch-call (method "plus") (constraint-fn-var 274)
 							(receiver
 								(e-lookup-local
 									(p-var-assign (ident "sum_"))))
@@ -179,7 +179,7 @@ NO CHANGE
 						(e-if
 							(if-branches
 								(if-branch
-									(e-dispatch-call (method "is_gt") (constraint-fn-var 277)
+									(e-dispatch-call (method "is_gt") (constraint-fn-var 275)
 										(receiver
 											(e-lookup-local
 												(p-assign (ident "n"))))
@@ -196,7 +196,7 @@ NO CHANGE
 								(e-block
 									(e-empty_record)))))
 					(e-empty_record)))
-			(e-dispatch-call (method "plus") (constraint-fn-var 280)
+			(e-dispatch-call (method "plus") (constraint-fn-var 278)
 				(receiver
 					(e-lookup-local
 						(p-var-assign (ident "sum_"))))

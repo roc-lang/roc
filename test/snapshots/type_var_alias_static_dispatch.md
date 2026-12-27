@@ -392,7 +392,7 @@ from_str = |str| {
 			(e-block
 				(s-type-var-alias (alias "Thing") (type-var "thing")
 					(ty-rigid-var (name "thing")))
-				(e-type-dispatch-call (method "default") (type-dispatch-stmt 12) (constraint-fn-var 364)
+				(e-type-dispatch-call (method "default") (type-dispatch-stmt 12) (constraint-fn-var 362)
 					(args))))
 		(annotation
 			(ty-fn (effectful false)
@@ -411,7 +411,7 @@ from_str = |str| {
 			(e-block
 				(s-type-var-alias (alias "A") (type-var "a")
 					(ty-rigid-var (name "a")))
-				(e-type-dispatch-call (method "from_b") (type-dispatch-stmt 30) (constraint-fn-var 367)
+				(e-type-dispatch-call (method "from_b") (type-dispatch-stmt 30) (constraint-fn-var 365)
 					(args
 						(e-lookup-local
 							(p-assign (ident "second")))))))
@@ -436,12 +436,12 @@ from_str = |str| {
 				(e-if
 					(if-branches
 						(if-branch
-							(e-type-dispatch-call (method "validate") (type-dispatch-stmt 52) (constraint-fn-var 372)
+							(e-type-dispatch-call (method "validate") (type-dispatch-stmt 52) (constraint-fn-var 370)
 								(args
 									(e-lookup-local
 										(p-assign (ident "input")))))
 							(e-block
-								(e-type-dispatch-call (method "transform") (type-dispatch-stmt 52) (constraint-fn-var 374)
+								(e-type-dispatch-call (method "transform") (type-dispatch-stmt 52) (constraint-fn-var 372)
 									(args
 										(e-lookup-local
 											(p-assign (ident "input"))))))))
@@ -472,9 +472,9 @@ from_str = |str| {
 					(ty-rigid-var (name "x")))
 				(s-let
 					(p-assign (ident "initial"))
-					(e-type-dispatch-call (method "first") (type-dispatch-stmt 80) (constraint-fn-var 379)
+					(e-type-dispatch-call (method "first") (type-dispatch-stmt 80) (constraint-fn-var 377)
 						(args)))
-				(e-type-dispatch-call (method "second") (type-dispatch-stmt 80) (constraint-fn-var 381)
+				(e-type-dispatch-call (method "second") (type-dispatch-stmt 80) (constraint-fn-var 379)
 					(args
 						(e-lookup-local
 							(p-assign (ident "initial")))))))
@@ -503,11 +503,11 @@ from_str = |str| {
 					(ty-rigid-var (name "b")))
 				(e-tuple
 					(elems
-						(e-type-dispatch-call (method "convert") (type-dispatch-stmt 109) (constraint-fn-var 384)
+						(e-type-dispatch-call (method "convert") (type-dispatch-stmt 109) (constraint-fn-var 382)
 							(args
 								(e-lookup-local
 									(p-assign (ident "x")))))
-						(e-type-dispatch-call (method "convert") (type-dispatch-stmt 110) (constraint-fn-var 386)
+						(e-type-dispatch-call (method "convert") (type-dispatch-stmt 110) (constraint-fn-var 384)
 							(args
 								(e-lookup-local
 									(p-assign (ident "y")))))))))
@@ -536,7 +536,7 @@ from_str = |str| {
 			(e-block
 				(s-type-var-alias (alias "T") (type-var "t")
 					(ty-rigid-var (name "t")))
-				(e-type-dispatch-call (method "create") (type-dispatch-stmt 133) (constraint-fn-var 389)
+				(e-type-dispatch-call (method "create") (type-dispatch-stmt 133) (constraint-fn-var 387)
 					(args
 						(e-lookup-local
 							(p-assign (ident "name")))
@@ -560,7 +560,7 @@ from_str = |str| {
 			(e-block
 				(s-type-var-alias (alias "Thing") (type-var "thing")
 					(ty-rigid-var (name "thing")))
-				(e-type-dispatch-call (method "from_str") (type-dispatch-stmt 151) (constraint-fn-var 393)
+				(e-type-dispatch-call (method "from_str") (type-dispatch-stmt 151) (constraint-fn-var 391)
 					(args
 						(e-lookup-local
 							(p-assign (ident "str")))))))

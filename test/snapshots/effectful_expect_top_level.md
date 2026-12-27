@@ -77,7 +77,7 @@ NO CHANGE
 		(e-lambda
 			(args
 				(p-assign (ident "n")))
-			(e-dispatch-call (method "plus") (constraint-fn-var 311)
+			(e-dispatch-call (method "plus") (constraint-fn-var 309)
 				(receiver
 					(e-lookup-local
 						(p-assign (ident "n"))))
@@ -114,7 +114,7 @@ NO CHANGE
 										(e-block
 											(s-let
 												(p-assign (ident "#expect_value_0"))
-												(e-call (constraint-fn-var 316)
+												(e-call (constraint-fn-var 314)
 													(e-lookup-local
 														(p-assign (ident "next!")))
 													(e-num (value "1"))))
@@ -147,11 +147,11 @@ NO CHANGE
 					(e-expect-err (snippet "expect! next!(1) == 2")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 333)
+								(e-call (constraint-fn-var 331)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 336)
+								(e-call (constraint-fn-var 334)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1")))))))))))
@@ -177,7 +177,7 @@ NO CHANGE
 						(e-block
 							(s-let
 								(p-assign (ident "x"))
-								(e-call (constraint-fn-var 340)
+								(e-call (constraint-fn-var 338)
 									(e-lookup-local
 										(p-assign (ident "next!")))
 									(e-num (value "5"))))
@@ -223,11 +223,11 @@ NO CHANGE
 }")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 350)
+								(e-call (constraint-fn-var 348)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_2"))))
-								(e-call (constraint-fn-var 353)
+								(e-call (constraint-fn-var 351)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_3"))))))))))))

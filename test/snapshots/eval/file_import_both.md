@@ -72,7 +72,7 @@ NO CHANGE
 	(s-expect
 		(e-method-eq (negated "false")
 			(lhs
-				(e-call (constraint-fn-var 234)
+				(e-call (constraint-fn-var 232)
 					(e-lookup-external
 						(builtin))
 					(e-lookup-local

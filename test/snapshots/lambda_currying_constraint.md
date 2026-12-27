@@ -180,7 +180,7 @@ NO CHANGE
 						(ty-rigid-var-lookup (ty-rigid-var (name "a"))))))))
 	(d-let
 		(p-assign (ident "curriedAdd"))
-		(e-call (constraint-fn-var 271)
+		(e-call (constraint-fn-var 269)
 			(e-lookup-local
 				(p-assign (ident "makeAdder")))
 			(e-num (value "5")))
@@ -194,10 +194,10 @@ NO CHANGE
 			(args
 				(p-assign (ident "f"))
 				(p-assign (ident "x")))
-			(e-call (constraint-fn-var 274)
+			(e-call (constraint-fn-var 272)
 				(e-lookup-local
 					(p-assign (ident "f")))
-				(e-call (constraint-fn-var 273)
+				(e-call (constraint-fn-var 271)
 					(e-lookup-local
 						(p-assign (ident "f")))
 					(e-lookup-local
@@ -215,13 +215,13 @@ NO CHANGE
 		(e-lambda
 			(args
 				(p-assign (ident "n")))
-			(e-call (constraint-fn-var 281)
+			(e-call (constraint-fn-var 279)
 				(e-lookup-local
 					(p-assign (ident "applyTwice")))
 				(e-lambda
 					(args
 						(p-assign (ident "x")))
-					(e-dispatch-call (method "plus") (constraint-fn-var 278)
+					(e-dispatch-call (method "plus") (constraint-fn-var 276)
 						(receiver
 							(e-lookup-local
 								(p-assign (ident "x"))))

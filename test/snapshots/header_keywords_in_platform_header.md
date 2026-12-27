@@ -116,9 +116,9 @@ main_for_host = {
 							(e-num (value "1")))
 						(field (name "provides")
 							(e-num (value "2"))))))
-			(e-dispatch-call (method "plus") (constraint-fn-var 229)
+			(e-dispatch-call (method "plus") (constraint-fn-var 227)
 				(receiver
-					(e-dispatch-call (method "plus") (constraint-fn-var 229)
+					(e-dispatch-call (method "plus") (constraint-fn-var 227)
 						(receiver
 							(e-lookup-required
 								(required-ident "main")))

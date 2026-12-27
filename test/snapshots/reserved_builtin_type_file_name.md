@@ -80,7 +80,7 @@ Bool :: [].{
 					(p-assign (ident "#interp_0"))
 					(e-lookup-local
 						(p-assign (ident "s"))))
-				(e-interpolation (constraint-fn-var 231) (dispatcher-var 14)
+				(e-interpolation (constraint-fn-var 229) (dispatcher-var 14)
 					(first
 						(e-literal (string "user level ")))
 					(parts
