@@ -85,6 +85,9 @@ is_function_boundary: bool,
 /// The type name associated with this scope (if this scope is for an associated block)
 /// null for regular scopes, set for scopes created by processAssociatedBlock
 associated_type_name: ?Ident.Idx,
+/// Whether this scope is for an associated block and the item of it being
+/// canonicalized is a method, one whose body is a lambda.
+in_method: bool,
 
 /// Initialize the scope
 pub fn init(is_function_boundary: bool) Scope {
@@ -99,6 +102,7 @@ pub fn init(is_function_boundary: bool) Scope {
         .imported_modules = std.AutoHashMapUnmanaged(Ident.Idx, CIR.Import.Idx){},
         .is_function_boundary = is_function_boundary,
         .associated_type_name = null,
+        .in_method = false,
     };
 }
 
