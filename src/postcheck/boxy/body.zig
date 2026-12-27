@@ -9990,7 +9990,9 @@ pub const Builder = struct {
             },
             .node => |*key| {
                 var built = self.node_dictionaries.fetchRemove(key.*).?.value;
-                if (reads.declaration) return null;
+                // One of a single declaration context is of `scope`'s, or of
+                // one entered since, which no other reader names.
+                if (reads.declaration and key.declaration == .any) return null;
                 if (reads.scope != .unread) {
                     // One built in scopes entered since is of those alone, and
                     // no other reader names them.
@@ -10011,11 +10013,11 @@ pub const Builder = struct {
     /// to `interface` (`dictionaryOfAt`). Evidence is a graph whose paths can
     /// far outnumber its nodes, so a body builds the dictionary of each node
     /// that nests evidence once, and again in another declaration context or
-    /// entered scope only where building it reads those around it. A node its type determines has no recursive
-    /// evidence, only callables to derive it from
-    /// (`EvidencePass.sealDerivations`), so its dictionary never holds itself
-    /// and no open one is looked for. A method whose evidence leads back
-    /// to itself holds its own dictionary: at the node a recursive dispatch
+    /// entered scope only where building it reads those around it. A node its
+    /// type determines has no recursive evidence, only callables to derive it
+    /// from (`EvidencePass.sealDerivations`), so its dictionary never holds
+    /// itself and no open one is looked for. A method whose evidence leads
+    /// back to itself holds its own dictionary: at the node a recursive dispatch
     /// repeats, or, where the method is an exact procedure alias, at a node
     /// that selects the alias again at the same types.
     fn nodeDictionary(self: *Builder, node_id: static_dispatch.EvidenceNodeId, interface: ?TypeId) Allocator.Error!Word {
@@ -10062,10 +10064,8 @@ pub const Builder = struct {
         const reads = try self.endDictionary(building);
         key.declaration = if (reads.declaration) declaration else .any;
         key.scope = if (reads.scope == .unread) .any else scope;
-        // One of a single declaration context is narrowed no further.
-        const provisional = reads.unfinished and !reads.declaration;
-        try self.node_dictionaries.put(self.allocator, key, .{ .word = dictionary, .scope = reads.scope, .provisional = provisional });
-        if (provisional) try self.provisional_dictionaries.append(self.allocator, .{ .key = .{ .node = key }, .scope = scope });
+        try self.node_dictionaries.put(self.allocator, key, .{ .word = dictionary, .scope = reads.scope, .provisional = reads.unfinished });
+        if (reads.unfinished) try self.provisional_dictionaries.append(self.allocator, .{ .key = .{ .node = key }, .scope = scope });
         return dictionary;
     }
 
