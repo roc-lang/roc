@@ -4542,10 +4542,8 @@ const HandedBackParams = struct {
         }
         const value = solver.store.getLocal(local);
         if (value.product != .none) return null;
-        return switch (solver.layouts.getLayout(value.layout_idx).tag) {
-            .tag_union, .dynamic => 1,
-            else => null,
-        };
+        const tag = solver.layouts.getLayout(value.layout_idx).tag;
+        return if (tag == .tag_union or tag == .dynamic) 1 else null;
     }
 };
 
