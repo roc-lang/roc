@@ -360,3 +360,12 @@ test "issue 14083: operators work on what functions return and on types that hol
     defer test_env.deinit();
     try test_env.assertNoErrors();
 }
+
+test "issue 14083: an operand that is neither a number nor a function is reported against the number opposite it" {
+    inline for (.{ .{ "{ a: 1.U8 } + 2", "left" }, .{ "2 + { a: 1.U8 }", "right" } }) |case| {
+        var test_env = try TestEnv.init("Test", "x = " ++ case[0]);
+        defer test_env.deinit();
+        try test_env.assertTypeErrorTitles(&.{"Type Mismatch"});
+        try test_env.assertTypeErrorsContain(&.{"The other side of `+` is a number, so the " ++ case[1] ++ " side must be a number too"});
+    }
+}
