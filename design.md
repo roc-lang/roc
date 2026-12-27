@@ -7933,6 +7933,18 @@ whole value as each use has it, so printing it renders the nominal type a use
 lifted it into in both lowering modes. Neither a commitment nor a lift
 changes a layout, so neither costs anything at run time.
 
+A constant is stored at its own type, and a use of it may lift a record or tag
+union of that type, so under `.lss` a value of the bare structure meets its
+nominal type in Lambda Solved, which relates the two through the nominal's
+backing (`Solver.liftedPairBacking`). An opaque type's module lifts its own
+records and tag unions into it as any nominal type's does, so an opaque type
+relates to those two structures the same way: visibility was checking's to
+decide, and the relation only carries callable flow between two values of one
+layout. Checking lifts no other structure, so an opaque `Id :: U64` still
+relates to no bare `U64` (Row Joins). Pinned by `issue_14377_test.zig`,
+`constant_instance_read_test.zig` and
+`test/echo/lifted_constant_instances.roc`.
+
 ### Record Row Variables
 
 A record pattern's `..rest` binder has the type of the record's other fields,
@@ -8763,17 +8775,34 @@ sealing would fix in the reading body, as `pick : [Purple, Mauve]` read by
 nothing that closes its row. The lookup of a destructuring scheme alias,
 lowered at a use of a name it binds, is named by that use's edge
 (`BodyContext.destructured_alias_use`). A forwarded use in a specialization of
-a top-level scheme reads the instance its closed type names: the variables
-the instance is forwarded over are the scheme's, which the specialization
-fixes, and every other variable of the read's type is decided (Decided
-Variables), which checking sealed the instance's root at its one
-instantiation. The read takes that instantiation for those variables before
-it compares types (`InstGraph.specializationChoiceTypeViewForNode`), as the
+a top-level scheme, and a call of a method bound to a polymorphic callable
+binding, read the instance the constant's own type names at the substitution
+the read's type gives the constant's scheme (`BodyContext.constantInstanceNode`),
+which is the type checking gave the instance's root. The read's type itself can
+differ from it by a lift (Uncommitted Record Tails): `id = { f: |x| x.n }.f`
+called as a method of `S := { n : U64 }` is an `S -> U64`, and its instance is
+a `{ n : U64 } -> U64`. A read whose type is an instance's own names that
+instance without the substitution, which would give the same type. The
+variables the instance is forwarded over are the
+scheme's, which the specialization fixes, and every other variable of the
+instance's type is decided (Decided Variables), which checking sealed the
+instance's root at its one instantiation. The read takes that instantiation
+for those variables before it compares types (`InstGraph.specializationChoiceTypeViewForNode`), as the
 graph's relation freeze would give them; `items = match node { Leaf(_, x)
 => [x], Empty => [] }` reads `node` at `Leaf`'s `_` payload, which no
-instance of `items` fixes. A read that finds no instance is a compiler bug,
-with one exception: an instance only inspection reaches is computed where it
-is read. Inspection calls a `to_inspect` override whose owner takes type
+instance of `items` fixes. A body specialized at a result row its request
+determines (Closed Result Rows At Template Boundaries) can hold a wider row
+than the one checking instantiated its template at, and checking names no
+instance at the wider one. Its read takes an instance whose rows the read's
+include (`TypeMatchMode.right_rows_include_left`) and whose value the reading
+program has, at the instance's own row, under a `row_widen` to the read's (Row
+Joins). The variable that row ends in
+is an input of nothing in the template's type, and the only constraints it
+can carry are the ones closing a row discharges, `is_eq` and `to_hash`, which
+behave alike at every row holding a value's tag. So every such instance holds
+one value. A read that finds no instance whose value the reading program has is
+a compiler bug, with one exception: an instance only inspection reaches is
+computed where it is read. Inspection calls a `to_inspect` override whose owner takes type
 arguments (`T(a) -> Str`) at whatever arguments the inspected value has, in
 generic code too, where `Str.inspect` carries no requirement that could
 forward an instance to a caller, so no checked edge can name at a closed type
@@ -8814,7 +8843,8 @@ use instantiates the lookup all the same; and the use's edge
 lookup's substitution with those variables at the use's types. The lookup
 itself is no edge. Boxy lowers the declaration at each use and reads the
 lookup's literal arguments from the use's edge (`Builder.destructured_use`);
-Monotype reads the instance its closed type names. A variable of the declaration the name does not mention, and any
+Monotype reads the instance at the constant's own type, as a forwarded use
+does. A variable of the declaration the name does not mention, and any
 variable no scheme around an edge quantifies and that is not decided, is
 fixed by no use: the instance at such a type is a sealed root, as a literal
 there is converted at the sealed type, so every read names an instance.
@@ -13992,9 +14022,23 @@ states between the two types.
 
 Body exposure is bounded by the existing source-body admission and cumulative
 65,536-unit growth budget. The active inline stack is an explicit termination
-proof: an acyclic call needs no constructor-size measure, while recursive
-re-entry is admitted only when both frames have exact constructor sizes and the
-new size is strictly smaller. Exhausting either bound retains the ordinary call.
+proof: an acyclic call needs no constructor-size measure, and a call of a
+function already being inlined is admitted in two cases. The first is that both
+frames have exact constructor sizes and the new size is strictly smaller. The
+second is that some argument is known to be one source function in the active
+frame and a different one in the call, and neither the call nor any frame
+between the two copies code the program shares between places. A frame copies
+shared code unless its function is one the program refers to once, or it is
+passed such a function. A program has finitely many source functions, so an
+endless chain of frames would repeat one choice of known functions endlessly,
+and the size strictly decreases along those. Each copy the second case makes is
+made for a function referred to in one place, so the copies grow with the
+program and not with the number of paths through it, which can double with
+every type that holds another twice. A format's field writer calls the encoder
+of the field it writes, and a record in that field calls the same writer with
+its own field's encoder, so the second case is what resolves every field of a
+nested record to its encoder. Exhausting either bound retains the ordinary
+call.
 
 Tag-case fusion runs under both lowering strategies, in every
 inline mode, at every optimization level, and in every procedure: literal tag
@@ -16521,8 +16565,8 @@ same-label tags only when their payloads could unify without a structural
 conflict (`Solver.typesCompatible`, which asks ahead of time exactly what
 `unifyRoots` would raise an invariant on: a different kind of type, a
 different primitive, records with different fields, a different arity, a
-named type whose backing unification may not read against a bare structure,
-as an opaque `Id :: U64` against `U64`); otherwise both stay, as two variants
+named type that no lift relates to the bare structure (Uncommitted Record
+Tails), as an opaque `Id :: U64` against `U64`); otherwise both stay, as two variants
 of one label. That is sound because a
 label names one variant within any static type: a constructor or pattern is
 written at one static type, which lists the label once, and its own payload
@@ -28723,7 +28767,7 @@ constraints are completed in source order, with the expected-slot relation
 applied before entering a child and finished after it returns. Loop, join, and
 return scopes remain active for exactly their original lexical extent.
 
-Structural unification, including inspectable nominal-backing relations, runs
+Structural unification, including lifted pairs' nominal-backing relations, runs
 on one explicit work stack. A backing relation isolates an interned structural
 operand once, schedules that working variable against the backing, and defers
 its link action. Nested backing relations reuse the isolated variable instead
@@ -31906,11 +31950,43 @@ exactly as before these rules, when:
   argument it lent, where an owned return takes the argument's unit through
   the merged borrow, as before these rules;
 - it, or a borrowed binding that borrows through it, is an argument at a
-  borrowed position of a procedure in the caller's emission unit whose
-  parameter a demanded binding reads through (the procedure retains a
-  field or payload it reads out of the parameter): dismantle analysis may
-  give that call an owned variant that takes the read instead (see "Mode
-  Specialization"), and that variant takes the unit its argument holds;
+  borrowed position of a procedure in the caller's emission unit that consumes
+  the parameter there. A procedure consumes a parameter that a demanded
+  binding reads through (the procedure retains a field or payload it reads out
+  of the parameter), and one that it passes on, whole or by a borrow through
+  it, at a position that is consumed in this same sense or that is a worker
+  position of the next rule. Dismantle analysis may give that call an owned
+  variant that takes the read, or forwards the unit to a variant that does
+  (see "Mode Specialization"), and that variant takes the unit its argument
+  holds. So a list wrapped in a record is appended to in place however many
+  procedures only pass the record along before one of them appends. None of
+  the borrows this rule follows is an item of a list or the payload of a box:
+  those stay in their lender's allocation, so whoever consumes one retains it
+  whether its lender is owned or not, and a loop that passes each item of a
+  list on borrows the list. This rule applies only where some use of the
+  merged borrow is the last read of its operand's place (a binding, and the
+  fields and payloads read out of it to reach the operand). There the place's
+  unit is free, and a borrow would keep the place's container live past its
+  own last read, so a call given both the container and the merged borrow
+  could not take the container. A place read after every use of the merged
+  borrow keeps its unit throughout: the procedure may consume its parameter on
+  some paths only, and only a part of it, so owning would retain more, and
+  more often, than the procedure's own retain does. Reads of the container's
+  other parts leave the place alone, so an encoder that wraps each field of a
+  record in turn hands each one over, and one that wraps the whole record once
+  per field lends it until the last. A borrowed call result cannot move out of
+  its lender, so it has the whole lender as its place. An item of a list, the
+  payload of a box, and any part of one have no place, because no unit of
+  theirs is ever free: a merged borrow of one stays borrowed here. An operand
+  that is itself a merged borrow holds no unit of its own, so what counts is
+  whether one of the values it was made from can hand one over. A capture
+  record always can: `erased_capture_take` acquires its values apart from the
+  allocation holding them. A constant has no unit to hand over, so a join
+  parameter that takes an item on one path and a constant on another stays
+  borrowed. A join parameter has one operand per written value and is demanded
+  when any of them passes this test: the procedure takes the unit on those
+  paths, and every other path pays one retain whether the parameter owns or
+  borrows;
 - it, or a borrowed binding that borrows through it, is an argument at a
   borrowed position of a worker another module may call, other than a
   borrowed return's lender or a demand hole: dismantle analysis selects that
@@ -31931,15 +32007,18 @@ exactly as before these rules, when:
   takes no unit from its lender (`erased_capture_take`);
 - no lender qualifies, so it resolves owned anyway.
 
-A demand can flip a parameter to owned and so make another procedure's
-return owned in turn, so the solver settles these demands to a fixpoint
-before it decides which returns borrow. A join parameter's demand flows
-only through the values that jumps write into it: each written value supplies
-the unit, as an owned join parameter's incoming values always have. A
-parameter the join binds directly, by an operation such as a copy of a
-procedure parameter, passes no demand to that operation's input: the binding
-retains its input instead, so a loop that owns what it carries does not make
-its procedure's callers give up their own units.
+A demand can flip a parameter to owned and so make another procedure's return
+owned in turn, so the solver settles these demands to a fixpoint before it
+decides which returns borrow. Each round is one worklist over the bindings a
+consumed value borrows through, and a consumed parameter adds the arguments of
+the calls that may select its owned variant, so a chain of forwarding
+procedures costs one visit per binding, not one round per call. A join
+parameter's demand flows only through the values that jumps write into it: each
+written value supplies the unit, as an owned join parameter's incoming values
+always have. A parameter the join binds directly, by an operation such as a
+copy of a procedure parameter, passes no demand to that operation's input: the
+binding retains its input instead, so a loop that owns what it carries does not
+make its procedure's callers give up their own units.
 
 Emission keeps every anchor live until the borrow's last use: a use of a
 borrowed binding is a use of each of its anchors' liveness groups, and an
@@ -38783,7 +38862,16 @@ input after the Roc objects: the default platform's own objects use it, and
 the dev backend's builtins object bundles no compiler-rt on the BSDs. Default
 platforms that link a C runtime (macOS, Windows) resolve those routines from
 it and have no carrier. Each routine occupies its own section and the carrier
-has no debug info, so a link keeps only the routines it references.
+has no debug info, so a link keeps only the routines it references. It is built
+with builtin recognition off (`no_builtin`), or LLVM would compile the copy loop
+that implements `memcpy` into a call to `memcpy`.
+
+Those three runtimes also share one heap, `src/default_platform/page_heap.zig`.
+All of its memory comes from page mappings, never from the program break: the
+kernel does not promise that the break can grow, and under QEMU user emulation
+it cannot. Every block is a power-of-two slot that returns to a free list, so a
+size whose slot does not fit in the address space is out of memory rather than
+an overflowed page count.
 
 An object the compiler loads into its own process has no link at all: an
 optimized `roc test`, REPL evaluation or glue run compiles through LLVM and
