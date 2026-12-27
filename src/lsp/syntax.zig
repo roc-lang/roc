@@ -2497,8 +2497,13 @@ pub const SyntaxChecker = struct {
         new_text: []u8,
     };
 
-    /// Build the edit that writes `rendered` as `binding`'s annotation, or
-    /// null when the binding cannot take one.
+    /// Build the edit that writes `binding`'s inferred type as its
+    /// annotation, or null when the binding cannot take one.
+    ///
+    /// The annotation is not the text a hint shows. It must leave the program
+    /// meaning what it means without it, so it names each type as the source
+    /// can at that place and leaves the rest to inference with `_`. A type
+    /// that would be nothing but `_` is worth no edit.
     ///
     /// The annotation is a line of its own above the binding, so the binding
     /// has to open its line. Anything else in front of it - a block written on
@@ -2509,9 +2514,10 @@ pub const SyntaxChecker = struct {
     /// parameter list.
     fn annotationInsertion(
         self: *SyntaxChecker,
+        build: *DocumentBuild,
         module_env: *ModuleEnv,
         binding: cir_queries.UnannotatedBinding,
-        rendered: []const u8,
+        type_writer: *types.TypeWriter,
         eol: []const u8,
     ) Allocator.Error!?AnnotationEdit {
         const line_starts = module_env.getLineStartsAll();
@@ -2528,6 +2534,13 @@ pub const SyntaxChecker = struct {
         // under it is the name to write the annotation for.
         const name = module_env.common.source[binding.region.start.offset..binding.region.end.offset];
 
+        const type_names = try build.handle.typeNames(module_env, build.absolute_path);
+        var place = type_names.at(binding.region.start.offset);
+        const annotation = type_writer.writeAnnotation(ModuleEnv.varFrom(binding.pattern), place.annotationSource()) catch |err| switch (err) {
+            // The writer writes only to memory.
+            error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+        } orelse return null;
+
         return AnnotationEdit{
             .range = .{
                 .start_line = binding.range.start_line,
@@ -2535,7 +2548,7 @@ pub const SyntaxChecker = struct {
                 .end_line = binding.range.start_line,
                 .end_col = 0,
             },
-            .new_text = try std.fmt.allocPrint(self.allocator, "{s}{s} : {s}{s}", .{ indent, name, rendered, eol }),
+            .new_text = try std.fmt.allocPrint(self.allocator, "{s}{s} : {s}{s}", .{ indent, name, annotation, eol }),
         };
     }
 
@@ -2599,6 +2612,8 @@ pub const SyntaxChecker = struct {
 
         var type_writer = try module_env.initTypeWriter();
         defer type_writer.deinit();
+        var annotation_writer = try module_env.initTypeWriter();
+        defer annotation_writer.deinit();
 
         for (bindings.items) |binding| {
             type_writer.reset();
@@ -2610,13 +2625,13 @@ pub const SyntaxChecker = struct {
             const rendered = type_writer.get();
             if (rendered.len == 0) continue;
 
-            // The label is cut to keep the line readable; the edit writes the
-            // type in full, because a cut one would not compile. Only a
+            // The label shows the reader the type, cut to keep the line
+            // readable; the edit writes an annotation that compiles. Only a
             // binding a definition or a statement declares can carry the edit:
             // an annotation written above anything else lands where it does
             // not belong, in a lambda's parameter list most of all.
             const edit = if (binding.is_declaration)
-                try self.annotationInsertion(module_env, binding, rendered, eol)
+                try self.annotationInsertion(&build, module_env, binding, &annotation_writer, eol)
             else
                 null;
             errdefer if (edit) |unused| self.allocator.free(unused.new_text);
@@ -2717,7 +2732,7 @@ pub const SyntaxChecker = struct {
         }
 
         const eol = documentLineEnding(module_env, override_text);
-        try self.appendAnnotationActions(module_env, start_offset, end_offset, eol, &actions);
+        try self.appendAnnotationActions(&build, module_env, start_offset, end_offset, eol, &actions);
         try self.appendExpectTestActions(module_env, start_offset, end_offset, eol, &actions);
 
         return CodeActionsResult{
@@ -2739,6 +2754,7 @@ pub const SyntaxChecker = struct {
     /// so still produces one action.
     fn appendAnnotationActions(
         self: *SyntaxChecker,
+        build: *DocumentBuild,
         module_env: *ModuleEnv,
         start_offset: u32,
         end_offset: u32,
@@ -2762,16 +2778,7 @@ pub const SyntaxChecker = struct {
             // above what that line declares.
             if (!target.is_declaration) continue;
 
-            type_writer.reset();
-            type_writer.write(ModuleEnv.varFrom(target.pattern), .one_line) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => continue,
-            };
-
-            const rendered = type_writer.get();
-            if (rendered.len == 0) continue;
-
-            const edit = try self.annotationInsertion(module_env, target, rendered, eol) orelse continue;
+            const edit = try self.annotationInsertion(build, module_env, target, &type_writer, eol) orelse continue;
             errdefer self.allocator.free(edit.new_text);
 
             const name = module_env.common.source[target.region.start.offset..target.region.end.offset];
