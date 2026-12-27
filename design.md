@@ -7274,7 +7274,8 @@ nothing, and a value may dispatch to a method without naming it, so every
 method is declared before any value is evaluated. Within each part, a
 depth-first walk in source order emits each statement after the ones it names,
 so statements keep their source order except that one another names moves ahead
-of it. A run covers the values of nested types too, since they and the outer
+of it. A declaration with no implementation (`ModuleEnv.bodyless_local_defs`)
+has no value, so naming one moves nothing. A run covers the values of nested types too, since they and the outer
 type's values may name each other. Types declared one after the other share a
 run, which changes nothing: a declaration is in scope only after it, so an
 earlier type's values never name a later type's. References are the ones the

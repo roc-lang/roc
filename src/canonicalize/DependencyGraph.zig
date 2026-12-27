@@ -2545,7 +2545,8 @@ pub const LocalAssociatedOrder = struct {
 /// outside the given statements, evaluate nothing and come first: any other
 /// statement may dispatch to one as a method without naming it. Otherwise
 /// statements keep their source order except that a value another one names
-/// moves ahead of it.
+/// moves ahead of it. A declaration with no implementation has no value, so
+/// naming one orders nothing.
 ///
 /// Functions may name each other in a cycle, and then keep their source
 /// order. A value may not: it cannot be built before a value it is built from,
@@ -2589,7 +2590,11 @@ pub fn orderLocalAssociatedStatements(
         var ref_iter = refs.keyIterator();
         while (ref_iter.next()) |def_idx| {
             // A reference can name a def of another type.
-            try named.append(allocator, position_of.get(def_idx.*) orelse continue);
+            const named_position = position_of.get(def_idx.*) orelse continue;
+            // A declaration with no implementation has no value to wait for.
+            const named_kind = cir.store.exprKind(statements[named_position].expr);
+            if (named_kind == .e_anno_only or named_kind == .e_derived_method) continue;
+            try named.append(allocator, named_position);
         }
         std.mem.sort(u32, named.items[named_starts[position]..], {}, std.sort.asc(u32));
     }
