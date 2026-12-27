@@ -23936,14 +23936,9 @@ program as it is built, in the order the builds finish. The build of a program
 reads the checked modules and loads its needed images under the shared image
 lock; its other writes belong to that program. Running it, which stores values
 and reports failures,
-stays on the evaluating thread. Preparing programs of roots holding function
-values ("Stored Function Values") uses the same scheduler: each module retains
-its pending function roots across stages, submits one dependency-ready batch,
-and stores that batch's values on the evaluating thread before submitting the
-next. Independent modules can prepare these batches concurrently. A batch that
-makes no progress is followed by the same final failure-reporting pass as a
-synchronous evaluation. The module's ordinary program starts only after those
-function-value stages finish. On cancellation or preparation failure, evaluation
+stays on the evaluating thread. A module's roots holding function values
+("Stored Function Values") are in the same program as its others. On
+cancellation or preparation failure, evaluation
 discards unsubmitted programs and joins submitted work before freeing the graph,
 module lists, or image set any worker borrowed; its bookkeeping needs no new
 allocation and it stores no additional results. A module's evaluation thus waits only for
