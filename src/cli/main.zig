@@ -7857,7 +7857,7 @@ fn rocInstall(ctx: *CliCtx, args: cli_args.InstallArgs) CliMainError!void {
     switch (install_kind) {
         .executable => {
             if (linker.percentFolder(staging.exe_path)) |folder| {
-                return ctx.fail(.{ .percent_in_output_folder = .{ .folder = folder, .chosen_by = .install } });
+                return failPercentFolder(ctx, folder, .install);
             }
             try ctx.io.stdout().print("Building {s} with --opt=speed ...\n", .{args.shorthand});
             ctx.io.flush();
@@ -10604,9 +10604,10 @@ fn prepareBuildOutput(ctx: *CliCtx, final_output_path: []const u8, writer: Outpu
     }
 }
 
-/// A private link destination on the output filesystem. Rename is the only
-/// operation that modifies the user-visible name; the last complete publisher
-/// wins. The linker never opens a competing build's executable for writing.
+/// A private destination on the output filesystem for a linked binary or a
+/// static archive. Rename is the only operation that modifies the user-visible
+/// name; the last complete publisher wins. No build opens a competing build's
+/// output for writing.
 const BuildOutputPublication = struct {
     ctx: *CliCtx,
     destination: []const u8,
