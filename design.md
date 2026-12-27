@@ -12048,7 +12048,12 @@ repeats (`StaticDispatchPlanTable.evidenceSource`), and a method's dictionary
 that is needed while it is being built captures itself (`Body.nodeDictionary`).
 Methods that call one another reach a node along a number of paths that grows
 with the factorial of their number, so a body builds each node's dictionary
-once.
+once. Building one opens a declaration context for each method it instantiates,
+and enters a scope for each alias, so the contexts around a node differ on every
+path to it. A dictionary is therefore of any context unless building it looked
+for a scope among those around it (`DictionaryReads`), and is then of that
+context alone. One that holds a dictionary still being built is of no more
+contexts than that one turns out to be (`narrowProvisional`).
 Monotype specializes by type and ends the recursion there: it derives the
 evidence of a recursive node from its callable, which checking proved
 possible before closing the dispatch.
@@ -25731,7 +25736,8 @@ or a vector of materialized evidence, once however many paths lead to it.
 Monotype materializes a checked reference's node into one target that every
 path takes, and its walks and comparisons remember the vectors they have met
 (`SpecEvidenceVectors`, `SpecEvidencePairs`). Boxy builds the dictionary of a
-node once per body (`Body.nodeDictionary`).
+node once per body, and again only in a context whose scopes it reads
+(`Body.nodeDictionary`, Recursive Dispatch Evidence).
 Stored function evidence keeps the sharing. It is a pre-order list of entries in
 which an entry the same lexical chain already holds is a single node naming the
 first (`ConstFnEvidence.repeated`), so a stored vector is as long as its

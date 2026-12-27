@@ -52882,7 +52882,7 @@ fn commitGatheredLiteral(
     switch (universe) {
         .finalize, .unit => _ = try self.commitLiteralDefault(root, kind, env),
         .boundary => {
-            const pending = try self.boundaryWarningBeforeCommit(root);
+            const pending = try self.boundaryWarningBeforeCommit(root, kind);
             const default_var = try self.commitLiteralDefault(root, kind, env);
             try self.emitBoundaryWarningAfterCommit(pending, root, default_var);
         },
@@ -53074,7 +53074,7 @@ const PendingBoundaryWarning = struct {
 /// See `PendingBoundaryWarning`—must be called while `literal_root` is
 /// still flex, with `boundary_reachable_vars` populated for the current
 /// boundary.
-fn boundaryWarningBeforeCommit(self: *Self, literal_root: Var) std.mem.Allocator.Error!PendingBoundaryWarning {
+fn boundaryWarningBeforeCommit(self: *Self, literal_root: Var, kind: StaticDispatchConstraint.LiteralKind) std.mem.Allocator.Error!PendingBoundaryWarning {
     const root_var = self.types.resolveVar(literal_root).var_;
     const is_int_unbound = blk: {
         var iter = self.int_unbound_vars.keyIterator();
@@ -53086,7 +53086,7 @@ fn boundaryWarningBeforeCommit(self: *Self, literal_root: Var) std.mem.Allocator
     return .{
         .leaks_into_signature = if (is_int_unbound) false else try self.boundaryDefaultLeaksIntoSignature(literal_root),
         .region = self.literalSourceRegion(literal_root) orelse self.getRegionAt(literal_root),
-        .kind = self.varLiteralKind(literal_root) orelse unreachable, // every commit path reaches here for a still-flex var with literal-conversion provenance
+        .kind = kind,
     };
 }
 
@@ -53271,8 +53271,8 @@ fn dispatchConstraintOriginFlag(origin: StaticDispatchConstraint.Origin) bool {
 /// Shape keys are memoized by finalized callable root for the duration of this
 /// pass because attached and side-table requirements commonly refer to the
 /// same callable graph.
-/// The identities of a generalized type, ignoring requirements, with any row
-/// that repeats a label normalized first. A conflict is reported at `value`.
+/// The identities of a type whose inference is finished, ignoring
+/// requirements, with any row that repeats a label normalized first. A conflict is reported at `value`.
 fn generalizedIdentityVars(self: *Self, var_: Var, value: ?Var, env: *Env) Allocator.Error![]Var {
     self.canonical_key_writer.setReportDuplicateRows(true);
     defer self.canonical_key_writer.setReportDuplicateRows(false);
@@ -66881,8 +66881,8 @@ fn rejectSettledDispatch(self: *Self, edge_idx: u32, env: *Env, grown_from_recei
 
 /// Whether inference has finished with `var_`: every variable it still
 /// exposes is quantified, and so takes its type from each instantiation.
-fn dispatchStateVarIsSettled(self: *Self, var_: Var) Allocator.Error!bool {
-    const identity_vars = try self.canonical_key_writer.identityVarsFromVarIgnoringConstraints(var_);
+fn dispatchStateVarIsSettled(self: *Self, var_: Var, env: *Env) Allocator.Error!bool {
+    const identity_vars = try self.generalizedIdentityVars(var_, null, env);
     defer self.gpa.free(identity_vars);
     for (identity_vars) |identity_var| {
         const resolved = self.types.resolveVar(identity_var);
@@ -66904,8 +66904,8 @@ fn settleDispatchRepeats(self: *Self, env: *Env) Allocator.Error!void {
     while (index < self.open_recursive_dispatches.items.len) : (index += 1) {
         const open = self.open_recursive_dispatches.items[index];
         const instantiation = self.dispatch_target_instantiations.items[open.instantiation];
-        if (try self.dispatchStateVarIsSettled(instantiation.receiver_var) and
-            try self.dispatchStateVarIsSettled(open.constraint.fn_var)) continue;
+        if (try self.dispatchStateVarIsSettled(instantiation.receiver_var, env) and
+            try self.dispatchStateVarIsSettled(open.constraint.fn_var, env)) continue;
         try self.rejectRecursiveStaticDispatch(instantiation.receiver_var, open.constraint, env, open.failure_expr.get(), null);
     }
     self.open_recursive_dispatches.clearRetainingCapacity();

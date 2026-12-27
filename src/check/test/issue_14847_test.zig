@@ -551,6 +551,12 @@ test "a use of layered methods does not select targets for every path, whatever 
             .use = "result : U64\nresult = T.T.a0(2).len()",
         },
         .{
+            .name = "the type of a string result that an enclosing function decides",
+            .method = "|t, n| if n == 0 \"x\" else t.a@(n - 1).concat(t.b@(n - 1))",
+            .last_method = "|_, _| \"z\"",
+            .use = "f = |_| {\n    x = T.T.a0(2)\n    x\n}\nresult = f(1.U64)",
+        },
+        .{
             .name = "the tags of a result",
             .method = "|t, n| if t.a@(n) == t.b@(n) Red else Blue",
             .last_method = "|_, _| Red",
@@ -825,4 +831,35 @@ test "postponing a repeated method call changes neither what checks nor what is 
         std.debug.print("{s}: {d} problems\n", .{ program.name, env.checker.problems.len() });
         return error.TestUnexpectedResult;
     }
+}
+
+test "a repeated method call whose result repeats an error tag is judged without its type being settled" {
+    // Each `?` lets the errors of the call it follows into a row that already
+    // names `Serve`, and the mismatched argument leaves `m2`'s repeated state
+    // undecided until the end of inference.
+    var env = try TestEnv.init("Test",
+        \\T := [T].{
+        \\    leaf : T, List(i) -> Try(U64, [Bad])
+        \\    leaf = |_, _| Ok(3)
+        \\    m0 = |t, x| {
+        \\        v = t.leaf(x)?
+        \\        if v == 9 Err(Serve) else Ok(v)
+        \\    }
+        \\    m1 = |t, x| {
+        \\        v = t.m0(x)?
+        \\        if v == 9 Err(Serve) else Ok(v)
+        \\    }
+        \\    m2 = |t, x| if x.is_empty() t.m1(x) else if x.len() == 1 t.m2(x.drop_first(1)) else t.m2(x)
+        \\    two = |t, x, y| { p: t.m2(x), s: t.m2(y) }
+        \\}
+        \\
+        \\pair = |t, x, y| t.two(x, y)
+        \\
+        \\use = |_| {
+        \\    _ = pair(T.T, [{ name: "Ada", tags: [] }], [[]])
+        \\    {}
+        \\}
+    );
+    defer env.deinit();
+    try env.assertOneTypeError("Type Mismatch");
 }

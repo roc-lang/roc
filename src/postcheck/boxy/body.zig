@@ -427,6 +427,35 @@ const AliasScopes = struct {
     entries: std.ArrayList(Entered) = .empty,
     innermost: ?u32 = null,
     entered: u32 = 0,
+    /// The outermost scope read since a dictionary began to be built
+    /// (`Builder.beginDictionary`).
+    outermost_read: Level = .unread,
+
+    /// How far out a scope is: the worker's own scopes, or an entered scope
+    /// by its position.
+    const Level = enum(u32) {
+        worker = 0,
+        /// No scope was read.
+        unread = std.math.maxInt(u32),
+        _,
+
+        fn of(position: usize) Level {
+            return @fromBackingInt(@as(u32, @intCast(position + 1)));
+        }
+
+        /// Whether it is outside every scope entered once `entries` were.
+        fn isOutside(self: Level, entries: usize) bool {
+            return @backingInt(self) <= entries;
+        }
+
+        fn outermost(a: Level, b: Level) Level {
+            return if (@backingInt(a) < @backingInt(b)) a else b;
+        }
+    };
+
+    fn noteRead(self: *AliasScopes, level: Level) void {
+        self.outermost_read = self.outermost_read.outermost(level);
+    }
 
     const Entered = struct {
         scope: AliasScope,
@@ -507,7 +536,8 @@ const AliasScopes = struct {
         self.innermost = saved.innermost;
     }
 
-    fn get(self: *const AliasScopes, position: usize) AliasScope {
+    fn get(self: *AliasScopes, position: usize) AliasScope {
+        self.noteRead(.of(position));
         return self.entries.items[position].scope;
     }
 
@@ -975,14 +1005,21 @@ pub const Builder = struct {
     /// (`codec.composeConstructor`).
     codec_compositions: std.ArrayList(CodecComposition) = .empty,
     /// The overrides of each derived comparison this body has read.
-    comparison_overrides: std.AutoHashMapUnmanaged(ComparisonKey, []const Tables.ScopedOverride) = .empty,
+    comparison_overrides: std.AutoHashMapUnmanaged(ComparisonKey, Comparison) = .empty,
     /// The declaration contexts this body has built (`Declaration.serial`).
     declarations_built: u32 = 0,
     /// The dictionaries of evidence nodes being built, innermost first.
     open_dictionaries: ?*OpenDictionary = null,
     /// The dictionary of each evidence node this body has built, for nodes
-    /// their type does not determine.
-    node_dictionaries: std.AutoHashMapUnmanaged(NodeDictionaryKey, Word) = .empty,
+    /// that nest evidence.
+    node_dictionaries: std.AutoHashMapUnmanaged(NodeDictionaryKey, NodeDictionary) = .empty,
+    /// What the innermost dictionary or comparison being built has read.
+    dictionary_reads: DictionaryReads = .{},
+    /// The dictionaries and comparisons being built.
+    dictionaries_building: u32 = 0,
+    /// The finished ones that may hold one still being built, in the order
+    /// they finished (`endDictionary`).
+    provisional_dictionaries: std.ArrayList(ProvisionalDictionary) = .empty,
     /// Active immutable callable constructions, reserved before capture edges.
     static_callables: std.ArrayList(StaticCallable) = .empty,
     /// Expressions whose value is built at a row coercion's destination
@@ -1276,6 +1313,7 @@ pub const Builder = struct {
         self.codec_compositions.deinit(self.allocator);
         self.comparison_overrides.deinit(self.allocator);
         self.node_dictionaries.deinit(self.allocator);
+        self.provisional_dictionaries.deinit(self.allocator);
         self.static_callables.deinit(self.allocator);
         self.join_points.deinit(self.allocator);
         self.join_infos.deinit(self.allocator);
@@ -2318,6 +2356,21 @@ pub const Builder = struct {
         foreign_scopes: ?usize,
     };
 
+    /// The overrides of a derived comparison.
+    const Comparison = struct {
+        overrides: []const Tables.ScopedOverride,
+        /// What building their methods read, or null while it is under way.
+        reads: ?DictionaryReads,
+    };
+
+    /// The overrides recorded for the comparison `key`, if any, read by the
+    /// dictionary being built.
+    fn recordedComparison(self: *Builder, key: ComparisonKey) ?[]const Tables.ScopedOverride {
+        const known = self.comparison_overrides.get(key) orelse return null;
+        self.noteDictionaryReads(known.reads orelse .{ .unfinished = true });
+        return known.overrides;
+    }
+
     /// The overrides the derived comparison (`Methods` slot 0) or hash (slot
     /// 1) with the contract `id`, recorded by this body's module, gives the
     /// nominal types it compares: the method each of its components
@@ -2333,7 +2386,7 @@ pub const Builder = struct {
         operand_ty: checked.CheckedTypeId,
     ) Allocator.Error![]const Tables.ScopedOverride {
         const key = try self.comparisonKey(id, callable_ty);
-        if (self.comparison_overrides.get(key)) |known| return known;
+        if (self.recordedComparison(key)) |known| return known;
         var walk: OverrideWalk = .{};
         defer walk.deinit(self.allocator);
         try walk.seen.put(self.allocator, key, {});
@@ -2449,6 +2502,7 @@ pub const Builder = struct {
     /// `key` are recorded for it before their methods are built, so a method
     /// that compares through the same contract takes them.
     fn overridesOf(self: *Builder, walk: *OverrideWalk, key: ?ComparisonKey) Allocator.Error![]const Tables.ScopedOverride {
+        const building = self.beginDictionary();
         const table = self.view.view.static_dispatch_plans;
         const saved_env = self.env;
         defer self.env = saved_env;
@@ -2509,13 +2563,18 @@ pub const Builder = struct {
             }
         }
         const result = try self.program.arena.allocator().dupe(Tables.ScopedOverride, overrides.items);
-        if (key) |comparison| try self.comparison_overrides.put(self.allocator, comparison, result);
+        if (key) |comparison| try self.comparison_overrides.put(self.allocator, comparison, .{ .overrides = result, .reads = null });
         for (reserved.items) |override| {
             self.env = override.env;
             switch (try self.dictionaryOfAt(override.evidence, try self.program.overrideInterface(override.slot, override.nominal))) {
                 .recipe => |recipe| self.recipes.setSame(override.recipe, recipe),
                 .static => invariant("a comparison override has no callable recipe"),
             }
+        }
+        const reads = try self.endDictionary(building);
+        if (key) |comparison| {
+            self.comparison_overrides.getPtr(comparison).?.reads = reads;
+            if (reads.unfinished) try self.provisional_dictionaries.append(self.allocator, .{ .key = .{ .comparison = comparison }, .scope = building.scope });
         }
         return result;
     }
@@ -2533,7 +2592,7 @@ pub const Builder = struct {
         operand_ty: checked.CheckedTypeId,
     ) Allocator.Error!void {
         const key = try self.comparisonKey(id, callable_ty);
-        if (self.comparison_overrides.get(key)) |known| return try overrides.appendSlice(self.allocator, known);
+        if (self.recordedComparison(key)) |known| return try overrides.appendSlice(self.allocator, known);
         if ((try walk.seen.getOrPut(self.allocator, key)).found_existing) return;
         try self.appendContractSources(walk, slot, id, callable_ty, operand_ty);
     }
@@ -5633,13 +5692,17 @@ pub const Builder = struct {
             // A frame of a literal thunk's chain that lies outside the
             // frames the thunk entered is one the chain never reads.
             if (index.depth >= self.alias_scopes.count() - first) {
-                if (self.thunk_frames != null) return .{ .static = .zero };
+                if (self.thunk_frames != null) {
+                    self.alias_scopes.noteRead(.worker);
+                    return .{ .static = .zero };
+                }
                 invariant("an exact procedure alias's lookup names a literal argument outside the alias's scope");
             }
             return try self.frameLiteral(self.alias_scopes.inReach(index.depth), index.index);
         }
         const aliases = self.alias_scopes.count();
         if (index.depth < aliases) return try self.frameLiteral(self.alias_scopes.inReach(index.depth), index.index);
+        self.alias_scopes.noteRead(.worker);
         return try self.workerLiteral(index.depth - aliases, index.index);
     }
 
@@ -5680,7 +5743,7 @@ pub const Builder = struct {
     /// The frame and literal argument that literal argument `index` of
     /// `scope`, the frame at `position`, is, when its edge forwards one of
     /// the frame below it in the current chain.
-    fn forwardedFrameLiteral(self: *const Builder, scope: AliasScope, position: usize, index: u32) ?struct { position: usize, index: u32 } {
+    fn forwardedFrameLiteral(self: *Builder, scope: AliasScope, position: usize, index: u32) ?struct { position: usize, index: u32 } {
         const deferred = scope.deferred orelse return null;
         const edge = switch (deferred) {
             .edge => |edge| edge,
@@ -5875,10 +5938,11 @@ pub const Builder = struct {
     fn ownLiteralRequirementIndex(self: *Builder, node: u32) ?u32 {
         const literal_requirements: []const checked.LiteralRequirement = if (self.foreign_scopes != null or self.alias_scopes.count() != 0)
             self.alias_scopes.get(self.alias_scopes.innermost.?).literal_requirements
-        else if (self.currentWorker().literal_scopes.len != 0)
-            self.currentWorker().literal_scopes[0]
-        else
-            &.{};
+        else blk: {
+            self.alias_scopes.noteRead(.worker);
+            const scopes = self.currentWorker().literal_scopes;
+            break :blk if (scopes.len != 0) scopes[0] else &.{};
+        };
         for (literal_requirements, 0..) |literal_requirement, index| {
             if (literal_requirement.edge == .literal and literal_requirement.site.node == node and literal_requirement.site.module.eql(self.view.key)) return @intCast(index);
         }
@@ -6526,11 +6590,12 @@ pub const Builder = struct {
     /// of generalized local `wanted` of this body's module, or for none of
     /// template `owner`, a null `owner` being the innermost entered
     /// template's.
-    fn chainFrame(self: *const Builder, owner: ?TemplateKey, wanted: EnclosingLocal) ?u32 {
+    fn chainFrame(self: *Builder, owner: ?TemplateKey, wanted: EnclosingLocal) ?u32 {
         const first = self.foreign_scopes orelse 0;
         var next = self.alias_scopes.innermost;
         while (next) |position| {
             const entered = self.alias_scopes.entries.items[position];
+            self.alias_scopes.noteRead(.of(position));
             if (entered.height <= first) return null;
             switch (entered.scope.owner) {
                 .template => |template| {
@@ -6545,6 +6610,7 @@ pub const Builder = struct {
             }
             next = entered.enclosing;
         }
+        self.alias_scopes.noteRead(.worker);
         return null;
     }
 
@@ -7326,7 +7392,10 @@ pub const Builder = struct {
     /// dictionaries of a call of its own procedure.
     fn localProcDeclaration(self: *Builder, lambda_expr: ExprId) Allocator.Error!?*Declaration {
         const enclosing = try self.enclosingLocal(lambda_expr);
-        if (enclosing == .none and self.declaration == null) return null;
+        if (enclosing == .none and self.declaration == null) {
+            self.dictionary_reads.declaration = true;
+            return null;
+        }
         const owner = (try self.localProcOwnerTemplate(lambda_expr)) orelse return null;
         return switch (try self.lexicalScope(.{ .reached = owner }, enclosing)) {
             .worker => null,
@@ -7405,6 +7474,7 @@ pub const Builder = struct {
                 .template, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use => break,
             }
         }
+        self.dictionary_reads.declaration = true;
         const innermost = self.declaration orelse return null;
         var next: ?*Declaration = innermost;
         while (next) |declaration| : (next = declaration.outer) {
@@ -9525,7 +9595,8 @@ pub const Builder = struct {
 
     /// The declaration context of the literal chain frame whose
     /// dictionaries are `composed`, when one is being built.
-    fn frameDeclaration(self: *const Builder, composed: []?Word) ?*Declaration {
+    fn frameDeclaration(self: *Builder, composed: []?Word) ?*Declaration {
+        self.dictionary_reads.declaration = true;
         var next = self.declaration;
         while (next) |declaration| : (next = declaration.outer) {
             switch (declaration.source) {
@@ -9800,40 +9871,186 @@ pub const Builder = struct {
         instantiated: ?TypeId,
         /// The callable type the dictionary is of.
         callable: ?TypeId,
-        /// The innermost declaration context (`Declaration.serial`).
-        declaration: ?u32,
-        /// The innermost entered scope and the first a foreign reader sees.
-        scope: ?u32,
-        foreign_scopes: ?usize,
+        declaration: DeclarationContext,
+        scope: ScopeContext,
     };
 
+    /// The declaration contexts a dictionary is of.
+    const DeclarationContext = union(enum) {
+        /// Any: building it looked for no scope among them.
+        any,
+        /// The innermost one (`Declaration.serial`), or none.
+        innermost: ?u32,
+    };
+
+    /// The entered scopes a dictionary is of.
+    const ScopeContext = union(enum) {
+        /// Any: building it read none but those it entered itself.
+        any,
+        /// The innermost one, or none, and the first a foreign reader sees.
+        innermost: struct { serial: ?u32, foreign: ?usize },
+    };
+
+    const NodeDictionary = struct {
+        word: Word,
+        /// The outermost scope building it read.
+        scope: AliasScopes.Level,
+        /// Whether it may hold a dictionary still being built, whose reads
+        /// are not known yet.
+        provisional: bool,
+    };
+
+    /// What building a dictionary read besides its evidence and the types it
+    /// is built at.
+    const DictionaryReads = struct {
+        /// It looked for a scope among the declaration contexts around it.
+        declaration: bool = false,
+        /// The outermost scope it read, unread where it entered them all.
+        scope: AliasScopes.Level = .unread,
+        /// It holds a dictionary that was still being built.
+        unfinished: bool = false,
+    };
+
+    /// A finished dictionary or comparison that may hold one still being
+    /// built, and the scopes it was built in.
+    const ProvisionalDictionary = struct {
+        key: union(enum) { node: NodeDictionaryKey, comparison: ComparisonKey },
+        scope: ScopeContext,
+    };
+
+    const DictionaryBuilding = struct { reads: DictionaryReads, provisional: usize, entries: usize, scope: ScopeContext };
+
+    fn scopeContext(self: *const Builder) ScopeContext {
+        return .{ .innermost = .{ .serial = self.alias_scopes.innermostSerial(), .foreign = self.foreign_scopes } };
+    }
+
+    /// Add `reads` to what the dictionary being built has read.
+    fn noteDictionaryReads(self: *Builder, reads: DictionaryReads) void {
+        self.dictionary_reads.declaration = self.dictionary_reads.declaration or reads.declaration;
+        self.dictionary_reads.unfinished = self.dictionary_reads.unfinished or reads.unfinished;
+        self.alias_scopes.noteRead(reads.scope);
+    }
+
+    /// Start building a dictionary, or a comparison's methods.
+    fn beginDictionary(self: *Builder) DictionaryBuilding {
+        var reads = self.dictionary_reads;
+        reads.scope = self.alias_scopes.outermost_read;
+        self.dictionary_reads = .{};
+        self.alias_scopes.outermost_read = .unread;
+        self.dictionaries_building += 1;
+        return .{
+            .reads = reads,
+            .provisional = self.provisional_dictionaries.items.len,
+            .entries = self.alias_scopes.entries.items.len,
+            .scope = self.scopeContext(),
+        };
+    }
+
+    /// Finish what `beginDictionary` started, and return what it read, which
+    /// what encloses it has then read too. Those finished meanwhile that may
+    /// hold this one are of no more contexts than it is. Once nothing is
+    /// being built, none can hold an unfinished one.
+    fn endDictionary(self: *Builder, building: DictionaryBuilding) Allocator.Error!DictionaryReads {
+        self.dictionaries_building -= 1;
+        const outermost_read = self.alias_scopes.outermost_read;
+        const reads: DictionaryReads = .{
+            .declaration = self.dictionary_reads.declaration,
+            .scope = if (outermost_read.isOutside(building.entries)) outermost_read else .unread,
+            .unfinished = self.dictionary_reads.unfinished and self.dictionaries_building != 0,
+        };
+        if (reads.declaration or reads.scope != .unread or self.dictionaries_building == 0) {
+            var kept = building.provisional;
+            for (self.provisional_dictionaries.items[building.provisional..]) |provisional| {
+                const narrowed = (try self.narrowProvisional(provisional, building.scope, reads)) orelse continue;
+                self.provisional_dictionaries.items[kept] = narrowed;
+                kept += 1;
+            }
+            self.provisional_dictionaries.shrinkRetainingCapacity(kept);
+        }
+        self.dictionary_reads = building.reads;
+        self.alias_scopes.outermost_read = building.reads.scope;
+        self.noteDictionaryReads(reads);
+        return reads;
+    }
+
+    /// Restrict `provisional` to the contexts of a dictionary it may hold,
+    /// built in `scope`, that read `reads`. Returns it while it may still
+    /// hold an unfinished one.
+    fn narrowProvisional(self: *Builder, provisional: ProvisionalDictionary, scope: ScopeContext, reads: DictionaryReads) Allocator.Error!?ProvisionalDictionary {
+        const finished = self.dictionaries_building == 0;
+        var narrowed = provisional;
+        switch (narrowed.key) {
+            .comparison => |key| {
+                const recorded = &self.comparison_overrides.getPtr(key).?.reads.?;
+                recorded.* = .{
+                    .declaration = recorded.declaration or reads.declaration,
+                    .scope = recorded.scope.outermost(reads.scope),
+                    .unfinished = !finished,
+                };
+            },
+            .node => |*key| {
+                var built = self.node_dictionaries.fetchRemove(key.*).?.value;
+                if (reads.declaration) return null;
+                if (reads.scope != .unread) {
+                    // One built in scopes entered since is of those alone, and
+                    // no other reader names them.
+                    if (key.scope == .any) {
+                        if (!std.meta.eql(provisional.scope, scope)) return null;
+                        key.scope = scope;
+                    }
+                    built.scope = built.scope.outermost(reads.scope);
+                }
+                built.provisional = !finished;
+                try self.node_dictionaries.put(self.allocator, key.*, built);
+            },
+        }
+        return if (finished) null else narrowed;
+    }
+
     /// The dictionary of the method evidence node `node_id` selects, adapted
-    /// to `interface` (`dictionaryOfAt`). Recursive dispatches make evidence
-    /// a graph whose paths can far outnumber its nodes, so a body builds each
-    /// node's dictionary once. A node its type determines has no recursive
+    /// to `interface` (`dictionaryOfAt`). Evidence is a graph whose paths can
+    /// far outnumber its nodes, so a body builds the dictionary of each node
+    /// that nests evidence once, and again in another declaration context or
+    /// entered scope only where building it reads those around it. A node its type determines has no recursive
     /// evidence, only callables to derive it from
-    /// (`EvidencePass.sealDerivations`). A method whose evidence leads back
+    /// (`EvidencePass.sealDerivations`), so its dictionary never holds itself
+    /// and no open one is looked for. A method whose evidence leads back
     /// to itself holds its own dictionary: at the node a recursive dispatch
     /// repeats, or, where the method is an exact procedure alias, at a node
     /// that selects the alias again at the same types.
     fn nodeDictionary(self: *Builder, node_id: static_dispatch.EvidenceNodeId, interface: ?TypeId) Allocator.Error!Word {
-        const node = self.view.view.static_dispatch_plans.evidenceNode(node_id);
-        if (node.determined_by_type) return try self.selectedDictionary(node_id, interface);
+        const table = self.view.view.static_dispatch_plans;
+        const node = table.evidenceNode(node_id);
+        if (node.determined_by_type) switch (node.nested) {
+            .from_callable, .recursive => return try self.selectedDictionary(node_id, interface),
+            .resolved => if (table.nestedEvidence(node).len == 0) return try self.selectedDictionary(node_id, interface),
+            .through_alias => if (table.aliasScopeEvidence(node).len == 0) return try self.selectedDictionary(node_id, interface),
+        };
         const callable = switch (node.target.kind) {
             .local_proc => try self.instantiationCallable(node.instantiation),
             .procedure, .callable_binding, .structural => interface orelse try self.instantiationCallable(node.instantiation),
         };
-        var next = self.open_dictionaries;
+        var next = if (node.determined_by_type) null else self.open_dictionaries;
         while (next) |open| : (next = open.outer) {
             if (!try self.repeatsDictionary(open, node_id, node)) continue;
+            self.dictionary_reads.unfinished = true;
             const recipe = open.recipe orelse reserved: {
                 open.recipe = try self.recipes.reserve();
                 break :reserved open.recipe.?;
             };
             return try self.adaptDictionary(.{ .recipe = recipe }, open.callable orelse callable orelse return .{ .recipe = recipe }, callable orelse open.callable.?);
         }
-        const key = try self.nodeDictionaryKey(node_id, node, callable);
-        if (self.node_dictionaries.get(key)) |built| return built;
+        var key = try self.nodeDictionaryKey(node_id, node, callable);
+        const declaration: DeclarationContext = .{ .innermost = if (self.declaration) |declaration| declaration.serial else null };
+        const scope = self.scopeContext();
+        for ([_]DeclarationContext{ .any, declaration }) |of_declaration| for ([_]ScopeContext{ .any, scope }) |of_scope| {
+            key.declaration = of_declaration;
+            key.scope = of_scope;
+            const built = self.node_dictionaries.get(key) orelse continue;
+            self.noteDictionaryReads(.{ .declaration = of_declaration != .any, .scope = built.scope, .unfinished = built.provisional });
+            return built.word;
+        };
+        const building = self.beginDictionary();
         var open: OpenDictionary = .{ .module = self.module, .node = node_id, .env = self.env, .callable = callable, .outer = self.open_dictionaries };
         self.open_dictionaries = &open;
         defer self.open_dictionaries = open.outer;
@@ -9842,7 +10059,13 @@ pub const Builder = struct {
             .recipe => |recipe| self.recipes.setSame(reserved, recipe),
             .static => invariant("a method's dictionary has no callable recipe"),
         };
-        try self.node_dictionaries.put(self.allocator, key, dictionary);
+        const reads = try self.endDictionary(building);
+        key.declaration = if (reads.declaration) declaration else .any;
+        key.scope = if (reads.scope == .unread) .any else scope;
+        // One of a single declaration context is narrowed no further.
+        const provisional = reads.unfinished and !reads.declaration;
+        try self.node_dictionaries.put(self.allocator, key, .{ .word = dictionary, .scope = reads.scope, .provisional = provisional });
+        if (provisional) try self.provisional_dictionaries.append(self.allocator, .{ .key = .{ .node = key }, .scope = scope });
         return dictionary;
     }
 
@@ -9858,9 +10081,8 @@ pub const Builder = struct {
             .subst = try self.program.store.intern(.{ .tuple = subst }),
             .instantiated = if (instantiatedCallable(node.instantiation)) |instantiated| try self.convert(instantiated) else null,
             .callable = callable,
-            .declaration = if (self.declaration) |declaration| declaration.serial else null,
-            .scope = self.alias_scopes.innermostSerial(),
-            .foreign_scopes = self.foreign_scopes,
+            .declaration = .any,
+            .scope = .any,
         };
     }
 
@@ -10834,12 +11056,14 @@ pub const Builder = struct {
     /// The position in `alias_scopes` of the entered scope `depth` scopes
     /// out from the innermost, or null when that scope is one of the
     /// worker's own.
-    fn enteredScope(self: *const Builder, depth: u32) ?usize {
+    fn enteredScope(self: *Builder, depth: u32) ?usize {
         if (self.foreign_scopes) |first| {
             if (depth >= self.alias_scopes.count() - first) invariant("an exact procedure alias's lookup names evidence outside the alias's scope");
             return self.alias_scopes.inReach(depth);
         }
-        return if (depth < self.alias_scopes.count()) self.alias_scopes.inReach(depth) else null;
+        if (depth < self.alias_scopes.count()) return self.alias_scopes.inReach(depth);
+        self.alias_scopes.noteRead(.worker);
+        return null;
     }
 
     /// The callable type the requirement of evidence parameter `index` of
@@ -10870,6 +11094,7 @@ pub const Builder = struct {
         if (self.foreign_scopes != null) return try self.scopeDictionary(index);
         const aliases = self.alias_scopes.count();
         if (index.depth < aliases) return try self.scopeDictionary(index);
+        self.alias_scopes.noteRead(.worker);
         return try self.workerDictionaryIfAny(.{ .depth = @intCast(index.depth - aliases), .index = index.index });
     }
 
@@ -10893,6 +11118,7 @@ pub const Builder = struct {
     fn sealedScopeDictionary(self: *Builder, index: static_dispatch.EvidenceChainIndex) Allocator.Error!Word {
         const aliases = self.alias_scopes.count();
         if (index.depth < aliases) invariant("a scheme alias scope's requirement has no dictionary");
+        self.alias_scopes.noteRead(.worker);
         return try self.sealedWorkerDictionary(.{ .depth = @intCast(index.depth - aliases), .index = index.index });
     }
 
@@ -11032,11 +11258,14 @@ pub const Builder = struct {
     /// the edge of the frame at `position`, whose dictionaries are
     /// `deferred`, names: a frame below the edge, or null for a scope of the
     /// worker's own.
-    fn forwardedConstraint(self: *const Builder, position: usize, deferred: DeferredDictionaries, index: static_dispatch.EvidenceChainIndex) ?FrameParam {
+    fn forwardedConstraint(self: *Builder, position: usize, deferred: DeferredDictionaries, index: static_dispatch.EvidenceChainIndex) ?FrameParam {
         const below = self.alias_scopes.below(position);
         if (deferred.foreign_scopes) |first| {
             if (index.depth >= below - first) invariant("a literal chain read evidence of a scope it never entered");
-        } else if (index.depth >= below) return null;
+        } else if (index.depth >= below) {
+            self.alias_scopes.noteRead(.worker);
+            return null;
+        }
         return .{ .position = self.alias_scopes.ancestor(self.alias_scopes.holderOf(position).?, index.depth), .param = index.index };
     }
 

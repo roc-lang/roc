@@ -16,6 +16,9 @@ const LayeredProgram = struct {
     /// number, and one of the last layer.
     method: []const u8,
     last_method: []const u8,
+    /// The declared type of a second name for each method: `ax0` for `a0`.
+    /// Its own requirements are those of the method it names.
+    alias_type: ?[]const u8 = null,
     /// Whether the use of the first layer was right.
     use: []const u8,
 
@@ -35,6 +38,9 @@ const LayeredProgram = struct {
                     while (parts.next()) |part| try w.print("{d}{s}", .{ layer + 1, part });
                 }
                 try w.writeAll("\n");
+                if (self.alias_type) |alias_type| {
+                    try w.print("    {c}x{d} : {s}\n    {c}x{d} = {c}{d}\n", .{ side, layer, alias_type, side, layer, side, layer });
+                }
             }
         }
         try w.print("}}\n\nmain! = |args| if {s} Ok({{}}) else Err(Exit(1))\n", .{self.use});
@@ -61,6 +67,19 @@ test "compiling layered methods allocates no more for each path through them" {
             .method = "|t, n| t.a@(n).concat(t.b@(n))",
             .last_method = "|_, n| n",
             .use = "T.T.a0(args).len() > 2",
+        },
+        .{
+            .name = "methods whose last layer encodes their argument",
+            .method = "|t, x, n| if n == 0 \"\" else t.a@(x, n - 1).concat(t.b@(x, n - 1))",
+            .last_method = "|_, x, _| Json.to_str({ v: x })",
+            .use = "T.T.a0(args, 1).is_empty()",
+        },
+        .{
+            .name = "methods called by a second name with a declared type",
+            .method = "|t, x, n| if n == 0 \"\" else t.ax@(x, n - 1).concat(t.bx@(x, n - 1))",
+            .last_method = "|_, x, _| Json.to_str({ v: x })",
+            .alias_type = "T, List(Str), U64 -> Str",
+            .use = "T.T.a0(args, 1).is_empty()",
         },
     };
     for (programs) |program| {
