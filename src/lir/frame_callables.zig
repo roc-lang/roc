@@ -256,7 +256,7 @@ const DefCollector = struct {
 
 /// Whether `stmt` only retains or releases, in whole or one field at a time.
 fn isRcStmt(store: *const LirStore, stmt: LIR.CFStmt) bool {
-    if (stmt == .dyn) return store.stmtRow(stmt.dyn.data) == .release_field;
+    if (stmt == .dyn) return store.stmtRow(stmt.dyn.data) == .count_field;
     return stmt == .incref or stmt == .decref or stmt == .free;
 }
 
@@ -425,7 +425,7 @@ pub fn classifyUse(store: *const LirStore, stmt_id: CFStmtId, local: LocalId) Us
             .table_entry,
             .copy,
             .field_addr,
-            .release_field,
+            .count_field,
             .list_item_addr,
             .box_payload_addr,
             .tag_discriminant,

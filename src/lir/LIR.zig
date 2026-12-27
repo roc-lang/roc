@@ -1558,6 +1558,9 @@ pub fn tableEntryOffset(index: u32, ptr_bytes: u32) u32 {
     return index * ptr_bytes;
 }
 
+/// How a `DynOp.count_field` changes the reference count its field holds.
+pub const FieldCountChange = enum(u8) { retain, release };
+
 /// One operation of a `CFStmt.dyn` statement, stored out of line (design.md
 /// "Dynamic Values In LIR", "Type Descriptors", "Dictionaries").
 ///
@@ -1604,12 +1607,13 @@ pub const DynOp = union(enum) {
     /// `base` described by `desc`. The target is a `view` dynamic local, or
     /// a closed local the field's bytes are loaded into.
     field_addr: struct { base: LocalId, desc: LocalId, field_index: DynIndex },
-    /// Release the unit field `field` (its index in `base`'s ownership shape,
-    /// as `RefOp.field` names it) of the record or tuple `base` still stores,
-    /// in the slot itself: a slot that is a recursion box gives up its
-    /// reference to the box. Set only by ARC emission, for a field of a dying
-    /// product that nothing took. Has no target.
-    release_field: struct { base: LocalId, field: u32 },
+    /// Retain or release the value field `field` (its index in `base`'s
+    /// ownership shape, as `RefOp.field` names it) of the record or tuple
+    /// `base` stores, in the slot itself: where the slot is a recursion box,
+    /// the count that changes is the box's. Set only by ARC emission, which
+    /// releases a field of a dying product that nothing took and retains one
+    /// that a product keeps when its unit moves. Has no target.
+    count_field: struct { base: LocalId, field: u32, change: FieldCountChange },
     /// Element `index` (a `u64` local) of the list `list`, whose elements
     /// `elem_desc` describes. The caller has checked the bound.
     list_item_addr: struct { list: LocalId, elem_desc: LocalId, index: LocalId },
@@ -1885,7 +1889,7 @@ pub const CFStmt = union(enum) {
         region: base.Region,
     },
     /// An operation on dynamic values, descriptors, or type tables
-    /// (`DynOp`). `target` is null only for `frame_alloc` and `release_field`.
+    /// (`DynOp`). `target` is null only for `frame_alloc` and `count_field`.
     dyn: struct {
         target: ?LocalId,
         data: StmtRowId(DynOp),

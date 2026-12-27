@@ -792,18 +792,17 @@ pub const StaticDescs = struct {
     /// The override callable for `op` of the nominal or SIMD vector
     /// descriptor `key`, built and recorded for its `Methods` node, or null
     /// when it has none. Where the descriptor's override scope gives the
-    /// type its overrides, it is that scope's callable; otherwise an
+    /// type that method, it is that scope's callable; otherwise an
     /// immortal static callable of the method's dictionary entry, capturing
     /// the descriptors of the types the method's scheme takes.
     fn overrideCallable(self: *StaticDescs, key: Key, op: DescOp) Allocator.Error!?ExportIndex {
         const index = @backingInt(op);
         const owner = @backingInt((self.desc_slots.get(key) orelse types.invariant("a demanded descriptor was never reserved")).slot);
-        const callable: ?ExportIndex = if (self.scopedMethods(key.scope, key.ty)) |methods_words|
-            if (methods_words[index]) |word| switch (word) {
-                .callable => |node| node,
-                .desc, .scoped_desc, .table, .node, .zero, .int => types.invariant("an override scope's method is not a callable"),
-            } else null
-        else if ((try self.program().nominalOverrides(key.ty))[index]) |override| switch (override) {
+        const scoped: ?CaptureWord = if (self.scopedMethods(key.scope, key.ty)) |methods_words| methods_words[index] else null;
+        const callable: ?ExportIndex = if (scoped) |word| switch (word) {
+            .callable => |node| node,
+            .desc, .scoped_desc, .table, .node, .zero, .int => types.invariant("an override scope's method is not a callable"),
+        } else if ((try self.program().nominalOverrides(key.ty))[index]) |override| switch (override) {
             .procedure => |procedure| try self.staticCallable(owner, @as(u32, 4) + index, procedure),
             .local => types.invariant("a static descriptor's type holds a local-procedure override outside the override scope that supplies it"),
         } else null;
@@ -900,6 +899,14 @@ pub const StaticDescs = struct {
         } }, override.entry);
     }
 
+    /// The static dictionary in descriptor `owner` that crashes as `kind`.
+    fn crashDictionary(self: *StaticDescs, owner: u32, module: types.ModuleIndex, kind: lower.CrashDictionary) Allocator.Error!ExportIndex {
+        self.extra_nodes += 1;
+        const program_ = self.program();
+        const worker = program_.worker(try program_.crashDictionaryWorker(module, kind)).*;
+        return try self.staticCallableOf(owner, 16 + self.extra_nodes, worker.proc, &.{});
+    }
+
     /// The static dictionary of the closed requirement graph `root`
     /// (`Program.dictionaryGraph`): each target an immortal erased callable of
     /// its dictionary entry (`root_entry` for a target root, which may name
@@ -979,12 +986,13 @@ pub const StaticDescs = struct {
                         const worker = program_.worker(structural_id).*;
                         nodes[position] = try self.staticCallableOf(owner, 16 + self.extra_nodes, worker.proc, &.{.{ .table = (try self.table(structural_id, &.{.{ .desc = structural.over }})).node }});
                     },
-                    .crash => |kind| {
-                        self.extra_nodes += 1;
-                        const worker = program_.worker(try program_.crashDictionaryWorker(modules[position], kind)).*;
-                        nodes[position] = try self.staticCallableOf(owner, 16 + self.extra_nodes, worker.proc, &.{});
-                    },
-                    .derived => types.invariant("a closed requirement graph names a derived codec or map, which checking records with its plan at the dispatch it serves"),
+                    .crash => |kind| nodes[position] = try self.crashDictionary(owner, modules[position], kind),
+                    // The method needs one only a use's evidence names. A
+                    // dispatch that performs it takes the method from that
+                    // evidence, in the descriptor's override scope, so
+                    // nothing calls it through this descriptor (design.md
+                    // "Derived Comparison Evidence").
+                    .evidence_only => nodes[position] = try self.crashDictionary(owner, modules[position], .checked_error),
                     .scope_variable => types.invariant("a closed requirement graph names a scope variable"),
                     .target, .callable_eval => types.invariant("a dictionary's target requirement is not a resolved node"),
                 },

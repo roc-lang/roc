@@ -4610,7 +4610,7 @@ pub fn build(b: *std.Build) void {
     build_test_zig_step.dependOn(&install_stack_overflow_test_helper.step);
 
     // Create and add module tests
-    const module_tests_result = roc_modules.createModuleTests(b, target, optimize, zstd, test_filters);
+    const module_tests_result = roc_modules.createModuleTests(b, target, optimize, zstd, test_filters, stack_budget.roc_stack_size);
     const tests_summary = TestsSummaryStep.create(b, test_filters, module_tests_result.forced_passes);
     if (builtin.os.tag == .windows) {
         // Zig 0.16's Windows test runner IPC can time out while many Roc test

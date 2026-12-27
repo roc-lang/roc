@@ -9039,7 +9039,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                                 unreachable; // a slot statement always has a target
                             try self.stack_alloca_slots.put(target, self.codegen.allocStackSlot(size));
                         },
-                        .frame_alloc, .table_entry, .copy, .field_addr, .release_field, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record, .record_update, .tag, .list, .box, .slot_alloc, .slot_store, .eq, .hash, .inspect, .call_erased, .closure, .view, .adapt => {},
+                        .frame_alloc, .table_entry, .copy, .field_addr, .count_field, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record, .record_update, .tag, .list, .box, .slot_alloc, .slot_store, .eq, .hash, .inspect, .call_erased, .closure, .view, .adapt => {},
                     },
                     .assign_ref,
                     .assign_literal,
@@ -19809,17 +19809,20 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try self.codegen.patchJump(skip, self.codegen.currentOffset());
         }
 
-        /// `dyn_release_field` (`compiled.fieldDecref`).
-        fn generateDynFieldRelease(self: *Self, record: LocalId, field: u32) Allocator.Error!void {
+        /// `dyn_count_field` (`compiled.fieldIncref`, `compiled.fieldDecref`).
+        fn generateDynFieldCount(self: *Self, record: LocalId, field: u32, change: LIR.FieldCountChange) Allocator.Error!void {
             var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
             defer builder.deinit();
             try self.addWordArg(&builder, self.localDyn(record).?.desc);
             try self.addBytesArg(&builder, record);
             try self.addIndexArg(&builder, switch (self.store.dynFieldAccess(record, field)) {
                 .index => |field_index| field_index,
-                .rest => unreachable, // ARC releases the rest of an open row's record through its own descriptor
+                .rest => unreachable, // ARC counts the rest of an open row's record through its own descriptor
             });
-            try self.callBoxyRuntime(&builder, "roc_desc_field_decref");
+            switch (change) {
+                .retain => try self.callBoxyRuntime(&builder, "roc_desc_field_incref"),
+                .release => try self.callBoxyRuntime(&builder, "roc_desc_field_decref"),
+            }
         }
 
         /// A stamped take of a field into dynamic frame storage
@@ -20003,12 +20006,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         fn generateDyn(self: *Self, target_or_null: ?LocalId, op: LIR.DynOp) Allocator.Error!void {
             try self.spillAllVectorLocals();
             if (op == .frame_alloc) return self.generateDynFrameAlloc();
-            if (op == .release_field) return self.generateDynFieldRelease(op.release_field.base, op.release_field.field);
+            if (op == .count_field) return self.generateDynFieldCount(op.count_field.base, op.count_field.field, op.count_field.change);
             const dst_local = target_or_null orelse base.invariant("LIR/codegen invariant violated: dyn {s} has no dst_local", .{@tagName(op)});
             var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
             defer builder.deinit();
             switch (op) {
-                .frame_alloc, .release_field => unreachable, // handled above
+                .frame_alloc, .count_field => unreachable, // handled above
                 .erased_slot => |slot| {
                     const storage = self.stack_alloca_slots.get(dst_local) orelse unreachable; // the proc prescan reserves a slot for every step slot's target
                     const data_offset = storage + @as(i32, builtins.erased_callable.payload_alignment);

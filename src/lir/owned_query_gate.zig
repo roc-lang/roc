@@ -586,7 +586,7 @@ const ProcUnionFind = struct {
             .table_entry,
             .tag_discriminant,
             .slot_alloc,
-            .release_field,
+            .count_field,
             .eq,
             .hash,
             .inspect,

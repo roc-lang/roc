@@ -1102,6 +1102,33 @@ test "a field moves out of its record in one call, and the fields left behind re
     }
 }
 
+test "a field retained in its slot outlives a release of its whole record" {
+    var env = Env.init();
+    defer env.deinit();
+    const ops = env.ops();
+    const boxed = env.descs.recursiveBox(desc_mod.strDesc());
+    const desc = env.descs.nominal(env.descs.args(&.{ desc_mod.strDesc(), boxed }), null, false);
+    const baseline = env.allocations();
+    const texts = [_][]const u8{
+        "a heap string stored directly in its record field",
+        "a heap string stored behind a recursion box field",
+    };
+    for ([_]u32{ 0, 1 }) |kept| {
+        const plain = bigStr(texts[0], ops);
+        const inside = bigStr(texts[1], ops);
+        var record: Slot = .{};
+        compiled.buildRecord(desc, record.ptr(), &.{ @ptrCast(&plain), @ptrCast(&inside) }, ops);
+        compiled.fieldIncref(desc, record.ptr(), kept, ops);
+        walk.decref(desc, record.ptr(), ops);
+        // The kept string is left, with its box when it sits in one.
+        try testing.expectEqual(baseline + 1 + kept, env.allocations());
+        const value: *const RocStr = @ptrCast(@alignCast(compiled.fieldAddr(desc, record.ptr(), kept, ops)));
+        try testing.expectEqualStrings(texts[kept], value.asSlice());
+        compiled.fieldDecref(desc, record.ptr(), kept, ops);
+        try testing.expectEqual(baseline, env.allocations());
+    }
+}
+
 test "a tag payload take releases its recursion box and leaves the moved value owned" {
     var env = Env.init();
     defer env.deinit();

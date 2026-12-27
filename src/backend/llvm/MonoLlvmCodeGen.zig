@@ -4543,7 +4543,7 @@ pub const MonoLlvmCodeGen = struct {
                     // A dictionary's entry is called through the address
                     // its composition takes.
                     .dyn => |dyn_stmt| switch (self.store.stmtRow(dyn_stmt.data)) {
-                        .frame_alloc, .erased_slot, .table_entry, .copy, .field_addr, .release_field, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record, .record_update, .tag, .list, .box, .slot_alloc, .slot_store, .eq, .hash, .inspect, .call_erased, .closure, .view, .adapt => {},
+                        .frame_alloc, .erased_slot, .table_entry, .copy, .field_addr, .count_field, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record, .record_update, .tag, .list, .box, .slot_alloc, .slot_store, .eq, .hash, .inspect, .call_erased, .closure, .view, .adapt => {},
                     },
                     .init_uninitialized, .assign_ref, .assign_call_erased, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => {},
                 }
@@ -13549,15 +13549,19 @@ pub const MonoLlvmCodeGen = struct {
         };
     }
 
-    /// `dyn_release_field` (`compiled.fieldDecref`).
-    fn emitDynFieldRelease(self: *MonoLlvmCodeGen, base_local: LocalId, field: u32) Error!void {
+    /// `dyn_count_field` (`compiled.fieldIncref`, `compiled.fieldDecref`).
+    fn emitDynFieldCount(self: *MonoLlvmCodeGen, base_local: LocalId, field: u32, change: lir.LIR.FieldCountChange) Error!void {
         const ptr_ty = try self.ptrType();
-        _ = try self.callBoxyRuntime("roc_desc_field_decref", .void, &.{ ptr_ty, ptr_ty, .i32 }, &.{
+        const symbol = switch (change) {
+            .retain => "roc_desc_field_incref",
+            .release => "roc_desc_field_decref",
+        };
+        _ = try self.callBoxyRuntime(symbol, .void, &.{ ptr_ty, ptr_ty, .i32 }, &.{
             try self.wordValue(self.localDyn(base_local).?.desc),
             try self.bytesAddress(base_local),
             switch (self.store.dynFieldAccess(base_local, field)) {
                 .index => |field_index| try self.dynIndexValue(field_index),
-                .rest => unreachable, // ARC releases the rest of an open row's record through its own descriptor
+                .rest => unreachable, // ARC counts the rest of an open row's record through its own descriptor
             },
         });
     }
@@ -13565,12 +13569,12 @@ pub const MonoLlvmCodeGen = struct {
     fn emitDyn(self: *MonoLlvmCodeGen, target_or_null: ?LocalId, op: lir.LIR.DynOp) Error!void {
         try lir.DynOps.Operands.of(op).each(self.store, self, materializeDynOperand);
         if (op == .frame_alloc) return self.emitDynFrameAlloc();
-        if (op == .release_field) return self.emitDynFieldRelease(op.release_field.base, op.release_field.field);
+        if (op == .count_field) return self.emitDynFieldCount(op.count_field.base, op.count_field.field, op.count_field.change);
         const target = target_or_null orelse llvmInvariantFmt("dyn {s} has no target", .{@tagName(op)});
         const builder, const wip = try self.builderAndWip();
         const ptr_ty = try self.ptrType();
         switch (op) {
-            .frame_alloc, .release_field => unreachable, // handled above
+            .frame_alloc, .count_field => unreachable, // handled above
             .erased_slot => |step_slot| {
                 // The 16-byte prefix ending in the refcount word, then the
                 // payload. Generated code reserves no hot-reload header.

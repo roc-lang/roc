@@ -58,7 +58,7 @@ fn stmtReach(store: *const LirStore, stmt: LIR.CFStmt) Reach {
             .table_entry,
             .copy,
             .field_addr,
-            .release_field,
+            .count_field,
             .list_item_addr,
             .box_payload_addr,
             .tag_discriminant,

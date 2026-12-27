@@ -3660,7 +3660,7 @@ const WasmPlanExtra = struct {
                 .erased_slot,
                 .table_entry,
                 .copy,
-                .release_field,
+                .count_field,
                 .list_item_addr,
                 .box_payload_addr,
                 .tag_discriminant,
@@ -10064,19 +10064,22 @@ fn emitDynIndex(self: *Self, index: LIR.DynIndex) Allocator.Error!void {
 
 fn generateDyn(self: *Self, target_or_null: ?ProcLocalId, op: LIR.DynOp) Allocator.Error!void {
     if (op == .frame_alloc) return self.generateDynFrameAlloc();
-    if (op == .release_field) {
-        const release = op.release_field;
-        try self.emitProcLocal(self.localDyn(release.base).?.desc);
-        try self.emitBytesAddress(release.base);
-        try self.emitDynIndex(switch (self.store.dynFieldAccess(release.base, release.field)) {
+    if (op == .count_field) {
+        const count = op.count_field;
+        try self.emitProcLocal(self.localDyn(count.base).?.desc);
+        try self.emitBytesAddress(count.base);
+        try self.emitDynIndex(switch (self.store.dynFieldAccess(count.base, count.field)) {
             .index => |field_index| field_index,
-            .rest => unreachable, // ARC releases the rest of an open row's record through its own descriptor
+            .rest => unreachable, // ARC counts the rest of an open row's record through its own descriptor
         });
-        return self.emitBoxyRuntimeCall(.field_decref);
+        return self.emitBoxyRuntimeCall(switch (count.change) {
+            .retain => .field_incref,
+            .release => .field_decref,
+        });
     }
     const dst = target_or_null orelse wasmInvariantFmt("WASM/codegen invariant violated: dyn {s} has no target", .{@tagName(op)});
     switch (op) {
-        .frame_alloc, .release_field => unreachable, // handled above
+        .frame_alloc, .count_field => unreachable, // handled above
         .erased_slot => |slot| {
             // Frame memory of this statement's own, 16-byte aligned: the
             // capacity word, the refcount word, then the payload. Nothing

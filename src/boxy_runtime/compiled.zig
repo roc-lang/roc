@@ -162,6 +162,17 @@ pub fn fieldTake(desc: *const TypeDesc, base: [*]u8, field_index: u32, dst: [*]u
     releaseSlotBox(field.desc, slot, ops);
 }
 
+/// Retain the value field `field_index` of the record or tuple at `base`
+/// stores, in its slot: a slot that is a recursion box takes a further
+/// reference to the box, not to what the box holds.
+pub fn fieldIncref(desc: *const TypeDesc, base: [*]u8, field_index: u32, ops: *RocOps) void {
+    if (!desc.flags.contains_refcounted) return;
+    const record = recordOf(desc, ops);
+    if (field_index >= record.count) invariant(ops, "a field index past its record's fields");
+    const field = record.fieldBySemanticIndex(field_index);
+    if (field.desc.flags.contains_refcounted) walk.incref(field.desc, base + field.offset, 1, ops);
+}
+
 /// Release the value field `field_index` of the record or tuple at `base`
 /// stores, in its slot: a slot that is a recursion box gives up its reference
 /// to the box, and the last one releases what the box holds.

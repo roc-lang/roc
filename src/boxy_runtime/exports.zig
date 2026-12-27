@@ -145,6 +145,11 @@ pub fn roc_desc_field_take(desc: *const TypeDesc, base: ?[*]u8, field_index: u32
     compiled.fieldTake(desc, valuePtr(base), field_index, valuePtr(dst), ops());
 }
 
+/// The C-ABI form of `compiled.fieldIncref`.
+pub fn roc_desc_field_incref(desc: *const TypeDesc, base: ?[*]u8, field_index: u32) callconv(.c) void {
+    compiled.fieldIncref(desc, valuePtr(base), field_index, ops());
+}
+
 /// The C-ABI form of `compiled.fieldDecref`.
 pub fn roc_desc_field_decref(desc: *const TypeDesc, base: ?[*]u8, field_index: u32) callconv(.c) void {
     compiled.fieldDecref(desc, valuePtr(base), field_index, ops());
