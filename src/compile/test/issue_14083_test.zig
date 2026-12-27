@@ -11,7 +11,8 @@ const base = @import("base");
 const harness = @import("lower_to_lir_harness.zig");
 
 /// Lower a program that performs each of `operations` in a function of its own,
-/// so that no rejected operator makes another one unreachable.
+/// so that no rejected operator makes another one unreachable. Each is reported
+/// once.
 fn expectRejectedOperationsLower(comptime operations: []const []const u8, title: []const u8) harness.LowerToLirHarnessError!void {
     comptime var definitions: []const u8 = "f = |a| a\n";
     comptime var calls: []const u8 = "";
@@ -25,6 +26,7 @@ fn expectRejectedOperationsLower(comptime operations: []const []const u8, title:
             .specialization_strategy = strategy,
             .allow_user_errors = true,
             .expected_report_title = title,
+            .expected_report_count = operations.len,
         });
     }
 }
