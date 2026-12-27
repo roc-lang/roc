@@ -17960,7 +17960,7 @@ reach, so it adds no Rewrite Inventory entry (Solver-Mutating Rewrites).
 
 Every parked relation is validated or rejected before the module freezes its
 codec contracts, which a debug assertion in
-`Check.freezeBoundaryCodecDerivations` pins. Module finalization drains the
+`Check.freezeCodecDerivations` pins. Module finalization drains the
 parked relations before its settled default-materialization fixpoint
 (`checkInstantiatedStaticDispatchConstraints(.settled)`), and a default that
 fixpoint materializes can ground a receiver whose derived codec relation then

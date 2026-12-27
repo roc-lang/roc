@@ -237,7 +237,7 @@ ground_marks_scratch: GroundMarks = .{},
 /// has. Every copy of a variable-free type is the same, so later snapshots
 /// share it instead of copying the type again, and later row closing stops
 /// at it. Valid while the type store's ground epoch equals
-/// `snapshot_ground_epoch`. See `recordGeneratedCodecDerivationSnapshot`.
+/// `snapshot_ground_epoch`. See `recordValidatedCodecDerivation`.
 snapshot_ground_copies: collections.DenseMapUnmanaged(Var, collections.OptionalId(Var)) = .empty,
 snapshot_ground_epoch: u64 = 0,
 /// A map from one var to another. Used in instantiation and var copying
@@ -486,23 +486,20 @@ active_codec_derivation_frame: ?u32 = null,
 /// that derivation finishes.
 codec_derivation_recurrences: std.ArrayListUnmanaged(CodecDerivationRecurrence) = .empty,
 checking_final_codec_dispatch_constraints: bool = false,
-/// Boundary validation produces constraints once; the exact calls and live
-/// contract roots freeze only after the module's error rows have settled.
-constraining_boundary_codecs: bool = false,
 /// Depth of `settleGeneratedCodecMethodRequirements`. While a selected codec
 /// method's requirements settle, its caller is about to treat that method's
 /// error row as complete, so none of those requirements may wait for the
 /// final codec boundary.
 settling_codec_method_requirements_depth: u32 = 0,
-/// Validated boundary codec contracts, frozen once by
-/// `freezeBoundaryCodecDerivations` after every error-row relation has
-/// settled. Judging them at the end is correct because freezing records the
-/// final shape of each contract's roots; recorded earlier, a contract could
-/// miss rows that later relations add.
-boundary_codec_derivations: std.ArrayListUnmanaged(BoundaryCodecDerivation) = .empty,
-/// The generated codec calls each `boundary_codec_derivations` entry spans,
+/// Validated codec contracts, frozen once by `freezeCodecDerivations` after
+/// the module's types have settled. Validation produces a contract's
+/// constraints; freezing records the final shape of its roots, which a contract
+/// recorded earlier could miss: rows later relations add, and the default of a
+/// literal a selected method copied.
+validated_codec_derivations: std.ArrayListUnmanaged(ValidatedCodecDerivation) = .empty,
+/// The generated codec calls each `validated_codec_derivations` entry spans,
 /// frozen with it.
-boundary_codec_calls: std.ArrayListUnmanaged(ModuleEnv.GeneratedCodecCall) = .empty,
+validated_codec_calls: std.ArrayListUnmanaged(ModuleEnv.GeneratedCodecCall) = .empty,
 /// Complete imported schemes, shared by ordinary lookups and method dispatch.
 /// Each source binding is copied once; each use freshly instantiates its type
 /// and explicit requirements. The append-only log owns speculative imports so
@@ -2248,10 +2245,9 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .active_codec_derivation_frame = .lexical,
     .codec_derivation_recurrences = .frame_partitioned,
     .checking_final_codec_dispatch_constraints = .lexical,
-    .constraining_boundary_codecs = .lexical,
     .settling_codec_method_requirements_depth = .lexical,
-    .boundary_codec_derivations = .settled,
-    .boundary_codec_calls = .settled,
+    .validated_codec_derivations = .settled,
+    .validated_codec_calls = .settled,
     .imported_schemes = .keyed,
     .imported_scheme_by_source = .keyed,
     .associated_lookup_cache = .keyed,
@@ -5242,7 +5238,7 @@ const CodecDerivationRecurrence = struct {
     constraint: StaticDispatchConstraint,
 };
 
-const BoundaryCodecDerivation = struct {
+const ValidatedCodecDerivation = struct {
     kind: ModuleEnv.GeneratedCodecDerivation.Kind,
     roots: [7]Var,
     calls_start: usize,
@@ -19172,7 +19168,7 @@ pub fn finishChecking(self: *Self) std.mem.Allocator.Error!void {
     self.endNestedDispatchLog();
     self.debugAssertOpenRowsDecided();
     try self.groundUnquantifiedLiteralParameters(env);
-    try self.freezeBoundaryCodecDerivations(env);
+    try self.freezeCodecDerivations(env);
     try self.reportPolymorphicTopLevelValues();
 
     try self.checkPlatformHostedSection();
@@ -31909,9 +31905,9 @@ fn markProducedTagRows(self: *Self) std.mem.Allocator.Error!void {
     for (self.matching_lambda_params.items) |params| {
         for (self.cir.store.slicePatterns(params)) |param| try stack.append(self.gpa, ModuleEnv.varFrom(param));
     }
-    for (self.cir.generated_codec_derivations.items()) |derivation| {
-        if (derivation.kind != @backingInt(ModuleEnv.GeneratedCodecDerivation.Kind.parser)) continue;
-        try stack.append(self.gpa, @fromBackingInt(derivation.source_shape_var));
+    std.debug.assert(self.cir.generated_codec_derivations.items().len == 0);
+    for (self.validated_codec_derivations.items) |derivation| {
+        if (derivation.kind == .parser) try stack.append(self.gpa, derivation.roots[2]);
     }
     // A rejected expression already owns an error report about the value it
     // was meant to produce, so a pattern-only tag of that value's type is not
@@ -49908,8 +49904,8 @@ const InstantiationMark = struct {
     generated_codec_derivations_len: usize,
     generated_codec_calls_len: usize,
     generated_codec_renamings_len: usize,
-    boundary_codec_derivations_len: usize,
-    boundary_codec_calls_len: usize,
+    validated_codec_derivations_len: usize,
+    validated_codec_calls_len: usize,
     codec_row_demands_len: usize,
     codec_row_demand_tags_len: usize,
     rejected_static_dispatches_len: usize,
@@ -49989,8 +49985,8 @@ const InstantiationMark = struct {
         self.check.cir.generated_codec_derivations.shrinkRetainingCapacity(self.generated_codec_derivations_len);
         self.check.cir.generated_codec_calls.shrinkRetainingCapacity(self.generated_codec_calls_len);
         self.check.cir.generated_codec_renamings.shrinkRetainingCapacity(self.generated_codec_renamings_len);
-        self.check.boundary_codec_derivations.shrinkRetainingCapacity(self.boundary_codec_derivations_len);
-        self.check.boundary_codec_calls.shrinkRetainingCapacity(self.boundary_codec_calls_len);
+        self.check.validated_codec_derivations.shrinkRetainingCapacity(self.validated_codec_derivations_len);
+        self.check.validated_codec_calls.shrinkRetainingCapacity(self.validated_codec_calls_len);
         self.check.codec_row_demands.shrinkRetainingCapacity(self.codec_row_demands_len);
         self.check.codec_row_demand_tags.shrinkRetainingCapacity(self.codec_row_demand_tags_len);
         // The durable records drop here; the rejection markers they mirror live
@@ -50079,8 +50075,8 @@ fn markInstantiations(self: *Self, mark: *InstantiationMark, env: ?*Env) void {
     const generated_codec_derivations_len = self.cir.generated_codec_derivations.items().len;
     const generated_codec_calls_len = self.cir.generated_codec_calls.items().len;
     const generated_codec_renamings_len = self.cir.generated_codec_renamings.items().len;
-    const boundary_codec_derivations_len = self.boundary_codec_derivations.items.len;
-    const boundary_codec_calls_len = self.boundary_codec_calls.items.len;
+    const validated_codec_derivations_len = self.validated_codec_derivations.items.len;
+    const validated_codec_calls_len = self.validated_codec_calls.items.len;
     const codec_row_demands_len = self.codec_row_demands.items.len;
     const codec_row_demand_tags_len = self.codec_row_demand_tags.items.len;
     const rejected_static_dispatches_len = self.cir.rejected_static_dispatches.items().len;
@@ -50127,8 +50123,8 @@ fn markInstantiations(self: *Self, mark: *InstantiationMark, env: ?*Env) void {
         .generated_codec_derivations_len = generated_codec_derivations_len,
         .generated_codec_calls_len = generated_codec_calls_len,
         .generated_codec_renamings_len = generated_codec_renamings_len,
-        .boundary_codec_derivations_len = boundary_codec_derivations_len,
-        .boundary_codec_calls_len = boundary_codec_calls_len,
+        .validated_codec_derivations_len = validated_codec_derivations_len,
+        .validated_codec_calls_len = validated_codec_calls_len,
         .codec_row_demands_len = codec_row_demands_len,
         .codec_row_demand_tags_len = codec_row_demand_tags_len,
         .rejected_static_dispatches_len = rejected_static_dispatches_len,
@@ -50207,8 +50203,8 @@ fn probeSideLists(self: *Self) ProbeSideLists {
         self.cir.generated_codec_derivations.items().len,
         self.cir.generated_codec_calls.items().len,
         self.cir.generated_codec_renamings.items().len,
-        self.boundary_codec_derivations.items.len,
-        self.boundary_codec_calls.items.len,
+        self.validated_codec_derivations.items.len,
+        self.validated_codec_calls.items.len,
         self.codec_row_demands.items.len,
         self.codec_row_demand_tags.items.len,
         self.cir.rejected_static_dispatches.items().len,
@@ -52325,7 +52321,7 @@ fn finalizeTypes(self: *Self, env: *Env, scope: FinalizeScope) std.mem.Allocator
     // defaults follow the late annotation audit; their dispatch work must
     // settle before the module freezes its codec derivations.
     try self.defaultLiteralFieldKinds(env);
-    if (scope == .repl_expr) try self.freezeBoundaryCodecDerivations(env);
+    if (scope == .repl_expr) try self.freezeCodecDerivations(env);
     if (std.debug.runtime_safety) {
         for (self.uses_with_deferred_callables.items) |use_idx| {
             const use = self.use_instances.items[use_idx];
@@ -57209,9 +57205,6 @@ fn quiesceSchemeRequirementsAtBoundary(
     var decided = false;
     while (true) {
         if (boundary_codecs.items.len != 0) {
-            const previous = self.constraining_boundary_codecs;
-            self.constraining_boundary_codecs = true;
-            defer self.constraining_boundary_codecs = previous;
             while (boundary_codecs.pop()) |codec| {
                 try self.validateBoundaryCodec(codec, env);
                 _ = self.final_codec_dispatch_constraint_fns.remove(codec.constraint.fn_var);
@@ -73762,7 +73755,7 @@ fn finishImplicitParse(self: *Self, run: *ImplicitParseRun, validation: DerivedP
     const request = run.request;
     if (validation == .ok) try self.recordCodecRowGrowth(run.err_var, run.err_tags_before.items);
     switch (validation) {
-        .ok => try self.recordGeneratedCodecDerivationSnapshot(
+        .ok => try self.recordValidatedCodecDerivation(
             .parser,
             request.constraint_fn_var,
             run.runtime_fn_var,
@@ -73772,7 +73765,6 @@ fn finishImplicitParse(self: *Self, run: *ImplicitParseRun, validation: DerivedP
             run.state_var,
             run.err_var,
             self.scratch_generated_codec_calls.items[run.generated_calls_start..],
-            env,
             request.region,
         ),
         .reported_error => {
@@ -73922,7 +73914,7 @@ fn satisfyImplicitEncoderForConstraint(
     try self.finishCodecDerivationFrame(frame, validation == .ok);
     if (validation == .ok) try self.recordCodecRowGrowth(err_var, err_tags_before.items);
     switch (validation) {
-        .ok => try self.recordGeneratedCodecDerivationSnapshot(
+        .ok => try self.recordValidatedCodecDerivation(
             .encoder,
             constraint_fn_var,
             shape.runtime_fn,
@@ -73932,7 +73924,6 @@ fn satisfyImplicitEncoderForConstraint(
             state_var,
             err_var,
             self.scratch_generated_codec_calls.items[generated_calls_start..],
-            env,
             region,
         ),
         .reported_error => {
@@ -74145,11 +74136,11 @@ fn shrinkCodecDerivationChildrenTo(self: *Self, new_len: usize) void {
     }
 }
 
-/// Freeze a generated codec contract at successful final validation. A local
-/// boundary instead retains its exact calls and roots until the error row
-/// settles: its input locality proof already fixed the shape and method choices.
-/// Probes journal those pending records just like ordinary derivation snapshots.
-fn recordGeneratedCodecDerivationSnapshot(
+/// Record a successfully validated codec contract. Validation fixed its shape
+/// and method choices; its exact calls and live roots are kept until the
+/// module's types settle (`freezeCodecDerivations`). A probe that closes without
+/// being kept takes the record back.
+fn recordValidatedCodecDerivation(
     self: *Self,
     kind: ModuleEnv.GeneratedCodecDerivation.Kind,
     constraint_fn_var: Var,
@@ -74160,30 +74151,33 @@ fn recordGeneratedCodecDerivationSnapshot(
     state_var: Var,
     error_var: Var,
     calls: []const ModuleEnv.GeneratedCodecCall,
-    env: *Env,
     region: Region,
 ) Allocator.Error!void {
-    const fixed_vars = [_]Var{
-        constraint_fn_var,
-        runtime_fn_var,
-        shape_var,
-        body_shape_var,
-        encoding_var,
-        state_var,
-        error_var,
-    };
-    if (self.constraining_boundary_codecs) {
-        const calls_start = self.boundary_codec_calls.items.len;
-        try self.boundary_codec_calls.appendSlice(self.gpa, calls);
-        try self.boundary_codec_derivations.append(self.gpa, .{
-            .kind = kind,
-            .roots = fixed_vars,
-            .calls_start = calls_start,
-            .calls_len = calls.len,
-            .region = region,
-        });
-        return;
-    }
+    const calls_start = self.validated_codec_calls.items.len;
+    try self.validated_codec_calls.appendSlice(self.gpa, calls);
+    try self.validated_codec_derivations.append(self.gpa, .{
+        .kind = kind,
+        .roots = .{
+            constraint_fn_var,
+            runtime_fn_var,
+            shape_var,
+            body_shape_var,
+            encoding_var,
+            state_var,
+            error_var,
+        },
+        .calls_start = calls_start,
+        .calls_len = calls.len,
+        .region = region,
+    });
+}
+
+/// Publish a snapshot of one validated codec contract at its settled types.
+fn freezeCodecDerivation(self: *Self, derivation: ValidatedCodecDerivation, env: *Env) Allocator.Error!void {
+    const fixed_vars = derivation.roots;
+    const constraint_fn_var, const runtime_fn_var, const shape_var, const body_shape_var, const encoding_var, const state_var, const error_var = fixed_vars;
+    const calls = self.validated_codec_calls.items[derivation.calls_start..][0..derivation.calls_len];
+    const region = derivation.region;
     var roots = std.ArrayList(Var).empty;
     defer roots.deinit(self.gpa);
     try roots.appendSlice(self.gpa, &fixed_vars);
@@ -74278,7 +74272,7 @@ fn recordGeneratedCodecDerivationSnapshot(
     if (cursor != copied_vars.len) unreachable; // the loop consumes exactly the vars appended to roots for each call
 
     try self.cir.recordGeneratedCodecDerivation(
-        kind,
+        derivation.kind,
         self.final_codec_instance_templates.get(constraint_fn_var) orelse constraint_fn_var,
         constraint_fn_var,
         runtime_fn_var,
@@ -74299,32 +74293,16 @@ fn recordGeneratedCodecDerivationSnapshot(
     );
 }
 
-/// Freeze already validated boundary contracts after all error-row relations
-/// have settled. No shape walk, method selection, or constraint replay occurs.
-fn freezeBoundaryCodecDerivations(self: *Self, env: *Env) Allocator.Error!void {
-    std.debug.assert(!self.constraining_boundary_codecs);
+/// Freeze the validated codec contracts after the module's types have settled.
+/// No shape walk, method selection, or constraint replay occurs.
+fn freezeCodecDerivations(self: *Self, env: *Env) Allocator.Error!void {
     // Every relation parked for final validation was validated or rejected
     // before the module's contracts freeze; publication reads only their
     // outcomes.
     std.debug.assert(self.final_codec_dispatch_constraints.items.len == 0);
-    for (self.boundary_codec_derivations.items) |derivation| {
-        const roots = derivation.roots;
-        try self.recordGeneratedCodecDerivationSnapshot(
-            derivation.kind,
-            roots[0],
-            roots[1],
-            roots[2],
-            roots[3],
-            roots[4],
-            roots[5],
-            roots[6],
-            self.boundary_codec_calls.items[derivation.calls_start..][0..derivation.calls_len],
-            env,
-            derivation.region,
-        );
-    }
-    self.boundary_codec_derivations.clearRetainingCapacity();
-    self.boundary_codec_calls.clearRetainingCapacity();
+    for (self.validated_codec_derivations.items) |derivation| try self.freezeCodecDerivation(derivation, env);
+    self.validated_codec_derivations.clearRetainingCapacity();
+    self.validated_codec_calls.clearRetainingCapacity();
 }
 
 /// Drain the final generated-codec worklist together with the scheme
@@ -76886,7 +76864,7 @@ fn stepDerivedParseNominal(
         .backing => {
             const backing = frame.nominal.backing.?;
             if (derivedCodecFailed(input)) |failed| return .{ .done = failed };
-            try self.recordGeneratedCodecDerivationSnapshot(
+            try self.recordValidatedCodecDerivation(
                 .parser,
                 frame.nominal.expected_fn,
                 frame.nominal.expected_runtime_fn,
@@ -76896,7 +76874,6 @@ fn stepDerivedParseNominal(
                 state_var,
                 err_var,
                 self.scratch_generated_codec_calls.items[backing.nested_calls_start..],
-                env,
                 region,
             );
             self.leaveDerivedCodecBacking(inputs, &frame.nominal);
@@ -77618,7 +77595,7 @@ fn stepDerivedEncodeNominal(
         .backing => {
             const backing = frame.nominal.backing.?;
             if (derivedCodecFailed(input)) |failed| return .{ .done = failed };
-            try self.recordGeneratedCodecDerivationSnapshot(
+            try self.recordValidatedCodecDerivation(
                 .encoder,
                 frame.nominal.expected_fn,
                 frame.nominal.expected_runtime_fn,
@@ -77628,7 +77605,6 @@ fn stepDerivedEncodeNominal(
                 state_var,
                 err_var,
                 self.scratch_generated_codec_calls.items[backing.nested_calls_start..],
-                env,
                 region,
             );
             self.leaveDerivedCodecBacking(inputs, &frame.nominal);
