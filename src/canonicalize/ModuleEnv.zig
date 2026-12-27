@@ -5006,53 +5006,6 @@ pub fn varFrom(idx: anytype) TypeVar {
     return @fromBackingInt(@intCast(@backingInt(idx)));
 }
 
-/// Record the checked iterator dispatch functions for a semantic `for` loop.
-pub fn recordForLoopDispatchPlan(
-    self: *Self,
-    node_idx: Node.Idx,
-    pattern_idx: Node.Idx,
-    iterable_idx: Node.Idx,
-    iterator_var: TypeVar,
-    step_var: TypeVar,
-    iter_fn_var: TypeVar,
-    next_fn_var: TypeVar,
-    iter_method: Ident.Idx,
-    next_method: Ident.Idx,
-    step_topology: IteratorStepTopology,
-) std.mem.Allocator.Error!void {
-    const raw_node: u32 = @backingInt(node_idx);
-    const raw_pattern: u32 = @backingInt(pattern_idx);
-    const raw_iterable: u32 = @backingInt(iterable_idx);
-    for (self.for_loop_dispatch_plans.items()) |*plan| {
-        if (plan.node_idx != raw_node) continue;
-        plan.* = .{
-            .node_idx = raw_node,
-            .pattern_idx = raw_pattern,
-            .iterable_idx = raw_iterable,
-            .iterator_var = @backingInt(iterator_var),
-            .step_var = @backingInt(step_var),
-            .iter_fn_var = @backingInt(iter_fn_var),
-            .next_fn_var = @backingInt(next_fn_var),
-            .iter_method_ident = @bitCast(iter_method),
-            .next_method_ident = @bitCast(next_method),
-            .step_topology = step_topology,
-        };
-        return;
-    }
-    _ = try self.for_loop_dispatch_plans.append(self.gpa, .{
-        .node_idx = raw_node,
-        .pattern_idx = raw_pattern,
-        .iterable_idx = raw_iterable,
-        .iterator_var = @backingInt(iterator_var),
-        .step_var = @backingInt(step_var),
-        .iter_fn_var = @backingInt(iter_fn_var),
-        .next_fn_var = @backingInt(next_fn_var),
-        .iter_method_ident = @bitCast(iter_method),
-        .next_method_ident = @bitCast(next_method),
-        .step_topology = step_topology,
-    });
-}
-
 /// Record exact base-256 digits for a numeric source node.
 ///
 /// Canonicalization records each literal right after allocating its node, so

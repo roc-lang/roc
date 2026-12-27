@@ -727,6 +727,9 @@ scheme_requirement_holder_links: std.ArrayListUnmanaged(SchemeRequirementHolder)
 unretired_requirement_fns: std.ArrayListUnmanaged(Var) = .empty,
 /// What failures look up in the checker's lists.
 failure_index: FailureIndex = .{},
+/// Each checked `for` loop's plan, as an index into the module's
+/// `for_loop_dispatch_plans`.
+for_loop_plan_by_node: collections.DenseMapUnmanaged(CIR.Node.Idx, u32) = .empty,
 /// The literal kinds `varLiteralKind` read.
 literal_kinds: LiteralKinds = .{},
 /// The schemes captured by the group frames now open that a boundary around
@@ -821,13 +824,19 @@ annotation_generation_is_retainable: bool = false,
 predeclared_use_fresh_vars: std.ArrayListUnmanaged(Var) = .empty,
 /// Dispatch uses of an annotated method whose body has not generated its
 /// annotation yet. Each is recorded against the method's own scheme when that
-/// body generates its annotation (`recordPredeclaredBodySlots`).
+/// body generates its annotation (`recordPredeclaredBodySlots`), and stays here
+/// while a later use still waits.
 waiting_predeclared_dispatch_uses: std.ArrayListUnmanaged(WaitingPredeclaredDispatchUse) = .empty,
 /// Uses of a predeclared scheme whose binding has not published its own
 /// scheme yet. Each is related to the published scheme by the boundary that
 /// publishes it (`relatePendingPredeclaredUsesOf`); see design.md "Predeclared
-/// Scheme Uses".
+/// Scheme Uses". A related use stays here while another is pending.
 pending_predeclared_use_relations: std.ArrayListUnmanaged(PendingPredeclaredUseRelation) = .empty,
+/// How many of `pending_predeclared_use_relations` are not yet related.
+unrelated_predeclared_uses: usize = 0,
+/// How many waiting and pending uses, and group frames, recording and relating
+/// uses of predeclared schemes has looked at.
+test_predeclared_use_visits: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
 /// Backing storage for `PendingPredeclaredUseRelation.fresh`. Reclaimed once
 /// no relation is pending.
 predeclared_relation_vars: std.ArrayListUnmanaged(Var) = .empty,
@@ -1382,6 +1391,9 @@ pending_scheme_requirements_waiting: usize = 0,
 /// pre-def instantiations) are judged once at end of check, after the final
 /// constraint fixpoint has had its chance to pin them.
 ambiguity_candidates: std.ArrayListUnmanaged(AmbiguityCandidate) = .empty,
+/// The candidates not judged yet, as ascending indices into
+/// `ambiguity_candidates`. Each is judged once, with either verdict.
+unjudged_ambiguity_candidates: std.ArrayListUnmanaged(u32) = .empty,
 /// Exact raw receiver/source index for the ambiguity worklist. Fresh copies
 /// remain distinct, while repeated explicit requirements on one shared outer
 /// receiver contribute only one judgment candidate.
@@ -1396,10 +1408,9 @@ ambiguity_candidate_by_key: std.AutoHashMapUnmanaged(AmbiguityCandidateKey, u32)
 /// performed with no probe open are permanent and never journaled.
 ambiguity_candidate_journal: std.ArrayListUnmanaged(AmbiguityCandidateFlip) = .empty,
 /// Index into `ambiguity_candidates` where the currently-processing top-level
-/// def's entries that a generalization event may still judge begin.
-/// Generalization events scan only from here: entries below the cursor are
-/// this def's already judged leading entries, or belong to earlier defs and
-/// are either already judged or awaiting the end-of-check residual judgment.
+/// def's entries begin. Generalization events judge only from here: entries
+/// below it belong to earlier defs and are either already judged or awaiting
+/// the end-of-check residual judgment.
 ambiguity_candidates_def_start: usize = 0,
 /// How many candidates generalization events have looked at.
 test_ambiguity_candidate_visits: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
@@ -1419,11 +1430,6 @@ test_interpolation_visits: if (builtin.is_test) usize else void = if (builtin.is
 test_pending_requirement_visits: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
 /// How many pending literals settling them has looked at.
 test_pending_literal_visits: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
-/// Prefix covered by the module-final residual judgment. Generalization may
-/// judge entries out of order, so the first residual pass still scans the
-/// whole prefix; afterward committed target probes only append a suffix and
-/// each compatibility round visits that suffix once.
-ambiguity_candidates_residual_checked: usize = 0,
 /// Which type variables a method choice that is still open can decide.
 pending_choices: PendingChoices = .{},
 /// In debug builds, the variables the choices last asked about decide, which
@@ -2271,6 +2277,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .scheme_requirement_holder_links = .keyed,
     .unretired_requirement_fns = .keyed,
     .failure_index = .keyed,
+    .for_loop_plan_by_node = .keyed,
     .literal_kinds = .keyed,
     .nested_schemes = .frame_partitioned,
     .scratch_retiring_schemes = .scratch,
@@ -2298,6 +2305,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .predeclared_use_fresh_vars = .keyed,
     .waiting_predeclared_dispatch_uses = .boundary,
     .pending_predeclared_use_relations = .boundary,
+    .unrelated_predeclared_uses = .boundary,
+    .test_predeclared_use_visits = .scratch,
     .predeclared_relation_vars = .keyed,
     .predeclared_local_annotations = .lexical,
     .hole_shared_schemes = .keyed,
@@ -2413,6 +2422,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .pending_scheme_requirements_enqueued = .boundary,
     .pending_scheme_requirements_waiting = .boundary,
     .ambiguity_candidates = .boundary,
+    .unjudged_ambiguity_candidates = .boundary,
     .ambiguity_candidate_by_key = .keyed,
     .ambiguity_candidate_journal = .frame_partitioned,
     .ambiguity_candidates_def_start = .lexical,
@@ -2424,7 +2434,6 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .test_same_method_visits = .scratch,
     .test_pending_requirement_visits = .scratch,
     .test_pending_literal_visits = .scratch,
-    .ambiguity_candidates_residual_checked = .keyed,
     .pending_choices = .keyed,
     .debug_decided_vars = .scratch,
     .ambiguity_verdicts = .settled,
@@ -3107,9 +3116,6 @@ const AmbiguityCandidate = struct {
     /// outside the checked body.
     requires_current_resolution: bool,
     position: Position,
-    /// Set once the candidate has been judged (either verdict or acquittal) so
-    /// later events and the end-of-check residual pass skip it.
-    judged: bool = false,
 
     /// Where the receiver stands in the type that produced it. A row tail is a
     /// record or tag union's extension: when nothing pins it, its row default
@@ -4034,13 +4040,12 @@ const GroupFrame = struct {
     /// targets, early annotated uses are a stack-owned suffix and must be
     /// replayed before this frame generalizes.
     pending_predeclared_uses_top: usize,
-    /// `waiting_predeclared_dispatch_uses` length on entry: entries at or
-    /// above this index belong to this frame (recorded while it was the
-    /// innermost frame, or left by a frame nested in it), and each of its
-    /// generalization boundaries checks their targets' unchecked groups
-    /// before generalizing (`waitingDispatchUseTargetGroup`).
-    /// Recording a waiting use's body slots removes it from the list and
-    /// moves every frame's index down with it.
+    /// The entries of `waiting_predeclared_dispatch_uses` at or above this
+    /// index belong to this frame (recorded while it was the innermost frame,
+    /// or left by a frame nested in it), and each of its generalization
+    /// boundaries checks their targets' unchecked groups before generalizing
+    /// (`waitingDispatchUseTargetGroup`), moving the index past those whose
+    /// target needs no check. It never exceeds the list's length.
     waiting_dispatch_uses_top: usize,
     /// This frame's index in `try_row_fixpoints`.
     try_row_fixpoint: u32,
@@ -4076,6 +4081,10 @@ const WaitingPredeclaredDispatchUse = struct {
     record_policy: PredeclaredRecordPolicy,
     fresh: VarRange,
     site: PredeclaredUseSite,
+    /// The use of the same annotation that began waiting before this one.
+    previous: collections.OptionalU32,
+    /// The method's body generated its annotation, and this use was recorded.
+    recorded: bool = false,
 };
 
 /// Whether a use of a predeclared scheme whose substitution turns out empty
@@ -4144,6 +4153,12 @@ const PredeclaredSlots = struct {
     /// The body took the retained generation over, so `body` follows from
     /// `retained_identities`.
     body_took_over: bool = false,
+    /// The latest use in `waiting_predeclared_dispatch_uses` waiting for this
+    /// annotation's body.
+    latest_waiting_use: collections.OptionalU32 = .none,
+    /// This annotation's uses in `pending_predeclared_use_relations`.
+    first_pending_relation: collections.OptionalU32 = .none,
+    last_pending_relation: collections.OptionalU32 = .none,
 };
 
 /// One identity of a retained annotation generation and its copy in the
@@ -4169,11 +4184,12 @@ const PredeclaredUseSite = struct {
 /// A use of a predeclared scheme waiting for its binding to publish its own
 /// scheme, in `pending_predeclared_use_relations`.
 const PendingPredeclaredUseRelation = struct {
-    annotation: CIR.Annotation.Idx,
     site: PredeclaredUseSite,
     /// This use's copies of the predeclared identity slots, in
     /// `predeclared_relation_vars`.
     fresh: VarRange,
+    /// The next pending use of the same annotation.
+    next: collections.OptionalU32 = .none,
 };
 
 const HoistPosition = enum {
@@ -23154,7 +23170,9 @@ fn recordAmbiguityCandidate(
         const did_remove = self.ambiguity_candidate_by_key.remove(key);
         std.debug.assert(did_remove);
     }
-    entry.value_ptr.* = @intCast(self.ambiguity_candidates.items.len);
+    const candidate_idx: u32 = @intCast(self.ambiguity_candidates.items.len);
+    entry.value_ptr.* = candidate_idx;
+    try self.unjudged_ambiguity_candidates.ensureUnusedCapacity(self.gpa, 1);
     try self.ambiguity_candidates.append(self.gpa, .{
         .var_ = receiver_var,
         .instantiation_expr = .of(instantiation_expr),
@@ -23163,9 +23181,14 @@ fn recordAmbiguityCandidate(
         .requires_current_resolution = requires_current_resolution,
         .position = position,
     });
+    self.unjudged_ambiguity_candidates.appendAssumeCapacity(candidate_idx);
 }
 
 fn shrinkAmbiguityCandidatesTo(self: *Self, new_len: usize) void {
+    while (self.unjudged_ambiguity_candidates.getLastOrNull()) |last| {
+        if (last < new_len) break;
+        _ = self.unjudged_ambiguity_candidates.pop();
+    }
     self.ambiguity_candidates_def_start = @min(self.ambiguity_candidates_def_start, new_len);
     while (self.ambiguity_candidates.items.len > new_len) {
         const candidate = self.ambiguity_candidates.pop().?;
@@ -23599,42 +23622,37 @@ fn judgeAmbiguityCandidatesAtGeneralizationMultiRoot(
     roots: []const BoundaryRoot,
     env: *const Env,
 ) Allocator.Error!void {
-    // A judged candidate stays judged, so the leading ones are passed once
-    // for all of this def's later events.
-    while (self.ambiguity_candidates_def_start < self.ambiguity_candidates.items.len and
-        self.ambiguity_candidates.items[self.ambiguity_candidates_def_start].judged)
-    {
-        self.ambiguity_candidates_def_start += 1;
-    }
     // A receiver recorded before this scope was entered is an enclosing one's.
     const start = @max(self.ambiguity_candidates_def_start, env.scopeStart().ambiguity_candidates);
+    const unjudged = &self.unjudged_ambiguity_candidates;
+    var first = unjudged.items.len;
+    while (first > 0 and unjudged.items[first - 1] >= start) first -= 1;
     if (builtin.mode == .debug) {
-        for (self.ambiguity_candidates.items[self.ambiguity_candidates_def_start..start]) |candidate| {
-            if (candidate.judged) continue;
-            const receiver = self.types.resolveVar(candidate.var_).desc;
+        for (unjudged.items[0..first]) |candidate_idx| {
+            if (candidate_idx < self.ambiguity_candidates_def_start) continue;
+            const receiver = self.types.resolveVar(self.ambiguity_candidates.items[candidate_idx].var_).desc;
             const constraints = contentConstraintRange(receiver.content) orelse continue;
             if (constraints.len() != 0 and receiver.rank == .generalized) base.invariant("a boundary quantified a receiver of an enclosing scope", .{});
         }
     }
     var asked = false;
-    for (self.ambiguity_candidates.items[start..]) |*candidate| {
+    var kept = first;
+    for (first..unjudged.items.len) |position| {
         if (builtin.is_test) self.test_ambiguity_candidate_visits += 1;
-        if (candidate.judged) continue;
+        const candidate_idx = unjudged.items[position];
+        const candidate = self.ambiguity_candidates.items[candidate_idx];
         const resolved = self.types.resolveVar(candidate.var_);
-        const constraints_range = contentConstraintRange(resolved.desc.content) orelse {
-            // Grounded to a concrete type (the constraint was or will be
-            // discharged by ordinary solving) or poisoned to an error—
-            // either way, never ambiguous.
-            candidate.judged = true;
-            continue;
-        };
-        if (constraints_range.len() == 0) {
-            candidate.judged = true;
+        // Without constraints, it grounded to a concrete type (the constraint
+        // was or will be discharged by ordinary solving) or was poisoned to an
+        // error: either way, never ambiguous.
+        const constraints_range = contentConstraintRange(resolved.desc.content) orelse continue;
+        if (constraints_range.len() == 0) continue;
+        if (resolved.desc.rank != .generalized) {
+            unjudged.items[kept] = candidate_idx;
+            kept += 1;
             continue;
         }
-        if (resolved.desc.rank != .generalized) continue;
 
-        candidate.judged = true;
         if (!asked) {
             self.beginAmbiguityJudgment();
             for (roots) |root| {
@@ -23643,8 +23661,9 @@ fn judgeAmbiguityCandidatesAtGeneralizationMultiRoot(
             try self.askAmbiguityPins(self.open_literal_vars_def_start, self.checked_lambda_params_def_start);
             asked = true;
         }
-        try self.judgeAmbiguityCandidate(candidate.*, resolved.var_, resolved.desc.rank, constraints_range);
+        try self.judgeAmbiguityCandidate(candidate, resolved.var_, resolved.desc.rank, constraints_range);
     }
+    unjudged.shrinkRetainingCapacity(kept);
 }
 
 /// End-of-check residual judgment for candidates that never hit a
@@ -23654,25 +23673,11 @@ fn judgeAmbiguityCandidatesAtGeneralizationMultiRoot(
 /// outside any def. The compatibility fixpoint invokes this at its settled
 /// pinning frontier, against the whole module's remaining open surface—every
 /// top-level callable def's interface plus all recorded lambda parameters and
-/// open literals. A committed target can append a new suffix, so the cursor
-/// makes each suffix one-shot. A module whose receivers all resolved or were
-/// judged at generalization does zero work here.
+/// open literals. A committed target can record new candidates, which the next
+/// round judges. A module whose receivers all resolved or were judged at
+/// generalization does zero work here.
 fn judgeResidualAmbiguityCandidates(self: *Self) Allocator.Error!void {
-    const start = self.ambiguity_candidates_residual_checked;
-    const end = self.ambiguity_candidates.items.len;
-    if (start == end) return;
-
-    var any_pending = false;
-    for (self.ambiguity_candidates.items[start..end]) |candidate| {
-        if (!candidate.judged) {
-            any_pending = true;
-            break;
-        }
-    }
-    if (!any_pending) {
-        self.ambiguity_candidates_residual_checked = end;
-        return;
-    }
+    if (self.unjudged_ambiguity_candidates.items.len == 0) return;
 
     self.beginAmbiguityJudgment();
     for (0..self.cir.all_defs.span.len) |def_offset| {
@@ -23684,15 +23689,14 @@ fn judgeResidualAmbiguityCandidates(self: *Self) Allocator.Error!void {
     }
     try self.askAmbiguityPins(0, 0);
 
-    for (self.ambiguity_candidates.items[start..end]) |*candidate| {
-        if (candidate.judged) continue;
-        candidate.judged = true;
+    for (self.unjudged_ambiguity_candidates.items) |candidate_idx| {
+        const candidate = self.ambiguity_candidates.items[candidate_idx];
         const resolved = self.types.resolveVar(candidate.var_);
         const constraints_range = contentConstraintRange(resolved.desc.content) orelse continue;
         if (constraints_range.len() == 0) continue;
-        try self.judgeAmbiguityCandidate(candidate.*, resolved.var_, resolved.desc.rank, constraints_range);
+        try self.judgeAmbiguityCandidate(candidate, resolved.var_, resolved.desc.rank, constraints_range);
     }
-    self.ambiguity_candidates_residual_checked = end;
+    self.unjudged_ambiguity_candidates.clearRetainingCapacity();
 }
 
 fn findStaticDispatchUseForConstraint(
@@ -23739,9 +23743,7 @@ fn applyAmbiguityVerdicts(self: *Self) std.mem.Allocator.Error!void {
         // generalization events and the end-of-check pass—a worklist bug,
         // and exactly the kind of hole that lets an ambiguous dispatch reach
         // monotype lowering.
-        for (self.ambiguity_candidates.items) |candidate| {
-            std.debug.assert(candidate.judged);
-        }
+        std.debug.assert(self.unjudged_ambiguity_candidates.items.len == 0);
     }
 
     if (self.ambiguity_verdicts.items.len == 0) return;
@@ -27090,22 +27092,24 @@ fn recordPredeclaredBodySlots(self: *Self, annotation_idx: CIR.Annotation.Idx) A
             .len = @intCast(self.predeclared_slot_vars.items.len - start),
         };
     }
-    if (self.waiting_predeclared_dispatch_uses.items.len == 0) return;
-
-    // Each frame's index into the list moves down by the entries removed
-    // below it, so every frame keeps exactly its own entries.
-    const frames = self.group_stack.items;
-    var frame_index: usize = 0;
-    var write: usize = 0;
-    for (self.waiting_predeclared_dispatch_uses.items, 0..) |waiting, read| {
-        while (frame_index < frames.len and frames[frame_index].waiting_dispatch_uses_top <= read) : (frame_index += 1) {
-            frames[frame_index].waiting_dispatch_uses_top = write;
-        }
-        if (waiting.annotation != annotation_idx) {
-            self.waiting_predeclared_dispatch_uses.items[write] = waiting;
-            write += 1;
-            continue;
-        }
+    // The chain leads from the latest use to the earliest. Turn it around, to
+    // record the uses in the order they were made.
+    const waiting_uses = &self.waiting_predeclared_dispatch_uses;
+    var next: collections.OptionalU32 = .none;
+    var turning = slots.latest_waiting_use;
+    if (turning == .none) return;
+    slots.latest_waiting_use = .none;
+    while (turning.get()) |index| {
+        const previous = waiting_uses.items[index].previous;
+        waiting_uses.items[index].previous = next;
+        next = turning;
+        turning = previous;
+    }
+    while (next.get()) |index| {
+        if (builtin.is_test) self.test_predeclared_use_visits += 1;
+        const waiting = waiting_uses.items[index];
+        next = waiting.previous;
+        waiting_uses.items[index].recorded = true;
         self.scratch_evidence_pairs.clearRetainingCapacity();
         try self.appendPredeclaredUsePairs(annotation_idx, waiting.fresh.slice(self.predeclared_use_fresh_vars.items));
         try self.writePredeclaredSchemeUse(
@@ -27120,9 +27124,31 @@ fn recordPredeclaredBodySlots(self: *Self, annotation_idx: CIR.Annotation.Idx) A
         // published by a boundary still ahead.
         try self.deferPredeclaredUse(annotation_idx, waiting.fresh.slice(self.predeclared_use_fresh_vars.items), waiting.site);
     }
-    for (frames[frame_index..]) |*frame| frame.waiting_dispatch_uses_top = write;
-    self.waiting_predeclared_dispatch_uses.shrinkRetainingCapacity(write);
+
+    while (waiting_uses.getLastOrNull()) |last| {
+        if (!last.recorded) break;
+        _ = waiting_uses.pop();
+    }
+    // Frames nest, so the ones that began beyond the list's end are the
+    // innermost.
+    var frame_index = self.group_stack.items.len;
+    while (frame_index > 0) {
+        if (builtin.is_test) self.test_predeclared_use_visits += 1;
+        frame_index -= 1;
+        const frame = &self.group_stack.items[frame_index];
+        if (frame.waiting_dispatch_uses_top <= waiting_uses.items.len) break;
+        frame.waiting_dispatch_uses_top = waiting_uses.items.len;
+    }
     self.reclaimPredeclaredUseFreshVars();
+}
+
+/// Forget the waiting uses beyond the first `len`, which a discarded probe
+/// recorded.
+fn shrinkWaitingPredeclaredDispatchUsesTo(self: *Self, len: usize) void {
+    while (self.waiting_predeclared_dispatch_uses.items.len > len) {
+        const waiting = self.waiting_predeclared_dispatch_uses.pop().?;
+        if (!waiting.recorded) self.predeclaredSlotsPtr(waiting.annotation).latest_waiting_use = waiting.previous;
+    }
 }
 
 /// The body side of a predeclared annotation's identity slots. A body that
@@ -27379,14 +27405,20 @@ fn deferPredeclaredUse(
     use_copies: []const Var,
     site: PredeclaredUseSite,
 ) Allocator.Error!void {
-    std.debug.assert(!self.predeclaredSlotsPtr(annotation_idx).published);
     const start: u32 = @intCast(self.predeclared_relation_vars.items.len);
     try self.predeclared_relation_vars.appendSlice(self.gpa, use_copies);
+    const relation: u32 = @intCast(self.pending_predeclared_use_relations.items.len);
     try self.pending_predeclared_use_relations.append(self.gpa, .{
-        .annotation = annotation_idx,
         .site = site,
         .fresh = .{ .start = start, .len = @intCast(use_copies.len) },
     });
+    self.unrelated_predeclared_uses += 1;
+    const slots = self.predeclaredSlotsPtr(annotation_idx);
+    std.debug.assert(!slots.published);
+    if (slots.last_pending_relation.get()) |last| {
+        self.pending_predeclared_use_relations.items[last].next = .some(relation);
+    } else slots.first_pending_relation = .some(relation);
+    slots.last_pending_relation = .some(relation);
 }
 
 /// Relate every pending use of `annotation_idx` to its binding's own scheme.
@@ -27398,16 +27430,11 @@ fn relatePendingPredeclaredUsesOf(
     quantified_from: ?Rank,
     env: *Env,
 ) Allocator.Error!bool {
-    var related = false;
-    var write: usize = 0;
-    var read: usize = 0;
-    while (read < self.pending_predeclared_use_relations.items.len) : (read += 1) {
-        const pending = self.pending_predeclared_use_relations.items[read];
-        if (pending.annotation != annotation_idx) {
-            self.pending_predeclared_use_relations.items[write] = pending;
-            write += 1;
-            continue;
-        }
+    var next = self.predeclaredSlotsPtr(annotation_idx).first_pending_relation;
+    if (next == .none) return false;
+    while (next.get()) |relation| {
+        if (builtin.is_test) self.test_predeclared_use_visits += 1;
+        const pending = self.pending_predeclared_use_relations.items[relation];
         try self.relatePredeclaredUse(
             annotation_idx,
             pending.fresh.slice(self.predeclared_relation_vars.items),
@@ -27415,11 +27442,17 @@ fn relatePendingPredeclaredUsesOf(
             quantified_from,
             env,
         );
-        related = true;
+        self.unrelated_predeclared_uses -= 1;
+        next = self.pending_predeclared_use_relations.items[relation].next;
     }
-    self.pending_predeclared_use_relations.shrinkRetainingCapacity(write);
-    if (write == 0) self.predeclared_relation_vars.clearRetainingCapacity();
-    return related;
+    const slots = self.predeclaredSlotsPtr(annotation_idx);
+    slots.first_pending_relation = .none;
+    slots.last_pending_relation = .none;
+    if (self.unrelated_predeclared_uses == 0) {
+        self.pending_predeclared_use_relations.clearRetainingCapacity();
+        self.predeclared_relation_vars.clearRetainingCapacity();
+    }
+    return true;
 }
 
 /// Relate the pending uses of every predeclared annotation a generalization
@@ -27579,15 +27612,21 @@ fn recordPredeclaredDispatchUse(
     if (target_slots.body != null or target_slots.body_took_over) {
         return self.recordInFlightPredeclaredSchemeUse(annotation_idx, target_def, .dispatch_target, node_idx, @backingInt(constraint_fn_var), scheme_root, policy, site, env);
     }
-    try self.waiting_predeclared_dispatch_uses.append(self.gpa, .{
+    try self.waiting_predeclared_dispatch_uses.ensureUnusedCapacity(self.gpa, 1);
+    const use_copies = try self.appendPredeclaredUseFreshVars(annotation_idx);
+    const slots = self.predeclaredSlotsPtr(annotation_idx);
+    const previous = slots.latest_waiting_use;
+    slots.latest_waiting_use = .some(@intCast(self.waiting_predeclared_dispatch_uses.items.len));
+    self.waiting_predeclared_dispatch_uses.appendAssumeCapacity(.{
         .target_def = target_def,
         .annotation = annotation_idx,
         .node_idx = node_idx,
         .constraint_fn_var = constraint_fn_var,
         .scheme_root = scheme_root,
         .record_policy = policy,
-        .fresh = try self.appendPredeclaredUseFreshVars(annotation_idx),
+        .fresh = use_copies,
         .site = site,
+        .previous = previous,
     });
 }
 
@@ -28584,13 +28623,17 @@ fn stepPendingTargets(self: *Self, state: *PendingTargetsActivity, env: *Env) st
 /// generalize those copies first, so its boundary checks the method's group
 /// before generalizing. A target whose group is on the stack is in flight,
 /// and a block-local target has no group: neither is checked here.
-fn waitingDispatchUseTargetGroup(self: *const Self) ?u32 {
+fn waitingDispatchUseTargetGroup(self: *Self) ?u32 {
+    var outside_groups: usize = 0;
     const top = if (self.group_stack.items.len == 0)
-        0
+        &outside_groups
     else
-        self.group_stack.items[self.group_stack.items.len - 1].waiting_dispatch_uses_top;
-    for (self.waiting_predeclared_dispatch_uses.items[top..]) |waiting| {
+        &self.group_stack.items[self.group_stack.items.len - 1].waiting_dispatch_uses_top;
+    while (top.* < self.waiting_predeclared_dispatch_uses.items.len) : (top.* += 1) {
+        if (builtin.is_test) self.test_predeclared_use_visits += 1;
+        const waiting = self.waiting_predeclared_dispatch_uses.items[top.*];
         const group_index = self.defGroupIndex(waiting.target_def) orelse continue;
+        // A group is pending until its check begins, and never again.
         if (self.group_states.items[group_index] == .pending) return group_index;
     }
     return null;
@@ -40871,22 +40914,42 @@ fn resumeForLoop(self: *Self, state: *ForLoopCheck, expected: *const Expected, e
         try self.recordLoopDispatch(next_fn_var, iterable);
     }
 
-    try self.cir.recordForLoopDispatchPlan(
-        state.loop_node,
-        ModuleEnv.nodeIdxFrom(pattern),
-        ModuleEnv.nodeIdxFrom(iterable),
-        iterator_var,
-        step_var,
-        iter_fn_var,
-        next_fn_var,
-        iter_method,
-        next_method,
-        step.topology,
-    );
+    try self.recordForLoopPlan(state.loop_node, .{
+        .node_idx = @backingInt(state.loop_node),
+        .pattern_idx = @backingInt(ModuleEnv.nodeIdxFrom(pattern)),
+        .iterable_idx = @backingInt(ModuleEnv.nodeIdxFrom(iterable)),
+        .iterator_var = @backingInt(iterator_var),
+        .step_var = @backingInt(step_var),
+        .iter_fn_var = @backingInt(iter_fn_var),
+        .next_fn_var = @backingInt(next_fn_var),
+        .iter_method_ident = @bitCast(iter_method),
+        .next_method_ident = @bitCast(next_method),
+        .step_topology = step.topology,
+    });
 
     state.phase = .body;
     child_request.* = .{ .expr = state.body, .expected = expected.forStatement().guardHoistSelection() };
     return .child;
+}
+
+/// Record a loop's plan, in place of the one an earlier check of the loop
+/// recorded.
+fn recordForLoopPlan(
+    self: *Self,
+    loop_node: CIR.Node.Idx,
+    plan: ModuleEnv.ForLoopDispatchPlan,
+) Allocator.Error!void {
+    const plans = &self.cir.for_loop_dispatch_plans;
+    const recorded = try self.for_loop_plan_by_node.getOrPut(self.gpa, loop_node);
+    if (!recorded.found_existing) {
+        recorded.value_ptr.* = @intCast(plans.items().len);
+        _ = try plans.append(self.gpa, plan);
+        return;
+    }
+    const plan_idx = recorded.value_ptr.*;
+    plans.items()[plan_idx] = plan;
+    const index = &self.failure_index;
+    if (plan_idx < index.for_loops) _ = try index.entries.add(self.gpa, self.types, .for_loop_fn, plan_idx, @fromBackingInt(@intCast(plan.iter_fn_var)));
 }
 
 fn resumeForExprCheck(self: *Self, task: *ExprTask, state: *ForLoopCheck, env: *Env, child_does_fx: ?Fx, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
@@ -50016,7 +50079,7 @@ const InstantiationMark = struct {
         // A dispatch edge the probe selected is rolled back with
         // `dispatch_target_instantiations` below, so its waiting record goes
         // too. Its fresh-var range stays allocated until the next reclaim.
-        self.check.waiting_predeclared_dispatch_uses.shrinkRetainingCapacity(self.waiting_predeclared_dispatch_uses_len);
+        self.check.shrinkWaitingPredeclaredDispatchUsesTo(self.waiting_predeclared_dispatch_uses_len);
         self.check.cir.generated_codec_derivations.shrinkRetainingCapacity(self.generated_codec_derivations_len);
         self.check.cir.generated_codec_calls.shrinkRetainingCapacity(self.generated_codec_calls_len);
         self.check.cir.generated_codec_renamings.shrinkRetainingCapacity(self.generated_codec_renamings_len);
@@ -76254,7 +76317,11 @@ fn isPlainForOverStream(self: *Self, dispatcher_var: Var, constraint: StaticDisp
     const nominal = self.types.resolveVar(dispatcher_var).desc.content.unwrapNominalType() orelse return false;
     if (!nominal.ident.ident_idx.eql(self.cir.idents.builtin_stream)) return false;
     var loops = try self.failureEntriesOfClass(.for_loop_fn, constraint.fn_var);
-    return loops.next() != null;
+    while (loops.next()) |found| {
+        const plan = self.cir.for_loop_dispatch_plans.items()[found.item];
+        if (self.types.sameCallable(@fromBackingInt(@intCast(plan.iter_fn_var)), constraint.fn_var)) return true;
+    }
+    return false;
 }
 
 /// The part of a type that keeps a derived `is_eq` or `to_hash` from being
