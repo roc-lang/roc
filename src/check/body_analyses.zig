@@ -53,7 +53,8 @@ pub const NodeFlags = packed struct(u8) {
     recursive_decl: bool = false,
     /// A binder bound by a recursive value declaration.
     recursive_binder: bool = false,
-    /// The binder of a local scheme alias (`bindsLocalSchemeAlias`).
+    /// The binder of a local scheme alias (`bindsLocalSchemeAlias`), or of a
+    /// local method bound to a function by name (`indexDeclarations`).
     scheme_alias_binder: bool = false,
     /// A defaulted-field default expression.
     default: bool = false,
@@ -956,7 +957,11 @@ pub const ModuleIndex = struct {
         }
 
         /// Rejected method declarations, recursive value declarations and
-        /// their binders, and scheme alias declarations.
+        /// their binders, and scheme alias declarations. A local method bound
+        /// to a function by name (`label = shown`) is a scheme alias even
+        /// where its binding generalizes nothing: a dispatch on it reads the
+        /// lookup in the alias's own scope, whose scheme then holds the type
+        /// variables its annotation takes from the enclosing function.
         fn indexDeclarations(self: *Builder) Allocator.Error!void {
             const env = self.env;
             const store = &env.store;
@@ -964,8 +969,14 @@ pub const ModuleIndex = struct {
                 if (store.nodes.get(entry.value.type_node_idx).tag != .statement_decl) continue;
                 const statement: StatementId = @fromBackingInt(@intCast(@backingInt(entry.value.type_node_idx)));
                 const decl = store.statementView(statement).s_decl.decode();
-                if (store.exprKind(decl.expr) != .e_runtime_error) continue;
-                self.node_flags[@backingInt(statement)].rejected_method_decl = true;
+                if (store.exprKind(decl.expr) == .e_runtime_error) {
+                    self.node_flags[@backingInt(statement)].rejected_method_decl = true;
+                } else if (bindsLookup(env, decl.pattern, decl.expr) and
+                    !self.node_flags[@backingInt(decl.pattern)].promoted_pattern and
+                    env.types.varResolvesToFunction(ModuleEnv.varFrom(decl.pattern)))
+                {
+                    self.node_flags[@backingInt(decl.pattern)].scheme_alias_binder = true;
+                }
             }
 
             var recursively_referenced = collections.DenseMap(u32, void).init(self.allocator);
@@ -1030,11 +1041,15 @@ pub fn bindsProcedureAlias(env: *const ModuleEnv, pattern: PatternId, expr: Expr
 /// way a use lowers the lookup at the use's own instantiation; the
 /// declaration computes nothing.
 pub fn bindsLocalSchemeAlias(env: *const ModuleEnv, pattern: PatternId, expr: ExprId) bool {
+    return bindsLookup(env, pattern, expr) and env.nodeIsBindingScheme(ModuleEnv.nodeIdxFrom(pattern));
+}
+
+/// Whether `pattern = expr` names a looked-up value.
+fn bindsLookup(env: *const ModuleEnv, pattern: PatternId, expr: ExprId) bool {
     const rhs_kind = env.store.exprKind(expr);
     const is_lookup = rhs_kind == .e_lookup_local or rhs_kind == .e_lookup_external or
         rhs_kind == .e_lookup_required or rhs_kind == .e_lookup_associated_resolved;
-    return is_lookup and env.store.patternKind(pattern) == .assign and
-        env.nodeIsBindingScheme(ModuleEnv.nodeIdxFrom(pattern));
+    return is_lookup and env.store.patternKind(pattern) == .assign;
 }
 
 /// Whether the local declaration `pattern = expr` is a destructuring scheme
