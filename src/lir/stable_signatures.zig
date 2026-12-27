@@ -14,8 +14,10 @@ const std = @import("std");
 const base = @import("base");
 const layout_mod = @import("layout");
 const core = @import("lir_core");
-const GuardedList = @import("collections").GuardedList;
+const collections = @import("collections");
 const BodyClone = @import("body_clone.zig");
+
+const GuardedList = collections.GuardedList;
 
 const LIR = core.LIR;
 const LirStore = core.LirStore;
@@ -47,7 +49,7 @@ pub fn run(allocator: Allocator, store: *LirStore, layouts: *const layout_mod.St
 
     var scratch = BodyClone.AnalysisScratch.init(allocator);
     defer scratch.deinit();
-    var versions = std.AutoHashMap(LirProcSpecId, LirProcSpecId).init(allocator);
+    var versions = collections.DenseMap(LirProcSpecId, LirProcSpecId).init(allocator);
     defer versions.deinit();
     // A body cloned here has a code key as well, and its turn comes last.
     var index: usize = 0;
