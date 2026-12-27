@@ -3287,7 +3287,7 @@ pub const ReportBuilder = struct {
             .structure => |flat| flat == .nominal_type,
             .flex, .rigid, .alias, .recursive, .err => false,
         };
-        const outer_str = try report.addOwnedString(try self.getFormattedString(outer_snapshot));
+        const outer_str = try report.addOwnedString(try self.getFormattedStringWithoutWhere(outer_snapshot));
         const subject = if (outer_is_nominal)
             D.bytes(outer_str).withAnnotation(.inline_code)
         else
@@ -4694,7 +4694,7 @@ pub const ReportBuilder = struct {
         try D.renderSliceInto(&.{D.bytes("This type argument can't be used here.")}, self, &report, &report.headline);
         try self.addSourceRegionOf(&report.document, data.region, .error_highlight);
         try report.document.addLineBreak();
-        const argument = try report.addOwnedString(try self.getFormattedString(data.argument));
+        const argument = try report.addOwnedString(try self.getFormattedStringWithoutWhere(data.argument));
         const type_name_text = try report.addOwnedString(self.module_env.getIdent(type_name));
         try D.renderSlice(&.{
             D.bytes(type_name_text).withAnnotation(.inline_code),
@@ -4718,7 +4718,7 @@ pub const ReportBuilder = struct {
         };
         var report = try Report.init(self.gpa, "Type Mismatch", "", .runtime_error, .source);
         errdefer report.deinit();
-        const variable = try report.addOwnedString(try self.getFormattedString(data.variable));
+        const variable = try report.addOwnedString(try self.getFormattedStringWithoutWhere(data.variable));
         try D.renderSliceInto(&.{
             D.bytes(variable).withAnnotation(.inline_code),
             D.bytes("can't be the rest of both a tag union and a record."),
@@ -7736,8 +7736,7 @@ pub const ReportBuilder = struct {
         return @constCast(self.snapshots.?).formatType(idx);
     }
 
-    /// The type's text for the middle of a sentence, without the where clause
-    /// that a code block in the same report shows.
+    /// The type's text for the middle of a sentence, which has no where clause.
     fn getFormattedStringWithoutWhere(self: *const Self, idx: SnapshotContentIdx) Allocator.Error![]const u8 {
         return @constCast(self.snapshots.?).formatTypeWithoutWhere(idx);
     }

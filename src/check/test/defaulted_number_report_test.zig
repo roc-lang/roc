@@ -160,6 +160,55 @@ test "a missing method hint names the type without its requirements" {
     try expectReportShows(source, "Missing Method", "For this to work, `Box(item)` would need to have a method named `to_hash` associated with it in its type's declaration.");
 }
 
+test "a type that derives a method is named without its requirements" {
+    const to_hash =
+        \\Wrap(a) := { d: a, b: Box(a) }.{
+        \\    is_eq : _
+        \\    to_hash : _
+        \\}
+        \\
+        \\x = |h| Wrap.{ d: 2, b: Box.box(3) }.to_hash(h)
+    ;
+    try expectReportShows(to_hash, "Missing Method", "\n\n`Wrap(a)` gets its `to_hash` method by combining the `to_hash` methods of the types it contains, but it contains this type, which does not have a method named `to_hash`:");
+    const is_eq =
+        \\Wrap(a) := { d: a, b: Box(a) }.{
+        \\    is_eq : _
+        \\}
+        \\
+        \\x = |w| Wrap.{ d: 2, b: Box.box(3) } == w
+    ;
+    try expectReportShows(is_eq, "Type Does Not Support Equality",
+        \\    Wrap(a) where [a.from_numeral : Numeral -> Try(a, [InvalidNumeral(Str)])]
+    );
+    try expectReportShows(is_eq, "Type Does Not Support Equality", "\n\n`Wrap(a)` gets its `is_eq` method by combining the `is_eq` methods of the types it contains, but it contains this type, which does not have a method named `is_eq`:");
+}
+
+test "a type argument that is not a row is named without its requirements" {
+    try expectReportShows(
+        \\T(v) : { r : U8, ..v }
+        \\
+        \\f : T(List(a)) -> U8 where [a.foo : a -> U8]
+        \\f = |_| 0
+    , "Type Mismatch", "`T` uses this argument as the rest of a record's fields, so it has to be a record type. `List(a)` is not a record type.");
+    try expectReportShows(
+        \\T(v) : [A, ..v]
+        \\
+        \\f : T(List(a)) -> U8 where [a.foo : a -> U8]
+        \\f = |_| 0
+    , "Type Mismatch", "`T` uses this argument as the rest of a tag union's tags, so it has to be a tag union type. `List(a)` is not a tag union type.");
+}
+
+test "a variable used as the rest of two kinds of row is named without its requirements" {
+    try expectReportShows(
+        \\f : { r : U8, ..v }, [A, ..v] -> U8 where [v.foo : v -> U8]
+        \\f = |_, _| 0
+    , "Type Mismatch", "`v` can't be the rest of both a tag union and a record.");
+    try expectReportShows(
+        \\f : [A, ..v], { r : U8, ..v } -> U8 where [v.foo : v -> U8]
+        \\f = |_, _| 0
+    , "Type Mismatch", "`v` can't be the rest of both a tag union and a record.");
+}
+
 test "a loop pattern report does not name the default type of the list's items" {
     try expectReportShows(
         \\x = {
