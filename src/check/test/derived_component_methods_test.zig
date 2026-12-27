@@ -349,49 +349,58 @@ test "an imported type's derived is_eq resolves a component type the importer do
         \\    is_eq = |l, r| l.value == r.value
         \\}
         \\
+        \\
     ;
-    const crate =
-        \\Crate(a) :: { slot : Slot(a), more : List(Slot(a)) }.{
+    const comparable =
+        \\Crate(a) :: { own : Slot(a), fixed : List(Slot(Str)) }.{
         \\    is_eq : _
         \\}
         \\
     ;
+    // `Slot`'s `where` clause requires `is_eq` of `Plain`, which has none, and
+    // no argument of `Crate` shows it to the importer.
+    const incomparable =
+        \\Plain := [Plain]
+        \\
+        \\Crate(a) :: { own : Slot(a), fixed : List(Slot(Plain)) }.{
+        \\    is_eq : _
+        \\}
+        \\
+    ;
+    const importer =
+        \\import Crate
+        \\
+        \\same : Crate(Str) -> Bool
+        \\same = |x| x == x
+    ;
 
-    // `Slot` is private to the module declaring `Crate`.
-    var declares_slot = try TestEnv.init("Crate", slot ++ "\n" ++ crate);
-    defer declares_slot.deinit();
-    try declares_slot.assertNoErrors();
-
-    // `Slot` is another module's, which only the module declaring `Crate`
-    // imports.
     var slot_module = try TestEnv.init("Slot", slot);
     defer slot_module.deinit();
     try slot_module.assertNoErrors();
-    var imports_slot = try TestEnv.initWithImport("Crate", "import Slot\n\n" ++ crate, "Slot", &slot_module);
-    defer imports_slot.deinit();
-    try imports_slot.assertNoErrors();
 
-    for ([_]*const TestEnv{ &declares_slot, &imports_slot }) |crate_module| {
-        var accepted = try TestEnv.initWithImport("Test",
-            \\import Crate
-            \\
-            \\same : Crate(Str) -> Bool
-            \\same = |x| x == x
-        , "Crate", crate_module);
-        defer accepted.deinit();
-        try accepted.assertNoErrors();
+    inline for (.{ .{ comparable, true }, .{ incomparable, false } }) |case| {
+        const crate, const accepted = case;
 
-        // `Slot`'s `where` clause requires `is_eq` of `Plain`, which has none.
-        var rejected = try TestEnv.initWithImport("Test",
-            \\import Crate
-            \\
-            \\Plain := [Plain]
-            \\
-            \\same : Crate(Plain) -> Bool
-            \\same = |x| x == x
-        , "Crate", crate_module);
-        defer rejected.deinit();
-        try rejected.assertOneTypeError("Missing Method");
+        // `Slot` is private to the module declaring `Crate`.
+        var declares_slot = try TestEnv.init("Crate", slot ++ crate);
+        defer declares_slot.deinit();
+        try declares_slot.assertNoErrors();
+
+        // `Slot` is another module's, which only the module declaring `Crate`
+        // imports.
+        var imports_slot = try TestEnv.initWithImport("Crate", "import Slot\n\n" ++ crate, "Slot", &slot_module);
+        defer imports_slot.deinit();
+        try imports_slot.assertNoErrors();
+
+        for ([_]*const TestEnv{ &declares_slot, &imports_slot }) |crate_module| {
+            var env = try TestEnv.initWithImport("Test", importer, "Crate", crate_module);
+            defer env.deinit();
+            if (accepted) {
+                try env.assertNoErrors();
+            } else {
+                try env.assertOneTypeError("Missing Method");
+            }
+        }
     }
 }
 
