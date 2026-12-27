@@ -721,7 +721,9 @@ pub const RocModules = struct {
         self.fmt.addAnonymousImport("builtin_source", .{ .root_source_file = b.path("src/build/builtin_source.zig") });
 
         // Link zstd to bundle module if available (it's unsupported on wasm32, so don't link it)
-        // Note: unbundle uses Zig's stdlib zstd for WASM compatibility
+        // `unbundle` calls the same library, which each native binary that
+        // extracts packages links; it is part of WebAssembly modules too, so
+        // the module itself links nothing.
         if (zstd) |z| linkZstd(b, self.bundle, z);
 
         // The interpreter's hosted-call trampoline is hand-written assembly (see
@@ -860,7 +862,11 @@ pub const RocModules = struct {
             // Add only the necessary dependencies for each module test
             self.addModuleDependencies(test_step, module_type);
 
-            // Link zstd for bundle module (unbundle uses stdlib zstd)
+            // `unbundle` calls zstd's C library.
+            if (module_type == .unbundle or module_type == .compile or module_type == .lsp) {
+                if (zstd) |z| test_step.root_module.linkLibrary(z.artifact("zstd"));
+            }
+
             if (module_type == .bundle) {
                 if (zstd) |z| {
                     test_step.root_module.addImport("zstd", self.bundle.import_table.get("zstd").?);
