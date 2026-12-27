@@ -123,6 +123,19 @@ test "issue 15079: a conflicting payload of a repeated label is reported once ho
         \\make : Str -> R({ a : U64, b : Str })
         \\make = |a| { a, b: "b" }
         },
+        // Each use of a declaration copies its type.
+        .{ .title = "Conflicting Tag", .source =
+        \\T(r) := [A(Str), ..r]
+        \\
+        \\show : T([A(U64), B(Str)]) -> Str
+        \\show = |t| match t {
+        \\    A(s) => s
+        \\    B(s) => s
+        \\}
+        \\
+        \\first = show(A("x"))
+        \\second = show(B("x"))
+        },
     };
     for (cases) |case| {
         var env = try TestEnv.init("Test", case.source);

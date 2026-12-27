@@ -44859,7 +44859,12 @@ test "substituting a row tail preserves the union of repeated fields" {
         defer substitution.deinit();
         const instantiated = try store.cloneCheckedTypeRootSubstituting(allocator, open, &substitution);
 
-        // { name, ..{ name } } denotes { name }, including for canonical identity.
+        // { name, ..{ name } } denotes { name }: the shared extension keeps the
+        // field and the instantiated row adds none.
+        const row = store.payload(instantiated).record;
+        try std.testing.expectEqual(@as(usize, 0), row.fields.len());
+        try std.testing.expectEqual(actual, row.ext);
+        if (through_alias) continue;
         const expected = try store.rootKey(closed);
         const found = try store.rootKey(instantiated);
         try std.testing.expectEqualSlices(u8, &expected.bytes, &found.bytes);

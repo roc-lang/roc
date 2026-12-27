@@ -7596,7 +7596,19 @@ pub const InstGraph = struct {
             }
         }
 
-        const flat_fields = try self.arena().dupe(InstField, fields.items);
+        // An extension can repeat a field the head names; checking related the
+        // occurrences, so the first one is the field (design.md "Row Union
+        // Normalization").
+        try self.claimRowLabels(fields.items, &.{});
+        var unique: usize = 0;
+        for (fields.items) |field| {
+            const slot = @backingInt(field.name);
+            if (self.row_label_left.contains(slot)) continue;
+            self.row_label_left.insert(slot);
+            fields.items[unique] = field;
+            unique += 1;
+        }
+        const flat_fields = try self.arena().dupe(InstField, fields.items[0..unique]);
         const flattened: InstNode = .{ .record = .{ .fields = flat_fields, .ext = ext } };
         _ = try self.replaceContentWithoutSnapshotInvalidation(root, flattened);
         return .{ .fields = flat_fields, .ext = ext };
@@ -12412,6 +12424,40 @@ test "issue 11235: long overlapping row chains normalize once and repeated reads
         try std.testing.expectEqual(flat.tags.ptr, repeated.tags.ptr);
     }
     try std.testing.expectEqual(@as(usize, 0), failing.alloc_index);
+}
+
+test "a record row's repeated field is its first occurrence" {
+    const gpa = std.testing.allocator;
+    var type_store = Type.Store.init(gpa);
+    defer type_store.deinit();
+    var name_store = names.NameStore.init(gpa);
+    defer name_store.deinit();
+    const graph = try InstGraph.create(gpa, &type_store, &name_store);
+    defer graph.destroy();
+
+    const shared = try name_store.internRecordFieldLabel("shared");
+    const own = try name_store.internRecordFieldLabel("own");
+    const head_ty = try graph.newNode(.{ .primitive = .str });
+    const tail_ty = try graph.newNode(.{ .primitive = .str });
+    const empty = try graph.newNode(.empty_record);
+    const tail = try graph.newNode(.{ .record = .{
+        .fields = try graph.arena().dupe(InstField, &.{
+            .{ .name = own, .ty = tail_ty, .default = .none },
+            .{ .name = shared, .ty = tail_ty, .default = .none },
+        }),
+        .ext = empty,
+    } });
+    const root = try graph.newNode(.{ .record = .{
+        .fields = try graph.arena().dupe(InstField, &.{.{ .name = shared, .ty = head_ty, .default = .none }}),
+        .ext = tail,
+    } });
+
+    const flat = try graph.flattenRecordRow(root);
+    try std.testing.expectEqual(empty, flat.ext);
+    try std.testing.expectEqual(@as(usize, 2), flat.fields.len);
+    try std.testing.expectEqual(shared, flat.fields[0].name);
+    try std.testing.expectEqual(head_ty, flat.fields[0].ty);
+    try std.testing.expectEqual(own, flat.fields[1].name);
 }
 
 test "issue 11235: sorted tag row unification retains shared payload equalities" {

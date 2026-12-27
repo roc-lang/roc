@@ -304,6 +304,10 @@ reported_row_conflict_parts: collections.DenseMapUnmanaged(Var, void) = .empty,
 /// no type, so a relation that opens it is suppressed like a relation to an
 /// error.
 conflicting_applications: collections.DenseMapUnmanaged(Var, void) = .empty,
+/// Every conflict reported for a row that opening a nominal declaration built.
+/// Each use of a value copies its type, so each copy of one application builds
+/// the row again.
+reported_opening_conflicts: std.AutoHashMapUnmanaged(OpeningConflict, void) = .empty,
 /// Storage of the most recently finished
 /// `deduplicateGeneralizedDispatchRequirements`, kept like
 /// `row_union_scratch`; null until the first one finishes.
@@ -2088,6 +2092,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .row_union_scratch = .scratch,
     .reported_row_conflict_parts = .keyed,
     .conflicting_applications = .keyed,
+    .reported_opening_conflicts = .keyed,
     .dispatch_dedup_scratch = .scratch,
     .use_positions_scratch = .scratch,
     .hoist_transaction_pool = .scratch,
@@ -11440,7 +11445,7 @@ fn validateSettledNominalBackings(
                 } else if (!repeats) {
                     continue;
                 } else if (try self.normalizeRowUnion(row, env)) |conflict| {
-                    try self.reportRowUnionConflictOnce(row, conflict, entry.origin, env);
+                    try self.reportOpeningConflict(nominal, row, conflict, entry.origin, env);
                 } else continue;
                 try poisoned.put(self.gpa, entry.owner, {});
                 try invalid_rows.append(self.gpa, entry.owner);
@@ -12026,7 +12031,7 @@ fn normalizeRepeatingRow(self: *Self, row: Var, value: ?Var, env: *Env) Allocato
     if (self.conflicting_applications.contains(resolved.var_)) return;
     const opened = (try self.openNominalBackingForApp(nominal, env, self.openedRowRegion(nominal, row))) orelse unreachable; // the relation that named this application opened its backing
     if (try self.normalizeRowUnion(opened, env)) |conflict| {
-        try self.reportRowUnionConflictOnce(opened, conflict, value, env);
+        try self.reportOpeningConflict(nominal, opened, conflict, value, env);
         try self.conflicting_applications.put(self.gpa, resolved.var_, {});
     }
 }
@@ -12044,6 +12049,26 @@ fn openedRowRegion(self: *Self, nominal: types_mod.NominalType, application: Var
         if (decl.origin_module == self.cir.selfModuleIdentity()) return self.getRegionAt(decl.backing);
     }
     return self.getRegionAt(application);
+}
+
+/// What a conflict in a row an opening built comes from: the declaration
+/// opened, the repeated label, and the source of the row argument repeating it.
+const OpeningConflict = struct {
+    decl: ?types_mod.NominalDecl.Idx,
+    label: Ident.Idx,
+    argument: Region,
+};
+
+/// Report `conflict` in `row`, which an opening of `nominal` built, once for
+/// every copy of the application.
+fn reportOpeningConflict(self: *Self, nominal: types_mod.NominalType, row: Var, conflict: RowLabelConflict, value: ?Var, env: *Env) Allocator.Error!void {
+    const reported = try self.reported_opening_conflicts.getOrPut(self.gpa, .{
+        .decl = self.types.lookupNominalDecl(nominal),
+        .label = conflict.name,
+        .argument = self.getRegionAt(conflict.inner.part_var),
+    });
+    if (reported.found_existing) return;
+    try self.reportRowUnionConflictOnce(row, conflict, value, env);
 }
 
 /// Report `conflict` unless another row holding the same inner occurrence
