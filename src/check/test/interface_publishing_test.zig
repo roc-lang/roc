@@ -242,3 +242,106 @@ test "a rejected use of a type two published definitions share leaves the other'
     defer importer.deinit();
     try importer.assertOneTypeError("Type Mismatch");
 }
+
+/// Check `source` as module `A`, which cannot publish early because its
+/// definition `name` requires more than its declared type says, and then a
+/// module that uses the definition.
+fn expectRequirementPublished(source: []const u8, name: []const u8) TestEnv.TestEnvError!void {
+    var imported = try TestEnv.init("A", source);
+    defer imported.deinit();
+    try imported.assertNoErrors();
+    try testing.expect(!imported.published_early);
+    const node = imported.methodTypeNode(name) orelse return error.TestUnexpectedResult;
+    try testing.expect(imported.module_env.bindingSchemeCodecRequirementsForNode(node).len != 0);
+
+    const use = try std.fmt.allocPrint(testing.allocator, "import A\n\nuses = (A.{s}(1), A.{s}(2))", .{ name, name });
+    defer testing.allocator.free(use);
+    var importer = try TestEnv.initWithImport("B", use, "A", &imported);
+    defer importer.deinit();
+    try importer.assertNoErrors();
+}
+
+test "a declared type that hides what a recursive group requires is published when checking ends" {
+    try expectRequirementPublished(
+        \\A := [].{
+        \\    show = |n, v| if n == 0.U64 Json.to_str({ v: v }) else A.count(n - 1)
+        \\
+        \\    count : U64 -> Str
+        \\    count = |n| A.show(n, 41)
+        \\}
+    , "count");
+}
+
+test "a declared type that hides what a private definition of its group requires is published when checking ends" {
+    try expectRequirementPublished(
+        \\A := [].{
+        \\    count : U64 -> Str
+        \\    count = |n| show(n, 41)
+        \\}
+        \\
+        \\show = |n, v| if n == 0.U64 Json.to_str({ v: v }) else A.count(n - 1)
+    , "count");
+}
+
+test "a requirement a recursion through a dispatch hides is published when checking ends" {
+    // `show` names nothing that leads back to it.
+    try expectRequirementPublished(
+        \\A := [].{
+        \\    Turn := [T].{
+        \\        turn = |_t, n| A.count(n)
+        \\    }
+        \\
+        \\    count : U64 -> Str
+        \\    count = |n| show(n, 41)
+        \\}
+        \\
+        \\show = |n, v| if n == 0.U64 Json.to_str({ v: v }) else A.Turn.T.turn(n - 1)
+    , "count");
+}
+
+test "a recursive group whose definitions are all declared publishes before its bodies are checked" {
+    try expectPublishedEarly(true, "A",
+        \\A := [].{
+        \\    even : U64 -> Bool
+        \\    even = |n| if n == 0 True else A.odd(n - 1)
+        \\
+        \\    odd : U64 -> Bool
+        \\    odd = |n| if n == 0 False else A.even(n - 1)
+        \\}
+    );
+}
+
+test "a module whose function body declares a type with a derived method is usable by its importers" {
+    for ([_][]const u8{
+        \\A := [].{
+        \\    differs : U64 -> Bool
+        \\    differs = |n| {
+        \\        other = n + 1
+        \\        Flag := [Off, On(U64)].{ is_eq : _ }
+        \\        Flag.is_eq(Flag.On(n), Flag.On(other))
+        \\    }
+        \\}
+        ,
+        \\A := [].{
+        \\    differs : a -> Bool where [a.is_eq : a, a -> Bool]
+        \\    differs = |x| {
+        \\        other = x
+        \\        Holder := [Hold(a)].{ is_eq : _ }
+        \\        Holder.is_eq(Holder.Hold(x), Holder.Hold(other))
+        \\    }
+        \\}
+    }) |source| {
+        var a_env = try TestEnv.init("A", source);
+        defer a_env.deinit();
+        try a_env.assertNoErrors();
+
+        var b_env = try TestEnv.initWithImport("B",
+            \\import A
+            \\
+            \\x : Bool
+            \\x = A.differs(1.U64)
+        , "A", &a_env);
+        defer b_env.deinit();
+        try b_env.assertNoErrors();
+    }
+}
