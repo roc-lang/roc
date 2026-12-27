@@ -26488,8 +26488,8 @@ test "ARC descriptor-backed outcome refines through a descriptor discriminant re
 }
 
 test "an outcome's refining switch is found past the RC statements placed before it" {
-    const Placed = enum { release, taken_field, read_field, counted_field };
-    for ([_]Placed{ .release, .taken_field, .read_field, .counted_field }) |placed| {
+    const Placed = enum { release, taken_field, partly_released_field, read_field, counted_field };
+    for ([_]Placed{ .release, .taken_field, .partly_released_field, .read_field, .counted_field }) |placed| {
         var d = try DynFixture.init();
         defer d.deinit();
         const f = &d.f;
@@ -26508,13 +26508,16 @@ test "an outcome's refining switch is found past the RC statements placed before
         const read = try d.op(disc, .{ .tag_discriminant = .{ .base = result, .desc = desc } }, refine);
         const next = switch (placed) {
             .counted_field => try d.op(null, .{ .count_field = .{ .base = record, .field = 0, .change = .release } }, read),
-            .release, .taken_field, .read_field => next: {
+            .release, .taken_field, .partly_released_field, .read_field => next: {
                 const release = try f.store.addCFStmt(.{ .decref = .{ .value = field, .rc = try f.store.addRcHelperRef(LIR.RcHelper.fromConcrete(.{ .op = .decref, .layout_idx = .str })), .next = read } }, .test_fixture);
                 if (placed == .release) break :next release;
                 break :next try f.store.addCFStmt(.{ .assign_ref = .{
                     .target = field,
                     .op = .field(record, 0),
-                    .extra = try f.store.addOptionalStmtRow(LIR.RefExtra, .{ .take_kind = if (placed == .taken_field) .take else .none }),
+                    .extra = try f.store.addOptionalStmtRow(LIR.RefExtra, .{
+                        .take_kind = if (placed == .taken_field) .take else .none,
+                        .residual_shell_absent_fields = if (placed == .partly_released_field) try f.store.addU32Span(&.{0}) else .empty(),
+                    }),
                     .next = release,
                 } }, .test_fixture);
             },

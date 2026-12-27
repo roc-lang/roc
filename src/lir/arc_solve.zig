@@ -1940,13 +1940,22 @@ const OutcomeBitAccum = struct {
 pub const RefinementRcStatements = enum { absent, skipped };
 
 /// The statement after `stmt` when `stmt` is bookkeeping ARC places between
-/// the program's own statements: an RC statement, a stamped read whose unit
-/// one counts (`LIR.TakeKind`), or the count of a field in its slot
-/// (`DynOp.count_field`). None of them writes a scalar or a call's result.
+/// the program's own statements: an RC statement, the count of a field in its
+/// slot (`DynOp.count_field`), or a component read whose unit one of them
+/// counts (`LIR.TakeKind`) or through which only some of a component's units
+/// are reached (`LIR.RefExtra.residual_shell_absent_fields`). None of them
+/// writes a scalar or a call's result.
 pub fn rcBookkeepingNext(store: *const LirStore, stmt: LIR.CFStmt) ?LIR.CFStmtId {
     return switch (stmt) {
         inline .incref, .decref, .decref_if_initialized, .free => |rc| rc.next,
-        .assign_ref => |assign| if (store.stmtRowOrDefault(assign.extra).take_kind == .none) null else assign.next,
+        .assign_ref => |assign| switch (assign.op.kind) {
+            .field, .tag_payload, .tag_payload_struct => read: {
+                const extra = store.stmtRowOrDefault(assign.extra);
+                const is_bookkeeping = extra.take_kind != .none or extra.residual_shell_absent_fields.len != 0;
+                break :read if (is_bookkeeping) assign.next else null;
+            },
+            .local, .discriminant, .list_reinterpret, .nominal => null,
+        },
         .dyn => |dyn_stmt| if (store.stmtRow(dyn_stmt.data) == .count_field) dyn_stmt.next else null,
         .init_uninitialized,
         .assign_literal,
@@ -5260,11 +5269,12 @@ const ReusedArguments = struct {
 
 /// Demands each borrowed parameter whose demanded components hold every unit
 /// of it, in a procedure that would hand it back on some outcome that leaves
-/// it untouched, to a caller that can use it again. The base procedure would retain each component where it
-/// consumes it, so owning the parameter costs a caller that keeps its
-/// argument nothing on those outcomes, and lets a caller that needs it again
-/// only on the others move its unit in and get it back (design.md "Mode
-/// Specialization"). Appends each newly demanded parameter to `demanded`.
+/// it untouched, to a caller that can use it again. The base procedure would
+/// retain each component where it consumes it, so owning the parameter costs a
+/// caller that keeps its argument nothing on those outcomes, and lets a caller
+/// that needs it again only on the others move its unit in and get it back
+/// (design.md "Mode Specialization"). Appends each newly demanded parameter to
+/// `demanded`.
 fn demandHandedBackParams(solver: *Solver, params: *HandedBackParams, outcomes: *OutcomeSolver, demanded: *std.ArrayList(u32)) SolveError!void {
     const containers = params.containers.items;
     for (containers) |*container| container.consumed = 0;
