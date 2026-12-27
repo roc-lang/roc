@@ -3,7 +3,8 @@
 # Under --specialize=no, stepping a uniquely owned iterator reuses the dying
 # step closure's block, so each loop below makes the same number of
 # allocations for 62 items as for 31. The CLI runner compares each pair of
-# roots' `test-alloc` counts.
+# roots' `test-alloc` counts. The `for` loops step iterators bound to a local
+# first: a loop over an iterator built in the loop itself steps no closures.
 Issue12886IterRecycle := {}
 
 numbers_31 : List(U64)
@@ -26,7 +27,8 @@ map_fold = |list| list.iter().map(|x| x + 1).fold(0, |total, x| total + x)
 for_range : U64 -> U64
 for_range = |limit| {
 	var $n = 0
-	for i in 0.U64..<limit {
+	numbers = 0.U64..<limit
+	for i in numbers {
 		$n = $n + i
 	}
 	$n
@@ -36,7 +38,8 @@ for_range = |limit| {
 for_str_iter : Str -> U64
 for_str_iter = |s| {
 	var $n = 0
-	for byte in Str.iter_utf8(s) {
+	bytes = Str.iter_utf8(s)
+	for byte in bytes {
 		$n = $n + byte.to_u64()
 	}
 	$n

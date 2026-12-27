@@ -94,3 +94,105 @@ test "issue 13007 forwarding: an imported generic function encodes at each impor
     try importer.assertDefType("first", "Str");
     try importer.assertDefType("second", "Str");
 }
+
+test "a literal in a definition's body leaves the codec of its parameter's record to its uses" {
+    var test_env = try TestEnv.init("Test",
+        \\quoted = |x| {
+        \\    _ = "s"
+        \\    Json.to_str({ x: x })
+        \\}
+        \\numeral = |x| {
+        \\    _ = 5
+        \\    Json.to_str([(x, x)])
+        \\}
+        \\dispatched = |x| {
+        \\    _ = "s".to_str()
+        \\    Json.to_str({ x: x })
+        \\}
+        \\main = [quoted(3.U8), quoted("a"), numeral(3.U8), dispatched("b")]
+    );
+    defer test_env.deinit();
+
+    try test_env.assertNoErrors();
+    try test_env.assertDefType("main", "List(Str)");
+}
+
+test "a literal in a definition's body does not excuse a codec no use can decide" {
+    var test_env = try TestEnv.init("Test",
+        \\encode = |n| {
+        \\    _ = 5
+        \\    if n == 0.U64 "" else Json.to_str({ x: [] })
+        \\}
+        \\main = encode(1)
+    );
+    defer test_env.deinit();
+
+    try test_env.assertOneTypeError("Missing Method");
+}
+
+test "a dispatch outside a function copies the codecs its local type's methods require" {
+    var test_env = try TestEnv.init("Test",
+        \\make = |_| {
+        \\    Local := [L].{
+        \\        encoder_for = |encoding| |_local, state| Str.encoder_for(encoding)("l", state)
+        \\        show = |_local, x| Json.to_str({ v: x })
+        \\    }
+        \\    Local.L
+        \\}
+        \\main = [Json.to_str(make({})), make({}).show(3.U8), make({}).show("s")]
+    );
+    defer test_env.deinit();
+
+    try test_env.assertNoErrors();
+    try test_env.assertDefType("main", "List(Str)");
+}
+
+test "a codec that waits for a function's uses finds a local type's own encoder" {
+    var test_env = try TestEnv.init("Test",
+        \\show = |v| {
+        \\    Local := [L].{
+        \\        encoder_for = |encoding| |_local, state| Str.encoder_for(encoding)("l", state)
+        \\    }
+        \\    Json.to_str({ inner: Local.L, v: v })
+        \\}
+        \\main = [show(3.U8), show("s")]
+    );
+    defer test_env.deinit();
+
+    try test_env.assertNoErrors();
+    try test_env.assertDefType("main", "List(Str)");
+}
+
+test "a local function's codec of what an outer parameter returns waits for the outer function's uses" {
+    var test_env = try TestEnv.init("Test",
+        \\once = |h| {
+        \\    encode = |_| {
+        \\        y = h(0.U8)
+        \\        Json.to_str({ y: y })
+        \\    }
+        \\    encode({})
+        \\}
+        \\main = [once(|n| n), once(|_| "s")]
+    );
+    defer test_env.deinit();
+
+    try test_env.assertNoErrors();
+    try test_env.assertDefType("main", "List(Str)");
+}
+
+test "a local function's codec of what an outer parameter returns is checked at each use" {
+    var test_env = try TestEnv.init("Test",
+        \\once = |h| {
+        \\    encode = |_| {
+        \\        y = h(0.U8)
+        \\        Json.to_str({ y: y })
+        \\    }
+        \\    encode({})
+        \\}
+        \\main = once(|n| |_| n)
+    );
+    defer test_env.deinit();
+
+    // `once` needs the codec for `encode` itself and again for its one use.
+    try test_env.assertTypeErrorTitles(&.{ "Missing Method", "Missing Method" });
+}

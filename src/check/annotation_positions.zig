@@ -13,7 +13,35 @@ pub const OwnerResolver = struct {
     context: *const anyopaque,
     builtin_owner: ?*const ModuleEnv,
     resolve: *const fn (*const anyopaque, *const ModuleEnv, base.ModuleIdentity.Idx) *const ModuleEnv,
+    /// What a declaration's module published about it, for a declaration whose
+    /// module's syntax is out of reach.
+    published: *const fn (*const anyopaque, *const ModuleEnv, CIR.Statement.Idx) Published,
 };
+
+/// What a declaration's module published about its formals.
+pub const Published = union(enum) {
+    /// Nothing: the declaration is analyzed.
+    none,
+    /// The declaration is no type, or its body names a rejected one.
+    invalid,
+    /// The abstract type a platform's `for` clause declares.
+    abstract,
+    positions: []const Positions,
+};
+
+/// Whether a declaration is the abstract type a platform's `for` clause
+/// declares. Such an alias carries an abstract rigid backing: its application
+/// arguments are explicit source bookkeeping, with no structural function
+/// position supplied by the declaration.
+pub fn isAbstract(resolver: OwnerResolver, key: Key) bool {
+    return switch (resolver.published(resolver.context, key.owner, key.statement)) {
+        .abstract => true,
+        .invalid, .positions => false,
+        .none => for (key.owner.for_clause_aliases.items()) |alias| {
+            if (alias.alias_stmt_idx == key.statement) break true;
+        } else false,
+    };
+}
 
 /// A declaration and the module that declares it.
 pub const Key = struct { owner: *const ModuleEnv, statement: CIR.Statement.Idx };
@@ -31,24 +59,18 @@ const Adapter = struct {
     filed: *const Filed,
     allocator: Allocator,
     children: std.ArrayList(Annotation) = .empty,
-    fn declarationReference(key: Adapter.Key) Analysis.Reference {
-        // Platform for-clause aliases carry an abstract rigid backing. Their
-        // application arguments are explicit source bookkeeping, with no
-        // structural function position supplied by the abstract declaration.
-        for (key.owner.for_clause_aliases.items()) |alias| {
-            if (alias.alias_stmt_idx == key.statement) return .builtin;
-        }
-        return .{ .declaration = key };
+    fn declarationReference(self: *const Adapter, key: Adapter.Key) Analysis.Reference {
+        return if (isAbstract(self.resolver, key)) .builtin else .{ .declaration = key };
     }
 
     fn reference(self: *const Adapter, owner: *const ModuleEnv, base_ref: CIR.TypeAnno.LocalOrExternal) Analysis.Reference {
         return switch (base_ref) {
             .builtin => .builtin,
-            .local => |local| declarationReference(.{ .owner = owner, .statement = local.decl_idx }),
+            .local => |local| self.declarationReference(.{ .owner = owner, .statement = local.decl_idx }),
             .external => |external| blk: {
                 const import_name = owner.common.getString(owner.imports.imports.items()[@backingInt(external.module_idx)]);
                 if (CIR.Import.isCompilerBuiltinImportName(import_name)) {
-                    break :blk declarationReference(.{
+                    break :blk self.declarationReference(.{
                         .owner = self.resolver.builtin_owner orelse base.invariant("check invariant violated: a compiler-builtin import is resolved only by modules checked with the Builtin module available", .{}),
                         .statement = @fromBackingInt(@intCast(external.target_node_idx)),
                     });
@@ -59,12 +81,12 @@ const Adapter = struct {
                     std.debug.assert(owner.imports.getResolvedModule(external.module_idx) == null);
                     break :blk .invalid;
                 };
-                break :blk declarationReference(.{
+                break :blk self.declarationReference(.{
                     .owner = self.resolver.resolve(self.resolver.context, owner, identity),
                     .statement = @fromBackingInt(@intCast(external.target_node_idx)),
                 });
             },
-            .external_identity => |external| declarationReference(.{
+            .external_identity => |external| self.declarationReference(.{
                 .owner = self.resolver.resolve(self.resolver.context, owner, external.module_identity),
                 .statement = @fromBackingInt(@intCast(external.target_node_idx)),
             }),
@@ -73,6 +95,12 @@ const Adapter = struct {
     }
 
     pub fn solved(self: *const Adapter, key: Adapter.Key) base.annotation_positions.Solved {
+        switch (self.resolver.published(self.resolver.context, key.owner, key.statement)) {
+            .none => {},
+            .invalid => return .invalid,
+            .abstract => base.invariant("a reference to a platform's abstract type is classified as a builtin one", .{}),
+            .positions => |positions| return .{ .positions = positions },
+        }
         const positions = self.filed.get(key) orelse return .unknown;
         return if (positions) |known| .{ .positions = known } else .invalid;
     }
@@ -197,17 +225,27 @@ pub fn classify(allocator: Allocator, resolver: OwnerResolver, filed: *const Fil
         .builtin => .builtin,
         .invalid => .invalid,
         .declaration => |key| blk: {
-            const declaration = (try adapter.declaration(key)) orelse break :blk .invalid;
-            if (declaration.formal_count != args.len) break :blk .invalid;
+            const formal_count = switch (adapter.solved(key)) {
+                .invalid => break :blk .invalid,
+                .positions => |positions| positions.len,
+                .unknown => ((try adapter.declaration(key)) orelse break :blk .invalid).formal_count,
+            };
+            if (formal_count != args.len) break :blk .invalid;
             break :blk .{ .declaration = .{ .owner = key.owner, .statement = key.statement } };
         },
     };
 }
 
-/// A canonical declaration's positions, borrowed from `filed`, or null when
-/// it is rejected. Analyzing a declaration files every declaration it
-/// reaches.
-pub fn declarationPositions(allocator: Allocator, resolver: OwnerResolver, filed: *Filed, key: Key) Allocator.Error!?[]Positions {
+/// A canonical declaration's positions, borrowed from its module's interface
+/// or from `filed`, or null when it is rejected. Analyzing a declaration files
+/// every declaration it reaches whose module published nothing about it.
+pub fn declarationPositions(allocator: Allocator, resolver: OwnerResolver, filed: *Filed, key: Key) Allocator.Error!?[]const Positions {
+    switch (resolver.published(resolver.context, key.owner, key.statement)) {
+        .none => {},
+        .invalid => return null,
+        .abstract => base.invariant("a platform's abstract type has no declaration body to analyze", .{}),
+        .positions => |positions| return positions,
+    }
     if (filed.get(key)) |positions| return positions;
     var analysis = Analysis.init(allocator, .{ .allocator = allocator, .resolver = resolver, .filed = filed });
     defer analysis.adapter.children.deinit(allocator);

@@ -152,6 +152,18 @@ Since values in Roc are immutable, a closure captures the captured value itself,
 location in memory that might change later. So `add_five` will always add 5, no matter what
 happens after it was created. (See [Performance](#performance) for how closures are stored.)
 
+A function can only capture constants. Capturing a [variable](naming#var-keyword) gives an error
+at compile time. To use a variable's current value in a closure, you can assign it to a constant
+first, and capture that:
+
+```roc
+var $amount = 1
+$amount = $amount + 4
+
+amount = $amount
+add_amount = |n| n + amount # `|n| n + $amount` would be an error
+```
+
 ## Purity Inference
 
 Roc infers which functions are pure and which are effectful.
