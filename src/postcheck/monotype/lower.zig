@@ -24214,7 +24214,7 @@ const InterfaceSummaryRelocation = struct {
         };
         if (T == names.ModuleIdentityId) return self.destination_names.internModuleIdentity(self.source_names.moduleIdentityBytes(value));
         if (T == names.TypeNameId) return self.destination_names.internTypeName(self.source_names.typeNameText(value));
-        if (T == names.RecordFieldNameId) return self.destination_names.internRecordFieldLabel(self.source_names.recordFieldLabelText(value));
+        if (T == names.RecordFieldNameId) return self.destination_names.copyRecordFieldLabel(self.source_names, value);
         if (T == names.TagNameId) return self.destination_names.internTagLabel(self.source_names.tagLabelText(value));
         return value;
     }
@@ -70064,7 +70064,7 @@ const BodyContext = struct {
         defer self.allocator.free(fields);
         for (rest_fields, 0..) |field, i| {
             // The pattern's own fields shadow one with the same label.
-            const source_name = if (taken.contains(try self.unshadowedFieldName(field.name)))
+            const source_name = if (taken.contains(self.nameStore().ownRecordFieldLabel(field.name)))
                 try self.nameStoreMut().internShadowedRecordFieldLabel(field.name, 1)
             else
                 field.name;
@@ -70105,8 +70105,8 @@ const BodyContext = struct {
         for (source_fields) |field| {
             if (taken.contains(field.name)) continue;
             var rest_field = field;
-            if (taken.contains(try self.unshadowedFieldName(field.name))) {
-                rest_field.name = try self.nameStoreMut().internUnshadowedRecordFieldLabel(field.name, 1);
+            if (taken.contains(self.nameStore().ownRecordFieldLabel(field.name))) {
+                rest_field.name = self.nameStore().unshadowedRecordFieldLabel(field.name, 1);
             }
             remaining.appendAssumeCapacity(rest_field);
         }
@@ -70134,11 +70134,6 @@ const BodyContext = struct {
             }
         }
         return taken;
-    }
-
-    /// The name every occurrence of a field in one row shares.
-    fn unshadowedFieldName(self: *BodyContext, name: names.RecordFieldNameId) Allocator.Error!names.RecordFieldNameId {
-        return try self.nameStoreMut().internUnshadowedRecordFieldLabel(name, self.nameStore().recordFieldLabelDepth(name));
     }
 
     fn runtimeCrashExpr(self: *BodyContext, ty: Type.TypeId, message: []const u8) Allocator.Error!DraftExprId {

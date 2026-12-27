@@ -5503,7 +5503,7 @@ pub const InstGraph = struct {
             const position = private_positions.get(public_entry.name) orelse {
                 try only_public.append(self.allocator, switch (kind) {
                     .tag_union => public_entry,
-                    .record => try self.rowTailField(private_entries, public_entry),
+                    .record => self.rowTailField(private_entries, public_entry),
                 });
                 continue;
             };
@@ -5546,7 +5546,7 @@ pub const InstGraph = struct {
             }
             try only_private.append(self.allocator, switch (kind) {
                 .tag_union => private_entry,
-                .record => try self.rowTailField(public_entries, private_entry),
+                .record => self.rowTailField(public_entries, private_entry),
             });
         }
 
@@ -7804,14 +7804,13 @@ pub const InstGraph = struct {
         for (part_starts.items, 0..) |start, part| {
             const end = if (part + 1 < part_starts.items.len) part_starts.items[part + 1] else fields.items.len;
             for (fields.items[start..end]) |*field| {
-                const depth = self.name_store.recordFieldLabelDepth(field.name);
-                const label = try self.name_store.internUnshadowedRecordFieldLabel(field.name, depth);
+                const label = self.name_store.ownRecordFieldLabel(field.name);
                 if (!self.row_label_left.contains(@backingInt(label))) continue;
-                field.name = try self.name_store.internShadowedRecordFieldLabel(label, depth + self.countRowLabel(fields.items[0..start], label));
+                field.name = try self.name_store.internShadowedRecordFieldLabel(field.name, self.countRowLabel(fields.items[0..start], label));
             }
             // A renamed field's label is already in the column.
             for (fields.items[start..end]) |field| {
-                if (self.name_store.recordFieldLabelDepth(field.name) == 0) self.row_label_left.insert(@backingInt(field.name));
+                if (self.name_store.ownRecordFieldLabel(field.name) == field.name) self.row_label_left.insert(@backingInt(field.name));
             }
         }
         const flat_fields = try self.arena().dupe(InstField, fields.items);
@@ -7821,25 +7820,21 @@ pub const InstGraph = struct {
     }
 
     /// How many of `fields`, a flattened row's, are occurrences of `label`.
-    fn countRowLabel(self: *InstGraph, fields: []const InstField, label: names.RecordFieldNameId) usize {
-        const text = self.name_store.recordFieldLabelText(label);
+    fn countRowLabel(self: *const InstGraph, fields: []const InstField, label: names.RecordFieldNameId) usize {
         var count: usize = 0;
         for (fields) |field| {
-            const depth = self.name_store.recordFieldLabelDepth(field.name);
-            const field_text = self.name_store.recordFieldLabelText(field.name);
-            if (std.mem.eql(u8, field_text[0 .. field_text.len - depth], text)) count += 1;
+            if (self.name_store.ownRecordFieldLabel(field.name) == label) count += 1;
         }
         return count;
     }
 
     /// `field` of a flattened row as the tail of a row with the fields `head`
     /// holds it: the head's occurrences of its label no longer shadow it.
-    fn rowTailField(self: *InstGraph, head: []const InstField, field: InstField) Allocator.Error!InstField {
-        const depth = self.name_store.recordFieldLabelDepth(field.name);
-        if (depth == 0) return field;
-        const label = try self.name_store.internUnshadowedRecordFieldLabel(field.name, depth);
+    fn rowTailField(self: *const InstGraph, head: []const InstField, field: InstField) InstField {
+        const label = self.name_store.ownRecordFieldLabel(field.name);
+        if (label == field.name) return field;
         var tail_field = field;
-        tail_field.name = try self.name_store.internUnshadowedRecordFieldLabel(field.name, self.countRowLabel(head, label));
+        tail_field.name = self.name_store.unshadowedRecordFieldLabel(field.name, self.countRowLabel(head, label));
         return tail_field;
     }
 
@@ -8139,13 +8134,13 @@ pub const InstGraph = struct {
             }
             if (!shared) {
                 try merged.append(row_allocator, left_field);
-                try only_left.append(row_allocator, try self.rowTailField(flat_right.fields, left_field));
+                try only_left.append(row_allocator, self.rowTailField(flat_right.fields, left_field));
             }
         }
         for (flat_right.fields) |right_field| {
             if (self.row_label_left.contains(@backingInt(right_field.name))) continue;
             try merged.append(row_allocator, right_field);
-            try only_right.append(row_allocator, try self.rowTailField(flat_left.fields, right_field));
+            try only_right.append(row_allocator, self.rowTailField(flat_left.fields, right_field));
         }
 
         const left_absorbs_right = self.closedRecordAbsorbsFields(flat_left.ext, only_right.items, row_width);

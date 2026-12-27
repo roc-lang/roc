@@ -17509,13 +17509,16 @@ an instance's row variables by relating rows, so it keeps both occurrences: a
 relation of `{ items : a, ..r }` to a row that had forgotten the inner `items`
 would solve `r` without it. A flattened row shadows the label of each inner
 occurrence by the number of outer ones
-(`NameStore.internShadowedRecordFieldLabel`), so every label in it is distinct,
-and a field that a relation moves into a row's tail loses the shadows of that
-row's own fields (`InstGraph.rowTailField`). A record pattern in such an
-instance takes out the outer occurrence and its rest holds the inner one. Later
-stages see an ordinary record whose labels are distinct. A tag row's occurrences
-are one tag when their payloads agree, and otherwise two variants of one label
-(One label, two payload types).
+(`NameStore.internShadowedRecordFieldLabel`), so every label in it is distinct.
+The name store records which label each one is shadowed by
+(`shadowed_record_fields`), and copying a label to another store copies that
+too. So relating rows matches the occurrences in order, and a field that a
+relation moves into a row's tail loses the shadows of that row's own fields
+(`InstGraph.rowTailField`). A record pattern in such an instance takes out the
+outer occurrence and its rest holds the inner one. Later stages see an ordinary
+record whose labels are distinct. A tag row's occurrences are one tag when their
+payloads agree, and otherwise two variants of one label (One label, two payload
+types).
 
 Before checking seals the solver store, every tag and record row reachable
 from a type the checked module provides is checked once; rows that repeat a label
