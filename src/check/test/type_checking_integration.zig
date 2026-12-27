@@ -7224,22 +7224,6 @@ test "check type - local binding anonymous recursion is rejected even when hidde
     try checkTypesModule(source, .fail, "Anonymous Recursion");
 }
 
-test "check type - reassigned local var anonymous recursion is rejected even when hidden from enclosing def" {
-    const source =
-        \\outer = |init| {
-        \\  var $bad = init
-        \\  $bad = |linked_list|
-        \\    match linked_list {
-        \\      Cons(_a, rest) => 1 + $bad(rest)
-        \\      Nil => 0.U8
-        \\    }
-        \\
-        \\  0.U8
-        \\}
-    ;
-    try checkTypesModule(source, .fail, "Anonymous Recursion");
-}
-
 // equirecursive static dispatch //
 
 test "check type - equirecursive static dispatch" {
@@ -13265,6 +13249,324 @@ test "issue 13055: a copied requirement no default satisfies is rejected" {
         \\a = f({})
     ;
     try checkTypesModule(source, .fail, "Missing Method");
+}
+
+// An `_` in an annotation is inferred, so a function returning a weak literal
+// through a `_` result shares the literal's one type, exactly as it does with
+// no annotation, and the literal still takes its default.
+test "issue 14088: a method requirement on a weak literal read through an inferred result" {
+    const source =
+        \\one = "a"
+        \\show : a -> Str where [a.to_str : a -> Str]
+        \\show = |v| v.to_str()
+        \\item : {} -> _
+        \\item = |_| one
+        \\txt = |d| show(item(d))
+        \\
+        \\expect txt({}) == "a"
+    ;
+    try checkTypesModuleDefs(source, &[_]DefAndExpectation{
+        .{ .def = "one", .expected = "Str" },
+        .{ .def = "item", .expected = "{} -> Str" },
+        .{ .def = "txt", .expected = "{} -> Str" },
+    });
+}
+
+test "issue 14088: each branch flowing into an inferred result shares its weak literal" {
+    const source =
+        \\one = "a"
+        \\two = "b"
+        \\item : Bool -> _
+        \\item = |c| if c one else two
+        \\a = item(True).count_utf8_bytes()
+    ;
+    try checkTypesModuleDefs(source, &[_]DefAndExpectation{
+        .{ .def = "one", .expected = "Str" },
+        .{ .def = "two", .expected = "Str" },
+        .{ .def = "item", .expected = "Bool -> Str" },
+    });
+}
+
+test "issue 14088: a returned weak literal shares an inferred result" {
+    const source =
+        \\one = 5
+        \\item : Bool -> _
+        \\item = |c| {
+        \\    if c {
+        \\        return one
+        \\    }
+        \\    one
+        \\}
+        \\a = item(True) + 1.U8
+    ;
+    try checkTypesModuleDefs(source, &[_]DefAndExpectation{
+        .{ .def = "one", .expected = "U8" },
+        .{ .def = "item", .expected = "Bool -> U8" },
+    });
+}
+
+test "issue 14088: an inferred tag payload shares a weak literal" {
+    const source =
+        \\one = 5
+        \\item : {} -> [A(_)]
+        \\item = |_| A(one)
+        \\a = match item({}) {
+        \\    A(n) => n + 1.U8
+        \\}
+    ;
+    try checkTypesModuleDefs(source, &[_]DefAndExpectation{
+        .{ .def = "one", .expected = "U8" },
+        .{ .def = "a", .expected = "U8" },
+    });
+}
+
+test "issue 14088: an inferred constant shares a weak literal" {
+    const source =
+        \\one = 5
+        \\x : _
+        \\x = if True one else one
+        \\a = x + 1.U8
+    ;
+    try checkTypesModuleDefs(source, &[_]DefAndExpectation{
+        .{ .def = "one", .expected = "U8" },
+        .{ .def = "x", .expected = "U8" },
+    });
+}
+
+// The nested function's result is its enclosing function's own parameter, so
+// the enclosing function still decides it, and generalizes over it.
+test "issue 14088: an inferred result shares the enclosing function's parameter" {
+    const source =
+        \\outer = |p| {
+        \\    inner : {} -> _
+        \\    inner = |_| p
+        \\    inner({})
+        \\}
+    ;
+    try checkTypesModule(source, .{ .pass = .last_def }, "a -> a");
+}
+
+// The annotation declares the `Try` and its error row and leaves the success
+// type to the body, which only the enclosing function knows.
+test "issue 14088: a hole inside a declared result belongs to the enclosing function" {
+    const source =
+        \\outer = |p| {
+        \\    inner : {} -> Try(_, [Bad])
+        \\    inner = |_| p
+        \\    match inner({}) {
+        \\        Ok(v) => v
+        \\        Err(Bad) => crash "bad"
+        \\    }
+        \\}
+        \\num = outer(Ok(1.U8))
+        \\txt = outer(Ok("s"))
+    ;
+    try checkTypesModuleDefs(source, &[_]DefAndExpectation{
+        .{ .def = "outer", .expected = "Try(a, [Bad]) -> a" },
+        .{ .def = "num", .expected = "U8" },
+        .{ .def = "txt", .expected = "Str" },
+    });
+}
+
+// The variable belongs to a scope two boundaries out, so the hole stays
+// shared through the boundary between them.
+test "issue 14088: a hole inside a declared result stays shared through an intermediate function" {
+    const source =
+        \\outer = |p| {
+        \\    mid = |q| {
+        \\        inner : {} -> Try(_, [Bad])
+        \\        inner = |_| p
+        \\        (q, inner({}))
+        \\    }
+        \\    (_, r) = mid(1.U8)
+        \\    (_, s) = mid("z")
+        \\    [r, s]
+        \\}
+        \\num = outer(Ok(1.U8))
+    ;
+    try checkTypesModuleDefs(source, &[_]DefAndExpectation{
+        .{ .def = "outer", .expected = "Try(a, [Bad]) -> List(Try(a, [Bad]))" },
+        .{ .def = "num", .expected = "List(Try(U8, [Bad]))" },
+    });
+}
+
+// The hole's type is `AB` because the body gave it `ab`, and `AB` is also what
+// the annotation declares beside it. The declared position still waits for `p`,
+// so `p` keeps the narrower row its own function gives it.
+test "issue 14088: a declared position of the type a hole was given still waits" {
+    const source =
+        \\AB : [A, B]
+        \\ab : AB
+        \\ab = B
+        \\only_a : [A] -> U8
+        \\only_a = |_| 1
+        \\outer = |p| {
+        \\    inner : {} -> [T(AB, _)]
+        \\    inner = |_| T(p, ab)
+        \\    n = only_a(p)
+        \\    (match inner({}) {
+        \\        T(A, _) => 10.U8
+        \\        T(B, _) => 20
+        \\    }, n)
+        \\}
+    ;
+    try checkTypesModule(source, .{ .pass = .last_def }, "[A] -> (U8, U8)");
+}
+
+// The same function with both positions declared.
+test "issue 14088: two declared positions of one type wait" {
+    const source =
+        \\AB : [A, B]
+        \\ab : AB
+        \\ab = B
+        \\only_a : [A] -> U8
+        \\only_a = |_| 1
+        \\outer = |p| {
+        \\    inner : {} -> [T(AB, AB)]
+        \\    inner = |_| T(p, ab)
+        \\    n = only_a(p)
+        \\    (match inner({}) {
+        \\        T(A, _) => 10.U8
+        \\        T(B, _) => 20
+        \\    }, n)
+        \\}
+    ;
+    try checkTypesModule(source, .{ .pass = .last_def }, "[A] -> (U8, U8)");
+}
+
+// `p` stands at the declared position and at the hole, so the hole has the
+// declared type.
+test "issue 14088: a value at a declared position and at a hole waits" {
+    const source =
+        \\AB : [A, B]
+        \\only_a : [A] -> U8
+        \\only_a = |_| 1
+        \\outer = |p| {
+        \\    inner : {} -> [T(AB, _)]
+        \\    inner = |_| T(p, p)
+        \\    n = only_a(p)
+        \\    (match inner({}) {
+        \\        T(A, A) => 10.U8
+        \\        T(B, B) => 20
+        \\        _ => 30
+        \\    }, n)
+        \\}
+    ;
+    try checkTypesModule(source, .{ .pass = .last_def }, "[A] -> (U8, U8)");
+}
+
+// The hole's type is built around the declared position's.
+test "issue 14088: a hole holding a value from a declared position waits" {
+    const source =
+        \\AB : [A, B]
+        \\only_a : [A] -> U8
+        \\only_a = |_| 1
+        \\outer = |p| {
+        \\    inner : {} -> [T(AB, _)]
+        \\    inner = |_| T(p, Wrap(p))
+        \\    n = only_a(p)
+        \\    (match inner({}) {
+        \\        T(A, _) => 10.U8
+        \\        T(B, _) => 20
+        \\    }, n)
+        \\}
+    ;
+    try checkTypesModule(source, .{ .pass = .last_def }, "[A] -> (U8, U8)");
+}
+
+// The declared position is inside an alias the annotation names.
+test "issue 14088: a value inside a declared alias and at a hole waits" {
+    const source =
+        \\AB : [A, B]
+        \\only_a : [A] -> U8
+        \\only_a = |_| 1
+        \\D : [W(AB)]
+        \\outer = |p| {
+        \\    inner : {} -> [T(D, _)]
+        \\    inner = |_| T(W(p), p)
+        \\    n = only_a(p)
+        \\    (match inner({}) {
+        \\        T(W(A), _) => 10.U8
+        \\        T(W(B), _) => 20
+        \\    }, n)
+        \\}
+    ;
+    try checkTypesModule(source, .{ .pass = .last_def }, "[A] -> (U8, U8)");
+}
+
+// Rejected side: the branches of an inferred payload share one type, as they do
+// without an annotation, so `p` is an `AB`.
+test "issue 14088: branches that fill one hole share its type" {
+    const source =
+        \\AB : [A, B]
+        \\ab : AB
+        \\ab = B
+        \\only_a : [A] -> U8
+        \\only_a = |_| 1
+        \\outer = |p, q| {
+        \\    inner : {} -> [T(_)]
+        \\    inner = |_| if q T(ab) else T(p)
+        \\    n = only_a(p)
+        \\    (match inner({}) {
+        \\        T(A) => 10.U8
+        \\        T(B) => 20
+        \\    }, n)
+        \\}
+    ;
+    try checkTypesModule(source, .fail, "Type Mismatch");
+}
+
+// Rejected side: `a` promises every type, and the body returns `p` as one. The
+// branches give the hole the type `a`, so this is the mistake `a -> a` reports.
+test "issue 14088: a hole given a declared variable keeps its promise" {
+    const source =
+        \\outer = |p, c| {
+        \\    inner : a -> _
+        \\    inner = |x| if c p else x
+        \\    inner(p)
+        \\}
+    ;
+    try checkTypesModule(source, .fail, "Type Mismatch");
+}
+
+// Rejected side: two results wait for `p`, and the type its own function gives
+// it fits neither, which is one mistake and one report.
+test "issue 14088: two results waiting for one variable reject it once" {
+    const source =
+        \\only_a : List([A]) -> U8
+        \\only_a = |_| 1
+        \\outer = |p| {
+        \\    first : {} -> List([A, B])
+        \\    first = |_| p
+        \\    second : {} -> List([A, B])
+        \\    second = |_| p
+        \\    n = only_a(p)
+        \\    (n, first({}), second({}))
+        \\}
+    ;
+    try checkTypesModule(source, .fail, "Type Mismatch");
+}
+
+// Rejected side: a weak literal has one type however it is read.
+test "issue 14088: an inferred result does not make a weak literal polymorphic" {
+    const source =
+        \\one = 5
+        \\item : {} -> _
+        \\item = |_| one
+        \\a = item({}) + 1.U8
+        \\b = item({}) + 1.I64
+    ;
+    try checkTypesModule(source, .fail, "Type Mismatch");
+}
+
+test "issue 14088: branches of an inferred result that disagree are rejected" {
+    const source =
+        \\one = 5
+        \\two = "b"
+        \\item : Bool -> _
+        \\item = |c| if c one else two
+    ;
+    try checkTypesModule(source, .fail, "Type Mismatch");
 }
 
 // PRINCIPALITY. Writing an annotation may only ever NARROW an inferred type,

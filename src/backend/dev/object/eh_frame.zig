@@ -1198,7 +1198,7 @@ fn movePointer(bytes: []u8, ptr: Pointer, delta: i64) ReadError!void {
     }
 }
 
-// Evaluating CFA rows, for checking what an FDE says.
+// Evaluating CFA rows, for walking a stack and for checking what an FDE says.
 
 /// The rules of one CFA row for the registers this backend describes.
 pub const Row = struct {
@@ -1206,9 +1206,12 @@ pub const Row = struct {
     cfa_offset: i64,
     /// Rules by DWARF register number, for numbers below 33.
     regs: [33]Rule,
+    /// The registers whose value for the calling frame is not recoverable.
+    /// The process's outermost frame says so of its return address.
+    lost: std.StaticBitSet(33),
 
     fn init() Row {
-        return .{ .cfa_reg = 0, .cfa_offset = 0, .regs = @splat(.same) };
+        return .{ .cfa_reg = 0, .cfa_offset = 0, .regs = @splat(.same), .lost = .empty };
     }
 };
 
@@ -1234,7 +1237,7 @@ fn runInstructions(bytes: []const u8, span: Span, cie: Cie, row: *Row, location:
         switch (@as(CfaPrimary, @fromBackingInt(@intCast(op >> 6)))) {
             .advance_loc => advance = @as(u64, low) * cie.code_align,
             .offset => setRule(row, low, .{ .at_cfa = @intCast(@as(i64, @intCast(try reader.uleb())) * cie.data_align) }),
-            .restore => setRule(row, low, if (initial) |i| (if (low < 33) i.regs[low] else .same) else .same),
+            .restore => restoreRule(row, low, initial),
             .extended => switch (@as(CfaOp, @fromBackingInt(@intCast(op)))) {
                 .nop => {},
                 .set_loc => return error.UnsupportedEhFrame,
@@ -1249,11 +1252,12 @@ fn runInstructions(bytes: []const u8, span: Span, cie: Cie, row: *Row, location:
                     const reg = try reader.uleb();
                     setRule(row, reg, .{ .at_cfa = @intCast(try reader.sleb() * cie.data_align) });
                 },
-                .restore_extended => {
+                .restore_extended => restoreRule(row, try reader.uleb(), initial),
+                .undefined => {
                     const reg = try reader.uleb();
-                    setRule(row, reg, if (initial) |i| (if (reg < 33) i.regs[reg] else .same) else .same);
+                    if (reg < row.regs.len) row.lost.set(@intCast(reg));
                 },
-                .undefined, .same_value => setRule(row, try reader.uleb(), .same),
+                .same_value => setRule(row, try reader.uleb(), .same),
                 .register => {
                     const reg = try reader.uleb();
                     setRule(row, reg, .{ .reg = @intCast(try reader.uleb()) });
@@ -1290,8 +1294,19 @@ fn runInstructions(bytes: []const u8, span: Span, cie: Cie, row: *Row, location:
     }
 }
 
+/// Give `reg` the rule the CIE's initial instructions gave it.
+fn restoreRule(row: *Row, reg: u64, initial: ?Row) void {
+    if (reg >= row.regs.len) return;
+    const from = initial orelse Row.init();
+    const index: usize = @intCast(reg);
+    row.regs[index] = from.regs[index];
+    row.lost.setValue(index, from.lost.isSet(index));
+}
+
 fn setRule(row: *Row, reg: u64, rule: Rule) void {
-    if (reg < row.regs.len) row.regs[@intCast(reg)] = rule;
+    if (reg >= row.regs.len) return;
+    row.regs[@intCast(reg)] = rule;
+    row.lost.unset(@intCast(reg));
 }
 
 // Tests
@@ -1358,6 +1373,28 @@ test "x86_64 frame rows follow the marks at every instruction" {
     const after = try rowAt(encoder.out.items, fde, 50);
     try testing.expectEqual(@as(u64, 6), after.cfa_reg);
     try testing.expectEqual(Rule{ .at_cfa = -24 }, after.regs[3]);
+}
+
+test "a row says when the return address is lost" {
+    // A CIE whose initial rule saves the return address, and an FDE that
+    // makes it undefined at once, restores the rule 4 bytes in, and makes it
+    // undefined again 8 bytes in.
+    const section = [_]u8{
+        20, 0, 0, 0, 0,  0, 0, 0, 1, 'z', 'R', 0, 1,  0x78, 16, 1, 0x1b, 0x0c, 7,  8,    0x90, 1,    0,    0, //
+        24, 0, 0, 0, 28, 0, 0, 0, 0, 0,   0,   0, 16, 0,    0,  0, 0,    0x07, 16, 0x44, 0xd0, 0x44, 0x07, 16,
+        0,  0, 0, 0,
+    };
+    var it: Iterator = .{ .bytes = &section };
+    _ = (try it.next()).?; // CIE
+    const fde = (try it.next()).?.kind.fde;
+    const undefined_at_entry = try rowAt(&section, fde, 0);
+    try testing.expect(undefined_at_entry.lost.isSet(16));
+    const restored = try rowAt(&section, fde, 4);
+    try testing.expect(!restored.lost.isSet(16));
+    try testing.expectEqual(Rule{ .at_cfa = -8 }, restored.regs[16]);
+    const undefined_again = try rowAt(&section, fde, 8);
+    try testing.expect(undefined_again.lost.isSet(16));
+    try testing.expect(!undefined_again.lost.isSet(6));
 }
 
 test "a function nested in another's range splits it into fragments" {
