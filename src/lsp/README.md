@@ -60,7 +60,10 @@ reader accept a hint inserts the annotation instead of leaving them to retype it
 here more than elsewhere: a hint reads like an inline annotation, which is how several
 languages spell one, and Roc has no `name : Type = value` form - inside a block that spelling
 is already taken by record fields, so retyping what a hint shows changes what the braces mean.
-The edit writes the two-line form, and carries the type in full even where the label is cut.
+The edit writes the two-line form, and is not cut where the label is. It writes an annotation
+rather than the label's text, following the rules in "Written annotations" below, so it can
+name a type differently than the label shows it and leave parts of the type as `_`. A hint
+whose type could only be written as a bare `_` carries no edit.
 
 A hint on a lambda parameter carries no edit. The type is still worth seeing, but a parameter
 takes no annotation, and one written above it would land in the parameter list. The same
@@ -72,9 +75,9 @@ in place rather than blanking every hint on each keystroke.
 ### Code actions
 
 Two actions are offered, both written from the checked types rather than from the text on
-screen. Neither is offered unless it can be written in full: a document that does not build
-has no types to read, and handing the author source that does not compile is worse than
-offering nothing.
+screen. Neither is offered unless what it writes compiles: a document that does not build has
+no types to read, and handing the author source that does not compile is worse than offering
+nothing.
 
 **Annotate a binding with its inferred type** writes the type on its own line above the
 binding, carrying the indentation of the line it opens. Roc has no inline `foo : U64 = 100`
@@ -107,16 +110,33 @@ Both actions write their line breaks the way the open document writes its own, s
 to a CRLF file does not leave a lone LF behind. The compiler rewrites CRLF as it loads a file,
 so this is read from the document the client holds rather than from the module's source.
 
-The inserted annotation is the checker's own rendering of the type, which is worth a read
-before it is kept: an inferred type can be wider than the one the author would write.
+The inserted annotation comes from the checked type, which is worth a read before it is kept:
+an inferred type can be wider than the one the author would write.
+
+### Written annotations
+
+Inserting an annotation must leave the program compiling and meaning what it meant, which the
+text of an inferred type alone does not promise. Accepting a hint's edit and annotating a
+binding both write an annotation by these rules:
+
+- A type goes by a name that means it where the annotation goes: an import's alias, an exposed
+  name, or the path of a nested declaration. A type nothing in scope names is written `_`.
+  `type_names.zig` answers this from the document's own declarations and imports.
+- A part whose type is not settled by the binding alone is written `_`, which leaves it to
+  inference. That covers a record or tag union that can still become a nominal type where the
+  binding is used, such as the `Ok` a function returns, and a function whose effect is
+  unresolved.
+- A type variable is named only where the annotation introduces it, on a definition outside
+  any block, or where an enclosing annotation already did. In the second case the variable's
+  `where` clause stays on that enclosing annotation.
+
+An annotation that would be nothing but `_` says nothing, so none is offered.
 
 ### References
 
 `textDocument/references` reports every place a symbol is written in the requested document.
 Occurrences come from the CIR, so a reference resolves to the binding it actually names rather
-than to matching text, and a same-named binding in another scope is not reported. Unlike rename
-it only reports, so it is not limited to plain bindings—a destructured field can have its uses
-listed even though renaming one is refused.
+than to matching text, and a same-named binding in another scope is not reported.
 
 `includeDeclaration` controls whether the binding site and the name on its type annotation are
 included; both count as the declaration. A client that omits the field gets everything.
@@ -140,6 +160,16 @@ is respected. Type errors do not stop it: checking replaces rejected code with r
 and every query here reads through those replacements to the code as written, so occurrences
 inside rejected code are renamed, listed, and highlighted like any other.
 
+`source_symbols.zig` decides what counts as an occurrence, for rename, references and
+highlights alike:
+- A shorthand record field names both a field and a variable, in an expression and in a
+  pattern. The field keeps its name: renaming `age` to `years` turns `{ age }` into
+  `{ age: years }`.
+- The alternatives of a `match` branch bind one variable between them, so `y` in
+  `(0, y) | (y, 0) => y` is one binding written three times.
+- The names a module's header exposes or provides are uses of its definitions.
+- The default value of a record field is an expression like any other.
+
 Associated functions keep their canonical qualified identity, but rename uses their
 written member name. A lazy, LSP-owned source index joins the parser's exact name tokens
 to checked bindings, so renaming `Validate.run` edits only `run` and includes both its
@@ -156,8 +186,8 @@ renaming that associated name.
 It refuses rather than producing a partial rewrite, because editing every occurrence but one
 silently breaks the program. It refuses when:
 - the document could not be built, so there is no CIR to read occurrences from
-- the position names something other than a plain local binding—a type, a tag, a record
-  field, or a destructuring pattern
+- the position names something other than a local binding—a type, a tag, or a record field
+- the platform requires the name, as it does an app's `main!`
 - the new name is not a single Roc identifier
 - the new name would change what the name *means*: case separates types from values, and the
   `!`, `_` and `$` markers carry meaning, so `foo` cannot be renamed to `foo!`
