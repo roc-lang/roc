@@ -13803,10 +13803,10 @@ test "check type - independent value dispatch sites each receive an ambiguity ju
     var creation_candidates: usize = 0;
     for (test_env.checker.ambiguity_candidates.items) |candidate| {
         if (candidate.source == .creation) {
-            try testing.expect(candidate.judged);
             creation_candidates += 1;
         }
     }
+    try testing.expectEqual(@as(usize, 0), test_env.checker.unjudged_ambiguity_candidates.items.len);
     try testing.expectEqual(@as(usize, 2), creation_candidates);
 }
 

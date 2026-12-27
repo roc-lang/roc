@@ -677,6 +677,22 @@ fn rereadOffset(shape: Shape) usize {
     };
 }
 
+// The strings and the number default together, and each class that joins the
+// default's type gives up its number, which a class made later takes. A failure
+// still finds the default that chose its own class.
+test "issue 14123: each failure on a defaulted type finds its default" {
+    const source =
+        \\literal_signature = 35.plus("s")
+        \\
+        \\shared_literals = if True 1 else "s"
+        \\
+        \\string_method = "s".foo()
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+    try std.testing.expectEqual(@as(usize, 3), try test_env.typeProblemCount());
+}
+
 // What a boundary has to look at is what its definition added or changed,
 // however much of the module is still open, so each further match or function
 // adds the same work.

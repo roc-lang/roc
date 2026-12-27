@@ -61,4 +61,24 @@ LocalMethodsImportedLib :: [].{
 		encoder = encoder_of({ inner: Inner.In(x) })
 		|state| encoder({ inner: Inner.In(x) }, state)
 	}
+
+	# The encoder is a name for a function outside, which uses another method of
+	# the type.
+	through_name : a -> (Str -> Try(Str, []))
+		where [a.status : a -> Str]
+	through_name = |x| {
+		Inner := [In(a)].{
+			text : Inner -> Str
+			text = |In(v)| v.status()
+
+			encoder_for : Format -> (Inner, Str -> Try(Str, []))
+			encoder_for = LocalMethodsImportedLib.encode_text
+		}
+		encoder = encoder_of({ inner: Inner.In(x) })
+		|state| encoder({ inner: Inner.In(x) }, state)
+	}
+
+	encode_text : f -> (v, Str -> Try(Str, []))
+		where [f.tag : f -> Str, v.text : v -> Str]
+	encode_text = |format| |v, state| Ok(Str.concat(Str.concat(state, format.tag()), v.text()))
 }

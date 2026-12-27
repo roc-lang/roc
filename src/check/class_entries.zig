@@ -96,8 +96,11 @@ inline fn work(self: *ClassEntries) void {
     if (builtin.is_test) self.test_work += 1;
 }
 
-/// Record that item `item` of `list` names `var_`, and return the entry.
+/// Record that item `item` of `list` names `var_`, and return the entry. A class
+/// may have the number of one that joined another, so what is recorded about
+/// the earlier class is taken before the entry is placed.
 pub fn add(self: *ClassEntries, gpa: Allocator, store: *Store, list: List, item: u32, var_: Var) Allocator.Error!u32 {
+    try self.takeEvents(gpa, store);
     const entry: u32 = @intCast(self.entries.items.len);
     const latest = try self.by_var.getOrPut(gpa, var_);
     const next_of_var: OptionalU32 = if (latest.found_existing) .some(latest.value_ptr.*) else .none;

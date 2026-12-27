@@ -56020,10 +56020,11 @@ fn activateLeftScopeCodecConstraints(self: *Self, scheme_idx: usize, env: *Env) 
 
 /// The roots (`ClosedBinding.root`) of the local bindings that a dispatch can
 /// reach as a method of a type declared in a function body: each such method,
-/// and every local function its code reads. A dispatch reaches one through the
-/// type rather than by name, also from another module, whose copy of the
-/// scheme says nothing of the scopes around the declaration. So the scheme
-/// holds every variable and requirement it mentions.
+/// whether a function or a name for one, and every local function its code
+/// reads. A dispatch reaches one through the type rather than by name, also
+/// from another module, whose copy of the scheme says nothing of the scopes
+/// around the declaration. So the scheme holds every variable and requirement
+/// it mentions.
 fn localMethodBindings(self: *Self) Allocator.Error!collections.DenseMapUnmanaged(Var, void) {
     var bindings: collections.DenseMapUnmanaged(Var, void) = .empty;
     errdefer bindings.deinit(self.gpa);
@@ -56034,10 +56035,14 @@ fn localMethodBindings(self: *Self) Allocator.Error!collections.DenseMapUnmanage
     try self.collectLocalMethods(&methods);
     var reached: LocalFunctionCaptures = .{ .checker = self, .methods = &methods };
     defer reached.deinit();
-    for (methods.keys(), methods.values()) |pattern, method| {
-        try bindings.put(self.gpa, ModuleEnv.varFrom(pattern), {});
-        try bindings.put(self.gpa, ModuleEnv.varFrom(self.generalizedExpr(method.expr)), {});
-        try reached.collectOuterRefs(method.expr);
+    // A method can also be a name for a function declared elsewhere, whose
+    // annotation says what it requires.
+    for (self.cir.method_defs.entries.items()) |entry| {
+        if (self.cir.store.sourceNode(entry.value.type_node_idx).tag != .statement_decl) continue;
+        const decl = self.cir.store.statementFieldsIn(.source, @fromBackingInt(@intCast(@backingInt(entry.value.type_node_idx))), .s_decl);
+        try bindings.put(self.gpa, ModuleEnv.varFrom(decl.pattern), {});
+        try bindings.put(self.gpa, ModuleEnv.varFrom(self.generalizedExpr(decl.expr)), {});
+        try reached.collectOuterRefs(decl.expr);
     }
     for (reached.refs.keys()) |pattern| {
         try bindings.put(self.gpa, ModuleEnv.varFrom(pattern), {});

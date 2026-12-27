@@ -8258,12 +8258,13 @@ inside that of a definition it refers back to: no scope encloses it, and its
 scheme states what it requires of the variables the two share (Requirements Of
 A Recursive Group).
 
-Neither does a method of a type declared in a function body, nor a local
-function such a method's code reads. A dispatch reaches them through the type
-rather than by name, also from another module, which has a copy of the
-method's scheme and no scope around the declaration to read. So their schemes
-list every requirement they mention, those on the enclosing function's
-variables included (`Check.localMethodBindings`).
+Neither does a method of a type declared in a function body, whether it is a
+function or a name for one, nor a local function such a method's code reads. A
+dispatch reaches them through the type rather than by name, also from another
+module, which has a copy of the method's scheme and no scope around the
+declaration to read. So their schemes list every requirement they mention,
+those on the enclosing function's variables included
+(`Check.localMethodBindings`).
 
 A local function whose scheme mentions such a variable reads the enclosing
 scope's evidence, so it is never promoted to a procedure of its own, which has
