@@ -1246,6 +1246,10 @@ const Solver = struct {
     /// item of a list, the payload of a box. Owning it retains that
     /// component, never the lender's own allocation.
     component_borrow: std.bit_set.DynamicBitSetUnmanaged,
+    /// The borrowed bindings, parameters among them, whose unit or a part of
+    /// it a consumer could take, as `demandConsumedMergedBorrows` last found
+    /// them.
+    takeable: std.bit_set.DynamicBitSetUnmanaged,
     maybe_uninitialized_condition_mask: WriteFirstSlice(u64),
     /// Exact reverse dependencies from one callee parameter position to the
     /// caller argument locals whose ownership demand changes when that
@@ -1378,6 +1382,7 @@ pub fn solveWithOptions(
         .merged_defs = .empty,
         .checked_consumes = .empty,
         .component_borrow = .{},
+        .takeable = .{},
         .capture_records = .empty,
         .visibility_facts = .empty,
         .unique_facts = .empty,
@@ -1414,6 +1419,7 @@ pub fn solveWithOptions(
         solver.merged_defs.deinit(allocator);
         solver.checked_consumes.deinit(allocator);
         solver.component_borrow.deinit(allocator);
+        solver.takeable.deinit(allocator);
         solver.capture_records.deinit(allocator);
         solver.visibility_facts.deinit(allocator);
         solver.unique_facts.deinit(allocator);
@@ -1457,6 +1463,7 @@ pub fn solveWithOptions(
     solver.param_proc = try allocator.alloc(OptionalU32, arc_local_count);
     solver.join_param = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, arc_local_count);
     solver.component_borrow = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, arc_local_count);
+    solver.takeable = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, arc_local_count);
     solver.maybe_uninitialized_join_param = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, arc_local_count);
     solver.maybe_uninitialized_condition = try .init(allocator, arc_local_count);
     solver.maybe_uninitialized_condition_mask = try .init(allocator, arc_local_count);
@@ -1612,7 +1619,9 @@ pub fn solveWithOptions(
     }
     try demandDeadLenderBorrows(&solver, &binding_updates, &binding);
     try solveCheckedParams(&solver);
-    while (try demandMutationCrossingBorrows(&solver, &binding_updates, &binding)) {
+    while (try demandMutationCrossingBorrows(&solver, &binding_updates, &binding) or
+        try demandLentParts(&solver, &binding_updates, &binding))
+    {
         try demandDeadLenderBorrows(&solver, &binding_updates, &binding);
         // A demanded slice result makes its slice consume the list, which
         // can add checked parameters.
@@ -4728,6 +4737,8 @@ fn demandConsumedMergedBorrows(
         }
         asked.clearRetainingCapacity();
     }
+    solver.takeable.unsetAll();
+    solver.takeable.setUnion(passed);
 
     // Walk what a procedure returns: every value of an owned return, and
     // every value of a borrowed return whose result is consumed or lends to a
@@ -5693,18 +5704,39 @@ const BorrowPlaces = struct {
         self.through.deinit(allocator);
     }
 
+    fn orderUses(self: *BorrowPlaces, proc: u32) SolveError!void {
+        if (self.order != null and self.order_proc == proc) return;
+        if (self.order) |*order| order.deinit();
+        self.order = null;
+        self.order = try UseOrder.initFromStore(self.solver.allocator, self.solver.store, @as(LIR.LirProcSpecId, @fromBackingInt(proc)));
+        self.order_proc = proc;
+    }
+
+    /// Whether the borrow `target` in `proc`, or a borrow through it, is read
+    /// after one of `stmts`.
+    fn readAfterAny(self: *BorrowPlaces, proc: u32, target: u32, stmts: []const u32) SolveError!bool {
+        if (stmts.len == 0) return false;
+        const allocator = self.solver.allocator;
+        try self.orderUses(proc);
+        self.through.clearRetainingCapacity();
+        try self.through.append(allocator, target);
+        while (self.through.pop()) |member| {
+            const local: LIR.LocalId = @fromBackingInt(@intCast(self.solver.domain.localAt(member)));
+            for (stmts) |stmt| {
+                if (try self.order.?.usesAfter(stmt, local)) return true;
+            }
+            try self.through.appendSlice(allocator, self.borrowers.row(member));
+        }
+        return false;
+    }
+
     /// Whether the borrow `target` that `slice` makes of `lender`, or a
     /// borrow anchored through it, has a read (or its definition) after
     /// which no other member of the lender's place is read, so that the
     /// borrow would keep the lender live past its own last use.
     fn borrowOutlivesLender(self: *BorrowPlaces, slice: LenderBorrow, lender: u32, target: u32) SolveError!bool {
         const allocator = self.solver.allocator;
-        if (self.order == null or self.order_proc != slice.proc) {
-            if (self.order) |*order| order.deinit();
-            self.order = null;
-            self.order = try UseOrder.initFromStore(allocator, self.solver.store, @as(LIR.LirProcSpecId, @fromBackingInt(slice.proc)));
-            self.order_proc = slice.proc;
-        }
+        try self.orderUses(slice.proc);
         if (!try self.restReadAfter(lender, target, @backingInt(slice.stmt), false)) return true;
         self.through.clearRetainingCapacity();
         try self.through.append(allocator, target);
@@ -5950,6 +5982,174 @@ fn demandMutationCrossingBorrows(solver: *Solver, updates: *BindingUpdates, bind
         try updateBindings(solver, updates, binding, demanded.items);
     }
 }
+
+/// A call that returns a borrow lends its result out of the arguments its
+/// signature names, so the result keeps a whole argument live up to its last
+/// read, although the callee may lend only a part of it, such as one field of
+/// a record. The record's units of its other parts then have to stay as well,
+/// and whoever holds one of those values next finds it shared, so an update
+/// copies it. A result that lends a part is demanded, so it retains that part
+/// and leaves the rest of the container free, in two cases:
+///
+/// - the container is given away, in part or whole, before the result's last
+///   read (`GivenAway`);
+/// - the result outlives every other read of an owned container, which its
+///   last use would otherwise release.
+///
+/// Returns whether any result was demanded.
+fn demandLentParts(solver: *Solver, updates: *BindingUpdates, binding: *BindingResult) SolveError!bool {
+    const allocator = solver.allocator;
+    var lent: std.ArrayList(LentPart) = .empty;
+    defer lent.deinit(allocator);
+    var containers = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, solver.demand.len);
+    defer containers.deinit(allocator);
+    for (solver.direct_calls.items) |call| {
+        const part = try LentPart.of(solver, binding, &call) orelse continue;
+        containers.set(part.container);
+        try lent.append(allocator, part);
+    }
+    if (lent.items.len == 0) return false;
+    // One procedure's results together, so that its uses are ordered once.
+    std.mem.sort(LentPart, lent.items, {}, LentPart.lessThan);
+
+    var given = try GivenAway.collect(solver, &containers);
+    defer given.deinit(allocator);
+    var places = try BorrowPlaces.init(solver, binding);
+    defer places.deinit(allocator);
+    var demanded: std.ArrayList(u32) = .empty;
+    defer demanded.deinit(allocator);
+    for (lent.items) |part| {
+        const result = solver.domain.indexOf(part.borrow.flow.target).?;
+        if (solver.demand[result]) continue;
+        const outlives = !binding.borrowed.isSet(part.container) and
+            try places.borrowOutlivesLender(part.borrow, part.container, result);
+        if (!outlives and !try places.readAfterAny(part.borrow.proc, result, given.stmtsOf(part.container))) continue;
+        solver.demand[result] = true;
+        try demanded.append(allocator, result);
+    }
+    if (demanded.items.len == 0) return false;
+    try updateBindings(solver, updates, binding, demanded.items);
+    return true;
+}
+
+/// A borrowed call result that lends a part of `container`, the binding whose
+/// unit keeps it live.
+const LentPart = struct {
+    container: u32,
+    borrow: LenderBorrow,
+
+    fn lessThan(_: void, a: LentPart, b: LentPart) bool {
+        return a.borrow.proc < b.borrow.proc;
+    }
+
+    /// Null when the result is owned or lends everything its container
+    /// holds, or when the container never gives a unit away.
+    fn of(solver: *const Solver, binding: *const BindingResult, call: *const DirectCallFact) Allocator.Error!?LentPart {
+        const result = solver.domain.indexOf(call.target) orelse return null;
+        if (solver.demand[result] or !binding.borrowed.isSet(result) or solver.join_param.isSet(result)) return null;
+        const source = switch (solver.defs[result]) {
+            .borrow_capable => |source| source,
+            .none, .multi, .fresh, .immortal, .borrow_many => return null,
+        };
+        // A callee that returns its parameter under another name lends all of
+        // it, and retaining the result would share every part.
+        for (solver.proc_returns.of(@backingInt(call.callee))) |value_local| {
+            var root = solver.domain.indexOfRaw(value_local) orelse continue;
+            while (solver.alias_source[root].get()) |aliased| root = aliased;
+            if (solver.param_proc[root] != .none) return null;
+        }
+        const container = binding.leader[result];
+        const container_local: LIR.LocalId = @fromBackingInt(@intCast(solver.domain.localAt(container)));
+        if (arc_read_slots.trackedSlotCount(solver.store, solver.layouts, container_local) != null) {
+            if (@popCount(try arc_read_slots.refcountedSlots(solver.allocator, solver.store, solver.layouts, container_local)) < 2) return null;
+        }
+        if (binding.borrowed.isSet(container)) {
+            // A borrowed parameter gives something away where an owned variant
+            // of its procedure takes it.
+            if (!paramIsBorrowed(solver, container) or !solver.takeable.isSet(container)) return null;
+            const sig = solver.sigs[call.caller];
+            if (sig.ret_mode == .borrowed and (sig.ret_lenders & arc_sig.paramBit(solver.param_position.get(container)).?) != 0) return null;
+        }
+        return .{ .container = container, .borrow = .{
+            .flow = .{ .target = call.target, .source = @fromBackingInt(@intCast(solver.domain.localAt(source))) },
+            .stmt = call.stmt,
+            .proc = call.caller,
+        } };
+    }
+};
+
+/// The statements that give each container's units away, in part or whole: the
+/// definition of a demanded binding read out of it or holding it, and a call
+/// passing it where the callee owns or could take something from it.
+const GivenAway = struct {
+    stmts: []u32,
+    by_container: EdgeRows,
+
+    fn collect(solver: *const Solver, containers: *const std.bit_set.DynamicBitSetUnmanaged) Allocator.Error!GivenAway {
+        const allocator = solver.allocator;
+        var stmts: std.ArrayList(u32) = .empty;
+        defer stmts.deinit(allocator);
+        var keys: std.ArrayList(u32) = .empty;
+        defer keys.deinit(allocator);
+        for (solver.demand, solver.defs, solver.def_stmt, 0..) |demanded, def, def_stmt, index| {
+            if (!demanded or solver.component_borrow.isSet(index) or isCallResult(solver, @intCast(index))) continue;
+            const source = switch (def) {
+                .borrow_capable => |source| source,
+                .none, .multi, .fresh, .immortal, .borrow_many => continue,
+            };
+            const container = containerOf(solver, containers, source) orelse continue;
+            try stmts.append(allocator, def_stmt.get() orelse continue);
+            try keys.append(allocator, container);
+        }
+        for (solver.direct_calls.items) |call| {
+            const params = solver.store.getLocalSpan(solver.store.getProcSpecImmediate(call.callee).args);
+            const args = solver.store.getLocalSpan(call.args);
+            for (0..@min(GuardedList.borrowLen(args), arc_sig.tracked_param_count)) |position| {
+                const arg = solver.domain.indexOf(GuardedList.at(args, position)) orelse continue;
+                const container = containerOf(solver, containers, arg) orelse continue;
+                if (solver.sigs[@backingInt(call.callee)].paramMode(position) == .borrowed) {
+                    const param = solver.domain.indexOf(GuardedList.at(params, position)) orelse continue;
+                    if (!solver.takeable.isSet(param)) continue;
+                }
+                try stmts.append(allocator, @backingInt(call.stmt));
+                try keys.append(allocator, container);
+            }
+        }
+        var by_container = try EdgeRows.build(allocator, solver.demand.len, keys.items);
+        errdefer by_container.deinit(allocator);
+        const grouped = try allocator.alloc(u32, stmts.items.len);
+        for (by_container.items, grouped) |site, *stmt| stmt.* = stmts.items[site];
+        return .{ .stmts = grouped, .by_container = by_container };
+    }
+
+    fn deinit(self: *GivenAway, allocator: Allocator) void {
+        allocator.free(self.stmts);
+        self.by_container.deinit(allocator);
+    }
+
+    fn stmtsOf(self: *const GivenAway, container: u32) []const u32 {
+        return self.stmts[self.by_container.offsets[container]..self.by_container.offsets[container + 1]];
+    }
+
+    /// The one of `containers` that `local` is, or that it borrows without
+    /// another binding owning the value on the way.
+    fn containerOf(solver: *const Solver, containers: *const std.bit_set.DynamicBitSetUnmanaged, local: u32) ?u32 {
+        var cursor = local;
+        while (!containers.isSet(cursor)) {
+            if (solver.demand[cursor] or solver.join_param.isSet(cursor) or solver.component_borrow.isSet(cursor) or isCallResult(solver, cursor)) return null;
+            cursor = switch (solver.defs[cursor]) {
+                .borrow_capable => |source| source,
+                .none, .multi, .fresh, .immortal, .borrow_many => return null,
+            };
+        }
+        return cursor;
+    }
+
+    fn isCallResult(solver: *const Solver, index: u32) bool {
+        const stmt = solver.def_stmt[index].get() orelse return false;
+        return solver.store.getCFStmtImmediate(@fromBackingInt(stmt)).* == .assign_call;
+    }
+};
 
 /// Whether one of `members` is read after the statement `from`.
 fn anyReadAfter(solver: *const Solver, order: *UseOrder, members: []const u32, from: u32) SolveError!bool {

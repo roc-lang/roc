@@ -3361,6 +3361,39 @@ const Inserter = struct {
         return arc_dismantle.ProductFields.of(self.store, self.layouts, op.source).?.at(op.index).boxable;
     }
 
+    /// Fields that `step` would raise with its retained target and release
+    /// at once, because nothing reads them.
+    const UnraisedFields = struct {
+        /// Their release among the step's `post_release` decisions.
+        release: usize,
+        /// The container's pieces that something reads.
+        kept: u64,
+    };
+
+    fn unraisedTargetFields(self: *const Inserter, step: *const ArcPlanStep, stmt: LIR.CFStmt, post_release: []const ReleaseDecision) ?UnraisedFields {
+        if (!step.retain_assign_ref_target or post_release.len == 0) return null;
+        const target = switch (stmt) {
+            .assign_ref => |assign| assign.target,
+            .dyn => |dyn_stmt| dyn_stmt.target orelse return null,
+            else => return null,
+        };
+        for (post_release, 0..) |release, index| {
+            if (release != .residual or release.residual.value != target or release.residual.extent != .fields) continue;
+            const container = self.dismantleFor(target) orelse arcInvariant("ARC field death had no committed container");
+            if (container.payload_view != null) return null;
+            return .{ .release = index, .kept = container.everyPiece() & ~release.residual.field_mask };
+        }
+        return null;
+    }
+
+    /// Raises the units a binding holds of the value it reads out of a place
+    /// that keeps its own: every one, or those of the fields something reads.
+    fn retainBoundTarget(self: *Inserter, target: LIR.LocalId, unraised: ?UnraisedFields, at: LIR.CFStmtId, next: LIR.CFStmtId) ResourceError!LIR.CFStmtId {
+        const cause: RcCause = .{ .stmt = at, .reason = .alias_bind };
+        const fields = unraised orelse return try self.retainLocalIfRc(target, cause, next);
+        return try self.retainSlots(target, self.chosenSlots(target, .{ .committed_pieces = true }, fields.kept, at), cause, next);
+    }
+
     fn materializeArcPlanStep(self: *Inserter, step: *const ArcPlanStep, tail: LIR.CFStmtId) ResourceError!LIR.CFStmtId {
         const stmt = self.store.getCFStmt(step.stmt);
         const saved_rewrite_stmt = self.current_rewrite_stmt;
@@ -3371,15 +3404,17 @@ const Inserter = struct {
 
         var next = tail;
         const post_release = step.post_release.of(ReleaseDecision, &self.arc_plans.releases);
+        const unraised = self.unraisedTargetFields(step, stmt, post_release);
         var release_index = post_release.len;
         while (release_index > 0) {
             release_index -= 1;
+            if (unraised) |fields| if (fields.release == release_index) continue;
             next = try self.materializeReleaseDecision(post_release[release_index], .{ .stmt = at, .reason = .dead_after_stmt }, next);
         }
 
         var cloned: LIR.CFStmtId = switch (stmt) {
             .assign_ref => |assign| blk: {
-                if (step.retain_assign_ref_target) next = try self.retainLocalIfRc(assign.target, .{ .stmt = at, .reason = .alias_bind }, next);
+                if (step.retain_assign_ref_target) next = try self.retainBoundTarget(assign.target, unraised, at, next);
                 break :blk try self.store.addCFStmt(.{ .assign_ref = .{
                     .target = assign.target,
                     .op = assign.op,
@@ -3586,7 +3621,7 @@ const Inserter = struct {
                     .none, .borrow_operands, .call_erased => {},
                     .count_component => arcInvariant("a field was counted before ARC"),
                     .borrow_component, .alias => if (step.retain_assign_ref_target) {
-                        next = try self.retainLocalIfRc(dyn_stmt.target.?, .{ .stmt = at, .reason = .alias_bind }, next);
+                        next = try self.retainBoundTarget(dyn_stmt.target.?, unraised, at, next);
                     },
                     .construct => {
                         const operands = try self.dynOperands(op);

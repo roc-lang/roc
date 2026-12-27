@@ -4507,9 +4507,19 @@ const ProjectionEdge = struct {
     target: LIR.LocalId,
     stmt: LIR.CFStmtId,
     is_projection: bool,
+    /// The read is a record read out of a record (`isRecordField`).
+    record_field: bool,
     /// The read's target is one of `BoxedPayloads`.
     in_box: bool,
 };
+
+/// Whether `assign` reads a record out of a record field. Such a read can be
+/// a view of the record's slots.
+fn isRecordField(store: *const LirStore, layouts: *const layout_mod.Store, assign: anytype) bool {
+    return assign.op.kind == .field and
+        layouts.getLayout(store.getLocal(assign.op.source).layout_idx).tag == .struct_ and
+        layouts.getLayout(store.getLocal(assign.target).layout_idx).tag == .struct_;
+}
 
 fn projectionEdgeOf(
     store: *const LirStore,
@@ -4540,7 +4550,88 @@ fn projectionEdgeOf(
         },
         .discriminant, .list_reinterpret, .nominal => return null,
     };
-    return .{ .source = source, .target = assign.target, .stmt = stmt_id, .is_projection = is_projection, .in_box = readsPayloadInBox(store, solution, stmt_id) };
+    return .{ .source = source, .target = assign.target, .stmt = stmt_id, .is_projection = is_projection, .record_field = isRecordField(store, layouts, assign), .in_box = readsPayloadInBox(store, solution, stmt_id) };
+}
+
+/// The root whose whole unit each projection edge's target can carry, or none.
+fn solveProjectedRoots(
+    solution: *const arc_solve.Solution,
+    is_param: []const bool,
+    boxed_payloads: *const BoxedPayloads,
+    projection_edges: []const ProjectionEdge,
+    root_ambiguous: *std.DynamicBitSetUnmanaged,
+    projected_root: []OptionalU32,
+) void {
+    var projection_changed = true;
+    while (projection_changed) {
+        projection_changed = false;
+        for (projection_edges) |edge| {
+            // A boxed payload is a root: what is read out of it moves the
+            // unit it holds, not the unit of the union around it.
+            if (edge.in_box) continue;
+            const source_index = @backingInt(edge.source);
+            const target_index = @backingInt(edge.target);
+            if (root_ambiguous.isSet(target_index)) continue;
+            const source_unit = solution.unitLocalOf(edge.source);
+            const source_owned = !solution.isBorrowed(source_unit);
+            if (!source_owned and root_ambiguous.isSet(source_index)) {
+                root_ambiguous.set(target_index);
+                projected_root[target_index] = .none;
+                projection_changed = true;
+                continue;
+            }
+            const source_root: OptionalU32 = if (source_owned)
+                (if (edge.is_projection) .some(@backingInt(source_unit)) else .none)
+            else if (projected_root[source_index] != .none)
+                projected_root[source_index]
+            else if (edge.is_projection and (is_param[@backingInt(source_unit)] or solution.isJoinParam(source_unit) or boxed_payloads.contains(@backingInt(source_unit))))
+                .some(@backingInt(source_unit))
+            else
+                .none;
+            if (source_root == .none) continue;
+            if (projected_root[target_index] == .none) {
+                projected_root[target_index] = source_root;
+                projection_changed = true;
+            } else if (projected_root[target_index] != source_root) {
+                root_ambiguous.set(target_index);
+                projected_root[target_index] = .none;
+                projection_changed = true;
+            }
+        }
+    }
+}
+
+/// Removes the borrowed record reads that carry no root's unit as one value,
+/// and reports whether there were any. Such a read is a view of the slots it
+/// covers, even where those are every slot of the record it reads: each of its
+/// fields then leaves or stays in the root on its own. Where some record read
+/// of the same root binds a unit of its own, that binding receives the root's
+/// unit whole and the root's other reads can stand for it, so they all stay
+/// projections.
+fn dropRecordViews(
+    gpa: Allocator,
+    solution: *const arc_solve.Solution,
+    projected_root: []const OptionalU32,
+    projection_edges: *std.ArrayList(ProjectionEdge),
+) Allocator.Error!bool {
+    var bound_whole = std.AutoHashMapUnmanaged(u32, void).empty;
+    defer bound_whole.deinit(gpa);
+    for (projection_edges.items) |edge| {
+        if (!edge.record_field or solution.isBorrowed(edge.target)) continue;
+        const root = projected_root[@backingInt(edge.target)].get() orelse continue;
+        try bound_whole.put(gpa, root, {});
+    }
+    var kept: usize = 0;
+    for (projection_edges.items) |edge| {
+        const is_view = edge.record_field and solution.isBorrowed(edge.target) and
+            if (projected_root[@backingInt(edge.target)].get()) |root| !bound_whole.contains(root) else true;
+        if (is_view) continue;
+        projection_edges.items[kept] = edge;
+        kept += 1;
+    }
+    const dropped = kept != projection_edges.items.len;
+    projection_edges.shrinkRetainingCapacity(kept);
+    return dropped;
 }
 
 const PlaceEdgeKind = union(enum) {
@@ -5047,6 +5138,8 @@ fn materializedPlaceLink(
         return placeLinkOf(store, layouts, solution, read.stmt, .{ .target = assign.target, .op = LIR.RefOp.local(alias.representative) });
     }
     const target_index = @backingInt(assign.target);
+    // A view denotes slots of its root, never the root's unit.
+    if (analysis.projected_root[target_index] == .none and solution.isBorrowed(assign.target) and isRecordField(store, layouts, assign)) return null;
     const representative = projected_container[target_index].get() orelse return read.link;
     if (representative == target_index or projected_stmt[target_index].get() != read.stmt) return read.link;
     const representative_local: LIR.LocalId = @fromBackingInt(representative);
@@ -5204,42 +5297,11 @@ fn computeInto(
     for (projection_edges.items) |edge| {
         if (edge.in_box) try boxed_payloads.put(gpa, @backingInt(edge.target), @backingInt(edge.source));
     }
-    var projection_changed = true;
-    while (projection_changed) {
-        projection_changed = false;
-        for (projection_edges.items) |edge| {
-            // A boxed payload is a root: what is read out of it moves the
-            // unit it holds, not the unit of the union around it.
-            if (edge.in_box) continue;
-            const source_index = @backingInt(edge.source);
-            const target_index = @backingInt(edge.target);
-            if (root_ambiguous.isSet(target_index)) continue;
-            const source_unit = solution.unitLocalOf(edge.source);
-            const source_owned = !solution.isBorrowed(source_unit);
-            if (!source_owned and root_ambiguous.isSet(source_index)) {
-                root_ambiguous.set(target_index);
-                projected_root[target_index] = .none;
-                projection_changed = true;
-                continue;
-            }
-            const source_root: OptionalU32 = if (source_owned)
-                (if (edge.is_projection) .some(@backingInt(source_unit)) else .none)
-            else if (projected_root[source_index] != .none)
-                projected_root[source_index]
-            else if (edge.is_projection and (is_param[@backingInt(source_unit)] or solution.isJoinParam(source_unit) or boxed_payloads.contains(@backingInt(source_unit))))
-                .some(@backingInt(source_unit))
-            else
-                .none;
-            if (source_root == .none) continue;
-            if (projected_root[target_index] == .none) {
-                projected_root[target_index] = source_root;
-                projection_changed = true;
-            } else if (projected_root[target_index] != source_root) {
-                root_ambiguous.set(target_index);
-                projected_root[target_index] = .none;
-                projection_changed = true;
-            }
-        }
+    solveProjectedRoots(solution, is_param, &boxed_payloads, projection_edges.items, &root_ambiguous, projected_root);
+    if (try dropRecordViews(gpa, solution, projected_root, &projection_edges)) {
+        root_ambiguous.unsetAll();
+        @memset(projected_root, .none);
+        solveProjectedRoots(solution, is_param, &boxed_payloads, projection_edges.items, &root_ambiguous, projected_root);
     }
     // Only ownership-complete projections have a source, and readers probe
     // single locals.
@@ -6187,8 +6249,14 @@ fn computeInto(
                 // read solved borrowed holds no unit and takes, if at all, at
                 // its consuming operands.
                 view_demand.clearRetainingCapacity();
+                const held_union: ?u32 = if (entry.held_union_payload)
+                    analysis.view_root.items[candidate_index].get() orelse dismantleInvariant("ARC dismantle queued a payload with no union view")
+                else
+                    null;
                 const container_owned_only = if (entry.view)
                     !result.take_bindings[candidate_index]
+                else if (held_union) |view|
+                    !result.take_bindings[view]
                 else
                     union_root == null and solution.isBorrowed(local) and solution.isBorrowed(if (analysis.projected_root[@backingInt(local)].get()) |root|
                         @as(LIR.LocalId, @fromBackingInt(root))
@@ -6224,7 +6292,7 @@ fn computeInto(
                     // is held so that view's reads can take its fields. A
                     // container whose takes are owned-only gives the view no
                     // unit in every emission, so it stays a borrowed view.
-                    if (!no_hold[@backingInt(read.target)] and !demanded and read.view and solution.isBorrowed(read.target) and !container_owned_only) {
+                    if (!no_hold[@backingInt(read.target)] and !demanded and read.view and solution.isBorrowed(read.target)) {
                         demanded = analysis.heldUnionPayload(@backingInt(read.target)) != null;
                     }
                     try view_demand.append(gpa, demanded);
@@ -6287,9 +6355,14 @@ fn computeInto(
                 // read, which needs those scalar reads observed too. Views,
                 // tag-union payload views, and projected containers keep
                 // their ordinary releases.
+                const holding_root: LIR.LocalId = if (materialized_as_alias)
+                    local
+                else if (analysis.projected_root[@backingInt(local)].get()) |root|
+                    @fromBackingInt(root)
+                else
+                    local;
                 const death_eligible = union_root == null and !entry.view and
-                    (materialized_as_alias or analysis.projected_root[@backingInt(local)] == .none) and
-                    !solution.isBorrowed(local) and pieces.items.len < 64;
+                    (!solution.isBorrowed(local) or !solution.isBorrowed(holding_root)) and pieces.items.len < 64;
                 const shell_bit: u64 = if ((whole_move_sites.items.len != 0 or death_eligible) and pieces.items.len < 64) @as(u64, 1) << 63 else 0;
                 var ret_must: u64 = ~@as(u64, 0);
                 var saw_ret = false;
@@ -6876,11 +6949,21 @@ fn computeInto(
                 const projection_root = if (materialized_as_alias) null else analysis.projected_root[@backingInt(local)].get();
                 const projected = projection_root != null and union_root == null;
                 if (projected and no_hold[@backingInt(local)]) continue;
-                const activation_root: LIR.LocalId = if (projected) @fromBackingInt(projection_root.?) else local;
+                const activation_root: LIR.LocalId = if (projected)
+                    @fromBackingInt(projection_root.?)
+                else if (held_union) |view|
+                    @fromBackingInt(view)
+                else
+                    local;
+                // The local whose binding tells an emission whether these
+                // takes apply: a held union's payload view binds no unit.
+                const take_root: LIR.LocalId = if (held_union) |view| @fromBackingInt(view) else local;
                 // A view holds its slots exactly in the emissions its own take
                 // applies to.
                 const owned_only = if (entry.view)
                     !result.take_bindings[candidate_index]
+                else if (held_union) |view|
+                    !result.take_bindings[view]
                 else
                     solution.isBorrowed(local) and solution.isBorrowed(activation_root) and union_root == null;
                 // A container nothing takes from dismantles for its whole
@@ -6945,7 +7028,7 @@ fn computeInto(
                     // owned or it defines a held view; its take spares the retain
                     // the target would pay.
                     if (!(read_kinds.get(read.stmt) orelse continue).consuming) continue;
-                    const take = Take{ .root = local, .field_mask = bit };
+                    const take = Take{ .root = take_root, .field_mask = bit };
                     if (owned_only) {
                         try result.owned_only_takes.put(read.stmt, take);
                         try undo.append(gpa, .{ .owned_only_take = read.stmt });
@@ -6973,7 +7056,7 @@ fn computeInto(
                     if ((taken_mask & site.bit) != site.bit) continue;
                     const kind = read_kinds.get(site.stmt) orelse continue;
                     if (!kind.consuming) continue;
-                    const take = Take{ .root = local, .field_mask = site.bit };
+                    const take = Take{ .root = take_root, .field_mask = site.bit };
                     const key = CallArg{ .stmt = site.stmt, .position = site.position };
                     if (owned_only) {
                         try result.owned_only_operand_takes.put(gpa, key, take);
@@ -6999,10 +7082,8 @@ fn computeInto(
                     if (!(read_kinds.get(read.stmt) orelse continue).consuming) continue;
                     if (!solution.isBorrowed(read.target)) continue;
                     try solve_queue.append(gpa, .{ .local = @backingInt(read.target), .view = true });
-                    if (!owned_only) {
-                        if (analysis.heldUnionPayload(@backingInt(read.target))) |payload| {
-                            try solve_queue.append(gpa, .{ .local = @backingInt(payload), .view = false, .held_union_payload = true });
-                        }
+                    if (analysis.heldUnionPayload(@backingInt(read.target))) |payload| {
+                        try solve_queue.append(gpa, .{ .local = @backingInt(payload), .view = false, .held_union_payload = true });
                     }
                 }
                 for (field_restitutions.items) |receipt| {
@@ -7028,7 +7109,7 @@ fn computeInto(
                 }
                 if (union_root) |view_root_entry| {
                     const root_local: LIR.LocalId = @fromBackingInt(analysis.view_root.items[@backingInt(local)].get().?);
-                    try result.containers.put(root_local, .{
+                    const container = Container{
                         .layout_idx = local_layout_idx,
                         .pieces = stored_pieces,
                         .full_mask = rc_mask,
@@ -7036,8 +7117,14 @@ fn computeInto(
                             .view = local,
                             .tag_discriminant = view_root_entry.tag_discriminant,
                         },
-                    });
-                    try undo.append(gpa, .{ .container = root_local });
+                    };
+                    if (owned_only) {
+                        try result.owned_only_containers.put(root_local, container);
+                        try undo.append(gpa, .{ .owned_only_container = root_local });
+                    } else {
+                        try result.containers.put(root_local, container);
+                        try undo.append(gpa, .{ .container = root_local });
+                    }
                 } else if (owned_only) {
                     try result.owned_only_containers.put(local, .{ .layout_idx = local_layout_idx, .pieces = stored_pieces, .full_mask = rc_mask });
                     try undo.append(gpa, .{ .owned_only_container = local });
