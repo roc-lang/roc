@@ -1676,7 +1676,7 @@ const LocalProcMethodIndex = struct {
     /// original registry order.
     by_anchor: []const AnchorEntry = &.{},
     /// Sorted, deduplicated binders of `.local_proc` entries whose
-    /// `target.module_idx` matches this module's `module_idx`.
+    /// `module` is this module.
     own_binders: []const BinderId = &.{},
 
     const empty: LocalProcMethodIndex = .{};
@@ -1698,16 +1698,16 @@ const LocalProcMethodIndex = struct {
     fn build(
         allocator: Allocator,
         method_registry: *const static_dispatch.MethodRegistry,
-        own_module_idx: u32,
+        own_module: names.CheckedModuleDigest,
     ) Allocator.Error!LocalProcMethodIndex {
         var anchor_count: usize = 0;
         var own_count: usize = 0;
         for (method_registry.entries.items()) |entry| {
             const target = entry.target orelse continue;
             switch (target.kind) {
-                .local_proc => {
+                .local_proc => |local| {
                     anchor_count += 1;
-                    if (target.module_idx == own_module_idx) own_count += 1;
+                    if (local.module.eql(own_module)) own_count += 1;
                 },
                 .procedure, .structural, .callable_binding => {},
             }
@@ -1732,7 +1732,7 @@ const LocalProcMethodIndex = struct {
                         .expr = local.expr,
                     };
                     ai += 1;
-                    if (target.module_idx == own_module_idx) {
+                    if (local.module.eql(own_module)) {
                         own_binders_buf[oi] = local.binder;
                         oi += 1;
                     }
@@ -2869,7 +2869,6 @@ fn hashSpecEvidenceShallow(hasher: *std.hash.Wyhash, entry: SpecEvidence) void {
         .target => |target| {
             hasher.update(&target.view.key.bytes);
             const identity = [_]u32{
-                target.target.module_idx,
                 @backingInt(target.target.def_idx),
                 if (target.local_proc_context) |context| @backingInt(context) else 0,
                 @intFromBool(target.local_proc_context != null),
@@ -3382,6 +3381,20 @@ const EvidenceChain = struct {
         }
         if (ref.index >= chain.vector.len) return null;
         return chain.vector[ref.index];
+    }
+
+    /// What the frame `ref` names substitutes for the quantified variable at
+    /// that index of its scheme; null for a frame that carries no
+    /// substitution, a restored compile-time function's.
+    fn slotAt(self: *const EvidenceChain, ref: static_dispatch.EvidenceChainIndex) ?SubstSlot {
+        var chain: *const EvidenceChain = self;
+        var depth = ref.depth;
+        while (depth > 0) : (depth -= 1) {
+            chain = chain.parent orelse return null;
+        }
+        if (chain.schema == null) return null;
+        if (ref.index >= chain.subst.len) Common.invariant("an enclosing scope's variable was absent from its evidence frame's substitution");
+        return chain.subst[ref.index];
     }
 };
 
@@ -4781,8 +4794,7 @@ fn specStructuralEvidenceEql(left: SpecStructuralEvidence, right: SpecStructural
 }
 
 fn specMethodTargetEql(left: *const SpecEvidenceTarget, right: *const SpecEvidenceTarget) Allocator.Error!bool {
-    return left.target.module_idx == right.target.module_idx and
-        left.target.def_idx == right.target.def_idx and
+    return left.target.def_idx == right.target.def_idx and
         Ast.valueEql(left.target.kind, right.target.kind) and
         Ast.valueEql(
             try left.view.types.rootKey(left.target.callable_ty),
@@ -5110,6 +5122,23 @@ fn nominalConstructionLayer(types: *const Type.Store, ty: Type.TypeId) ?NominalC
                 }
             },
             .primitive, .record, .tuple, .tag_union, .list, .box, .func, .erased, .zst, .hole => return null,
+        }
+    }
+}
+
+/// The builtin primitive a literal at `ty` converts to directly, or null when
+/// its target is custom. A nominal type converts through its own methods
+/// whatever its backing is, so only transparent aliases are looked through.
+fn literalTargetPrimitive(types: *const Type.Store, ty: Type.TypeId) ?Type.Primitive {
+    var current = ty;
+    while (true) {
+        switch (types.get(current)) {
+            .primitive => |primitive| return primitive,
+            .named => |named| {
+                if (named.kind != .alias) return null;
+                current = (named.backing.get() orelse Common.invariant("transparent alias type had no explicit backing")).ty;
+            },
+            .record, .tuple, .tag_union, .list, .box, .func, .erased, .zst, .hole => return null,
         }
     }
 }
@@ -7494,7 +7523,7 @@ const Builder = struct {
         }
         for (self.module_views) |*view| {
             view.lowering_module = self.loweringModuleId(view.key);
-            view.local_proc_methods = try LocalProcMethodIndex.build(self.allocator, view.method_registry, view.module_identity.module_idx);
+            view.local_proc_methods = try LocalProcMethodIndex.build(self.allocator, view.method_registry, view.key);
             view.resolved_ref_index = try ModuleExprTable.build(self.allocator, view.resolved_refs, view.static_dispatch_plans, view.module_env, view.bodies);
         }
     }
@@ -13214,9 +13243,8 @@ const Builder = struct {
         view: ModuleView,
         template: names.ProcTemplate,
     ) Allocator.Error!void {
-        const proc_base = view.names.procBase(template.proc_base);
-        const export_name = proc_base.export_name.get() orelse return;
-        const name = try self.program.names.internExportName(view.names.exportNameText(export_name));
+        const source_name = view.templates.sourceName(view.names, template.template) orelse return;
+        const name = try self.program.names.internExportName(view.names.exportNameText(source_name));
         try self.program.setProcDebugName(symbol, name);
     }
 
@@ -13227,9 +13255,20 @@ const Builder = struct {
         view: ModuleView,
         template: names.ProcTemplate,
     ) Allocator.Error!void {
-        const proc_base = view.names.procBase(template.proc_base);
-        const export_name = proc_base.export_name.get() orelse return;
-        const name = try self.activeNameStore().internExportName(view.names.exportNameText(export_name));
+        const source_name = view.templates.sourceName(view.names, template.template) orelse return;
+        try self.registerDraftProcDebugName(draft, symbol, view, source_name);
+    }
+
+    /// Record `source_name`, an export name of `view`'s, as the debug name
+    /// of the procedure `symbol` names.
+    fn registerDraftProcDebugName(
+        self: *Builder,
+        draft: *BodyDraftStore,
+        symbol: Common.Symbol,
+        view: ModuleView,
+        source_name: names.ExportNameId,
+    ) Allocator.Error!void {
+        const name = try self.activeNameStore().internExportName(view.names.exportNameText(source_name));
         try draft.proc_debug_names.append(self.allocator, .{ .symbol = symbol, .name = name });
     }
 
@@ -14146,18 +14185,6 @@ const Builder = struct {
             self.module_index.putAssumeCapacity(imported.key.bytes, .{ .import = @intCast(index) });
         }
         self.module_index.putAssumeCapacity(self.root_view.key.bytes, .root);
-    }
-
-    /// The view of the module declaring a local procedure method target,
-    /// which names it by module index: `site`, the view whose evidence
-    /// selected the target, when that is the declaring module, and otherwise
-    /// the module of that index an importing module reaches it in.
-    fn localProcTargetView(self: *Builder, site: ModuleView, module_idx: u32) ModuleView {
-        if (site.module_identity.module_idx == module_idx) return site;
-        for (self.moduleViews()) |*view| {
-            if (view.module_identity.module_idx == module_idx) return view;
-        }
-        Common.invariant("a checked method target named a module that is not in the lowering input");
     }
 
     /// The module view whose content identity matches `origin_hash`, or null
@@ -15428,6 +15455,17 @@ const Builder = struct {
             .const_evidence_frame_head = .of(stored_evidence.head),
         } });
         const symbol = self.symbols.fresh();
+        const site = source_ctx.view.nested_proc_sites.sites.items()[@backingInt(nested.site)];
+        if (!switch (site.owner) {
+            .template => |owner| nested.default_root == null and names.procedureTemplateRefEql(owner, nested.owner),
+            .default_root => nested.default_root != null,
+        }) Common.invariant("a nested procedure's checked site belonged to another owner");
+        try self.registerDraftProcDebugName(
+            source_ctx.draft,
+            symbol,
+            source_ctx.view,
+            site.source_name.get() orelse Common.invariant("a checked nested procedure site had no source name"),
+        );
         const spec_index = source_ctx.draft.nested_specs.items.len;
         try source_ctx.draft.nested_specs.append(self.allocator, .{
             .state = .lowering,
@@ -25418,6 +25456,9 @@ const BodyContext = struct {
     binders: BinderMap,
     typed_binders: TypedBinders,
     local_proc_contexts: LocalProcContexts,
+    /// The declaration contexts of the local procedures this body reaches
+    /// outside the bodies declaring them (`outsideLocalProcContextId`).
+    outside_local_proc_contexts: LocalProcContexts,
     restored_local_proc_scope: ?RestoredLocalProcScope = null,
     /// The stored function this body restores. Its evidence frames after the
     /// head frame are the evidence chain of the template that declares the
@@ -26534,8 +26575,6 @@ const BodyContext = struct {
         equality_expansion_stack: collections.DenseMap(Type.TypeId, void),
         /// Structural hash types currently being expanded in this context.
         hash_expansion_stack: collections.DenseMap(Type.TypeId, void),
-        /// Cursors on the current path of a structural codec support check.
-        codec_support_path: std.AutoHashMap(CheckedCodecCursorKey, void),
         inspect_defs: std.AutoHashMap(GeneratedHelperDefAddress, DraftGeneratedHelperDefEntry),
         equality_defs: std.AutoHashMap(GeneratedHelperDefAddress, DraftGeneratedHelperDefEntry),
         hash_defs: std.AutoHashMap(GeneratedHelperDefAddress, DraftGeneratedHelperDefEntry),
@@ -26546,7 +26585,6 @@ const BodyContext = struct {
             return .{
                 .equality_expansion_stack = collections.DenseMap(Type.TypeId, void).init(allocator),
                 .hash_expansion_stack = collections.DenseMap(Type.TypeId, void).init(allocator),
-                .codec_support_path = std.AutoHashMap(CheckedCodecCursorKey, void).init(allocator),
                 .inspect_defs = std.AutoHashMap(GeneratedHelperDefAddress, DraftGeneratedHelperDefEntry).init(allocator),
                 .equality_defs = std.AutoHashMap(GeneratedHelperDefAddress, DraftGeneratedHelperDefEntry).init(allocator),
                 .hash_defs = std.AutoHashMap(GeneratedHelperDefAddress, DraftGeneratedHelperDefEntry).init(allocator),
@@ -26563,7 +26601,6 @@ const BodyContext = struct {
             self.inspect_defs.deinit();
             self.hash_expansion_stack.deinit();
             self.equality_expansion_stack.deinit();
-            self.codec_support_path.deinit();
         }
     };
 
@@ -26633,6 +26670,7 @@ const BodyContext = struct {
             .binders = binders,
             .typed_binders = TypedBinders.init(allocator),
             .local_proc_contexts = LocalProcContexts.init(allocator),
+            .outside_local_proc_contexts = LocalProcContexts.init(allocator),
             .graph = graph,
             .draft = draft,
             .evidence = rootEvidence(owner_template, &.{}),
@@ -26669,6 +26707,7 @@ const BodyContext = struct {
         self.releaseMemos();
         self.instantiation.deinit();
         self.local_proc_contexts.deinit();
+        self.outside_local_proc_contexts.deinit();
         self.typed_binders.deinit();
         self.binders.deinit();
         if (self.owned_relation_base) |relation_base| destroyRelationBase(self.allocator, relation_base);
@@ -30203,6 +30242,7 @@ const BodyContext = struct {
             .binders = self.binders.fork(),
             .typed_binders = self.typed_binders.fork(),
             .local_proc_contexts = self.local_proc_contexts.fork(),
+            .outside_local_proc_contexts = self.outside_local_proc_contexts.fork(),
             .restored_local_proc_scope = self.restored_local_proc_scope,
             .restored_const_fn = self.restored_const_fn,
             .restored_declaring_evidence = self.restored_declaring_evidence,
@@ -35425,29 +35465,37 @@ const BodyContext = struct {
             ) };
             return lowering;
         }
-        // A body whose checked type is not the
-        // function's checked result is a composed `?` result (design.md "Try
-        // Return-Row Composition"). When every value it ends in takes the
-        // result's row—a direct call whose callee is specialized at that
-        // row, or a construction—it is lowered at the result's cell; otherwise
-        // it is lowered at its own type's cell and returned across the
-        // function's return boundary.
-        if (try self.checkedExprDivergesInLoweredRuntime(ExprSite.read(checked_body))) {
-            lowering.body = .{ .child = .{ .cell = body_ret_cell, .return_boundary = false } };
-            return lowering;
-        }
-        const body_ty = checkedExpr(self.view, ExprSite.read(checked_body)).ty;
-        if (resolvedPayload(self.view, body_ty).root == resolvedPayload(self.view, fn_ret_ty).root or
-            try self.coercedValueTakesRow(ExprSite.read(checked_body), lowering.declared_ret_node))
-        {
-            lowering.body = .{ .child = .{ .cell = body_ret_cell, .return_boundary = false } };
-            return lowering;
-        }
+        const own_cell = try self.returnedValueOwnCell(ExprSite.read(checked_body), lambda_id, body_ret_cell);
         lowering.body = .{ .child = .{
-            .cell = DraftTypeCell.fromGraphNode(try self.lowerTypeNode(body_ty)),
-            .return_boundary = true,
+            .cell = own_cell orelse body_ret_cell,
+            .return_boundary = own_cell != null,
         } };
         return lowering;
+    }
+
+    /// The cell a value delivered to its lambda's result lowers at when that
+    /// is not the result's own cell: the cell of the value's checked type,
+    /// from which it crosses the function's explicit return boundary.
+    ///
+    /// The body and every ordinary `return` can have a checked type that is
+    /// not the function's checked result: a composed `?` result includes their
+    /// row rather than equals it (design.md "Try Return-Row Composition").
+    /// When every value such an expression ends in takes the result's row—a
+    /// direct call whose callee is specialized at that row, or a
+    /// construction—it lowers at the result's cell all the same. So does a
+    /// diverging expression, which delivers nothing.
+    fn returnedValueOwnCell(
+        self: *BodyContext,
+        value: ExprSite,
+        lambda_id: ExprSite,
+        ret_cell: DraftTypeCell,
+    ) Allocator.Error!?DraftTypeCell {
+        const value_ty = checkedExpr(self.view, value).ty;
+        const fn_ret_ty = self.checkedFunctionType(checkedExpr(self.view, lambda_id).ty).ret;
+        if (resolvedPayload(self.view, value_ty).root == resolvedPayload(self.view, fn_ret_ty).root) return null;
+        if (try self.checkedExprDivergesInLoweredRuntime(value)) return null;
+        if (try self.coercedValueTakesRow(value, try ret_cell.toGraphNode(self.graph))) return null;
+        return DraftTypeCell.fromGraphNode(try self.lowerTypeNode(value_ty));
     }
 
     fn freeLambdaLoweringArgs(self: *BodyContext, lowering: *LambdaLowering) void {
@@ -39055,7 +39103,11 @@ const BodyContext = struct {
         // the explicit return boundary can convert it to the target.
         return switch (task.context) {
             .try_suffix => requestLowerTask(self, .{ .expr = .{ .expr = task.expr } }),
-            .return_expr => requestLowerChild(self, task.expr, target.cell),
+            .return_expr => requestLowerChild(
+                self,
+                task.expr,
+                try self.returnedValueOwnCell(task.expr, task.lambda, target.cell) orelse target.cell,
+            ),
         };
     }
 
@@ -52843,14 +52895,21 @@ const BodyContext = struct {
             if (!try self.graph.typeIsResolved(request_node)) {
                 try relateRequestComponent(self.graph, request_node, try self.graph.importMonoIndependent(ty));
             }
+            // Every root of the constant at this type holds one value, so
+            // the read takes the first whose value this program has: stored,
+            // or evaluated by this program. A root of a module whose
+            // evaluation comes after this program's (an app's root, read by
+            // the platform's evaluation) has neither.
+            var found_root = false;
             for (self.builder.literalArgumentRootIndex().instanceRootsOf(.{ .module = view.key.bytes, .node = @backingInt(constant), .kind = .constant_instance })) |candidate| {
                 const root_view = &self.builder.moduleViews()[candidate.view];
                 const argument = root_view.compile_time_roots.root(candidate.root).literal_argument orelse Common.invariant("a constant instance index entry named a root that is no instance");
-                const root_ty = try self.constantInstanceRootMono(root_view, argument);
+                const root_ty = try self.literalArgumentRootMono(root_view, argument);
                 if (root_ty != ty and !try self.typeStore().typeEql(self.nameStore(), root_ty, ty)) continue;
+                found_root = true;
                 if (try self.readConstantInstanceRoot(root_view, candidate.root, request_node)) |restored| return restored;
-                Common.invariant("a polymorphic constant's instance root is not evaluated before a program that reads it");
             }
+            if (found_root) Common.invariant("no instance root of a polymorphic constant at a read's type is evaluated before a program that reads it");
         }
         return switch (read) {
             .open_inspect_override => null,
@@ -52858,13 +52917,14 @@ const BodyContext = struct {
         };
     }
 
-    /// The Monotype of the type of a polymorphic constant's instance root
-    /// `argument` of `view`. A sealed root's type still names the variables
-    /// no use fixes (design.md "Literal Arguments"); each takes the one type
-    /// Monotype gives an unresolved checked variable, as it does in the
-    /// root's own request and in every reading body's relation freeze. Any
-    /// other root's type is closed.
-    fn constantInstanceRootMono(self: *BodyContext, view: ModuleView, argument: checked.LiteralArgumentRoot) Allocator.Error!Type.TypeId {
+    /// The Monotype of the type of `literal_argument` root `argument` of
+    /// `view`: a polymorphic constant's instance, or a literal's conversion.
+    /// A sealed root's type still names the variables no use fixes
+    /// (design.md "Literal Arguments"); each takes the one type Monotype
+    /// gives an unresolved checked variable, as it does in the root's own
+    /// request and in every reading body's relation freeze. Any other root's
+    /// type is closed.
+    fn literalArgumentRootMono(self: *BodyContext, view: ModuleView, argument: checked.LiteralArgumentRoot) Allocator.Error!Type.TypeId {
         if (argument.sealed) return try self.lowerTypeFromView(view, argument.ty);
         return try self.closedCheckedMonoOf(view, argument.ty);
     }
@@ -52880,7 +52940,7 @@ const BodyContext = struct {
             // closed type, which the read relates to its request as a read
             // of a monomorphic constant's stored value does.
             .const_node => |node| blk: {
-                const stored_node = try self.relateCheckedNodeToProducedValue(request_node, try self.graph.importMonoIndependent(try self.constantInstanceRootMono(root_view, argument)));
+                const stored_node = try self.relateCheckedNodeToProducedValue(request_node, try self.graph.importMonoIndependent(try self.literalArgumentRootMono(root_view, argument)));
                 try relateRequestComponent(self.graph, request_node, stored_node);
                 break :blk if (root_view.const_store.imageOf(node)) |image|
                     try self.restoredRootImage(root_view, node, image, argument.ty, stored_node)
@@ -52932,7 +52992,7 @@ const BodyContext = struct {
             .discarded, .expect, .runtime => false,
         };
         if (!readable) return null;
-        try relateRequestComponent(self.graph, request_node, try self.graph.importMonoIndependent(try self.constantInstanceRootMono(self.view, argument)));
+        try relateRequestComponent(self.graph, request_node, try self.graph.importMonoIndependent(try self.literalArgumentRootMono(self.view, argument)));
         return try self.readConstantInstanceRoot(self.view, root_id, request_node);
     }
 
@@ -55448,7 +55508,7 @@ const BodyContext = struct {
                 self.evidence = previous_evidence;
                 self.restoreBinderEnvironment(saved_binders);
             }
-            return try self.lowerExprAtTypeCell(ExprSite.read(default_expr), field_cell);
+            return try self.lowerDefaultExprAtCell(default_expr, field_cell);
         }
         const declaring_view = self.builder.moduleForIdentityHash(origin_hash) orelse
             Common.invariant("defaulted field's declaring module was not present in the lowering input");
@@ -55482,7 +55542,25 @@ const BodyContext = struct {
             self.in_default_expr = previous_in_default_expr;
             self.restoreBinderEnvironment(saved_binders);
         }
-        return try self.lowerExprAtTypeCell(ExprSite.read(default_expr), field_cell);
+        return try self.lowerDefaultExprAtCell(default_expr, field_cell);
+    }
+
+    /// Lower a default expression as one instantiation of its scheme: its
+    /// checked type is the fresh copy of the field type it was checked at
+    /// (design.md "Defaulted Fields"), so this materialization first gives
+    /// that type the omitting site's field type, exactly as checking unified
+    /// the two. Every type inside the default that mentions a copied
+    /// declaration parameter then denotes the site's argument for it, even
+    /// where a value merely flows into the field, as a call's function-typed
+    /// result does.
+    fn lowerDefaultExprAtCell(
+        self: *BodyContext,
+        default_expr: CIR.Expr.Idx,
+        field_cell: DraftTypeCell,
+    ) Allocator.Error!DraftExprId {
+        const site = ExprSite.read(default_expr);
+        try self.constrainCheckedInterfaceToCell(checkedExpr(self.view, site).ty, field_cell);
+        return try self.lowerExprAtTypeCell(site, field_cell);
     }
 
     /// A default expression is a root outside every procedure template, with
@@ -57155,8 +57233,7 @@ const BodyContext = struct {
         const kind = specializedLiteralKind(site);
         const candidates = self.builder.literalArgumentRootIndex().storedRootsOf(.{ .module = self.view.key.bytes, .node = site.node, .kind = kind });
         if (candidates.len == 0) return null;
-        if (!try self.graph.typeIsResolved(value_node)) return null;
-        const ty = try self.activeTypeFromNode(value_node);
+        const ty = (try self.literalArgumentLookupType(value_node)) orelse return null;
         for (candidates) |candidate| {
             const view = &self.builder.moduleViews()[candidate.view];
             const root = view.compile_time_roots.root(candidate.root);
@@ -57165,8 +57242,9 @@ const BodyContext = struct {
                 .const_node => |stored| stored,
                 .pending, .unevaluated, .fn_value, .discarded, .expect, .runtime => Common.invariant("a literal argument root index entry named a root with no stored value"),
             };
-            const root_ty = try self.closedCheckedMonoOf(view, argument.ty);
+            const root_ty = try self.literalArgumentRootMono(view, argument);
             if (root_ty != ty and !try self.typeStore().typeEql(self.nameStore(), root_ty, ty)) continue;
+            try self.takeLiteralArgumentLookupType(value_node, ty);
             if (@import("builtin").mode == .debug) try self.assertLiteralArgumentValuesAgree(candidates, view, node, ty);
             const restored = if (view.const_store.imageOf(node)) |image| try self.restoredRootImage(view, node, image, argument.ty, value_node) else switch (view.const_store.get(node)) {
                 // The root's conversion failed and the root reported it in
@@ -57296,16 +57374,36 @@ const BodyContext = struct {
         const literal = expr_id.rawNode() orelse Common.invariant("a converted literal had no CIR node");
         const candidates = self.builder.literalArgumentRootIndex().validatingRootsOf(.{ .module = self.view.key.bytes, .node = literal, .kind = kind });
         if (candidates.len == 0) return false;
-        if (!try self.graph.typeIsResolved(node)) return false;
-        const ty = try self.activeTypeFromNode(node);
+        const ty = (try self.literalArgumentLookupType(node)) orelse return false;
         for (candidates) |candidate| {
             const view = &self.builder.moduleViews()[candidate.view];
             const argument = view.compile_time_roots.root(candidate.root).literal_argument orelse
                 Common.invariant("a validating literal argument root index entry named a root that converts no literal");
-            const root_ty = try self.closedCheckedMonoOf(view, argument.ty);
-            if (root_ty == ty or try self.typeStore().typeEql(self.nameStore(), root_ty, ty)) return true;
+            const root_ty = try self.literalArgumentRootMono(view, argument);
+            if (root_ty != ty and !try self.typeStore().typeEql(self.nameStore(), root_ty, ty)) continue;
+            try self.takeLiteralArgumentLookupType(node, ty);
+            return true;
         }
         return false;
+    }
+
+    /// The type a literal at `node` matches `literal_argument` roots at: its
+    /// resolved type, or, when its only open cells are ones relation freeze
+    /// closes to a default they declare, the type they close to. Each such
+    /// variable is decided (design.md "Decided Variables"), and checking
+    /// sealed a root converting the literal there at the same type. Null
+    /// while other evidence is still open.
+    fn literalArgumentLookupType(self: *BodyContext, node: NodeId) Allocator.Error!?Type.TypeId {
+        if (try self.graph.typeIsResolved(node)) return try self.activeTypeFromNode(node);
+        if (try self.graph.typeIsSpecializationChoiceDefaultable(node)) return try self.graph.specializationChoiceTypeViewForNode(node);
+        return null;
+    }
+
+    /// Give the live cells of `node` the type `ty` a root matched it at
+    /// (`literalArgumentLookupType`), before the literal is read there.
+    fn takeLiteralArgumentLookupType(self: *BodyContext, node: NodeId, ty: Type.TypeId) Allocator.Error!void {
+        if (try self.graph.typeIsResolved(node)) return;
+        try relateRequestComponent(self.graph, node, try self.graph.importMonoIndependent(ty));
     }
 
     /// Every root converting one literal at one type stores one value.
@@ -57319,7 +57417,7 @@ const BodyContext = struct {
         for (candidates) |candidate| {
             const other_view = &self.builder.moduleViews()[candidate.view];
             const other = other_view.compile_time_roots.root(candidate.root);
-            const other_ty = try self.closedCheckedMonoOf(other_view, other.literal_argument.?.ty);
+            const other_ty = try self.literalArgumentRootMono(other_view, other.literal_argument.?);
             if (other_ty != ty and !try self.typeStore().typeEql(self.nameStore(), other_ty, ty)) continue;
             if (!try view.const_store.graphEql(self.allocator, node, other_view.const_store, other.payload.const_node))
                 Common.invariant("two literal argument roots converting one literal at one type stored different values");
@@ -57605,10 +57703,8 @@ const BodyContext = struct {
         node: u32,
         target_ty: Type.TypeId,
     ) Allocator.Error!DraftExprId {
-        const primitive = switch (shapeContent(self.typeStore(), target_ty)) {
-            .primitive => |p| p,
-            .named, .record, .tuple, .tag_union, .list, .box, .func, .erased, .zst, .hole => return try self.lowerSpecializedLiteralConversion(expr_id, try self.graph.importMono(target_ty)),
-        };
+        const primitive = literalTargetPrimitive(self.typeStore(), target_ty) orelse
+            return try self.lowerSpecializedLiteralConversion(expr_id, try self.graph.importMono(target_ty));
         const data = (try self.numeralBits(self.view.bodies.numeralLiteral(node), primitive)) orelse blk: {
             // A value that does not fit its concrete integer or Dec target (a
             // literal forced to an unrepresentable type after monomorphization;
@@ -57630,21 +57726,18 @@ const BodyContext = struct {
         node: u32,
         target_ty: Type.TypeId,
     ) Allocator.Error!DraftExprId {
-        switch (shapeContent(self.typeStore(), target_ty)) {
-            .primitive => |primitive| {
-                if (primitive != .str) {
-                    // Checking reports this literal-conversion mismatch. Keep
-                    // error-path lowering total, matching raw strings and
-                    // unrepresentable numerals, so diagnostics can complete.
-                    return try self.addExpr(.{
-                        .ty = target_ty,
-                        .data = .{ .crash = try self.addStringLiteral("invalid string literal") },
-                    });
-                }
-                return try self.lowerQuoteValue(expr_id.rawNode() orelse Common.invariant("a quote literal had no CIR node"), self.view.bodies.quoteText(node), target_ty);
-            },
-            .named, .record, .tuple, .tag_union, .list, .box, .func, .erased, .zst, .hole => return try self.lowerSpecializedLiteralConversion(expr_id, try self.graph.importMono(target_ty)),
+        const primitive = literalTargetPrimitive(self.typeStore(), target_ty) orelse
+            return try self.lowerSpecializedLiteralConversion(expr_id, try self.graph.importMono(target_ty));
+        if (primitive != .str) {
+            // Checking reports this literal-conversion mismatch. Keep
+            // error-path lowering total, matching raw strings and
+            // unrepresentable numerals, so diagnostics can complete.
+            return try self.addExpr(.{
+                .ty = target_ty,
+                .data = .{ .crash = try self.addStringLiteral("invalid string literal") },
+            });
         }
+        return try self.lowerQuoteValue(expr_id.rawNode() orelse Common.invariant("a quote literal had no CIR node"), self.view.bodies.quoteText(node), target_ty);
     }
 
     /// A numeric literal's scalar constant at a builtin numeric primitive—
@@ -59718,7 +59811,7 @@ const BodyContext = struct {
                 .target = node.target,
             },
             .callable_binding => |binding| .{ .view = self.builder.moduleForDigest(binding.module), .target = node.target },
-            .local_proc => .{ .view = self.builder.localProcTargetView(site_view, node.target.module_idx), .target = node.target },
+            .local_proc => |local| .{ .view = self.builder.moduleForDigest(local.module), .target = node.target },
             .structural => Common.invariant("structural method target reached callable checked evidence"),
         };
         const lookup = try self.methodLookupForEvidencePurpose(base_lookup, purpose);
@@ -61115,8 +61208,8 @@ const BodyContext = struct {
             // A method of a type declared in a function body belongs to the
             // module declaring that body, which an importing module reaches
             // through a requirement its scheme carries.
-            .local_proc => .{
-                .view = self.builder.localProcTargetView(self.view, target.module_idx),
+            .local_proc => |local| .{
+                .view = self.builder.moduleForDigest(local.module),
                 .target = target,
             },
             .callable_binding => |binding| .{
@@ -62381,9 +62474,7 @@ const BodyContext = struct {
         const runtime_arg_tys = TypeSpanReader.of(self.typeStore(), runtime_fn.args);
         if (runtime_arg_tys.len != 1) Common.invariant("structural parser runtime function must have one state argument");
 
-        if (!try self.codecFieldTypeIsSupported(.parser, shape_ty, root_cursor, true, false)) {
-            Common.invariant("structural parser dispatcher was not a supported structural type");
-        }
+        try self.assertCodecTypeIsSupported(.parser, shape_ty, root_cursor, "structural parser dispatcher was not a supported structural type");
 
         const encoding_value = self.preLoweredOperandAt(pre_lowered, 0) orelse
             try arg_ctx.lowerDispatchOperandAtType(plan_args[0], arg_tys.get(0));
@@ -62489,7 +62580,7 @@ const BodyContext = struct {
         defer self.allocator.free(runtime_arg_tys);
         if (runtime_arg_tys.len != 2) Common.invariant("structural encoder_for runtime function must have value and state arguments");
 
-        if (!try self.codecFieldTypeIsSupported(.encoder, shape_ty, root_cursor, true, false)) Common.invariant("structural encoder_for dispatcher was not a supported structural type");
+        try self.assertCodecTypeIsSupported(.encoder, shape_ty, root_cursor, "structural encoder_for dispatcher was not a supported structural type");
 
         const encoding_value = self.preLoweredOperandAt(pre_lowered, 0) orelse
             try arg_ctx.lowerDispatchOperandAtType(plan_args[0], arg_tys.get(0));
@@ -64816,25 +64907,19 @@ const BodyContext = struct {
         };
     }
 
-    /// A pending step of a codec support check: a type/cursor to check, or a
-    /// cursor key to take back off `codec_support_path` once its components
-    /// pass. A cursor already on the path is assumed supported, which closes
-    /// recursive types. An encoder's `field` is a record field type whose
-    /// payload type is read when the check reaches it.
+    /// A type and cursor a codec support check has still to look at. An
+    /// encoder's `field` is a record field type whose payload type is read
+    /// when the check reaches it.
     const CodecSupportStep = union(enum) {
         check: struct { ty: Type.TypeId, cursor: CheckedCodecCursor, enter_contract: bool = false, allow_missing: bool = false },
         field: struct { ty: Type.TypeId, cursor: CheckedCodecCursor },
-        leave: CheckedCodecCursorKey,
     };
 
-    /// Take every cursor the unfinished steps hold back off the support path.
-    fn abandonCodecSupportCheck(self: *BodyContext, pending: []const CodecSupportStep) void {
-        const helpers = self.generated_helpers orelse return;
-        for (pending) |step| switch (step) {
-            .leave => |key| _ = helpers.codec_support_path.remove(key),
-            .check, .field => {},
-        };
-    }
+    /// The cursors a codec support check has reached, by whether a parsed
+    /// value may be missing there. Each is looked at once: the check ends at
+    /// the first unsupported type, so a cursor reached again is supported or
+    /// is still being looked at, which closes recursive types.
+    const CodecSupportSeen = std.AutoHashMap(struct { cursor: CheckedCodecCursorKey, may_be_missing: bool }, void);
 
     /// Push `tys` with tuple item cursors so they are checked in order.
     fn pushCodecTupleSupportChecks(
@@ -64879,25 +64964,25 @@ const BodyContext = struct {
         return true;
     }
 
-    /// Whether a structural codec of `kind` supports `(root_ty, root_cursor)`.
-    /// A parser field may be missing exactly when `root_allow_missing` holds.
-    fn codecFieldTypeIsSupported(
+    /// Debug-only check that a structural codec of `kind` supports every type
+    /// reachable from `(root_ty, root_cursor)`, entering the root's contract.
+    /// Checking permits a structural codec only for such a type.
+    fn assertCodecTypeIsSupported(
         self: *BodyContext,
         comptime kind: CodecKind,
         root_ty: Type.TypeId,
         root_cursor: CheckedCodecCursor,
-        root_enter_contract: bool,
-        root_allow_missing: bool,
-    ) Allocator.Error!bool {
-        const helpers = try self.ensureGeneratedHelpers();
+        comptime message: []const u8,
+    ) Allocator.Error!void {
+        if (!std.debug.runtime_safety) return;
+        var seen = CodecSupportSeen.init(self.allocator);
+        defer seen.deinit();
         var pending = std.ArrayList(CodecSupportStep).empty;
         defer pending.deinit(self.allocator);
-        errdefer self.abandonCodecSupportCheck(pending.items);
         try pending.append(self.allocator, .{ .check = .{
             .ty = root_ty,
             .cursor = root_cursor,
-            .enter_contract = root_enter_contract,
-            .allow_missing = root_allow_missing,
+            .enter_contract = true,
         } });
         while (pending.pop()) |step| {
             const check_step: @FieldType(CodecSupportStep, "check") = switch (step) {
@@ -64912,17 +64997,9 @@ const BodyContext = struct {
                             field.cursor,
                     },
                 },
-                .leave => |key| {
-                    _ = helpers.codec_support_path.remove(key);
-                    continue;
-                },
             };
-            if (!try self.stepCodecFieldSupport(kind, &pending, check_step.ty, check_step.cursor, check_step.enter_contract, check_step.allow_missing)) {
-                self.abandonCodecSupportCheck(pending.items);
-                return false;
-            }
+            if (!try self.stepCodecFieldSupport(kind, &pending, &seen, check_step.ty, check_step.cursor, check_step.enter_contract, check_step.allow_missing)) Common.invariant(message);
         }
-        return true;
     }
 
     /// Check `(raw_ty, raw_cursor)` itself, pushing its components; false when
@@ -64931,6 +65008,7 @@ const BodyContext = struct {
         self: *BodyContext,
         comptime kind: CodecKind,
         pending: *std.ArrayList(CodecSupportStep),
+        seen: *CodecSupportSeen,
         raw_ty: Type.TypeId,
         raw_cursor: CheckedCodecCursor,
         enter_contract: bool,
@@ -64960,14 +65038,8 @@ const BodyContext = struct {
                 may_be_missing = false;
             }
         }
-        const helpers = self.generated_helpers.?;
-        const cursor_key = try cursor.key(self.allocator);
-        if (helpers.codec_support_path.contains(cursor_key)) return true;
-        try helpers.codec_support_path.put(cursor_key, {});
-        pending.append(self.allocator, .{ .leave = cursor_key }) catch |err| {
-            _ = helpers.codec_support_path.remove(cursor_key);
-            return err;
-        };
+        const reached = try seen.getOrPut(.{ .cursor = try cursor.key(self.allocator), .may_be_missing = may_be_missing });
+        if (reached.found_existing) return true;
         // An encoder never runs on a value of a proven-uninhabited type: the
         // checker discharged that dispatch as statically unreachable
         // (`unpinnedDispatchResolution`), and the enclosing tag union gives
@@ -69620,11 +69692,9 @@ const BodyContext = struct {
     }
 
     /// Lower a lambda body at its function's return cell once every
-    /// materialized argument is bound. A body whose
-    /// checked type is not the function's checked result lowers at its own
-    /// type's cell: its residual error extension is shared with the return
-    /// row and settles when the return settles. It crosses the explicit
-    /// return boundary once lowered.
+    /// materialized argument is bound. A body that lowers at its own type's
+    /// cell (`returnedValueOwnCell`) crosses the explicit return boundary once
+    /// lowered.
     fn materializedLambdaBodyStep(
         self: *BodyContext,
         task: *MaterializeTask,
@@ -69632,15 +69702,8 @@ const BodyContext = struct {
         checked_body: ExprSite,
         ret_cell: DraftTypeCell,
     ) Allocator.Error!LowerStep {
-        if (try self.checkedExprDivergesInLoweredRuntime(checked_body)) {
+        const body_cell = try self.returnedValueOwnCell(checked_body, lambda_id, ret_cell) orelse
             return requestLowerChild(self, checked_body, ret_cell);
-        }
-        const body_ty = checkedExpr(self.view, checked_body).ty;
-        const fn_ret_ty = self.checkedFunctionType(checkedExpr(self.view, lambda_id).ty).ret;
-        if (resolvedPayload(self.view, body_ty).root == resolvedPayload(self.view, fn_ret_ty).root) {
-            return requestLowerChild(self, checked_body, ret_cell);
-        }
-        const body_cell = DraftTypeCell.fromGraphNode(try self.lowerTypeNode(body_ty));
         task.return_boundary = ret_cell;
         return requestLowerChild(self, checked_body, body_cell);
     }
@@ -72608,17 +72671,8 @@ const BodyContext = struct {
         if (self.local_proc_contexts.get(address)) |context| return context;
 
         const restored = self.restored_local_proc_scope orelse
-            Common.invariant("local procedure use reached Monotype before its declaration context");
-        var context_anchor: ?CIR.Statement.Idx = null;
-        for (view.local_proc_methods.by_anchor) |local| {
-            if (local.binder != binder or local.expr != expr) continue;
-            if (context_anchor) |existing| {
-                if (existing != local.context_anchor) {
-                    Common.invariant("restored local procedure had conflicting checked declaration anchors");
-                }
-            } else context_anchor = local.context_anchor;
-        }
-
+            return try self.outsideLocalProcContextId(view, address);
+        const context_anchor = localProcAnchor(view, address);
         const declaration = DraftLocalProcDeclaration{
             .module = view.key.bytes,
             .binder = binder,
@@ -72653,6 +72707,154 @@ const BodyContext = struct {
         return context_id;
     }
 
+    /// The declaration context of a local procedure that this body reaches
+    /// outside the body declaring it: a method of a type declared in a
+    /// function nested in this body's template, whose value left that
+    /// function, or a local procedure such a method refers to. Methods never
+    /// capture values (design.md "Methods Never Capture"), so the context
+    /// holds no binder, and its evidence is this body's own at the scope
+    /// declaring the procedure.
+    fn outsideLocalProcContextId(
+        self: *BodyContext,
+        view: ModuleView,
+        address: DraftLocalProcAddress,
+    ) Allocator.Error!DraftLocalProcContextId {
+        if (self.outside_local_proc_contexts.get(address)) |context| return context;
+        const site = self.localProcSite(view, address.expr);
+        const owner = self.localProcSiteOwner(site);
+        const context_anchor = localProcAnchor(view, address);
+        const context: LocalProcContext = .{
+            .declaration = .{
+                .module = address.module,
+                .binder = address.binder,
+                .expr = address.expr,
+                .context_anchor = context_anchor,
+                .method = context_anchor != null,
+            },
+            .lexical_owner = self.draft.current_owner,
+            .owner_template = owner,
+            .base_key = self.current_fn_key,
+            .entries = &.{},
+            .evidence = try self.evidenceAtDeclaringScope(view, self.evidence, owner, declaringScopeOfSite(view, site, address.expr)),
+        };
+        const context_id: DraftLocalProcContextId = @fromBackingInt(@intCast(@as(u32, @intCast(self.draft.local_proc_contexts.items.len))));
+        try self.draft.local_proc_contexts.append(self.allocator, context);
+        try self.outside_local_proc_contexts.put(address, context_id);
+        return context_id;
+    }
+
+    /// The statement anchoring the type whose method the local procedure at
+    /// `address` is, or null for one that is no method.
+    fn localProcAnchor(view: ModuleView, address: DraftLocalProcAddress) ?CIR.Statement.Idx {
+        var anchor: ?CIR.Statement.Idx = null;
+        for (view.local_proc_methods.by_anchor) |local| {
+            if (local.binder != address.binder or local.expr != address.expr) continue;
+            if (anchor) |existing| {
+                if (existing != local.context_anchor) {
+                    Common.invariant("local procedure had conflicting checked declaration anchors");
+                }
+            } else anchor = local.context_anchor;
+        }
+        return anchor;
+    }
+
+    /// The checked nested site of local procedure `expr`.
+    fn localProcSite(self: *const BodyContext, view: ModuleView, expr: CIR.Expr.Idx) checked.NestedProcSite {
+        var site: ?checked.NestedProcSite = null;
+        for (view.nested_proc_sites.sites.items()) |candidate| {
+            if (candidate.checked_expr.get() != expr) continue;
+            switch (candidate.owner) {
+                .template => if (self.in_default_expr) continue,
+                .default_root => if (!self.in_default_expr) continue,
+            }
+            if (site != null) Common.invariant("local procedure matched multiple checked nested sites");
+            site = candidate;
+        }
+        return site orelse Common.invariant("local procedure had no checked nested site");
+    }
+
+    /// The template whose body holds nested site `site`.
+    fn localProcSiteOwner(self: *const BodyContext, site: checked.NestedProcSite) names.ProcTemplate {
+        return switch (site.owner) {
+            .template => |site_owner| site_owner,
+            .default_root => self.owner_template,
+        };
+    }
+
+    /// The dispatch scope that declares the local procedure `expr` at its
+    /// nested site `site`: the one around its own scheme's.
+    fn declaringScopeOfSite(view: ModuleView, site: checked.NestedProcSite, expr: CIR.Expr.Idx) LexicalDispatchScope {
+        const scope_id = switch (site.lexical_scope) {
+            .root => return .root,
+            .generalized => |scope_id| scope_id,
+        };
+        const raw_scope = @backingInt(scope_id);
+        if (raw_scope >= view.templates.dispatch_scopes.items().len) {
+            Common.invariant("local procedure nested site named an unknown evidence scope");
+        }
+        const scope = view.templates.dispatch_scopes.items()[raw_scope];
+        if (scope.checked_expr != expr) return .{ .generalized = scope_id };
+        return if (scope.parent.get()) |parent| .{ .generalized = parent } else .root;
+    }
+
+    /// `chain` at the scope `declaring` of template `owner`, a template of
+    /// `view`, which declares a local procedure a body reaches.
+    ///
+    /// The body can be outside a generalized local that encloses the
+    /// declaration: a type declared in a function body goes wherever the
+    /// variables its context names are in scope (design.md "Body-Local Type
+    /// Context"). `chain` then has no frame for that local. The local's
+    /// scheme quantifies its own variables, which nothing the procedure reads
+    /// names, and any variable of an enclosing function its type names, which
+    /// the procedure can read. So its frame here takes the enclosing
+    /// variables and their requirements from the frames around it, and gives
+    /// its own variables types of their own and evidence nothing reads.
+    fn evidenceAtDeclaringScope(
+        self: *BodyContext,
+        view: ModuleView,
+        chain: EvidenceChain,
+        owner: names.ProcTemplate,
+        declaring: LexicalDispatchScope,
+    ) Allocator.Error!EvidenceChain {
+        const scopes = view.templates.dispatch_scopes.items();
+        var unentered = std.ArrayList(checked.DispatchScopeId).empty;
+        defer unentered.deinit(self.allocator);
+        var wanted = declaring;
+        var reached = while (true) {
+            if (chain.atScope(.{ .owner = owner, .lexical = wanted })) |frame| break frame;
+            const scope_id = switch (wanted) {
+                .root => Common.invariant("local procedure use reached a body its declaring template does not enclose"),
+                .generalized => |scope_id| scope_id,
+            };
+            try unentered.append(self.allocator, scope_id);
+            wanted = if (scopes[@backingInt(scope_id)].parent.get()) |parent| .{ .generalized = parent } else .root;
+        };
+        const template = view.templates.get(owner.template);
+        const arena = self.builder.evidence_arena.allocator();
+        while (unentered.pop()) |scope_id| {
+            const scope = scopes[@backingInt(scope_id)];
+            var scheme_ctx = try BodyContext.init(self.allocator, self.builder, view, owner, self.graph, self.draft);
+            defer scheme_ctx.deinit();
+            const scheme_vars = view.templates.scopeSchemeVars(&scope);
+            const subst = try arena.alloc(SubstSlot, scheme_vars.len);
+            for (scheme_vars, subst) |scheme_var, *slot| {
+                const enclosing = if (view.templates.enclosingSchemeVar(&template, &scope, scheme_var)) |index| reached.slotAt(index) else null;
+                slot.* = enclosing orelse .{ .node = try scheme_ctx.instNode(scheme_var) };
+            }
+            const params = view.templates.evidence_params_pool.items()[scope.evidence_params.start..][0..scope.evidence_params.len];
+            const vector = try arena.alloc(SpecEvidence, params.len);
+            for (params, vector) |*param, *entry| {
+                const enclosing = view.templates.enclosingEvidenceParam(&template, &scope, param) orelse {
+                    entry.* = .unreachable_value;
+                    continue;
+                };
+                entry.* = reached.at(enclosing) orelse Common.invariant("an enclosing scope's requirement was absent from its lexical evidence chain");
+            }
+            reached = try enterEvidenceScope(self.builder, reached, scope_id, scope.checked_expr, .{ .subst = subst, .vector = vector });
+        }
+        return reached;
+    }
+
     const RestoredLocalProcDeclaration = struct {
         owner: names.ProcTemplate,
         evidence: EvidenceChain,
@@ -72671,46 +72873,15 @@ const BodyContext = struct {
         expr: CIR.Expr.Idx,
         declaring_local_edges: *StoredLocalEdges,
     ) Allocator.Error!RestoredLocalProcDeclaration {
-        var site: ?checked.NestedProcSite = null;
-        for (view.nested_proc_sites.sites.items()) |candidate| {
-            if (candidate.checked_expr.get() != expr) continue;
-            switch (candidate.owner) {
-                .template => if (self.in_default_expr) continue,
-                .default_root => if (!self.in_default_expr) continue,
-            }
-            if (site != null) Common.invariant("restored local procedure matched multiple checked nested sites");
-            site = candidate;
-        }
-        const nested_site = site orelse
-            Common.invariant("restored local procedure had no checked nested site");
-        const owner = switch (nested_site.owner) {
-            .template => |site_owner| site_owner,
-            .default_root => self.owner_template,
-        };
-        const wanted: LexicalDispatchScope = switch (nested_site.lexical_scope) {
-            .root => .root,
-            .generalized => |scope_id| blk: {
-                const raw_scope = @backingInt(scope_id);
-                if (raw_scope >= view.templates.dispatch_scopes.items().len) {
-                    Common.invariant("restored local procedure nested site named an unknown evidence scope");
-                }
-                const scope = view.templates.dispatch_scopes.items()[raw_scope];
-                break :blk if (scope.checked_expr == expr)
-                    (if (scope.parent.get()) |parent| .{ .generalized = parent } else .root)
-                else
-                    .{ .generalized = scope_id };
-            },
-        };
+        const site = self.localProcSite(view, expr);
+        const owner = self.localProcSiteOwner(site);
         const chain = if (names.procedureTemplateRefEql(owner, self.owner_template))
             self.evidence
         else
             try self.storedDeclaringEvidence(owner, declaring_local_edges);
         return .{
             .owner = owner,
-            .evidence = chain.atScope(.{
-                .owner = owner,
-                .lexical = wanted,
-            }) orelse Common.invariant("restored local procedure evidence omitted its checked lexical parent"),
+            .evidence = try self.evidenceAtDeclaringScope(view, chain, owner, declaringScopeOfSite(view, site, expr)),
         };
     }
 
@@ -72912,8 +73083,8 @@ const BodyContext = struct {
                 }
                 return null;
             },
-            .numeral_literal => try self.lowerNumeralLiteralPattern(pattern_id, ty),
-            .str_literal => |str| try self.lowerStringLiteralPattern(pattern_id, str, ty),
+            .numeral_literal => try self.lowerNumeralLiteralPattern(pattern_id, try target.cell.toGraphNode(self.graph)),
+            .str_literal => |str| try self.lowerStringLiteralPattern(pattern_id, str, try target.cell.toGraphNode(self.graph)),
             .str_interpolation => |str| try self.lowerStrPattern(str, ty),
             .underscore => .wildcard,
         };
@@ -73656,14 +73827,8 @@ const BodyContext = struct {
                 for (items, item_nodes) |item, item_node| try self.appendPatNodeChild(pat_run, item, item_node, in_match);
                 return null;
             },
-            .numeral_literal => blk: {
-                const ty = try self.activeTypeFromNode(node);
-                break :blk try self.lowerNumeralLiteralPattern(pattern_id, ty);
-            },
-            .str_literal => |str| blk: {
-                const ty = try self.activeTypeFromNode(node);
-                break :blk try self.lowerStringLiteralPattern(pattern_id, str, ty);
-            },
+            .numeral_literal => try self.lowerNumeralLiteralPattern(pattern_id, node),
+            .str_literal => |str| try self.lowerStringLiteralPattern(pattern_id, str, node),
             .str_interpolation => |str| try self.lowerStrPattern(str, try self.activeTypeFromNode(node)),
             .underscore => .wildcard,
         };
@@ -73899,58 +74064,80 @@ const BodyContext = struct {
         };
     }
 
-    /// Specialize a checker-retained generalized numeral pattern at its
-    /// concrete Monotype. Builtin numeric primitives consume the parser-owned
-    /// exact digits directly; only a genuinely custom target executes the
-    /// checker-selected conversion and equality guard.
-    fn lowerNumeralLiteralPattern(
-        self: *BodyContext,
-        pattern_id: CIR.Pattern.Idx,
-        ty: Type.TypeId,
-    ) Allocator.Error!BodyPatData {
-        return switch (shapeContent(self.typeStore(), ty)) {
-            .primitive => try self.numeralPatBits(self.view.bodies.numeralLiteral(@backingInt(pattern_id)), ty),
-            .named, .record, .tuple, .tag_union, .list, .box, .func, .erased, .zst, .hole => if (self.view.bodies.literalPatternIsCustom(pattern_id))
-                try self.bindLiteralGuardPattern(pattern_id, ty)
-            else
-                Common.invariant("custom numeral pattern had no checked conversion"),
+    /// The builtin primitive a literal pattern compares at, or null when its
+    /// target is custom. The pattern is the leaf that resolves its checked
+    /// variable, exactly as a literal expression is: an unpinned target takes
+    /// the checked literal default here, where its runtime comparison is
+    /// demanded. A custom target's own arguments may still be open, so only
+    /// the target's outermost layer is inspected.
+    fn literalPatternPrimitive(self: *BodyContext, node: NodeId) Allocator.Error!?Type.Primitive {
+        const target = try self.constructorRepresentationNode(node);
+        if ((try self.graph.content(target)) == .unresolved) try self.graph.materializeLiteralDefault(target);
+        return switch (try self.graph.content(target)) {
+            .primitive => |primitive| primitive,
+            .named, .record, .tuple, .tag_union, .empty_tag_union, .empty_record, .list, .box, .func, .erased, .zst, .hole => null,
+            .unresolved => Common.invariant("literal default materialization left its node unresolved"),
+            .redirect, .leaf => Common.invariant("literal pattern type node was not a class root"),
         };
     }
 
-    /// Specialize a checker-retained generalized quote pattern at its concrete
-    /// Monotype. Primitive Str uses the literal directly; another primitive
-    /// can never match, and a custom target uses the checked conversion guard.
+    /// Specialize a checker-retained generalized numeral pattern at its graph
+    /// node. Builtin numeric primitives consume the parser-owned exact digits
+    /// directly; only a genuinely custom target executes the checker-selected
+    /// conversion and equality guard. A value the primitive cannot represent
+    /// lowers to a never-matching branch instead of an expression crash node
+    /// (checking reports it; the arm falls through, since e.g. an I8 can
+    /// never equal 300).
+    fn lowerNumeralLiteralPattern(
+        self: *BodyContext,
+        pattern_id: CIR.Pattern.Idx,
+        node: NodeId,
+    ) Allocator.Error!BodyPatData {
+        const primitive = (try self.literalPatternPrimitive(node)) orelse
+            return try self.bindLiteralGuardPattern(pattern_id, node);
+        const literal = self.view.bodies.numeralLiteral(@backingInt(pattern_id));
+        const bits = (try self.numeralScalarBits(literal, primitive)) orelse
+            return try self.bindNeverMatchPattern(node);
+        return switch (bits) {
+            .int => |value| .{ .int_lit = value },
+            .f32 => |value| .{ .frac_f32_lit = value },
+            .f64 => |value| .{ .frac_f64_lit = value },
+            .dec => |value| .{ .dec_lit = value },
+        };
+    }
+
+    /// Specialize a checker-retained generalized quote pattern at its graph
+    /// node. Primitive Str uses the literal directly; another primitive can
+    /// never match, and a custom target uses the checked conversion guard.
     fn lowerStringLiteralPattern(
         self: *BodyContext,
         pattern_id: CIR.Pattern.Idx,
         str: anytype,
-        ty: Type.TypeId,
+        node: NodeId,
     ) Allocator.Error!BodyPatData {
-        return switch (shapeContent(self.typeStore(), ty)) {
-            .primitive => |primitive| if (primitive == .str)
-                .{ .str_lit = try self.lowerStringLiteral(str) }
-            else
-                try self.bindNeverMatchPattern(ty),
-            .named, .record, .tuple, .tag_union, .list, .box, .func, .erased, .zst, .hole => if (self.view.bodies.literalPatternIsCustom(pattern_id))
-                try self.bindLiteralGuardPattern(pattern_id, ty)
-            else
-                Common.invariant("custom string pattern had no checked conversion"),
-        };
+        const primitive = (try self.literalPatternPrimitive(node)) orelse
+            return try self.bindLiteralGuardPattern(pattern_id, node);
+        if (primitive != .str) return try self.bindNeverMatchPattern(node);
+        return .{ .str_lit = try self.lowerStringLiteral(str) };
     }
 
-    /// Lower a literal pattern on a non-builtin number type to a fresh bind,
-    /// recording an equality condition for the enclosing match branch.
+    /// Lower a literal pattern on a custom type to a fresh bind at the
+    /// matched value's graph node, recording an equality condition for the
+    /// enclosing match branch.
     fn bindLiteralGuardPattern(
         self: *BodyContext,
         pattern_id: CIR.Pattern.Idx,
-        ty: Type.TypeId,
+        node: NodeId,
     ) Allocator.Error!BodyPatData {
+        if (!self.view.bodies.literalPatternIsCustom(pattern_id)) {
+            Common.invariant("custom literal pattern had no checked conversion");
+        }
         // The pattern itself is the binder its equality test reads the
         // matched value through.
         const binder = pattern_id;
         const condition = ExprSite.literalGuard(pattern_id);
         const local = if (self.currentOwnerPatternBinderLocal(binder)) |existing| existing else blk: {
-            const new_local = try self.addLocalWithBinder(self.builder.symbols.fresh(), ty, binder);
+            const new_local = try self.addLocalWithBinderCell(self.builder.symbols.fresh(), DraftTypeCell.fromGraphNode(node), binder);
             try self.bindLocalName(new_local, binder);
             try self.binders.put(binder, new_local);
             break :blk new_local;
@@ -73963,8 +74150,8 @@ const BodyContext = struct {
     /// to a fresh bind guarded by a constant-false condition: the branch
     /// falls through to the next one, exactly as if the scrutinee had been
     /// compared against the unrepresentable value.
-    fn bindNeverMatchPattern(self: *BodyContext, ty: Type.TypeId) Allocator.Error!BodyPatData {
-        const local = try self.addLocal(self.builder.symbols.fresh(), ty);
+    fn bindNeverMatchPattern(self: *BodyContext, node: NodeId) Allocator.Error!BodyPatData {
+        const local = try self.addLocalWithBinderCell(self.builder.symbols.fresh(), DraftTypeCell.fromGraphNode(node), null);
         try self.pattern_literal_guards.append(self.allocator, .never);
         return .{ .bind = local };
     }
@@ -74035,25 +74222,6 @@ const BodyContext = struct {
         }
         self.pattern_literal_guards.clearRetainingCapacity();
         return cond;
-    }
-
-    /// The pattern flavor of `numeralScalarBits`: an unrepresentable value
-    /// lowers to a never-matching branch instead of an expression crash node
-    /// (checking reports it; the arm falls through, since e.g. an I8 can
-    /// never equal 300).
-    fn numeralPatBits(self: *BodyContext, literal: can.ModuleEnv.NumeralLiteral, ty: Type.TypeId) Allocator.Error!BodyPatData {
-        const primitive = switch (shapeContent(self.typeStore(), ty)) {
-            .primitive => |p| p,
-            .named, .record, .tuple, .tag_union, .list, .box, .func, .erased, .zst, .hole => Common.invariant("numeric literal pattern at a non-primitive Monotype type without a conversion"),
-        };
-        const bits = (try self.numeralScalarBits(literal, primitive)) orelse
-            return try self.bindNeverMatchPattern(ty);
-        return switch (bits) {
-            .int => |value| .{ .int_lit = value },
-            .f32 => |value| .{ .frac_f32_lit = value },
-            .f64 => |value| .{ .frac_f64_lit = value },
-            .dec => |value| .{ .dec_lit = value },
-        };
     }
 };
 
@@ -75431,7 +75599,6 @@ test "frozen codec format index resolves equivalent TypeIds only for agreeing ro
     // tables. Keep the identities explicit instead of manufacturing dummy
     // table entries unrelated to the format-index behavior under test.
     const target: static_dispatch.MethodTarget = .{
-        .module_idx = 0,
         .def_idx = @fromBackingInt(@intCast(1)),
         .kind = .{ .procedure = .{
             .proc = .{ .proc_base = @fromBackingInt(@intCast(2)) },
@@ -75775,7 +75942,6 @@ test "specialization evidence equality includes exact target instantiation" {
     other_instantiation_view.types = checked_types.view();
 
     const method: static_dispatch.MethodTarget = .{
-        .module_idx = 5,
         .def_idx = @fromBackingInt(@intCast(6)),
         .kind = .{ .procedure = .{
             .proc = .{ .proc_base = @fromBackingInt(@intCast(7)) },
@@ -75824,9 +75990,9 @@ test "specialization evidence equality includes exact target instantiation" {
     try std.testing.expect(try specEvidenceEql(std.testing.allocator, .{ .target = &monomorphic }, .{ .target = &monomorphic_other_caller }));
 
     const local_method: static_dispatch.MethodTarget = .{
-        .module_idx = 5,
         .def_idx = @fromBackingInt(@intCast(6)),
         .kind = .{ .local_proc = .{
+            .module = .{},
             .binder = @fromBackingInt(@intCast(7)),
             .expr = @fromBackingInt(@intCast(8)),
             .context_anchor = @fromBackingInt(@intCast(9)),
@@ -80227,8 +80393,10 @@ test "local proc method index filters own binders and preserves anchor order" {
     const allocator = std.testing.allocator;
     var registry: static_dispatch.MethodRegistry = .{};
     defer registry.entries.deinit(allocator);
+    const own_module: names.CheckedModuleDigest = .{ .bytes = @splat(7) };
+    const other_module: names.CheckedModuleDigest = .{ .bytes = @splat(9) };
 
-    var empty_index = try LocalProcMethodIndex.build(allocator, &registry, 7);
+    var empty_index = try LocalProcMethodIndex.build(allocator, &registry, own_module);
     defer empty_index.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 0), empty_index.by_anchor.len);
     try std.testing.expectEqual(@as(usize, 0), empty_index.own_binders.len);
@@ -80246,32 +80414,29 @@ test "local proc method index filters own binders and preserves anchor order" {
     _ = try registry.entries.append(allocator, .{
         .key = dummy_key,
         .target = .{
-            .module_idx = 7,
             .def_idx = @fromBackingInt(@as(u32, 0)),
-            .kind = .{ .local_proc = .{ .binder = binder_1, .expr = @fromBackingInt(@as(u32, 101)), .context_anchor = anchor_a } },
+            .kind = .{ .local_proc = .{ .module = own_module, .binder = binder_1, .expr = @fromBackingInt(@as(u32, 101)), .context_anchor = anchor_a } },
             .callable_ty = @fromBackingInt(@as(u32, 0)),
         },
     });
     _ = try registry.entries.append(allocator, .{
         .key = dummy_key,
         .target = .{
-            .module_idx = 9,
             .def_idx = @fromBackingInt(@as(u32, 1)),
-            .kind = .{ .local_proc = .{ .binder = binder_other_mod, .expr = @fromBackingInt(@as(u32, 102)), .context_anchor = anchor_b } },
+            .kind = .{ .local_proc = .{ .module = other_module, .binder = binder_other_mod, .expr = @fromBackingInt(@as(u32, 102)), .context_anchor = anchor_b } },
             .callable_ty = @fromBackingInt(@as(u32, 0)),
         },
     });
     _ = try registry.entries.append(allocator, .{
         .key = dummy_key,
         .target = .{
-            .module_idx = 7,
             .def_idx = @fromBackingInt(@as(u32, 2)),
-            .kind = .{ .local_proc = .{ .binder = binder_2, .expr = @fromBackingInt(@as(u32, 103)), .context_anchor = anchor_a } },
+            .kind = .{ .local_proc = .{ .module = own_module, .binder = binder_2, .expr = @fromBackingInt(@as(u32, 103)), .context_anchor = anchor_a } },
             .callable_ty = @fromBackingInt(@as(u32, 0)),
         },
     });
 
-    var index = try LocalProcMethodIndex.build(allocator, &registry, 7);
+    var index = try LocalProcMethodIndex.build(allocator, &registry, own_module);
     defer index.deinit(allocator);
 
     const hits_a = index.forAnchor(anchor_a);

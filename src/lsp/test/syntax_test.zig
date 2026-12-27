@@ -377,7 +377,7 @@ pub fn getDocumentSymbolsReturnsTypeDeclarationsForTypeOnlyModule() integration_
         }
         if (std.mem.eql(u8, sym.name, "User")) {
             found_user = true;
-            try std.testing.expectEqual(document_symbol_handler.SymbolKind.class, sym.kind);
+            try std.testing.expectEqual(document_symbol_handler.SymbolKind.@"struct", sym.kind);
         }
     }
     try std.testing.expect(found_color);

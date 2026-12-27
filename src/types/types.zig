@@ -99,6 +99,18 @@ pub const Var = enum(u32) {
     }
 };
 
+/// Whether `a` and `b` are the same occurrence of a type: one variable, not
+/// only two in one class (design.md "Class Comparisons").
+pub fn sameOccurrence(a: Var, b: Var) bool {
+    return a == b;
+}
+
+/// Whether `a` was created after `b`. A store numbers its variables in the
+/// order it creates them.
+pub fn createdAfter(a: Var, b: Var) bool {
+    return @backingInt(a) > @backingInt(b);
+}
+
 /// A mapping from polymorphic type variables to concrete type variables
 pub const VarMap = std.hash_map.HashMap(Var, Var, std.hash_map.AutoContext(Var), 80);
 
