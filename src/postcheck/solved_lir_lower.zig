@@ -235,6 +235,11 @@ pub const ProgramIndex = struct {
     /// The source files and checked modules every program lowered from this
     /// one names.
     module_tables: *LirProgram.ModuleTables,
+    /// Digests of the program's solved types, shared by every procedure
+    /// identity any consumer renders; see `proc_identity.Memo`. Consumers of
+    /// one program lower one after another, and only a consumer's coordinator
+    /// renders identities, never its body workers.
+    identity_memo: *proc_identity.Memo,
 
     /// Index `solved`, whose roots `test_plan_metadata` describes. The type
     /// store memoizes the digests read here, which is the only change made to
@@ -284,10 +289,15 @@ pub const ProgramIndex = struct {
         }
 
         const module_tables = try LirProgram.ModuleTables.build(allocator, lifted.sourceFiles(), lifted.loweringModules());
+        errdefer module_tables.release();
+
+        const identity_memo = try allocator.create(proc_identity.Memo);
+        identity_memo.* = proc_identity.Memo.init(allocator);
 
         self.* = .{
             .allocator = allocator,
             .module_tables = module_tables,
+            .identity_memo = identity_memo,
             .source_digests = source_digests,
             .layout_keyed_source_digests = layout_keyed_source_digests,
             .source_symbols = source_symbols,
@@ -301,6 +311,8 @@ pub const ProgramIndex = struct {
 
     pub fn deinit(self: *ProgramIndex) void {
         const allocator = self.allocator;
+        self.identity_memo.deinit();
+        allocator.destroy(self.identity_memo);
         self.module_tables.release();
         self.test_plans.deinit(allocator);
         self.recursive_value_capture_ids.deinit();
@@ -1080,9 +1092,6 @@ const Lowerer = struct {
     /// Match sites whose `list_map_can_reuse` branch `matchStep` resolved statically,
     /// recorded (Debug only) so the Lambda Mono verifier replays them.
     folded_map_matches: std.ArrayList(Lifted.FoldedMatch),
-    /// Type digests shared by every procedure identity rendering; see
-    /// `proc_identity.Memo`.
-    identity_memo: proc_identity.Memo,
     /// Lowered capture record of every capture span seen so far. A capture
     /// record depends only on its captures, so one record serves every
     /// function type that carries the same span.
@@ -1501,7 +1510,6 @@ const Lowerer = struct {
             .layout_request_const_plans = options.layout_request_const_plans,
             .parallel_metrics = options.parallel_metrics,
             .folded_map_matches = .empty,
-            .identity_memo = proc_identity.Memo.init(allocator),
             .capture_types = std.AutoHashMap(CaptureSpanKey, Type.TypeId).init(allocator),
             .captures = collections.DenseMap(Lifted.LocalId, CaptureBinding).init(allocator),
             .recursive_slot_types = collections.DenseMap(Type.TypeId, Type.TypeId).init(allocator),
@@ -1684,7 +1692,6 @@ const Lowerer = struct {
         self.recursive_slot_types.deinit();
         self.captures.deinit();
         self.capture_types.deinit();
-        self.identity_memo.deinit();
         self.fn_reach_queue.deinit(self.allocator);
         self.fn_reachable.deinit(self.allocator);
         self.fn_written.deinit(self.allocator);
@@ -5881,12 +5888,13 @@ const Lowerer = struct {
     /// Identity of a specialization procedure, from its lifted source and the
     /// solved function type it was specialized at.
     fn specIdentity(self: *Lowerer, spec: FnSpec) std.mem.Allocator.Error!LIR.ProcIdentity {
+        if (self.worker_callback) Common.invariant("a Solved-LIR body worker rendered a procedure identity");
         const renderer = proc_identity.Renderer{
             .allocator = self.allocator,
             .program = self.solved,
             .names = &self.solved.lifted.names,
             .source_digests = self.index.source_digests,
-            .memo = &self.identity_memo,
+            .memo = self.index.identity_memo,
         };
         const return_reuse: []const u8 = switch (spec.return_reuse) {
             .none => "no-return-reuse",
