@@ -362,3 +362,151 @@ test "an operator on an imported type rejects its effectful method" {
     defer env.deinit();
     try testing.expectEqual(Outcome{ .rejections = 1 }, try outcomeOf(&env));
 }
+
+/// A method that a compiler-derived encoder or parser calls.
+const CodecMethod = struct {
+    /// The method's declaration, with `{arrow}` at the arrow under test and
+    /// `{effect}` where its body can perform an effect.
+    format: []const u8,
+    /// A type declared beside the format.
+    types: []const u8 = "",
+    /// A pure function that builds and runs the derived codec.
+    use: []const u8,
+};
+
+const pure_encode_record =
+    \\    rename_field : Format, Str -> Str
+    \\    rename_field = |_, name| name
+    \\    encode_record : U64, U64, (U64, (U64, Str, (U64 -> Try(U64, [])) -> Try(U64, [])) -> Try(U64, [])) -> Try(U64, [])
+    \\    encode_record = |state, _, write_fields| write_fields(state, |field_state, _, write_value| write_value(field_state))
+    \\
+;
+
+const codec_methods = [_]CodecMethod{
+    .{
+        .format =
+        \\    encode_str : Str, U64 {arrow} Try(U64, [])
+        \\    encode_str = |_, state| {
+        \\        {effect}
+        \\        Ok(state)
+        \\    }
+        \\
+        ,
+        .use =
+        \\use : Str, U64 -> Try(U64, [])
+        \\use = |value, state| (Str.encoder_for(Format.Default))(value, state)
+        ,
+    },
+    // A record's fields and its own method.
+    .{
+        .format = pure_encode_record ++
+            \\    encode_str : Str, U64 {arrow} Try(U64, [])
+            \\    encode_str = |_, state| {
+            \\        {effect}
+            \\        Ok(state)
+            \\    }
+            \\
+        ,
+        .types =
+        \\Value := { name : Str }.{
+        \\    encoder_for : _
+        \\}
+        ,
+        .use =
+        \\use : Value, U64 -> Try(U64, [])
+        \\use = |value, state| (Value.encoder_for(Format.Default))(value, state)
+        ,
+    },
+    .{
+        .format =
+        \\    rename_field : Format, Str -> Str
+        \\    rename_field = |_, name| name
+        \\    encode_record : U64, U64, (U64, (U64, Str, (U64 -> Try(U64, [])) -> Try(U64, [])) -> Try(U64, [])) {arrow} Try(U64, [])
+        \\    encode_record = |state, _, _| {
+        \\        {effect}
+        \\        Ok(state)
+        \\    }
+        \\    encode_str : Str, U64 -> Try(U64, [])
+        \\    encode_str = |_, state| Ok(state)
+        \\
+        ,
+        .types =
+        \\Value := { name : Str }.{
+        \\    encoder_for : _
+        \\}
+        ,
+        .use =
+        \\use : Value, U64 -> Try(U64, [])
+        \\use = |value, state| (Value.encoder_for(Format.Default))(value, state)
+        ,
+    },
+    // A part of the value with an encoder of its own.
+    .{
+        .format = pure_encode_record,
+        .types =
+        \\Inner := { n : U64 }.{
+        \\    encoder_for : Format -> (Inner, U64 {arrow} Try(U64, []))
+        \\    encoder_for = |_| |_, state| {
+        \\        {effect}
+        \\        Ok(state)
+        \\    }
+        \\}
+        \\
+        \\Value := { inner : Inner }.{
+        \\    encoder_for : _
+        \\}
+        ,
+        .use =
+        \\use : Value, U64 -> Try(U64, [])
+        \\use = |value, state| (Value.encoder_for(Format.Default))(value, state)
+        ,
+    },
+    .{
+        .format =
+        \\    parse_str : Format, U64 {arrow} Try({ value : Str, rest : U64 }, [Bad])
+        \\    parse_str = |_, state| {
+        \\        {effect}
+        \\        Ok({ value: "", rest: state })
+        \\    }
+        \\
+        ,
+        .use =
+        \\use : U64 -> Try({ value : Str, rest : U64 }, [Bad])
+        \\use = |state| (Str.parser_for(Format.Default))(state)
+        ,
+    },
+};
+
+fn codecSource(gpa: std.mem.Allocator, codec: CodecMethod, effectful: bool) std.mem.Allocator.Error![]u8 {
+    const template = try std.mem.concat(gpa, u8, &.{
+        "effect! : U64 => U64\neffect! = |n| n\n\nFormat := [Default].{\n",
+        codec.format,
+        "}\n\n",
+        codec.types,
+        "\n\n",
+        codec.use,
+        "\n",
+    });
+    defer gpa.free(template);
+    const with_arrow = try std.mem.replaceOwned(u8, gpa, template, "{arrow}", if (effectful) "=>" else "->");
+    defer gpa.free(with_arrow);
+    return std.mem.replaceOwned(u8, gpa, with_arrow, "{effect}", if (effectful) "_ = effect!(1)" else "_ = 1.U64");
+}
+
+test "a derived encoder or parser accepts pure methods" {
+    const gpa = testing.allocator;
+    for (codec_methods) |codec| {
+        const source = try codecSource(gpa, codec, false);
+        defer gpa.free(source);
+        try expectAccepted(source);
+    }
+}
+
+test "a derived encoder or parser rejects an effectful method" {
+    const gpa = testing.allocator;
+    for (codec_methods) |codec| {
+        const source = try codecSource(gpa, codec, true);
+        defer gpa.free(source);
+        try expectRejected(source);
+    }
+}

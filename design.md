@@ -11034,11 +11034,13 @@ arithmetic, ordering, and equality operators, the range operators, and unary
 `-`), a number, string, or interpolated string literal's conversion, a literal
 pattern's conversion and `is_eq` comparison, a `for` loop's `iter` and `next`,
 an interpolation's `iter` and `append`, and the `is_eq` or `to_hash` of each
-component that a structural or derived comparison or hash decomposes into. The
-source writes no call there, so nothing at the site could show an effect, and
-no name that these forms look up can carry the `!` an effectful function's name
-ends in. Literal conversions also run at compile time, where an effect can
-never run.
+component that a structural or derived comparison or hash decomposes into, and
+every method a derived encoder or parser calls: the format's own methods and the
+`encoder_for` or `parser_for` of each part of the value, whose returned function
+must be pure as well. The source writes no call there, so nothing at the site
+could show an effect, and no name that these forms look up can carry the `!` an
+effectful function's name ends in. Literal conversions also run at compile time,
+where an effect can never run.
 
 The rule is part of the call's constraint: its function type is `fn_pure`, so
 relating a selected effectful method to it fails as any other incompatible
@@ -11051,9 +11053,9 @@ is made.
 
 A method call the source writes (`a.plus(b)`, `T.from_numeral(n)`) has the
 selected method's effect, whatever the method's name. A `for!` loop's `stream`
-and `next!` calls are the exception among syntax: the `!` is the visible
-effect, and the loop always reports one. The accepted and rejected sides are
-pinned for every form in `syntax_method_purity_test.zig`.
+and `next!` calls are the exception among syntax: the `!` is the visible effect,
+and the loop always reports one. The accepted and rejected sides are pinned for
+every form in `syntax_method_purity_test.zig`.
 
 ### Static Dispatch At The Checked Boundary
 

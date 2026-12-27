@@ -73340,28 +73340,28 @@ fn beginParseFormatMethod(
         .record_after_field => try self.freshParseArrayEventTryVar(state_var, child_err_var, "Continue", "Done", env, region),
     };
     const expected_fn = switch (spec_decl) {
-        .bool, .str, .null, .list_start, .list_next, .list_after_item, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .dec, .f32, .f64, .record_start, .record_after_field => try self.freshFromContent(try self.types.mkFuncUnbound(&.{ encoding_var, state_var }, expected_ret), env, region),
+        .bool, .str, .null, .list_start, .list_next, .list_after_item, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .dec, .f32, .f64, .record_start, .record_after_field => try self.freshFromContent(try self.types.mkFuncPure(&.{ encoding_var, state_var }, expected_ret), env, region),
         // A tuple's arity is static, so the format is told the element count
         // and (for `parse_tuple_next`) which element is about to be read.
         .tuple_start, .tuple_end => blk: {
             const len_var = try self.freshU64(env, region);
-            break :blk try self.freshFromContent(try self.types.mkFuncUnbound(&.{ encoding_var, state_var, len_var }, expected_ret), env, region);
+            break :blk try self.freshFromContent(try self.types.mkFuncPure(&.{ encoding_var, state_var, len_var }, expected_ret), env, region);
         },
         .tuple_next => blk: {
             const index_var = try self.freshU64(env, region);
             const len_var = try self.freshU64(env, region);
-            break :blk try self.freshFromContent(try self.types.mkFuncUnbound(&.{ encoding_var, state_var, index_var, len_var }, expected_ret), env, region);
+            break :blk try self.freshFromContent(try self.types.mkFuncPure(&.{ encoding_var, state_var, index_var, len_var }, expected_ret), env, region);
         },
         .record_field => blk: {
             const fields_var = try self.mkFieldsVar(shape_var, env, region);
-            break :blk try self.freshFromContent(try self.types.mkFuncUnbound(&.{ encoding_var, fields_var, state_var }, expected_ret), env, region);
+            break :blk try self.freshFromContent(try self.types.mkFuncPure(&.{ encoding_var, fields_var, state_var }, expected_ret), env, region);
         },
         .tag_union => blk: {
             // The spec owns the same complete callback contract as its format.
             // Relating only the method's result would allow incompatible options
             // to be hidden by a translation after ParseTagUnionSpec.parse.
             const spec_var = try self.mkParseSpecVar(spec_decl, shape_var, encoding_var, state_var, child_err_var, env, region);
-            break :blk try self.freshFromContent(try self.types.mkFuncUnbound(&.{ encoding_var, spec_var, state_var }, expected_ret), env, region);
+            break :blk try self.freshFromContent(try self.types.mkFuncPure(&.{ encoding_var, spec_var, state_var }, expected_ret), env, region);
         },
     };
     const result = try self.unifyInContext(method.var_, expected_fn, env, .{
@@ -73408,8 +73408,8 @@ fn validateEncodeFormatMethod(
     };
     const expected_ret = try self.freshFromContent(try self.mkTryContent(state_var, err_var), env, region);
     const expected_fn = switch (spec_decl) {
-        .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .dec, .f32, .f64 => try self.freshFromContent(try self.types.mkFuncUnbound(&.{ value_var, state_var }, expected_ret), env, region),
-        .null => try self.freshFromContent(try self.types.mkFuncUnbound(&.{state_var}, expected_ret), env, region),
+        .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .dec, .f32, .f64 => try self.freshFromContent(try self.types.mkFuncPure(&.{ value_var, state_var }, expected_ret), env, region),
+        .null => try self.freshFromContent(try self.types.mkFuncPure(&.{state_var}, expected_ret), env, region),
         .record => blk: {
             const str_var = try self.freshStr(env, region);
             const count_var = try self.freshU64(env, region);
@@ -73418,7 +73418,7 @@ fn validateEncodeFormatMethod(
             const value_writer_var = try self.freshFromContent(try self.types.mkFuncUnbound(&.{state_var}, expected_ret), env, region);
             const field_writer_var = try self.freshFromContent(try self.types.mkFuncUnbound(&.{ container_state_var, str_var, value_writer_var }, container_ret), env, region);
             const write_fields_var = try self.freshFromContent(try self.types.mkFuncUnbound(&.{ container_state_var, field_writer_var }, container_ret), env, region);
-            break :blk try self.freshFromContent(try self.types.mkFuncUnbound(&.{ state_var, count_var, write_fields_var }, expected_ret), env, region);
+            break :blk try self.freshFromContent(try self.types.mkFuncPure(&.{ state_var, count_var, write_fields_var }, expected_ret), env, region);
         },
         .dict => blk: {
             const count_var = try self.freshU64(env, region);
@@ -73428,7 +73428,7 @@ fn validateEncodeFormatMethod(
             const value_writer_var = try self.freshFromContent(try self.types.mkFuncUnbound(&.{state_var}, expected_ret), env, region);
             const entry_writer_var = try self.freshFromContent(try self.types.mkFuncUnbound(&.{ container_state_var, key_writer_var, value_writer_var }, container_ret), env, region);
             const write_entries_var = try self.freshFromContent(try self.types.mkFuncUnbound(&.{ container_state_var, entry_writer_var }, container_ret), env, region);
-            break :blk try self.freshFromContent(try self.types.mkFuncUnbound(&.{ state_var, count_var, write_entries_var }, expected_ret), env, region);
+            break :blk try self.freshFromContent(try self.types.mkFuncPure(&.{ state_var, count_var, write_entries_var }, expected_ret), env, region);
         },
         .tag, .tuple, .list => blk: {
             const count_var = try self.freshU64(env, region);
@@ -73441,7 +73441,7 @@ fn validateEncodeFormatMethod(
                 const str_var = try self.freshStr(env, region);
                 break :blk_args &[_]Var{ state_var, str_var, count_var, write_items_var };
             } else &[_]Var{ state_var, count_var, write_items_var };
-            break :blk try self.freshFromContent(try self.types.mkFuncUnbound(args, expected_ret), env, region);
+            break :blk try self.freshFromContent(try self.types.mkFuncPure(args, expected_ret), env, region);
         },
     };
     const result = try self.unifyInContext(method.var_, expected_fn, env, .{
@@ -73474,7 +73474,7 @@ fn validateEncodeKeyStartMethod(
         .erroneous => return .reported_error,
     };
     const expected_ret = try self.freshFromContent(try self.mkTryContent(state_var, inputs.err_var), env, region);
-    const expected_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{ encoding_var, state_var }, expected_ret), env, region);
+    const expected_fn = try self.freshFromContent(try self.types.mkFuncPure(&.{ encoding_var, state_var }, expected_ret), env, region);
     const result = try self.unifyInContext(method.var_, expected_fn, env, .{
         .method_type = .{
             .constraint_region = self.getRegionAt(encoding_var),
@@ -73527,7 +73527,7 @@ fn beginParseDictProtocolMethod(
     const parent_result = self.tryArgsFromVar(expected_ret).?;
     const child_err_var = try self.fresh(env, region);
     const child_ret = try self.freshFromContent(try self.mkTryContent(parent_result.ok, child_err_var), env, region);
-    const expected_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{ encoding_var, state_var }, child_ret), env, region);
+    const expected_fn = try self.freshFromContent(try self.types.mkFuncPure(&.{ encoding_var, state_var }, child_ret), env, region);
     const result = try self.unifyInContext(method.var_, expected_fn, env, .{
         .method_type = .{
             .constraint_region = self.getRegionAt(encoding_var),
@@ -73575,7 +73575,7 @@ fn beginParseKeyMethod(
     };
     const child_err_var = try self.fresh(env, region);
     const expected_ret = try self.freshParseResultTryVar(key_var, state_var, child_err_var, env, region);
-    const expected_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{ encoding_var, state_var }, expected_ret), env, region);
+    const expected_fn = try self.freshFromContent(try self.types.mkFuncPure(&.{ encoding_var, state_var }, expected_ret), env, region);
     const result = try self.unifyInContext(method.var_, expected_fn, env, .{
         .method_type = .{
             .constraint_region = self.getRegionAt(encoding_var),
@@ -73619,7 +73619,7 @@ fn validateEncodeKeyMethod(
         .erroneous => return .reported_error,
     };
     const expected_ret = try self.freshFromContent(try self.mkTryContent(state_var, err_var), env, region);
-    const expected_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{ encoding_var, key_var, state_var }, expected_ret), env, region);
+    const expected_fn = try self.freshFromContent(try self.types.mkFuncPure(&.{ encoding_var, key_var, state_var }, expected_ret), env, region);
     const result = try self.unifyInContext(method.var_, expected_fn, env, .{
         .method_type = .{
             .constraint_region = self.getRegionAt(encoding_var),
@@ -73773,7 +73773,7 @@ fn beginParseErrorMethod(
         .invalid_value => inputs.state_var,
     };
     const child_err_var = try self.fresh(env, region);
-    const expected_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{ encoding_var, argument_var }, child_err_var), env, region);
+    const expected_fn = try self.freshFromContent(try self.types.mkFuncPure(&.{ encoding_var, argument_var }, child_err_var), env, region);
     const result = try self.unifyInContext(method.var_, expected_fn, env, .{
         .method_type = .{
             .constraint_region = self.getRegionAt(encoding_var),
@@ -73817,7 +73817,7 @@ fn beginSkipRecordFieldMethod(self: *Self, inputs: DerivedCodecInputs) Allocator
     };
     const child_err_var = try self.fresh(env, region);
     const expected_ret = try self.freshFromContent(try self.mkTryContent(state_var, child_err_var), env, region);
-    const expected_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{ encoding_var, state_var }, expected_ret), env, region);
+    const expected_fn = try self.freshFromContent(try self.types.mkFuncPure(&.{ encoding_var, state_var }, expected_ret), env, region);
     const result = try self.unifyInContext(method.var_, expected_fn, env, .{
         .method_type = .{
             .constraint_region = self.getRegionAt(encoding_var),
@@ -73859,7 +73859,7 @@ fn validateRenameFieldMethod(
         .erroneous => return .reported_error,
     };
     const str_var = try self.freshStr(env, region);
-    const expected_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{ encoding_var, str_var }, str_var), env, region);
+    const expected_fn = try self.freshFromContent(try self.types.mkFuncPure(&.{ encoding_var, str_var }, str_var), env, region);
     const result = try self.unifyInContext(method.var_, expected_fn, env, .{
         .method_type = .{
             .constraint_region = self.getRegionAt(encoding_var),
@@ -74622,8 +74622,8 @@ fn stepDerivedParse(
                             // read by one validated call on it.
                             if (self.hasSubjectGeneratedCodecCall(resolved.var_, self.cir.idents.parser_for, walk)) break :blk .ok;
                             const expected_ret = try self.freshParseResultTryVar(task.var_, inputs.state_var, inputs.err_var, inputs.env, inputs.region);
-                            const expected_runtime_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{inputs.state_var}, expected_ret), inputs.env, inputs.region);
-                            const expected_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{inputs.encoding_var}, expected_runtime_fn), inputs.env, inputs.region);
+                            const expected_runtime_fn = try self.freshFromContent(try self.types.mkFuncPure(&.{inputs.state_var}, expected_ret), inputs.env, inputs.region);
+                            const expected_fn = try self.freshFromContent(try self.types.mkFuncPure(&.{inputs.encoding_var}, expected_runtime_fn), inputs.env, inputs.region);
                             break :blk try self.validateDerivedCodecVariable(task.var_, self.cir.idents.parser_for, expected_fn, inputs.constraint, inputs.env, inputs.failure_expr);
                         }
                         break :blk if (walk.nominal_backing_depth > 0) .ok else .unsupported;
@@ -75021,8 +75021,8 @@ fn stepDerivedParseNominal(
     const generated_parser = self.isGeneratedStructuralCodecMethodBinding(method_lookup, .parser);
     const child_err_var = if (generated_parser) err_var else try self.fresh(env, region);
     const expected_ret = try self.freshParseResultTryVar(nominal_var, state_var, child_err_var, env, region);
-    const expected_runtime_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{state_var}, expected_ret), env, region);
-    const expected_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{encoding_var}, expected_runtime_fn), env, region);
+    const expected_runtime_fn = try self.freshFromContent(try self.types.mkFuncPure(&.{state_var}, expected_ret), env, region);
+    const expected_fn = try self.freshFromContent(try self.types.mkFuncPure(&.{encoding_var}, expected_runtime_fn), env, region);
     const dispatchers_start = self.instantiation_dispatchers.items.len;
     const deferred_start = env.deferred_static_dispatch_constraints.items().len;
     const method_var = try self.instantiateGeneratedCodecMethodTarget(method_lookup, nominal_var, expected_fn, env, region);
@@ -75387,7 +75387,7 @@ fn validateGeneratedNominalMethodCall(
         self.cir,
         method_name,
     ) orelse unreachable; // the builtin Dict and Set declare every method their derived codecs call
-    const expected_fn = try self.freshFromContent(try self.types.mkFuncUnbound(arg_vars, ret_var), env, region);
+    const expected_fn = try self.freshFromContent(try self.types.mkFuncPure(arg_vars, ret_var), env, region);
     const method_var = try self.instantiateGeneratedCodecMethodTarget(method_lookup, dispatcher_var, expected_fn, env, region);
     // An error in the method's own type was reported where it is declared.
     if (try self.varReachesError(method_var)) return .reported_error;
@@ -75526,8 +75526,8 @@ fn stepDerivedEncode(
                             // written by one validated call on it.
                             if (self.hasSubjectGeneratedCodecCall(resolved.var_, self.cir.idents.encoder_for, walk)) break :blk .ok;
                             const expected_ret = try self.freshFromContent(try self.mkTryContent(state_var, err_var), env, region);
-                            const expected_runtime_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{ var_, state_var }, expected_ret), env, region);
-                            const expected_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{encoding_var}, expected_runtime_fn), env, region);
+                            const expected_runtime_fn = try self.freshFromContent(try self.types.mkFuncPure(&.{ var_, state_var }, expected_ret), env, region);
+                            const expected_fn = try self.freshFromContent(try self.types.mkFuncPure(&.{encoding_var}, expected_runtime_fn), env, region);
                             break :blk try self.validateDerivedCodecVariable(var_, self.cir.idents.encoder_for, expected_fn, constraint, env, inputs.failure_expr);
                         }
                         break :blk if (walk.nominal_backing_depth > 0) .ok else .unsupported;
@@ -75734,8 +75734,8 @@ fn stepDerivedEncodeNominal(
     };
 
     const expected_ret = try self.freshFromContent(try self.mkTryContent(state_var, err_var), env, region);
-    const expected_runtime_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{ nominal_var, state_var }, expected_ret), env, region);
-    const expected_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{encoding_var}, expected_runtime_fn), env, region);
+    const expected_runtime_fn = try self.freshFromContent(try self.types.mkFuncPure(&.{ nominal_var, state_var }, expected_ret), env, region);
+    const expected_fn = try self.freshFromContent(try self.types.mkFuncPure(&.{encoding_var}, expected_runtime_fn), env, region);
     const method_var = try self.instantiateGeneratedCodecMethodTarget(method_lookup, nominal_var, expected_fn, env, region);
     // An error in the method's own type was reported where it is declared.
     if (try self.varReachesError(method_var)) return .{ .done = .reported_error };

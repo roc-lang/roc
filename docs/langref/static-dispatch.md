@@ -460,6 +460,11 @@ This `Token` is parsed from (and encoded as) a plain string, rather than a recor
 field. (`Encoding : encoding` is explained in
 [Calling Methods on Type Variables](#calling-methods-on-type-variables).)
 
+Derived parsers and encoders are pure functions, so every method they call has to be pure too. That
+includes the format's methods (like `parse_str` and `encode_str`) as well as any `parser_for` or
+`encoder_for` that a type inside the value defines for itself. Using an effectful one gives an error
+at compile time.
+
 ### Number Literal Defaulting
 
 When nothing says what type a number literal should be, it becomes a `Dec` (see
