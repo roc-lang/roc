@@ -1836,6 +1836,9 @@ plain_wait_seen: collections.EpochBitSet(Var, .unlisted),
 /// The classes `waitsForPlainDecision` proved to hold no undecided tail:
 /// while no boundary is deciding, and below the rank of the one that is.
 plain_wait_proven: PlainWaitProven,
+/// The classes `watchPlainDecision` watches because each reaches an undecided
+/// tail: while no boundary is deciding, and below the rank of the one that is.
+plain_wait_reaching: PlainWaitReaching,
 /// The classes proved to hold nothing that keeps them from supporting
 /// `is_eq`, and `to_hash` (`firstStructuralDeriveBlocker`).
 derive_proven: DeriveProven,
@@ -2550,6 +2553,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .plain_wait_visited = .scratch,
     .plain_wait_seen = .scratch,
     .plain_wait_proven = .scratch,
+    .plain_wait_reaching = .scratch,
     .derive_proven = .scratch,
     .reachable_pending = .scratch,
     .reach_sets = .scratch,
@@ -5574,6 +5578,7 @@ fn initAssumePrepared(
         .plain_wait_seen = collections.EpochBitSet(Var, .unlisted).init(gpa),
         .size_memo_row_parts = collections.EpochBitSet(Var, .unlisted).init(gpa),
         .plain_wait_proven = .{ .open = .init(gpa), .deciding = .init(gpa) },
+        .plain_wait_reaching = .{ .open = .init(gpa), .deciding = .init(gpa) },
         .derive_proven = .{ .equality = .init(gpa), .hash = .init(gpa) },
         .reported_dispatch_vars = collections.DenseMap(Var, void).init(gpa),
         .ambiguity_verdict_vars = collections.DenseMap(Var, void).init(gpa),
@@ -9740,6 +9745,43 @@ const PlainWaitProven = struct {
     pub fn deinit(self: *PlainWaitProven) void {
         self.open.deinit();
         self.deciding.deinit();
+    }
+};
+
+/// The classes known to reach an undecided tail, kept apart for the two kinds
+/// of bound (`plainDecisionBound`) that alternate.
+const PlainWaitReaching = struct {
+    open: ReachingClasses,
+    deciding: ReachingClasses,
+
+    pub fn deinit(self: *PlainWaitReaching) void {
+        self.open.deinit();
+        self.deciding.deinit();
+    }
+};
+
+/// Classes that each lead, through classes watched under one generation
+/// (`Store.watchClass`), to a tail undecided under `bound`. They all do until
+/// a watched class changes or a boundary quantifies a watched tail, so a walk
+/// looking for an undecided tail has found one when it meets any of them.
+const ReachingClasses = struct {
+    classes: collections.EpochBitSet(Var, .unlisted),
+    generation: u64 = 0,
+    tails_quantified: u64 = 0,
+    bound: u32 = 0,
+
+    fn init(gpa: Allocator) ReachingClasses {
+        return .{ .classes = .init(gpa) };
+    }
+
+    pub fn deinit(self: *ReachingClasses) void {
+        self.classes.deinit();
+    }
+
+    fn holds(self: *const ReachingClasses, types: *const types_mod.Store, bound: u32) bool {
+        return self.generation == types.watchedClassGeneration() and
+            self.tails_quantified == types.watchedTailsQuantified() and
+            bound >= self.bound;
     }
 };
 
@@ -67299,19 +67341,41 @@ fn waitsForPlainDecision(self: *Self, constraints_range: StaticDispatchConstrain
     if (self.plainDecisionBound() <= @backingInt(Rank.outermost)) return false;
     const proven = try self.plainWaitProven() orelse {
         self.plain_wait_seen.clearRetainingCapacity();
-        return try self.reachesUndecidedTail(resolved.var_, &self.plain_wait_seen);
+        const waits = try self.reachesUndecidedTail(resolved.var_, &self.plain_wait_seen, self.plainWaitReaching());
+        self.debugAssertPlainWait(resolved.var_, waits);
+        return waits;
     };
     errdefer proven.clearRetainingCapacity();
-    const waits = try self.reachesUndecidedTail(resolved.var_, proven);
+    const waits = try self.reachesUndecidedTail(resolved.var_, proven, self.plainWaitReaching());
     // The walk stopped short, so what it visited is not proven.
     if (waits) for (visited.items) |step| proven.remove(step.var_);
-    if (builtin.mode == .debug and !waits) {
-        const counted = self.test_comparison_walk_visits;
-        defer self.test_comparison_walk_visits = counted;
-        self.plain_wait_seen.clearRetainingCapacity();
-        std.debug.assert(!try self.reachesUndecidedTail(resolved.var_, &self.plain_wait_seen));
-    }
+    self.debugAssertPlainWait(resolved.var_, waits);
     return waits;
+}
+
+/// The classes known to reach a tail undecided under the present
+/// `plainDecisionBound`, or null when none are.
+fn plainWaitReaching(self: *Self) ?*const ReachingClasses {
+    const reaching = if (self.deciding_plain_rank != null) &self.plain_wait_reaching.deciding else &self.plain_wait_reaching.open;
+    return if (reaching.holds(self.types, self.plainDecisionBound())) reaching else null;
+}
+
+/// Reading the data of a value of type `var_` afresh finds an undecided tail
+/// exactly when the walk that stopped at what is already known did.
+fn debugAssertPlainWait(self: *Self, var_: Var, waits: bool) void {
+    if (builtin.mode != .debug) return;
+    const counted = self.test_comparison_walk_visits;
+    defer self.test_comparison_walk_visits = counted;
+    // `watchPlainDecision` reads what the walk under test visited.
+    const visited = self.plain_wait_visited;
+    self.plain_wait_visited = .empty;
+    defer {
+        self.plain_wait_visited.deinit(self.gpa);
+        self.plain_wait_visited = visited;
+    }
+    self.plain_wait_seen.clearRetainingCapacity();
+    const afresh = self.reachesUndecidedTail(var_, &self.plain_wait_seen, null) catch return; // a check that cannot allocate checks nothing
+    std.debug.assert(afresh == waits);
 }
 
 /// The classes `reachesUndecidedTail` proved under the present
@@ -67330,7 +67394,7 @@ fn plainWaitProven(self: *Self) Allocator.Error!?*collections.EpochBitSet(Var, .
     while (proven.takeChanged(self.types)) |changed| {
         self.plain_wait_visited.clearRetainingCapacity();
         // Any proven class may reach the one that now holds an undecided tail.
-        if (try self.reachesUndecidedTail(changed, &proven.classes)) proven.restart(self.types);
+        if (try self.reachesUndecidedTail(changed, &proven.classes, null)) proven.restart(self.types);
     }
     self.plain_wait_visited.clearRetainingCapacity();
     return &proven.classes;
@@ -67338,8 +67402,15 @@ fn plainWaitProven(self: *Self) Allocator.Error!?*collections.EpochBitSet(Var, .
 
 /// Whether the data of a value of type `var_` holds an undecided tail
 /// (`plainTailUndecided`), looking only into classes not yet `seen`. Every
-/// class it visits is added to `seen` and listed in `plain_wait_visited`.
-fn reachesUndecidedTail(self: *Self, var_: Var, seen: *collections.EpochBitSet(Var, .unlisted)) Allocator.Error!bool {
+/// class it visits is added to `seen` and listed in `plain_wait_visited`. The
+/// last one listed when it finds a tail is that tail, or a class `reaching`
+/// knows to reach one.
+fn reachesUndecidedTail(
+    self: *Self,
+    var_: Var,
+    seen: *collections.EpochBitSet(Var, .unlisted),
+    reaching: ?*const ReachingClasses,
+) Allocator.Error!bool {
     const visited = &self.plain_wait_visited;
     const pending = &self.plain_wait_pending;
     pending.clearRetainingCapacity();
@@ -67351,6 +67422,7 @@ fn reachesUndecidedTail(self: *Self, var_: Var, seen: *collections.EpochBitSet(V
         const from: collections.OptionalU32 = .some(@intCast(visited.items.len));
         try visited.append(self.gpa, .{ .var_ = current.var_, .from = step.from });
         if (self.plainTailUndecided(current.var_)) return true;
+        if (reaching) |known| if (known.classes.contains(current.var_)) return true;
         switch (current.desc.content) {
             .flex, .rigid, .field_presence, .err => {},
             .alias => |alias| try pending.append(self.gpa, .{ .var_ = self.types.getAliasBackingVar(alias), .from = from }),
@@ -67379,14 +67451,26 @@ fn reachesUndecidedTail(self: *Self, var_: Var, seen: *collections.EpochBitSet(V
 /// them changes or a boundary decides or quantifies the undecided tail. They
 /// are the receiver, the row it ends in, which also decides whether an
 /// annotation answers it (`annotatedOpenRowOf`), and the types leading from the
-/// receiver to the undecided tail the walk found.
+/// receiver to the undecided tail the walk found, which later walks then stop
+/// at. A walk that itself stopped at one of those leaves the rest of the way
+/// watched already.
 fn watchPlainDecision(self: *Self, var_: Var) Allocator.Error!DeferredConstraintCheck.PlainWait {
     try self.types.watchClass(self.types.resolveVar(var_).desc_idx);
     if (self.rowFinalExt(var_)) |ext| try self.types.watchClass(self.types.resolveVar(ext).desc_idx);
+    const reaching = if (self.deciding_plain_rank != null) &self.plain_wait_reaching.deciding else &self.plain_wait_reaching.open;
+    const bound = self.plainDecisionBound();
+    if (reaching.bound != bound or !reaching.holds(self.types, bound)) {
+        reaching.classes.clearRetainingCapacity();
+        reaching.generation = self.types.watchedClassGeneration();
+        reaching.tails_quantified = self.types.watchedTailsQuantified();
+        reaching.bound = bound;
+    }
     const visited = self.plain_wait_visited.items;
     var next: collections.OptionalU32 = .some(@intCast(visited.len - 1));
     while (next.get()) |index| {
-        try self.types.watchClass(self.types.resolveVar(visited[index].var_).desc_idx);
+        const class = self.types.resolveVar(visited[index].var_);
+        try self.types.watchClass(class.desc_idx);
+        try reaching.classes.insert(class.var_);
         next = visited[index].from;
     }
     return .{

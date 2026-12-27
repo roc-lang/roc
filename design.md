@@ -20230,6 +20230,11 @@ least those tails are undecided, so a boundary that starts deciding visits the
 entries, parks again those that wait for an enclosing definition, and leaves
 them parked when it is done.
 
+The classes leading from a receiver to its undecided tail each reach that tail
+for as long as the proof holds, so the walk for another entry stops at the first
+of them it meets. The comparisons of one nested value, and those of each value
+inside it, then find the tail they wait for without each walking down to it.
+
 The accepted side is pinned by `issue 12970: returned callback preserves
 captured method requirements across a where use` and `issue 12970: an
 unannotated enclosing function stays generic in its receiver's item` in

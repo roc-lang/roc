@@ -17227,6 +17227,31 @@ test "comparing nested tags that each make two later rows one checks work linear
     });
 }
 
+/// The classes walked to check `count` comparisons in one function of a value
+/// that holds a record `count` tuples deep.
+fn sharedComparisonVisits(count: usize) (std.mem.Allocator.Error || error{TestUnexpectedResult})!usize {
+    const gpa = testing.allocator;
+    var source: std.ArrayListUnmanaged(u8) = .empty;
+    defer source.deinit(gpa);
+    try source.appendSlice(gpa, "f = |_| {\n    v0 = { a: \"x\" }\n");
+    for (0..count) |level| try source.print(gpa, "    v{d} = (v{d}, \"s\")\n", .{ level + 1, level });
+    try source.appendSlice(gpa, "    [\n");
+    for (0..count) |_| try source.print(gpa, "        v{d} == v{d},\n", .{ count, count });
+    try source.appendSlice(gpa, "    ]\n}\n");
+    var test_env = TestEnv.init("Test", source.items) catch return error.TestUnexpectedResult;
+    defer test_env.deinit();
+    test_env.assertNoErrors() catch return error.TestUnexpectedResult;
+    return test_env.checker.test_comparison_walk_visits;
+}
+
+test "comparisons that wait on one nested record do not each walk to it" {
+    const few = try sharedComparisonVisits(16);
+    const some = try sharedComparisonVisits(32);
+    const many = try sharedComparisonVisits(64);
+    errdefer std.debug.print("visits for 16, 32, 64 comparisons: {d} {d} {d}\n", .{ few, some, many });
+    try testing.expect(many - some <= 3 * (some - few));
+}
+
 test "comparing nested tags checks work linear in their depth" {
     try NestedComparisonWork.expectLinear(.{ .opening = "(", .closing = ")" });
 }
