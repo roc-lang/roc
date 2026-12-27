@@ -5597,12 +5597,10 @@ const Inserter = struct {
     /// refcounted operand is immortal and holds no operand to borrow.
     fn aggregateBorrowsOperand(self: *const Inserter, target: LIR.LocalId, operands: anytype) bool {
         if (!self.isBindingBorrowed(target)) return false;
-        var counted: usize = 0;
         for (0..GuardedList.borrowLen(operands)) |index| {
-            if (self.localContainsRefcounted(GuardedList.at(operands, index))) counted += 1;
+            if (self.localContainsRefcounted(GuardedList.at(operands, index))) return true;
         }
-        if (counted > 1 and self.solution.mergeSourcesOf(target).len == 0) arcInvariant("ARC borrowed aggregate has more than one refcounted operand and no lenders for them");
-        return counted != 0;
+        return false;
     }
 
     // Ownership-transfer keying layer
@@ -27904,6 +27902,32 @@ test "ARC frame callables: a callable borrows each of several captures" {
     try t.f.expectRc(record, 0, 0, 0);
     try t.f.expectRc(a, 0, 1, 0);
     try t.f.expectRc(b, 0, 1, 0);
+}
+
+test "ARC frame callables: a callable borrows a value captured twice, and two reads of one value" {
+    // p = { fresh, fresh }; a = p.0; b = p.1 or a; g = || bytes(a) over { a, b }; apply(g); p
+    for ([_]bool{ false, true }) |repeated| {
+        var t = try FrameCallableTest.init();
+        defer t.deinit();
+        const reads = try t.lambda(t.f.pair_str, .reads);
+        const apply = try t.caller(.u64);
+        const x = try t.f.local(.str);
+        const y = try t.f.local(.str);
+        const pair = try t.f.local(t.f.pair_str);
+        const a = try t.f.local(.str);
+        const b = try t.f.local(.str);
+        const record = try t.f.local(t.f.pair_str);
+        const g = try t.f.local(t.erased);
+        const result = try t.f.local(.i64);
+        const use = try t.call(result, apply, &.{g}, try t.f.ret(pair));
+        const build = try t.f.assignStruct(record, &.{ a, if (repeated) a else b }, try t.pack(g, reads, record, null, use));
+        const read = try t.f.assignRefField(a, pair, 0, try t.f.assignRefField(b, pair, 1, build));
+        const make = try t.f.assignFreshStr(x, try t.f.assignFreshStr(y, try t.f.assignStruct(pair, &.{ x, y }, read)));
+        const proc = try t.f.addProc(&.{}, make, t.f.pair_str);
+        try t.run(&.{proc});
+        try t.expectPlacement(proc, g, .frame);
+        try testing.expectEqual(@as(usize, 0), t.f.countAllRc());
+    }
 }
 
 test "ARC frame callables: a callable whose captures hold no reference-counted data counts nothing" {
