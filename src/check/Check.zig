@@ -442,11 +442,6 @@ scratch_default_param_vars: base.Scratch(DefaultParamVar),
 scratch_tags: base.Scratch(types_mod.Tag),
 /// scratch record fields used to build up intermediate lists, used for various things
 scratch_record_fields: base.Scratch(types_mod.RecordField),
-/// scratch record-field value-type vars, copied out of the record-fields store
-/// so a graph walk can iterate them while its loop body reallocates that store
-/// (see `dupeRecordFieldTypeVars`). Used as a stack: each copy pushes a batch and
-/// its caller releases it with `clearFrom`, so nested/recursive copies compose.
-scratch_record_field_vars: base.Scratch(Var),
 /// scratch static dispatch constraints used to build up intermediate lists, used for various things
 scratch_static_dispatch_constraints: base.Scratch(ScratchStaticDispatchConstraint),
 /// scratch deferred static dispatch constraints
@@ -2180,7 +2175,6 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .scratch_default_param_vars = .scratch,
     .scratch_tags = .scratch,
     .scratch_record_fields = .scratch,
-    .scratch_record_field_vars = .scratch,
     .scratch_static_dispatch_constraints = .scratch,
     .scratch_deferred_static_dispatch_constraints = .scratch,
     .final_codec_dispatch_constraints = .settled,
@@ -5544,7 +5538,6 @@ fn initAssumePrepared(
         .scratch_vars = try base.Scratch(types_mod.Var).init(gpa),
         .scratch_tags = try base.Scratch(types_mod.Tag).init(gpa),
         .scratch_record_fields = try base.Scratch(types_mod.RecordField).init(gpa),
-        .scratch_record_field_vars = try base.Scratch(types_mod.Var).init(gpa),
         .scratch_static_dispatch_constraints = try base.Scratch(ScratchStaticDispatchConstraint).init(gpa),
         .scratch_deferred_static_dispatch_constraints = try base.Scratch(DeferredConstraintCheck).init(gpa),
         .scratch_default_param_vars = try base.Scratch(DefaultParamVar).init(gpa),
@@ -19964,29 +19957,6 @@ const HoistedConstWalk = enum { value_graph, decl_template };
 /// instead has an exact callable payload, so its signature may itself contain
 /// function types in argument and result positions.
 const HoistedRootTypePurpose = enum { data_constant, callable_binding };
-
-/// Copy a record's field value-type variables onto `scratch_record_field_vars`
-/// and return the start mark of the pushed batch. The batch is
-/// `[mark, scratch_record_field_vars.top())`; the caller reads it *by index* and
-/// releases it with `scratch_record_field_vars.clearFrom(mark)` (typically via
-/// `defer`). The presence axis is never runtime data, so it is not collected
-/// here (one value-type var per field, in field order).
-///
-/// The copy exists because a caller's loop body may reallocate the record-fields
-/// store—a borrowed column view into `self.types` would then dangle—so the
-/// vars must be read out first. Every caller here also *recurses back into this
-/// function* from inside that loop, pushing a nested batch on top of the parent's.
-/// Because the scratch is index-addressed and each nested batch is released before
-/// the parent resumes, stacked use composes. The caller must therefore iterate by
-/// index rather than hold a `[]Var` view: a nested push that grows the backing
-/// buffer relocates it, which would invalidate a borrowed slice but not an index.
-fn dupeRecordFieldTypeVars(self: *Self, presences: []const types_mod.RecordField.Presence) Allocator.Error!u32 {
-    const mark = self.scratch_record_field_vars.top();
-    for (presences) |presence| {
-        try self.scratch_record_field_vars.append(presence.typeVar());
-    }
-    return mark;
-}
 
 fn varIsConcreteHoistedConstTypeInternal(
     self: *Self,
@@ -54390,6 +54360,9 @@ fn captureSchemeDispatchRequirements(
             const codec_phase = self.parkedCodecPhase(candidate.constraint.fn_var);
             if (codec_phase == .boundary) continue;
             const final_codec = codec_phase == .final;
+            // This boundary rejected the relation and reported it
+            // (`reportDerivedCodecOpenRecord`), so no use owes it anything.
+            if (final_codec and self.staticDispatchConstraintIsInactive(candidate.constraint)) continue;
             const unresolved_codec = !final_codec and
                 try self.schemeCandidateIsUnresolvedGeneratedCodec(candidate);
             const scheme_codec = candidate.deferred_generated_codec or final_codec or unresolved_codec;
@@ -54613,26 +54586,19 @@ fn settleBoundaryLocalDerivedCodecRecords(
             for (roots) |root| try self.collectReachableVars(root.interface, &interface_vars);
             interface_collected = true;
         }
-        const local_start = exts.items.len;
-        const reaches_interface = for (shape_exts.items) |ext| {
-            const resolved_ext = self.types.resolveVar(ext);
-            if (resolved_ext.desc.rank != rank) continue;
-            // An uncommitted tail's record has known fields: a codec over it
-            // commits it like any boundary-local row (design.md "Uncommitted
-            // Record Tails").
-            if (interface_vars.contains(ext) and !resolved_ext.desc.flags.uncommitted_record_tail) break true;
-            try exts.append(self.gpa, ext);
-        } else false;
-        if (reaches_interface) {
-            exts.shrinkRetainingCapacity(local_start);
-            try open_in_interface.append(self.gpa, .{ .deferred = deferred, .constraint = codec_constraint });
+        if (!try self.appendBoundaryLocalExts(shape_exts.items, &interface_vars, rank, &exts)) {
+            try open_in_interface.append(self.gpa, .{
+                .receiver_var = deferred.var_,
+                .constraint = codec_constraint,
+                .failure_expr = self.constraintFailureExpr(deferred, codec_constraint),
+            });
         }
         try self.appendBoundaryLocalKinds(shape_kinds.items, &interface_vars, rank, &kinds);
     }
 
     // A final codec relation the boundary's own definitions created waits on
     // the owner's candidate chain rather than in the deferred queue. Its
-    // record kinds settle the same way, so capture can see its inputs settled.
+    // records settle the same way, so capture can see its inputs settled.
     for (roots) |root| {
         const owner_chain = self.scheme_requirement_candidate_chains_by_owner.get(root.owner) orelse continue;
         var next_candidate: collections.OptionalU32 = .some(owner_chain.first);
@@ -54640,19 +54606,28 @@ fn settleBoundaryLocalDerivedCodecRecords(
             const candidate = self.scheme_requirement_candidates.items[candidate_idx];
             next_candidate = candidate.next_of_owner;
             if (self.parkedCodecPhase(candidate.constraint.fn_var) != .final) continue;
+            const codec_receiver = schemeCandidateCodecReceiver(candidate);
+            shape_exts.clearRetainingCapacity();
             shape_kinds.clearRetainingCapacity();
-            try self.collectDerivedCodecOpenRecordParts(schemeCandidateCodecReceiver(candidate), null, &shape_kinds);
-            if (shape_kinds.items.len == 0) continue;
+            try self.collectDerivedCodecOpenRecordParts(codec_receiver, &shape_exts, &shape_kinds);
+            if (shape_exts.items.len == 0 and shape_kinds.items.len == 0) continue;
             if (!interface_collected) {
                 for (roots) |interface_root| try self.collectReachableVars(interface_root.interface, &interface_vars);
                 interface_collected = true;
+            }
+            if (!try self.appendBoundaryLocalExts(shape_exts.items, &interface_vars, rank, &exts)) {
+                try open_in_interface.append(self.gpa, .{
+                    .receiver_var = codec_receiver,
+                    .constraint = candidate.constraint,
+                    .failure_expr = self.finalCodecFailureExpr(candidate.constraint),
+                });
             }
             try self.appendBoundaryLocalKinds(shape_kinds.items, &interface_vars, rank, &kinds);
         }
     }
 
     for (open_in_interface.items) |open| {
-        try self.reportDerivedCodecOpenRecord(open.deferred, open.constraint, env);
+        try self.reportDerivedCodecOpenRecord(open, env);
     }
     if (exts.items.len == 0 and kinds.items.len == 0) return;
 
@@ -54675,6 +54650,41 @@ fn settleBoundaryLocalDerivedCodecRecords(
     }
     try self.checkStaticDispatchConstraints(env, false);
     try self.checkAllConstraints(env);
+}
+
+/// Append each open record extension of one codec's shape that a boundary at
+/// `rank` owns and closes. False when the boundary's interface reaches an
+/// extension a use can still add fields to, in which case none are appended.
+fn appendBoundaryLocalExts(
+    self: *Self,
+    candidates: []const Var,
+    interface_vars: *const collections.EpochBitSet(Var, .unlisted),
+    rank: Rank,
+    out: *std.ArrayList(Var),
+) Allocator.Error!bool {
+    const local_start = out.items.len;
+    for (candidates) |ext| {
+        const resolved_ext = self.types.resolveVar(ext);
+        if (resolved_ext.desc.rank != rank) continue;
+        // An uncommitted tail's record has known fields: a codec over it
+        // commits it like any boundary-local row (design.md "Uncommitted
+        // Record Tails").
+        if (interface_vars.contains(ext) and !resolved_ext.desc.flags.uncommitted_record_tail) {
+            out.shrinkRetainingCapacity(local_start);
+            return false;
+        }
+        try out.append(self.gpa, ext);
+    }
+    return true;
+}
+
+/// The failure expression a codec relation parked for finalization resolves
+/// under.
+fn finalCodecFailureExpr(self: *const Self, constraint: StaticDispatchConstraint) ?CIR.Expr.Idx {
+    const parked = self.final_codec_dispatch_constraint_fns.get(constraint.fn_var) orelse
+        base.invariant("a codec relation in its final phase was not parked for finalization", .{});
+    const raw = self.final_codec_dispatch_constraints.items[parked.index].failure_expr.get() orelse return null;
+    return @fromBackingInt(@intCast(raw));
 }
 
 /// Append each of `candidates` that a boundary at `rank` owns and whose
@@ -54708,8 +54718,9 @@ fn dispatchInstantiationExpr(self: *Self, constraint: StaticDispatchConstraint) 
 }
 
 const OpenRecordCodec = struct {
-    deferred: DeferredConstraintCheck,
+    receiver_var: Var,
     constraint: StaticDispatchConstraint,
+    failure_expr: ?CIR.Expr.Idx,
 };
 
 /// Reject a derived codec whose value shape holds a record row that a
@@ -54718,25 +54729,24 @@ const OpenRecordCodec = struct {
 /// closing the row would narrow the definition's own type.
 fn reportDerivedCodecOpenRecord(
     self: *Self,
-    deferred: DeferredConstraintCheck,
-    constraint: StaticDispatchConstraint,
+    open: OpenRecordCodec,
     env: *Env,
 ) Allocator.Error!void {
-    const failure_expr = self.constraintFailureExpr(deferred, constraint);
+    const constraint = open.constraint;
     // The codec call is where the program requested the derivation, and where
     // destructuring or annotating fixes it.
     const region = self.derivedCodecDiagnosticRegion(
         constraint,
-        self.dispatchInstantiationExpr(constraint) orelse failure_expr,
-        self.deferredEntryRegion(deferred),
+        self.dispatchInstantiationExpr(constraint) orelse open.failure_expr,
+        self.getRegionAt(open.receiver_var),
     );
-    const snapshot = try self.snapshotVarForError(deferred.var_);
+    const snapshot = try self.snapshotVarForError(open.receiver_var);
     _ = try self.problems.appendProblem(.{ .derived_codec_open_record = .{
         .region = region,
         .direction = if (constraint.fn_name.eql(self.cir.idents.parser_for)) .parse else .encode,
         .record_snapshot = snapshot,
     } });
-    try self.poisonConstraintFailure(deferred.var_, constraint, env, failure_expr);
+    try self.poisonConstraintFailure(open.receiver_var, constraint, env, open.failure_expr);
     try self.markStaticDispatchRejected(constraint);
 }
 
@@ -63017,6 +63027,8 @@ fn checkFinalGeneratedCodecConstraints(self: *Self, env: *Env) Allocator.Error!v
 
     for (self.final_codec_dispatch_constraints.items) |pending| {
         if (self.settled_static_dispatch_constraint_fns.contains(pending.constraint.fn_var)) continue;
+        // A boundary that rejected the relation reported it there.
+        if (self.staticDispatchConstraintIsInactive(pending.constraint)) continue;
         const relation = if (self.schemeDefersGeneratedCodecConstraint(pending.constraint.fn_var))
             try self.finalCodecRelationInstance(pending, env)
         else
@@ -65724,8 +65736,19 @@ fn closeTagRowsForDerivationHelp(
     }
 }
 
+/// Whether a record field's type may be the `Try(ok, [Missing])` form, whose
+/// `Err(Missing)` stands for the field being left out. An optional field's
+/// kind already says that, so its type is an ordinary value's, where the form
+/// has no meaning (design.md "Structural Serialization Methods").
+fn codecFieldMayUseMissingTry(self: *Self, presence: types_mod.RecordField.Presence) bool {
+    return switch (self.dispatchFieldKind(presence)) {
+        .optional => false,
+        .required, .defaulted, .variable, .poisoned => true,
+    };
+}
+
 /// One position a derived parser must be able to read. `field` is a record
-/// field, which additionally admits the `Try` field encodings.
+/// field whose type may be the `Try(ok, [Missing])` form.
 const DerivedParseQuery = union(enum) {
     shape: Var,
     field: Var,
@@ -65860,7 +65883,8 @@ fn expandDerivedParseQuery(
                 const fields_slice = self.types.getRecordFieldsSlice(record.fields);
                 try pending.append(self.gpa, .{ .record_ext = record.ext });
                 for (fields_slice.items(.presence)) |presence| {
-                    try pending.append(self.gpa, .{ .field = presence.typeVar() });
+                    const field_var = presence.typeVar();
+                    try pending.append(self.gpa, if (self.codecFieldMayUseMissingTry(presence)) .{ .field = field_var } else .{ .shape = field_var });
                 }
                 return .supported;
             },
@@ -67917,7 +67941,8 @@ fn combineDerivedSupport(a: DerivedSupport, b: DerivedSupport) DerivedSupport {
 }
 
 /// One position a derived encoder must be able to write. `record_field`
-/// additionally admits a missing-field `Try`, which writes its ok payload.
+/// additionally admits a missing-field `Try`, which writes its ok payload
+/// (`codecFieldMayUseMissingTry`).
 const DerivedEncodeQuery = union(enum) {
     shape: Var,
     record_field: Var,
@@ -68036,7 +68061,8 @@ fn expandDerivedEncodeQuery(
             .record => |record| {
                 try pending.append(self.gpa, .{ .record_ext = record.ext });
                 for (self.types.getRecordFieldsSlice(record.fields).items(.presence)) |presence| {
-                    try pending.append(self.gpa, .{ .record_field = presence.typeVar() });
+                    const field_var = presence.typeVar();
+                    try pending.append(self.gpa, if (self.codecFieldMayUseMissingTry(presence)) .{ .record_field = field_var } else .{ .shape = field_var });
                 }
                 return .supported;
             },
@@ -73589,9 +73615,6 @@ fn DerivedCodecFrame(comptime Task: type) type {
         vars: std.ArrayListUnmanaged(Var) = .empty,
         /// The union whose payloads are being validated.
         tags: types_mod.TagUnion = undefined,
-        /// An encoded record's field vars, as a range of
-        /// `scratch_record_field_vars`.
-        scratch_top: ?u32 = null,
         nominal: NominalCodecFrame = undefined,
     };
 }
@@ -73694,10 +73717,6 @@ fn releaseDerivedCodecFrame(self: *Self, comptime Task: type, inputs: DerivedCod
         },
         .var_, .record, .tuple, .tag_union, .tag_ext, .nominal, .method, .implicit => {},
     };
-    if (frame.scratch_top) |top| {
-        self.scratch_record_field_vars.clearFrom(top);
-        frame.scratch_top = null;
-    }
     if (frame.stage == .backing) self.leaveDerivedCodecBacking(inputs, &frame.nominal);
 }
 
@@ -73829,9 +73848,12 @@ fn stepDerivedParse(
             }
             if (derivedCodecFailed(input)) |failed| return .{ .done = failed };
             if (frame.index == frame.presences.items.len) return .{ .done = .ok };
-            const field_var = frame.presences.items[frame.index].typeVar();
+            const presence = frame.presences.items[frame.index];
             frame.index += 1;
-            return .{ .child = .{ .var_ = .{ .var_ = field_var, .context = .record_field } } };
+            return .{ .child = .{ .var_ = .{
+                .var_ = presence.typeVar(),
+                .context = if (self.codecFieldMayUseMissingTry(presence)) .record_field else .shape,
+            } } };
         },
         .tuple => |task| {
             switch (frame.stage) {
@@ -73985,15 +74007,15 @@ fn validateDerivedParseRecordFields(
     const failure_expr = inputs.failure_expr;
     var collected = std.ArrayList(types_mod.RecordField.Presence).empty;
     defer collected.deinit(self.gpa);
-    if (derivedCodecFailed(try self.collectDerivedRecordFields(record_var, &collected))) |result| return result;
+    if (derivedCodecFailed(try self.collectDerivedRecordFields(record_var, &collected, env))) |result| return result;
     try field_presences.appendSlice(self.gpa, collected.items);
     if (field_presences.items.len > 0) {
         if (derivedCodecFailed(try self.validateRenameFieldMethod(encoding_var, constraint, env, region, failure_expr, walk))) |result| return result;
     }
 
     for (field_presences.items) |presence| {
-        const field_var = presence.typeVar();
-        if (derivedCodecFailed(try self.pinWildcardOptionalParseField(field_var, env, region))) |result| return result;
+        if (!self.codecFieldMayUseMissingTry(presence)) continue;
+        if (derivedCodecFailed(try self.pinWildcardOptionalParseField(presence.typeVar(), env, region))) |result| return result;
     }
     return null;
 }
@@ -74261,7 +74283,7 @@ fn validateDerivedCodecVariable(
     // A private instance of a parked relation validates a copy of the
     // definition's variable; the call forwards to the definition's own one,
     // whose where clause the enclosing evidence chain answers for.
-    const source = self.codecInstanceSource(var_);
+    const source = self.codecInstanceTemplateVar(var_) orelse var_;
     self.markWhereClauseBodyRequired(self.types.resolveVar(source).desc.content.rigid, use);
     try self.recordGeneratedCodecCall(method, source, expected_fn, expected_fn, var_);
     return .ok;
@@ -74274,26 +74296,28 @@ fn validateDerivedCodecVariable(
 /// event can still determine it, the obligation on it belongs to whatever
 /// type it becomes: a variable a definition's scheme quantifies is
 /// substituted by each use, which validates its own copy of the relation.
-/// At the final codec boundary a variable no scheme quantifies is never
-/// determined again, and the generated parser reads that part of the shape
+/// At the final codec boundary any other variable is never determined again
+/// (one a definition generalizes without its codec relation becoming part of
+/// its scheme included), and the generated parser reads that part of the shape
 /// whenever its input names it, so the parser has a part that never resolved
 /// to a concrete type and cannot be derived.
 fn derivedParseBackingVariable(self: *Self, var_: Var) DerivedParseValidation {
     if (!self.checking_final_codec_dispatch_constraints) return .ok;
-    if (self.types.resolveVar(self.codecInstanceSource(var_)).desc.rank == .generalized) return .ok;
-    return .undetermined;
+    return if (self.codecInstanceTemplateVar(var_) != null) .ok else .undetermined;
 }
 
 /// The template variable a private codec instance's copy `var_` stands for
-/// (`finalCodecRelationInstance`), or `var_` outside such an instance.
-fn codecInstanceSource(self: *Self, var_: Var) Var {
-    const frame = self.active_codec_derivation_frame orelse return var_;
+/// (`finalCodecRelationInstance`), or null when `var_` is not such a copy.
+/// Each use substitutes a template's variables and validates its own copy of
+/// the relation at what they become, so the instance owes nothing on them.
+fn codecInstanceTemplateVar(self: *Self, var_: Var) ?Var {
+    const frame = self.active_codec_derivation_frame orelse return null;
     const copies = self.codec_derivation_frames.items[frame].instance_copies;
     const root = self.types.resolveVar(var_).var_;
     for (self.final_codec_instance_copy_pairs.items[copies.start..][0..copies.len]) |pair| {
         if (self.types.variableHasRoot(pair.copy, root)) return pair.source;
     }
-    return var_;
+    return null;
 }
 
 fn finishDerivedParseNominal(
@@ -74320,10 +74344,16 @@ fn finishDerivedParseNominal(
     } } };
 }
 
+/// Collect a record's fields in row order. At the final codec boundary
+/// nothing can add a field to a row that is still open, so the row closes
+/// with the fields it has (design.md "Derived Structural Codec Record-Row
+/// Closure"). A row a use can still extend was reported at the boundary that
+/// publishes it (`reportDerivedCodecOpenRecord`).
 fn collectDerivedRecordFields(
     self: *Self,
     record_var: Var,
     field_presences: *std.ArrayList(types_mod.RecordField.Presence),
+    env: *Env,
 ) Allocator.Error!DerivedParseValidation {
     var current = record_var;
     var guard = types_mod.debug.IterationGuard.init("collectDerivedRecordFields");
@@ -74341,7 +74371,12 @@ fn collectDerivedRecordFields(
                 } else return .unsupported;
             },
             .err => return .ok,
-            .flex, .rigid, .field_presence => return .unsupported,
+            .flex => {
+                if (!self.checking_final_codec_dispatch_constraints or
+                    self.varLiteralKind(current) != null) return .unsupported;
+                try self.unifyWith(current, .{ .structure = .empty_record }, env);
+            },
+            .rigid, .field_presence => return .unsupported,
         }
     }
 }
@@ -74665,8 +74700,9 @@ fn stepDerivedEncode(
                 // is that use's obligation. One nothing determines seals to
                 // the empty tag union, which no value has: nothing reaches
                 // its encoder, and the generated encoder gives a tag that
-                // carries it no branch.
-                .flex => .{ .done = if (walk.nominal_backing_depth > 0) .ok else .unsupported },
+                // carries it no branch. Anywhere else a type variable is
+                // encodable only as a use's own obligation.
+                .flex => .{ .done = if (walk.nominal_backing_depth > 0 or self.codecInstanceTemplateVar(resolved.var_) != null) .ok else .unsupported },
                 .rigid => |rigid| .{
                     .done = blk: {
                         if (self.rigidCodecRequirement(rigid, self.cir.idents.encoder_for) != null) {
@@ -74687,24 +74723,19 @@ fn stepDerivedEncode(
         .record => |record_var| {
             if (frame.stage == .start) {
                 frame.stage = .components;
-                var field_presences = std.ArrayList(types_mod.RecordField.Presence).empty;
-                defer field_presences.deinit(self.gpa);
-                if (derivedCodecFailed(try self.collectDerivedRecordFields(record_var, &field_presences))) |result| return .{ .done = result };
+                if (derivedCodecFailed(try self.collectDerivedRecordFields(record_var, &frame.presences, env))) |result| return .{ .done = result };
 
-                const has_fields = field_presences.items.len > 0;
+                const has_fields = frame.presences.items.len > 0;
                 if (derivedCodecFailed(try self.validateDerivedEncodeRecordMethods(record_var, encoding_var, state_var, err_var, constraint, env, region, inputs.failure_expr, has_fields, walk))) |result| return .{ .done = result };
-
-                const vars_top = try self.dupeRecordFieldTypeVars(field_presences.items);
-                frame.scratch_top = vars_top;
-                frame.index = vars_top;
-                frame.inner = self.scratch_record_field_vars.top();
             }
             if (derivedCodecFailed(input)) |failed| return .{ .done = failed };
-            if (frame.index == frame.inner) return .{ .done = .ok };
-            const field_var = self.scratch_record_field_vars.items.items[frame.index];
+            if (frame.index == frame.presences.items.len) return .{ .done = .ok };
+            const presence = frame.presences.items[frame.index];
             frame.index += 1;
-            if (try self.missingTryInfoForVar(field_var)) |info| return .{ .child = .{ .var_ = info.ok_var } };
-            return .{ .child = .{ .var_ = field_var } };
+            if (self.codecFieldMayUseMissingTry(presence)) {
+                if (try self.missingTryInfoForVar(presence.typeVar())) |info| return .{ .child = .{ .var_ = info.ok_var } };
+            }
+            return .{ .child = .{ .var_ = presence.typeVar() } };
         },
         .tuple => |task| {
             if (frame.stage == .start) {
