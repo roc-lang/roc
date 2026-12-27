@@ -119,3 +119,14 @@ test "a derived method of a local type is not a value" {
         \\}
     , &.{"Derived Method Used As Value"});
 }
+
+test "a local annotation-only declaration of an undeclared type still reports that it has no value" {
+    try expectTitles(
+        \\make = |n| {
+        \\    m = n + 1.U64
+        \\    d : Nope -> U64
+        \\    f = |x| x + d(x)
+        \\    f(m)
+        \\}
+    , &.{ unused, read });
+}
