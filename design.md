@@ -15763,7 +15763,9 @@ delivering a result the annotation promised for every type for one type
 only, and is reported as the body not fitting the annotation. A rejection
 is reported at the body value and retires it, exactly as an immediate
 rejection does, after the relation is rolled back so the report shows the
-type the enclosing function determined. Only a relation to an ANNOTATED
+type the enclosing function determined. Several results can wait for one
+variable; once one of them rejects it, the others retire their values without
+another report. Only a relation to an ANNOTATED
 result waits (`Check.ResultTarget`); a relation that infers a result is
 what determines it, and relates the value's type as it stands. The body's
 coercion record names the annotated result itself as the wide type, since
@@ -15773,6 +15775,28 @@ cell (Closed Result Rows At Template Boundaries).
 `test/snapshots/deferred_result_relation.md` pins the accepted and rejected
 sides, and `test/cli/DestructuredStepWidenedMatch.roc` runs the widened
 calls inside the enclosing function on every backend.
+
+A `_` hole in the annotation declares nothing (Free Payload Variables Close
+Per Use), so there is no annotation there for the body to be verified
+against. Once the body is related to its annotation, and before the
+definition generalizes, a variable standing at a hole, or inside the type the
+body gave one, is related at once, as a relation that infers a result is
+(`Check.relateInferredResultPositions`): `one = "a"` with `item : {} -> _` and
+`item = |_| one` gives `item` the one type of `one`, and quantifying the hole
+instead would give each use a type nothing relates to `one`. The body can also
+give a hole the type of a position the annotation writes, as `T(p, p)` does at
+`[T(AB, _)]`; `p` then stands at the written position too, so it waits, and the
+hole is quantified with the declared type. That relation makes the two
+positions one class, so the written positions are recorded before the body is
+checked (`Check.collectDeclaredPositions`). A hole inside a
+position the annotation does write, as in `inner : {} -> Try(_, [Bad])` with
+`inner = |_| p`, is not known until `p` is: the position waits like any other,
+its declared rows are quantified, and the hole is held at the rank of `p`
+(`DeferredResultRelation.holes_rank`), so every use of `inner` shares it and
+the discharge relates it to `p` rather than to a fresh rigid. If a boundary
+finds that a scope further out owns `p`, it lowers the hole with it
+(`Check.holdResultHolesAtRank`). Accepted and rejected sides are pinned by
+the `issue 14088` tests in `type_checking_integration.zig`.
 
 A forwarder's argument and result rows can be one class. The copy separates
 only the result, so the argument row stays closed, and a call at a tag the
@@ -20142,6 +20166,12 @@ site to any family below must classify it here.
 
 Other solved-graph mutations:
 
+- `relateInferredResultPositions` and `holdResultHolesAtRank`—policy: Row
+  Subsumption, "Deferred result relations". A result relation waiting for an
+  enclosing scope whose position is a `_` hole, and no position the annotation
+  writes, is related at once, and a hole
+  inside a position that keeps waiting is pinned at the rank of the variable
+  the relation waits for (`pinReachableVarsAtRank`).
 - `keepRequirementVarsWeak`—policy: Polymorphic Constants. At a polymorphic
   constant's generalization boundary, every class at the boundary's rank that
   carries a requirement, with every class the requirement reaches, is pinned
@@ -24678,12 +24708,34 @@ own cells unifies the cell with that other node, so the expansion's interface
 is specific to that type and is stored for no other request.
 
 A generalized local function's relations are applied in a child scope frame
-at its use. A use inside that frame is a recursive use, which an annotated
+at its use, over detached inputs, and summarized like a dependency's, in their
+own key domain. Its input is wider than a dependency's: the use, the scope's
+own substitution cells, and those of every enclosing frame, because a local's
+relations can also constrain the variables of the frames around it. The key's
+evidence is the whole evidence chain, whose innermost frame names the scope.
+Local functions that each use the one before them several times are therefore
+related once per function and distinct input, not once per path between them
+(the pins are the compile tests in `src/compile/test/issue_14365_test.zig`).
+
+A use's summary is taken from its component before the use relates back, and
+only when the use is the component's root: a use inside a larger recursive
+component has already related its enclosing variables to that component's. Nor
+is a use summarized whose evidence names live cells or a declaration context of
+the requesting graph, which the key does not record. Such an expansion still
+answers a later use of the very same cells and evidence in its graph, since its
+relations reach exactly those cells. A local expansion's variables stand for
+its request's, as an expansion's hole cells do, so a recursive dependency
+request made inside a local function is recognized through the detached cells
+and joins the unfinished expansion it names.
+
+A use inside the scope's own frame is a recursive use, which an annotated
 local may make at another instantiation of its own variables, so it relates
 to a fresh instantiation of the scope's root that shares only the enclosing
 frames' variables. The active frame already applies the scope's relations,
 and what they imply about enclosing variables is the same at every
-instantiation.
+instantiation. Local functions cannot be mutually recursive, so the only scopes
+a use finds active are its own and its lexical ancestors', which are active at
+every use of it: a summary never depends on which other scopes were active.
 
 A component is complete when its root expansion finishes, before the root
 relates back to its request: every other member has related back only to a
@@ -28361,10 +28413,20 @@ environment reaches one of its own lambdas. Otherwise the scheme is every
 node of its function types (arguments, callable slots, results, and through
 the slots every member's captures and the images of the instantiations
 members name) that the group owns, that its environment does not reach, and
-that reaches a callable slot. Every callable-bearing lazy leaf the walk meets
-is expanded first, so a scheme holds no leaf: an image reproduces the ties a
-leaf's expansion would make, and finalization never gives an untouched
-scheme leaf a clone other leaves share. A delayed image (below) the group
+that reaches a callable slot. A callable-bearing lazy leaf the walk meets is
+expanded first when its expansion would tie it to another var: when it is in a
+clone context, or reads a binding of an argument scope it inherited. An image
+then reproduces those ties. Any other leaf stands for a fresh clone of its
+Monotype that nothing else references (Row Joins), so it stays a leaf and is a
+scheme node as it stands, and its image is a fresh leaf of the same Monotype,
+never a delayed image. A function type that repeats a type along many paths
+therefore costs its Monotype's graph, not its paths: the pin is the compile
+test "lambda-set solving a type that holds a shared type twice per level grows
+linearly" (`src/compile/test/issue_14365_test.zig`). Nothing expands a scheme
+leaf once the group finishes, so a reader without an instance reads it through
+a fresh leaf of its own, and finalization, which gives other untouched leaves
+one shared clone, stores the clone's content in the scheme node itself: scheme
+nodes are named by their vars, so no two are ever one class. A delayed image (below) the group
 never expanded is a scheme node as it stands: it stands for a scheme node of
 the group it instantiates, so it reaches a callable slot, and the walk does
 not expand it. Instead the walk visits every image made so far of every
@@ -34909,7 +34971,13 @@ LIR lowerer records each emitted `assign_ref` target's provenance from it, and
 the resolution in `lir/erased_owner.zig` follows it. A LIR transform that
 rewrites the definitions on such a chain, as join scalarization does when it
 turns field reads into aliases, re-resolves the reuse sources of the procedures
-it changes with that resolution. Both lowerings record the closure as every
+it changes with that resolution. ARC solves which local holds each unit from the
+resolved sources, so nothing re-resolves them afterwards: a committed reread
+(Field Takes From Dying Aggregates) becomes an alias that can hold a unit of its
+own, and a call through it still transfers that unit. Certification therefore
+requires the closure and the reuse source to resolve to one root, not the reuse
+source to be that root, and its ownership ledger checks that the reuse source
+holds the unit a transfer moves. Both lowerings record the closure as every
 erased call's reuse source, resolved to the allocation's root after lowering,
 and mark `result_reuse` when the call's result type holds exactly one
 erased-callable slot (`.boxy`: `types.Converter.erasedResultSlots`: a function
@@ -37602,6 +37670,13 @@ Preparation uses only parser state and releases it before compilation. It does
 not allocate a type store, run an extra checking pass, or retain dependency ASTs.
 Checking remains responsible for validating implementations and entrypoint types.
 
+A staged default app is compiled from generated sources: the user's file with
+its platform wiring, and the Echo platform. `check` and the interpreter's
+run-once path write no files of their own, so they serve those sources from
+memory (`CoreCtx.VirtualDir`) at paths below the user's file, and need no
+writable directory. Commands that link an executable write the sources into the
+scratch directory that already holds their link inputs.
+
 ## Isolated Effects
 
 A top-level `expect!` is a test whose body may perform effects. It is the only
@@ -38021,6 +38096,28 @@ signal context and no stack bounds, because a process without libc has no
 exact stack range to report: a fault within `stack_overflow_proximity` of the
 stack pointer is reported as a stack overflow, and every other `SIGSEGV` is
 reported as a segmentation fault together with its fault address.
+
+The Linux runtime names the Roc functions on the stack when a program an
+optimizing build produced crashes. It walks the stack with the executable's
+unwind tables (`src/default_platform/stack_walk.zig`; see "Unwind Tables"),
+so it visits every frame, and no generated function keeps a frame pointer for
+its sake. A signal can stop a function anywhere, so that walk starts from all
+of the interrupted registers. A caller's frame is looked up by its call, the
+byte before the return address: a call that never returns can be its
+function's last instruction, and then the return address is in the next
+function.
+
+Which function a frame belongs to comes from a record the LLVM backend
+attaches to each function it compiles from a procedure
+(`src/default_platform/proc_record.zig`), with the procedure's name and
+location. LLVM writes the record together with the function's final code range,
+and drops it when it drops the function. A record therefore keeps no function
+alive and hides none from the inliner. A frame outside every recorded range
+is not a source function's and is not printed: builtins, reference-counting
+helpers, the runtime itself, and procedures the compiler made with neither a
+name nor a location in the source have no records. A procedure compiled to a body
+and an adapter that unpacks its arguments has a record for each, which say
+which they are, so the two frames of one call print once.
 
 The macOS runtime (`c_runtime.zig`) handles `SIGSEGV` and `SIGBUS`, the
 signal Darwin raises for a fault in the guard region below a stack, on an
@@ -39282,7 +39379,9 @@ handling, which walks frame pointers (see "Compile-Time Constants").
 
 The native objects Roc's own build compiles for programs are built with
 LLVM and asynchronous unwind tables: the builtins object, the Boxy runtime
-object, the machine-code shim and the interpreter shim. Zig's self-hosted
+object, the machine-code shim, the interpreter shim, and the default
+platforms' runtime and compiler-rt objects. The Linux process entry point
+marks its return address undefined, which ends a walk of the stack. Zig's self-hosted
 backend omits `.eh_frame` from a stripped object, so those objects never use
 it. The interpreter's hosted-call trampoline is assembly, and states its
 frame with CFI directives, or SEH directives on Windows.
@@ -39585,8 +39684,8 @@ procedures it generates, the payloads they pack, and the erased procedures they
 register all agree with the program's values.
 
 Headerless default apps never hot reload. They compile through synthetic
-temporary source files that are discarded after each run, so there is nothing
-stable to reload; they always run once, even where the shared-memory shim is
+sources that are discarded after each run, so there is nothing stable to
+reload; they always run once, even where the shared-memory shim is
 available. Hot loading therefore applies only to apps with a real platform
 header. Windows uses explicit shared-memory handle inheritance for both the host
 shim child and the internal rebuild worker.
