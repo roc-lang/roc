@@ -275,6 +275,12 @@ pub fn isFrame(data_ptr: ?[*]u8, atomicity: utils.RcAtomicity) bool {
     return utils.loadRefcount(rc_ptr, atomicity) == utils.REFCOUNT_FRAME;
 }
 
+/// Whether `data_ptr` is a callable in immutable data
+/// (`utils.REFCOUNT_STATIC_DATA`), which lives as long as the data.
+pub fn isStatic(data_ptr: [*]u8) bool {
+    return refcountPtr(data_ptr).* == utils.REFCOUNT_STATIC_DATA;
+}
+
 /// Mark the frame storage of a callable whose frame has ended. A debug
 /// build's retain, release or call of it then fails as a use after free.
 pub fn retireFrame(data_ptr: [*]u8) void {

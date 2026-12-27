@@ -1,8 +1,7 @@
-//! The checked modules one or more `.boxy` programs lower, with what the
-//! programs read about the modules alone. An evaluation that lowers one set
-//! of modules once per level of its compile-time roots registers them once,
-//! so the setup of each program costs what that program lowers
-//! (design.md "Compile-Time Evaluation Strategy").
+//! The checked modules a `.boxy` program lowers, with what the program reads
+//! about the modules alone. What a module's own bodies say is indexed when the
+//! program first asks about that module, so a program's setup does not grow
+//! with the bodies of modules it calls only by symbol.
 
 const std = @import("std");
 const base = @import("base");
@@ -38,11 +37,10 @@ const ConstantKey = struct { module: [32]u8, constant: u32 };
 /// A compile-time root, by its module in the set.
 pub const RootKey = struct { module: ModuleIndex, root: checked.ComptimeRootId };
 
-/// A checked type of one module of the set.
+/// A checked type of one of the modules.
 pub const CheckedTypeKey = struct { module: ModuleIndex, ty: checked.CheckedTypeId };
 
-/// See the file comment. One program at a time reads a set: what a program
-/// asks for first is indexed then.
+/// See the file comment.
 pub const ModuleSet = struct {
     allocator: Allocator,
     modules: types.Modules,
@@ -60,8 +58,8 @@ pub const ModuleSet = struct {
     /// then root order, over the first `instance_modules` modules.
     constant_instances: std.AutoHashMapUnmanaged(ConstantKey, std.ArrayList(RootKey)) = .empty,
     instance_modules: usize = 0,
-    /// What a lowered program names its modules by, once a program is
-    /// lowered (`prepareOutput`).
+    /// What the program names its modules by, once it is lowered
+    /// (`prepareOutput`).
     output: ?Output = null,
     /// Body metadata is indexed only when a consumer asks about that module.
     /// Imported code called only by symbol needs no local body lookup tables.
@@ -83,8 +81,7 @@ pub const ModuleSet = struct {
     omitted_defaults: std.AutoHashMapUnmanaged(OmittedLabel, OmittedDefault) = .empty,
 
     const Output = struct {
-        /// The source files and lowering modules, which every program of the
-        /// set reads.
+        /// The source files and lowering modules.
         tables: *LirProgram.ModuleTables,
         /// The source file of each module, by module index.
         source_files: []const u32,
@@ -148,28 +145,19 @@ pub const ModuleSet = struct {
         const index = try self.modules.add(added);
         if (@backingInt(index) < self.body_indexed.items.len) return index;
         self.body_indexed.appendAssumeCapacity(false);
-        base.dev_diagnostics.countTestWork(.boxy_registered_modules, 1);
         if (self.platform == null and added.platform_type_inputs.requirements.items().len != 0) self.platform = index;
         if (added.platform_requirement_solutions.solutions.items().len != 0) self.solvers.appendAssumeCapacity(index);
         if (self.builtin == null and added.module_env.module_role == .builtin) self.builtin = index;
         return index;
     }
 
-    /// Read the root module's view again for a program lowered after the
-    /// evaluation completed values of `modules`' root.
-    pub fn refreshRoot(self: *ModuleSet, modules: Common.CheckedModules) void {
-        const root = &self.modules.views.items[0];
-        std.debug.assert(root.key.eql(modules.root.module.key.digest()));
-        root.view = checked.importedView(modules.root.module);
-    }
-
     fn view(self: *const ModuleSet, index: ModuleIndex) *const types.ModuleView {
         return self.modules.get(index);
     }
 
-    /// Give the set's modules what a lowered program names them by.
+    /// Give the modules what a lowered program names them by.
     pub fn prepareOutput(self: *ModuleSet, input: lower.Input) Allocator.Error!*const Output {
-        if (self.output == null) self.output = try self.buildOutput(input);
+        self.output = try self.buildOutput(input);
         return &self.output.?;
     }
 

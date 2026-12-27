@@ -24324,29 +24324,22 @@ lowers (`seedUnitWorkers`), so a scope no body of the unit lowers is no
 procedure of its object. A compile-time program evaluating a root enters it
 through its own root procedure, never through another object's wrapper.
 
-A function value has no slot for another root to read, so a module's roots
-holding one, with every pending root they read, run first in their own
-programs, in the order their checked reads give (`FunctionRoots`). Roots that
-read each other form one group, and each program evaluates the incomplete roots
-of every group whose reads outside itself are complete. A group none of whose
-roots completed runs again once every other group that can complete has, since
-it may have read a value no checked reference names; when that completes
-nothing either, the roots left run once more together and fail as they read.
-The module's remaining roots then restore the stored values.
-
-A chain of such constants is one program per link, so a program's setup costs
-what its own roots reach, not what the module or its imports hold. The
-programs of one evaluation lower the same modules, which the first registers
-in a `Boxy.ModuleSet` (`LoweredModules`) and each later one reads
-(`Input.shared_modules`): the modules by key, identity and link name, their
-source files, lowering ids and report owners, their hosted bindings, and the
-body metadata of each module a program has asked about. The set holds only
-what the checked modules alone decide. A linked unit's function metadata is
-indexed once for the evaluation (`StoredFn.MetadataIndex`), and a program
-reads from it the types, capture nodes and function records its own values
-reach. A program's types, workers, layouts and
-the values its own roots complete are its own. Everything else a program looks
-up by module it reads from that module's published tables by id.
+A root whose value holds functions is read like any other, from its
+compile-time value slot, so all of an evaluation's roots run in one program
+and a chain of such constants compiles each function once, however many links
+hold it. Publishing the value freezes its callables with the rest of it
+(`NativeRootExport`): a frozen callable keeps the code and the immutable words
+its record holds (its type table and its record's descriptor), and its
+captured values are frozen after it. The frozen value is read only inside the
+evaluation, so it names a callable that is already immutable data, such as one
+read from another root's slot, where it is, and publishing a link costs what
+that link adds. Storing works from the slot for the same reason: the evaluation
+remembers the node it stored each immutable callable as
+(`ConstStoreWriter.StoredFunctions`), so a constant holding a function an
+earlier constant holds names that function's node. A linked unit's function
+metadata is indexed once for the evaluation (`StoredFn.MetadataIndex`), and a
+program reads from it the types, capture nodes and function records its own
+values reach.
 
 The stored form lives in `CompileTimeRoot.boxy_value`, beside the payload the
 `.lss` evaluator fills, because a recipe means nothing to Monotype. Each producer

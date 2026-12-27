@@ -70,11 +70,14 @@ const RuntimeValueAddress = struct {
 /// Runtime erased-callable identity decoded into the LIR proc and capture data.
 pub const ErasedCallableResolution = struct {
     proc: lir.LIR.LirProcSpecId = undefined,
-    external: ?struct { owner: [32]u8, identity: lir.LIR.ProcIdentity } = null,
+    external: ?@FieldType(lir.CheckedPipeline.BoxyStoredFunctions.Code, "external") = null,
     capture_ptr: [*]u8,
+
+    pub fn boxyCode(self: ErasedCallableResolution) lir.CheckedPipeline.BoxyStoredFunctions.Code {
+        return if (self.external) |external| .{ .external = external } else .{ .proc = self.proc };
+    }
 };
 
-/// Resolves erased-callable runtime data for the active evaluator.
 /// How a `.boxy` program's function values are read.
 pub const BoxyFunctions = struct {
     retained: *lir.CheckedPipeline.BoxyStoredFunctions,
@@ -82,6 +85,23 @@ pub const BoxyFunctions = struct {
     result: *LirProgram.Result,
     /// The module whose constants the writer stores into.
     store_module: checked.ModuleId,
+    /// The function values of the program's immutable data its writers have
+    /// stored.
+    stored: *StoredFunctions,
+};
+
+/// Where a program's writers stored the function values of its immutable
+/// data. Such a value never changes, so each root holding it names one node:
+/// a chain of constants each holding the function before it stores each
+/// function once.
+pub const StoredFunctions = struct {
+    nodes: std.AutoHashMapUnmanaged(Key, checked.ConstNodeId) = .empty,
+
+    const Key = struct { module: [32]u8, address: usize, plan: LirProgram.ConstPlanId };
+
+    pub fn deinit(self: *StoredFunctions, allocator: Allocator) void {
+        self.nodes.deinit(allocator);
+    }
 };
 
 /// Resolves erased-callable runtime data for the active evaluator.
@@ -211,10 +231,7 @@ pub const Writer = struct {
         const functions = self.boxy_functions orelse writerInvariant("a function value reached a program that stores none");
         const data_ptr = self.readErasedCallablePointer(value);
         const resolved = try self.erased_callable_resolver.resolve(self.erased_callable_resolver.context, data_ptr);
-        const described = if (resolved.external) |external|
-            try functions.retained.describeImported(self.allocator, functions.result, functions.store_module, external.owner, external.identity, resolved.capture_ptr)
-        else
-            try functions.retained.describe(self.allocator, functions.result, functions.store_module, resolved.proc, resolved.capture_ptr);
+        const described = try functions.retained.describe(self.allocator, functions.result, functions.store_module, resolved.boxyCode(), resolved.capture_ptr);
         // The frame owns the recipe only after pushStoreFrame succeeds.
         errdefer self.allocator.free(described.recipe);
         defer self.allocator.free(described.captures);
@@ -522,14 +539,25 @@ pub const Writer = struct {
     fn startStore(self: *Writer, request: ValueRequest) Error!checked.ConstNodeId {
         if (self.memoAddress(request.plan, request.layout_idx, request.value, request.storage)) |address| {
             if (self.stored_values.get(address)) |existing| return existing;
+            const immutable = self.immutableFunction(request, address);
+            if (immutable) |key| if (self.boxyFunctions().stored.nodes.get(key)) |existing| return existing;
             const node = try self.store.reserve();
             try self.stored_values.put(address, node);
+            if (immutable) |key| try self.boxyFunctions().stored.nodes.put(self.allocator, key, node);
             try self.beginFresh(node, request);
             return node;
         }
         const node = try self.store.reserve();
         try self.beginFresh(node, request);
         return node;
+    }
+
+    /// `request`'s key in the program's stored functions when it is a
+    /// function value in immutable data, whose allocation is at `address`.
+    fn immutableFunction(self: *const Writer, request: ValueRequest, address: RuntimeValueAddress) ?StoredFunctions.Key {
+        if (self.constPlan(request.plan).* != .boxy_fn) return null;
+        if (!builtins.erased_callable.isStatic(@ptrFromInt(address.ptr))) return null;
+        return .{ .module = self.boxyFunctions().store_module.bytes, .address = address.ptr, .plan = request.plan };
     }
 
     fn beginFresh(

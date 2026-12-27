@@ -22134,7 +22134,6 @@ fn compileTimeStepLabel(step: eval.CompileTimeFinalization.Timing.Step) []const 
 fn compileTimeCountLabel(count: eval.CompileTimeFinalization.Timing.Count) []const u8 {
     return switch (count) {
         .programs => "Programs",
-        .function_programs => "Function-value programs",
         .batches => "Batches (dependency levels)",
         .retry_passes => "Retry passes",
         .units_restored => "Units restored",

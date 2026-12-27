@@ -76,12 +76,6 @@ pub const Input = struct {
     function_metadata: bool = false,
     /// What this lowering emits: one program, or one module's object.
     unit: Unit = .program,
-    /// Where the lowerings of one evaluation keep the module set they share:
-    /// the first registers `modules` in it, and each later one, which lowers
-    /// the same modules and names them the same way, reads it. It outlives
-    /// every program reading it, and only one of them lowers at a time. Null
-    /// for a lowering that shares its modules with no other.
-    shared_modules: ?*?*ModuleSet = null,
     /// Receives step durations and worker counts when detailed timing is
     /// enabled; null records nothing.
     timing: ?*Timing = null,
@@ -1077,9 +1071,6 @@ pub const Program = struct {
     /// The checked modules this lowering reads, and what it reads about them
     /// alone.
     module_set: *ModuleSet,
-    /// Whether no other program reads `module_set`, so releasing the program
-    /// frees it.
-    owns_module_set: bool,
     /// The modules of `module_set`.
     modules: *const types.Modules,
     /// Checked error proofs, owned only until this lowering returns.
@@ -1864,7 +1855,7 @@ pub const Program = struct {
         self.static_descs.deinit();
         self.layouts.deinit();
         self.store.deinit();
-        if (self.owns_module_set) self.module_set.destroy();
+        self.module_set.destroy();
         self.workers.deinit(self.allocator);
         self.worker_ids.deinit(self.allocator);
         self.restores_by_identity.deinit(self.allocator);
@@ -5689,32 +5680,19 @@ pub fn poolSlice(comptime T: type, pool: []const T, span: anytype) []const T {
     return pool[span.start..][0..span.len];
 }
 
-/// The module set of `input`'s modules: the one its evaluation shares, or one
-/// of its own.
-fn moduleSetFor(allocator: Allocator, input: Input) Allocator.Error!*ModuleSet {
-    if (input.shared_modules) |shared| if (shared.*) |set| {
-        set.refreshRoot(input.modules);
-        return set;
-    };
-    const set = try ModuleSet.create(allocator, input.modules, switch (input.unit) {
-        .program => null,
-        .module => |unit| unit.names,
-    });
-    if (input.shared_modules) |shared| shared.* = set;
-    return set;
-}
-
 /// A program of `input`'s options over its registered modules with nothing
 /// lowered yet. The caller owns it: `Program.release` frees all but its
 /// `result`.
 fn createProgram(allocator: Allocator, input: Input) Allocator.Error!*Program {
-    const set = try moduleSetFor(allocator, input);
-    errdefer if (input.shared_modules == null) set.destroy();
+    const set = try ModuleSet.create(allocator, input.modules, switch (input.unit) {
+        .program => null,
+        .module => |unit| unit.names,
+    });
+    errdefer set.destroy();
     return createProgramOver(allocator, input, set);
 }
 
-/// A program of `input`'s options over the modules of `set`, which it owns
-/// unless its evaluation shares it.
+/// A program of `input`'s options over the modules of `set`, which it owns.
 fn createProgramOver(allocator: Allocator, input: Input, set: *ModuleSet) Allocator.Error!*Program {
     var result = try LirProgram.Result.init(allocator, input.target_usize);
     const program = allocator.create(Program) catch |err| {
@@ -5725,7 +5703,6 @@ fn createProgramOver(allocator: Allocator, input: Input, set: *ModuleSet) Alloca
         .allocator = allocator,
         .input = input,
         .module_set = set,
-        .owns_module_set = input.shared_modules == null,
         .modules = &set.modules,
         .store = types.Store.init(allocator),
         .layouts = undefined,

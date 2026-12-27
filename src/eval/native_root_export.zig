@@ -29,11 +29,29 @@ pub const CallableResolution = struct {
     capture_ptr: [*]u8,
 };
 
-/// Evaluator callback supplying exact callable procedure and capture identities.
+/// A `.boxy` program's function value, as its evaluator holds it.
+pub const BoxyCallable = struct {
+    code: union(enum) {
+        /// The callable's own header, whose code runs wherever the
+        /// evaluation's memory is read.
+        header: *const builtins.erased_callable.Payload,
+        /// The procedure the evaluator's static callables name.
+        proc: lir.LIR.LirProcSpecId,
+    },
+    capture_ptr: [*]u8,
+    /// Bytes the program reserves before the capture record.
+    capture_prefix: u32,
+    held: lir.CheckedPipeline.BoxyStoredFunctions.Held,
+};
+
+/// Evaluator callbacks supplying exact callable procedure and capture identities.
 /// Missing evaluator registry evidence propagates its terminal runtime error.
 pub const CallableResolver = struct {
     context: ?*anyopaque = null,
     resolve: *const fn (?*anyopaque, [*]u8) (Allocator.Error || error{RuntimeError})!CallableResolution = missingCallableResolver,
+    /// A `.boxy` function value's code and what it holds. The caller frees
+    /// `held.captures` with the allocator it passes.
+    resolveBoxy: *const fn (?*anyopaque, Allocator, [*]u8) Allocator.Error!BoxyCallable = missingBoxyCallableResolver,
 };
 
 /// The first export is the requested slot; all data-symbol relocation indices
@@ -639,7 +657,10 @@ fn BuilderOf(comptime GraphT: type) type {
             const plan = self.graph.program.const_plans.items[@backingInt(job.plan)];
             switch (plan) {
                 .pending, .layout_only => invariant("incomplete const plan reached native root export"),
-                .boxy_fn => invariant("a function value's root was published to a slot"),
+                .boxy_fn => if (comptime @hasDecl(GraphT, "is_image"))
+                    invariant("a function value reached a stored image")
+                else
+                    try self.boxyFunction(job),
                 .zst => {},
                 .scalar => self.scalars(job.layout_idx, job.source, job.dest, 1),
                 .str => try self.string(job),
@@ -884,6 +905,54 @@ fn BuilderOf(comptime GraphT: type) type {
             }
             invariant("native erased callable did not match an explicit entry");
         }
+
+        /// A `.boxy` function value: its header, the words of its capture
+        /// record naming immutable data, and the values it captures. The
+        /// evaluation reads the frozen value where it runs, so a callable
+        /// already in immutable data, such as one read from another root's
+        /// slot, is named where it is rather than copied.
+        fn boxyFunction(self: *Self, job: Job) Error!void {
+            const callable = builtins.erased_callable;
+            const address = job.source.read(usize);
+            if (address == 0) invariant("a function value had a null payload");
+            const data: [*]u8 = @ptrFromInt(address);
+            if (callable.isStatic(data)) return self.graph.writeWord(job.dest, address);
+            const allocator = self.graph.allocator;
+            const function = try self.callables.resolveBoxy(self.callables.context, allocator, data);
+            defer allocator.free(function.held.captures);
+            const capture_offset = callable.capture_offset + function.capture_prefix;
+            const capture_size = function.capture_prefix + function.held.size;
+            const result = try self.graph.reserveAllocation(.{
+                .address = address,
+                .plan = job.plan,
+                .layout_idx = job.layout_idx,
+                .extent = .of(.erased, 1),
+            }, callable.payloadSize(capture_size), callable.payload_alignment, callable.allocation_has_refcounted_children, null);
+            try self.graph.relocate(job.dest, result.dest);
+            if (!result.fresh) return;
+            switch (function.code) {
+                .header => |header| @memcpy(self.graph.bytes(result.dest, @sizeOf(callable.Payload)), std.mem.asBytes(header)),
+                // Everything a frozen callable captures is immutable, so it
+                // has nothing to retain or release.
+                .proc => |proc| try self.graph.node(result.dest).relocations.append(allocator, .{
+                    .offset = result.dest.offset,
+                    .target_symbol_name = try static_data.procSymbolName(allocator, self.graph.program.store.getProcSpecImmediate(proc).identity),
+                    .kind = .function_pointer,
+                    .callable_capture_offset = .some(capture_offset),
+                    .procedure = .some(proc),
+                }),
+            }
+            try self.graph.writeWord(result.dest.offsetBy(@offsetOf(callable.Payload, "capture_size")), capture_size);
+            const record = result.dest.offsetBy(capture_offset);
+            const source: Value = .{ .ptr = function.capture_ptr };
+            for (function.held.words[0..function.held.word_count]) |offset| {
+                try self.graph.writeWord(record.offsetBy(offset), source.offset(offset).read(usize));
+            }
+            for (function.held.captures) |capture| {
+                const offset = @intFromPtr(capture.ptr) - @intFromPtr(function.capture_ptr);
+                try self.enqueue(capture.plan, capture.layout_idx, .{ .ptr = capture.ptr }, record.offsetBy(offset), .value);
+            }
+        }
     };
 }
 
@@ -891,6 +960,10 @@ const Builder = BuilderOf(frozen_graph.Graph(AllocationKey));
 
 fn missingCallableResolver(_: ?*anyopaque, _: [*]u8) (Allocator.Error || error{RuntimeError})!CallableResolution {
     invariant("native root exporter requires explicit erased callable identities");
+}
+
+fn missingBoxyCallableResolver(_: ?*anyopaque, _: Allocator, _: [*]u8) Allocator.Error!BoxyCallable {
+    invariant("native root exporter requires the evaluator's `.boxy` function values");
 }
 
 fn invariant(comptime message: []const u8) noreturn {

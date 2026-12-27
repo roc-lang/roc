@@ -130,9 +130,6 @@ pub const Options = struct {
     boxy_objects: ?BoxyObjectSource = null,
     /// The loaded objects a native program links against.
     boxy_linked_images: ?*BoxyLinkedImages = null,
-    /// A program of `ModuleEvaluation.startFunctions`: a root reading a value not yet
-    /// complete stays pending for its next program.
-    function_roots: bool = false,
     /// Where a compile-time failure is reported when the source it names
     /// belongs to a checked module this finalization does not complete: a
     /// literal in a module whose checking finished in an earlier compilation,
@@ -224,64 +221,6 @@ const CycleRetry = struct {
         return self.incomplete.?.contains(.{ .module = value.module, .producer = value.producer });
     }
 };
-
-test "function roots run by the groups that read each other, each as soon as its reads complete" {
-    const allocator = std.testing.allocator;
-    const Read = checked_root_graph.Read;
-    // 1 and 2 read each other, and 1 reads 0; 3 reads 2; 5 reads 4. Root 6
-    // is outside the list, and reads 0 through its wrapper: so does 4.
-    const graph: checked_root_graph.Graph = .{ .deps = &.{
-        &.{},
-        &.{ Read{ .producer = 0 }, Read{ .producer = 2 } },
-        &.{Read{ .producer = 1 }},
-        &.{Read{ .producer = 2 }},
-        &.{Read{ .producer = 6, .through_wrapper = true }},
-        &.{Read{ .producer = 4 }},
-        &.{Read{ .producer = 0 }},
-    } };
-    const Completion = struct {
-        done: [7]bool = @splat(false),
-
-        fn isDone(self: *const @This(), member: u32) bool {
-            return self.done[member];
-        }
-
-        /// Run the next stage, which holds `expected` and completes `completed`.
-        fn stage(self: *@This(), function_roots: *FunctionRoots, expected: []const u32, completed: []const u32) (Allocator.Error || error{TestExpectedEqual})!FunctionRoots.Outcome {
-            try std.testing.expectEqualSlices(u32, expected, try function_roots.startStage(std.testing.allocator));
-            for (completed) |member| self.done[member] = true;
-            return function_roots.finishStage(std.testing.allocator, self);
-        }
-    };
-    {
-        var completion: Completion = .{};
-        var function_roots = try FunctionRoots.init(allocator, &graph, &.{ 0, 1, 2, 3, 4, 5 });
-        defer function_roots.deinit(allocator);
-        try std.testing.expectEqual(.progressing, try completion.stage(&function_roots, &.{0}, &.{0}));
-        // Only the member that failed by reading the other runs again.
-        try std.testing.expectEqual(.progressing, try completion.stage(&function_roots, &.{ 1, 2, 4 }, &.{ 2, 4 }));
-        try std.testing.expectEqual(.progressing, try completion.stage(&function_roots, &.{ 1, 5 }, &.{ 1, 5 }));
-        try std.testing.expectEqual(.complete, try completion.stage(&function_roots, &.{3}, &.{3}));
-    }
-    {
-        // A group no program completes a root of runs again once nothing else
-        // can, and then what is left fails together.
-        var completion: Completion = .{};
-        var function_roots = try FunctionRoots.init(allocator, &graph, &.{ 0, 1, 2, 3, 4, 5 });
-        defer function_roots.deinit(allocator);
-        try std.testing.expectEqual(.progressing, try completion.stage(&function_roots, &.{0}, &.{0}));
-        try std.testing.expectEqual(.progressing, try completion.stage(&function_roots, &.{ 1, 2, 4 }, &.{4}));
-        try std.testing.expectEqual(.progressing, try completion.stage(&function_roots, &.{5}, &.{5}));
-        try std.testing.expectEqual(.failing, try completion.stage(&function_roots, &.{ 1, 2 }, &.{}));
-        try std.testing.expectEqualSlices(u32, &.{ 1, 2, 3 }, try function_roots.startFailures(allocator));
-    }
-    {
-        var completion: Completion = .{};
-        var function_roots = try FunctionRoots.init(allocator, &graph, &.{ 0, 3 });
-        defer function_roots.deinit(allocator);
-        try std.testing.expectEqual(.failing, try completion.stage(&function_roots, &.{ 0, 3 }, &.{}));
-    }
-}
 
 test "a retry holds a member until a finished batch completes it" {
     const allocator = std.testing.allocator;
@@ -2761,7 +2700,7 @@ pub const EarlyEvaluation = struct {
         states: []RootCompletionState,
         specialized: []bool,
         evaluations: ModuleEvaluations,
-        /// Whether its program, or a stage of it, was submitted.
+        /// Whether its program was submitted.
         started: bool = false,
         /// Whether `takeCompleted` handed it out.
         reported: bool = false,
@@ -2897,9 +2836,9 @@ pub const EarlyEvaluation = struct {
                 try checked_root_graph.rootHoldsFunction(allocator, &self.function_types, artifacts, lowering, root);
         }
         Timing.finishStep(options.timing, classification_started, .root_classification);
-        // A host that composes pieces lowers a module's function-value
-        // stages against the program's whole module set
-        // (`ModuleEvaluation.startFunctions`), which only the program
+        // A host that composes pieces lowers a module holding function values
+        // against the program's whole module set
+        // (`ModuleEvaluation.programLowering`), which only the program
         // evaluation has.
         if (boxy_object_code == .pieces) for (specialized) |holds_function| {
             if (!holds_function) continue;
@@ -3013,7 +2952,7 @@ pub const EarlyEvaluation = struct {
                 if (completion.id == @intFromPtr(&module.run)) {
                     defer evaluation.releaseBuild();
                     if (module.run.failure) |err| return err;
-                    try evaluation.advanceStage(module.shared(self), &module.evaluations);
+                    try evaluation.finish(module.shared(self), &module.evaluations);
                     try self.noteDone(module);
                     break;
                 }
@@ -3040,8 +2979,7 @@ pub const EarlyEvaluation = struct {
     /// stores its results under `store_lock`: storing writes the report
     /// stores and observations its program reaches, which another module's
     /// run can reach too. The evaluating thread reads none of these while
-    /// runs are out, and moves the module to its next stage once its run
-    /// completes.
+    /// runs are out, and finishes the module once its run completes.
     const RunTask = struct {
         early: ?*EarlyEvaluation = null,
         module: ?*Module = null,
@@ -3050,7 +2988,7 @@ pub const EarlyEvaluation = struct {
         fn run(context: *anyopaque, _: base.post_check_task_executor.Worker) ?*anyopaque {
             const self: *RunTask = @ptrCast(@alignCast(context));
             const module = self.module.?;
-            module.evaluation().runStage(module.shared(self.early.?), self.early.?.allocator) catch |err| {
+            module.evaluation().runProgram(module.shared(self.early.?), self.early.?.allocator) catch |err| {
                 self.failure = err;
             };
             return null;
@@ -3255,15 +3193,12 @@ test "module root dependencies release partial evaluations in request order on O
 }
 
 /// The pending roots of one module, or of every module in a compilation
-/// that links no module objects (`evaluateRootsBoxy`), through the steps of
-/// their evaluation. The roots whose values hold function values run first,
-/// with every pending root of the evaluation they read, as programs that keep what
-/// storing a function value takes (`startFunctions`). Every root still
-/// pending is then lowered as one `.boxy` program (`ProgramBuild`), whose roots read
-/// each other through compile-time value slots (`Program.rootValueSlot`),
-/// and evaluated in the levels the values they read give them
-/// (`ProducerGroups`). A root that read a value not yet complete stays
-/// pending and runs again (`BoxyBatches.repeat`).
+/// that links no module objects (`evaluateRootsBoxy`), lowered as one
+/// `.boxy` program (`ProgramBuild`), whose roots read each other through
+/// compile-time value slots (`Program.rootValueSlot`), and evaluated in the
+/// levels the values they read give them (`ProducerGroups`). A root that read
+/// a value not yet complete stays pending and runs again
+/// (`BoxyBatches.repeat`).
 const ModuleEvaluation = struct {
     /// Position in the evaluations.
     index: u32,
@@ -3276,16 +3211,6 @@ const ModuleEvaluation = struct {
     reads: []const u32,
     state: enum { waiting, building, done } = .waiting,
     build: ?*ProgramBuild = null,
-    /// A function-containing value cannot be read until its recipe is stored.
-    /// Its batches therefore finish before the ordinary program is submitted.
-    phase: enum { classify, functions, function_failures, ordinary } = .classify,
-    /// The roots of the function-value batches, once classified.
-    function_roots: ?FunctionRoots = null,
-    /// The modules a program linked against its imports' objects lowers, and
-    /// the ones a program that lowers everything its roots reach does, once a
-    /// program of either kind starts.
-    linked_modules: ?LoweredModules = null,
-    whole_modules: ?LoweredModules = null,
 
     const Shared = struct {
         modules: []const ProgramModule,
@@ -3296,19 +3221,10 @@ const ModuleEvaluation = struct {
         specialized: []const bool,
         options: Options,
         images: *BoxyLinkedImages,
-
-        /// Whether the root at position `member` is complete.
-        fn isDone(shared: Shared, member: u32) bool {
-            const root = shared.roots[member];
-            return shared.states[root.module].isDone(root.root);
-        }
     };
 
     fn deinit(self: *ModuleEvaluation, allocator: Allocator) void {
         if (self.build) |build| build.destroy();
-        if (self.function_roots) |*function_roots| function_roots.deinit(allocator);
-        if (self.linked_modules) |*modules| modules.deinit(allocator);
-        if (self.whole_modules) |*modules| modules.deinit(allocator);
         allocator.free(self.members);
         allocator.free(self.reads);
     }
@@ -3325,114 +3241,69 @@ const ModuleEvaluation = struct {
     /// Whether the module's program can be lowered: its imports' objects
     /// are known, when it runs against them.
     fn canLower(self: *const ModuleEvaluation, shared: Shared) FinalizeError!bool {
-        if (self.linked_modules != null or self.whole_modules != null or !self.links(shared)) return true;
+        if (!self.links(shared)) return true;
         const source = shared.options.boxy_objects.?;
         return source.ready(source.context, self.artifact(shared));
     }
 
-    /// Submit exactly one preparation stage. Its completion stores results on
-    /// the evaluating thread before another stage of this module can start.
+    /// Submit the program evaluating every root of the evaluation still
+    /// pending.
     fn start(self: *ModuleEvaluation, shared: Shared, evaluations: *ModuleEvaluations) FinalizeError!void {
         std.debug.assert(self.state == .waiting and self.build == null);
-        if (self.phase == .classify) try self.classify(evaluations, shared);
-        switch (self.phase) {
-            .classify => unreachable, // classify above advances the phase before a preparation stage is submitted
-            .functions, .function_failures => try self.startFunctions(shared, evaluations),
-            .ordinary => try self.startOrdinary(shared, evaluations),
-        }
-    }
-
-    /// Preserve the checked dependency closure and its deterministic root order
-    /// across asynchronously built function-value batches.
-    fn classify(self: *ModuleEvaluation, evaluations: *const ModuleEvaluations, shared: Shared) Allocator.Error!void {
-        const allocator = evaluations.allocator;
-        const module = self.artifact(shared);
-        const roots = shared.roots;
-        var chosen = std.AutoHashMapUnmanaged(u32, void).empty;
-        defer chosen.deinit(allocator);
-        var solved = std.ArrayList(u32).empty;
-        defer solved.deinit(allocator);
-        var work = std.ArrayList(u32).empty;
-        defer work.deinit(allocator);
-        for (self.members) |member| {
-            if (!shared.specialized[member]) continue;
-            try chosen.put(allocator, member, {});
-            try work.append(allocator, member);
-        }
-        var projection: checked_root_graph.Projection = .{};
-        defer projection.deinit(allocator);
-        while (work.pop()) |member| {
-            try solved.append(allocator, member);
-            projection.start(shared.graph, member);
-            while (projection.next()) |read| {
-                const dep = read.producer;
-                // A root another evaluation owns completed before this one
-                // started (`ModuleEvaluations.readsDone`).
-                if (@backingInt(evaluations.of_module.get(roots[dep].module).?) != self.index) {
-                    if (!shared.states[roots[dep].module].isDone(roots[dep].root)) finalizationInvariant("a compile-time root reads a value of a module evaluated after its own");
-                    continue;
-                }
-                // A literal argument root and an interpolation conversion root
-                // are the `.boxy` evaluator's whatever reads them (design.md
-                // "Literal Arguments").
-                if (chosen.contains(dep)) continue;
-                if (!functionClassified(shared.modules[roots[dep].module].module.compile_time_roots.root(roots[dep].root))) {
-                    try projection.omit(allocator, shared.graph, read);
-                    continue;
-                }
-                try chosen.put(allocator, dep, {});
-                try work.append(allocator, dep);
-            }
-        }
-        if (solved.items.len == 0) {
-            self.phase = .ordinary;
-            return;
-        }
-        std.sort.pdq(u32, solved.items, {}, std.sort.asc(u32));
-        if (base.dev_diagnostics.isSet(.trace_boxy_work)) std.debug.print("boxy-work: function roots {any} of {s}\n", .{ solved.items, module.moduleEnvConst().module_name });
-        self.function_roots = try FunctionRoots.init(allocator, shared.graph, solved.items);
-        self.phase = .functions;
-    }
-
-    fn startOrdinary(self: *ModuleEvaluation, shared: Shared, evaluations: *ModuleEvaluations) FinalizeError!void {
         const allocator = evaluations.allocator;
         const roots = shared.roots;
-        var pending = std.ArrayList(u32).empty;
-        defer pending.deinit(allocator);
+        var members = std.ArrayList(u32).empty;
+        defer members.deinit(allocator);
+        // Whether a root's value holds a function, whose storing reads the
+        // records the program keeps of its functions.
+        var functions = false;
         for (self.members) |member| {
             if (shared.states[roots[member].module].isDone(roots[member].root)) continue;
-            try pending.append(allocator, member);
+            try members.append(allocator, member);
+            if (shared.specialized[member]) functions = true;
         }
-        if (pending.items.len == 0) return self.finish(shared, evaluations);
-        const modules = try self.loweredModules(shared, comptime !compilerHostMustUseInterpreterForCtfe());
-        try self.submit(shared, evaluations, pending.items, modules, false);
+        if (members.items.len == 0) return self.finish(shared, evaluations);
+        try noteProgram(allocator, shared, members.items);
+        Timing.addCount(shared.options.timing, .programs, 1);
+        const lowering = try self.programLowering(shared, functions);
+        const pending = try allocator.dupe(u32, members.items);
+        const build = build: {
+            errdefer allocator.free(pending);
+            break :build try ProgramBuild.create(allocator, self, shared, pending, lowering);
+        };
+        self.build = build;
+        self.state = .building;
+        const source = shared.options.boxy_objects orelse {
+            build.complete();
+            return self.run(shared, evaluations);
+        };
+        try source.submit(source.context, .{ .id = @intFromPtr(build), .context = build, .run = ProgramBuild.run });
     }
 
-    /// The modules the evaluation's programs lower: its imports as objects
-    /// where `can_link` and the module links them, and otherwise every module
-    /// its roots reach.
-    fn loweredModules(self: *ModuleEvaluation, shared: Shared, comptime can_link: bool) FinalizeError!*LoweredModules {
-        if (can_link and self.links(shared)) {
-            if (self.linked_modules) |*modules| return modules;
-            const source = shared.options.boxy_objects.?;
-            const module = self.artifact(shared);
-            if (try linkObjects(shared, source, module)) |set| {
-                var options = shared.options;
-                options.boxy_linked_images = shared.images;
-                self.linked_modules = .{
-                    .lowering_modules = .{ .root = checked.loweringViewWithRelations(module, &.{}), .imports = set.views },
-                    .target = boxyLinkedCompileTimeTarget(source, shared.options),
-                    .options = options,
-                };
-                return &self.linked_modules.?;
-            }
-        }
-        if (self.whole_modules == null) self.whole_modules = .{
-            .lowering_modules = shared.lowering_modules,
+    /// What the evaluation's program lowers: its own modules, against its
+    /// imports as objects where it links them, and otherwise every module its
+    /// roots reach.
+    fn programLowering(self: *const ModuleEvaluation, shared: Shared, functions: bool) FinalizeError!ProgramLowering {
+        var lowering: ProgramLowering = .{
+            .modules = shared.lowering_modules,
             .target = boxyCompileTimeTarget(shared.options),
             .options = shared.options,
         };
-        return &self.whole_modules.?;
+        if (comptime !compilerHostMustUseInterpreterForCtfe()) {
+            // An object of pieces publishes no records of its functions.
+            const linkable = !functions or boxy_object_code == .image;
+            if (linkable and self.links(shared)) {
+                const source = shared.options.boxy_objects.?;
+                const module = self.artifact(shared);
+                if (try linkObjects(shared, source, module)) |set| {
+                    lowering.modules = .{ .root = checked.loweringViewWithRelations(module, &.{}), .imports = set.views };
+                    lowering.target = boxyLinkedCompileTimeTarget(source, shared.options);
+                    lowering.options.boxy_linked_images = shared.images;
+                }
+            }
+        }
+        lowering.target.boxy_stored_functions = functions;
+        return lowering;
     }
 
     /// The objects of `module`'s import closure, registered for its programs
@@ -3446,64 +3317,19 @@ const ModuleEvaluation = struct {
         return set;
     }
 
-    /// Function-valued roots and their pending dependencies keep the same retry
-    /// policy as ordinary evaluation. When no group of them can progress, the
-    /// rest get one final failure-reporting program, whose failure
-    /// observations are not discarded.
-    fn startFunctions(self: *ModuleEvaluation, shared: Shared, evaluations: *ModuleEvaluations) FinalizeError!void {
-        const function_roots = &self.function_roots.?;
-        const pending = switch (self.phase) {
-            .functions => try function_roots.startStage(evaluations.allocator),
-            .function_failures => try function_roots.startFailures(evaluations.allocator),
-            .classify, .ordinary => unreachable, // start submits function roots in the two function phases alone
-        };
-        const modules = try self.loweredModules(shared, comptime !compilerHostMustUseInterpreterForCtfe() and boxy_object_code == .image);
-        try self.submit(shared, evaluations, pending, modules, true);
-    }
-
-    /// Every kind of preparation uses the same scheduler. In particular,
-    /// preparing one module's function recipes does not prevent independent
-    /// modules from submitting their ready programs.
-    fn submit(
-        self: *ModuleEvaluation,
-        shared: Shared,
-        evaluations: *ModuleEvaluations,
-        members: []const u32,
-        modules: *LoweredModules,
-        /// Whether the roots hold function values, or are read by one that
-        /// does.
-        functions: bool,
-    ) FinalizeError!void {
-        const allocator = evaluations.allocator;
-        try noteProgram(allocator, shared, members);
-        Timing.addCount(shared.options.timing, if (functions) .function_programs else .programs, 1);
-        const pending = try allocator.dupe(u32, members);
-        const build = build: {
-            errdefer allocator.free(pending);
-            break :build try ProgramBuild.create(allocator, self, shared, pending, modules, functions);
-        };
-        self.build = build;
-        self.state = .building;
-        const source = shared.options.boxy_objects orelse {
-            build.complete();
-            return self.run(shared, evaluations);
-        };
-        try source.submit(source.context, .{ .id = @intFromPtr(build), .context = build, .run = ProgramBuild.run });
-    }
-
-    /// Run one completed stage on the evaluating thread. Publishing values
-    /// and observations never races another stage's publication.
+    /// Run the built program on the evaluating thread. Publishing values and
+    /// observations never races another program's publication.
     fn run(self: *ModuleEvaluation, shared: Shared, evaluations: *ModuleEvaluations) FinalizeError!void {
         defer self.releaseBuild();
-        try self.runStage(shared, evaluations.allocator);
-        try self.advanceStage(shared, evaluations);
+        try self.runProgram(shared, evaluations.allocator);
+        try self.finish(shared, evaluations);
     }
 
-    /// Run the built stage's program and store its roots' values: the part
-    /// of `run` whose time grows with what the roots compute. It writes the
-    /// module's store and the report stores of the modules its program
-    /// lowers, and reads nothing another stage writes.
-    fn runStage(self: *ModuleEvaluation, shared: Shared, allocator: Allocator) FinalizeError!void {
+    /// Run the built program and store its roots' values: the part of `run`
+    /// whose time grows with what the roots compute. It writes the module's
+    /// store and the report stores of the modules its program lowers, and
+    /// reads nothing another program writes.
+    fn runProgram(self: *ModuleEvaluation, shared: Shared, allocator: Allocator) FinalizeError!void {
         const run_started = Timing.startStep(shared.options.timing);
         try runBuilt(allocator, shared, self.build.?);
         Timing.finishStep(shared.options.timing, run_started, .program_run);
@@ -3512,22 +3338,6 @@ const ModuleEvaluation = struct {
     fn releaseBuild(self: *ModuleEvaluation) void {
         self.build.?.destroy();
         self.build = null;
-    }
-
-    /// Move to the next stage once a stage ran: the part of `run` that
-    /// tells the object source a module completed.
-    fn advanceStage(self: *ModuleEvaluation, shared: Shared, evaluations: *ModuleEvaluations) FinalizeError!void {
-        switch (self.phase) {
-            .classify => unreachable, // only a preparation stage submitted by start can complete here
-            .ordinary => return self.finish(shared, evaluations),
-            .function_failures => self.phase = .ordinary,
-            .functions => self.phase = switch (try self.function_roots.?.finishStage(evaluations.allocator, shared)) {
-                .complete => .ordinary,
-                .progressing => .functions,
-                .failing => .function_failures,
-            },
-        }
-        self.state = .waiting;
     }
 
     /// Count a program of `pending` for the timings and trace its roots.
@@ -3561,10 +3371,10 @@ const ModuleEvaluation = struct {
         }
         const roots = shared.roots;
         const pending = build.pending;
-        const options = build.run_options;
+        const options = build.lowering.options;
         const program = build.program.?.ptr();
         const lowered = &build.lowered.?;
-        const owners = &build.modules.owners.?;
+        const owners = &build.owners.?;
         const groups = &build.groups.?;
         const const_roots = lowered.lir_result.const_roots.items;
         const keys = try allocator.alloc(CycleRetry.Key, pending.len);
@@ -3598,10 +3408,6 @@ const ModuleEvaluation = struct {
             if (batch.items.len == 0) continue;
             Timing.addCount(options.timing, .batches, 1);
             try batches.run(batch.items, program, &retry);
-            // The values of a program storing function values have no slots,
-            // so a root that read another root of it, complete or not, waits
-            // for its next program.
-            if (options.function_roots) continue;
             for (batch.items) |local| if (batches.done(local)) retry.complete(local);
             // A member of a group that reads itself may have read one that
             // completed after it, so the group finishes before the roots
@@ -3613,7 +3419,6 @@ const ModuleEvaluation = struct {
                 if (batch.items.len != group.len) try batches.repeat(&batch, program, &retry);
             }
         }
-        if (options.function_roots) return;
         // The levels order the roots by the reads checking records. A root
         // that read a value no checked reference names (a method a
         // dictionary selects at runtime) stayed pending, and runs again now.
@@ -3626,12 +3431,20 @@ const ModuleEvaluation = struct {
         if (batch.items.len != 0) try batches.run(batch.items, program, null);
     }
 
-    /// Every root of the module is complete.
+    /// Every root of the module is complete, which the object source is told.
     fn finish(self: *ModuleEvaluation, shared: Shared, evaluations: *ModuleEvaluations) FinalizeError!void {
         self.state = .done;
         evaluations.remaining -= 1;
         if (shared.options.boxy_objects) |source| try source.completed(source.context, self.artifact(shared));
     }
+};
+
+/// What a module's compile-time program lowers, how, and the options it is
+/// built and run under.
+const ProgramLowering = struct {
+    modules: lir.CheckedPipeline.CheckedModuleSet,
+    target: lir.CheckedPipeline.TargetConfig,
+    options: Options,
 };
 
 /// The lowering and compilation of one module's pending roots as one
@@ -3644,23 +3457,18 @@ const ProgramBuild = struct {
     /// Position in the evaluations.
     evaluation: u32,
     program_modules: []const ProgramModule,
-    /// The modules the program lowers, which the evaluation's other programs
-    /// of them share.
-    modules: *LoweredModules,
+    lowering: ProgramLowering,
     roots: []const checked_root_graph.Root,
     graph: *const checked_root_graph.Graph,
     /// The roots the program evaluates: positions in `roots`, ascending.
     pending: []const u32,
-    /// Whether the roots hold function values, or are read by one that does.
-    functions: bool,
-    /// The options the program runs under.
-    run_options: Options,
     outcome: enum { pending, failed, built } = .pending,
     failure: FinalizeError = undefined,
     /// The program's roots in the levels the values they read give them.
     groups: ?ProducerGroups = null,
     /// The program's lowering, which `program` points into.
     lowered: ?lir.CheckedPipeline.LoweredProgram = null,
+    owners: ?ModuleOwners = null,
     program: ?EvaluationProgram(ProgramPtr) = null,
 
     const ProgramPtr = if (compilerHostMustUseInterpreterForCtfe()) *InterpreterProgram else *DevProgram;
@@ -3670,29 +3478,24 @@ const ProgramBuild = struct {
         evaluation: *const ModuleEvaluation,
         shared: ModuleEvaluation.Shared,
         pending: []const u32,
-        modules: *LoweredModules,
-        functions: bool,
+        lowering: ProgramLowering,
     ) Allocator.Error!*ProgramBuild {
         const self = try allocator.create(ProgramBuild);
-        var run_options = modules.options;
-        // A failure-reporting program's roots fail as they read.
-        run_options.function_roots = functions and evaluation.phase == .functions;
         self.* = .{
             .allocator = allocator,
             .evaluation = evaluation.index,
             .program_modules = shared.modules,
-            .modules = modules,
+            .lowering = lowering,
             .roots = shared.roots,
             .graph = shared.graph,
             .pending = pending,
-            .functions = functions,
-            .run_options = run_options,
         };
         return self;
     }
 
     fn destroy(self: *ProgramBuild) void {
         if (self.program) |*program| program.deinit();
+        if (self.owners) |*owners| owners.deinit(self.allocator);
         if (self.lowered) |*lowered| lowered.deinit();
         if (self.groups) |*groups| groups.deinit(self.allocator);
         self.allocator.free(self.pending);
@@ -3717,7 +3520,7 @@ const ProgramBuild = struct {
     }
 
     fn build(self: *ProgramBuild) FinalizeError!void {
-        const options = self.run_options;
+        const options = self.lowering.options;
         const build_started = Timing.startStep(options.timing);
         defer Timing.finishStep(options.timing, build_started, .program_build);
         const allocator = self.allocator;
@@ -3737,41 +3540,16 @@ const ProgramBuild = struct {
             request.* = roots[member].request;
             source.* = self.program_modules[roots[member].module].module.key.digest();
         }
-        const modules = self.modules;
-        var target = modules.target;
-        target.boxy_stored_functions = self.functions;
-        target.boxy_shared_modules = &modules.set;
         const lowering_started = Timing.startStep(options.timing);
-        self.lowered = try lowerFinalizationModulesToLir(allocator, modules.lowering_modules, .{ .requests = requests, .source_modules = source_modules }, target);
+        self.lowered = try lowerFinalizationModulesToLir(allocator, self.lowering.modules, .{ .requests = requests, .source_modules = source_modules }, self.lowering.target);
         Timing.finishStep(options.timing, lowering_started, .program_lowering);
         const lowered = &self.lowered.?;
         if (lowered.lir_result.const_roots.items.len != pending.len) finalizationInvariant("the Boxy evaluator's lowering published a different count of compile-time roots than it was asked for");
         if (options.compile_time_program_observer) |observer| try observer.observe(observer.context, &lowered.lir_result);
-        if (modules.owners == null) {
-            modules.owners = try ModuleOwners.init(allocator, lowered.lir_result.loweringModules(), self.program_modules);
-            modules.owners.?.unfinalized = options.unfinalized_reports;
-        }
-        self.program = try initEvaluationProgram(ProgramPtr, allocator, modules.lowering_modules, lowered, options);
+        self.owners = try ModuleOwners.init(allocator, lowered.lir_result.loweringModules(), self.program_modules);
+        self.owners.?.unfinalized = options.unfinalized_reports;
+        self.program = try initEvaluationProgram(ProgramPtr, allocator, self.lowering.modules, lowered, options);
         try markRootSlotsUnfilled(self.program.?.ptr(), lowered);
-    }
-};
-
-/// The modules the programs of one evaluation lower, with what those programs
-/// read about the modules alone: the first program makes it, and each later
-/// one reads it, so a program's setup costs what its own roots reach.
-const LoweredModules = struct {
-    lowering_modules: lir.CheckedPipeline.CheckedModuleSet,
-    /// The target each program lowers under, but for what its roots decide.
-    target: lir.CheckedPipeline.TargetConfig,
-    options: Options,
-    set: ?*lir.CheckedPipeline.BoxyModuleSet = null,
-    /// The report owners of the modules each program's rows name, which
-    /// every program of the set names by the same ids.
-    owners: ?ModuleOwners = null,
-
-    fn deinit(self: *LoweredModules, allocator: Allocator) void {
-        if (self.owners) |*owners| owners.deinit(allocator);
-        if (self.set) |set| set.destroy();
     }
 };
 
@@ -3821,164 +3599,6 @@ const PendingReads = struct {
 
     fn deinit(self: *PendingReads) void {
         self.arena.deinit();
-    }
-};
-
-/// The order an evaluation's function-holding roots, and the pending roots
-/// they read, run in. Each stage is one program: every group of roots that
-/// read each other whose reads outside the group are complete.
-const FunctionRoots = struct {
-    /// Positions in the evaluation's roots, ascending.
-    members: []const u32,
-    groups: ProducerGroups,
-    states: []Group,
-    /// The groups reading each group, once per read: `Group.readers`.
-    readers: []u32,
-    /// The groups the next stage runs.
-    ready: std.ArrayList(u32) = .empty,
-    /// The groups whose last program completed none of their roots. Each
-    /// runs again once every other group that can complete has, since a value
-    /// no checked reference names may have been what it waited for.
-    stuck: std.ArrayList(u32) = .empty,
-    /// The groups of the stage in progress.
-    running: std.ArrayList(u32) = .empty,
-    /// The roots of the stage in progress.
-    stage: std.ArrayList(u32) = .empty,
-    incomplete_groups: usize,
-    /// Whether a root completed since `stuck` last ran.
-    progressed: bool = false,
-
-    const Group = struct {
-        /// The roots not yet complete.
-        incomplete: u32,
-        /// The reads of groups not yet complete.
-        waits: u32 = 0,
-        /// The groups reading this one: `FunctionRoots.readers` from here to
-        /// the next group's start.
-        readers: u32 = 0,
-    };
-
-    const Outcome = enum { complete, progressing, failing };
-
-    fn init(allocator: Allocator, graph: *const checked_root_graph.Graph, pending: []const u32) Allocator.Error!FunctionRoots {
-        var reads = try PendingReads.init(allocator, graph, pending);
-        defer reads.deinit();
-        const members = try allocator.dupe(u32, pending);
-        errdefer allocator.free(members);
-        var groups = try ProducerGroups.build(allocator, IdentityScheduler{}, reads.rows);
-        errdefer groups.deinit(allocator);
-        const count = groups.groups.items.len;
-        const group_of = try allocator.alloc(u32, members.len);
-        defer allocator.free(group_of);
-        // One more than the groups, so each group's readers end where the
-        // next group's start.
-        const states = try allocator.alloc(Group, count + 1);
-        errdefer allocator.free(states);
-        states[count] = .{ .incomplete = 0 };
-        for (groups.groups.items, states[0..count], 0..) |group, *state, index| {
-            state.* = .{ .incomplete = group.len };
-            for (groups.membersOf(group)) |member| group_of[member] = @intCast(index);
-        }
-        for (reads.rows, group_of) |row, reader| for (row) |read| {
-            if (group_of[read] == reader) continue;
-            states[reader].waits += 1;
-            states[group_of[read] + 1].readers += 1;
-        };
-        for (states[1..], states[0..count]) |*state, previous| state.readers += previous.readers;
-        const readers = try allocator.alloc(u32, states[count].readers);
-        errdefer allocator.free(readers);
-        const next = try allocator.alloc(u32, count);
-        defer allocator.free(next);
-        for (next, states[0..count]) |*slot, state| slot.* = state.readers;
-        for (reads.rows, group_of) |row, reader| for (row) |read| {
-            const group = group_of[read];
-            if (group == reader) continue;
-            readers[next[group]] = reader;
-            next[group] += 1;
-        };
-        var ready = std.ArrayList(u32).empty;
-        errdefer ready.deinit(allocator);
-        for (states[0..count], 0..) |state, index| if (state.waits == 0) try ready.append(allocator, @intCast(index));
-        return .{ .members = members, .groups = groups, .states = states, .readers = readers, .ready = ready, .incomplete_groups = count };
-    }
-
-    fn deinit(self: *FunctionRoots, allocator: Allocator) void {
-        self.stage.deinit(allocator);
-        self.running.deinit(allocator);
-        self.stuck.deinit(allocator);
-        self.ready.deinit(allocator);
-        allocator.free(self.readers);
-        allocator.free(self.states);
-        self.groups.deinit(allocator);
-        allocator.free(self.members);
-    }
-
-    /// The roots of the next stage: positions in the evaluation's roots,
-    /// ascending.
-    fn startStage(self: *FunctionRoots, allocator: Allocator) Allocator.Error![]const u32 {
-        const source = if (self.ready.items.len != 0) &self.ready else blk: {
-            self.progressed = false;
-            break :blk &self.stuck;
-        };
-        std.debug.assert(source.items.len != 0);
-        const finished = self.running;
-        self.running = source.*;
-        source.* = finished;
-        source.clearRetainingCapacity();
-        self.stage.clearRetainingCapacity();
-        for (self.running.items) |index| try self.addGroup(allocator, index);
-        std.sort.pdq(u32, self.stage.items, {}, std.sort.asc(u32));
-        return self.stage.items;
-    }
-
-    fn addGroup(self: *FunctionRoots, allocator: Allocator, index: u32) Allocator.Error!void {
-        const group = self.groups.groups.items[index];
-        for (self.groups.membersOf(group)[0..self.states[index].incomplete]) |member| try self.stage.append(allocator, self.members[member]);
-    }
-
-    /// Every root no stage could complete.
-    fn startFailures(self: *FunctionRoots, allocator: Allocator) Allocator.Error![]const u32 {
-        self.stage.clearRetainingCapacity();
-        for (self.states[0..self.groups.groups.items.len], 0..) |state, index| if (state.incomplete != 0) try self.addGroup(allocator, @intCast(index));
-        std.sort.pdq(u32, self.stage.items, {}, std.sort.asc(u32));
-        return self.stage.items;
-    }
-
-    /// Take the stage's completed roots, making ready each group whose reads
-    /// they were the last of.
-    fn finishStage(self: *FunctionRoots, allocator: Allocator, completion: anytype) Allocator.Error!Outcome {
-        for (self.running.items) |index| {
-            const group = self.groups.groups.items[index];
-            const members = self.groups.member_list.items[group.start..][0..group.len];
-            // The group's incomplete roots stay first among its members.
-            const state = &self.states[index];
-            var kept: u32 = 0;
-            for (members[0..state.incomplete]) |*member| {
-                if (completion.isDone(self.members[member.*])) continue;
-                const incomplete = member.*;
-                member.* = members[kept];
-                members[kept] = incomplete;
-                kept += 1;
-            }
-            const completed = state.incomplete - kept;
-            state.incomplete = kept;
-            if (completed == 0) {
-                try self.stuck.append(allocator, index);
-                continue;
-            }
-            self.progressed = true;
-            if (kept != 0) {
-                try self.ready.append(allocator, index);
-                continue;
-            }
-            self.incomplete_groups -= 1;
-            for (self.readers[state.readers..self.states[index + 1].readers]) |reader| {
-                self.states[reader].waits -= 1;
-                if (self.states[reader].waits == 0) try self.ready.append(allocator, reader);
-            }
-        }
-        if (self.incomplete_groups == 0) return .complete;
-        return if (self.ready.items.len != 0 or self.progressed) .progressing else .failing;
     }
 };
 
@@ -5189,7 +4809,6 @@ pub const Timing = struct {
         /// Programs evaluating ordinary roots.
         programs,
         /// Programs evaluating roots whose values hold functions.
-        function_programs,
         /// Dependency levels run, each one batch of roots.
         batches,
         /// Passes rerunning roots that read a value not yet complete.
@@ -5625,12 +5244,13 @@ fn rootWriter(
     allocator: Allocator,
     module: *checked.CheckedModuleArtifact,
     lowered: *lir.CheckedPipeline.LoweredProgram,
+    slots: *StaticSlotEnvironment,
     resolver: ConstStoreWriter.ErasedCallableResolver,
 ) ConstStoreWriter.Writer {
     var writer = ConstStoreWriter.Writer.init(allocator, module, &lowered.lir_result);
     writer.setErasedCallableResolver(resolver);
     if (lowered.boxy_functions) |retained| {
-        writer.setBoxyFunctions(.{ .retained = retained, .result = &lowered.lir_result, .store_module = module.key.digest() });
+        writer.setBoxyFunctions(.{ .retained = retained, .result = &lowered.lir_result, .store_module = module.key.digest(), .stored = &slots.stored_functions });
     }
     return writer;
 }
@@ -5653,7 +5273,7 @@ fn evalInterpreterProgramRoots(
     const interpreter = &program.interpreter;
     const host = &program.host;
     program.timing_io = if (options.timing) |timing| timing.std_io else null;
-    var writer = rootWriter(allocator, module, lowered, .{ .context = program, .resolve = InterpreterProgram.resolveStoredCallable });
+    var writer = rootWriter(allocator, module, lowered, program.slotEnvironment(), .{ .context = program, .resolve = InterpreterProgram.resolveStoredCallable });
     defer writer.deinit();
 
     const execution_started_ns = if (options.timing) |timing| timing.start() else 0;
@@ -5696,8 +5316,7 @@ fn evalInterpreterProgramRoots(
                     };
                 };
                 defer interpreter.dropValue(eval_result.value, root.ret_layout);
-                const stored = try storeRootValue(&writer, root, compile_time_root, eval_result.value);
-                if (options.publish_shared_slots) try program.publishRoot(lowered, root.owner, .{ .checked = root_id }, root.shape(), eval_result.value, storedAtRootLayout(module, root, &lowered.lir_result, stored));
+                const stored = try storeAndPublishRoot(program, &writer, lowered, module, root, root_id, compile_time_root, options, eval_result.value);
                 succeeded = true;
                 break :blk stored;
             }
@@ -5707,8 +5326,7 @@ fn evalInterpreterProgramRoots(
                 .retry => continue,
                 .value => |value| {
                     defer interpreter.dropValue(value.value, root.ret_layout);
-                    const stored = try storeRootValue(&writer, root, compile_time_root, value.value);
-                    if (options.publish_shared_slots) try program.publishRoot(lowered, root.owner, .{ .checked = root_id }, root.shape(), value.value, storedAtRootLayout(module, root, &lowered.lir_result, stored));
+                    const stored = try storeAndPublishRoot(program, &writer, lowered, module, root, root_id, compile_time_root, options, value.value);
                     succeeded = true;
                     break :blk stored;
                 },
@@ -6654,6 +6272,13 @@ fn resolveInterpreterCallable(data_ptr: [*]u8) NativeRootExport.CallableResoluti
     return .{ .proc = callable.proc, .capture_ptr = callable.capture_ptr };
 }
 
+/// What a function value of the `.boxy` program `lowered`, of `code` with its
+/// capture record at `capture_ptr`, holds.
+fn heldByFunction(allocator: Allocator, lowered: *lir.CheckedPipeline.LoweredProgram, code: lir.CheckedPipeline.BoxyStoredFunctions.Code, capture_ptr: [*]u8) Allocator.Error!lir.CheckedPipeline.BoxyStoredFunctions.Held {
+    const retained = lowered.boxy_functions orelse finalizationInvariant("a function value reached a program that stores none");
+    return retained.holds(allocator, &lowered.lir_result, code, capture_ptr);
+}
+
 /// Owns one native compilation shared by dependency-ordered root batches.
 /// Stable owner: interpreter-created callable contexts retain its address.
 const InterpreterProgram = struct {
@@ -6776,12 +6401,8 @@ const InterpreterProgram = struct {
 
     const resolveFunction = interpreter_static_data.resolveFunction;
 
-    fn resolveCallable(_: ?*anyopaque, data_ptr: [*]u8) (Allocator.Error || error{RuntimeError})!NativeRootExport.CallableResolution {
-        return resolveInterpreterCallable(data_ptr);
-    }
-
-    fn resolveStoredCallable(raw: ?*anyopaque, data_ptr: [*]u8) (Allocator.Error || error{RuntimeError})!ConstStoreWriter.ErasedCallableResolution {
-        const callable = try resolveCallable(raw, data_ptr);
+    fn resolveStoredCallable(_: ?*anyopaque, data_ptr: [*]u8) (Allocator.Error || error{RuntimeError})!ConstStoreWriter.ErasedCallableResolution {
+        const callable = resolveInterpreterCallable(data_ptr);
         return .{ .proc = callable.proc, .capture_ptr = callable.capture_ptr };
     }
 
@@ -6799,8 +6420,29 @@ const InterpreterProgram = struct {
         self.interpreter.setStaticData(slots.addresses);
     }
 
+    /// The callables of the values the interpreters evaluate `lowered` to.
+    const Callables = struct {
+        lowered: *lir.CheckedPipeline.LoweredProgram,
+
+        fn resolve(_: ?*anyopaque, data_ptr: [*]u8) (Allocator.Error || error{RuntimeError})!NativeRootExport.CallableResolution {
+            return resolveInterpreterCallable(data_ptr);
+        }
+
+        fn resolveBoxy(raw: ?*anyopaque, allocator: Allocator, data_ptr: [*]u8) Allocator.Error!NativeRootExport.BoxyCallable {
+            const self: *Callables = @ptrCast(@alignCast(raw.?));
+            const callable = resolveInterpreterCallable(data_ptr);
+            return .{
+                .code = .{ .proc = callable.proc },
+                .capture_ptr = callable.capture_ptr,
+                .capture_prefix = 0,
+                .held = try heldByFunction(allocator, self.lowered, .{ .proc = callable.proc }, callable.capture_ptr),
+            };
+        }
+    };
+
     fn publishRoot(self: *InterpreterProgram, lowered: *lir.CheckedPipeline.LoweredProgram, module: lir.LIR.LoweringModuleId, producer: lir.LIR.ComptimeProducer, shape: LirProgram.RootShape, value: @import("value.zig").Value, stored: ?check.ConstStore.ConstImageView) FinalizeError!void {
-        try self.slotEnvironment().publishRoot(lowered, module, producer, shape, value, stored, .{ .context = self, .resolve = resolveCallable }, .{ .resolve = resolveFunction });
+        var callables: Callables = .{ .lowered = lowered };
+        try self.slotEnvironment().publishRoot(lowered, module, producer, shape, value, stored, .{ .context = &callables, .resolve = Callables.resolve, .resolveBoxy = Callables.resolveBoxy }, .{ .resolve = resolveFunction });
         try self.slotEnvironment().publishFailure(lowered, module, producer, null, .{ .resolve = resolveFunction });
         self.refreshCallableMetadata();
     }
@@ -6939,6 +6581,9 @@ const StaticSlotEnvironment = struct {
     /// Where each failed producer failed. A read of its failed value that
     /// reports the failure reports it there.
     producer_origins: std.AutoHashMapUnmanaged(ProducerOriginKey, lir.LIR.ComptimeFailureOrigin) = .empty,
+    /// The function values of the images and of the program's static data that
+    /// writers have stored, whose addresses last as long as the environment.
+    stored_functions: ConstStoreWriter.StoredFunctions = .{},
 
     const ProducerOriginKey = struct {
         module: [32]u8,
@@ -7081,6 +6726,20 @@ const StaticSlotEnvironment = struct {
             try self.installExports(lowered, slot, exports, functions);
             try lir.ComptimeValueGuards.completeSuccessfulSlot(&lowered.lir_result, slot);
         }
+    }
+
+    /// The published value of root `producer` of `module` at layout
+    /// `value_layout`, or null when the program has no such slot of it.
+    fn publishedValue(self: *const StaticSlotEnvironment, lowered: *const lir.CheckedPipeline.LoweredProgram, module: lir.LIR.LoweringModuleId, producer: lir.LIR.ComptimeProducer, value_layout: @import("layout").Idx) ?@import("value.zig").Value {
+        var next = self.publication.first(module, producer);
+        while (next) |slot| {
+            const index = @backingInt(slot);
+            next = self.publication.next.get(index);
+            const entry = lowered.lir_result.static_data_values.items[index];
+            if (entry.compile_time_root.?.role != .value or entry.layout_idx != value_layout) continue;
+            return .{ .ptr = @ptrFromInt(self.addresses[index]) };
+        }
+        return null;
     }
 
     /// Takes ownership of the frozen graph on success and failure.
@@ -7234,6 +6893,7 @@ const StaticSlotEnvironment = struct {
         for (self.completed_roots.items) |*root| root.deinit(self.allocator);
         self.completed_roots.deinit(self.allocator);
         self.producer_origins.deinit(self.allocator);
+        self.stored_functions.deinit(self.allocator);
         self.publication.deinit(self.allocator);
         self.export_positions.deinit(self.allocator);
         self.allocator.free(self.addresses);
@@ -7514,8 +7174,33 @@ const DevProgram = struct {
         return builtins.erased_callable.capturePtr(data_ptr) + self.capture_prefix;
     }
 
-    fn resolveCallable(raw: ?*anyopaque, data_ptr: [*]u8) (Allocator.Error || error{RuntimeError})!NativeRootExport.CallableResolution {
-        const self: *DevProgram = @ptrCast(@alignCast(raw.?));
+    /// The callables of the values this program's code evaluates `lowered` to.
+    const Callables = struct {
+        program: *DevProgram,
+        lowered: *lir.CheckedPipeline.LoweredProgram,
+
+        fn resolve(raw: ?*anyopaque, data_ptr: [*]u8) (Allocator.Error || error{RuntimeError})!NativeRootExport.CallableResolution {
+            const self: *Callables = @ptrCast(@alignCast(raw.?));
+            return self.program.resolveCallable(data_ptr);
+        }
+
+        fn resolveBoxy(raw: ?*anyopaque, allocator: Allocator, data_ptr: [*]u8) Allocator.Error!NativeRootExport.BoxyCallable {
+            const self: *Callables = @ptrCast(@alignCast(raw.?));
+            const callable = try self.program.storedCallable(data_ptr);
+            return .{
+                .code = .{ .header = builtins.erased_callable.payloadPtr(data_ptr) },
+                .capture_ptr = callable.capture_ptr,
+                .capture_prefix = self.program.capture_prefix,
+                .held = try heldByFunction(allocator, self.lowered, callable.boxyCode(), callable.capture_ptr),
+            };
+        }
+    };
+
+    fn slotEnvironment(self: *DevProgram) *StaticSlotEnvironment {
+        return &self.slots;
+    }
+
+    fn resolveCallable(self: *DevProgram, data_ptr: [*]u8) Allocator.Error!NativeRootExport.CallableResolution {
         const proc = try self.procedureAt(@intFromPtr(builtins.erased_callable.payloadPtr(data_ptr).callable_fn_ptr)) orelse
             finalizationInvariant("native callable omitted its emitted procedure identity");
         return .{ .proc = proc, .capture_ptr = self.capturesOf(data_ptr) };
@@ -7523,8 +7208,7 @@ const DevProgram = struct {
 
     /// The function value at `data_ptr` as its constant stores it: one of the
     /// program's procedures, or a worker an object it links defines.
-    fn resolveStoredCallable(raw: ?*anyopaque, data_ptr: [*]u8) (Allocator.Error || error{RuntimeError})!ConstStoreWriter.ErasedCallableResolution {
-        const self: *DevProgram = @ptrCast(@alignCast(raw.?));
+    fn storedCallable(self: *DevProgram, data_ptr: [*]u8) Allocator.Error!ConstStoreWriter.ErasedCallableResolution {
         const address = @intFromPtr(builtins.erased_callable.payloadPtr(data_ptr).callable_fn_ptr);
         if (try self.procedureAt(address)) |proc| return .{ .proc = proc, .capture_ptr = self.capturesOf(data_ptr) };
         if (self.linked_images) |images| if (images.originAt(address)) |origin| switch (origin.what) {
@@ -7537,6 +7221,11 @@ const DevProgram = struct {
         finalizationInvariant("dev backend erased callable result did not map to a compiled proc");
     }
 
+    fn resolveStoredCallable(raw: ?*anyopaque, data_ptr: [*]u8) (Allocator.Error || error{RuntimeError})!ConstStoreWriter.ErasedCallableResolution {
+        const self: *DevProgram = @ptrCast(@alignCast(raw.?));
+        return self.storedCallable(data_ptr);
+    }
+
     fn resolveFrozenFunction(raw: ?*anyopaque, relocation: backend.StaticDataRelocation) ?usize {
         const self: *DevProgram = @ptrCast(@alignCast(raw.?));
         const base_address = @intFromPtr(self.executable.codePtr());
@@ -7546,7 +7235,8 @@ const DevProgram = struct {
     }
 
     fn publishRoot(self: *DevProgram, lowered: *lir.CheckedPipeline.LoweredProgram, module: lir.LIR.LoweringModuleId, producer: lir.LIR.ComptimeProducer, shape: LirProgram.RootShape, value: @import("value.zig").Value, stored: ?check.ConstStore.ConstImageView) FinalizeError!void {
-        try self.slots.publishRoot(lowered, module, producer, shape, value, stored, .{ .context = self, .resolve = resolveCallable }, .{ .context = self, .resolve = resolveFrozenFunction });
+        var callables: Callables = .{ .program = self, .lowered = lowered };
+        try self.slots.publishRoot(lowered, module, producer, shape, value, stored, .{ .context = &callables, .resolve = Callables.resolve, .resolveBoxy = Callables.resolveBoxy }, .{ .context = self, .resolve = resolveFrozenFunction });
     }
     fn publishFailure(self: *DevProgram, lowered: *const lir.CheckedPipeline.LoweredProgram, module: lir.LIR.LoweringModuleId, producer: lir.LIR.ComptimeProducer, failure: ?SlotFailure) FinalizeError!void {
         try self.slots.publishFailure(lowered, module, producer, failure, .{ .context = self, .resolve = resolveFrozenFunction });
@@ -7806,7 +7496,7 @@ fn evalDevProgramRoots(
     if (lowered.boxy_functions) |retained| {
         if (native.linked_images) |images| retained.metadata = .{ .context = images, .get = BoxyLinkedImages.metadataFor, .dataAt = BoxyLinkedImages.dataAt };
     }
-    var writer = rootWriter(allocator, module, lowered, .{ .context = native, .resolve = DevProgram.resolveStoredCallable });
+    var writer = rootWriter(allocator, module, lowered, &native.slots, .{ .context = native, .resolve = DevProgram.resolveStoredCallable });
     defer writer.deinit();
 
     var had_problem = false;
@@ -7845,7 +7535,7 @@ fn evalDevProgramRoots(
                     &had_problem,
                 );
             },
-            .success => try storeRootValue(&writer, job.root, job.compile_time_root, .{ .ptr = job.ret_buf.ptr }),
+            .success => try storeAndPublishRoot(native, &writer, lowered, module, job.root, job.root_id, job.compile_time_root, options, .{ .ptr = job.ret_buf.ptr }),
         };
 
         const failure_message: ?[]const u8 = switch (job.result) {
@@ -7853,15 +7543,11 @@ fn evalDevProgramRoots(
             .crashed => job.host.crashMessage() orelse "Roc crashed",
             .pending, .host_oom => unreachable, // the payload switch above rejected or returned for these results
         };
-        // A function value has no slot form: a reader of this root runs
-        // again once its value is stored (`ModuleEvaluation.startFunctions`).
-        const publishes = options.publish_shared_slots and (failure_message != null or (try writer.planFunctionStrategy(job.root.plan)) != .boxy);
-        if (publishes and failure_message == null) try native.publishRoot(lowered, job.root.owner, .{ .checked = job.root_id }, job.root.shape(), .{ .ptr = job.ret_buf.ptr }, storedAtRootLayout(module, job.root, &lowered.lir_result, payload));
         if (options.publish_shared_slots and failure_message != null) {
             const failed_at = native.failedAt(job.host.failure);
             try native.slots.publishFailureOrigin(job.root.owner, .{ .checked = job.root_id }, .{ .loc = failed_at.loc, .region = failed_at.region }, &lowered.lir_result);
         }
-        if (publishes) try native.publishFailure(lowered, job.root.owner, .{ .checked = job.root_id }, if (failure_message) |message| .{ .message = message, .kind = RootFailure.ofPayload(module, payload) } else null);
+        if (options.publish_shared_slots) try native.publishFailure(lowered, job.root.owner, .{ .checked = job.root_id }, if (failure_message) |message| .{ .message = message, .kind = RootFailure.ofPayload(module, payload) } else null);
 
         if (try reportDevHostEvents(allocator, options, problem_store, module, job.compile_time_root, native, &lowered.lir_result.store, job.host.events.items)) {
             had_problem = true;
@@ -8909,6 +8595,34 @@ fn storeRootValue(
     if (compile_time_root.kind == .hoisted_validation) return .discarded;
     if (compile_time_root.validateOnly()) return .discarded;
     return writer.storeRoot(root, value);
+}
+
+/// Store root `root`'s value `evaluated` and publish it to the slots the
+/// program's other roots read it from.
+fn storeAndPublishRoot(
+    program: anytype,
+    writer: *ConstStoreWriter.Writer,
+    lowered: *lir.CheckedPipeline.LoweredProgram,
+    module: *checked.CheckedModuleArtifact,
+    root: LirProgram.ConstRootPlan,
+    root_id: checked.ComptimeRootId,
+    compile_time_root: checked.CompileTimeRoot,
+    options: Options,
+    evaluated: @import("value.zig").Value,
+) FinalizeError!checked.CompileTimeRootPayload {
+    if (!options.publish_shared_slots) return try storeRootValue(writer, root, compile_time_root, evaluated);
+    const producer: lir.LIR.ComptimeProducer = .{ .checked = root_id };
+    if (try writer.planFunctionStrategy(root.plan) == .boxy) {
+        // A value holding functions is stored from its slot, where the roots
+        // reading it find the same functions
+        // (`ConstStoreWriter.StoredFunctions`).
+        try program.publishRoot(lowered, root.owner, producer, root.shape(), evaluated, null);
+        const published = program.slotEnvironment().publishedValue(lowered, root.owner, producer, root.ret_layout);
+        return try storeRootValue(writer, root, compile_time_root, published orelse evaluated);
+    }
+    const stored = try storeRootValue(writer, root, compile_time_root, evaluated);
+    try program.publishRoot(lowered, root.owner, producer, root.shape(), evaluated, storedAtRootLayout(module, root, &lowered.lir_result, stored));
+    return stored;
 }
 
 /// The image `payload` stores root `root`'s value as, when the image is the

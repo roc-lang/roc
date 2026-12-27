@@ -141,6 +141,18 @@ pub const Described = struct {
     captures: []const Capture,
 };
 
+/// What a function value holds, by where its capture record holds it.
+pub const Held = struct {
+    /// The record's size in bytes.
+    size: u32,
+    /// The offsets of the record's words that name immutable data: a dynamic
+    /// record's descriptor and capacity, then the type table's address.
+    words: [body.Builder.capture_record_leading_words + 1]u32 = undefined,
+    word_count: u32 = 0,
+    /// The captured values. Owned by the allocator the read was given.
+    captures: []const Capture,
+};
+
 /// A completed table's capture graph. These are producer records, not requests
 /// to resolve methods from types. References may point forward or form cycles.
 const CaptureNode = union(enum(u8)) {
@@ -399,32 +411,45 @@ pub const Retained = struct {
         self.allocator.destroy(self);
     }
 
-    /// Read the function value of the proc `proc` whose capture record is at
-    /// `capture`.
-    /// Describe the function value at `capture`, stored in the constants of
-    /// the module with checked key `store_module`.
-    pub fn describe(
-        self: *Retained,
-        allocator: Allocator,
-        result: *LirProgram.Result,
-        store_module: checked.ModuleId,
+    /// The code of a function value: a procedure of this program, or a
+    /// function of the linked object `owner`.
+    pub const Code = union(enum) {
         proc: LIR.LirProcSpecId,
-        capture: [*]u8,
-    ) Allocator.Error!Described {
-        const program = self.program;
-        program.result = result.*;
-        defer result.* = program.result;
-        const worker_id = self.workers.get(result.store.getProcSpecImmediate(proc).identity) orelse
-            invariant("a stored function value's code is no worker of its program");
-        return try self.describeCapture(allocator, program.moduleByKey(store_module).index, try captureShape(program, worker_id), .{ .local = worker_id }, capture);
-    }
+        external: struct { owner: [32]u8, identity: LIR.ProcIdentity },
+    };
 
-    pub fn describeImported(self: *Retained, allocator: Allocator, result: *LirProgram.Result, store_module: checked.ModuleId, owner: [32]u8, identity: LIR.ProcIdentity, capture: [*]u8) Allocator.Error!Described {
+    /// Describe the function value of `code` whose capture record is at
+    /// `capture`, stored in the constants of the module with checked key
+    /// `store_module`.
+    pub fn describe(self: *Retained, allocator: Allocator, result: *LirProgram.Result, store_module: checked.ModuleId, code: Code, capture: [*]u8) Allocator.Error!Described {
         self.program.result = result.*;
         defer result.* = self.program.result;
-        const imported = try self.importMetadata(owner);
-        const function = try imported.function(identity) orelse invariant("a cached function's metadata has no such worker");
-        return try self.describeCapture(allocator, self.program.moduleByKey(store_module).index, function.shape, .{ .imported = .{ .metadata = imported, .function = function } }, capture);
+        const shape, const source = try self.recipeOf(code);
+        return try self.describeCapture(allocator, self.program.moduleByKey(store_module).index, shape, source, capture);
+    }
+
+    /// What the function value of `code` whose capture record is at `capture`
+    /// holds.
+    pub fn holds(self: *Retained, allocator: Allocator, result: *LirProgram.Result, code: Code, capture: [*]u8) Allocator.Error!Held {
+        self.program.result = result.*;
+        defer result.* = self.program.result;
+        const shape, const source = try self.recipeOf(code);
+        return try self.heldBy(allocator, shape, source, capture);
+    }
+
+    fn recipeOf(self: *Retained, code: Code) Allocator.Error!struct { CaptureShape, Recipe } {
+        switch (code) {
+            .proc => |proc| {
+                const worker_id = self.workers.get(self.program.result.store.getProcSpecImmediate(proc).identity) orelse
+                    invariant("a stored function value's code is no worker of its program");
+                return .{ try captureShape(self.program, worker_id), .{ .local = worker_id } };
+            },
+            .external => |external| {
+                const imported = try self.importMetadata(external.owner);
+                const function = try imported.function(external.identity) orelse invariant("a cached function's metadata has no such worker");
+                return .{ function.shape, .{ .imported = .{ .metadata = imported, .function = function } } };
+            },
+        }
     }
 
     /// The type of a captured value (`Capture.ty`) and of its parts.
@@ -511,28 +536,88 @@ pub const Retained = struct {
         imported: struct { metadata: *ImportedMetadata, function: ImportedFunction },
     };
 
-    fn describeCapture(self: *Retained, allocator: Allocator, store_module: types.ModuleIndex, shape: CaptureShape, source: Recipe, capture: [*]u8) Allocator.Error!Described {
+    /// What the erased callable of a worker holds at `capture`, read from its
+    /// producer's records. Freed with `deinit`.
+    const OpenedCapture = struct {
+        allocator: Allocator,
+        capture: [*]u8,
+        shape: CaptureShape,
+        /// Whether the record is a dynamic one: its own descriptor and
+        /// capacity, the type table, then the values. A closed record is its
+        /// values, then the type table.
+        open: bool,
+        /// Where each value is, then the table's word when there is one.
+        offsets: []u32,
+        size: u32,
+        /// Edge arrays of the graph, which no result keeps.
+        scratch: std.heap.ArenaAllocator,
+        local_graph: CaptureGraphBuilder,
+        graph: CaptureGraph = .{ .nodes = &.{} },
+        /// The table's inputs in `graph`.
+        roots: []const u32 = &.{},
+        domain: [32]u8 = @splat(0),
+        /// The types of the variables the values' types mention.
+        bound: []TypeId = &.{},
+
+        fn deinit(self: *OpenedCapture) void {
+            self.allocator.free(self.bound);
+            self.local_graph.deinit();
+            self.scratch.deinit();
+            self.allocator.free(self.offsets);
+            self.allocator.destroy(self);
+        }
+
+        /// The captured values. Owned by `allocator`.
+        fn values(self: *const OpenedCapture, program: *Program, allocator: Allocator) Allocator.Error![]const Capture {
+            const captures = try allocator.alloc(Capture, self.shape.values.len);
+            errdefer allocator.free(captures);
+            for (self.shape.values, captures, self.offsets[0..self.shape.values.len]) |generic, *slot, offset| {
+                const concrete = try program.substitute(allocator, generic, self.bound);
+                slot.* = .{
+                    .plan = try const_schema.constPlanOf(program, concrete),
+                    .layout_idx = try program.layouts.layoutOf(concrete),
+                    .ty = concrete,
+                    .ptr = self.capture + offset,
+                };
+            }
+            return captures;
+        }
+    };
+
+    fn openCapture(self: *Retained, allocator: Allocator, shape: CaptureShape, source: Recipe, capture: [*]u8) Allocator.Error!*OpenedCapture {
         const program = self.program;
-        const open = !try allClosed(program, shape.values);
         const has_table = shape.inputs != 0;
         const word_count: u32 = @intFromBool(has_table);
-
-        // Where each capture is: a closed record's order is values, then
-        // the type table; a dynamic record's is its own descriptor and
-        // capacity, the type table, then values.
-        const offsets = try allocator.alloc(u32, shape.values.len + word_count);
-        defer allocator.free(offsets);
-        if (open) {
+        const opened = try allocator.create(OpenedCapture);
+        opened.* = .{
+            .allocator = allocator,
+            .capture = capture,
+            .shape = shape,
+            .open = undefined,
+            .offsets = &.{},
+            .size = 0,
+            .scratch = .init(allocator),
+            .local_graph = undefined,
+        };
+        opened.local_graph = .{ .retained = self, .scratch = opened.scratch.allocator() };
+        errdefer opened.deinit();
+        opened.open = !try allClosed(program, shape.values);
+        opened.offsets = try allocator.alloc(u32, shape.values.len + word_count);
+        const offsets = opened.offsets;
+        if (opened.open) {
             const leading = body.Builder.capture_record_leading_words;
             const record_desc: *const TypeDesc = @ptrCast(@alignCast(readWord(capture)));
             for (0..word_count) |index| offsets[shape.values.len + index] = record_desc.fieldOffset(@intCast(leading + index));
             for (0..shape.values.len) |index| offsets[index] = record_desc.fieldOffset(@intCast(leading + word_count + index));
+            opened.size = record_desc.size;
         } else if (offsets.len != 0) {
             const record = try closedRecordLayout(program, shape.values, word_count);
             if (record != .zst) {
                 const layouts = &program.result.layouts;
-                const struct_idx = layouts.getLayout(record).getStruct().idx;
+                const record_layout = layouts.getLayout(record);
+                const struct_idx = record_layout.getStruct().idx;
                 for (offsets, 0..) |*offset, index| offset.* = layouts.getStructFieldOffsetByOriginalIndex(struct_idx, @intCast(index));
+                opened.size = layouts.layoutSize(record_layout);
             } else {
                 @memset(offsets, 0);
             }
@@ -541,40 +626,51 @@ pub const Retained = struct {
         // The table's producer supplies every immutable input and capture
         // edge. Its scope is data, including override callables, not a type
         // from which the receiving body reads the recorded overrides.
-        const table: ?[*]u8 = if (has_table) @ptrCast(@constCast(readWord(capture + offsets[shape.values.len]))) else null;
-        var bound: []TypeId = &.{};
-        defer allocator.free(bound);
-        // Producer and selected edge arrays are consumed by recipe.finish;
-        // only the independently allocated recipe and value captures escape.
-        var scratch = std.heap.ArenaAllocator.init(allocator);
-        defer scratch.deinit();
-        var local_graph = CaptureGraphBuilder{ .retained = self, .scratch = scratch.allocator() };
-        defer local_graph.deinit();
-        var graph: CaptureGraph = .{ .nodes = &.{} };
-        var roots: []const u32 = &.{};
-        var domain: [32]u8 = @splat(0);
-        if (table) |address| {
-            if (self.importedData(address)) |origin| {
-                const metadata = try self.importMetadata(origin.owner);
-                domain = origin.owner;
-                roots = try metadata.tableInputs(origin.ordinal);
-                if (roots.len != shape.inputs) invariant("an imported table has no matching producer inputs");
-                graph = .{ .imported = metadata };
-            } else {
-                const table_words = switch (source) {
-                    .local => |id| (program.worker(id).needs orelse invariant("a captured table has no declared needs")).wordCount(),
-                    .imported => |foreign| foreign.function.table_words,
-                };
-                const index = readOrdinal(address + LIR.tableEntryOffset(table_words, program.static_descs.width.bytes()));
-                const tables = program.static_descs.unfilled_tables.items;
-                if (index >= tables.len) invariant("a captured table has no producer record");
-                const inputs = tables[index].inputs;
-                if (inputs.len != shape.inputs) invariant("a captured table has the wrong input arity");
-                roots = try local_graph.span(inputs);
-                graph = .{ .nodes = local_graph.nodes.items };
-            }
-            bound = try captureBinding(allocator, graph, roots, shape.scope);
+        if (!has_table) return opened;
+        const address: [*]u8 = @ptrCast(@constCast(readWord(capture + offsets[shape.values.len])));
+        if (self.importedData(address)) |origin| {
+            const metadata = try self.importMetadata(origin.owner);
+            opened.domain = origin.owner;
+            opened.roots = try metadata.tableInputs(origin.ordinal);
+            if (opened.roots.len != shape.inputs) invariant("an imported table has no matching producer inputs");
+            opened.graph = .{ .imported = metadata };
+        } else {
+            const table_words = switch (source) {
+                .local => |id| (program.worker(id).needs orelse invariant("a captured table has no declared needs")).wordCount(),
+                .imported => |foreign| foreign.function.table_words,
+            };
+            const index = readOrdinal(address + LIR.tableEntryOffset(table_words, program.static_descs.width.bytes()));
+            const tables = program.static_descs.unfilled_tables.items;
+            if (index >= tables.len) invariant("a captured table has no producer record");
+            const inputs = tables[index].inputs;
+            if (inputs.len != shape.inputs) invariant("a captured table has the wrong input arity");
+            opened.roots = try opened.local_graph.span(inputs);
+            opened.graph = .{ .nodes = opened.local_graph.nodes.items };
         }
+        opened.bound = try captureBinding(allocator, opened.graph, opened.roots, shape.scope);
+        return opened;
+    }
+
+    fn heldBy(self: *Retained, allocator: Allocator, shape: CaptureShape, source: Recipe, capture: [*]u8) Allocator.Error!Held {
+        const opened = try self.openCapture(allocator, shape, source, capture);
+        defer opened.deinit();
+        var held: Held = .{ .size = opened.size, .captures = try opened.values(self.program, allocator) };
+        if (opened.open) for (0..body.Builder.capture_record_leading_words) |index| {
+            held.words[index] = @intCast(index * @sizeOf(usize));
+        };
+        if (opened.open) held.word_count = body.Builder.capture_record_leading_words;
+        if (shape.inputs != 0) {
+            held.words[held.word_count] = opened.offsets[shape.values.len];
+            held.word_count += 1;
+        }
+        return held;
+    }
+
+    fn describeCapture(self: *Retained, allocator: Allocator, store_module: types.ModuleIndex, shape: CaptureShape, source: Recipe, capture: [*]u8) Allocator.Error!Described {
+        const program = self.program;
+        const opened = try self.openCapture(allocator, shape, source, capture);
+        defer opened.deinit();
+        const local_graph = &opened.local_graph;
 
         var recipe = Encoder{ .allocator = allocator, .program = program, .store_module = store_module };
         defer recipe.deinit();
@@ -585,11 +681,11 @@ pub const Retained = struct {
                 try recipe.importWorker(&reader);
             },
         }
-        var selected = CaptureSelection{ .allocator = allocator, .scratch = scratch.allocator(), .source = graph, .domain = domain };
+        var selected = CaptureSelection{ .allocator = allocator, .scratch = opened.scratch.allocator(), .source = opened.graph, .domain = opened.domain };
         defer selected.deinit();
-        const inputs = try selected.span(roots);
+        const inputs = try selected.span(opened.roots);
         var capture_descs: []const u32 = &.{};
-        if (open) {
+        if (opened.open) {
             const address: [*]const u8 = @ptrCast(readWord(capture));
             const record: ImportedRecord = if (self.importedData(address)) |origin| blk: {
                 const metadata = try self.importMetadata(origin.owner);
@@ -605,6 +701,7 @@ pub const Retained = struct {
                 selected.source = .{ .nodes = local_graph.nodes.items };
                 break :blk .{ .leading = records[index].leading, .elems = refs };
             };
+            const word_count: u32 = @intFromBool(shape.inputs != 0);
             if (record.leading != body.Builder.capture_record_leading_words + word_count or record.elems.len != shape.values.len) invariant("a captured record has the wrong producer shape");
             capture_descs = try selected.span(record.elems);
         }
@@ -612,17 +709,8 @@ pub const Retained = struct {
         try encodeCaptureRefs(&recipe, inputs);
         try encodeCaptureRefs(&recipe, capture_descs);
 
-        const captures = try allocator.alloc(Capture, shape.values.len);
+        const captures = try opened.values(program, allocator);
         errdefer allocator.free(captures);
-        for (shape.values, captures[0..shape.values.len], offsets[0..shape.values.len]) |generic, *slot, offset| {
-            const concrete = try program.substitute(allocator, generic, bound);
-            slot.* = .{
-                .plan = try const_schema.constPlanOf(program, concrete),
-                .layout_idx = try program.layouts.layoutOf(concrete),
-                .ty = concrete,
-                .ptr = capture + offset,
-            };
-        }
         return .{ .recipe = try recipe.finish(), .captures = captures };
     }
 };
