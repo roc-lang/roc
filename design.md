@@ -2033,7 +2033,10 @@ checker recovery. The recovery rules:
   is retired the same way, and a statement binding such a pattern binds
   nothing. A type variable reaches the signatures its requirements state,
   because lowering instantiates them with it. A declaration without a body
-  (annotation-only or hosted) has no code to retire and stays as it is. The
+  (annotation-only, derived or hosted), at top level or in a function body, has
+  no code to retire and stays as it is. A call that names a derived method and
+  is retired for an erroneous argument evaluates its arguments only, because
+  the method's name is no value. The
   sweep reports nothing: every error it meets has a report. It runs only for a
   module whose type store has held an error, so a module without errors does no
   work for it.
@@ -4762,20 +4765,38 @@ Existing read and declaration nodes retain their own occurrence data. Any toolin
 indexes over these explicit occurrences belong to the tooling snapshot and are not
 built or serialized by ordinary compilation.
 
-The `$` prefix is a naming convention enforced only as a declaration-site
-warning. Canonicalization reports a mutable binder whose name lacks `$`, or an
-immutable binder whose name starts with `$`, when it identifies the source
-construct as a declaration. Identifier references do not report this warning,
-and neither parsing nor identifier interning treats `$` as a mutability marker.
+The `$` prefix (or `_$`, for an intentionally unused `var`) is a naming
+convention. For binders it is enforced only as a declaration-site warning.
+Canonicalization reports a mutable binder whose name lacks `$`, or an immutable
+binder whose name starts with `$` or `_$`, when it identifies the source
+construct as a declaration. Identifier references do not report this warning.
+Record field labels and package shorthands may never be spelled with `$` or
+`_$`; the parser reports `record_field_name_cannot_be_var` for such a label and
+parses on as if it were spelled normally, so each one gives exactly one error.
+A method or module member name after `.` is never declared with `var` either,
+so the parser reports `dot_name_cannot_be_var` for one spelled that way and
+parses on the same way.
+Neither parsing nor identifier interning treats `$` as a mutability marker.
 Lowering reads a binder's reassignability directly from its CIR pattern tag.
 
-Canonicalization reports a read of a `var` that some path to it has not
+A `var` belongs to the function that declares it. Canonicalization rejects any
+use of a `var` from inside another function, however deeply nested: a read
+reports `var_captured_by_function` and becomes a runtime error, and a write
+reports `var_across_function_boundary`. So no closure's capture list ever names
+a `var`, every captured binder keeps the value it holds where the closure is
+declared, and no later stage decides which of a `var`'s values a closure sees.
+An `expect` is not a function, so an `expect` inside a function can read that
+function's `var`s ("Control Flow and Var Writes Inside `expect`" says which it
+can write). The report suggests a name for a constant to hold the value: the
+`var`'s name without its `$`, with `current_` before it as often as it takes to
+get a name that is neither taken nor reserved. A read from a method of a type
+declared inside the `var`'s function reports `var_captured_by_method` instead,
+which says to pass the value as an argument, because a method can't capture a
+constant either ("Methods Never Capture").
+
+Canonicalization also reports a read of a `var` that some path to it has not
 assigned, and replaces that read with a runtime error
-(`DefiniteInitAnalyzer`). A closure reads the variables it captures when it is
-created, so creating one that captures an unassigned `var` is such a read,
-whichever lookups its body reaches: every lookup of the `var` in the closure's
-body, unreachable ones included, is reported and replaced, and the `var` leaves
-the capture list of the closure and of every closure nested in it.
+(`DefiniteInitAnalyzer`).
 
 Canonicalization also outputs two exact module-global value-definition lists.
 The selected-name list contains one definition for each source-visible value
@@ -9968,10 +9989,8 @@ declaration is a local function by the parser's declaration form: its body is
 a lambda, with grouping parentheses transparent, so `f = (|x| x)` is one. This
 is the same classification the checked local-procedure role makes from the
 declaration's canonical lambda or closure. A candidate whose lambda checking
-discarded is never promoted. The strict value cycle and effectful `expect`
-rejections need the settled module, so they run after promotion and root
-pruning; when either discards an expression, both sets are decided again from
-the surviving tree, before any stage consumes them. A promoted
+discarded is never promoted, so promotion and root pruning are decided after
+the last rejection that can discard one. A promoted
 local procedure outputs a `promoted_proc` checked statement in place of its
 binding, its own procedure template (`ProcBaseKind.promoted_local`), and its
 pattern's scheme; references resolve to `promoted_top_level_proc`, so it
@@ -10300,7 +10319,12 @@ test/snapshots/local_annotation_undeclared_type.md.
 A local procedure candidate is not proof of compile-time availability before
 that greatest fixpoint settles. Conditional diagnostics retain any pending
 promotion dependency from the expression summary and emit only after the same
-promotion result used by root pruning is final. Recursive self references and
+promotion result used by root pruning is final. That result and root pruning
+are each decided once, after the last step that can replace rejected code with
+a runtime error: retired operands, rejected literals, value cycles, and
+effectful `expect` bodies are all settled first. A root or promoted procedure
+inside replaced code would name a body no checked body reaches, so nothing is
+replaced once they are decided. Recursive self references and
 references to an enclosing in-flight local function record the same dependencies
 before their type-checking paths return. Immutable binding summaries,
 including destructured bindings, preserve these dependencies at later lookups.
@@ -22415,13 +22439,24 @@ named by `LirProcSpec.erased_reuse_arg`, and consumes it exactly once
 (Destination-Passing Results and Allocation Reuse): the first dynamic
 closure the body packs repacks it when the worker's own closure is dynamic,
 a packing of the worker's own closed capture layout repacks it when that
-closure is closed, and otherwise ARC releases it. A worker's capture record is
-a view whose owner is that argument, so a packing that would repack the
-allocation while a later read of the captures is still to come retains it
-before the packing statement, and the runtime then packs afresh. The retain
-must precede the packing because the packing decides by the allocation's
-count whether to repack in place; a retain after it would let the packing
-overwrite the captures that later reads still view.
+closure is closed, and otherwise ARC releases it. A worker loads its capture
+record by an `erased_capture_load` whose owner is that argument, and reads each
+captured value as a field of the record. ARC decides whether the record owns
+what it holds ("Constraints Per Statement Form"). When the body consumes a
+captured value, the load takes the record into the worker's own storage, so a
+collection captured by a closure handed over unshared reaches the body
+unshared and is updated in place. A body that repacks the allocation or hands
+it on takes the record too: no value still to be read then holds the
+allocation shared where the packing decides, by its count, whether to repack
+it in place. Otherwise the record borrows the reuse argument, so a closure that
+only reads its captures counts no references however often it is called.
+
+A dynamic record or value that only borrows is not copied either. Once
+ownership is solved, ARC binds a dynamic capture record that borrows its owner
+as a `view` of the bytes in the callable's storage, and each dynamic captured
+value that borrows from its record as a view of the record's bytes
+(`Solution.viewBorrowedCaptures`). The borrow keeps those bytes in place, and
+`frame_alloc`, which backends size after ARC, reserves nothing for a view.
 
 An erased worker whose reuse argument is still unconsumed hands it on to a
 direct call when three conditions hold: the callee is a local procedure only
@@ -31119,26 +31154,28 @@ generates constraints per statement:
   recursive payload ownership.
   `erased_capture_load` is the same dead-lender read
   (`LowLevel.deadLenderArg`). An erased procedure reads its capture record
-  from the capture pointer once, at entry, and names its reuse argument as
-  the load's owner: the allocation holding the capture bytes whenever the
-  caller transferred it. When a worker needs ownership of a refcounted
-  record, ARC's `erased_capture_take` acquires the captures independently
-  of the allocation's lifetime. A dynamic capture record is read twice
-  (`dynamicCaptures`). Its leading words (its descriptor, its capacity, and
-  the table words its captures' descriptors compose from) own nothing and
+  from the capture pointer once, at entry, and names its reuse argument as the
+  load's owner: the allocation holding the capture bytes whenever the caller
+  transferred it. The record borrows that owner, at no refcount cost, while
+  nothing consumes the record or a value read through it (the merged-borrow
+  rule under Borrows Beyond One Lender). When a worker needs ownership of a
+  refcounted record, ARC's `erased_capture_take` acquires the captures
+  independently of the allocation's lifetime. A dynamic capture record is read
+  twice (`dynamicCaptures`). Its leading words (its descriptor, its capacity,
+  and the table words its captures' descriptors compose from) own nothing and
   size the frame region, so the entry chain first loads them as a closed
   record of words, which ARC borrows. Once the frame region is placed, the
-  whole record is loaded the same way as a closed one, into a `frame`
-  dynamic local whose product shape names its leading words and its
-  captures, so the worker's reads of its captures are field reads of an
-  owned record, which ARC turns into takes when the record dies there. Its
-  dynamic layout may hold refcounted data, so ARC selects the take for it
-  as for a refcounted closed layout, and the runtime's
-  `roc_desc_capture_load` retains it through its descriptor, which does
-  nothing for a record holding none. A take must otherwise be the only
-  read of the capture pointer, since on the unique path the record's bytes
-  no longer own the values they encode; the certifier admits the borrowed
-  load of words that own nothing beside it, which observes none of them.
+  whole record is loaded the same way as a closed one, into a `frame` dynamic
+  local whose product shape names its leading words and its captures, so the
+  worker's reads of its captures are field reads of the record, which ARC
+  turns into takes when an owned record dies there. Its dynamic layout may
+  hold refcounted data, so ARC selects the take for it as for a refcounted
+  closed layout, and the runtime's `roc_desc_capture_load` retains it through
+  its descriptor, which does nothing for a record holding none. A take must
+  otherwise be the only read of the capture pointer, since on the unique path
+  the record's bytes no longer own the values they encode; the certifier
+  admits the borrowed load of words that own nothing beside it, which observes
+  none of them.
   If the transfer is a unique heap allocation, its child units move directly
   to the body; only a reusable shell remains. The shell still owns any
   interpreter or hot-reload generation reference and must be repacked or
@@ -31224,12 +31261,12 @@ branches.
   immortal values). Every binding derived from a multi-anchor borrow
   inherits the whole anchor set.
 
-Borrowing a single-unit aggregate or a join parameter (a *merged borrow*) is
-an option, never an obligation, and the solver takes it only where it costs
-nothing. Owning one moves its sources' units into it, so a consumer can take
-the unit that a borrow would have to retain. A merged borrow is therefore
-demanded, and owned with a demand on each source exactly as before these
-rules, when:
+Borrowing a single-unit aggregate, an erased frame's capture record, or a join
+parameter (a *merged borrow*) is an option, never an obligation, and the solver
+takes it only where it costs nothing. Owning one moves its sources' units into
+it, so a consumer can take the unit that a borrow would have to retain. A
+merged borrow is therefore demanded, and owned with a demand on each source
+exactly as before these rules, when:
 
 - a demanded binding borrows through it, directly or through other borrowed
   bindings (a consumed value read out of the aggregate's payload, say);
@@ -31261,6 +31298,10 @@ rules, when:
   variant. The aggregate is then the lender of what borrows its unit, so one
   round of the solve asks the same question down the whole chain of nested
   aggregates;
+- it is a capture record and the frame consumes the reuse argument that lends
+  to it, repacking that allocation or handing it on: reads of a borrowed
+  record would hold the allocation shared there. A capture record's demand
+  takes no unit from its lender (`erased_capture_take`);
 - no lender qualifies, so it resolves owned anyway.
 
 A demand can flip a parameter to owned and so make another procedure's
@@ -34841,9 +34882,10 @@ place only when uniqueness permits) or decrefs it. This remains true for a
 runtime tag variant that does not contain a callable. A shared allocation takes
 the fresh allocation path and decrefs the transferred reference; uniqueness
 affects only whether allocation can be avoided, never the ownership contract.
-The procedure's one read of the capture bytes is an `erased_capture_load` at
-entry that names the reuse argument as its owner ("Constraints Per Statement
-Form"), so a repack or release of the transferred allocation follows it.
+The procedure's one read of the captured values is an `erased_capture_load`
+before the rest of its body that names the reuse argument as its owner
+("Constraints Per Statement Form"), so a repack or release of the transferred
+allocation follows it.
 
 Under `.boxy`, an erased worker can also hand its reuse argument on to a
 direct call of a local procedure, or of a top-level procedure this lowering
@@ -37609,11 +37651,14 @@ input by writing it as one ("`roc repl` Sessions").
 
 `expect!` is the effectful kind of the expect statement in the parse AST and
 in CIR; the kind is explicit data from the tokenizer onward and is never
-inferred from the body. Canonicalization accepts it only at the top level of a module and
-reports "Effectful Expect Not At Top Level" anywhere else. Checking gives its
-body the same `Bool` requirement and the same `?` treatment as a top-level
-`expect`, but in an effectful context, and records it as a root of kind
-`test_expect_effectful`.
+inferred from the body. Canonicalization accepts it only at the top level of a
+module and reports "Effectful Expect Not At Top Level" anywhere else. One inside
+a body keeps its effectful kind, so checking replaces a condition that runs
+effects with a runtime error, as it does in a plain `expect`, but does not
+report "Effectful Expect": its place is the only mistake. Checking gives the
+body of a top-level `expect!` the same `Bool` requirement and the same `?`
+treatment as a top-level `expect`, but in an effectful context, and records it
+as a root of kind `test_expect_effectful`.
 
 Publication records the positions of a module's `expect!` requests in
 `RootRequestTable.effectful_expect_orders` as it collects the module's other
@@ -40097,6 +40142,20 @@ are explicitly disabled, so choosing a platform host and choosing instructions
 cannot drift apart. `host_cpu.zig` maps the contract's features to CPUID or OS
 feature queries, and a compile-time equality check rejects any detector mapping
 that does not cover the contract exactly.
+
+The compiler's own floor is separate from every target's. `compiler_host` in
+`src/target/mod.zig` declares the oldest macOS a released compiler runs on and
+the CPU features it uses beyond the architecture baseline, which are SHA-256 on
+AArch64 and nothing elsewhere. `build.zig` compiles for that declaration, and
+`main` asks the OS about the same features before running any command, so a CPU
+without them gets an error naming the missing instructions instead of `Illegal
+instruction`. The query is one OS lookup on AArch64 Linux and Windows and is
+not compiled in anywhere else.
+
+`docs/supported-systems.md` is the one place that tells users what the compiler
+and its targets require. `zig build run-check-supported-systems` renders each
+requirement from `src/target/mod.zig` and Zig's default OS versions and fails if
+the page says something else, so a change to a requirement updates the page.
 
 Every target for which Roc raises the architecture floor has a `v1` twin. On
 x86-64, `x64v1*` means the psABI x86-64-v1 floor (SSE2 and no later
