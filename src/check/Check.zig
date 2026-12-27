@@ -57077,6 +57077,7 @@ fn defaultLiteralsAtGeneralizationBoundaryMultiRoot(
     // alone cannot tell this def's literals from an enclosing def's.) A candidate
     // is still flex at this rank with literal-conversion provenance.
     var defaulted: usize = 0;
+    const copied_read = self.open_literal_vars.items.len;
     if (try self.boundaryHasLiteralCandidate(env, 0)) {
         defaulted = try self.defaultBoundaryPoolLiterals(&open_rows, env, 0);
     } else {
@@ -57089,15 +57090,34 @@ fn defaultLiteralsAtGeneralizationBoundaryMultiRoot(
         try self.checkInstantiatedStaticDispatchConstraints(env, false, .ordinary);
         try self.quiesceConstraints(env, false);
     }
-    try self.quiesceSchemeRequirementsAtBoundary(roots, env, &boundary_codecs, &open_rows);
 
-    // A codec validated there, or a dispatch a default grounded, can select a
-    // method whose scheme states requirements on a literal its body passes on,
-    // and copies the literal into this boundary's pool.
-    while (try self.boundaryHasLiteralCandidate(env, defaulted)) {
-        defaulted = try self.defaultBoundaryPoolLiterals(&open_rows, env, defaulted);
-        try self.quiesceSchemeRequirementsAtBoundary(roots, env, &boundary_codecs, &open_rows);
+    // Validating a codec, deciding a row, or a dispatch a default grounds can
+    // select a method whose scheme states requirements on a literal its body
+    // passes on, which copies the literal into this boundary's pool.
+    var literals: BoundaryLiterals = .{ .pool_read = defaulted, .copied_read = copied_read };
+    while (!try self.quiesceSchemeRequirementsAtBoundary(roots, env, &boundary_codecs, &open_rows, &literals)) {
+        literals.copied_read = self.open_literal_vars.items.len;
+        literals.pool_read = try self.defaultBoundaryPoolLiterals(&open_rows, env, literals.pool_read);
     }
+}
+
+/// How far a generalization boundary has looked for literals to default.
+const BoundaryLiterals = struct {
+    /// How many leading entries of its pool hold no literal still to default.
+    pool_read: usize,
+    /// How much of `open_literal_vars` that covers. It lists every literal the
+    /// pool gets, so without another entry there is none to look for.
+    copied_read: usize,
+};
+
+/// Whether something this boundary checked copied a literal into its pool since
+/// it last defaulted any.
+fn boundaryCopiedLiteral(self: *Self, env: *Env, literals: *BoundaryLiterals) Allocator.Error!bool {
+    const copied = self.open_literal_vars.items.len;
+    if (literals.copied_read == copied) return false;
+    if (try self.boundaryHasLiteralCandidate(env, literals.pool_read)) return true;
+    literals.* = .{ .pool_read = env.var_pool.getVarsForRank(env.rank()).len, .copied_read = copied };
+    return false;
 }
 
 /// Default the unreachable literals among this boundary's pool entries from
@@ -57148,13 +57168,18 @@ fn protectBoundaryLiterals(self: *Self, roots: []const BoundaryRoot, env: *Env) 
 /// Deciding a comparison states the comparisons of its components, which an
 /// open row or a plain record inside the compared value holds in turn, so
 /// those are decided until none is waiting. A capture follows them all.
+///
+/// Returns false, with work left, when something it checked copied a literal
+/// into the boundary's pool: the literal's default can determine a row still to
+/// be decided, so it comes first.
 fn quiesceSchemeRequirementsAtBoundary(
     self: *Self,
     roots: []const BoundaryRoot,
     env: *Env,
     boundary_codecs: *std.ArrayList(FinalCodecDispatchConstraint),
     open_rows: *OpenRowBoundary,
-) std.mem.Allocator.Error!void {
+    literals: *BoundaryLiterals,
+) std.mem.Allocator.Error!bool {
     while (true) {
         if (boundary_codecs.items.len != 0) {
             const previous = self.constraining_boundary_codecs;
@@ -57169,16 +57194,20 @@ fn quiesceSchemeRequirementsAtBoundary(
             try self.checkStaticDispatchConstraints(env, false);
             try self.checkAllConstraints(env);
         }
-        while (true) {
+        const copied_literal = while (true) {
             try self.decidePlainMethodsAtBoundary(env);
-            if (try self.decideNextOpenRows(open_rows, env)) continue;
-            if (!try self.checkGroundedSchemeRequirementsAtBoundary(env)) break;
-            if (!self.plain_decisions_waiting and !self.openRowsUnlookedAt()) break;
-        }
+            if (try self.checkGroundedSchemeRequirementsAtBoundary(env)) continue;
+            if (try self.boundaryCopiedLiteral(env, literals)) break true;
+            if (!try self.decideNextOpenRows(open_rows, env)) break false;
+        };
+        // What a requirement reaches is protected from defaulting.
         try self.captureSchemeDispatchRequirements(roots, env, boundary_codecs);
+        if (copied_literal) return false;
         if (boundary_codecs.items.len == 0) break;
     }
     self.assertSchemeRequirementBoundaryDecided(roots, env);
+    if (builtin.mode == .debug) std.debug.assert(!try self.boundaryHasLiteralCandidate(env, literals.pool_read));
+    return true;
 }
 
 /// Validate a derived codec relation this boundary settles. It resolves under
@@ -68762,8 +68791,9 @@ const OpenRowBoundary = struct {
     order: OpenRowOrder = .{},
     /// The rows being decided together.
     outermost: std.ArrayListUnmanaged(Var) = .empty,
-    /// While literals are still to be defaulted, what they and the derived
-    /// codecs still to be validated can determine.
+    /// While literals are still to be defaulted, what they, the literals
+    /// decisions copy, and the derived codecs still to be validated can
+    /// determine.
     undetermined: ?Undetermined = null,
     /// The rows `undetermined` holds.
     held_back: std.ArrayListUnmanaged(Var) = .empty,
@@ -68792,9 +68822,25 @@ const OpenRowBoundary = struct {
     };
     const PlacedRows = std.PriorityQueue(PlacedRow, void, PlacedRow.outermostFirst);
     const Undetermined = struct {
+        /// The literals, the codecs' callables, and all they can determine.
         vars: ReachMarks,
-        relations: UndecidedRelations,
+        relations: UndecidedRelations = .{},
         log: types_mod.store.ClassLogReader = .{},
+        /// The literals and the codecs' callables.
+        sources: std.ArrayListUnmanaged(Var) = .empty,
+        /// How much of `open_literal_vars` was looked at for literals.
+        literals_read: usize,
+        /// How much of `final_codec_dispatch_constraints` is in `sources`.
+        codecs_read: usize = 0,
+        /// Scratch for `updateUndetermined`.
+        copied_receivers: std.ArrayListUnmanaged(Var) = .empty,
+
+        fn deinit(self: *Undetermined, check: *Self) void {
+            check.reach_marks.release(&self.vars);
+            self.relations.deinit(check.gpa);
+            self.sources.deinit(check.gpa);
+            self.copied_receivers.deinit(check.gpa);
+        }
     };
 
     fn atDefinition(check: *const Self, roots: []const BoundaryRoot) OpenRowBoundary {
@@ -68838,8 +68884,7 @@ const OpenRowBoundary = struct {
 
     fn endHoldingBack(self: *OpenRowBoundary, check: *Self) void {
         const undetermined = if (self.undetermined) |*undetermined| undetermined else return;
-        check.reach_marks.release(&undetermined.vars);
-        undetermined.relations.deinit(check.gpa);
+        undetermined.deinit(check);
         self.undetermined = null;
     }
 };
@@ -68863,8 +68908,6 @@ const OpenRowOrder = struct {
     outermost: i64 = 0,
     relations: UndecidedRelations = .{},
     log: types_mod.store.ClassLogReader = .{},
-    /// The instantiation dispatchers `relations` has taken in.
-    dispatchers_read: usize = 0,
 
     const room: i64 = 1 << 32;
 
@@ -68961,6 +69004,8 @@ const OpenRowOrder = struct {
 const UndecidedRelations = struct {
     first: std.AutoHashMapUnmanaged(Var, u32) = .empty,
     links: std.ArrayListUnmanaged(Link) = .empty,
+    /// The instantiation dispatchers taken in.
+    dispatchers_read: usize = 0,
 
     const Link = struct { determined: Var, next: collections.OptionalU32 };
 
@@ -68987,6 +69032,19 @@ const UndecidedRelations = struct {
         }
     }
 
+    /// Add the scheme requirements copied since the last were taken in, and
+    /// append each receiver they are on to `receivers`.
+    fn addCopiedRequirements(self: *UndecidedRelations, check: *const Self, gpa: Allocator, receivers: *std.ArrayListUnmanaged(Var)) Allocator.Error!void {
+        for (check.instantiation_dispatchers.items[self.dispatchers_read..]) |dispatcher| {
+            if (dispatcher.source != .scheme_requirement or dispatcher.deferred_enqueued) continue;
+            const receiver = check.types.resolveVar(dispatcher.dispatcher_var);
+            if (receiver.desc.content != .flex) continue;
+            try self.addRequirements(check, receiver.var_, dispatcher.constraints);
+            try receivers.append(gpa, receiver.var_);
+        }
+        self.dispatchers_read = check.instantiation_dispatchers.items.len;
+    }
+
     /// Give `root` the relations of a class that is now part of it.
     fn follow(self: *UndecidedRelations, gpa: Allocator, class: Var, root: Var) Allocator.Error!void {
         if (class == root) return;
@@ -69011,7 +69069,7 @@ const UndecidedRelations = struct {
 };
 
 fn undecidedRelations(self: *Self) Allocator.Error!UndecidedRelations {
-    var relations: UndecidedRelations = .{};
+    var relations: UndecidedRelations = .{ .dispatchers_read = self.instantiation_dispatchers.items.len };
     errdefer relations.deinit(self.gpa);
     for (self.pending_tuple_accesses.items) |access| {
         const tuple = self.types.resolveThroughAliases(access.tuple_var);
@@ -69208,40 +69266,71 @@ fn decideRowsBeforeLiterals(self: *Self, boundary: *OpenRowBoundary, literals: [
 /// Read what the open `literals`, once defaulted, and the derived codecs still
 /// to be validated can determine.
 fn readUndetermined(self: *Self, boundary: *OpenRowBoundary, literals: []const Var) Allocator.Error!void {
-    const relations = try self.undecidedRelations();
-    boundary.undetermined = .{ .vars = self.reach_marks.acquire(), .relations = relations };
+    boundary.undetermined = .{
+        .vars = self.reach_marks.acquire(),
+        .literals_read = self.open_literal_vars.items.len,
+    };
     const undetermined = &boundary.undetermined.?;
+    try undetermined.sources.appendSlice(self.gpa, literals);
+    try self.addUndeterminedSources(undetermined);
+    try self.rereadUndetermined(undetermined);
+}
+
+/// Take in the literals copied and the codecs parked since the last were.
+fn addUndeterminedSources(self: *Self, undetermined: *OpenRowBoundary.Undetermined) Allocator.Error!void {
+    for (self.open_literal_vars.items[undetermined.literals_read..]) |literal_var| {
+        const literal = self.types.resolveVar(literal_var);
+        if (literal.desc.content != .flex or literal.desc.rank == .generalized) continue;
+        if (self.varLiteralKind(literal.var_) == null) continue;
+        try undetermined.sources.append(self.gpa, literal.var_);
+    }
+    undetermined.literals_read = self.open_literal_vars.items.len;
+    for (self.final_codec_dispatch_constraints.items[undetermined.codecs_read..]) |codec| {
+        try undetermined.sources.append(self.gpa, codec.constraint.fn_var);
+    }
+    undetermined.codecs_read = self.final_codec_dispatch_constraints.items.len;
+}
+
+/// Read what every source can determine in the types as they are now.
+fn rereadUndetermined(self: *Self, undetermined: *OpenRowBoundary.Undetermined) Allocator.Error!void {
+    undetermined.relations.deinit(self.gpa);
+    undetermined.relations = .{};
+    undetermined.relations = try self.undecidedRelations();
     undetermined.log.catchUp(self.types);
+    undetermined.vars.clearRetainingCapacity();
     const pending = &self.reachable_pending;
     pending.clearRetainingCapacity();
-    for (literals) |literal| {
-        const flex = self.types.resolveVar(literal).desc.content.flex;
-        for (self.types.sliceStaticDispatchConstraints(flex.constraints)) |constraint| {
-            if (constraint.origin != .from_literal) try pending.append(self.gpa, constraint.fn_var);
-        }
-        try undetermined.relations.appendDetermined(self.gpa, self.types.resolveVar(literal).var_, pending);
-    }
-    for (self.final_codec_dispatch_constraints.items) |codec| try pending.append(self.gpa, codec.constraint.fn_var);
+    try pending.appendSlice(self.gpa, undetermined.sources.items);
     try self.markUndetermined(undetermined);
 }
 
-/// Bring what is undetermined up to date with every class changed since.
+/// Bring what is undetermined up to date with every class changed since, and
+/// with the literals, codecs and scheme requirements copied since.
 fn updateUndetermined(self: *Self, boundary: *OpenRowBoundary) Allocator.Error!void {
     const undetermined = &boundary.undetermined.?;
+    const sources_read = undetermined.sources.items.len;
+    try self.addUndeterminedSources(undetermined);
     const pending = &self.reachable_pending;
     pending.clearRetainingCapacity();
     while (true) switch (undetermined.log.next(self.types)) {
         .current => break,
-        // An occurrence left its class, and what it left stays marked.
-        .stale => {},
+        .stale => return self.rereadUndetermined(undetermined),
         .changed => |changed| {
-            if (!undetermined.vars.contains(changed)) continue;
-            const resolved = self.types.resolveVar(changed);
-            if (undetermined.vars.contains(resolved.var_)) undetermined.vars.remove(resolved.var_);
-            try pending.append(self.gpa, resolved.var_);
-            try undetermined.relations.appendDetermined(self.gpa, changed, pending);
+            const root = self.types.resolveVar(changed).var_;
+            try undetermined.relations.follow(self.gpa, changed, root);
+            if (undetermined.vars.contains(changed)) try pending.append(self.gpa, root);
         },
     };
+    try undetermined.relations.addCopiedRequirements(self, self.gpa, &undetermined.copied_receivers);
+    for (undetermined.copied_receivers.items) |receiver| {
+        if (undetermined.vars.contains(receiver)) try pending.append(self.gpa, receiver);
+    }
+    undetermined.copied_receivers.clearRetainingCapacity();
+    // What each of these reaches is marked again.
+    for (pending.items) |root| {
+        if (undetermined.vars.contains(root)) undetermined.vars.remove(root);
+    }
+    try pending.appendSlice(self.gpa, undetermined.sources.items[sources_read..]);
     try self.markUndetermined(undetermined);
 }
 
@@ -69269,7 +69358,6 @@ fn takeOutermostRows(self: *Self, boundary: *OpenRowBoundary) Allocator.Error!vo
         order.relations.deinit(self.gpa);
         order.relations = .{};
         order.relations = try self.undecidedRelations();
-        order.dispatchers_read = self.instantiation_dispatchers.items.len;
         order.log.catchUp(self.types);
         const placed = try self.placeInOpenRowOrder(scratch, order, &.{}, boundary.unplaced.items);
         std.debug.assert(placed);
@@ -69404,14 +69492,7 @@ fn updateOpenRowOrder(self: *Self, scratch: Allocator, order: *OpenRowOrder, row
             try changed.append(scratch, root);
         },
     };
-    for (self.instantiation_dispatchers.items[order.dispatchers_read..]) |dispatcher| {
-        if (dispatcher.source != .scheme_requirement or dispatcher.deferred_enqueued) continue;
-        const receiver = self.types.resolveVar(dispatcher.dispatcher_var);
-        if (receiver.desc.content != .flex) continue;
-        try order.relations.addRequirements(self, receiver.var_, dispatcher.constraints);
-        try changed.append(scratch, receiver.var_);
-    }
-    order.dispatchers_read = self.instantiation_dispatchers.items.len;
+    try order.relations.addCopiedRequirements(self, scratch, &changed);
     return self.placeInOpenRowOrder(scratch, order, changed.items, rows);
 }
 
