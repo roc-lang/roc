@@ -11420,7 +11420,13 @@ source plan span may remain as checked ownership/debug data, but is not a
 specialization worklist.
 
 `result_mode` tells post-check lowering whether this is an ordinary value call,
-method equality, structural hashing, parser derivation, or encoding derivation.
+method equality, structural hashing, parser derivation, encoding derivation, or
+a derived map. A call of a derivable method takes its mode from the method's
+name, never from the types the call has: `|x, y| x.is_eq(y)` quantifies the
+call's result, and each use's evidence says whether a declared `is_eq` runs,
+which returns whatever type its declaration says, or the derived one. So an
+equality mode does not say the call returns `Bool`. Only a negated one does,
+since `!=` requires it, and lowering reads the result as `Bool` only there.
 For method equality, the plan carries both `structural_allowed` and `negated`;
 boxy lowering consumes those fields directly. `structural_allowed` is an
 authorization, not a preference over checked evidence. A constrained or
@@ -17561,7 +17567,8 @@ which no scheme quantifies and an import keeps unquantified
 validates the relation at its own state for every type the clause admits. The
 clause's evidence comes from the definition's scope, which no use of the
 enclosing scheme enters, so the evidence publication records for that
-validation names it as unreachable (`static_dispatch.unpinnedDispatchResolution`).
+validation names it as unreachable (the unpinned-dispatch rule, "The default
+rule").
 The boundary makes no copy at all of a relation that reaches only rigid
 variables of the enclosing scopes. The definition's private instance keeps
 those rigid, so validating it proves the relation at every type the enclosing
@@ -22105,7 +22112,7 @@ is filed per strategy only because of its stored images, Stored Images).
   is fixed by no use. When the literal's own type is that copy, as in `_ = local` for a
   generalized local function nothing calls, the copy is the conversion's
   dispatcher, which checking left undefaulted, so no value reaches the
-  conversion (the unpinned-dispatch rule, `unpinnedDispatchResolution`)
+  conversion (the unpinned-dispatch rule)
   and nothing reads the argument (`.unbound`). Otherwise, as in
   `x = helper({})` where `helper : {} -> Sql(a)` and nothing fixes `a`, the
   variable seals and the edge is where the literal's type stops changing: it
@@ -27209,12 +27216,14 @@ checker left it unconstrained, requests are seeded before a body is lowered,
 so nothing inside the body can bind it to anything but that default, and an
 interface replay may close the same cell to that default at any moment, so
 evidence read before and after such a replay must agree. A component proven
-uninhabited resolves by the unpinned-dispatch rule
-(`unpinnedDispatchResolution`), the same one the checker applies to a
-dispatcher no edge can pin, before any structural derivation is attempted: a
-derived map needs a payload selection only checking can make, and no value
-exists to map. A generated encoder likewise gives a tag whose payload is
-proven uninhabited no branch: no value has that tag, and the checker discharged
+uninhabited resolves by the unpinned-dispatch rule ("The default rule",
+below), the same one the checker applies to a dispatcher no edge can pin,
+before any structural derivation is attempted: the dispatch is unreachable,
+whatever its method. A derived map needs a payload selection only checking can
+make, and a derived `is_eq` returns `Bool`, which checking relates to a call
+only when it selects the derivation; no value exists to map or to compare. A
+generated encoder likewise gives a tag whose payload is proven uninhabited no
+branch: no value has that tag, and the checker discharged
 that payload's encoder as statically unreachable. Boxy lowers no payload
 encoder and no dispatch branch for a variant with a payload whose
 unquantified variable seals to the empty tag union. If compile-time
@@ -27245,15 +27254,19 @@ or one stored in a record or list and never called) has no caller dictionary
 to bind and no use-site evidence; its parameter's variable is unquantified,
 so it seals to its recorded default (`sealed_default`). When that default is
 uninhabited, the dictionary is the static one the unpinned-dispatch rule
-selects (`unreachable_value` for a non-structural method), so the body lowers
-and the dispatch crashes if it is ever reached.
+selects (`unreachable_value`), so the body lowers and the dispatch crashes if
+it is ever reached.
 
 **The default rule.** A constrained var no edge can pin follows exactly the
 rule Monotype uses to materialize unresolved variables: numeral literals and
 defaultable arithmetic operators default to `Dec`, quote and interpolation
 literals default to `Str`, and every requirement on such a var resolves against
-the default owner during checking. Structural-capable requirements on other
-unpinnable vars resolve structurally; the rest are statically unreachable.
+the default owner during checking. A requirement on any other unpinnable var
+is statically unreachable, a derivable method's (`is_eq`, `to_hash`) included:
+no value of the var's type exists, so the dispatch never runs, and nothing has
+related its callable to the derived method's signature. In
+`List.map([], |x| x.is_eq(x))` the call's result is whatever the list's use
+says, a `Str` as well as a `Bool`.
 The checked module data selects no default owner of its own: a dispatcher
 still flex when a module's checked data is written is one checking did not
 default, so no value reaches its dispatch (the parameter of a function value

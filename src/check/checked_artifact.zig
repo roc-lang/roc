@@ -17822,9 +17822,9 @@ const EvidencePass = struct {
                         .root_default => if (try self.rootDefaultObligation(flex.constraints, dispatcher_ty, method, structural_kind, constraint_fn_var)) |step| return step,
                         .defer_resolution, .commit => {},
                     }
-                    return self.resolveVarObligation(resolved.var_, resolved.var_, method, structural_kind, constraint_fn_var, chain, policy);
+                    return self.resolveVarObligation(resolved.var_, resolved.var_, method, constraint_fn_var, chain, policy);
                 },
-                .rigid => return self.resolveVarObligation(resolved.var_, resolved.var_, method, structural_kind, constraint_fn_var, chain, policy),
+                .rigid => return self.resolveVarObligation(resolved.var_, resolved.var_, method, constraint_fn_var, chain, policy),
                 // A transparent alias dispatches exactly as its backing does
                 // (design.md "Type Alias Invariant"), including a backing that
                 // is a where-constrained variable. `dispatcher_ty` stays the
@@ -17839,7 +17839,7 @@ const EvidencePass = struct {
                     // holds the requirement (design.md "Methods On Open Rows").
                     switch (flat) {
                         .record, .tag_union => if (self.openRowOfStructure(resolved.var_)) |row| {
-                            return self.resolveVarObligation(row, resolved.var_, method, structural_kind, constraint_fn_var, chain, policy);
+                            return self.resolveVarObligation(row, resolved.var_, method, constraint_fn_var, chain, policy);
                         },
                         .empty_record, .empty_tag_union, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => {},
                     }
@@ -17925,7 +17925,6 @@ const EvidencePass = struct {
         dispatcher_root: Var,
         called_value: Var,
         method: canonical.MethodNameId,
-        structural_kind: ?static_dispatch.StructuralKind,
         constraint_fn_var: ?Var,
         chain: []const ChainLevel,
         policy: UnpinnedPolicy,
@@ -17963,12 +17962,10 @@ const EvidencePass = struct {
         // of a default owner's method, whose signature nothing validated
         // against the callable: such a call would lower with operands the
         // method does not take.
-        // Generated codecs require the explicit checker snapshot handled
-        // above; without one, the unpinned-dispatch rule decides.
-        return .{ .resolved = switch (static_dispatch.unpinnedDispatchResolution(structural_kind)) {
-            .structural => .{ .structural = try self.structuralDerivation(structural_kind.?, constraint_fn_var) },
-            .unreachable_value => .@"unreachable",
-        } };
+        // That holds for a method the compiler can derive too: no value
+        // exists to compare, hash, encode, or map (design.md "The default
+        // rule").
+        return .{ .resolved = .@"unreachable" };
     }
 
     fn structuralDerivation(

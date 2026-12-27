@@ -4344,10 +4344,9 @@ pub const Program = struct {
             .tag_union => |tag_union| tag_union.tags.len == 0 and tag_union.ext == null,
             .primitive, .empty_record, .record, .tuple, .list, .box, .nominal, .function, .variable => false,
         };
-        if (uninhabited) return switch (static_dispatch.unpinnedDispatchResolution(requirement.structural)) {
-            .structural => structuralResolution(requirement.structural.?, requirement.dispatcher),
-            .unreachable_value => .{ .crash = .unreachable_value },
-        };
+        // No value exists for the method to run on (design.md "The default
+        // rule").
+        if (uninhabited) return .{ .crash = .unreachable_value };
         // A nominal's descriptor composes every override at the nominal's
         // arguments, including an override whose `where` clause those
         // arguments do not satisfy. Checking reports a missing method at

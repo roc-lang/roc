@@ -1046,6 +1046,16 @@ pub const StaticDispatchResultMode = union(enum) {
     map_effectful: struct {
         structural_allowed: bool,
     },
+
+    /// Whether the call's result is the negation of what its method returns.
+    /// Only a `!=` negates, and checking gives its method the result `Bool`;
+    /// any other call has whatever result its method returns.
+    pub fn negated(self: StaticDispatchResultMode) bool {
+        return switch (self) {
+            .equality => |equality| equality.negated,
+            .value, .hash, .parser_for, .encoder_for, .map, .map_effectful => false,
+        };
+    }
 };
 
 /// Public `StaticDispatchDispatcher` declaration.
@@ -1085,30 +1095,6 @@ pub const StructuralKind = enum(u8) {
     map,
     map_effectful,
 };
-
-/// How a dispatch whose dispatcher no edge can pin is discharged once the
-/// dispatcher settles on its uninhabited default.
-pub const UnpinnedDispatchResolution = enum {
-    /// Compare or hash the vacuous shape structurally.
-    structural,
-    /// No value of the dispatcher's type exists, so the dispatch never runs.
-    unreachable_value,
-};
-
-/// The one rule for discharging a dispatch on a dispatcher no edge can pin.
-/// Equality and hashing of the vacuous shape remain structural; every other
-/// dispatch, including parser, encoder, and derived map selections, is
-/// statically unreachable. Checking applies it to dispatchers it can see are
-/// unpinned, and post-check lowering applies it to callable-derived evidence
-/// whose dispatcher finalizes as the same uninhabited default, so evidence
-/// read at either stage agrees.
-pub fn unpinnedDispatchResolution(structural: ?StructuralKind) UnpinnedDispatchResolution {
-    const kind = structural orelse return .unreachable_value;
-    return switch (kind) {
-        .equality, .hash => .structural,
-        .parser, .encoder, .map, .map_effectful => .unreachable_value,
-    };
-}
 
 /// Canonical payload-slot identity selected by the checker for derived map.
 pub const DerivedMapPlan = struct {
@@ -2028,7 +2014,7 @@ pub const StaticDispatchPlanTable = struct {
                         .dispatcher_ty = try checkedTypeIdForVar(allocator, module, checked_types, module.exprType(dispatch_call.receiver)),
                         .callable_ty = try checkedTypeIdForVar(allocator, module, checked_types, dispatch_call.constraint_fn_var),
                         .args = ar,
-                        .result_mode = try staticDispatchResultModeForCheckedValueCall(allocator, module, checked_types, &constraint_index, dispatch_call.method_name, dispatch_call.constraint_fn_var),
+                        .result_mode = staticDispatchResultModeForCheckedValueCall(module, &constraint_index, dispatch_call.method_name, dispatch_call.constraint_fn_var),
                     });
                     try plan_sources.append(allocator, .{
                         .dispatcher_var = module.exprType(dispatch_call.receiver),
@@ -2120,7 +2106,7 @@ pub const StaticDispatchPlanTable = struct {
                         .dispatcher_ty = try checkedTypeIdForVar(allocator, module, checked_types, typeDispatchCallDispatcherVar(module.moduleEnvConst(), dispatch_call.owner)),
                         .callable_ty = try checkedTypeIdForVar(allocator, module, checked_types, dispatch_call.constraint_fn_var),
                         .args = ar,
-                        .result_mode = try staticDispatchResultModeForCheckedValueCall(allocator, module, checked_types, &constraint_index, dispatch_call.method_name, dispatch_call.constraint_fn_var),
+                        .result_mode = staticDispatchResultModeForCheckedValueCall(module, &constraint_index, dispatch_call.method_name, dispatch_call.constraint_fn_var),
                     });
                     try plan_sources.append(allocator, .{
                         .dispatcher_var = typeDispatchCallDispatcherVar(module.moduleEnvConst(), dispatch_call.owner),
@@ -2780,105 +2766,33 @@ fn staticDispatchConstraintsEquivalent(store: *const types.Store, a: types.Stati
         std.meta.eql(store.constraintNumeralInfo(a), store.constraintNumeralInfo(b));
 }
 
+/// A call of a method the compiler can derive (`structural_method_kinds`)
+/// takes that derivation's mode from the method's name alone. What the call's
+/// receiver, arguments, and result are is no part of the mode: an inferred
+/// `|x, y| x.is_eq(y)` quantifies its result, and only a use says whether the
+/// method that runs is a declared one, which returns whatever its declaration
+/// says, or the derived one, whose signature checking related to that use.
 fn staticDispatchResultModeForCheckedValueCall(
-    allocator: Allocator,
     module: TypedCIR.Module,
-    checked_types: anytype,
     constraint_index: *const StaticDispatchConstraintIndex,
     method_name: Ident.Idx,
     constraint_fn_var: Var,
-) Allocator.Error!StaticDispatchResultMode {
+) StaticDispatchResultMode {
     const common = module.commonIdents();
-    if (method_name.eql(common.to_hash)) {
-        if (sourceCallableHasHashShape(module, constraint_fn_var)) {
-            return .{ .hash = .{ .structural_allowed = true } };
-        }
-        return .value;
-    }
-    if (method_name.eql(common.parser_for)) {
-        return .{ .parser_for = .{
-            .structural_allowed = true,
-        } };
-    }
-    if (method_name.eql(common.encoder_for)) {
-        return .{ .encoder_for = .{
-            .structural_allowed = true,
-        } };
-    }
-    if (method_name.eql(common.map)) {
-        return .{ .map = .{ .structural_allowed = true } };
-    }
-    if (method_name.eql(common.map_bang)) {
-        return .{ .map_effectful = .{ .structural_allowed = true } };
-    }
-
-    if (!method_name.eql(common.is_eq)) return .value;
-
-    if (constraint_index.lookup(constraint_fn_var)) |constraint| {
-        if (constraint.origin == .desugared_binop) {
-            return .{ .equality = .{
+    inline for (structural_method_kinds) |entry| {
+        if (method_name.eql(@field(common, entry.common_ident))) return switch (entry.kind) {
+            .equality => .{ .equality = .{
                 .structural_allowed = true,
-                .negated = constraint.origin.binopNegated(),
-            } };
-        }
+                .negated = if (constraint_index.lookup(constraint_fn_var)) |constraint| constraint.origin.binopNegated() else false,
+            } },
+            .hash => .{ .hash = .{ .structural_allowed = true } },
+            .parser => .{ .parser_for = .{ .structural_allowed = true } },
+            .encoder => .{ .encoder_for = .{ .structural_allowed = true } },
+            .map => .{ .map = .{ .structural_allowed = true } },
+            .map_effectful => .{ .map_effectful = .{ .structural_allowed = true } },
+        };
     }
-
-    if (try sourceCallableHasEqualityShape(allocator, module, checked_types, constraint_fn_var)) {
-        return .{ .equality = .{
-            .structural_allowed = true,
-            .negated = false,
-        } };
-    }
-
     return .value;
-}
-
-/// True when `fn_var` has the `to_hash` shape `(self, Hasher) -> Hasher`: two
-/// arguments where the second (the Hasher) is threaded straight through to the
-/// return type.
-fn sourceCallableHasHashShape(
-    module: TypedCIR.Module,
-    fn_var: Var,
-) bool {
-    const store = module.typeStoreConst();
-    const resolved = store.resolveVar(fn_var);
-    const func = resolved.desc.content.unwrapFunc() orelse return false;
-    const args = store.sliceVars(func.args);
-    // `to_hash : self, Hasher -> Hasher` always has two arguments. Arity is the
-    // only check needed here: the `to_hash` method name has already been matched
-    // and this is only reached for an anonymous-structural dispatcher with no
-    // method owner, so the constraint is the derived to_hash signature. (Unlike
-    // the equality-shape check we cannot tie the second arg to the return—the
-    // two `Hasher` occurrences are distinct vars, not a shared one like is_eq's
-    // `self`, and there is no builtin-Hasher owner to match against.)
-    return args.len == 2;
-}
-
-fn sourceCallableHasEqualityShape(
-    allocator: Allocator,
-    module: TypedCIR.Module,
-    checked_types: anytype,
-    fn_var: Var,
-) Allocator.Error!bool {
-    const store = module.typeStoreConst();
-    const resolved = store.resolveVar(fn_var);
-    const func = resolved.desc.content.unwrapFunc() orelse return false;
-    const args = store.sliceVars(func.args);
-    if (args.len != 2) return false;
-    // The operands have one type, which their classes need not show: equal
-    // types can be separate classes (design.md "Class Comparisons").
-    const left_ty = try checkedTypeIdForVar(allocator, module, checked_types, args[0]);
-    const right_ty = try checkedTypeIdForVar(allocator, module, checked_types, args[1]);
-    if (!try checked_types.store.view().sameType(left_ty, right_ty)) return false;
-    const ret_ty = try checkedTypeIdForVar(allocator, module, checked_types, func.ret);
-    return checkedTypeIsBuiltinBool(checked_types, ret_ty);
-}
-
-fn checkedTypeIsBuiltinBool(checked_types: anytype, ty: CheckedTypeId) bool {
-    const payload = checked_types.store.payload(ty);
-    if (std.meta.activeTag(payload) != .nominal) return false;
-    const builtin_owner = payload.nominal.builtin orelse return false;
-    return builtin_owner == .bool;
 }
 
 /// The checked `T -> Str` instance inspection calls a `to_inspect` method at,

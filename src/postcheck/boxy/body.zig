@@ -10883,13 +10883,10 @@ pub const Builder = struct {
                     // its local procedure's function value.
                     const fn_ty = try self.dispatchCallable(call_plan.resolution, call_plan.callable_ty);
                     const value = try self.localMethodValue(direct.evidence, fn_ty);
-                    switch (call_plan.result_mode) {
-                        .value, .parser_for, .encoder_for, .hash, .map, .map_effectful => {},
-                        .equality => |equality| if (equality.negated) {
-                            try self.push(.{ .finish_low_level = .{ .op = .bool_not, .arg_count = 1, .result = result_ty } });
-                        },
+                    if (call_plan.result_mode.negated()) {
+                        try self.push(.{ .finish_low_level = .{ .op = .bool_not, .arg_count = 1, .result = result_ty } });
                     }
-                    try self.push(.{ .finish_erased_call = .{ .fn_ty = fn_ty, .arg_count = @intCast(operands.len), .result = if (call_plan.result_mode == .equality) try self.program.store.primitive(.bool) else result_ty } });
+                    try self.push(.{ .finish_erased_call = .{ .fn_ty = fn_ty, .arg_count = @intCast(operands.len), .result = if (call_plan.result_mode.negated()) try self.program.store.primitive(.bool) else result_ty } });
                     var index = operands.len;
                     while (index > 0) {
                         index -= 1;
@@ -10902,13 +10899,10 @@ pub const Builder = struct {
                     // A method bound to a computed callable is a call of
                     // the function value its root evaluated.
                     const fn_ty = try self.dispatchCallable(call_plan.resolution, call_plan.callable_ty);
-                    switch (call_plan.result_mode) {
-                        .value, .parser_for, .encoder_for, .hash, .map, .map_effectful => {},
-                        .equality => |equality| if (equality.negated) {
-                            try self.push(.{ .finish_low_level = .{ .op = .bool_not, .arg_count = 1, .result = result_ty } });
-                        },
+                    if (call_plan.result_mode.negated()) {
+                        try self.push(.{ .finish_low_level = .{ .op = .bool_not, .arg_count = 1, .result = result_ty } });
                     }
-                    try self.push(.{ .finish_erased_call = .{ .fn_ty = fn_ty, .arg_count = @intCast(operands.len), .result = if (call_plan.result_mode == .equality) try self.program.store.primitive(.bool) else result_ty } });
+                    try self.push(.{ .finish_erased_call = .{ .fn_ty = fn_ty, .arg_count = @intCast(operands.len), .result = if (call_plan.result_mode.negated()) try self.program.store.primitive(.bool) else result_ty } });
                     var index = operands.len;
                     while (index > 0) {
                         index -= 1;
@@ -10933,14 +10927,10 @@ pub const Builder = struct {
                         };
                     },
                 };
-                switch (call_plan.result_mode) {
-                    // A codec method is an ordinary call of its target.
-                    .value, .parser_for, .encoder_for, .hash, .map, .map_effectful => {},
-                    .equality => |equality| if (equality.negated) {
-                        try self.push(.{ .finish_low_level = .{ .op = .bool_not, .arg_count = 1, .result = result_ty } });
-                    },
+                if (call_plan.result_mode.negated()) {
+                    try self.push(.{ .finish_low_level = .{ .op = .bool_not, .arg_count = 1, .result = result_ty } });
                 }
-                try self.push(.{ .finish_call = .{ .callee = callee, .hidden = instance.hidden, .bound = instance.bound, .arg_types = try self.program.arena.allocator().dupe(TypeId, operand_types), .ret = instance.ret, .result = if (call_plan.result_mode == .equality) try self.program.store.primitive(.bool) else result_ty, .step_slot = step_slot } });
+                try self.push(.{ .finish_call = .{ .callee = callee, .hidden = instance.hidden, .bound = instance.bound, .arg_types = try self.program.arena.allocator().dupe(TypeId, operand_types), .ret = instance.ret, .result = if (call_plan.result_mode.negated()) try self.program.store.primitive(.bool) else result_ty, .step_slot = step_slot } });
                 var index = operands.len;
                 while (index > 0) {
                     index -= 1;
@@ -10955,16 +10945,12 @@ pub const Builder = struct {
                     try self.pushOperand(operands[0], operand_types[0]);
                 },
                 .equality => {
-                    const negated = switch (call_plan.result_mode) {
-                        .equality => |equality| equality.negated,
-                        .value, .hash, .parser_for, .encoder_for, .map, .map_effectful => false,
-                    };
                     if (operands.len != 2) invariant("structural equality has two operands");
                     switch (operands[1]) {
                         .checked_expr, .literal_pattern_value, .literal_pattern_conversion => {},
                         .generated_interpolation_segments, .generated_numeral, .generated_quote => invariant("structural equality operand is not an expression"),
                     }
-                    try self.push(.{ .finish_eq = .{ .negated = negated, .operand = try self.operandType(operands[0]) } });
+                    try self.push(.{ .finish_eq = .{ .negated = call_plan.result_mode.negated(), .operand = try self.operandType(operands[0]) } });
                     try self.pushOperand(operands[1], operand_types[1]);
                     try self.pushOperand(operands[0], operand_types[0]);
                 },
@@ -10992,12 +10978,8 @@ pub const Builder = struct {
                 // scope's requirement names; its result is read at the
                 // dispatch's type.
                 const fn_ty = try self.scopeInterface(dependent.index);
-                switch (call_plan.result_mode) {
-                    // A codec method is an ordinary call of its target.
-                    .value, .parser_for, .encoder_for, .hash, .map, .map_effectful => {},
-                    .equality => |equality| if (equality.negated) {
-                        try self.push(.{ .finish_low_level = .{ .op = .bool_not, .arg_count = 1, .result = result_ty } });
-                    },
+                if (call_plan.result_mode.negated()) {
+                    try self.push(.{ .finish_low_level = .{ .op = .bool_not, .arg_count = 1, .result = result_ty } });
                 }
                 const call_result = switch (self.program.store.get(try self.convert(call_plan.callable_ty))) {
                     .function => |function| function.ret,

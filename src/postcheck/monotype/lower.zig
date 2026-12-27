@@ -61494,10 +61494,7 @@ const BodyContext = struct {
             Common.invariant("compiler-generated graph component owner had no exact checked method target");
         }
         if (try self.nodeIsProvenUninhabited(component_node) or (try self.nodeFinalizesAsUninhabitedLeaf(component_node))) {
-            return switch (static_dispatch.unpinnedDispatchResolution(structural)) {
-                .structural => .{ .structural = .{ .derivation = structuralDerivationWithoutMap(structural.?) } },
-                .unreachable_value => .unreachable_value,
-            };
+            return .unreachable_value;
         }
         if (structural) |kind| return .{ .structural = .{ .derivation = structuralDerivationWithoutMap(kind) } };
         Common.invariant("compiler-generated ownerless graph component had no checked structural or uninhabited evidence");
@@ -64993,9 +64990,8 @@ const BodyContext = struct {
         const reached = try seen.getOrPut(.{ .cursor = try cursor.key(self.allocator), .may_be_missing = may_be_missing });
         if (reached.found_existing) return true;
         // An encoder never runs on a value of a proven-uninhabited type: the
-        // checker discharged that dispatch as statically unreachable
-        // (`unpinnedDispatchResolution`), and the enclosing tag union gives
-        // such a payload's tag no branch.
+        // checker discharged that dispatch as statically unreachable, and the
+        // enclosing tag union gives such a payload's tag no branch.
         if (kind == .encoder and try self.typeIsProvenUninhabited(ty)) return true;
         if ((try self.frozenCustomCodecCall(kind, cursor, .peek)) != null) return true;
         if ((try self.frozenNestedTransition(kind, cursor, .peek))) |tr| {
