@@ -4884,7 +4884,13 @@ pub const Program = struct {
         const types_in = self.converter();
         const ret_at_bound = try types_in.convert(target_worker.module, requirement.ty, .{ .module = target_worker.module, .vars = target_worker.scheme_vars, .bound = bound });
         // A literal's conversion is its type's, so it has none at a variable.
-        if (requirement.site.kind != .constant_instance and self.store.get(ret_at_bound) == .variable) invariant("a literal thunk converts its literal at a type variable");
+        // Only the descriptor of a nominal over a body's own variable asks for
+        // one, for an override that converts a literal at it: what reaches the
+        // override there passes the literal it was given (design.md "Literal
+        // Arguments").
+        if (requirement.site.kind != .constant_instance and self.store.get(ret_at_bound) == .variable) {
+            return try self.crashDictionaryWorker(target_worker.module, .checked_error);
+        }
         const generic = !try types_in.representationClosed(ret_at_bound);
         const thunk_bound: []const TypeId = if (generic) blk: {
             const variables = try self.arena.allocator().alloc(TypeId, bound.len);

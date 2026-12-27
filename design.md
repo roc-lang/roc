@@ -22171,7 +22171,11 @@ an override, so a requirement over a resolved dispatcher with no method and no
 structural derivation resolves to a `checked_error` crash dictionary. So does
 a requirement on one of a body's own variables that its scopes hold no
 dictionary for, where the body composes such a nominal's descriptor over that
-variable without the override's `where` clause in scope.
+variable without the override's `where` clause in scope. A literal the
+override's method passes on at such a variable has no conversion there, and
+its literal argument is the same crash (`Program.literalThunkWorker`):
+whatever compares, hashes or inspects a value of the type inside the body does
+so through the evidence and literal arguments its caller gave.
 
 A type declared in a function body may name the body's type variables in its
 backing. Its occurrences are instantiated at those variables' types as well as
