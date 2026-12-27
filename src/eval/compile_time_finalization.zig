@@ -383,7 +383,6 @@ const ProgramPlanIndex = enum(u32) { _ };
 /// for. It holds the producers of one level, not the whole finalization's.
 const ProgramPlans = collections.DenseMap(u32, ProgramPlanIndex);
 const SlotSymbolColumn = collections.OptionalIndexColumn(static_data_exports.StaticDataSymbolId);
-/// A position in a module's pending roots.
 /// A position in a module's compile-time request stream.
 const RequestPosition = enum(u32) { _ };
 const RequestPositionColumn = collections.OptionalIndexColumn(RequestPosition);
@@ -4806,9 +4805,8 @@ pub const Timing = struct {
 
     /// A deterministic work count of compile-time evaluation.
     pub const Count = enum {
-        /// Programs evaluating ordinary roots.
+        /// Programs evaluating roots.
         programs,
-        /// Programs evaluating roots whose values hold functions.
         /// Dependency levels run, each one batch of roots.
         batches,
         /// Passes rerunning roots that read a value not yet complete.

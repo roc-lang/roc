@@ -2238,8 +2238,6 @@ pub const Program = struct {
         };
     }
 
-    /// Whether the Builtin module's method registry names template `key`
-    /// as a method of `List`.
     /// The worker a direct call of template worker `callee` at the
     /// instantiation `bound` (one type per scheme variable) targets: the
     /// template's integer list worker for the type its list item variable
