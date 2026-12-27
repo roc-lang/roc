@@ -25967,7 +25967,8 @@ test "ARC keeps a dynamic capture record in the frame when a captured value is f
     const take_pair_desc = try d.desc();
     const take_field_desc = try d.desc();
     const taken = try d.value(take_pair_desc, .param);
-    d.f.store.getLocalPtr(taken).product = try Products.pair(&d, take_field_desc);
+    const taken_shape = try Products.pair(&d, take_field_desc);
+    d.f.store.getLocalPtr(taken).product = taken_shape;
     const field = try d.value(take_field_desc, .frame);
     const changed = try d.value(take_field_desc, .result);
     const mutate = try d.f.assignLowLevel(changed, &.{field}, LIR.LowLevel.RcEffect.runtimeUniqueness(1), try d.f.ret(changed));
@@ -25977,7 +25978,8 @@ test "ARC keeps a dynamic capture record in the frame when a captured value is f
     const forward_pair_desc = try d.desc();
     const forward_field_desc = try d.desc();
     const param = try d.value(forward_pair_desc, .param);
-    d.f.store.getLocalPtr(param).product = try Products.pair(&d, forward_field_desc);
+    const param_shape = try Products.pair(&d, forward_field_desc);
+    d.f.store.getLocalPtr(param).product = param_shape;
     const forwarded = try d.value(forward_field_desc, .result);
     const forward = try d.proc(&.{ forward_pair_desc, forward_field_desc, param }, try d.f.store.addCFStmt(.{ .assign_call = .{
         .proc = take,
@@ -25996,13 +25998,15 @@ test "ARC keeps a dynamic capture record in the frame when a captured value is f
     const pair_desc = try d.desc();
     const field_desc = try d.desc();
     const record = try d.value(record_desc, .frame);
-    d.f.store.getLocalPtr(record).product = try d.f.store.addStmtRow(LIR.ProductShape, .{
+    const record_shape = try d.f.store.addStmtRow(LIR.ProductShape, .{
         .layouts = try d.f.store.addU32Span(&.{ @backingInt(layout_mod.Idx.opaque_ptr), @backingInt(d.dynamic), @backingInt(d.dynamic) }),
         .slots = try d.f.store.addU32Span(&.{ 0, 0, 1, 2 }),
         .descriptors = try d.f.span(&.{ word_desc, pair_desc, field_desc }),
     });
+    d.f.store.getLocalPtr(record).product = record_shape;
     const pair = try d.value(pair_desc, .frame);
-    d.f.store.getLocalPtr(pair).product = try Products.pair(&d, field_desc);
+    const pair_shape = try Products.pair(&d, field_desc);
+    d.f.store.getLocalPtr(pair).product = pair_shape;
     const read = try d.value(field_desc, .frame);
     const len = try d.f.local(.u64);
     const result = try d.value(field_desc, .result);
