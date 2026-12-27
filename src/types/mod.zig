@@ -14,6 +14,7 @@ pub const effect_solver = @import("effect_solver.zig");
 pub const store = @import("store.zig");
 pub const instantiate = @import("instantiate.zig");
 pub const generalize = @import("generalize.zig");
+pub const ground_sharing = @import("ground_sharing.zig");
 pub const import_mapping = @import("import_mapping.zig");
 pub const debug = @import("debug.zig");
 
@@ -39,6 +40,8 @@ pub const Tag = types.Tag;
 pub const TagUnion = types.TagUnion;
 pub const Tuple = types.Tuple;
 pub const Var = types.Var;
+pub const sameOccurrence = types.sameOccurrence;
+pub const createdAfter = types.createdAfter;
 pub const TypeIdent = types.TypeIdent;
 pub const Descriptor = types.Descriptor;
 pub const TwoRecordFields = types.TwoRecordFields;

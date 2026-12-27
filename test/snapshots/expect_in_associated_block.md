@@ -201,7 +201,7 @@ NO CHANGE
 				(e-record
 					(fields
 						(field (name "count")
-							(e-dispatch-call (method "plus") (constraint-fn-var 306)
+							(e-dispatch-call (method "plus") (constraint-fn-var 307)
 								(receiver
 									(e-lookup-local
 										(p-assign (ident "count"))))
@@ -293,9 +293,9 @@ NO CHANGE
 	(s-expect
 		(e-method-eq (negated "false")
 			(lhs
-				(e-dispatch-call (method "count_of") (constraint-fn-var 318)
+				(e-dispatch-call (method "count_of") (constraint-fn-var 319)
 					(receiver
-						(e-dispatch-call (method "bump") (constraint-fn-var 317)
+						(e-dispatch-call (method "bump") (constraint-fn-var 318)
 							(receiver
 								(e-nominal (nominal "Counter")
 									(e-record
