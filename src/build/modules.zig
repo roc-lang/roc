@@ -833,6 +833,8 @@ pub const RocModules = struct {
         optimize: OptimizeMode,
         zstd: ?*Dependency,
         test_filters: []const []const u8,
+        /// Main-thread stack, in bytes, for tests that run Roc programs.
+        roc_stack_size: usize,
     ) ModuleTestsResult {
         var tests: std.ArrayList(ModuleTest) = .empty;
         var forced_passes: usize = 0;
@@ -866,6 +868,13 @@ pub const RocModules = struct {
             // the test compile has its own root module, so it needs the file too.
             if (module_type == .eval) {
                 test_step.root_module.addAssemblyFile(b.path("src/eval/host_trampoline.S"));
+            }
+
+            // These modules' tests run Roc programs in the LIR interpreter, whose
+            // Debug call-depth guard assumes the Roc stack budget. On a smaller
+            // stack, a program within the guard's depth can fault instead.
+            if (module_type == .compile or module_type == .eval) {
+                test_step.stack_size = roc_stack_size;
             }
 
             if (module_type == .watch) linkWatchPlatformLibs(test_step, target);
