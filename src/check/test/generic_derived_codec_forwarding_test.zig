@@ -193,6 +193,7 @@ test "a local function's codec of what an outer parameter returns is checked at 
     );
     defer test_env.deinit();
 
-    // `once` needs the codec for `encode` itself and again for its one use.
-    try test_env.assertTypeErrorTitles(&.{ "Missing Method", "Missing Method" });
+    // `encode` and its one use encode the same value, so `once` needs one
+    // codec, which the use of `once` reports.
+    try test_env.assertTypeErrorTitles(&.{"Missing Method"});
 }
