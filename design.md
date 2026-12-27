@@ -32155,9 +32155,16 @@ Signatures solve in two phases:
 
 A chain of borrow-capable bindings ends at the first one that isn't. When that
 one can't anchor a borrow, such as a local bound more than once, the link
-nearest it owns its unit and anchors the rest of the chain. The groups are the
-same whichever link resolution starts from, so re-resolving only the changed
-bindings agrees with a full solve.
+nearest it owns its unit and anchors the rest of the chain.
+
+Bindings settle in order from lenders to the bindings that borrow through them,
+and bindings that borrow through each other around a loop settle together. A
+join parameter whose anchor is bound inside its join owns its value, and what
+borrows through it then anchors on the parameter itself, which can outlive an
+inner join that the original anchor did not. Settling the lender first is what
+lets the borrower keep that borrow. A binding's result therefore depends only
+on the results of its lenders, so re-resolving only the changed bindings and
+their dependents agrees with a full solve.
 
 Unique-return bits use a separate monotone worklist over typed uniqueness
 entries collected by the same structural walk. A proc bit feeds only its

@@ -3051,11 +3051,6 @@ const AnchorSets = struct {
         self.scratch.deinit(allocator);
     }
 
-    fn reset(self: *AnchorSets) void {
-        self.rows.clearRetainingCapacity();
-        self.items.clearRetainingCapacity();
-    }
-
     fn members(self: *const AnchorSets, ref: Ref, single: *[1]u32) []const u32 {
         const raw = @backingInt(ref);
         if (raw == 0) return &.{};
@@ -3454,111 +3449,109 @@ fn solveBindingRegion(
         source_offsets[slot + 1] = @intCast(sources.items.len);
     }
 
-    // A binding with a lender that is owned and cannot anchor owns its
-    // unit. It is itself bound once, so no binding lending from it changes.
-    for (0..member_count) |slot| {
-        const local = memberAt(region, slot);
-        if (!borrowed.isSet(local) or paramIsBorrowed(solver, local)) continue;
-        for (sources.items[source_offsets[slot]..source_offsets[slot + 1]]) |source| {
-            if (borrowed.isSet(source) or anchorCapable(solver, source)) continue;
-            borrowed.unset(local);
-            break;
-        }
-    }
-
     var anchors: SolveAnchors = .{
         .region = region,
         .by_slot = try allocator.alloc(AnchorSets.Ref, member_count),
     };
     defer allocator.free(anchors.by_slot);
     defer anchors.outside.deinit(allocator);
+    @memset(anchors.by_slot, .empty);
 
-    // The members borrowing from each member, by slot.
-    const dependents = dependents: {
-        if (region == null) break :dependents try collections.csr.transpose(allocator, source_offsets, sources.items);
-        const lender_offsets = try allocator.alloc(u32, member_count + 1);
-        defer allocator.free(lender_offsets);
-        var lender_slots = std.ArrayList(u32).empty;
-        defer lender_slots.deinit(allocator);
+    // The members each member borrows from and the members borrowing from
+    // each, by slot.
+    const lender_offsets = if (region == null) source_offsets else try allocator.alloc(u32, member_count + 1);
+    defer if (region != null) allocator.free(lender_offsets);
+    var region_lenders = std.ArrayList(u32).empty;
+    defer region_lenders.deinit(allocator);
+    if (region != null) {
         lender_offsets[0] = 0;
         for (0..member_count) |slot| {
             for (sources.items[source_offsets[slot]..source_offsets[slot + 1]]) |source| {
-                const lender_slot = anchors.slotOf(source) orelse continue;
-                try lender_slots.append(allocator, lender_slot);
+                try region_lenders.append(allocator, anchors.slotOf(source) orelse continue);
             }
-            lender_offsets[slot + 1] = @intCast(lender_slots.items.len);
+            lender_offsets[slot + 1] = @intCast(region_lenders.items.len);
         }
-        break :dependents try collections.csr.transpose(allocator, lender_offsets, lender_slots.items);
-    };
+    }
+    const lender_slots = if (region == null) sources.items else region_lenders.items;
+    const dependents = try collections.csr.transpose(allocator, lender_offsets, lender_slots);
     defer allocator.free(dependents.starts);
     defer allocator.free(dependents.targets);
 
     var sets: AnchorSets = .{};
     defer sets.deinit(allocator);
+    // Lenders outside the region keep the anchors `result` holds.
+    if (region != null) {
+        for (sources.items) |lender| {
+            if (anchors.slotOf(lender) != null or !borrowed.isSet(lender)) continue;
+            const entry = try anchors.outside.getOrPut(allocator, lender);
+            if (entry.found_existing) continue;
+            entry.value_ptr.* = try heldAnchors(solver, result, &sets, lender);
+        }
+    }
+
+    // Members that borrow through each other in a cycle settle together, once
+    // every lender outside the cycle has settled. Whether a member owns its
+    // value then depends only on what its lenders settled to, never on which
+    // other bindings this solve covers: a region holds a cycle whole or not at
+    // all.
+    var component_arena = std.heap.ArenaAllocator.init(allocator);
+    defer component_arena.deinit();
+    const components = try collections.scc.compute(component_arena.allocator(), dependents.starts, dependents.targets, lender_offsets, lender_slots);
     var queued = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, member_count);
     defer queued.deinit(allocator);
     var work = std.ArrayList(u32).empty;
     defer work.deinit(allocator);
-    while (true) {
-        sets.reset();
-        @memset(anchors.by_slot, .empty);
-        // Lenders outside the region keep the anchors `result` holds.
-        if (region != null) {
-            anchors.outside.clearRetainingCapacity();
-            for (sources.items) |lender| {
-                if (anchors.slotOf(lender) != null or !borrowed.isSet(lender)) continue;
-                const entry = try anchors.outside.getOrPut(allocator, lender);
-                if (entry.found_existing) continue;
-                entry.value_ptr.* = try heldAnchors(solver, result, &sets, lender);
-            }
-        }
-        var slot = member_count;
-        while (slot > 0) {
-            slot -= 1;
-            const local = memberAt(region, slot);
-            if (!borrowed.isSet(local)) continue;
-            if (paramIsBorrowed(solver, local)) {
-                anchors.by_slot[slot] = AnchorSets.Ref.single(local);
-                continue;
-            }
-            queued.set(slot);
-            try work.append(allocator, @intCast(slot));
-        }
-        while (work.pop()) |current| {
-            queued.unset(current);
-            const lenders = sources.items[source_offsets[current]..source_offsets[current + 1]];
-            const updated: AnchorSets.Ref = if (lenders.len == 1)
-                anchors.lendSet(borrowed, lenders[0])
-            else updated: {
-                sets.scratch.clearRetainingCapacity();
-                for (lenders) |lender| {
-                    var single: [1]u32 = undefined;
-                    try sets.scratch.appendSlice(allocator, sets.members(anchors.lendSet(borrowed, lender), &single));
+    var owning = std.ArrayList(u32).empty;
+    defer owning.deinit(allocator);
+    for (0..components.count()) |component| {
+        const members = components.membersOf(component);
+        while (true) {
+            // The least fixpoint of the cycle's anchors.
+            for (members) |slot| {
+                const local = memberAt(region, slot);
+                anchors.by_slot[slot] = .empty;
+                if (!borrowed.isSet(local)) continue;
+                if (paramIsBorrowed(solver, local)) {
+                    anchors.by_slot[slot] = AnchorSets.Ref.single(local);
+                    continue;
                 }
-                break :updated try sets.internScratch(allocator);
-            };
-            if (sets.eql(updated, anchors.by_slot[current])) continue;
-            anchors.by_slot[current] = updated;
-            for (dependents.targets[dependents.starts[current]..dependents.starts[current + 1]]) |dependent| {
-                if (!borrowed.isSet(memberAt(region, dependent)) or queued.isSet(dependent)) continue;
-                queued.set(dependent);
-                try work.append(allocator, dependent);
+                queued.set(slot);
+                try work.append(allocator, slot);
             }
-        }
+            while (work.pop()) |current| {
+                queued.unset(current);
+                const lenders = sources.items[source_offsets[current]..source_offsets[current + 1]];
+                const updated: AnchorSets.Ref = if (lenders.len == 1)
+                    anchors.lendSet(borrowed, lenders[0])
+                else updated: {
+                    sets.scratch.clearRetainingCapacity();
+                    for (lenders) |lender| {
+                        var single: [1]u32 = undefined;
+                        try sets.scratch.appendSlice(allocator, sets.members(anchors.lendSet(borrowed, lender), &single));
+                    }
+                    break :updated try sets.internScratch(allocator);
+                };
+                if (sets.eql(updated, anchors.by_slot[current])) continue;
+                anchors.by_slot[current] = updated;
+                if (members.len == 1) continue;
+                for (dependents.targets[dependents.starts[current]..dependents.starts[current + 1]]) |dependent| {
+                    if (components.component_of[dependent] != component) continue;
+                    if (!borrowed.isSet(memberAt(region, dependent)) or queued.isSet(dependent)) continue;
+                    queued.set(dependent);
+                    try work.append(allocator, dependent);
+                }
+            }
 
-        var owned_any = false;
-        for (0..member_count) |param_slot| {
-            const param = memberAt(region, param_slot);
-            if (!solver.join_param.isSet(param) or !borrowed.isSet(param)) continue;
-            var single: [1]u32 = undefined;
-            for (sets.members(anchors.by_slot[param_slot], &single)) |anchor| {
-                if (paramIsBorrowed(solver, anchor) or anchorBoundOutsideJoin(solver, anchor, param)) continue;
-                borrowed.unset(param);
-                owned_any = true;
-                break;
+            owning.clearRetainingCapacity();
+            for (members) |slot| {
+                const local = memberAt(region, slot);
+                if (!borrowed.isSet(local) or paramIsBorrowed(solver, local)) continue;
+                const lenders = sources.items[source_offsets[slot]..source_offsets[slot + 1]];
+                if (!canBorrow(solver, borrowed, &sets, local, lenders, anchors.by_slot[slot])) try owning.append(allocator, local);
             }
+            if (owning.items.len == 0) break;
+            for (owning.items) |local| borrowed.unset(local);
         }
-        if (!owned_any) break;
     }
 
     for (0..member_count) |slot| {
@@ -3582,6 +3575,29 @@ fn solveBindingRegion(
         }
         try result.extras.put(allocator, local, .{ .start = start, .len = @intCast(held.len - 1) });
     }
+}
+
+/// Whether a binding that borrows from `lenders`, and through them from
+/// `held`, may do so. A lender that is owned and cannot anchor leaves the
+/// binding its unit. A join parameter's anchors must also outlive the join, so
+/// each is bound outside it or is a borrowed parameter.
+fn canBorrow(
+    solver: *const Solver,
+    borrowed: *const std.bit_set.DynamicBitSetUnmanaged,
+    sets: *const AnchorSets,
+    local: u32,
+    lenders: []const u32,
+    held: AnchorSets.Ref,
+) bool {
+    for (lenders) |lender| {
+        if (!borrowed.isSet(lender) and !anchorCapable(solver, lender)) return false;
+    }
+    if (!solver.join_param.isSet(local)) return true;
+    var single: [1]u32 = undefined;
+    for (sets.members(held, &single)) |anchor| {
+        if (!paramIsBorrowed(solver, anchor) and !anchorBoundOutsideJoin(solver, anchor, local)) return false;
+    }
+    return true;
 }
 
 /// The binding at `slot`: the region's member there, or the binding with
@@ -10471,6 +10487,83 @@ test "binding: a borrow chain from a twice-bound local anchors on its first link
     try testing.expect(!solution.isBorrowed(view));
     try testing.expect(solution.isBorrowed(result));
     try testing.expectEqual(view, solution.leaderOf(result));
+}
+
+test "binding: a join parameter borrows from an outer loop's parameter that owns its value" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    var f = try UniquenessTest.init();
+    defer f.deinit();
+    const param = try f.local(f.list);
+    const callee = try f.proc(&.{param}, try f.ret(param), f.list);
+
+    // join outer(q) {
+    //     r = callee(q);
+    //     join inner(p) { if flag { return flag } else { again = []; jump outer(again) } }
+    //     jump inner(r)
+    // }
+    // first = []; jump outer(first)
+    //
+    // `q` owns its value, because the lists it is given are made inside its
+    // join. `p` is read out of `q`, whose own value outlives the inner join,
+    // so `p` borrows, whether or not `q` settles in the same solve: the call
+    // result borrows from `q` only once the callee's return is solved as
+    // borrowed, and that update does not solve `q` again.
+    const flag = try f.local(.u64);
+    const q = try f.local(f.list);
+    const r = try f.local(f.list);
+    const p = try f.local(f.list);
+    const again = try f.local(f.list);
+    const first = try f.local(f.list);
+    var join_ids = body_clone.JoinParamIndex.init(allocator);
+    defer join_ids.deinit();
+    const outer = join_ids.freshJoinPoint();
+    const inner = join_ids.freshJoinPoint();
+    const Build = struct {
+        fn jumpWith(fixture: *UniquenessTest, join: LIR.JoinPointId, target: LIR.LocalId, value: LIR.LocalId) SolveError!LIR.CFStmtId {
+            return fixture.store.addCFStmt(.{ .set_local = .{
+                .target = target,
+                .value = value,
+                .mode = .initialize_join_param,
+                .next = try fixture.store.addCFStmt(.{ .jump = .{ .target = join } }, .test_fixture),
+            } }, .test_fixture);
+        }
+
+        fn emptyList(fixture: *UniquenessTest, target: LIR.LocalId, next: LIR.CFStmtId) SolveError!LIR.CFStmtId {
+            return fixture.store.addCFStmt(.{ .assign_list = .{ .target = target, .elems = LIR.LocalSpan.empty(), .next = next } }, .test_fixture);
+        }
+    };
+    const loop = try Build.emptyList(&f, again, try Build.jumpWith(&f, outer, q, again));
+    const inner_body = try f.store.addCFStmt(.{ .switch_stmt = .{
+        .cond = flag,
+        .branches = try f.store.addCFSwitchBranches(&[_]LIR.CFSwitchBranch{.{ .value = 1, .body = try f.ret(flag) }}),
+        .default_branch = loop,
+        .default_is_cold = false,
+        .continuation = null,
+    } }, .test_fixture);
+    const inner_join = try f.store.addCFStmt(.{ .join = .{
+        .id = inner,
+        .params = try f.store.addLocalSpan(&.{p}),
+        .body = inner_body,
+        .remainder = try Build.jumpWith(&f, inner, p, r),
+    } }, .test_fixture);
+    const outer_join = try f.store.addCFStmt(.{ .join = .{
+        .id = outer,
+        .params = try f.store.addLocalSpan(&.{q}),
+        .body = try f.call(r, callee, &.{q}, inner_join),
+        .remainder = try Build.emptyList(&f, first, try Build.jumpWith(&f, outer, q, first)),
+    } }, .test_fixture);
+    const caller = try f.proc(&.{flag}, outer_join, .u64);
+
+    const rc_local = try allocator.alloc(bool, f.store.localCount());
+    defer allocator.free(rc_local);
+    @memset(rc_local, true);
+    rc_local[@backingInt(flag)] = false;
+    var solution = try solve(allocator, &f.store, &f.layouts, rc_local, &.{caller}, true);
+    defer solution.deinit();
+    try testing.expect(!solution.isBorrowed(q));
+    try testing.expect(solution.isBorrowed(p));
+    try testing.expectEqual(q, solution.leaderOf(p));
 }
 
 /// Solves a procedure that wraps a list in `depth` nested one-field
