@@ -35,8 +35,8 @@ enumerate = |elements| {
         [actor] => actor
         [.. as inits, last] =>
             [last]
-            .prepend(inits->Str.join_with(", "))
-            ->Str.join_with(" and ")
+            .prepend(inits |> Str.join_with(", "))
+            |> Str.join_with(" and ")
     }
 }
 

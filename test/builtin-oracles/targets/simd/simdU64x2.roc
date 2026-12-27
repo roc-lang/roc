@@ -1,0 +1,104 @@
+app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
+
+import pf.Fuzz
+import pf.Star
+import Lanes
+import Ref
+import VecCheck
+
+## Every pure operation of `U64x2`, checked lane by lane against the exact
+## integer models of `Ref`: construction and observation, bit
+## reinterpretation as every other vector type, wrapping arithmetic,
+## bitwise operations, the equality mask and its bitmask and any/all tests,
+## shifts by every count, lane access, interleaving and reversal,
+## truncating narrowing to `U32x4`, `sum_lanes_wrap`, and both carryless
+## products, against a shift-and-xor model.
+##
+## Each input builds three vectors from composed boundary lanes by one of
+## four construction routes, and every route must agree. Every operation runs
+## inside its own measurement and must not touch the heap. Each entry names
+## realistic defects (the other signedness, the wrong lane width, wrapping
+## for saturating, an unmasked count, a skipped last lane, swapped operands,
+## an inverted mask, ...) and the examples must separate each from the real
+## result. `load`, `store` and `append_to` take lists and are checked by
+## `simdStore`. The lane-index crash of `get_lane`, `with_lane` and
+## `broadcast_lane` ends the process, so inputs keep indices in range.
+k : Lanes.Kind
+k = Lanes.u64
+
+v : Lanes.Kind -> VecCheck.Out
+v = |kind| Vector(kind)
+
+s : Lanes.Kind -> VecCheck.Out
+s = |kind| Scalar(kind)
+
+d : Str, Ref.F -> VecCheck.Defect
+d = |name, model| { name, model }
+
+bool : Bool -> U128
+bool = |b| if (b) 1 else 0
+
+codec : VecCheck.Codec(U64x2, U64)
+codec = {
+	name: "U64x2",
+	kind: k,
+	to_lane: |x| x.to_u64_wrap(),
+	of_lane: |x| x.to_i128(),
+	from_list: U64x2.from_list,
+	to_list: U64x2.to_list,
+	splat: U64x2.splat,
+	default: U64x2.default,
+	with_lane: U64x2.with_lane,
+	get_lane: U64x2.get_lane,
+	to_bits: U64x2.to_u128_bits,
+	from_bits: U64x2.from_u128_bits,
+	inspect: |x| Str.inspect(x),
+	to_inspect: |x| x.to_inspect(),
+}
+
+entries : List(VecCheck.Entry(U64x2))
+entries = [
+	{ name: "is_eq", run: |x| bool(x.a.is_eq(x.b)), out: s(Lanes.u8), model: Ref.is_eq(k), defects: [d("low-half", Ref.is_eq_low_half(k))] },
+	{ name: "to_u128_bits", run: |x| x.a.to_u128_bits(), out: v(Lanes.u64), model: Ref.bits_as(k, Lanes.u64), defects: [d("big-endian", Ref.bits_big_endian(k, Lanes.u64))] },
+	{ name: "to_u8x16_bits", run: |x| x.a.to_u8x16_bits().to_u128_bits(), out: v(Lanes.u8), model: Ref.bits_as(k, Lanes.u8), defects: [d("big-endian", Ref.bits_big_endian(k, Lanes.u8))] },
+	{ name: "to_i8x16_bits", run: |x| x.a.to_i8x16_bits().to_u128_bits(), out: v(Lanes.i8), model: Ref.bits_as(k, Lanes.i8), defects: [d("big-endian", Ref.bits_big_endian(k, Lanes.i8))] },
+	{ name: "to_u16x8_bits", run: |x| x.a.to_u16x8_bits().to_u128_bits(), out: v(Lanes.u16), model: Ref.bits_as(k, Lanes.u16), defects: [d("big-endian", Ref.bits_big_endian(k, Lanes.u16))] },
+	{ name: "to_i16x8_bits", run: |x| x.a.to_i16x8_bits().to_u128_bits(), out: v(Lanes.i16), model: Ref.bits_as(k, Lanes.i16), defects: [d("big-endian", Ref.bits_big_endian(k, Lanes.i16))] },
+	{ name: "to_u32x4_bits", run: |x| x.a.to_u32x4_bits().to_u128_bits(), out: v(Lanes.u32), model: Ref.bits_as(k, Lanes.u32), defects: [d("big-endian", Ref.bits_big_endian(k, Lanes.u32))] },
+	{ name: "to_i32x4_bits", run: |x| x.a.to_i32x4_bits().to_u128_bits(), out: v(Lanes.i32), model: Ref.bits_as(k, Lanes.i32), defects: [d("big-endian", Ref.bits_big_endian(k, Lanes.i32))] },
+	{ name: "to_i64x2_bits", run: |x| x.a.to_i64x2_bits().to_u128_bits(), out: v(Lanes.i64), model: Ref.bits_as(k, Lanes.i64), defects: [d("converted", Ref.converted(Lanes.i64))] },
+	{ name: "plus_wrap", run: |x| x.a.plus_wrap(x.b).to_u128_bits(), out: v(k), model: Ref.plus_wrap(k), defects: [d("width", Ref.other_width(k, Ref.plus_wrap))] },
+	{ name: "minus_wrap", run: |x| x.a.minus_wrap(x.b).to_u128_bits(), out: v(k), model: Ref.minus_wrap(k), defects: [d("swapped", Ref.swap(Ref.minus_wrap(k))), d("width", Ref.other_width(k, Ref.minus_wrap))] },
+	{ name: "bitwise_and", run: |x| x.a.bitwise_and(x.b).to_u128_bits(), out: v(k), model: Ref.bitwise_and(k), defects: [d("or", Ref.bitwise_or(k)), d("xor", Ref.bitwise_xor(k))] },
+	{ name: "bitwise_or", run: |x| x.a.bitwise_or(x.b).to_u128_bits(), out: v(k), model: Ref.bitwise_or(k), defects: [d("and", Ref.bitwise_and(k)), d("xor", Ref.bitwise_xor(k))] },
+	{ name: "bitwise_xor", run: |x| x.a.bitwise_xor(x.b).to_u128_bits(), out: v(k), model: Ref.bitwise_xor(k), defects: [d("or", Ref.bitwise_or(k)), d("and", Ref.bitwise_and(k))] },
+	{ name: "bitwise_not", run: |x| x.a.bitwise_not().to_u128_bits(), out: v(k), model: Ref.bitwise_not(k), defects: [d("negated", Ref.negate_wrap(k))] },
+	{ name: "bit_select", run: |x| x.a.bit_select(x.b, x.c).to_u128_bits(), out: v(k), model: Ref.bit_select(k), defects: [d("arms-swapped", |m| Ref.bit_select(k)({ ..m, b: m.c, c: m.b })), d("unmasked-clear", |m| Ref.bitwise_or(k)({ ..m, a: Ref.bitwise_and(k)(m), b: m.c }))] },
+	{ name: "eq_lanes", run: |x| x.a.eq_lanes(x.b).to_u128_bits(), out: v(k), model: Ref.eq_lanes(k), defects: [d("inverted", Ref.inverted(k, Ref.eq_lanes(k))), d("width", Ref.other_width(k, Ref.eq_lanes))] },
+	{ name: "to_bitmask", run: |x| x.a.to_bitmask().to_u128(), out: s(Lanes.u8), model: Ref.bitmask(k), defects: [d("reversed", Ref.bitmask_reversed(k)), d("low-bit", Ref.bitmask_low_bit(k)), d("short", Ref.short_a(Ref.bitmask(k)))] },
+	{ name: "any_lanes_set", run: |x| bool(x.a.any_lanes_set()), out: s(Lanes.u8), model: Ref.any_lanes_set(k), defects: [d("all", Ref.all_lanes_set(k)), d("low-bit", Ref.any_low_bit(k)), d("short", Ref.short_a(Ref.any_lanes_set(k)))] },
+	{ name: "all_lanes_set", run: |x| bool(x.a.all_lanes_set()), out: s(Lanes.u8), model: Ref.all_lanes_set(k), defects: [d("any", Ref.any_lanes_set(k)), d("low-bit", Ref.all_low_bit(k)), d("short", |m| Ref.all_lanes_set(k)({ ..m, a: m.a.drop_last(1) }))] },
+	{ name: "shl_wrap", run: |x| x.a.shl_wrap(x.count).to_u128_bits(), out: v(k), model: Ref.shl(k), defects: [d("unmasked", Ref.unmasked(k, Ref.shl(k), Bool.False)), d("double-mask", Ref.double_mask(k, Ref.shl(k), Bool.False)), d("width", Ref.other_width(k, Ref.shl))] },
+	{ name: "shr_wrap", run: |x| x.a.shr_wrap(x.count).to_u128_bits(), out: v(k), model: Ref.shr(k), defects: [d("arithmetic", Ref.other_sign(k, Ref.shr)), d("unmasked", Ref.unmasked(k, Ref.shr(k), Bool.False)), d("double-mask", Ref.double_mask(k, Ref.shr(k), Bool.False)), d("width", Ref.other_width(k, Ref.shr))] },
+	{ name: "shr_zf_wrap", run: |x| x.a.shr_zf_wrap(x.count).to_u128_bits(), out: v(k), model: Ref.shr_zf(k), defects: [d("arithmetic", Ref.other_sign(k, Ref.shr)), d("unmasked", Ref.unmasked(k, Ref.shr_zf(k), Bool.False)), d("width", Ref.other_width(k, Ref.shr_zf))] },
+	{ name: "get_lane", run: |x| x.a.get_lane(x.index).to_u128(), out: s(k), model: Ref.get_lane(k), defects: [d("mirrored", Ref.mirrored_index(Ref.get_lane(k))), d("next", Ref.next_index(Ref.get_lane(k)))] },
+	{ name: "with_lane", run: |x| x.a.with_lane(x.index, x.value.to_u64_wrap()).to_u128_bits(), out: v(k), model: Ref.with_lane(k), defects: [d("mirrored", Ref.mirrored_index(Ref.with_lane(k))), d("next", Ref.next_index(Ref.with_lane(k)))] },
+	{ name: "broadcast_lane", run: |x| x.a.broadcast_lane(x.index).to_u128_bits(), out: v(k), model: Ref.broadcast_lane(k), defects: [d("mirrored", Ref.mirrored_index(Ref.broadcast_lane(k))), d("next", Ref.next_index(Ref.broadcast_lane(k)))] },
+	{ name: "interleave_lo", run: |x| x.a.interleave_lo(x.b).to_u128_bits(), out: v(k), model: Ref.interleave_lo(k), defects: [d("hi", Ref.interleave_hi(k)), d("swapped", Ref.swap(Ref.interleave_lo(k)))] },
+	{ name: "interleave_hi", run: |x| x.a.interleave_hi(x.b).to_u128_bits(), out: v(k), model: Ref.interleave_hi(k), defects: [d("lo", Ref.interleave_lo(k)), d("swapped", Ref.swap(Ref.interleave_hi(k)))] },
+	{ name: "reverse_lanes", run: |x| x.a.reverse_lanes().to_u128_bits(), out: v(k), model: Ref.reverse_lanes(k), defects: [d("bytes", Ref.reverse_bytes(k))] },
+	{ name: "narrow_to_u32x4_wrap", run: |x| x.a.narrow_to_u32x4_wrap(x.b).to_u128_bits(), out: v(Lanes.u32), model: Ref.narrow(|x| Lanes.wrap(Lanes.u32, x)), defects: [d("high-half", Ref.narrow(|x| Lanes.wrap(Lanes.u32, Lanes.floor_shr(Lanes.pattern(k, x), Lanes.u32.bits)))), d("swapped", Ref.swap(Ref.narrow(|x| Lanes.wrap(Lanes.u32, x))))] },
+	{ name: "sum_lanes_wrap", run: |x| x.a.sum_lanes_wrap().to_u128(), out: s(k), model: Ref.sum_in(k), defects: [d("saturated", |m| [Lanes.clamp(k, Lanes.sum(m.a))]), d("short", Ref.short_a(Ref.sum_in(k)))] },
+	{ name: "carryless_times_lo", run: |x| x.a.carryless_times_lo(x.b).to_u128_bits(), out: v(Lanes.u64), model: Ref.carryless(0), defects: [d("carrying", Ref.carrying(0)), d("hi", Ref.carryless(1))] },
+	{ name: "carryless_times_hi", run: |x| x.a.carryless_times_hi(x.b).to_u128_bits(), out: v(Lanes.u64), model: Ref.carryless(1), defects: [d("carrying", Ref.carrying(1)), d("lo", Ref.carryless(0))] },
+]
+
+property = Fuzz.target_with!({
+	name: "simdU64x2",
+	examples: VecCheck.examples(k, 160),
+	generator: VecCheck.generator,
+	test!: |case| VecCheck.run!(codec, entries, case),
+	show: Str.inspect,
+}).with_goals(VecCheck.goals(entries).concat(VecCheck.common_goals))
+
+target = Star.suite([property])

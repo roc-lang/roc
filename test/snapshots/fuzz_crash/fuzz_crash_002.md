@@ -303,7 +303,7 @@ modu :
 (can-ir
 	(d-let
 		(p-assign (ident "modu"))
-		(e-runtime-error (tag "erroneous_value_expr"))
+		(e-anno-only)
 		(annotation
 			(ty-malformed))))
 ~~~

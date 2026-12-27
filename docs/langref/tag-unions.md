@@ -165,7 +165,8 @@ Nominal tag unions are like structural tag unions, except that they are neither 
 * The number of alternatives it has is fixed, and can't be extended regardless of how it's used.
 
 As a consequence of this, nominal tag unions don't have the optional `..others` type parameter that
-structural tag unions do.
+structural tag unions do. (A plain `..` at the end of the tags means something else: see
+[Non-Exhaustive Tag Unions](#non-exhaustive-tag-unions).)
 
 Nominal tag unions are declared with `:=`, like other [nominal types](types#nominal-types):
 
@@ -237,6 +238,94 @@ against its tags. Instead, other modules must go through the methods `Level` exp
 This lets the module that defines an opaque tag union change its tags later (for example, by adding
 a `Critical` level, or renaming `Medium` to `Moderate`) without breaking any code in other modules.
 
+### Non-Exhaustive Tag Unions
+
+A nominal tag union can end its list of tags with `..`:
+
+```roc
+Origin := [ListMap, IterMap, ListSort, ..]
+```
+
+That makes it _non-exhaustive_, which means its author may add more tags to it later. Every
+`match` on it has to have a branch for tags it doesn't list yet, even when there's a branch for
+every tag it lists today:
+
+```roc
+describe : Origin -> Str
+describe = |origin| match origin {
+    ListMap => "list map"
+    IterMap => "iter map"
+    ListSort => "list sort"
+    _ => "something else" # Leaving this branch out gives an error at compile time.
+}
+```
+
+This applies everywhere `Origin` is matched on, including in the module that defines it, so when
+a later version of `Origin` adds a tag, every `match` on an `Origin` already has a branch for it.
+
+The `_` branch here is never reported as unreachable, even though it doesn't match any tag
+`Origin` has today.
+
+For the same reason that every `match` on an `Origin` needs that branch, an `Origin` can't be
+passed to a function whose `match` handles only the tags `Origin` lists today, even when that
+function has no type annotation:
+
+```roc
+count_of = |o| match o {
+    ListMap => 1
+    IterMap => 2
+    ListSort => 3
+}
+
+origin : Origin
+origin = ListMap
+
+count = count_of(origin) # ERROR! Origin may gain more tags later, and count_of has no branch for them.
+```
+
+Without the `..`, this would be fine:
+[structural-nominal compatibility](#structural-nominal-compatibility) would let `count_of` take
+an `Origin`, since `count_of` handles every tag it has. With the `..`, `count_of` needs a branch
+like `_ => 4`, and then it can take an `Origin`. This is the same rule as for a `match` on an
+`Origin` directly, and it applies however the value reaches the `match`: as an argument, inside a
+record or a payload like `Ok(origin)`, or through a function like
+[`List.map`](../List#map).
+
+Together, these rules mean adding a tag to a non-exhaustive tag union isn't a breaking change.
+Any code that compiled before the new tag was added still compiles after, so a package can add
+tags to one in a minor version, and [`roc bump`](packages#package-versions) treats it that way.
+
+Patterns outside `match` can't cover every value of a non-exhaustive tag union, so they give the
+same error as [any other pattern that might not match](pattern-matching#destructuring), even when
+they name the only tag the type lists:
+
+```roc
+Single := [Only(U64), ..]
+
+unwrap : Single -> U64
+unwrap = |single| {
+    Only(n) = single # ERROR! Single may gain more tags later.
+    n
+}
+```
+
+Like any other pattern outside `match`, one of these is allowed on a value
+[computed at compile time](compile-time#patterns-on-compile-time-values) that turns out to match it.
+
+Apart from matching, and which functions can take the type because of it, the `..` changes nothing. Creating values,
+[compiler-derived methods](static-dispatch#compiler-derived-methods), and the
+[memory layout](#memory-layout) are all exactly the same as for the same declaration without
+the `..`, and there's no type variable for other tags the way there is in a
+[structural tag union](#structural-tag-union-type-parameters).
+
+The `..` only means this at the end of a nominal tag union's own list of tags. In a
+[type alias](types#type-aliases) like `Letters : [A, B, ..]`, or in a tag union inside a
+payload, like `Foo := [Bar([A, ..])]`, it gives an error at compile time.
+
+An [opaque](#opaque-tag-unions) tag union can be non-exhaustive too (`Level :: [Low, High, ..]`).
+Other modules can't match on its tags anyway, so this only affects matches inside the module that
+defines it.
+
 ### Structural-Nominal Compatibility
 
 As a convenience, you can use structural tags to represent nominal tags with the same shape.
@@ -265,10 +354,10 @@ union type you wrote out in an annotation. An annotation means exactly the type 
 ```roc
 Light := [Red, Green]
 
-pick_inferred = |n| if n > 0 Red else Green
+pick_inferred = |n| if (n > 0) Red else Green
 
 pick : U64 -> [Red, Green]
-pick = |n| if n > 0 Red else Green
+pick = |n| if (n > 0) Red else Green
 
 a : Light
 a = pick_inferred(1) # This is fine.
@@ -293,7 +382,9 @@ can still be used as a wider structural tag union, like `[Red, Green, Blue]`.
 Unlike structural tag unions, nominal tag unions can be recursive, and can always be sent
 across the host boundary.
 
-However, nominal tag unions are not extensible.
+However, nominal tag unions are not extensible. (A [non-exhaustive](#non-exhaustive-tag-unions)
+one is no exception: the tags it might gain later are added by changing its declaration, not by
+how it's used.)
 
 ## "Void" (Empty Tag Union) {#void}
 

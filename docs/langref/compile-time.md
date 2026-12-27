@@ -114,6 +114,10 @@ This doesn't apply to a value a function receives as an argument, even if every 
 function passes a value known at compile time. The function's patterns have to handle every value
 its arguments' types allow, since nothing stops other code from calling it with a different one.
 
+A `match` on a [non-exhaustive tag union](tag-unions#non-exhaustive-tag-unions) is also an
+exception: it always needs a branch for the tags the type doesn't list yet, even when the value is
+computed at compile time, because no value can have one of those tags until the type gains it.
+
 ## Code With Errors
 
 Roc keeps doing useful work in a program that has compilation errors (such as type mismatches): the

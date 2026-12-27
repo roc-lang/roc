@@ -396,6 +396,7 @@ pub const WriteError = std.Io.Dir.WriteFileError || error{
 
 /// Errors that can occur when querying file metadata.
 pub const StatError = error{
+    /// Nothing is at the path, including when a parent of it is a file.
     FileNotFound,
     AccessDenied,
     IoError,
@@ -535,6 +536,125 @@ fn canonicalizeOverrideFn(ctx: ?*anyopaque, std_io: std.Io, path: []const u8, al
     if (std.mem.eql(u8, path, self.path))
         return allocator.dupe(u8, self.path) catch return error.OutOfMemory;
     return self.base.vtable.canonicalize(self.base.ctx, std_io, path, allocator);
+}
+
+/// A directory of files that exist only in memory, served over `base`.
+///
+/// The build pipeline names every source by path. Sources the compiler
+/// generates can be compiled through it without a writable directory by
+/// giving them paths here.
+///
+/// `path` must be a resolved absolute path that nothing on disk can occupy.
+/// Everything at or below it is answered from `files` alone, and every other
+/// path goes to `base`. Directory listings come from `base` and never include
+/// these files. Like `ReadFileOverride`, this passes itself as `ctx` to the
+/// functions it does not replace, so `base` must be an implementation whose
+/// vtable functions ignore `ctx`.
+pub const VirtualDir = struct {
+    path: []const u8,
+    files: []const File,
+    base: Self,
+
+    /// One in-memory file; `path` is resolved, absolute, and below the
+    /// directory's.
+    pub const File = struct {
+        path: []const u8,
+        content: []const u8,
+    };
+
+    const Entry = union(enum) {
+        file: File,
+        directory,
+        missing,
+    };
+
+    /// The returned context borrows `self` until its last use.
+    pub fn io(self: *const @This()) Self {
+        var v = self.base.vtable;
+        v.readFile = &virtualDirReadFile;
+        v.readFileInto = &virtualDirReadFileInto;
+        v.fileExists = &virtualDirFileExists;
+        v.stat = &virtualDirStat;
+        v.canonicalize = &virtualDirCanonicalize;
+        v.mapFilePrivate = &virtualDirMapFilePrivate;
+        return .{ .ctx = @ptrCast(@constCast(self)), .vtable = v, .std_io = self.base.std_io, .gpa = self.base.gpa, .arena = self.base.arena };
+    }
+
+    fn fromCtx(ctx: ?*anyopaque) *const VirtualDir {
+        return @ptrCast(@alignCast(ctx.?));
+    }
+
+    /// What this directory holds at `path`, or null for a path outside it.
+    fn find(self: *const @This(), path: []const u8) ?Entry {
+        if (!isAtOrBelow(path, self.path)) return null;
+        for (self.files) |file| {
+            if (std.mem.eql(u8, file.path, path)) return .{ .file = file };
+        }
+        for (self.files) |file| {
+            if (isAtOrBelow(file.path, path)) return .directory;
+        }
+        return .missing;
+    }
+
+    fn isAtOrBelow(path: []const u8, dir: []const u8) bool {
+        if (!std.mem.startsWith(u8, path, dir)) return false;
+        return path.len == dir.len or std.fs.path.isSep(path[dir.len]);
+    }
+};
+
+fn virtualDirReadFile(ctx: ?*anyopaque, std_io: std.Io, path: []const u8, allocator: Allocator) ReadError![]u8 {
+    const self = VirtualDir.fromCtx(ctx);
+    const entry = self.find(path) orelse return self.base.vtable.readFile(self.base.ctx, std_io, path, allocator);
+    return switch (entry) {
+        .file => |file| allocator.dupe(u8, file.content),
+        .directory => error.IoError,
+        .missing => error.FileNotFound,
+    };
+}
+
+fn virtualDirReadFileInto(ctx: ?*anyopaque, std_io: std.Io, path: []const u8, buffer: []u8) ReadError!usize {
+    const self = VirtualDir.fromCtx(ctx);
+    const entry = self.find(path) orelse return self.base.vtable.readFileInto(self.base.ctx, std_io, path, buffer);
+    switch (entry) {
+        .file => |file| {
+            const len = @min(buffer.len, file.content.len);
+            @memcpy(buffer[0..len], file.content[0..len]);
+            return len;
+        },
+        .directory => return error.IoError,
+        .missing => return error.FileNotFound,
+    }
+}
+
+fn virtualDirFileExists(ctx: ?*anyopaque, std_io: std.Io, path: []const u8) bool {
+    const self = VirtualDir.fromCtx(ctx);
+    const entry = self.find(path) orelse return self.base.vtable.fileExists(self.base.ctx, std_io, path);
+    return entry != .missing;
+}
+
+fn virtualDirStat(ctx: ?*anyopaque, std_io: std.Io, path: []const u8) StatError!FileInfo {
+    const self = VirtualDir.fromCtx(ctx);
+    const entry = self.find(path) orelse return self.base.vtable.stat(self.base.ctx, std_io, path);
+    return switch (entry) {
+        .file => |file| .{ .kind = .file, .size = file.content.len, .mtime_ns = null },
+        .directory => .{ .kind = .directory, .size = 0, .mtime_ns = null },
+        .missing => error.FileNotFound,
+    };
+}
+
+fn virtualDirCanonicalize(ctx: ?*anyopaque, std_io: std.Io, path: []const u8, allocator: Allocator) CanonicalizeError![]const u8 {
+    const self = VirtualDir.fromCtx(ctx);
+    const entry = self.find(path) orelse return self.base.vtable.canonicalize(self.base.ctx, std_io, path, allocator);
+    return switch (entry) {
+        .file, .directory => allocator.dupe(u8, path),
+        .missing => error.FileNotFound,
+    };
+}
+
+fn virtualDirMapFilePrivate(ctx: ?*anyopaque, std_io: std.Io, path: []const u8) ?MappedFile {
+    const self = VirtualDir.fromCtx(ctx);
+    if (self.find(path) != null) return null;
+    return self.base.vtable.mapFilePrivate(self.base.ctx, std_io, path);
 }
 
 const is_freestanding = builtin.os.tag == .freestanding;
@@ -697,7 +817,6 @@ fn osReadFile(_: ?*anyopaque, std_io: std.Io, path: []const u8, allocator: Alloc
         error.NetworkNotFound,
         error.NoDevice,
         error.NoSpaceLeft,
-        error.NotDir,
         error.NotOpenForReading,
         error.PathAlreadyExists,
         error.PermissionDenied,
@@ -711,7 +830,8 @@ fn osReadFile(_: ?*anyopaque, std_io: std.Io, path: []const u8, allocator: Alloc
         error.Unexpected,
         error.WouldBlock,
         => error.IoError,
-        error.FileNotFound => error.FileNotFound,
+        // A path that descends through a file names nothing.
+        error.FileNotFound, error.NotDir => error.FileNotFound,
         error.AccessDenied => error.AccessDenied,
         error.OutOfMemory => error.OutOfMemory,
         error.StreamTooLong => error.StreamTooLong,
@@ -732,7 +852,6 @@ fn osReadFileInto(_: ?*anyopaque, std_io: std.Io, path: []const u8, buffer: []u8
         error.NetworkNotFound,
         error.NoDevice,
         error.NoSpaceLeft,
-        error.NotDir,
         error.PathAlreadyExists,
         error.PermissionDenied,
         error.PipeBusy,
@@ -744,7 +863,8 @@ fn osReadFileInto(_: ?*anyopaque, std_io: std.Io, path: []const u8, buffer: []u8
         error.Unexpected,
         error.WouldBlock,
         => error.IoError,
-        error.FileNotFound => error.FileNotFound,
+        // A path that descends through a file names nothing.
+        error.FileNotFound, error.NotDir => error.FileNotFound,
         error.AccessDenied => error.AccessDenied,
     };
     defer file.close(std_io);
@@ -887,7 +1007,6 @@ fn osStat(_: ?*anyopaque, std_io: std.Io, path: []const u8) StatError!FileInfo {
         error.NetworkNotFound,
         error.NoDevice,
         error.NoSpaceLeft,
-        error.NotDir,
         error.PathAlreadyExists,
         error.PermissionDenied,
         error.PipeBusy,
@@ -900,7 +1019,8 @@ fn osStat(_: ?*anyopaque, std_io: std.Io, path: []const u8) StatError!FileInfo {
         error.Unexpected,
         error.WouldBlock,
         => error.IoError,
-        error.FileNotFound => error.FileNotFound,
+        // A path that descends through a file names nothing.
+        error.FileNotFound, error.NotDir => error.FileNotFound,
         error.AccessDenied => error.AccessDenied,
     };
     return FileInfo{
@@ -1696,6 +1816,80 @@ test "default() returns an Io" {
     const fs = default(std.testing.allocator, std.testing.allocator, std.Io.Threaded.global_single_threaded.io());
     try std.testing.expect(fs.dirName("a/b") != null);
     try std.testing.expectEqualStrings("b", fs.baseName("a/b"));
+}
+
+test "OS stats and reads find nothing at a path whose parent is a file" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const fs = os(allocator, allocator, io);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    try tmp.dir.writeFile(io, .{ .sub_path = "file", .data = "" });
+    const path = try std.fs.path.join(allocator, &.{ root, "file", "child" });
+    defer allocator.free(path);
+    try std.testing.expectError(error.FileNotFound, fs.stat(path));
+    try std.testing.expectError(error.FileNotFound, fs.readFile(path, allocator));
+    var buffer: [1]u8 = undefined;
+    try std.testing.expectError(error.FileNotFound, fs.readFileInto(path, &buffer));
+}
+
+test "VirtualDir serves its own files and leaves every other path to its base" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "real.roc", .data = "real" });
+    const real_path = try tmp.dir.realPathFileAlloc(std.testing.io, "real.roc", gpa);
+    defer gpa.free(real_path);
+
+    // Below a regular file, where nothing on disk can be.
+    const dir_path = try std.fs.path.join(gpa, &.{ real_path, "virtual" });
+    defer gpa.free(dir_path);
+    const sub_path = try std.fs.path.join(gpa, &.{ dir_path, "sub" });
+    defer gpa.free(sub_path);
+    const file_path = try std.fs.path.join(gpa, &.{ sub_path, "main.roc" });
+    defer gpa.free(file_path);
+    const missing_path = try std.fs.path.join(gpa, &.{ dir_path, "su" });
+    defer gpa.free(missing_path);
+
+    const dir = VirtualDir{
+        .path = dir_path,
+        .files = &.{.{ .path = file_path, .content = "virtual" }},
+        .base = os(gpa, gpa, std.testing.io),
+    };
+    const fs = dir.io();
+
+    for ([_]struct { []const u8, []const u8 }{ .{ real_path, "real" }, .{ file_path, "virtual" } }) |case| {
+        const path, const content = case;
+        const read = try fs.readFile(path, gpa);
+        defer gpa.free(read);
+        try std.testing.expectEqualStrings(content, read);
+        var buffer: [16]u8 = undefined;
+        try std.testing.expectEqualStrings(content, buffer[0..try fs.readFileInto(path, &buffer)]);
+        try std.testing.expect(fs.fileExists(path));
+        const info = try fs.stat(path);
+        try std.testing.expectEqual(FileKind.file, info.kind);
+        try std.testing.expectEqual(content.len, info.size);
+        const canonical = try fs.canonicalize(path, gpa);
+        defer gpa.free(canonical);
+        try std.testing.expectEqualStrings(path, canonical);
+    }
+
+    for ([_][]const u8{ dir_path, sub_path }) |path| {
+        try std.testing.expect(fs.fileExists(path));
+        try std.testing.expectEqual(FileKind.directory, (try fs.stat(path)).kind);
+        try std.testing.expectError(error.IoError, fs.readFile(path, gpa));
+        const canonical = try fs.canonicalize(path, gpa);
+        defer gpa.free(canonical);
+        try std.testing.expectEqualStrings(path, canonical);
+    }
+
+    try std.testing.expect(!fs.fileExists(missing_path));
+    try std.testing.expectError(error.FileNotFound, fs.readFile(missing_path, gpa));
+    try std.testing.expectError(error.FileNotFound, fs.stat(missing_path));
+    try std.testing.expectError(error.FileNotFound, fs.canonicalize(missing_path, gpa));
+    try std.testing.expectEqual(@as(?MappedFile, null), fs.mapFilePrivate(file_path));
 }
 
 test "OS filesystem mutations preserve NotDir" {

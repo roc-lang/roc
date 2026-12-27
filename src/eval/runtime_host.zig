@@ -6,7 +6,8 @@
 //! clean up any surviving runtime allocations at the end of a run.
 
 const std = @import("std");
-const dev_diagnostics = @import("base").dev_diagnostics;
+const base = @import("base");
+const dev_diagnostics = base.dev_diagnostics;
 const Allocator = std.mem.Allocator;
 const builtins = @import("builtins");
 const crash_boundary_mod = @import("crash_boundary.zig");
@@ -315,7 +316,7 @@ pub fn setExpectCounters(self: *RuntimeHostEnv, passed: []u64, failed: []u64) vo
 pub fn rocExpectObserved(ops: *RocOps, site: u32, passed: u8) callconv(.c) void {
     const self: *RuntimeHostEnv = @ptrCast(@alignCast(ops.env));
     if (site >= self.expect_passed.len) {
-        std.debug.panic("runtime expect observation site {d} exceeded {d} counters", .{ site, self.expect_passed.len });
+        base.invariant("runtime expect observation site {d} exceeded {d} counters", .{ site, self.expect_passed.len });
     }
     const counts = if (passed != 0) self.expect_passed else self.expect_failed;
     counts[site] +|= 1;
@@ -508,14 +509,14 @@ fn rocReallocFn(ops: *RocOps, ptr: *anyopaque, new_length: usize, alignment: usi
 // Use a non-tracing allocator for Roc runtime bytes. RuntimeHostEnv's live
 // block list powers these tests' leak checks, so the underlying allocator
 // does not need to track the same bytes a second time.
-const runtime_bytes_allocator = @import("base").runtimeBytesAllocator();
+const runtime_bytes_allocator = base.runtimeBytesAllocator();
 
 /// Allocate a live block for a payload of `size` bytes at `alignment`, or
 /// null if the block cannot be allocated.
 fn allocateBlock(self: *RuntimeHostEnv, size: usize, alignment: usize) ?*Header {
     switch (alignment) {
         1, 2, 4, 8, 16 => {},
-        else => std.debug.panic("RuntimeHostEnv: unsupported alignment {d}", .{alignment}),
+        else => base.invariant("RuntimeHostEnv: unsupported alignment {d}", .{alignment}),
     }
     // `size` is Roc-controlled and can be anywhere up to `maxInt(usize)`.
     const block_len = std.math.add(usize, Header.header_region + Header.payloadSkew(alignment), size) catch return null;

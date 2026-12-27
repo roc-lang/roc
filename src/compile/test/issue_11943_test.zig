@@ -86,8 +86,8 @@ test "issue 11943: method called directly on a qualified tag of an imported type
     try expectNoErrors(appUsing("hex = Color.Red.to_hex()"), "App.roc");
 }
 
-test "issue 11943: method on a qualified tag of an imported type as an arrow target" {
-    try expectNoErrors(appUsing("suffixed = \"!\"->Color.Green.with_suffix()"), "App.roc");
+test "issue 11943: method on a qualified tag of an imported type as a pipe target" {
+    try expectNoErrors(appUsing("suffixed = \"!\" |> Color.Green.with_suffix()"), "App.roc");
 }
 
 test "issue 11943: method on a tag of a type nested in an imported type" {

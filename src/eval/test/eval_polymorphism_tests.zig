@@ -173,4 +173,345 @@ pub const tests = [_]TestCase{
         ,
         .expected = .{ .inspect_str = "2.0" },
     },
+    // Regression tests for #13735, #13740, and #13750: top-level and local
+    // multi-binder destructuring of polymorphic constants under both .lss and
+    // .boxy.
+    .{
+        .name = "lss #13735 repro A: top-level destructure of ([A], {})",
+        .source_kind = .module,
+        .source =
+        \\v : ([A], {})
+        \\v = (A, {})
+        \\(a, b) = v
+        \\main = (a, b)
+        ,
+        .expected = .{ .inspect_str = "(A, {})" },
+        .specialization_strategy = .lss,
+    },
+    .{
+        .name = "boxy #13735 repro A: top-level destructure of ([A], {})",
+        .source_kind = .module,
+        .source =
+        \\v : ([A], {})
+        \\v = (A, {})
+        \\(a, b) = v
+        \\main = (a, b)
+        ,
+        .expected = .{ .inspect_str = "(A, {})" },
+        .specialization_strategy = .boxy,
+        .skip = .{ .wasm = true },
+    },
+    .{
+        .name = "lss #13735 repro B: weak top-level destructure keeps 0 scheme vars",
+        .source_kind = .module,
+        .source =
+        \\empty : List(_a)
+        \\empty = []
+        \\id = |x| x
+        \\(a, b) = id((empty, {}))
+        \\main = (a, b)
+        ,
+        .expected = .{ .inspect_str = "([], {})" },
+        .specialization_strategy = .lss,
+    },
+    .{
+        .name = "boxy #13735 repro B: weak top-level destructure keeps 0 scheme vars",
+        .source_kind = .module,
+        .source =
+        \\empty : List(_a)
+        \\empty = []
+        \\id = |x| x
+        \\(a, b) = id((empty, {}))
+        \\main = (a, b)
+        ,
+        .expected = .{ .inspect_str = "([], {})" },
+        .specialization_strategy = .boxy,
+        .skip = .{ .wasm = true },
+    },
+    .{
+        .name = "lss #13735 repro B callable: weak top-level callable destructure",
+        .source_kind = .module,
+        .source =
+        \\id = |x| x
+        \\(f, b) = id((|x| x, {}))
+        \\main = (f(1.U64), b)
+        ,
+        .expected = .{ .inspect_str = "(1, {})" },
+        .specialization_strategy = .lss,
+    },
+    .{
+        .name = "boxy #13735 repro B callable: weak top-level callable destructure",
+        .source_kind = .module,
+        .source =
+        \\id = |x| x
+        \\(f, b) = id((|x| x, {}))
+        \\main = (f(1.U64), b)
+        ,
+        .expected = .{ .inspect_str = "(1, {})" },
+        .specialization_strategy = .boxy,
+        .skip = .{ .wasm = true },
+    },
+    .{
+        .name = "lss #13735 repro C: flipped binding order (b, a) = v read at two unions",
+        .source_kind = .module,
+        .source =
+        \\v : ({}, [B])
+        \\v = ({}, B)
+        \\(b, a) = v
+        \\f1 : [A, B]
+        \\f1 = a
+        \\f2 : [B, C]
+        \\f2 = a
+        \\main = (f1, f2, b)
+        ,
+        .expected = .{ .inspect_str = "(B, B, {})" },
+        .specialization_strategy = .lss,
+    },
+    .{
+        .name = "boxy #13735 repro C: flipped binding order (b, a) = v read at two unions",
+        .source_kind = .module,
+        .source =
+        \\v : ({}, [B])
+        \\v = ({}, B)
+        \\(b, a) = v
+        \\f1 : [A, B]
+        \\f1 = a
+        \\f2 : [B, C]
+        \\f2 = a
+        \\main = (f1, f2, b)
+        ,
+        .expected = .{ .inspect_str = "(B, B, {})" },
+        .specialization_strategy = .boxy,
+        .skip = .{ .wasm = true },
+    },
+    .{
+        .name = "lss #13735 repro D: two distinct polymorphic binders (a, b) = v",
+        .source_kind = .module,
+        .source =
+        \\v : ([B], [C])
+        \\v = (B, C)
+        \\(a, b) = v
+        \\f1 : [A, B]
+        \\f1 = a
+        \\f2 : [B, C]
+        \\f2 = b
+        \\main = (f1, f2)
+        ,
+        .expected = .{ .inspect_str = "(B, C)" },
+        .specialization_strategy = .lss,
+    },
+    .{
+        .name = "boxy #13735 repro D: two distinct polymorphic binders (a, b) = v",
+        .source_kind = .module,
+        .source =
+        \\v : ([B], [C])
+        \\v = (B, C)
+        \\(a, b) = v
+        \\f1 : [A, B]
+        \\f1 = a
+        \\f2 : [B, C]
+        \\f2 = b
+        \\main = (f1, f2)
+        ,
+        .expected = .{ .inspect_str = "(B, C)" },
+        .specialization_strategy = .boxy,
+        .skip = .{ .wasm = true },
+    },
+    .{
+        .name = "lss #13735 comment 1: unannotated tuple and record destructure",
+        .source_kind = .module,
+        .source =
+        \\v = (B, 0.U64)
+        \\(x, y) = v
+        \\r = { a: B, b: 0.U64 }
+        \\{ a, b } = r
+        \\main = (x == B, y, a == B, b)
+        ,
+        .expected = .{ .inspect_str = "(True, 0, True, 0)" },
+        .specialization_strategy = .lss,
+    },
+    .{
+        .name = "boxy #13735 comment 1: unannotated tuple and record destructure",
+        .source_kind = .module,
+        .source =
+        \\v = (B, 0.U64)
+        \\(x, y) = v
+        \\r = { a: B, b: 0.U64 }
+        \\{ a, b } = r
+        \\main = (x == B, y, a == B, b)
+        ,
+        .expected = .{ .inspect_str = "(True, 0, True, 0)" },
+        .specialization_strategy = .boxy,
+        .skip = .{ .wasm = true },
+    },
+    .{
+        .name = "lss #13735 cross-module: destructuring imported polymorphic constant Dep.v and Dep.r",
+        .source_kind = .module,
+        .imports = &.{.{
+            .name = "Dep",
+            .source =
+            \\Dep := [A].{
+            \\    v = (B, 0.U64)
+            \\    r = { a: B, b: 0.U64 }
+            \\}
+            ,
+        }},
+        .source =
+        \\import Dep
+        \\(a, b) = Dep.v
+        \\{ a: ra, b: rb } = Dep.r
+        \\f1 : [A, B]
+        \\f1 = a
+        \\f2 : [B, C]
+        \\f2 = a
+        \\r1 : [A, B]
+        \\r1 = ra
+        \\r2 : [B, C]
+        \\r2 = ra
+        \\main = (f1, f2, b, r1, r2, rb)
+        ,
+        .expected = .{ .inspect_str = "(B, B, 0, B, B, 0)" },
+        .specialization_strategy = .lss,
+    },
+    .{
+        .name = "boxy #13735 cross-module: destructuring imported polymorphic constant Dep.v and Dep.r",
+        .source_kind = .module,
+        .imports = &.{.{
+            .name = "Dep",
+            .source =
+            \\Dep := [A].{
+            \\    v = (B, 0.U64)
+            \\    r = { a: B, b: 0.U64 }
+            \\}
+            ,
+        }},
+        .source =
+        \\import Dep
+        \\(a, b) = Dep.v
+        \\{ a: ra, b: rb } = Dep.r
+        \\f1 : [A, B]
+        \\f1 = a
+        \\f2 : [B, C]
+        \\f2 = a
+        \\r1 : [A, B]
+        \\r1 = ra
+        \\r2 : [B, C]
+        \\r2 = ra
+        \\main = (f1, f2, b, r1, r2, rb)
+        ,
+        .expected = .{ .inspect_str = "(B, B, 0, B, B, 0)" },
+        .specialization_strategy = .boxy,
+        .skip = .{ .wasm = true },
+    },
+    .{
+        .name = "lss #13735 comment 2: block-local destructure inside top-level constant",
+        .source_kind = .module,
+        .source =
+        \\v = (B, 0.U64)
+        \\z = {
+        \\    (_x, y) = v
+        \\    y
+        \\}
+        \\z2 = {
+        \\    (x, y) = v
+        \\    p : [A, B]
+        \\    p = x
+        \\    q : [B, C]
+        \\    q = x
+        \\    (p, q, y)
+        \\}
+        \\main = (z, z2)
+        ,
+        .expected = .{ .inspect_str = "(0, (B, B, 0))" },
+        .specialization_strategy = .lss,
+    },
+    .{
+        .name = "boxy #13735 comment 2: block-local destructure inside top-level constant",
+        .source_kind = .module,
+        .source =
+        \\v = (B, 0.U64)
+        \\z = {
+        \\    (_x, y) = v
+        \\    y
+        \\}
+        \\z2 = {
+        \\    (x, y) = v
+        \\    p : [A, B]
+        \\    p = x
+        \\    q : [B, C]
+        \\    q = x
+        \\    (p, q, y)
+        \\}
+        \\main = (z, z2)
+        ,
+        .expected = .{ .inspect_str = "(0, (B, B, 0))" },
+        .specialization_strategy = .boxy,
+        .skip = .{ .wasm = true },
+    },
+    .{
+        .name = "lss #13735 refutable local destructure Ok(x) = ok_poly inside constant block",
+        .source_kind = .module,
+        .source =
+        \\ok_poly = Ok(B)
+        \\z = {
+        \\    Ok(x) = ok_poly
+        \\    p : [A, B]
+        \\    p = x
+        \\    q : [B, C]
+        \\    q = x
+        \\    (p, q)
+        \\}
+        \\main = z
+        ,
+        .expected = .{ .inspect_str = "(B, B)" },
+        .specialization_strategy = .lss,
+    },
+    .{
+        .name = "boxy #13735 refutable local destructure Ok(x) = ok_poly inside constant block",
+        .source_kind = .module,
+        .source =
+        \\ok_poly = Ok(B)
+        \\z = {
+        \\    Ok(x) = ok_poly
+        \\    p : [A, B]
+        \\    p = x
+        \\    q : [B, C]
+        \\    q = x
+        \\    (p, q)
+        \\}
+        \\main = z
+        ,
+        .expected = .{ .inspect_str = "(B, B)" },
+        .specialization_strategy = .boxy,
+        .skip = .{ .wasm = true },
+    },
+    .{
+        .name = "lss #13750: top-level destructure second binder with tag returned by function",
+        .source_kind = .module,
+        .source =
+        \\v : ({}, [A, B(Str)])
+        \\v = ({}, A)
+        \\(x, y) = v
+        \\f : {} -> [A, B(Str)]
+        \\f = |_| y
+        \\main = (x, f({}))
+        ,
+        .expected = .{ .inspect_str = "({}, A)" },
+        .specialization_strategy = .lss,
+    },
+    .{
+        .name = "boxy #13750: top-level destructure second binder with tag returned by function",
+        .source_kind = .module,
+        .source =
+        \\v : ({}, [A, B(Str)])
+        \\v = ({}, A)
+        \\(x, y) = v
+        \\f : {} -> [A, B(Str)]
+        \\f = |_| y
+        \\main = (x, f({}))
+        ,
+        .expected = .{ .inspect_str = "({}, A)" },
+        .specialization_strategy = .boxy,
+        .skip = .{ .wasm = true },
+    },
 };

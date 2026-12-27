@@ -115,6 +115,15 @@ pub fn getOps() *RocOps {
     return &shim_ops;
 }
 
+/// Send what Roc code reports through the process-global RocOps to
+/// `diagnostics` instead of the host's runtime symbols.
+pub fn redirectDiagnostics(diagnostics: builtins.in_process_host.SymbolDiagnostics) void {
+    const ops = getOps();
+    ops.roc_dbg = diagnostics.dbg;
+    ops.roc_expect_failed = diagnostics.expect_failed;
+    ops.roc_crashed = diagnostics.crashed;
+}
+
 /// Return the RocOps value as an opaque pointer for the C ABI export.
 pub fn getOpsOpaque() *anyopaque {
     return @ptrCast(getOps());

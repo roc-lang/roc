@@ -473,7 +473,7 @@ const Pass = struct {
                 var op = self.store.stmtRow(dyn.data);
                 switch (op) {
                     .closure => |*closure| closure.proc = self.remapProc(closure.proc),
-                    .frame_alloc, .table_entry, .copy, .field_addr, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record, .record_update, .tag, .list, .box, .slot_alloc, .slot_store, .eq, .hash, .inspect, .call_erased, .view, .adapt => {},
+                    .frame_alloc, .erased_slot, .table_entry, .copy, .field_addr, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record, .record_update, .tag, .list, .box, .slot_alloc, .slot_store, .eq, .hash, .inspect, .call_erased, .view, .adapt => {},
                 }
                 if (op == .closure) dyn.data = try self.store.addStmtRow(LIR.DynOp, op);
             },
@@ -890,7 +890,7 @@ fn stmtRefs(store: *const LirStore, stmt: LIR.CFStmt) StmtRefs {
         .assign_packed_erased_fn => |packed_fn| return .{ .procs = .{ store.stmtRow(packed_fn.data).proc, null } },
         .dyn => |dyn| return switch (store.stmtRow(dyn.data)) {
             .closure => |closure| .{ .procs = .{ closure.proc, null } },
-            .frame_alloc, .table_entry, .copy, .field_addr, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record, .record_update, .tag, .list, .box, .slot_alloc, .slot_store, .eq, .hash, .inspect, .call_erased, .view, .adapt => .{},
+            .frame_alloc, .erased_slot, .table_entry, .copy, .field_addr, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record, .record_update, .tag, .list, .box, .slot_alloc, .slot_store, .eq, .hash, .inspect, .call_erased, .view, .adapt => .{},
         },
         .assign_literal => |literal| {
             var refs: StmtRefs = .{};
@@ -1181,6 +1181,7 @@ test "frozen runtime data prunes witnesses and remaps callable and data identiti
     defer frozen.deinit();
     exports[0].value_id = discarded_slot;
     exports[1].value_id = retained_slot;
+    exports[2].distinct = @fromBackingInt(41);
     const root_relocations = try allocator.alloc(LirProgram.StaticDataRelocation, 1);
     root_relocations[0] = .{
         .offset = 0,
@@ -1216,6 +1217,8 @@ test "frozen runtime data prunes witnesses and remaps callable and data identiti
     try std.testing.expectEqualStrings("roc__d0", frozen.exports[0].symbol_name);
     // The retained value's node is renamed after its new slot.
     try std.testing.expectEqualStrings("roc__d0_1", frozen.exports[1].symbol_name);
+    // Its identity is not its name, and stays.
+    try std.testing.expectEqual(@as(u32, 41), @backingInt(frozen.exports[1].distinct.?));
     try std.testing.expectEqual(@as(u32, 1), @backingInt(frozen.exports[0].relocations[0].target.data_symbol));
     try std.testing.expectEqualStrings(frozen.exports[1].symbol_name, frozen.exports[0].relocations[0].target_symbol_name);
     try std.testing.expectEqual(@as(u32, 0), @backingInt(frozen.exports[1].relocations[0].procedure.get().?));

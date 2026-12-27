@@ -41,12 +41,21 @@ pub const has_json_to_str = BuiltinSurface.has("Json", "to_str");
 pub const has_json_parse = BuiltinSurface.has("Json", "parse");
 pub const has_dict_get = BuiltinSurface.has("Dict", "get");
 pub const has_str_inspect = BuiltinSurface.has("Str", "inspect");
+pub const has_list_set = BuiltinSurface.has("List", "set");
+pub const has_list_update = BuiltinSurface.has("List", "update");
+pub const has_list_sublist = BuiltinSurface.has("List", "sublist");
 
 comptime {
     BuiltinSurface.require("Str", "inspect");
     BuiltinSurface.require("Dict", "get");
     BuiltinSurface.require("Json", "to_str");
     BuiltinSurface.require("Json", "parse");
+    // List.set/update return `Try(List(a), [OutOfBounds])` and List.sublist takes
+    // `{ start : U64, len : U64 }`, so they are verified here and emitted directly
+    // by `TypedCodeGenerator`.
+    BuiltinSurface.require("List", "set");
+    BuiltinSurface.require("List", "update");
+    BuiltinSurface.require("List", "sublist");
 }
 
 /// Inventory of safe, non-diverging, comptime-verified builtin functions.
@@ -68,6 +77,12 @@ pub const inventory = [_]BuiltinEntry{
     entry("Str", "ends_with", 0, 0),
     entry("Str", "count_utf8_bytes", 0, 0),
     entry("Str", "inspect", 0, 0),
+    entry("Str", "split_on", 0, 0),
+    entry("Str", "replace_first", 0, 0),
+    entry("Str", "replace_each", 0, 0),
+    entry("Str", "join_with", 0, 0),
+    entry("Str", "drop_prefix", 0, 0),
+    entry("Str", "drop_suffix", 0, 0),
 
     // U8
     entry("U8", "plus_wrap", 0, 0),
@@ -286,6 +301,10 @@ pub const inventory = [_]BuiltinEntry{
     entry("List", "count_if", 0, 0),
     entry("List", "fold", 0, 0),
     entry("List", "contains", 0, 1 << 0),
+    entry("List", "take_first", 0, 0),
+    entry("List", "take_last", 0, 0),
+    entry("List", "drop_first", 0, 0),
+    entry("List", "drop_last", 0, 0),
 
     // Try
     entry("Try", "is_ok", 0, 0),
@@ -314,8 +333,10 @@ pub const inventory = [_]BuiltinEntry{
     entry("Dict", "values", 0, 0),
     entry("Dict", "to_list", 0, 0),
     entry("Dict", "fold", 0, 0),
+    entry("Dict", "keep_if", 1 << 0, 0),
+    entry("Dict", "drop_if", 1 << 0, 0),
 
-    // Set (var 0 is item `a` on single/insert/remove/contains/union/intersection/difference)
+    // Set (var 0 is item `a` on single/insert/remove/contains/from_list/keep_if/drop_if/union/intersection/difference)
     entry("Set", "empty", 0, 0),
     entry("Set", "len", 0, 0),
     entry("Set", "is_empty", 0, 0),
@@ -324,6 +345,9 @@ pub const inventory = [_]BuiltinEntry{
     entry("Set", "insert", 1 << 0, 0),
     entry("Set", "remove", 1 << 0, 0),
     entry("Set", "contains", 1 << 0, 0),
+    entry("Set", "from_list", 1 << 0, 0),
+    entry("Set", "keep_if", 1 << 0, 0),
+    entry("Set", "drop_if", 1 << 0, 0),
     entry("Set", "to_list", 0, 0),
     entry("Set", "union", 1 << 0, 0),
     entry("Set", "intersection", 1 << 0, 0),
@@ -362,6 +386,16 @@ pub fn selectMatching(
 
     for (inventory, 0..) |item, idx| {
         if (item.sig.effectful and !ctx.effectful) continue;
+        // `Try.ok_or` / `Try.err_or` infer their result type across an unconstrained
+        // `Try` side; when `result_type` contains an optional record field and another
+        // match/if branch emits `r3: _`, Roc can infer a narrower closed record on
+        // the sibling branch and reject the `Try.*_or` branch with Type Mismatch.
+        if (std.mem.eql(u8, item.sig.owner, "Try") and
+            (std.mem.eql(u8, item.sig.name, "ok_or") or std.mem.eql(u8, item.sig.name, "err_or")) and
+            types.containsOptionalField(result_type))
+        {
+            continue;
+        }
         var subst: SigSubst = @splat(null);
         if (!matchSigNode(&item.sig, item.sig.result, types, result_type, &subst)) continue;
         if (!checkConstraints(types, item, subst)) continue;

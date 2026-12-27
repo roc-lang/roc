@@ -232,7 +232,7 @@ const ContentDigester = struct {
             .codec => unreachable, // this walk queues only evidence and refs tasks; nested codecs go through appendNestedCodec
             .evidence => |id| {
                 if ((try self.evidence_ordinals.getOrPut(self.allocator, id)).found_existing) continue;
-                const node = self.table.evidence_nodes.items()[id];
+                const node = self.table.evidenceNode(@fromBackingInt(id));
                 if (node.generated_codec_derivation.get()) |nested| try self.appendNestedCodec(@backingInt(nested));
                 switch (node.nested) {
                     .from_callable => {},
@@ -309,6 +309,7 @@ const ContentDigester = struct {
         for (calls) |call| {
             self.writeText(self.names.methodNameText(call.method));
             self.writeU32(call.method_role);
+            self.writeU32(@backingInt(call.dict_key_route));
             try self.writeType(call.dispatcher_ty);
             try self.writeType(call.callable_ty);
             try self.writeOptionalType(call.subject_ty.get());
@@ -325,7 +326,7 @@ const ContentDigester = struct {
 
     fn writeEvidence(self: *ContentDigester, id: u32) Allocator.Error!void {
         if (!try self.firstVisit(&self.evidence_ordinals, id)) return;
-        const node = self.table.evidence_nodes.items()[id];
+        const node = self.table.evidenceNode(@fromBackingInt(id));
         self.writeTarget(node.target);
         try self.writeOptionalType(node.dispatcher_ty.get());
         self.writeU8(@backingInt(std.meta.activeTag(node.instantiation)));
@@ -346,12 +347,13 @@ const ContentDigester = struct {
     }
 
     /// A target is named by what identifies it in every artifact. Its
-    /// `module_idx` and `def_idx` index the module list of whichever artifact
-    /// registered it, and its `callable_ty` is its own declared type in the
-    /// target module's store, so none of them is written. A procedure is named
-    /// by its owning artifact's refs, a local procedure by its lexical site in
-    /// the recording artifact, and a structural target by its kind, which with
-    /// the edge's dispatcher fixes its implementation.
+    /// `def_idx` indexes the module that registered it, and its `callable_ty`
+    /// is its own declared type in the target module's store, so neither is
+    /// written. A procedure is named by its owning artifact's refs, a local
+    /// procedure by its lexical site in its declaring artifact and by the
+    /// recording artifact, whose uses build its function value, and a
+    /// structural target by its kind, which with the edge's dispatcher fixes
+    /// its implementation.
     fn writeTarget(self: *ContentDigester, target: dispatch.MethodTarget) void {
         self.writeU8(@backingInt(std.meta.activeTag(target.kind)));
         switch (target.kind) {
@@ -364,6 +366,7 @@ const ContentDigester = struct {
             },
             .local_proc => |local| {
                 self.hasher.update(&self.owner.bytes);
+                self.hasher.update(&local.module.bytes);
                 self.writeU32(@backingInt(local.binder));
                 self.writeU32(@backingInt(local.expr));
                 self.writeU32(@backingInt(local.context_anchor));
@@ -492,7 +495,9 @@ pub fn callsEquivalent(
 ) Allocator.Error!bool {
     var comparer = Comparer{ .allocator = allocator, .types = types, .table = table, .types_eql = .alias_transparent, .type_scratch = .init(allocator) };
     defer comparer.deinit();
-    if (left.method != right.method or std.meta.activeTag(left.resolution) != std.meta.activeTag(right.resolution)) return false;
+    if (left.method != right.method or
+        left.dict_key_route != right.dict_key_route or
+        std.meta.activeTag(left.resolution) != std.meta.activeTag(right.resolution)) return false;
     try comparer.typesPair(left.dispatcher_ty, right.dispatcher_ty);
     try comparer.typesPair(left.callable_ty, right.callable_ty);
     if (!try comparer.optionalTypes(left.subject_ty.get(), right.subject_ty.get())) return false;
@@ -629,7 +634,10 @@ const Comparer = struct {
                         try self.typesPair(@field(a, field), @field(b, field));
                     }
                     for (a.callsSlice(self.table), b.callsSlice(self.table)) |ac, bc| {
-                        if (ac.method != bc.method or ac.method_role != bc.method_role or std.meta.activeTag(ac.resolution) != std.meta.activeTag(bc.resolution)) return false;
+                        if (ac.method != bc.method or
+                            ac.method_role != bc.method_role or
+                            ac.dict_key_route != bc.dict_key_route or
+                            std.meta.activeTag(ac.resolution) != std.meta.activeTag(bc.resolution)) return false;
                         try self.typesPair(ac.dispatcher_ty, bc.dispatcher_ty);
                         try self.typesPair(ac.callable_ty, bc.callable_ty);
                         if (!try self.optionalTypes(ac.subject_ty.get(), bc.subject_ty.get())) return false;
@@ -643,8 +651,8 @@ const Comparer = struct {
                     }
                 },
                 .evidence => {
-                    const a = self.table.evidence_nodes.items()[pair.left];
-                    const b = self.table.evidence_nodes.items()[pair.right];
+                    const a = self.table.evidenceNode(@fromBackingInt(pair.left));
+                    const b = self.table.evidenceNode(@fromBackingInt(pair.right));
                     if (!std.meta.eql(a.target, b.target) or std.meta.activeTag(a.instantiation) != std.meta.activeTag(b.instantiation) or std.meta.activeTag(a.nested) != std.meta.activeTag(b.nested) or a.subst.len != b.subst.len) return false;
                     if (!try self.optionalTypes(a.dispatcher_ty.get(), b.dispatcher_ty.get())) return false;
                     if (!try self.codecs(a.generated_codec_derivation.get(), b.generated_codec_derivation.get())) return false;

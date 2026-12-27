@@ -138,7 +138,7 @@ NO CHANGE
 (can-ir
 	(d-let
 		(p-assign (ident "echo!"))
-		(e-hosted-lambda (symbol "echo!")
+		(e-hosted-lambda (symbol "roc_default_echo_line")
 			(args
 				(p-assign (ident "_echo_arg"))))
 		(annotation
@@ -167,7 +167,7 @@ NO CHANGE
 								(p-assign (ident "person"))))
 						(segments
 							(segment (name "age") (mode "required")))))
-				(e-interpolation (constraint-fn-var 293) (dispatcher-var 34)
+				(e-interpolation (constraint-fn-var 277) (dispatcher-var 34)
 					(first
 						(e-literal (string "")))
 					(parts
@@ -194,7 +194,7 @@ NO CHANGE
 								(field (name "age")
 									(e-num (value "36")))))))
 				(s-expr
-					(e-call (constraint-fn-var 328)
+					(e-call (constraint-fn-var 308)
 						(e-lookup-local
 							(p-assign (ident "echo!")))
 						(e-runtime-error (tag "erroneous_value_expr")

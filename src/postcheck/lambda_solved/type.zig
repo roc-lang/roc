@@ -297,6 +297,10 @@ pub const Store = struct {
     /// than it that a link joined to a class it owns (`escapes`).
     escape_watch: ?Owner = null,
     escapes: std.ArrayList(TypeVarId) = .empty,
+    /// Every variable written with `.box` in write order, so finishing a
+    /// binding group scans boxes materialized in place into older variables
+    /// as well as newly allocated ones.
+    boxes: std.ArrayList(TypeVarId) = .empty,
     /// Advances on every write that can change a variable's meaning, so a
     /// result derived from the store can tell whether it is still current.
     mutation_epoch: u64 = 0,
@@ -320,6 +324,7 @@ pub const Store = struct {
     }
 
     pub fn deinit(self: *Store) void {
+        self.boxes.deinit(self.allocator);
         self.escapes.deinit(self.allocator);
         self.owners.deinit(self.allocator);
         self.declared_fields.deinit(self.allocator);
@@ -388,19 +393,23 @@ pub const Store = struct {
         try self.analysis_changes.ensureUnusedCapacity(self.allocator, 1);
         try self.owned_named_backings.ensureUnusedCapacity(self.allocator, 1);
         try self.owners.ensureUnusedCapacity(self.allocator, 1);
+        if (content == .box) try self.boxes.ensureUnusedCapacity(self.allocator, 1);
         self.vars.appendAssumeCapacity(try self.storeNode(content, null));
         self.owned_named_backings.appendAssumeCapacity(false);
         self.owners.appendAssumeCapacity(self.current_owner);
         self.analysis_changes.appendAssumeCapacity();
+        if (content == .box) self.boxes.appendAssumeCapacity(id);
         return id;
     }
 
     pub fn set(self: *Store, id: TypeVarId, content: Content) std.mem.Allocator.Error!void {
         if (content == .link) return try self.setLink(id, content.link);
+        if (content == .box) try self.boxes.ensureUnusedCapacity(self.allocator, 1);
         const node = try self.storeNode(content, self.vars.items[@backingInt(id)]);
         self.mutation_epoch +%= 1;
         self.analysis_changes.mark(id);
         self.vars.items[@backingInt(id)] = node;
+        if (content == .box) self.boxes.appendAssumeCapacity(id);
     }
 
     /// Link `id` to `target`, carrying an owned named backing and the older

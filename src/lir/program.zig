@@ -19,6 +19,11 @@ const const_store = check.ConstStore;
 /// Dense index in the export slice returned by one static-data materialization.
 pub const StaticDataSymbolId = enum(u32) { _ };
 
+/// Identifies a constant of one program whose address identifies it
+/// (`StaticDataExport.distinct`). Lowering assigns it; unlike the constant's
+/// slot and symbol names, no later pass changes it.
+pub const DistinctConstantId = enum(u32) { _ };
+
 /// Immutable data symbol materialized in the target's readonly representation.
 pub const StaticDataExport = struct {
     /// Linker-visible symbol name, for example `roc__answer`.
@@ -46,6 +51,12 @@ pub const StaticDataExport = struct {
     /// constant pool (design.md "Constant Pool"). Never set with
     /// `is_exported`.
     pool_image: bool = false,
+    /// Set when the constant's address identifies it among its program's
+    /// constants, so no other constant of the program shares its address,
+    /// whatever their contents (design.md "Function Values Of Loaded Units").
+    /// Never set with `is_exported` or `pool_image`, whose names identify
+    /// them.
+    distinct: ?DistinctConstantId = null,
     /// Pointer relocations from this symbol's bytes to other symbols.
     relocations: []const StaticDataRelocation = &.{},
 };
@@ -490,6 +501,20 @@ pub const BoxyExport = struct {
     visible: bool = false,
 };
 
+/// A template of a `.boxy` unit's modules that a link's encoding of one of
+/// the unit's workers names by its worker's identity but whose worker the
+/// unit does not export: the entry wrapper of a root whose stored function
+/// value holds a lambda written in the root's body, which is the lambda's
+/// owner and outermost scope, and which the unit never emits (design.md
+/// "Stored Function Values"). The unit's object records its position, with
+/// no calling contract, so a reader resolves the identity as it resolves an
+/// exported template's.
+pub const BoxyScopeTemplate = struct {
+    identity: LIR.ProcIdentity,
+    /// The template's position in its module's checked table.
+    template: u32,
+};
+
 /// Everything one lowering produced: the procedure store, its layouts, the
 /// root and specialization tables, and the static data the program carries.
 pub const Result = struct {
@@ -504,10 +529,17 @@ pub const Result = struct {
     /// type table, by its procedure's identity: what an importer fills the
     /// worker's tables from (`postcheck.Boxy.Tables`).
     boxy_table_needs: std.AutoHashMapUnmanaged(LIR.ProcIdentity, []const u8) = .empty,
+    /// The encoded fills of each exported `.boxy` step slot variant, by its
+    /// procedure's identity: how a loop that hands it a step slot sizes the
+    /// slot (design.md "Loop Step Slots").
+    boxy_slot_fills: std.AutoHashMapUnmanaged(LIR.ProcIdentity, []const u32) = .empty,
     /// What an importer resolves each exported `.boxy` worker to and whether
     /// it is importer-visible, by its procedure's identity
     /// (design.md "Caching Under `.boxy`").
     boxy_exports: std.AutoHashMapUnmanaged(LIR.ProcIdentity, BoxyExport) = .empty,
+    /// The templates a `.boxy` unit names without emitting their workers,
+    /// in identity order (`BoxyScopeTemplate`).
+    boxy_scope_templates: std.ArrayList(BoxyScopeTemplate) = .empty,
     root_metadata: std.ArrayList(root.RootMetadata) = .empty,
     requested_layouts: std.ArrayList(RequestedLayout) = .empty,
     const_types: const_store.ConstTypeStore,
@@ -573,7 +605,11 @@ pub const Result = struct {
         var needs = self.boxy_table_needs.valueIterator();
         while (needs.next()) |bytes| allocator.free(bytes.*);
         self.boxy_table_needs.deinit(allocator);
+        var fills = self.boxy_slot_fills.valueIterator();
+        while (fills.next()) |words| allocator.free(words.*);
+        self.boxy_slot_fills.deinit(allocator);
         self.boxy_exports.deinit(allocator);
+        self.boxy_scope_templates.deinit(allocator);
         self.layouts.deinit();
         self.store.deinit();
     }

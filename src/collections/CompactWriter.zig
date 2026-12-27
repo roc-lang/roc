@@ -430,6 +430,9 @@ pub fn appendSlicePodZeroed(
 /// This is critical for ensuring that serialized data structures maintain their required
 /// alignment when written to the output buffer.
 pub fn padToAlignment(self: *@This(), allocator: std.mem.Allocator, alignment: usize) std.mem.Allocator.Error!void {
+    // The padding is a slice of `ZEROS`, which covers every alignment the
+    // serialized types use.
+    std.debug.assert(alignment <= ZEROS.len);
     const padding_bytes_needed = std.mem.alignForward(usize, self.total_bytes, alignment) - self.total_bytes;
 
     if (padding_bytes_needed > 0) {

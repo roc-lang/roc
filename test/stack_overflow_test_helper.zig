@@ -17,7 +17,18 @@ pub fn main(init: std.process.Init) noreturn {
         std.process.exit(99);
     };
     _ = args.skip();
-    const mode = args.next() orelse "stack-overflow";
+    var mode = args.next() orelse "stack-overflow";
+
+    // A crash must end the process without running exit-time cleanup: the
+    // handler that reports it runs on a signal, possibly interrupting code
+    // that holds the locks that cleanup takes.
+    if (std.mem.startsWith(u8, mode, atexit_prefix)) {
+        mode = mode[atexit_prefix.len..];
+        if (atexit(reportAtexitHandlerRan) != 0) {
+            std.debug.print("Failed to register the helper's exit handler\n", .{});
+            std.process.exit(92);
+        }
+    }
 
     if (std.mem.eql(u8, mode, "thread-stack-overflow")) {
         triggerThreadStackOverflow();
@@ -44,6 +55,15 @@ pub fn main(init: std.process.Init) noreturn {
         std.debug.print("Unknown stack overflow test helper mode: {s}\n", .{mode});
         std.process.exit(97);
     }
+}
+
+/// Mode prefix that registers `reportAtexitHandlerRan` before crashing.
+const atexit_prefix = "atexit-";
+
+extern "c" fn atexit(handler: *const fn () callconv(.c) void) c_int;
+
+fn reportAtexitHandlerRan() callconv(.c) void {
+    stack_overflow.writeStderr(stack_overflow.atexit_ran_message_for_test);
 }
 
 fn escapeToRecoveryJmpBuf(context: *anyopaque) noreturn {

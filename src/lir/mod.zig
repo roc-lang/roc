@@ -37,6 +37,7 @@ pub const BodyClone = @import("body_clone.zig");
 /// Exact procedure-local stack lifetimes, shared by the native and LLVM
 /// backends.
 pub const StackPlan = @import("StackPlan.zig");
+pub const DynMetadata = @import("DynMetadata.zig");
 pub const LocalWrites = @import("LocalWrites.zig");
 /// Struct-typed join parameters split into per-field parameters before ARC.
 pub const PruneJoinParams = @import("prune_join_params.zig");
@@ -44,6 +45,8 @@ pub const ScalarizeJoins = @import("scalarize_joins.zig");
 pub const TagCaseFusion = @import("tag_case_fusion.zig");
 pub const KnownTagJump = @import("known_tag_jump.zig");
 pub const LoopAppendPromote = @import("loop_append_promote.zig");
+/// Keeps proven `list_owned_unique` answers from reaching whole-allocation ops.
+pub const OwnedQueryGate = @import("owned_query_gate.zig");
 /// Always-safe check elision from proven unsigned value-range facts.
 pub const RangeProve = @import("range_prove.zig");
 pub const BranchExpectation = @import("branch_expectation.zig");
@@ -53,6 +56,8 @@ pub const TagReachability = @import("tag_reachability.zig");
 pub const ScopedGvn = @import("scoped_gvn.zig");
 /// Exact bottom-up `PureTotal` procedure summary before ARC.
 pub const PureTotal = @import("pure_total.zig");
+/// Whole-program summary of the procedures that can reach the host.
+pub const HostReach = @import("host_reach.zig");
 /// Exact single-arm `PureTotal` sinking before ARC.
 pub const SinkPure = @import("sink_pure.zig");
 /// Demand-driven proc compaction before ARC and backend emission.
@@ -81,6 +86,8 @@ pub const ErasedOwner = @import("erased_owner.zig");
 /// Field takes from dying aggregates, solved between ARC borrow inference
 /// and RC statement emission.
 pub const ArcDismantle = @import("arc_dismantle.zig");
+/// The ownership slots each borrowed struct parameter's body may read.
+pub const ArcReadSlots = @import("arc_read_slots.zig");
 /// Shared-memory ARC-inserted LIR image for interpreter-shim execution.
 pub const LirImage = @import("lir_image.zig");
 
@@ -190,6 +197,7 @@ test "lir tests" {
     std.testing.refAllDecls(DivisionByConstant);
     std.testing.refAllDecls(BodyClone);
     std.testing.refAllDecls(StackPlan);
+    std.testing.refAllDecls(DynMetadata);
     std.testing.refAllDecls(PruneJoinParams);
     std.testing.refAllDecls(ScalarizeJoins);
     std.testing.refAllDecls(ComptimeValueGuards);
@@ -197,6 +205,7 @@ test "lir tests" {
     std.testing.refAllDecls(TagReachability);
     std.testing.refAllDecls(ScopedGvn);
     std.testing.refAllDecls(PureTotal);
+    std.testing.refAllDecls(HostReach);
     std.testing.refAllDecls(SinkPure);
     std.testing.refAllDecls(CheckedArithmetic);
     std.testing.refAllDecls(OverflowFusion);
@@ -206,6 +215,8 @@ test "lir tests" {
     std.testing.refAllDecls(ArcCertify);
     std.testing.refAllDecls(@import("arc_liveness.zig"));
     std.testing.refAllDecls(ArcDismantle);
+    std.testing.refAllDecls(ArcReadSlots);
+    std.testing.refAllDecls(OwnedQueryGate);
     std.testing.refAllDecls(LirImage);
     std.testing.refAllDecls(FrameCallables);
 }

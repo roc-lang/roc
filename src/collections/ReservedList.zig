@@ -668,13 +668,21 @@ pub fn ReservedColumns(comptime T: type, comptime density: Density) type {
         pub const Serialized = extern struct {
             columns: SerializedColumns,
 
-            /// Reject a column extent that reaches outside the buffer.
-            pub fn validateRelocations(self: *const Serialized, backing_len: u64) error{CorruptArtifact}!void {
-                const row_count = @field(self.columns, field_names[0]).len;
+            /// The row count: the length of the first column, which
+            /// `validateShape` checks every other column matches.
+            pub fn len(self: *const Serialized) u64 {
+                return @field(self.columns, field_names[0]).len;
+            }
+
+            /// Every column holds the same number of rows, as `serialize`
+            /// writes them. Called by `validateSerializedRelocations` after
+            /// each column's extent is validated, which only Debug builds
+            /// run over cache entries (`base.checks_cache_contents`), where a
+            /// failure is a compiler invariant. Constant time.
+            pub fn validateShape(self: *const Serialized) error{CorruptArtifact}!void {
+                const row_count = self.len();
                 inline for (field_names) |name| {
-                    const column = &@field(self.columns, name);
-                    if (column.len != row_count) return error.CorruptArtifact;
-                    try column.validateRelocations(backing_len);
+                    if (@field(self.columns, name).len != row_count) return error.CorruptArtifact;
                 }
             }
 
@@ -956,22 +964,31 @@ test "an allocation failure at any column of an append leaves every column at th
     }
 }
 
-test "serialized columns reject inconsistent extents and row counts" {
+test "serialized lists reject inconsistent extents" {
     const List = ReservedList(u32, .dense);
     var single: List.Serialized = .{ .offset = 0, .len = 2, .capacity = 3 };
     try testing.expectError(error.CorruptArtifact, single.validateRelocations(16));
     single = .{ .offset = 0, .len = @as(u64, std.math.maxInt(u32)) + 1, .capacity = @as(u64, std.math.maxInt(u32)) + 1 };
     try testing.expectError(error.CorruptArtifact, single.validateRelocations(std.math.maxInt(u64)));
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13537
+// Debug builds check every cache entry they load through
+// `validateSerializedRelocations`, which must report columns whose row
+// counts disagree, so a writer that broke the columns' lockstep trips the
+// invariant on load.
+test "debug cache checks report serialized columns whose row counts disagree" {
+    const serde_validation = @import("serde_validation.zig");
     const Columns = ReservedColumns(Row, .dense);
     var columns: Columns.Serialized = .{ .columns = .{
         .wide = .{ .offset = 0, .len = 2, .capacity = 2 },
         .narrow = .{ .offset = 16, .len = 1, .capacity = 1 },
         .mid = .{ .offset = 20, .len = 2, .capacity = 2 },
     } };
-    try testing.expectError(error.CorruptArtifact, columns.validateRelocations(28));
+    try testing.expectError(error.CorruptArtifact, serde_validation.validateSerializedRelocations(Columns.Serialized, &columns, 28));
     columns.columns.narrow.len = 2;
     columns.columns.narrow.capacity = 2;
-    try columns.validateRelocations(28);
+    try serde_validation.validateSerializedRelocations(Columns.Serialized, &columns, 28);
 }
 
 test "reserved columns report unrepresentable element extents as allocation failure" {
@@ -993,7 +1010,7 @@ test "parallel columns serialize live rows in declared field order" {
     const bytes = try testing.allocator.alignedAlloc(u8, CompactWriter.SERIALIZATION_ALIGNMENT, writer.total_bytes);
     defer testing.allocator.free(bytes);
     _ = try writer.writeToBuffer(bytes);
-    try header.validateRelocations(bytes.len);
+    try @import("serde_validation.zig").validateSerializedRelocations(Columns.Serialized, &header, bytes.len);
     try testing.expect(header.columns.wide.offset < header.columns.narrow.offset);
     try testing.expect(header.columns.narrow.offset < header.columns.mid.offset);
     var view = header.deserializeInto(@intFromPtr(bytes.ptr));

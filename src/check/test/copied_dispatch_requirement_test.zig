@@ -232,7 +232,7 @@ test "copied method requirements - an escaping local definition keeps its requir
     defer test_env.deinit();
 
     try test_env.assertNoErrors();
-    try test_env.assertDefType("a", "b -> (U8 -> List(_item)) where [b.wrap : b, U8 -> List(_item)]");
+    try test_env.assertDefType("a", "b -> (U8 -> List(item)) where [b.wrap : b, U8 -> List(item)]");
 }
 
 const closure_record_prelude =

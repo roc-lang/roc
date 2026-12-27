@@ -189,8 +189,6 @@ pub fn intTryConvert(src_is_128: bool, src_is_signed: bool) BuiltinFn {
 pub fn strOp(op: LowLevel) BuiltinFn {
     return lookup(op, .{
         .{ LowLevel.str_is_eq, BuiltinFn.str_equal },
-        .{ LowLevel.str_is_eq_static_small, BuiltinFn.str_equal_static_small },
-        .{ LowLevel.str_static_small_word_eq, BuiltinFn.str_static_small_word_eq },
         .{ LowLevel.str_static_small_word_caseless_eq, BuiltinFn.str_static_small_word_caseless_eq },
         .{ LowLevel.str_concat, BuiltinFn.str_concat },
         .{ LowLevel.str_append, BuiltinFn.str_append },
@@ -227,6 +225,7 @@ pub fn strOp(op: LowLevel) BuiltinFn {
         .{ LowLevel.str_split_on, BuiltinFn.str_split },
         .{ LowLevel.str_join_with, BuiltinFn.str_join_with },
         .{ LowLevel.str_from_parts, BuiltinFn.str_from_parts },
+        .{ LowLevel.str_from_parts_borrowed, BuiltinFn.str_from_parts_borrowed },
         .{ LowLevel.str_inspect, BuiltinFn.str_escape_and_quote },
     });
 }

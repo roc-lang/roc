@@ -28,21 +28,21 @@ contextual = Box.box(Box.unbox(captured))
 main! = || {
     Host.store_seed!(known_iter)
     returned_iter : Box(Iter(U8))
-    returned_iter = Host.take_seed!()
+    returned_iter = Host.take_seed!(Host.SeedType.SeedType)
     Stdout.line!(Str.inspect(List.from_iter(Box.unbox(returned_iter))))
 
     Host.store_seed!(known_stream)
     returned_stream : Box(Stream(U8))
-    returned_stream = Host.take_seed!()
+    returned_stream = Host.take_seed!(Host.SeedType.SeedType)
     Stdout.line!(Str.inspect(Stream.collect!(Box.unbox(returned_stream))))
 
     Host.store_seed!(repacked)
     returned_captured : Box(Iter(U64))
-    returned_captured = Host.take_seed!()
+    returned_captured = Host.take_seed!(Host.SeedType.SeedType)
     Stdout.line!(Str.inspect(List.from_iter(Box.unbox(returned_captured))))
 
     Host.store_seed!(contextual)
     returned_contextual : Box(Iter(U64))
-    returned_contextual = Host.take_seed!()
+    returned_contextual = Host.take_seed!(Host.SeedType.SeedType)
     Stdout.line!(Str.inspect(List.from_iter(Box.unbox(returned_contextual))))
 }

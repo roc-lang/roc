@@ -76,6 +76,10 @@ pub const ProcedureTemplateLookup = struct {
 pub const PromotedProcedureTemplateEntry = struct {
     pattern: CIR.Pattern.Idx,
     template: canonical.ProcedureTemplateRef,
+    /// The procedure's source name, `<enclosing>.<binder>` (design.md
+    /// "Procedure Source Names"), which checking records once it has found
+    /// the procedure declaring it.
+    source_name: collections.OptionalId(canonical.ExportNameId) = .none,
 };
 
 fn templateEntryOrder(e: ProcedureTemplateLookupEntry, key: CIR.Def.Idx) std.math.Order {
@@ -203,7 +207,23 @@ pub const ProcedureMethodTarget = struct {
     proc: canonical.ProcedureValueRef,
     template: canonical.ProcedureTemplateRef,
     runtime_target: ProcedureRuntimeTarget = .procedure,
+    /// The Builtin iterator producer this procedure is, which a `.boxy` `for`
+    /// loop runs as a counter or index loop instead of calling it.
+    iterator_producer: ?IteratorProducer = null,
 };
+
+/// A Builtin procedure that produces or adapts an `Iter` and whose steps a
+/// `.boxy` `for` loop reproduces itself (design.md "Iterator `for`").
+pub const IteratorProducer = can.BuiltinLowLevel.IteratorProducer;
+
+/// The iterator producer a Builtin definition is, if any.
+fn iteratorProducerForDef(module: TypedCIR.Module, def_idx: CIR.Def.Idx) ?IteratorProducer {
+    const env = module.moduleEnvConst();
+    if (!can.BuiltinLowLevel.isBuiltinModule(env)) return null;
+    const pattern = env.store.getPattern(env.store.getDef(def_idx).pattern);
+    if (pattern != .assign) return null;
+    return can.BuiltinLowLevel.iteratorProducerAnnotation(env, pattern.assign.ident);
+}
 
 fn procedureRuntimeTargetForDef(
     module: TypedCIR.Module,
@@ -240,6 +260,9 @@ pub fn intrinsicForProcedureDef(module: TypedCIR.Module, def_idx: CIR.Def.Idx) ?
 
 /// Public `LocalProcedureMethodTarget` declaration.
 pub const LocalProcedureMethodTarget = struct {
+    /// The checked module that declares the procedure, whose store the other
+    /// fields index.
+    module: canonical.CheckedModuleDigest,
     binder: CIR.Pattern.Idx,
     expr: CIR.Expr.Idx,
     /// Exact checked statement whose lexical position declares this target.
@@ -271,7 +294,6 @@ pub const MethodTargetKind = union(enum(u8)) {
 
 /// Public `MethodTarget` declaration.
 pub const MethodTarget = struct {
-    module_idx: u32,
     def_idx: CIR.Def.Idx,
     kind: MethodTargetKind,
     callable_ty: CheckedTypeId,
@@ -290,6 +312,45 @@ pub const MethodAlias = struct {
     /// be another module's (`method = Other.function`).
     module: canonical.CheckedModuleDigest,
     binding: MethodAliasBinding,
+};
+
+/// A method alias in the `method_aliases` pool of the table that stores the
+/// target bound to it.
+pub const MethodAliasId = enum(u32) { _ };
+
+/// A `MethodTarget` as a published table stores it. Almost no method is bound
+/// to a procedure alias, so the alias lives in the storing table's
+/// `method_aliases` pool rather than inline in every target.
+pub const StoredMethodTarget = struct {
+    def_idx: CIR.Def.Idx,
+    kind: MethodTargetKind,
+    callable_ty: CheckedTypeId,
+    alias: collections.OptionalId(MethodAliasId) = .none,
+
+    /// Store `target`, appending its alias, if it has one, to `aliases`.
+    pub fn store(allocator: Allocator, aliases: *std.ArrayList(MethodAlias), target: MethodTarget) Allocator.Error!StoredMethodTarget {
+        const alias: collections.OptionalId(MethodAliasId) = if (target.alias) |method_alias| blk: {
+            const id: MethodAliasId = @fromBackingInt(@intCast(aliases.items.len));
+            try aliases.append(allocator, method_alias);
+            break :blk .some(id);
+        } else .none;
+        return .{
+            .def_idx = target.def_idx,
+            .kind = target.kind,
+            .callable_ty = target.callable_ty,
+            .alias = alias,
+        };
+    }
+
+    /// The target, with its alias read from the storing table's pool.
+    pub fn resolve(self: StoredMethodTarget, aliases: []const MethodAlias) MethodTarget {
+        return .{
+            .def_idx = self.def_idx,
+            .kind = self.kind,
+            .callable_ty = self.callable_ty,
+            .alias = if (self.alias.get()) |id| aliases[@backingInt(id)] else null,
+        };
+    }
 };
 
 /// The binding of an exact procedure alias, in its declaring module.
@@ -365,7 +426,7 @@ pub const MethodRegistryEntry = struct {
     /// declaration (`methodBindingIsRejectedDeclaration`). Storing the key with
     /// no target is what keeps a rejected method distinguishable from a method
     /// no view declares at all.
-    target: ?MethodTarget,
+    target: ?StoredMethodTarget,
     /// For a `to_inspect` method that generic inspection uses for its owner,
     /// the checked instance of its type that inspection calls: `T -> Str`
     /// (design.md "Inspect Overrides"). `null` is the decision that inspection
@@ -391,9 +452,12 @@ pub const InspectOverride = struct {
 /// Public `MethodRegistry` declaration.
 pub const MethodRegistry = struct {
     entries: collections.SafeList(MethodRegistryEntry) = .{},
+    /// The aliases of the entries' targets (`StoredMethodTarget.alias`).
+    method_aliases: collections.SafeList(MethodAlias) = .{},
 
     pub const Serialized = extern struct {
         entries: SerializedSlice(MethodRegistryEntry) = .{},
+        method_aliases: SerializedSlice(MethodAlias) = .{},
         const Serde = artifact_serialize.SliceStoreSerde(MethodRegistry, @This());
         pub const serialize = Serde.serialize;
         pub const deserialize = Serde.deserialize;
@@ -408,7 +472,13 @@ pub const MethodRegistry = struct {
         collections.CompactWriter.zeroValuePadding(MethodKey, @ptrCast(&normalized));
         const found = artifact_serialize.binarySearchByKey(MethodRegistryEntry, MethodKey, self.entries.items(), normalized, methodEntryOrder) orelse return null;
         const target = found.target orelse return .rejected;
-        return .{ .target = target };
+        return .{ .target = target.resolve(self.method_aliases.items()) };
+    }
+
+    /// An entry's target, or null for a rejected declaration.
+    pub fn entryTarget(self: *const MethodRegistry, entry: MethodRegistryEntry) ?MethodTarget {
+        const target = entry.target orelse return null;
+        return target.resolve(self.method_aliases.items());
     }
 
     /// The `to_inspect` target that generic inspection calls for `key.owner`,
@@ -421,8 +491,8 @@ pub const MethodRegistry = struct {
         const found = artifact_serialize.binarySearchByKey(MethodRegistryEntry, MethodKey, self.entries.items(), normalized, methodEntryOrder) orelse return null;
         const callable_ty = found.inspect_override.get() orelse return null;
         return .{
-            .target = found.target orelse
-                std.debug.panic("checked static dispatch registry invariant violated: rejected declaration was recorded as an inspect override", .{}),
+            .target = self.entryTarget(found.*) orelse
+                base.invariant("checked static dispatch registry invariant violated: rejected declaration was recorded as an inspect override", .{}),
             .callable_ty = callable_ty,
             .evidence = found.inspect_evidence.get() orelse
                 base.invariant("checked static dispatch registry invariant violated: inspect override had no published use evidence", .{}),
@@ -448,6 +518,8 @@ pub const MethodRegistry = struct {
     ) Allocator.Error!MethodRegistry {
         var entries = std.ArrayList(MethodRegistryEntry).empty;
         errdefer entries.deinit(allocator);
+        var method_aliases = std.ArrayList(MethodAlias).empty;
+        errdefer method_aliases.deinit(allocator);
 
         const module_idx = module.moduleIndex();
         if (module_idx != local_templates.module_idx) {
@@ -528,13 +600,14 @@ pub const MethodRegistry = struct {
                                 .proc = .{ .artifact = template.artifact, .proc_base = proc_base },
                                 .template = template,
                                 .runtime_target = procedureRuntimeTargetForDef(module, def_idx),
+                                .iterator_producer = iteratorProducerForDef(module, def_idx),
                             } };
                         },
                     }
                 } else if (promotedProcedureTargetForMethodBinding(module, local_templates, entry.value)) |promoted| blk: {
                     referenced_callable_var = promoted.callable_var;
                     break :blk promoted.kind;
-                } else if (localProcedureTargetForMethodBinding(module, module_index, entry.key.owner, entry.value)) |local|
+                } else if (localProcedureTargetForMethodBinding(module, owner_artifact, module_index, entry.key.owner, entry.value)) |local|
                     .{ .local_proc = local }
                 else if (try referencedMethodTarget(module, referenced_targets, entry.value)) |referenced| switch (referenced) {
                     // A method bound to a rejected binding is a rejected
@@ -573,13 +646,12 @@ pub const MethodRegistry = struct {
 
                 try entries.append(allocator, .{
                     .key = method_key,
-                    .target = .{
-                        .module_idx = module_idx,
+                    .target = try StoredMethodTarget.store(allocator, &method_aliases, .{
                         .def_idx = def_idx,
                         .kind = target_kind,
                         .callable_ty = callable_ty,
                         .alias = alias,
-                    },
+                    }),
                     // Inspection calls an override from rendering workers and
                     // generic code that never hold a local procedure's declaration
                     // context, so only a procedure or a stored top-level value
@@ -595,7 +667,12 @@ pub const MethodRegistry = struct {
 
         finalizeMethodRegistryEntries(entries.items);
 
-        return .{ .entries = .fromOwnedSlice(try entries.toOwnedSlice(allocator)) };
+        const owned_entries = try entries.toOwnedSlice(allocator);
+        errdefer allocator.free(owned_entries);
+        return .{
+            .entries = .fromOwnedSlice(owned_entries),
+            .method_aliases = .fromOwnedSlice(try method_aliases.toOwnedSlice(allocator)),
+        };
     }
 };
 
@@ -719,6 +796,7 @@ fn unsupportedGeneratedMethodBinding(
 
 fn localProcedureTargetForMethodBinding(
     module: TypedCIR.Module,
+    owner_artifact: canonical.CheckedModuleDigest,
     module_index: anytype,
     owner_statement: CIR.Statement.Idx,
     binding: ModuleEnv.MethodBinding,
@@ -754,6 +832,7 @@ fn localProcedureTargetForMethodBinding(
     }
 
     return .{
+        .module = owner_artifact,
         .binder = decl.pattern,
         .expr = decl.expr,
         .context_anchor = owner_statement,
@@ -1215,6 +1294,41 @@ pub const EvidenceNode = struct {
     subst: artifact_serialize.Span = .{},
 };
 
+/// An `EvidenceNode` as a published plan table stores it: its target's alias
+/// lives in the table's `method_aliases` pool.
+pub const StoredEvidenceNode = struct {
+    target: StoredMethodTarget,
+    dispatcher_ty: collections.OptionalId(CheckedTypeId) = .none,
+    generated_codec_derivation: collections.OptionalId(GeneratedCodecDerivationId) = .none,
+    instantiation: EvidenceTargetInstantiation,
+    nested: EvidenceNested = .{ .resolved = .{} },
+    subst: artifact_serialize.Span = .{},
+
+    /// Store `node`, appending its target's alias, if it has one, to `aliases`.
+    pub fn store(allocator: Allocator, aliases: *std.ArrayList(MethodAlias), node: EvidenceNode) Allocator.Error!StoredEvidenceNode {
+        return .{
+            .target = try StoredMethodTarget.store(allocator, aliases, node.target),
+            .dispatcher_ty = node.dispatcher_ty,
+            .generated_codec_derivation = node.generated_codec_derivation,
+            .instantiation = node.instantiation,
+            .nested = node.nested,
+            .subst = node.subst,
+        };
+    }
+
+    /// The node, with its target's alias read from the storing table's pool.
+    pub fn resolve(self: StoredEvidenceNode, aliases: []const MethodAlias) EvidenceNode {
+        return .{
+            .target = self.target.resolve(aliases),
+            .dispatcher_ty = self.dispatcher_ty,
+            .generated_codec_derivation = self.generated_codec_derivation,
+            .instantiation = self.instantiation,
+            .nested = self.nested,
+            .subst = self.subst,
+        };
+    }
+};
+
 /// A use of a name a destructuring scheme alias binds (`(twice, _) =
 /// doubling`): the quantified variables of the name's scheme, in the order
 /// the use's site substitution (`SiteEvidenceEntry.subst_start`) gives
@@ -1307,10 +1421,17 @@ pub const EvidenceParamRecord = struct {
     source: EvidenceParamSource = .scheme_callable,
     path: EvidencePath = .{},
     /// For a captured codec requirement (`.scheme_requirement`) that the
-    /// owning scheme's body hands on from an edge at its own scope rather
-    /// than dispatching it itself: that edge, and the evidence parameter of
+    /// owning scheme's body hands on from an edge rather than dispatching it
+    /// itself: that edge, the scope it is in, and the evidence parameter of
     /// the scheme the edge instantiates that this one fills there.
     forwarded: ForwardedRequirement = .{},
+
+    /// Whether this parameter and `other`, a parameter of a scheme nested in
+    /// this one's or enclosing it, state one requirement: the same method of
+    /// the same types.
+    pub fn statesRequirementOf(self: *const EvidenceParamRecord, other: *const EvidenceParamRecord) bool {
+        return self.method == other.method and self.dispatcher_ty == other.dispatcher_ty and self.callable_ty == other.callable_ty;
+    }
 };
 
 /// An edge inside a scheme's body that instantiates another scheme: a use of
@@ -1323,13 +1444,16 @@ pub const RequirementEdge = union(enum(u8)) {
 };
 
 /// Where a captured codec requirement of a scheme comes from when the
-/// scheme's body hands it on (`EvidenceParamRecord.forwarded`): the edge at
-/// the scheme's own scope whose evidence fills `callee_param` of the
-/// instantiated scheme with this requirement. A requirement the body
-/// dispatches itself has no edge.
+/// scheme's body hands it on (`EvidenceParamRecord.forwarded`): the edge
+/// whose evidence fills `callee_param` of the instantiated scheme with this
+/// requirement. A requirement the body dispatches itself has no edge.
 pub const ForwardedRequirement = struct {
     edge: RequirementEdge = .none,
     callee_param: u32 = 0,
+    /// The innermost generalized local whose body holds the edge, or `.none`
+    /// for an edge in the template's own body. It is the scheme's own scope,
+    /// or one its scope encloses.
+    scope: collections.OptionalId(DispatchScopeId) = .none,
 };
 
 /// Exact producer-authored source of an evidence parameter's dispatcher.
@@ -1476,9 +1600,9 @@ pub const StaticDispatchCallPlan = struct {
 
 comptime {
     std.debug.assert(@sizeOf(StaticDispatchCallPlan) == 88);
-    std.debug.assert(@sizeOf(EvidenceNode) == 184);
-    std.debug.assert(@sizeOf(EvidenceParamRecord) == 56);
-    std.debug.assert(@sizeOf(MethodRegistryEntry) == 176);
+    std.debug.assert(@sizeOf(StoredEvidenceNode) == 136);
+    std.debug.assert(@sizeOf(EvidenceParamRecord) == 60);
+    std.debug.assert(@sizeOf(MethodRegistryEntry) == 128);
 }
 
 /// Public `StaticDispatchPlanId` declaration.
@@ -1516,6 +1640,16 @@ pub const GeneratedCodecCallResolution = union(enum(u8)) {
     forwarded: u32,
 };
 
+/// Explicit key-encoding/decoding route recorded by the checker for a
+/// generated `Dict` codec call so lowering never re-infers key routes from
+/// post-check shapes.
+pub const DictKeyRoute = enum(u32) {
+    none = 0,
+    scalar_key = 1,
+    unit_tag_key = 2,
+    codec_with_key_start = 3,
+};
+
 /// One exact method edge inside a compiler-generated parser or encoder.
 pub const GeneratedCodecCall = struct {
     method: canonical.MethodNameId,
@@ -1526,11 +1660,12 @@ pub const GeneratedCodecCall = struct {
     dispatcher_ty: CheckedTypeId,
     callable_ty: CheckedTypeId,
     subject_ty: collections.OptionalId(CheckedTypeId) = .none,
+    dict_key_route: DictKeyRoute = .none,
     resolution: GeneratedCodecCallResolution = .pending,
 };
 
 comptime {
-    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(GeneratedCodecCall) == 28);
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(GeneratedCodecCall) == 32);
 }
 
 /// Exact checked contract for one compiler-generated codec instantiation.
@@ -1760,7 +1895,9 @@ pub const StaticDispatchPlanTable = struct {
     /// Shared flat pool of iterator-plan operands.
     iter_operand_pool: collections.SafeList(IteratorDispatchOperand) = .{},
     /// Concrete dispatch targets with nested evidence (`EvidenceNodeId`s).
-    evidence_nodes: collections.SafeList(EvidenceNode) = .{},
+    evidence_nodes: collections.SafeList(StoredEvidenceNode) = .{},
+    /// The aliases of the evidence nodes' targets (`StoredMethodTarget.alias`).
+    method_aliases: collections.SafeList(MethodAlias) = .{},
     /// Flat pool of evidence: node `nested` ranges and site-evidence ranges.
     evidence_refs: collections.SafeList(CheckedEvidence) = .{},
     /// Checked-expr-keyed evidence for instantiation sites, sorted by key.
@@ -1794,7 +1931,8 @@ pub const StaticDispatchPlanTable = struct {
         dispatch_relation_refs: SerializedSlice(StaticDispatchPlanId) = .{},
         operand_pool: SerializedSlice(StaticDispatchOperand) = .{},
         iter_operand_pool: SerializedSlice(IteratorDispatchOperand) = .{},
-        evidence_nodes: SerializedSlice(EvidenceNode) = .{},
+        evidence_nodes: SerializedSlice(StoredEvidenceNode) = .{},
+        method_aliases: SerializedSlice(MethodAlias) = .{},
         evidence_refs: SerializedSlice(CheckedEvidence) = .{},
         site_evidence: SerializedSlice(SiteEvidenceEntry) = .{},
         site_substitutions: SerializedSlice(CheckedTypeId) = .{},
@@ -1804,9 +1942,9 @@ pub const StaticDispatchPlanTable = struct {
         generated_codec_calls: SerializedSlice(GeneratedCodecCall) = .{},
 
         comptime {
-            // 20 side lists → 20 base-pointer fixups on deserialize, never a
+            // 21 side lists → 21 base-pointer fixups on deserialize, never a
             // function of how many plans/operands the table holds.
-            std.debug.assert(artifact_serialize.relocatablePointerCount(Serialized) == 20);
+            std.debug.assert(artifact_serialize.relocatablePointerCount(Serialized) == 21);
         }
 
         const Serde = artifact_serialize.SliceStoreSerde(StaticDispatchPlanTable, @This());
@@ -2107,6 +2245,12 @@ pub const StaticDispatchPlanTable = struct {
                     .dispatcher_ty = dispatcher_ty,
                     .callable_ty = callable_ty,
                     .subject_ty = .of(subject_ty),
+                    .dict_key_route = switch (@as(ModuleEnv.GeneratedCodecCall.DictKeyRoute, @fromBackingInt(@intCast(call.dict_key_route)))) {
+                        .none => .none,
+                        .scalar_key => .scalar_key,
+                        .unit_tag_key => .unit_tag_key,
+                        .codec_with_key_start => .codec_with_key_start,
+                    },
                 });
             }
             try generated_codec_derivations.append(allocator, .{
@@ -2368,7 +2512,7 @@ pub const StaticDispatchPlanTable = struct {
     }
 
     pub fn evidenceNode(self: *const StaticDispatchPlanTable, id: EvidenceNodeId) EvidenceNode {
-        return self.evidence_nodes.items()[@backingInt(id)];
+        return self.evidence_nodes.items()[@backingInt(id)].resolve(self.method_aliases.items());
     }
 
     /// The evidence node's nested evidence, in the target scheme's canonical
@@ -2495,6 +2639,7 @@ pub const StaticDispatchPlanTable = struct {
         self.operand_pool.deinit(allocator);
         self.iter_operand_pool.deinit(allocator);
         self.evidence_nodes.deinit(allocator);
+        self.method_aliases.deinit(allocator);
         self.evidence_refs.deinit(allocator);
         self.site_evidence.deinit(allocator);
         self.site_substitutions.deinit(allocator);
@@ -2720,7 +2865,11 @@ fn sourceCallableHasEqualityShape(
     const func = resolved.desc.content.unwrapFunc() orelse return false;
     const args = store.sliceVars(func.args);
     if (args.len != 2) return false;
-    if (store.resolveVar(args[0]).var_ != store.resolveVar(args[1]).var_) return false;
+    // The operands have one type, which their classes need not show: equal
+    // types can be separate classes (design.md "Class Comparisons").
+    const left_ty = try checkedTypeIdForVar(allocator, module, checked_types, args[0]);
+    const right_ty = try checkedTypeIdForVar(allocator, module, checked_types, args[1]);
+    if (!try checked_types.store.view().sameType(left_ty, right_ty)) return false;
     const ret_ty = try checkedTypeIdForVar(allocator, module, checked_types, func.ret);
     return checkedTypeIsBuiltinBool(checked_types, ret_ty);
 }
@@ -3057,7 +3206,7 @@ test "StaticDispatchPlanTable: relocates with a constant number of fixups, opera
     // The fixup count is fixed by the number of serialized base pointers, never
     // by how much data each pool holds. The two tables below differ in operand
     // count by three orders of magnitude yet relocate identically.
-    comptime std.debug.assert(@typeInfo(StaticDispatchPlanTable.Serialized).@"struct".field_names.len == 20);
+    comptime std.debug.assert(@typeInfo(StaticDispatchPlanTable.Serialized).@"struct".field_names.len == 21);
 
     inline for (.{ @as(u32, 4), @as(u32, 4000) }) |operand_count| {
         const operands = try gpa.alloc(StaticDispatchOperand, operand_count);
@@ -3072,11 +3221,11 @@ test "StaticDispatchPlanTable: relocates with a constant number of fixups, opera
             .{ .key = 10, .val = 0 },
             .{ .key = 11, .val = 1 },
         };
-        var evidence_nodes = [_]EvidenceNode{.{
+        var evidence_nodes = [_]StoredEvidenceNode{.{
             .target = .{
-                .module_idx = 7,
                 .def_idx = @fromBackingInt(@intCast(8)),
                 .kind = .{ .local_proc = .{
+                    .module = .{},
                     .binder = @fromBackingInt(@intCast(9)),
                     .expr = @fromBackingInt(@intCast(10)),
                     .context_anchor = @fromBackingInt(@intCast(12)),
@@ -3158,12 +3307,12 @@ test "StaticDispatchPlanTable: relocates with a constant number of fixups, opera
     }
 }
 
-fn testMethodTarget(def_idx: CIR.Def.Idx) MethodTarget {
+fn testMethodTarget(def_idx: CIR.Def.Idx) StoredMethodTarget {
     return .{
-        .module_idx = 0,
         .def_idx = def_idx,
         .kind = .{
             .local_proc = .{
+                .module = undefined, // The lookup test only asserts def_idx; target kind is never read.
                 .binder = undefined, // The lookup test only asserts def_idx; target kind is never read.
                 .expr = undefined, // The lookup test only asserts def_idx; target kind is never read.
                 .context_anchor = undefined, // The lookup test only asserts def_idx; target kind is never read.

@@ -498,6 +498,14 @@ pub const InterfaceConstraints = struct {
         /// A capture's hole positions by class, when it has enough holes to
         /// index; emptied after each capture with its pages kept.
         hole_positions: collections.DenseMapUnmanaged(NodeId, u32) = .empty,
+        /// A request capture's finished mergeable nodes, chained newest
+        /// first through `merge_entries` from the digest-indexed buckets of
+        /// `merge_heads`, whose length is zero or a power of two no smaller
+        /// than the entry count, and the references of two nodes being
+        /// compared; emptied after each capture with their capacity kept.
+        merge_heads: std.ArrayList(u32) = .empty,
+        merge_entries: std.ArrayList(Capture.MergeEntry) = .empty,
+        merge_refs: std.ArrayList(Capture.CaptureItem) = .empty,
 
         pub fn init(allocator: Allocator) CaptureScratch {
             return .{
@@ -526,6 +534,9 @@ pub const InterfaceConstraints = struct {
             self.retained_sealed.deinit();
             self.retained_sealed_types.deinit();
             self.hole_positions.deinit(allocator);
+            self.merge_heads.deinit(allocator);
+            self.merge_entries.deinit(allocator);
+            self.merge_refs.deinit(allocator);
             self.nodes.deinit(allocator);
             self.open_nodes.deinit(allocator);
             self.kinds.deinit(allocator);
@@ -541,15 +552,68 @@ pub const InterfaceConstraints = struct {
     /// Capture the constraints a relation produced over `roots`, including
     /// the finished-type witness of each open class.
     pub fn capture(graph: *InstGraph, allocator: Allocator, roots: []const NodeId) Allocator.Error!InterfaceConstraints {
-        return try captureRoots(graph, allocator, roots, &.{}, &.{}, .record);
+        return try captureRoots(graph, allocator, roots, &.{}, &.{}, .record, null);
     }
 
     /// Capture a request's input interface. An open class's finished-type
     /// witness says how the requester's graph reached the class, not what
     /// the request constrains, so the input omits it.
     pub fn captureRequest(graph: *InstGraph, allocator: Allocator, roots: []const NodeId) Allocator.Error!InterfaceConstraints {
-        return try captureRoots(graph, allocator, roots, &.{}, &.{}, .omit);
+        return try captureRoots(graph, allocator, roots, &.{}, &.{}, .omit, null);
     }
+
+    /// Capture a request's input interface, as `captureRequest` does, and the
+    /// graph cells it stands for.
+    pub fn captureRequestWithCells(
+        graph: *InstGraph,
+        allocator: Allocator,
+        roots: []const NodeId,
+    ) Allocator.Error!struct { input: InterfaceConstraints, cells: RequestCells } {
+        var cells: RequestCells.Builder = .{};
+        const input = try captureRoots(graph, allocator, roots, &.{}, &.{}, .omit, &cells);
+        return .{ .input = input, .cells = .{ .nodes = cells.nodes.items, .kinds = cells.kinds.items } };
+    }
+
+    /// The graph cells a captured request stands for, in capture order: the
+    /// nodes a relation can still bind or that carry evidence of their own,
+    /// and the undetermined field kinds. Requests of equal identity list
+    /// corresponding cells at corresponding positions, so two such requests
+    /// are the same request in the graph exactly when their cells are.
+    pub const RequestCells = struct {
+        nodes: []const Cell,
+        kinds: []const FieldKindId,
+
+        pub const Cell = struct {
+            /// The class in the requesting graph.
+            source: NodeId,
+            /// The node's index in the capture.
+            captured: NodeId,
+            /// Whether the class is an unbound variable.
+            variable: bool,
+        };
+
+        const Builder = struct {
+            nodes: std.ArrayList(Cell) = .empty,
+            kinds: std.ArrayList(FieldKindId) = .empty,
+        };
+
+        /// Whether `other`, the cells of a request of equal identity, are
+        /// these same cells of `graph`.
+        pub fn sameCells(self: RequestCells, graph: *InstGraph, other: RequestCells) bool {
+            if (self.nodes.len != other.nodes.len or self.kinds.len != other.kinds.len) return false;
+            for (self.nodes, other.nodes) |left, right| {
+                if (!graph.sameClass(left.source, right.source)) return false;
+            }
+            for (self.kinds, other.kinds) |left, right| {
+                if (graph.findFieldKind(left) != graph.findFieldKind(right)) return false;
+            }
+            return true;
+        }
+
+        pub fn dupe(self: RequestCells, allocator: Allocator) Allocator.Error!RequestCells {
+            return .{ .nodes = try allocator.dupe(Cell, self.nodes), .kinds = try allocator.dupe(FieldKindId, self.kinds) };
+        }
+    };
 
     /// Capture a request's input interface, as `captureRequest` does, with
     /// each representation-neutral class in `holes` recorded as an
@@ -564,7 +628,7 @@ pub const InterfaceConstraints = struct {
         holes: []const NodeId,
         hole_classes: []MaybeNodeId,
     ) Allocator.Error!InterfaceConstraints {
-        return try captureRoots(graph, allocator, roots, holes, hole_classes, .omit);
+        return try captureRoots(graph, allocator, roots, holes, hole_classes, .omit, null);
     }
 
     /// Whether a capture records each open class's finished-type witness.
@@ -577,6 +641,7 @@ pub const InterfaceConstraints = struct {
         holes: []const NodeId,
         hole_classes: []MaybeNodeId,
         finished_witnesses: FinishedWitnesses,
+        cells: ?*RequestCells.Builder,
     ) Allocator.Error!InterfaceConstraints {
         std.debug.assert(holes.len == hole_classes.len);
         @memset(hole_classes, .none);
@@ -612,6 +677,7 @@ pub const InterfaceConstraints = struct {
             .hole_positions = hole_positions,
             .hole_classes = hole_classes,
             .finished_witnesses = finished_witnesses,
+            .cells = cells,
             .node_ids = scratch.node_ids,
             .kind_ids = scratch.kind_ids,
             .shareable = scratch.shareable,
@@ -629,6 +695,8 @@ pub const InterfaceConstraints = struct {
             builder.share_seen.clearRetainingCapacity();
             builder.related_ids.clearRetainingCapacity();
             builder.settled_leaf_ids.clearRetainingCapacity();
+            scratch.merge_heads.clearRetainingCapacity();
+            scratch.merge_entries.clearRetainingCapacity();
             builder.nodes.clearRetainingCapacity();
             builder.open_nodes.clearRetainingCapacity();
             builder.kinds.clearRetainingCapacity();
@@ -651,6 +719,56 @@ pub const InterfaceConstraints = struct {
         };
     }
 
+    /// Whether an open node's content and evidence let it share its id with
+    /// an equal open node: plain structure that carries no evidence of its
+    /// own. A variable or hole equals only itself; a function class carries
+    /// its own request interface; named instances may be related without
+    /// being unified. `mergeEqualStructure` also keeps owned components apart.
+    fn mergeableStructure(open: OpenNode) bool {
+        if (open.source != .none or open.constructor_evidence or open.related_group != .none or
+            open.private_backing or open.finished != .none) return false;
+        return switch (open.content) {
+            .list, .box, .tuple, .record, .tag_union, .empty_record, .empty_tag_union, .zst => true,
+            .redirect, .leaf, .unresolved, .primitive, .func, .named, .erased, .hole => false,
+        };
+    }
+
+    /// Whether two mergeable nodes agree on everything but their
+    /// references, which list the remaining differences in the same order
+    /// once this holds.
+    fn shallowEqual(left: InstNode, right: InstNode) bool {
+        if (std.meta.activeTag(left) != std.meta.activeTag(right)) return false;
+        return switch (left) {
+            .list, .box, .empty_record, .empty_tag_union, .zst => true,
+            .tuple => |items| items.len == right.tuple.len,
+            .record => |record| fields: {
+                const other = right.record.fields;
+                if (record.fields.len != other.len) break :fields false;
+                for (record.fields, other) |field, other_field| {
+                    if (field.name != other_field.name or
+                        (field.value_ty == .none) != (other_field.value_ty == .none) or
+                        !std.meta.eql(field.default, other_field.default)) break :fields false;
+                    if (std.meta.activeTag(field.kind) != std.meta.activeTag(other_field.kind)) break :fields false;
+                    switch (field.kind) {
+                        .defaulted => |default| if (!std.meta.eql(default, other_field.kind.defaulted)) break :fields false,
+                        .sealed, .required, .optional, .undetermined => {},
+                    }
+                }
+                break :fields true;
+            },
+            .tag_union => |row| tags: {
+                const other = right.tag_union.tags;
+                if (row.tags.len != other.len) break :tags false;
+                for (row.tags, other) |tag, other_tag| {
+                    if (tag.name != other_tag.name or tag.checked_name != other_tag.checked_name or
+                        tag.payloads.len != other_tag.payloads.len) break :tags false;
+                }
+                break :tags true;
+            },
+            .redirect, .leaf, .unresolved, .primitive, .func, .named, .erased, .hole => unreachable, // mergeableStructure admits none of these
+        };
+    }
+
     /// The domain of constraints whose settled leaves and names already
     /// belong to the instantiating graph's stores.
     pub const GraphDomain = struct {
@@ -663,6 +781,32 @@ pub const InterfaceConstraints = struct {
         return self.instantiateFrom(graph, GraphDomain{});
     }
 
+    /// Instantiate a request captured with its cells, writing to `variables`
+    /// the node standing for each variable among `cells`, in their order.
+    pub fn instantiateWithVariables(
+        self: InterfaceConstraints,
+        graph: *InstGraph,
+        cells: RequestCells,
+        variables: []NodeId,
+    ) Allocator.Error![]const NodeId {
+        const node_ids = try graph.allocator.alloc(NodeId, self.nodes.len);
+        defer graph.allocator.free(node_ids);
+        try self.instantiateNodes(graph, node_ids, GraphDomain{});
+        var next: usize = 0;
+        for (cells.nodes) |cell| if (cell.variable) {
+            variables[next] = node_ids[@backingInt(cell.captured)];
+            next += 1;
+        };
+        std.debug.assert(next == variables.len);
+        return try self.instantiatedRoots(graph, node_ids);
+    }
+
+    fn instantiatedRoots(self: InterfaceConstraints, graph: *InstGraph, node_ids: []const NodeId) Allocator.Error![]const NodeId {
+        const roots = try graph.arena().alloc(NodeId, self.roots.len);
+        for (self.roots, roots) |root, *out| out.* = node_ids[@backingInt(root)];
+        return roots;
+    }
+
     /// Instantiate constraints whose settled leaves and names belong to
     /// another store domain, reading them in place: `domain.mapScalar` maps
     /// each leaf and name into the graph's stores as instantiation reaches it.
@@ -670,9 +814,7 @@ pub const InterfaceConstraints = struct {
         const node_ids = try graph.allocator.alloc(NodeId, self.nodes.len);
         defer graph.allocator.free(node_ids);
         try self.instantiateNodes(graph, node_ids, domain);
-        const roots = try graph.arena().alloc(NodeId, self.roots.len);
-        for (self.roots, roots) |root, *out| out.* = node_ids[@backingInt(root)];
-        return roots;
+        return try self.instantiatedRoots(graph, node_ids);
     }
 
     /// Instantiate every captured node, writing the graph node standing for
@@ -957,6 +1099,9 @@ pub const InterfaceConstraints = struct {
         hole_positions: ?*const collections.DenseMapUnmanaged(NodeId, u32) = null,
         hole_classes: []MaybeNodeId = &.{},
         finished_witnesses: FinishedWitnesses,
+        /// Receives the graph cells the capture stands for, when the
+        /// requester needs them. Such a capture has no holes.
+        cells: ?*RequestCells.Builder = null,
 
         const hole_scan_limit = 16;
 
@@ -998,7 +1143,14 @@ pub const InterfaceConstraints = struct {
                     if (top.captured == null) {
                         // The content's references are captured; map it, then
                         // capture its request source interface.
-                        var lookup = CaptureLookup{ .capture = self, .allocator = self.allocator };
+                        var lookup = CaptureLookup{
+                            .capture = self,
+                            .allocator = self.allocator,
+                            .merge_anchor = switch (self.finished_witnesses) {
+                                .omit => &top.merge_anchor,
+                                .record => null,
+                            },
+                        };
                         top.captured = .{ .content = try mapValue(&lookup, InstNode, (try self.graph.content(top.root))) };
                         if (self.graph.requestSourceInterface(top.raw)) |source| {
                             try top.items.append(allocator, .{ .source = source });
@@ -1031,6 +1183,7 @@ pub const InterfaceConstraints = struct {
                     .finish_kind => |finish| {
                         const source = self.graph.field_kinds.items[@backingInt(finish.root)];
                         var lookup = CaptureLookup{ .capture = self, .allocator = self.allocator };
+                        if (self.cells) |cells| if (source.resolved == null) try cells.kinds.append(self.allocator, finish.root);
                         self.kinds.items[@backingInt(finish.id)] = try mapValue(&lookup, Kind, .{ .resolved = source.resolved, .cells = self.graph.fieldKindClassCells(finish.root) });
                     },
                     .source => |source| if (try self.beginNode(source)) |open| try self.pushCaptureFrame(frames, open),
@@ -1059,6 +1212,8 @@ pub const InterfaceConstraints = struct {
             next: usize = 0,
             /// The node's capture, once its content is mapped.
             captured: ?OpenNode = null,
+            /// In a request capture, the nodes its content references.
+            merge_anchor: MergeAnchor = .{},
         };
 
         /// Give `raw`'s class an id, or find its existing one; the frame that
@@ -1159,16 +1314,178 @@ pub const InterfaceConstraints = struct {
                 if (!group.found_existing) group.value_ptr.* = next_group;
                 captured.related_group = .of(group.value_ptr.*);
             }
+            if (self.cells) |cells| {
+                const variable = captured.content == .unresolved;
+                if (variable or captured.source != .none or captured.constructor_evidence or captured.private_backing or captured.related_group != .none) {
+                    try cells.nodes.append(self.allocator, .{ .source = root, .captured = self.node_ids.get(root).?, .variable = variable });
+                }
+            }
             self.open_nodes.items[frame.open_index] = captured;
+            switch (self.finished_witnesses) {
+                // A request's identity is a replay key, so equal requests
+                // must capture identically.
+                .omit => try self.mergeEqualStructure(frame),
+                .record => {},
+            }
+        }
+
+        /// A finished mergeable node: its id, the digest of its content,
+        /// and the entry finished before it in the same bucket.
+        const MergeEntry = struct { digest: u64, id: NodeId, next: u32 };
+
+        const no_merge_entry = std.math.maxInt(u32);
+
+        const min_merge_buckets = 16;
+
+        fn mixMergeDigest(digest: u64, value: u64) u64 {
+            return (digest ^ value) *% 0x9E3779B97F4A7C15;
+        }
+
+        /// The latest of the node ids a content references, and a digest of
+        /// them all in order.
+        const MergeAnchor = struct {
+            latest: ?NodeId = null,
+            digest: u64 = 0,
+
+            fn add(self: *MergeAnchor, id: NodeId) void {
+                const latest = self.latest orelse id;
+                self.latest = if (@backingInt(id) > @backingInt(latest)) id else latest;
+                self.digest = mixMergeDigest(self.digest, @backingInt(id));
+            }
+        };
+
+        /// Extend the digest of a mergeable node's references with the rest
+        /// of its content, so that distinct types over the same nodes, which
+        /// a request can hold any number of, land in different buckets.
+        fn mergeDigest(node_content: InstNode, references: u64) u64 {
+            var digest = mixMergeDigest(references, @backingInt(std.meta.activeTag(node_content)));
+            switch (node_content) {
+                .list, .box, .empty_record, .empty_tag_union, .zst => {},
+                .tuple => |items| digest = mixMergeDigest(digest, items.len),
+                .record => |record| for (record.fields) |field| {
+                    digest = mixMergeDigest(digest, @backingInt(field.name));
+                    switch (field.kind) {
+                        .undetermined => |kind| digest = mixMergeDigest(digest, @backingInt(kind)),
+                        .sealed, .required, .optional, .defaulted => {},
+                    }
+                },
+                .tag_union => |row| for (row.tags) |tag| {
+                    digest = mixMergeDigest(digest, @backingInt(tag.name));
+                },
+                .redirect, .leaf, .unresolved, .primitive, .func, .named, .erased, .hole => unreachable, // mergeableStructure admits none of these
+            }
+            return digest;
+        }
+
+        /// The bucket of `digest` among `buckets`, a power of two. The top
+        /// bits of a multiplied digest depend on every value mixed into it.
+        fn mergeBucket(buckets: []u32, digest: u64) *u32 {
+            return &buckets[@intCast(digest >> @intCast(64 - @as(u7, std.math.log2_int(usize, buckets.len))))];
+        }
+
+        /// Double the buckets once the entries fill them, so a chain stays
+        /// short however many nodes the request holds.
+        fn growMergeBuckets(self: *Capture) Allocator.Error!void {
+            const heads = &self.scratch.merge_heads;
+            const entries = self.scratch.merge_entries.items;
+            if (entries.len < heads.items.len) return;
+            try heads.resize(self.graph.allocator, @max(min_merge_buckets, heads.items.len * 2));
+            @memset(heads.items, no_merge_entry);
+            for (entries, 0..) |*entry, index| {
+                const head = mergeBucket(heads.items, entry.digest);
+                entry.next = head.*;
+                head.* = @intCast(index);
+            }
+        }
+
+        /// Give a just-finished request node the id of an earlier finished
+        /// node with equal structure over the same ids. Classes a relation
+        /// built separately (each recursive call's own copy of a payload
+        /// type, say) then capture as one class, whether or not the graph
+        /// joined them. A row's tail and a nominal's backing keep their own
+        /// ids: relating an equal value to a nominal lifts the value's class,
+        /// which must not carry the owned cell along.
+        ///
+        /// An earlier node finished before this one began, so a node equal
+        /// to it references only ids assigned before its own: every node its
+        /// capture created was itself given an earlier id, and dropping its
+        /// placeholder keeps the ids in the order a capture of the joined
+        /// graph assigns them.
+        fn mergeEqualStructure(self: *Capture, frame: *const CaptureFrame) Allocator.Error!void {
+            const open = self.open_nodes.items[frame.open_index];
+            if (!mergeableStructure(open) or self.graph.owned_component_roots.items[@backingInt(frame.root)]) return;
+            const id = self.node_ids.get(frame.root).?;
+            const allocator = self.graph.allocator;
+            const latest = frame.merge_anchor.latest;
+            const digest = mergeDigest(open.content, frame.merge_anchor.digest);
+            try self.growMergeBuckets();
+            const head = mergeBucket(self.scratch.merge_heads.items, digest);
+            const entries = &self.scratch.merge_entries;
+            // Only a node whose references were all assigned before its own
+            // id can equal an earlier one.
+            if (latest == null or @backingInt(latest.?) < @backingInt(id)) {
+                const refs = &self.scratch.merge_refs;
+                defer refs.clearRetainingCapacity();
+                var entry = head.*;
+                while (entry != no_merge_entry) : (entry = entries.items[entry].next) {
+                    self.graph.countDiagnostic("request_capture_merge_candidates");
+                    if (entries.items[entry].digest != digest) continue;
+                    const earlier = entries.items[entry].id;
+                    // A node its own capture finished is not earlier.
+                    if (@backingInt(earlier) > @backingInt(id)) continue;
+                    const other = self.open_nodes.items[self.nodes.items[@backingInt(earlier)].open].content;
+                    if (!shallowEqual(open.content, other)) continue;
+                    if (refs.items.len == 0) try collectCaptureRefs(allocator, InstNode, open.content, refs);
+                    const own_refs = refs.items.len;
+                    defer refs.items.len = own_refs;
+                    try collectCaptureRefs(allocator, InstNode, other, refs);
+                    if (!sameReferences(refs.items[0..own_refs], refs.items[own_refs..])) continue;
+                    // Nothing after this node's placeholder survived its
+                    // capture.
+                    std.debug.assert(self.nodes.items.len == @backingInt(id) + 1);
+                    std.debug.assert(self.open_nodes.items.len == frame.open_index + 1);
+                    self.nodes.items.len -= 1;
+                    self.open_nodes.items.len -= 1;
+                    try self.node_ids.put(frame.root, earlier);
+                    self.graph.countDiagnostic("request_capture_nodes_merged");
+                    return;
+                }
+            }
+            try entries.append(allocator, .{ .digest = digest, .id = id, .next = head.* });
+            head.* = @intCast(entries.items.len - 1);
+        }
+
+        /// Whether two lists of a node's references name the same nodes and
+        /// field kinds in order.
+        fn sameReferences(left: []const CaptureItem, right: []const CaptureItem) bool {
+            if (left.len != right.len) return false;
+            for (left, right) |left_item, right_item| switch (left_item) {
+                .node => |left_node| switch (right_item) {
+                    .node => |right_node| if (left_node != right_node) return false,
+                    .kind => return false,
+                    .finish_kind, .source => unreachable, // collectCaptureRefs lists only nodes and kinds
+                },
+                .kind => |left_kind| switch (right_item) {
+                    .kind => |right_kind| if (left_kind != right_kind) return false,
+                    .node => return false,
+                    .finish_kind, .source => unreachable, // collectCaptureRefs lists only nodes and kinds
+                },
+                .finish_kind, .source => unreachable, // collectCaptureRefs lists only nodes and kinds
+            };
+            return true;
         }
 
         /// Maps a captured value's references to the ids already assigned.
         const CaptureLookup = struct {
             capture: *Capture,
             allocator: Allocator,
+            /// Receives each mapped node reference.
+            merge_anchor: ?*MergeAnchor = null,
 
             fn node(self: *CaptureLookup, raw: NodeId) Allocator.Error!NodeId {
-                return self.capture.node_ids.get(self.capture.graph.find(raw)).?;
+                const id = self.capture.node_ids.get(self.capture.graph.find(raw)).?;
+                if (self.merge_anchor) |anchor| anchor.add(id);
+                return id;
             }
             fn kind(self: *CaptureLookup, raw: FieldKindId) Allocator.Error!FieldKindId {
                 return self.capture.kind_ids.get(self.capture.graph.findFieldKind(raw)).?;
@@ -1632,6 +1949,10 @@ pub const GraphDiagnostics = struct {
     /// This must remain zero: rekeying cannot make lookup cost depend on the
     /// graph's history of root migrations.
     nominal_backing_tombstone_deletions: u64 = 0,
+    /// Request-captured open nodes given an earlier equal node's id.
+    request_capture_nodes_merged: u64 = 0,
+    /// Earlier nodes a finished request node was checked against.
+    request_capture_merge_candidates: u64 = 0,
     /// Union-find resolutions across all graph operations: the broadest
     /// deterministic proxy for total solver work.
     union_find_resolutions: u64 = 0,
@@ -2097,6 +2418,10 @@ pub const InstGraph = struct {
     /// Producer-marked representation witnesses must retain request-local
     /// identity even when the backing's runtime structure is fully settled.
     private_backing_roots: std.ArrayList(bool),
+    /// Classes that are a row's tail or a nominal's backing: cells their
+    /// owner holds apart from every equal value, because lifting a value into
+    /// a nominal rewrites its whole class (design.md "Monotype Instantiation").
+    owned_component_roots: std.ArrayList(bool),
     /// Exact producer-authored membership on union-find classes. Only the
     /// representative's bits are authoritative; union joins them with OR.
     /// Shared allocation-free scratch and cache for exact structural
@@ -2215,6 +2540,7 @@ pub const InstGraph = struct {
             .request_source_interfaces = .empty,
             .constructor_evidence_requests = .empty,
             .private_backing_roots = .empty,
+            .owned_component_roots = .empty,
             .containment_pending = .empty,
             .containment_visit_epochs = .{},
             .containment_cache = collections.DenseMap(NodeId, ContainmentQueryCache).init(allocator),
@@ -2282,6 +2608,7 @@ pub const InstGraph = struct {
         self.request_source_interfaces.clearRetainingCapacity();
         self.constructor_evidence_requests.clearRetainingCapacity();
         self.private_backing_roots.clearRetainingCapacity();
+        self.owned_component_roots.clearRetainingCapacity();
         self.containment_pending.clearRetainingCapacity();
         self.containment_visit_epochs.clearRetainingCapacity();
         var containment_entries = self.containment_cache.valueIterator();
@@ -2338,6 +2665,7 @@ pub const InstGraph = struct {
         self.request_source_interfaces.deinit(allocator);
         self.constructor_evidence_requests.deinit(allocator);
         self.private_backing_roots.deinit(allocator);
+        self.owned_component_roots.deinit(allocator);
         self.containment_pending.deinit(allocator);
         self.containment_visit_epochs.deinit(allocator);
         self.current_durable.deinit();
@@ -3021,7 +3349,7 @@ pub const InstGraph = struct {
     /// leaf's structure after relations freeze adds nodes that denote parts
     /// of an already-imported finished type; that relates nothing.
     /// The per-node columns that grow with `nodes`, one entry per node.
-    const node_columns = .{ "parents", "versions", "analysis_changes", "class_member_next", "class_member_head", "class_member_tail", "containment_visit_epochs", "request_source_interfaces", "constructor_evidence_requests", "private_backing_roots", "class_finished_monos" };
+    const node_columns = .{ "parents", "versions", "analysis_changes", "class_member_next", "class_member_head", "class_member_tail", "containment_visit_epochs", "request_source_interfaces", "constructor_evidence_requests", "private_backing_roots", "owned_component_roots", "class_finished_monos" };
 
     /// Room for one more node in `nodes` and every per-node column. Each
     /// column's capacity is kept at least `nodes`'s, so a node fitting in
@@ -3053,8 +3381,9 @@ pub const InstGraph = struct {
         self.request_source_interfaces.appendAssumeCapacity(.none);
         self.constructor_evidence_requests.appendAssumeCapacity(false);
         self.private_backing_roots.appendAssumeCapacity(false);
+        self.owned_component_roots.appendAssumeCapacity(false);
         self.class_finished_monos.appendAssumeCapacity(.none);
-        self.markPrivateBacking(node_content);
+        self.markOwnedComponents(node_content);
         self.countDiagnostic("nodes_created");
         return id;
     }
@@ -3362,7 +3691,7 @@ pub const InstGraph = struct {
         std.debug.assert(self.nodes.items[@backingInt(root)] == .leaf);
         if (contentHasGeneratedPrivateBacking(expanded)) self.generated_private_nodes += 1;
         self.nodes.items[@backingInt(root)] = expanded;
-        self.markPrivateBacking(expanded);
+        self.markOwnedComponents(expanded);
         self.versions.items[@backingInt(root)] +%= 1;
         self.analysis_changes.mark(root);
         self.structure_epoch +%= 1;
@@ -5920,6 +6249,97 @@ pub const InstGraph = struct {
         Common.invariant("instantiation " ++ noun ++ " requested an absent field");
     }
 
+    /// How a codec representation's shape is inspected: `open` requires an
+    /// explicit empty row terminator because later relations may still extend
+    /// an unresolved row, while `at_freeze` reads the shape as relation freeze
+    /// closes it.
+    pub const CodecShapeMode = enum { open, at_freeze };
+
+    /// The tags of a `ParseTagUnionSpec` shape whose generated representation
+    /// is decided from the shape alone (design.md "Codec Representations"):
+    /// present when the shape is a tag union whose row closes under `mode`, or
+    /// the empty tag union (or, at `at_freeze`, an unresolved variable whose
+    /// freeze default is the empty tag union). Null otherwise.
+    pub fn codecShapeTagRow(self: *InstGraph, shape: NodeId, mode: CodecShapeMode) Allocator.Error!?[]const InstTag {
+        var node = shape;
+        while (true) {
+            switch (try self.content(node)) {
+                .redirect, .leaf => unreachable, // content reads a class root and expands its leaf
+                .named => |named| {
+                    node = (named.backing.get() orelse return null).node;
+                },
+                .tag_union => {
+                    const row = try self.flattenTagRow(node);
+                    return switch (try self.content(row.ext)) {
+                        .empty_tag_union => row.tags,
+                        .unresolved => |variable| switch (mode) {
+                            .open => null,
+                            .at_freeze => if (variable.numeric_default_phase == null and
+                                if (variable.row_default) |row_default| row_default == .empty_tag_union else variable.origin == .checked_variable)
+                                row.tags
+                            else
+                                null,
+                        },
+                        .redirect, .leaf => unreachable, // content reads a class root and expands its leaf
+                        .primitive, .list, .box, .tuple, .func, .tag_union, .record, .empty_record, .erased, .zst, .hole, .named => null,
+                    };
+                },
+                .empty_tag_union => return &.{},
+                .unresolved => |variable| return switch (mode) {
+                    .open => null,
+                    .at_freeze => if (variable.numeric_default_phase == null and
+                        if (variable.row_default) |row_default| row_default == .empty_tag_union else variable.origin == .checked_variable)
+                        &.{}
+                    else
+                        null,
+                },
+                .primitive, .list, .box, .tuple, .func, .record, .empty_record, .erased, .zst, .hole => return null,
+            }
+        }
+    }
+
+    /// The fields of the record a codec representation's shape argument
+    /// denotes, read through named backings (design.md "Codec
+    /// Representations"): present when the shape is a record whose row closes
+    /// under `mode`, or the empty record (or, at `at_freeze`, an unresolved
+    /// variable whose row default is the empty record). Null otherwise.
+    pub fn codecShapeRecordFields(self: *InstGraph, shape: NodeId, mode: CodecShapeMode) Allocator.Error!?[]const InstField {
+        var node = shape;
+        while (true) {
+            switch (try self.content(node)) {
+                .redirect, .leaf => unreachable, // content reads a class root and expands its leaf
+                .named => |named| {
+                    node = (named.backing.get() orelse return null).node;
+                },
+                .record => {
+                    const row = try self.flattenRecordRow(node);
+                    return switch (try self.content(row.ext)) {
+                        .empty_record => row.fields,
+                        .unresolved => |variable| switch (mode) {
+                            .open => null,
+                            .at_freeze => if (variable.numeric_default_phase == null and
+                                if (variable.row_default) |row_default| row_default == .empty_record else variable.origin == .checked_variable)
+                                row.fields
+                            else
+                                null,
+                        },
+                        .redirect, .leaf => unreachable, // content reads a class root and expands its leaf
+                        .primitive, .list, .box, .tuple, .func, .tag_union, .record, .empty_tag_union, .erased, .zst, .hole, .named => null,
+                    };
+                },
+                .empty_record, .zst => return &.{},
+                .unresolved => |variable| return switch (mode) {
+                    .open => null,
+                    .at_freeze => if (variable.numeric_default_phase == null and variable.row_default == .empty_record)
+                        &.{}
+                    else
+                        null,
+                },
+                .primitive, .list, .box, .tuple, .func, .tag_union, .empty_tag_union, .erased, .hole => return null,
+            }
+        }
+    }
+
     /// Read every field cell from a record-shaped live node without creating
     /// a temporary Monotype view.
     pub fn recordNodes(self: *InstGraph, raw_record: NodeId) Allocator.Error!RecordNodes {
@@ -6017,6 +6437,7 @@ pub const InstGraph = struct {
         const winner_content = self.nodes.items[@backingInt(winner)];
         const loser_content = self.nodes.items[@backingInt(loser)];
         self.private_backing_roots.items[@backingInt(winner)] = self.private_backing_roots.items[@backingInt(winner)] or self.private_backing_roots.items[@backingInt(loser)];
+        self.owned_component_roots.items[@backingInt(winner)] = self.owned_component_roots.items[@backingInt(winner)] or self.owned_component_roots.items[@backingInt(loser)];
         self.constructor_evidence_requests.items[@backingInt(winner)] =
             self.constructor_evidence_requests.items[@backingInt(winner)] or
             self.constructor_evidence_requests.items[@backingInt(loser)];
@@ -6085,22 +6506,32 @@ pub const InstGraph = struct {
         };
     }
 
+    /// Record which classes `node_content` owns as its row tail or nominal
+    /// backing, and which backing carries generated-private representation.
+    fn markOwnedComponents(self: *InstGraph, node_content: InstNode) void {
+        const owned = switch (node_content) {
+            .record => |record| record.ext,
+            .tag_union => |row| row.ext,
+            .named => |named| (named.backing.get() orelse return).node,
+            .redirect, .leaf, .unresolved, .primitive, .list, .box, .tuple, .func, .empty_tag_union, .empty_record, .erased, .zst, .hole => return,
+        };
+        const root = @backingInt(self.find(owned));
+        self.owned_component_roots.items[root] = true;
+        if (node_content == .named and node_content.named.backing.get().?.authority == .generated_private) {
+            self.private_backing_roots.items[root] = true;
+        }
+    }
+
     /// Replace a root's content with an observationally equivalent compressed
     /// form without invalidating snapshots or resolvedness stamps: the class
     /// still denotes the same type and reaches the same resolved state.
     /// Returns whether the stored graph content changed.
-    fn markPrivateBacking(self: *InstGraph, node_content: InstNode) void {
-        if (node_content == .named) if (node_content.named.backing.get()) |backing| {
-            if (backing.authority == .generated_private) self.private_backing_roots.items[@backingInt(self.find(backing.node))] = true;
-        };
-    }
-
     fn replaceContentWithoutSnapshotInvalidation(self: *InstGraph, raw_root: NodeId, new_content: InstNode) Allocator.Error!bool {
         const root = self.find(raw_root);
         if (instNodeEql(self.nodes.items[@backingInt(root)], new_content)) return false;
         if (contentHasGeneratedPrivateBacking(new_content)) self.generated_private_nodes += 1;
         self.nodes.items[@backingInt(root)] = new_content;
-        self.markPrivateBacking(new_content);
+        self.markOwnedComponents(new_content);
         self.versions.items[@backingInt(root)] +%= 1;
         self.analysis_changes.mark(root);
         self.structure_epoch +%= 1;
@@ -7515,6 +7946,8 @@ pub const InstGraph = struct {
         defer only_left.deinit(row_allocator);
         var only_right = std.ArrayList(InstField).empty;
         defer only_right.deinit(row_allocator);
+        // Whether every shared field keeps the type the left row gives it.
+        var left_type_kept = true;
 
         // Both rows indexed by label id so each side pairs with the other in
         // one pass; the first row position wins for a repeated label.
@@ -7533,6 +7966,7 @@ pub const InstGraph = struct {
             const left_slot = @backingInt(left_field.name);
             if (self.row_label_right.get(left_slot)) |right_index| {
                 const right_field = flat_right.fields[right_index];
+                const left_kind = self.resolvedFieldKind(left_field.kind);
                 const merged_kind = try self.unifyFieldKinds(left_field, right_field, pending);
                 try pushPair(pending, self.allocator, left_field.value_ty.get() orelse left_field.ty, right_field.value_ty.get() orelse right_field.ty, row_width);
                 try pushPair(pending, self.allocator, left_field.ty, right_field.ty, row_width);
@@ -7540,13 +7974,17 @@ pub const InstGraph = struct {
                     resolved.defaultIdentity()
                 else
                     left_field.default.get() orelse right_field.default.get();
-                try merged.append(row_allocator, .{
+                const merged_field: InstField = .{
                     .name = left_field.name,
                     .ty = left_field.ty,
                     .value_ty = .of(left_field.value_ty.get() orelse right_field.value_ty.get()),
                     .kind = merged_kind,
                     .default = .of(resolved_default),
-                });
+                };
+                left_type_kept = left_type_kept and merged_field.value_ty == left_field.value_ty and
+                    std.meta.eql(merged_field.default, left_field.default) and
+                    std.meta.eql(self.resolvedFieldKind(merged_kind), left_kind);
+                try merged.append(row_allocator, merged_field);
                 shared = true;
             }
             if (!shared) {
@@ -7580,10 +8018,18 @@ pub const InstGraph = struct {
             pending,
         );
 
-        try self.setContent(left, .{ .record = .{
+        const joined: InstNode = .{ .record = .{
             .fields = try self.arena().dupe(InstField, merged.items),
             .ext = merged_ext,
-        } });
+        } };
+        if (left_type_kept and only_right.items.len == 0) {
+            // The row names the same fields at the same types, at most
+            // through another cell of a field's kind, so every snapshot
+            // reaching it stays current.
+            _ = try self.replaceContentWithoutSnapshotInvalidation(left, joined);
+        } else {
+            try self.setContent(left, joined);
+        }
         try self.union_(left, right);
     }
 
@@ -13125,6 +13571,207 @@ test "interface request identity ignores the tag sorting memo" {
     try std.testing.expect(try ids[0].eql(ids[1], &types, &ns));
 }
 
+test "interface request identity gives structurally equal open classes one id" {
+    const allocator = std.testing.allocator;
+    var types = Type.Store.init(allocator);
+    defer types.deinit();
+    var ns = names.NameStore.init(allocator);
+    defer ns.deinit();
+    const graph = try InstGraph.create(allocator, &types, &ns);
+    defer graph.destroy();
+    const field = try ns.internRecordFieldLabel("inst");
+    const Build = struct {
+        fn record(g: *InstGraph, name: names.RecordFieldNameId, value: NodeId) Allocator.Error!NodeId {
+            return try g.newNode(.{ .record = .{
+                .fields = try g.arena().dupe(InstField, &.{.{ .name = name, .ty = value, .default = .none }}),
+                .ext = try g.newNode(.empty_record),
+            } });
+        }
+        fn func(g: *InstGraph, arg: NodeId, ret: NodeId) Allocator.Error!NodeId {
+            return try g.newNode(.{ .func = .{ .args = try g.arena().dupe(NodeId, &.{arg}), .ret = ret } });
+        }
+    };
+    const variable = try graph.newNode(.{ .unresolved = InstVariable.checkedVariable(null, null) });
+
+    // One record class as both argument and result.
+    const shared_record = try Build.record(graph, field, variable);
+    const shared = try InterfaceConstraints.captureRequest(graph, graph.arena(), &.{try Build.func(graph, shared_record, shared_record)});
+    // Two equal record classes over the same variable.
+    const separate = try InterfaceConstraints.captureRequest(graph, graph.arena(), &.{try Build.func(
+        graph,
+        try Build.record(graph, field, variable),
+        try Build.record(graph, field, variable),
+    )});
+    try std.testing.expect(try (try shared.identity(graph)).eql(try separate.identity(graph), &types, &ns));
+    const replayed = (try graph.functionNodes((try separate.instantiate(graph))[0]));
+    try std.testing.expect(graph.sameClass(replayed.args[0], replayed.ret));
+
+    // Records over different variables stay distinct classes.
+    const other = try graph.newNode(.{ .unresolved = InstVariable.checkedVariable(null, null) });
+    const distinct = try InterfaceConstraints.captureRequest(graph, graph.arena(), &.{try Build.func(
+        graph,
+        try Build.record(graph, field, variable),
+        try Build.record(graph, field, other),
+    )});
+    try std.testing.expect(!try (try shared.identity(graph)).eql(try distinct.identity(graph), &types, &ns));
+}
+
+test "interface request finds equal structure without comparing every type over one variable" {
+    const allocator = std.testing.allocator;
+    var types = Type.Store.init(allocator);
+    defer types.deinit();
+    var ns = names.NameStore.init(allocator);
+    defer ns.deinit();
+    const graph = try InstGraph.create(allocator, &types, &ns);
+    defer graph.destroy();
+    var diagnostics: GraphDiagnostics = .{};
+    graph.setDiagnostics(&diagnostics);
+    const variable = try graph.newNode(.{ .unresolved = InstVariable.checkedVariable(null, null) });
+    // Two copies of each of many records that differ only in a field name.
+    const distinct = 256;
+    var records: [distinct * 2]NodeId = undefined;
+    for (&records, 0..) |*record, index| {
+        var name: [16]u8 = undefined;
+        const field = try ns.internRecordFieldLabel(try std.fmt.bufPrint(&name, "f{d}", .{index % distinct}));
+        record.* = try graph.newNode(.{ .record = .{
+            .fields = try graph.arena().dupe(InstField, &.{.{ .name = field, .ty = variable, .default = .none }}),
+            .ext = try graph.newNode(.empty_record),
+        } });
+    }
+    const tuple = try graph.newNode(.{ .tuple = try graph.arena().dupe(NodeId, &records) });
+    _ = try InterfaceConstraints.captureRequest(graph, graph.arena(), &.{tuple});
+    try std.testing.expectEqual(@as(u64, distinct), diagnostics.request_capture_nodes_merged);
+    try std.testing.expect(diagnostics.request_capture_merge_candidates < distinct * 8);
+}
+
+test "joining equal records through different field-kind cells keeps active snapshots" {
+    const allocator = std.testing.allocator;
+    var types = Type.Store.init(allocator);
+    defer types.deinit();
+    var ns = names.NameStore.init(allocator);
+    defer ns.deinit();
+    const graph = try InstGraph.create(allocator, &types, &ns);
+    defer graph.destroy();
+    var diagnostics: GraphDiagnostics = .{};
+    graph.setDiagnostics(&diagnostics);
+    const field = try ns.internRecordFieldLabel("inst");
+    var commits = std.ArrayList(NodePair).empty;
+    defer commits.deinit(allocator);
+    var records: [4]NodeId = undefined;
+    for (&records) |*record| {
+        const value = try graph.newNode(.{ .primitive = .u64 });
+        const kind = try graph.newUndeterminedFieldKind();
+        try graph.constrainUndeterminedFieldKind(kind, .required, &commits);
+        record.* = try graph.newNode(.{ .record = .{
+            .fields = try graph.arena().dupe(InstField, &.{.{
+                .name = field,
+                .ty = value,
+                .value_ty = .of(value),
+                .kind = .{ .undetermined = kind },
+                .default = .none,
+            }}),
+            .ext = try graph.newNode(.empty_record),
+        } });
+    }
+    const view = try graph.activeTypeViewForNode(records[0]);
+    try graph.unify(records[0], records[1]);
+    try graph.unify(records[2], records[0]);
+    try graph.unify(records[3], records[0]);
+    try std.testing.expectEqual(@as(u64, 0), diagnostics.active_snapshot_invalidations);
+    try std.testing.expectEqual(view, try graph.activeTypeViewForNode(records[3]));
+}
+
+test "interface request keeps a nominal's backing apart from an equal public value" {
+    const allocator = std.testing.allocator;
+    var types = Type.Store.init(allocator);
+    defer types.deinit();
+    var ns = names.NameStore.init(allocator);
+    defer ns.deinit();
+    const module_identity = try ns.internModuleIdentity(&(@as([32]u8, @splat(0x17))));
+    const type_name = try ns.internTypeName("Wrapper");
+    const field = try ns.internRecordFieldLabel("inst");
+    const Order = enum { value_first, nominal_first };
+    for ([_]Order{ .value_first, .nominal_first }) |order| {
+        const graph = try InstGraph.create(allocator, &types, &ns);
+        defer graph.destroy();
+        const variable = try graph.newNode(.{ .unresolved = InstVariable.checkedVariable(null, null) });
+        var records: [2]NodeId = undefined;
+        for (&records) |*record| record.* = try graph.newNode(.{ .record = .{
+            .fields = try graph.arena().dupe(InstField, &.{.{ .name = field, .ty = variable, .default = .none }}),
+            .ext = try graph.newNode(.empty_record),
+        } });
+        const named = try graph.newNode(try graph.namedContent(.{
+            .named_type = .{ .module = .{} },
+            .def = .{ .module = module_identity, .type_name = type_name },
+            .kind = .nominal,
+            .builtin_owner = .none,
+            .args = try graph.arena().dupe(NodeId, &.{variable}),
+            .backing = .some(.{ .node = records[1], .use = .inspectable }),
+        }));
+        const roots = switch (order) {
+            .value_first => [_]NodeId{ records[0], named },
+            .nominal_first => [_]NodeId{ named, records[0] },
+        };
+        const request = try InterfaceConstraints.captureRequest(graph, graph.arena(), &roots);
+        const replayed = try request.instantiate(graph);
+        const value, const nominal = switch (order) {
+            .value_first => .{ replayed[0], replayed[1] },
+            .nominal_first => .{ replayed[1], replayed[0] },
+        };
+        // Relating the value to the nominal lifts it into the nominal's
+        // class, which leaves the nominal's own backing as it is.
+        try graph.unify(value, nominal);
+        try std.testing.expect(graph.sameClass(value, nominal));
+        const backing = (try graph.content(nominal)).named.backing.get().?.node;
+        try std.testing.expect(!graph.sameClass(backing, nominal));
+    }
+}
+
+test "interface request keeps a row's tail apart from an equal public value" {
+    const allocator = std.testing.allocator;
+    var types = Type.Store.init(allocator);
+    defer types.deinit();
+    var ns = names.NameStore.init(allocator);
+    defer ns.deinit();
+    const module_identity = try ns.internModuleIdentity(&(@as([32]u8, @splat(0x17))));
+    const type_name = try ns.internTypeName("Wrapper");
+    const field = try ns.internRecordFieldLabel("inst");
+    const head_field = try ns.internRecordFieldLabel("head");
+    for ([_]bool{ true, false }) |value_first| {
+        const graph = try InstGraph.create(allocator, &types, &ns);
+        defer graph.destroy();
+        const variable = try graph.newNode(.{ .unresolved = InstVariable.checkedVariable(null, null) });
+        // A public value, a row's tail, and a nominal's backing, all equal.
+        var records: [3]NodeId = undefined;
+        for (&records) |*record| record.* = try graph.newNode(.{ .record = .{
+            .fields = try graph.arena().dupe(InstField, &.{.{ .name = field, .ty = variable, .default = .none }}),
+            .ext = try graph.newNode(.empty_record),
+        } });
+        const row = try graph.newNode(.{ .record = .{
+            .fields = try graph.arena().dupe(InstField, &.{.{ .name = head_field, .ty = variable, .default = .none }}),
+            .ext = records[1],
+        } });
+        const named = try graph.newNode(try graph.namedContent(.{
+            .named_type = .{ .module = .{} },
+            .def = .{ .module = module_identity, .type_name = type_name },
+            .kind = .nominal,
+            .builtin_owner = .none,
+            .args = try graph.arena().dupe(NodeId, &.{variable}),
+            .backing = .some(.{ .node = records[2], .use = .inspectable }),
+        }));
+        const request = try InterfaceConstraints.captureRequest(graph, graph.arena(), &if (value_first)
+            [_]NodeId{ records[0], row, named }
+        else
+            [_]NodeId{ row, records[0], named });
+        const replayed = try request.instantiate(graph);
+        const value = replayed[if (value_first) 0 else 1];
+        const replayed_row = replayed[if (value_first) 1 else 0];
+        try graph.unify(value, replayed[2]);
+        try std.testing.expect((try graph.content(value)) == .named);
+        try std.testing.expect((try graph.content((try graph.content(replayed_row)).record.ext)) == .record);
+    }
+}
+
 test "nominal joins after lifting another instance backing preserve structure in either order" {
     const Case = struct {
         fn run(a: Allocator) error{ OutOfMemory, TestUnexpectedResult }!void {
@@ -13176,4 +13823,64 @@ test "nominal joins after lifting another instance backing preserve structure in
             else => return err,
         };
     }
+}
+
+test "codecShapeRecordFields and codecShapeTagRow distinguish open rows from freeze defaults" {
+    const allocator = std.testing.allocator;
+    var types = Type.Store.init(allocator);
+    defer types.deinit();
+    var ns = names.NameStore.init(allocator);
+    defer ns.deinit();
+    const graph = try InstGraph.create(allocator, &types, &ns);
+    defer graph.destroy();
+
+    const field_name = try ns.internRecordFieldLabel("a");
+    const tag_name = try ns.internTagLabel("One");
+    const u64_node = try graph.newNode(.{ .primitive = .u64 });
+
+    const unchecked_var = try graph.newNode(.{ .unresolved = InstVariable.checkedVariable(null, null) });
+    const empty_record_var = try graph.newNode(.{ .unresolved = InstVariable.checkedVariable(null, .empty_record) });
+    const empty_tag_var = try graph.newNode(.{ .unresolved = InstVariable.checkedVariable(null, .empty_tag_union) });
+
+    // An unconstrained checked variable freezes to `[]`, not `{}`.
+    try std.testing.expectEqual(@as(?[]const InstField, null), try graph.codecShapeRecordFields(unchecked_var, .open));
+    try std.testing.expectEqual(@as(?[]const InstField, null), try graph.codecShapeRecordFields(unchecked_var, .at_freeze));
+    try std.testing.expectEqual(@as(?[]const InstTag, null), try graph.codecShapeTagRow(unchecked_var, .open));
+    try std.testing.expectEqual(@as(usize, 0), (try graph.codecShapeTagRow(unchecked_var, .at_freeze)).?.len);
+
+    // Row-defaulted variables stay open while relations run and close at freeze
+    // only for their own kind (`empty_record` vs `empty_tag_union`).
+    try std.testing.expectEqual(@as(?[]const InstField, null), try graph.codecShapeRecordFields(empty_record_var, .open));
+    try std.testing.expectEqual(@as(usize, 0), (try graph.codecShapeRecordFields(empty_record_var, .at_freeze)).?.len);
+    try std.testing.expectEqual(@as(?[]const InstTag, null), try graph.codecShapeTagRow(empty_record_var, .at_freeze));
+    try std.testing.expectEqual(@as(?[]const InstTag, null), try graph.codecShapeTagRow(empty_tag_var, .open));
+    try std.testing.expectEqual(@as(usize, 0), (try graph.codecShapeTagRow(empty_tag_var, .at_freeze)).?.len);
+    try std.testing.expectEqual(@as(?[]const InstField, null), try graph.codecShapeRecordFields(empty_tag_var, .at_freeze));
+
+    // Open record/tag rows with a matching empty-row extension stay open under
+    // `.open` and expose their fields/tags under `.at_freeze`; a mismatched
+    // extension stays null.
+    const open_record = try graph.newNode(.{ .record = .{
+        .fields = try graph.arena().dupe(InstField, &.{.{ .name = field_name, .ty = u64_node, .default = .none }}),
+        .ext = empty_record_var,
+    } });
+    try std.testing.expectEqual(@as(?[]const InstField, null), try graph.codecShapeRecordFields(open_record, .open));
+    try std.testing.expectEqual(@as(usize, 1), (try graph.codecShapeRecordFields(open_record, .at_freeze)).?.len);
+    const mismatched_record = try graph.newNode(.{ .record = .{
+        .fields = try graph.arena().dupe(InstField, &.{.{ .name = field_name, .ty = u64_node, .default = .none }}),
+        .ext = empty_tag_var,
+    } });
+    try std.testing.expectEqual(@as(?[]const InstField, null), try graph.codecShapeRecordFields(mismatched_record, .at_freeze));
+
+    const open_tags = try graph.newNode(.{ .tag_union = .{
+        .tags = try graph.arena().dupe(InstTag, &.{.{ .name = tag_name, .checked_name = tag_name, .payloads = &.{} }}),
+        .ext = empty_tag_var,
+    } });
+    try std.testing.expectEqual(@as(?[]const InstTag, null), try graph.codecShapeTagRow(open_tags, .open));
+    try std.testing.expectEqual(@as(usize, 1), (try graph.codecShapeTagRow(open_tags, .at_freeze)).?.len);
+    const mismatched_tags = try graph.newNode(.{ .tag_union = .{
+        .tags = try graph.arena().dupe(InstTag, &.{.{ .name = tag_name, .checked_name = tag_name, .payloads = &.{} }}),
+        .ext = empty_record_var,
+    } });
+    try std.testing.expectEqual(@as(?[]const InstTag, null), try graph.codecShapeTagRow(mismatched_tags, .at_freeze));
 }

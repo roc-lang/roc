@@ -104,3 +104,103 @@ test "top-level destructure that binds nothing accepts a value it matches" {
         \\main! = |_args| Ok({})
     );
 }
+
+test "destructure in a two-binder destructure's right-hand side reports its missing case once" {
+    // Each of the outer binders' extraction roots evaluates the block that
+    // holds the inner destructure, so it needs no validation root.
+    try harness.expectLowersToLirWithOptions(
+        \\main! = |_args| {
+        \\    (a, b) = {
+        \\        D() = B
+        \\        (1.I64, 2.I64)
+        \\    }
+        \\    echo!(a.to_str())
+        \\    echo!(b.to_str())
+        \\    Ok({})
+        \\}
+    , .{ .allow_user_errors = true, .expected_report_title = "Non Exhaustive Destructure", .expected_report_count = 1 });
+}
+
+test "destructure in the right-hand side of a destructure that binds nothing reports its missing case once" {
+    // The outer destructure's validation root evaluates the inner one.
+    try harness.expectLowersToLirWithOptions(
+        \\main! = |_args| {
+        \\    Ok(_) = {
+        \\        D() = B
+        \\        (0xFF.U32).to_u8_try()
+        \\    }
+        \\    Ok({})
+        \\}
+    , .{ .allow_user_errors = true, .expected_report_title = "Non Exhaustive Destructure", .expected_report_count = 1 });
+}
+
+test "destructure in two nested two-binder destructures reports its missing case once" {
+    try harness.expectLowersToLirWithOptions(
+        \\main! = |_args| {
+        \\    (a, b) = {
+        \\        (c, d) = {
+        \\            D() = B
+        \\            (1.I64, 2.I64)
+        \\        }
+        \\        (d, c)
+        \\    }
+        \\    echo!(a.to_str())
+        \\    echo!(b.to_str())
+        \\    Ok({})
+        \\}
+    , .{ .allow_user_errors = true, .expected_report_title = "Non Exhaustive Destructure", .expected_report_count = 1 });
+}
+
+test "destructure in extraction roots inside another root reports its missing case once" {
+    // `[a, b]` is a root of its own, because the record beside it holds a
+    // function, and it reads `a` and `b` from their extraction roots. The
+    // root of `x` evaluates the same destructures.
+    try harness.expectLowersToLirWithOptions(
+        \\keep = |y| y
+        \\
+        \\main! = |_args| {
+        \\    x = {
+        \\        (a, b) = {
+        \\            D() = B
+        \\            (1.I64, 2.I64)
+        \\        }
+        \\        rec = { f: keep, v: [a, b] }
+        \\        List.len(rec.v)
+        \\    }
+        \\    echo!(x.to_str())
+        \\    Ok({})
+        \\}
+    , .{ .allow_user_errors = true, .expected_report_title = "Non Exhaustive Destructure", .expected_report_count = 1 });
+}
+
+test "destructure in a branch a two-binder destructure's right-hand side never takes is accepted" {
+    try harness.expectLowersToLir(
+        \\main! = |_args| {
+        \\    (a, b) = if 1.I64 > 2 {
+        \\        D() = B
+        \\        (1.I64, 2.I64)
+        \\    } else (3, 4)
+        \\    echo!(a.to_str())
+        \\    echo!(b.to_str())
+        \\    Ok({})
+        \\}
+    );
+}
+
+test "destructure in a lambda a root holds but never calls reports its missing case" {
+    // The lambda's result is a function, so its body is no root, and no root
+    // that holds the lambda evaluates the destructure.
+    try harness.expectLowersToLirWithOptions(
+        \\main! = |_args| {
+        \\    x = {
+        \\        _ = |_| {
+        \\            D() = B
+        \\            |y| y
+        \\        }
+        \\        5.I64
+        \\    }
+        \\    echo!(x.to_str())
+        \\    Ok({})
+        \\}
+    , .{ .allow_user_errors = true, .expected_report_title = "Non Exhaustive Destructure", .expected_report_count = 1 });
+}

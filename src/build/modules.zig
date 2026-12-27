@@ -563,6 +563,8 @@ const extra_modules = [_]ExtraModule{
     .{ .name = "embedded_lld", .root = "src/build/embedded_lld.zig" },
     .{ .name = "roc_str_view", .root = "src/default_platform/roc_str_view.zig" },
     .{ .name = "shim_symbols", .root = "src/builtins/shim_symbols.zig" },
+    .{ .name = "proc_record", .root = "src/default_platform/proc_record.zig" },
+    .{ .name = "eh_frame", .root = "src/backend/dev/object/eh_frame.zig" },
     .{ .name = "raw_pages", .root = "src/raw_pages.zig" },
     .{ .name = "memory_fault", .root = "src/base/memory_fault.zig" },
     .{ .name = "stale_borrow_allocator", .root = "src/stale_borrow_allocator.zig" },
@@ -667,6 +669,15 @@ pub const RocModules = struct {
     // through `base.memory_fault`, so both report a stack overflow by one rule.
     memory_fault: *Module,
 
+    // The records that name Roc functions in the default platform's Linux
+    // backtraces, which the LLVM backend writes and the runtime reads.
+    proc_record: *Module,
+
+    // The `.eh_frame` reader (`src/backend/dev/object/eh_frame.zig`) as a
+    // standalone module for the default-platform Linux runtime, which walks
+    // the stack with it and is compiled without the `backend` module.
+    eh_frame: *Module,
+
     // The Debug-build allocator wrapper that makes stale borrows fail
     // (`src/stale_borrow_allocator.zig`), shared by `base` and Roc's unit test
     // runner, which gives it to `std.testing.allocator` as its backing.
@@ -721,7 +732,9 @@ pub const RocModules = struct {
         self.fmt.addAnonymousImport("builtin_source", .{ .root_source_file = b.path("src/build/builtin_source.zig") });
 
         // Link zstd to bundle module if available (it's unsupported on wasm32, so don't link it)
-        // Note: unbundle uses Zig's stdlib zstd for WASM compatibility
+        // `unbundle` calls the same library, which each native binary that
+        // extracts packages links; it is part of WebAssembly modules too, so
+        // the module itself links nothing.
         if (zstd) |z| linkZstd(b, self.bundle, z);
 
         // The interpreter's hosted-call trampoline is hand-written assembly (see
@@ -860,7 +873,11 @@ pub const RocModules = struct {
             // Add only the necessary dependencies for each module test
             self.addModuleDependencies(test_step, module_type);
 
-            // Link zstd for bundle module (unbundle uses stdlib zstd)
+            // `unbundle` calls zstd's C library.
+            if (module_type == .unbundle or module_type == .compile or module_type == .lsp) {
+                if (zstd) |z| test_step.root_module.linkLibrary(z.artifact("zstd"));
+            }
+
             if (module_type == .bundle) {
                 if (zstd) |z| {
                     test_step.root_module.addImport("zstd", self.bundle.import_table.get("zstd").?);

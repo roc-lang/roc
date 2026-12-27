@@ -175,7 +175,7 @@ fn aliasApi(target_path: []const u8) std.mem.Allocator.Error!PackageApi {
     errdefer api.deinit();
     const target = try api.addType(.{ .named = .{ .origin = .builtin, .path = target_path, .args = &.{} } });
     const module = try api.addModule("M");
-    try api.addItem(module, .{ .path = "M", .kind = .{ .alias = .{ .arity = 0, .target = target } } });
+    try api.addItem(module, .{ .path = "M", .kind = .{ .alias = .{ .formals = &.{}, .target = target } } });
     return api;
 }
 
@@ -198,7 +198,7 @@ fn recordNominalApi(field_names: []const []const u8) std.mem.Allocator.Error!Pac
     }
     const backing = try api.addType(.{ .record = .{ .fields = fields, .ext = null } });
     const module = try api.addModule("M");
-    try api.addItem(module, .{ .path = "M", .kind = .{ .nominal = .{ .arity = 0, .is_opaque = false, .backing = backing } } });
+    try api.addItem(module, .{ .path = "M", .kind = .{ .nominal = .{ .formals = &.{}, .is_opaque = false, .backing = backing } } });
     return api;
 }
 
@@ -277,7 +277,7 @@ fn unionNominalApi(tag_names: []const []const u8) std.mem.Allocator.Error!Packag
     }
     const backing = try api.addType(.{ .tag_union = .{ .tags = tags, .ext = null } });
     const module = try api.addModule("M");
-    try api.addItem(module, .{ .path = "M", .kind = .{ .nominal = .{ .arity = 0, .is_opaque = false, .backing = backing } } });
+    try api.addItem(module, .{ .path = "M", .kind = .{ .nominal = .{ .formals = &.{}, .is_opaque = false, .backing = backing } } });
     return api;
 }
 
@@ -290,11 +290,201 @@ test "adding a tag to a transparent union backing is major" {
     try std.testing.expectEqual(Magnitude.major, try diffMagnitude(&old, &new));
 }
 
+/// A transparent nominal "M" whose tags, sorted by name, each take the payload
+/// named in `payloads` ("" for none, "a"/"b" for the formals, "Str"), with or
+/// without a trailing `..`.
+fn tagsNominalApi(tags_in: []const struct { []const u8, []const u8 }, non_exhaustive: bool, arity: u32) std.mem.Allocator.Error!PackageApi {
+    return tagsNominalApiDeriving(tags_in, non_exhaustive, arity, false);
+}
+
+/// `tagsNominalApi`, for a declaration that derives methods or not.
+fn tagsNominalApiDeriving(tags_in: []const struct { []const u8, []const u8 }, non_exhaustive: bool, arity: u32, derives_methods: bool) std.mem.Allocator.Error!PackageApi {
+    var api = PackageApi.init(gpa);
+    errdefer api.deinit();
+    const a = try api.addType(.{ .variable = .{} });
+    const b = try api.addType(.{ .variable = .{} });
+    const str = try builtinStr(&api);
+    const tags = try api.allocator().alloc(PackageApi.Tag, tags_in.len);
+    for (tags_in, 0..) |tag, i| {
+        const payload = tag[1];
+        const args: []TypeId = if (payload.len == 0)
+            &.{}
+        else
+            try api.allocator().dupe(TypeId, &.{if (std.mem.eql(u8, payload, "a")) a else if (std.mem.eql(u8, payload, "b")) b else str});
+        tags[i] = .{ .name = tag[0], .args = args };
+    }
+    const backing = try api.addType(.{ .tag_union = .{ .tags = tags, .ext = null } });
+    const module = try api.addModule("M");
+    try api.addItem(module, .{ .path = "M", .kind = .{ .nominal = .{
+        .formals = try api.allocator().dupe(TypeId, (&[_]TypeId{ a, b })[0..arity]),
+        .is_opaque = false,
+        .non_exhaustive = non_exhaustive,
+        .derives_methods = derives_methods,
+        .backing = backing,
+    } } });
+    return api;
+}
+
+test "adding a tag to a non-exhaustive union backing is minor" {
+    var old = try tagsNominalApi(&.{ .{ "Green", "" }, .{ "Red", "" } }, true, 0);
+    defer old.deinit();
+    var new = try tagsNominalApi(&.{ .{ "Blue", "" }, .{ "Green", "" }, .{ "Red", "" } }, true, 0);
+    defer new.deinit();
+
+    try old.normalize();
+    try new.normalize();
+    var result = try diff_mod.diff(gpa, &old, &new);
+    defer result.deinit();
+    // Every match on the type has a default branch, and only an open tag row
+    // can hold its values, so no consumer depends on its exact tags.
+    try std.testing.expectEqual(Magnitude.minor, result.magnitude);
+    try std.testing.expectEqual(@as(usize, 1), result.changes.len);
+    try std.testing.expectEqual(Magnitude.minor, result.changes[0].magnitude);
+    try std.testing.expectEqualStrings(":= [Green, Red, ..]", result.changes[0].old_rendered.?);
+    try std.testing.expectEqualStrings(":= [Blue, Green, Red, ..]", result.changes[0].new_rendered.?);
+}
+
+test "adding a tag whose payload uses a parameter to a non-exhaustive union backing is minor" {
+    var old = try tagsNominalApi(&.{ .{ "A", "a" }, .{ "C", "" } }, true, 2);
+    defer old.deinit();
+    var new = try tagsNominalApi(&.{ .{ "A", "a" }, .{ "B", "b" }, .{ "C", "" } }, true, 2);
+    defer new.deinit();
+
+    try std.testing.expectEqual(Magnitude.minor, try diffMagnitude(&old, &new));
+}
+
+test "adding a tag whose payload uses a parameter to a type deriving methods is major" {
+    var old = try tagsNominalApiDeriving(&.{.{ "C", "" }}, true, 1, true);
+    defer old.deinit();
+    var new = try tagsNominalApiDeriving(&.{ .{ "A", "a" }, .{ "C", "" } }, true, 1, true);
+    defer new.deinit();
+
+    // A derived `is_eq` would now require the parameter to have one.
+    try std.testing.expectEqual(Magnitude.major, try diffMagnitude(&old, &new));
+}
+
+test "adding a tag whose payload uses no parameter to a type deriving methods is minor" {
+    var old = try tagsNominalApiDeriving(&.{ .{ "A", "a" }, .{ "C", "" } }, true, 1, true);
+    defer old.deinit();
+    var new = try tagsNominalApiDeriving(&.{ .{ "A", "a" }, .{ "B", "Str" }, .{ "C", "" } }, true, 1, true);
+    defer new.deinit();
+
+    try std.testing.expectEqual(Magnitude.minor, try diffMagnitude(&old, &new));
+}
+
+test "adding a tag while changing a listed tag's payload is major" {
+    var old = try tagsNominalApi(&.{ .{ "A", "a" }, .{ "C", "" } }, true, 1);
+    defer old.deinit();
+    var new = try tagsNominalApi(&.{ .{ "A", "Str" }, .{ "B", "" }, .{ "C", "" } }, true, 1);
+    defer new.deinit();
+
+    try std.testing.expectEqual(Magnitude.major, try diffMagnitude(&old, &new));
+}
+
+test "adding a tag while adding a parameter is major" {
+    var old = try tagsNominalApi(&.{ .{ "A", "a" }, .{ "C", "" } }, true, 1);
+    defer old.deinit();
+    var new = try tagsNominalApi(&.{ .{ "A", "a" }, .{ "B", "b" }, .{ "C", "" } }, true, 2);
+    defer new.deinit();
+
+    try std.testing.expectEqual(Magnitude.major, try diffMagnitude(&old, &new));
+}
+
+test "replacing a tag of a non-exhaustive union backing is major" {
+    var old = try tagsNominalApi(&.{ .{ "Green", "" }, .{ "Red", "" } }, true, 0);
+    defer old.deinit();
+    var new = try tagsNominalApi(&.{ .{ "Blue", "" }, .{ "Red", "" } }, true, 0);
+    defer new.deinit();
+
+    try std.testing.expectEqual(Magnitude.major, try diffMagnitude(&old, &new));
+}
+
+test "swapping the parameters two payloads use is major" {
+    var old = try tagsNominalApi(&.{ .{ "A", "a" }, .{ "B", "b" } }, false, 2);
+    defer old.deinit();
+    var new = try tagsNominalApi(&.{ .{ "A", "b" }, .{ "B", "a" } }, false, 2);
+    defer new.deinit();
+
+    try std.testing.expectEqual(Magnitude.major, try diffMagnitude(&old, &new));
+}
+
+test "a union backing split across extensions compares and renders like the same backing in one piece" {
+    var old = try tagsNominalApi(&.{ .{ "Green", "" }, .{ "Red", "" } }, true, 0);
+    defer old.deinit();
+    var new = PackageApi.init(gpa);
+    defer new.deinit();
+    const rest = try new.addType(.{ .tag_union = .{ .tags = try new.allocator().dupe(PackageApi.Tag, &.{.{ .name = "Green", .args = &.{} }}), .ext = null } });
+    const backing = try new.addType(.{ .tag_union = .{ .tags = try new.allocator().dupe(PackageApi.Tag, &.{.{ .name = "Red", .args = &.{} }}), .ext = rest } });
+    const module = try new.addModule("M");
+    try new.addItem(module, .{ .path = "M", .kind = .{ .nominal = .{ .formals = &.{}, .is_opaque = false, .non_exhaustive = true, .backing = backing } } });
+
+    try std.testing.expectEqual(Magnitude.patch, try diffMagnitude(&old, &new));
+    var out = std.Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    try new.renderItemSignature(gpa, new.modules.items[0].items.items[0], &out.writer);
+    try std.testing.expectEqualStrings(":= [Green, Red, ..]", out.written());
+}
+
+test "removing a tag from a non-exhaustive union backing is major" {
+    var old = try tagsNominalApi(&.{ .{ "Green", "" }, .{ "Red", "" } }, true, 0);
+    defer old.deinit();
+    var new = try tagsNominalApi(&.{.{ "Red", "" }}, true, 0);
+    defer new.deinit();
+
+    try std.testing.expectEqual(Magnitude.major, try diffMagnitude(&old, &new));
+}
+
+test "declaring a union backing non-exhaustive is major" {
+    var old = try tagsNominalApi(&.{ .{ "Green", "" }, .{ "Red", "" } }, false, 0);
+    defer old.deinit();
+    var new = try tagsNominalApi(&.{ .{ "Green", "" }, .{ "Red", "" } }, true, 0);
+    defer new.deinit();
+
+    try std.testing.expectEqual(Magnitude.major, try diffMagnitude(&old, &new));
+}
+
+test "removing a union backing's .. is minor" {
+    var old = try tagsNominalApi(&.{ .{ "Green", "" }, .{ "Red", "" } }, true, 0);
+    defer old.deinit();
+    var new = try tagsNominalApi(&.{ .{ "Green", "" }, .{ "Red", "" } }, false, 0);
+    defer new.deinit();
+
+    // A consumer's default branches become redundant, which warns.
+    try std.testing.expectEqual(Magnitude.minor, try diffMagnitude(&old, &new));
+}
+
+test "removing a union backing's .. while adding a tag is minor" {
+    var old = try tagsNominalApi(&.{ .{ "Green", "" }, .{ "Red", "" } }, true, 0);
+    defer old.deinit();
+    var new = try tagsNominalApi(&.{ .{ "Blue", "" }, .{ "Green", "" }, .{ "Red", "" } }, false, 0);
+    defer new.deinit();
+
+    try std.testing.expectEqual(Magnitude.minor, try diffMagnitude(&old, &new));
+}
+
+test "removing a union backing's .. while removing a tag is major" {
+    var old = try tagsNominalApi(&.{ .{ "Green", "" }, .{ "Red", "" } }, true, 0);
+    defer old.deinit();
+    var new = try tagsNominalApi(&.{.{ "Red", "" }}, false, 0);
+    defer new.deinit();
+
+    try std.testing.expectEqual(Magnitude.major, try diffMagnitude(&old, &new));
+}
+
+test "making a non-exhaustive union backing opaque is major" {
+    var old = try tagsNominalApi(&.{ .{ "Green", "" }, .{ "Red", "" } }, true, 0);
+    defer old.deinit();
+    var new = try opaqueNominalApi();
+    defer new.deinit();
+
+    try std.testing.expectEqual(Magnitude.major, try diffMagnitude(&old, &new));
+}
+
 fn opaqueNominalApi() std.mem.Allocator.Error!PackageApi {
     var api = PackageApi.init(gpa);
     errdefer api.deinit();
     const module = try api.addModule("M");
-    try api.addItem(module, .{ .path = "M", .kind = .{ .nominal = .{ .arity = 0, .is_opaque = true, .backing = null } } });
+    try api.addItem(module, .{ .path = "M", .kind = .{ .nominal = .{ .formals = &.{}, .is_opaque = true, .backing = null } } });
     return api;
 }
 
@@ -323,7 +513,8 @@ test "changing nominal arity is major" {
     defer old.deinit();
     {
         const module = try old.addModule("M");
-        try old.addItem(module, .{ .path = "M", .kind = .{ .nominal = .{ .arity = 1, .is_opaque = true, .backing = null } } });
+        const formal = try old.addType(.{ .variable = .{} });
+        try old.addItem(module, .{ .path = "M", .kind = .{ .nominal = .{ .formals = try old.allocator().dupe(TypeId, &.{formal}), .is_opaque = true, .backing = null } } });
     }
     var new = try opaqueNominalApi(); // arity 0
     defer new.deinit();

@@ -1,0 +1,7 @@
+Bool.decode elemsBool
+Bool.encode elemsBool
+Bool.encoder_for elemsTryCodec
+Bool.is_eq elemsBool
+Bool.not elemsBool
+Bool.parser_for elemsTryCodec
+Bool.to_hash elemsBool

@@ -123,7 +123,7 @@ NO CHANGE
 (can-ir
 	(d-let
 		(p-assign (ident "echo!"))
-		(e-hosted-lambda (symbol "echo!")
+		(e-hosted-lambda (symbol "roc_default_echo_line")
 			(args
 				(p-assign (ident "_echo_arg"))))
 		(annotation
@@ -141,7 +141,7 @@ NO CHANGE
 					(e-match
 						(match
 							(cond
-								(e-dispatch-call (method "first") (constraint-fn-var 261)
+								(e-dispatch-call (method "first") (constraint-fn-var 248)
 									(receiver
 										(e-lookup-local
 											(p-assign (ident "args"))))

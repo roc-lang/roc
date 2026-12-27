@@ -1,0 +1,959 @@
+# Crash contracts: plus, minus, times, negate, abs, pow, div_by, div_trunc_by,
+# div_floor_by, div_ceil_by, rem_by and mod_by crash on overflow, on a zero
+# divisor, or (division) on lowest / -1. A crash cannot be observed in-process:
+# roc-star 0.10.0 has no expect-crash facility, and a crash ends the target
+# process and fails its run. Each target therefore calls a crashing variant
+# only where its reference says the result fits, drives its boundary from the
+# fitting side (highest, lowest, highest - 1, lowest + 1, divisor -1 and 1),
+# and at the inputs where it would crash checks the checked, wrapping and
+# saturating variants (plus_try, plus_wrap, plus_saturated, pow_try,
+# div_try, ...) report the overflow or the zero divisor. negate and abs have
+# no checked form; at lowest the target checks zero.minus_try(lowest) instead.
+# rem_by and mod_by have none either; at a zero divisor the target checks
+# div_try and is_multiple_of.
+# The integer namespaces define no rotations, byte swaps or clamp; min and max
+# are listed below.
+I128.abs intAddSub
+I128.abs_diff intAddSub
+I128.bitwise_and intBits
+I128.bitwise_not intBits
+I128.bitwise_or intBits
+I128.bitwise_xor intBits
+I128.count_leading_zero_bits intBits
+I128.count_one_bits intBits
+I128.count_trailing_zero_bits intBits
+I128.decode - owned by numconv (serialization hook)
+I128.default intCompare
+I128.div_by intDivide
+I128.div_ceil_by intDivide
+I128.div_ceil_try intDivide
+I128.div_floor_by intDivide
+I128.div_trunc_by intDivide
+I128.div_try intDivide
+I128.encode - owned by numconv (serialization hook)
+I128.encoder_for - owned by numconv (serialization hook)
+I128.from_int_digits - owned by numconv (conversion, text or byte form)
+I128.from_le_bytes - owned by numconv (conversion, text or byte form)
+I128.from_numeral - owned by numconv (conversion, text or byte form)
+I128.from_str - owned by numconv (conversion, text or byte form)
+I128.from_str_prefix - owned by numconv (conversion, text or byte form)
+I128.from_utf8_prefix - owned by numconv (conversion, text or byte form)
+I128.highest intCompare
+I128.is_eq intCompare
+I128.is_even intCompare
+I128.is_gt intCompare
+I128.is_gte intCompare
+I128.is_lt intCompare
+I128.is_lte intCompare
+I128.is_multiple_of intDivide
+I128.is_negative intCompare
+I128.is_odd intCompare
+I128.is_positive intCompare
+I128.is_zero intCompare
+I128.lowest intCompare
+I128.max intCompare
+I128.min intCompare
+I128.minus intAddSub
+I128.minus_overflows intAddSub
+I128.minus_saturated intAddSub
+I128.minus_try intAddSub
+I128.minus_wrap intAddSub
+I128.mod_by intDivide
+I128.negate intAddSub
+I128.order_relative_to intCompare
+I128.parser_for - owned by numconv (serialization hook)
+I128.plus intAddSub
+I128.plus_overflows intAddSub
+I128.plus_saturated intAddSub
+I128.plus_try intAddSub
+I128.plus_wrap intAddSub
+I128.pow intTimes
+I128.pow_try intTimes
+I128.range_exclusive_from intRange
+I128.range_exclusive_to intRange
+I128.range_inclusive_from intRange
+I128.range_inclusive_to intRange
+I128.range_iter intRange
+I128.range_len_if_known intRange
+I128.rem_by intDivide
+I128.shl_wrap intBits
+I128.shr_wrap intBits
+I128.shr_zf_wrap intBits
+I128.times intTimes
+I128.times_overflows intTimes
+I128.times_saturated intTimes
+I128.times_try intTimes
+I128.times_wrap intTimes
+I128.to intRange
+I128.to_dec_try - owned by numconv (conversion, text or byte form)
+I128.to_f32 - owned by numconv (conversion, text or byte form)
+I128.to_f64 - owned by numconv (conversion, text or byte form)
+I128.to_hash intCompare
+I128.to_i128 - owned by numconv (conversion, text or byte form)
+I128.to_i128_try - owned by numconv (conversion, text or byte form)
+I128.to_i128_wrap - owned by numconv (conversion, text or byte form)
+I128.to_i16_try - owned by numconv (conversion, text or byte form)
+I128.to_i16_wrap - owned by numconv (conversion, text or byte form)
+I128.to_i32_try - owned by numconv (conversion, text or byte form)
+I128.to_i32_wrap - owned by numconv (conversion, text or byte form)
+I128.to_i64_try - owned by numconv (conversion, text or byte form)
+I128.to_i64_wrap - owned by numconv (conversion, text or byte form)
+I128.to_i8_try - owned by numconv (conversion, text or byte form)
+I128.to_i8_wrap - owned by numconv (conversion, text or byte form)
+I128.to_str - owned by numconv (conversion, text or byte form)
+I128.to_u128_try - owned by numconv (conversion, text or byte form)
+I128.to_u128_wrap - owned by numconv (conversion, text or byte form)
+I128.to_u16_try - owned by numconv (conversion, text or byte form)
+I128.to_u16_wrap - owned by numconv (conversion, text or byte form)
+I128.to_u32_try - owned by numconv (conversion, text or byte form)
+I128.to_u32_wrap - owned by numconv (conversion, text or byte form)
+I128.to_u64_try - owned by numconv (conversion, text or byte form)
+I128.to_u64_wrap - owned by numconv (conversion, text or byte form)
+I128.to_u8_try - owned by numconv (conversion, text or byte form)
+I128.to_u8_wrap - owned by numconv (conversion, text or byte form)
+I128.until intRange
+I16.abs intAddSub
+I16.abs_diff intAddSub
+I16.bitwise_and intBits
+I16.bitwise_not intBits
+I16.bitwise_or intBits
+I16.bitwise_xor intBits
+I16.count_leading_zero_bits intBits
+I16.count_one_bits intBits
+I16.count_trailing_zero_bits intBits
+I16.decode - owned by numconv (serialization hook)
+I16.default intCompare
+I16.div_by intDivide
+I16.div_ceil_by intDivide
+I16.div_ceil_try intDivide
+I16.div_floor_by intDivide
+I16.div_trunc_by intDivide
+I16.div_try intDivide
+I16.encode - owned by numconv (serialization hook)
+I16.encoder_for - owned by numconv (serialization hook)
+I16.from_int_digits - owned by numconv (conversion, text or byte form)
+I16.from_le_bytes - owned by numconv (conversion, text or byte form)
+I16.from_numeral - owned by numconv (conversion, text or byte form)
+I16.from_str - owned by numconv (conversion, text or byte form)
+I16.from_str_prefix - owned by numconv (conversion, text or byte form)
+I16.from_utf8_prefix - owned by numconv (conversion, text or byte form)
+I16.highest intCompare
+I16.is_eq intCompare
+I16.is_even intCompare
+I16.is_gt intCompare
+I16.is_gte intCompare
+I16.is_lt intCompare
+I16.is_lte intCompare
+I16.is_multiple_of intDivide
+I16.is_negative intCompare
+I16.is_odd intCompare
+I16.is_positive intCompare
+I16.is_zero intCompare
+I16.lowest intCompare
+I16.max intCompare
+I16.min intCompare
+I16.minus intAddSub
+I16.minus_overflows intAddSub
+I16.minus_saturated intAddSub
+I16.minus_try intAddSub
+I16.minus_wrap intAddSub
+I16.mod_by intDivide
+I16.negate intAddSub
+I16.order_relative_to intCompare
+I16.parser_for - owned by numconv (serialization hook)
+I16.plus intAddSub
+I16.plus_overflows intAddSub
+I16.plus_saturated intAddSub
+I16.plus_try intAddSub
+I16.plus_wrap intAddSub
+I16.pow intTimes
+I16.pow_try intTimes
+I16.range_exclusive_from intRange
+I16.range_exclusive_to intRange
+I16.range_inclusive_from intRange
+I16.range_inclusive_to intRange
+I16.range_iter intRange
+I16.range_len_if_known intRange
+I16.rem_by intDivide
+I16.shl_wrap intBits
+I16.shr_wrap intBits
+I16.shr_zf_wrap intBits
+I16.times intTimes
+I16.times_overflows intTimes
+I16.times_saturated intTimes
+I16.times_try intTimes
+I16.times_wrap intTimes
+I16.to intRange
+I16.to_dec - owned by numconv (conversion, text or byte form)
+I16.to_f32 - owned by numconv (conversion, text or byte form)
+I16.to_f64 - owned by numconv (conversion, text or byte form)
+I16.to_hash intCompare
+I16.to_i128 - owned by numconv (conversion, text or byte form)
+I16.to_i16 - owned by numconv (conversion, text or byte form)
+I16.to_i16_try - owned by numconv (conversion, text or byte form)
+I16.to_i16_wrap - owned by numconv (conversion, text or byte form)
+I16.to_i32 - owned by numconv (conversion, text or byte form)
+I16.to_i64 - owned by numconv (conversion, text or byte form)
+I16.to_i8_try - owned by numconv (conversion, text or byte form)
+I16.to_i8_wrap - owned by numconv (conversion, text or byte form)
+I16.to_str - owned by numconv (conversion, text or byte form)
+I16.to_u128_try - owned by numconv (conversion, text or byte form)
+I16.to_u128_wrap - owned by numconv (conversion, text or byte form)
+I16.to_u16_try - owned by numconv (conversion, text or byte form)
+I16.to_u16_wrap - owned by numconv (conversion, text or byte form)
+I16.to_u32_try - owned by numconv (conversion, text or byte form)
+I16.to_u32_wrap - owned by numconv (conversion, text or byte form)
+I16.to_u64_try - owned by numconv (conversion, text or byte form)
+I16.to_u64_wrap - owned by numconv (conversion, text or byte form)
+I16.to_u8_try - owned by numconv (conversion, text or byte form)
+I16.to_u8_wrap - owned by numconv (conversion, text or byte form)
+I16.until intRange
+I32.abs intAddSub
+I32.abs_diff intAddSub
+I32.bitwise_and intBits
+I32.bitwise_not intBits
+I32.bitwise_or intBits
+I32.bitwise_xor intBits
+I32.count_leading_zero_bits intBits
+I32.count_one_bits intBits
+I32.count_trailing_zero_bits intBits
+I32.decode - owned by numconv (serialization hook)
+I32.default intCompare
+I32.div_by intDivide
+I32.div_ceil_by intDivide
+I32.div_ceil_try intDivide
+I32.div_floor_by intDivide
+I32.div_trunc_by intDivide
+I32.div_try intDivide
+I32.encode - owned by numconv (serialization hook)
+I32.encoder_for - owned by numconv (serialization hook)
+I32.from_int_digits - owned by numconv (conversion, text or byte form)
+I32.from_le_bytes - owned by numconv (conversion, text or byte form)
+I32.from_numeral - owned by numconv (conversion, text or byte form)
+I32.from_str - owned by numconv (conversion, text or byte form)
+I32.from_str_prefix - owned by numconv (conversion, text or byte form)
+I32.from_utf8_prefix - owned by numconv (conversion, text or byte form)
+I32.highest intCompare
+I32.is_eq intCompare
+I32.is_even intCompare
+I32.is_gt intCompare
+I32.is_gte intCompare
+I32.is_lt intCompare
+I32.is_lte intCompare
+I32.is_multiple_of intDivide
+I32.is_negative intCompare
+I32.is_odd intCompare
+I32.is_positive intCompare
+I32.is_zero intCompare
+I32.lowest intCompare
+I32.max intCompare
+I32.min intCompare
+I32.minus intAddSub
+I32.minus_overflows intAddSub
+I32.minus_saturated intAddSub
+I32.minus_try intAddSub
+I32.minus_wrap intAddSub
+I32.mod_by intDivide
+I32.negate intAddSub
+I32.order_relative_to intCompare
+I32.parser_for - owned by numconv (serialization hook)
+I32.plus intAddSub
+I32.plus_overflows intAddSub
+I32.plus_saturated intAddSub
+I32.plus_try intAddSub
+I32.plus_wrap intAddSub
+I32.pow intTimes
+I32.pow_try intTimes
+I32.range_exclusive_from intRange
+I32.range_exclusive_to intRange
+I32.range_inclusive_from intRange
+I32.range_inclusive_to intRange
+I32.range_iter intRange
+I32.range_len_if_known intRange
+I32.rem_by intDivide
+I32.shl_wrap intBits
+I32.shr_wrap intBits
+I32.shr_zf_wrap intBits
+I32.times intTimes
+I32.times_overflows intTimes
+I32.times_saturated intTimes
+I32.times_try intTimes
+I32.times_wrap intTimes
+I32.to intRange
+I32.to_dec - owned by numconv (conversion, text or byte form)
+I32.to_f32 - owned by numconv (conversion, text or byte form)
+I32.to_f64 - owned by numconv (conversion, text or byte form)
+I32.to_hash intCompare
+I32.to_i128 - owned by numconv (conversion, text or byte form)
+I32.to_i16_try - owned by numconv (conversion, text or byte form)
+I32.to_i16_wrap - owned by numconv (conversion, text or byte form)
+I32.to_i32 - owned by numconv (conversion, text or byte form)
+I32.to_i32_try - owned by numconv (conversion, text or byte form)
+I32.to_i32_wrap - owned by numconv (conversion, text or byte form)
+I32.to_i64 - owned by numconv (conversion, text or byte form)
+I32.to_i8_try - owned by numconv (conversion, text or byte form)
+I32.to_i8_wrap - owned by numconv (conversion, text or byte form)
+I32.to_str - owned by numconv (conversion, text or byte form)
+I32.to_u128_try - owned by numconv (conversion, text or byte form)
+I32.to_u128_wrap - owned by numconv (conversion, text or byte form)
+I32.to_u16_try - owned by numconv (conversion, text or byte form)
+I32.to_u16_wrap - owned by numconv (conversion, text or byte form)
+I32.to_u32_try - owned by numconv (conversion, text or byte form)
+I32.to_u32_wrap - owned by numconv (conversion, text or byte form)
+I32.to_u64_try - owned by numconv (conversion, text or byte form)
+I32.to_u64_wrap - owned by numconv (conversion, text or byte form)
+I32.to_u8_try - owned by numconv (conversion, text or byte form)
+I32.to_u8_wrap - owned by numconv (conversion, text or byte form)
+I32.until intRange
+I64.abs intAddSub
+I64.abs_diff intAddSub
+I64.bitwise_and intBits
+I64.bitwise_not intBits
+I64.bitwise_or intBits
+I64.bitwise_xor intBits
+I64.count_leading_zero_bits intBits
+I64.count_one_bits intBits
+I64.count_trailing_zero_bits intBits
+I64.decode - owned by numconv (serialization hook)
+I64.default intCompare
+I64.div_by intDivide
+I64.div_ceil_by intDivide
+I64.div_ceil_try intDivide
+I64.div_floor_by intDivide
+I64.div_trunc_by intDivide
+I64.div_try intDivide
+I64.encode - owned by numconv (serialization hook)
+I64.encoder_for - owned by numconv (serialization hook)
+I64.from_int_digits - owned by numconv (conversion, text or byte form)
+I64.from_le_bytes - owned by numconv (conversion, text or byte form)
+I64.from_numeral - owned by numconv (conversion, text or byte form)
+I64.from_str - owned by numconv (conversion, text or byte form)
+I64.from_str_prefix - owned by numconv (conversion, text or byte form)
+I64.from_utf8_prefix - owned by numconv (conversion, text or byte form)
+I64.highest intCompare
+I64.is_eq intCompare
+I64.is_even intCompare
+I64.is_gt intCompare
+I64.is_gte intCompare
+I64.is_lt intCompare
+I64.is_lte intCompare
+I64.is_multiple_of intDivide
+I64.is_negative intCompare
+I64.is_odd intCompare
+I64.is_positive intCompare
+I64.is_zero intCompare
+I64.lowest intCompare
+I64.max intCompare
+I64.min intCompare
+I64.minus intAddSub
+I64.minus_overflows intAddSub
+I64.minus_saturated intAddSub
+I64.minus_try intAddSub
+I64.minus_wrap intAddSub
+I64.mod_by intDivide
+I64.negate intAddSub
+I64.order_relative_to intCompare
+I64.parser_for - owned by numconv (serialization hook)
+I64.plus intAddSub
+I64.plus_overflows intAddSub
+I64.plus_saturated intAddSub
+I64.plus_try intAddSub
+I64.plus_wrap intAddSub
+I64.pow intTimes
+I64.pow_try intTimes
+I64.range_exclusive_from intRange
+I64.range_exclusive_to intRange
+I64.range_inclusive_from intRange
+I64.range_inclusive_to intRange
+I64.range_iter intRange
+I64.range_len_if_known intRange
+I64.rem_by intDivide
+I64.shl_wrap intBits
+I64.shr_wrap intBits
+I64.shr_zf_wrap intBits
+I64.times intTimes
+I64.times_overflows intTimes
+I64.times_saturated intTimes
+I64.times_try intTimes
+I64.times_wrap intTimes
+I64.to intRange
+I64.to_dec - owned by numconv (conversion, text or byte form)
+I64.to_f32 - owned by numconv (conversion, text or byte form)
+I64.to_f64 - owned by numconv (conversion, text or byte form)
+I64.to_hash intCompare
+I64.to_i128 - owned by numconv (conversion, text or byte form)
+I64.to_i16_try - owned by numconv (conversion, text or byte form)
+I64.to_i16_wrap - owned by numconv (conversion, text or byte form)
+I64.to_i32_try - owned by numconv (conversion, text or byte form)
+I64.to_i32_wrap - owned by numconv (conversion, text or byte form)
+I64.to_i64 - owned by numconv (conversion, text or byte form)
+I64.to_i64_try - owned by numconv (conversion, text or byte form)
+I64.to_i64_wrap - owned by numconv (conversion, text or byte form)
+I64.to_i8_try - owned by numconv (conversion, text or byte form)
+I64.to_i8_wrap - owned by numconv (conversion, text or byte form)
+I64.to_str - owned by numconv (conversion, text or byte form)
+I64.to_u128_try - owned by numconv (conversion, text or byte form)
+I64.to_u128_wrap - owned by numconv (conversion, text or byte form)
+I64.to_u16_try - owned by numconv (conversion, text or byte form)
+I64.to_u16_wrap - owned by numconv (conversion, text or byte form)
+I64.to_u32_try - owned by numconv (conversion, text or byte form)
+I64.to_u32_wrap - owned by numconv (conversion, text or byte form)
+I64.to_u64_try - owned by numconv (conversion, text or byte form)
+I64.to_u64_wrap - owned by numconv (conversion, text or byte form)
+I64.to_u8_try - owned by numconv (conversion, text or byte form)
+I64.to_u8_wrap - owned by numconv (conversion, text or byte form)
+I64.until intRange
+I8.abs intAddSub
+I8.abs_diff intAddSub
+I8.bitwise_and intBits
+I8.bitwise_not intBits
+I8.bitwise_or intBits
+I8.bitwise_xor intBits
+I8.count_leading_zero_bits intBits
+I8.count_one_bits intBits
+I8.count_trailing_zero_bits intBits
+I8.decode - owned by numconv (serialization hook)
+I8.default intCompare
+I8.div_by intDivide
+I8.div_ceil_by intDivide
+I8.div_ceil_try intDivide
+I8.div_floor_by intDivide
+I8.div_trunc_by intDivide
+I8.div_try intDivide
+I8.encode - owned by numconv (serialization hook)
+I8.encoder_for - owned by numconv (serialization hook)
+I8.from_int_digits - owned by numconv (conversion, text or byte form)
+I8.from_numeral - owned by numconv (conversion, text or byte form)
+I8.from_str - owned by numconv (conversion, text or byte form)
+I8.from_str_prefix - owned by numconv (conversion, text or byte form)
+I8.from_utf8_prefix - owned by numconv (conversion, text or byte form)
+I8.highest intCompare
+I8.is_eq intCompare
+I8.is_even intCompare
+I8.is_gt intCompare
+I8.is_gte intCompare
+I8.is_lt intCompare
+I8.is_lte intCompare
+I8.is_multiple_of intDivide
+I8.is_negative intCompare
+I8.is_odd intCompare
+I8.is_positive intCompare
+I8.is_zero intCompare
+I8.lowest intCompare
+I8.max intCompare
+I8.min intCompare
+I8.minus intAddSub
+I8.minus_overflows intAddSub
+I8.minus_saturated intAddSub
+I8.minus_try intAddSub
+I8.minus_wrap intAddSub
+I8.mod_by intDivide
+I8.negate intAddSub
+I8.order_relative_to intCompare
+I8.parser_for - owned by numconv (serialization hook)
+I8.plus intAddSub
+I8.plus_overflows intAddSub
+I8.plus_saturated intAddSub
+I8.plus_try intAddSub
+I8.plus_wrap intAddSub
+I8.pow intTimes
+I8.pow_try intTimes
+I8.range_exclusive_from intRange
+I8.range_exclusive_to intRange
+I8.range_inclusive_from intRange
+I8.range_inclusive_to intRange
+I8.range_iter intRange
+I8.range_len_if_known intRange
+I8.rem_by intDivide
+I8.shl_wrap intBits
+I8.shr_wrap intBits
+I8.shr_zf_wrap intBits
+I8.times intTimes
+I8.times_overflows intTimes
+I8.times_saturated intTimes
+I8.times_try intTimes
+I8.times_wrap intTimes
+I8.to intRange
+I8.to_dec - owned by numconv (conversion, text or byte form)
+I8.to_f32 - owned by numconv (conversion, text or byte form)
+I8.to_f64 - owned by numconv (conversion, text or byte form)
+I8.to_hash intCompare
+I8.to_i128 - owned by numconv (conversion, text or byte form)
+I8.to_i16 - owned by numconv (conversion, text or byte form)
+I8.to_i32 - owned by numconv (conversion, text or byte form)
+I8.to_i64 - owned by numconv (conversion, text or byte form)
+I8.to_i8 - owned by numconv (conversion, text or byte form)
+I8.to_i8_try - owned by numconv (conversion, text or byte form)
+I8.to_i8_wrap - owned by numconv (conversion, text or byte form)
+I8.to_str - owned by numconv (conversion, text or byte form)
+I8.to_u128_try - owned by numconv (conversion, text or byte form)
+I8.to_u128_wrap - owned by numconv (conversion, text or byte form)
+I8.to_u16_try - owned by numconv (conversion, text or byte form)
+I8.to_u16_wrap - owned by numconv (conversion, text or byte form)
+I8.to_u32_try - owned by numconv (conversion, text or byte form)
+I8.to_u32_wrap - owned by numconv (conversion, text or byte form)
+I8.to_u64_try - owned by numconv (conversion, text or byte form)
+I8.to_u64_wrap - owned by numconv (conversion, text or byte form)
+I8.to_u8_try - owned by numconv (conversion, text or byte form)
+I8.to_u8_wrap - owned by numconv (conversion, text or byte form)
+I8.until intRange
+Range.custom intRange
+Range.iter intRange
+Range.iter_rev intRange
+Range.len_if_known intRange
+Range.step_by intRange
+U128.abs_diff intAddSub
+U128.bitwise_and intBits
+U128.bitwise_not intBits
+U128.bitwise_or intBits
+U128.bitwise_xor intBits
+U128.count_leading_zero_bits intBits
+U128.count_one_bits intBits
+U128.count_trailing_zero_bits intBits
+U128.decode - owned by numconv (serialization hook)
+U128.default intCompare
+U128.div_by intDivide
+U128.div_ceil_by intDivide
+U128.div_ceil_try intDivide
+U128.div_floor_by intDivide
+U128.div_trunc_by intDivide
+U128.div_try intDivide
+U128.encode - owned by numconv (serialization hook)
+U128.encoder_for - owned by numconv (serialization hook)
+U128.from_int_digits - owned by numconv (conversion, text or byte form)
+U128.from_le_bytes - owned by numconv (conversion, text or byte form)
+U128.from_numeral - owned by numconv (conversion, text or byte form)
+U128.from_str - owned by numconv (conversion, text or byte form)
+U128.from_str_prefix - owned by numconv (conversion, text or byte form)
+U128.from_utf8_prefix - owned by numconv (conversion, text or byte form)
+U128.highest intCompare
+U128.is_eq intCompare
+U128.is_even intCompare
+U128.is_gt intCompare
+U128.is_gte intCompare
+U128.is_lt intCompare
+U128.is_lte intCompare
+U128.is_multiple_of intDivide
+U128.is_odd intCompare
+U128.is_zero intCompare
+U128.lowest intCompare
+U128.max intCompare
+U128.min intCompare
+U128.minus intAddSub
+U128.minus_overflows intAddSub
+U128.minus_saturated intAddSub
+U128.minus_try intAddSub
+U128.minus_wrap intAddSub
+U128.mod_by intDivide
+U128.order_relative_to intCompare
+U128.parser_for - owned by numconv (serialization hook)
+U128.plus intAddSub
+U128.plus_overflows intAddSub
+U128.plus_saturated intAddSub
+U128.plus_try intAddSub
+U128.plus_wrap intAddSub
+U128.pow intTimes
+U128.pow_try intTimes
+U128.range_exclusive_from intRange
+U128.range_exclusive_to intRange
+U128.range_inclusive_from intRange
+U128.range_inclusive_to intRange
+U128.range_iter intRange
+U128.range_len_if_known intRange
+U128.rem_by intDivide
+U128.shl_wrap intBits
+U128.shr_wrap intBits
+U128.shr_zf_wrap intBits
+U128.times intTimes
+U128.times_overflows intTimes
+U128.times_saturated intTimes
+U128.times_try intTimes
+U128.times_wrap intTimes
+U128.to intRange
+U128.to_dec_try - owned by numconv (conversion, text or byte form)
+U128.to_f32 - owned by numconv (conversion, text or byte form)
+U128.to_f64 - owned by numconv (conversion, text or byte form)
+U128.to_hash intCompare
+U128.to_i128_try - owned by numconv (conversion, text or byte form)
+U128.to_i128_wrap - owned by numconv (conversion, text or byte form)
+U128.to_i16_try - owned by numconv (conversion, text or byte form)
+U128.to_i16_wrap - owned by numconv (conversion, text or byte form)
+U128.to_i32_try - owned by numconv (conversion, text or byte form)
+U128.to_i32_wrap - owned by numconv (conversion, text or byte form)
+U128.to_i64_try - owned by numconv (conversion, text or byte form)
+U128.to_i64_wrap - owned by numconv (conversion, text or byte form)
+U128.to_i8_try - owned by numconv (conversion, text or byte form)
+U128.to_i8_wrap - owned by numconv (conversion, text or byte form)
+U128.to_str - owned by numconv (conversion, text or byte form)
+U128.to_u128 - owned by numconv (conversion, text or byte form)
+U128.to_u128_try - owned by numconv (conversion, text or byte form)
+U128.to_u128_wrap - owned by numconv (conversion, text or byte form)
+U128.to_u16_try - owned by numconv (conversion, text or byte form)
+U128.to_u16_wrap - owned by numconv (conversion, text or byte form)
+U128.to_u32_try - owned by numconv (conversion, text or byte form)
+U128.to_u32_wrap - owned by numconv (conversion, text or byte form)
+U128.to_u64_try - owned by numconv (conversion, text or byte form)
+U128.to_u64_wrap - owned by numconv (conversion, text or byte form)
+U128.to_u8_try - owned by numconv (conversion, text or byte form)
+U128.to_u8_wrap - owned by numconv (conversion, text or byte form)
+U128.until intRange
+U16.abs_diff intAddSub
+U16.bitwise_and intBits
+U16.bitwise_not intBits
+U16.bitwise_or intBits
+U16.bitwise_xor intBits
+U16.count_leading_zero_bits intBits
+U16.count_one_bits intBits
+U16.count_trailing_zero_bits intBits
+U16.decode - owned by numconv (serialization hook)
+U16.default intCompare
+U16.div_by intDivide
+U16.div_ceil_by intDivide
+U16.div_ceil_try intDivide
+U16.div_floor_by intDivide
+U16.div_trunc_by intDivide
+U16.div_try intDivide
+U16.encode - owned by numconv (serialization hook)
+U16.encoder_for - owned by numconv (serialization hook)
+U16.from_int_digits - owned by numconv (conversion, text or byte form)
+U16.from_le_bytes - owned by numconv (conversion, text or byte form)
+U16.from_numeral - owned by numconv (conversion, text or byte form)
+U16.from_str - owned by numconv (conversion, text or byte form)
+U16.from_str_prefix - owned by numconv (conversion, text or byte form)
+U16.from_utf8_prefix - owned by numconv (conversion, text or byte form)
+U16.highest intCompare
+U16.is_eq intCompare
+U16.is_even intCompare
+U16.is_gt intCompare
+U16.is_gte intCompare
+U16.is_lt intCompare
+U16.is_lte intCompare
+U16.is_multiple_of intDivide
+U16.is_odd intCompare
+U16.is_zero intCompare
+U16.lowest intCompare
+U16.max intCompare
+U16.min intCompare
+U16.minus intAddSub
+U16.minus_overflows intAddSub
+U16.minus_saturated intAddSub
+U16.minus_try intAddSub
+U16.minus_wrap intAddSub
+U16.mod_by intDivide
+U16.order_relative_to intCompare
+U16.parser_for - owned by numconv (serialization hook)
+U16.plus intAddSub
+U16.plus_overflows intAddSub
+U16.plus_saturated intAddSub
+U16.plus_try intAddSub
+U16.plus_wrap intAddSub
+U16.pow intTimes
+U16.pow_try intTimes
+U16.range_exclusive_from intRange
+U16.range_exclusive_to intRange
+U16.range_inclusive_from intRange
+U16.range_inclusive_to intRange
+U16.range_iter intRange
+U16.range_len_if_known intRange
+U16.rem_by intDivide
+U16.shl_wrap intBits
+U16.shr_wrap intBits
+U16.shr_zf_wrap intBits
+U16.times intTimes
+U16.times_overflows intTimes
+U16.times_saturated intTimes
+U16.times_try intTimes
+U16.times_wrap intTimes
+U16.to intRange
+U16.to_dec - owned by numconv (conversion, text or byte form)
+U16.to_f32 - owned by numconv (conversion, text or byte form)
+U16.to_f64 - owned by numconv (conversion, text or byte form)
+U16.to_hash intCompare
+U16.to_i128 - owned by numconv (conversion, text or byte form)
+U16.to_i16_try - owned by numconv (conversion, text or byte form)
+U16.to_i16_wrap - owned by numconv (conversion, text or byte form)
+U16.to_i32 - owned by numconv (conversion, text or byte form)
+U16.to_i64 - owned by numconv (conversion, text or byte form)
+U16.to_i8_try - owned by numconv (conversion, text or byte form)
+U16.to_i8_wrap - owned by numconv (conversion, text or byte form)
+U16.to_str - owned by numconv (conversion, text or byte form)
+U16.to_u128 - owned by numconv (conversion, text or byte form)
+U16.to_u16 - owned by numconv (conversion, text or byte form)
+U16.to_u16_try - owned by numconv (conversion, text or byte form)
+U16.to_u16_wrap - owned by numconv (conversion, text or byte form)
+U16.to_u32 - owned by numconv (conversion, text or byte form)
+U16.to_u64 - owned by numconv (conversion, text or byte form)
+U16.to_u8_try - owned by numconv (conversion, text or byte form)
+U16.to_u8_wrap - owned by numconv (conversion, text or byte form)
+U16.until intRange
+U32.abs_diff intAddSub
+U32.bitwise_and intBits
+U32.bitwise_not intBits
+U32.bitwise_or intBits
+U32.bitwise_xor intBits
+U32.count_leading_zero_bits intBits
+U32.count_one_bits intBits
+U32.count_trailing_zero_bits intBits
+U32.decode - owned by numconv (serialization hook)
+U32.default intCompare
+U32.div_by intDivide
+U32.div_ceil_by intDivide
+U32.div_ceil_try intDivide
+U32.div_floor_by intDivide
+U32.div_trunc_by intDivide
+U32.div_try intDivide
+U32.encode - owned by numconv (serialization hook)
+U32.encoder_for - owned by numconv (serialization hook)
+U32.from_int_digits - owned by numconv (conversion, text or byte form)
+U32.from_le_bytes - owned by numconv (conversion, text or byte form)
+U32.from_numeral - owned by numconv (conversion, text or byte form)
+U32.from_str - owned by numconv (conversion, text or byte form)
+U32.from_str_prefix - owned by numconv (conversion, text or byte form)
+U32.from_utf8_prefix - owned by numconv (conversion, text or byte form)
+U32.highest intCompare
+U32.is_eq intCompare
+U32.is_even intCompare
+U32.is_gt intCompare
+U32.is_gte intCompare
+U32.is_lt intCompare
+U32.is_lte intCompare
+U32.is_multiple_of intDivide
+U32.is_odd intCompare
+U32.is_zero intCompare
+U32.lowest intCompare
+U32.max intCompare
+U32.min intCompare
+U32.minus intAddSub
+U32.minus_overflows intAddSub
+U32.minus_saturated intAddSub
+U32.minus_try intAddSub
+U32.minus_wrap intAddSub
+U32.mod_by intDivide
+U32.order_relative_to intCompare
+U32.parser_for - owned by numconv (serialization hook)
+U32.plus intAddSub
+U32.plus_overflows intAddSub
+U32.plus_saturated intAddSub
+U32.plus_try intAddSub
+U32.plus_wrap intAddSub
+U32.pow intTimes
+U32.pow_try intTimes
+U32.range_exclusive_from intRange
+U32.range_exclusive_to intRange
+U32.range_inclusive_from intRange
+U32.range_inclusive_to intRange
+U32.range_iter intRange
+U32.range_len_if_known intRange
+U32.rem_by intDivide
+U32.shl_wrap intBits
+U32.shr_wrap intBits
+U32.shr_zf_wrap intBits
+U32.times intTimes
+U32.times_overflows intTimes
+U32.times_saturated intTimes
+U32.times_try intTimes
+U32.times_wrap intTimes
+U32.to intRange
+U32.to_dec - owned by numconv (conversion, text or byte form)
+U32.to_f32 - owned by numconv (conversion, text or byte form)
+U32.to_f64 - owned by numconv (conversion, text or byte form)
+U32.to_hash intCompare
+U32.to_i128 - owned by numconv (conversion, text or byte form)
+U32.to_i16_try - owned by numconv (conversion, text or byte form)
+U32.to_i16_wrap - owned by numconv (conversion, text or byte form)
+U32.to_i32_try - owned by numconv (conversion, text or byte form)
+U32.to_i32_wrap - owned by numconv (conversion, text or byte form)
+U32.to_i64 - owned by numconv (conversion, text or byte form)
+U32.to_i8_try - owned by numconv (conversion, text or byte form)
+U32.to_i8_wrap - owned by numconv (conversion, text or byte form)
+U32.to_str - owned by numconv (conversion, text or byte form)
+U32.to_u128 - owned by numconv (conversion, text or byte form)
+U32.to_u16_try - owned by numconv (conversion, text or byte form)
+U32.to_u16_wrap - owned by numconv (conversion, text or byte form)
+U32.to_u32 - owned by numconv (conversion, text or byte form)
+U32.to_u32_try - owned by numconv (conversion, text or byte form)
+U32.to_u32_wrap - owned by numconv (conversion, text or byte form)
+U32.to_u64 - owned by numconv (conversion, text or byte form)
+U32.to_u8_try - owned by numconv (conversion, text or byte form)
+U32.to_u8_wrap - owned by numconv (conversion, text or byte form)
+U32.until intRange
+U64.abs_diff intAddSub
+U64.append_le_bytes_to - owned by numconv (conversion, text or byte form)
+U64.bitwise_and intBits
+U64.bitwise_not intBits
+U64.bitwise_or intBits
+U64.bitwise_xor intBits
+U64.count_leading_zero_bits intBits
+U64.count_one_bits intBits
+U64.count_trailing_zero_bits intBits
+U64.decode - owned by numconv (serialization hook)
+U64.default intCompare
+U64.div_by intDivide
+U64.div_ceil_by intDivide
+U64.div_ceil_try intDivide
+U64.div_floor_by intDivide
+U64.div_trunc_by intDivide
+U64.div_try intDivide
+U64.encode - owned by numconv (serialization hook)
+U64.encoder_for - owned by numconv (serialization hook)
+U64.from_int_digits - owned by numconv (conversion, text or byte form)
+U64.from_le_bytes - owned by numconv (conversion, text or byte form)
+U64.from_numeral - owned by numconv (conversion, text or byte form)
+U64.from_str - owned by numconv (conversion, text or byte form)
+U64.from_str_prefix - owned by numconv (conversion, text or byte form)
+U64.from_utf8_prefix - owned by numconv (conversion, text or byte form)
+U64.highest intCompare
+U64.is_eq intCompare
+U64.is_even intCompare
+U64.is_gt intCompare
+U64.is_gte intCompare
+U64.is_lt intCompare
+U64.is_lte intCompare
+U64.is_multiple_of intDivide
+U64.is_odd intCompare
+U64.is_zero intCompare
+U64.lowest intCompare
+U64.max intCompare
+U64.min intCompare
+U64.minus intAddSub
+U64.minus_overflows intAddSub
+U64.minus_saturated intAddSub
+U64.minus_try intAddSub
+U64.minus_wrap intAddSub
+U64.mod_by intDivide
+U64.order_relative_to intCompare
+U64.parser_for - owned by numconv (serialization hook)
+U64.plus intAddSub
+U64.plus_overflows intAddSub
+U64.plus_saturated intAddSub
+U64.plus_try intAddSub
+U64.plus_wrap intAddSub
+U64.pow intTimes
+U64.pow_try intTimes
+U64.range_exclusive_from intRange
+U64.range_exclusive_to intRange
+U64.range_inclusive_from intRange
+U64.range_inclusive_to intRange
+U64.range_iter intRange
+U64.range_len_if_known intRange
+U64.rem_by intDivide
+U64.shl_wrap intBits
+U64.shr_wrap intBits
+U64.shr_zf_wrap intBits
+U64.times intTimes
+U64.times_overflows intTimes
+U64.times_saturated intTimes
+U64.times_try intTimes
+U64.times_wrap intTimes
+U64.to intRange
+U64.to_dec - owned by numconv (conversion, text or byte form)
+U64.to_f32 - owned by numconv (conversion, text or byte form)
+U64.to_f64 - owned by numconv (conversion, text or byte form)
+U64.to_hash intCompare
+U64.to_i128 - owned by numconv (conversion, text or byte form)
+U64.to_i16_try - owned by numconv (conversion, text or byte form)
+U64.to_i16_wrap - owned by numconv (conversion, text or byte form)
+U64.to_i32_try - owned by numconv (conversion, text or byte form)
+U64.to_i32_wrap - owned by numconv (conversion, text or byte form)
+U64.to_i64_try - owned by numconv (conversion, text or byte form)
+U64.to_i64_wrap - owned by numconv (conversion, text or byte form)
+U64.to_i8_try - owned by numconv (conversion, text or byte form)
+U64.to_i8_wrap - owned by numconv (conversion, text or byte form)
+U64.to_str - owned by numconv (conversion, text or byte form)
+U64.to_u128 - owned by numconv (conversion, text or byte form)
+U64.to_u16_try - owned by numconv (conversion, text or byte form)
+U64.to_u16_wrap - owned by numconv (conversion, text or byte form)
+U64.to_u32_try - owned by numconv (conversion, text or byte form)
+U64.to_u32_wrap - owned by numconv (conversion, text or byte form)
+U64.to_u64 - owned by numconv (conversion, text or byte form)
+U64.to_u64_try - owned by numconv (conversion, text or byte form)
+U64.to_u64_wrap - owned by numconv (conversion, text or byte form)
+U64.to_u8_try - owned by numconv (conversion, text or byte form)
+U64.to_u8_wrap - owned by numconv (conversion, text or byte form)
+U64.until intRange
+U8.abs_diff intAddSub
+U8.bitwise_and intBits
+U8.bitwise_not intBits
+U8.bitwise_or intBits
+U8.bitwise_xor intBits
+U8.count_leading_zero_bits intBits
+U8.count_one_bits intBits
+U8.count_trailing_zero_bits intBits
+U8.decode - owned by numconv (serialization hook)
+U8.default intCompare
+U8.div_by intDivide
+U8.div_ceil_by intDivide
+U8.div_ceil_try intDivide
+U8.div_floor_by intDivide
+U8.div_trunc_by intDivide
+U8.div_try intDivide
+U8.encode - owned by numconv (serialization hook)
+U8.encoder_for - owned by numconv (serialization hook)
+U8.from_int_digits - owned by numconv (conversion, text or byte form)
+U8.from_numeral - owned by numconv (conversion, text or byte form)
+U8.from_str - owned by numconv (conversion, text or byte form)
+U8.from_str_prefix - owned by numconv (conversion, text or byte form)
+U8.from_utf8_prefix - owned by numconv (conversion, text or byte form)
+U8.highest intCompare
+U8.is_eq intCompare
+U8.is_even intCompare
+U8.is_gt intCompare
+U8.is_gte intCompare
+U8.is_lt intCompare
+U8.is_lte intCompare
+U8.is_multiple_of intDivide
+U8.is_odd intCompare
+U8.is_zero intCompare
+U8.lowest intCompare
+U8.max intCompare
+U8.min intCompare
+U8.minus intAddSub
+U8.minus_overflows intAddSub
+U8.minus_saturated intAddSub
+U8.minus_try intAddSub
+U8.minus_wrap intAddSub
+U8.mod_by intDivide
+U8.order_relative_to intCompare
+U8.parser_for - owned by numconv (serialization hook)
+U8.plus intAddSub
+U8.plus_overflows intAddSub
+U8.plus_saturated intAddSub
+U8.plus_try intAddSub
+U8.plus_wrap intAddSub
+U8.pow intTimes
+U8.pow_try intTimes
+U8.range_exclusive_from intRange
+U8.range_exclusive_to intRange,listRange
+U8.range_inclusive_from intRange
+U8.range_inclusive_to intRange,listRange
+U8.range_iter intRange
+U8.range_len_if_known intRange
+U8.rem_by intDivide
+U8.shl_wrap intBits
+U8.shr_wrap intBits
+U8.shr_zf_wrap intBits
+U8.times intTimes
+U8.times_overflows intTimes
+U8.times_saturated intTimes
+U8.times_try intTimes
+U8.times_wrap intTimes
+U8.to intRange
+U8.to_dec - owned by numconv (conversion, text or byte form)
+U8.to_f32 - owned by numconv (conversion, text or byte form)
+U8.to_f64 - owned by numconv (conversion, text or byte form)
+U8.to_hash intCompare
+U8.to_i128 - owned by numconv (conversion, text or byte form)
+U8.to_i16 - owned by numconv (conversion, text or byte form)
+U8.to_i32 - owned by numconv (conversion, text or byte form)
+U8.to_i64 - owned by numconv (conversion, text or byte form)
+U8.to_i8_try - owned by numconv (conversion, text or byte form)
+U8.to_i8_wrap - owned by numconv (conversion, text or byte form)
+U8.to_str - owned by numconv (conversion, text or byte form)
+U8.to_u128 - owned by numconv (conversion, text or byte form)
+U8.to_u16 - owned by numconv (conversion, text or byte form)
+U8.to_u32 - owned by numconv (conversion, text or byte form)
+U8.to_u64 - owned by numconv (conversion, text or byte form)
+U8.to_u8 - owned by numconv (conversion, text or byte form)
+U8.to_u8_try - owned by numconv (conversion, text or byte form)
+U8.to_u8_wrap - owned by numconv (conversion, text or byte form)
+U8.until intRange

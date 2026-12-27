@@ -219,13 +219,12 @@ pub const Digests = struct {
         std.debug.print("\n", .{});
     }
 
-    const SurfacePart = enum { name, checking, templates, bindings, methods, defaults, nominals, consts, values, imports };
+    const SurfacePart = enum { name, checking, bindings, methods, defaults, nominals, consts, values, imports };
 
     fn hashSurfacePart(self: *Digests, hasher: *Sha256, artifact: *const Artifact, part: SurfacePart) Allocator.Error!void {
         switch (part) {
             .name => hasher.update(&self.nameOf(artifact.key.bytes)),
             .checking => hasher.update(&artifact.moduleEnvConst().checking_dependency.digest),
-            .templates => for (artifact.exported_procedure_templates.templates.items()) |exported| self.hashTemplateRef(hasher, artifact, exported.template),
             .bindings => self.hashBindings(hasher, artifact),
             .methods => try self.hashMethods(hasher, artifact),
             .defaults => hasher.update(std.mem.asBytes(&@as(u32, @intCast(try artifact.bodies().defaultExprCount(self.gpa))))),
@@ -318,9 +317,6 @@ pub const Digests = struct {
     /// they name, and the stored values they restore.
     fn hashPublicSurface(self: *Digests, hasher: *Sha256, artifact: *const Artifact) Allocator.Error!void {
         hasher.update(&artifact.moduleEnvConst().checking_dependency.digest);
-        for (artifact.exported_procedure_templates.templates.items()) |exported| {
-            self.hashTemplateRef(hasher, artifact, exported.template);
-        }
         self.hashBindings(hasher, artifact);
         try self.hashMethods(hasher, artifact);
         hasher.update(std.mem.asBytes(&@as(u32, @intCast(try artifact.bodies().defaultExprCount(self.gpa)))));

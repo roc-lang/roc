@@ -517,6 +517,7 @@ pub const LayoutRuntime = struct {
             .erased_callable_decref => {
                 const alloc_ptr = val.read(?[*]u8);
                 if (builtins.erased_callable.isFrame(alloc_ptr, atomicity)) return;
+                if (builtins.erased_callable.isSlot(alloc_ptr)) return builtins.erased_callable.decrefWithAtomicity(alloc_ptr, atomicity, self.roc_ops);
                 if (!utils.releaseDataPtr(alloc_ptr, atomicity, self.roc_ops)) return;
                 self.performErasedCallableFinalDrop(alloc_ptr, .decref, count);
                 utils.freeDataPtrC(
@@ -530,6 +531,7 @@ pub const LayoutRuntime = struct {
                 const alloc_ptr = val.read(?[*]u8);
                 // A heap callable's caller owns its only reference.
                 if (builtins.erased_callable.isFrame(alloc_ptr, .single_thread)) return;
+                if (builtins.erased_callable.isSlot(alloc_ptr)) return builtins.erased_callable.free(alloc_ptr, self.roc_ops);
                 self.performErasedCallableFinalDrop(alloc_ptr, .free, count);
                 builtins.utils.freeDataPtrC(
                     alloc_ptr,

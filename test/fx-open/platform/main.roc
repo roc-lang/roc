@@ -12,6 +12,10 @@ platform ""
     }
     targets: {
         inputs_dir: "targets/",
+        isolated: {
+            "libhost.a": "isolated_libhost.a",
+            "host.lib": "isolated_host.lib",
+        },
         x64mac: { inputs: ["libhost.a", app] },
         arm64mac: { inputs: ["libhost.a", app] },
         x64musl: { inputs: ["rcrt1.o", "libhost.a", app, "libc.a"] },

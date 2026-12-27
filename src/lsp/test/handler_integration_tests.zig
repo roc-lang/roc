@@ -323,12 +323,23 @@ pub const specs = [_]integration_spec.Spec{
     .{ .name = "binding handlers resolve plain var reassignment occurrences", .run = bindingHandlersResolvePlainReassignments },
     .{ .name = "binding handlers resolve structural var reassignment occurrences", .run = bindingHandlersResolveStructuralReassignments },
     .{ .name = "rename handler refuses a name already visible in scope", .run = renameHandlerRefusesNameAlreadyInScope },
+    .{ .name = "rename handler rewrites a string pattern capture", .run = renameHandlerRewritesStringPatternCapture },
     .{ .name = "rename handler distinguishes record labels from bindings (issue 12518)", .run = renameHandlerDistinguishesRecordLabelsFromBindings },
     .{ .name = "rename handler refuses a name that changes what it means", .run = renameHandlerRefusesMeaningChangingName },
     .{ .name = "rename handler refuses a document that does not compile", .run = renameHandlerRefusesUncompilableDocument },
     .{ .name = "prepare rename reports the occurrence under the cursor", .run = prepareRenameReportsOccurrenceUnderCursor },
     .{ .name = "references handler honours includeDeclaration", .run = referencesHandlerHonoursIncludeDeclaration },
     .{ .name = "references handler respects shadowing", .run = referencesHandlerRespectsShadowing },
+    .{ .name = "issue 14399: references include a use as a shorthand record field", .run = referencesIncludeShorthandRecordField },
+    .{ .name = "issue 14399: rename keeps the field name of a shorthand record field", .run = renameKeepsShorthandRecordFieldName },
+    .{ .name = "issue 14226: rename keeps the field name of a shorthand record destructure", .run = renameKeepsShorthandDestructureFieldName },
+    .{ .name = "issue 14400: rename rewrites a name in every alternative of a match pattern", .run = renameRewritesEveryPatternAlternative },
+    .{ .name = "issue 14400: references include a name in every alternative of a match pattern", .run = referencesIncludeEveryPatternAlternative },
+    .{ .name = "issue 14447: rename rewrites a name in the platform header's provides", .run = renameRewritesPlatformProvides },
+    .{ .name = "issue 14447: rename refuses a name the app header provides", .run = renameRefusesAppProvidedName },
+    .{ .name = "issue 14447: rename rewrites a name in a default field value", .run = renameRewritesDefaultFieldValue },
+    .{ .name = "rename finds every form a name is written in", .run = renameFindsEveryWrittenForm },
+    .{ .name = "rename refuses the main! of a headerless app", .run = renameRefusesHeaderlessMain },
     .{ .name = "inlay hints show inferred types and skip annotated bindings", .run = inlayHintsShowInferredTypes },
     .{ .name = "inlay hints stay within the requested range and truncate long types", .run = inlayHintsRespectRangeAndLength },
     .{ .name = "inlay hints survive an out-of-range end line", .run = inlayHintsSurviveOutOfRangeEndLine },
@@ -1219,6 +1230,51 @@ pub fn renameHandlerRefusesNameAlreadyInScope() integration_spec.SpecError!void 
     try std.testing.expectEqual(@as(usize, 2), edits.array.items.len);
 }
 
+/// Verifies a rename rewrites only the name inside a string pattern's `${...}`.
+pub fn renameHandlerRewritesStringPatternCapture() integration_spec.SpecError!void {
+    const allocator = test_env.allocator;
+    var tmp = test_env.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.dir.realPathFileAlloc(test_env.io, ".", allocator);
+    defer allocator.free(tmp_path);
+    const fixture = try renameFixture(allocator, tmp_path, "rename_capture.roc");
+    defer allocator.free(fixture.path);
+    defer allocator.free(fixture.uri);
+    const platform_path = try platformPath(allocator);
+    defer allocator.free(platform_path);
+
+    const source = try std.fmt.allocPrint(allocator,
+        \\app [main] {{ pf: platform "{s}" }}
+        \\
+        \\user_id = |path| match path {{
+        \\    "users/${{id}}" => id
+        \\    _ => "none"
+        \\}}
+        \\
+        \\main = user_id("users/42")
+    , .{platform_path});
+    defer allocator.free(source);
+
+    const rename = try std.fmt.allocPrint(allocator,
+        \\{{"jsonrpc":"2.0","id":2,"method":"textDocument/rename","params":{{"textDocument":{{"uri":"{s}"}},"position":{{"line":3,"character":13}},"newName":"name"}}}}
+    , .{fixture.uri});
+    defer allocator.free(rename);
+
+    const responses = try runSessionResponses(allocator, tmp_path, fixture.uri, source, &.{rename});
+    defer {
+        for (responses) |body| allocator.free(body);
+        allocator.free(responses);
+    }
+
+    var response = try responseById(allocator, responses, 2);
+    defer response.deinit();
+    const edits = try workspaceEditsFor(try response.result(), fixture.uri);
+    try std.testing.expect(edits == .array);
+    try std.testing.expectEqual(@as(usize, 2), edits.array.items.len);
+    try std.testing.expect(try hasEdit(edits, 3, 13, 15, "name"));
+    try std.testing.expect(try hasEdit(edits, 3, 21, 23, "name"));
+}
+
 /// Record labels do not reserve local names; only the patterns they contain do.
 pub fn renameHandlerDistinguishesRecordLabelsFromBindings() integration_spec.SpecError!void {
     const allocator = test_env.allocator;
@@ -1613,6 +1669,306 @@ pub fn referencesHandlerRespectsShadowing() integration_spec.SpecError!void {
     try std.testing.expect((try nothing.result()) == .null);
 }
 
+/// The program from https://github.com/roc-lang/roc/issues/14399, where the
+/// parameter `value` is read by the shorthand record field `{ value, ... }`.
+const shorthand_record_field_source =
+    \\pair : U8 -> { value : U8, rest : U8 }
+    \\pair = |value| {
+    \\    { value, rest: 0 }
+    \\}
+    \\
+    \\expect pair(1) == { value: 1, rest: 0 }
+    \\
+    \\main! = |_| Ok({})
+    \\
+;
+
+/// Repro for https://github.com/roc-lang/roc/issues/14399.
+///
+/// A shorthand record field reads the variable it names, so references to that
+/// variable include it, whether asked from the parameter or from the field.
+pub fn referencesIncludeShorthandRecordField() integration_spec.SpecError!void {
+    const allocator = test_env.allocator;
+    var tmp = test_env.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.dir.realPathFileAlloc(test_env.io, ".", allocator);
+    defer allocator.free(tmp_path);
+    const fixture = try renameFixture(allocator, tmp_path, "references_shorthand_field.roc");
+    defer allocator.free(fixture.path);
+    defer allocator.free(fixture.uri);
+
+    const from_field = try std.fmt.allocPrint(allocator,
+        \\{{"jsonrpc":"2.0","id":2,"method":"textDocument/references","params":{{"textDocument":{{"uri":"{s}"}},"position":{{"line":2,"character":6}},"context":{{"includeDeclaration":true}}}}}}
+    , .{fixture.uri});
+    defer allocator.free(from_field);
+    const from_parameter = try std.fmt.allocPrint(allocator,
+        \\{{"jsonrpc":"2.0","id":3,"method":"textDocument/references","params":{{"textDocument":{{"uri":"{s}"}},"position":{{"line":1,"character":8}},"context":{{"includeDeclaration":true}}}}}}
+    , .{fixture.uri});
+    defer allocator.free(from_parameter);
+
+    const responses = try runSessionResponses(allocator, tmp_path, fixture.uri, shorthand_record_field_source, &.{ from_field, from_parameter });
+    defer {
+        for (responses) |body| allocator.free(body);
+        allocator.free(responses);
+    }
+
+    for ([_]i64{ 2, 3 }) |id| {
+        var response = try responseById(allocator, responses, id);
+        defer response.deinit();
+        const locations = try response.result();
+        errdefer std.debug.print("references response {d}: {f}\n", .{ id, std.json.fmt(locations, .{}) });
+        try std.testing.expect(locations == .array);
+        try std.testing.expect(try hasLocation(locations, fixture.uri, 1, 8, 13));
+        try std.testing.expect(try hasLocation(locations, fixture.uri, 2, 6, 11));
+        try std.testing.expectEqual(@as(usize, 2), locations.array.items.len);
+    }
+}
+
+/// Byte offset of an LSP position in an ASCII document.
+fn asciiOffset(source: []const u8, position: std.json.Value) integration_spec.SpecError!usize {
+    var remaining = try integerField(position, "line");
+    var line_start: usize = 0;
+    while (remaining > 0) : (remaining -= 1) {
+        const newline = std.mem.findScalarPos(u8, source, line_start, '\n') orelse return error.TestUnexpectedResult;
+        line_start = newline + 1;
+    }
+    return line_start + @as(usize, @intCast(try integerField(position, "character")));
+}
+
+/// Apply non-overlapping text edits to an ASCII document. Caller owns the result.
+fn applyAsciiEdits(allocator: std.mem.Allocator, source: []const u8, edits: std.json.Value) integration_spec.SpecError![]u8 {
+    if (edits != .array) return error.TestUnexpectedResult;
+    const Splice = struct {
+        start: usize,
+        end: usize,
+        text: []const u8,
+
+        fn lessThan(_: void, a: @This(), b: @This()) bool {
+            return a.start < b.start;
+        }
+    };
+    var splices: std.ArrayList(Splice) = .empty;
+    defer splices.deinit(allocator);
+    for (edits.array.items) |edit| {
+        const range = try objectField(edit, "range");
+        try splices.append(allocator, .{
+            .start = try asciiOffset(source, try objectField(range, "start")),
+            .end = try asciiOffset(source, try objectField(range, "end")),
+            .text = try stringField(edit, "newText"),
+        });
+    }
+    std.mem.sort(Splice, splices.items, {}, Splice.lessThan);
+
+    var edited: std.ArrayList(u8) = .empty;
+    errdefer edited.deinit(allocator);
+    var copied: usize = 0;
+    for (splices.items) |splice| {
+        try std.testing.expect(copied <= splice.start and splice.start <= splice.end and splice.end <= source.len);
+        try edited.appendSlice(allocator, source[copied..splice.start]);
+        try edited.appendSlice(allocator, splice.text);
+        copied = splice.end;
+    }
+    try edited.appendSlice(allocator, source[copied..]);
+    return edited.toOwnedSlice(allocator);
+}
+
+/// Repro for https://github.com/roc-lang/roc/issues/14399.
+///
+/// Renaming a variable read by a shorthand record field writes the field out
+/// in full, because the field keeps its name: `{ value, ... }` becomes
+/// `{ value: zz, ... }`. Refusing the rename is also sound; an edit that leaves
+/// the field reading a name that is not in scope is not.
+pub fn renameKeepsShorthandRecordFieldName() integration_spec.SpecError!void {
+    const allocator = test_env.allocator;
+    var tmp = test_env.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.dir.realPathFileAlloc(test_env.io, ".", allocator);
+    defer allocator.free(tmp_path);
+    const fixture = try renameFixture(allocator, tmp_path, "rename_shorthand_field.roc");
+    defer allocator.free(fixture.path);
+    defer allocator.free(fixture.uri);
+
+    const rename = try std.fmt.allocPrint(allocator,
+        \\{{"jsonrpc":"2.0","id":2,"method":"textDocument/rename","params":{{"textDocument":{{"uri":"{s}"}},"position":{{"line":1,"character":8}},"newName":"zz"}}}}
+    , .{fixture.uri});
+    defer allocator.free(rename);
+
+    const responses = try runSessionResponses(allocator, tmp_path, fixture.uri, shorthand_record_field_source, &.{rename});
+    defer {
+        for (responses) |body| allocator.free(body);
+        allocator.free(responses);
+    }
+
+    var response = try responseById(allocator, responses, 2);
+    defer response.deinit();
+    if (response.parsed.value.object.get("error")) |refusal| {
+        try std.testing.expectEqual(@as(i64, -32803), try integerField(refusal, "code"));
+        return;
+    }
+
+    const edits = try workspaceEditsFor(try response.result(), fixture.uri);
+    const renamed = try applyAsciiEdits(allocator, shorthand_record_field_source, edits);
+    defer allocator.free(renamed);
+    try std.testing.expectEqualStrings(
+        \\pair : U8 -> { value : U8, rest : U8 }
+        \\pair = |zz| {
+        \\    { value: zz, rest: 0 }
+        \\}
+        \\
+        \\expect pair(1) == { value: 1, rest: 0 }
+        \\
+        \\main! = |_| Ok({})
+        \\
+    , renamed);
+}
+
+/// Repro for https://github.com/roc-lang/roc/issues/14226.
+///
+/// `{ age }` in a pattern names a field and binds a variable. Renaming the
+/// variable keeps the field name, so the destructure is written out in full:
+/// `{ age }` becomes `{ age: years }`, from the binding and from its use alike.
+pub fn renameKeepsShorthandDestructureFieldName() integration_spec.SpecError!void {
+    const allocator = test_env.allocator;
+    var tmp = test_env.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.dir.realPathFileAlloc(test_env.io, ".", allocator);
+    defer allocator.free(tmp_path);
+    const fixture = try renameFixture(allocator, tmp_path, "rename_shorthand_destructure.roc");
+    defer allocator.free(fixture.path);
+    defer allocator.free(fixture.uri);
+
+    const source =
+        \\main! = |_| Ok({})
+        \\
+        \\next : { age : U8 } -> U8
+        \\next = |{ age }| age + 1
+        \\
+        \\expect next({ age: 1 }) == 2
+        \\
+    ;
+
+    // The binding in the pattern, then its use in the body.
+    for ([_]i64{ 10, 17 }) |from| {
+        const request = try std.fmt.allocPrint(allocator,
+            \\{{"jsonrpc":"2.0","id":2,"method":"textDocument/rename","params":{{"textDocument":{{"uri":"{s}"}},"position":{{"line":3,"character":{d}}},"newName":"years"}}}}
+        , .{ fixture.uri, from });
+        defer allocator.free(request);
+
+        const responses = try runSessionResponses(allocator, tmp_path, fixture.uri, source, &.{request});
+        defer {
+            for (responses) |body| allocator.free(body);
+            allocator.free(responses);
+        }
+
+        var response = try responseById(allocator, responses, 2);
+        defer response.deinit();
+        errdefer std.debug.print("rename from 3:{d}: {f}\n", .{ from, std.json.fmt(response.parsed.value, .{}) });
+        const edits = try workspaceEditsFor(try response.result(), fixture.uri);
+        const renamed = try applyAsciiEdits(allocator, source, edits);
+        defer allocator.free(renamed);
+        try std.testing.expectEqualStrings(
+            \\main! = |_| Ok({})
+            \\
+            \\next : { age : U8 } -> U8
+            \\next = |{ age: years }| years + 1
+            \\
+            \\expect next({ age: 1 }) == 2
+            \\
+        , renamed);
+    }
+}
+
+/// `y` is bound by both alternatives of the first branch and read by its body.
+const pattern_alternatives_source =
+    "pick : U8, U8 -> U8\n" ++
+    "pick = |a, b| match (a, b) {\n" ++
+    "\t(0, y) | (y, 0) => y\n" ++
+    "\t_ => 0\n" ++
+    "}\n" ++
+    "\n" ++
+    "expect pick(0, 4) == 4\n" ++
+    "\n" ++
+    "main! = |_| Ok({})\n";
+
+/// Start characters of the three occurrences of `y`, all on line 2.
+const pattern_alternatives_characters = [_]i64{ 5, 11, 20 };
+
+/// Repro for https://github.com/roc-lang/roc/issues/14400.
+///
+/// The alternatives of a match branch bind one name between them, so renaming
+/// it from any occurrence rewrites it in every alternative and in the body.
+pub fn renameRewritesEveryPatternAlternative() integration_spec.SpecError!void {
+    const allocator = test_env.allocator;
+    var tmp = test_env.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.dir.realPathFileAlloc(test_env.io, ".", allocator);
+    defer allocator.free(tmp_path);
+    const fixture = try renameFixture(allocator, tmp_path, "rename_pattern_alternatives.roc");
+    defer allocator.free(fixture.path);
+    defer allocator.free(fixture.uri);
+
+    for (pattern_alternatives_characters) |from| {
+        const request = try std.fmt.allocPrint(allocator,
+            \\{{"jsonrpc":"2.0","id":2,"method":"textDocument/rename","params":{{"textDocument":{{"uri":"{s}"}},"position":{{"line":2,"character":{d}}},"newName":"zz"}}}}
+        , .{ fixture.uri, from });
+        defer allocator.free(request);
+
+        const responses = try runSessionResponses(allocator, tmp_path, fixture.uri, pattern_alternatives_source, &.{request});
+        defer {
+            for (responses) |body| allocator.free(body);
+            allocator.free(responses);
+        }
+
+        var response = try responseById(allocator, responses, 2);
+        defer response.deinit();
+        errdefer std.debug.print("rename from 2:{d}: {f}\n", .{ from, std.json.fmt(response.parsed.value, .{}) });
+        const edits = try workspaceEditsFor(try response.result(), fixture.uri);
+        try std.testing.expect(edits == .array);
+        for (pattern_alternatives_characters) |start| {
+            try std.testing.expect(try hasEdit(edits, 2, start, start + 1, "zz"));
+        }
+        try std.testing.expectEqual(pattern_alternatives_characters.len, edits.array.items.len);
+    }
+}
+
+/// Repro for https://github.com/roc-lang/roc/issues/14400.
+///
+/// The alternatives of a match branch bind one name between them, so its
+/// references are the same from any occurrence: every alternative and the body.
+pub fn referencesIncludeEveryPatternAlternative() integration_spec.SpecError!void {
+    const allocator = test_env.allocator;
+    var tmp = test_env.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.dir.realPathFileAlloc(test_env.io, ".", allocator);
+    defer allocator.free(tmp_path);
+    const fixture = try renameFixture(allocator, tmp_path, "references_pattern_alternatives.roc");
+    defer allocator.free(fixture.path);
+    defer allocator.free(fixture.uri);
+
+    for (pattern_alternatives_characters) |from| {
+        const request = try std.fmt.allocPrint(allocator,
+            \\{{"jsonrpc":"2.0","id":2,"method":"textDocument/references","params":{{"textDocument":{{"uri":"{s}"}},"position":{{"line":2,"character":{d}}},"context":{{"includeDeclaration":true}}}}}}
+        , .{ fixture.uri, from });
+        defer allocator.free(request);
+
+        const responses = try runSessionResponses(allocator, tmp_path, fixture.uri, pattern_alternatives_source, &.{request});
+        defer {
+            for (responses) |body| allocator.free(body);
+            allocator.free(responses);
+        }
+
+        var response = try responseById(allocator, responses, 2);
+        defer response.deinit();
+        errdefer std.debug.print("references from 2:{d}: {f}\n", .{ from, std.json.fmt(response.parsed.value, .{}) });
+        const locations = try response.result();
+        try std.testing.expect(locations == .array);
+        for (pattern_alternatives_characters) |start| {
+            try std.testing.expect(try hasLocation(locations, fixture.uri, 2, start, start + 1));
+        }
+        try std.testing.expectEqual(pattern_alternatives_characters.len, locations.array.items.len);
+    }
+}
+
 /// Verifies the name written on a type annotation can start an operation, not
 /// just be swept up by one.
 ///
@@ -1761,6 +2117,295 @@ pub fn positionsUseUtf16CodeUnits() integration_spec.SpecError!void {
     try std.testing.expectEqual(@as(usize, 2), edits.array.items.len);
     try std.testing.expect(try hasEdit(edits, 2, 0, 3, "total"));
     try std.testing.expect(try hasEdit(edits, 4, 20, 23, "total"));
+}
+
+/// Rename the name at a position in a fresh document and return the document's
+/// new text, or null when the server refuses the rename. Caller owns the text.
+fn renamedSource(
+    source: []const u8,
+    line: u32,
+    character: u32,
+    new_name: []const u8,
+) integration_spec.SpecError!?[]u8 {
+    const allocator = test_env.allocator;
+    var tmp = test_env.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.dir.realPathFileAlloc(test_env.io, ".", allocator);
+    defer allocator.free(tmp_path);
+    const fixture = try renameFixture(allocator, tmp_path, "main.roc");
+    defer allocator.free(fixture.path);
+    defer allocator.free(fixture.uri);
+
+    const request = try std.fmt.allocPrint(allocator,
+        \\{{"jsonrpc":"2.0","id":2,"method":"textDocument/rename","params":{{"textDocument":{{"uri":"{s}"}},"position":{{"line":{d},"character":{d}}},"newName":"{s}"}}}}
+    , .{ fixture.uri, line, character, new_name });
+    defer allocator.free(request);
+
+    const responses = try runSessionResponses(allocator, tmp_path, fixture.uri, source, &.{request});
+    defer {
+        for (responses) |body| allocator.free(body);
+        allocator.free(responses);
+    }
+
+    var response = try responseById(allocator, responses, 2);
+    defer response.deinit();
+    if (response.parsed.value.object.get("error")) |refusal| {
+        try std.testing.expectEqual(@as(i64, -32803), try integerField(refusal, "code"));
+        return null;
+    }
+
+    const edits = try workspaceEditsFor(try response.result(), fixture.uri);
+    return try applyAsciiEdits(allocator, source, edits);
+}
+
+/// Repro for https://github.com/roc-lang/roc/issues/14447.
+///
+/// A platform's `provides` names a binding of the module, so renaming that
+/// binding rewrites it there too. Refusing the rename is also sound; an edit
+/// that leaves the header naming a binding that does not exist is not.
+pub fn renameRewritesPlatformProvides() integration_spec.SpecError!void {
+    const source =
+        \\platform ""
+        \\    requires {} { main : Str }
+        \\    exposes []
+        \\    packages {}
+        \\    provides { "roc_answer": answer }
+        \\    targets: { inputs_dir: "targets/", x64musl: { inputs: [app] } }
+        \\
+        \\answer : Str -> Str
+        \\answer = |_| main
+        \\
+    ;
+    const renamed = try renamedSource(source, 8, 0, "reply") orelse return;
+    defer test_env.allocator.free(renamed);
+    try std.testing.expectEqualStrings(
+        \\platform ""
+        \\    requires {} { main : Str }
+        \\    exposes []
+        \\    packages {}
+        \\    provides { "roc_answer": reply }
+        \\    targets: { inputs_dir: "targets/", x64musl: { inputs: [app] } }
+        \\
+        \\reply : Str -> Str
+        \\reply = |_| main
+        \\
+    , renamed);
+}
+
+/// Repro for https://github.com/roc-lang/roc/issues/14447.
+///
+/// The names in an app's header are the ones its platform requires, so they
+/// cannot be renamed. The app's other bindings can.
+pub fn renameRefusesAppProvidedName() integration_spec.SpecError!void {
+    const source =
+        \\app [main!] {}
+        \\
+        \\unit = {}
+        \\
+        \\main! = |_| Ok(unit)
+        \\
+    ;
+
+    const other = try renamedSource(source, 2, 0, "nothing") orelse return error.TestUnexpectedResult;
+    defer test_env.allocator.free(other);
+    try std.testing.expectEqualStrings(
+        \\app [main!] {}
+        \\
+        \\nothing = {}
+        \\
+        \\main! = |_| Ok(nothing)
+        \\
+    , other);
+
+    if (try renamedSource(source, 4, 0, "start!")) |renamed| {
+        defer test_env.allocator.free(renamed);
+        std.debug.print("expected the rename to be refused, but it produced:\n{s}\n", .{renamed});
+        return error.TestUnexpectedResult;
+    }
+}
+
+/// Repro for https://github.com/roc-lang/roc/issues/14447.
+///
+/// The default value of a record field is an expression, so a name it reads is
+/// rewritten with the binding. Refusing the rename is also sound; an edit that
+/// leaves the default reading a name that is not in scope is not.
+pub fn renameRewritesDefaultFieldValue() integration_spec.SpecError!void {
+    const source =
+        \\base : U8
+        \\base = 2
+        \\
+        \\Config := { size : U8 ?? base + 1 }
+        \\
+        \\size : Config -> U8
+        \\size = |config| config.size
+        \\
+        \\expect size({}) == 3
+        \\
+        \\main! = |_| Ok({})
+        \\
+    ;
+    const renamed = try renamedSource(source, 1, 0, "start") orelse return;
+    defer test_env.allocator.free(renamed);
+    try std.testing.expectEqualStrings(
+        \\start : U8
+        \\start = 2
+        \\
+        \\Config := { size : U8 ?? start + 1 }
+        \\
+        \\size : Config -> U8
+        \\size = |config| config.size
+        \\
+        \\expect size({}) == 3
+        \\
+        \\main! = |_| Ok({})
+        \\
+    , renamed);
+}
+
+/// Every form in which a source spells a variable, as a document with the
+/// variable named `old` and the same document once it is renamed to `new_one`.
+const written_name_forms = [_]struct { name: []const u8, before: []const u8, after: []const u8 }{
+    .{
+        .name = "record builder field",
+        .before =
+        \\Cli(a) := { value : a }.{
+        \\    map2 : Cli(a), Cli(b), (a, b -> c) -> Cli(c)
+        \\    map2 = |a, b, f| Cli.{ value: f(a.value, b.value) }
+        \\}
+        \\
+        \\old : Cli(U8)
+        \\old = Cli.{ value: 1 }
+        \\
+        \\built = { old, other: old }.Cli
+        \\
+        ,
+        .after =
+        \\Cli(a) := { value : a }.{
+        \\    map2 : Cli(a), Cli(b), (a, b -> c) -> Cli(c)
+        \\    map2 = |a, b, f| Cli.{ value: f(a.value, b.value) }
+        \\}
+        \\
+        \\new_one : Cli(U8)
+        \\new_one = Cli.{ value: 1 }
+        \\
+        \\built = { old: new_one, other: new_one }.Cli
+        \\
+        ,
+    },
+    .{
+        .name = "nominal record construction and destructure",
+        .before =
+        \\Point := { old : U8, y : U8 }
+        \\
+        \\flip : Point -> Point
+        \\flip = |Point.{ old, y }| Point.{ old, y }
+        \\
+        ,
+        .after =
+        \\Point := { old : U8, y : U8 }
+        \\
+        \\flip : Point -> Point
+        \\flip = |Point.{ old: new_one, y }| Point.{ old: new_one, y }
+        \\
+        ,
+    },
+    .{
+        .name = "as pattern",
+        .before =
+        \\both : (U8, U8) -> ((U8, U8), U8)
+        \\both = |(first, _) as old| (old, first)
+        \\
+        ,
+        .after =
+        \\both : (U8, U8) -> ((U8, U8), U8)
+        \\both = |(first, _) as new_one| (new_one, first)
+        \\
+        ,
+    },
+    .{
+        .name = "record rest",
+        .before =
+        \\drop : { a : U8, b : U8 } -> { b : U8 }
+        \\drop = |{ a: _, ..old }| old
+        \\
+        ,
+        .after =
+        \\drop : { a : U8, b : U8 } -> { b : U8 }
+        \\drop = |{ a: _, ..new_one }| new_one
+        \\
+        ,
+    },
+    .{
+        .name = "match alternatives that bind the name in different ways",
+        .before =
+        \\pick : [Plain(U8), Field({ old : U8 }), Whole(U8)] -> U8
+        \\pick = |tag| match tag {
+        \\    Plain(old) | Field({ old }) | Whole(_ as old) if old > 1 => old
+        \\    _ => 0
+        \\}
+        \\
+        ,
+        .after =
+        \\pick : [Plain(U8), Field({ old : U8 }), Whole(U8)] -> U8
+        \\pick = |tag| match tag {
+        \\    Plain(new_one) | Field({ old: new_one }) | Whole(_ as new_one) if new_one > 1 => new_one
+        \\    _ => 0
+        \\}
+        \\
+        ,
+    },
+    .{
+        .name = "associated value read by a shorthand field",
+        .before =
+        \\Shop := [].{
+        \\    old : U8
+        \\    old = 10
+        \\
+        \\    prices : {} -> { old : U8, tax : U8 }
+        \\    prices = |{}| { old, tax: 1 }
+        \\}
+        \\
+        ,
+        .after =
+        \\Shop := [].{
+        \\    new_one : U8
+        \\    new_one = 10
+        \\
+        \\    prices : {} -> { old : U8, tax : U8 }
+        \\    prices = |{}| { old: new_one, tax: 1 }
+        \\}
+        \\
+        ,
+    },
+};
+
+/// Verifies a rename finds every form a name is written in.
+pub fn renameFindsEveryWrittenForm() integration_spec.SpecError!void {
+    const allocator = test_env.allocator;
+    for (written_name_forms) |form| {
+        errdefer std.debug.print("\nrename failed for: {s}\n", .{form.name});
+        const source = try std.fmt.allocPrint(allocator, "main! = |_| Ok({{}})\n\n{s}", .{form.before});
+        defer allocator.free(source);
+        const expected = try std.fmt.allocPrint(allocator, "main! = |_| Ok({{}})\n\n{s}", .{form.after});
+        defer allocator.free(expected);
+
+        // The last place each form names the variable is a use of it.
+        const last = std.mem.findLast(u8, source, "old") orelse return error.TestUnexpectedResult;
+        const line_start = (std.mem.findScalarLast(u8, source[0..last], '\n') orelse return error.TestUnexpectedResult) + 1;
+        const line: u32 = @intCast(std.mem.countScalar(u8, source[0..last], '\n'));
+        const renamed = try renamedSource(source, line, @intCast(last - line_start), "new_one") orelse
+            return error.TestUnexpectedResult;
+        defer allocator.free(renamed);
+        try std.testing.expectEqualStrings(expected, renamed);
+    }
+}
+
+/// Verifies a headerless app's `main!` keeps the name its platform looks for.
+pub fn renameRefusesHeaderlessMain() integration_spec.SpecError!void {
+    if (try renamedSource("main! = |_| Ok({})\n", 0, 0, "start!")) |renamed| {
+        defer test_env.allocator.free(renamed);
+        return error.TestUnexpectedResult;
+    }
 }
 
 /// Verifies rename refuses a binding whose declaration is not written as a

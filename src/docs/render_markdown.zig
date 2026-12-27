@@ -905,11 +905,14 @@ fn renderInline(rctx: *RenderCtx, text: []const u8, origin: [*]const u8) RenderE
     // Line breaks in `text` before the last disallowed link reported. Links
     // are reached in order of position, so this only ever counts onward.
     var run_cursor: LineCursor = .{};
+    // How many of the open frames are link labels.
+    var links_open: usize = 0;
     while (true) {
         if (i >= limit) {
             try reporting.writeEscapedHtml(w, text[plain_start..limit]);
             const frame = open.pop() orelse break;
             try w.writeAll(frame.close);
+            if (frame.link) links_open -= 1;
             i = frame.resume_at;
             plain_start = i;
             limit = if (open.getLastOrNull()) |outer| outer.content_end else text.len;
@@ -962,10 +965,17 @@ fn renderInline(rctx: *RenderCtx, text: []const u8, origin: [*]const u8) RenderE
                         .content_end = link.label_end,
                         .resume_at = link.end,
                         .close = if (linked) "</a>" else "",
+                        .link = true,
                     });
                     i = link.label_start;
                     plain_start = i;
                     limit = link.label_end;
+                    links_open += 1;
+                } else if (links_open > 0) {
+                    // Doc-comment shorthand references are never collected
+                    // inside a link (see `DocModel.ModuleDocRefResolver`), so
+                    // a `[Name]` in a link's label is literal text.
+                    i += 1;
                 } else if (rctx.doc_comment) |refs| {
                     // The hook writes as it goes, so flush the pending plain
                     // text first. Resuming from `plain_start = i` leaves the
@@ -990,6 +1000,7 @@ fn renderInline(rctx: *RenderCtx, text: []const u8, origin: [*]const u8) RenderE
                         .content_end = emph.content_end,
                         .resume_at = emph.end,
                         .close = if (emph.strong) "</strong>" else "</em>",
+                        .link = false,
                     });
                     i = emph.content_start;
                     plain_start = i;
@@ -1012,6 +1023,8 @@ const InlineFrame = struct {
     resume_at: usize,
     /// The HTML that closes the construct.
     close: []const u8,
+    /// Whether the construct is a link label.
+    link: bool,
 };
 
 const CodeSpan = struct { content: []const u8, end: usize };
@@ -1323,6 +1336,7 @@ fn plainText(gpa: Allocator, text: []const u8) Allocator.Error![]u8 {
                     try out.appendSlice(gpa, span.content);
                     i = span.end;
                 } else {
+                    try out.append(gpa, c);
                     i += 1;
                 }
             },
@@ -1332,6 +1346,7 @@ fn plainText(gpa: Allocator, text: []const u8) Allocator.Error![]u8 {
                     i = link.label_start;
                     limit = link.label_end;
                 } else {
+                    try out.append(gpa, c);
                     i += 1;
                 }
             },
@@ -2267,4 +2282,18 @@ test "renderArticleBody links every section heading to its own anchor" {
         headings_seen += 1;
     }
     try testing.expectEqual(@as(usize, 5), headings_seen);
+}
+
+test "issue 13541: plain-text titles keep unmatched backticks and brackets" {
+    const gpa = testing.allocator;
+    const article = Article{
+        .slug = "demo",
+        .title = "A [ bracket, a ` tick",
+        .source_path = "",
+        .markdown = "",
+        .is_index = false,
+    };
+    const plain = try titlePlainText(gpa, &article);
+    defer gpa.free(plain);
+    try testing.expectEqualStrings("A [ bracket, a ` tick", plain);
 }

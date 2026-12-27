@@ -30,8 +30,8 @@ pub fn writeBindingSymbol(
 }
 
 /// Write an irrefutable destructuring pattern for `typ` (requires
-/// `types.isDestructurable(typ)`) and return `ctx` extended with every bound
-/// component.
+/// `types.isDestructurable(typ, caller_module)`) and return `ctx` extended
+/// with every bound component.
 pub fn writeDestructurePattern(
     types: *TypeTable,
     output: *std.ArrayList(u8),
@@ -39,6 +39,7 @@ pub fn writeDestructurePattern(
     sym_gen: *SymbolGen,
     typ: TypeId,
     ctx: ExprContext,
+    caller_module: ?u8,
 ) std.mem.Allocator.Error!ExprContext {
     switch (types.get(typ)) {
         .empty_record => {
@@ -76,6 +77,7 @@ pub fn writeDestructurePattern(
             return next_ctx;
         },
         .nominal => |n| {
+            std.debug.assert(types.canLiftNominal(n.def, caller_module));
             const def = types.nominalDef(n.def);
             const subst = Substitution.fromArgs(types.typesOf(n.type_args));
             switch (def.kind) {
@@ -154,7 +156,7 @@ pub fn writeTagPatternEx(
             const raw_ptyp = types.types.items[variant.payloads.start + i];
             const ptyp = try types.substitute(raw_ptyp, subst);
             if (nest_destructurable and canNestPattern(types, ptyp)) {
-                next_ctx = try writeDestructurePattern(types, output, allocator, sym_gen, ptyp, next_ctx);
+                next_ctx = try writeDestructurePattern(types, output, allocator, sym_gen, ptyp, next_ctx, null);
             } else {
                 const sym = sym_gen.fresh(.value);
                 try writeBindingSymbol(types, output, allocator, sym, ptyp);
@@ -196,7 +198,7 @@ pub fn canNestPattern(types: *const TypeTable, ptyp: TypeId) bool {
     if (types.containsTypeVar(ptyp)) return false;
     return switch (types.get(ptyp)) {
         .tuple, .empty_record => true,
-        .record => types.isDestructurable(ptyp),
+        .record => types.isDestructurable(ptyp, null),
         .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .list, .try_type, .box_type, .dict, .set, .tag_union, .nominal, .func, .type_var => false,
     };
 }

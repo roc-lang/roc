@@ -5,8 +5,12 @@
 
 /// Linear memory is sized in pages of this many bytes.
 pub const page_size: u64 = 64 * 1024;
-/// Linear memory is at most 4 GiB.
-pub const limit: u64 = 1 << 32;
+/// A 32-bit pointer addresses this many bytes.
+pub const address_space: u64 = 1 << 32;
+/// The largest linear memory: one page short of the address space, so that
+/// the address just past the end of memory is one a 32-bit pointer holds. The
+/// end of a full 4 GiB memory would wrap to address 0.
+pub const limit: u64 = address_space - page_size;
 /// The stack pointer stays a multiple of this many bytes, so a stack's size is one too.
 pub const stack_alignment: u64 = 16;
 
@@ -27,7 +31,7 @@ pub const memory_size: SizeRule = .{ .min = page_size, .max = limit, .multiple_o
 
 /// A stack size. The largest leaves the stack's alignment free below 4 GiB,
 /// the least a module that keeps anything else in memory needs.
-pub const stack_size: SizeRule = .{ .min = stack_alignment, .max = limit - stack_alignment, .multiple_of = stack_alignment };
+pub const stack_size: SizeRule = .{ .min = stack_alignment, .max = address_space - stack_alignment, .multiple_of = stack_alignment };
 
 test "size rules accept whole multiples within their bounds" {
     const std = @import("std");
@@ -35,10 +39,11 @@ test "size rules accept whole multiples within their bounds" {
     try std.testing.expect(memory_size.accepts(limit));
     try std.testing.expect(!memory_size.accepts(0));
     try std.testing.expect(!memory_size.accepts(page_size + 1));
-    try std.testing.expect(!memory_size.accepts(limit + page_size));
+    try std.testing.expect(!memory_size.accepts(address_space));
+    try std.testing.expect(!memory_size.accepts(address_space + page_size));
     try std.testing.expect(stack_size.accepts(16));
-    try std.testing.expect(stack_size.accepts(limit - 16));
+    try std.testing.expect(stack_size.accepts(address_space - 16));
     try std.testing.expect(!stack_size.accepts(0));
     try std.testing.expect(!stack_size.accepts(24));
-    try std.testing.expect(!stack_size.accepts(limit));
+    try std.testing.expect(!stack_size.accepts(address_space));
 }

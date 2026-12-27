@@ -302,6 +302,7 @@ const jobs = [_]Job{
     .{ .name = "run-check-zig-lints", .placement = .source },
     .{ .name = "run-check-tidy", .placement = .source },
     .{ .name = "run-check-source-bidi", .placement = .source },
+    .{ .name = "run-check-supported-systems", .placement = .source },
     .{ .name = "run-check-git-lints", .placement = .source },
     .{ .name = "run-check-type-checker-patterns", .placement = .source },
     .{ .name = "run-check-enum-from-int-zero", .placement = .source },
@@ -338,6 +339,12 @@ const jobs = [_]Job{
         .name = "run-check-str-eq-same-allocation",
         .placement = .primary_host,
         .skip_reason = if (builtin.os.tag == .linux) null else "needs Valgrind on a Linux host (see ci/check_str_eq_same_allocation.sh)\n",
+        .fast_skip_reason = "skipped by --minici-fast (Valgrind codegen check)\n",
+    },
+    .{
+        .name = "run-check-dev-range-loop-cost",
+        .placement = .primary_host,
+        .skip_reason = if (host_is_linux_x86_64) null else "needs Valgrind on a Linux x86-64 host (see ci/check_dev_range_loop_cost.sh)\n",
         .fast_skip_reason = "skipped by --minici-fast (Valgrind codegen check)\n",
     },
     .{

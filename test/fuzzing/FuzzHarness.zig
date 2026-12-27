@@ -100,12 +100,14 @@ pub fn writeGeneratedFiles(
         else => return err,
     };
 
+    // Remove stale files from prior persistent-mode iterations or crashed runs
+    // so earlier generated modules cannot bleed across iterations or skew AFL++
+    // calibration stability.
+    cleanGeneratedDirs(fuzz_io, tmp_root);
+
     var case_path_buf: [256]u8 = undefined;
     const case_path = try std.fmt.bufPrint(&case_path_buf, "{s}/{d}", .{ tmp_root, currentProcessId() });
-    std.Io.Dir.createDirAbsolute(fuzz_io, case_path, .default_dir) catch |err| switch (err) {
-        error.PathAlreadyExists => {},
-        else => return err,
-    };
+    try std.Io.Dir.createDirAbsolute(fuzz_io, case_path, .default_dir);
 
     var tmp_dir = try std.Io.Dir.openDirAbsolute(fuzz_io, case_path, .{});
     defer tmp_dir.close(fuzz_io);
@@ -124,6 +126,21 @@ pub fn writeGeneratedFiles(
     }
 
     return abs_paths;
+}
+
+/// Remove the current process's generated source and isolated package cache
+/// directories under `tmp_root`. Safe to call both before writing (to clear
+/// leftovers from a crashed run) and via `defer` after `BuildEnv.deinit()`.
+pub fn cleanGeneratedDirs(fuzz_io: std.Io, tmp_root: []const u8) void {
+    const pid = currentProcessId();
+    var case_path_buf: [256]u8 = undefined;
+    if (std.fmt.bufPrint(&case_path_buf, "{s}/{d}", .{ tmp_root, pid })) |case_path| {
+        std.Io.Dir.cwd().deleteTree(fuzz_io, case_path) catch {};
+    } else |_| {}
+    var pkg_path_buf: [256]u8 = undefined;
+    if (std.fmt.bufPrint(&pkg_path_buf, "{s}/{d}-packages", .{ tmp_root, pid })) |pkg_path| {
+        std.Io.Dir.cwd().deleteTree(fuzz_io, pkg_path) catch {};
+    } else |_| {}
 }
 
 pub fn freeGeneratedPaths(allocator: std.mem.Allocator, abs_paths: [][:0]u8) void {

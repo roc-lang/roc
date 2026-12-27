@@ -448,6 +448,46 @@ test "unify - a row made of the younger operand's unshared entries holds nothing
     }
 }
 
+test "unify - a row created at generalized rank leaves a shared child at its own rank" {
+    // A pattern meets a value alias's scheme directly. The row made for the
+    // scheme's unshared entries is created at generalized rank, and a child
+    // the scheme shares with its uses (a weak constant's numeral) keeps its
+    // ordinary rank rather than becoming quantified (design.md "Def Checking
+    // Order").
+    for ([_]RowShape{ .tag_union, .record }) |shape| {
+        for ([_]bool{ false, true }) |scheme_first| {
+            var env = try TestEnv.init(std.testing.allocator);
+            defer env.deinit();
+            const store = &env.module_env.types;
+            const shared_payload = try flexAt(&env, old_rank);
+            const shared_value = try store.freshFromContentWithRank(.{ .structure = .empty_record }, .generalized);
+            const scheme_ext = try flexAt(&env, .generalized);
+            const pattern_ext = try flexAt(&env, old_rank);
+            const scheme_content, const pattern_content = switch (shape) {
+                .tag_union => blk: {
+                    const shared = try env.mkTag("Shared", &.{shared_value});
+                    break :blk .{
+                        (try env.mkTagUnion(&.{ shared, try env.mkTag("Own", &.{shared_payload}) }, scheme_ext)).content,
+                        (try env.mkTagUnion(&.{shared}, pattern_ext)).content,
+                    };
+                },
+                .record => blk: {
+                    const shared = try env.mkRecordField("shared", shared_value);
+                    break :blk .{
+                        (try env.mkRecord(&.{ shared, try env.mkRecordField("own", shared_payload) }, scheme_ext)).content,
+                        (try env.mkRecord(&.{shared}, pattern_ext)).content,
+                    };
+                },
+            };
+            const scheme = try store.freshFromContentWithRank(scheme_content, .generalized);
+            const pattern = try store.freshFromContentWithRank(pattern_content, old_rank);
+            const result = if (scheme_first) try env.unify(scheme, pattern) else try env.unify(pattern, scheme);
+            try std.testing.expectEqual(.unified, result);
+            try std.testing.expectEqual(old_rank, rankOf(&env, shared_payload));
+        }
+    }
+}
+
 test "unify - a nested younger payload under a created row is reached through its lowered parent" {
     // Only the created row's direct children are lowered: a younger payload
     // nested inside one keeps its rank, and the generalization that visits
@@ -3701,9 +3741,11 @@ fn copyIntoConsumer(consumer: *TestEnv, source: *DeclaringModule, var_: Var) std
         var_,
         &var_mapping,
         null,
-        source.env,
-        consumer.module_env,
+        null,
+        .of(source.env),
+        .of(consumer.module_env),
         consumer.module_env.gpa,
+        .quantify,
     );
 }
 
@@ -3730,9 +3772,11 @@ test "cross-module copy substitutes exact source vars without conflating equal r
         source_tuple,
         &var_mapping,
         null,
-        source.module_env,
-        consumer.module_env,
+        null,
+        .of(source.module_env),
+        .of(consumer.module_env),
         gpa,
+        .quantify,
     );
     const copied_content = consumer.module_env.types.resolveVar(copied_tuple_root).desc.content;
     if (copied_content != .structure) return error.TestUnexpectedResult;
@@ -3799,9 +3843,11 @@ test "cross-module copy substitutes every application of an explicit alias decla
         application,
         &var_mapping,
         &alias_source_mapping,
-        source.module_env,
-        consumer.module_env,
+        null,
+        .of(source.module_env),
+        .of(consumer.module_env),
         gpa,
+        .quantify,
     );
 
     try std.testing.expectEqual(replacement, copied);
@@ -3815,9 +3861,11 @@ test "cross-module copy substitutes every application of an explicit alias decla
         unrelated_application,
         &var_mapping,
         &alias_source_mapping,
-        source.module_env,
-        consumer.module_env,
+        null,
+        .of(source.module_env),
+        .of(consumer.module_env),
         gpa,
+        .quantify,
     );
     try std.testing.expect(unrelated_copy != replacement);
     try std.testing.expect(consumer.module_env.types.resolveVar(unrelated_copy).desc.content == .alias);

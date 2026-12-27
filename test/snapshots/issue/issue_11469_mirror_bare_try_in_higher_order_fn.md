@@ -29,22 +29,22 @@ mirror_save = |execute|
 mirror_main = mirror_save(|_sql| Ok({}))
 ~~~
 # EXPECTED
-ANONYMOUS RECURSION - issue_11469_mirror_bare_try_in_higher_order_fn.md:13:1:20:3
-ANONYMOUS RECURSION - issue_11469_mirror_bare_try_in_higher_order_fn.md:22:1:22:41
+ANONYMOUS RECURSION - issue_11469_mirror_bare_try_in_higher_order_fn.md:13:1:13:12
+ANONYMOUS RECURSION - issue_11469_mirror_bare_try_in_higher_order_fn.md:22:1:22:12
 # PROBLEMS
 ~~~clojure
 (reports
 	(report
 		(severity runtime_error)
 		(title "Anonymous Recursion")
-		(region (start 13 1) (end 20 3))
+		(region (start 13 1) (end 13 12))
 		(headline
 			(reflow "I am inferring a recursive type that has no name somewhere in")
 			(reflow " ")
 			(annotated code "mirror_save")
 			(reflow "."))
 		(document
-			(source-region (file "issue_11469_mirror_bare_try_in_higher_order_fn.md") (start 13 1) (end 20 3) (annotation error) (line-text "mirror_save = |execute|\n\tmirror_transaction(\n\t\texecute,\n\t\t|{}| {\n\t\t\t_ = execute(\"INSERT\") ? InsertFailed\n\t\t\tOk({})\n\t\t},\n\t)"))
+			(source-region (file "issue_11469_mirror_bare_try_in_higher_order_fn.md") (start 13 1) (end 13 12) (annotation error) (line-text "mirror_save = |execute|"))
 			(line-break)
 			(reflow "Here is the type I'm inferring. You will see")
 			(reflow " ")
@@ -70,14 +70,14 @@ ANONYMOUS RECURSION - issue_11469_mirror_bare_try_in_higher_order_fn.md:22:1:22:
 	(report
 		(severity runtime_error)
 		(title "Anonymous Recursion")
-		(region (start 22 1) (end 22 41))
+		(region (start 22 1) (end 22 12))
 		(headline
 			(reflow "I am inferring a recursive type that has no name somewhere in")
 			(reflow " ")
 			(annotated code "mirror_main")
 			(reflow "."))
 		(document
-			(source-region (file "issue_11469_mirror_bare_try_in_higher_order_fn.md") (start 22 1) (end 22 41) (annotation error) (line-text "mirror_main = mirror_save(|_sql| Ok({}))"))
+			(source-region (file "issue_11469_mirror_bare_try_in_higher_order_fn.md") (start 22 1) (end 22 12) (annotation error) (line-text "mirror_main = mirror_save(|_sql| Ok({}))"))
 			(line-break)
 			(reflow "Here is the type I'm inferring. You will see")
 			(reflow " ")
@@ -195,7 +195,7 @@ NO CHANGE
 					(e-match
 						(match
 							(cond
-								(e-call (constraint-fn-var 285)
+								(e-call (constraint-fn-var 282)
 									(e-lookup-local
 										(p-assign (ident "execute")))
 									(e-string
@@ -222,75 +222,16 @@ NO CHANGE
 													(args
 														(e-lookup-local
 															(p-assign (ident "#err")))))))))))))
-				(e-call (constraint-fn-var 303)
+				(e-call (constraint-fn-var 291)
 					(e-lookup-local
 						(p-assign (ident "operation")))
 					(e-empty_record)))))
 	(d-let
 		(p-assign (ident "mirror_save"))
-		(e-lambda
-			(args
-				(p-assign (ident "execute")))
-			(e-call (constraint-fn-var 338)
-				(e-lookup-local
-					(p-assign (ident "mirror_transaction")))
-				(e-lookup-local
-					(p-assign (ident "execute")))
-				(e-closure
-					(captures
-						(capture (ident "execute")))
-					(e-lambda
-						(args
-							(p-record-destructure
-								(destructs)))
-						(e-block
-							(s-let
-								(p-underscore)
-								(e-match
-									(match
-										(cond
-											(e-call (constraint-fn-var 318)
-												(e-lookup-local
-													(p-assign (ident "execute")))
-												(e-string
-													(e-literal (string "INSERT")))))
-										(branches
-											(branch
-												(patterns
-													(pattern (degenerate false)
-														(p-nominal-external (builtin)
-															(p-applied-tag))))
-												(value
-													(e-lookup-local
-														(p-assign (ident "#ok")))))
-											(branch
-												(patterns
-													(pattern (degenerate false)
-														(p-nominal-external (builtin)
-															(p-applied-tag))))
-												(value
-													(e-return
-														(e-nominal-external
-															(builtin)
-															(e-tag (name "Err")
-																(args
-																	(e-tag (name "InsertFailed")
-																		(args
-																			(e-lookup-local
-																				(p-assign (ident "#err")))))))))))))))
-							(e-tag (name "Ok")
-								(args
-									(e-empty_record)))))))))
+		(e-runtime-error (tag "erroneous_value_expr")))
 	(d-let
 		(p-assign (ident "mirror_main"))
-		(e-call (constraint-fn-var 364)
-			(e-runtime-error (tag "erroneous_value_use"))
-			(e-lambda
-				(args
-					(p-assign (ident "_sql")))
-				(e-tag (name "Ok")
-					(args
-						(e-empty_record)))))))
+		(e-runtime-error (tag "erroneous_value_expr"))))
 ~~~
 # TYPES
 ~~~clojure

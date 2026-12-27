@@ -415,7 +415,7 @@ expect {
 	result == Err(InvalidJson("unpaired low surrogate escape"))
 }
 
-# escaped key on a skipped nested object (the skip_json_object key site)
+# escaped key on a skipped nested object (the skip_json_object_key site)
 expect {
 	result : Try({ a : U64 }, [InvalidJson(Str)])
 	result = Json.parse("{\"skip\":{\"k\\\"ey\":\"v\"},\"a\":7}")

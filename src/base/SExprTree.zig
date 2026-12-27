@@ -302,8 +302,51 @@ pub fn endNode(self: *SExprTree, begin: NodeBegin, attrsMarker: NodeBegin) std.m
     try self.stack.append(Node{ .List = .{ .begin = children_begin, .attrs_marker = attrs_end, .end = children_end } });
 }
 
-/// Internal method that writes the node using a writer implementation
-fn toStringImpl(self: *const SExprTree, node: Node, writer_impl: anytype, indent: usize, linecol_mode: LineColMode) (Allocator.Error || error{WriteFailed})!void {
+/// Keep one cursor per open list. The tree can be as deep as the source,
+/// and neither rendering nor constructing it may consume the native stack.
+fn toStringImpl(self: *const SExprTree, root: Node, writer_impl: anytype, linecol_mode: LineColMode) (Allocator.Error || error{WriteFailed})!void {
+    const Cursor = struct { next: u32, attrs_end: u32, end: u32, first: bool = true };
+    var lists: std.ArrayList(Cursor) = .empty;
+    defer lists.deinit(self.allocator);
+    var node = root;
+    render: while (true) {
+        if (node == .List) {
+            const range = node.List;
+            try writer_impl.setColor(.punctuation);
+            try writer_impl.print("(", .{});
+            try writer_impl.setColor(.default);
+            try lists.append(self.allocator, .{ .next = range.begin, .attrs_end = range.attrs_marker, .end = range.end });
+        } else {
+            try self.writeAtom(node, writer_impl);
+        }
+        while (lists.items.len != 0) {
+            const list = &lists.items[lists.items.len - 1];
+            while (list.next < list.end) {
+                const index = list.next;
+                list.next += 1;
+                node = self.children.items[index];
+                if (node == .BytesRange and linecol_mode == .skip_linecol) continue;
+                if (!list.first) {
+                    if (index < list.attrs_end) {
+                        try writer_impl.print(" ", .{});
+                    } else {
+                        try writer_impl.print("\n", .{});
+                        try writer_impl.writeIndent(lists.items.len);
+                    }
+                }
+                list.first = false;
+                continue :render;
+            }
+            _ = lists.pop();
+            try writer_impl.setColor(.punctuation);
+            try writer_impl.print(")", .{});
+            try writer_impl.setColor(.default);
+        }
+        return;
+    }
+}
+
+fn writeAtom(self: *const SExprTree, node: Node, writer_impl: anytype) (Allocator.Error || error{WriteFailed})!void {
     switch (node) {
         .StaticAtom => |s| {
             try writer_impl.setColor(.node_name);
@@ -352,49 +395,7 @@ fn toStringImpl(self: *const SExprTree, node: Node, writer_impl: anytype, indent
             });
             try writer_impl.endSourceRange();
         },
-        .List => |range| {
-            try writer_impl.setColor(.punctuation);
-            try writer_impl.print("(", .{});
-            try writer_impl.setColor(.default);
-
-            var first = true;
-            for (range.begin..range.attrs_marker) |i| {
-                const child = self.children.items[i];
-
-                // Skip BytesRange nodes when linecol_mode is .skip_linecol
-                // Note we do this check here to prevent trailing whitespace in the output
-                if (child == .BytesRange and linecol_mode == .skip_linecol) {
-                    continue;
-                }
-
-                if (!first) {
-                    try writer_impl.print(" ", .{});
-                }
-                first = false;
-                try self.toStringImpl(child, writer_impl, indent + 1, linecol_mode);
-            }
-
-            for (range.attrs_marker..range.end) |i| {
-                const child = self.children.items[i];
-
-                // Skip BytesRange nodes when linecol_mode is .skip_linecol
-                // Note we do this check here to prevent extra newlines in the output
-                if (child == .BytesRange and linecol_mode == .skip_linecol) {
-                    continue;
-                }
-
-                if (!first) {
-                    try writer_impl.print("\n", .{});
-                    try writer_impl.writeIndent(indent + 1);
-                }
-                first = false;
-                try self.toStringImpl(child, writer_impl, indent + 1, linecol_mode);
-            }
-
-            try writer_impl.setColor(.punctuation);
-            try writer_impl.print(")", .{});
-            try writer_impl.setColor(.default);
-        },
+        .List => unreachable, // toStringImpl handles lists before dispatching atoms
     }
 }
 
@@ -402,15 +403,34 @@ fn toStringImpl(self: *const SExprTree, node: Node, writer_impl: anytype, indent
 pub fn toStringPretty(self: *const SExprTree, writer: anytype, linecol_mode: LineColMode) (Allocator.Error || error{WriteFailed})!void {
     if (self.stack.items.len == 0) return;
     var plain_writer = PlainTextSExprWriter(@TypeOf(writer)){ .writer = writer };
-    try self.toStringImpl(self.stack.items[self.stack.items.len - 1], &plain_writer, 0, linecol_mode);
+    try self.toStringImpl(self.stack.items[self.stack.items.len - 1], &plain_writer, linecol_mode);
 }
 
 /// Render this SExprTree to HTML with syntax highlighting.
 pub fn toHtml(self: *const SExprTree, writer: *std.Io.Writer, linecol_mode: LineColMode) (Allocator.Error || error{ WriteFailed, ErrFinalizingHTMLWriter })!void {
     if (self.stack.items.len == 0) return;
     var html_writer = HtmlSExprWriter.init(writer, self.allocator);
-    try self.toStringImpl(self.stack.items[self.stack.items.len - 1], &html_writer, 0, linecol_mode);
+    errdefer html_writer.scratch_buffer.deinit();
+    try self.toStringImpl(self.stack.items[self.stack.items.len - 1], &html_writer, linecol_mode);
     html_writer.deinit() catch {
         return error.ErrFinalizingHTMLWriter;
     };
+}
+
+test "deep single-child lists render without native recursion" {
+    var tree = SExprTree.init(std.testing.allocator);
+    defer tree.deinit();
+    const depth = 20_000;
+    const begin = tree.beginNode();
+    try tree.pushStaticAtom("x");
+    for (0..depth) |_| try tree.endNode(begin, begin);
+
+    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer output.deinit();
+    try tree.toStringPretty(&output.writer, .skip_linecol);
+    const text = output.written();
+    try std.testing.expectEqual(2 * depth + 1, text.len);
+    try std.testing.expect(std.mem.allEqual(u8, text[0..depth], '('));
+    try std.testing.expectEqual('x', text[depth]);
+    try std.testing.expect(std.mem.allEqual(u8, text[depth + 1 ..], ')'));
 }

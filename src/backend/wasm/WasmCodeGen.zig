@@ -410,9 +410,9 @@ backing_aliases: collections.DenseMap(ProcLocalId, void),
 /// storage: those views' runtime accesses are outside the static local plan.
 pinned_backing: collections.DenseMap(ProcLocalId, void),
 backing_frame_bytes: u32 = 0,
-/// The descriptor locals of the proc's dynamic locals, which the plan leaves
-/// out (`planProcLocals`).
-dyn_descriptors: collections.DenseMap(ProcLocalId, void),
+/// The metadata of the proc's dynamic locals, which the plan leaves out
+/// (`planProcLocals`).
+dyn_metadata: lir.DynMetadata = .empty,
 /// The fragment whose body is being emitted, or null in the root function.
 active_fragment: ?u32 = null,
 /// The control-flow depth the active fragment was entered at. A branch to a
@@ -544,7 +544,6 @@ pub fn init(
         .backing_offsets = collections.DenseMap(ProcLocalId, u32).init(allocator),
         .backing_aliases = collections.DenseMap(ProcLocalId, void).init(allocator),
         .pinned_backing = collections.DenseMap(ProcLocalId, void).init(allocator),
-        .dyn_descriptors = collections.DenseMap(ProcLocalId, void).init(allocator),
     };
 }
 
@@ -674,7 +673,7 @@ pub fn deinit(self: *Self) void {
     self.backing_offsets.deinit();
     self.backing_aliases.deinit();
     self.pinned_backing.deinit();
-    self.dyn_descriptors.deinit();
+    self.dyn_metadata.deinit(self.allocator);
 }
 
 fn beginFunction(self: *Self, local_idx: LocalFunctionIndex) Allocator.Error!void {
@@ -2423,7 +2422,7 @@ fn emitRawDirectRcPlan(
         },
         .erased_callable_incref => {
             const payload_ptr_local = try self.emitLoadAtToNewLocal(value_ptr_local, .i32, 0);
-            try self.emitFrameCallableSkipBlock(payload_ptr_local);
+            try self.emitFrameCallableSkipBlock(payload_ptr_local, if (count_local) |count| .{ .incref_local = count } else .{ .incref_const = 1 });
             if (count_local) |count| {
                 try self.emitDataPtrIncrefByLocal(payload_ptr_local, count);
             } else {
@@ -2434,7 +2433,7 @@ fn emitRawDirectRcPlan(
         },
         .erased_callable_decref => {
             const payload_ptr_local = try self.emitLoadAtToNewLocal(value_ptr_local, .i32, 0);
-            try self.emitFrameCallableSkipBlock(payload_ptr_local);
+            try self.emitFrameCallableSkipBlock(payload_ptr_local, .decref);
             try self.emitErasedCallableOnDropIfUnique(payload_ptr_local);
             try self.emitDataPtrDecref(
                 payload_ptr_local,
@@ -2446,7 +2445,7 @@ fn emitRawDirectRcPlan(
         },
         .erased_callable_free => {
             const payload_ptr_local = try self.emitLoadAtToNewLocal(value_ptr_local, .i32, 0);
-            try self.emitFrameCallableSkipBlock(payload_ptr_local);
+            try self.emitFrameCallableSkipBlock(payload_ptr_local, .free);
             try self.emitErasedCallableOnDrop(payload_ptr_local);
             try self.emitDataPtrFree(
                 payload_ptr_local,
@@ -3063,21 +3062,80 @@ fn emitBuiltinInternalBoxChildDropIfUnique(
     self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
 }
 
+/// What an erased callable's retain, release or free does to a loop step
+/// slot (design.md "Loop Step Slots"): a retain adds its count, and the
+/// release of the last reference, or a free, drops the capture and turns the
+/// word into the frame marker. A slot's storage is never freed.
+const SlotRcOp = union(enum) {
+    incref_const: i32,
+    incref_local: u32,
+    decref,
+    free,
+};
+
 /// Open a block that a null pointer or a frame callable
 /// (`utils.REFCOUNT_FRAME`, design.md "Frame Callables") branches out of:
 /// an erased callable's retain, release and free do nothing to frame
-/// storage. The caller closes the block.
-fn emitFrameCallableSkipBlock(self: *Self, payload_ptr_local: u32) Allocator.Error!void {
-    const rc_val = self.storage.allocAnonymousLocal(.i32) catch return error.OutOfMemory;
+/// storage. A loop step slot does `slot_op` and branches out too. The caller
+/// closes the block.
+fn emitFrameCallableSkipBlock(self: *Self, payload_ptr_local: u32, slot_op: SlotRcOp) Allocator.Error!void {
+    const rc_val, const rc_ptr = try self.allocAnonymousLocals(.i32, 2);
+    const frame_word: i32 = @intCast(builtins.utils.targetRefcountFrame(wasm_word_size));
     try self.emitVoidBlock();
     try self.emitLocalGet(payload_ptr_local);
     self.currentCode().append(self.allocator, Op.i32_eqz) catch return error.OutOfMemory;
     try self.emitBrIf(0);
-    try self.emitLoadI32AtPtrOffset(payload_ptr_local, refcount_offset, rc_val);
+    try self.emitPtrWithOffset(payload_ptr_local, refcount_offset);
+    try self.emitLocalSet(rc_ptr);
+    try self.emitLoadI32AtPtrOffset(rc_ptr, 0, rc_val);
     try self.emitLocalGet(rc_val);
-    try self.emitI32Const(@intCast(builtins.utils.targetRefcountFrame(wasm_word_size)));
+    try self.emitI32Const(frame_word);
     self.currentCode().append(self.allocator, Op.i32_eq) catch return error.OutOfMemory;
     try self.emitBrIf(0);
+    // A slot's word is `REFCOUNT_FRAME + k` for `1 <= k <= SLOT_MAX_REFS`.
+    try self.emitLocalGet(rc_val);
+    try self.emitI32Const(frame_word +% 1);
+    self.currentCode().append(self.allocator, Op.i32_sub) catch return error.OutOfMemory;
+    try self.emitI32Const(@intCast(builtins.utils.SLOT_MAX_REFS));
+    self.currentCode().append(self.allocator, Op.i32_lt_u) catch return error.OutOfMemory;
+    try self.emitVoidIf();
+    switch (slot_op) {
+        .incref_const, .incref_local => {
+            try self.emitLocalGets(.{ rc_ptr, rc_val });
+            switch (slot_op) {
+                .incref_const => |amount| try self.emitI32Const(amount),
+                .incref_local => |amount| try self.emitLocalGet(amount),
+                .decref, .free => unreachable, // the enclosing prong
+            }
+            self.currentCode().append(self.allocator, Op.i32_add) catch return error.OutOfMemory;
+            try self.emitStoreOp(.i32, 0);
+        },
+        .decref => {
+            try self.emitLocalGet(rc_val);
+            try self.emitI32Const(frame_word +% 1);
+            self.currentCode().append(self.allocator, Op.i32_eq) catch return error.OutOfMemory;
+            try self.emitVoidIf();
+            try self.emitSlotRelease(payload_ptr_local, rc_ptr);
+            self.currentCode().append(self.allocator, Op.@"else") catch return error.OutOfMemory;
+            try self.emitLocalGets(.{ rc_ptr, rc_val });
+            try self.emitI32Const(1);
+            self.currentCode().append(self.allocator, Op.i32_sub) catch return error.OutOfMemory;
+            try self.emitStoreOp(.i32, 0);
+            self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+        },
+        .free => try self.emitSlotRelease(payload_ptr_local, rc_ptr),
+    }
+    try self.emitBr(1);
+    self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+}
+
+/// The last release of a loop step slot: the word becomes the frame marker,
+/// then the capture is dropped.
+fn emitSlotRelease(self: *Self, payload_ptr_local: u32, rc_ptr: u32) Allocator.Error!void {
+    try self.emitLocalGet(rc_ptr);
+    try self.emitI32Const(@intCast(builtins.utils.targetRefcountFrame(wasm_word_size)));
+    try self.emitStoreOp(.i32, 0);
+    try self.emitErasedCallableOnDrop(payload_ptr_local);
 }
 
 fn emitErasedCallableOnDropIfUnique(
@@ -3168,13 +3226,13 @@ fn generateBuiltinInternalRcHelperBody(
         .box_free_queued => |box_plan| try self.emitQueuedBoxDrop(box_plan, value_ptr_local, .free),
         .erased_callable_incref => {
             const payload_ptr_local = try self.emitLoadAtToNewLocal(value_ptr_local, .i32, 0);
-            try self.emitFrameCallableSkipBlock(payload_ptr_local);
+            try self.emitFrameCallableSkipBlock(payload_ptr_local, .{ .incref_local = count_local.? });
             try self.emitDataPtrIncrefByLocal(payload_ptr_local, count_local.?);
             self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
         },
         .erased_callable_decref => {
             const payload_ptr_local = try self.emitLoadAtToNewLocal(value_ptr_local, .i32, 0);
-            try self.emitFrameCallableSkipBlock(payload_ptr_local);
+            try self.emitFrameCallableSkipBlock(payload_ptr_local, .decref);
             try self.emitErasedCallableOnDropIfUnique(payload_ptr_local);
             try self.emitDataPtrDecref(
                 payload_ptr_local,
@@ -3185,7 +3243,7 @@ fn generateBuiltinInternalRcHelperBody(
         },
         .erased_callable_free => {
             const payload_ptr_local = try self.emitLoadAtToNewLocal(value_ptr_local, .i32, 0);
-            try self.emitFrameCallableSkipBlock(payload_ptr_local);
+            try self.emitFrameCallableSkipBlock(payload_ptr_local, .free);
             try self.emitErasedCallableOnDrop(payload_ptr_local);
             try self.emitDataPtrFree(
                 payload_ptr_local,
@@ -3579,14 +3637,14 @@ fn procLocalBinding(self: *Self, value: ProcLocalId) Allocator.Error!Storage.Loc
     return info;
 }
 
-/// Dynamic locals and their descriptors keep the runtime's storage contract,
+/// Dynamic locals and their metadata keep the runtime's storage contract,
 /// outside static local-slot reuse. Collect closed bases exposed through a
 /// dynamic view in the same graph walk, so their backing bytes stay stable too.
 const WasmPlanExtra = struct {
     owner: *Self,
 
     pub fn tracks(extra: WasmPlanExtra, local: ProcLocalId) bool {
-        return extra.owner.localDyn(local) == null and !extra.owner.dyn_descriptors.contains(local);
+        return extra.owner.localDyn(local) == null and !extra.owner.dyn_metadata.contains(local);
     }
 
     pub fn statement(extra: WasmPlanExtra, _: *lir.StackPlan, _: u32, stmt: LIR.CFStmt) Allocator.Error!void {
@@ -3599,6 +3657,7 @@ const WasmPlanExtra = struct {
                 .field_addr => |field| try self.pinned_backing.put(field.base, {}),
                 .tag_payload_addr => |payload| try self.pinned_backing.put(payload.base, {}),
                 .frame_alloc,
+                .erased_slot,
                 .table_entry,
                 .copy,
                 .list_item_addr,
@@ -3632,19 +3691,9 @@ const WasmPlanExtra = struct {
 /// declared locals. The plan's slots are per wasm value type, so a shared
 /// local always has the type every local of it needs.
 fn planProcLocals(self: *Self, frame_locals: ProcLocalSpan, root: CFStmtId) Allocator.Error!void {
-    self.dyn_descriptors.clearRetainingCapacity();
+    self.dyn_metadata.clearRetainingCapacity();
     const locals = self.store.getLocalSpan(frame_locals);
-    for (0..locals.len) |i| {
-        const local = GuardedList.at(locals, i);
-        const dyn = self.localDyn(local) orelse continue;
-        try self.dyn_descriptors.put(dyn.desc, {});
-        // A field read of an open row's record reads its field's position or
-        // its rest's descriptor (`LIR.ProductShape.positions`).
-        const product = self.store.getLocal(local).product;
-        if (product == .none) continue;
-        const positions = self.store.getLocalSpan(self.store.stmtRow(product).positions);
-        for (0..positions.len) |position_index| try self.dyn_descriptors.put(GuardedList.at(positions, position_index), {});
-    }
+    for (0..locals.len) |i| try self.dyn_metadata.note(self.allocator, self.store, GuardedList.at(locals, i));
     const indexes = &self.stack_plan_indexes;
     var plan = indexes.takePlan();
     defer indexes.keepPlan(&plan);
@@ -4139,6 +4188,16 @@ fn emitCompositeNumericOp(self: *Self, op: NumericOp, args: anytype, ret_layout:
                 self.currentCode().append(self.allocator, Op.@"else") catch return error.OutOfMemory;
                 try self.emitI128Sub(rhs_local, lhs_local);
                 self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+                if (operand_layout == .dec) {
+                    // The difference is never negative, so a Dec result with its
+                    // sign bit set is a difference greater than Dec.highest.
+                    const result_local = try self.emitSetNewLocal(.i32);
+                    try self.emitLoadAt(result_local, .i64, 8);
+                    try self.emitI64Const(0);
+                    self.currentCode().append(self.allocator, Op.i64_lt_s) catch return error.OutOfMemory;
+                    try self.emitCrashIfStackBool(CheckedArithmetic.decAbsDiffOverflowMessage());
+                    try self.emitLocalGet(result_local);
+                }
             },
             .num_bitwise_and => try self.emitI128Bitwise(lhs_local, rhs_local, Op.i64_and),
             .num_bitwise_or => try self.emitI128Bitwise(lhs_local, rhs_local, Op.i64_or),
@@ -6101,28 +6160,43 @@ fn emitIntTryConst(self: *Self, vt: ValType, value: i64) Allocator.Error!void {
     if (vt == .i32) try self.emitI32Const(@intCast(value)) else try self.emitI64Const(value);
 }
 
-/// Emit a try conversion of the integer on the stack that is Ok when
-/// `lo <= value <= hi` under signed comparison. The payload is `size` bytes
-/// with the discriminant right after it.
-fn emitIntTrySignedRange(self: *Self, vt: ValType, size: u32, lo: i64, hi: i64) Allocator.Error!void {
-    const r = try self.emitIntTryResult(vt, size, size);
-    try self.emitLocalGet(r.val_local);
-    try self.emitIntTryConst(vt, lo);
-    self.currentCode().append(self.allocator, if (vt == .i32) Op.i32_ge_s else Op.i64_ge_s) catch return error.OutOfMemory;
-    try self.emitLocalGet(r.val_local);
-    try self.emitIntTryConst(vt, hi);
-    self.currentCode().append(self.allocator, if (vt == .i32) Op.i32_le_s else Op.i64_le_s) catch return error.OutOfMemory;
-    self.currentCode().append(self.allocator, Op.i32_and) catch return error.OutOfMemory;
-    try self.emitIntTryFinish(r.result_local, r.val_local, vt, size);
-}
+/// Emit the try conversion `op` of `arg`, where both its source and destination
+/// are integers of at most 64 bits. The payload is followed directly by the
+/// discriminant.
+fn emitIntTryConversion(self: *Self, op: lir.LowLevel, arg: ProcLocalId) Allocator.Error!void {
+    const spec = numeric_conversion.getConversionSpec(op).?;
+    const size: u32 = spec.dst.bytes();
+    // Bits that hold magnitude rather than sign.
+    const src_value_bits = spec.src.bits() - @intFromBool(spec.src.isSigned());
+    const dst_value_bits = spec.dst.bits() - @intFromBool(spec.dst.isSigned());
 
-/// Emit a try conversion of the integer on the stack that is Ok when
-/// comparing it against `bound` with `cmp_op` holds.
-fn emitIntTryBound(self: *Self, vt: ValType, size: u32, bound: i64, cmp_op: u8) Allocator.Error!void {
+    try self.emitProcLocal(arg);
+    var vt: ValType = if (spec.src.bits() == 64) .i64 else .i32;
+    if (vt == .i32 and size == 8) {
+        // Only signed sources have a try conversion to a wider type.
+        self.currentCode().append(self.allocator, Op.i64_extend_i32_s) catch return error.OutOfMemory;
+        vt = .i64;
+    }
+    const vt_value_bits: u8 = if (vt == .i32) 31 else 63;
+
     const r = try self.emitIntTryResult(vt, size, size);
     try self.emitLocalGet(r.val_local);
-    try self.emitIntTryConst(vt, bound);
-    self.currentCode().append(self.allocator, cmp_op) catch return error.OutOfMemory;
+    if (spec.src.isSigned() and spec.dst.isSigned()) {
+        // Adding the magnitude of the destination's lowest value moves its range
+        // to start at zero, and everything outside it above the range as unsigned.
+        try self.emitIntTryConst(vt, @as(i64, 1) << @intCast(dst_value_bits));
+        self.currentCode().append(self.allocator, if (vt == .i32) Op.i32_add else Op.i64_add) catch return error.OutOfMemory;
+        try self.emitIntTryConst(vt, (@as(i64, 1) << @intCast(spec.dst.bits())) - 1);
+        self.currentCode().append(self.allocator, if (vt == .i32) Op.i32_le_u else Op.i64_le_u) catch return error.OutOfMemory;
+    } else if (dst_value_bits >= @min(src_value_bits, vt_value_bits)) {
+        // Every value whose top bit is clear fits, and no other does.
+        try self.emitIntTryConst(vt, 0);
+        self.currentCode().append(self.allocator, if (vt == .i32) Op.i32_ge_s else Op.i64_ge_s) catch return error.OutOfMemory;
+    } else {
+        // Compared as unsigned, a negative source is above every bound.
+        try self.emitIntTryConst(vt, (@as(i64, 1) << @intCast(dst_value_bits)) - 1);
+        self.currentCode().append(self.allocator, if (vt == .i32) Op.i32_le_u else Op.i64_le_u) catch return error.OutOfMemory;
+    }
     try self.emitIntTryFinish(r.result_local, r.val_local, vt, size);
 }
 
@@ -6221,7 +6295,7 @@ fn emitI128TryNarrow(
 
     // The result is a Try tag union whose Ok payload is the target integer at
     // offset 0 and whose discriminant follows the payload, as the payload's
-    // layout places it (`emitIntTryBound` builds the same shape): a one-byte
+    // layout places it (`emitIntTryConversion` builds the same shape): a one-byte
     // target's discriminant is at offset 1, not at the width of the wasm
     // value that carries it.
     const disc_offset: u32 = target_bytes;
@@ -8614,6 +8688,9 @@ fn generateCFStmtNode(self: *Self, work: *std.ArrayList(StmtWork), wa: Allocator
         .assign_low_level => |assign| if (self.store.stmtRowOrDefault(assign.extra).dyn_elem_desc) {
             try self.generateDynElemLowLevel(assign);
             try work.append(wa, .{ .node = .{ .stmt_id = assign.next, .stop = stop } });
+        } else if (self.localDyn(assign.target) != null) {
+            try self.generateDynCaptureLoad(assign);
+            try work.append(wa, .{ .node = .{ .stmt_id = assign.next, .stop = stop } });
         } else {
             if (!self.precomputed_overflow_results.contains(stmt_key)) {
                 const fusion = OverflowFusion.findResultConsumer(self.store, stmt_id);
@@ -9981,6 +10058,30 @@ fn generateDyn(self: *Self, target_or_null: ?ProcLocalId, op: LIR.DynOp) Allocat
     const dst = target_or_null orelse wasmInvariantFmt("WASM/codegen invariant violated: dyn {s} has no target", .{@tagName(op)});
     switch (op) {
         .frame_alloc => unreachable, // handled above
+        .erased_slot => |slot| {
+            // Frame memory of this statement's own, 16-byte aligned: the
+            // capacity word, the refcount word, then the payload. Nothing
+            // calls an empty slot, so its entry is the null table index.
+            const prefix: u32 = builtins.erased_callable.payload_alignment;
+            const offset = try self.allocPersistentStackMemory(prefix + @as(u32, @intCast(builtins.erased_callable.payloadSizeFor(wasm_word_size, slot.capacity))), builtins.erased_callable.payload_alignment);
+            try self.emitFpOffset(offset);
+            try self.emitI32Const(@intCast(slot.capacity));
+            try self.emitStoreOpSized(.i32, 4, 0);
+            try self.emitFpOffset(offset + prefix - wasm_word_size);
+            try self.emitI32Const(@intCast(builtins.utils.targetRefcountSlotUnique(wasm_word_size)));
+            try self.emitStoreOpSized(.i32, 4, 0);
+            const payload_ptr = try self.emitFpOffsetToNewLocal(offset + prefix);
+            for ([_]u32{ 0, wasm_erased_callable_on_drop_offset, 8 }) |field| {
+                try self.emitLocalGet(payload_ptr);
+                try self.emitI32Const(0);
+                try self.emitStoreOpSized(.i32, 4, field);
+            }
+            try self.emitLocalGet(payload_ptr);
+            try self.emitI32Const(@intCast(slot.capacity));
+            try self.emitStoreOpSized(.i32, 4, 12);
+            try self.emitLocalGet(payload_ptr);
+            try self.bindReturnedScalar(dst, .i32);
+        },
         .table_entry => |entry| {
             try self.emitProcLocal(entry.table);
             try self.emitLoadOp(.i32, LIR.tableEntryOffset(entry.index, wasm_word_size));
@@ -10140,9 +10241,19 @@ fn generateDyn(self: *Self, target_or_null: ?ProcLocalId, op: LIR.DynOp) Allocat
             try self.emitBytesAddress(c.capture);
             try self.emitBindingGet(try self.procLocalBinding(frame));
             // No hot-reload header or drop on wasm.
-            try self.emitI32Const(0);
-            try self.emitI32Const(0);
-            try self.emitBoxyRuntimeCall(.closure_frame);
+            if (c.heap_if_refcounted) {
+                // Placed by the runtime from the capture record's
+                // descriptor.
+                try self.emitI32Const(0);
+                try self.emitI32Const(0);
+                try self.emitI32Const(0);
+                try self.emitI32Const(0);
+                try self.emitBoxyRuntimeCall(.closure_frame_or_heap);
+            } else {
+                try self.emitI32Const(0);
+                try self.emitI32Const(0);
+                try self.emitBoxyRuntimeCall(.closure_frame);
+            }
             try self.bindReturnedScalar(dst, .i32);
         } else {
             try self.emitProcTableIndex(c.proc);
@@ -10240,7 +10351,7 @@ fn boxyListOp(op: base.LowLevel) ?BoxyListOp {
         .list_clear => .clear,
         .list_release_excess_capacity => .release_excess_capacity,
         .list_reverse => .reverse,
-        .str_is_eq, .str_is_eq_static_small, .str_static_small_word_eq, .str_static_small_word_caseless_eq, .str_concat, .str_append, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_from_parts, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_len, .list_prefetched, .list_prefetch, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_map_prepare_reuse, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .crypto_digest_is_eq, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .u128_mul_high, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_box, .box_unbox, .box_unbox_borrowed, .box_prepare_update, .erased_capture_load, .erased_capture_load_borrowed, .erased_capture_take, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .compare, .crash => null,
+        .str_is_eq, .str_static_small_word_caseless_eq, .str_concat, .str_append, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_from_parts, .str_from_parts_borrowed, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_len, .list_prefetched, .list_prefetch, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_map_prepare_reuse, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .crypto_digest_is_eq, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .u128_mul_high, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_box, .box_unbox, .box_unbox_borrowed, .box_prepare_update, .erased_capture_load, .erased_capture_load_borrowed, .erased_capture_take, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .compare, .crash => null,
     };
 }
 
@@ -10250,6 +10361,32 @@ fn emitRequestStore(self: *Self, request: u32, comptime field: []const u8, vt: V
     const value = try self.emitSetNewLocal(vt);
     try self.emitLocalGets(.{ request, value });
     try self.emitStoreOp(vt, (comptime wasm32FieldOffset(BoxyListOpRequest, field)) + extra_offset);
+}
+
+/// The load of an erased worker's dynamic capture record, the only low-level
+/// operation with a dynamic target and no element descriptor: a `view` is the
+/// capture's bytes, and a record in frame storage is borrowed or taken into it
+/// (`roc_desc_capture_load`).
+fn generateDynCaptureLoad(self: *Self, assign: anytype) Allocator.Error!void {
+    if (assign.op != .erased_capture_load_borrowed and assign.op != .erased_capture_take) {
+        wasmInvariantFmt("WASM/codegen invariant violated: {s} has a dynamic target", .{@tagName(assign.op)});
+    }
+    const take = assign.op == .erased_capture_take;
+    const args = self.store.getLocalSpan(assign.args);
+    if (self.localDyn(assign.target).?.storage == .view) {
+        if (take) wasmInvariantFmt("WASM/codegen invariant violated: a view took a capture record", .{});
+        try self.emitProcLocal(GuardedList.at(args, 0));
+        return self.bindComponentAddress(assign.target);
+    }
+    const t = try self.dynTarget(assign.target);
+    try self.emitTargetAddress(t);
+    try self.emitProcLocal(GuardedList.at(args, 0));
+    try self.emitProcLocal(GuardedList.at(args, 1));
+    try self.emitI32Const(@intFromBool(take));
+    // No hot-reload header on wasm.
+    try self.emitI32Const(0);
+    try self.emitBoxyRuntimeCall(.capture_load);
+    try self.finishTarget(assign.target, t);
 }
 
 /// A list operation a `.boxy` generic body emits: its last argument is the
@@ -10289,7 +10426,7 @@ fn generateDynElemLowLevel(self: *Self, assign: anytype) Allocator.Error!void {
             try self.emitMemCopy(to, 0, source, roc_list_size);
             return self.finishTarget(dst, t);
         },
-        .str_is_eq, .str_is_eq_static_small, .str_static_small_word_eq, .str_static_small_word_caseless_eq, .str_concat, .str_append, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_from_parts, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_capacity, .list_get_unsafe, .list_prefetched, .list_append_unsafe, .list_concat, .list_append_range_within, .list_copy_range_within, .list_append_range_within_unsafe, .list_append_sublist, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_slack_unique, .list_owned_unique, .list_set_in_place_unsafe, .list_with_capacity, .list_drop_at, .list_sublist, .list_sublist_borrowed, .list_set, .list_replace_unsafe, .list_swap, .list_prepend, .list_reverse, .list_reserve, .list_reserve_for_append, .list_release_excess_capacity, .list_clear, .list_map_can_reuse, .list_map_cast_unsafe, .list_map_extract_unsafe, .list_move_out_unsafe, .list_map_write_unsafe, .list_set_len_unsafe, .list_item_size_at_most, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .crypto_digest_is_eq, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .u128_mul_high, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_box, .box_unbox, .box_unbox_borrowed, .box_prepare_update, .erased_capture_load, .erased_capture_load_borrowed, .erased_capture_take, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .compare, .crash => {},
+        .str_is_eq, .str_static_small_word_caseless_eq, .str_concat, .str_append, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_from_parts, .str_from_parts_borrowed, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_capacity, .list_get_unsafe, .list_prefetched, .list_append_unsafe, .list_concat, .list_append_range_within, .list_copy_range_within, .list_append_range_within_unsafe, .list_append_sublist, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_slack_unique, .list_owned_unique, .list_set_in_place_unsafe, .list_with_capacity, .list_drop_at, .list_sublist, .list_sublist_borrowed, .list_set, .list_replace_unsafe, .list_swap, .list_prepend, .list_reverse, .list_reserve, .list_reserve_for_append, .list_release_excess_capacity, .list_clear, .list_map_can_reuse, .list_map_cast_unsafe, .list_map_extract_unsafe, .list_move_out_unsafe, .list_map_write_unsafe, .list_set_len_unsafe, .list_item_size_at_most, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .crypto_digest_is_eq, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .u128_mul_high, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_box, .box_unbox, .box_unbox_borrowed, .box_prepare_update, .erased_capture_load, .erased_capture_load_borrowed, .erased_capture_take, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .compare, .crash => {},
     }
     const list_op = boxyListOp(assign.op) orelse wasmInvariantFmt(
         "WASM/codegen invariant violated: low-level {s} has no element-descriptor form",
@@ -10680,36 +10817,50 @@ fn generatePackedErasedFn(self: *Self, c: anytype) Allocator.Error!void {
 
         self.currentCode().append(self.allocator, Op.@"else") catch return error.OutOfMemory;
 
-        if (c.reuse_unique) {
-            try self.emitLocalGet(reuse_ptr);
-            try self.emitLocalSet(payload_ptr);
-            try self.emitErasedCallableOnDrop(payload_ptr);
-        } else {
-            const rc_val = self.storage.allocAnonymousLocal(.i32) catch return error.OutOfMemory;
-            try self.emitLoadI32AtPtrOffset(reuse_ptr, -4, rc_val);
-
+        // The allocation is repacked in place when it is unique (ARC proved
+        // it, or its count is one) and, for a loop step slot, when the
+        // capture fits the slot's capacity, the word before its refcount
+        // word (design.md "Loop Step Slots").
+        const rc_val = self.storage.allocAnonymousLocal(.i32) catch return error.OutOfMemory;
+        const slot_unique: i32 = @intCast(builtins.utils.targetRefcountSlotUnique(wasm_word_size));
+        try self.emitLoadI32AtPtrOffset(reuse_ptr, refcount_offset, rc_val);
+        // Whether the capture fits: a slot's capacity, or any heap callable.
+        try self.emitLocalGet(rc_val);
+        try self.emitI32Const(slot_unique);
+        self.currentCode().append(self.allocator, Op.i32_ne) catch return error.OutOfMemory;
+        try self.emitI32Const(@intCast(capture_size));
+        try self.emitPtrWithOffset(reuse_ptr, -@as(i32, builtins.erased_callable.payload_alignment));
+        try self.emitLoadOp(.i32, 0);
+        self.currentCode().append(self.allocator, Op.i32_le_u) catch return error.OutOfMemory;
+        self.currentCode().append(self.allocator, Op.i32_or) catch return error.OutOfMemory;
+        if (!c.reuse_unique) {
             try self.emitLocalGet(rc_val);
             try self.emitI32Const(1);
             self.currentCode().append(self.allocator, Op.i32_eq) catch return error.OutOfMemory;
-            try self.emitVoidIf();
-
-            try self.emitLocalGet(reuse_ptr);
-            try self.emitLocalSet(payload_ptr);
-            try self.emitErasedCallableOnDrop(payload_ptr);
-
-            self.currentCode().append(self.allocator, Op.@"else") catch return error.OutOfMemory;
-
-            try self.emitFreshErasedCallablePayload(payload_ptr, capture_size);
-            try self.emitFrameCallableSkipBlock(reuse_ptr);
-            try self.emitDataPtrDecref(
-                reuse_ptr,
-                builtins.erased_callable.payload_alignment,
-                builtins.erased_callable.allocation_has_refcounted_children,
-            );
-            self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
-
-            self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+            try self.emitLocalGet(rc_val);
+            try self.emitI32Const(slot_unique);
+            self.currentCode().append(self.allocator, Op.i32_eq) catch return error.OutOfMemory;
+            self.currentCode().append(self.allocator, Op.i32_or) catch return error.OutOfMemory;
+            self.currentCode().append(self.allocator, Op.i32_and) catch return error.OutOfMemory;
         }
+        try self.emitVoidIf();
+
+        try self.emitLocalGet(reuse_ptr);
+        try self.emitLocalSet(payload_ptr);
+        try self.emitErasedCallableOnDrop(payload_ptr);
+
+        self.currentCode().append(self.allocator, Op.@"else") catch return error.OutOfMemory;
+
+        try self.emitFreshErasedCallablePayload(payload_ptr, capture_size);
+        try self.emitFrameCallableSkipBlock(reuse_ptr, .decref);
+        try self.emitDataPtrDecref(
+            reuse_ptr,
+            builtins.erased_callable.payload_alignment,
+            builtins.erased_callable.allocation_has_refcounted_children,
+        );
+        self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+
+        self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
 
         self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
     } else {
@@ -11972,26 +12123,6 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
             }
             try self.emitIntToI128(true);
         },
-        .i32_to_u64_try => {
-            // Signed i32 → unsigned u64: check >= 0, then sign-extend to i64
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            const r = try self.emitIntTryResult(.i32, 8, 8);
-            // Check: val >= 0
-            try self.emitLocalGet(r.val_local);
-            try self.emitI32Const(0);
-            self.currentCode().append(self.allocator, Op.i32_ge_s) catch return error.OutOfMemory;
-            try self.emitVoidIf();
-            // Ok path: sign-extend i32 to i64, store payload
-            try self.emitLocalGets(.{ r.result_local, r.val_local });
-            self.currentCode().append(self.allocator, Op.i64_extend_i32_s) catch return error.OutOfMemory;
-            try self.emitStoreOp(.i64, 0);
-            // Set discriminant = 1 (Ok)
-            try self.emitLocalGet(r.result_local);
-            try self.emitI32Const(1);
-            try self.emitStoreOpSized(.i32, 1, 8);
-            self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
-            try self.emitLocalGet(r.result_local);
-        },
         .i32_to_u128_try => {
             // Signed i32 → unsigned u128: check >= 0, then sign-extend to i128
             try self.emitProcLocal(GuardedList.at(args, 0));
@@ -12734,20 +12865,20 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
             const b = try self.emitProcLocalToNewLocal(GuardedList.at(args, 1), .i32);
             try self.emitStrEqCall(a, b);
         },
-        .str_is_eq_static_small => {
-            try self.generateLLStrEqStaticSmall(args);
-        },
-        .str_static_small_word_eq => {
-            try self.generateLLStrStaticSmallWordEq(args);
-        },
         .str_static_small_word_caseless_eq => {
             try self.generateLLStrStaticSmallWordCaselessEq(args);
         },
         .str_concat => try self.emitStrJoinLowLevel(.str_concat, args, ll.unique_args),
         .str_append => try self.emitStrJoinLowLevel(.str_append, args, ll.unique_args),
         .str_contains => {
-            // Check if string a contains substring b
-            try self.generateLLStrSearch(args, .contains);
+            // The builtin's Two-Way search keeps the work linear in both strings.
+            const haystack = try self.emitProcLocalToNewLocal(GuardedList.at(args, 0), .i32);
+            const needle = try self.emitProcLocalToNewLocal(GuardedList.at(args, 1), .i32);
+            const haystack_fields = try self.loadRocStrFields(haystack);
+            const needle_fields = try self.loadRocStrFields(needle);
+            try self.emitRocStrFields(haystack_fields);
+            try self.emitRocStrFields(needle_fields);
+            try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.strOp(.str_contains)));
         },
         .str_starts_with => {
             try self.generateLLStrSearch(args, .starts_with);
@@ -12786,7 +12917,7 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
             try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.strOp(.str_split_on)));
             try self.emitFpOffset(result_offset);
         },
-        .str_from_parts => {
+        .str_from_parts, .str_from_parts_borrowed => {
             // str_from_parts(parts...) -> Str: the parts copied into one
             // stack region, the builtin given its address and their count.
             const count: u32 = @intCast(args.len);
@@ -12801,7 +12932,12 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
             try self.emitFpOffset(result_offset);
             try self.emitLocalGet(region_local);
             try self.emitI32Const(@intCast(count));
-            try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.strOp(.str_from_parts)));
+            if (ll.op == .str_from_parts) {
+                try self.emitI32Const(updateModeImmForArg(ll.unique_args, 0));
+                try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.strOp(.str_from_parts)));
+            } else {
+                try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.strOp(.str_from_parts_borrowed)));
+            }
             try self.emitFpOffset(result_offset);
         },
         .str_join_with => {
@@ -13452,149 +13588,45 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
 
         // Integer try conversions—return Result(TargetInt, {}) tag union
         // Layout: payload at offset 0, discriminant (1 byte) after payload. Ok=1, Err=0.
-        // Narrowing i32 → smaller signed
-        .i32_to_i8_try, .i16_to_i8_try, .u16_to_i8_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            // Check: val >= -128 && val <= 127
-            try self.emitIntTrySignedRange(.i32, 1, -128, 127);
-        },
-        .u8_to_i8_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            // u8 → i8: check val <= 127
-            try self.emitIntTryBound(.i32, 1, 127, Op.i32_le_u);
-        },
-        // Narrowing to u8
-        .i32_to_u8_try, .i16_to_u8_try, .u16_to_u8_try, .i8_to_u8_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            try self.emitIntTrySignedRange(.i32, 1, 0, 255);
-        },
-        // Narrowing to i16
-        .i32_to_i16_try, .u32_to_i16_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            try self.emitIntTrySignedRange(.i32, 2, -32768, 32767);
-        },
-        .u16_to_i16_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            try self.emitIntTryBound(.i32, 2, 32767, Op.i32_le_u);
-        },
-        // Narrowing to u16
-        .i32_to_u16_try, .u32_to_u16_try, .i16_to_u16_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            try self.emitIntTrySignedRange(.i32, 2, 0, 65535);
-        },
-        // i32 <-> u32 try
-        .i32_to_u32_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            // i32 → u32: check val >= 0
-            try self.emitIntTryBound(.i32, 4, 0, Op.i32_ge_s);
-        },
-        .u32_to_i32_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            // u32 → i32: check high bit is 0 (val <= 0x7FFFFFFF)
-            try self.emitIntTryBound(.i32, 4, 0, Op.i32_ge_s);
-        },
-        .u32_to_i8_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            try self.emitIntTryBound(.i32, 1, 127, Op.i32_le_u);
-        },
-        .u32_to_u8_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            try self.emitIntTryBound(.i32, 1, 255, Op.i32_le_u);
-        },
-        // i8/i16 → unsigned wider types (always succeed since value fits—but need sign check)
+        .u8_to_i8_try,
+        .i8_to_u8_try,
         .i8_to_u16_try,
         .i8_to_u32_try,
         .i8_to_u64_try,
+        .u16_to_u8_try,
+        .u16_to_i8_try,
+        .u16_to_i16_try,
+        .i16_to_u8_try,
+        .i16_to_i8_try,
+        .i16_to_u16_try,
         .i16_to_u32_try,
         .i16_to_u64_try,
-        => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            // These are widening but signed→unsigned, so check val >= 0
-            const target_is_i64 = (ll.op == .i8_to_u64_try or ll.op == .i16_to_u64_try);
-            const payload_size: u32 = if (target_is_i64) 8 else if (ll.op == .i8_to_u16_try) 2 else 4;
-            const disc_offset: u32 = payload_size;
-            if (target_is_i64) {
-                // Extend to i64 first
-                self.currentCode().append(self.allocator, Op.i64_extend_i32_s) catch return error.OutOfMemory;
-                const r = try self.emitIntTryResult(.i64, payload_size, disc_offset);
-                try self.emitLocalGet(r.val_local);
-                try self.emitI64Const(0);
-                self.currentCode().append(self.allocator, Op.i64_ge_s) catch return error.OutOfMemory;
-                try self.emitVoidIf();
-                try self.emitIntTryOk(r.result_local, r.val_local, .i64, payload_size, disc_offset);
-                self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
-                try self.emitLocalGet(r.result_local);
-            } else {
-                const r = try self.emitIntTryResult(.i32, payload_size, disc_offset);
-                try self.emitLocalGet(r.val_local);
-                try self.emitI32Const(0);
-                self.currentCode().append(self.allocator, Op.i32_ge_s) catch return error.OutOfMemory;
-                try self.emitVoidIf();
-                try self.emitIntTryOk(r.result_local, r.val_local, .i32, payload_size, disc_offset);
-                self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
-                try self.emitLocalGet(r.result_local);
-            }
-        },
-        // i64 → narrowing try conversions
-        .i64_to_i8_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            try self.emitIntTrySignedRange(.i64, 1, -128, 127);
-        },
-        .i64_to_i16_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            try self.emitIntTrySignedRange(.i64, 2, -32768, 32767);
-        },
-        .i64_to_i32_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            try self.emitIntTrySignedRange(.i64, 4, -2147483648, 2147483647);
-        },
-        .i64_to_u8_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            try self.emitIntTrySignedRange(.i64, 1, 0, 255);
-        },
-        .i64_to_u16_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            try self.emitIntTrySignedRange(.i64, 2, 0, 65535);
-        },
-        .i64_to_u32_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            try self.emitIntTrySignedRange(.i64, 4, 0, 4294967295);
-        },
-        .i64_to_u64_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            // i64 → u64: check val >= 0
-            try self.emitIntTryBound(.i64, 8, 0, Op.i64_ge_s);
-        },
-        // u64 → narrowing try conversions
-        .u64_to_i8_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            try self.emitIntTryBound(.i64, 1, 127, Op.i64_le_u);
-        },
-        .u64_to_i16_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            try self.emitIntTryBound(.i64, 2, 32767, Op.i64_le_u);
-        },
-        .u64_to_i32_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            try self.emitIntTryBound(.i64, 4, 2147483647, Op.i64_le_u);
-        },
-        .u64_to_i64_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            // u64 → i64: check high bit is 0
-            try self.emitIntTryBound(.i64, 8, 0, Op.i64_ge_s);
-        },
-        .u64_to_u8_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            try self.emitIntTryBound(.i64, 1, 255, Op.i64_le_u);
-        },
-        .u64_to_u16_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            try self.emitIntTryBound(.i64, 2, 65535, Op.i64_le_u);
-        },
-        .u64_to_u32_try => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            try self.emitIntTryBound(.i64, 4, 4294967295, Op.i64_le_u);
-        },
+        .u32_to_u8_try,
+        .u32_to_i8_try,
+        .u32_to_u16_try,
+        .u32_to_i16_try,
+        .u32_to_i32_try,
+        .i32_to_u8_try,
+        .i32_to_i8_try,
+        .i32_to_u16_try,
+        .i32_to_i16_try,
+        .i32_to_u32_try,
+        .i32_to_u64_try,
+        .u64_to_u8_try,
+        .u64_to_i8_try,
+        .u64_to_u16_try,
+        .u64_to_i16_try,
+        .u64_to_u32_try,
+        .u64_to_i32_try,
+        .u64_to_i64_try,
+        .i64_to_u8_try,
+        .i64_to_i8_try,
+        .i64_to_u16_try,
+        .i64_to_i16_try,
+        .i64_to_u32_try,
+        .i64_to_i32_try,
+        .i64_to_u64_try,
+        => try self.emitIntTryConversion(ll.op, GuardedList.at(args, 0)),
         // 128-bit try conversions: narrowing from i128/u128 to smaller types
         .i128_to_i8_try => {
             try self.emitProcLocal(GuardedList.at(args, 0));
@@ -15365,92 +15397,10 @@ fn emitFloatRemainder(self: *Self, vt: ValType) Allocator.Error!void {
     }
 }
 
-const StrSearchMode = enum { contains, starts_with, ends_with };
-
-fn generateLLStrEqStaticSmall(self: *Self, args: anytype) Allocator.Error!void {
-    if (args.len != 5) wasmInvariantFmt("WASM/codegen invariant violated: str_eq_static_small takes 5 args, got {d}", .{args.len});
-
-    const str_local = try self.emitProcLocalToNewLocal(GuardedList.at(args, 0), .i32);
-
-    const ptr_local, const len_local = try self.allocAnonymousLocals(.i32, 2);
-    try self.emitExtractStrPtrLen(str_local, ptr_local, len_local);
-
-    try self.emitProcLocalAsI32(GuardedList.at(args, 1));
-    const static_len = try self.emitSetNewLocal(.i32);
-
-    const words = [3]u32{
-        self.storage.allocAnonymousLocal(.i64) catch return error.OutOfMemory,
-        self.storage.allocAnonymousLocal(.i64) catch return error.OutOfMemory,
-        self.storage.allocAnonymousLocal(.i64) catch return error.OutOfMemory,
-    };
-    inline for (0..3) |index| {
-        try self.emitProcLocal(GuardedList.at(args, 2 + index));
-        if (try self.procLocalValType(GuardedList.at(args, 2 + index)) != .i64) wasmInvariantFmt("WASM/codegen invariant violated: str_eq_static_small word {d} is not an i64", .{index});
-        try self.emitLocalSet(words[index]);
-    }
-
-    const result = try self.emitI32ConstToNewLocal(0);
-
-    try self.emitLocalGets(.{ len_local, static_len });
-    self.currentCode().append(self.allocator, Op.i32_eq) catch return error.OutOfMemory;
-    try self.emitLocalGet(static_len);
-    try self.emitI32Const(24);
-    try self.emitOps(.{ Op.i32_le_u, Op.i32_and });
-
-    try self.emitVoidIf();
-
-    try self.emitSetI32Local(result, 1);
-
-    try self.emitVoidBlock();
-
-    inline for (0..24) |index| {
-        try self.emitLocalGet(static_len);
-        try self.emitI32Const(@intCast(index));
-        self.currentCode().append(self.allocator, Op.i32_gt_u) catch return error.OutOfMemory;
-        try self.emitVoidIf();
-
-        try self.emitLocalGet(ptr_local);
-        try self.emitI32Const(@intCast(index));
-        self.currentCode().append(self.allocator, Op.i32_add) catch return error.OutOfMemory;
-        try self.emitMemOp(Op.i32_load8_u, 0, 0);
-
-        try self.emitLocalGet(words[index / 8]);
-        if ((index % 8) != 0) {
-            try self.emitI64Const(@intCast((index % 8) * 8));
-            self.currentCode().append(self.allocator, Op.i64_shr_u) catch return error.OutOfMemory;
-        }
-        self.currentCode().append(self.allocator, Op.i32_wrap_i64) catch return error.OutOfMemory;
-        try self.emitI32Const(0xff);
-        try self.emitOps(.{ Op.i32_and, Op.i32_ne });
-
-        try self.emitVoidIf();
-        try self.emitSetI32Local(result, 0);
-        try self.emitBr(1);
-        self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
-
-        self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
-    }
-
-    try self.emitOps(.{ Op.end, Op.end });
-
-    try self.emitLocalGet(result);
-}
-
-const StaticSmallWordCompareMode = enum {
-    exact,
-    caseless,
-};
-
-fn generateLLStrStaticSmallWordEq(self: *Self, args: anytype) Allocator.Error!void {
-    try self.generateLLStrStaticSmallWordCompare(args, .exact);
-}
+const StrSearchMode = enum { starts_with, ends_with };
 
 fn generateLLStrStaticSmallWordCaselessEq(self: *Self, args: anytype) Allocator.Error!void {
-    try self.generateLLStrStaticSmallWordCompare(args, .caseless);
-}
-
-fn generateLLStrStaticSmallWordCompare(self: *Self, args: anytype, comptime mode: StaticSmallWordCompareMode) Allocator.Error!void {
-    if (args.len != 4) wasmInvariantFmt("WASM/codegen invariant violated: static small-word string compare takes 4 args, got {d}", .{args.len});
+    if (args.len != 4) wasmInvariantFmt("WASM/codegen invariant violated: static small-word caseless string compare takes 4 args, got {d}", .{args.len});
 
     const str_local = try self.emitProcLocalToNewLocal(GuardedList.at(args, 0), .i32);
 
@@ -15483,8 +15433,8 @@ fn generateLLStrStaticSmallWordCompare(self: *Self, args: anytype, comptime mode
 
     try self.emitVoidBlock();
 
-    const runtime_byte_local = if (mode == .caseless) self.storage.allocAnonymousLocal(.i32) catch return error.OutOfMemory else undefined;
-    const static_byte_local = if (mode == .caseless) self.storage.allocAnonymousLocal(.i32) catch return error.OutOfMemory else undefined;
+    const runtime_byte_local = self.storage.allocAnonymousLocal(.i32) catch return error.OutOfMemory;
+    const static_byte_local = self.storage.allocAnonymousLocal(.i32) catch return error.OutOfMemory;
 
     inline for (0..8) |index| {
         try self.emitLocalGet(active_len_local);
@@ -15499,9 +15449,7 @@ fn generateLLStrStaticSmallWordCompare(self: *Self, args: anytype, comptime mode
         }
         self.currentCode().append(self.allocator, Op.i32_add) catch return error.OutOfMemory;
         try self.emitMemOp(Op.i32_load8_u, 0, 0);
-        if (mode == .caseless) {
-            try self.emitLocalSet(runtime_byte_local);
-        }
+        try self.emitLocalSet(runtime_byte_local);
 
         try self.emitLocalGet(word_local);
         if (index != 0) {
@@ -15511,41 +15459,34 @@ fn generateLLStrStaticSmallWordCompare(self: *Self, args: anytype, comptime mode
         self.currentCode().append(self.allocator, Op.i32_wrap_i64) catch return error.OutOfMemory;
         try self.emitI32Const(0xff);
         self.currentCode().append(self.allocator, Op.i32_and) catch return error.OutOfMemory;
-        switch (mode) {
-            .exact => {
-                self.currentCode().append(self.allocator, Op.i32_ne) catch return error.OutOfMemory;
-            },
-            .caseless => {
-                try self.emitLocalSet(static_byte_local);
+        try self.emitLocalSet(static_byte_local);
 
-                // ASCII-caseless byte equality:
-                //   same byte, or bytes differ by 0x20 and the runtime byte is
-                //   an ASCII letter after setting the case bit. Exact-equal
-                //   non-ASCII and punctuation bytes are accepted; punctuation
-                //   pairs such as "_" and "\x7f" are rejected.
-                try self.emitLocalGets(.{ runtime_byte_local, static_byte_local });
-                self.currentCode().append(self.allocator, Op.i32_eq) catch return error.OutOfMemory;
+        // ASCII-caseless byte equality:
+        //   same byte, or bytes differ by 0x20 and the runtime byte is
+        //   an ASCII letter after setting the case bit. Exact-equal
+        //   non-ASCII and punctuation bytes are accepted; punctuation
+        //   pairs such as "_" and "\x7f" are rejected.
+        try self.emitLocalGets(.{ runtime_byte_local, static_byte_local });
+        self.currentCode().append(self.allocator, Op.i32_eq) catch return error.OutOfMemory;
 
-                try self.emitLocalGets(.{ runtime_byte_local, static_byte_local });
-                self.currentCode().append(self.allocator, Op.i32_xor) catch return error.OutOfMemory;
-                try self.emitI32Const(0x20);
-                self.currentCode().append(self.allocator, Op.i32_eq) catch return error.OutOfMemory;
+        try self.emitLocalGets(.{ runtime_byte_local, static_byte_local });
+        self.currentCode().append(self.allocator, Op.i32_xor) catch return error.OutOfMemory;
+        try self.emitI32Const(0x20);
+        self.currentCode().append(self.allocator, Op.i32_eq) catch return error.OutOfMemory;
 
-                try self.emitLocalGet(runtime_byte_local);
-                try self.emitI32Const(0x20);
-                self.currentCode().append(self.allocator, Op.i32_or) catch return error.OutOfMemory;
-                try self.emitI32Const('a');
-                self.currentCode().append(self.allocator, Op.i32_ge_u) catch return error.OutOfMemory;
+        try self.emitLocalGet(runtime_byte_local);
+        try self.emitI32Const(0x20);
+        self.currentCode().append(self.allocator, Op.i32_or) catch return error.OutOfMemory;
+        try self.emitI32Const('a');
+        self.currentCode().append(self.allocator, Op.i32_ge_u) catch return error.OutOfMemory;
 
-                try self.emitLocalGet(runtime_byte_local);
-                try self.emitI32Const(0x20);
-                self.currentCode().append(self.allocator, Op.i32_or) catch return error.OutOfMemory;
-                try self.emitI32Const('z');
-                self.currentCode().append(self.allocator, Op.i32_le_u) catch return error.OutOfMemory;
+        try self.emitLocalGet(runtime_byte_local);
+        try self.emitI32Const(0x20);
+        self.currentCode().append(self.allocator, Op.i32_or) catch return error.OutOfMemory;
+        try self.emitI32Const('z');
+        self.currentCode().append(self.allocator, Op.i32_le_u) catch return error.OutOfMemory;
 
-                try self.emitOps(.{ Op.i32_and, Op.i32_and, Op.i32_or, Op.i32_eqz });
-            },
-        }
+        try self.emitOps(.{ Op.i32_and, Op.i32_and, Op.i32_or, Op.i32_eqz });
 
         try self.emitVoidIf();
         try self.emitSetI32Local(result, 0);
@@ -15607,74 +15548,6 @@ fn generateLLStrSearch(self: *Self, args: anytype, mode: StrSearchMode) Allocato
             try self.emitBytewiseCompare(a_end_ptr, b_ptr, b_len, result_local);
 
             self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
-        },
-        .contains => {
-            // contains: search for b as a substring of a
-            // Naive O(n*m): for each position i in [0..a_len-b_len], compare b_len bytes
-            try self.emitSetI32Local(result_local, 0);
-
-            // if b_len == 0, result = true (empty string is always contained)
-            try self.emitLocalGet(b_len);
-            self.currentCode().append(self.allocator, Op.i32_eqz) catch return error.OutOfMemory;
-            try self.emitVoidIf();
-            try self.emitSetI32Local(result_local, 1);
-            self.currentCode().append(self.allocator, Op.@"else") catch return error.OutOfMemory;
-
-            // if a_len >= b_len, search
-            try self.emitLocalGets(.{ a_len, b_len });
-            self.currentCode().append(self.allocator, Op.i32_ge_u) catch return error.OutOfMemory;
-            try self.emitVoidIf();
-
-            // search_end = a_len - b_len + 1
-            const search_end = self.storage.allocAnonymousLocal(.i32) catch return error.OutOfMemory;
-            try self.emitLocalGets(.{ a_len, b_len });
-            self.currentCode().append(self.allocator, Op.i32_sub) catch return error.OutOfMemory;
-            try self.emitI32Const(1);
-            self.currentCode().append(self.allocator, Op.i32_add) catch return error.OutOfMemory;
-            try self.emitLocalSet(search_end);
-
-            const search_i = try self.emitI32ConstToNewLocal(0);
-
-            // block { loop {
-            try self.emitVoidBlock();
-            try self.emitVoidLoop();
-
-            // if search_i >= search_end: break
-            try self.emitLocalGets(.{ search_i, search_end });
-            self.currentCode().append(self.allocator, Op.i32_ge_u) catch return error.OutOfMemory;
-            try self.emitBrIf(1);
-
-            // Compare b_len bytes at a_ptr+search_i vs b_ptr
-            const cand_ptr = self.storage.allocAnonymousLocal(.i32) catch return error.OutOfMemory;
-            try self.emitLocalGets(.{ a_ptr, search_i });
-            self.currentCode().append(self.allocator, Op.i32_add) catch return error.OutOfMemory;
-            try self.emitLocalSet(cand_ptr);
-
-            const match_local = self.storage.allocAnonymousLocal(.i32) catch return error.OutOfMemory;
-            try self.emitBytewiseCompare(cand_ptr, b_ptr, b_len, match_local);
-
-            // if match: result = 1, break
-            try self.emitLocalGet(match_local);
-            try self.emitVoidIf();
-            try self.emitSetI32Local(result_local, 1);
-            self.currentCode().append(self.allocator, Op.br) catch return error.OutOfMemory;
-            WasmModule.leb128WriteU32(self.allocator, self.currentCode(), 3) catch return error.OutOfMemory; // break out of block (past loop + block)
-            self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
-
-            // search_i++
-            try self.emitLocalGet(search_i);
-            try self.emitI32Const(1);
-            self.currentCode().append(self.allocator, Op.i32_add) catch return error.OutOfMemory;
-            try self.emitLocalSet(search_i);
-
-            // br loop
-            try self.emitBr(0);
-
-            self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory; // end loop
-            self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory; // end block
-
-            self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory; // end if a_len >= b_len
-            self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory; // end if b_len == 0
         },
     }
 
@@ -20841,9 +20714,9 @@ test "a ref.local of a record that is written again is a copy of the bytes it sa
     try std.testing.expectEqual(@as(i64, 5), returns[0].I64);
 }
 
-/// Run `op` on a 128-bit source holding `value` and return the Try result's
+/// Run `op` on an integer source holding `value` and return the Try result's
 /// discriminant and, when Ok, its payload, read through the result layout.
-fn runI128Narrow(allocator: Allocator, op: LIR.LowLevel, source_layout: layout.Idx, target_layout: layout.Idx, value: i128) (WasmFixtureError || WasmLayout.Error)!struct { ok: bool, payload: i64 } {
+fn runIntNarrow(allocator: Allocator, op: LIR.LowLevel, source_layout: layout.Idx, target_layout: layout.Idx, value: i128) (WasmFixtureError || WasmLayout.Error)!struct { ok: bool, payload: i64 } {
     var store = LirStore.init(allocator);
     defer store.deinit();
     var layouts = try layout.Store.init(allocator, .u32);
@@ -20875,11 +20748,18 @@ fn runI128Narrow(allocator: Allocator, op: LIR.LowLevel, source_layout: layout.I
     const instance = try instantiateForTest(allocator, arena_impl.allocator(), bytes);
     defer instance.destroy();
     const memory = instance.store.getMemory(0).buffer();
-    // The 128-bit source lives at 1024; the procedure takes its address.
+    // The procedure takes a 128-bit source by its address, 1024, and any other by value.
     std.mem.writeInt(i128, memory[1024..1040], value, .little);
+    const Val = @import("bytebox").Val;
+    const argument: Val = switch (layouts.layoutSize(layouts.getLayout(source_layout))) {
+        1, 2, 4 => .{ .I32 = @truncate(value) },
+        8 => .{ .I64 = @truncate(value) },
+        16 => .{ .I32 = 1024 },
+        else => unreachable, // every integer is 8 to 128 bits
+    };
     const handle = try instance.getFunctionHandle("f");
-    var params = [_]@import("bytebox").Val{.{ .I32 = 1024 }};
-    var returns = [_]@import("bytebox").Val{.{ .I32 = 0 }};
+    var params = [_]Val{argument};
+    var returns = [_]Val{.{ .I32 = 0 }};
     try instance.invoke(handle, &params, &returns, .{});
     const result_ptr: usize = @intCast(returns[0].I32);
     const ok = memory[result_ptr + tu.discriminant_offset] == 1;
@@ -20915,8 +20795,91 @@ test "issue 12782: 128-bit narrowing try conversions write the discriminant wher
         .{ .op = .i128_to_i64_try, .source = .i128, .target = .i64, .value = -3, .ok = true, .payload = -3 },
     };
     for (cases) |case| {
-        const got = try runI128Narrow(allocator, case.op, case.source, case.target, case.value);
+        const got = try runIntNarrow(allocator, case.op, case.source, case.target, case.value);
         try std.testing.expectEqual(case.ok, got.ok);
         if (case.ok) try std.testing.expectEqual(case.payload, got.payload);
     }
+}
+
+// Every U32 above I16's highest value is out of range, including those whose
+// bits read as a small negative I32 (#14352).
+test "issue 14352: wasm U32 to I16 try conversion rejects the largest U32 values" {
+    const Case = struct { value: u32, ok: bool };
+    const cases = [_]Case{
+        .{ .value = 0, .ok = true },
+        .{ .value = 32767, .ok = true },
+        .{ .value = 32768, .ok = false },
+        .{ .value = 4294934527, .ok = false },
+        .{ .value = 4294934528, .ok = false },
+        .{ .value = 4294967295, .ok = false },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("U32.to_i16_try of {d}\n", .{case.value});
+        const got = try runIntNarrow(std.testing.allocator, .u32_to_i16_try, .u32, .i16, case.value);
+        try std.testing.expectEqual(case.ok, got.ok);
+        if (case.ok) try std.testing.expectEqual(@as(i64, case.value), got.payload);
+    }
+}
+
+test "integer try conversions of at most 64 bits accept exactly the values the destination holds" {
+    const numeric_layout = struct {
+        fn of(num: numeric_conversion.NumType) layout.Idx {
+            return switch (num) {
+                .i8 => .i8,
+                .i16 => .i16,
+                .i32 => .i32,
+                .i64 => .i64,
+                .i128 => .i128,
+                .u8 => .u8,
+                .u16 => .u16,
+                .u32 => .u32,
+                .u64 => .u64,
+                .u128 => .u128,
+                .f32 => .f32,
+                .f64 => .f64,
+                .dec => .dec,
+            };
+        }
+        fn min(num: numeric_conversion.NumType) i128 {
+            return if (num.isSigned()) -max(num) - 1 else 0;
+        }
+        fn max(num: numeric_conversion.NumType) i128 {
+            return (@as(i128, 1) << @intCast(num.bits() - @intFromBool(num.isSigned()))) - 1;
+        }
+    };
+    var mismatches: usize = 0;
+    var conversions: usize = 0;
+    for (std.enums.values(LIR.LowLevel)) |op| {
+        const spec = numeric_conversion.getConversionSpec(op) orelse continue;
+        if (spec.mode != .@"try" or spec.src.bits() > 64 or spec.dst.bits() > 64) continue;
+        conversions += 1;
+        const src_min = numeric_layout.min(spec.src);
+        const src_max = numeric_layout.max(spec.src);
+        const dst_min = numeric_layout.min(spec.dst);
+        const dst_max = numeric_layout.max(spec.dst);
+        // Each end of both ranges, the values beside it, and the unsigned values
+        // whose bits read as the ends of the destination's negative range.
+        const values = [_]i128{
+            src_min,               src_min + 1, src_max - 1, src_max,
+            dst_min - 1,           dst_min,     dst_max,     dst_max + 1,
+            -1,                    0,           1,           src_max + dst_min,
+            src_max + 1 + dst_min,
+        };
+        for (values) |value| {
+            if (value < src_min or value > src_max) continue;
+            const got = try runIntNarrow(std.testing.allocator, op, numeric_layout.of(spec.src), numeric_layout.of(spec.dst), value);
+            const fits = value >= dst_min and value <= dst_max;
+            const payload: i64 = switch (spec.dst.bits()) {
+                8 => @as(i8, @truncate(value)),
+                16 => @as(i16, @truncate(value)),
+                32 => @as(i32, @truncate(value)),
+                else => @truncate(value),
+            };
+            if (got.ok == fits and (!fits or got.payload == payload)) continue;
+            mismatches += 1;
+            std.debug.print("{t} of {d}: expected {s}, found {s} with payload {d}\n", .{ op, value, if (fits) "Ok" else "Err", if (got.ok) "Ok" else "Err", got.payload });
+        }
+    }
+    try std.testing.expect(conversions > 0);
+    try std.testing.expectEqual(@as(usize, 0), mismatches);
 }
