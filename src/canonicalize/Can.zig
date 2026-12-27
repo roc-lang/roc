@@ -7062,7 +7062,7 @@ fn isEnclosingUnfinishedLocal(self: *Self, pattern_idx: Pattern.Idx) bool {
     const suspended_end = if (self.defining_bound_vars) |span| span.start else self.scratch_defining_bound_vars.top();
     if (suspended_end == 0) return false;
     const position = self.defining_bound_positions.get(pattern_idx) orelse return false;
-    return position < suspended_end and !self.isGloballyResolvablePattern(pattern_idx);
+    return position < suspended_end and !self.isUncapturedPattern(pattern_idx);
 }
 
 /// Whether the binding is unfinished in this eager initialization context.

@@ -471,7 +471,9 @@ pub const Constants = struct {
     /// have no implementation, separately from its definitions.
     /// 226: a deferred import reference can ask whether an alias shadows an
     /// imported type, and records where that type's import is written.
-    pub const CACHE_VERSION = 226;
+    /// 227: a rejected reference to a local value from a function inside its own
+    /// definition has a diagnostic of its own.
+    pub const CACHE_VERSION = 227;
 };
 
 /// Configuration for the Roc cache system.
