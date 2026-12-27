@@ -68875,7 +68875,7 @@ fn declaredMapArgsAreEligible(self: *Self, args: DeclaredMapArgs, env: *Env, reg
 }
 
 /// Find the payload a derived `map` maps. What this reads of a declaration is
-/// published for each derived `map` (`recordDerivedMapPayloads`), so a change to
+/// recorded for each derived `map` (`collectDerivedMapNeeds`), so a change to
 /// what it reads changes that too.
 fn analyzeDerivedMap(
     self: *Self,
