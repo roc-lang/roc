@@ -2,9 +2,10 @@
 //! functions costs each link work in proportion to what that link lowers.
 //!
 //! A function value can be read only once it is stored, so each link of the
-//! chain is a program of its own. Constants the chain never reads, and modules
-//! it never uses, must cost the same beside a long chain as beside a short
-//! one. The cost is counted as the bytes the build requests.
+//! chain is a program of its own. Constants the chain never reads, modules it
+//! never uses, and other functions of the module its functions come from must
+//! cost the same beside a long chain as beside a short one. The cost is
+//! counted as the bytes the build requests.
 
 const std = @import("std");
 const roc_target = @import("roc_target");
@@ -41,6 +42,9 @@ const CountingAllocator = struct {
 const Beside = struct {
     constants: usize = 0,
     modules: usize = 0,
+    /// Functions the chain does not use in the module whose functions it
+    /// holds.
+    library_functions: usize = 0,
 };
 
 /// Build a module with a chain of `links` records of functions beside what
@@ -63,12 +67,23 @@ fn buildBytes(links: usize, beside: Beside) TestError!usize {
         defer gpa.free(text);
         try tmp.dir.writeFile(io, .{ .sub_path = path, .data = text });
     }
+    {
+        var library: std.ArrayList(u8) = .empty;
+        defer library.deinit(gpa);
+        try library.appendSlice(gpa, "Library := [].{\n    adder : U64 -> (U64 -> U64)\n    adder = |n| |m| n + m\n");
+        for (0..beside.library_functions) |i| {
+            try library.print(gpa, "\n    other{d} : U64 -> (U64 -> U64)\n    other{d} = |n| |m| n * m + {d}\n", .{ i, i, i });
+        }
+        try library.appendSlice(gpa, "}\n");
+        try tmp.dir.writeFile(io, .{ .sub_path = "Library.roc", .data = library.items });
+    }
     try source.appendSlice(gpa,
+        \\import Library
         \\
         \\step : U64 -> U64
         \\step = |n| n + 1
         \\
-        \\h0 = { a: step, b: |n| step(n) + 1 }
+        \\h0 = { a: Library.adder(1), b: |n| step(n) + 1 }
         \\
     );
     for (1..links) |i| try source.print(gpa, "h{d} = {{ a: h{d}.b, b: h{d}.a }}\n", .{ i, i - 1, i - 1 });
@@ -127,4 +142,8 @@ test "issue 15089: a link of functions costs no work for constants it does not r
 
 test "issue 15089: a link of functions costs no work for modules it does not use (boxy)" {
     try expectLinksIndependentOf(.{ .modules = 24 }, 24, 32);
+}
+
+test "issue 15089: a link of functions costs no work for functions beside the ones it holds (boxy)" {
+    try expectLinksIndependentOf(.{ .library_functions = 200 }, 200, 4);
 }

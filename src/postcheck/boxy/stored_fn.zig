@@ -100,18 +100,19 @@ pub fn captureShape(program: *Program, id: WorkerId) Allocator.Error!CaptureShap
 /// The types the descriptors of a captured table's scope describe, by
 /// variable: `roots` are the table's inputs in `graph`, and `scope` says
 /// where each variable's descriptor is in them or in its creators' tables.
-fn captureBinding(allocator: Allocator, graph: []const CaptureNode, roots: []const u32, scope: []const ScopeLevel) Allocator.Error![]TypeId {
+fn captureBinding(allocator: Allocator, graph: CaptureGraph, roots: []const u32, scope: []const ScopeLevel) Allocator.Error![]TypeId {
     if (scope.len == 0) return try allocator.alloc(TypeId, 0);
     const bound = try allocator.alloc(TypeId, scope[0].inherited_descs + scope[0].own_descs);
+    errdefer allocator.free(bound);
     var refs = roots;
     for (scope) |level| {
         const first: u32 = @intFromBool(level.scope_table);
-        for (0..level.own_descs) |index| bound[level.inherited_descs + index] = captureType(graph, refs[first + index]);
+        for (0..level.own_descs) |index| bound[level.inherited_descs + index] = try captureType(graph, refs[first + index]);
         if (!level.scope_table) {
             if (level.inherited_descs != 0) invariant("a captured table inherits a scope through no table");
             break;
         }
-        refs = switch (graph[refs[0]]) {
+        refs = switch (try graph.get(refs[0])) {
             .table => |table| table.inputs,
             .desc, .callable, .zero => invariant("a captured lambda table's first input is not its creator's table"),
         };
@@ -149,12 +150,25 @@ const CaptureNode = union(enum(u8)) {
     zero,
 };
 const CaptureOverride = struct { nominal: TypeId, methods: [3]?u32 };
+
+/// A capture graph's nodes, by index.
+const CaptureGraph = union(enum) {
+    nodes: []const CaptureNode,
+    imported: *ImportedMetadata,
+
+    fn get(self: CaptureGraph, index: u32) Allocator.Error!CaptureNode {
+        return switch (self) {
+            .nodes => |nodes| nodes[index],
+            .imported => |metadata| try metadata.node(index),
+        };
+    }
+};
 const CaptureWorker = union(enum) {
     local: WorkerId,
-    encoded: struct { bytes: []const u8, modules: []const [32]u8, types: []const TypeId, templates: []const u8, link_names: bool },
+    encoded: struct { bytes: []const u8, modules: []const [32]u8, types: []const TypeId, imported: ?*ImportedMetadata, templates: []const u8, link_names: bool },
 
     fn reader(encoded: @FieldType(CaptureWorker, "encoded"), program: *Program) Decoder {
-        return .{ .program = program, .bytes = encoded.bytes, .modules = encoded.modules, .table = @constCast(encoded.types), .templates = encoded.templates, .link_names = encoded.link_names };
+        return .{ .program = program, .bytes = encoded.bytes, .modules = encoded.modules, .table = @constCast(encoded.types), .imported = encoded.imported, .templates = encoded.templates, .link_names = encoded.link_names };
     }
 
     fn resolve(self: *const CaptureWorker, program: *Program) Allocator.Error!WorkerId {
@@ -280,41 +294,43 @@ fn decodeCaptureRefs(input: *Decoder) Allocator.Error![]const u32 {
 
 fn decodeCaptureWorker(input: *Decoder, type_table: []const TypeId) CaptureWorker {
     const len = input.word();
-    return .{ .encoded = .{ .bytes = input.take(len), .modules = input.modules, .types = type_table, .templates = input.templates, .link_names = input.link_names } };
+    return .{ .encoded = .{ .bytes = input.take(len), .modules = input.modules, .types = type_table, .imported = input.imported, .templates = input.templates, .link_names = input.link_names } };
 }
 
 fn decodeCaptureGraph(input: *Decoder) Allocator.Error![]const CaptureNode {
     const arena = input.program.arena.allocator();
     const type_table = try arena.dupe(TypeId, input.table);
     const nodes = try arena.alloc(CaptureNode, input.word());
-    for (nodes) |*node| {
-        const tag: std.meta.Tag(CaptureNode) = @fromBackingInt(input.byte());
-        node.* = switch (tag) {
-            .desc => blk: {
-                const ty = input.typeOf();
-                const scoped = try arena.alloc(CaptureOverride, input.word());
-                for (scoped) |*override| {
-                    override.* = .{ .nominal = input.typeOf(), .methods = undefined };
-                    for (&override.methods) |*method| method.* = if (input.byte() != 0) input.word() else null;
-                }
-                break :blk .{ .desc = .{ .ty = ty, .scoped = scoped } };
-            },
-            .callable => blk: {
-                const worker = decodeCaptureWorker(input, type_table);
-                break :blk .{ .callable = .{ .worker = worker, .captures = try decodeCaptureRefs(input) } };
-            },
-            .table => blk: {
-                const worker = decodeCaptureWorker(input, type_table);
-                break :blk .{ .table = .{ .worker = worker, .inputs = try decodeCaptureRefs(input) } };
-            },
-            .zero => .zero,
-        };
-    }
+    for (nodes) |*node| node.* = try decodeCaptureNode(input, type_table);
     return nodes;
 }
 
-fn captureType(graph: []const CaptureNode, index: u32) TypeId {
-    return switch (graph[index]) {
+fn decodeCaptureNode(input: *Decoder, type_table: []const TypeId) Allocator.Error!CaptureNode {
+    const tag: std.meta.Tag(CaptureNode) = @fromBackingInt(input.byte());
+    return switch (tag) {
+        .desc => blk: {
+            const ty = try input.typeOf();
+            const scoped = try input.program.arena.allocator().alloc(CaptureOverride, input.word());
+            for (scoped) |*override| {
+                override.* = .{ .nominal = try input.typeOf(), .methods = undefined };
+                for (&override.methods) |*method| method.* = if (input.byte() != 0) input.word() else null;
+            }
+            break :blk .{ .desc = .{ .ty = ty, .scoped = scoped } };
+        },
+        .callable => blk: {
+            const worker = decodeCaptureWorker(input, type_table);
+            break :blk .{ .callable = .{ .worker = worker, .captures = try decodeCaptureRefs(input) } };
+        },
+        .table => blk: {
+            const worker = decodeCaptureWorker(input, type_table);
+            break :blk .{ .table = .{ .worker = worker, .inputs = try decodeCaptureRefs(input) } };
+        },
+        .zero => .zero,
+    };
+}
+
+fn captureType(graph: CaptureGraph, index: u32) Allocator.Error!TypeId {
+    return switch (try graph.get(index)) {
         .desc => |desc| desc.ty,
         .callable, .table, .zero => invariant("a table descriptor input has no type"),
     };
@@ -325,7 +341,7 @@ fn captureType(graph: []const CaptureNode, index: u32) TypeId {
 const CaptureSelection = struct {
     allocator: Allocator,
     scratch: Allocator,
-    source: []const CaptureNode,
+    source: CaptureGraph,
     domain: [32]u8 = @splat(0),
     nodes: std.ArrayList(CaptureNode) = .empty,
     indices: std.AutoHashMapUnmanaged(struct { domain: [32]u8, index: u32 }, u32) = .empty,
@@ -341,7 +357,7 @@ const CaptureSelection = struct {
         const index: u32 = @intCast(self.nodes.items.len);
         entry.value_ptr.* = index;
         try self.nodes.append(self.allocator, undefined);
-        const node: CaptureNode = switch (self.source[old]) {
+        const node: CaptureNode = switch (try self.source.get(old)) {
             .desc => |desc| blk: {
                 const scoped = try self.scratch.dupe(CaptureOverride, desc.scoped);
                 for (scoped) |*override| for (&override.methods) |*method| {
@@ -407,7 +423,7 @@ pub const Retained = struct {
         self.program.result = result.*;
         defer result.* = self.program.result;
         const imported = try self.importMetadata(owner);
-        const function = imported.functions.get(identity) orelse invariant("a cached function's metadata has no such worker");
+        const function = try imported.function(identity) orelse invariant("a cached function's metadata has no such worker");
         return try self.describeCapture(allocator, self.program.moduleByKey(store_module).index, function.shape, .{ .imported = .{ .metadata = imported, .function = function } }, capture);
     }
 
@@ -484,7 +500,8 @@ pub const Retained = struct {
     fn importMetadata(self: *Retained, owner: [32]u8) Allocator.Error!*ImportedMetadata {
         if (self.imported.get(owner)) |loaded| return loaded;
         const source = self.metadata orelse invariant("a cached function has no metadata source");
-        const loaded = try ImportedMetadata.load(self.program, source.get(source.context, owner));
+        const loaded = try self.program.arena.allocator().create(ImportedMetadata);
+        loaded.* = .{ .program = self.program, .index = try source.get(source.context, owner) };
         try self.imported.put(self.allocator, owner, loaded);
         return loaded;
     }
@@ -533,16 +550,16 @@ pub const Retained = struct {
         defer scratch.deinit();
         var local_graph = CaptureGraphBuilder{ .retained = self, .scratch = scratch.allocator() };
         defer local_graph.deinit();
-        var graph: []const CaptureNode = &.{};
+        var graph: CaptureGraph = .{ .nodes = &.{} };
         var roots: []const u32 = &.{};
         var domain: [32]u8 = @splat(0);
         if (table) |address| {
             if (self.importedData(address)) |origin| {
                 const metadata = try self.importMetadata(origin.owner);
-                if (origin.ordinal >= metadata.tables.len or metadata.tables[origin.ordinal].len != shape.inputs) invariant("an imported table has no matching producer inputs");
                 domain = origin.owner;
-                roots = metadata.tables[origin.ordinal];
-                graph = metadata.graph;
+                roots = try metadata.tableInputs(origin.ordinal);
+                if (roots.len != shape.inputs) invariant("an imported table has no matching producer inputs");
+                graph = .{ .imported = metadata };
             } else {
                 const table_words = switch (source) {
                     .local => |id| (program.worker(id).needs orelse invariant("a captured table has no declared needs")).wordCount(),
@@ -554,7 +571,7 @@ pub const Retained = struct {
                 const inputs = tables[index].inputs;
                 if (inputs.len != shape.inputs) invariant("a captured table has the wrong input arity");
                 roots = try local_graph.span(inputs);
-                graph = local_graph.nodes.items;
+                graph = .{ .nodes = local_graph.nodes.items };
             }
             bound = try captureBinding(allocator, graph, roots, shape.scope);
         }
@@ -564,7 +581,7 @@ pub const Retained = struct {
         switch (source) {
             .local => |worker_id| try recipe.worker(worker_id),
             .imported => |foreign| {
-                var reader = foreign.metadata.reader(program, foreign.function.worker);
+                var reader = foreign.metadata.reader(foreign.function.worker);
                 try recipe.importWorker(&reader);
             },
         }
@@ -576,17 +593,16 @@ pub const Retained = struct {
             const address: [*]const u8 = @ptrCast(readWord(capture));
             const record: ImportedRecord = if (self.importedData(address)) |origin| blk: {
                 const metadata = try self.importMetadata(origin.owner);
-                if (origin.ordinal >= metadata.records.len) invariant("an imported capture record descriptor has no producer record");
                 selected.domain = origin.owner;
-                selected.source = metadata.graph;
-                break :blk metadata.records[origin.ordinal];
+                selected.source = .{ .imported = metadata };
+                break :blk try metadata.record(origin.ordinal);
             } else blk: {
                 const index = readOrdinal(address + TypeDesc.layout(program.static_descs.width).size);
                 const records = program.static_descs.captured_records.items;
                 if (index >= records.len) invariant("a capture record descriptor has no producer record");
                 const refs = try local_graph.span(records[index].elems);
                 selected.domain = @splat(0);
-                selected.source = local_graph.nodes.items;
+                selected.source = .{ .nodes = local_graph.nodes.items };
                 break :blk .{ .leading = records[index].leading, .elems = refs };
             };
             if (record.leading != body.Builder.capture_record_leading_words + word_count or record.elems.len != shape.values.len) invariant("a captured record has the wrong producer shape");
@@ -628,28 +644,49 @@ pub const MetadataView = struct {
     function_count: u32,
 
     pub fn init(bytes: []const u8) error{InvalidMetadata}!MetadataView {
+        return try walk(bytes, struct {
+            fn start(_: @This(), _: MetadataIndex.Kind, _: u32) error{}!void {}
+            fn record(_: @This(), _: MetadataIndex.Kind, _: usize) void {}
+        }{});
+    }
+
+    /// Read every record in `bytes`, giving `visitor` the count of each kind
+    /// before the kind's first record, and where each record starts.
+    fn walk(bytes: []const u8, visitor: anytype) (error{InvalidMetadata} || VisitorError(@TypeOf(visitor)))!MetadataView {
         var input = MetadataReader{ .bytes = bytes };
         input.modules = try input.word();
         _ = try input.takeProduct(input.modules, 32);
         const count = try input.word();
         if (checks and count > input.remaining()) return error.InvalidMetadata;
+        try visitor.start(.type, count);
         for (0..count) |index| {
             input.types = @intCast(index);
+            visitor.record(.type, input.at);
             try input.typeEntry();
         }
         input.types = count;
-        const graph_count = try input.captureGraph();
+        const graph_count = try input.word();
+        if (checks and graph_count > input.remaining()) return error.InvalidMetadata;
+        try visitor.start(.node, graph_count);
+        for (0..graph_count) |_| {
+            visitor.record(.node, input.at);
+            try input.captureNode(graph_count);
+        }
         const tables = try input.word();
         if (checks and tables > input.remaining() / 8) return error.InvalidMetadata;
         const tables_at = input.at;
+        try visitor.start(.table, tables);
         for (0..tables) |_| {
+            visitor.record(.table, input.at);
             _ = try input.word(); // native image symbol
             try input.captureRefs(graph_count);
         }
         const records = try input.word();
         if (checks and records > input.remaining() / 12) return error.InvalidMetadata;
         const records_at = input.at;
+        try visitor.start(.record, records);
         for (0..records) |_| {
+            visitor.record(.record, input.at);
             _ = try input.word(); // native image symbol
             _ = try input.word(); // leading opaque words
             try input.captureRefs(graph_count);
@@ -657,7 +694,9 @@ pub const MetadataView = struct {
         const function_count = try input.word();
         if (checks and function_count > input.remaining() / 57) return error.InvalidMetadata;
         const at = input.at;
+        try visitor.start(.function, function_count);
         for (0..function_count) |_| {
+            visitor.record(.function, input.at);
             _ = try input.take(32);
             _ = try input.word(); // native image symbol
             try input.typeSpan();
@@ -735,6 +774,76 @@ pub const MetadataView = struct {
             return .{ .identity = identity, .symbol = symbol };
         }
     };
+};
+
+/// The errors a `MetadataView.walk` visitor returns.
+fn VisitorError(comptime Visitor: type) type {
+    return @typeInfo(@typeInfo(@TypeOf(Visitor.start)).@"fn".return_type.?).error_union.error_set;
+}
+
+/// Where each record of one unit's metadata starts, made once for the unit:
+/// a program storing a function value the unit compiled reads the records
+/// that value reaches, and no others.
+pub const MetadataIndex = struct {
+    bytes: []const u8,
+    modules: []const [32]u8,
+    types: []u32 = &.{},
+    graph: []u32 = &.{},
+    tables: []u32 = &.{},
+    records: []u32 = &.{},
+    functions: std.AutoHashMapUnmanaged(LIR.ProcIdentity, u32) = .empty,
+
+    const Kind = enum { type, node, table, record, function };
+
+    /// Index `bytes`, which the index borrows and `MetadataView.init`
+    /// accepts.
+    pub fn init(allocator: Allocator, bytes: []const u8) Allocator.Error!MetadataIndex {
+        const module_count = std.mem.readInt(u32, bytes[0..4], .little);
+        var self = MetadataIndex{ .bytes = bytes, .modules = @as([*]const [32]u8, @ptrCast(bytes[4..].ptr))[0..module_count] };
+        errdefer self.deinit(allocator);
+        const Visitor = struct {
+            allocator: Allocator,
+            index: *MetadataIndex,
+            read: *usize,
+
+            fn start(visitor: @This(), kind: Kind, count: u32) Allocator.Error!void {
+                visitor.read.* = 0;
+                switch (kind) {
+                    .function => try visitor.index.functions.ensureTotalCapacity(visitor.allocator, count),
+                    .type => visitor.index.types = try visitor.allocator.alloc(u32, count),
+                    .node => visitor.index.graph = try visitor.allocator.alloc(u32, count),
+                    .table => visitor.index.tables = try visitor.allocator.alloc(u32, count),
+                    .record => visitor.index.records = try visitor.allocator.alloc(u32, count),
+                }
+            }
+
+            fn record(visitor: @This(), kind: Kind, at: usize) void {
+                const starts = switch (kind) {
+                    .function => return visitor.index.functions.putAssumeCapacity(.{ .bytes = visitor.index.bytes[at..][0..32].* }, @intCast(at)),
+                    .type => visitor.index.types,
+                    .node => visitor.index.graph,
+                    .table => visitor.index.tables,
+                    .record => visitor.index.records,
+                };
+                starts[visitor.read.*] = @intCast(at);
+                visitor.read.* += 1;
+            }
+        };
+        var read: usize = 0;
+        _ = MetadataView.walk(bytes, Visitor{ .allocator = allocator, .index = &self, .read = &read }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidMetadata => invariant("a loaded unit's function metadata does not read"),
+        };
+        return self;
+    }
+
+    pub fn deinit(self: *MetadataIndex, allocator: Allocator) void {
+        allocator.free(self.types);
+        allocator.free(self.graph);
+        allocator.free(self.tables);
+        allocator.free(self.records);
+        self.functions.deinit(allocator);
+    }
 };
 
 /// Whether `MetadataReader` checks the records it reads.
@@ -860,10 +969,9 @@ const MetadataReader = struct {
         if (checks and count > self.remaining() / 4) return error.InvalidMetadata;
         for (0..count) |_| try self.captureRef(nodes);
     }
-    fn captureGraph(self: *MetadataReader) error{InvalidMetadata}!u32 {
-        const count = try self.word();
-        if (checks and count > self.remaining()) return error.InvalidMetadata;
-        for (0..count) |_| switch (try self.tag(std.meta.Tag(CaptureNode))) {
+    /// One node of a capture graph of `count` nodes.
+    fn captureNode(self: *MetadataReader, count: u32) error{InvalidMetadata}!void {
+        switch (try self.tag(std.meta.Tag(CaptureNode))) {
             .desc => {
                 try self.typeRef();
                 const scoped = try self.word();
@@ -888,8 +996,7 @@ const MetadataReader = struct {
                 try self.captureRefs(count);
             },
             .zero => {},
-        };
-        return count;
+        }
     }
     fn ext(self: *MetadataReader) error{InvalidMetadata}!void {
         const id = @as(OptionalTypeIndex, @fromBackingInt(try self.word())).get() orelse return;
@@ -1060,7 +1167,7 @@ const MetadataReader = struct {
     }
 };
 
-/// The unit owning `owner` supplies validated, immutable metadata bytes.
+/// The unit owning `owner` supplies its immutable metadata, indexed.
 pub const MetadataSource = struct {
     /// The table or capture record a unit's metadata lists at `ordinal` among
     /// its own kind.
@@ -1069,7 +1176,7 @@ pub const MetadataSource = struct {
     /// The unit data at an address, or null for an address in no loaded unit.
     dataAt: *const fn (*anyopaque, usize) ?DataOrigin,
     context: *anyopaque,
-    get: *const fn (*anyopaque, [32]u8) []const u8,
+    get: *const fn (*anyopaque, [32]u8) Allocator.Error!*const MetadataIndex,
 };
 
 const ImportedFunction = struct {
@@ -1080,57 +1187,74 @@ const ImportedFunction = struct {
 
 const ImportedRecord = struct { leading: u32, elems: []const u32 };
 
+/// A unit's metadata as one program reads it: each record the program's
+/// function values reach is read when one first names it.
 const ImportedMetadata = struct {
-    modules: []const [32]u8,
-    types: []const TypeId,
-    graph: []const CaptureNode = &.{},
-    tables: []const []const u32 = &.{},
-    records: []const ImportedRecord = &.{},
-    functions: std.AutoHashMapUnmanaged(LIR.ProcIdentity, ImportedFunction) = .empty,
+    program: *Program,
+    index: *const MetadataIndex,
+    /// The types read, by position in the unit's type table.
+    types: std.AutoHashMapUnmanaged(u32, TypeId) = .empty,
+    /// The capture nodes read, by position in the unit's capture graph.
+    nodes: std.AutoHashMapUnmanaged(u32, CaptureNode) = .empty,
 
-    fn reader(self: *const ImportedMetadata, program: *Program, bytes: []const u8) Decoder {
-        return .{ .program = program, .link_names = true, .bytes = bytes, .modules = self.modules, .table = @constCast(self.types) };
+    fn reader(self: *ImportedMetadata, bytes: []const u8) Decoder {
+        return .{ .program = self.program, .link_names = true, .bytes = bytes, .modules = self.index.modules, .imported = self };
     }
 
-    fn load(program: *Program, bytes: []const u8) Allocator.Error!*ImportedMetadata {
-        const arena = program.arena.allocator();
-        var input = Decoder{ .program = program, .link_names = true, .bytes = bytes };
-        input.readModules();
-        try input.readTable();
-        defer program.allocator.free(input.table);
-        const result = try arena.create(ImportedMetadata);
-        result.* = .{ .modules = input.modules, .types = try arena.dupe(TypeId, input.table) };
-        result.graph = try decodeCaptureGraph(&input);
-        const table_count = input.word();
-        const tables = try arena.alloc([]const u32, table_count);
-        for (tables) |*table| {
-            _ = input.word(); // native symbol belongs to the loader
-            table.* = try decodeCaptureRefs(&input);
-        }
-        result.tables = tables;
-        const records = try arena.alloc(ImportedRecord, input.word());
-        for (records) |*record| {
-            _ = input.word(); // native symbol belongs to the loader
-            const leading = input.word();
-            record.* = .{ .leading = leading, .elems = try decodeCaptureRefs(&input) };
-        }
-        result.records = records;
-        const count = input.word();
-        for (0..count) |_| {
-            const identity: LIR.ProcIdentity = .{ .bytes = input.take(32)[0..32].* };
-            _ = input.word(); // native symbol belongs to the loader
-            const values = try input.typeSpan();
-            const inputs = input.word();
-            const scope = try arena.alloc(ScopeLevel, input.word());
-            for (scope) |*level| level.* = .{ .scope_table = input.word() != 0, .inherited_descs = input.word(), .own_descs = input.word() };
-            const table_words = input.word();
-            const composed = input.byte() != 0;
-            const worker_len = input.word();
-            const worker = input.take(worker_len);
-            try result.functions.put(arena, identity, .{ .shape = .{ .values = values, .inputs = inputs, .scope = scope, .composed = composed }, .worker = worker, .table_words = table_words });
-        }
-        std.debug.assert(input.at == bytes.len);
-        return result;
+    /// A reader of the metadata from `offset`.
+    fn readerAt(self: *ImportedMetadata, offset: u32) Decoder {
+        var input = self.reader(self.index.bytes);
+        input.at = offset;
+        return input;
+    }
+
+    /// The type at `position` of the unit's type table, whose components are
+    /// entries before it.
+    fn typeAt(self: *ImportedMetadata, position: u32) Allocator.Error!TypeId {
+        if (self.types.get(position)) |ty| return ty;
+        var input = self.readerAt(self.index.types[position]);
+        const ty = try input.tableEntry();
+        try self.types.put(self.program.arena.allocator(), position, ty);
+        return ty;
+    }
+
+    fn node(self: *ImportedMetadata, position: u32) Allocator.Error!CaptureNode {
+        if (self.nodes.get(position)) |known| return known;
+        var input = self.readerAt(self.index.graph[position]);
+        const read = try decodeCaptureNode(&input, &.{});
+        try self.nodes.put(self.program.arena.allocator(), position, read);
+        return read;
+    }
+
+    /// The immutable inputs of the type table at `ordinal`, as graph
+    /// positions.
+    fn tableInputs(self: *ImportedMetadata, ordinal: u32) Allocator.Error![]const u32 {
+        if (ordinal >= self.index.tables.len) invariant("an imported table has no producer record");
+        var input = self.readerAt(self.index.tables[ordinal]);
+        _ = input.word(); // native symbol belongs to the loader
+        return try decodeCaptureRefs(&input);
+    }
+
+    fn record(self: *ImportedMetadata, ordinal: u32) Allocator.Error!ImportedRecord {
+        if (ordinal >= self.index.records.len) invariant("an imported capture record descriptor has no producer record");
+        var input = self.readerAt(self.index.records[ordinal]);
+        _ = input.word(); // native symbol belongs to the loader
+        const leading = input.word();
+        return .{ .leading = leading, .elems = try decodeCaptureRefs(&input) };
+    }
+
+    fn function(self: *ImportedMetadata, identity: LIR.ProcIdentity) Allocator.Error!?ImportedFunction {
+        var input = self.readerAt(self.index.functions.get(identity) orelse return null);
+        _ = input.take(32); // the identity
+        _ = input.word(); // native symbol belongs to the loader
+        const values = try input.typeSpan();
+        const inputs = input.word();
+        const scope = try self.program.arena.allocator().alloc(ScopeLevel, input.word());
+        for (scope) |*level| level.* = .{ .scope_table = input.word() != 0, .inherited_descs = input.word(), .own_descs = input.word() };
+        const table_words = input.word();
+        const composed = input.byte() != 0;
+        const worker_len = input.word();
+        return .{ .shape = .{ .values = values, .inputs = inputs, .scope = scope, .composed = composed }, .worker = input.take(worker_len), .table_words = table_words };
     }
 };
 
@@ -1624,20 +1748,20 @@ const Encoder = struct {
                 try self.importWorker(input);
             },
             .adapter => {
-                try self.typeOf(input.typeOf());
-                try self.typeOf(input.typeOf());
+                try self.typeOf(try input.typeOf());
+                try self.typeOf(try input.typeOf());
                 try self.importWorker(input);
             },
             .method_entry => try self.importWorker(input),
             .literal_thunk => {
-                try self.typeOf(input.typeOf());
+                try self.typeOf(try input.typeOf());
                 try self.word(input.word());
                 try self.importWorker(input);
             },
             .root_slot, .constant_instance => {
                 try self.module(input.module());
                 try self.word(input.word());
-                try self.typeOf(input.typeOf());
+                try self.typeOf(try input.typeOf());
             },
             .callable_eval_entry => {
                 try self.module(input.module());
@@ -1667,20 +1791,20 @@ const Encoder = struct {
                 switch (Codec.pieceOperands(piece)) {
                     .none => {},
                     .types => {
-                        try self.typeOf(input.typeOf());
-                        try self.typeOf(input.typeOf());
+                        try self.typeOf(try input.typeOf());
+                        try self.typeOf(try input.typeOf());
                     },
                     .type_and_name => {
-                        try self.typeOf(input.typeOf());
+                        try self.typeOf(try input.typeOf());
                         try self.name(try input.name());
                     },
                     .type_and_word => {
-                        try self.typeOf(input.typeOf());
+                        try self.typeOf(try input.typeOf());
                         try self.word(input.word());
                     },
                 }
                 try self.typeSpan(try input.typeSpan());
-                try self.typeOf(input.typeOf());
+                try self.typeOf(try input.typeOf());
                 try self.typeSpan(try input.typeSpan());
             },
         }
@@ -1819,6 +1943,9 @@ const Decoder = struct {
     at: usize = 0,
     modules: []const [32]u8 = &.{},
     table: []TypeId = &.{},
+    /// For a unit's metadata: what reads the types its words index, in place
+    /// of `table`.
+    imported: ?*ImportedMetadata = null,
     /// For a recipe: the position of each template it names, as
     /// little-endian words (`Encoder.templateRef`).
     templates: []const u8 = &.{},
@@ -1853,19 +1980,24 @@ const Decoder = struct {
         self.templates = self.take(template_count * 4);
     }
 
-    fn typeOf(self: *Decoder) TypeId {
-        return self.table[self.word()];
+    fn typeOf(self: *Decoder) Allocator.Error!TypeId {
+        return try self.typeAt(self.word());
+    }
+
+    fn typeAt(self: *Decoder, position: u32) Allocator.Error!TypeId {
+        if (self.imported) |metadata| return try metadata.typeAt(position);
+        return self.table[position];
     }
 
     fn typeSpan(self: *Decoder) Allocator.Error![]const TypeId {
         const out = try self.program.arena.allocator().alloc(TypeId, self.word());
-        for (out) |*ty| ty.* = self.typeOf();
+        for (out) |*ty| ty.* = try self.typeOf();
         return out;
     }
 
-    fn ext(self: *Decoder) ?TypeId {
+    fn ext(self: *Decoder) Allocator.Error!?TypeId {
         const index = @as(OptionalTypeIndex, @fromBackingInt(self.word())).get() orelse return null;
-        return self.table[index];
+        return try self.typeAt(index);
     }
 
     fn readTable(self: *Decoder) Allocator.Error!void {
@@ -1888,7 +2020,7 @@ const Decoder = struct {
                 defer allocator.free(fields);
                 for (fields) |*field| {
                     const field_name = try self.name();
-                    const ty = self.typeOf();
+                    const ty = try self.typeOf();
                     const kind: types.FieldKind = @fromBackingInt(@intCast(self.byte()));
                     field.* = .{ .name = field_name, .ty = ty, .kind = kind, .slot_variable = self.word() };
                     if (self.byte() != 0) {
@@ -1896,7 +2028,7 @@ const Decoder = struct {
                         field.default = .some(.{ .module = module_index, .ordinal = self.word() });
                     }
                 }
-                const remainder = self.ext();
+                const remainder = try self.ext();
                 var declared: ?types.DeclaredOrderInput = null;
                 if (self.byte() != 0) {
                     const padding = try self.typeSpan();
@@ -1923,10 +2055,10 @@ const Decoder = struct {
                     const tag_name = try self.name();
                     entry.* = .{ .name = tag_name, .payloads = try self.typeSpan() };
                 }
-                break :blk try store.intern(.{ .tag_union = .{ .tags = tags, .ext = self.ext() } });
+                break :blk try store.intern(.{ .tag_union = .{ .tags = tags, .ext = try self.ext() } });
             },
-            .list => try store.intern(.{ .list = self.typeOf() }),
-            .box => try store.intern(.{ .box = self.typeOf() }),
+            .list => try store.intern(.{ .list = try self.typeOf() }),
+            .box => try store.intern(.{ .box = try self.typeOf() }),
             .nominal => blk: {
                 const module_index = self.module();
                 const decl: collections.OptionalId(checked.CheckedNominalDeclarationId) = @fromBackingInt(self.word());
@@ -1945,7 +2077,7 @@ const Decoder = struct {
             },
             .function => blk: {
                 const args = try self.typeSpan();
-                const ret = self.typeOf();
+                const ret = try self.typeOf();
                 break :blk try store.intern(.{ .function = .{ .args = args, .ret = ret, .effectful = self.byte() != 0 } });
             },
             .variable => try store.variable(self.word()),
@@ -2056,8 +2188,8 @@ const Decoder = struct {
                 return try builder.storedLambdaWorker(outer, expr, captured_scheme);
             },
             .adapter => {
-                const from = self.typeOf();
-                const to = self.typeOf();
+                const from = try self.typeOf();
+                const to = try self.typeOf();
                 return try program.adapterWorker(try self.workerAs(.scope), from, to);
             },
             .default => {
@@ -2066,7 +2198,7 @@ const Decoder = struct {
             },
             .method_entry => return try program.methodEntryWorker(try self.workerAs(.scope)),
             .literal_thunk => {
-                const bound_ty = self.typeOf();
+                const bound_ty = try self.typeOf();
                 const requirement = self.word();
                 const bound = switch (program.store.get(bound_ty)) {
                     .tuple => |items| program.store.span(items),
@@ -2080,7 +2212,7 @@ const Decoder = struct {
             .root_slot => {
                 const module_index = self.module();
                 const root: checked.ComptimeRootId = @fromBackingInt(self.word());
-                _ = self.typeOf();
+                _ = try self.typeOf();
                 const wrapper = program.rootWrapper(module_index, root) orelse
                     invariant("a literal argument root has no entry wrapper");
                 return try program.methodEntryWorker(try program.templateRefScopeWorker(wrapper));
@@ -2094,7 +2226,7 @@ const Decoder = struct {
             .constant_instance => {
                 const module_index = self.module();
                 const node = self.word();
-                const ty = self.typeOf();
+                const ty = try self.typeOf();
                 const site: checked.LiteralSite = .{ .module = program.module(module_index).key, .node = node, .kind = .constant_instance };
                 const instance = try program.constantInstance(site, ty) orelse
                     invariant("a stored polymorphic constant instance has no instance root in the lowering reading it");
@@ -2134,20 +2266,20 @@ const Decoder = struct {
                 switch (Codec.pieceOperands(kind)) {
                     .none => {},
                     .types => {
-                        a = @backingInt(self.typeOf());
-                        b_operand = @backingInt(self.typeOf());
+                        a = @backingInt(try self.typeOf());
+                        b_operand = @backingInt(try self.typeOf());
                     },
                     .type_and_name => {
-                        a = @backingInt(self.typeOf());
+                        a = @backingInt(try self.typeOf());
                         b_operand = @backingInt(try self.name());
                     },
                     .type_and_word => {
-                        a = @backingInt(self.typeOf());
+                        a = @backingInt(try self.typeOf());
                         b_operand = self.word();
                     },
                 }
                 const params = try self.typeSpan();
-                const ret = self.typeOf();
+                const ret = try self.typeOf();
                 const captures = try self.typeSpan();
                 return try Codec.restorePiece(program, module_index, root, kind, a, b_operand, params, ret, captures);
             },
@@ -2182,7 +2314,7 @@ pub fn decode(b: *body.Builder, recipe: []const u8) Allocator.Error!Decoded {
     const shape = try captureShape(b.program, worker);
     if (inputs.len != shape.inputs) invariant("a stored function's immutable inputs differ from its worker's");
     const arena = b.program.arena.allocator();
-    const bound = try captureBinding(arena, graph, inputs, shape.scope);
+    const bound = try captureBinding(arena, .{ .nodes = graph }, inputs, shape.scope);
     const words = try arena.alloc(Tables.Operand, graph.len);
     // Reserve before connecting any edge. Scoped descriptors can capture
     // overrides that capture those descriptors, and dictionaries can cycle.
@@ -2492,6 +2624,15 @@ test "function unit metadata reads its callables, and Debug builds reject trunca
     var record_symbols = view.recordSymbols();
     try std.testing.expectEqual(@as(?u32, 31), record_symbols.next());
     try std.testing.expectEqual(@as(?u32, null), record_symbols.next());
+    var index = try MetadataIndex.init(allocator, bytes.items);
+    defer index.deinit(allocator);
+    try std.testing.expectEqualSlices([32]u8, &.{@splat(42)}, index.modules);
+    try std.testing.expectEqual(@as(usize, 1), index.types.len);
+    try std.testing.expectEqual(@as(usize, 3), index.graph.len);
+    for (index.graph, [_]std.meta.Tag(CaptureNode){ .desc, .callable, .table }) |at, tag| try std.testing.expectEqual(@backingInt(tag), bytes.items[at]);
+    for ([_][]const u32{ index.tables, index.records }, [_]usize{ view.tables_at, view.records_at }) |starts, at| try std.testing.expectEqualSlices(u32, &.{@intCast(at)}, starts);
+    try std.testing.expectEqual(@as(?u32, @intCast(view.functions_at)), index.functions.get(identity));
+    try std.testing.expectEqual(@as(u32, 1), index.functions.count());
     if (!base.checks_cache_contents) return;
     for (0..bytes.items.len) |len| try std.testing.expectError(error.InvalidMetadata, MetadataView.init(bytes.items[0..len]));
     bytes.items[origin_ref] = 3;
@@ -2652,11 +2793,11 @@ pub fn decodeNeeds(program: *Program, bytes: []const u8) Allocator.Error!Tables.
             .inherited => .{ .inherited = decoder.word() },
             .scope_table => .{ .scope_table = decoder.word() },
             .desc => blk: {
-                const ty = decoder.typeOf();
+                const ty = try decoder.typeOf();
                 const substitute_inputs = decoder.byte() != 0;
                 const scoped = try arena.alloc(Tables.ScopedOverride, decoder.word());
                 for (scoped) |*override| {
-                    override.* = .{ .nominal = decoder.typeOf(), .methods = undefined };
+                    override.* = .{ .nominal = try decoder.typeOf(), .methods = undefined };
                     for (&override.methods) |*method| method.* = if (decoder.byte() != 0) try decodeOperand(&decoder) else null;
                 }
                 break :blk .{ .desc = .{ .ty = ty, .scoped = scoped, .substitute_inputs = substitute_inputs } };
@@ -2723,7 +2864,7 @@ fn decodeOperands(decoder: *Decoder) Allocator.Error![]const Tables.Operand {
 fn decodeOperand(decoder: *Decoder) Allocator.Error!Tables.Operand {
     return switch (decoder.byte()) {
         0 => .{ .recipe = @fromBackingInt(decoder.word()) },
-        1 => .{ .static = .{ .desc = decoder.typeOf() } },
+        1 => .{ .static = .{ .desc = try decoder.typeOf() } },
         2 => .{ .static = .zero },
         else => invariant("an encoded needs list holds an operand of no kind"),
     };
@@ -2737,7 +2878,7 @@ fn selectedCaptureMetadataForTest(allocator: Allocator, retained: *Retained) (Al
     var graph = CaptureGraphBuilder{ .retained = retained, .scratch = scratch.allocator() };
     defer graph.deinit();
     const roots = try graph.span(retained.program.static_descs.unfilled_tables.items[0].inputs);
-    var selected = CaptureSelection{ .allocator = allocator, .scratch = scratch.allocator(), .source = graph.nodes.items };
+    var selected = CaptureSelection{ .allocator = allocator, .scratch = scratch.allocator(), .source = .{ .nodes = graph.nodes.items } };
     defer selected.deinit();
     const inputs = try selected.span(roots);
     // A descriptor's override captures a table which points back to both
@@ -2821,6 +2962,9 @@ fn captureSerializationScratchCase(allocator: Allocator) (Allocator.Error || err
         };
         defer allocator.free(selected);
         _ = try MetadataView.init(selected);
+        var index = try MetadataIndex.init(allocator, selected);
+        defer index.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 3), index.graph.len);
         try std.testing.expectEqual(@as(usize, 0), program.arena.queryCapacity());
     }
 }

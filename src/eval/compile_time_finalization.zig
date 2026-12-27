@@ -1823,6 +1823,9 @@ const BoxyLinkedImages = struct {
     providers: std.StringHashMapUnmanaged(usize) = .empty,
     /// The registered unit images' function metadata, by module.
     function_metadata: std.AutoHashMapUnmanaged([32]u8, []const u8) = .empty,
+    /// The index of each unit's function metadata a stored function value
+    /// has named, by module.
+    function_indexes: std.AutoHashMapUnmanaged([32]u8, *FunctionIndex) = .empty,
     /// What the function metadata of each image a program storing function
     /// values selected describes, by loaded address.
     origins: std.AutoHashMapUnmanaged(usize, Origin) = .empty,
@@ -1842,6 +1845,8 @@ const BoxyLinkedImages = struct {
     /// or a type table or capture-record descriptor by its ordinal in the
     /// unit's metadata.
     const Origin = struct { owner: [32]u8, what: union(enum) { function: lir.LIR.ProcIdentity, data: u32 } };
+
+    const FunctionIndex = lir.CheckedPipeline.BoxyFunctionMetadata.MetadataIndex;
 
     const Candidate = struct {
         object: BoxyImage,
@@ -1908,6 +1913,12 @@ const BoxyLinkedImages = struct {
         self.candidates.deinit(self.allocator);
         self.providers.deinit(self.allocator);
         self.function_metadata.deinit(self.allocator);
+        var indexes = self.function_indexes.valueIterator();
+        while (indexes.next()) |index| {
+            index.*.deinit(self.allocator);
+            self.allocator.destroy(index.*);
+        }
+        self.function_indexes.deinit(self.allocator);
         self.origins.deinit(self.allocator);
     }
 
@@ -2115,11 +2126,18 @@ const BoxyLinkedImages = struct {
         }
     }
 
-    fn metadataFor(raw: *anyopaque, owner: [32]u8) []const u8 {
+    fn metadataFor(raw: *anyopaque, owner: [32]u8) Allocator.Error!*const FunctionIndex {
         const self: *BoxyLinkedImages = @ptrCast(@alignCast(raw));
         self.lock();
         defer self.mutex.unlock();
-        return self.function_metadata.get(owner) orelse finalizationInvariant("a loaded unit has no function metadata");
+        if (self.function_indexes.get(owner)) |known| return known;
+        const metadata = self.function_metadata.get(owner) orelse finalizationInvariant("a loaded unit has no function metadata");
+        const index = try self.allocator.create(FunctionIndex);
+        errdefer self.allocator.destroy(index);
+        index.* = try FunctionIndex.init(self.allocator, metadata);
+        errdefer index.deinit(self.allocator);
+        try self.function_indexes.put(self.allocator, owner, index);
+        return index;
     }
 
     fn originAt(self: *BoxyLinkedImages, address: usize) ?Origin {
