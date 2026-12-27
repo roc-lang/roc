@@ -337,6 +337,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_13764_test.zig"));
     std.testing.refAllDecls(@import("test/alias_associated_block_test.zig"));
     std.testing.refAllDecls(@import("test/issue_11301_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_14334_test.zig"));
     std.testing.refAllDecls(@import("test/issue_11303_test.zig"));
     std.testing.refAllDecls(@import("test/issue_11310_test.zig"));
     std.testing.refAllDecls(@import("test/issue_11311_test.zig"));
