@@ -195,7 +195,6 @@ pub const ExportInterface = struct {
     /// (`LIR.LirProcSpec.nonescaping_fn_params`), to which a caller may pass
     /// a callable built in its own frame.
     nonescaping_fn_params: u64 = 0,
-    /// The worker's function parameters a call may hand over through the
     /// For a worker that takes a type table: its encoded needs list
     /// (`StoredFn.encodeNeeds`), which an importer fills its tables from.
     table_needs: []const u8 = &.{},

@@ -2151,7 +2151,7 @@ const VariantTable = struct {
             .rc_ret_unique_fields = source_spec.rc_ret_unique_fields,
             .rc_ret_conditions = source_spec.rc_ret_conditions,
             // The defining object solves a worker and its published variant
-            // to one pair of masks.
+            // to one mask.
             .nonescaping_fn_params = source_spec.nonescaping_fn_params,
         }, store.procLoc(callee));
         try store.copyProcDebugInfo(variant, callee);

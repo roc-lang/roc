@@ -134,8 +134,9 @@ pub const MAGIC: u32 = 0x52494c52; // "RLIR" in little-endian bytes.
 ///      release dead ones.
 /// v99: `str_from_parts_borrowed` renumbers later LowLevel ops.
 /// v100: a packing states its placement (`PackPlacement`), a dynamic frame
-///      packing is always built in its frame, and procedure specs no longer
-///      name capture-reusing parameters.
+///      packing is always built in its frame, a dynamic record and closure say
+///      whether they borrow what they hold (`DynOp.record`, `DynOp.closure`),
+///      and procedure specs no longer name capture-reusing parameters.
 pub const FORMAT_VERSION: u32 = 100;
 const StaticDataImage = @import("lir_image_static_data.zig").Schema(@This());
 
