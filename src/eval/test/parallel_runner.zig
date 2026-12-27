@@ -1715,6 +1715,8 @@ fn canDiagnosticIsError(diag: anytype) bool {
         .default_not_allowed_on_local_type_decl,
         .record_default_reference_cycle,
         .var_across_function_boundary,
+        .var_captured_by_function,
+        .var_captured_by_method,
         .var_update_call_target_immutable,
         .var_update_call_target_field,
         .var_update_call_target_not_binding,

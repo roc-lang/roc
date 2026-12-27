@@ -967,6 +967,41 @@ pub fn assertOneTypeWarning(self: *TestEnv, expected: []const u8) TestEnvError!v
     try self.assertOnlyTypeWarnings(&.{expected});
 }
 
+/// A type declaration and the type its name shadows, by 1-based source lines.
+pub const ShadowedTypeLines = struct {
+    name: []const u8,
+    line: u32,
+    original_line: u32,
+};
+
+/// Assert that the only reports are type shadowing warnings, and exactly the
+/// expected ones in the order they are reported.
+pub fn assertOnlyTypesShadowed(self: *TestEnv, expected: []const ShadowedTypeLines) TestEnvError!void {
+    try self.assertNoParseProblems();
+    try self.assertNoTypeProblems();
+
+    const diagnostics = try self.module_env.getDiagnostics();
+    defer self.gpa.free(diagnostics);
+
+    var found: usize = 0;
+    for (diagnostics) |diagnostic| {
+        if (diagnostic == .type_shadowed_warning and found < expected.len) {
+            const warning = diagnostic.type_shadowed_warning;
+            const actual = ShadowedTypeLines{
+                .name = self.module_env.getIdent(warning.name),
+                .line = self.module_env.calcRegionInfo(warning.region).start_line_idx + 1,
+                .original_line = self.module_env.calcRegionInfo(warning.original_region).start_line_idx + 1,
+            };
+            try testing.expectEqualDeep(expected[found], actual);
+            found += 1;
+            continue;
+        }
+        std.debug.print("unexpected diagnostic: {s}\n", .{@tagName(diagnostic)});
+        return error.TestUnexpectedResult;
+    }
+    try testing.expectEqual(expected.len, found);
+}
+
 /// A 1-based source span: line plus inclusive start column and exclusive end
 /// column, all on that one line.
 pub const SourceSpan = struct {
