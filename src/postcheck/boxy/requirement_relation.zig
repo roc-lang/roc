@@ -85,8 +85,9 @@ const Relation = struct {
     /// What each variable a type names is with every bound cell replaced,
     /// for the variables resolved since a cell was last bound.
     resolved: lower.HashedBindings = .empty,
-    /// Pairs of types `unify` has yet to relate.
+    /// Pairs of types `unify` has yet to relate, and those it has related.
     pairs: std.ArrayList([2]TypeId) = .empty,
+    related_pairs: std.AutoHashMapUnmanaged(Program.TypePairKey, void) = .empty,
     /// Cells before this one existed before the requirement being related;
     /// `news` is whether relating one bound such a cell since it was last
     /// cleared.
@@ -622,15 +623,20 @@ const Relation = struct {
 
     /// Relate two types that are equal, determining what either leaves open
     /// from the other. Positions that differ, as only a reported type error
-    /// or a widened row makes them, relate nothing.
+    /// or a widened row makes them, relate nothing. Relating one pair of types
+    /// again would determine nothing further, so each pair is related once,
+    /// however many positions share it.
     fn unify(self: *Relation, left: TypeId, right: TypeId) Allocator.Error!void {
         const store = &self.program.store;
         std.debug.assert(self.pairs.items.len == 0);
+        self.related_pairs.clearRetainingCapacity();
         try self.pair(left, right);
         while (self.pairs.pop()) |next| {
             const a = self.head(next[0]);
             const b = self.head(next[1]);
             if (a == b or (store.isVariableFree(a) and store.isVariableFree(b))) continue;
+            if ((try self.related_pairs.getOrPut(self.arena(), .{ .left = a, .right = b })).found_existing) continue;
+            if (@import("builtin").is_test) self.program.test_type_pairs += 1;
             if (cellIndex(self.program, a)) |cell| {
                 try self.determineCell(cell, b);
                 continue;
@@ -827,4 +833,16 @@ fn cellIndex(program: *const Program, ty: TypeId) ?u32 {
         .variable => |index| if (index >= cell_base) index - cell_base else null,
         .primitive, .empty_record, .record, .tuple, .tag_union, .list, .box, .nominal, .function => null,
     };
+}
+
+/// What a cell `depth` pairs deep, each holding the one below it twice, is
+/// determined to be where that type unifies with `actual`.
+pub fn testUnifyNested(program: *Program, actual: TypeId, depth: usize) Allocator.Error!TypeId {
+    var relation: Relation = .{ .program = program, .scope = null, .arena_state = base.SingleThreadArena.init(program.allocator) };
+    defer relation.arena_state.deinit();
+    const cell = try relation.newCell(.{ .module = @fromBackingInt(0), .variable = @fromBackingInt(0), .seal = .unconstrained });
+    var root = cell;
+    for (0..depth) |_| root = try program.store.intern(.{ .tuple = &.{ root, root } });
+    try relation.unify(root, actual);
+    return relation.head(cell);
 }
