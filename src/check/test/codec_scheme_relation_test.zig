@@ -282,6 +282,24 @@ test "a local whose input is inferred relates the enclosing variable at each of 
     try rejected.assertOneTypeError("Missing Method");
 }
 
+/// The codec requirements of the definition `name` that its uses only validate,
+/// and those they supply evidence for.
+const Requirements = struct { validation_only: usize = 0, evidence: usize = 0 };
+
+fn requirementsOf(env: *const TestEnv, name: []const u8) error{TestUnexpectedResult}!Requirements {
+    const module_env = env.module_env;
+    const pattern = for (module_env.store.sliceDefs(module_env.all_defs)) |def_idx| {
+        const pattern = module_env.store.getDef(def_idx).pattern;
+        const ident = module_env.store.getPattern(pattern).assign.ident;
+        if (std.mem.eql(u8, module_env.getIdent(ident), name)) break pattern;
+    } else return error.TestUnexpectedResult;
+    var found: Requirements = .{};
+    for (module_env.bindingSchemeCodecRequirementsForNode(ModuleEnv.nodeIdxFrom(pattern))) |requirement| {
+        if (requirement.validation_only != 0) found.validation_only += 1 else found.evidence += 1;
+    }
+    return found;
+}
+
 test "an enclosing scheme takes evidence only for the relation a use hands on" {
     var env = try TestEnv.init("Test", prelude ++
         \\unused_local = |state| {
@@ -296,22 +314,45 @@ test "an enclosing scheme takes evidence only for the relation a use hands on" {
     );
     defer env.deinit();
     try env.assertNoErrors();
+    try std.testing.expectEqual(Requirements{ .validation_only = 1, .evidence = 0 }, try requirementsOf(&env, "unused_local"));
+    try std.testing.expectEqual(Requirements{ .validation_only = 1, .evidence = 1 }, try requirementsOf(&env, "used_local"));
+}
 
-    const module_env = env.module_env;
-    const defs = module_env.store.sliceDefs(module_env.all_defs);
-    const Expected = struct { name: []const u8, evidence: usize };
-    for ([_]Expected{ .{ .name = "unused_local", .evidence = 0 }, .{ .name = "used_local", .evidence = 1 } }) |expected| {
-        const pattern = for (defs) |def_idx| {
-            const pattern = module_env.store.getDef(def_idx).pattern;
-            const ident = module_env.store.getPattern(pattern).assign.ident;
-            if (std.mem.eql(u8, module_env.getIdent(ident), expected.name)) break pattern;
-        } else return error.TestUnexpectedResult;
-        var evidence: usize = 0;
-        var validation_only: usize = 0;
-        for (module_env.bindingSchemeCodecRequirementsForNode(ModuleEnv.nodeIdxFrom(pattern))) |requirement| {
-            if (requirement.validation_only != 0) validation_only += 1 else evidence += 1;
-        }
-        try std.testing.expectEqual(1, validation_only);
-        try std.testing.expectEqual(expected.evidence, evidence);
+const recursive_locals =
+    \\ping = |n, state| {
+    \\    _local = |_| U64.parser_for(Format.Default)(state)
+    \\    if n == 0 0.U64 else pong(n - 1, state)
+    \\}
+    \\
+    \\pong = |n, state| ping(n, state) + 1
+    \\
+    \\tick = |n, state| {
+    \\    local = |_| U64.parser_for(Format.Default)(state)
+    \\    if n == 0 local({}) else tock(n - 1, state)
+    \\}
+    \\
+    \\tock = |n, state| tick(n, state)
+    \\
+;
+
+test "recursive definitions share evidence only for a relation one of them reads" {
+    var env = try TestEnv.init("Test", prelude ++ recursive_locals);
+    defer env.deinit();
+    try env.assertNoErrors();
+    for ([_][]const u8{ "ping", "pong" }) |name| {
+        const found = try requirementsOf(&env, name);
+        try std.testing.expectEqual(0, found.evidence);
+        try std.testing.expect(found.validation_only > 0);
     }
+    for ([_][]const u8{ "tick", "tock" }) |name| {
+        try std.testing.expect((try requirementsOf(&env, name)).evidence > 0);
+    }
+}
+
+test "a use of a recursive definition validates a relation only another member holds" {
+    var env = try TestEnv.init("Test", prelude ++ recursive_locals ++
+        \\main = pong(2.U64, "text")
+    );
+    defer env.deinit();
+    try env.assertOneTypeError("Type Mismatch");
 }
