@@ -39682,7 +39682,12 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
             else
                 try self.unify(decl_pattern_var, decl_expr_var, env);
 
-            if (decl_pattern_result.isProblem() or self.types.resolveVar(decl_expr_var).desc.content == .err) {
+            // A declaration with no body evaluates nothing, so an erroneous
+            // annotation leaves nothing to retire: each reference to it is
+            // erroneous at the reference.
+            if (!exprStandsForNoBody(self.cir.store.exprKind(decl_stmt.expr)) and
+                (decl_pattern_result.isProblem() or self.types.resolveVar(decl_expr_var).desc.content == .err))
+            {
                 try self.markErroneousValueExpr(decl_stmt.expr);
                 try self.rejectStatement(stmt_idx, .some(decl_stmt.expr));
             }
