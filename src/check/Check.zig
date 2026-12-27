@@ -39664,6 +39664,7 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
                     .binding = .some(decl_pattern_var),
                     .definition = .some(.{ .expr = decl_stmt.expr, .pattern = .some(decl_stmt.pattern) }),
                 }, env);
+                try self.finalizeFunctionEffectsAtBoundary(&.{.{ .owner = decl_pattern_var, .interface = decl_pattern_var }});
                 try self.judgePendingAccessesAtBoundary(env);
                 self.unify_scratch.clearPersistentOpenings();
                 try self.linkDeferredUsesFrom(env.rank());
