@@ -2180,6 +2180,10 @@ const Certifier = struct {
     claim_layouts: std.AutoHashMapUnmanaged(layout_mod.Idx, ClaimSet) = .empty,
     /// Scratch for one `dyn` statement's operands.
     dyn_operands: std.ArrayList(LIR.LocalId) = .empty,
+    /// Scratch for one aggregate's refcounted operand values.
+    aggregate_lenders: std.ArrayList(ValueId) = .empty,
+    /// The locals bound to a frame callable that borrows its captures.
+    lent_callables: collections.DenseMapUnmanaged(LIR.LocalId, void) = .empty,
     claim_arena: base.SingleThreadArena,
     /// Proc and statement being certified; written by `certifyProc` and
     /// `runSegment` before any read.
@@ -2244,6 +2248,8 @@ const Certifier = struct {
         self.state_arena.deinit();
         self.claim_layouts.deinit(self.allocator);
         self.dyn_operands.deinit(self.allocator);
+        self.aggregate_lenders.deinit(self.allocator);
+        self.lent_callables.deinit(self.allocator);
         self.claim_arena.deinit();
         self.clearRecords();
         self.records.deinit();
@@ -2527,6 +2533,14 @@ const Certifier = struct {
         }
     }
 
+    /// Whether `value` is a frame callable that borrows its captures: its
+    /// packing counts no reference to it, and nothing has given it one.
+    fn isLentCallable(self: *const Certifier, state: *const State, value: ValueId) bool {
+        if (value == no_value or self.lent_callables.count() == 0) return false;
+        const info = &self.values.items[value];
+        return state.balanceOf(value) == 0 and self.lent_callables.contains(info.origin);
+    }
+
     fn requireLive(self: *Certifier, state: *const State, local: LIR.LocalId) CertifyError!ValueId {
         if (!self.isRc(local)) return no_value;
         const value = state.valueOf(local);
@@ -2535,6 +2549,12 @@ const Certifier = struct {
             self.diag.context_proc = self.current_proc;
             return self.fail("use of unbound refcounted local {d}", .{@backingInt(local)});
         }
+        try self.requireValueLive(state, value, local);
+        return value;
+    }
+
+    /// Fails unless `value`, which `local` names, is reachable-live.
+    fn requireValueLive(self: *Certifier, state: *const State, value: ValueId, local: LIR.LocalId) CertifyError!void {
         if (!try self.valueIsLive(state, value)) {
             self.diag.context_local = local;
             self.diag.context_proc = self.current_proc;
@@ -2547,7 +2567,6 @@ const Certifier = struct {
             }
             return self.fail("use of dead refcounted local {d}", .{@backingInt(local)});
         }
-        return value;
     }
 
     fn isInlineProductRepresentation(self: *const Certifier, local: LIR.LocalId) bool {
@@ -6507,6 +6526,9 @@ const Certifier = struct {
                 .assign_call_erased => |assign_stmt| {
                     const assign = self.store.stmtRow(assign_stmt.data);
                     const closure_value = try self.requireLive(&state, assign.closure);
+                    if (assign.deferred and self.isLentCallable(&state, closure_value)) {
+                        return self.fail("deferred call of callable {d}, which borrows its captures from this frame", .{@backingInt(assign.closure)});
+                    }
                     const owner = LIR.erasedCallOwner(assign);
                     // Only a pending borrow owns a separate retain. Its
                     // original owner may already have left the frame.
@@ -6516,6 +6538,9 @@ const Certifier = struct {
                     // A transferring call moves one unit of its closure's
                     // allocation into the callee; any other call borrows it.
                     try self.applyCall(&state, assign_stmt.target, null, arc_sig.RcSig.all_owned, assign.args, assign_stmt.next);
+                    // The arguments' units are gone while the callee reads
+                    // the captures.
+                    if (self.isLentCallable(&state, closure_value)) try self.requireValueLive(&state, closure_value, assign.closure);
                     if (assign.reuse_closure) try self.consumeUnit(&state, owner_value, owner);
                     cursor = assign_stmt.next;
                 },
@@ -6529,7 +6554,20 @@ const Certifier = struct {
                         try self.requireLive(&state, reuse)
                     else
                         no_value;
-                    if (self.isRc(assign_stmt.target)) {
+                    if (assign.placement != .heap and assign.reuse != .none) {
+                        return self.fail("frame callable {d} repacks an allocation", .{@backingInt(assign_stmt.target)});
+                    }
+                    if (assign.placement == .frame) {
+                        // Nothing counts this callable. It lives while its
+                        // captures do, or always when they hold no
+                        // reference-counted data.
+                        if (capture_value == no_value) {
+                            _ = try self.bindImmortal(&state, assign_stmt.target, 1);
+                        } else {
+                            try self.lent_callables.put(self.allocator, assign_stmt.target, {});
+                            _ = try self.bindFresh(&state, assign_stmt.target, 0, &.{capture_value});
+                        }
+                    } else if (self.isRc(assign_stmt.target)) {
                         const target_value = try self.bindFresh(&state, assign_stmt.target, 1, &.{});
                         if (assign.capture != .none) {
                             try self.consumeIntoHolder(&state, capture_value, target_value);
@@ -7620,6 +7658,7 @@ const Certifier = struct {
             );
         }
         try state.bindValue(target, source_value);
+        if (self.isLentCallable(state, source_value)) try self.lent_callables.put(self.allocator, target, {});
     }
 
     fn bindSameValue(self: *Certifier, state: *State, target: LIR.LocalId, source: LIR.LocalId) CertifyError!void {
@@ -7638,6 +7677,7 @@ const Certifier = struct {
             );
         }
         try state.bindValue(target, source_value);
+        if (self.isLentCallable(state, source_value)) try self.lent_callables.put(self.allocator, target, {});
     }
 
     fn applyRelease(self: *Certifier, state: *State, local: LIR.LocalId) CertifyError!void {
@@ -7702,6 +7742,9 @@ const Certifier = struct {
 
         var arg_values_buffer: [arc_sig.tracked_param_count]ValueId = undefined;
         var receipts_buffer = @as([arc_sig.tracked_param_count]RestitutionReceipt, @splat(.{}));
+        // An owned position takes no unit of a callable that borrows its
+        // captures: it reads the callable like a borrowed position.
+        var any_lent = false;
         // Owned arguments are checked here and consumed below; borrowed
         // arguments are checked only after every owned unit has moved into
         // the callee, because the callee may end an owned argument's value
@@ -7710,6 +7753,7 @@ const Certifier = struct {
             if (callee_sig.paramMode(index) != .owned) continue;
             const value = try self.requireLive(state, GuardedList.at(arg_locals, index));
             if (index < arg_values_buffer.len) arg_values_buffer[index] = value;
+            any_lent = any_lent or self.isLentCallable(state, value);
         }
         if (restitutable_mask != 0) {
             for (0..@min(GuardedList.borrowLen(arg_locals), arc_sig.tracked_param_count)) |position| {
@@ -7719,7 +7763,8 @@ const Certifier = struct {
                 if (callee_sig.paramMode(position) != .owned) continue;
                 // Two positions may name one value: each spent one of its
                 // units, and each receipt hands exactly that unit back.
-                if (!self.isRc(GuardedList.at(arg_locals, position))) receipts_buffer[position].unitless = true;
+                const arg = GuardedList.at(arg_locals, position);
+                if (!self.isRc(arg) or self.isLentCallable(state, state.valueOf(arg))) receipts_buffer[position].unitless = true;
             }
         }
 
@@ -7731,6 +7776,7 @@ const Certifier = struct {
                 arg_values_buffer[index]
             else
                 state.valueOf(arg);
+            if (any_lent and self.isLentCallable(state, value)) continue;
             const bit = arc_sig.paramBit(index);
             if (bit != null and (restitutable_mask & bit.?) != 0) {
                 var mutations = std.ArrayList(OwnershipMutation).empty;
@@ -7744,6 +7790,13 @@ const Certifier = struct {
                 try self.consumeUnit(state, value, arg);
             }
         }
+        if (any_lent) for (0..GuardedList.borrowLen(arg_locals)) |index| {
+            if (callee_sig.paramMode(index) != .owned) continue;
+            const arg = GuardedList.at(arg_locals, index);
+            if (!self.isRc(arg)) continue;
+            const value = state.valueOf(arg);
+            if (self.isLentCallable(state, value)) try self.requireValueLive(state, value, arg);
+        };
         // Positions past the tracked count are always owned.
         for (0..@min(GuardedList.borrowLen(arg_locals), arg_values_buffer.len)) |index| {
             if (callee_sig.paramMode(index) != .borrowed) continue;
@@ -7929,7 +7982,7 @@ const Certifier = struct {
 
     /// `assign_struct` and `assign_tag`, whose layouts are by value: with no
     /// refcounted operand the aggregate is immortal; stamped borrowed, it
-    /// holds no unit and lives while its refcounted operand does; otherwise
+    /// holds no unit and lives while its refcounted operands do; otherwise
     /// each refcounted operand moves one unit into it.
     fn applyValueAggregate(
         self: *Certifier,
@@ -7938,24 +7991,21 @@ const Certifier = struct {
         operands: anytype,
         borrowed: bool,
     ) CertifyError!void {
-        // Only a borrowed aggregate binds its lender, and it has exactly one,
-        // so the first refcounted operand is the only one kept.
-        var first_lender: ValueId = no_value;
-        var lender_count: usize = 0;
+        self.aggregate_lenders.clearRetainingCapacity();
         for (0..GuardedList.borrowLen(operands)) |index| {
             const operand = GuardedList.at(operands, index);
             const value = try self.requireLive(state, operand);
             if (!self.isRc(operand)) continue;
-            if (lender_count == 0) first_lender = value;
-            lender_count += 1;
+            try self.aggregate_lenders.append(self.allocator, value);
         }
+        const lenders = self.aggregate_lenders.items;
         if (borrowed) {
-            if (lender_count != 1) return self.fail("borrowed aggregate {d} had {d} refcounted operands", .{ @backingInt(target), lender_count });
+            if (lenders.len == 0) return self.fail("borrowed aggregate {d} had no refcounted operand", .{@backingInt(target)});
             if (!self.isRc(target)) return self.fail("borrowed aggregate {d} is not refcounted", .{@backingInt(target)});
-            _ = try self.bindFresh(state, target, 0, &.{first_lender});
+            _ = try self.bindFresh(state, target, 0, lenders);
             return;
         }
-        if (lender_count == 0) {
+        if (lenders.len == 0) {
             if (self.isRc(target)) _ = try self.bindImmortal(state, target, 1);
             return;
         }

@@ -25,6 +25,7 @@ const core = @import("lir_core");
 const layout_mod = @import("layout");
 const arc_sig = @import("arc_sig.zig");
 const body_clone = @import("body_clone.zig");
+const FrameCallables = @import("frame_callables.zig");
 const owned_query_gate = @import("owned_query_gate.zig");
 const arc_solve = @import("arc_solve.zig");
 const arc_liveness = @import("arc_liveness.zig");
@@ -68,6 +69,9 @@ pub const InsertOptions = struct {
     /// analysis proves confined. Optimized builds enable this; everything
     /// else emits only atomic count updates and skips the analysis.
     thread_confined_rc: bool = false,
+    /// Build every callable that never outlives its frame in that frame
+    /// (design.md "Frame Callables").
+    frame_callables: bool = false,
     /// Prove values unique so a mutation can skip its runtime refcount check,
     /// preserving static values as immutable. Off, every mutation keeps
     /// its check, which answers the same question at runtime.
@@ -631,6 +635,7 @@ pub fn insert(store: *LirStore, layouts: *const layout_mod.Store, options: Inser
         .prove = options.prove_uniqueness,
         // Uniqueness is settled once below, against the committed takes.
         .settle_in_solve = false,
+        .frame_callables = options.frame_callables,
         .executor = options.post_check_executor,
         .metrics = if (options.metrics_out) |metrics| &metrics.uniqueness else null,
     };
@@ -646,6 +651,11 @@ pub fn insert(store: *LirStore, layouts: *const layout_mod.Store, options: Inser
     );
     defer solution.deinit();
     inserter.solution = &solution;
+    for (solution.nonescaping_fn_params, 0..) |mask, proc_index| {
+        // A procedure another object defines keeps the mask it published.
+        const spec = store.getProcSpecPtr(@fromBackingInt(@intCast(proc_index)));
+        if (spec.arcBody() != null) spec.nonescaping_fn_params = mask;
+    }
     step_started = timingLap(timing, step_started, .solve);
 
     var dismantle_metrics: arc_dismantle.TaskMetrics = .{};
@@ -870,6 +880,12 @@ pub fn insert(store: *LirStore, layouts: *const layout_mod.Store, options: Inser
             .read_slots = solution.read_slots,
             .read_slot_spans = all_read_slot_spans,
         }, options.roots);
+        if (options.frame_callables) {
+            var pairs = std.ArrayList(FrameCallables.PublishedPair).empty;
+            defer pairs.deinit(store.allocator);
+            for (variants.queue.items) |job| try pairs.append(store.allocator, .{ .worker = job.source, .variant = job.variant });
+            try FrameCallables.verify(store.allocator, store, layouts, pairs.items);
+        }
     }
     return .{ .deferred_erased_calls = deferred_erased_calls };
 }
@@ -2069,6 +2085,8 @@ const VariantTable = struct {
             .stack_probe = source_spec.stack_probe,
             // It reads the same slots of the positions it keeps borrowed.
             .rc_param_unread_slots = source_spec.rc_param_unread_slots,
+            // And it keeps the same function values within its calls.
+            .nonescaping_fn_params = source_spec.nonescaping_fn_params,
         }, store.procLoc(callee));
         try store.copyProcDebugInfo(variant, callee);
         entry.value_ptr.* = variant;
@@ -3378,8 +3396,9 @@ const Inserter = struct {
             .assign_packed_erased_fn => |assign_stmt| blk_assign: {
                 const assign = self.store.stmtRow(assign_stmt.data);
                 break :blk_assign blk: {
+                    const placement = self.solution.packPlacement(at, assign_stmt.target);
                     if (assign.capture.get()) |capture| {
-                        if (!step.operand_units.transfer_single) next = try self.retainLocalIfRc(capture, .{ .stmt = at, .reason = .stored_payload }, next);
+                        if (!step.operand_units.transfer_single and !step.operand_units.borrow_operands) next = try self.retainLocalIfRc(capture, .{ .stmt = at, .reason = .stored_payload }, next);
                     }
                     break :blk try self.store.addCFStmt(.{ .assign_packed_erased_fn = .{
                         .target = assign_stmt.target,
@@ -3390,9 +3409,9 @@ const Inserter = struct {
                             .on_drop = assign.on_drop,
                             .on_copy = assign.on_copy,
                             .frozen_capture_layout = assign.frozen_capture_layout,
-                            .reuse = assign.reuse,
+                            .reuse = if (placement == .heap) assign.reuse else .none,
                             .reuse_unique = step.reuse_unique,
-                            .placement = assign.placement,
+                            .placement = placement,
                         }),
                         .next = next,
                     } }, origin);
@@ -3524,6 +3543,24 @@ const Inserter = struct {
                             const cause: RcCause = .{ .stmt = at, .reason = .stored_in_aggregate };
                             const update = try self.addWithNext(stmt, next, origin);
                             break :blk try self.retainLocalsExceptPositions(operands, transferred, cause, update);
+                        }
+                        if (op == .closure and self.solution.packPlacement(at, dyn_stmt.target.?) != .heap) {
+                            const capture_dyn = self.store.localDyn(op.closure.capture) orelse arcInvariant("ARC frame closure's capture record is not dynamic");
+                            const storage = try self.store.addLocal(.{
+                                .layout_idx = self.store.localLayout(op.closure.capture),
+                                .dyn = .{ .desc = capture_dyn.desc, .storage = .frame_callable },
+                            });
+                            try self.dismantle_temps.append(self.lane_allocator, storage);
+                            if (std.mem.findScalar(u32, transferred, 0) == null) next = try self.retainLocalIfRc(op.closure.capture, .{ .stmt = at, .reason = .stored_in_aggregate }, next);
+                            var placed = op;
+                            placed.closure.reuse = null;
+                            placed.closure.reuse_unique = false;
+                            placed.closure.frame = storage;
+                            break :blk try self.store.addCFStmt(.{ .dyn = .{
+                                .target = dyn_stmt.target,
+                                .data = try self.store.addStmtRow(LIR.DynOp, placed),
+                                .next = next,
+                            } }, origin);
                         }
                         if (op == .closure and op.closure.reuse != null) {
                             // The capture record is retained after the
@@ -3917,11 +3954,23 @@ const Inserter = struct {
                 .assign_packed_erased_fn => |assign_stmt| {
                     const assign = self.store.stmtRow(assign_stmt.data);
                     const step = try self.nextArcPlanStep(segment.plan_index, segment.cursor);
-                    const transfer = try self.transferForPackedErased(&segment.owned, assign_stmt);
-                    step.pre_release = if (transfer.release_old_target) self.releaseDecision(assign_stmt.target) else null;
-                    step.operand_units.transfer_single = transfer.transfer_single;
-                    step.reuse_unique = transfer.reuse_unique;
-                    if (transfer.preserve_reuse) try self.appendStepRetain(step, .{ .local = assign.reuse.get().?, .reason = .reuse_source_preserved });
+                    if (self.solution.packPlacement(segment.cursor, assign_stmt.target) == .heap) {
+                        const transfer = try self.transferForPackedErased(&segment.owned, assign_stmt);
+                        step.pre_release = if (transfer.release_old_target) self.releaseDecision(assign_stmt.target) else null;
+                        step.operand_units.transfer_single = transfer.transfer_single;
+                        step.reuse_unique = transfer.reuse_unique;
+                        if (transfer.preserve_reuse) try self.appendStepRetain(step, .{ .local = assign.reuse.get().?, .reason = .reuse_source_preserved });
+                    } else if (self.isBindingBorrowed(assign_stmt.target)) {
+                        // The callable holds no unit: its captures keep their
+                        // own. A frame callable repacks nothing, so a reuse
+                        // allocation it names dies like any unread value.
+                        step.operand_units.borrow_operands = true;
+                        step.pre_release = if (try self.takeRebindTarget(&segment.owned, assign_stmt.target)) self.releaseDecision(assign_stmt.target) else null;
+                    } else {
+                        const transfer = try self.transferForSingle(&segment.owned, assign.capture.get(), assign_stmt.target, assign_stmt.next);
+                        step.pre_release = if (transfer.release_old_target) self.releaseDecision(assign_stmt.target) else null;
+                        step.operand_units.transfer_single = transfer.transfer_single;
+                    }
                     const singles = [_]LIR.LocalId{ assign.capture.get() orelse assign_stmt.target, assign.reuse.get() orelse assign_stmt.target, assign_stmt.target };
                     try self.finishArcPlanStepDeaths(step, &segment.owned, &singles, null, assign_stmt.next);
                 },
@@ -3995,8 +4044,8 @@ const Inserter = struct {
                     self.transfer_position_scratch.clearRetainingCapacity();
                     const singles = [_]LIR.LocalId{assign.target};
                     if (self.aggregateBorrowsOperand(assign.target, self.store.getLocalSpan(assign.fields))) {
-                        // A borrowed aggregate holds no unit: its single
-                        // refcounted operand keeps its own.
+                        // A borrowed aggregate holds no unit: its refcounted
+                        // operands keep their own.
                         step.operand_units.borrow_operands = true;
                         step.pre_release = if (try self.takeRebindTarget(&segment.owned, assign.target)) self.releaseDecision(assign.target) else null;
                         try self.finishArcPlanStepDeaths(step, &segment.owned, &singles, assign.fields, assign.next);
@@ -4451,52 +4500,14 @@ const Inserter = struct {
     /// the procedure's return layout.
     fn erasedCallIsDeferred(self: *const Inserter, call: @FieldType(LIR.CFStmt, "assign_call_erased")) bool {
         if (self.store.stmtRow(call.data).result_reuse) return false;
-        const caller = self.store.getProcSpec(self.current_proc);
-        if (caller.hosted.get() != null) return false;
-        const joins = self.solution.joinBodiesOf(self.current_source_proc);
-        var current: LIR.CFStmtId = call.next;
-        // A join body that jumps back to its own join never returns, so more
-        // jumps than joins is such a cycle.
-        var jumps: usize = 0;
-        while (true) {
-            const stmt = self.store.getCFStmt(current);
-            if (stmt == .ret) {
-                if (stmt.ret.value != call.target) return false;
-                return self.store.getLocal(call.target).layout_idx == caller.ret_layout;
-            }
-            if (stmt != .jump) return false;
-            if (jumps == joins.len) return false;
-            jumps += 1;
-            current = for (joins) |join| {
-                if (join.id == stmt.jump.target) break join.body;
-            } else return false;
-        }
+        return arc_solve.erasedResultIsReturned(self.store, self.solution.joinBodiesOf(self.current_source_proc), self.current_source_proc, call.target, call.next);
     }
 
     /// Whether a dynamic erased call writing `target` is deferred: its value
     /// is the procedure's whole result, reached through jumps into join
     /// bodies alone, and the procedure is not a hosted one.
     fn dynErasedCallIsDeferred(self: *const Inserter, target: LIR.LocalId, call_next: LIR.CFStmtId) bool {
-        const caller = self.store.getProcSpec(self.current_proc);
-        if (caller.hosted.get() != null) return false;
-        const joins = self.solution.joinBodiesOf(self.current_source_proc);
-        var current: LIR.CFStmtId = call_next;
-        // A join body that jumps back to its own join never returns, so more
-        // jumps than joins is such a cycle.
-        var jumps: usize = 0;
-        while (true) {
-            const stmt = self.store.getCFStmt(current);
-            if (stmt == .ret) {
-                if (stmt.ret.value != target) return false;
-                return self.store.getLocal(target).layout_idx == caller.ret_layout;
-            }
-            if (stmt != .jump) return false;
-            if (jumps == joins.len) return false;
-            jumps += 1;
-            current = for (joins) |join| {
-                if (join.id == stmt.jump.target) break join.body;
-            } else return false;
-        }
+        return arc_solve.erasedResultIsReturned(self.store, self.solution.joinBodiesOf(self.current_source_proc), self.current_source_proc, target, call_next);
     }
 
     /// Ends the exact ownership state of a caller frame before a same-SCC
@@ -5570,7 +5581,8 @@ const Inserter = struct {
     }
 
     /// True when a borrowed `assign_struct` or `assign_tag` target borrows
-    /// its single refcounted operand. A borrowed aggregate with no
+    /// its refcounted operand, or, for the capture record of a callable that
+    /// borrows its captures, each of several. A borrowed aggregate with no
     /// refcounted operand is immortal and holds no operand to borrow.
     fn aggregateBorrowsOperand(self: *const Inserter, target: LIR.LocalId, operands: anytype) bool {
         if (!self.isBindingBorrowed(target)) return false;
@@ -5578,8 +5590,8 @@ const Inserter = struct {
         for (0..GuardedList.borrowLen(operands)) |index| {
             if (self.localContainsRefcounted(GuardedList.at(operands, index))) counted += 1;
         }
-        if (counted > 1) arcInvariant("ARC borrowed aggregate has more than one refcounted operand");
-        return counted == 1;
+        if (counted > 1 and self.solution.mergeSourcesOf(target).len == 0) arcInvariant("ARC borrowed aggregate has more than one refcounted operand and no lenders for them");
+        return counted != 0;
     }
 
     // Ownership-transfer keying layer
@@ -6049,7 +6061,7 @@ const Inserter = struct {
         target: LIR.LocalId,
         extra_use: ?LIR.LocalId,
     ) ResourceError!CallTransfer {
-        const arg_ownership = try self.callArgOwnership(call_stmt, tail_call, callee, owned, callee_sig, unique_demand, args, next, target);
+        const arg_ownership = try self.callArgOwnership(call_stmt, tail_call, callee, owned, callee_sig, unique_demand, args, next, target, extra_use);
         const target_feeds_call = self.spanUsesLocal(args, target) or
             (extra_use != null and extra_use.? == target);
         const release_old_target = if (target_feeds_call)
@@ -6203,7 +6215,8 @@ const Inserter = struct {
                 }
             },
             .construct => {
-                if (op == .closure) {
+                const in_frame = op == .closure and self.solution.packPlacement(segment.cursor, target) != .heap;
+                if (op == .closure and !in_frame) {
                     // A repacked allocation is unique when the frame owns its
                     // unit, it is unique here, nothing reads it afterwards,
                     // and the capture record is not an alias of it.
@@ -6214,7 +6227,11 @@ const Inserter = struct {
                     }
                 }
                 self.transfer_position_scratch.clearRetainingCapacity();
-                try self.localsTransferPositions(operands, next, target, owned, self.transfer_position_scratch);
+                // A frame callable repacks nothing, so a reuse allocation it
+                // names, the operand after its capture record, dies like any
+                // unread value.
+                const stored = if (in_frame) operands[0..1] else operands;
+                try self.localsTransferPositions(stored, next, target, owned, self.transfer_position_scratch);
                 const release_old_target = try self.takeRebindTarget(owned, target);
                 try self.placeUnit(owned, target);
                 step.pre_release = if (release_old_target) self.releaseDecision(target) else null;
@@ -6849,7 +6866,8 @@ const Inserter = struct {
     /// after the callee takes this argument's unit, so the caller's unit
     /// cannot move into it: a borrowed parameter of the same call lends from
     /// the same place, or the argument is a complete projection whose place
-    /// another operand also names. A borrowed parameter sharing the place
+    /// another operand also names, or a callable that borrows its captures
+    /// from the place is called or passed. A borrowed parameter sharing the place
     /// stays borrowed for the whole call, so moving the only unit would let
     /// the callee free or mutate in place what that parameter reads.
     fn ownedOperandPlaceStaysRead(
@@ -6857,9 +6875,21 @@ const Inserter = struct {
         span: LIR.LocalSpan,
         position: usize,
         callee_sig: arc_sig.RcSig,
+        callable: ?LIR.LocalId,
     ) ResourceError!bool {
         const locals = self.store.getLocalSpan(span);
         const local = GuardedList.at(locals, position);
+        if (self.solution.lent_callables.count() != 0) {
+            const place = self.ownershipPlaceLeader(local);
+            if (callable) |called| {
+                if (self.solution.isLentCallable(called) and self.localInOwnershipPlace(called, place)) return true;
+            }
+            for (0..GuardedList.borrowLen(locals)) |other| {
+                if (other == position) continue;
+                const passed = GuardedList.at(locals, other);
+                if (self.solution.isLentCallable(passed) and self.localInOwnershipPlace(passed, place)) return true;
+            }
+        }
         if (self.ownership.isProjection(local)) return try self.groupSharesOtherOperand(span, position);
         const place = self.ownershipPlaceLeader(local);
         // Borrowed positions are always tracked, so only their bits are walked.
@@ -7642,6 +7672,8 @@ const Inserter = struct {
         span: LIR.LocalSpan,
         next: LIR.CFStmtId,
         target: LIR.LocalId,
+        /// The callable an erased call reads beside its arguments.
+        callable: ?LIR.LocalId,
     ) ResourceError!CallArgOwnership {
         self.retain_arg_scratch.clearRetainingCapacity();
         self.kept_retain_scratch.clearRetainingCapacity();
@@ -7702,6 +7734,8 @@ const Inserter = struct {
             const bit = arc_sig.paramBit(position).?;
             if ((outcome_mask & bit) == 0) continue;
             const local = GuardedList.at(locals, position);
+            // The position takes no unit, so no outcome hands one back.
+            if (self.solution.isLentCallable(local)) continue;
             const released: RestoredResource = .{ .release = .{ .local = local, .position = @intCast(position) } };
             if (call_stmt) |stmt_id| {
                 if (self.operandTakeForEmission(stmt_id, position) != null) {
@@ -7753,7 +7787,7 @@ const Inserter = struct {
             );
             const can_transfer = !duplicate_unit and owned.contains(owner) and
                 (!used_after_call or restitution != null) and
-                !try self.ownedOperandPlaceStaysRead(span, position, callee_sig);
+                !try self.ownedOperandPlaceStaysRead(span, position, callee_sig, callable);
             if (restitution != null and can_transfer) {
                 receipts[position] = restitution.?.resource;
                 if (used_after_call) outcome_required = true;
@@ -7772,6 +7806,10 @@ const Inserter = struct {
         for (0..GuardedList.borrowLen(locals)) |position| {
             const local = GuardedList.at(locals, position);
             if (!self.localContainsRefcounted(local)) continue;
+            // Nothing counts a callable that borrows its captures: whatever
+            // the position's mode, the callee reads it and the call keeps its
+            // captures live, as at a borrowed position.
+            if (self.solution.isLentCallable(local)) continue;
             if (call_stmt) |stmt_id| {
                 if (try self.applyOperandTake(owned, stmt_id, position)) {
                     // The operand carries its container's stored field unit.
@@ -7908,7 +7946,7 @@ const Inserter = struct {
                     try self.registerOutcomeRestoration(outcome_refinement.?, outcome_sig, position, resource);
                     const moves = owned.contains(owner) and
                         !(local != target and try self.groupUsedInPath(next, local)) and
-                        !try self.ownedOperandPlaceStaysRead(span, position, callee_sig);
+                        !try self.ownedOperandPlaceStaysRead(span, position, callee_sig, callable);
                     if (moves) {
                         try owned.unset(owner);
                     } else {
@@ -7927,7 +7965,7 @@ const Inserter = struct {
             } else null;
             const can_transfer = owned.contains(owner) and
                 (!used_after_call or restitution != null) and
-                !try self.ownedOperandPlaceStaysRead(span, position, callee_sig);
+                !try self.ownedOperandPlaceStaysRead(span, position, callee_sig, callable);
             if (restitution) |claim| {
                 if (!can_transfer) arcInvariant("ARC restoring outcome receipt lost its transferable unit");
                 try self.registerOutcomeRestoration(claim.refinement, claim.sig, claim.position, claim.resource);
@@ -27632,4 +27670,512 @@ test "RC representation-only list field read after list_reserve does not retain 
 
     try f.run();
     try testing.expectEqual(@as(usize, 0), f.countRc(xs, .incref));
+}
+
+/// Callables packed over strings, for the frame callable tests (design.md
+/// "Frame Callables").
+const FrameCallableTest = struct {
+    f: ArcTest,
+    erased: layout_mod.Idx,
+    /// The capture record's layout: one string.
+    capture: layout_mod.Idx,
+
+    const Body = enum {
+        /// Counts the bytes of its captured string.
+        reads,
+        /// Returns its captured string.
+        takes,
+    };
+
+    fn init() Allocator.Error!FrameCallableTest {
+        var f = try ArcTest.init(testing.allocator);
+        errdefer f.deinit();
+        const erased = try f.layouts.insertErasedCallable();
+        const capture = try f.layouts.putStructFields(&.{.{ .index = 0, .layout = .str }});
+        return .{ .f = f, .erased = erased, .capture = capture };
+    }
+
+    fn deinit(self: *FrameCallableTest) void {
+        self.f.deinit();
+    }
+
+    fn byteCount(self: *FrameCallableTest, target: LIR.LocalId, text: LIR.LocalId, next: LIR.CFStmtId) Allocator.Error!LIR.CFStmtId {
+        return self.f.store.addCFStmt(.{ .assign_low_level = .{
+            .target = target,
+            .op = .str_count_utf8_bytes,
+            .rc_effect = try self.f.store.addRcEffect(LIR.LowLevel.str_count_utf8_bytes.rcEffect()),
+            .args = try self.f.span(&.{text}),
+            .next = next,
+        } }, .test_fixture);
+    }
+
+    /// `|| ...` over a capture record of layout `capture_layout` whose first
+    /// field is a string.
+    fn lambda(self: *FrameCallableTest, capture_layout: layout_mod.Idx, body: Body) Allocator.Error!LIR.LirProcSpecId {
+        const f = &self.f;
+        const capture_ptr = try f.local(.opaque_ptr);
+        const callable = try f.local(self.erased);
+        const loaded = try f.local(capture_layout);
+        const text = try f.local(.str);
+        const count = try f.local(.u64);
+        const rest = switch (body) {
+            .reads => try self.byteCount(count, text, try f.ret(count)),
+            .takes => try f.ret(text),
+        };
+        const read = try f.assignRefField(text, loaded, 0, rest);
+        const load = try f.store.addCFStmt(.{ .assign_low_level = .{
+            .target = loaded,
+            .op = .erased_capture_load,
+            .rc_effect = try f.store.addRcEffect(LIR.LowLevel.erased_capture_load.rcEffect()),
+            .args = try f.span(&.{ capture_ptr, callable }),
+            .next = read,
+        } }, .test_fixture);
+        const proc = try f.addProc(&.{ capture_ptr, callable }, load, if (body == .reads) .u64 else .str);
+        const spec = f.store.getProcSpecPtr(proc);
+        spec.abi = .erased_callable;
+        spec.erased_capture_arg = .some(capture_ptr);
+        spec.erased_reuse_arg = .some(callable);
+        return proc;
+    }
+
+    fn pack(self: *FrameCallableTest, target: LIR.LocalId, proc: LIR.LirProcSpecId, record: LIR.LocalId, reuse: ?LIR.LocalId, next: LIR.CFStmtId) Allocator.Error!LIR.CFStmtId {
+        const layout_idx = self.f.store.localLayout(record);
+        return self.f.store.addCFStmt(.{ .assign_packed_erased_fn = .{
+            .target = target,
+            .data = try self.f.store.addStmtRow(LIR.PackedErasedFnData, .{
+                .proc = proc,
+                .capture = .some(record),
+                .capture_layout = .some(layout_idx),
+                .on_drop = if (self.f.layouts.layoutContainsRefcounted(self.f.layouts.getLayout(layout_idx)))
+                    .{ .rc_helper = .{ .op = .decref, .layout_idx = layout_idx } }
+                else
+                    .none,
+                .reuse = .of(reuse),
+            }),
+            .next = next,
+        } }, .test_fixture);
+    }
+
+    fn callErased(self: *FrameCallableTest, target: LIR.LocalId, closure: LIR.LocalId, args: []const LIR.LocalId, next: LIR.CFStmtId) Allocator.Error!LIR.CFStmtId {
+        var arg_layouts: [4]layout_mod.Idx = undefined;
+        for (args, 0..) |arg, index| arg_layouts[index] = self.f.store.localLayout(arg);
+        return self.f.store.addCFStmt(.{ .assign_call_erased = .{
+            .target = target,
+            .data = try self.f.store.addStmtRow(LIR.ErasedCallData, .{
+                .closure = closure,
+                .args = try self.f.span(args),
+                .arg_plan = try self.f.store.internErasedCallArgsPlan(&self.f.layouts, arg_layouts[0..args.len]),
+            }),
+            .next = next,
+        } }, .test_fixture);
+    }
+
+    fn call(self: *FrameCallableTest, target: LIR.LocalId, proc: LIR.LirProcSpecId, args: []const LIR.LocalId, next: LIR.CFStmtId) Allocator.Error!LIR.CFStmtId {
+        return self.f.store.addCFStmt(.{ .assign_call = .{
+            .target = target,
+            .proc = proc,
+            .args = try self.f.span(args),
+            .next = next,
+        } }, .test_fixture);
+    }
+
+    /// `|g| { _ = g(); 0 }`, where `g` returns `result_layout`.
+    fn caller(self: *FrameCallableTest, result_layout: layout_mod.Idx) Allocator.Error!LIR.LirProcSpecId {
+        const f = &self.f;
+        const g = try f.local(self.erased);
+        const result = try f.local(result_layout);
+        const zero = try f.local(.i64);
+        const call_g = try self.callErased(result, g, &.{}, try f.assignI64(zero, 0, try f.ret(zero)));
+        return f.addProc(&.{g}, call_g, .i64);
+    }
+
+    /// Give a procedure that packs callables the shape its lowering records,
+    /// and every procedure an identity of its own.
+    fn run(self: *FrameCallableTest, packers: []const LIR.LirProcSpecId) Allocator.Error!void {
+        for (0..self.f.store.procSpecCount()) |index| {
+            self.f.store.getProcSpecPtr(@fromBackingInt(@intCast(index))).identity = LIR.ProcIdentity.forTest(@intCast(index + 1));
+        }
+        for (packers) |proc| self.f.store.getProcSpecPtr(proc).shapes.erased_pack = true;
+        _ = insert(&self.f.store, &self.f.layouts, .{ .roots = packers, .frame_callables = true }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => unreachable,
+        };
+    }
+
+    const Packed = struct { placement: LIR.PackPlacement, reuse: bool };
+
+    /// How `proc`'s emitted body builds the callable `target`.
+    fn packing(self: *const FrameCallableTest, proc: LIR.LirProcSpecId, target: LIR.LocalId) (Allocator.Error || error{TestUnexpectedResult})!Packed {
+        var walk = try body_clone.ReachableStmts.initWithAllocator(&self.f.store, self.f.store.getProcSpec(proc).body.get().?, testing.allocator);
+        defer walk.deinit();
+        while (try walk.next()) |stmt_id| {
+            const stmt = self.f.store.getCFStmt(stmt_id);
+            if (stmt != .assign_packed_erased_fn or stmt.assign_packed_erased_fn.target != target) continue;
+            const data = self.f.store.stmtRow(stmt.assign_packed_erased_fn.data);
+            return .{ .placement = data.placement, .reuse = data.reuse != .none };
+        }
+        return error.TestUnexpectedResult;
+    }
+
+    fn expectPlacement(self: *const FrameCallableTest, proc: LIR.LirProcSpecId, target: LIR.LocalId, expected: LIR.PackPlacement) (Allocator.Error || error{ TestUnexpectedResult, TestExpectedEqual })!void {
+        try testing.expectEqual(expected, (try self.packing(proc, target)).placement);
+    }
+};
+
+test "ARC frame callables: a callable passed to calls that only call it borrows its captures" {
+    // f(s) = { g = || bytes(s); apply(g); apply(g); 0 }
+    var t = try FrameCallableTest.init();
+    defer t.deinit();
+    const reads = try t.lambda(t.capture, .reads);
+    const apply = try t.caller(.u64);
+    const s = try t.f.local(.str);
+    const record = try t.f.local(t.capture);
+    const g = try t.f.local(t.erased);
+    const first = try t.f.local(.i64);
+    const second = try t.f.local(.i64);
+    const ret = try t.f.ret(second);
+    const calls = try t.call(first, apply, &.{g}, try t.call(second, apply, &.{g}, ret));
+    const body = try t.f.assignStruct(record, &.{s}, try t.pack(g, reads, record, null, calls));
+    const proc = try t.f.addProc(&.{s}, body, .i64);
+    try t.run(&.{proc});
+    try t.expectPlacement(proc, g, .frame);
+    try t.f.expectRc(g, 0, 0, 0);
+    try t.f.expectRc(record, 0, 0, 0);
+    try testing.expectEqual(@as(usize, 0), t.f.countRc(s, .incref));
+    try testing.expectEqual(@as(u64, 1), t.f.store.getProcSpecImmediate(apply).nonescaping_fn_params);
+}
+
+test "ARC frame callables: a capture outlives its callable and is still usable after it" {
+    // f(s) = { g = || bytes(s); apply(g); s }
+    var t = try FrameCallableTest.init();
+    defer t.deinit();
+    const reads = try t.lambda(t.capture, .reads);
+    const apply = try t.caller(.u64);
+    const s = try t.f.local(.str);
+    const record = try t.f.local(t.capture);
+    const g = try t.f.local(t.erased);
+    const result = try t.f.local(.i64);
+    const use = try t.call(result, apply, &.{g}, try t.f.ret(s));
+    const build = try t.f.assignStruct(record, &.{s}, try t.pack(g, reads, record, null, use));
+    const proc = try t.f.addProc(&.{}, try t.f.assignFreshStr(s, build), .str);
+    try t.run(&.{proc});
+    try t.expectPlacement(proc, g, .frame);
+    try t.f.expectRc(g, 0, 0, 0);
+    try t.f.expectRc(s, 0, 0, 0);
+}
+
+test "ARC frame callables: a callable borrows each of several captures" {
+    // { a = fresh; b = fresh; g = || bytes(a) (capturing b too); apply(g); 0 }
+    var t = try FrameCallableTest.init();
+    defer t.deinit();
+    const reads = try t.lambda(t.f.pair_str, .reads);
+    const apply = try t.caller(.u64);
+    const a = try t.f.local(.str);
+    const b = try t.f.local(.str);
+    const record = try t.f.local(t.f.pair_str);
+    const g = try t.f.local(t.erased);
+    const result = try t.f.local(.i64);
+    const count = try t.f.local(.u64);
+    // `a` is read again after the callable's last use; `b` is not.
+    const use = try t.call(result, apply, &.{g}, try t.byteCount(count, a, try t.f.ret(count)));
+    const build = try t.f.assignStruct(record, &.{ a, b }, try t.pack(g, reads, record, null, use));
+    const proc = try t.f.addProc(&.{}, try t.f.assignFreshStr(a, try t.f.assignFreshStr(b, build)), .u64);
+    try t.run(&.{proc});
+    try t.expectPlacement(proc, g, .frame);
+    try t.f.expectRc(g, 0, 0, 0);
+    try t.f.expectRc(record, 0, 0, 0);
+    try t.f.expectRc(a, 0, 1, 0);
+    try t.f.expectRc(b, 0, 1, 0);
+}
+
+test "ARC frame callables: a callable whose captures hold no reference-counted data counts nothing" {
+    var t = try FrameCallableTest.init();
+    defer t.deinit();
+    const words = try t.f.layouts.putStructFields(&.{.{ .index = 0, .layout = .u64 }});
+    const apply = try t.caller(.u64);
+    const capture_ptr = try t.f.local(.opaque_ptr);
+    const callable = try t.f.local(t.erased);
+    const answer = try t.f.local(.u64);
+    const constant = try t.f.addProc(&.{ capture_ptr, callable }, try t.f.ret(answer), .u64);
+    {
+        const spec = t.f.store.getProcSpecPtr(constant);
+        spec.abi = .erased_callable;
+        spec.erased_capture_arg = .some(capture_ptr);
+        spec.erased_reuse_arg = .some(callable);
+    }
+    const word = try t.f.local(.u64);
+    const record = try t.f.local(words);
+    const g = try t.f.local(t.erased);
+    const result = try t.f.local(.i64);
+    const use = try t.call(result, apply, &.{g}, try t.f.ret(result));
+    const proc = try t.f.addProc(&.{word}, try t.f.assignStruct(record, &.{word}, try t.pack(g, constant, record, null, use)), .i64);
+    try t.run(&.{proc});
+    try t.expectPlacement(proc, g, .frame);
+}
+
+test "ARC frame callables: a callable whose body takes its captures owns them" {
+    // f(s) = { g = || s; apply(g); 0 }
+    var t = try FrameCallableTest.init();
+    defer t.deinit();
+    const takes = try t.lambda(t.capture, .takes);
+    const apply = try t.caller(.str);
+    const s = try t.f.local(.str);
+    const record = try t.f.local(t.capture);
+    const g = try t.f.local(t.erased);
+    const result = try t.f.local(.i64);
+    const use = try t.call(result, apply, &.{g}, try t.f.ret(result));
+    const body = try t.f.assignStruct(record, &.{s}, try t.pack(g, takes, record, null, use));
+    const proc = try t.f.addProc(&.{s}, body, .i64);
+    try t.run(&.{proc});
+    try t.expectPlacement(proc, g, .counted_frame);
+}
+
+test "ARC frame callables: every use that could keep a callable past its frame builds it on the heap" {
+    const Case = enum { returned, stored, boxed, hosted, erased_argument, kept_by_callee, captured_by_an_escaping_callable, deferred_call };
+    for (std.enums.values(Case)) |case| {
+        var t = try FrameCallableTest.init();
+        defer t.deinit();
+        const reads = try t.lambda(t.capture, .reads);
+        const s = try t.f.local(.str);
+        const record = try t.f.local(t.capture);
+        const g = try t.f.local(t.erased);
+        const other = try t.f.local(t.erased);
+        const args = [_]LIR.LocalId{ s, other };
+        var ret_layout: layout_mod.Idx = t.erased;
+        const use = switch (case) {
+            .returned => try t.f.ret(g),
+            .stored => stored: {
+                ret_layout = try t.f.layouts.insertList(t.erased);
+                const list = try t.f.local(ret_layout);
+                break :stored try t.f.assignList(list, &.{g}, try t.f.ret(list));
+            },
+            .boxed => boxed: {
+                ret_layout = try t.f.layouts.insertBox(t.erased);
+                const box = try t.f.local(ret_layout);
+                break :boxed try t.f.store.addCFStmt(.{ .assign_low_level = .{
+                    .target = box,
+                    .op = .box_box,
+                    .rc_effect = try t.f.store.addRcEffect(LIR.LowLevel.box_box.rcEffect()),
+                    .args = try t.f.span(&.{g}),
+                    .next = try t.f.ret(box),
+                } }, .test_fixture);
+            },
+            .hosted => hosted: {
+                ret_layout = .i64;
+                const param = try t.f.local(t.erased);
+                const host = try t.f.addHostedProc(&.{param}, .i64);
+                const result = try t.f.local(.i64);
+                break :hosted try t.call(result, host, &.{g}, try t.f.ret(result));
+            },
+            .erased_argument => erased: {
+                ret_layout = .i64;
+                const result = try t.f.local(.u64);
+                const zero = try t.f.local(.i64);
+                break :erased try t.callErased(result, other, &.{g}, try t.f.assignI64(zero, 0, try t.f.ret(zero)));
+            },
+            .kept_by_callee => kept: {
+                const param = try t.f.local(t.erased);
+                const identity = try t.f.addProc(&.{param}, try t.f.ret(param), t.erased);
+                const result = try t.f.local(t.erased);
+                break :kept try t.call(result, identity, &.{g}, try t.f.ret(result));
+            },
+            .captured_by_an_escaping_callable => captured: {
+                const outer_capture = try t.f.layouts.putStructFields(&.{ .{ .index = 0, .layout = .str }, .{ .index = 1, .layout = t.erased } });
+                const outer_reads = try t.lambda(outer_capture, .reads);
+                const outer_record = try t.f.local(outer_capture);
+                const outer = try t.f.local(t.erased);
+                break :captured try t.f.assignStruct(outer_record, &.{ s, g }, try t.pack(outer, outer_reads, outer_record, null, try t.f.ret(outer)));
+            },
+            .deferred_call => deferred: {
+                ret_layout = .u64;
+                const result = try t.f.local(.u64);
+                break :deferred try t.callErased(result, g, &.{}, try t.f.ret(result));
+            },
+        };
+        const body = try t.f.assignStruct(record, &.{s}, try t.pack(g, reads, record, null, use));
+        const proc = try t.f.addProc(&args, body, ret_layout);
+        try t.run(&.{proc});
+        t.expectPlacement(proc, g, .heap) catch |err| {
+            std.debug.print("case {s}\n", .{@tagName(case)});
+            return err;
+        };
+    }
+}
+
+test "ARC frame callables: a callable captured by a callable that borrows is borrowed too" {
+    // f(s) = { g = || bytes(s); h = || { g(); 0 }; apply(h); 0 }
+    var t = try FrameCallableTest.init();
+    defer t.deinit();
+    const reads = try t.lambda(t.capture, .reads);
+    const outer_capture = try t.f.layouts.putStructFields(&.{.{ .index = 0, .layout = t.erased }});
+    const capture_ptr = try t.f.local(.opaque_ptr);
+    const callable = try t.f.local(t.erased);
+    const loaded = try t.f.local(outer_capture);
+    const field = try t.f.local(t.erased);
+    const inner_result = try t.f.local(.u64);
+    const zero = try t.f.local(.i64);
+    const call_field = try t.callErased(inner_result, field, &.{}, try t.f.assignI64(zero, 0, try t.f.ret(zero)));
+    const load = try t.f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = loaded,
+        .op = .erased_capture_load,
+        .rc_effect = try t.f.store.addRcEffect(LIR.LowLevel.erased_capture_load.rcEffect()),
+        .args = try t.f.span(&.{ capture_ptr, callable }),
+        .next = try t.f.assignRefField(field, loaded, 0, call_field),
+    } }, .test_fixture);
+    const outer_proc = try t.f.addProc(&.{ capture_ptr, callable }, load, .i64);
+    {
+        const spec = t.f.store.getProcSpecPtr(outer_proc);
+        spec.abi = .erased_callable;
+        spec.erased_capture_arg = .some(capture_ptr);
+        spec.erased_reuse_arg = .some(callable);
+    }
+    const apply = try t.caller(.i64);
+    const s = try t.f.local(.str);
+    const record = try t.f.local(t.capture);
+    const g = try t.f.local(t.erased);
+    const outer_record = try t.f.local(outer_capture);
+    const h = try t.f.local(t.erased);
+    const result = try t.f.local(.i64);
+    const use = try t.call(result, apply, &.{h}, try t.f.ret(result));
+    const outer = try t.f.assignStruct(outer_record, &.{g}, try t.pack(h, outer_proc, outer_record, null, use));
+    const body = try t.f.assignStruct(record, &.{s}, try t.pack(g, reads, record, null, outer));
+    const proc = try t.f.addProc(&.{}, try t.f.assignFreshStr(s, body), .i64);
+    try t.run(&.{proc});
+    try t.expectPlacement(proc, h, .frame);
+    try t.expectPlacement(proc, g, .frame);
+    try t.f.expectRc(g, 0, 0, 0);
+    try t.f.expectRc(h, 0, 0, 0);
+    try t.f.expectRc(s, 0, 1, 0);
+}
+
+test "ARC frame callables: a value passed beside a callable that borrows it keeps the callable's unit" {
+    // use(g, s) = { g(); s }; f() = { s = fresh; g = || bytes(s); use(g, s) }
+    var t = try FrameCallableTest.init();
+    defer t.deinit();
+    const reads = try t.lambda(t.capture, .reads);
+    const param_g = try t.f.local(t.erased);
+    const param_s = try t.f.local(.str);
+    const count = try t.f.local(.u64);
+    const both = try t.f.addProc(&.{ param_g, param_s }, try t.callErased(count, param_g, &.{}, try t.f.ret(param_s)), .str);
+    const s = try t.f.local(.str);
+    const record = try t.f.local(t.capture);
+    const g = try t.f.local(t.erased);
+    const result = try t.f.local(.str);
+    const use = try t.call(result, both, &.{ g, s }, try t.f.ret(result));
+    const build = try t.f.assignStruct(record, &.{s}, try t.pack(g, reads, record, null, use));
+    const proc = try t.f.addProc(&.{}, try t.f.assignFreshStr(s, build), .str);
+    try t.run(&.{proc});
+    try t.expectPlacement(proc, g, .frame);
+    try t.f.expectRc(g, 0, 0, 0);
+    // The call takes `s`, which the callable still reads.
+    try t.f.expectRc(s, 1, 1, 0);
+}
+
+test "ARC frame callables: a value passed to the callable that borrows it keeps the callable's unit" {
+    // f() = { s = fresh; g = |x| ...; g(s); 0 }, where g captures s.
+    var t = try FrameCallableTest.init();
+    defer t.deinit();
+    const reads = try t.lambda(t.capture, .reads);
+    const arg = try t.f.local(.str);
+    {
+        const spec = t.f.store.getProcSpecPtr(reads);
+        const args = t.f.store.getLocalSpan(spec.args);
+        spec.args = try t.f.span(&.{ arg, GuardedList.at(args, 0), GuardedList.at(args, 1) });
+    }
+    const s = try t.f.local(.str);
+    const record = try t.f.local(t.capture);
+    const g = try t.f.local(t.erased);
+    const count = try t.f.local(.u64);
+    const zero = try t.f.local(.i64);
+    const use = try t.callErased(count, g, &.{s}, try t.f.assignI64(zero, 0, try t.f.ret(zero)));
+    const build = try t.f.assignStruct(record, &.{s}, try t.pack(g, reads, record, null, use));
+    const proc = try t.f.addProc(&.{}, try t.f.assignFreshStr(s, build), .i64);
+    try t.run(&.{proc});
+    try t.expectPlacement(proc, g, .frame);
+    try t.f.expectRc(s, 1, 1, 0);
+}
+
+test "ARC frame callables: a recursive call that ends the frame's units takes a callable that owns its captures" {
+    // f(h) = { h(); s = fresh; g = || bytes(s); f(g) }
+    var t = try FrameCallableTest.init();
+    defer t.deinit();
+    const reads = try t.lambda(t.capture, .reads);
+    const h = try t.f.local(t.erased);
+    const count = try t.f.local(.u64);
+    const s = try t.f.local(.str);
+    const record = try t.f.local(t.capture);
+    const g = try t.f.local(t.erased);
+    const result = try t.f.local(.u64);
+    const proc = try t.f.addProcPendingBody(&.{h}, .u64);
+    const recur = try t.call(result, proc, &.{g}, try t.f.ret(result));
+    const build = try t.f.assignStruct(record, &.{s}, try t.pack(g, reads, record, null, recur));
+    t.f.store.setProcSpecBody(proc, try t.callErased(count, h, &.{}, try t.f.assignFreshStr(s, build)));
+    try t.run(&.{proc});
+    try t.expectPlacement(proc, g, .counted_frame);
+    try t.f.expectRc(s, 0, 0, 0);
+}
+
+test "ARC frame callables: a frame callable repacks no allocation" {
+    // f(old, s) = { old(); g = || bytes(s) in old's allocation; apply(g); 0 }
+    var t = try FrameCallableTest.init();
+    defer t.deinit();
+    const reads = try t.lambda(t.capture, .reads);
+    const apply = try t.caller(.u64);
+    const old = try t.f.local(t.erased);
+    const s = try t.f.local(.str);
+    const record = try t.f.local(t.capture);
+    const g = try t.f.local(t.erased);
+    const count = try t.f.local(.u64);
+    const result = try t.f.local(.i64);
+    const use = try t.call(result, apply, &.{g}, try t.f.ret(result));
+    const build = try t.f.assignStruct(record, &.{s}, try t.pack(g, reads, record, old, use));
+    const proc = try t.f.addProc(&.{ old, s }, try t.callErased(count, old, &.{}, build), .i64);
+    try t.run(&.{proc});
+    try testing.expectEqual(FrameCallableTest.Packed{ .placement = .frame, .reuse = false }, try t.packing(proc, g));
+    try testing.expectEqual(@as(usize, 0), t.f.countRc(old, .incref));
+}
+
+test "ARC frame callables: a dynamic closure gets frame storage sized by its capture record" {
+    var d = try DynFixture.init();
+    defer d.deinit();
+    const erased = try d.f.layouts.insertErasedCallable();
+    const g_param = try d.f.local(erased);
+    const count = try d.f.local(.u64);
+    const zero = try d.f.local(.i64);
+    const plan = try d.f.store.internErasedCallArgsPlan(&d.f.layouts, &.{});
+    const call_param = try d.f.store.addCFStmt(.{ .assign_call_erased = .{
+        .target = count,
+        .data = try d.f.store.addStmtRow(LIR.ErasedCallData, .{ .closure = g_param, .args = LIR.LocalSpan.empty(), .arg_plan = plan }),
+        .next = try d.f.assignI64(zero, 0, try d.f.ret(zero)),
+    } }, .test_fixture);
+    const apply = try d.f.addProc(&.{g_param}, call_param, .i64);
+    const worker = try d.f.addBodylessProc(.u64);
+    const desc = try d.desc();
+    const record = try d.f.store.addLocal(.{ .layout_idx = d.dynamic, .dyn = .{ .desc = desc, .storage = .frame } });
+    const value = try d.f.store.addLocal(.{ .layout_idx = d.dynamic, .dyn = .{ .desc = desc, .storage = .param } });
+    const g = try d.f.local(erased);
+    const result = try d.f.local(.i64);
+    const use = try d.f.store.addCFStmt(.{ .assign_call = .{ .target = result, .proc = apply, .args = try d.f.span(&.{g}), .next = try d.f.ret(result) } }, .test_fixture);
+    const closure = try d.op(g, .{ .closure = .{ .proc = worker, .capture = record } }, use);
+    const proc = try d.proc(&.{ desc, value }, try d.op(record, .{ .copy = .{ .source = value } }, closure), .i64, null);
+    for (0..d.f.store.procSpecCount()) |index| {
+        d.f.store.getProcSpecPtr(@fromBackingInt(@intCast(index))).identity = LIR.ProcIdentity.forTest(@intCast(index + 1));
+    }
+    d.f.store.getProcSpecPtr(proc).shapes.erased_pack = true;
+    _ = try insert(&d.f.store, &d.f.layouts, .{ .roots = &.{proc}, .frame_callables = true });
+    var walk = try body_clone.ReachableStmts.initWithAllocator(&d.f.store, d.f.store.getProcSpec(proc).body.get().?, testing.allocator);
+    defer walk.deinit();
+    while (try walk.next()) |stmt_id| {
+        const stmt = d.f.store.getCFStmt(stmt_id);
+        if (stmt != .dyn) continue;
+        const op = d.f.store.stmtRow(stmt.dyn.data);
+        if (op != .closure) continue;
+        const storage = op.closure.frame orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(LIR.DynLocal{ .desc = desc, .storage = .frame_callable }, d.f.store.localDyn(storage).?);
+        const frame_locals = d.f.store.getLocalSpan(d.f.store.getProcSpecImmediate(proc).frame_locals);
+        for (0..GuardedList.borrowLen(frame_locals)) |index| {
+            if (GuardedList.at(frame_locals, index) == storage) return;
+        }
+    }
+    return error.TestUnexpectedResult;
 }

@@ -968,8 +968,9 @@ const Analysis = struct {
         try candidate.whole_uses.append(self.gpa, stmt);
     }
 
-    /// Records a call, low-level, or dynamic operation's result, or an
-    /// aggregate over a single refcounted operand, solved borrowed from a container as one value: a
+    /// Records a call, low-level, or dynamic operation's result, an
+    /// aggregate over a single refcounted operand, or a callable that borrows
+    /// its captures, solved borrowed from a container as one value: a
     /// later use of it reads every stored unit of the container, or of the view
     /// once the view holds its slots. A result borrowed from a view or from a
     /// field read's binding is also a member of that read's borrow forest.
@@ -3284,6 +3285,7 @@ fn classifyStatement(
             const stmt = store.stmtRow(inline_stmt.data);
             if (stmt.capture.get()) |capture| try analysis.useWhole(current, capture);
             if (stmt.reuse.get()) |reuse| try analysis.useWhole(current, reuse);
+            try analysis.noteLentResult(inline_stmt.target);
             try analysis.noteDef(inline_stmt.target, current);
         },
         .assign_low_level => |stmt| {

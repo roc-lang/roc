@@ -2,21 +2,22 @@
 //! Values", "Frame Callables").
 //!
 //! A `.boxy` function value is an erased callable, a heap allocation. A
-//! callable that is only called, retained, released, captured by callables
-//! that die with it, and passed to callee parameters that never let it
-//! outlive their call needs no heap: it can live in the frame of the
-//! procedure that builds it. This file decides where that holds, over
-//! ARC-complete LIR, where every ownership transfer, deferred erased call and
-//! frame-replacing call is explicit.
+//! callable that is only called, captured by callables that die with it, and
+//! passed to callee parameters that never let it outlive their call needs no
+//! heap: it can live in the frame of the procedure that builds it. ARC's
+//! solver asks this file where that holds before it solves any ownership
+//! (`solve`), over the statements its own lift recorded, and decides from the
+//! answer which callables borrow their captures; ARC's emission then writes
+//! each packing's placement.
 //!
-//! It solves each procedure's `nonescaping_fn_params`: bit `i` is set when
-//! parameter `i` is a function value the procedure only calls (never by a
-//! deferred call), retains, releases, aliases, and passes to such parameters
-//! of its callees. It is a greatest fixpoint over the procedures of one
-//! store: every candidate bit starts set and is cleared when any use of the
-//! parameter could let it outlive the call. A body-less procedure keeps the
-//! mask its defining object published (`bindImportedInterface`); a procedure
-//! with no published mask has none. When in doubt a parameter escapes.
+//! `solve` finds each procedure's `nonescaping_fn_params`: bit `i` is set
+//! when parameter `i` is a function value the procedure only calls (never by
+//! a deferred call), aliases, and passes to such parameters of its callees.
+//! It is a greatest fixpoint over the procedures of one store: every
+//! candidate bit starts set and is cleared when any use of the parameter
+//! could let it outlive the call. A body-less procedure keeps the mask its
+//! defining object published (`bindImportedInterface`); a procedure with no
+//! published mask has none. When in doubt a parameter escapes.
 //!
 //! A function value stored into a capture record does not escape when the
 //! record is only the capture of packings whose callables do not escape,
@@ -28,16 +29,9 @@
 //! callable that does not escape is made now, so that pending call runs
 //! within the frame that called the callable.
 //!
-//! Every packing whose callable passes the same test then becomes a frame
-//! packing: the backend builds the callable in storage the procedure
-//! reserves. One whose capture record may hold reference-counted data is
-//! counted there exactly as on the heap, so every retain, release and
-//! transfer ARC placed for it stands, and its last release drops the
-//! captures and frees nothing. One whose captures hold none needs no count,
-//! and its retains, releases and transfers are dropped. Like
-//! `immortal_locals`, this runs after ARC and the certifier and changes no
-//! ownership decision; `verifyFrames` re-checks the result in a Debug
-//! compiler.
+//! Every packing whose callable passes the same test is a frame site
+//! (`Site`). `verify` solves the emitted bodies again in a Debug compiler and
+//! checks every placement against them.
 
 const std = @import("std");
 const collections = @import("collections");
@@ -45,6 +39,7 @@ const core = @import("lir_core");
 const layout_mod = @import("layout");
 const base = @import("base");
 const BodyClone = @import("body_clone.zig");
+const ArcSolve = @import("arc_solve.zig");
 
 const LIR = core.LIR;
 const LirStore = core.LirStore;
@@ -63,6 +58,78 @@ pub const mask_positions = 64;
 pub const PublishedPair = struct {
     worker: ProcId,
     variant: ProcId,
+};
+
+/// The bodies a solve reads.
+pub const Bodies = union(enum) {
+    /// The ownership-neutral bodies ARC is solving, as its lift recorded
+    /// them. No statement says yet which calls are deferred or end their
+    /// caller's frame, so both are read from the control flow after the call,
+    /// exactly as ARC's emission reads them.
+    neutral: Neutral,
+    /// ARC-complete bodies, whose statements carry both answers.
+    emitted,
+
+    pub const Neutral = struct {
+        /// Each procedure's reachable statements: procedure `p` owns
+        /// `stmts[stmt_starts[p]..stmt_starts[p + 1]]`.
+        stmt_starts: []const u32,
+        stmts: []const CFStmtId,
+        /// Each procedure's joins, likewise.
+        join_starts: []const u32,
+        joins: []const ArcSolve.JoinBody,
+        /// The call-graph component of each procedure.
+        scc: []const u32,
+
+        fn stmtsOf(self: *const Neutral, proc: ProcId) []const CFStmtId {
+            const index = @backingInt(proc);
+            return self.stmts[self.stmt_starts[index]..self.stmt_starts[index + 1]];
+        }
+
+        fn joinsOf(self: *const Neutral, proc: ProcId) []const ArcSolve.JoinBody {
+            const index = @backingInt(proc);
+            return self.joins[self.join_starts[index]..self.join_starts[index + 1]];
+        }
+    };
+};
+
+/// How a direct call stands to its caller's frame.
+pub const Tail = enum {
+    /// The frame outlives the call.
+    none,
+    /// The call's result is the caller's, and the two share a call-graph
+    /// component: ARC ends every unit the frame holds before the call.
+    ends_units,
+    /// The callee's frame replaces the caller's.
+    replaces_frame,
+};
+
+/// One procedure's body as a solve reads it.
+pub const View = struct {
+    store: *const LirStore,
+    bodies: *const Bodies,
+    proc: ProcId,
+
+    /// Whether the erased call writing `target` and continuing at `next` is
+    /// left pending for whoever awaits this procedure's result.
+    fn deferred(self: *const View, target: LocalId, next: CFStmtId, result_reuse: bool, flag: bool) bool {
+        return switch (self.bodies.*) {
+            .emitted => flag,
+            .neutral => |*neutral| !result_reuse and ArcSolve.erasedResultIsReturned(self.store, neutral.joinsOf(self.proc), self.proc, target, next),
+        };
+    }
+
+    fn tail(self: *const View, call: @FieldType(LIR.CFStmt, "assign_call")) Tail {
+        switch (self.bodies.*) {
+            .emitted => return if (self.store.stmtRowOrDefault(call.extra).frame_call != .ordinary) .replaces_frame else .none,
+            .neutral => |*neutral| {
+                if (neutral.scc[@backingInt(self.proc)] != neutral.scc[@backingInt(call.proc)]) return .none;
+                const next = self.store.getCFStmtImmediate(call.next);
+                if (next.* != .ret or next.ret.value != call.target) return .none;
+                return if (ArcSolve.tailFrameCall(self.store, self.proc, call.proc, call.args, call.target) != .ordinary) .replaces_frame else .ends_units;
+            },
+        }
+    }
 };
 
 fn frameInvariant(comptime message: []const u8) noreturn {
@@ -152,6 +219,13 @@ const ProcUses = struct {
     fn of(self: *const ProcUses, local: LocalId) []const CFStmtId {
         return self.reads.of(local);
     }
+
+    /// Whether one `assign_struct` defines the static capture record `record`
+    /// and one statement, its packing, reads it.
+    fn solelyCaptured(self: *const ProcUses, store: *const LirStore, record: LocalId) bool {
+        const defs = self.defs.of(record);
+        return defs.len == 1 and self.reads.of(record).len == 1 and store.getCFStmtImmediate(defs[0]).* == .assign_struct;
+    }
 };
 
 /// Storage the pass reuses for every procedure body it reads.
@@ -161,6 +235,8 @@ const Scratch = struct {
     /// The statements control reaches from the body last walked.
     stmts: std.ArrayList(CFStmtId) = .empty,
     extra: collections.DenseMapUnmanaged(LocalId, void) = .empty,
+    /// The locals in `records`.
+    recorded: collections.DenseMapUnmanaged(LocalId, void) = .empty,
     containers: std.ArrayList(LocalId) = .empty,
     reads: std.ArrayList(LocalStmt) = .empty,
     defs: std.ArrayList(LocalStmt) = .empty,
@@ -173,6 +249,7 @@ const Scratch = struct {
         self.work.deinit(allocator);
         self.stmts.deinit(allocator);
         self.extra.deinit(allocator);
+        self.recorded.deinit(allocator);
         self.containers.deinit(allocator);
         self.reads.deinit(allocator);
         self.defs.deinit(allocator);
@@ -227,11 +304,11 @@ fn builtRecord(store: *const LirStore, stmt: LIR.CFStmt) ?struct { record: Local
 
 /// The capture container `stmt` reads out of `capture`, an erased-callable
 /// procedure's capture argument: a load of the capture record, or a view
-/// over it. A frame call passes null, so a take acquires a separate record.
+/// over it.
 fn captureContainer(store: *const LirStore, stmt: LIR.CFStmt, capture: LocalId) ?LocalId {
     if (stmt == .assign_low_level) {
         const s = stmt.assign_low_level;
-        if (s.op != .erased_capture_load_borrowed and s.op != .erased_capture_take) return null;
+        if (s.op != .erased_capture_load and s.op != .erased_capture_load_borrowed and s.op != .erased_capture_take) return null;
         const args = store.getLocalSpan(s.args);
         if (GuardedList.borrowLen(args) == 0 or GuardedList.at(args, 0) != capture) return null;
         return s.target;
@@ -289,11 +366,19 @@ fn collectUses(
     scratch: *Scratch,
     store: *const LirStore,
     layouts: *const layout_mod.Store,
-    spec: *const LIR.LirProcSpec,
-    body: CFStmtId,
+    bodies: *const Bodies,
+    proc: ProcId,
 ) Allocator.Error!ProcUses {
-    try scratch.walk(allocator, store, body);
+    const spec = store.getProcSpecImmediate(proc);
+    const stmts = switch (bodies.*) {
+        .neutral => |*neutral| neutral.stmtsOf(proc),
+        .emitted => walked: {
+            try scratch.walk(allocator, store, spec.body.get() orelse frameInvariant("reading the uses of a procedure with no body"));
+            break :walked scratch.stmts.items;
+        },
+    };
     scratch.extra.clearRetainingCapacity();
+    scratch.recorded.clearRetainingCapacity();
     scratch.containers.clearRetainingCapacity();
     scratch.reads.clearRetainingCapacity();
     scratch.defs.clearRetainingCapacity();
@@ -301,16 +386,21 @@ fn collectUses(
     scratch.packs.clearRetainingCapacity();
     const capture = spec.erased_capture_arg.get();
     if (capture) |local| try scratch.extra.put(allocator, local, {});
-    // The records built from function values and the capture's containers,
-    // whose uses are collected beside the function values'.
-    for (scratch.stmts.items) |stmt_id| {
+    // The records built from function values, the capture's containers and
+    // the captures packed, whose uses are collected beside the function
+    // values'.
+    for (stmts) |stmt_id| {
         const stmt = store.getCFStmt(stmt_id);
-        if (spec.shapes.erased_pack and Packing.of(store, stmt_id) != null) try scratch.packs.append(allocator, stmt_id);
+        if (spec.shapes.erased_pack) if (Packing.of(store, stmt_id)) |packing| {
+            try scratch.packs.append(allocator, stmt_id);
+            if (packing.capture) |record| try scratch.extra.put(allocator, record, {});
+        };
         if (builtRecord(store, stmt)) |built| {
             const fields = store.getLocalSpan(built.fields);
             for (0..fields.len) |index| {
                 if (!isErased(store, layouts, GuardedList.at(fields, index))) continue;
-                if (!(try scratch.extra.getOrPut(allocator, built.record)).found_existing) try scratch.records.append(allocator, built.record);
+                try scratch.extra.put(allocator, built.record, {});
+                if (!(try scratch.recorded.getOrPut(allocator, built.record)).found_existing) try scratch.records.append(allocator, built.record);
                 break;
             }
         }
@@ -328,7 +418,7 @@ fn collectUses(
         .erased = if (has_packs) .{ .store = store, .layouts = layouts } else null,
     };
     const track_defs = has_packs or scratch.records.items.len != 0;
-    for (scratch.stmts.items) |stmt_id| {
+    for (stmts) |stmt_id| {
         const stmt = store.getCFStmt(stmt_id);
         reads.stmt = stmt_id;
         BodyClone.forEachStmtRead(store, stmt, &reads, UseCollector.note);
@@ -371,7 +461,7 @@ fn collectUses(
 
 /// How one statement uses a function value.
 pub const Use = union(enum) {
-    /// A retain or release, which does nothing to a frame callable.
+    /// A retain or release, which counts references and frees no frame.
     rc,
     /// An alias (`assign_ref` of the local or a transparent nominal, or a
     /// `set_local`) whose target holds the same callable.
@@ -382,23 +472,21 @@ pub const Use = union(enum) {
     call: struct { deferred: bool, transfers: bool },
     /// The value passed to a direct call, at every position `positions`
     /// names (positions at or past `mask_positions` escape).
-    direct_arg: struct { callee: ProcId, positions: u64, replaces_frame: bool },
+    direct_arg: struct { callee: ProcId, positions: u64, tail: Tail },
     /// The value stored as field `field` of the record `record`.
     captured: struct { record: LocalId, field: u32 },
     /// Anything that can let the value outlive the call: a return, a store
     /// into an aggregate other than as one field of a record, an argument
-    /// to an erased call, a repack, a low-level operation, or a conditional
-    /// release.
+    /// to an erased call, a repack, or a low-level operation.
     escape,
 };
 
 /// Classify `stmt_id`'s use of `local`, which it reads.
-pub fn classifyUse(store: *const LirStore, stmt_id: CFStmtId, local: LocalId) Use {
+pub fn classifyUse(view: *const View, stmt_id: CFStmtId, local: LocalId) Use {
+    const store = view.store;
     const stmt = store.getCFStmt(stmt_id);
     return switch (stmt) {
-        .incref => .rc,
-        .decref => .rc,
-        .free => .rc,
+        .incref, .decref, .decref_if_initialized, .free => .rc,
         .assign_ref => |s| switch (s.op.kind) {
             .local, .nominal => .{ .alias = s.target },
             .discriminant, .field, .tag_payload, .tag_payload_struct, .list_reinterpret => .escape,
@@ -416,7 +504,7 @@ pub fn classifyUse(store: *const LirStore, stmt_id: CFStmtId, local: LocalId) Us
             break :blk .{ .direct_arg = .{
                 .callee = s.proc,
                 .positions = positions,
-                .replaces_frame = store.stmtRowOrDefault(s.extra).frame_call != .ordinary,
+                .tail = view.tail(s),
             } };
         },
         .assign_call_erased => |s| blk: {
@@ -425,14 +513,17 @@ pub fn classifyUse(store: *const LirStore, stmt_id: CFStmtId, local: LocalId) Us
             for (0..args.len) |position| {
                 if (GuardedList.at(args, position) == local) break :blk .escape;
             }
-            break :blk .{ .call = .{ .deferred = call.deferred, .transfers = call.reuse_closure } };
+            break :blk .{ .call = .{ .deferred = view.deferred(s.target, s.next, call.result_reuse, call.deferred), .transfers = call.reuse_closure } };
         },
         .assign_struct => |s| capturedUse(store, s.target, s.fields, local),
         .dyn => |s| switch (store.stmtRow(s.data)) {
             .call_erased => |call| if (call.args != null and call.args.? == local)
                 .escape
             else
-                .{ .call = .{ .deferred = call.deferred, .transfers = call.reuse_closure } },
+                .{ .call = .{
+                    .deferred = view.deferred(s.target orelse frameInvariant("an erased call with no target"), s.next, false, call.deferred),
+                    .transfers = call.reuse_closure,
+                } },
             .record => |r| if (r.desc == local)
                 .escape
             else
@@ -473,7 +564,6 @@ pub fn classifyUse(store: *const LirStore, stmt_id: CFStmtId, local: LocalId) Us
         .expect_err,
         .runtime_error,
         .comptime_exhaustiveness_failed,
-        .decref_if_initialized,
         .switch_stmt,
         .switch_initialized_payload,
         .str_match,
@@ -519,6 +609,7 @@ const ParamSolver = struct {
     allocator: Allocator,
     store: *const LirStore,
     layouts: *const layout_mod.Store,
+    bodies: *const Bodies,
     masks: []u64,
     /// Per erased-callable procedure, the capture fields its body keeps
     /// (bit `i` for field `i`).
@@ -533,6 +624,10 @@ const ParamSolver = struct {
     /// Exact structural work for regression tests, independent of wall time:
     /// every use statement `escapes` examines.
     use_visits: usize = 0,
+
+    fn viewOf(self: *const ParamSolver, proc: ProcId) View {
+        return .{ .store = self.store, .bodies = self.bodies, .proc = proc };
+    }
 
     fn fieldMask(self: *const ParamSolver, proc: ProcId) u64 {
         // A procedure another object defines publishes no capture fields.
@@ -568,15 +663,16 @@ const ParamSolver = struct {
     /// of a procedure the erased-call runtime invokes, which makes a pending
     /// call its body leaves before that invocation returns, while the
     /// field's value is still the one the invoking frame keeps alive.
-    fn escapes(self: *ParamSolver, uses: *const ProcUses, param: LocalId, deferred_ok: bool) Allocator.Error!bool {
+    fn escapes(self: *ParamSolver, proc: ProcId, uses: *const ProcUses, param: LocalId, deferred_ok: bool) Allocator.Error!bool {
         self.members.clearRetainingCapacity();
         self.work.clearRetainingCapacity();
+        const view = self.viewOf(proc);
         try self.members.put(self.allocator, param, {});
         try self.work.append(self.allocator, param);
         while (self.work.pop()) |member| {
             for (uses.of(member)) |stmt_id| {
                 self.use_visits += 1;
-                switch (classifyUse(self.store, stmt_id, member)) {
+                switch (classifyUse(&view, stmt_id, member)) {
                     .rc => {},
                     .alias => |target| {
                         // Whatever else the target holds, the value only
@@ -619,10 +715,10 @@ const ParamSolver = struct {
         try self.group.append(self.allocator, .{ .local = local, .callable = callable });
     }
 
-    /// How the callable `pack` builds is placed in `spec`'s frame, or null
+    /// How the callable `pack` builds is placed in `proc`'s frame, or null
     /// when some use could let it outlive the frame, or outlive the next
     /// time `pack` runs, which builds in the same storage.
-    fn frameSite(self: *ParamSolver, arena: Allocator, spec: *const LIR.LirProcSpec, uses: *const ProcUses, pack: CFStmtId) Allocator.Error!?FrameSite {
+    fn frameSite(self: *ParamSolver, arena: Allocator, proc: ProcId, uses: *const ProcUses, pack: CFStmtId) Allocator.Error!?Site {
         const store = self.store;
         const packing = Packing.of(store, pack) orelse frameInvariant("a frame candidate that is not a packing");
         // A dynamic record's frame storage is sized by its descriptor when
@@ -633,6 +729,7 @@ const ParamSolver = struct {
             const dyn = store.localDyn(capture) orelse frameInvariant("a closure whose capture record is not dynamic");
             if (dyn.storage != .frame) return null;
         }
+        const view = self.viewOf(proc);
         self.members.clearRetainingCapacity();
         self.group.clearRetainingCapacity();
         try self.follow(packing.target, true);
@@ -641,20 +738,33 @@ const ParamSolver = struct {
         // the packing again redefines a local before any read of it: nothing
         // reads the previous callable. A variable carries no such guarantee.
         var single_defs = true;
+        // Whether that holds of the locals that hold this callable itself.
+        var callable_single_defs = true;
+        var outlives_units = true;
         var next: usize = 0;
         while (next < self.group.items.len) : (next += 1) {
             const member = self.group.items[next];
-            if (uses.defCount(member.local) != 1) single_defs = false;
+            if (uses.defCount(member.local) != 1) {
+                single_defs = false;
+                if (member.callable) callable_single_defs = false;
+            }
             for (uses.of(member.local)) |stmt_id| {
-                switch (classifyUse(store, stmt_id, member.local)) {
+                switch (classifyUse(&view, stmt_id, member.local)) {
                     .rc => {},
                     .alias => |target| {
-                        if (store.getCFStmtImmediate(stmt_id).* != .assign_ref) single_defs = false;
+                        if (store.getCFStmtImmediate(stmt_id).* != .assign_ref) {
+                            single_defs = false;
+                            if (member.callable) callable_single_defs = false;
+                        }
                         try self.follow(target, member.callable);
                     },
                     .call => |call| if (call.deferred) return null,
                     .direct_arg => |arg| {
-                        if (arg.replaces_frame) return null;
+                        switch (arg.tail) {
+                            .none => {},
+                            .ends_units => outlives_units = false,
+                            .replaces_frame => return null,
+                        }
                         if ((calleeMask(store, self.masks, arg.callee) & arg.positions) != arg.positions) return null;
                     },
                     .captured => |cap| {
@@ -670,25 +780,33 @@ const ParamSolver = struct {
                 }
             }
         }
-        if (!single_defs and try self.reachesItself(spec, pack)) return null;
+        if (!single_defs and try self.reachesItself(proc, pack)) return null;
 
-        const counted = packing.dynamic or if (packing.capture) |capture|
-            self.layouts.layoutContainsRefcounted(self.layouts.getLayout(store.localLayout(capture)))
+        const counted = if (packing.capture) |capture|
+            packing.dynamic or self.layouts.layoutContainsRefcounted(self.layouts.getLayout(store.localLayout(capture)))
         else
             false;
-        // An uncounted callable's retains, releases and transfers do
-        // nothing, so they are dropped, unless a variable that may hold
-        // another callable takes part in them.
-        var group = std.ArrayList(LocalId).empty;
-        if (!counted and single_defs) {
-            for (self.group.items) |member| if (member.callable) try group.append(arena, member.local);
+        const lambda = packingProc(store, pack);
+        var callables = std.ArrayList(LocalId).empty;
+        if (callable_single_defs and outlives_units and !packing.dynamic and
+            store.getProcSpecImmediate(lambda).body != .none)
+        {
+            for (self.group.items) |member| if (member.callable) try callables.append(arena, member.local);
         }
-        return .{ .pack = pack, .counted = counted, .uncounted_locals = group.items };
+        return .{
+            .proc = proc,
+            .pack = pack,
+            .target = packing.target,
+            .capture = packing.capture,
+            .sole_capture = if (packing.capture) |capture| uses.solelyCaptured(store, capture) else false,
+            .lambda = lambda,
+            .counted = counted,
+            .callables = callables.items,
+        };
     }
 
     /// Whether control can reach `pack` again after it runs.
-    fn reachesItself(self: *ParamSolver, spec: *const LIR.LirProcSpec, pack: CFStmtId) Allocator.Error!bool {
-        const joins = self.store.getJoinPointSpan(spec.join_points);
+    fn reachesItself(self: *ParamSolver, proc: ProcId, pack: CFStmtId) Allocator.Error!bool {
         self.visited.clearRetainingCapacity();
         self.walk.clearRetainingCapacity();
         try self.walk.append(self.allocator, pack);
@@ -696,12 +814,7 @@ const ParamSolver = struct {
             const stmt = self.store.getCFStmt(stmt_id);
             const first = self.walk.items.len;
             if (stmt == .jump) {
-                for (0..joins.len) |index| {
-                    const join = GuardedList.at(joins, index);
-                    if (join.id != stmt.jump.target) continue;
-                    try self.walk.append(self.allocator, join.body);
-                    break;
-                } else frameInvariant("a jump to a join its procedure does not define");
+                try self.walk.append(self.allocator, self.joinBody(proc, stmt.jump.target));
             } else {
                 var collector: SuccessorCollector = .{ .allocator = self.allocator, .out = &self.walk };
                 try BodyClone.forEachFlowSuccessor(self.store, stmt, &collector, SuccessorCollector.visit);
@@ -716,6 +829,22 @@ const ParamSolver = struct {
             self.walk.shrinkRetainingCapacity(kept);
         }
         return false;
+    }
+
+    fn joinBody(self: *const ParamSolver, proc: ProcId, target: LIR.JoinPointId) CFStmtId {
+        switch (self.bodies.*) {
+            .neutral => |*neutral| for (neutral.joinsOf(proc)) |join| {
+                if (join.id == target) return join.body;
+            },
+            .emitted => {
+                const joins = self.store.getJoinPointSpan(self.store.getProcSpecImmediate(proc).join_points);
+                for (0..joins.len) |index| {
+                    const join = GuardedList.at(joins, index);
+                    if (join.id == target) return join.body;
+                }
+            },
+        }
+        frameInvariant("a jump to a join its procedure does not define");
     }
 };
 
@@ -873,25 +1002,70 @@ fn candidatePositions(store: *const LirStore, layouts: *const layout_mod.Store, 
     return mask;
 }
 
-/// What `run` did: how many packings it placed in a frame, and the
-/// structural work of its fixpoint, for regression tests.
-pub const Outcome = struct {
-    frame_packings: usize = 0,
-    use_visits: usize = 0,
+/// A packing whose callable never outlives its procedure's frame.
+pub const Site = struct {
+    proc: ProcId,
+    pack: CFStmtId,
+    target: LocalId,
+    capture: ?LocalId,
+    /// Whether the capture is a struct one statement builds and only this
+    /// packing reads.
+    sole_capture: bool,
+    /// The procedure the packing builds a callable of.
+    lambda: ProcId,
+    /// Whether the capture record may hold reference-counted data.
+    counted: bool,
+    /// The locals that hold the callable, `target` first, when the callable
+    /// can borrow its captures: each is bound once, to this callable alone,
+    /// and no call ends the frame's units while it reads one. Empty when the
+    /// callable has to own them.
+    callables: []const LocalId,
 };
 
-/// Solve `nonescaping_fn_params` for every procedure of `store` with a body,
-/// and turn every packing whose callable never outlives its procedure's frame
-/// into a frame packing. Each body that matters to either is read once.
-pub fn run(
+/// What `solve` found.
+pub const Result = struct {
     allocator: Allocator,
-    store: *LirStore,
+    arena: std.heap.ArenaAllocator.State = .init,
+    /// Every procedure's `nonescaping_fn_params`; zero for one with no body.
+    masks: []u64 = &.{},
+    /// The frame sites, each packing statement once.
+    sites: []const Site = &.{},
+    /// Exact structural work of the fixpoint, for regression tests.
+    use_visits: usize = 0,
+
+    pub fn deinit(self: *Result) void {
+        self.allocator.free(self.masks);
+        self.arena.promote(self.allocator).deinit();
+        self.* = undefined;
+    }
+};
+
+/// The bodies a solve reads of `spec`: its own, when it runs as Roc code.
+fn solvedBody(bodies: *const Bodies, spec: *const LIR.LirProcSpec) bool {
+    return switch (bodies.*) {
+        // ARC's lift records no static initializer, and nothing calls one.
+        .neutral => spec.arcBody() != null,
+        .emitted => spec.body != .none,
+    };
+}
+
+/// Solve `nonescaping_fn_params` for every procedure of `store` with a body,
+/// and find every packing whose callable never outlives its procedure's
+/// frame. `published` names the procedures that share one mask. Each body
+/// that matters to either is read once.
+pub fn solve(
+    allocator: Allocator,
+    store: *const LirStore,
     layouts: *const layout_mod.Store,
+    bodies: *const Bodies,
     published: []const PublishedPair,
-) Allocator.Error!Outcome {
+) Allocator.Error!Result {
     const proc_count = store.procSpecCount();
+    var result: Result = .{ .allocator = allocator };
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena_state.deinit();
     const masks = try allocator.alloc(u64, proc_count);
-    defer allocator.free(masks);
+    errdefer allocator.free(masks);
     @memset(masks, 0);
     const field_masks = try allocator.alloc(u64, proc_count);
     defer allocator.free(field_masks);
@@ -901,8 +1075,8 @@ pub fn run(
     defer candidates.deinit(allocator);
     var proc_uses = std.ArrayList(ProcUses).empty;
     defer proc_uses.deinit(allocator);
-    var arena_state = std.heap.ArenaAllocator.init(allocator);
-    defer arena_state.deinit();
+    var uses_arena = std.heap.ArenaAllocator.init(allocator);
+    defer uses_arena.deinit();
     var scratch: Scratch = .{};
     defer scratch.deinit(allocator);
 
@@ -917,18 +1091,17 @@ pub fn run(
     defer pending.deinit(allocator);
     for (0..proc_count) |index| {
         const spec = store.getProcSpecImmediate(@fromBackingInt(@intCast(index)));
-        if (spec.body == .none) continue;
+        if (!solvedBody(bodies, spec)) continue;
         const packs = spec.shapes.erased_pack and spec.arcBody() != null;
         if (!packs and candidatePositions(store, layouts, spec) == 0) continue;
         queued[index] = true;
         try pending.append(allocator, @intCast(index));
     }
     while (pending.pop()) |index| {
-        const spec = store.getProcSpecImmediate(@fromBackingInt(index));
-        const body = spec.body.get() orelse frameInvariant("a queued candidate with no body");
-        masks[index] = candidatePositions(store, layouts, spec);
+        const proc: ProcId = @fromBackingInt(index);
+        masks[index] = candidatePositions(store, layouts, store.getProcSpecImmediate(proc));
         try candidates.append(allocator, index);
-        const uses = try collectUses(allocator, arena_state.allocator(), &scratch, store, layouts, spec, body);
+        const uses = try collectUses(allocator, uses_arena.allocator(), &scratch, store, layouts, bodies, proc);
         try proc_uses.append(allocator, uses);
         // Every field a body never reads into a function value it keeps.
         if (uses.fields != null) field_masks[index] = ~@as(u64, 0);
@@ -937,7 +1110,7 @@ pub fn run(
                 const packing = Packing.of(store, stmt_id) orelse continue;
                 if (packing.capture != record) continue;
                 const lambda = @backingInt(packingProc(store, stmt_id));
-                if (queued[lambda] or store.getProcSpecImmediate(@fromBackingInt(lambda)).body == .none) continue;
+                if (queued[lambda] or !solvedBody(bodies, store.getProcSpecImmediate(@fromBackingInt(lambda)))) continue;
                 queued[lambda] = true;
                 try pending.append(allocator, lambda);
             }
@@ -948,6 +1121,7 @@ pub fn run(
         .allocator = allocator,
         .store = store,
         .layouts = layouts,
+        .bodies = bodies,
         .masks = masks,
         .field_masks = field_masks,
     };
@@ -965,18 +1139,19 @@ pub fn run(
     try deps.queueAll(allocator);
     while (deps.next()) |slot| {
         const index = candidates.items[slot];
+        const proc: ProcId = @fromBackingInt(index);
         const uses = &proc_uses.items[slot];
-        const args = store.getLocalSpan(store.getProcSpecImmediate(@fromBackingInt(index)).args);
+        const args = store.getLocalSpan(store.getProcSpecImmediate(proc).args);
         const old_mask = masks[index];
         var remaining = old_mask;
         while (remaining != 0) {
             const position: u6 = @intCast(@ctz(remaining));
             remaining &= remaining - 1;
-            if (try solver.escapes(uses, GuardedList.at(args, position), false)) {
+            if (try solver.escapes(proc, uses, GuardedList.at(args, position), false)) {
                 masks[index] &= ~(@as(u64, 1) << position);
             }
         }
-        const deferred_ok = switch (store.getProcSpecImmediate(@fromBackingInt(index)).abi) {
+        const deferred_ok = switch (store.getProcSpecImmediate(proc).abi) {
             .erased_callable, .erased_record => true,
             .roc => false,
         };
@@ -985,32 +1160,43 @@ pub fn run(
             if (field.index >= mask_positions) continue;
             const bit = @as(u64, 1) << @intCast(field.index);
             if (field_masks[index] & bit == 0) continue;
-            if (try solver.escapes(uses, field.local, deferred_ok)) field_masks[index] &= ~bit;
+            if (try solver.escapes(proc, uses, field.local, deferred_ok)) field_masks[index] &= ~bit;
         };
         if (field_masks[index] != old_field_mask) try deps.queueReaders(allocator, index);
         if (masks[index] != old_mask) try deps.changed(allocator, masks, index);
     }
-    for (0..proc_count) |index| {
-        const spec = store.getProcSpecPtr(@fromBackingInt(@intCast(index)));
-        if (spec.body != .none) spec.nonescaping_fn_params = masks[index];
-    }
 
-    var outcome: Outcome = .{ .use_visits = solver.use_visits };
-    var sites = std.ArrayList(FrameSite).empty;
-    defer sites.deinit(allocator);
+    var sites = std.ArrayList(Site).empty;
+    var site_of_pack: collections.DenseMapUnmanaged(CFStmtId, ?u32) = .empty;
+    defer site_of_pack.deinit(allocator);
     for (candidates.items, proc_uses.items) |index, *uses| {
-        const proc_id: ProcId = @fromBackingInt(index);
-        if (uses.packs.len == 0 or store.getProcSpecImmediate(proc_id).arcBody() == null) continue;
-        sites.clearRetainingCapacity();
+        const proc: ProcId = @fromBackingInt(index);
+        if (store.getProcSpecImmediate(proc).arcBody() == null) continue;
         for (uses.packs) |pack| {
-            if (try solver.frameSite(arena_state.allocator(), store.getProcSpecImmediate(proc_id), uses, pack)) |site| try sites.append(allocator, site);
+            const site = try solver.frameSite(arena_state.allocator(), proc, uses, pack);
+            const slot = try site_of_pack.getOrPut(allocator, pack);
+            if (!slot.found_existing) {
+                slot.value_ptr.* = if (site != null) @intCast(sites.items.len) else null;
+                if (site) |found| try sites.append(arena_state.allocator(), found);
+                continue;
+            }
+            // Procedures sharing a statement share the locals it names, and
+            // one placement serves them all: a frame only where every one of
+            // them keeps the callable, which owns its captures there.
+            const first = slot.value_ptr.* orelse continue;
+            sites.items[first].callables = &.{};
+            if (site == null) {
+                _ = sites.swapRemove(first);
+                if (first < sites.items.len) site_of_pack.getPtr(sites.items[first].pack).?.* = first;
+                slot.value_ptr.* = null;
+            }
         }
-        if (sites.items.len == 0) continue;
-        try rewriteSites(allocator, store, proc_id, uses, sites.items);
-        outcome.frame_packings += sites.items.len;
     }
-    if (std.debug.runtime_safety) try verifyFrames(&solver);
-    return outcome;
+    result.masks = masks;
+    result.sites = sites.items;
+    result.use_visits = solver.use_visits;
+    result.arena = arena_state.state;
+    return result;
 }
 
 const SuccessorCollector = struct {
@@ -1020,15 +1206,6 @@ const SuccessorCollector = struct {
     fn visit(self: *SuccessorCollector, successor: CFStmtId) Allocator.Error!void {
         try self.out.append(self.allocator, successor);
     }
-};
-
-/// A packing whose callable never outlives its frame, and how it is placed.
-const FrameSite = struct {
-    pack: CFStmtId,
-    /// Whether the callable's references are counted (`PackPlacement`).
-    counted: bool,
-    /// For an uncounted callable, the locals that hold it and nothing else.
-    uncounted_locals: []const LocalId,
 };
 
 /// What a packing statement builds: an `assign_packed_erased_fn`, or a
@@ -1059,182 +1236,34 @@ const Packing = struct {
     }
 };
 
-fn rcHelperRef(store: *LirStore, op: layout_mod.RcOp, layout_idx: layout_mod.Idx) Allocator.Error!LIR.RcHelperRef {
-    return store.addRcHelperRef(.{ .concrete = .{ .op = op, .layout_idx = layout_idx } });
-}
+/// Debug check of the placements and masks ARC emitted into `store`, against
+/// a solve of the emitted bodies themselves: every mask names only
+/// parameters that do not escape, every frame packing's callable never
+/// outlives its frame, a callable whose captures it does not count is never
+/// retained, released or transferred through a local that holds it alone,
+/// and a dynamic closure's storage is sized by its capture record.
+pub fn verify(
+    allocator: Allocator,
+    store: *const LirStore,
+    layouts: *const layout_mod.Store,
+    published: []const PublishedPair,
+) Allocator.Error!void {
+    const bodies: Bodies = .emitted;
+    var solved = try solve(allocator, store, layouts, &bodies, published);
+    defer solved.deinit();
+    var site_of_pack: collections.DenseMapUnmanaged(CFStmtId, u32) = .empty;
+    defer site_of_pack.deinit(allocator);
+    for (solved.sites, 0..) |site, index| try site_of_pack.put(allocator, site.pack, @intCast(index));
 
-fn releaseOrigin(store: *const LirStore, cause: CFStmtId, subject: LocalId) LIR.StmtOrigin {
-    const source = store.stmtOrigin(cause);
-    return .{
-        .loc = source.loc,
-        .region = source.region,
-        .inline_scope = source.inline_scope,
-        .kind = .{ .arc_decref = .{ .subject_local = subject, .reason = .dead_after_stmt } },
-    };
-}
-
-/// Rewrite `sites` of one procedure: each packing becomes a frame packing
-/// that takes no reuse allocation (releasing it instead), and the retains,
-/// releases and transfers of an uncounted callable are dropped.
-fn rewriteSites(allocator: Allocator, store: *LirStore, proc_id: ProcId, uses: *const ProcUses, sites: []const FrameSite) Allocator.Error!void {
-    var dropped = collections.DenseMapUnmanaged(CFStmtId, CFStmtId).empty;
-    defer dropped.deinit(allocator);
-    for (sites) |site| for (site.uncounted_locals) |local| for (uses.of(local)) |stmt_id| {
-        const stmt = store.getCFStmt(stmt_id);
-        switch (stmt) {
-            inline .incref, .decref, .free => |rc| try dropped.put(allocator, stmt_id, rc.next),
-            .assign_call_erased => |call_stmt| {
-                var call = store.stmtRow(call_stmt.data);
-                if (call.closure != local or (!call.reuse_closure and !call.result_reuse)) continue;
-                call.reuse_closure = false;
-                call.result_reuse = false;
-                const call_data = try store.addStmtRow(LIR.ErasedCallData, call);
-                store.getCFStmtPtr(stmt_id).assign_call_erased.data = call_data;
-            },
-            .dyn => |dyn_stmt| {
-                var op = store.stmtRow(dyn_stmt.data);
-                if (op != .call_erased or op.call_erased.closure != local) continue;
-                if (!op.call_erased.reuse_closure and !op.call_erased.result_reuse) continue;
-                op.call_erased.reuse_closure = false;
-                op.call_erased.result_reuse = false;
-                const op_data = try store.addStmtRow(LIR.DynOp, op);
-                store.getCFStmtPtr(stmt_id).dyn.data = op_data;
-            },
-            .init_uninitialized,
-            .assign_ref,
-            .assign_literal,
-            .assign_call,
-            .assign_packed_erased_fn,
-            .assign_low_level,
-            .assign_list,
-            .assign_struct,
-            .assign_tag,
-            .store_struct,
-            .store_tag,
-            .set_local,
-            .debug,
-            .expect,
-            .expect_err,
-            .runtime_error,
-            .comptime_exhaustiveness_failed,
-            .decref_if_initialized,
-            .switch_stmt,
-            .switch_initialized_payload,
-            .str_match,
-            .str_match_set,
-            .join,
-            .jump,
-            .ret,
-            .crash,
-            => {},
-        }
-    };
-
-    var frame_locals = std.ArrayList(LocalId).empty;
-    defer frame_locals.deinit(allocator);
-    for (sites) |site| {
-        // The packing consumed one unit of its reuse allocation, which it no
-        // longer repacks: release it.
-        const packing = Packing.of(store, site.pack) orelse frameInvariant("a frame site that is not a packing");
-        if (packing.dynamic) {
-            const dyn_stmt = store.getCFStmtImmediate(site.pack).dyn;
-            var op = store.stmtRow(dyn_stmt.data);
-            const capture_dyn = store.localDyn(op.closure.capture) orelse frameInvariant("a closure whose capture record is not dynamic");
-            const storage = try store.addLocal(.{
-                .layout_idx = store.localLayout(op.closure.capture),
-                .dyn = .{ .desc = capture_dyn.desc, .storage = .frame_callable },
-            });
-            try frame_locals.append(allocator, storage);
-            op.closure.frame = storage;
-            op.closure.reuse = null;
-            op.closure.reuse_unique = false;
-            const next = try releaseReuse(store, site.pack, packing.reuse, dyn_stmt.next);
-            store.getCFStmtPtr(site.pack).dyn = .{
-                .target = dyn_stmt.target,
-                .data = try store.addStmtRow(LIR.DynOp, op),
-                .next = next,
-            };
-        } else {
-            const pack = store.getCFStmtImmediate(site.pack).assign_packed_erased_fn;
-            var data = store.stmtRow(pack.data);
-            data.placement = if (site.counted) .counted_frame else .frame;
-            data.reuse = .none;
-            data.reuse_unique = false;
-            const next = try releaseReuse(store, site.pack, packing.reuse, pack.next);
-            store.getCFStmtPtr(site.pack).assign_packed_erased_fn = .{
-                .target = pack.target,
-                .data = try store.addStmtRow(LIR.PackedErasedFnData, data),
-                .next = next,
-            };
-        }
-    }
-    if (frame_locals.items.len != 0) {
-        // Fresh locals have the largest ids, so appending them keeps the
-        // inventory sorted.
-        const spec = store.getProcSpecImmediate(proc_id);
-        const existing = store.getLocalSpan(spec.frame_locals);
-        var all = try std.ArrayList(LocalId).initCapacity(allocator, existing.len + frame_locals.items.len);
-        defer all.deinit(allocator);
-        for (0..existing.len) |index| all.appendAssumeCapacity(GuardedList.at(existing, index));
-        all.appendSliceAssumeCapacity(frame_locals.items);
-        const all_span = try store.addLocalSpan(all.items);
-        store.getProcSpecPtr(proc_id).frame_locals = all_span;
-    }
-
-    if (dropped.count() == 0) return;
-    // Point every dropped statement at the first kept statement after it,
-    // so a run of dropped statements is followed once.
-    {
-        var chain = std.ArrayList(*CFStmtId).empty;
-        defer chain.deinit(allocator);
-        var it = dropped.iterator();
-        while (it.next()) |entry| {
-            chain.clearRetainingCapacity();
-            var cursor = entry.value_ptr;
-            while (dropped.getPtr(cursor.*)) |next| {
-                try chain.append(allocator, cursor);
-                cursor = next;
-            }
-            for (chain.items) |link| link.* = cursor.*;
-        }
-    }
-    const Resolve = struct {
-        dropped: *const collections.DenseMapUnmanaged(CFStmtId, CFStmtId),
-        fn call(self: @This(), id: CFStmtId) CFStmtId {
-            return self.dropped.get(id) orelse id;
-        }
-    };
-    const resolve: Resolve = .{ .dropped = &dropped };
-    const body = store.getProcSpecImmediate(proc_id).body.get() orelse frameInvariant("rewriting the frame sites of a procedure with no body");
-    var walk = try BodyClone.ReachableStmts.initWithAllocator(store, body, allocator);
-    defer walk.deinit();
-    var reachable = std.ArrayList(CFStmtId).empty;
-    defer reachable.deinit(allocator);
-    while (try walk.next()) |stmt_id| try reachable.append(allocator, stmt_id);
-    for (reachable.items) |stmt_id| BodyClone.redirectSuccessors(store, stmt_id, resolve, Resolve.call);
-    const spec = store.getProcSpecPtr(proc_id);
-    spec.body = .some(resolve.call(body));
-    const joins = store.getJoinPointSpanMut(spec.join_points);
-    for (0..joins.len) |index| {
-        const join = GuardedList.atPtr(joins, index);
-        join.body = resolve.call(join.body);
-    }
-}
-
-/// Debug check of every frame packing in the solver's store: its callable
-/// still passes the test that placed it, an uncounted callable is never
-/// retained, released or transferred by a local that holds nothing else, and
-/// a dynamic closure's storage is sized by its capture record.
-fn verifyFrames(solver: *ParamSolver) Allocator.Error!void {
-    const allocator = solver.allocator;
-    const store = solver.store;
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     var scratch: Scratch = .{};
     defer scratch.deinit(allocator);
     for (0..store.procSpecCount()) |index| {
-        const spec = store.getProcSpecImmediate(@fromBackingInt(@intCast(index)));
+        const proc: ProcId = @fromBackingInt(@intCast(index));
+        const spec = store.getProcSpecImmediate(proc);
         const body = spec.arcBody() orelse continue;
+        if (spec.nonescaping_fn_params & ~solved.masks[index] != 0) frameInvariant("a parameter recorded as kept within its call escapes");
         if (!spec.shapes.erased_pack) {
             try scratch.walk(allocator, store, body);
             for (scratch.stmts.items) |stmt_id| {
@@ -1243,7 +1272,8 @@ fn verifyFrames(solver: *ParamSolver) Allocator.Error!void {
             continue;
         }
         _ = arena_state.reset(.retain_capacity);
-        const uses = try collectUses(allocator, arena_state.allocator(), &scratch, store, solver.layouts, spec, body);
+        const uses = try collectUses(allocator, arena_state.allocator(), &scratch, store, layouts, &bodies, proc);
+        const view: View = .{ .store = store, .bodies = &bodies, .proc = proc };
         for (uses.packs) |pack| {
             const packing = Packing.of(store, pack) orelse frameInvariant("a collected packing that is not a packing");
             if (packing.placement == .heap) continue;
@@ -1255,37 +1285,35 @@ fn verifyFrames(solver: *ParamSolver) Allocator.Error!void {
                 const capture = store.localDyn(op.capture) orelse frameInvariant("a frame closure's capture record is not dynamic");
                 if (capture.storage != .frame or capture.desc != storage.desc) frameInvariant("a frame closure's storage is not sized by its capture record");
             }
-            const site = (try solver.frameSite(arena_state.allocator(), spec, &uses, pack)) orelse frameInvariant("a frame callable can outlive its frame");
-            if (site.counted != (packing.placement == .counted_frame)) frameInvariant("a frame callable is counted exactly when its captures may be");
-            for (site.uncounted_locals) |local| for (uses.of(local)) |stmt_id| switch (classifyUse(store, stmt_id, local)) {
-                .rc => frameInvariant("an uncounted frame callable is retained or released"),
-                .call => |call| if (call.transfers) frameInvariant("a call transfers an uncounted frame callable"),
+            const site = &solved.sites[site_of_pack.get(pack) orelse frameInvariant("a frame callable can outlive its frame")];
+            if (packing.placement == .counted_frame) {
+                if (!site.counted) frameInvariant("a frame callable whose captures hold no reference-counted data counts references");
+                continue;
+            }
+            if (!site.counted) continue;
+            // The callable borrows its captures, so nothing may count it.
+            if (site.callables.len == 0) frameInvariant("a frame callable borrows its captures where a local may hold another callable");
+            for (site.callables) |local| for (uses.of(local)) |stmt_id| switch (classifyUse(&view, stmt_id, local)) {
+                .rc => frameInvariant("a frame callable that borrows its captures is retained or released"),
+                .call => |call| if (call.transfers) frameInvariant("a call transfers a frame callable that borrows its captures"),
                 .alias, .direct_arg, .captured, .escape => {},
             };
         }
     }
 }
 
-/// Release `reuse`, the allocation a packing consumed and no longer
-/// repacks, after `pack`; returns the packing's new successor.
-fn releaseReuse(store: *LirStore, pack: CFStmtId, reuse: ?LocalId, next: CFStmtId) Allocator.Error!CFStmtId {
-    const local = reuse orelse return next;
-    return store.addCFStmt(.{ .decref = .{
-        .value = local,
-        .rc = try rcHelperRef(store, .decref, store.localLayout(local)),
-        .next = next,
-    } }, releaseOrigin(store, pack, local));
-}
-
 // Tests
 
 const testing = std.testing;
+const FrameCallables = @This();
 
 const Fixture = struct {
     store: LirStore,
     layouts: layout_mod.Store,
     erased: layout_mod.Idx,
     next_identity: u8 = 1,
+    /// `Result.use_visits` of the last `solve`.
+    visits: usize = 0,
 
     fn init() Allocator.Error!Fixture {
         var layouts = try layout_mod.Store.init(testing.allocator, .u64);
@@ -1373,7 +1401,14 @@ const Fixture = struct {
     }
 
     fn solve(self: *Fixture, published: []const PublishedPair) Allocator.Error!void {
-        _ = try run(testing.allocator, &self.store, &self.layouts, published);
+        const bodies: Bodies = .emitted;
+        var solved = try FrameCallables.solve(testing.allocator, &self.store, &self.layouts, &bodies, published);
+        defer solved.deinit();
+        self.visits = solved.use_visits;
+        for (solved.masks, 0..) |solved_mask, index| {
+            const spec = self.store.getProcSpecPtr(@fromBackingInt(@intCast(index)));
+            if (spec.body != .none) spec.nonescaping_fn_params = solved_mask;
+        }
     }
 
     fn mask(self: *const Fixture, id: ProcId) u64 {
@@ -1392,8 +1427,25 @@ test "a parameter the procedure only calls and releases does not escape" {
     try testing.expectEqual(@as(u64, 1), f.mask(proc));
 }
 
+test "a parameter released only where it was initialized does not escape" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const param = try f.fnLocal();
+    const result = try f.local(.u64);
+    const proc = try f.proc(&.{param}, try f.stmt(.{ .decref_if_initialized = .{
+        .cond = result,
+        .value = param,
+        .data = try f.store.addStmtRow(LIR.DecrefIfInitializedData, .{
+            .rc = .{ .concrete = .{ .op = .decref, .layout_idx = f.erased } },
+        }),
+        .next = try f.ret(result),
+    } }));
+    try f.solve(&.{});
+    try testing.expectEqual(@as(u64, 1), f.mask(proc));
+}
+
 test "returning, storing, or passing a parameter to an erased call lets it escape" {
-    const Case = enum { returned, stored, erased_arg, captured, conditional_release };
+    const Case = enum { returned, stored, erased_arg, captured };
     for (std.enums.values(Case)) |case| {
         var f = try Fixture.init();
         defer f.deinit();
@@ -1432,14 +1484,6 @@ test "returning, storing, or passing a parameter to an erased call lets it escap
                     .next = pack,
                 } });
             },
-            .conditional_release => try f.stmt(.{ .decref_if_initialized = .{
-                .cond = result,
-                .value = param,
-                .data = try f.store.addStmtRow(LIR.DecrefIfInitializedData, .{
-                    .rc = .{ .concrete = .{ .op = .decref, .layout_idx = f.erased } },
-                }),
-                .next = try f.ret(result),
-            } }),
         };
         const proc = try f.proc(&.{ param, other }, body);
         try f.solve(&.{});
@@ -1581,7 +1625,7 @@ test "recursion keeps a parameter unless some path lets it escape" {
     }
 }
 
-/// Use statements `run` examines for a chain of `depth` procedures
+/// Use statements `solve` examines for a chain of `depth` procedures
 /// `p_i(f) = p_{i-1}(f)`, where `p_0(f)` returns `f`.
 fn forwardingChainUseVisits(depth: usize) (Allocator.Error || error{TestExpectedEqual})!usize {
     var f = try Fixture.init();
@@ -1596,9 +1640,9 @@ fn forwardingChainUseVisits(depth: usize) (Allocator.Error || error{TestExpected
         const body = try f.call(procs.items[index - 1], &.{param}, result, try f.ret(result));
         try procs.append(testing.allocator, try f.proc(&.{param}, body));
     }
-    const visits = (try run(testing.allocator, &f.store, &f.layouts, &.{})).use_visits;
+    try f.solve(&.{});
     for (procs.items) |proc| try testing.expectEqual(@as(u64, 0), f.mask(proc));
-    return visits;
+    return f.visits;
 }
 
 test "solving a forwarding chain examines a number of uses linear in its depth" {
@@ -1697,8 +1741,23 @@ const PackFixture = struct {
         } });
     }
 
-    fn frames(self: *PackFixture) Allocator.Error!usize {
-        return (try run(testing.allocator, &self.f.store, &self.f.layouts, &.{})).frame_packings;
+    const Placed = struct {
+        placement: LIR.PackPlacement,
+        /// How many locals hold the callable, when it can borrow its
+        /// captures.
+        holders: usize,
+    };
+
+    /// Where the callable `pack_stmt` builds goes when it owns its captures.
+    fn placed(self: *PackFixture, pack_stmt: CFStmtId) Allocator.Error!Placed {
+        const bodies: Bodies = .emitted;
+        var solved = try solve(testing.allocator, &self.f.store, &self.f.layouts, &bodies, &.{});
+        defer solved.deinit();
+        for (solved.sites) |site| {
+            if (site.pack != pack_stmt) continue;
+            return .{ .placement = if (site.counted) .counted_frame else .frame, .holders = site.callables.len };
+        }
+        return .{ .placement = .heap, .holders = 0 };
     }
 
     fn retain(self: *PackFixture, value: LocalId, next: CFStmtId) Allocator.Error!CFStmtId {
@@ -1722,50 +1781,6 @@ const PackFixture = struct {
             .next = next,
         } });
     }
-
-    fn packData(self: *const PackFixture, pack_stmt: CFStmtId) LIR.PackedErasedFnData {
-        return self.f.store.stmtRow(self.f.store.getCFStmtImmediate(pack_stmt).assign_packed_erased_fn.data);
-    }
-
-    /// The statements of `proc`'s body in flow order along `next` edges,
-    /// as tags, ending at its terminal.
-    fn chain(self: *const PackFixture, proc_id: ProcId, out: []std.meta.Tag(LIR.CFStmt)) []std.meta.Tag(LIR.CFStmt) {
-        var current = self.f.store.getProcSpecImmediate(proc_id).body.get().?;
-        var len: usize = 0;
-        while (true) {
-            const stmt = self.f.store.getCFStmt(current);
-            out[len] = std.meta.activeTag(stmt);
-            len += 1;
-            current = switch (stmt) {
-                inline .assign_packed_erased_fn, .assign_call, .assign_call_erased, .incref, .decref, .free, .assign_ref => |s| s.next,
-                .init_uninitialized,
-                .assign_literal,
-                .assign_low_level,
-                .assign_list,
-                .assign_struct,
-                .assign_tag,
-                .store_struct,
-                .store_tag,
-                .set_local,
-                .debug,
-                .expect,
-                .expect_err,
-                .dyn,
-                .runtime_error,
-                .comptime_exhaustiveness_failed,
-                .decref_if_initialized,
-                .switch_stmt,
-                .switch_initialized_payload,
-                .str_match,
-                .str_match_set,
-                .join,
-                .jump,
-                .ret,
-                .crash,
-                => return out[0..len],
-            };
-        }
-    }
 };
 
 test "a callable passed only to a keeping parameter is built in the frame, counted when its captures may hold reference-counted data" {
@@ -1776,18 +1791,11 @@ test "a callable passed only to a keeping parameter is built in the frame, count
         const call = try p.f.call(p.keeps, &.{p.callable}, result, try p.f.ret(result));
         const second = try p.f.call(p.keeps, &.{p.callable}, result, try p.retain(p.callable, call));
         const pack = try p.pack(null, second);
-        const proc = try p.f.proc(&.{}, pack);
-        try testing.expectEqual(@as(usize, 1), try p.frames());
-        const counted = captured == .str;
-        try testing.expectEqual(@as(LIR.PackPlacement, if (counted) .counted_frame else .frame), p.packData(pack).placement);
-        // A counted callable keeps every retain ARC placed; an uncounted one
-        // needs none.
-        var tags: [8]std.meta.Tag(LIR.CFStmt) = undefined;
-        const expected: []const std.meta.Tag(LIR.CFStmt) = if (counted)
-            &.{ .assign_packed_erased_fn, .assign_call, .incref, .assign_call, .ret }
-        else
-            &.{ .assign_packed_erased_fn, .assign_call, .assign_call, .ret };
-        try testing.expectEqualSlices(std.meta.Tag(LIR.CFStmt), expected, p.chain(proc, &tags));
+        _ = try p.f.proc(&.{}, pack);
+        try testing.expectEqual(PackFixture.Placed{
+            .placement = if (captured == .str) .counted_frame else .frame,
+            .holders = 1,
+        }, try p.placed(pack));
     }
 }
 
@@ -1811,27 +1819,7 @@ test "a callable that escapes, or is passed to a frame-replacing call, stays on 
         };
         const pack = try p.pack(null, after);
         _ = try p.f.proc(&.{}, pack);
-        try testing.expectEqual(@as(usize, 0), try p.frames());
-        try testing.expectEqual(LIR.PackPlacement.heap, p.packData(pack).placement);
-    }
-}
-
-test "a frame packing releases the allocation it would have repacked" {
-    for ([_]layout_mod.Idx{ .str, .u64 }) |captured| {
-        var p = try PackFixture.initCapturing(captured);
-        defer p.deinit();
-        const reuse = try p.f.fnLocal();
-        const result = try p.f.local(.u64);
-        const call = try p.transferringCall(p.callable, result, try p.f.ret(result));
-        const pack = try p.pack(reuse, call);
-        const proc = try p.f.proc(&.{reuse}, pack);
-        try testing.expectEqual(@as(usize, 1), try p.frames());
-        try testing.expect(p.packData(pack).reuse == .none);
-        var tags: [8]std.meta.Tag(LIR.CFStmt) = undefined;
-        try testing.expectEqualSlices(std.meta.Tag(LIR.CFStmt), &.{ .assign_packed_erased_fn, .decref, .assign_call_erased, .ret }, p.chain(proc, &tags));
-        // Only a counted callable has a reference the call can take over.
-        const data = p.f.store.stmtRow(p.f.store.getCFStmt(call).assign_call_erased.data);
-        try testing.expectEqual(captured == .str, data.reuse_closure);
+        try testing.expectEqual(LIR.PackPlacement.heap, (try p.placed(pack)).placement);
     }
 }
 
@@ -1845,9 +1833,9 @@ test "a callable a callee takes over is built in the frame" {
     const result = try p.f.local(.u64);
     const pack = try p.pack(null, try p.f.call(once, &.{p.callable}, result, try p.f.ret(result)));
     _ = try p.f.proc(&.{}, pack);
-    try testing.expectEqual(@as(usize, 1), try p.frames());
+    try testing.expectEqual(LIR.PackPlacement.counted_frame, (try p.placed(pack)).placement);
+    try p.f.solve(&.{});
     try testing.expectEqual(@as(u64, 1), p.f.mask(once));
-    try testing.expectEqual(LIR.PackPlacement.counted_frame, p.packData(pack).placement);
 }
 
 test "a callable captured by a callable built in the frame is built there too, unless the outer one escapes" {
@@ -1896,9 +1884,8 @@ test "a callable captured by a callable built in the frame is built there too, u
         const inner_pack = try p.pack(null, build);
         _ = try p.f.proc(&.{}, inner_pack);
         const expected: LIR.PackPlacement = if (outer_escapes) .heap else .counted_frame;
-        try testing.expectEqual(@as(usize, if (outer_escapes) 0 else 2), try p.frames());
-        try testing.expectEqual(expected, p.packData(inner_pack).placement);
-        try testing.expectEqual(expected, p.packData(outer_pack).placement);
+        try testing.expectEqual(expected, (try p.placed(inner_pack)).placement);
+        try testing.expectEqual(expected, (try p.placed(outer_pack)).placement);
     }
 }
 
@@ -1907,8 +1894,7 @@ test "a callable a variable holds is built in the frame unless control reaches i
         for ([_]layout_mod.Idx{ .str, .u64 }) |captured| {
             var p = try PackFixture.initCapturing(captured);
             defer p.deinit();
-            // The variable starts out holding a parameter, so an uncounted
-            // callable cannot drop the variable's releases.
+            // The variable starts out holding a parameter.
             const initial = try p.f.fnLocal();
             const variable = try p.f.fnLocal();
             const cond = try p.f.local(.u8);
@@ -1931,15 +1917,15 @@ test "a callable a variable holds is built in the frame unless control reaches i
             const proc = try p.f.proc(&.{ initial, cond }, start);
             const join_points = try p.f.store.addJoinPointSpan(&.{.{ .id = join_id, .params = .empty(), .body = body }});
             p.f.store.getProcSpecPtr(proc).join_points = join_points;
-            try testing.expectEqual(@as(usize, @intFromBool(!in_loop)), try p.frames());
             const placement: LIR.PackPlacement = if (in_loop) .heap else if (captured == .str) .counted_frame else .frame;
-            try testing.expectEqual(placement, p.packData(pack).placement);
-            try testing.expectEqual(release, p.f.store.getCFStmt(call).assign_call_erased.next);
+            // The variable may hold the parameter instead, which owns its
+            // captures, so this callable has to own its own.
+            try testing.expectEqual(PackFixture.Placed{ .placement = placement, .holders = 0 }, try p.placed(pack));
         }
     }
 }
 
-test "a dynamic closure passed only to a keeping parameter gets frame storage sized by its capture record" {
+test "a dynamic closure passed only to a keeping parameter is built in the frame when its record is a frame local" {
     for ([_]LIR.DynStorage{ .frame, .param }) |capture_storage| {
         var p = try PackFixture.initCapturing(.u64);
         defer p.deinit();
@@ -1949,55 +1935,10 @@ test "a dynamic closure passed only to a keeping parameter gets frame storage si
         const result = try p.f.local(.u64);
         const call = try p.f.call(p.keeps, &.{p.callable}, result, try p.f.ret(result));
         const closure = try p.f.store.addDynStmt(p.callable, .{ .closure = .{ .proc = p.worker, .capture = record } }, call, .test_fixture);
-        const proc = try p.f.proc(&.{ desc, record }, closure);
-        const packer_frame_locals = try p.f.store.addLocalSpan(&.{ desc, record, p.callable, result });
-        p.f.store.getProcSpecPtr(proc).frame_locals = packer_frame_locals;
-        const frame = capture_storage == .frame;
-        try testing.expectEqual(@as(usize, @intFromBool(frame)), try p.frames());
-        const op = p.f.store.stmtRow(p.f.store.getCFStmt(closure).dyn.data).closure;
-        if (!frame) {
-            try testing.expect(op.frame == null);
-            continue;
-        }
-        const storage = op.frame.?;
-        try testing.expectEqual(LIR.DynLocal{ .desc = desc, .storage = .frame_callable }, p.f.store.localDyn(storage).?);
-        const frame_locals = p.f.store.getLocalSpan(p.f.store.getProcSpecImmediate(proc).frame_locals);
-        try testing.expectEqual(storage, GuardedList.at(frame_locals, frame_locals.len - 1));
-    }
-}
-
-test "a dynamic closure built in the frame keeps its retains, releases and transfers, and releases a repacked allocation" {
-    for ([_]bool{ false, true }) |repacks| {
-        var p = try PackFixture.initCapturing(.u64);
-        defer p.deinit();
-        const dynamic = try p.f.layouts.dynamicLayout();
-        const desc = try p.f.local(.opaque_ptr);
-        const record = try p.f.store.addLocal(.{ .layout_idx = dynamic, .dyn = .{ .desc = desc, .storage = .frame } });
-        const reuse = try p.f.fnLocal();
-        const result = try p.f.local(.u64);
-        const call = try p.transferringCall(p.callable, result, try p.f.release(p.callable, try p.f.ret(result)));
-        const closure = try p.f.store.addDynStmt(p.callable, .{ .closure = .{
-            .proc = p.worker,
-            .capture = record,
-            .reuse = if (repacks) reuse else null,
-        } }, call, .test_fixture);
-        const proc = try p.f.proc(&.{ desc, record, reuse }, closure);
-        const packer_frame_locals = try p.f.store.addLocalSpan(&.{ desc, record, p.callable, result });
-        p.f.store.getProcSpecPtr(proc).frame_locals = packer_frame_locals;
-        try testing.expectEqual(@as(usize, 1), try p.frames());
-        const op = p.f.store.stmtRow(p.f.store.getCFStmt(closure).dyn.data).closure;
-        try testing.expect(op.frame != null and op.reuse == null);
-        const next = p.f.store.getCFStmt(closure).dyn.next;
-        if (repacks) {
-            const release = p.f.store.getCFStmt(next).decref;
-            try testing.expectEqual(reuse, release.value);
-            try testing.expectEqual(call, release.next);
-        } else try testing.expectEqual(call, next);
+        _ = try p.f.proc(&.{ desc, record }, closure);
         // Only the descriptor says whether the captures hold
-        // reference-counted data, so everything ARC placed stands.
-        const erased_call = p.f.store.getCFStmt(call).assign_call_erased;
-        try testing.expect(p.f.store.stmtRow(erased_call.data).reuse_closure);
-        const after = p.f.store.getCFStmt(erased_call.next);
-        try testing.expect(after == .decref and after.decref.value == p.callable);
+        // reference-counted data, so the callable counts its references.
+        const expected: PackFixture.Placed = .{ .placement = if (capture_storage == .frame) .counted_frame else .heap, .holders = 0 };
+        try testing.expectEqual(expected, try p.placed(closure));
     }
 }

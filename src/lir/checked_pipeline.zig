@@ -14,7 +14,6 @@ const core = @import("lir_core");
 const Arc = @import("arc.zig");
 const ImmortalLocals = @import("immortal_locals.zig");
 const TailDrive = @import("tail_drive.zig");
-const FrameCallables = @import("frame_callables.zig");
 const ProcPasses = @import("proc_passes.zig");
 const RangeProve = @import("range_prove.zig");
 const ReturnSlot = @import("return_slot.zig");
@@ -955,9 +954,6 @@ pub const PassStep = enum {
     scoped_gvn,
     /// Sinking `PureTotal` chains into single switch arms before ARC.
     sink_pure,
-    /// Solving which function parameters never outlive their call, and
-    /// building the callables passed only to them in their frames.
-    frame_callables,
     tail_drive,
     /// Dropping procedures and data nothing references, after ARC.
     reachable_procs_after_arc,
@@ -2510,6 +2506,9 @@ fn finishLoweredOutput(
         .prove_uniqueness = target.prove_uniqueness,
         .consume_dead_boxes = target.consume_dead_boxes,
         .thread_confined_rc = target.thread_confined_rc,
+        // Only a Boxy-specialized program has callables left to place: every
+        // other one is specialized on its callables.
+        .frame_callables = target.specialization_strategy == .boxy,
         .post_check_executor = if (target.post_check_executor) |*executor| executor else null,
         .metrics_out = arc_metrics,
         .timing = if (arc_detail) |*detail| detail else null,
@@ -2534,20 +2533,6 @@ fn finishLoweredOutput(
     if (arc_detail) |*detail| target.timing.?.addArc(detail);
     arc_timing_scope.end();
     PassDump.program(&lowered.lir_result, "after_arc");
-
-    // Which function parameters never outlive their call, and the callables
-    // built in their caller's frame for them (design.md "Frame Callables").
-    // Both read the deferred and frame-replacing calls ARC emitted, after
-    // the certifier checked ARC's placement, and run before tail drive
-    // stamps where pending calls run.
-    if (target.specialization_strategy == .boxy) {
-        var frame_scope = PassStepScope.begin(target.timing, .frame_callables);
-        defer frame_scope.end();
-        const pairs = try allocator.alloc(FrameCallables.PublishedPair, published_variants.items.len);
-        defer allocator.free(pairs);
-        for (published_variants.items, pairs) |published, *pair| pair.* = .{ .worker = published.worker, .variant = published.variant };
-        _ = try FrameCallables.run(allocator, &lowered.lir_result.store, &lowered.lir_result.layouts, pairs);
-    }
 
     var tail_drive_scope = PassStepScope.begin(target.timing, .tail_drive);
     try TailDrive.run(allocator, &lowered.lir_result.store, &.{entered_from_outside.items}, arc_result.deferred_erased_calls);
