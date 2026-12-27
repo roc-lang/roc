@@ -77238,7 +77238,7 @@ fn collectDerivedRecordFields(
             .err => return .ok,
             .flex => {
                 if (!self.checking_final_codec_dispatch_constraints or
-                    self.varLiteralKind(current) != null) return .unsupported;
+                    try self.varLiteralKind(current) != null) return .unsupported;
                 try self.unifyWith(current, .{ .structure = .empty_record }, env);
             },
             .rigid, .field_presence => return .unsupported,
