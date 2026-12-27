@@ -349,7 +349,8 @@ JsonRef :: {}.{
 			b = (bytes.get($i) ?? 0).to_u32()
 			width = if (b < 0x80) 1 else if (b < 0xE0) 2 else if (b < 0xF0) 3 else 4
 			lead = if (width == 1) b else if (width == 2) b - 0xC0 else if (width == 3) b - 0xE0 else b - 0xF0
-			cp = (1.U64).until(width).fold(lead, |acc, k| acc * 64 + ((bytes.get($i + k) ?? 0x80).to_u32() - 0x80))
+			start = $i
+			cp = (1.U64).until(width).fold(lead, |acc, k| acc * 64 + ((bytes.get(start + k) ?? 0x80).to_u32() - 0x80))
 			$out = $out.append(cp)
 			$i = $i + width
 		}
