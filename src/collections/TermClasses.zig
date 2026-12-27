@@ -207,6 +207,11 @@ pub fn TermClasses(comptime Term: type) type {
             self.cycles_closed = 0;
         }
 
+        /// How many terms have been visited.
+        pub fn termCount(self: *const Self) usize {
+            return self.nodes.items.len;
+        }
+
         /// The term visited `index`th.
         pub fn termAt(self: *const Self, index: usize) Term {
             return self.nodes.items[index].term;
