@@ -1486,6 +1486,9 @@ const InhabitedGraph = struct {
     /// The row walk of `rowNode`, kept with its capacity for the next row;
     /// empty between rows.
     row_path: std.ArrayList(RowItem) = .empty,
+    /// The tags `rowNode` found in the parts of its row inside the one it is
+    /// at, kept with its capacity for the next row.
+    row_tags: std.AutoHashMapUnmanaged(Ident.Idx, void) = .empty,
     stats: if (builtin.is_test) Stats else void = if (builtin.is_test) .{} else {},
 
     const Stats = struct { expanded: usize = 0, rows: usize = 0, edges: usize = 0, propagated: usize = 0 };
@@ -1557,6 +1560,7 @@ const InhabitedGraph = struct {
         self.settled_false_parents.deinit(self.gpa);
         self.argless_nodes.deinit(self.gpa);
         self.row_path.deinit(self.gpa);
+        self.row_tags.deinit(self.gpa);
     }
 
     fn node(self: *InhabitedGraph) Allocator.Error!usize {
@@ -1690,6 +1694,8 @@ const InhabitedGraph = struct {
         // Suffix proofs can eliminate prefix alternatives, including shared
         // completed rows. A row-only SCC without such a proof stays explicit.
         var position = path.items.len;
+        self.row_tags.clearRetainingCapacity();
+        var gathers_row_tags = false;
         while (position > 0) {
             position -= 1;
             const item = path.items[position];
@@ -1706,12 +1712,20 @@ const InhabitedGraph = struct {
                 self.rowEntry(item.key).?.position = null;
                 continue;
             }
-            if (!conjunction and !in_cycle and item.tags != null and try self.repeatsInnerTag(item.key.root)) {
-                self.nodes.items[target].kind = .any;
-                try self.flatUnion(target, item.key.root);
-                self.rowEntry(item.key).?.position = null;
-                continue;
-            }
+            if (!in_cycle) if (item.tags) |tags| {
+                // The path is walked from its inner end, so each part's tags
+                // are read once, after those of the parts inside the path.
+                if (!gathers_row_tags) {
+                    gathers_row_tags = true;
+                    try self.gatherInnerTags(item.key.root);
+                }
+                if (try self.repeatsInnerTag(tags, position != 0)) {
+                    self.nodes.items[target].kind = .any;
+                    try self.flatUnion(target, item.key.root);
+                    self.rowEntry(item.key).?.position = null;
+                    continue;
+                }
+            };
             if (in_cycle) {
                 try self.edge(item.index, target);
             } else {
@@ -1776,21 +1790,26 @@ const InhabitedGraph = struct {
         }
     };
 
-    /// Whether the outermost part of the union row at `root` has a tag that a
-    /// part inside it repeats.
-    fn repeatsInnerTag(self: *InhabitedGraph, root: Var) Allocator.Error!bool {
-        var parts: TagParts = .{ .graph = self, .root = root };
-        const outer = try parts.next() orelse return false;
-        var inner = try parts.next() orelse return false;
-        var names: std.AutoHashMapUnmanaged(Ident.Idx, void) = .empty;
-        defer names.deinit(self.gpa);
-        for (self.store.getTagsSlice(outer).items(.name)) |name| try names.put(self.gpa, name, {});
-        while (true) {
-            for (self.store.getTagsSlice(inner).items(.name)) |name| {
-                if (names.contains(name)) return true;
-            }
-            inner = try parts.next() orelse return false;
+    /// Put every tag of the row that the union row part `part` extends in
+    /// `row_tags`.
+    fn gatherInnerTags(self: *InhabitedGraph, part: Var) Allocator.Error!void {
+        const ext = (try resolveType(self.store, part)).desc.content.structure.tag_union.ext;
+        var parts: TagParts = .{ .graph = self, .root = ext };
+        while (try parts.next()) |tags| {
+            for (self.store.getTagsSlice(tags).items(.name)) |name| try self.row_tags.put(self.gpa, name, {});
         }
+    }
+
+    /// Whether a part inside the one that lists `tags` repeats one of them.
+    /// Adds them to `row_tags` when a part around this one has `outer` tags to
+    /// compare.
+    fn repeatsInnerTag(self: *InhabitedGraph, tags: types.Tag.SafeMultiList.Range, outer: bool) Allocator.Error!bool {
+        const names = self.store.getTagsSlice(tags).items(.name);
+        const repeats = for (names) |name| {
+            if (self.row_tags.contains(name)) break true;
+        } else false;
+        if (outer) for (names) |name| try self.row_tags.put(self.gpa, name, {});
+        return repeats;
     }
 
     /// Give `target` one alternative for each label of the union row at
@@ -4645,7 +4664,8 @@ fn usefulEnter(
             // Use field-name-based lookup for records, positional for everything else
             const specialized_types = switch (merged_union_info.render_as) {
                 .record => |record| try column_types.specializeByRecordPattern(allocator, record),
-                .tag, .opaque_type, .tuple => try column_types.specializeByConstructor(allocator, kc.args.len),
+                .opaque_type, .tuple => try column_types.specializeByConstructor(allocator, kc.args.len),
+                .tag => unreachable, // only a tuple or record pattern knows its constructor before its column's type is read
             };
 
             // Expand current pattern's args to match merged field set

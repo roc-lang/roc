@@ -11131,6 +11131,25 @@ fn validateSettledValueRows(self: *Self, env: *Env, walk: *SettledWalk) std.mem.
     // the earliest source node whose type reaches it.
     for (seeds.items) |seed| try self.walkSettledRoot(seed, walk, &semantic_row_roots);
 
+    // The module publishes its declarations' types too, whether or not a value
+    // has one. Their rows are as written, which generating them validated, so
+    // only the applications in them are left to open.
+    var declared_rows: collections.DenseMapUnmanaged(Var, Var) = .empty;
+    defer declared_rows.deinit(self.gpa);
+    for (self.type_decl_statements.items) |statement_idx| {
+        const statement_var = ModuleEnv.varFrom(statement_idx);
+        try self.walkSettledRoot(switch (self.types.resolveVar(statement_var).desc.content) {
+            .structure => |flat_type| switch (flat_type) {
+                .nominal_type => |nominal| self.types.getNominalDecl(self.types.lookupNominalDecl(nominal) orelse continue).backing,
+                .tuple, .fn_pure, .fn_effectful, .fn_unbound, .record, .tag_union, .empty_record, .empty_tag_union => statement_var,
+            },
+            .alias, .flex, .rigid, .field_presence, .err => statement_var,
+        }, walk, &declared_rows);
+    }
+    for (self.cir.requires_types.items()) |required_type| {
+        try self.walkSettledRoot(ModuleEnv.varFrom(required_type.type_anno), walk, &declared_rows);
+    }
+
     var row_roots: std.ArrayListUnmanaged(Var) = .empty;
     defer row_roots.deinit(self.gpa);
     var row_root_iter = semantic_row_roots.keyIterator();
@@ -11230,7 +11249,7 @@ fn validateSettledValueRows(self: *Self, env: *Env, walk: *SettledWalk) std.mem.
     // poisoning a shared suffix earlier would make the result depend on root
     // traversal order.
     for (invalid_rows.items) |row_root| {
-        try self.types.setVarContent(row_root, .err);
+        try self.types.rejectClass(row_root);
     }
     for (mixed_tails.items) |tail| try self.dropRequirementsOnErroneousRows(tail);
 }

@@ -2928,8 +2928,8 @@ pub const Store = struct {
         rank_changed,
         /// A row in it can still gain an entry.
         may_lift,
-        /// One of its parts is not in a frozen class, so that part could change,
-        /// or is a variable or an error.
+        /// One of its parts is neither in a frozen class, so that part could
+        /// change, nor a type `rejectClass` made an error.
         part_not_frozen,
     };
 
@@ -2972,7 +2972,8 @@ pub const Store = struct {
         }
     }
 
-    /// Whether every part of the type `content` is in a frozen class.
+    /// Whether every part of the type `content` is in a frozen class, or in one
+    /// that `rejectClass` made an error.
     fn partsFrozen(self: *const Self, content: Content) bool {
         switch (content) {
             .flex, .rigid, .err => return false,
@@ -3003,7 +3004,7 @@ pub const Store = struct {
     }
 
     fn allFrozen(self: *const Self, vars: []const Var) bool {
-        for (vars) |var_| if (!self.flagsOf(var_).frozen) return false;
+        for (vars) |var_| if (!self.flagsOf(var_).frozen and self.resolveVar(var_).desc.content != .err) return false;
         return true;
     }
 
@@ -3212,6 +3213,33 @@ pub const Store = struct {
         desc.content = content;
         desc.flags = desc.flags.forKind(types.ContentKind.of(content));
         try self.setDesc(family, resolved.desc_idx, desc);
+    }
+
+    /// Make the class of `var_` an error for every variable in it: its type is
+    /// no type, whichever use reaches it. A frozen class ends its freeze, so
+    /// every type that holds it as a part holds the error.
+    pub fn rejectClass(self: *Self, var_: Var) Allocator.Error!void {
+        self.debugAssertUnsealed();
+        const class = self.resolveStorageRoot(var_);
+        if (class.desc.flags.frozen) {
+            std.debug.assert(!self.probe_open);
+            self.debugAssertFrozenUnchanged(class.meta.checked_var);
+            // Every frozen class that merged into this one left its anchor.
+            while (self.anchorIn(class.desc_idx)) |anchor| std.debug.assert(self.frozen_anchors.remove(anchor));
+            var word = self.descs.getWord(class.desc_idx);
+            word.setFlag(.frozen, false);
+            try self.setDescWordUnguarded(.plain, class.desc_idx, word);
+        }
+        try self.setVarContent(var_, .err);
+    }
+
+    /// An anchor in the frozen class `desc_idx` holds, or null when none is.
+    fn anchorIn(self: *const Self, desc_idx: DescStore.Idx) ?Var {
+        var anchors = self.frozen_anchors.constIterator();
+        while (anchors.next()) |entry| {
+            if (self.findStorageRoot(entry.key_ptr.*).desc_idx == desc_idx) return entry.key_ptr.*;
+        }
+        return null;
     }
 
     /// Record that checking rejected a static-dispatch obligation whose
@@ -7309,6 +7337,29 @@ test "poisoning a frozen anchor leaves it as it is" {
     try std.testing.expectEqual(Content.err, store.resolveVar(mismatch).desc.content);
     try expectFrozenEmptyRecord(&store, class.anchor);
     try expectFrozenEmptyRecord(&store, class.use);
+}
+
+test "rejecting a frozen class makes it an error for every use and every type holding it" {
+    const gpa = std.testing.allocator;
+    var store = try Store.init(gpa);
+    defer store.deinit();
+
+    const class = try frozenClassWithUse(&store);
+    const other = try frozenClassWithUse(&store);
+    try store.union_(class.anchor, other.anchor, .{ .content = .{ .structure = .empty_record }, .rank = Rank.outermost });
+    const holder = try store.freshFromContentWithRank(.{ .structure = .{ .tuple = .{
+        .elems = try store.appendVars(&.{ class.anchor, class.anchor }),
+    } } }, Rank.outermost);
+    try store.freezeClass(holder);
+
+    try store.rejectClass(other.use);
+
+    for ([_]Var{ class.anchor, class.use, other.anchor, other.use }) |member| {
+        try std.testing.expectEqual(Content.err, store.resolveVar(member).desc.content);
+        try std.testing.expect(!store.resolveVar(member).desc.flags.frozen);
+    }
+    try std.testing.expect(store.resolveVar(holder).desc.flags.frozen);
+    try store.thawFrozenClasses();
 }
 
 test "a content write aimed at a frozen class's member changes only that member" {

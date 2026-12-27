@@ -17040,6 +17040,9 @@ mutually recursive member's error row copied before its group settled.
 The checked module's type readers and this walk enumerate the recorded roots
 through the same `output_type_roots` functions, so a root added to the
 checker's recorded outputs is normalized without a second list to keep in step.
+The walk then visits the module's type declarations and `requires` types, which
+are published whether or not a value has them. Generating them validated the
+rows they write, so only the nominal applications they hold are checked.
 
 The settled walk owns isolated scratch shared across all its output roots and
 released when the walk ends. Its module-sized visited set must not enlarge the
@@ -18608,6 +18611,10 @@ frozen class: the variable is detached into a class of its own holding the
 same type, and the write changes only that variable. An anchor is a type's
 structure rather than any occurrence, so mismatch poisoning leaves an anchor
 operand as it is, and any other write aimed at one is an invariant violation.
+The one exception is a nominal application that the settled walk finds is no
+type (Row Union Normalization): it is wrong in every use, so
+`Store.rejectClass` ends its freeze and makes it an error for all of them, and
+a frozen type that holds it then holds the error.
 A use of a type that is frozen at its root therefore receives an occurrence of
 its own (`Store.freshFrozenOccurrence`), so an error in the use has a variable
 to poison.

@@ -176,3 +176,84 @@ test "issue 15079: a tag that a type with a repeated tag lacks is a mismatch" {
         try env.assertFirstTypeError("Type Mismatch");
     }
 }
+
+test "issue 15079: a conflicting application is reported once wherever the module writes it" {
+    const Case = struct { title: []const u8, source: []const u8 };
+    const cases = [_]Case{
+        // Uses of an alias share its type.
+        .{ .title = "Conflicting Tag", .source =
+        \\T(r) := [A(Str), ..r]
+        \\
+        \\Al : T([A(U64), B(Str)])
+        \\
+        \\show : Al -> Str
+        \\show = |t| match t {
+        \\    A(_) => "a"
+        \\    B(s) => s
+        \\}
+        },
+        .{ .title = "Conflicting Tag", .source =
+        \\Al : T([A(U64), B(Str)])
+        \\
+        \\Pair : (Al, Al)
+        \\
+        \\count : Pair, Al -> U64
+        \\count = |_, _| 1
+        \\
+        \\T(r) := [A(Str), ..r]
+        },
+        .{ .title = "Conflicting Field", .source =
+        \\R(r) := { a : Str, ..r }
+        \\
+        \\Al : R({ a : U64, b : Str })
+        \\
+        \\get : Al -> Str
+        \\get = |r| r.b
+        },
+        // No value has the type.
+        .{ .title = "Conflicting Tag", .source =
+        \\T(r) := [A(Str), ..r]
+        \\
+        \\Al : T([A(U64), B(Str)])
+        },
+        .{ .title = "Conflicting Tag", .source =
+        \\T(r) := [A(Str), ..r]
+        \\
+        \\N := [Held(T([A(U64), B(Str)]))]
+        },
+        .{ .title = "Conflicting Tag", .source =
+        \\T(r) := [A(Str), ..r]
+        \\
+        \\N(r) := [Held(T([A(U64), ..r]))]
+        },
+    };
+    for (cases) |case| {
+        var env = try TestEnv.init("Test", case.source);
+        defer env.deinit();
+
+        try env.assertOneTypeError(case.title);
+    }
+}
+
+test "issue 15079: every use of an alias for a type with a repeated tag checks" {
+    const source =
+        \\Al : T([A(Str), B(Str)])
+        \\
+        \\show : Al -> Str
+        \\show = |t| match t {
+        \\    A(s) => s
+        \\    B(s) => s
+        \\}
+        \\
+        \\both : (Al, Al) -> Str
+        \\both = |(a, _)| show(a)
+        \\
+        \\T(r) := [A(Str), ..r]
+        \\
+        \\shown = both((A("x"), B("y")))
+    ;
+    var env = try TestEnv.init("Test", source);
+    defer env.deinit();
+
+    try env.assertNoErrors();
+}
