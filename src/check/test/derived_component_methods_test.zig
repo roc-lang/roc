@@ -342,6 +342,59 @@ test "every expect that compares a component whose is_eq performs effects is rep
     try testing.expectEqual(2, try env.typeProblemCount());
 }
 
+test "an imported type's derived is_eq resolves a component type the importer does not import" {
+    const slot =
+        \\Slot(a) := { value : a }.{
+        \\    is_eq : Slot(a), Slot(a) -> Bool where [a.is_eq : a, a -> Bool]
+        \\    is_eq = |l, r| l.value == r.value
+        \\}
+        \\
+    ;
+    const crate =
+        \\Crate(a) :: { slot : Slot(a), more : List(Slot(a)) }.{
+        \\    is_eq : _
+        \\}
+        \\
+    ;
+
+    // `Slot` is private to the module declaring `Crate`.
+    var declares_slot = try TestEnv.init("Crate", slot ++ "\n" ++ crate);
+    defer declares_slot.deinit();
+    try declares_slot.assertNoErrors();
+
+    // `Slot` is another module's, which only the module declaring `Crate`
+    // imports.
+    var slot_module = try TestEnv.init("Slot", slot);
+    defer slot_module.deinit();
+    try slot_module.assertNoErrors();
+    var imports_slot = try TestEnv.initWithImport("Crate", "import Slot\n\n" ++ crate, "Slot", &slot_module);
+    defer imports_slot.deinit();
+    try imports_slot.assertNoErrors();
+
+    for ([_]*const TestEnv{ &declares_slot, &imports_slot }) |crate_module| {
+        var accepted = try TestEnv.initWithImport("Test",
+            \\import Crate
+            \\
+            \\same : Crate(Str) -> Bool
+            \\same = |x| x == x
+        , "Crate", crate_module);
+        defer accepted.deinit();
+        try accepted.assertNoErrors();
+
+        // `Slot`'s `where` clause requires `is_eq` of `Plain`, which has none.
+        var rejected = try TestEnv.initWithImport("Test",
+            \\import Crate
+            \\
+            \\Plain := [Plain]
+            \\
+            \\same : Crate(Plain) -> Bool
+            \\same = |x| x == x
+        , "Crate", crate_module);
+        defer rejected.deinit();
+        try rejected.assertOneTypeError("Missing Method");
+    }
+}
+
 test "one comparison reports each type variable without the method once" {
     var env = try TestEnv.init("Test",
         \\Pair(a, b) := { lefts : List(a), rights : List(b), again : List(a) }.{
