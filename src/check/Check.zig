@@ -52711,7 +52711,7 @@ fn runLiteralDefaultingRounds(
                     if (self.varLiteralKind(resolved.var_) == null) continue;
                     if (index >= boundary.protected_end) {
                         boundary.protected_end = pool_vars.len;
-                        try self.protectBoundaryLiterals(open_rows.scope.definition, env);
+                        try self.readBoundaryReach(open_rows.scope.definition.roots, env);
                         continue :rounds;
                     }
                     // A signature-reachable literal stays open (let-polymorphic) and
@@ -52741,7 +52741,7 @@ fn runLiteralDefaultingRounds(
             try self.checkInstantiatedStaticDispatchConstraints(env, false, .ordinary);
             try self.quiesceConstraints(env, false);
             // An element can relate a literal to the definition's type.
-            if (open_rows.scope == .definition) try self.collectBoundaryReachableVars(open_rows.scope.definition);
+            if (open_rows.scope == .definition) try self.collectBoundaryReachableVars(open_rows.scope.definition.roots);
             continue;
         }
         if (try self.decideRowsBeforeLiterals(open_rows, self.literal_defaulting_open_roots.items, env)) continue;
@@ -56390,15 +56390,33 @@ fn enclosingVarsAwaitInference(self: *Self, vars: *const collections.EpochBitSet
     return false;
 }
 
+/// Where a boundary's capture puts the derived codecs it takes over, and which
+/// it takes.
+const BoundaryCodecs = struct {
+    ready: *std.ArrayList(FinalCodecDispatchConstraint),
+    settling: Settling = .determined_inputs,
+
+    const Settling = enum {
+        /// The codecs whose inputs are all determined.
+        determined_inputs,
+        /// Those, and the codecs whose undetermined inputs belong to the
+        /// boundary and are not in `boundary_reachable_vars`: no use can
+        /// determine them, so only the codec itself still can.
+        unreachable_inputs,
+    };
+};
+
 /// A codec's output error row is a constraint result, not an input to shape
 /// selection. Settled inputs can produce those constraints before the result
 /// generalizes, while the exact calls wait for final row settlement. Adds the
-/// relation's inputs to `inputs`.
+/// relation's inputs to `inputs`. An undetermined input settles only once
+/// nothing can determine it (`BoundaryCodecs.unreachable_inputs`).
 fn codecInputsAreSettledAtBoundary(
     self: *Self,
     constraint: StaticDispatchConstraint,
     inputs: *collections.EpochBitSet(Var, .insertion),
     rank: Rank,
+    settling: BoundaryCodecs.Settling,
 ) Allocator.Error!bool {
     if (!try self.collectCodecInputs(constraint, inputs)) return false;
 
@@ -56406,7 +56424,9 @@ fn codecInputsAreSettledAtBoundary(
     while (iter.next()) |var_| {
         const resolved = self.types.resolveVar(var_.*);
         switch (resolved.desc.content) {
-            .flex, .err => return false,
+            .flex => if (settling == .determined_inputs or resolved.desc.rank != rank or
+                self.boundary_reachable_vars.contains(resolved.var_)) return false,
+            .err => return false,
             // A signature variable whose where clause declares this codec
             // method is read through that requirement, which settles it
             // (`validateDerivedCodecVariable`).
@@ -56468,7 +56488,7 @@ fn captureSchemeDispatchRequirements(
     self: *Self,
     roots: []const BoundaryRoot,
     env: *Env,
-    boundary_codecs: ?*std.ArrayList(FinalCodecDispatchConstraint),
+    boundary_codecs: ?BoundaryCodecs,
 ) Allocator.Error!void {
     // Generalization boundaries are never speculative solver work. Keeping
     // this invariant explicit means probes only need to rewind append-only
@@ -56528,17 +56548,18 @@ fn captureSchemeDispatchRequirements(
                 const codec_receiver = schemeCandidateCodecReceiver(candidate);
                 codec_relation_vars.clearRetainingCapacity();
                 try self.collectReachableVars(codec_receiver, &codec_relation_vars);
-                if (boundary_codecs) |ready| {
+                if (boundary_codecs) |codecs| {
                     if (final_codec and try self.codecInputsAreSettledAtBoundary(
                         candidate.constraint,
                         &codec_relation_vars,
                         rank,
+                        codecs.settling,
                     )) {
                         // The definition's own relation produces its
                         // constraints here, before its variables generalize.
                         const parked_codec = self.final_codec_dispatch_constraint_fns.getPtr(candidate.constraint.fn_var).?;
                         const parked = self.final_codec_dispatch_constraints.items[parked_codec.index];
-                        try ready.append(self.gpa, .{
+                        try codecs.ready.append(self.gpa, .{
                             .dispatcher_var = codec_receiver,
                             .constraint = if (candidate.constraint.receiver == .open_row_value) candidate.constraint.onItsValue() else candidate.constraint,
                             .failure_expr = parked.failure_expr,
@@ -57058,7 +57079,7 @@ fn defaultLiteralsAtGeneralizationBoundaryMultiRoot(
     // Generalization publishes a complete scheme: its root type plus every
     // unresolved method relation the definition owns. Capture those relations
     // even when this boundary has no literal candidates of its own.
-    try self.captureSchemeDispatchRequirements(roots, env, &boundary_codecs);
+    try self.captureSchemeDispatchRequirements(roots, env, .{ .ready = &boundary_codecs });
 
     if (try self.relateBoundaryRequirements(roots, env)) {
         try self.checkStaticDispatchConstraints(env, false);
@@ -57068,7 +57089,7 @@ fn defaultLiteralsAtGeneralizationBoundaryMultiRoot(
     // their types; relations this boundary's own work queues are decided at
     // its end (`quiesceSchemeRequirementsAtBoundary`).
     try self.decidePlainMethodsAtBoundary(env);
-    var open_rows: OpenRowBoundary = .atDefinition(self, roots);
+    var open_rows: OpenRowBoundary = .atDefinition(self, .{ .roots = roots, .ready_codecs = &boundary_codecs });
     defer open_rows.close(self);
 
     // The candidate universe is the var pool entry this generalize call will
@@ -57134,7 +57155,7 @@ fn defaultBoundaryPoolLiterals(
     env: *Env,
     start: usize,
 ) std.mem.Allocator.Error!usize {
-    try self.protectBoundaryLiterals(open_rows.scope.definition, env);
+    try self.readBoundaryReach(open_rows.scope.definition.roots, env);
     const rank = env.rank();
     try self.runLiteralDefaultingRounds(env, .{ .boundary = .{
         .rank = rank,
@@ -57144,9 +57165,10 @@ fn defaultBoundaryPoolLiterals(
     return env.var_pool.getVarsForRank(rank).len;
 }
 
-/// Find the literals of this boundary's pool that stay open: one that belongs
-/// to an enclosing scope, and one a member's type or requirements reach.
-fn protectBoundaryLiterals(self: *Self, roots: []const BoundaryRoot, env: *Env) Allocator.Error!void {
+/// Find what of this boundary's pool something outside it can still determine:
+/// what belongs to an enclosing scope takes that scope's rank, and what a
+/// member's type or requirements reach is put in `boundary_reachable_vars`.
+fn readBoundaryReach(self: *Self, roots: []const BoundaryRoot, env: *Env) Allocator.Error!void {
     // A literal this boundary's pool holds at its own rank may still belong
     // to an enclosing scope: unification lowers only the rank of the class
     // it merges, so a literal passed to a captured function keeps this rank
@@ -57180,6 +57202,11 @@ fn quiesceSchemeRequirementsAtBoundary(
     open_rows: *OpenRowBoundary,
     literals: *BoundaryLiterals,
 ) std.mem.Allocator.Error!bool {
+    // How many of `final_codec_dispatch_constraints` hold no row back. The ones
+    // parked before this boundary are other definitions'.
+    var codecs_looked_at: usize = 0;
+    // Whether a row was decided since the parked codecs were last looked at.
+    var decided = false;
     while (true) {
         if (boundary_codecs.items.len != 0) {
             const previous = self.constraining_boundary_codecs;
@@ -57194,17 +57221,39 @@ fn quiesceSchemeRequirementsAtBoundary(
             try self.checkStaticDispatchConstraints(env, false);
             try self.checkAllConstraints(env);
         }
-        const copied_literal = while (true) {
+        while (true) {
             try self.decidePlainMethodsAtBoundary(env);
             if (try self.checkGroundedSchemeRequirementsAtBoundary(env)) continue;
-            if (try self.boundaryCopiedLiteral(env, literals)) break true;
-            if (!try self.decideNextOpenRows(open_rows, env)) break false;
-        };
-        // What a requirement reaches is protected from defaulting.
-        try self.captureSchemeDispatchRequirements(roots, env, boundary_codecs);
-        if (copied_literal) return false;
-        if (boundary_codecs.items.len == 0) break;
+            if (try self.boundaryCopiedLiteral(env, literals)) {
+                // What a requirement reaches is protected from defaulting.
+                try self.captureSchemeDispatchRequirements(roots, env, .{ .ready = boundary_codecs });
+                return false;
+            }
+            if (codecs_looked_at != self.final_codec_dispatch_constraints.items.len) {
+                var parked = self.parkedBoundaryCodecs(roots);
+                if (parked.next() != null) {
+                    if (try self.decideRowsBeforeLiterals(open_rows, &.{}, env)) continue;
+                    break;
+                }
+                codecs_looked_at = self.final_codec_dispatch_constraints.items.len;
+            }
+            if (!try self.decideNextOpenRows(open_rows, env)) break;
+            decided = true;
+        }
+        try self.captureSchemeDispatchRequirements(roots, env, .{ .ready = boundary_codecs });
+        if (boundary_codecs.items.len != 0) continue;
+        if (!decided and codecs_looked_at == self.final_codec_dispatch_constraints.items.len) break;
+        var parked = self.parkedBoundaryCodecs(roots);
+        if (parked.next() == null) break;
+        // No other work is left that could determine what the parked codecs
+        // encode or parse. Those a use of the definition can still determine
+        // stay parked, and no longer hold a row back.
+        decided = false;
+        codecs_looked_at = self.final_codec_dispatch_constraints.items.len;
+        try self.readBoundaryReach(roots, env);
+        try self.captureSchemeDispatchRequirements(roots, env, .{ .ready = boundary_codecs, .settling = .unreachable_inputs });
     }
+    try self.reportPostponedRejections(env);
     self.assertSchemeRequirementBoundaryDecided(roots, env);
     if (builtin.mode == .debug) std.debug.assert(!try self.boundaryHasLiteralCandidate(env, literals.pool_read));
     return true;
@@ -65127,6 +65176,33 @@ fn parkedCodecPhase(self: *const Self, fn_var: Var) ?CodecConstraintPhase {
     return parked.phase;
 }
 
+/// The callables of the derived codecs a boundary's definitions created that
+/// are parked until something validates them.
+const ParkedBoundaryCodecs = struct {
+    check: *const Self,
+    roots: []const BoundaryRoot,
+    next_candidate: collections.OptionalU32 = .none,
+
+    fn next(self: *ParkedBoundaryCodecs) ?Var {
+        const check = self.check;
+        while (true) {
+            while (self.next_candidate.get()) |candidate_idx| {
+                const candidate = check.scheme_requirement_candidates.items[candidate_idx];
+                self.next_candidate = candidate.next_of_owner;
+                if (check.parkedCodecPhase(candidate.constraint.fn_var) == .final) return candidate.constraint.fn_var;
+            }
+            if (self.roots.len == 0) return null;
+            defer self.roots = self.roots[1..];
+            const chain = check.scheme_requirement_candidate_chains_by_owner.get(self.roots[0].owner) orelse continue;
+            self.next_candidate = .some(chain.first);
+        }
+    }
+};
+
+fn parkedBoundaryCodecs(self: *const Self, roots: []const BoundaryRoot) ParkedBoundaryCodecs {
+    return .{ .check = self, .roots = roots };
+}
+
 /// A private instance of a parked relation whose scheme quantifies some of
 /// its variables. Each use validates its own copy of the relation at its own
 /// types; this instance validates the definition itself, so a relation no type
@@ -68776,7 +68852,7 @@ fn checkRelationsAtModuleEnd(self: *Self, env: *Env, codecs: ModuleEndCodecs) Al
 /// the module's end every row no scheme quantified is decided.
 const OpenRowBoundary = struct {
     scope: union(enum) {
-        definition: []const BoundaryRoot,
+        definition: Definition,
         module_end: ModuleEndCodecs,
     },
     /// `open_row_holders_looked_at` as the enclosing boundary left it.
@@ -68798,6 +68874,11 @@ const OpenRowBoundary = struct {
     /// The rows `undetermined` holds.
     held_back: std.ArrayListUnmanaged(Var) = .empty,
 
+    const Definition = struct {
+        roots: []const BoundaryRoot,
+        /// The derived codecs the boundary is about to validate.
+        ready_codecs: *const std.ArrayList(FinalCodecDispatchConstraint),
+    };
     const Reading = struct {
         /// What the boundary's bindings reach.
         reached: ReachMarks,
@@ -68830,8 +68911,9 @@ const OpenRowBoundary = struct {
         sources: std.ArrayListUnmanaged(Var) = .empty,
         /// How much of `open_literal_vars` was looked at for literals.
         literals_read: usize,
-        /// How much of `final_codec_dispatch_constraints` is in `sources`.
-        codecs_read: usize = 0,
+        /// How much of `final_codec_dispatch_constraints` was looked at for
+        /// codecs.
+        codecs_read: usize,
         /// Scratch for `updateUndetermined`.
         copied_receivers: std.ArrayListUnmanaged(Var) = .empty,
 
@@ -68843,8 +68925,8 @@ const OpenRowBoundary = struct {
         }
     };
 
-    fn atDefinition(check: *const Self, roots: []const BoundaryRoot) OpenRowBoundary {
-        return .{ .scope = .{ .definition = roots }, .outer_looked_at = check.open_row_holders_looked_at };
+    fn atDefinition(check: *const Self, definition: Definition) OpenRowBoundary {
+        return .{ .scope = .{ .definition = definition }, .outer_looked_at = check.open_row_holders_looked_at };
     }
 
     fn atModuleEnd(check: *Self, codecs: ModuleEndCodecs) OpenRowBoundary {
@@ -69233,9 +69315,9 @@ fn takeHeldRows(self: *Self, boundary: *OpenRowBoundary, env: *Env) Allocator.Er
     while (rows.next()) |row| try boundary.unplaced.append(self.gpa, row);
 }
 
-/// Decide every row that no open literal among `literals` and no derived codec
-/// still to be validated can determine, before any of them takes its default:
-/// a decision can still give a literal its type. A row one of them can
+/// Decide every row that no open literal among `literals`, no literal a
+/// decision copies, and no derived codec still to be validated can determine,
+/// before any literal takes its default: a decision can still give one its type. A row one of them can
 /// determine, such as the result of a method on a number, waits for it.
 /// Returns whether it decided any.
 fn decideRowsBeforeLiterals(self: *Self, boundary: *OpenRowBoundary, literals: []const Var, env: *Env) Allocator.Error!bool {
@@ -69259,7 +69341,7 @@ fn decideRowsBeforeLiterals(self: *Self, boundary: *OpenRowBoundary, literals: [
     try self.checkInstantiatedStaticDispatchConstraints(env, false, .ordinary);
     try self.quiesceConstraints(env, false);
     // A decision can relate a literal to the definition's type.
-    if (boundary.scope == .definition) try self.collectBoundaryReachableVars(boundary.scope.definition);
+    if (boundary.scope == .definition) try self.collectBoundaryReachableVars(boundary.scope.definition.roots);
     return true;
 }
 
@@ -69269,10 +69351,23 @@ fn readUndetermined(self: *Self, boundary: *OpenRowBoundary, literals: []const V
     boundary.undetermined = .{
         .vars = self.reach_marks.acquire(),
         .literals_read = self.open_literal_vars.items.len,
+        .codecs_read = self.final_codec_dispatch_constraints.items.len,
     };
     const undetermined = &boundary.undetermined.?;
     try undetermined.sources.appendSlice(self.gpa, literals);
-    try self.addUndeterminedSources(undetermined);
+    switch (boundary.scope) {
+        // Every other codec parked so far belongs to another definition.
+        .definition => |definition| {
+            for (definition.ready_codecs.items) |codec| try undetermined.sources.append(self.gpa, codec.constraint.fn_var);
+            var parked = self.parkedBoundaryCodecs(definition.roots);
+            while (parked.next()) |codec_fn| try undetermined.sources.append(self.gpa, codec_fn);
+        },
+        .module_end => for (self.final_codec_dispatch_constraints.items) |codec| {
+            // A definition's boundary validated the ones it settled.
+            if (self.parkedCodecPhase(codec.constraint.fn_var) == null) continue;
+            try undetermined.sources.append(self.gpa, codec.constraint.fn_var);
+        },
+    }
     try self.rereadUndetermined(undetermined);
 }
 
@@ -69721,7 +69816,7 @@ fn rereadOpenRowBoundary(self: *Self, boundary: *OpenRowBoundary, env: *Env) All
     reading.reached.clearRetainingCapacity();
     reading.escapes_seen.clearRetainingCapacity();
     reading.requirements_read.clearRetainingCapacity();
-    for (boundary.scope.definition) |root| try self.collectReachableVars(root.interface, &reading.reached);
+    for (boundary.scope.definition.roots) |root| try self.collectReachableVars(root.interface, &reading.reached);
     try self.generalizer.adjustEscapes(&env.var_pool);
     reading.first_new = @fromBackingInt(@intCast(self.types.len()));
     reading.log_position = self.types.class_log.items.len;
@@ -69782,7 +69877,7 @@ fn assertOpenRowCandidates(
     const rank = env.rank();
     var reached = self.reach_marks.acquire();
     defer self.reach_marks.release(&reached);
-    for (boundary.scope.definition) |root| try self.collectReachableVars(root.interface, &reached);
+    for (boundary.scope.definition.roots) |root| try self.collectReachableVars(root.interface, &reached);
     const pool = env.var_pool.getVarsForRank(rank);
     const owned = try self.gpa.alloc(bool, pool.len);
     defer self.gpa.free(owned);
