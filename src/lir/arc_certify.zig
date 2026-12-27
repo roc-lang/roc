@@ -6586,12 +6586,7 @@ const Certifier = struct {
                 // result/discriminant relation; any balance mutation that
                 // invalidates restitution is checked independently when the
                 // switch replays its exact call receipt.
-                const stmt_tag = std.meta.activeTag(stmt.*);
-                const preserves_refinement = stmt_tag == .incref or
-                    stmt_tag == .decref or
-                    stmt_tag == .decref_if_initialized or
-                    stmt_tag == .free;
-                if (!consumes_refinement and !preserves_refinement) {
+                if (!consumes_refinement and arc_solve.rcBookkeepingNext(self.store, stmt.*) == null) {
                     state.clearOutcomeDiscriminants();
                 }
             }

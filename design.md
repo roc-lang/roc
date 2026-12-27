@@ -33305,8 +33305,10 @@ refills that field. A releasing receipt costs exactly what the unconditional
 base convention costs for that position: one retain at the call, and one
 release on the failing path, which the callee would otherwise have performed
 itself. After ARC materialization, explicit `incref`, `decref`, conditional
-`decref`, and `free` bookkeeping may appear between the discriminant read and
-its switch. These statements cannot rebind the scalar discriminant relation,
+`decref`, and `free` bookkeeping may appear between the call and the switch, with
+the stamped reads whose units it counts and the counts of fields in their slots
+(`DynOp.count_field`): a caller releases the fields its callee never reads there.
+These statements cannot rebind the scalar discriminant relation,
 so certification preserves its explicit provenance across them while still
 validating their balance effects against the exact restitution receipt. Every
 other intervening statement kills the refinement provenance.

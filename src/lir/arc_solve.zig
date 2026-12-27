@@ -1935,12 +1935,47 @@ const OutcomeBitAccum = struct {
 /// Whether RC statements may lie between a call and the switch that refines
 /// its outcome. Insertion and field dismantling read the program before ARC
 /// places any; certification reads it after, where RC bookkeeping may sit
-/// anywhere on the way and changes nothing about which switch refines. The
-/// bookkeeping is the RC statements, the stamped reads whose units they count
-/// (`LIR.TakeKind`), and the counts of a field in its slot
-/// (`DynOp.count_field`): a caller releases the slots its callee never reads
-/// field by field after the call.
+/// anywhere on the way (`rcBookkeepingNext`) and changes nothing about which
+/// switch refines.
 pub const RefinementRcStatements = enum { absent, skipped };
+
+/// The statement after `stmt` when `stmt` is bookkeeping ARC places between
+/// the program's own statements: an RC statement, a stamped read whose unit
+/// one counts (`LIR.TakeKind`), or the count of a field in its slot
+/// (`DynOp.count_field`). None of them writes a scalar or a call's result.
+pub fn rcBookkeepingNext(store: *const LirStore, stmt: LIR.CFStmt) ?LIR.CFStmtId {
+    return switch (stmt) {
+        inline .incref, .decref, .decref_if_initialized, .free => |rc| rc.next,
+        .assign_ref => |assign| if (store.stmtRowOrDefault(assign.extra).take_kind == .none) null else assign.next,
+        .dyn => |dyn_stmt| if (store.stmtRow(dyn_stmt.data) == .count_field) dyn_stmt.next else null,
+        .init_uninitialized,
+        .assign_literal,
+        .assign_call,
+        .assign_call_erased,
+        .assign_packed_erased_fn,
+        .assign_low_level,
+        .assign_list,
+        .assign_struct,
+        .assign_tag,
+        .set_local,
+        .store_struct,
+        .store_tag,
+        .debug,
+        .expect,
+        .expect_err,
+        .runtime_error,
+        .comptime_exhaustiveness_failed,
+        .switch_stmt,
+        .switch_initialized_payload,
+        .str_match,
+        .str_match_set,
+        .join,
+        .jump,
+        .ret,
+        .crash,
+        => null,
+    };
+}
 
 /// The switch that refines a direct call's outcome, when the result-control
 /// relation is explicit in LIR: starting at `next`, the call result `target`
@@ -1968,7 +2003,12 @@ pub fn findOutcomeRefinement(
     var discriminant: ?LIR.LocalId = null;
     var cursor = next;
     while (true) {
-        switch (store.getCFStmt(cursor)) {
+        const stmt = store.getCFStmt(cursor);
+        if (rc_statements == .skipped) if (rcBookkeepingNext(store, stmt)) |after| {
+            cursor = after;
+            continue;
+        };
+        switch (stmt) {
             .assign_ref => |assign| switch (assign.op.kind) {
                 .local => {
                     if (discriminant != null) return null;
@@ -1984,11 +2024,7 @@ pub fn findOutcomeRefinement(
                     discriminant = assign.target;
                     cursor = assign.next;
                 },
-                .field, .tag_payload, .tag_payload_struct => {
-                    if (rc_statements == .absent or store.stmtRowOrDefault(assign.extra).take_kind == .none) return null;
-                    cursor = assign.next;
-                },
-                .list_reinterpret, .nominal => return null,
+                .field, .tag_payload, .tag_payload_struct, .list_reinterpret, .nominal => return null,
             },
             .dyn => |dyn_stmt| switch (store.stmtRow(dyn_stmt.data)) {
                 // A result known by its descriptor reads its discriminant
@@ -2005,6 +2041,7 @@ pub fn findOutcomeRefinement(
                 .table_entry,
                 .copy,
                 .field_addr,
+                .count_field,
                 .list_item_addr,
                 .box_payload_addr,
                 .tag_payload_addr,
@@ -2023,10 +2060,6 @@ pub fn findOutcomeRefinement(
                 .view,
                 .adapt,
                 => return null,
-                .count_field => switch (rc_statements) {
-                    .absent => return null,
-                    .skipped => cursor = dyn_stmt.next,
-                },
             },
             .join => |join| {
                 // A statement `match` over the result declares its merge join
@@ -2039,10 +2072,10 @@ pub fn findOutcomeRefinement(
                 const refined = discriminant orelse return null;
                 return if (switch_stmt.cond == refined) cursor else null;
             },
-            inline .incref, .decref, .decref_if_initialized, .free => |rc| switch (rc_statements) {
-                .absent => return null,
-                .skipped => cursor = rc.next,
-            },
+            .incref,
+            .decref,
+            .decref_if_initialized,
+            .free,
             .init_uninitialized,
             .assign_literal,
             .assign_call,
