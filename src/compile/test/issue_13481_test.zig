@@ -10,6 +10,7 @@
 //! `box_reuse`. A separate segment for `tag_fusion`, for `scalarize` and
 //! `prune_join_params`, or for `range` commits tasks beyond those.
 const std = @import("std");
+const builtin = @import("builtin");
 const lir = @import("lir");
 const harness = @import("lower_to_lir_harness.zig");
 
@@ -42,6 +43,11 @@ const app_body =
 ;
 
 test "issue 13481: procedure passes before and after loop append promotion each share one task per procedure" {
+    // Only debug builds run every phase of a segment on each of its procedures,
+    // which is what makes a leading phase's count its segment's task count.
+    // Other builds run a phase only on the procedures that admit it.
+    if (builtin.mode != .debug) return error.SkipZigTest;
+
     var metrics: lir.CheckedPipeline.LirPassParallelMetrics = .{};
     try harness.expectLowersToLirWithOptions(app_body, .{
         .prove_ranges = true,
