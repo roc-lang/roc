@@ -9937,16 +9937,22 @@ An exact procedure alias likewise runs its checked forwarding lookup, not an
 evaluator. Module-unit wrapper emission consumes the recorded
 `CallableEvalTemplate.forwarded_lookup` decision for this case.
 
-A data root whose value contains a callable slot is context-free only when its
-producer fixes that callable graph with an explicit source annotation. A
-callable root itself also supplies producer-side callable evidence. An
-unannotated data root with a reachable callable slot remains specialization-owned
-because an explicit consumer relation may still determine types inside that
-callable graph; it cannot cross Monotype's relation-freeze boundary as a
-context-free compile-time request. Data roots with no reachable callable slots
-continue to use the ordinary concreteness proof. A selected data root that
-already proved its stored value free of callable slots carries that proof;
-it still needs resolved record field kinds. Without a producer proof, a
+A top-level constant whose value holds functions is evaluated and stored like
+any other, whether or not it is annotated. Checking has closed every type
+variable a use of a weak constant could still decide, and the constant's body
+fixes the callable graph of every function its value holds, so no reader
+determines anything about it and the concreteness proof alone decides its
+eligibility. Storing it is what keeps a constant that reads such constants from
+expanding their bodies at each read, and what reports a crash in one that
+nothing reads. A callable root likewise supplies producer-side callable
+evidence. A constant whose type stays open (a polymorphic constant) is stored
+at each of its closed instances instead (Polymorphic Constants).
+
+A selected data root must prove its value free of callable slots: selection
+never takes an expression whose value holds a function (Values That Hold
+Functions), so one that turns out to hold a slot is not a compile-time request.
+A selected data root that already proved its stored value free of callable slots
+carries that proof; it still needs resolved record field kinds. In the proof, a
 nominal backing contributes its own callable slots and those of the arguments
 it actually stores, not those of unused parameters. This summary belongs to
 the declaration, so instances need no copied backing.

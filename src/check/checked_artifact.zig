@@ -24453,7 +24453,7 @@ fn publishLiteralConversionRoots(
     const added = roots.roots.items()[first_root..];
     @memcpy(added, root_list.items);
     for (added, first_root..) |*root, index| root.id = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
-    try publishCompileTimeRootRequestEligibility(allocator, module, checked_types, added, &.{}, &.{});
+    try publishCompileTimeRootRequestEligibility(allocator, checked_types, added, &.{}, &.{});
 
     const first_template = templates.templates.items().len;
     try templates.appendEntryWrappersForRoots(allocator, module, names, owner_artifact, &checked_types.store, wrappers, added);
@@ -26591,7 +26591,7 @@ fn publishLiteralArgumentRoots(
         const added = roots.roots.items()[first_root..];
         @memcpy(added, root_list.items);
         for (added, first_root..) |*root, index| root.id = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
-        try publishCompileTimeRootRequestEligibility(allocator, module, checked_types, added, &.{}, platform_identities);
+        try publishCompileTimeRootRequestEligibility(allocator, checked_types, added, &.{}, platform_identities);
 
         // The roots' entry wrappers, each a template of its own with no
         // plan: its body is the conversion its root names.
@@ -30125,7 +30125,7 @@ pub const CompileTimeRootTable = struct {
                         const read_root = switch (target) {
                             .local => |index| local: {
                                 if (index >= eligibility_published) {
-                                    try publishCompileTimeRootRequestEligibility(allocator, module, checked_types, roots.items[eligibility_published..], selected_hoisted_roots, platform_identities);
+                                    try publishCompileTimeRootRequestEligibility(allocator, checked_types, roots.items[eligibility_published..], selected_hoisted_roots, platform_identities);
                                     eligibility_published = roots.items.len;
                                 }
                                 break :local roots.items[index];
@@ -30172,7 +30172,7 @@ pub const CompileTimeRootTable = struct {
             );
         }
 
-        try publishCompileTimeRootRequestEligibility(allocator, module, checked_types, roots.items[eligibility_published..], selected_hoisted_roots, platform_identities);
+        try publishCompileTimeRootRequestEligibility(allocator, checked_types, roots.items[eligibility_published..], selected_hoisted_roots, platform_identities);
         if (validations.items.len != 0) {
             const evaluated = try validationsEvaluatedByRoots(allocator, roots.items, selected_hoisted_roots, validations.items);
             defer allocator.free(evaluated);
@@ -30446,7 +30446,6 @@ pub const CompileTimeRootTable = struct {
 /// follows once the body diagnostic facts are published.
 fn publishCompileTimeRootRequestEligibility(
     allocator: Allocator,
-    module: TypedCIR.Module,
     checked_types: *const CheckedTypePublication,
     roots: []CompileTimeRoot,
     selected: []const hoist_roots.SelectedHoistedRoot,
@@ -30478,11 +30477,9 @@ fn publishCompileTimeRootRequestEligibility(
             continue;
         };
         const producer_callable_type_is_fixed = switch (root.kind) {
-            .callable_binding => true,
-            .constant => switch (root.source) {
-                .def => |def_idx| module.def(def_idx).data.annotation != null,
-                .expr, .statement, .hoisted, .required_binding, .literal, .literal_argument => false,
-            },
+            // A definition's body fixes every function its value holds, and
+            // checking has closed the types of all its uses.
+            .callable_binding, .constant => true,
             .hoisted_constant => selected[root.source.hoisted.index].value_kind == .proven_data_constant,
             // A polymorphic constant's instance is its body's value at a
             // closed type: the body fixes any function it holds.
