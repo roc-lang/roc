@@ -3729,12 +3729,19 @@ fn copySchemeDispatchRequirement(
     skip_shared_receiver_copies: bool,
 ) std.mem.Allocator.Error!?InstantiatedSchemeDispatchRequirement {
     if (requirement.deferred_generated_codec) {
+        // A codec's receiver is always copied, unless this instantiation was
+        // told to share it.
+        if (skip_shared_receiver_copies) {
+            if (instantiator.var_map.get(self.types.resolveVar(requirement.receiver_var).var_)) |receiver| {
+                if (self.types.sameClass(receiver, requirement.receiver_var)) return null;
+            }
+        }
         // The callable's copy depends on this relation's own reachability, so
         // it is made now.
         const deferred_slots = instantiator.deferred_slots;
         instantiator.deferred_slots = null;
         defer instantiator.deferred_slots = deferred_slots;
-        const copy = try instantiator.instantiateRelation(requirement.receiver_var, requirement.constraint, true);
+        const copy = try instantiator.instantiateRelation(requirement.receiver_var, requirement.constraint);
         return self.instantiatedSchemeRequirement(requirement, copy.receiver_var, copy.constraint, instantiator);
     }
     const receiver_var = try instantiator.instantiateVar(requirement.receiver_var);

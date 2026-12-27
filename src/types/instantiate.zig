@@ -1196,22 +1196,19 @@ pub const Instantiator = struct {
     /// variables, so every node of either from which a variable the copy
     /// replaces is reachable is copied, whatever its rank: a scheme's own
     /// relation is copied before its definition generalizes when a member of
-    /// the same recursive group uses the definition at other types.
-    ///
-    /// `force_receiver_copy` copies the receiver's root even when the copy
-    /// replaces nothing it reaches. The callable's root always is.
+    /// the same recursive group uses the definition at other types. The two
+    /// roots are always copied, so each use has a relation of its own.
     pub fn instantiateRelation(
         self: *Self,
         receiver_var: Var,
         constraint: StaticDispatchConstraint,
-        force_receiver_copy: bool,
     ) std.mem.Allocator.Error!RelationCopy {
         try self.computeCopyReachability(&.{ receiver_var, constraint.fn_var });
         self.reach_known_empty = false;
         const previous = self.copy_scheme_structure;
         self.copy_scheme_structure = true;
         defer self.copy_scheme_structure = previous;
-        const receiver_copy = try self.instantiateVarHelp(receiver_var, force_receiver_copy);
+        const receiver_copy = try self.instantiateVarHelp(receiver_var, true);
         return .{
             .receiver_var = receiver_copy,
             .constraint = try self.instantiateStaticDispatchConstraint(constraint, true),

@@ -300,7 +300,7 @@ test "instantiate relation substitutes monomorphic receiver and callable alike" 
         .fn_name = try env.idents.insert(gpa, Ident.for_text("encoder_for")),
         .fn_var = callable,
         .origin = .method_call,
-    }, true);
+    });
 
     const receiver_elems = env.types.sliceVars(env.types.resolveVar(copy.receiver_var).desc.content.structure.tuple.elems);
     try std.testing.expectEqual(replacement, receiver_elems[0]);
