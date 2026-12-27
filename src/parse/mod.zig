@@ -858,27 +858,35 @@ test "deep mixed field access chains stay flat and source-ordered" {
     try std.testing.expectEqual(.ident, std.meta.activeTag(ast.store.getExpr(path.receiver)));
     try std.testing.expectEqual(@as(usize, 3), ast.store.nodeCount());
 }
-test "dollar-prefixed record field names parse without mutability diagnostics" {
+test "dollar-prefixed record field and dot names are rejected with a single diagnostic" {
     const gpa = std.testing.allocator;
 
     const Case = struct {
         source: []const u8,
         parse: *const fn (Allocator, *CommonEnv) Allocator.Error!*AST,
+        tag: AST.Diagnostic.Tag = .record_field_name_cannot_be_var,
     };
 
     for ([_]Case{
-        .{
-            .source = "match value { { $field } => \"matched\" }",
-            .parse = expr,
-        },
-        .{
-            .source = "app [main!] { $pf: platform \"./platform/main.roc\" }",
-            .parse = header,
-        },
-        .{
-            .source = "package [Foo] { $dep: \"../dep/main.roc\" }",
-            .parse = header,
-        },
+        .{ .source = "{ $field : \"value\" }", .parse = expr },
+        .{ .source = "{ _$field : \"value\" }", .parse = expr },
+        .{ .source = "{ $field, other }", .parse = expr },
+        .{ .source = "{ ..base, $field: 1 }", .parse = expr },
+        .{ .source = "value : { $field : Str }", .parse = statement },
+        .{ .source = "value : { _$field : Str }", .parse = statement },
+        .{ .source = "match value { { $field } => \"matched\" }", .parse = expr },
+        .{ .source = "match value { { _$field: x } => x }", .parse = expr },
+        .{ .source = "record.$field", .parse = expr },
+        .{ .source = "record._$field", .parse = expr },
+        .{ .source = "record.?$field", .parse = expr },
+        .{ .source = "app [main!] { $pf: platform \"./platform/main.roc\" }", .parse = header },
+        .{ .source = "package [Foo] { $dep: \"../dep/main.roc\" }", .parse = header },
+        .{ .source = "package [Foo] { _$dep: \"../dep/main.roc\" }", .parse = header },
+        .{ .source = "platform \"pf\" requires {} exposes [] packages { $dep: \"../dep/main.roc\" } provides {} targets: {}", .parse = header },
+        .{ .source = "record.$method()", .parse = expr, .tag = .dot_name_cannot_be_var },
+        .{ .source = "record._$method(1)", .parse = expr, .tag = .dot_name_cannot_be_var },
+        .{ .source = "Foo.$value", .parse = expr, .tag = .dot_name_cannot_be_var },
+        .{ .source = "f : a -> a where [a.$method : a -> a]", .parse = statement, .tag = .dot_name_cannot_be_var },
     }) |case| {
         var env = try CommonEnv.init(gpa, case.source);
         defer env.deinit(gpa);
@@ -887,7 +895,8 @@ test "dollar-prefixed record field names parse without mutability diagnostics" {
         defer ast.deinit();
 
         try std.testing.expectEqual(@as(usize, 0), ast.tokenize_diagnostics.items.len);
-        try std.testing.expectEqual(@as(usize, 0), ast.parse_diagnostics.items.len);
+        try std.testing.expectEqual(@as(usize, 1), ast.parse_diagnostics.items.len);
+        try std.testing.expectEqual(case.tag, ast.parse_diagnostics.items[0].tag);
     }
 }
 
@@ -1003,7 +1012,7 @@ test "parse diagnostic report handles malformed dollar-prefixed identifier" {
         \\    test_fn = |l| {
         \\        var $total = 0
         \\        for e in l {
-        \\            var _$temp = [e]
+        \\            var $_temp = [e]
         \\            $total = $total + e
         \\        }
         \\        $total
