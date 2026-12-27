@@ -279,3 +279,38 @@ test "a waiting match that covers its settled type reports nothing" {
     try test_env.assertNoErrors();
     try testing.expectEqual(0, test_env.checker.problems.pending_static_exhaustiveness.items.len);
 }
+
+test "a module whose function body declares a type with a derived method is usable by its importers" {
+    for ([_][]const u8{
+        \\A := [].{
+        \\    differs : U64 -> Bool
+        \\    differs = |n| {
+        \\        other = n + 1
+        \\        Flag := [Off, On(U64)].{ is_eq : _ }
+        \\        Flag.is_eq(Flag.On(n), Flag.On(other))
+        \\    }
+        \\}
+        ,
+        \\A := [].{
+        \\    differs : a -> Bool where [a.is_eq : a, a -> Bool]
+        \\    differs = |x| {
+        \\        other = x
+        \\        Holder := [Hold(a)].{ is_eq : _ }
+        \\        Holder.is_eq(Holder.Hold(x), Holder.Hold(other))
+        \\    }
+        \\}
+    }) |source| {
+        var a_env = try TestEnv.init("A", source);
+        defer a_env.deinit();
+        try a_env.assertNoErrors();
+
+        var b_env = try TestEnv.initWithImport("B",
+            \\import A
+            \\
+            \\x : Bool
+            \\x = A.differs(1.U64)
+        , "A", &a_env);
+        defer b_env.deinit();
+        try b_env.assertNoErrors();
+    }
+}
