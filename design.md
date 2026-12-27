@@ -7275,13 +7275,14 @@ method is declared before any value is evaluated. Within each part, a
 depth-first walk in source order emits each statement after the ones it names,
 so statements keep their source order except that one another names moves ahead
 of it. A declaration with no implementation (`ModuleEnv.bodyless_local_defs`)
-has no value, so naming one moves nothing. A run covers the values of nested types too, since they and the outer
-type's values may name each other. Types declared one after the other share a
-run, which changes nothing: a declaration is in scope only after it, so an
-earlier type's values never name a later type's. References are the ones the
-top-level check order counts, lambda bodies included. A block's statements are
-checked, evaluated and lowered in that one order, so no later stage meets a
-statement that names an associated value ahead of its binding.
+has no value, so naming one moves nothing. A run covers the values of nested
+types too, since they and the outer type's values may name each other. Types
+declared one after the other share a run, which changes nothing: a declaration
+is in scope only after it, so an earlier type's values never name a later
+type's. References are the ones the top-level check order counts, lambda bodies
+included. A block's statements are checked, evaluated and lowered in that one
+order, so no later stage meets a statement that names an associated value that
+has an implementation ahead of its binding.
 
 A method can still be checked before one it refers to: methods may name each
 other in a cycle, and a dispatch names no method for the order to follow. Such
