@@ -52,6 +52,10 @@ Needs(a) := { inner : a }.{
 	to_inspect = |w| "Needs(${w.inner.to_str()})"
 }
 
+Encodes(a) := { inner : a }.{
+	to_inspect = |w| Json.to_str({ v: w.inner })
+}
+
 show = |x| Str.inspect(x)
 
 nested = |x| "${show({ v: x })} ${show([x])}"
@@ -79,7 +83,7 @@ main! = |args| {
 	}
 	echo!("${Str.inspect(LocalLambda.{ count: n + 1 })} ${Str.inspect(LocalLambdaAnn.{ count: n + 2 })} ${Str.inspect(LocalAlias.{ count: n + 3 })} ${Str.inspect(LocalAliasAnn.{ count: n + 4 })}\n")
 	echo!("${nested(LocalLambda.{ count: 1 })} ${nested(LocalLambdaAnn.{ count: 2 })} ${nested(LocalAlias.{ count: 3 })} ${nested(LocalAliasAnn.{ count: 4 })}\n")
-	echo!("${Str.inspect(Plain.{ inner: 1.U8 })} ${Str.inspect(Shown.{ inner: "x" })} ${Str.inspect(Needs.{ inner: 3.U64 })} ${nested(Shown.{ inner: [1.U8] })}\n")
+	echo!("${Str.inspect(Plain.{ inner: 1.U8 })} ${Str.inspect(Shown.{ inner: "x" })} ${Str.inspect(Needs.{ inner: 3.U64 })} ${Str.inspect(Encodes.{ inner: 4.U64 })} ${nested(Shown.{ inner: [1.U8] })}\n")
 	echo!("${Lambda.{ count: 7 }.to_inspect()} ${Alias.{ count: 8 }.to_inspect()} ${LocalAlias.{ count: 9 }.to_inspect()} ${NotStr.{ count: 10 }.to_inspect().to_str()}\n")
 	Ok({})
 }
