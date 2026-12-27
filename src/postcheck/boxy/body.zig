@@ -6329,7 +6329,7 @@ pub const Builder = struct {
         const variables = target.scheme_vars[0 .. target.scheme_vars.len - target.row_nodes.len];
         const env = try types.LazySubstitution.init(arena, target.module, variables, try self.program.keptSubstitution(callee, subst), self.module, self.env, .{ .module = target.module, .vars = &.{}, .bound = &.{} }, try self.frameRows(target.module, switch (target.key) {
             .template => |key| .{ .template = key.template },
-            .adapter, .default, .lambda, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => null,
+            .adapter, .default, .lambda, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use => null,
         }, callable));
         const requirements: ParamContext = .{ .module = target.module, .params = if (target.dict_scope_params.len == 0) &.{} else target.dict_scope_params[0], .env = env };
         var dictionaries = try self.deferredDictionaries(evidence, requirements, target.dictionary_params.len);
