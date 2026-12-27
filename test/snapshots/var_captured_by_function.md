@@ -369,7 +369,7 @@ NO CHANGE
 					(e-block
 						(s-reassign
 							(p-var-assign (ident "$total"))
-							(e-dispatch-call (method "plus") (constraint-fn-var 350)
+							(e-dispatch-call (method "plus") (constraint-fn-var 348)
 								(receiver
 									(e-lookup-local
 										(p-var-assign (ident "$total"))))
@@ -377,7 +377,7 @@ NO CHANGE
 									(e-lookup-local
 										(p-assign (ident "item"))))))
 						(e-empty_record)))
-				(e-dispatch-call (method "map") (constraint-fn-var 353)
+				(e-dispatch-call (method "map") (constraint-fn-var 351)
 					(receiver
 						(e-lookup-local
 							(p-assign (ident "items"))))
@@ -405,7 +405,7 @@ NO CHANGE
 					(e-block
 						(s-reassign
 							(p-var-assign (ident "$total"))
-							(e-dispatch-call (method "plus") (constraint-fn-var 371)
+							(e-dispatch-call (method "plus") (constraint-fn-var 369)
 								(receiver
 									(e-lookup-local
 										(p-var-assign (ident "$total"))))
@@ -417,7 +417,7 @@ NO CHANGE
 					(p-assign (ident "total"))
 					(e-lookup-local
 						(p-var-assign (ident "$total"))))
-				(e-dispatch-call (method "map") (constraint-fn-var 374)
+				(e-dispatch-call (method "map") (constraint-fn-var 372)
 					(receiver
 						(e-lookup-local
 							(p-assign (ident "items"))))
@@ -428,7 +428,7 @@ NO CHANGE
 							(e-lambda
 								(args
 									(p-assign (ident "item")))
-								(e-dispatch-call (method "div_by") (constraint-fn-var 373)
+								(e-dispatch-call (method "div_by") (constraint-fn-var 371)
 									(receiver
 										(e-lookup-local
 											(p-assign (ident "item"))))
@@ -447,7 +447,7 @@ NO CHANGE
 						(p-assign (ident "items"))))
 				(s-reassign
 					(p-var-assign (ident "$items"))
-					(e-dispatch-call (method "append") (constraint-fn-var 383)
+					(e-dispatch-call (method "append") (constraint-fn-var 381)
 						(receiver
 							(e-lookup-local
 								(p-var-assign (ident "$items"))))
@@ -490,7 +490,7 @@ NO CHANGE
 						(p-assign (ident "n"))))
 				(s-reassign
 					(p-var-assign (ident "$offset"))
-					(e-dispatch-call (method "plus") (constraint-fn-var 401)
+					(e-dispatch-call (method "plus") (constraint-fn-var 399)
 						(receiver
 							(e-lookup-local
 								(p-var-assign (ident "$offset"))))
@@ -514,7 +514,7 @@ NO CHANGE
 								(segments
 									(segment (name "count") (mode "required"))))
 							(e-runtime-error (tag "var_captured_by_method")))))
-				(e-dispatch-call (method "value") (constraint-fn-var 410)
+				(e-dispatch-call (method "value") (constraint-fn-var 408)
 					(receiver
 						(e-nominal (nominal "Counter")
 							(e-record
