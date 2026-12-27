@@ -4765,11 +4765,18 @@ Existing read and declaration nodes retain their own occurrence data. Any toolin
 indexes over these explicit occurrences belong to the tooling snapshot and are not
 built or serialized by ordinary compilation.
 
-The `$` prefix is a naming convention enforced only as a declaration-site
-warning. Canonicalization reports a mutable binder whose name lacks `$`, or an
-immutable binder whose name starts with `$`, when it identifies the source
-construct as a declaration. Identifier references do not report this warning,
-and neither parsing nor identifier interning treats `$` as a mutability marker.
+The `$` prefix (or `_$`, for an intentionally unused `var`) is a naming
+convention. For binders it is enforced only as a declaration-site warning.
+Canonicalization reports a mutable binder whose name lacks `$`, or an immutable
+binder whose name starts with `$` or `_$`, when it identifies the source
+construct as a declaration. Identifier references do not report this warning.
+Record field labels and package shorthands may never be spelled with `$` or
+`_$`; the parser reports `record_field_name_cannot_be_var` for such a label and
+parses on as if it were spelled normally, so each one gives exactly one error.
+A method or module member name after `.` is never declared with `var` either,
+so the parser reports `dot_name_cannot_be_var` for one spelled that way and
+parses on the same way.
+Neither parsing nor identifier interning treats `$` as a mutability marker.
 Lowering reads a binder's reassignability directly from its CIR pattern tag.
 
 A `var` belongs to the function that declares it. Canonicalization rejects any
