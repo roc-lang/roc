@@ -7347,6 +7347,9 @@ const Builder = struct {
     /// What each scheme's requirements name, by its callable
     /// (`requirementVariables`), in `evidence_arena`.
     requirement_variables: std.AutoHashMap(RequirementVariablesKey, RequirementVariables),
+    /// The variables of a scheme that the type it quantifies names, by that
+    /// type (`variablesOfRoot`).
+    root_variables: std.AutoHashMap(RequirementVariablesKey, []const u32),
 
     /// Pin the active type/name destination to the coordinator program for a
     /// scope whose inputs and outputs are program ids. A reservation claimed by
@@ -7482,6 +7485,7 @@ const Builder = struct {
             .site_evidence_memo = std.AutoHashMap(SiteEvidenceMemoKey, SiteEvidenceMemo).init(allocator),
             .checked_span_ground = std.AutoHashMap(CheckedSpanKey, bool).init(allocator),
             .requirement_variables = std.AutoHashMap(RequirementVariablesKey, RequirementVariables).init(allocator),
+            .root_variables = std.AutoHashMap(RequirementVariablesKey, []const u32).init(allocator),
         };
     }
 
@@ -7774,6 +7778,7 @@ const Builder = struct {
         self.site_evidence_memo.deinit();
         self.checked_span_ground.deinit();
         self.requirement_variables.deinit();
+        self.root_variables.deinit();
         self.evidence_arena.deinit();
         // Workers borrow these views, so they go last.
         for (self.module_views) |*view| {
@@ -9963,10 +9968,14 @@ const Builder = struct {
 
     /// The variables of `schema` that `root`, the type it quantifies, names.
     fn variablesOfRoot(self: *Builder, schema: SchemeRequirements, root: checked.CheckedTypeId) Allocator.Error![]const u32 {
+        const key: RequirementVariablesKey = .{ .view = @intFromPtr(schema.view), .callable_ty = root, .params = schema.params_start };
+        if (self.root_variables.get(key)) |found| return found;
         var index_of = collections.DenseMap(checked.CheckedTypeId, u32).init(self.allocator);
         defer index_of.deinit();
         for (schema.scheme_vars, 0..) |scheme_var, index| try index_of.put(scheme_var, @intCast(index));
-        return try self.variablesNamedBy(schema.view, &index_of, &.{root});
+        const variables = try self.variablesNamedBy(schema.view, &index_of, &.{root});
+        try self.root_variables.put(key, variables);
+        return variables;
     }
 
     /// The variables of `index_of` that occur in `roots`, each once.
@@ -60216,18 +60225,22 @@ const BodyContext = struct {
     /// other receivers. Returns whether it defaulted one.
     fn defaultOwnLiteral(self: *BodyContext, schema: SchemeRequirements, subst: SpecSubstitution, derived: []const bool) Allocator.Error!bool {
         const root = schema.root orelse return false;
+        const root_variables = try self.builder.variablesOfRoot(schema, root);
         var scratch = self.graph.acquireArena();
         defer self.graph.releaseArena(scratch);
         const arena = scratch.allocator();
         var literals = std.ArrayList(NodeId).empty;
         for (schema.params, derived) |param, is_derived| {
             if (is_derived) continue;
-            const node = subst[param.slot.get().?].node;
+            const slot = param.slot.get().?;
+            // What the scheme's own type names is its user's to determine.
+            if (std.mem.findScalar(u32, root_variables, slot) != null) continue;
+            const node = subst[slot].node;
             if (try self.literalDefaults(node)) try literals.append(arena, node);
         }
         if (literals.items.len == 0) return false;
         var public = std.ArrayList(NodeId).empty;
-        for (try self.builder.variablesOfRoot(schema, root)) |index| switch (subst[index]) {
+        for (root_variables) |index| switch (subst[index]) {
             .node => |node| try public.append(arena, node),
             .checked_error => {},
         };
@@ -60727,8 +60740,6 @@ const BodyContext = struct {
         var scratch = self.graph.acquireArena();
         defer self.graph.releaseArena(scratch);
         const arena = scratch.allocator();
-        const actual = try InterfaceConstraints.captureRequest(self.graph, arena, &.{constraint_node});
-        if (!try self.requirementsMayDetermine(lookup, actual)) return .{ .determined_more = false, .open = false };
         const opaque_positions = (try self.builder.requirementVariables(self.methodTargetSchema(lookup), lookup.target.callable_ty)).opaque_positions;
         const function = try self.graph.functionNodes(constraint_node);
         const produced: NodeId = while (true) {
@@ -60745,6 +60756,10 @@ const BodyContext = struct {
                 .unchanged => return .{ .determined_more = false, .open = true },
                 .constraints => |constraints| break (try self.instantiateFoundConstraints(found.domain, constraints))[0],
             };
+            // Another requirement's target can have determined what this one
+            // left open.
+            const actual = try InterfaceConstraints.captureRequest(self.graph, arena, &.{constraint_node});
+            if (!try self.requirementsMayDetermine(lookup, actual)) return .{ .determined_more = false, .open = false };
             // Relate an independent copy, so unrelated caller state cannot
             // enter the retained result.
             const detached = (try input.instantiate(self.graph))[0];
@@ -60760,6 +60775,7 @@ const BodyContext = struct {
             if (unchanged) return .{ .determined_more = false, .open = true };
             break detached;
         };
+        const actual = try InterfaceConstraints.captureRequest(self.graph, arena, &.{constraint_node});
         const known = try actual.identityInto(self.graph, arena);
         try self.graph.unify(produced, constraint_node);
         const related = try InterfaceConstraints.captureRequest(self.graph, arena, &.{constraint_node});
@@ -60776,14 +60792,18 @@ const BodyContext = struct {
             .structural => Common.invariant("a generated method has no requirements"),
         };
         return .{
-            .kind = switch (lookup.target.kind) {
-                .procedure, .callable_binding => if (waits) .waiting_method_requirements else .method_requirements,
-                .local_proc => if (waits) .waiting_local_method_requirements else .local_method_requirements,
-                .structural => unreachable, // the owner-template switch above rejects structural targets
-            },
+            .kind = requirementRelationKind(lookup, waits),
             .family = DraftTemplateFamilyAddress.init(owner, try lookup.view.types.rootKey(lookup.target.callable_ty)),
             .evidence_digest = @splat(0),
             .input_digest = interfaceRequestBucket(request.bytes),
+        };
+    }
+
+    fn requirementRelationKind(lookup: MethodLookup, waits: bool) @FieldType(InterfaceReplayAddress, "kind") {
+        return switch (lookup.target.kind) {
+            .procedure, .callable_binding => if (waits) .waiting_method_requirements else .method_requirements,
+            .local_proc => if (waits) .waiting_local_method_requirements else .local_method_requirements,
+            .structural => Common.invariant("a generated method has no requirements"),
         };
     }
 
@@ -60796,8 +60816,9 @@ const BodyContext = struct {
     /// The retained relation of `lookup`'s target and requirements to a
     /// callable whose identity is `request`.
     fn findRequirementRelation(self: *BodyContext, lookup: MethodLookup, request: InterfaceConstraints.Identity) Allocator.Error!?FoundRequirementRelation {
+        var address = try self.requirementRelationAddress(lookup, request, false);
         for ([_]bool{ false, true }) |waits| {
-            const address = try self.requirementRelationAddress(lookup, request, waits);
+            address.kind = requirementRelationKind(lookup, waits);
             const found = try self.findMemoryInterfaceSummary(address, StoredConstFnEvidence.empty(), request) orelse continue;
             return .{ .summary = found.summary, .domain = found.domain, .waits = waits };
         }
