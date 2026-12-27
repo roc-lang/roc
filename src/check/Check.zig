@@ -36638,6 +36638,7 @@ const ExprCheckFrame = struct {
             }, env);
             const roots = [_]BoundaryRoot{.{ .owner = self.expr_var_raw, .interface = self.expr_var, .annotation = .of(self.annotation) }};
             _ = try checker.relateBoundaryPredeclaredUses(&roots, env);
+            try checker.finalizeFunctionEffectsAtBoundary(&roots);
             try self.generalize(checker, env);
             checker.publishBoundaryPredeclaredSchemes(&roots);
         }

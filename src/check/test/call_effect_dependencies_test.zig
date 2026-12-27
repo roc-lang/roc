@@ -94,7 +94,9 @@ test "call effect dependencies - an unresolved method call stays a dependency" {
 }
 
 // Repro for https://github.com/roc-lang/roc/issues/14365: each level calls the
-// one before it three times, and every one of those calls depends on `rec`.
+// one before it three times, and every one of those calls depends on `rec`. A
+// formula that kept every call's copy would triple per level, so a few levels
+// tell, and more would exhaust memory instead of failing.
 test "issue 14365: call effect dependencies - a function reached by many calls is one dependency" {
     const gpa = std.testing.allocator;
     var source: std.ArrayList(u8) = .empty;
@@ -107,7 +109,7 @@ test "issue 14365: call effect dependencies - a function reached by many calls i
         \\    }
         \\
     );
-    const levels = 40;
+    const levels = 8;
     for (1..levels + 1) |level| {
         try source.print(gpa,
             \\    f{[level]d} = |x| {{
