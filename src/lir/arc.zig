@@ -5993,7 +5993,7 @@ const Inserter = struct {
                     sig.outcomes = self.solution.outcomeSpanForCall(self.store, self.current_source_proc, stmt.assign_call.proc);
                     const receipt_mask = self.outcomeReceiptMask(stmt.assign_call.args, sig);
                     if (!self.outcomePositionsOwned(stmt.assign_call.args, sig, receipt_mask)) return null;
-                    if (try self.ownedOperandPlaceStaysRead(stmt.assign_call.args, position, sig)) return null;
+                    if (try self.ownedOperandPlaceStaysRead(stmt.assign_call.args, position, sig, null)) return null;
                     if (try self.admissibleOutcomeRefinement(stmt.assign_call.target, stmt.assign_call.next, sig, receipt_mask) == null) return null;
                     return try self.outcomeRestitutionGuard(
                         root,
