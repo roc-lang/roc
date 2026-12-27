@@ -17053,7 +17053,12 @@ const NestedComparisonWork = struct {
     keying: u64,
     vars: u64,
 
+    /// A `#` in any of these is the level's number.
     const Shape = struct {
+        declarations: []const u8 = "",
+        /// Lines each level adds before the comparison and after it.
+        before: []const u8 = "",
+        after: []const u8 = "",
         opening: []const u8,
         closing: []const u8,
         leaf: []const u8 = "\"x\"",
@@ -17071,18 +17076,29 @@ const NestedComparisonWork = struct {
                 defer gpa.free(tag);
                 try value.appendSlice(gpa, tag);
             }
-            try value.appendSlice(gpa, shape.opening);
+            try appendAtLevel(&value, shape.opening, level);
         }
         try value.appendSlice(gpa, shape.leaf);
         for (0..depth) |_| try value.appendSlice(gpa, shape.closing);
+        var before: std.ArrayListUnmanaged(u8) = .empty;
+        defer before.deinit(gpa);
+        var after: std.ArrayListUnmanaged(u8) = .empty;
+        defer after.deinit(gpa);
+        for (0..depth) |level| {
+            try appendAtLevel(&before, shape.before, level);
+            try appendAtLevel(&after, shape.after, level);
+        }
         const source = try std.fmt.allocPrint(gpa,
+            \\{s}
             \\same = |a, b| a == b
             \\
             \\compare = |x| {{
+            \\{s}
             \\    _ = same({s}, {s})
+            \\{s}
             \\    x
             \\}}
-        , .{ value.items, value.items });
+        , .{ shape.declarations, before.items, value.items, value.items, after.items });
         defer gpa.free(source);
         var test_env = TestEnv.init("Test", source) catch return error.TestUnexpectedResult;
         defer test_env.deinit();
@@ -17093,6 +17109,16 @@ const NestedComparisonWork = struct {
                 test_env.checker.canonical_key_writer.mode_digester.engine.work,
             .vars = test_env.checker.types.len(),
         };
+    }
+
+    fn appendAtLevel(out: *std.ArrayListUnmanaged(u8), text: []const u8, level: usize) std.mem.Allocator.Error!void {
+        for (text) |char| {
+            if (char == '#') {
+                try out.print(testing.allocator, "{d}", .{level});
+            } else {
+                try out.append(testing.allocator, char);
+            }
+        }
     }
 
     /// Doubling the depth added less than three times what the doubling
@@ -17110,6 +17136,29 @@ const NestedComparisonWork = struct {
         }
     }
 };
+
+test "comparing nested tags with a second value at each level checks work linear in their depth" {
+    inline for (.{ "([A#], ", "([{ f#: A, g: B }], ", "([A#([B(\"s\")])], ", "([A(#)], " }) |opening| {
+        try NestedComparisonWork.expectLinear(.{ .opening = opening, .closing = ")" });
+    }
+}
+
+test "comparing nested tags that each fix a type a later value has checks work linear in their depth" {
+    inline for (.{
+        .{ "W([X, Y]), W([X, Y])", "    _ = W.payload(w#) == X\n" },
+        .{ "W([X([Y, Z])]), W([X([Y, Z])])", "    _ = W.payload(w#) == X(Y)\n" },
+        .{ "W(U8), W(U8)", "    _ = W.payload(w#) == 5\n" },
+        .{ "W((U8, U8)), W((U8, U8))", "    _ = W.payload(w#).0 == 5\n" },
+    }) |case| {
+        try NestedComparisonWork.expectLinear(.{
+            .declarations = "W(a) := [V(U64)].{\n    is_eq : " ++ case[0] ++ " -> Bool\n    is_eq = |_, _| True\n\n    payload : W(a) -> a\n    payload = |_| crash \"no payload\"\n}\n",
+            .before = "    w# = W.V(#)\n",
+            .after = case[1],
+            .opening = "(w#, ",
+            .closing = ")",
+        });
+    }
+}
 
 test "comparing nested tags checks work linear in their depth" {
     try NestedComparisonWork.expectLinear(.{ .opening = "(", .closing = ")" });

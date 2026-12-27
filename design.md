@@ -17703,9 +17703,9 @@ the component directly (`w == w`) does, whichever is written first:
   row reaches is what the record or tag union it ends reaches, through the
   requirements of the type variables in it, the uses' copies of scheme
   requirements on them, and the tuple accesses on them. Rows that reach each
-  other are decided together. `OpenRowOrder` gives each class a height, one
-  more than the greatest height of the other classes it reaches, so the highest
-  rows are the ones no other reaches.
+  other are decided together. `OpenRowOrder` gives each class a depth,
+  greater than that of every other class that reaches it, so the rows of the
+  least depth are the ones no other reaches.
 - A literal a row reaches takes its default only after the row is decided, so
   in `R(Ok(w)) == R(Ok(w)) and W.payload(w) == 5` the `5` is whatever number
   `is_eq` says (`decideRowsBeforeLiterals`, at a definition's boundary and when
@@ -17751,10 +17751,11 @@ used:
   that denotes the same type leaves everything built on it standing, and one
   that does not is forgotten along with the classes described from it, and no
   others (`Engine.confirm`);
-- the heights that order the rows (`OpenRowOrder`): they stand while each
-  changed class still sits above its parts, and are read again when one does
-  not, as when a decision fixes a type variable to a type with rows inside it.
-  While a single row waits, no order is read;
+- the depths that order the rows (`OpenRowOrder`): what a changed class has come
+  to reach is placed beneath it, as when a decision fixes a type variable to a
+  type with rows inside it, and a class that reaches nothing moves down on its
+  own. The order is read again only when a class that reaches others would have
+  to move. While a single row waits, no order is read;
 - how large the receivers those rules compare are (`dispatchReceiverSize`). A
   row counts the tail it ends in as one part whether it is open or closed, so
   closing a row changes no measure;
