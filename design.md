@@ -37878,6 +37878,13 @@ Roc or interpreter wrapper exports the platform's declared entrypoint, which
 receives process arguments from that runtime and returns the exit status.
 The explicit synthetic-platform flag selects these link inputs; builds using
 an application-declared platform consume that platform's own inputs.
+
+`echo!` is designed to minimize overhead. It deliberately does not handle a
+write that fails because stdout is broken, closed, full or non-blocking:
+output can be lost, and nothing promises that the program reports the loss or
+that its exit status shows it. An application that needs reliable output uses a
+platform that provides it.
+
 The interpreter archive imports only its runtime dependencies. On Linux it
 uses direct OS operations without libc, so compiler-only libraries cannot
 introduce libc requirements into the freestanding default-platform program.
