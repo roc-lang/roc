@@ -24718,7 +24718,7 @@ const ActiveConstBindingScope = struct {
 const InterfaceReplayStatus = enum { expanding, expanded, ready };
 
 const InterfaceReplayAddress = struct {
-    kind: enum { procedure, method_signature, method_contract, local_method_contract, evidence_contracts } = .procedure,
+    kind: enum { procedure, method_signature, method_contract, local_method_contract, method_selection, local_method_selection, evidence_contracts } = .procedure,
     family: DraftTemplateFamilyAddress,
     evidence_digest: [32]u8,
     /// Bucket selector over the request's exact identity bytes, which remain
@@ -60099,6 +60099,9 @@ const BodyContext = struct {
                     .structural, .from_callable, .from_scheme, .unreachable_value, .checked_error => {},
                 }
             }
+            if (!progress) if (scheme_ctx) |*ctx| {
+                progress = try self.completeSelectedTargets(ctx, schema, out, derived);
+            };
         }
 
         for (schema.params, 0..) |param, k| {
@@ -61949,7 +61952,376 @@ const BodyContext = struct {
                 }
             }
         }
+        while (try self.completeSelectedTargets(target_ctx, schema, contract, null)) {}
     }
+
+    /// Relate every requirement of `schema` that `vector` answers with a
+    /// target whose own evidence derives from its callable to everything
+    /// selecting that target decides (`completeSelectedTarget`), over the
+    /// requirements' callables in `scheme_ctx`. Relating a target's signature
+    /// alone leaves open a variable that only the target's own requirements
+    /// fix, such as the type between two calls of
+    /// `outer = |t, x| t.second(t.first(x))` when `first` forwards to another
+    /// method. `selected` says which entries of `vector` are answered; null
+    /// says all are. Returns whether any type was decided, which can answer
+    /// another requirement's receiver.
+    fn completeSelectedTargets(
+        self: *BodyContext,
+        scheme_ctx: *BodyContext,
+        schema: SchemeRequirements,
+        vector: []const SpecEvidence,
+        selected: ?[]const bool,
+    ) Allocator.Error!bool {
+        const any_derived = for (schema.params, vector, 0..) |param, entry, k| {
+            if (selected) |answered| if (!answered[k]) continue;
+            if (entry != .target) continue;
+            if (targetSelectionFollowsFromCallable(entry.target) or
+                (param.callable_contracts.len != 0 and entry.target.callable_contracts.len == 0)) break true;
+        } else false;
+        if (!any_derived) return false;
+        // A scheme whose every variable is settled has nothing to decide.
+        if (!try self.schemeVarsOpen(scheme_ctx, schema)) return false;
+        var decided = false;
+        for (schema.params, vector, 0..) |param, entry, k| {
+            if (selected) |answered| if (!answered[k]) continue;
+            const target = switch (entry) {
+                .target => |target| target,
+                .structural, .from_callable, .from_scheme, .unreachable_value, .checked_error => continue,
+            };
+            if (targetSelectionFollowsFromCallable(target)) {
+                if (try self.completeSelectedTarget(target, try scheme_ctx.instNode(param.callable_ty))) decided = true;
+            }
+            if (target.callable_contracts.len != 0) continue;
+            var independent_target = target.*;
+            independent_target.instantiation = null;
+            independent_target.substitution = null;
+            independent_target.nested = .synthesize;
+            for (schema.view.templates.evidence_param_callables.items()[param.callable_contracts.start..][0..param.callable_contracts.len]) |callable| {
+                if (try self.completeSelectedTarget(&independent_target, try scheme_ctx.instNode(callable))) decided = true;
+            }
+        }
+        return decided;
+    }
+
+    /// Whether a target entry records nothing beyond the target itself, so
+    /// that its callable decides its substitution and evidence.
+    fn targetSelectionFollowsFromCallable(target: *const SpecEvidenceTarget) bool {
+        return target.nested == .synthesize and target.instantiation == null and target.substitution == null;
+    }
+
+    fn schemeVarsOpen(self: *BodyContext, scheme_ctx: *BodyContext, schema: SchemeRequirements) Allocator.Error!bool {
+        if (schema.scheme_vars.len == 0) return false;
+        var scratch = self.graph.acquireArena();
+        defer self.graph.releaseArena(scratch);
+        const roots = try scratch.allocator().alloc(NodeId, schema.scheme_vars.len);
+        for (schema.scheme_vars, roots) |scheme_var, *root| root.* = try scheme_ctx.instNode(scheme_var);
+        const captured = try InterfaceConstraints.captureRequest(self.graph, scratch.allocator(), roots);
+        return !capturedRootsSettled(captured);
+    }
+
+    fn capturedRootsSettled(captured: InterfaceConstraints) bool {
+        for (captured.roots) |root| if (captured.nodes[@backingInt(root)] == .open) return false;
+        return true;
+    }
+
+    /// Relate `callable`, a requirement's callable that `target` answers, to
+    /// everything selecting the target decides: its signature, the targets of
+    /// its own requirements, and theirs in turn. Returns whether that decided
+    /// any type `callable` left open.
+    fn completeSelectedTarget(
+        self: *BodyContext,
+        target: *const SpecEvidenceTarget,
+        callable: NodeId,
+    ) Allocator.Error!bool {
+        var selection = TargetSelection.init(self);
+        defer selection.deinit();
+        return try selection.complete(target, callable);
+    }
+
+    /// Selects targets completely where checked evidence states only that it
+    /// follows from a callable. The checker selected these targets, and the
+    /// targets of their requirements, until every state it reached was
+    /// settled or repeated an earlier one; this reaches the same answer over
+    /// the open cells of one specialization.
+    ///
+    /// Each distinct request (a target with the callable that asks for it,
+    /// open cells and all) is one entry, solved once however many paths lead
+    /// to it. An entry relates its requirements to copies of what their own
+    /// requests have decided so far, and is solved again when one of those
+    /// decides more, so requests that lead back to each other are solved
+    /// together. A copy keeps separate uses of one request independent.
+    const TargetSelection = struct {
+        body: *BodyContext,
+        arena: base.SingleThreadArena,
+        entries: std.ArrayList(*Entry) = .empty,
+        entries_by_address: InterfaceReplayBuckets = .empty,
+        /// Entries to solve again, most recently queued last.
+        pending: std.ArrayList(u32) = .empty,
+
+        const Entry = struct {
+            address: InterfaceReplayAddress,
+            request: InterfaceConstraints.Identity,
+            /// The entry's own copy of the requesting callable.
+            callable: NodeId,
+            /// Instantiates the target's scheme over `callable`.
+            ctx: BodyContext,
+            schema: SchemeRequirements,
+            receivers: []const NodeId,
+            answered: []bool,
+            requirements: std.ArrayList(Requirement) = .empty,
+            /// What has been decided about `callable`, and its identity.
+            solution: InterfaceConstraints,
+            solution_identity: InterfaceConstraints.Identity,
+            /// How many times `solution` has changed.
+            revision: u32 = 0,
+            dependents: std.ArrayList(u32) = .empty,
+            queued: bool = false,
+        };
+
+        /// A selected requirement of an entry.
+        const Requirement = struct {
+            target: *const SpecEvidenceTarget,
+            callable: NodeId,
+            /// The entry whose solution was last related, and its revision.
+            answer: collections.OptionalU32 = .none,
+            revision: u32 = 0,
+        };
+
+        fn init(body: *BodyContext) TargetSelection {
+            return .{ .body = body, .arena = body.graph.acquireArena() };
+        }
+
+        fn deinit(self: *TargetSelection) void {
+            const allocator = self.body.allocator;
+            for (self.entries.items) |entry| {
+                entry.ctx.deinit();
+                entry.requirements.deinit(allocator);
+                entry.dependents.deinit(allocator);
+                allocator.destroy(entry);
+            }
+            self.entries.deinit(allocator);
+            self.entries_by_address.deinit(allocator);
+            self.pending.deinit(allocator);
+            self.body.graph.releaseArena(self.arena);
+        }
+
+        fn complete(self: *TargetSelection, target: *const SpecEvidenceTarget, callable: NodeId) Allocator.Error!bool {
+            const body = self.body;
+            const captured = try InterfaceConstraints.captureRequest(body.graph, self.arena.allocator(), &.{callable});
+            if (capturedRootsSettled(captured)) return false;
+            const answer = try self.answerFor(target, captured) orelse return false;
+            const summary = switch (answer) {
+                .summary => |found| found,
+                .entry => |index| blk: {
+                    while (self.pending.pop()) |next| {
+                        self.entries.items[next].queued = false;
+                        try self.solve(next);
+                    }
+                    for (self.entries.items) |entry| {
+                        _ = try body.insertInterfaceSummary(.{
+                            .address = entry.address,
+                            .evidence = StoredConstFnEvidence.empty(),
+                            .request = entry.request,
+                            .summary = entrySummary(entry),
+                        });
+                    }
+                    break :blk FoundInterfaceSummary{ .summary = entrySummary(self.entries.items[index]), .domain = .graph };
+                },
+            };
+            switch (summary.summary) {
+                .unchanged => return false,
+                .constraints => |constraints| return try self.relateSolution(summary.domain, constraints, callable, captured),
+            }
+        }
+
+        /// Relate `callable`, whose open cells `captured` states, to a copy of
+        /// a solution. Returns whether that decided any of them.
+        fn relateSolution(self: *TargetSelection, domain: FoundInterfaceSummary.Domain, solution: InterfaceConstraints, callable: NodeId, captured: InterfaceConstraints) Allocator.Error!bool {
+            const graph = self.body.graph;
+            const arena = self.arena.allocator();
+            const before = try captured.identityInto(graph, arena);
+            try graph.unify((try self.body.instantiateFoundConstraints(domain, solution))[0], callable);
+            const after = try InterfaceConstraints.captureRequest(graph, arena, &.{callable});
+            return !try after.identityEql(graph, before);
+        }
+
+        fn entrySummary(entry: *const Entry) InterfaceSummary {
+            return if (entry.revision == 0) .unchanged else .{ .constraints = entry.solution };
+        }
+
+        const Answer = union(enum) { summary: FoundInterfaceSummary, entry: u32 };
+
+        /// Where the solution of `target` at the request `captured` is: a
+        /// finished summary, or an entry, begun here if the request is new.
+        /// Null when the target's kind decides nothing beyond its signature.
+        fn answerFor(self: *TargetSelection, target: *const SpecEvidenceTarget, captured: InterfaceConstraints) Allocator.Error!?Answer {
+            const body = self.body;
+            const lookup: MethodLookup = .{
+                .view = target.view,
+                .target = target.target,
+                .local_proc_context = target.local_proc_context,
+            };
+            const kind: @FieldType(InterfaceReplayAddress, "kind"), const owner = switch (target.target.kind) {
+                .procedure => |procedure| .{ .method_selection, procedure.template },
+                .local_proc => |local| .{ .local_method_selection, body.localMethodOwnerTemplate(lookup, local) },
+                // A computed callable is a monomorphic value with no requirements.
+                .callable_binding => return null,
+                .structural => Common.invariant("structural method target reached target selection"),
+            };
+            const request = try captured.identityInto(body.graph, self.arena.allocator());
+            const address: InterfaceReplayAddress = .{
+                .kind = kind,
+                .family = DraftTemplateFamilyAddress.init(owner, try target.view.types.rootKey(target.target.callable_ty)),
+                .evidence_digest = @splat(0),
+                .input_digest = interfaceRequestBucket(request.bytes),
+            };
+            var candidates = self.entries_by_address.get(address);
+            while (candidates.next()) |index| {
+                if (try self.entries.items[index].request.eql(request, body.typeStore(), body.nameStore())) return .{ .entry = index };
+            }
+            if (try body.findMemoryInterfaceSummary(address, StoredConstFnEvidence.empty(), request)) |found| return .{ .summary = found };
+            return .{ .entry = try self.begin(lookup, address, request, captured) };
+        }
+
+        fn begin(
+            self: *TargetSelection,
+            lookup: MethodLookup,
+            address: InterfaceReplayAddress,
+            request: InterfaceConstraints.Identity,
+            captured: InterfaceConstraints,
+        ) Allocator.Error!u32 {
+            const body = self.body;
+            const allocator = body.allocator;
+            const arena = self.arena.allocator();
+            try self.entries.ensureUnusedCapacity(allocator, 1);
+            try self.entries_by_address.ensureUnusedCapacity(allocator, 1, 1);
+            const schema = body.methodTargetSchema(lookup);
+            const root_ty = switch (lookup.target.kind) {
+                .procedure => |procedure| lookup.view.templates.get(procedure.template.template).checked_fn_root,
+                .local_proc => lookup.target.callable_ty,
+                .callable_binding, .structural => unreachable, // `answerFor` begins entries only for the other two
+            };
+            const entry = try allocator.create(Entry);
+            var ctx = body.methodTargetContext(lookup) catch |err| {
+                allocator.destroy(entry);
+                return err;
+            };
+            errdefer {
+                ctx.deinit();
+                allocator.destroy(entry);
+            }
+            const callable = (try captured.instantiate(body.graph))[0];
+            try body.relateEvidenceTargetRootToRequest(lookup.view, root_ty, try ctx.instNode(root_ty), callable);
+            const receivers = try arena.alloc(NodeId, schema.params.len);
+            const answered = try arena.alloc(bool, schema.params.len);
+            for (schema.params, receivers, answered) |param, *receiver, *done| {
+                // Only checked evidence answers a requirement that is not
+                // about a type the callable states.
+                done.* = switch (param.source) {
+                    .scheme_callable, .constraint_callable, .explicit_default, .use_site_only => false,
+                    .scheme_requirement, .open_row_value, .row_remainder => true,
+                };
+                receiver.* = if (done.*) callable else try ctx.instNode(schema.scheme_vars[param.slot.get().?]);
+            }
+            const index: u32 = @intCast(self.entries.items.len);
+            entry.* = .{
+                .address = address,
+                .request = request,
+                .callable = callable,
+                .ctx = ctx,
+                .schema = schema,
+                .receivers = receivers,
+                .answered = answered,
+                .solution = captured,
+                .solution_identity = request,
+            };
+            try self.pending.append(allocator, index);
+            entry.queued = true;
+            self.entries.appendAssumeCapacity(entry);
+            self.entries_by_address.appendAssumeCapacity(address, index);
+            return index;
+        }
+
+        /// Relate an entry to all its requirements have decided so far, and
+        /// queue the entries that rely on it if that decided more about it.
+        fn solve(self: *TargetSelection, index: u32) Allocator.Error!void {
+            const body = self.body;
+            const entry = self.entries.items[index];
+            var progress = true;
+            while (progress) {
+                progress = false;
+                for (entry.schema.params, entry.receivers, entry.answered) |param, receiver, *answered| {
+                    if (answered.* or (try body.methodOwnerFromNode(receiver)) == null) continue;
+                    answered.* = true;
+                    progress = true;
+                    const target = switch (try body.synthesizeComponentEvidenceAtNodeForPurpose(entry.schema.view, param.method, param.structural.get(), receiver, .interface_summary_input)) {
+                        .target => |target| target,
+                        .structural, .from_callable, .from_scheme, .unreachable_value, .checked_error => continue,
+                    };
+                    try self.require(entry, target, param, param.callable_ty);
+                    for (entry.schema.view.templates.evidence_param_callables.items()[param.callable_contracts.start..][0..param.callable_contracts.len]) |callable| {
+                        try self.require(entry, target, param, callable);
+                    }
+                }
+                var next: usize = 0;
+                while (next < entry.requirements.items.len) : (next += 1) {
+                    if (try self.relate(index, &entry.requirements.items[next])) progress = true;
+                }
+            }
+            const arena = self.arena.allocator();
+            const decided = try InterfaceConstraints.captureRequest(body.graph, arena, &.{entry.callable});
+            if (try decided.identityEql(body.graph, entry.solution_identity)) return;
+            entry.solution = try InterfaceConstraints.capture(body.graph, arena, &.{entry.callable});
+            entry.solution_identity = try decided.identityInto(body.graph, arena);
+            entry.revision += 1;
+            for (entry.dependents.items) |dependent| {
+                const waiting = self.entries.items[dependent];
+                if (waiting.queued) continue;
+                try self.pending.append(body.allocator, dependent);
+                waiting.queued = true;
+            }
+        }
+
+        fn require(self: *TargetSelection, entry: *Entry, target: *const SpecEvidenceTarget, param: static_dispatch.EvidenceParamRecord, callable_ty: checked.CheckedTypeId) Allocator.Error!void {
+            var relation = param;
+            relation.callable_ty = callable_ty;
+            relation.callable_contracts = .{};
+            try self.body.relateTargetToConstraint(target, &entry.ctx, relation);
+            if (self.body.methodTargetSchema(.{
+                .view = target.view,
+                .target = target.target,
+                .local_proc_context = target.local_proc_context,
+            }).params.len == 0) return;
+            try entry.requirements.append(self.body.allocator, .{ .target = target, .callable = try entry.ctx.instNode(callable_ty) });
+        }
+
+        /// Relate a requirement of the entry at `index` to a copy of what its
+        /// own request has decided. Returns whether that decided any type the
+        /// requirement left open.
+        fn relate(self: *TargetSelection, index: u32, requirement: *Requirement) Allocator.Error!bool {
+            const body = self.body;
+            const captured = try InterfaceConstraints.captureRequest(body.graph, self.arena.allocator(), &.{requirement.callable});
+            if (capturedRootsSettled(captured)) return false;
+            const answer = try self.answerFor(requirement.target, captured) orelse return false;
+            const found: FoundInterfaceSummary = switch (answer) {
+                .summary => |found| found,
+                .entry => |answering| blk: {
+                    const other = self.entries.items[answering];
+                    if (std.mem.indexOfScalar(u32, other.dependents.items, index) == null) {
+                        try other.dependents.append(body.allocator, index);
+                    }
+                    if (requirement.answer.get() == answering and requirement.revision == other.revision) return false;
+                    requirement.answer = .some(answering);
+                    requirement.revision = other.revision;
+                    break :blk .{ .summary = entrySummary(other), .domain = .graph };
+                },
+            };
+            return switch (found.summary) {
+                .unchanged => false,
+                .constraints => |constraints| try self.relateSolution(found.domain, constraints, requirement.callable, captured),
+            };
+        }
+    };
 
     fn relateMaterializedEvidenceConstraint(
         self: *BodyContext,
