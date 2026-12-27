@@ -10,7 +10,6 @@ const CodecId = dispatch.GeneratedCodecDerivationId;
 const Span = @import("artifact_serialize.zig").Span;
 const canonical = @import("canonical_names.zig");
 const TypeDigestHasher = @import("base").TypeDigestHasher;
-const collections = @import("collections");
 const type_roles = .{ "source_constructor_ty", "source_runtime_ty", "source_shape_ty", "source_body_shape_ty", "source_encoding_ty", "source_state_ty", "source_error_ty", "constructor_ty", "runtime_ty", "shape_ty", "body_shape_ty", "encoding_ty", "state_ty", "error_ty" };
 
 /// Intern each completed contract once, in table order. Type and call keys
