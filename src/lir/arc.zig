@@ -9142,19 +9142,15 @@ const Inserter = struct {
         local: LIR.LocalId,
         source: LIR.LocalId,
         field_index: usize,
-        change: LIR.FieldCountChange,
+        comptime change: LIR.FieldCountChange,
         cause: RcCause,
         next: LIR.CFStmtId,
     ) ResourceError!LIR.CFStmtId {
-        const rc_op: layout_mod.RcOp = switch (change) {
-            .retain => .incref,
-            .release => .decref,
-        };
         return try self.store.addCFStmt(.{ .dyn = .{
             .target = null,
             .data = try self.store.addStmtRow(LIR.DynOp, .{ .count_field = .{ .base = source, .field = @intCast(field_index), .change = change } }),
             .next = next,
-        } }, self.rcOrigin(cause, rc_op, local));
+        } }, self.rcOrigin(cause, if (change == .retain) .incref else .decref, local));
     }
 
     /// Whether a field has refcounted slots in a slot set, and outside it.
@@ -25551,41 +25547,42 @@ test "RC interprocedural: tail call matches the caller return ownership" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
 
-    const caller_text = try f.local(.str);
+    const caller_pair = try f.local(f.pair_list);
     const caller_counter = try f.local(.i64);
-    const owned_base = try f.local(.str);
+    const owned_base = try f.local(f.list_i64);
     const caller_next = try f.local(.i64);
-    const caller_result = try f.local(.str);
-    const lender_text = try f.local(.str);
+    const caller_result = try f.local(f.list_i64);
+    const lender_pair = try f.local(f.pair_list);
+    const lent = try f.local(f.list_i64);
     const lender_counter = try f.local(.i64);
-    const ignored_owned = try f.local(.str);
-    const caller = try f.addProcPendingBody(&.{ caller_text, caller_counter }, .str);
-    const lender = try f.addProcPendingBody(&.{ lender_text, lender_counter }, .str);
+    const ignored_owned = try f.local(f.list_i64);
+    const caller = try f.addProcPendingBody(&.{ caller_pair, caller_counter }, f.list_i64);
+    const lender = try f.addProcPendingBody(&.{ lender_pair, lender_counter }, f.list_i64);
 
-    // The caller has an owned return because one path creates a fresh string.
-    // Its recursive path tail-calls a proc whose ordinary return borrows its
-    // parameter, so that edge needs an owned-return variant even though the
-    // argument itself can remain borrowed from outside the SCC.
+    // The caller has an owned return because one path creates a fresh list.
+    // Its recursive path tail-calls a proc whose ordinary return borrows a
+    // field of its parameter, so that edge needs an owned-return variant even
+    // though the argument itself can remain borrowed from outside the SCC.
     const caller_ret = try f.ret(caller_result);
     const caller_tail_call = try f.store.addCFStmt(.{ .assign_call = .{
         .target = caller_result,
         .proc = lender,
-        .args = try f.span(&.{ caller_text, caller_next }),
+        .args = try f.span(&.{ caller_pair, caller_next }),
         .next = caller_ret,
     } }, .test_fixture);
     const caller_recursive = try f.assignI64(caller_next, 0, caller_tail_call);
     const owned_base_ret = try f.ret(owned_base);
-    const caller_base = try f.assignFreshStr(owned_base, owned_base_ret);
+    const caller_base = try f.assignList(owned_base, &.{}, owned_base_ret);
     f.store.setProcSpecBody(caller, try f.switchStmt(caller_counter, caller_base, caller_recursive, null));
 
-    // This non-tail edge closes the call-graph SCC, then the proc returns its
-    // borrowed entry parameter. Its owned-return variant retains at its own
-    // return boundary, before the caller's tail edge begins.
-    const lender_ret = try f.ret(lender_text);
+    // This non-tail edge closes the call-graph SCC, then the proc returns a
+    // field of its borrowed entry parameter. Its owned-return variant retains
+    // the field at its own return boundary, before the caller's tail edge begins.
+    const lender_ret = try f.assignRefField(lent, lender_pair, 0, try f.ret(lent));
     const lender_call = try f.store.addCFStmt(.{ .assign_call = .{
         .target = ignored_owned,
         .proc = caller,
-        .args = try f.span(&.{ lender_text, lender_counter }),
+        .args = try f.span(&.{ lender_pair, lender_counter }),
         .next = lender_ret,
     } }, .test_fixture);
     f.store.setProcSpecBody(lender, lender_call);
@@ -25603,7 +25600,7 @@ test "RC interprocedural: tail call matches the caller return ownership" {
     try testing.expectEqual(owned_return_variant, rewritten_tail_call.proc);
     const after_tail_call = f.store.getCFStmt(rewritten_tail_call.next);
     try testing.expect(after_tail_call == .ret and after_tail_call.ret.value == rewritten_tail_call.target);
-    try f.expectRc(caller_text, 0, 0, 0);
+    try f.expectRc(caller_pair, 0, 0, 0);
 }
 
 test "RC interprocedural: borrowed call result anchors a recursive tail argument" {
@@ -26746,6 +26743,9 @@ test "ARC keeps a dynamic capture record in the frame when a captured value is f
             });
         }
     };
+    // The two slots of the pair passed at position 2 are the same two of the
+    // callee's parameter.
+    const both_slots = try d.f.store.addU32Span(&.{ 2, 2, 0, 1 });
     // take(pair): field = pair.0; changed = mutate(field); ret changed
     const take_pair_desc = try d.desc();
     const take_field_desc = try d.desc();
@@ -26768,6 +26768,7 @@ test "ARC keeps a dynamic capture record in the frame when a captured value is f
         .proc = take,
         .target = forwarded,
         .args = try d.f.span(&.{ forward_pair_desc, forward_field_desc, param }),
+        .extra = try d.f.store.addOptionalStmtRow(LIR.CallExtra, .{ .param_slots = both_slots }),
         .next = try d.f.ret(forwarded),
     } }, .test_fixture), d.dynamic, forwarded);
 
@@ -26797,6 +26798,7 @@ test "ARC keeps a dynamic capture record in the frame when a captured value is f
         .proc = forward,
         .target = result,
         .args = try d.f.span(&.{ pair_desc, field_desc, pair }),
+        .extra = try d.f.store.addOptionalStmtRow(LIR.CallExtra, .{ .param_slots = both_slots }),
         .next = try d.f.ret(result),
     } }, .test_fixture);
     body = try d.f.assignRefField(read, record, 2, try d.f.assignLowLevel(len, &.{read}, .{}, body));

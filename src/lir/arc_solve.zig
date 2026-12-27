@@ -4621,8 +4621,8 @@ fn demandConsumedMergedBorrows(
     }
 
     // Walk what a procedure returns: every value of an owned return, and
-    // every value of a borrowed return whose result a consumed value borrows
-    // through. A procedure that only returns a read of its parameter consumes
+    // every value of a borrowed return whose result is consumed or lends to a
+    // consumed value. A procedure that only returns a read of its parameter consumes
     // nothing of its argument: a caller that consumes the result reaches its
     // own argument through that result above.
     for (0..solver.store.procSpecCount()) |proc_index| {
@@ -4638,6 +4638,9 @@ fn demandConsumedMergedBorrows(
                 try work.append(allocator, value);
             }
         }
+    }
+    for (0..solver.demand.len) |index| {
+        if (solver.demand[index]) try appendLentReturns(solver, call_of_target, @intCast(index), &work, demanded);
     }
     for (lent.items) |source| try appendLentReturns(solver, call_of_target, source, &work, demanded);
     while (work.pop()) |source| {

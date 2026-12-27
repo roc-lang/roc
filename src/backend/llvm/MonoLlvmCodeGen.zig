@@ -13552,18 +13552,19 @@ pub const MonoLlvmCodeGen = struct {
     /// `dyn_count_field` (`compiled.fieldIncref`, `compiled.fieldDecref`).
     fn emitDynFieldCount(self: *MonoLlvmCodeGen, base_local: LocalId, field: u32, change: lir.LIR.FieldCountChange) Error!void {
         const ptr_ty = try self.ptrType();
-        const symbol = switch (change) {
-            .retain => "roc_desc_field_incref",
-            .release => "roc_desc_field_decref",
-        };
-        _ = try self.callBoxyRuntime(symbol, .void, &.{ ptr_ty, ptr_ty, .i32 }, &.{
+        const params = [_]LlvmBuilder.Type{ ptr_ty, ptr_ty, .i32 };
+        const args = [_]LlvmBuilder.Value{
             try self.wordValue(self.localDyn(base_local).?.desc),
             try self.bytesAddress(base_local),
             switch (self.store.dynFieldAccess(base_local, field)) {
                 .index => |field_index| try self.dynIndexValue(field_index),
                 .rest => unreachable, // ARC counts the rest of an open row's record through its own descriptor
             },
-        });
+        };
+        _ = switch (change) {
+            .retain => try self.callBoxyRuntime("roc_desc_field_incref", .void, &params, &args),
+            .release => try self.callBoxyRuntime("roc_desc_field_decref", .void, &params, &args),
+        };
     }
 
     fn emitDyn(self: *MonoLlvmCodeGen, target_or_null: ?LocalId, op: lir.LIR.DynOp) Error!void {
