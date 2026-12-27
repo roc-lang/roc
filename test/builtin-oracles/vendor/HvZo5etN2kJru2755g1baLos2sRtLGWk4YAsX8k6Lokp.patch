@@ -1,0 +1,112 @@
+--- a/Model.roc
++++ b/Model.roc
+@@ -1555,11 +1555,12 @@
+ 			$events = $events.append(ev)
+ 			$idx = $idx + 1
+ 		}
++		events = $events
+ 		{
+ 			lift_state,
+ 			lift_event: |ev| ev,
+-			action_index: |ev| position($events, ev) ?? $events.len(),
+-			probe_events: |_| $events,
++			action_index: |ev| position(events, ev) ?? events.len(),
++			probe_events: |_| events,
+ 		}
+ 	}
+
+@@ -3718,7 +3719,8 @@
+ 	var $strands = []
+ 	var $place = 0
+ 	for rule in rules {
+-		var $can = graph.map(|visited| !visited.stepped or (visited.meets.get($place) ?? Bool.True))
++		place = $place
++		var $can = graph.map(|visited| !visited.stepped or (visited.meets.get(place) ?? Bool.True))
+ 		var $work = []
+ 		var $at = 0
+ 		for can in $can {
+@@ -6150,7 +6152,8 @@
+ 	events = enabled.concat((ctx.bridge.probe_events)(state))
+ 	var $idx = 0.U64
+ 	for domain in ctx.lowered.event_domains {
+-		if !events.any(|e| (ctx.bridge.action_index)(e) == $idx and (domain.member)((ctx.bridge.lift_event)(e)).eval() == Ok(Bool.True)) {
++		idx = $idx
++		if !events.any(|e| (ctx.bridge.action_index)(e) == idx and (domain.member)((ctx.bridge.lift_event)(e)).eval() == Ok(Bool.True)) {
+ 			return Bool.False
+ 		}
+ 		$idx = $idx + 1
+--- a/RupCheck.roc
++++ b/RupCheck.roc
+@@ -416,12 +416,13 @@
+ 									}
+ 								}
+ 								if $deleted {
+-									kept_bucket = bucket.keep_if(|id| $alive.get(id) ?? Bool.False)
++									alive = $alive
++									kept_bucket = bucket.keep_if(|id| alive.get(id) ?? Bool.False)
+ 									# Update the pruned bucket in place (`Dict.remove` on refcounted list
+ 									# values hangs under Roc's LLVM backend).
+ 									$index = $index.insert(h, kept_bucket)
+ 									if target.len() == 1 {
+-										$units = $units.keep_if(|id| $alive.get(id) ?? Bool.False)
++										$units = $units.keep_if(|id| alive.get(id) ?? Bool.False)
+ 									}
+ 								}
+ 							}
+--- a/SymbolicModel.roc
++++ b/SymbolicModel.roc
+@@ -542,6 +542,7 @@
+ 				return Ok({ verdict: GaveUp({ k: $k, phase: Step, effort: $tracker.effort }), claims: $tracker.claims, action_vacuity: [], goals: [] })
+ 			}
+ 			vars = { start: machine.vars, choices: Solve.several(step_choice_vars(machine.actions), $k) }.Solve
++			k = $k
+ 			step_claim = |v| {
+ 				var $cur = v.start
+ 				var $visited = [v.start]
+@@ -552,7 +553,7 @@
+ 				for choice in v.choices {
+ 					$premises = $premises.append(chosen_guard(machine.actions, $cur, choice))
+ 					next = chosen_step(machine, $cur, choice)
+-					if $t + 1 < $k {
++					if $t + 1 < k {
+ 						$premises = $premises.append(checked_successor(machine, $cur, choice, next))
+ 						$premises = $premises.append(all_always(rules.always, next))
+ 						$premises = $premises.append(chosen_step_always(machine.actions, rules.step_always, $cur, choice, next))
+@@ -623,7 +624,7 @@
+ 								$premises = $premises.append(checked_successor(machine, $cur, choice, next))
+ 								$premises = $premises.append(all_always(rules.always, next))
+ 								$premises = $premises.append(chosen_step_always(machine.actions, rules.step_always, $cur, choice, next))
+-								if $t + 1 < $k {
++								if $t + 1 < k {
+ 									for earlier in $visited {
+ 										$premises = $premises.append((machine.same)(earlier, next).not())
+ 									}
+--- a/Term.roc
++++ b/Term.roc
+@@ -1821,10 +1821,12 @@
+ 		Given(defs, body) => {
+ 			var $widths = List.with_capacity(defs.len())
+ 			for def in defs {
+-				w = report_width(def, |i| $widths.get(i) ?? 0)
++				earlier = $widths
++				w = report_width(def, |i| earlier.get(i) ?? 0)
+ 				$widths = $widths.append(w)
+ 			}
+-			report_width(body, |i| $widths.get(i) ?? 0)
++			widths = $widths
++			report_width(body, |i| widths.get(i) ?? 0)
+ 		}
+ 		Ref(id) => ref_width(id)
+ 		_ => 1
+@@ -1885,8 +1887,9 @@
+ 			Given(defs, body) => {
+ 				var $locals = List.with_capacity(defs.len())
+ 				for def in defs {
+-					prior = $locals.map(|binding| binding.result)
+-					bits = report_width(def, |index| ($locals.get(index).map_ok(|binding| binding.width) ?? 0))
++					locals = $locals
++					prior = locals.map(|binding| binding.result)
++					bits = report_width(def, |index| (locals.get(index).map_ok(|binding| binding.width) ?? 0))
+ 					$locals = $locals.append({ term: def, result: run(def, values, prior), width: bits })
+ 				}
+ 				trace_value(body, values, names, { id, bindings: $locals }, Ok(id), started)

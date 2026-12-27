@@ -2031,7 +2031,10 @@ checker recovery. The recovery rules:
   is retired the same way, and a statement binding such a pattern binds
   nothing. A type variable reaches the signatures its requirements state,
   because lowering instantiates them with it. A declaration without a body
-  (annotation-only or hosted) has no code to retire and stays as it is. The
+  (annotation-only, derived or hosted), at top level or in a function body, has
+  no code to retire and stays as it is. A call that names a derived method and
+  is retired for an erroneous argument evaluates its arguments only, because
+  the method's name is no value. The
   sweep reports nothing: every error it meets has a report. It runs only for a
   module whose type store has held an error, so a module without errors does no
   work for it.
@@ -4770,13 +4773,24 @@ construct as a declaration. Identifier references do not report this warning,
 and neither parsing nor identifier interning treats `$` as a mutability marker.
 Lowering reads a binder's reassignability directly from its CIR pattern tag.
 
-Canonicalization reports a read of a `var` that some path to it has not
+A `var` belongs to the function that declares it. Canonicalization rejects any
+use of a `var` from inside another function, however deeply nested: a read
+reports `var_captured_by_function` and becomes a runtime error, and a write
+reports `var_across_function_boundary`. So no closure's capture list ever names
+a `var`, every captured binder keeps the value it holds where the closure is
+declared, and no later stage decides which of a `var`'s values a closure sees.
+An `expect` is not a function, so an `expect` inside a function can read that
+function's `var`s ("Control Flow and Var Writes Inside `expect`" says which it
+can write). The report suggests a name for a constant to hold the value: the
+`var`'s name without its `$`, with `current_` before it as often as it takes to
+get a name that is neither taken nor reserved. A read from a method of a type
+declared inside the `var`'s function reports `var_captured_by_method` instead,
+which says to pass the value as an argument, because a method can't capture a
+constant either ("Methods Never Capture").
+
+Canonicalization also reports a read of a `var` that some path to it has not
 assigned, and replaces that read with a runtime error
-(`DefiniteInitAnalyzer`). A closure reads the variables it captures when it is
-created, so creating one that captures an unassigned `var` is such a read,
-whichever lookups its body reaches: every lookup of the `var` in the closure's
-body, unreachable ones included, is reported and replaced, and the `var` leaves
-the capture list of the closure and of every closure nested in it.
+(`DefiniteInitAnalyzer`).
 
 Canonicalization also outputs two exact module-global value-definition lists.
 The selected-name list contains one definition for each source-visible value
@@ -10154,44 +10168,6 @@ procedure's declaration. So a method's function value holds no value of the
 body, only its table, and is immortal. This does not extend to ordinary
 closures, whose invocation-specific values remain runtime captures even when
 their code is identical.
-
-### Local Functions Read Snapshots Of `var`s
-
-A local function reads the value each `var` declared outside it had where the
-function is declared, whatever the `var` holds when the function is called.
-Canonicalization makes that explicit. For each outside `var` the right-hand
-side of a local function declaration reads, it binds an immutable snapshot
-(`Pattern.assign.snapshot_of`) in a statement directly before the declaration,
-in the order the body first reads them, and every read in that right-hand side
-names the snapshot. In
-
-```roc
-var $x = 1
-f = |n| n + $x
-$x = 2
-```
-
-`f` reads a binding whose declaration, between the first two lines, is `$x`. A
-declaration nested in another function's body reads the snapshot the outermost
-function made, unless the `var` belongs to a function in between. A `var` can
-be read only while it has a value, so where a function reads one that some path
-to its declaration has not assigned, the snapshot has no value either: each
-lookup of it in the function is the read that is reported and replaced
-(`DefiniteInitAnalyzer`), and the snapshot, which nothing then reads, binds
-`{}`.
-
-No reassignable binder is then ever read from outside the function declaration
-that reads it, so a local function is the same function wherever it is used:
-every stage may build it from its declaration at each use, from bindings that
-never change. Checking, capture lists, constant storage and lowering treat a
-snapshot like any other local binding.
-
-A lambda that is not itself the right-hand side of a declaration is evaluated
-once, where it is written, and reads the `var` there.
-
-A snapshot is not in the source. `NodeStore.getSourceExpr` reads through one to
-the `var`, and `NodeStore.isVarSnapshotStatement` identifies the statement, so
-tooling that shows or renames source names sees only the `var`.
 
 ### Body-Local Type Context
 
@@ -25090,7 +25066,8 @@ through an alias and retired every use of an erroneous value. The captures
 canonicalization lists on a closure predate both, and no stage after checking
 reads them. A local function is not a binder read: a use of it constructs the
 function from its declaration, and the bindings that function reads never
-change (Local Functions Read Snapshots Of `var`s). A site's needs propagate to
+change, because canonicalization rejects a use of a `var` from inside another
+function. A site's needs propagate to
 its lexical parent the same way, and the walk records which site binds each
 binder so the subtraction is exact. Recursive selections make
 this a least fixpoint, solved after the walk over the recorded selections.
@@ -38102,6 +38079,13 @@ Roc or interpreter wrapper exports the platform's declared entrypoint, which
 receives process arguments from that runtime and returns the exit status.
 The explicit synthetic-platform flag selects these link inputs; builds using
 an application-declared platform consume that platform's own inputs.
+
+`echo!` is designed to minimize overhead. It deliberately does not handle a
+write that fails because stdout is broken, closed, full or non-blocking:
+output can be lost, and nothing promises that the program reports the loss or
+that its exit status shows it. An application that needs reliable output uses a
+platform that provides it.
+
 The interpreter archive imports only its runtime dependencies. On Linux it
 uses direct OS operations without libc, so compiler-only libraries cannot
 introduce libc requirements into the freestanding default-platform program.

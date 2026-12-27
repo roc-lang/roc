@@ -448,6 +448,8 @@ const copied_diagnostic_shapes = [_]DiagnosticShape{
     .{ .cir = "default_not_allowed_on_local_type_decl", .tag = .diag_default_not_allowed_on_local_type_decl, .payload = null, .names = &.{} },
     .{ .cir = "module_header_deprecated", .tag = .diag_module_header_deprecated, .payload = null, .names = &.{} },
     .{ .cir = "var_across_function_boundary", .tag = .diag_var_across_function_boundary, .payload = null, .names = &.{} },
+    .{ .cir = "var_captured_by_function", .tag = .diag_var_captured_by_function, .payload = "diag_two_idents", .names = &.{ "ident", "constant" } },
+    .{ .cir = "var_captured_by_method", .tag = .diag_var_captured_by_method, .payload = "diag_single_ident", .names = &.{"ident"} },
     .{ .cir = "var_update_call_target_immutable", .tag = .diag_var_update_call_target_immutable, .payload = "diag_single_ident", .names = &.{"ident"} },
     .{ .cir = "var_update_call_target_field", .tag = .diag_var_update_call_target_field, .payload = null, .names = &.{} },
     .{ .cir = "var_update_call_target_not_binding", .tag = .diag_var_update_call_target_not_binding, .payload = null, .names = &.{} },
@@ -1098,6 +1100,8 @@ const DiagnosticNodeTag = enum {
     diag_pattern_not_canonicalized,
     diag_if_expr_without_else,
     diag_var_across_function_boundary,
+    diag_var_captured_by_function,
+    diag_var_captured_by_method,
     diag_var_update_call_target_immutable,
     diag_var_update_call_target_field,
     diag_var_update_call_target_not_binding,
@@ -1673,7 +1677,7 @@ pub fn deinit(store: *NodeStore) void {
 /// when adding/removing variants from ModuleEnv unions. Update these when modifying the unions.
 ///
 /// Count of the diagnostic nodes in the ModuleEnv
-pub const MODULEENV_DIAGNOSTIC_NODE_COUNT = 101;
+pub const MODULEENV_DIAGNOSTIC_NODE_COUNT = 103;
 /// Count of the expression nodes in the ModuleEnv
 pub const MODULEENV_EXPR_NODE_COUNT = 59;
 /// Count of the statement nodes in the ModuleEnv
@@ -2322,31 +2326,10 @@ fn childrenMakeLiteralOnly(store: *const NodeStore, expr: CIR.Expr) bool {
 }
 
 /// Retrieves an expression as written in source, reading through a runtime
-/// error put in its place and through a local function's snapshot of a `var`
-/// to the `var` the source names.
+/// error put in its place.
 pub fn getSourceExpr(store: *const NodeStore, expr: CIR.Expr.Idx) CIR.Expr {
     const node_idx: Node.Idx = @fromBackingInt(@intCast(@backingInt(expr)));
-    var source = store.exprFromNode(node_idx, store.sourceNode(node_idx));
-    if (source == .e_lookup_local) {
-        if (store.varOfSnapshot(source.e_lookup_local.pattern_idx)) |var_pattern| {
-            source.e_lookup_local.pattern_idx = var_pattern;
-        }
-    }
-    return source;
-}
-
-/// The `var` whose value `pattern` holds a local function's snapshot of, or
-/// null when `pattern` is not such a snapshot.
-pub fn varOfSnapshot(store: *const NodeStore, pattern: CIR.Pattern.Idx) ?CIR.Pattern.Idx {
-    if (store.patternKind(pattern) != .assign) return null;
-    return store.patternView(pattern).assign.get(.snapshot_of);
-}
-
-/// Whether canonicalization made this statement to bind a local function's
-/// snapshot of a `var`; no source statement corresponds to it.
-pub fn isVarSnapshotStatement(store: *const NodeStore, statement: CIR.Statement.Idx) bool {
-    if (store.statementKind(statement) != .s_decl) return false;
-    return store.varOfSnapshot(store.statementView(statement).s_decl.get(.pattern)) != null;
+    return store.exprFromNode(node_idx, store.sourceNode(node_idx));
 }
 
 fn exprFromNode(store: *const NodeStore, node_idx: Node.Idx, node: Node) CIR.Expr {
@@ -2692,11 +2675,6 @@ pub fn replaceExprWithLocalLookup(
         .pattern_idx = @backingInt(pattern_idx),
     } });
     store.nodes.set(node_idx, node);
-}
-
-/// Replaces an expression whose value nothing reads with `{}`.
-pub fn replaceExprWithEmptyRecord(store: *NodeStore, expr_idx: CIR.Expr.Idx) void {
-    store.nodes.set(@fromBackingInt(@intCast(@backingInt(expr_idx))), Node.init(.expr_empty_record));
 }
 
 /// Replaces an imported-type associated lookup with its exact checked target.
@@ -3449,15 +3427,6 @@ pub fn sourceNode(store: *const NodeStore, node_idx: Node.Idx) Node {
     if (node.tag != .malformed) return node;
     const source_node = node.getPayload().malformed.source_node.get() orelse return node;
     return store.replaced_source_nodes.get(@fromBackingInt(@intCast(source_node)));
-}
-
-/// Keep only the first `len` captures of closure expression `closure_idx`.
-pub fn shrinkClosureCaptures(store: *NodeStore, closure_idx: CIR.Expr.Idx, len: u32) void {
-    const node = store.nodes.get(@fromBackingInt(@intCast(@backingInt(closure_idx))));
-    std.debug.assert(node.tag == .expr_closure);
-    const closure = &store.closure_data.items()[node.getPayload().expr_closure.closure_data_idx];
-    std.debug.assert(len <= closure.captures_len);
-    closure.captures_len = len;
 }
 
 /// Updates the body of an e_lambda expression.
@@ -6030,6 +5999,8 @@ pub fn addDiagnosticUnregistered(store: *NodeStore, reason: CIR.Diagnostic) Allo
         .default_not_allowed_on_local_type_decl,
         .record_default_reference_cycle,
         .var_across_function_boundary,
+        .var_captured_by_function,
+        .var_captured_by_method,
         .var_update_call_target_immutable,
         .var_update_call_target_field,
         .var_update_call_target_not_binding,
@@ -6214,6 +6185,8 @@ pub fn getDiagnostic(store: *const NodeStore, diagnostic: CIR.Diagnostic.Idx) CI
         .diag_pattern_not_canonicalized,
         .diag_if_expr_without_else,
         .diag_var_across_function_boundary,
+        .diag_var_captured_by_function,
+        .diag_var_captured_by_method,
         .diag_var_update_call_target_immutable,
         .diag_var_update_call_target_field,
         .diag_var_update_call_target_not_binding,

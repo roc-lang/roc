@@ -277,19 +277,6 @@ test "method calling a sibling that names a function from another module or the 
     );
 }
 
-test "method reading a var of the enclosing body is reported at the read" {
-    try expectCapturesAt(
-        \\run = |x| {
-        \\    var $total = x
-        \\    $total = $total + 1
-        \\    T := { n : U64 }.{
-        \\        sum = |t| t.n + $total
-        \\    }
-        \\    T.{ n: x }.sum()
-        \\}
-    , &.{"$total"}, &.{"$total"});
-}
-
 /// Expect exactly the reports `titles` names, in order.
 fn expectTitles(source: []const u8, titles: []const []const u8) TestEnv.TestEnvError!void {
     var test_env = try TestEnv.init("Test", source);

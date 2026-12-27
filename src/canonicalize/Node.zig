@@ -253,6 +253,8 @@ pub const Tag = enum {
     diag_redundant_expose_main_type,
     diag_invalid_main_type_rename_in_exposing,
     diag_var_across_function_boundary,
+    diag_var_captured_by_function,
+    diag_var_captured_by_method,
     diag_var_update_call_target_immutable,
     diag_var_update_call_target_field,
     diag_var_update_call_target_not_binding,
@@ -412,7 +414,7 @@ pub const Payload = extern union {
     expr_return: ExprReturn,
     // === Pattern payloads ===
     pattern_identifier: PatternIdentifier,
-    pattern_var_identifier: PatternVarIdentifier,
+    pattern_var_identifier: PatternIdentifier,
     pattern_as: PatternAs,
     pattern_applied_tag: PatternAppliedTag,
     pattern_record_destructure: PatternRecordDestructure,
@@ -979,12 +981,6 @@ pub const Payload = extern union {
     // --- Patterns ---
 
     pub const PatternIdentifier = extern struct {
-        ident: u32,
-        snapshot_of: collections.OptionalU32 = .none,
-        _padding: [8]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
-    };
-
-    pub const PatternVarIdentifier = extern struct {
         ident: u32,
         _padding: [12]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
     };

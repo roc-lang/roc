@@ -419,12 +419,6 @@ scratch_reassign_targets: base.Scratch(Pattern.Idx),
 /// Local function declaration patterns that are visible as direct local
 /// procedures in the current canonicalization context.
 scratch_local_function_patterns: collections.IndexedStack(Pattern.Idx),
-/// The local function declarations whose bodies are being canonicalized,
-/// innermost last.
-open_local_functions: std.ArrayListUnmanaged(OpenLocalFunction) = .empty,
-/// The snapshots the open local function declarations have made, by the `var`
-/// each one reads.
-var_snapshots: std.AutoHashMapUnmanaged(Pattern.Idx, VarSnapshot) = .empty,
 /// Names declared in the current (and enclosing) block bodies, recorded from
 /// parser-owned declaration inventory so a lookup miss can tell "used before
 /// its local definition" apart from a genuinely unknown identifier. Each entry
@@ -581,8 +575,6 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .defining_bound_positions = .lexical,
     .scratch_reassign_targets = .scratch,
     .scratch_local_function_patterns = .frame_partitioned,
-    .open_local_functions = .frame_stack,
-    .var_snapshots = .frame_partitioned,
     .scratch_block_local_defs = .frame_partitioned,
     .scratch_local_type_decls = .keyed,
     .scratch_global_value_defs = .keyed,
@@ -637,29 +629,6 @@ fn patternKey(idx: Pattern.Idx) Pattern.Idx {
 }
 
 const PatternScratch = IndexedScratch(Pattern.Idx, Pattern.Idx, patternKey);
-
-/// A local function declaration whose body is being canonicalized. A local
-/// function reads the value each outside `var` had where the function is
-/// declared, so its declaration binds a snapshot of each `var` it reads ahead
-/// of the function itself (design.md "Local Functions Read Snapshots Of
-/// `var`s").
-const OpenLocalFunction = struct {
-    /// The first node of the function's body. A `var` whose pattern has a
-    /// lower index is declared outside the function.
-    first_node: u32,
-    /// The `var`s this declaration has snapshots of, in the order the body
-    /// first reads them, linked through `VarSnapshot.next`.
-    first_var: ?Pattern.Idx = null,
-    last_var: ?Pattern.Idx = null,
-};
-
-const VarSnapshot = struct {
-    /// The immutable binding that holds the `var`'s value.
-    pattern: Pattern.Idx,
-    /// Where the function's body first reads the `var`.
-    read_region: Region,
-    next: ?Pattern.Idx = null,
-};
 
 /// A name declared in a block body (for sequential local-let scoping). Recorded
 /// from parser-owned declaration inventory; used to recognize "used before its
@@ -1051,8 +1020,6 @@ pub fn deinit(
     self.defining_bound_positions.deinit(gpa);
     self.scratch_reassign_targets.deinit();
     self.scratch_local_function_patterns.deinit();
-    self.open_local_functions.deinit(self.env.gpa);
-    self.var_snapshots.deinit(self.env.gpa);
     self.pattern_binders.deinit(gpa);
     self.scratch_block_local_defs.deinit();
     self.scratch_local_type_decls.deinit(gpa);
@@ -4162,6 +4129,7 @@ fn prepareAssociatedDeclBody(
     anno_name_region: ?Region,
     type_var_scope: ?TypeVarScopeIdx,
 ) std.mem.Allocator.Error!AssociatedDeclBodyWork {
+    self.scopes.items[self.currentScopeIdx()].in_method = self.declBodyIsLambda(decl.body);
     const pattern_region = self.parse_ir.tokenizedRegionToRegion(self.parse_ir.store.getPattern(decl.pattern).to_tokenized_region());
     try self.warnAboutBindingName(decl_ident, pattern_region, .immutable);
     const pattern_idx = try self.findOrCreateAssocPattern(
@@ -5144,6 +5112,7 @@ fn canonicalizeAssociatedItems(
     self: *Self,
     state: *AssociatedItemsState,
 ) std.mem.Allocator.Error!AssociatedItemsResult {
+    self.scopes.items[self.currentScopeIdx()].in_method = false;
     const work = state.work;
     const owner_stmt_idx = work.owner_stmt_idx;
     const parent_name = work.qualified_name_idx;
@@ -9353,11 +9322,10 @@ fn canonicalizedRuntimeErrorExpr(self: *Self, diagnostic: Diagnostic) std.mem.Al
 
 fn canonicalizedLocalLookup(
     self: *Self,
-    named_pattern: Pattern.Idx,
+    pattern_idx: Pattern.Idx,
     region: Region,
 ) std.mem.Allocator.Error!CanonicalizedExpr {
-    try self.used_patterns.put(named_pattern, {});
-    const pattern_idx = try self.localFunctionSnapshot(named_pattern, region) orelse named_pattern;
+    try self.used_patterns.put(pattern_idx, {});
 
     const expr_idx = try self.env.addExpr(CIR.Expr{ .e_lookup_local = .{
         .pattern_idx = pattern_idx,
@@ -9368,81 +9336,6 @@ fn canonicalizedLocalLookup(
         .free_vars = try self.freeVarsForLocalLookup(pattern_idx),
         .diverges = false,
     };
-}
-
-/// The snapshot a read of `pattern_idx` names when the read is inside a local
-/// function and `pattern_idx` is a `var` declared outside it. The outermost
-/// such function takes the snapshot; the functions inside it read that one.
-fn localFunctionSnapshot(
-    self: *Self,
-    pattern_idx: Pattern.Idx,
-    region: Region,
-) std.mem.Allocator.Error!?Pattern.Idx {
-    const open = self.open_local_functions.items;
-    if (open.len == 0 or !self.isVarPattern(pattern_idx)) return null;
-    if (self.var_snapshots.get(pattern_idx)) |snapshot| return snapshot.pattern;
-
-    // Functions open in node order, so the ones the `var` is outside of are a
-    // suffix.
-    const outermost = std.sort.partitionPoint(OpenLocalFunction, open, @backingInt(pattern_idx), struct {
-        fn declaresVar(var_node: u32, candidate: OpenLocalFunction) bool {
-            return candidate.first_node <= var_node;
-        }
-    }.declaresVar);
-    if (outermost == open.len) return null;
-    const function = &open[outermost];
-
-    const ident = self.env.store.patternView(pattern_idx).var_assign.get(.ident);
-    const snapshot = try self.env.addPattern(Pattern{ .assign = .{
-        .ident = ident,
-        .snapshot_of = pattern_idx,
-    } }, self.env.store.getPatternRegion(pattern_idx));
-    try self.var_snapshots.putNoClobber(self.env.gpa, pattern_idx, .{ .pattern = snapshot, .read_region = region });
-    if (function.last_var) |last| {
-        self.var_snapshots.getPtr(last).?.next = pattern_idx;
-    } else {
-        function.first_var = pattern_idx;
-    }
-    function.last_var = pattern_idx;
-    return snapshot;
-}
-
-fn beginLocalFunction(self: *Self) std.mem.Allocator.Error!void {
-    try self.open_local_functions.append(self.env.gpa, .{ .first_node = @intCast(self.env.store.nodes.len()) });
-}
-
-/// Close the innermost open local function declaration, adding to `block` the
-/// statements that bind its snapshots.
-fn finishLocalFunction(self: *Self, block: BlockState) std.mem.Allocator.Error!void {
-    var next = self.open_local_functions.getLast().first_var;
-    while (next) |var_pattern| {
-        const snapshot = self.var_snapshots.get(var_pattern) orelse unreachable; // the function lists only `var`s with a snapshot
-        const read = try self.env.addExpr(CIR.Expr{ .e_lookup_local = .{ .pattern_idx = var_pattern } }, snapshot.read_region);
-        const stmt_idx = try self.env.addStatement(Statement{ .s_decl = .{
-            .pattern = snapshot.pattern,
-            .expr = read,
-            .anno = null,
-        } }, snapshot.read_region);
-        try self.addOwnBlockStatement(block, .{
-            .idx = stmt_idx,
-            .free_vars = try self.freeVarsForLocalLookup(var_pattern),
-            .diverges = false,
-        });
-        next = snapshot.next;
-    }
-    self.closeLocalFunctions(self.open_local_functions.items.len - 1);
-}
-
-/// Close the open functions above `depth`, dropping the snapshots they made.
-fn closeLocalFunctions(self: *Self, depth: usize) void {
-    while (self.open_local_functions.items.len > depth) {
-        const function = self.open_local_functions.pop().?;
-        var next = function.first_var;
-        while (next) |var_pattern| {
-            const removed = self.var_snapshots.fetchRemove(var_pattern) orelse unreachable; // the function lists only `var`s with a snapshot
-            next = removed.value.next;
-        }
-    }
 }
 
 fn canonicalizedAssociatedLookup(
@@ -10088,36 +9981,63 @@ fn canonicalizeUnqualifiedIdentExpr(
     ident: Ident.Idx,
     region: Region,
 ) std.mem.Allocator.Error!CanonicalizedExpr {
-    switch (self.scopeLookup(.ident, ident)) {
-        .found => |innermost_pattern_idx| {
-            const found_pattern_idx = if (self.isDefiningBoundVar(innermost_pattern_idx)) blk: {
-                // A non-lambda associated member is not a valid target for its
-                // own body, so its name there means whatever the member
-                // shadows.
-                const binding = self.scopeBindings(.ident).innermostBinding(ident) orelse unreachable; // the scope lookup just found it
-                if (self.scopes.items[binding.scope].associated_type_name == null) {
-                    return try self.canonicalizedMalformedExpr(Diagnostic{ .self_referential_definition = .{
-                        .ident = ident,
-                        .region = region,
-                    } });
-                }
-                const outer = self.scopeBindings(.ident).shadowedBinding(binding) orelse
-                    return try self.canonicalizeUnboundUnqualifiedIdentExpr(ident, region);
-                break :blk outer.value;
-            } else innermost_pattern_idx;
+    const bindings = self.scopeBindings(.ident);
+    const innermost = bindings.innermostBinding(ident) orelse
+        return try self.canonicalizeUnboundUnqualifiedIdentExpr(ident, region);
+    const binding = if (self.isDefiningBoundVar(innermost.value)) blk: {
+        // A non-lambda associated member is not a valid target for its own
+        // body, so its name there means whatever the member shadows.
+        if (self.scopes.items[innermost.scope].associated_type_name == null) {
+            return try self.canonicalizedMalformedExpr(Diagnostic{ .self_referential_definition = .{
+                .ident = ident,
+                .region = region,
+            } });
+        }
+        break :blk bindings.shadowedBinding(innermost) orelse
+            return try self.canonicalizeUnboundUnqualifiedIdentExpr(ident, region);
+    } else innermost;
 
-            try self.checkUsedUnderscoreVariable(ident, region);
+    try self.checkUsedUnderscoreVariable(ident, region);
 
-            if (self.current_local_def_index) |idx| {
-                const entry = self.scratch_block_local_defs.at(idx);
-                if (entry.fwd_ref_from) |fwd_from| {
-                    if (fwd_from.eql(ident)) entry.refs_back = true;
-                }
-            }
+    if (self.isVarPattern(binding.value) and self.crossesFunctionBoundary(binding.scope)) {
+        try self.used_patterns.put(binding.value, {});
+        if (self.crossesMethodBoundary(binding.scope)) {
+            return try self.canonicalizedMalformedExpr(Diagnostic{ .var_captured_by_method = .{
+                .ident = ident,
+                .region = region,
+            } });
+        }
+        return try self.canonicalizedMalformedExpr(Diagnostic{ .var_captured_by_function = .{
+            .ident = ident,
+            .constant = try self.constantNameForVar(ident),
+            .region = region,
+        } });
+    }
 
-            return try self.canonicalizedLocalLookup(found_pattern_idx, region);
-        },
-        .not_found => return try self.canonicalizeUnboundUnqualifiedIdentExpr(ident, region),
+    if (self.current_local_def_index) |idx| {
+        const entry = self.scratch_block_local_defs.at(idx);
+        if (entry.fwd_ref_from) |fwd_from| {
+            if (fwd_from.eql(ident)) entry.refs_back = true;
+        }
+    }
+
+    return try self.canonicalizedLocalLookup(binding.value, region);
+}
+
+/// The name an error suggests for a constant that holds the value of the `var`
+/// named `ident`: the name without its `$`, with as many `current_` prefixes
+/// as it takes to be a name the constant could have.
+fn constantNameForVar(self: *Self, ident: Ident.Idx) std.mem.Allocator.Error!Ident.Idx {
+    var name = std.ArrayList(u8).empty;
+    defer name.deinit(self.env.gpa);
+    try name.appendSlice(self.env.gpa, std.mem.trimStart(u8, self.env.getIdent(ident), "$"));
+    while (true) {
+        const constant = try self.env.insertIdent(Ident.for_text(name.items));
+        const taken = Token.keywords.has(name.items) or
+            self.scopeContains(.ident, constant) != null or
+            self.active_decl_values.contains(constant);
+        if (!taken) return constant;
+        try name.insertSlice(self.env.gpa, 0, "current_");
     }
 }
 
@@ -10928,10 +10848,6 @@ fn blockHasUninitializedVar(self: *Self, stmts: Statement.Span) bool {
 const DefiniteInitAnalyzer = struct {
     can: *Self,
     allocator: Allocator,
-    /// How many `closure` jobs are in progress. Within one, every component
-    /// answers that control continues, so unreachable code is visited too, and
-    /// no reassignment initializes a variable.
-    open_closures: u32 = 0,
 
     const VarState = struct {
         pattern: Pattern.Idx,
@@ -11064,10 +10980,6 @@ const DefiniteInitAnalyzer = struct {
             index: usize = 0,
             stage: enum { next, cond, body, else_ } = .next,
         },
-        /// A closure that captures an uninitialized variable. Creating the
-        /// closure reads the variable, whichever lookups its body reaches, so
-        /// every lookup of it anywhere in the body is reported.
-        closure: struct { closure: Expr.Idx, entered: bool = false },
         match: struct {
             match: Expr.Match,
             normal: std.ArrayList(InitState) = .empty,
@@ -11100,7 +11012,7 @@ const DefiniteInitAnalyzer = struct {
                 .done => |continues| {
                     var finished = frames.pop().?;
                     self.releaseFrame(&finished);
-                    const answer = if (self.open_closures != 0) true else switch (finished.post) {
+                    const answer = switch (finished.post) {
                         .none => continues,
                         .force_false => false,
                         .reassign => |pattern| blk: {
@@ -11127,7 +11039,7 @@ const DefiniteInitAnalyzer = struct {
                 if (if_.branch_state) |box| self.destroyState(box);
                 self.deinitStates(&if_.normal);
             },
-            .expr, .stmt, .forward, .seq, .record, .block, .closure => {},
+            .expr, .stmt, .forward, .seq, .record, .block => {},
         }
         frame.job = .forward;
     }
@@ -11220,17 +11132,6 @@ const DefiniteInitAnalyzer = struct {
                 if (index == stmts.len) return exprStep(state, block.final_expr);
                 trimBreakStates(breaks, block.break_start, block.local_start);
                 state.trimTo(block.local_start);
-                return .{ .done = true };
-            },
-            .closure => |*closure| {
-                if (!closure.entered) {
-                    closure.entered = true;
-                    self.open_closures += 1;
-                    const lambda = self.can.env.store.exprView(closure.closure).e_closure.decode().lambda_idx;
-                    return exprStep(state, self.can.env.store.exprView(lambda).e_lambda.get(.body));
-                }
-                self.open_closures -= 1;
-                self.dropUninitializedCaptures(state, closure.closure);
                 return .{ .done = true };
             },
             .loop => |*loop| switch (loop.stage) {
@@ -11426,16 +11327,10 @@ const DefiniteInitAnalyzer = struct {
             .e_ellipsis,
             .e_anno_only,
             .e_derived_method,
+            .e_closure,
             .e_lambda,
             .e_hosted_lambda,
             => return .{ .done = true },
-            .e_closure => closure_blk: {
-                const captures = self.can.env.store.exprView(expr_idx).e_closure.decode().captures;
-                for (self.can.env.store.sliceCaptures(captures)) |capture| {
-                    if (state.isTrackedUninitialized(self.can.env.store.getCapture(capture).pattern_idx)) break;
-                } else return .{ .done = true };
-                break :closure_blk .{ .closure = .{ .closure = expr_idx } };
-            },
             .e_runtime_error => seqJob(null, self.can.env.store.exprView(expr_idx).e_runtime_error.get(.evaluated), null),
             .e_crash => return .{ .done = false },
             .e_break => {
@@ -11536,19 +11431,7 @@ const DefiniteInitAnalyzer = struct {
     ) Allocator.Error!?Step {
         const state = frame.state;
         frame.job = switch (self.can.env.store.statementKind(stmt_idx)) {
-            .s_decl => decl__blk: {
-                const store = &self.can.env.store;
-                const decl = store.statementView(stmt_idx).s_decl.decode();
-                if (store.varOfSnapshot(decl.pattern)) |var_pattern| if (state.isTrackedUninitialized(var_pattern)) {
-                    // The function after this statement reads the `var` only
-                    // through the snapshot, so its reads are the ones
-                    // reported, and nothing reads the snapshot itself.
-                    try state.addUninitialized(self.allocator, decl.pattern);
-                    store.replaceExprWithEmptyRecord(decl.expr);
-                    return .{ .done = true };
-                };
-                break :decl__blk .{ .expr = decl.expr };
-            },
+            .s_decl => .{ .expr = self.can.env.store.statementView(stmt_idx).s_decl.get(.expr) },
             .s_var => .{ .expr = self.can.env.store.statementView(stmt_idx).s_var.get(.expr) },
             .s_var_uninitialized => {
                 const var_ = self.can.env.store.statementView(stmt_idx).s_var_uninitialized.decode();
@@ -11714,21 +11597,6 @@ const DefiniteInitAnalyzer = struct {
                 => {},
             }
         }
-    }
-
-    /// Take the variables `state` has not initialized out of a closure's
-    /// captures: every lookup of one in the closure's body was reported and
-    /// replaced with a runtime error, so the body reads none of them.
-    fn dropUninitializedCaptures(self: *@This(), state: *const InitState, closure_idx: Expr.Idx) void {
-        const store = &self.can.env.store;
-        const captures = store.sliceCaptures(store.exprView(closure_idx).e_closure.decode().captures);
-        var kept: u32 = 0;
-        for (captures) |capture| {
-            if (state.isTrackedUninitialized(store.getCapture(capture).pattern_idx)) continue;
-            captures[kept] = capture;
-            kept += 1;
-        }
-        store.shrinkClosureCaptures(closure_idx, kept);
     }
 
     fn reportUninitializedRead(self: *@This(), expr_idx: Expr.Idx, pattern_idx: Pattern.Idx) Allocator.Error!void {
@@ -11927,10 +11795,13 @@ fn resolveVarUpdateTarget(self: *Self, target: AST.Expr.Idx) std.mem.Allocator.E
             }
             return switch (try self.checkVarWrite(ident_idx, binding, region)) {
                 .allowed => .{ .write = binding.pattern_idx },
-                .rejected => |rejection| .{ .rejected_write = .{
-                    .pattern_idx = binding.pattern_idx,
-                    .rejection = rejection,
-                } },
+                .rejected => |rejection| {
+                    try self.used_patterns.put(binding.pattern_idx, {});
+                    return .{ .rejected_write = .{
+                        .pattern_idx = binding.pattern_idx,
+                        .rejection = rejection,
+                    } };
+                },
             };
         },
         .field_access => return .{ .not_var = Diagnostic{ .var_update_call_target_field = .{ .region = region } } },
@@ -12011,9 +11882,10 @@ const VarUpdateRejection = union(enum) {
 };
 
 /// The children a rejected var update call canonicalizes only for their
-/// lookups and diagnostics: its arguments, its `?` handler, and, unless it is
-/// canonicalized on its own, its target. Their results and free variables are
-/// dropped.
+/// lookups and diagnostics: its arguments, its `?` handler, and its target,
+/// unless that is canonicalized on its own or is a `var` the call may not
+/// write, whose rejection is the only thing to report about it. Their results
+/// and free variables are dropped.
 const VarUpdateDiscardedChildren = struct {
     count: u32,
     free_vars_start: u32,
@@ -12063,19 +11935,20 @@ fn scheduleVarUpdateRejected(
     rejection: VarUpdateRejection,
     sink: ?VarUpdateStatementSink,
     as_child: bool,
+    with_target: bool,
 ) std.mem.Allocator.Error!void {
     const finish: ExprFinishVarUpdateRejectedWork = .{
         .rejection = rejection,
         .sink = sink,
         .region = syntax.region,
-        .discarded = self.varUpdateDiscardedChildren(syntax, true),
+        .discarded = self.varUpdateDiscardedChildren(syntax, with_target),
     };
     if (as_child) {
         try stacks.pushChild(.finish_var_update_rejected, frame_allocator, finish);
     } else {
         try stacks.push(.finish_var_update_rejected, frame_allocator, finish);
     }
-    try self.scheduleVarUpdateDiscardedChildren(stacks, frame_allocator, syntax, true);
+    try self.scheduleVarUpdateDiscardedChildren(stacks, frame_allocator, syntax, with_target);
 }
 
 /// Schedules a var update call used as an expression:
@@ -12116,8 +11989,8 @@ fn scheduleResolvedVarUpdateCallExpr(
         },
         .rejected_write => |rejected| try self.scheduleVarUpdateRejected(stacks, frame_allocator, syntax, .{ .malformed = switch (rejected.rejection) {
             .across_function_boundary, .in_expect => |diagnostic| diagnostic,
-        } }, null, as_child),
-        .not_var => |diagnostic| try self.scheduleVarUpdateRejected(stacks, frame_allocator, syntax, .{ .malformed = diagnostic }, null, as_child),
+        } }, null, as_child, false),
+        .not_var => |diagnostic| try self.scheduleVarUpdateRejected(stacks, frame_allocator, syntax, .{ .malformed = diagnostic }, null, as_child, true),
         .unbound => |ident| try self.scheduleVarUpdateUnboundTarget(stacks, frame_allocator, syntax, ident, as_child),
     }
 }
@@ -12169,8 +12042,8 @@ fn scheduleVarUpdateStatement(
         .rejected_write => |rejected| try self.scheduleVarUpdateRejected(stacks, frame_allocator, syntax, .{ .write_statement = .{
             .pattern_idx = rejected.pattern_idx,
             .rejection = rejected.rejection,
-        } }, sink, false),
-        .not_var => |diagnostic| try self.scheduleVarUpdateRejected(stacks, frame_allocator, syntax, .{ .malformed = diagnostic }, sink, false),
+        } }, sink, false, false),
+        .not_var => |diagnostic| try self.scheduleVarUpdateRejected(stacks, frame_allocator, syntax, .{ .malformed = diagnostic }, sink, false, true),
         .unbound => |ident| {
             switch (sink) {
                 .block => |b| try stacks.push(.finish_block_expr_stmt, frame_allocator, .{
@@ -12309,9 +12182,7 @@ fn scheduleBlockDeclContinuation(
     }
 
     const saved_defining_bound_vars = self.defining_bound_vars;
-    if (is_lambda) {
-        try self.beginLocalFunction();
-    } else {
+    if (!is_lambda) {
         self.defining_bound_vars = try self.beginDefiningBoundVars(pattern_idx, reassign_targets_start);
     }
     self.scratch_reassign_targets.clearFrom(reassign_targets_start);
@@ -12324,7 +12195,6 @@ fn scheduleBlockDeclContinuation(
         .pattern_reused_existing_var = pattern_reused_existing_var,
         .ast_stmt_idx = ast_stmt_idx,
         .annotation = mb_validated_anno,
-        .is_local_function = is_lambda,
         .saved_defining_bound_vars = saved_defining_bound_vars,
         .saved_current_local_def_ident = saved_current_local_def_ident,
         .saved_current_local_def_index = saved_current_local_def_index,
@@ -12991,7 +12861,6 @@ fn runExprKernel(
     // this kernel's indexed scratch, including any entries shadowing its caller.
     const block_defs_top = self.scratch_block_local_defs.top();
     const local_functions_top = self.scratch_local_function_patterns.count();
-    const open_functions_depth = self.open_local_functions.items.len;
     const initial_captures_top = self.scratch_captures.top();
     const initial_bound_vars_top = self.scratch_bound_vars.top();
     const initial_def_ident = self.current_local_def_ident;
@@ -12999,7 +12868,6 @@ fn runExprKernel(
     errdefer {
         self.scratch_block_local_defs.clearFrom(block_defs_top);
         self.scratch_local_function_patterns.truncate(local_functions_top);
-        self.closeLocalFunctions(open_functions_depth);
         self.scratch_captures.clearFrom(initial_captures_top);
         self.scratch_bound_vars.clearFrom(initial_bound_vars_top);
         self.current_local_def_ident = initial_def_ident;
@@ -14950,7 +14818,6 @@ fn runExprKernel(
             const result_start = child_slots.items.len - 1;
             const expr = child_slots.items[result_start].expr;
             self.debugAssertLocalFunctionDeclRecorded(state.ast_stmt_idx, state.pattern_idx, expr.idx);
-            if (state.is_local_function) try self.finishLocalFunction(state.block);
             const stmt_idx = if (state.var_update_var) |var_pattern| blk: {
                 const patterns_top = self.env.store.scratchPatternTop();
                 try self.env.store.addScratchPattern(state.pattern_idx);
@@ -16092,6 +15959,7 @@ fn runExprKernel(
             const capture_info: Expr.Capture.Span = blk: {
                 const scratch_start = self.env.store.scratch.?.captures.top();
                 for (captures_slice) |pattern_idx| {
+                    std.debug.assert(!self.isVarPattern(pattern_idx)); // `canonicalizeUnqualifiedIdentExpr` rejects a read of a var from inside another function
                     const name = self.boundPatternIdent(pattern_idx) orelse
                         base.invariant("canonicalization invariant violated: a captured pattern binds no identifier", .{});
                     const capture = Expr.Capture{
@@ -18813,7 +18681,6 @@ const ExprFinishBlockDeclStmtWork = struct {
     pattern_reused_existing_var: bool,
     ast_stmt_idx: AST.Statement.Idx,
     annotation: ?Annotation.Idx,
-    is_local_function: bool,
     saved_defining_bound_vars: ?DataSpan,
     saved_current_local_def_ident: ?Ident.Idx,
     saved_current_local_def_index: ?u32,
@@ -22564,14 +22431,29 @@ fn scopeFindBinding(
     name: base.Ident.Idx,
 ) ?ScopeBindingLookup {
     const binding = self.scopeBindings(item_kind).innermostBinding(name) orelse return null;
-    const crosses_function_boundary = for (self.scopes.items[binding.scope + 1 ..]) |scope| {
-        if (scope.is_function_boundary) break true;
-    } else false;
     return .{
         .pattern_idx = binding.value,
-        .crosses_function_boundary = crosses_function_boundary,
+        .crosses_function_boundary = self.crossesFunctionBoundary(binding.scope),
         .scope_idx = binding.scope,
     };
+}
+
+/// Whether the current scope is inside a function that scope `scope_idx` is
+/// outside of.
+fn crossesFunctionBoundary(self: *const Self, scope_idx: u32) bool {
+    for (self.scopes.items[scope_idx + 1 ..]) |scope| {
+        if (scope.is_function_boundary) return true;
+    }
+    return false;
+}
+
+/// Whether the current scope is inside a method of a type declared in scope
+/// `scope_idx` or in a scope nested in it.
+fn crossesMethodBoundary(self: *const Self, scope_idx: u32) bool {
+    for (self.scopes.items[scope_idx + 1 ..]) |scope| {
+        if (scope.in_method) return true;
+    }
+    return false;
 }
 
 /// Check if an identifier is in scope.
