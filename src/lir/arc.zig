@@ -29234,7 +29234,9 @@ test "ARC frame callables: a callable passed to a worker that may own its parame
 test "ARC frame callables: a wrapper passed to a consumer borrows a value that a callable reads later" {
     // take(w) = uppercase(w.0); forward(w) = take(w)
     // f() = { s = fresh; g = || ...; g() before or after { r = forward({ s }) }; r }
-    // where g captures s alone, before another string, or after one.
+    // where g captures s alone, or with another string created after it or
+    // before it. The solver names the lender created first as the leader of a
+    // borrow with several.
     const Captured = enum { alone, first, second };
     for (std.enums.values(Captured)) |captured| {
         for ([_]bool{ false, true }) |read_after| {
@@ -29258,8 +29260,9 @@ test "ARC frame callables: a wrapper passed to a consumer borrows a value that a
 
             const record_layout = if (captured == .alone) t.capture else f.pair_str;
             const reads = try t.lambda(record_layout, .reads);
-            const s = try f.local(.str);
-            const other = try f.local(.str);
+            const strings = [_]LIR.LocalId{ try f.local(.str), try f.local(.str) };
+            const s = strings[@intFromBool(captured == .second)];
+            const other = strings[@intFromBool(captured != .second)];
             const record = try f.local(record_layout);
             const g = try f.local(t.erased);
             const count = try f.local(.u64);
@@ -29269,11 +29272,7 @@ test "ARC frame callables: a wrapper passed to a consumer borrows a value that a
             if (read_after) body = try t.callErased(count, g, &.{}, body);
             body = try f.assignStruct(wrapped, &.{s}, try t.call(result, forward, &.{wrapped}, body));
             if (!read_after) body = try t.callErased(count, g, &.{}, body);
-            const captures: []const LIR.LocalId = switch (captured) {
-                .alone => &.{s},
-                .first => &.{ s, other },
-                .second => &.{ other, s },
-            };
+            const captures: []const LIR.LocalId = if (captured == .alone) &.{s} else &strings;
             body = try f.assignStruct(record, captures, try t.pack(g, reads, record, null, body));
             const proc = try f.addProc(&.{}, try f.assignFreshStr(s, try f.assignFreshStr(other, body)), .str);
 
