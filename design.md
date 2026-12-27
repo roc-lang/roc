@@ -31391,12 +31391,10 @@ field the record stores inline, or the reverse, and the plan moves the
 value out of or into the box (`AdaptKind.unbox`, `AdaptKind.rebox`). The
 copy reads the record whole, so lowering reads it before any named field of
 the same record, leaving each named field's last read its own. A `..rest`
-pattern of the record's own structure (an update of `rest` that replaces
-the fields the pattern names gives it their types) binds the record itself,
-never a copy that would retain the named fields twice.
-`{ ..r, items: r.items.append(x) }` and
-`|{ items, ..rest }, x| { ..rest, items: items.append(x) }` on unannotated
-parameters thus append in place. An update copies a kept field between two
+pattern of the record's own structure, one that names no field, binds the
+record itself. `{ ..r, items: r.items.append(x) }` and
+`|{ tag, ..rest }, x| ({ ..rest, items: rest.items.append(x) }, tag)` on
+unannotated parameters thus append in place. An update copies a kept field between two
 records that box it differently the same way (`compiled.shareComponent`).
 
 A substitution can put a recursion box around a field. A field read opens

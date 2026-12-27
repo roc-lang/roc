@@ -2094,9 +2094,9 @@ pub const Builder = struct {
     }
 
     /// Bind `target`, of type `to`, to the rest of record `src`, of type
-    /// `from`: `src` itself when the rest has its structure (a later update
-    /// replaces the fields the pattern names), and otherwise the fields
-    /// `adapt` copies by its plan. Lowering never reads a shape's rest field
+    /// `from`: `src` itself when the rest has its structure (the pattern
+    /// names no field), and otherwise the fields `adapt` copies by its plan.
+    /// Lowering never reads a shape's rest field
     /// (`LIR.ProductShape.positions`): only a take projects it.
     pub fn emitRecordRest(self: *Builder, target: LocalId, src: LocalId, from: TypeId, to: TypeId) Allocator.Error!void {
         if (try self.structuralType(from) == try self.structuralType(to)) {
