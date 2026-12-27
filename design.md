@@ -31229,8 +31229,10 @@ branches.
   every anchor of those definitions is a borrowed parameter of the
   procedure, or an owned local bound once outside the join (no path reaches
   its definition inside the join's body or remainder, since statements can
-  be shared between paths inside different joins; the parameters of an
-  enclosing join count as bound at that join). The parameter's anchors are the union
+  be shared between paths inside different joins). A join binds its
+  parameters: a join parameter counts as bound at its join, even when a
+  statement before the join writes its entry value, and where several joins
+  bind one parameter the rule holds for each of them. The parameter's anchors are the union
   of its definitions' anchors, found as the least fixpoint over back edges;
   a definition whose anchor is bound inside the join, or a definition that
   is a fresh allocation, leaves the parameter owned, as before. Likewise a
