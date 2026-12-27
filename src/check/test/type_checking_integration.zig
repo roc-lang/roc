@@ -16539,6 +16539,23 @@ test "issue 14379 - an expect comparing a tag whose payload's is_eq repeats a di
     try expectNestedComparisonRepeatsDispatch("expect same(R(Ok(Wrap.Q(\"x\"))), R(Ok(Wrap.Q(\"y\"))))");
 }
 
+test "issue 14379 - an expect encoding a value whose encoder needs a method that repeats a dispatch is rejected" {
+    inline for (.{ "{s}", "[{s}]", "{{ f: {s} }}", "T({s})", "{{ f: [{{ g: {s} }}] }}" }) |shape| {
+        try expectNestedComparisonRepeatsDispatch(
+            \\V(a) := [N(U64)].{
+            \\    of : a -> V(a)
+            \\    of = |_| V.N(1)
+            \\
+            \\    encoder_for : encoding -> (V(a), state -> Try(state, err))
+            \\        where [a.is_eq : a, a -> Bool]
+            \\    encoder_for = |_encoding| |_, state| Ok(state)
+            \\}
+            \\
+            \\
+        ++ "expect Json.to_str(" ++ std.fmt.comptimePrint(shape, .{"V.of(R(Ok(Wrap.Q(\"x\"))))"}) ++ ") == \"\"");
+    }
+}
+
 test "issue 14379 - an expect comparing a tag in a tag whose payload's is_eq makes an infinite type is rejected" {
     var test_env = try TestEnv.init("Test",
         \\W(a, b) := [V(U64)].{

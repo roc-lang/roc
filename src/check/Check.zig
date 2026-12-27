@@ -18631,9 +18631,8 @@ pub fn finishChecking(self: *Self) std.mem.Allocator.Error!void {
     try self.closeWeakValueImplicitOpenExts(env);
     try self.closeTopLevelValueRows(env);
     try self.commitUncommittedTails(env);
-    // A comparison these decide can fix a literal's type parameter, so they
-    // are checked before the parameters nothing fixes are grounded.
-    try self.decideOpenRowsAtModuleEnd(env, .module);
+    try self.checkRelationsAtModuleEnd(env, .now);
+    self.debugAssertOpenRowsDecided();
     try self.groundUnquantifiedLiteralParameters(env);
     try self.freezeBoundaryCodecDerivations(env);
     try self.reportPolymorphicTopLevelValues();
@@ -25615,7 +25614,8 @@ pub fn checkExprRepl(self: *Self, expr_idx: CIR.Expr.Idx) std.mem.Allocator.Erro
     try self.closeWeakValueImplicitOpenExts(&env);
     try self.closeTopLevelValueRows(&env);
     try self.commitUncommittedTails(&env);
-    try self.decideOpenRowsAtModuleEnd(&env, .repl_expr);
+    try self.checkRelationsAtModuleEnd(&env, .later);
+    self.debugAssertOpenRowsDecided();
 
     try self.finalizeExpectEffectSlots();
     // Expression checking suppresses root selection, but constant-condition
@@ -51399,10 +51399,9 @@ fn finalizeTypes(self: *Self, env: *Env, scope: FinalizeScope) std.mem.Allocator
     }
     // Nothing can widen an open row any more, so the methods held on one no
     // scheme quantified, an inspect instance's included, are decided before
-    // every judgment below that reads what the module's comparisons state: a
-    // repeated dispatch, a tuple access, an infinite type.
-    try self.decideOpenRowsAtModuleEnd(env, .solving);
-    try self.settleDispatchRepeats(env);
+    // every judgment below that reads what the module's comparisons state,
+    // such as a tuple access.
+    try self.decideOpenRowsAtModuleEnd(env, .later);
 
     switch (scope) {
         .module => {
@@ -51425,6 +51424,11 @@ fn finalizeTypes(self: *Self, env: *Env, scope: FinalizeScope) std.mem.Allocator
     if (scope == .module) {
         try self.checkInstantiatedStaticDispatchConstraints(env, true, .settled);
     }
+    // Validating a derived codec, resolving a tuple access or checking a
+    // default can state more relations. Once they are checked no dispatch is
+    // left to resolve, so a state that still repeats is judged.
+    try self.decideOpenRowsAtModuleEnd(env, if (scope == .module) .now else .later);
+    try self.settleDispatchRepeats(env);
 
     // LAST, deliberately: every acceptance/rejection judgment above—
     // `judgeOptionalFieldAccesses` (which may pin a literal-minted kind to
@@ -65760,7 +65764,7 @@ fn rowHoldsRequirement(self: *Self, row: Var, fn_var: Var) bool {
 /// is the plain record or tag union its fields or tags make (design.md
 /// "Methods On Open Rows"). Checking a decided requirement can hold another
 /// on a row inside the value, which appends that row to the list.
-fn decideOpenRowsAtModuleEnd(self: *Self, env: *Env, scope: ModuleEndScope) Allocator.Error!void {
+fn decideOpenRowsAtModuleEnd(self: *Self, env: *Env, codecs: ModuleEndCodecs) Allocator.Error!void {
     // What comparing nested values proves about their types stays proven from
     // one round to the next (`ProvenClasses`).
     _ = self.types.beginClassLog();
@@ -65770,7 +65774,7 @@ fn decideOpenRowsAtModuleEnd(self: *Self, env: *Env, scope: ModuleEndScope) Allo
     }
     var next: usize = 0;
     while (true) {
-        try self.checkRelationsAtModuleEnd(env, scope);
+        try self.checkRelationsAtModuleEnd(env, codecs);
         var decided = false;
         while (next < self.open_row_holders.items.len) : (next += 1) {
             const resolved = self.types.resolveVar(self.open_row_holders.items[next]);
@@ -65781,23 +65785,31 @@ fn decideOpenRowsAtModuleEnd(self: *Self, env: *Env, scope: ModuleEndScope) Allo
     }
 }
 
-const ModuleEndScope = enum {
-    /// `finalizeTypes` still has judgments to make, and validates the derived
-    /// codecs itself.
-    solving,
-    /// A module's value rows closed.
-    module,
-    /// A lone REPL expression's value rows closed.
-    repl_expr,
-};
+/// Every open row no scheme quantified was decided before the module's value
+/// rows closed (`finalizeTypes`), and closing them holds nothing on another.
+fn debugAssertOpenRowsDecided(self: *Self) void {
+    if (builtin.mode != .debug) return;
+    for (self.open_row_holders.items) |holder| {
+        const resolved = self.types.resolveVar(holder);
+        if (resolved.desc.rank == .generalized or resolved.desc.content != .flex) continue;
+        for (self.types.sliceStaticDispatchConstraints(resolved.desc.content.flex.constraints)) |constraint| {
+            // One whose signature is not a function was reported there.
+            std.debug.assert(constraint.receiver != .open_row_value or self.openRowValueReceiver(constraint) == null);
+        }
+    }
+}
 
-/// Check the relations the module's closing defaults queued, and the use and
+/// Whether checking the relations left at a module's end also validates the
+/// derived codecs they park, or leaves that to a later step.
+const ModuleEndCodecs = enum { now, later };
+
+/// Check the relations the module's last defaults queued, and the use and
 /// codec work those create, without rescanning every stored scheme.
-fn checkRelationsAtModuleEnd(self: *Self, env: *Env, scope: ModuleEndScope) Allocator.Error!void {
+fn checkRelationsAtModuleEnd(self: *Self, env: *Env, codecs: ModuleEndCodecs) Allocator.Error!void {
     if (!try self.anyDeferredDispatchReceiverResolved(env)) return;
     try self.checkStaticDispatchConstraints(env, true);
     try self.checkAllConstraints(env);
-    if (scope == .module) try self.finalizeGeneratedCodecConstraintsToQuiescence(env, .instantiated);
+    if (codecs == .now) try self.finalizeGeneratedCodecConstraintsToQuiescence(env, .instantiated);
 }
 
 /// The rows one generalization boundary decides (design.md "Methods On Open

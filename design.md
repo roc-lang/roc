@@ -17628,9 +17628,9 @@ the `[Ok(..)]` row, whose decision calls the `is_eq` of `w`'s type. All of these
 are checked before the boundary generalizes, and, when the module finishes,
 before the judgments that read what the module's comparisons state
 (`finalizeTypes`). A component's method can be the only thing that fixes a type
-parameter, so it can decide a tuple access, repeat a dispatch
-(`settleDispatchRepeats`), or make an infinite type, and it is checked before
-the literal type parameters nothing fixes are grounded.
+parameter, so it can decide a tuple access, repeat a dispatch, or make an
+infinite type, and it is checked before the literal type parameters nothing
+fixes are grounded.
 
 Deciding a value nested `d` levels deep therefore decides `d` comparisons, each
 of which asks about everything inside it. What one level learns is kept for the
@@ -18230,9 +18230,11 @@ definition that mentions its type.
 This admits ordinary recursive equality without making acceptance depend on
 which operand first identifies the named type. A repeated state that still needs
 type inference when inference finishes, or needs evidence not determined by its
-callable, remains a recursive-dispatch error: `settleDispatchRepeats` rejects
-each repeat still waiting and each closed state with a variable neither concrete
-nor quantified. A quantified variable needs no more inference, since each
+callable, remains a recursive-dispatch error. Inference finishes only when no
+dispatch is left to resolve, after the module's open rows are decided and its
+derived codecs validated, either of which can start a cycle. Then
+`settleDispatchRepeats` rejects each repeat still waiting and each closed state
+with a variable neither concrete nor quantified. A quantified variable needs no more inference, since each
 instantiation supplies it, so a method that never returns closes with its result
 quantified, as a plain `loop = |x| loop(x)` does. Target selection is also rejected when it re-enters an
 ancestor edge's exact binding with a settled receiver that strictly structurally
