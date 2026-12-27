@@ -171,6 +171,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_13780_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13674_test.zig"));
     std.testing.refAllDecls(@import("test/spec_constr_call_pattern_copies_test.zig"));
+    std.testing.refAllDecls(@import("test/recursive_lambda_capture_test.zig"));
     std.testing.refAllDecls(@import("test/size_build_recursive_group_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13793_test.zig"));
     std.testing.refAllDecls(@import("test/monotype_sharing_growth_test.zig"));
@@ -473,6 +474,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_14172_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13425_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13775_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_14888_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13765_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14377_test.zig"));
     std.testing.refAllDecls(@import("test/constant_instance_read_test.zig"));
@@ -494,4 +496,5 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/boxy_recursion_box_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14937_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14880_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_14338_test.zig"));
 }
