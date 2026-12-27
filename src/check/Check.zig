@@ -6242,9 +6242,9 @@ fn localNominalDecl(self_module: base.ModuleIdentity.Idx, content: types_mod.Con
 /// each of its uses supplies it. One whose type does not reach it can only
 /// take it from the enclosing function's instance.
 ///
-/// A function that code outside the enclosing one can reach has no such
-/// instance there, so it stays independent, and the variable it holds is one
-/// no use of it determines.
+/// Code outside the enclosing function, which has no such instance, can select
+/// a method of a type declared in it. Such a method stays independent, with
+/// every function it refers to (`SharedVariableSearch.markContextual`).
 fn markCandidatesSharingVariables(self: *Self, search: *SharedVariableSearch, dispatch_refs: []const LocalProcedureOuterRef) Allocator.Error!void {
     for (self.shared_type_uses.items) |use| {
         try search.addUse(use.candidates, use.binding, use.shared);
