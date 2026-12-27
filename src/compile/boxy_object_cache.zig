@@ -386,10 +386,10 @@ pub fn piecesKey(image_key: Key) Key {
 }
 
 /// The bytes of an export record with no return conditions, outcome rows or
-/// needs: its identity, seven 64-bit masks, six flags, and its condition
+/// needs: its identity, six 64-bit masks, six flags, and its condition
 /// count, outcome-word count, needs length, slot fill count and template
 /// position.
-const min_export_record_size = 32 + 7 * @sizeOf(u64) + 6 + 5 * @sizeOf(u32);
+const min_export_record_size = 32 + 6 * @sizeOf(u64) + 6 + 5 * @sizeOf(u32);
 
 /// The bytes of an expect-site or test-root record: a digest and two words.
 const table_record_size = 32 + 2 * @sizeOf(u32);

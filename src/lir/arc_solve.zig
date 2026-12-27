@@ -237,11 +237,11 @@ pub const Solution = struct {
     /// Each packing statement whose callable is built in its procedure's
     /// frame, and whether that callable's captures may hold reference-counted
     /// data.
-    frame_packs: std.AutoHashMapUnmanaged(LIR.CFStmtId, bool) = .empty,
+    frame_packs: collections.DenseMapUnmanaged(LIR.CFStmtId, bool) = .empty,
     /// The locals holding a frame callable that borrows its captures. Nothing
     /// counts such a callable: a use at an owned position reads it exactly as
     /// a borrowed position does, for as long as the use lasts.
-    lent_callables: std.AutoHashMapUnmanaged(LIR.LocalId, void) = .empty,
+    lent_callables: collections.DenseMapUnmanaged(LIR.LocalId, void) = .empty,
     /// Solved ownership signature per proc.
     sigs: []arc_sig.RcSig,
     /// Flat complete outcome rows referenced by `RcSig.outcomes`.
@@ -1221,11 +1221,11 @@ fn FrozenProcRows(comptime T: type) type {
 /// A callable borrows until that local is demanded.
 const LendableCallables = struct {
     /// Every ARC local that holds one, and the callable it holds.
-    holders: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    holders: collections.DenseMapUnmanaged(u32, u32) = .empty,
     /// The packing statements that build one.
-    packs: std.AutoHashMapUnmanaged(LIR.CFStmtId, void) = .empty,
+    packs: collections.DenseMapUnmanaged(LIR.CFStmtId, void) = .empty,
     /// The capture records whose binding an `aggregate` fact decides.
-    records: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    records: collections.DenseMapUnmanaged(u32, void) = .empty,
     /// The uses that take a unit of a callable that has one, by callable:
     /// demanding the callable demands each of these locals.
     wants: std.ArrayList(Want) = .empty,
@@ -1844,20 +1844,19 @@ pub fn solveWithOptions(
         errdefer allocator.free(restitution_params_by_stmt);
         @memset(restitution_params_by_stmt, 0);
         @memset(available_outcome_spans, .empty);
-        var frame_packs: std.AutoHashMapUnmanaged(LIR.CFStmtId, bool) = .empty;
+        var frame_packs: collections.DenseMapUnmanaged(LIR.CFStmtId, bool) = .empty;
         errdefer frame_packs.deinit(allocator);
-        try frame_packs.ensureTotalCapacity(allocator, @intCast(frames.sites.len));
-        for (frames.sites) |site| frame_packs.putAssumeCapacity(site.pack, site.counted);
-        var lent_callables: std.AutoHashMapUnmanaged(LIR.LocalId, void) = .empty;
+        try frame_packs.ensureTotalCapacity(allocator, frames.sites.len);
+        for (frames.sites) |site| try frame_packs.put(allocator, site.pack, site.counted);
+        var lent_callables: collections.DenseMapUnmanaged(LIR.LocalId, void) = .empty;
         errdefer lent_callables.deinit(allocator);
-        try lent_callables.ensureTotalCapacity(allocator, solver.lendable.holders.count());
         var holders = solver.lendable.holders.iterator();
         while (holders.next()) |holder| {
             // A callable owns its captures from its packing on, or no local
             // that holds it owns anything.
             const lent = binding.borrowed.isSet(holder.value_ptr.*);
             if (lent and !binding.borrowed.isSet(holder.key_ptr.*)) solveInvariant("ARC owned a copy of a callable that borrows its captures");
-            if (lent) lent_callables.putAssumeCapacity(@fromBackingInt(domain.localAt(holder.key_ptr.*)), {});
+            if (lent) try lent_callables.put(allocator, @fromBackingInt(domain.localAt(holder.key_ptr.*)), {});
         }
         break :solution Solution{
             .allocator = allocator,
@@ -4281,7 +4280,7 @@ fn noteAggregate(solver: *Solver, stmt_id: LIR.CFStmtId) SolveError!void {
 /// takes a callable's unit takes this one's (`LendableCallables.wants`).
 fn collectLendableCallables(solver: *Solver, sites: []const FrameCallables.Site) SolveError!void {
     const allocator = solver.allocator;
-    var records: std.AutoHashMapUnmanaged(LIR.LocalId, void) = .empty;
+    var records: collections.DenseMapUnmanaged(LIR.LocalId, void) = .empty;
     defer records.deinit(allocator);
     for (sites) |site| {
         if (site.callables.len == 0) continue;

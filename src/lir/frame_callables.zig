@@ -1899,7 +1899,7 @@ test "a callable a variable holds is built in the frame unless control reaches i
             const variable = try p.f.fnLocal();
             const cond = try p.f.local(.u8);
             const result = try p.f.local(.u64);
-            const join_id: LIR.JoinPointId = @fromBackingInt(0);
+            const join_id: LIR.JoinPointId = @fromBackingInt(3);
             const again = if (in_loop) try p.f.stmt(.{ .jump = .{ .target = join_id } }) else try p.f.ret(result);
             const release = try p.f.release(variable, again);
             const call = try p.f.erasedCall(variable, &.{}, result, false, release);

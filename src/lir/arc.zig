@@ -27962,10 +27962,7 @@ const FrameCallableTest = struct {
             self.f.store.getProcSpecPtr(@fromBackingInt(@intCast(index))).identity = LIR.ProcIdentity.forTest(@intCast(index + 1));
         }
         for (packers) |proc| self.f.store.getProcSpecPtr(proc).shapes.erased_pack = true;
-        _ = insert(&self.f.store, &self.f.layouts, .{ .roots = packers, .frame_callables = true }) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => unreachable,
-        };
+        _ = try insert(&self.f.store, &self.f.layouts, .{ .roots = packers, .frame_callables = true });
     }
 
     const Packed = struct { placement: LIR.PackPlacement, reuse: bool };
