@@ -3929,16 +3929,26 @@ pub const ReportBuilder = struct {
     fn buildFunctionOperandReport(self: *Self, data: FunctionOperand) Allocator.Error!Report {
         var report = try Report.init(self.gpa, "Operator Used On Function", "", .runtime_error, .source);
         errdefer report.deinit();
-        try D.renderSliceInto(&.{
-            D.bytes("The"),
-            D.bytes(data.operator.symbol()).withAnnotation(.inline_code),
-            D.bytes("operator doesn't work on functions, but this is a function:"),
-        }, self, &report, &report.headline);
+        const symbol = D.bytes(data.operator.symbol()).withAnnotation(.inline_code);
+        switch (data.operator) {
+            .binop, .negate, .not => try D.renderSliceInto(&.{
+                D.bytes("The"),
+                symbol,
+                D.bytes("operator doesn't work on functions."),
+            }, self, &report, &report.headline),
+            .try_question, .try_default => try D.renderSliceInto(&.{
+                D.bytes("The"),
+                symbol,
+                D.bytes("operator needs a"),
+                D.bytes("Try").withAnnotation(.inline_code),
+                D.bytes("before it, not a function."),
+            }, self, &report, &report.headline),
+        }
 
         try self.addSourceHighlightRegion(&report, data.operand_region);
         try report.document.addLineBreak();
 
-        try D.renderSlice(&.{D.bytes("Its type is:")}, self, &report);
+        try D.renderSlice(&.{D.bytes("This is a function, whose type is:")}, self, &report);
         try report.document.addLineBreaks(2);
         try report.document.addCodeBlock(try report.addOwnedString(try self.getFormattedString(data.operand_snapshot)));
         try report.document.addLineBreaks(2);

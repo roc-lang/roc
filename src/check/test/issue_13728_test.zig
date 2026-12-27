@@ -95,6 +95,5 @@ test "issue 13728 - lambda operand of an arithmetic operator reports the operato
     var env = try TestEnv.init("Test", source);
     defer env.deinit();
 
-    try env.assertOneTypeProblemMsgContains("Type Mismatch", "I'm having trouble with this `+` operation.");
-    try env.assertOneTypeProblemMsgContains("Type Mismatch", "The other side of `+` is a number, so the left side must be a number too");
+    try env.assertOneTypeProblemMsgContains("Operator Used On Function", "The `+` operator doesn't work on functions.");
 }

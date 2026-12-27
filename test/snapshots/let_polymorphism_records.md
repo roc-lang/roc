@@ -66,32 +66,29 @@ TYPE MISMATCH - let_polymorphism_records.md:8:7:8:14
 (reports
 	(report
 		(severity runtime_error)
-		(title "Type Mismatch")
+		(title "Operator Used On Function")
 		(region (start 48 6) (end 48 17))
 		(headline
-			(reflow "I'm having trouble with this")
+			(reflow "The")
 			(reflow " ")
-			(annotated operator "+")
+			(annotated code "+")
 			(reflow " ")
-			(reflow "operation."))
+			(reflow "operator doesn't work on functions, but this is a function:"))
 		(document
 			(source-region (file "let_polymorphism_records.md") (start 48 6) (end 48 17) (annotation error) (line-text "\t1 + update_data"))
 			(line-break)
-			(reflow "The other side of")
-			(reflow " ")
-			(annotated operator "+")
-			(reflow " ")
-			(reflow "is a number, so the")
-			(reflow " ")
-			(reflow "right")
-			(reflow " ")
-			(reflow "side must be a number too, but it is:")
+			(reflow "Its type is:")
 			(line-break)
 			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "{ data: a, ..b }, a -> { data: a, ..b }")
-			(annotation-end)))
+			(annotation-end)
+			(line-break)
+			(line-break)
+			(annotated emphasis "Hint:")
+			(reflow " ")
+			(reflow "To use the value a function returns, call the function.")))
 	(report
 		(severity runtime_error)
 		(title "Type Mismatch")
@@ -403,8 +400,12 @@ NO CHANGE
 			(args
 				(p-underscore))
 			(e-block
-				(s-runtime-error (tag "erroneous_value_expr"))
-				(e-dispatch-call (method "plus") (constraint-fn-var 403)
+				(s-runtime-error (tag "erroneous_value_expr")
+					(e-runtime-error (tag "erroneous_value_expr")
+						(e-num (value "1"))
+						(e-lookup-local
+							(p-assign (ident "update_data")))))
+				(e-dispatch-call (method "plus") (constraint-fn-var 402)
 					(receiver
 						(e-field-access
 							(receiver

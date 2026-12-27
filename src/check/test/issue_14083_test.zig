@@ -231,7 +231,7 @@ fn expectOnlyFunctionOperandError(comptime symbol: []const u8, comptime definiti
     defer test_env.deinit();
     errdefer std.debug.print("operation: {s}\n", .{operation});
     try test_env.assertTypeErrorTitles(&.{"Operator Used On Function"});
-    try test_env.assertTypeErrorsContain(&.{"The `" ++ symbol ++ "` operator doesn't work on functions"});
+    try test_env.assertTypeErrorsContain(&.{"The `" ++ symbol ++ "` operator doesn't work on functions."});
 }
 
 test "issue 14083: every binary operator rejects a function on either side" {
@@ -313,7 +313,7 @@ test "issue 14083: ? and ?? reject a function before them" {
             defer test_env.deinit();
             errdefer std.debug.print("operation: {s}{s}\n", .{ operand[1], suffix });
             try test_env.assertTypeErrorTitles(&.{"Operator Used On Function"});
-            try test_env.assertTypeErrorsContain(&.{"The `" ++ op ++ "` operator doesn't work on functions"});
+            try test_env.assertTypeErrorsContain(&.{"The `" ++ op ++ "` operator needs a `Try` before it, not a function."});
         }
     }
 }

@@ -4,8 +4,8 @@
 //! the same SCC (`r = C == a`, `a = || r`) is rejected, and the program still
 //! lowers under both specialization strategies: the rejected comparison is a
 //! checked crash, so post-check lowering never reads an erroneous checked type.
-//! `==` reports that the lambda cannot be compared for equality, and `<` the
-//! type mismatch between the tag and the lambda.
+//! `==` reports that the lambda cannot be compared for equality, and `<` that
+//! it does not work on functions.
 
 const harness = @import("lower_to_lir_harness.zig");
 
@@ -49,7 +49,7 @@ test "issue 13754: Boxy lowers a tag compared with < to a later SCC sibling lamb
     try harness.expectLowersToLirWithOptions(less_than_source, .{
         .specialization_strategy = .boxy,
         .allow_user_errors = true,
-        .expected_report_title = "Type Mismatch",
+        .expected_report_title = "Operator Used On Function",
     });
 }
 
@@ -57,6 +57,6 @@ test "issue 13754: Monotype lowers a tag compared with < to a later SCC sibling 
     try harness.expectLowersToLirWithOptions(less_than_source, .{
         .specialization_strategy = .lss,
         .allow_user_errors = true,
-        .expected_report_title = "Type Mismatch",
+        .expected_report_title = "Operator Used On Function",
     });
 }

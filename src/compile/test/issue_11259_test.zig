@@ -1,6 +1,6 @@
 //! Regression test for issue #11259: a typed string literal whose nominal type
-//! has an ill-typed `from_quote` must report the type mismatch instead of
-//! reaching Monotype lowering with an unresolved dispatch plan.
+//! has an ill-typed `from_quote` must report the error in the method instead
+//! of reaching Monotype lowering with an unresolved dispatch plan.
 //! repro for https://github.com/roc-lang/roc/issues/11259
 
 const std = @import("std");
@@ -44,13 +44,13 @@ test "issue 11259: typed string literal with an ill-typed from_quote reports rat
     const drained = try build_env.drainReports();
     defer build_env.freeDrainedReports(drained);
 
-    var found_type_mismatch = false;
+    var found_method_error = false;
     for (drained) |module_reports| {
         for (module_reports.reports) |report| {
-            if (std.mem.eql(u8, report.title, "Type Mismatch")) found_type_mismatch = true;
+            if (std.mem.eql(u8, report.title, "Operator Used On Function")) found_method_error = true;
         }
     }
-    try std.testing.expect(found_type_mismatch);
+    try std.testing.expect(found_method_error);
 }
 
 const rejected_quote_method =
@@ -182,11 +182,11 @@ fn expectConversionRecovery(source: []const u8, imported_source: ?[]const u8, ex
     try build.build(path);
     const reports = try build.drainReports();
     defer build.freeDrainedReports(reports);
-    var mismatches: usize = 0;
+    var method_errors: usize = 0;
     for (reports) |module_reports| {
         for (module_reports.reports) |report| {
-            if (std.mem.eql(u8, report.title, "Type Mismatch")) {
-                mismatches += 1;
+            if (std.mem.eql(u8, report.title, "Operator Used On Function")) {
+                method_errors += 1;
             } else {
                 // Recovery must not add a secondary compile-time crash.
                 if (report.severity != .warning) std.debug.print("unexpected report: {s}\n", .{report.title});
@@ -194,7 +194,7 @@ fn expectConversionRecovery(source: []const u8, imported_source: ?[]const u8, ex
             }
         }
     }
-    try std.testing.expectEqual(@as(usize, if (expected_rejections == 0) 0 else 1), mismatches);
+    try std.testing.expectEqual(@as(usize, if (expected_rejections == 0) 0 else 1), method_errors);
 
     const artifact = build.findModuleByPath(path).?.semanticData().?.checked_artifact.?;
     const store = &artifact.moduleEnvConst().store;
