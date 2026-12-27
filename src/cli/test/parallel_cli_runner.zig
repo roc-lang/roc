@@ -1908,7 +1908,7 @@ const issue_13911_shared_closures_in_nominal_stdout =
     "second at 6: [False, False, True]\n";
 
 const echo_cases = [_]CliCase{
-    .{ .id = 0, .suite = .echo, .name = "echo! releases each string it writes (speed)", .backend = .speed, .skip = address_space_limit_skip, .body = .{ .custom = .echo_releases_strings } },
+    .{ .id = 0, .suite = .echo, .name = "issue 15103: echo! releases each string it writes (speed)", .backend = .speed, .skip = address_space_limit_skip, .body = .{ .custom = .echo_releases_strings } },
     .{ .id = 0, .suite = .echo, .name = "issue 14450: roc started without stdout keeps the program's output out of its own files (interpreter)", .backend = .interpreter, .skip = .{ .windows = "closes a stream with a POSIX shell" }, .body = .{ .custom = .issue_14450_closed_stdout } },
     .{ .id = 0, .suite = .echo, .name = "issue 14450: roc started without stderr keeps the program's dbg output out of its own files (interpreter)", .backend = .interpreter, .skip = .{ .windows = "closes a stream with a POSIX shell" }, .body = .{ .custom = .issue_14450_closed_stderr } },
     .{ .id = 0, .suite = .echo, .name = "issue 13911: closures in a nominal's backing extended in two places call their own bodies (dev, --specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=yes" }, .roc_file = "test/echo/issue_13911_shared_closures_in_nominal.roc", .stdout_exact = issue_13911_shared_closures_in_nominal_stdout } } },

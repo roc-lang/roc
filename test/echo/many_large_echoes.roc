@@ -1,3 +1,4 @@
+# repro for https://github.com/roc-lang/roc/issues/15103
 # Echoes 1000 strings of 100000 bytes, each allocated on its own. `echo!`
 # releases each string, so the program never holds more than a few of them.
 main! = |args| {
