@@ -12533,7 +12533,10 @@ encodes as its own digest, so digests are computed one component at a time,
 each after every component it reaches, and a chain of nested contracts encodes
 each contract once rather than once per contract above it. Each type encodes as its type
 key followed by the joint first-visit numbers of its variables in key order, so
-cross-root sharing is part of the digest. Methods encode by name. A procedure
+cross-root sharing is part of the digest. That order is read off what the key
+writer keeps for the type (`Engine.identities`), so each contract of a chain,
+whose types hold those of the contracts below it, costs its types' variables and
+not their structure. Methods encode by name. A procedure
 target encodes by its owning checked module's refs, a local procedure target by
 its lexical site within its declaring checked module together with the recording
 checked module, whose uses build its function value, and a structural target by

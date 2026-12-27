@@ -9316,6 +9316,14 @@ const CheckedTypeKeyDigester = struct {
         return keyInfoOf(try self.engine.summarize(&self.adapter, CheckedTypeKeyAdapter.nodeOf(source)));
     }
 
+    fn appendIdentityRoots(self: *CheckedTypeKeyDigester, source: CheckedTypeId, out: *std.ArrayListUnmanaged(CheckedTypeId)) Allocator.Error!void {
+        // A failed request can leave partial classes behind.
+        errdefer self.engine.reset();
+        const identities = try self.engine.identities(&self.adapter, CheckedTypeKeyAdapter.nodeOf(source));
+        try out.ensureUnusedCapacity(self.adapter.allocator, identities.len);
+        for (identities) |identity| out.appendAssumeCapacity(CheckedTypeKeyAdapter.idOf(identity.key));
+    }
+
     fn keyInfoOf(summary: type_key_engine.Summary) canonical_type_keys.TypeKeyInfo {
         return .{
             .key = .{ .bytes = summary.key },
@@ -9343,6 +9351,13 @@ pub const CheckedTypeKeys = struct {
     pub fn key(self: *CheckedTypeKeys, ty: CheckedTypeId) Allocator.Error!canonical.CanonicalTypeKey {
         self.digester.adapter.view = self.store.view();
         return (try self.digester.keyInfo(ty)).key;
+    }
+
+    /// Append the identity variables `ty` reaches to `out`, in the order its
+    /// key encodes them. `out` is allocated with the keys' allocator.
+    pub fn appendIdentityRoots(self: *CheckedTypeKeys, ty: CheckedTypeId, out: *std.ArrayListUnmanaged(CheckedTypeId)) Allocator.Error!void {
+        self.digester.adapter.view = self.store.view();
+        try self.digester.appendIdentityRoots(ty, out);
     }
 };
 
@@ -44868,6 +44883,61 @@ fn testRowTail(
     const tail = try store.reserveSyntheticTypeRoot(allocator);
     try testFillSyntheticVariableRoot(allocator, store, tail, payload);
     return tail;
+}
+
+test "the variables of each type in a nested chain are read off its key" {
+    const allocator = std.testing.allocator;
+
+    var names = canonical.CanonicalNameStore.init(allocator);
+    defer names.deinit();
+
+    var store = CheckedTypeStore{};
+    defer store.deinit(allocator);
+
+    try attachTestSynthesizedKeys(allocator, &store, &names);
+
+    // `compared` has a method whose type names it and `other`.
+    const other = try testRowTail(allocator, &store, .{ .flex = .{} });
+    const compared = try store.reserveSyntheticTypeRoot(allocator);
+    const method = try store.reserveSyntheticTypeRoot(allocator);
+    try store.fillSyntheticTypeRoot(allocator, method, .{ .function = .{
+        .kind = .pure,
+        .args = try allocator.dupe(CheckedTypeId, &.{ compared, other }),
+        .ret = compared,
+    } });
+    try testFillSyntheticVariableRoot(allocator, &store, compared, .{ .flex = .{
+        .constraints = try allocator.dupe(CheckedStaticDispatchConstraint, &.{.{
+            .fn_name = try names.internMethodName("is_eq"),
+            .fn_ty = method,
+            .origin = .method_call,
+        }}),
+    } });
+
+    const levels = 256;
+    var chain: [levels]CheckedTypeId = undefined;
+    var inner = try testRowTail(allocator, &store, .{ .flex = .{} });
+    for (&chain) |*level| {
+        inner = try store.appendSyntheticFunctionRoot(allocator, .pure, &.{ compared, inner }, other);
+        level.* = inner;
+    }
+
+    var keys = CheckedTypeKeys.init(allocator, &names, &store);
+    defer keys.deinit();
+    var orderer = CheckedIdentityOrderer.init(allocator, &names, &store);
+    defer orderer.deinit();
+    var variables: std.ArrayListUnmanaged(CheckedTypeId) = .empty;
+    defer variables.deinit(allocator);
+
+    // Keying the whole chain keys every level of it, so each level's
+    // variables then cost only themselves.
+    _ = try keys.key(chain[levels - 1]);
+    const work = keys.digester.engine.work;
+    for (chain) |level| {
+        variables.clearRetainingCapacity();
+        try keys.appendIdentityRoots(level, &variables);
+        try std.testing.expectEqualSlices(CheckedTypeId, try orderer.identityRoots(level), variables.items);
+    }
+    try std.testing.expectEqual(3 * levels, keys.digester.engine.work - work);
 }
 
 test "direct dispatch classification treats a decided variable as closed" {

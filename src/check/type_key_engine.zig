@@ -108,7 +108,14 @@ pub const PersistentMap = struct {
         }
     };
 
-    pub const Entry = struct { key: u32, value: u32 };
+    pub const Entry = struct {
+        key: u32,
+        value: u32,
+
+        fn valueLessThan(_: void, a: Entry, b: Entry) bool {
+            return a.value < b.value;
+        }
+    };
 
     nodes: std.ArrayListUnmanaged(Node) = .empty,
     walk_stack: std.ArrayListUnmanaged(u32) = .empty,
@@ -774,6 +781,22 @@ pub fn Engine(comptime Adapter: type) type {
             const class = self.nodeClass(node);
             try self.summarizeClass(class);
             return self.summaries.items[self.classes.items[class].summary.get().?];
+        }
+
+        /// The identity nodes `root`'s encoding defines, each an entry's key, in
+        /// the order it defines them: depth-first first-encounter order over
+        /// description children, entering each identity's constraints. They
+        /// are read off `root`'s summary, so a type costs its variables, not
+        /// its size. The slice is valid until the next request.
+        pub fn identities(self: *Self, adapter: *Adapter, root: u32) Allocator.Error![]const PersistentMap.Entry {
+            const summary = try self.summarize(adapter, root);
+            self.entries.clearRetainingCapacity();
+            try self.maps.appendEntries(self.gpa, summary.order, &self.entries);
+            self.work += self.entries.items.len;
+            std.mem.sortUnstable(PersistentMap.Entry, self.entries.items, {}, PersistentMap.Entry.valueLessThan);
+            // An identity shares its class with no other node.
+            for (self.entries.items) |*entry| entry.key = self.classes.items[entry.key].rep;
+            return self.entries.items;
         }
 
         /// Take into account that the adapter's graph changed at `node`, in an
@@ -1468,11 +1491,7 @@ pub fn Engine(comptime Adapter: type) type {
             self.entries.clearRetainingCapacity();
             try self.maps.appendEntries(self.gpa, state.order, &self.entries);
             self.work += self.entries.items.len;
-            std.mem.sort(PersistentMap.Entry, self.entries.items, {}, struct {
-                fn lessThan(_: void, a: PersistentMap.Entry, b: PersistentMap.Entry) bool {
-                    return a.value < b.value;
-                }
-            }.lessThan);
+            std.mem.sort(PersistentMap.Entry, self.entries.items, {}, PersistentMap.Entry.valueLessThan);
             state.order = .{};
             for (self.entries.items, 0..) |entry, index| {
                 state.order = try self.maps.put(self.gpa, state.order, entry.key, @intCast(index));

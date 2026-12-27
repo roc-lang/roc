@@ -81,7 +81,6 @@ pub fn digestContents(
         .keys = checked.CheckedTypeKeys.init(allocator, names, store),
         .own = own,
         .component = component,
-        .orderer = checked.CheckedIdentityOrderer.init(allocator, names, store),
     };
     defer digester.deinit();
     try digester.digestComponents();
@@ -125,7 +124,6 @@ const ContentDigester = struct {
     /// root for every contract.
     identity_orders: collections.DenseMapUnmanaged(TypeId, Span) = .empty,
     identity_order_pool: std.ArrayList(TypeId) = .empty,
-    orderer: checked.CheckedIdentityOrderer,
     tasks: std.ArrayList(Task) = .empty,
     children: std.ArrayList(Task) = .empty,
     /// The contracts each visited contract names, as ranges of `nested`.
@@ -148,7 +146,6 @@ const ContentDigester = struct {
         self.variable_ordinals.deinit(self.allocator);
         self.identity_orders.deinit(self.allocator);
         self.identity_order_pool.deinit(self.allocator);
-        self.orderer.deinit();
         self.tasks.deinit(self.allocator);
         self.children.deinit(self.allocator);
         self.nested.deinit(self.allocator);
@@ -452,10 +449,9 @@ const ContentDigester = struct {
         const entry = try self.identity_orders.getOrPut(self.allocator, ty);
         if (!entry.found_existing) {
             errdefer _ = self.identity_orders.remove(ty);
-            const order = try self.orderer.identityRoots(ty);
             const start = std.math.cast(u32, self.identity_order_pool.items.len) orelse return error.OutOfMemory;
-            const len = std.math.cast(u32, order.len) orelse return error.OutOfMemory;
-            try self.identity_order_pool.appendSlice(self.allocator, order);
+            try self.keys.appendIdentityRoots(ty, &self.identity_order_pool);
+            const len = std.math.cast(u32, self.identity_order_pool.items.len - start) orelse return error.OutOfMemory;
             entry.value_ptr.* = .{ .start = start, .len = len };
         }
         const span = entry.value_ptr.*;
