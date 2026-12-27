@@ -473,11 +473,13 @@ pub const Constants = struct {
     /// imported type, and records where that type's import is written.
     /// 227: a read of a `var` from inside another function is a runtime error
     /// with its own diagnostic, so no closure captures a `var`.
-    /// 229: each module lists the variables a scope around a nested binding
-    /// owns that the binding's type mentions, and records the component
-    /// comparisons of its derived `is_eq`s and `to_hash`es whose evidence a
-    /// type alone may not determine.
-    pub const CACHE_VERSION = 229;
+    /// 228: each module records the component comparisons of its derived
+    /// `is_eq`s and `to_hash`es whose evidence a type alone may not determine.
+    /// 229: a rejected reference to a local value from a function inside its own
+    /// definition has a diagnostic of its own.
+    /// 230: each module lists the variables a scope around a nested binding
+    /// owns that the binding's type mentions.
+    pub const CACHE_VERSION = 230;
 };
 
 /// Configuration for the Roc cache system.
