@@ -194,7 +194,7 @@ fn expectRename(expected: Expected, source: []const u8, declaration: []const u8,
             try std.testing.expectEqual(Expected.refused, expected);
             switch (reason) {
                 .ambiguous_method, .changes_resolution, .name_already_in_scope => {},
-                .not_a_local_binding, .bad_new_name, .scope_unavailable, .declaration_not_isolated => return error.TestUnexpectedResult,
+                .not_a_local_binding, .bad_new_name, .scope_unavailable, .declaration_not_isolated, .required_by_platform => return error.TestUnexpectedResult,
             }
         },
     }

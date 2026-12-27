@@ -69,7 +69,7 @@ fn renameRefusesInspectedMethod() integration_spec.SpecError!void {
         },
         .rejected => |reason| switch (reason) {
             .ambiguous_method, .changes_resolution => {},
-            .not_a_local_binding, .bad_new_name, .name_already_in_scope, .scope_unavailable, .declaration_not_isolated => {
+            .not_a_local_binding, .bad_new_name, .name_already_in_scope, .scope_unavailable, .declaration_not_isolated, .required_by_platform => {
                 std.debug.print("rename refused for an unrelated reason: {any}\n", .{reason});
                 return error.TestUnexpectedResult;
             },

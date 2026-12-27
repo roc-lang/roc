@@ -2982,18 +2982,31 @@ pub const SyntaxChecker = struct {
         declaration_not_isolated,
         /// Generic or implicit dispatch has no unambiguous editable name.
         ambiguous_method,
+        /// The app's platform finds this definition by its name.
+        required_by_platform,
         /// The edited document could not preserve the original binding graph.
         changes_resolution,
     };
 
     /// The edits a rename produces, all within the requested document.
     pub const RenameResult = struct {
+        /// The occurrences to replace.
         regions: []LspRange,
-        /// The name being replaced, owned by this result.
+        /// What replaces each of `regions`, in the same order. Every element
+        /// is `new_name` or `shorthand_field`.
+        new_texts: []const []const u8,
+        new_name: []u8,
+        /// What a shorthand record field becomes: the field keeps its name and
+        /// is given the renamed binding, as in `{ age: years }`.
+        shorthand_field: []u8,
+        /// The name being replaced.
         old_name: []u8,
 
         pub fn deinit(self: RenameResult, allocator: std.mem.Allocator) void {
             allocator.free(self.regions);
+            allocator.free(self.new_texts);
+            allocator.free(self.new_name);
+            allocator.free(self.shorthand_field);
             allocator.free(self.old_name);
         }
     };
@@ -3049,7 +3062,7 @@ pub const SyntaxChecker = struct {
         const symbols = try build.handle.sourceSymbols(module_env, resolveSourceMethod);
         const occurrence = symbols.at(target_offset) orelse return null;
         const binding = symbols.bindings.get(occurrence.pattern) orelse return null;
-        if (!symbols.complete(occurrence.pattern)) return null;
+        if (!symbols.complete(occurrence.pattern) or symbols.required_by_platform.contains(occurrence.pattern)) return null;
         return PrepareRenameResult{
             .range = cir_queries.regionToRange(module_env, occurrence.region) orelse return null,
             .placeholder = try self.allocator.dupe(u8, binding.name),
@@ -3091,6 +3104,7 @@ pub const SyntaxChecker = struct {
             return RenameOutcome{ .rejected = .not_a_local_binding };
         const binding = symbols.bindings.get(occurrence.pattern) orelse
             return RenameOutcome{ .rejected = .declaration_not_isolated };
+        if (symbols.required_by_platform.contains(occurrence.pattern)) return RenameOutcome{ .rejected = .required_by_platform };
         if (!symbols.complete(occurrence.pattern)) return RenameOutcome{ .rejected = .ambiguous_method };
         const old_name = binding.name;
         if (try rename_rules.checkNewName(self.allocator, old_name, new_name)) |rejection| {
@@ -3112,13 +3126,45 @@ pub const SyntaxChecker = struct {
             }
         }
 
-        const regions = try symbols.ranges(occurrence.pattern, true);
-        errdefer self.allocator.free(regions);
+        return RenameOutcome{ .edits = try self.renameEdits(symbols, occurrence.pattern, old_name, new_name) };
+    }
 
-        return RenameOutcome{ .edits = .{
-            .regions = regions,
-            .old_name = try self.allocator.dupe(u8, old_name),
-        } };
+    fn renameEdits(
+        self: *SyntaxChecker,
+        symbols: *const source_symbols.Index,
+        pattern: CIR.Pattern.Idx,
+        old_name: []const u8,
+        new_name: []const u8,
+    ) Allocator.Error!RenameResult {
+        const old_text = try self.allocator.dupe(u8, old_name);
+        errdefer self.allocator.free(old_text);
+        const new_text = try self.allocator.dupe(u8, new_name);
+        errdefer self.allocator.free(new_text);
+        const shorthand_field = try source_symbols.shorthandFieldText(self.allocator, old_name, new_name);
+        errdefer self.allocator.free(shorthand_field);
+
+        var regions: std.ArrayList(LspRange) = .empty;
+        errdefer regions.deinit(self.allocator);
+        var new_texts: std.ArrayList([]const u8) = .empty;
+        errdefer new_texts.deinit(self.allocator);
+        const line_offsets = try pos.LineOffsets.init(self.allocator, symbols.env.common.source);
+        defer line_offsets.deinit();
+        for (symbols.occurrences.items) |item| {
+            if (item.pattern != pattern) continue;
+            const range = cir_queries.regionToRangeIn(&line_offsets, item.region) orelse continue;
+            try regions.append(self.allocator, range);
+            try new_texts.append(self.allocator, if (item.shorthand) shorthand_field else new_text);
+        }
+
+        const owned_regions = try regions.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(owned_regions);
+        return .{
+            .regions = owned_regions,
+            .new_texts = try new_texts.toOwnedSlice(self.allocator),
+            .new_name = new_text,
+            .shorthand_field = shorthand_field,
+            .old_name = old_text,
+        };
     }
 
     /// Checking the edited document uses the compiler's real name resolution,
@@ -3302,10 +3348,8 @@ pub const SyntaxChecker = struct {
             null;
         defer if (normalized) |copy| self.allocator.free(copy);
         const source: []const u8 = normalized orelse text;
-        const context = completion_context.detectCompletionContext(source, line, character);
-
-        // Compute cursor offset for scope-based completions
         const cursor_offset = completion_context.computeOffset(source, line, character);
+        const context = try completion_context.detectCompletionContext(self.allocator, source, cursor_offset);
 
         // Collect completions based on context. The items and their strings
         // live in one arena that the result owns.
@@ -3338,7 +3382,7 @@ pub const SyntaxChecker = struct {
                 // A name can be both a module and a nominal type, whose tags
                 // are members too.
                 if (module_env_opt) |module_env| {
-                    _ = try builder.addTagCompletionsForNominalType(module_env, module_name, null);
+                    try builder.addTagCompletionsForNominalType(module_env, module_name, .declaring_module);
                 }
             },
             .after_namespace_dot => |path| {
@@ -3351,17 +3395,20 @@ pub const SyntaxChecker = struct {
                 self.logDebug(.completion, "completion: after_value_dot at offset {d}", .{value_dot.dot_offset});
                 if (module_env_opt) |module_env| {
                     if (cir_queries.findAccessReceiverTypeVar(module_env, value_dot.dot_offset)) |receiver_var| {
-                        // At `value.` nothing yet says whether a field, a
-                        // tuple item or a method follows, so each kind the
-                        // receiver's type has is offered.
-                        try builder.addFieldsFromTypeVar(module_env, receiver_var);
-                        try builder.addTupleIndexCompletions(module_env, receiver_var);
-                        try builder.addMethodsFromTypeVar(module_env, receiver_var);
+                        if (value_dot.optional) {
+                            try builder.addFieldsFromTypeVar(module_env, receiver_var, .dot_question);
+                        } else {
+                            // At `value.` nothing yet says whether a field, a
+                            // tuple item or a method follows, so each kind the
+                            // receiver's type has is offered.
+                            try builder.addFieldsFromTypeVar(module_env, receiver_var, .dot);
+                            try builder.addTupleIndexCompletions(module_env, receiver_var);
+                            try builder.addMethodsFromTypeVar(module_env, receiver_var);
+                        }
                     }
                 }
             },
-            .after_colon => {
-                // Type annotation context - add type names
+            .type_name => {
                 if (module_env_opt) |module_env| {
                     try builder.addTypeCompletions(module_env);
                     try builder.addModuleNameCompletions(module_env);
@@ -3369,10 +3416,15 @@ pub const SyntaxChecker = struct {
                 try builder.addTypeCompletionsFromEnv(env);
                 try builder.addModuleNameCompletionsFromEnv(env);
             },
-            .expression => {
+            .tag_declaration => {
+                // A union may declare any tag, so offer the ones the module
+                // already uses.
+                if (module_env_opt) |module_env| try builder.addAmbientTagCompletions(module_env);
+            },
+            .expression => |expression| {
                 // General expression context - add local definitions + module names + structural tags + nominal types
                 if (module_env_opt) |module_env| {
-                    try builder.addLocalCompletions(module_env, cursor_offset);
+                    try builder.addLocalCompletions(module_env, expression.scope_offset);
                     try builder.addModuleNameCompletions(module_env);
                     try builder.addAmbientTagCompletions(module_env);
                     try builder.addTypeCompletions(module_env);

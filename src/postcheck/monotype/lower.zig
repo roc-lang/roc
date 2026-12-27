@@ -16837,6 +16837,8 @@ const Builder = struct {
     /// not shaped: Lambda Solved relates nothing across a shaped call, and it
     /// would have to relate the function's lambda sets or join the row with
     /// the rows the caller's value flows between (design.md "Row Joins").
+    /// Nor is a request with more parameters than ARC tracks modes for: ARC
+    /// borrows every parameter holding a hole, and owns every later position.
     fn demandShapedRequest(
         self: *Builder,
         types_: *Type.Store,
@@ -16851,6 +16853,7 @@ const Builder = struct {
         const template = view.templates.get(template_ref.template);
         const demands = view.templates.templateDemands(&template);
         if (demands.len != subst.len) Common.invariant("specialization substitution length differed from its template's demand vector");
+        if (types_.span(functionShape(types_, fn_ty, "a demand-shaped request's type was not a function").args).len > Common.max_demand_shaped_params) return null;
         var changed = false;
         const shaped = try self.evidence_arena.allocator().alloc(SealedSubstSlot, subst.len);
         for (subst, demands, shaped) |slot, demand, *out| {
