@@ -19826,12 +19826,19 @@ fn canonicalizePatternInGroup(
                 });
                 try stacks.push(.parse, frame_allocator, sub_pattern_idx);
             } else {
-                // Simple case: Create the RecordDestruct for this field
-                const duplicate_binder = try self.claimPatternBinder(field_name_ident, field_region);
+                // Simple case: Create the RecordDestruct for this field.
+                // A label spelled like a `var` already has a parse error, and
+                // renaming the binder alone would change which field it reads,
+                // so it gets no further naming diagnostics.
+                const label_is_var_spelled = nameIsVarSpelling(self.env.getIdent(field_name_ident));
+                const duplicate_binder = if (label_is_var_spelled)
+                    try self.claimPatternBinderName(field_name_ident, field_region)
+                else
+                    try self.claimPatternBinder(field_name_ident, field_region);
                 const adopted_binder = if (duplicate_binder == null) try self.adoptForwardBinder(field_name_ident, field_region) else null;
                 const assign_pattern_idx = duplicate_binder orelse adopted_binder orelse
                     try self.env.addPattern(Pattern{ .assign = .{ .ident = field_name_ident } }, field_region);
-                if (adopted_binder != null) {
+                if (adopted_binder != null and !label_is_var_spelled) {
                     try self.warnAboutBindingName(field_name_ident, field_name_region, .immutable);
                 }
 
@@ -19855,9 +19862,13 @@ fn canonicalizePatternInGroup(
                 // already there, and a duplicate binder binds nothing)
                 if (duplicate_binder == null and adopted_binder == null) {
                     switch (try self.scopeIntroduceInternal(self.env.gpa, .ident, field_name_ident, assign_pattern_idx, true)) {
-                        .success => try self.warnAboutBindingName(field_name_ident, field_name_region, .immutable),
-                        .shadowing_warning => |original_region| {
+                        .success => if (!label_is_var_spelled) {
                             try self.warnAboutBindingName(field_name_ident, field_name_region, .immutable);
+                        },
+                        .shadowing_warning => |original_region| {
+                            if (!label_is_var_spelled) {
+                                try self.warnAboutBindingName(field_name_ident, field_name_region, .immutable);
+                            }
                             try self.env.pushDiagnostic(Diagnostic{ .shadowing_warning = .{
                                 .ident = field_name_ident,
                                 .region = field_region,
@@ -20213,6 +20224,12 @@ fn claimPatternBinder(self: *Self, ident: Ident.Idx, region: Region) std.mem.All
     if (self.var_binder_position != null and self.bindsVar(ident)) {
         return try self.rejectVarBinder(ident, region);
     }
+    return try self.claimPatternBinderName(ident, region);
+}
+
+/// Claims `ident` for the open pattern binder group, reporting only a name
+/// already bound in the group.
+fn claimPatternBinderName(self: *Self, ident: Ident.Idx, region: Region) std.mem.Allocator.Error!?Pattern.Idx {
     for (self.pattern_binders.items[self.pattern_binder_group_start..]) |binder| {
         if (binder.ident.eql(ident)) {
             return try self.env.pushMalformed(Pattern.Idx, Diagnostic{ .duplicate_pattern_binder = .{
@@ -20227,10 +20244,9 @@ fn claimPatternBinder(self: *Self, ident: Ident.Idx, region: Region) std.mem.All
 }
 
 /// Whether a pattern binder named `ident` would bind a `var`: the name is
-/// spelled as one, with the `$` prefix, or it names a `var` in scope.
+/// spelled as one, with the `$` or `_$` prefix, or it names a `var` in scope.
 fn bindsVar(self: *Self, ident: Ident.Idx) bool {
-    const name = self.env.getIdent(ident);
-    if (name.len > 0 and name[0] == '$') return true;
+    if (nameIsVarSpelling(self.env.getIdent(ident))) return true;
     const existing = self.scopeFindBinding(.ident, ident) orelse return false;
     return self.isVarPattern(existing.pattern_idx);
 }
@@ -20258,9 +20274,7 @@ fn warnAboutBindingName(
     region: Region,
     mutability: Diagnostic.BindingMutability,
 ) std.mem.Allocator.Error!void {
-    const name = self.env.getIdent(ident);
-    const starts_with_dollar = std.mem.startsWith(u8, name, "$");
-    if (starts_with_dollar == (mutability == .mutable)) return;
+    if (nameIsVarSpelling(self.env.getIdent(ident)) == (mutability == .mutable)) return;
 
     try self.env.pushDiagnostic(.{ .binding_name_does_not_match_mutability = .{
         .ident = ident,
@@ -20269,13 +20283,23 @@ fn warnAboutBindingName(
     } });
 }
 
+/// Whether a name is spelled as a `var`: `$name`, or `_$name` for an
+/// intentionally unused one.
+fn nameIsVarSpelling(name: []const u8) bool {
+    return std.mem.startsWith(u8, name, "$") or std.mem.startsWith(u8, name, "_$");
+}
+
 /// Type variables are never reassignable, so the `$` prefix that marks `var`
 /// bindings is not allowed on them. Reported once, where the variable is introduced.
 fn warnAboutDollarTypeVar(self: *Self, ident: Ident.Idx, region: Region) std.mem.Allocator.Error!void {
     const name = self.env.getIdent(ident);
-    if (!std.mem.startsWith(u8, name, "$")) return;
+    if (!nameIsVarSpelling(name)) return;
 
-    const suggested_name = try self.env.insertIdent(Ident.for_text(std.mem.trimStart(u8, name, "$")));
+    const suggested_name = if (std.mem.startsWith(u8, name, "_$")) blk: {
+        const unused_name = try std.fmt.allocPrint(self.env.gpa, "_{s}", .{name[2..]});
+        defer self.env.gpa.free(unused_name);
+        break :blk try self.env.insertIdent(Ident.for_text(unused_name));
+    } else try self.env.insertIdent(Ident.for_text(name[1..]));
     try self.env.pushDiagnostic(.{ .type_var_starting_with_dollar = .{
         .name = ident,
         .suggested_name = suggested_name,
@@ -22665,6 +22689,14 @@ fn checkScopeForUnusedVariables(self: *Self, scope: *const Scope) std.mem.Alloca
 
         // Skip if this is an ignored variable (starts with _)
         if (identIsIgnored(ident_idx)) {
+            continue;
+        }
+
+        // A shorthand record field spelled like a `var` already has a parse
+        // error on its label, and no rename of the binder alone is valid.
+        if (self.shorthand_record_field_binders.contains(pattern_idx) and
+            nameIsVarSpelling(self.env.getIdent(ident_idx)))
+        {
             continue;
         }
 
