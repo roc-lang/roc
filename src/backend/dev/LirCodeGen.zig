@@ -5424,18 +5424,50 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             }
         }
 
-        fn callHasherWriteBits(self: *Self, seed_reg: GeneralReg, bits_reg: GeneralReg, comptime is_f32: bool) Allocator.Error!ValueLocation {
-            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-            defer builder.deinit();
-            try builder.addRegArgWide64(seed_reg);
-            try builder.addRegArgWide64(bits_reg);
-            try self.callBuiltin(
-                &builder,
-                if (is_f32) LowLevelBuiltins.hasherOp(.hasher_write_f32) else LowLevelBuiltins.hasherOp(.hasher_write_f64),
-            );
-            self.codegen.freeGeneral(seed_reg);
+        /// Inline `builtins.hash.hasher_write_f32_bits` (`is_f32`) or
+        /// `hasher_write_f64_bits`: normalize the bits, then write them as
+        /// `emitHasherWriteU64` does with the float's domain and width.
+        ///
+        /// Shifting the sign bit (and, for F32, the 32 bits above the value)
+        /// out leaves `s = abs_bits << k`, where `k` is 33 for F32 and 1 for
+        /// F64. The bits are any zero exactly when `s` is 0, which then
+        /// normalizes to `s` itself, and any NaN exactly when `s` is above
+        /// the infinity's `inf_bits << k`, which normalizes to the canonical
+        /// NaN. Every other value keeps its bits; F32 bits above the low 32
+        /// never reach the hash. Consumes both registers and leaves
+        /// `bits_reg`'s contents as they are.
+        fn emitHasherWriteFloatBits(self: *Self, seed_reg: GeneralReg, bits_reg: GeneralReg, comptime is_f32: bool) Allocator.Error!ValueLocation {
+            const shift: u8 = if (is_f32) 33 else 1;
+            const nan_above: u64 = if (is_f32) @as(u64, 0x7f80_0000) << 33 else @as(u64, 0x7ff0_0000_0000_0000) << 1;
+            const canonical_nan: u64 = if (is_f32) builtins.float_bits.normalized_f32_nan_bits else builtins.float_bits.normalized_f64_nan_bits;
+            const domain: builtins.hash.HasherDomain = if (is_f32) .f32 else .f64;
+
+            // `emitHasherWriteU64` reserves RAX and RDX again and releases
+            // them; reserving them first keeps these temporaries off them.
+            self.reserveMulRegisters();
+            const normalized, const shifted, const threshold, const nan = try self.allocTempGenerals(4);
+            try self.emitShiftImm(.shl, widths.wide64_width, shifted, bits_reg, shift);
+            try self.emitLoadImm(widths.wide64_width, threshold, @bitCast(nan_above));
+            try self.emitLoadImm(widths.wide64_width, nan, @bitCast(canonical_nan));
+            const emit = &self.codegen.emit;
+            switch (isa) {
+                .aarch64 => {
+                    try emit.cmpRegReg(.w64, shifted, threshold);
+                    try emit.csel(.w64, normalized, nan, bits_reg, condCode(.above));
+                    try emit.cmpRegImm12(.w64, shifted, 0);
+                    try emit.csel(.w64, normalized, shifted, normalized, condCode(.equal));
+                },
+                .x86_64 => {
+                    try emit.movRegReg(.w64, normalized, bits_reg);
+                    try emit.cmpRegReg(.w64, shifted, threshold);
+                    try emit.cmovcc(condCode(.above), .w64, normalized, nan);
+                    try emit.testRegReg(.w64, shifted, shifted);
+                    try emit.cmovcc(condCode(.equal), .w64, normalized, shifted);
+                },
+            }
+            self.freeGenerals(.{ shifted, threshold, nan });
             if (bits_reg != seed_reg) self.codegen.freeGeneral(bits_reg);
-            return try self.scalarRetReg();
+            return try self.emitHasherWriteU64(seed_reg, normalized, @backingInt(domain), if (is_f32) 4 else 8);
         }
 
         /// Inline `builtins.hash.hasher_write_u128(seed, domain, low, high)`.
@@ -7960,14 +7992,14 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     const seed_reg = try self.hasherStateReg(GuardedList.at(args, 0));
                     const value_loc = try self.emitValueLocal(GuardedList.at(args, 1));
                     const bits_reg = try self.materializeF32BitsInGeneralReg(value_loc);
-                    return try self.callHasherWriteBits(seed_reg, bits_reg, true);
+                    return try self.emitHasherWriteFloatBits(seed_reg, bits_reg, true);
                 },
                 .hasher_write_f64 => {
                     expectArgCount(ll.op, args, 2);
                     const seed_reg = try self.hasherStateReg(GuardedList.at(args, 0));
                     const value_loc = try self.emitValueLocal(GuardedList.at(args, 1));
                     const bits_reg = try self.ensureInGeneralReg(value_loc);
-                    return try self.callHasherWriteBits(seed_reg, bits_reg, false);
+                    return try self.emitHasherWriteFloatBits(seed_reg, bits_reg, false);
                 },
                 .hasher_write_u128,
                 .hasher_write_i128,
@@ -29925,6 +29957,95 @@ test "dev inline hasher finish and chained writes match the builtin" {
     try r.expectRun();
 }
 
+/// F32 bit patterns for the inline float Hasher tests: both zeros, ordinary
+/// values, the extremes, infinities, subnormals, and quiet and signalling
+/// NaNs with several payloads and both signs.
+const inline_hasher_test_f32_bits = [_]u32{
+    0x0000_0000, 0x8000_0000, 0x3f80_0000, 0xbfc0_0000, 0x4049_0fdb, 0x7f7f_ffff,
+    0xff7f_ffff, 0x0080_0000, 0x7f80_0000, 0xff80_0000, 0x0000_0001, 0x8000_0001,
+    0x007f_ffff, 0x807f_ffff, 0x7fc0_0000, 0xffc0_0000, 0x7fc0_0001, 0xffd2_3456,
+    0x7fff_ffff, 0xffff_ffff, 0x7f80_0001, 0xff80_0001, 0x7fa0_0000, 0xffbf_ffff,
+};
+
+/// The F64 counterparts of `inline_hasher_test_f32_bits`.
+const inline_hasher_test_f64_bits = [_]u64{
+    0x0000_0000_0000_0000, 0x8000_0000_0000_0000, 0x3ff0_0000_0000_0000, 0xbff8_0000_0000_0000,
+    0x4009_21fb_5444_2d18, 0x7fef_ffff_ffff_ffff, 0xffef_ffff_ffff_ffff, 0x0010_0000_0000_0000,
+    0x7ff0_0000_0000_0000, 0xfff0_0000_0000_0000, 0x0000_0000_0000_0001, 0x8000_0000_0000_0001,
+    0x000f_ffff_ffff_ffff, 0x800f_ffff_ffff_ffff, 0x7ff8_0000_0000_0000, 0xfff8_0000_0000_0000,
+    0x7ff8_0000_0000_0001, 0xfffa_bcde_f012_3456, 0x7fff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff,
+    0x7ff0_0000_0000_0001, 0xfff0_0000_0000_0001, 0x7ff4_0000_0000_0000, 0xfff7_ffff_ffff_ffff,
+    0x0000_0000_8000_0000, 0x7ff0_0000_8000_0000,
+};
+
+test "dev inline hasher float writes match the builtin" {
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var test_state = try TestLayoutState.init(allocator);
+    defer test_state.deinit();
+    var r = ListOpRoot.init(&store, &test_state.layout_store);
+    defer r.deinit();
+
+    const hash = builtins.hash;
+    const float_bits = builtins.float_bits;
+    for (inline_hasher_test_seeds) |seed| {
+        const seed_local = try r.int(.u64, @bitCast(seed));
+        for (inline_hasher_test_f32_bits) |bits| {
+            const expected = hash.hasher_write_f32_bits(seed, bits);
+            // An immediate, a value loaded from the stack, and a value in a
+            // float register.
+            const literal = try r.literal(.f32, .{ .f32_literal = @bitCast(bits) });
+            const loaded = try r.low(.f32, .f32_from_bits, &.{try r.int(.u32, bits)});
+            const negated = try r.low(.f32, .num_negate, &.{try r.low(.f32, .f32_from_bits, &.{try r.int(.u32, bits ^ 0x8000_0000)})});
+            for ([_]LocalId{ literal, loaded, negated }) |value| {
+                try r.check(try r.low(.u64, .hasher_write_f32, &.{ seed_local, value }), expected);
+                // The write leaves the value it read as it was.
+                try r.check(try r.low(.u32, .f32_to_bits, &.{value}), float_bits.normalizeF32NanBits(bits));
+            }
+        }
+        for (inline_hasher_test_f64_bits) |bits| {
+            const expected = hash.hasher_write_f64_bits(seed, bits);
+            const literal = try r.literal(.f64, .{ .f64_literal = @bitCast(bits) });
+            const loaded = try r.low(.f64, .f64_from_bits, &.{try r.int(.u64, @bitCast(bits))});
+            const negated = try r.low(.f64, .num_negate, &.{try r.low(.f64, .f64_from_bits, &.{try r.int(.u64, @bitCast(bits ^ 0x8000_0000_0000_0000))})});
+            for ([_]LocalId{ literal, loaded, negated }) |value| {
+                try r.check(try r.low(.u64, .hasher_write_f64, &.{ seed_local, value }), expected);
+                try r.check(try r.low(.u64, .f64_to_bits, &.{value}), float_bits.normalizeF64NanBits(bits));
+            }
+        }
+    }
+    try r.expectRun();
+}
+
+test "dev inline hasher chained float writes match the builtin" {
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var test_state = try TestLayoutState.init(allocator);
+    defer test_state.deinit();
+    var r = ListOpRoot.init(&store, &test_state.layout_store);
+    defer r.deinit();
+
+    const hash = builtins.hash;
+    for (inline_hasher_test_seeds) |seed| {
+        // Each result feeds the next write, as a record's hash does.
+        var state = try r.int(.u64, @bitCast(seed));
+        var expected = seed;
+        for (inline_hasher_test_f32_bits, 0..) |bits32, i| {
+            const bits64 = inline_hasher_test_f64_bits[(i * 5) % inline_hasher_test_f64_bits.len];
+            state = try r.low(.u64, .hasher_write_f32, &.{ state, try r.low(.f32, .f32_from_bits, &.{try r.int(.u32, bits32)}) });
+            expected = hash.hasher_write_f32_bits(expected, bits32);
+            state = try r.low(.u64, .hasher_write_f64, &.{ state, try r.literal(.f64, .{ .f64_literal = @bitCast(bits64) }) });
+            expected = hash.hasher_write_f64_bits(expected, bits64);
+        }
+        try r.check(try r.low(.u64, .hasher_finish, &.{state}), hash.hasher_finish(expected));
+    }
+    try r.expectRun();
+}
+
 test "dev inline list_map_can_reuse on unique, shared, sliced, empty and static lists" {
     if (comptime !host_lir_codegen_available) return error.SkipZigTest;
     const allocator = std.testing.allocator;
@@ -29994,17 +30115,26 @@ test "dev inline hasher and list_map_can_reuse low-levels call no builtin and co
     state = try r.low(.u64, .hasher_write_i64, &.{ state, try r.int(.i64, -7) });
     const wide = try r.literal(.u128, .{ .i128_literal = try r.store.addStmtRow(LIR.I128Literal, .{ .value = 1 << 70, .layout_idx = .u128 }) });
     state = try r.low(.u64, .hasher_write_u128, &.{ state, wide });
+    state = try r.low(.u64, .hasher_write_f32, &.{ state, try r.literal(.f32, .{ .f32_literal = -0.0 }) });
+    const f64_value = try r.low(.f64, .f64_from_bits, &.{try r.int(.u64, @bitCast(@as(u64, 0x7ff0_0000_0000_0001)))});
+    state = try r.low(.u64, .hasher_write_f64, &.{ state, f64_value });
     try r.check(try r.low(.u64, .hasher_finish, &.{state}), 0);
     const list_layout = try r.layouts.insertLayout(layout.Layout.list(.i64));
     const l = try r.list(list_layout, &.{try r.int(.i64, 1)});
     try r.check(try r.low(.u8, .list_map_can_reuse, &.{l}), 0);
     try r.decref(l, list_layout);
-    // F64 writes still normalize through their builtin, so the check below
-    // can see calls.
-    const float_state = try r.low(.u64, .hasher_write_f64, &.{ seed, try r.literal(.f64, .{ .f64_literal = 1.5 }) });
-    try r.check(float_state, 0);
+    // Byte writes still call their builtin, so the check below can see calls.
+    const bytes_layout = try r.layouts.insertLayout(layout.Layout.list(.u8));
+    const text = "hashed bytes";
+    const bytes = try r.literal(bytes_layout, .{ .bytes_literal = .{
+        .bytes = try r.store.insertStringView(text, 0, text.len),
+        .len = text.len,
+    } });
+    try r.check(try r.low(.u64, .hasher_write_bytes, &.{ seed, bytes }), 0);
 
-    try std.testing.expect(try r.callsBuiltin(LowLevelBuiltins.hasherOp(.hasher_write_f64)));
+    try std.testing.expect(try r.callsBuiltin(LowLevelBuiltins.hasherOp(.hasher_write_bytes)));
+    try std.testing.expect(!try r.callsBuiltin(LowLevelBuiltins.hasherOp(.hasher_write_f32)));
+    try std.testing.expect(!try r.callsBuiltin(LowLevelBuiltins.hasherOp(.hasher_write_f64)));
     try std.testing.expect(!try r.callsBuiltin(LowLevelBuiltins.hasherOp(.hasher_write_u64)));
     try std.testing.expect(!try r.callsBuiltin(LowLevelBuiltins.hasherOp(.hasher_write_u128)));
     try std.testing.expect(!try r.callsBuiltin(LowLevelBuiltins.hasherOp(.hasher_finish)));

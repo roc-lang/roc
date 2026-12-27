@@ -139,9 +139,9 @@ pub const ResolvedDispatchTarget = struct {
     /// The dispatch this one was derived for (a component of a derived
     /// method, comparison, or hash), whose demand includes this one's.
     parent_fn_var: collections.OptionalId(Var),
-    /// The expression that introduced the dispatch. A structural comparison
-    /// or hash carries no callable variable of its own, so its component
-    /// dispatches are found through the expression they serve.
+    /// The expression that introduced the dispatch. A derived comparison or
+    /// hash selects no method of its own, so its component dispatches are
+    /// found through the expression they serve.
     intro_expr: collections.OptionalId(CIR.Expr.Idx),
     target: Target,
 
@@ -435,9 +435,13 @@ const DemandAnalyzer = struct {
     graph_def_set: collections.DenseMap(CIR.Def.Idx, void),
     pattern_to_def: collections.DenseMap(CIR.Pattern.Idx, CIR.Def.Idx),
     resolved_dispatch: std.AutoHashMapUnmanaged(Var, DispatchResolution) = .{},
-    /// Dispatch roots by the expression that introduced them, for the
-    /// structural comparisons and hashes whose nodes carry no callable.
+    /// Dispatch roots by the expression that introduced them, for the derived
+    /// comparisons and hashes.
     dispatch_by_intro: std.AutoHashMapUnmanaged(CIR.Expr.Idx, std.ArrayListUnmanaged(Var)) = .{},
+    /// The callable roots of the derived comparisons and hashes whose nodes
+    /// stay dispatches because their components have evidence
+    /// (`ModuleEnv.structural_components`).
+    derived_comparisons: collections.DenseMap(Var, void),
     /// Present once checking has run: function values then demand their
     /// bodies whenever their holder can invoke them (design.md "Function
     /// Values In Strict Demand"). Before checking, nothing is known of what
@@ -496,6 +500,7 @@ const DemandAnalyzer = struct {
             .graph_def_set = .init(allocator),
             .pattern_to_def = .init(allocator),
             .foreign = foreign,
+            .derived_comparisons = .init(allocator),
             .scheme_use_by_node = .init(allocator),
             .summaries = .init(allocator),
             .active_lambdas = .init(allocator),
@@ -552,6 +557,10 @@ const DemandAnalyzer = struct {
             }
         }
 
+        for (cir.structural_components.items()) |component| {
+            try analyzer.derived_comparisons.put(cir.types.resolveVar(@fromBackingInt(@intCast(component.parent_fn_var))).var_, {});
+        }
+
         for (cir.scheme_uses.items(), 0..) |record, record_index| {
             switch (@as(ModuleEnv.SchemeUseRecord.Slot, @fromBackingInt(@intCast(record.slot_kind)))) {
                 .value_use, .shared_value_use => {
@@ -583,6 +592,7 @@ const DemandAnalyzer = struct {
         self.graph_def_set.deinit();
         var resolved_iter = self.resolved_dispatch.valueIterator();
         while (resolved_iter.next()) |resolution| resolution.deinit(self.allocator);
+        self.derived_comparisons.deinit();
         self.resolved_dispatch.deinit(self.allocator);
         var intro_iter = self.dispatch_by_intro.valueIterator();
         while (intro_iter.next()) |roots| roots.deinit(self.allocator);
@@ -1530,7 +1540,7 @@ const DemandAnalyzer = struct {
             },
             .e_dispatch_call => {
                 const call = self.cir.store.exprView(expr_idx).e_dispatch_call.decode();
-                try self.applyDispatchRequirement(walk, current, call.constraint_fn_var, null);
+                try self.applyExprDispatch(walk, current, expr_idx, call.constraint_fn_var);
                 try self.pushExprSpanReversed(walk, call.args);
                 try walk.push(self.allocator, .{ .visit = call.receiver });
             },
@@ -1555,7 +1565,7 @@ const DemandAnalyzer = struct {
             },
             .e_method_eq => {
                 const eq = self.cir.store.exprView(expr_idx).e_method_eq.decode();
-                try self.applyDispatchRequirement(walk, current, eq.constraint_fn_var, null);
+                try self.applyExprDispatch(walk, current, expr_idx, eq.constraint_fn_var);
                 try walk.push(self.allocator, .{ .visit = eq.lhs });
                 try walk.push(self.allocator, .{ .visit = eq.rhs });
             },
@@ -1571,7 +1581,7 @@ const DemandAnalyzer = struct {
             },
             .e_type_dispatch_call => {
                 const call = self.cir.store.exprView(expr_idx).e_type_dispatch_call.decode();
-                try self.applyDispatchRequirement(walk, current, call.constraint_fn_var, null);
+                try self.applyExprDispatch(walk, current, expr_idx, call.constraint_fn_var);
                 try self.pushExprSpanReversed(walk, call.args);
             },
             .e_tuple_access => try walk.push(self.allocator, .{ .visit = self.cir.store.exprView(expr_idx).e_tuple_access.get(.tuple) }),
@@ -1780,8 +1790,23 @@ const DemandAnalyzer = struct {
         try self.beginApplyLambdaSummary(walk, current, lambda_idx, no_source_args, null, retry);
     }
 
-    /// Apply every dispatch derived for a structural comparison or hash: the
-    /// node itself has no callable, so its components are found through the
+    /// Apply the dispatch an expression makes. A derived comparison or hash
+    /// evaluates its components' dispatches.
+    fn applyExprDispatch(
+        self: *DemandAnalyzer,
+        walk: *Walk,
+        current: *DemandSummary,
+        expr_idx: CIR.Expr.Idx,
+        fn_var: Var,
+    ) std.mem.Allocator.Error!void {
+        try self.applyDispatchRequirement(walk, current, fn_var, null);
+        if (self.derived_comparisons.count() == 0) return;
+        if (!self.derived_comparisons.contains(self.cir.types.resolveVar(fn_var).var_)) return;
+        try self.applyIntroducedDispatches(walk, current, expr_idx);
+    }
+
+    /// Apply every dispatch derived for a derived comparison or hash, which
+    /// selects no method of its own: its components are found through the
     /// expression they serve.
     fn applyIntroducedDispatches(
         self: *DemandAnalyzer,
