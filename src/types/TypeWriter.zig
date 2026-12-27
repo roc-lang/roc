@@ -785,7 +785,7 @@ fn requestVar(self: *TypeWriter, writer: *ByteWrite, var_: Var, context: TypeCon
     }
 
     if (self.row_value_display) |display| {
-        if (display.value == resolved.var_) {
+        if (resolved.isRootedAt(display.value)) {
             try self.writeRowName(writer, display.row, root_var);
             return true;
         }
@@ -845,7 +845,9 @@ fn writeContentHead(
             return false;
         },
         .structure => |flat_type| {
-            const should_wrap_in_parens = ((context == .FunctionArgument or context == .FunctionReturn) and (flat_type == .fn_effectful or flat_type == .fn_pure or flat_type == .fn_unbound));
+            // A function type in a tuple needs its own parens as well:
+            // `(a, b -> c)` is the type of a function with two arguments.
+            const should_wrap_in_parens = ((context == .FunctionArgument or context == .FunctionReturn or context == .TupleFieldContent) and (flat_type == .fn_effectful or flat_type == .fn_pure or flat_type == .fn_unbound));
             if (should_wrap_in_parens) {
                 try writer.writeAll("(");
             }
@@ -1482,7 +1484,7 @@ pub fn writeTagGet(self: *TypeWriter, tag: Tag, root_var: Var) error{ OutOfMemor
 fn collectLiteralDispatcher(self: *TypeWriter, root: Var, literal: types_mod.Flex.Literal) error{OutOfMemory}!void {
     if (self.omit_literal_conversion_constraints or self.omitted_dispatcher == root) return;
     for (self.literal_dispatchers.items) |existing| {
-        if (existing.var_ == root) return;
+        if (types_mod.sameOccurrence(existing.var_, root)) return;
     }
     try self.literal_dispatchers.append(.{ .var_ = root, .literal = literal });
 }
@@ -1503,7 +1505,7 @@ fn appendStaticDispatchConstraint(self: *TypeWriter, dispatcher_var: Var, constr
     if (@import("builtin").is_test) self.test_work += 1;
     if (self.omit_literal_conversion_constraints and constraint_to_add.origin == .from_literal) return;
     if (self.omitted_dispatcher) |omitted| {
-        if (self.types.resolveVar(dispatcher_var).var_ == omitted) return;
+        if (self.types.classHasRoot(dispatcher_var, omitted)) return;
     }
     const key = (@as(u64, @as(u32, @bitCast(constraint_to_add.fn_name))) << 32) | @backingInt(constraint_to_add.fn_var);
     if ((try self.constraint_keys.getOrPutContext(self.gpa, key, .{ .writer = self })).found_existing) return;
@@ -2085,7 +2087,8 @@ test "TypeWriter renders every shape the walk descends through" {
     const tag_union = try env.types.freshFromContent(.{ .structure = .{ .tag_union = .{ .tags = tags, .ext = empty_tag_union } } });
     try env.expectRender(tag_union, "[A, Z({}, [])]");
 
-    // Functions wrap in parens exactly in argument and return position.
+    // Functions wrap in parens exactly in argument, return and tuple item
+    // position.
     const inner_fn = try env.types.freshFromContent(try env.types.mkFuncPure(&.{empty_record}, empty_tag_union));
     try env.expectRender(inner_fn, "{} -> []");
     try env.expectRender(
@@ -2096,7 +2099,15 @@ test "TypeWriter renders every shape the walk descends through" {
         try env.types.freshFromContent(try env.types.mkFuncEffectful(&.{}, empty_record)),
         "() => {}",
     );
-    try env.expectRender(try env.tuple(&.{inner_fn}), "({} -> [])");
+    try env.expectRender(try env.tuple(&.{ inner_fn, empty_record }), "(({} -> []), {})");
+    try env.expectRender(try env.tuple(&.{ empty_record, inner_fn }), "({}, ({} -> []))");
+    try env.expectRender(
+        try env.types.freshFromContent(.{ .structure = .{ .tag_union = .{
+            .tags = try env.types.appendTags(&.{.{ .name = tag_z, .args = try env.types.appendVars(&.{ empty_record, inner_fn }) }}),
+            .ext = empty_tag_union,
+        } } }),
+        "[Z({}, {} -> [])]",
+    );
 
     // Aliases and nominals render their name plus their arguments.
     const alias_name = try env.ident("Al");
