@@ -13195,9 +13195,11 @@ pub const CallableEvalTemplateTable = struct {
 /// Record every callable-eval binding that is an exact procedure alias of a
 /// directly callable procedure. Its root is a lookup that resolves to such a
 /// procedure, so calls through it forward to that lookup instead of calling
-/// an evaluated function value. An alias of another alias forwards once that
-/// alias does, so this runs to a fixed point over alias chains.
+/// an evaluated function value. An alias of another alias forwards when that
+/// alias does, so each chain of aliases is decided from its end; aliases that
+/// name each other in a cycle reach no procedure, and none of them forwards.
 fn publishCallableEvalForwarding(
+    allocator: Allocator,
     templates: *CallableEvalTemplateTable,
     bodies: *const CheckedBodies,
     resolved_value_refs: *const ResolvedValueRefTable,
@@ -13205,29 +13207,72 @@ fn publishCallableEvalForwarding(
     local_module: CheckedModuleArtifactKey,
     local_procedure_bindings: *const TopLevelProcedureBindingTable,
     views: *const DependencyViewIndex,
-) void {
+) Allocator.Error!void {
     for (templates.templates.items()) |*template| template.forwarded_lookup = .none;
-    var changed = true;
-    while (changed) {
-        changed = false;
-        for (templates.templates.items()) |*template| {
-            if (template.forwarded_lookup != .none) continue;
-            const root = roots.root(template.root);
-            if (!compileTimeCallableRootIsProcedureReference(bodies, resolved_value_refs, root)) continue;
+    var reached = try std.DynamicBitSetUnmanaged.initEmpty(allocator, templates.templates.items().len);
+    defer reached.deinit(allocator);
+    const Alias = struct { template: CallableEvalTemplateId, ref: ResolvedValueRef };
+    var chain = std.ArrayList(Alias).empty;
+    defer chain.deinit(allocator);
+    for (templates.templates.items()) |first| {
+        var next: ?CallableEvalTemplateId = first.id;
+        while (next) |id| {
+            if (reached.isSet(@backingInt(id))) break;
+            reached.set(@backingInt(id));
+            const root = roots.root(templates.get(id).root);
+            if (!compileTimeCallableRootIsProcedureReference(bodies, resolved_value_refs, root)) break;
             const ref_id = resolved_value_refs.lookupIdByExpr(root.rootExpr()) orelse
                 checkedArtifactInvariant("checked callable lookup root had no resolved value reference", .{});
+            const ref = resolved_value_refs.ref(ref_id);
+            try chain.append(allocator, .{ .template = id, .ref = ref });
+            next = localCallableEvalTarget(ref, local_module, local_procedure_bindings, views);
+        }
+        while (chain.pop()) |alias| {
             if (!resolvedValueCanBeCalledDirectly(
                 resolved_value_refs,
-                resolved_value_refs.ref(ref_id),
+                alias.ref,
                 local_module,
                 local_procedure_bindings,
                 templates,
                 views,
             )) continue;
-            template.forwarded_lookup = .of(root.expr.get());
-            changed = true;
+            const template = &templates.templates.items()[@backingInt(alias.template)];
+            template.forwarded_lookup = .of(roots.root(template.root).expr.get());
         }
     }
+}
+
+/// The callable-eval template of the module being published whose binding a
+/// procedure reference names, if it names one.
+fn localCallableEvalTarget(
+    ref: ResolvedValueRef,
+    local_module: CheckedModuleArtifactKey,
+    local_procedure_bindings: *const TopLevelProcedureBindingTable,
+    views: *const DependencyViewIndex,
+) ?CallableEvalTemplateId {
+    const proc = switch (ref) {
+        .top_level_proc, .promoted_top_level_proc, .imported_proc => |proc| proc,
+        .platform_required_proc => |required| required.procedure,
+        .hosted_proc,
+        .local_proc,
+        .local_param,
+        .local_value,
+        .local_mutable_version,
+        .pattern_binder,
+        .selected_hoisted_const,
+        .top_level_const,
+        .imported_const,
+        .platform_required_declaration,
+        .platform_required_checked_error,
+        .platform_required_const,
+        => return null,
+    };
+    const body = procedureUseBody(proc, local_module, local_procedure_bindings, views) orelse return null;
+    if (body.view != null) return null;
+    return switch (body.body) {
+        .callable_eval_template => |template| template,
+        .direct_template, .checked_error => null,
+    };
 }
 
 /// Publication-only index for callable values produced by selected pattern
@@ -28613,7 +28658,8 @@ pub fn pairCheckedPlatform(
     result.callable_eval_templates = try copyPairingColumns(CallableEvalTemplateTable, platform.callable_eval_templates, session);
     var pairing_views = try DependencyViewIndex.init(allocator, &.{}, available_artifacts, &relations);
     defer pairing_views.deinit(allocator);
-    publishCallableEvalForwarding(
+    try publishCallableEvalForwarding(
+        allocator,
         &result.callable_eval_templates,
         &result.bodies(),
         &result.resolved_value_refs,
@@ -42213,7 +42259,8 @@ pub fn publishFromTypedModule(
     clock.lap(.resolved_value_refs);
     var resolved_tables = body_tables;
     resolved_tables.refs = &resolved_value_refs;
-    publishCallableEvalForwarding(
+    try publishCallableEvalForwarding(
+        allocator,
         &callable_eval_templates,
         &publicationBodies(module_env, &canonical_names, &checked_type_publication, analyses, resolved_tables),
         &resolved_value_refs,
