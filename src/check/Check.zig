@@ -485,6 +485,8 @@ active_codec_derivation_frame: ?u32 = null,
 /// Relations that recur a derivation still in progress, each recorded when
 /// that derivation finishes.
 codec_derivation_recurrences: std.ArrayListUnmanaged(CodecDerivationRecurrence) = .empty,
+/// Whether the codec relations being validated are ones nothing can determine
+/// further: the module's last, or a boundary's own that no use reaches.
 checking_final_codec_dispatch_constraints: bool = false,
 /// Depth of `settleGeneratedCodecMethodRequirements`. While a selected codec
 /// method's requirements settle, its caller is about to treat that method's
@@ -57201,16 +57203,14 @@ fn quiesceSchemeRequirementsAtBoundary(
     // How many of `final_codec_dispatch_constraints` hold no row back. The ones
     // parked before this boundary are other definitions'.
     var codecs_looked_at: usize = 0;
+    // Whether nothing can still determine what the ready codecs encode or
+    // parse, so validating one closes its open rows as the module's end does.
+    var undeterminable = false;
     // Whether a row was decided since the parked codecs were last looked at.
     var decided = false;
     while (true) {
         if (boundary_codecs.items.len != 0) {
-            while (boundary_codecs.pop()) |codec| {
-                try self.validateBoundaryCodec(codec, env);
-                _ = self.final_codec_dispatch_constraint_fns.remove(codec.constraint.fn_var);
-                try self.settled_static_dispatch_constraint_fns.put(self.gpa, codec.constraint.fn_var, {});
-                try self.retireResolvedTypeSchemeRequirements();
-            }
+            try self.validateReadyCodecs(boundary_codecs, undeterminable, env);
             try self.checkStaticDispatchConstraints(env, false);
             try self.checkAllConstraints(env);
         }
@@ -57234,6 +57234,7 @@ fn quiesceSchemeRequirementsAtBoundary(
             decided = true;
         }
         try self.captureSchemeDispatchRequirements(roots, env, .{ .ready = boundary_codecs });
+        undeterminable = false;
         if (boundary_codecs.items.len != 0) continue;
         if (!decided and codecs_looked_at == self.final_codec_dispatch_constraints.items.len) break;
         var parked = self.parkedBoundaryCodecs(roots);
@@ -57245,11 +57246,33 @@ fn quiesceSchemeRequirementsAtBoundary(
         codecs_looked_at = self.final_codec_dispatch_constraints.items.len;
         try self.readBoundaryReach(roots, env);
         try self.captureSchemeDispatchRequirements(roots, env, .{ .ready = boundary_codecs, .settling = .unreachable_inputs });
+        undeterminable = true;
     }
     try self.reportPostponedRejections(env);
     self.assertSchemeRequirementBoundaryDecided(roots, env);
     if (builtin.mode == .debug) std.debug.assert(!try self.boundaryHasLiteralCandidate(env, literals.pool_read));
     return true;
+}
+
+/// Validate the derived codecs a boundary's capture made ready. When nothing
+/// can still determine what they encode or parse, their open rows close first
+/// (`undeterminable`), as at the module's end.
+fn validateReadyCodecs(
+    self: *Self,
+    ready: *std.ArrayList(FinalCodecDispatchConstraint),
+    undeterminable: bool,
+    env: *Env,
+) Allocator.Error!void {
+    const previous = self.checking_final_codec_dispatch_constraints;
+    self.checking_final_codec_dispatch_constraints = undeterminable;
+    defer self.checking_final_codec_dispatch_constraints = previous;
+    while (ready.pop()) |codec| {
+        if (undeterminable) _ = try self.closeTagRowsForDerivation(codec.dispatcher_var, env, .all_tag_rows);
+        try self.validateBoundaryCodec(codec, env);
+        _ = self.final_codec_dispatch_constraint_fns.remove(codec.constraint.fn_var);
+        try self.settled_static_dispatch_constraint_fns.put(self.gpa, codec.constraint.fn_var, {});
+        try self.retireResolvedTypeSchemeRequirements();
+    }
 }
 
 /// Validate a derived codec relation this boundary settles. It resolves under
