@@ -11524,11 +11524,13 @@ test "ARC takes an erased frame's captures for a procedure one of them is forwar
         }
         const expected: LIR.LowLevel = if (held == .capture_read_after) .erased_capture_load_borrowed else .erased_capture_take;
         try testing.expectEqual(expected, emitted.?);
-        // The captured list reaches `take` without a retain in the frame. An
-        // item has no unit to hand over, so its path retains it once.
-        for ([_]LIR.LocalId{ owner, record, items, rows, wrapped_items, chosen }) |local| {
+        // A captured list whose last read is the call reaches `take` without a
+        // retain. One read again afterwards is retained once for `take`, and so
+        // is an item, which has no unit to hand over.
+        for ([_]LIR.LocalId{ owner, record, rows, chosen }) |local| {
             try testing.expectEqual(@as(usize, 0), f.countRc(local, .incref));
         }
+        try testing.expectEqual(@as(usize, @intFromBool(held == .capture_read_after)), f.countRc(items, .incref) + f.countRc(wrapped_items, .incref));
         try testing.expectEqual(@as(usize, @intFromBool(held == .capture_or_item)), f.countRc(row, .incref) + f.countRc(wrapped_row, .incref));
     }
 }
