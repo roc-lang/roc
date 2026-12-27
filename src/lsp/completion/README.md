@@ -12,7 +12,7 @@ All paths are relative to `src/lsp/`.
 |---|---|
 | `handlers/completion.zig` | LSP protocol handler. Parses the JSON-RPC `textDocument/completion` request, extracts URI/line/character, calls into `SyntaxChecker`, and serialises the response. Defines `CompletionItem`, `CompletionItemKind`, and `CompletionResult`. |
 | `syntax.zig` | **Orchestrator.** `SyntaxChecker.getCompletionsAtPosition()` is the main entry point. Builds the file, obtains a `ModuleEnv`, detects the completion context, creates a `CompletionBuilder`, and dispatches to the context-specific branch. Also contains `resolveModuleAlias`. |
-| `completion/context.zig` | Pure text analysis. `detectCompletionContext()` scans backwards from the cursor to decide which `CompletionContext` variant applies. Also provides `computeOffset()` for converting LSP line/character to a byte offset. |
+| `completion/context.zig` | `detectCompletionContext()` decides from the document's text and its parse which `CompletionContext` variant applies. Also provides `computeOffset()` for converting LSP line/character to a byte offset. |
 | `completion/builder.zig` | `CompletionBuilder` struct. Accumulates `CompletionItem`s with deduplication (via `seen_labels` hash map). All the `add*` methods live here. |
 | `completion/builtins.zig` | `BUILTIN_TYPES` list (21 entries: `Str`, `List`, `Dict`, …, `Num`) and `isBuiltinType()` helper. |
 | `completion/mod.zig` | Re-exports `CompletionContext`, `detectCompletionContext`, `computeOffset`, and `CompletionBuilder`. |
@@ -49,8 +49,8 @@ syntax.zig  SyntaxChecker.getCompletionsAtPosition()
   2. prepareDocumentBuild() → the build of the document's current text,
      reused when the retained build already matches it
   3. Obtain the document's ModuleEnv from that build (see "One build" below)
-  4. detectCompletionContext(source, line, character) → CompletionContext
-  5. computeOffset(source, line, character) → cursor_offset
+  4. computeOffset(source, line, character) → cursor_offset
+  5. detectCompletionContext(allocator, source, cursor_offset) → CompletionContext
   6. Create CompletionBuilder
   7. switch (context) → call the appropriate builder methods
   8. Return CompletionResult { items, is_incomplete }
@@ -76,21 +76,31 @@ receiver is checked. A receiver whose type is an error offers nothing.
 
 ## Completion Context Detection
 
-`completion/context.zig :: detectCompletionContext(source, line, character)`
+`completion/context.zig :: detectCompletionContext(allocator, source, cursor_offset)`
 
-The function converts line/character to a byte offset, then scans backward:
+The function skips back over any partial identifier the user is typing. A dot
+right before that name decides the context from the text alone:
 
-1. Skip any partial identifier the user is currently typing.
-2. Skip whitespace.
-3. Inspect the character immediately before the cursor:
-
-| Character | Result | Example |
+| Before the name | Result | Example |
 |---|---|---|
 | `.` preceded by one **uppercase** name | `after_module_dot` | `Str.` → module name `"Str"` |
 | `.` preceded by a dotted path of **uppercase** names | `after_namespace_dot` | `MyType.Sub.` → path `"MyType.Sub"` |
-| `.` preceded by anything else | `after_value_dot` | `my_record.`, `rec.sub.`, `get_value().`, `Mod.make(x).` |
-| `:` | `after_colon` | `x : ` |
-| anything else | `expression` | `x = `, beginning of line |
+| `.` or `.?` preceded by anything else | `after_value_dot` | `my_record.`, `rec.sub.`, `get_value().`, `Mod.make(x).`, `rec.?` |
+
+The second dot of `..` is not an access.
+
+Everywhere else, the function parses the document and takes the token the name
+is, or the next token when no name has been typed yet:
+
+| What the parser did at that token | Result | Example |
+|---|---|---|
+| Read or expected a type | `type_name` | `x : `, `x : List(`, `x : Str -> S` |
+| The same, directly between a tag union's brackets | `tag_declaration` | `x : [Red, Gr` |
+| Anything else | `expression` | `x = `, `{ title: n`, `{ ..p`, beginning of line |
+
+So whether a colon belongs to an annotation or to a record field is the
+parser's decision, including in source with syntax errors. Text that is still
+ambiguous gets the parser's reading: `{ title : N }` on its own is a record.
 
 Detection decides only which kind of name can follow. It never works out what
 the receiver is: for `after_value_dot` it records where the dot is, and the
@@ -104,11 +114,19 @@ pub const CompletionContext = union(enum) {
     after_namespace_dot: []const u8,           // e.g. "MyType.Sub"
     after_value_dot: struct {
         dot_offset: u32,                       // byte offset of the '.'
+        optional: bool,                        // whether the access is `.?`
     },
-    after_colon,
-    expression,
+    type_name,
+    tag_declaration,
+    expression: struct {
+        scope_offset: u32,                     // where to look names up
+    },
 };
 ```
+
+`scope_offset` is the start of the token described above, not the cursor. The
+cursor sits after the name being typed, and when that name ends a function
+body or a `match` branch, that is already outside the scope of its bindings.
 
 ---
 
@@ -130,16 +148,18 @@ every kind of completion the system can produce, grouped by context.
    `builtin_module.env`. Lowercase items are `function`; an uppercase item is
    a type nested in the module and gets the kind of its declaration (see
    "Type declaration kinds" below).
-3. `builder.addTagCompletionsForNominalType(module_env, name, null)`—if the
-   name is also a nominal type in the current module, adds its tag constructors
-   (e.g., `Color.Red`, `Color.Green`).
+   The type's tag constructors are added too (`Bool.True`, `Try.Ok`), unless
+   the type is opaque.
+3. `builder.addTagCompletionsForNominalType(module_env, name, .declaring_module)`—if
+   the name is also a nominal type in the current module, adds its tag
+   constructors (e.g., `Color.Red`, `Color.Green`).
 
 **CompletionItemKind:** `function`, `struct`, `interface`, `enum_member`
 
 ### 2. Value-Dot Completions—`after_value_dot`
 
 **Trigger:** `my_record.`, `rec.sub.`, `get_value().`, `Mod.make(x).`,
-`person.na`
+`person.na`, `person.?ni`
 
 **What happens:**
 1. `cir_queries.findAccessReceiverTypeVar(module_env, dot_offset)` finds the
@@ -153,6 +173,9 @@ every kind of completion the system can produce, grouped by context.
    - `addTupleIndexCompletions()`—a tuple's item indexes.
    - `addMethodsFromTypeVar()`—independently looks up the type identity in
      `method_idents`. It does not inspect record fields.
+
+   After `.?`, only the receiver's optional fields are offered, since `.?` can
+   read nothing else.
 
 When no such node exists, or the receiver's type is an error, nothing is
 offered. There is no other way to find a receiver's type: nothing parses the
@@ -176,9 +199,10 @@ offered too.
 
 **CompletionItemKind:** `field`, `struct`, `interface`
 
-### 4. Type Annotation Completions—`after_colon`
+### 4. Type Completions—`type_name`
 
-**Trigger:** `x : `, `foo : `, a function signature parameter annotation
+**Trigger:** `x : `, `x : Str -> `, `x : List(`, `Name := `, or any other place
+the parser reads a type
 
 **What happens:**
 1. `addTypeCompletions(module_env)`—iterates `all_statements` for
@@ -205,8 +229,8 @@ imported module names, all loaded module names, and all 21 builtin types
 position.
 
 **What happens:**
-1. `addLocalCompletions(module_env, cursor_offset)`—takes the module's `ScopeMap`
-   (built from CIR), then adds every binding visible at the cursor. Also adds top-level
+1. `addLocalCompletions(module_env, scope_offset)`—takes the module's `ScopeMap`
+   (built from CIR), then adds every binding visible at `scope_offset`. Also adds top-level
    defs (from `all_defs`) and statement-level defs (from `all_statements`).
    Closures/lambdas get kind `function`; everything else gets `variable`.
 2. `addModuleNameCompletions(module_env)`—imported module names.
@@ -228,7 +252,8 @@ annotation. Each tag gets a formatted signature detail like `SubVal(Str)`.
 
 ### 7. Ambient/Structural Tag Completions
 
-Added in the `expression` context. `addAmbientTagCompletions()` iterates
+Added in the `expression` context, and the only completions in the
+`tag_declaration` context. `addAmbientTagCompletions()` iterates
 `module_env.types.tags` and adds every tag name. These are structural tags that
 appear without a module prefix.
 
@@ -353,12 +378,12 @@ Every public `add*` method on `CompletionBuilder`:
 | `addModuleMemberCompletionsFromModuleEnv(env, name)` | Exposed items from a specific `ModuleEnv`. |
 | `addTypeCompletions(module_env)` | Alias and nominal type names from one module. |
 | `addTypeCompletionsFromEnv(env)` | Type names from all modules in `BuildEnv`. |
-| `addLocalCompletions(module_env, cursor_offset)` | Local variables in scope + top-level defs + statement-level defs. |
-| `addFieldsFromTypeVar(module_env, type_var)` | Record fields from a resolved type variable (unwraps aliases/nominals). |
+| `addLocalCompletions(module_env, scope_offset)` | Local variables in scope + top-level defs + statement-level defs. |
+| `addFieldsFromTypeVar(module_env, type_var, access)` | Record fields from a resolved type variable (unwraps aliases/nominals); only the optional ones after `.?`. |
 | `addTupleIndexCompletions(module_env, type_var)` | Item indexes of a tuple type. |
 | `addNamespaceMemberCompletions(module_env, path)` | Members declared under a dotted path of type names. |
 | `addMethodsFromTypeVar(module_env, type_var)` | Methods from a resolved type variable (alias ident → `method_idents` lookup). |
-| `addTagCompletionsForNominalType(env, name, req_mod)` | Tag constructors for a nominal type, with opaqueness checks. |
+| `addTagCompletionsForNominalType(env, name, requested_from)` | Tag constructors for a nominal type, with opaqueness checks. |
 | `addAmbientTagCompletions(module_env)` | Structural tags from the type store. |
 
 ---
@@ -489,9 +514,8 @@ For a unit test of context detection, add a test to `completion/context.zig`:
 
 ```zig
 test "detectCompletionContext: your new case" {
-    const source = "your source text here";
-    const ctx = detectCompletionContext(source, line, character);
-    try std.testing.expect(ctx == .your_expected_variant);
+    // `@` marks the cursor and is not part of the source.
+    try expectContext(.your_expected_variant, "your source@ text here");
 }
 ```
 
