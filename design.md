@@ -819,10 +819,9 @@ spelled; a unit image reads the pool form back
 (`UnitImage.poolDigestOfName`), and the backend asserts at compile time that
 its prefix is `lir.Program`'s.
 
-Debug information shows a procedure by its source name and states its
-`roc__p{hash}` symbol as the linkage name ("Procedure Source Names"), so
-tools that read debug info show Roc names while the symbol stays the one
-cached code links under.
+Debug information shows a procedure by its source name alone ("Procedure
+Source Names"), while the `roc__p{hash}` symbol stays the one cached code links
+under. The symbol table is what connects a procedure's address to its symbol.
 
 A symbol's scope says whether its name means the same thing in every program,
 which decides whether code referring to it can be cached and linked into
@@ -916,15 +915,17 @@ top-level `expect`, a destructuring top-level definition, or a REPL expression
 has no enclosing name, and its name is the part after the dot alone. Every
 consumer reads these names; none derives one.
 
-Both native backends put the name in debug information as the subprogram's
-name, with the procedure's symbol as its linkage name; a procedure with no
-source name is shown by its symbol alone. The LLVM backend reads the name from
-the LIR store. The dev backend lifts a procedure's code into an excerpt that
-outlives the LIR it came from, so the excerpt carries the name beside the
-procedure's location (`CodeExcerpt.Excerpt.name`), through unit pieces and
-their cache encoding and through composition, to the DWARF subprogram entry
-(`Dwarf.ProcEntry`). The first placement of an identity supplies the name and
-location its code reports, as it supplies the code.
+Both native backends put the name in debug information as the subprogram's name
+(`DW_AT_name`); a procedure with no source name is named by its symbol. A
+subprogram never has a linkage name (`DW_AT_linkage_name`): tools that find one,
+GDB and `addr2line` among them, show it in place of the name, and a content hash
+demangles to nothing. The LLVM backend reads the name from the LIR store. The
+dev backend lifts a procedure's code into an excerpt that outlives the LIR it
+came from, so the excerpt carries the name beside the procedure's location
+(`CodeExcerpt.Excerpt.name`), through unit pieces and their cache encoding and
+through composition, to the DWARF subprogram entry (`Dwarf.ProcEntry`). The
+first placement of an identity supplies the name and location its code reports,
+as it supplies the code.
 
 A procedure's source location (`LirStore.procLoc`) is where its function is
 defined: the lambda it was written as, or, for a function that is not a source
@@ -12338,10 +12339,13 @@ checked runtime error. A nominal whose codec is derived from its backing
 reaches its arguments through that backing: opening the backing substitutes
 the application's arguments, so a type variable the walk meets inside it is
 an argument the application has not determined. While a later use can still
-determine it, its obligation belongs to that use, and a variable a
-definition's scheme quantifies is determined by each use, which validates
-its own copy of the relation. At the final codec boundary a variable no
-scheme quantifies is never determined, and the two directions differ. A
+determine it, its obligation belongs to that use: when a definition's scheme
+carries the relation, each use substitutes the relation's variables and
+validates its own copy, and reports one that is still undetermined there. At
+the final codec boundary a variable of any other relation is never
+determined, even when the definition generalizes it (the item type of the
+empty list in `Json.parse(s) ?? List.first([])`, which nothing publishes), and
+the two directions differ. A
 generated parser reads that part of the shape whenever its input names it, so
 `MyTry(U64, _)` parsed through `[Ok(ok), Err(err)]` is reported exactly as
 `List(_)` is. A generated encoder never reaches it: the variable seals to the
@@ -13243,7 +13247,13 @@ through field or value types that request them, such as `Try(Str, [Null])` or
 `Try(a, [Null])` is the nullable JSON value shape: explicit `null` parses as
 `Err(Null)`. `Try(a, [Missing])` is the record-field-only optional shape: a
 missing field parses as `Err(Missing)`, and encoding `Err(Missing)` omits the
-field. Missing fields and `Null` are never conflated. These two shapes are
+field. Missing fields and `Null` are never conflated. An optional field
+(`a ?: T`) already says that it can be left out, so its type is an ordinary
+value's: `{ a ?: Try(U64, [Missing]) }` has no derived parser or encoder, as
+`List(Try(U64, [Missing]))` has none, because an absent field and a present
+`Err(Missing)` would be one wire form
+(`Check.codecFieldMayUseMissingTry`, pinned by
+`src/check/test/derived_codec_optional_field_test.zig`). These two shapes are
 format protocol: checking validates them against the format's methods without
 walking the `Try` backing, and Monotype and Boxy write only the `Ok` payload
 plus the format's null or missing-field condition. Any other `Try` is an
@@ -15562,6 +15572,19 @@ defaults` in `type_checking_integration.zig` pins the accepted side, and
 `issue 10763 - a stored call result is monomorphic` pins that two wrong
 arguments of one call are each reported.
 
+A requirement a row variable holds about a record or tag union in a formal
+parameter that is not yet related to its argument waits until it is
+(`waiting_on_call_argument`). The callee's row variable can meet the caller's
+type through an earlier argument while that record is still the callee's own:
+in `forward = |a, b| both(a, b)` with `both : { id : Str, ..r }, { key : Str,
+..r } -> Bool where [r.is_eq : r, r -> Bool]`, `a` makes the row variable
+`forward`'s before `b` is related, and the requirement about `both`'s second
+record is decided once that record is `b`, against the requirement
+`forward`'s annotation states about `b` or the type a caller supplies for it,
+never against `both`'s own record. Pinned by
+`test/cli/methods_on_open_rows/TwoRowRecordsForwarded.roc` and
+`src/check/test/issue_14022_test.zig`.
+
 Once every argument has related, the dispatch requirements those relations
 determined settle before the call's result relates to anything around it, as
 a method call's own dispatch settles at the call. An instantiated callee's
@@ -17692,8 +17715,11 @@ extension to the empty record through ordinary unification and validates the
 codec against the complete closed row. The rule applies to every record the
 codec's value shape reaches as data, not only the outermost one: a record
 nested in a field, a tuple, a tag payload, or a type argument (`rec.person.name`,
-`List.map(rec.people, |p| p.name)`) closes the same way. Parser and encoder
-derivation use the same rule.
+`List.map(rec.people, |p| p.name)`) closes the same way, a nominal type's
+argument included (`Page(a)` over `{ items : List(a) }`). Parser and encoder
+derivation use the same rule. It also holds whether the relation is still in
+the deferred queue or already parked for finalization, which a nominal
+receiver's is as soon as its format is known.
 
 Eligibility follows every concrete record extension and remains unresolved at
 a flexible tail, so generated-codec evidence is never frozen against a partial
@@ -18057,6 +18083,12 @@ standing for that record type. The binding holds one requirement, and
 publishes one evidence parameter, per method and per record type ending in
 the variable, and a body's method call is related to the one stated on the
 value it is called on.
+A body can make two of those record types one type, as `has = |items, item|
+items.contains(item)` does with `has : List({ id : U64, ..r }), { id : U64,
+..r } -> Bool where [r.is_eq : r, r -> Bool]`. Both statements are then about
+that type, so either answers a call on it, and a call one of them already
+answered keeps that one (`recordedWhereMethodSignature`). Pinned by
+`test/cli/methods_on_open_rows/TwoRowRecordsMadeOne.roc`.
 A requirement on `ρ` therefore never depends on which of those records the
 body called the method on.
 
@@ -18129,7 +18161,12 @@ encodes `r` with the encoder each caller supplies, a plain record's derived
 one or a nominal type's own. A derived `map`, `map!`, parser
 or encoder is not held: its derivation decides the row it is derived over
 exactly, closing what it reads (`closeTagRowsForDerivation`), so it is decided
-where it is; a requirement such a derivation leaves on a row variable, about
+where it is. A requirement a callee's scheme carries is not such a call:
+it is already one a row variable holds, and when that row variable becomes a
+row that still ends in a row variable (`{ name : Str, ..r2 }`), the new row
+variable holds it, whatever its method, so `forward = |r| encode(r)` passes
+`encode`'s encoder requirement on to each of its own callers. A requirement such a
+derivation leaves on a row variable, about
 the fields or tags the row stands for rather than the whole value, is
 published as a pathless `row_remainder` evidence parameter dispatching on the
 row variable itself. A literal's conversion
@@ -27835,6 +27872,11 @@ existing specialization index prevents duplicate function bodies. Aggregate
 restoration neither scans nested values nor reconstructs where a function came
 from. Resolution borrows immutable evidence until an entry resolves, then copies
 the vector once for that request. An unchanged vector is returned directly.
+A request that resolves every entry as an earlier request of the same callee
+did reads the earlier copy back, when the two vectors are interchangeable: equal
+in identity and carrying the same target substitutions. A carried substitution
+is consumed, not identity, so vectors for `Pack(A)` and `Pack(B)` can be equal
+while neither can replace the other.
 Unresolved results are not memoized across instantiation-graph refinement.
 
 Boxy lowers a callable body's dictionary for such a variable from the same
@@ -40280,6 +40322,27 @@ if the app handles it and keeps running. If the app dies from SIGINT, Roc
 finishes cleanup and terminates by SIGINT too, rather than reporting a crash
 or turning the signal into a normal exit code. This also applies to a
 hot-reloading host; until launch, Ctrl+C still interrupts compilation.
+
+SIGTERM, SIGHUP and SIGQUIT work the same way, and so does any of the four
+when it is sent to Roc's process ID alone. The app does not receive such a
+signal by itself, so Roc passes it on. Roc does not pass on a signal the
+terminal sent to the whole process group, because the app already has it.
+macOS does not say whether the terminal or another process sent a signal, so
+there Roc takes SIGINT and SIGQUIT to come from the terminal whenever Roc is in
+its terminal's foreground process group, and passes on everything else.
+SIGKILL cannot be handled, so it ends only Roc.
+
+## Signals And Child Processes
+
+Every process the `roc` command starts is registered in
+`src/cli/child_signals.zig` while it runs, so that none outlives a Roc that
+was asked to end by SIGINT, SIGTERM, SIGHUP or SIGQUIT. An app gets the
+signal, as described above. Any other child works for Roc alone (the `roc`
+processes of `--watch`, and the executables `roc test` runs), so Roc ends all
+of them and then terminates by the signal it received. The exception is an
+interrupt while the interactive REPL runs an effectful input: it ends the
+input, not the REPL. Roc handles these signals only while a child is
+registered, and leaves alone any that it inherited as ignored.
 
 ## Relationship To Cor LSS
 

@@ -313,6 +313,8 @@ pub const ReplInput = struct {
     /// Set when a `pure` program is rejected only because its input performs
     /// effects, in which case nothing is reported.
     performs_effects: *bool,
+    /// Whether an interrupt ends the running input and not the REPL.
+    interactive: bool,
 
     pub const Kind = enum {
         /// Check the program and run nothing.
