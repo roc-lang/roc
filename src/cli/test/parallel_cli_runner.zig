@@ -22960,10 +22960,12 @@ fn compileGlueRuntimeZigHost(
         return customInfraFailure(allocator, timer, "failed to allocate glue host allocator argument: {}", .{err});
     const io_module_arg = std.fmt.allocPrint(allocator, "-Mshim_io={s}/src/shim_io.zig", .{project_root_path}) catch |err|
         return customInfraFailure(allocator, timer, "failed to allocate glue host IO argument: {}", .{err});
-    // A Windows platform declares msvc_runtime.lib, which supplies compiler-rt.
-    // COFF rejects a second strong definition of the same symbol, so the host
-    // object must not bundle its own copy there.
+    // A Windows platform declares msvc_runtime.lib, which supplies compiler-rt
+    // and has no stack-protector support. COFF rejects a second strong
+    // definition of the same symbol, so the host object must not bundle its own
+    // compiler-rt there, and it must not reference `__security_cookie`.
     const compiler_rt_flag = if (target.kind == .windows) "-fno-compiler-rt" else "-fcompiler-rt";
+    const stack_protector_flag = if (target.kind == .windows) "-fno-stack-protector" else "-fstack-protector";
     if (runRawAndCheck(io, allocator, env, timer, timeout_ms, &.{
         "zig",
         "build-obj",
@@ -22971,6 +22973,7 @@ fn compileGlueRuntimeZigHost(
         target.zig_target,
         "-fPIC",
         compiler_rt_flag,
+        stack_protector_flag,
         "-lc",
         "--dep",
         "shim_symbols",
