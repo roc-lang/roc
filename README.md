@@ -7,6 +7,7 @@
 ## Getting started
 
 - [**installation** guide](https://roc-lang.org/install)
+- [**supported systems** and hardware requirements](docs/supported-systems.md)
 - [**tutorial**](https://roc-lang.org/tutorial)
 - [**docs** for the standard library](https://roc-lang.org/docs/main/)
 - [**examples**](https://roc-lang.org/examples)
