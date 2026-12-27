@@ -3096,7 +3096,7 @@ fn emitFrameCallableSkipBlock(self: *Self, payload_ptr_local: u32, slot_op: Slot
     try self.emitLocalGet(rc_val);
     try self.emitI32Const(frame_word +% 1);
     self.currentCode().append(self.allocator, Op.i32_sub) catch return error.OutOfMemory;
-    try self.emitI32Const(@intCast(builtins.utils.SLOT_MAX_REFS));
+    try self.emitI32Const(@intCast(builtins.utils.targetSlotMaxRefs(wasm_word_size)));
     self.currentCode().append(self.allocator, Op.i32_lt_u) catch return error.OutOfMemory;
     try self.emitVoidIf();
     switch (slot_op) {
@@ -8665,7 +8665,7 @@ fn generateCFStmtNode(self: *Self, work: *std.ArrayList(StmtWork), wa: Allocator
                 .on_copy = assign.on_copy,
                 .reuse = assign.reuse,
                 .reuse_unique = assign.reuse_unique,
-                .frame = assign.frame,
+                .placement = assign.placement,
             });
             try self.bindAssignedLocal(assign_stmt.target);
             try work.append(wa, .{ .node = .{ .stmt_id = assign_stmt.next, .stop = stop } });
@@ -10226,19 +10226,9 @@ fn generateDyn(self: *Self, target_or_null: ?ProcLocalId, op: LIR.DynOp) Allocat
             try self.emitBytesAddress(c.capture);
             try self.emitBindingGet(try self.procLocalBinding(frame));
             // No hot-reload header or drop on wasm.
-            if (c.heap_if_refcounted) {
-                // Placed by the runtime from the capture record's
-                // descriptor.
-                try self.emitI32Const(0);
-                try self.emitI32Const(0);
-                try self.emitI32Const(0);
-                try self.emitI32Const(0);
-                try self.emitBoxyRuntimeCall(.closure_frame_or_heap);
-            } else {
-                try self.emitI32Const(0);
-                try self.emitI32Const(0);
-                try self.emitBoxyRuntimeCall(.closure_frame);
-            }
+            try self.emitI32Const(0);
+            try self.emitI32Const(0);
+            try self.emitBoxyRuntimeCall(.closure_frame);
             try self.bindReturnedScalar(dst, .i32);
         } else {
             try self.emitProcTableIndex(c.proc);
@@ -10775,16 +10765,26 @@ fn generatePackedErasedFn(self: *Self, c: anytype) Allocator.Error!void {
     };
     const on_drop_table_idx = try self.erasedCallableOnDropTableIndex(c.on_drop);
     const payload_ptr = self.storage.allocAnonymousLocal(.i32) catch return error.OutOfMemory;
-    if (c.frame) {
+    if (c.placement != .heap) {
         // The callable lives in frame memory of this statement's own,
-        // 16-byte aligned, whose refcount word is the frame marker.
+        // 16-byte aligned, whose refcount word its placement names; a
+        // counted one also has a capacity of zero, so nothing repacks it.
         const prefix: u32 = builtins.erased_callable.payload_alignment;
         const offset = try self.allocPersistentStackMemory(prefix + @as(u32, @intCast(builtins.erased_callable.payloadSizeFor(wasm_word_size, capture_size))), builtins.erased_callable.payload_alignment);
         try self.emitFpOffset(offset + prefix);
         try self.emitLocalSet(payload_ptr);
         try self.emitFpOffset(offset + prefix - wasm_word_size);
-        try self.emitI32Const(@intCast(builtins.utils.targetRefcountFrame(wasm_word_size)));
+        try self.emitI32Const(@intCast(switch (c.placement) {
+            .heap => unreachable, // the enclosing branch
+            .frame => builtins.utils.targetRefcountFrame(wasm_word_size),
+            .counted_frame => builtins.utils.targetRefcountSlotUnique(wasm_word_size),
+        }));
         try self.emitStoreOpSized(.i32, 4, 0);
+        if (c.placement == .counted_frame) {
+            try self.emitFpOffset(offset);
+            try self.emitI32Const(0);
+            try self.emitStoreOpSized(.i32, 4, 0);
+        }
     } else if (c.reuse.get()) |reuse| {
         const reuse_ptr = try self.emitProcLocalToNewLocal(reuse, .i32);
 

@@ -5363,7 +5363,7 @@ pub const MonoLlvmCodeGen = struct {
                     assign.on_copy,
                     assign.reuse.get(),
                     assign.reuse_unique,
-                    assign.frame,
+                    assign.placement,
                 );
                 try work.append(wa, .{ .node = assign_stmt.next });
             },
@@ -6023,7 +6023,7 @@ pub const MonoLlvmCodeGen = struct {
         on_copy: lir.LIR.ErasedCallableOnDrop,
         reuse: ?LocalId,
         reuse_unique: bool,
-        frame: bool,
+        placement: lir.LIR.PackPlacement,
     ) Error!void {
         try self.prepareLocalWrite(target);
         if (capture) |capture_local| try self.materializeLocalIfDeferred(capture_local);
@@ -6081,9 +6081,11 @@ pub const MonoLlvmCodeGen = struct {
             );
         } else blk: {
             const payload_size: u64 = builtins.erased_callable.payloadSizeFor(self.targetWordSize(), capture_size);
-            const fresh_ptr = if (frame) frame_blk: {
+            const fresh_ptr = if (placement != .heap) frame_blk: {
                 // The callable lives in an entry-block slot of this
-                // statement's own, whose refcount word is the frame marker.
+                // statement's own, whose refcount word its placement names;
+                // a counted one also has a capacity of zero, so nothing
+                // repacks it.
                 const prefix: u32 = builtins.erased_callable.payload_alignment;
                 const storage = try self.allocEntryBlockSlot(
                     .i8,
@@ -6093,9 +6095,15 @@ pub const MonoLlvmCodeGen = struct {
                 );
                 const word = self.targetWordSize();
                 const wip = self.wip orelse return error.CompilationFailed;
+                const refcount = switch (placement) {
+                    .heap => unreachable, // the enclosing branch
+                    .frame => builtins.utils.targetRefcountFrame(word),
+                    .counted_frame => builtins.utils.targetRefcountSlotUnique(word),
+                };
+                if (placement == .counted_frame) try self.storeRawInt(storage, 0, self.ptrSizedIntType(), 0, word);
                 _ = wip.store(
                     .normal,
-                    builder.intValue(self.ptrSizedIntType(), builtins.utils.targetRefcountFrame(word)) catch return error.OutOfMemory,
+                    builder.intValue(self.ptrSizedIntType(), refcount) catch return error.OutOfMemory,
                     try self.offsetPtr(storage, prefix - word),
                     LlvmBuilder.Alignment.fromByteUnits(word),
                 ) catch return error.OutOfMemory;
@@ -13778,18 +13786,6 @@ pub const MonoLlvmCodeGen = struct {
                         try self.bytesAddress(c.capture),
                         try self.wordValue(reuse),
                         try self.intValue(.i8, @intFromBool(c.reuse_unique)),
-                        try self.nullPtr(),
-                        try self.nullPtr(),
-                        try self.nullPtr(),
-                    }));
-                } else if (c.frame != null and c.heap_if_refcounted) {
-                    // Placed by the runtime from the capture record's
-                    // descriptor.
-                    try self.bindWord(target, try self.callBoxyRuntime("roc_desc_closure_frame_or_heap", ptr_ty, &.{ ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty }, &.{
-                        worker.toValue(builder),
-                        try self.bytesAddress(c.capture),
-                        try self.dynAddress(c.frame.?),
-                        try self.nullPtr(),
                         try self.nullPtr(),
                         try self.nullPtr(),
                         try self.nullPtr(),

@@ -6,18 +6,15 @@ import pf.Host
 #
 # A polymorphic function that builds a closure capturing a value of its own
 # type variable, and hands it to `List.update`, cannot know when it is
-# compiled whether the capture holds reference-counted data. Under
-# `--specialize=no` the closure is placed when it is built: in the frame
-# when the capture holds none, so `bump` with `a = U64` allocates nothing;
-# on the heap otherwise, so `List.update` can hand it to its body with the
-# captures unshared. With `a = Str` that is one allocation per call, the
-# closure itself: appending the captured string only retains it.
+# compiled whether the capture holds reference-counted data. The closure
+# never outlives the call, so under `--specialize=no` it is built in the
+# frame whatever `a` is, and `bump` allocates nothing.
 bump : List(List(a)), a -> List(List(a))
 bump = |xs, x| xs.update(0, |inner| inner.append(x)) ?? xs
 
 # The closure's body consumes a captured list. Handed over unshared, the
 # closure gives its captures to the body, so `ys` is appended in place and
-# the closure is the call's one allocation.
+# the call allocates nothing.
 refill : List(List(a)), List(a), a -> List(List(a))
 refill = |xs, ys, y| xs.update(0, |_| ys.append(y)) ?? xs
 
@@ -66,9 +63,9 @@ run! = |input| {
 	expect scalar_len == count
 	expect str_len == count
 	expect scalar_allocs == 0
-	expect str_allocs == count
+	expect str_allocs == 0
 	expect list_len == count
-	expect list_allocs == count
+	expect list_allocs == 0
 
 	"scalar capture: ${scalar_len.to_str()} items, ${scalar_allocs.to_str()} allocations; string capture: ${str_len.to_str()} items, ${str_allocs.to_str()} allocations; list capture: ${list_len.to_str()} items, ${list_allocs.to_str()} allocations"
 }

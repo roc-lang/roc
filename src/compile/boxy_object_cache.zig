@@ -24,7 +24,7 @@ const compiler_identity = @import("compiler_identity");
 const Allocator = std.mem.Allocator;
 
 /// The entry format: bumped whenever `encode`'s layout changes.
-pub const format_version: u32 = 34;
+pub const format_version: u32 = 35;
 
 const magic = "RBXO";
 
@@ -150,9 +150,6 @@ pub const ExportRecord = struct {
     /// (`LIR.LirProcSpec.nonescaping_fn_params`): an importer's calls build
     /// the callables they pass there in their own frames.
     nonescaping_fn_params: u64 = 0,
-    /// The worker's function parameters a call may hand over through the
-    /// erased ABI's reuse channel (`LIR.LirProcSpec.capture_reuse_fn_params`).
-    capture_reuse_fn_params: u64 = 0,
     /// The worker's encoded needs list, for a worker that takes a type
     /// table (`LirProgram.Result.boxy_table_needs`); empty otherwise.
     table_needs: []const u8 = &.{},
@@ -208,7 +205,6 @@ pub fn exportRecordsDigest(allocator: Allocator, records: []const ExportRecord) 
         hasher.update(std.mem.sliceAsBytes(record.rc_outcomes));
         // An importer's calls build frame callables for these parameters.
         hasher.update(std.mem.asBytes(&record.nonescaping_fn_params));
-        hasher.update(std.mem.asBytes(&record.capture_reuse_fn_params));
         // An importer fills the worker's tables from its needs.
         hasher.update(std.mem.asBytes(&@as(u32, @intCast(record.table_needs.len))));
         hasher.update(record.table_needs);
@@ -338,7 +334,6 @@ pub fn encodeParts(allocator: Allocator, entry: Entry) Allocator.Error!Encoded {
         try appendU32(&bytes, allocator, @intCast(record.rc_outcomes.len));
         for (record.rc_outcomes) |word| try appendU32(&bytes, allocator, word);
         try appendU64(&bytes, allocator, record.nonescaping_fn_params);
-        try appendU64(&bytes, allocator, record.capture_reuse_fn_params);
         try appendU32(&bytes, allocator, @intCast(record.table_needs.len));
         try bytes.appendSlice(allocator, record.table_needs);
         try appendU32(&bytes, allocator, @intCast(record.slot_fills.len));
@@ -474,7 +469,6 @@ pub fn decodeView(allocator: Allocator, bytes: []const u8) DecodeError!Entry {
         errdefer allocator.free(outcomes);
         for (outcomes) |*word| word.* = reader.word32();
         record.nonescaping_fn_params = reader.word64();
-        record.capture_reuse_fn_params = reader.word64();
         const needs_len = reader.word32();
         const needs = try allocator.dupe(u8, reader.take(needs_len));
         errdefer allocator.free(needs);
@@ -798,9 +792,6 @@ test "an export records digest is a function of the records in identity order" {
     changed.nonescaping_fn_params = 1;
     try std.testing.expect(!std.mem.eql(u8, &baseline, &try exportRecordsDigest(allocator, &.{ first, changed })));
     changed = second;
-    changed.capture_reuse_fn_params = 1;
-    try std.testing.expect(!std.mem.eql(u8, &baseline, &try exportRecordsDigest(allocator, &.{ first, changed })));
-    changed = second;
     changed.table_needs = "needs";
     try std.testing.expect(!std.mem.eql(u8, &baseline, &try exportRecordsDigest(allocator, &.{ first, changed })));
     try std.testing.expect(!std.mem.eql(u8, &baseline, &try exportRecordsDigest(allocator, &.{first})));
@@ -938,7 +929,6 @@ test "a Boxy object export digest round-trip releases every failed allocation" {
                 .rc_ret_conditions = &.{ 3, 9 },
                 .rc_outcomes = &.{ 0, 2 },
                 .nonescaping_fn_params = 3,
-                .capture_reuse_fn_params = 1,
                 .table_needs = "table needs",
             }};
             const digest = try exportRecordsDigest(allocator, records);

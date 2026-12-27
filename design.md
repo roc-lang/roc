@@ -22486,9 +22486,10 @@ deferred calls.
 
 #### Frame Callables
 
-A capturing function value that is only called, retained, released, and
-passed to callee parameters that never let it outlive their call needs no
-heap allocation: it is built in the frame of the procedure that packs it.
+A capturing function value that is only called, retained, released, captured
+by callables that die with it, and passed to callee parameters that never let
+it outlive their call needs no heap allocation: it is built in the frame of
+the procedure that packs it.
 The decision is made after ARC, over ARC-complete LIR, where every transfer,
 deferred erased call and frame-replacing call is explicit
 (`lir/frame_callables.zig`); like `immortal_locals`, it changes no ownership
@@ -22499,7 +22500,7 @@ The fact is a per-parameter mask, `LirProcSpec.nonescaping_fn_params`: bit
 by a deferred call, retains, releases, aliases (including into a join
 parameter or variable), passes to such parameters of its direct
 callees, and stores as one field of a capture record (below). It is a function of the procedure's own body and its callees'
-masks, solved as a greatest fixpoint over one store (`solveParams`): every
+masks, solved as a greatest fixpoint over one store (`FrameCallables.run`): every
 candidate bit starts set and is cleared by any other use (a return, a store
 into an aggregate or capture, an argument to an erased call, a repack, a
 low-level operation, a conditional release, or a call of the parameter that
@@ -22523,92 +22524,73 @@ does not escape is made now, so the pending call runs while the frame that
 built the captured value is still live. `List.sort_with` keeps its
 comparator this way, through the closure its sort builds around it. The
 capture-field masks are not published: a packing of a procedure another
-object defines keeps none. A packing in the frame-site analysis below still
-treats a capture as an escape, since the captured callable then lives as
-long as the callable that captured it. A body-less procedure keeps the mask its defining
+object defines keeps none. A body-less procedure keeps the mask its defining
 object published; a hosted procedure has none. A worker and the
 outcome-restitution variant its object publishes share one mask, since an
 importer reaches the variant with the worker's record.
 
-A second mask, `LirProcSpec.capture_reuse_fn_params`, solved and published
-with the first as a least fixpoint, says which function parameters some call
-may hand over through the erased ABI's reuse channel (`reuse_closure`),
-directly or through a callee. A heap callable handed over as it dies reaches
-its body with its captures unshared, so a capture the body updates is
-updated in place; a frame callable's captures stay shared with its capture
-record until the call returns. A callable whose capture record holds
-reference-counted data therefore stays on the heap when any of its calls
-transfers it or any parameter it is passed to has this bit, and a callable
-whose captures hold none loses nothing by living in the frame.
+The packings are placed by the same walk that solved the masks. A packing is
+built in the frame (`PackedErasedFnData.placement`) when every local the
+callable flows into, by an `assign_ref` copy, a `set_local`, or a capture
+whose callable is followed the same way, only retains or releases it, calls
+it by a call ARC did not defer, or passes it to a direct call that does not
+replace the frame at a position whose callee mask is set. The storage belongs
+to the statement, so a callable must also be dead before the statement runs
+again. When each followed local has one definition that holds by itself:
+every read is dominated by a definition the packing dominates. Otherwise a
+variable may still hold the callable, and the packing is built in the frame
+only when control cannot reach it again. A packing that would have repacked
+an allocation releases that allocation instead.
 
-A packing qualifies (`markFrames`) when its target is defined once, its
-aliases are `assign_ref` copies defined once, and every use of them is a
-retain, release or free, a call of the callable that ARC did not defer, or
-an argument of a direct call that does not replace the frame at a position
-whose callee mask is set; and when the capture record, if it holds
-reference-counted data, is not written while the callable is live. The
-rewrite marks the packing `frame` (`PackedErasedFnData.frame`), drops its
-reuse allocation and releases that allocation instead, drops every retain
-and release of the callable, clears `reuse_closure` and `result_reuse` on
-its calls, and releases the capture record local on every flow edge where
-the callable dies, found by the liveness of the callable over the
-procedure's flow graph. The capture record stays with its local, whose
-bytes the frame callable copies: in a loop the frame storage is reused
-each iteration, and the previous callable is dead before the packing runs
-again. A Debug compiler re-checks every frame packing afterwards
-(`verifyFrames`). Under a hot-reload capture prefix a frame callable
-carries the hot-reload header with no code reference: it never outlives the
-frame that built it, whose code image the hot-reload entry holds, and its
-final drop, which would release a reference, never runs.
+A frame callable whose capture record may hold reference-counted data is
+counted (`counted_frame`). Its refcount word is
+`utils.REFCOUNT_SLOT_UNIQUE`, the word of a loop step slot holding one
+reference ("Loop Step Slots"), and every retain, release and transfer ARC
+placed for the callable stands. Its count therefore moves exactly as a heap
+callable's does: its last release runs the capture's drop callback and frees
+nothing, and a callee handed it unshared through the erased ABI's reuse
+channel takes the captures (`erased_capture_take`) and updates them in place.
+The word a slot keeps its capacity in is zero, so no packing repacks frame
+storage: a repack handed the callable has a capture of the same layout, which
+holds reference-counted data and so is never empty. A callable whose capture
+record holds no reference-counted data is uncounted (`frame`): its refcount
+word is `utils.REFCOUNT_FRAME`, which every retain and release leaves alone,
+and when the locals that hold it hold nothing else, their retains and
+releases, and `reuse_closure` and `result_reuse` on their calls, are dropped.
+A Debug compiler re-checks every frame packing afterwards (`verifyFrames`).
+Under a hot-reload capture prefix a frame callable carries the hot-reload
+header with no code reference: it never outlives the frame that built it,
+whose code image the hot-reload entry holds.
 
 A `DynOp.closure` whose capture record is a dynamic record qualifies only
 when the record is a `frame` dynamic local, whose descriptor is known when
-the frame region is placed and whose bytes stay put. The rewrite gives it a
-fresh `frame_callable` dynamic local (`DynStorage.frame_callable`) with the
-record's descriptor as its `frame` operand: `frame_alloc` places that
-storage in the dynamic frame region beside the `frame` locals, sized by the
-descriptor, and the runtime's `roc_desc_closure_frame` builds the callable
-there. A record of variable type may hold reference-counted data, so its
-release is always placed.
-
-Whether a dynamic record holds reference-counted data is known only at run
-time, from its descriptor's `contains_refcounted` flag, so a dynamic closure
-that qualifies in every respect but its record's sharing (a call or callee
-may hand it over through the reuse channel, or the record is written while
-the callable is live) is placed by that flag (`heap_if_refcounted`). A record
-holding no reference-counted data loses nothing to shared captures and needs
-no release, so the callable is built in its frame storage; any other record
-gives a fresh allocation, which takes over the record's references, so a
-callee handed it unshared takes the captures (`erased_capture_take`) and
-updates them in place. The rewrite only adds the
-`frame_callable` storage: every retain, release and transfer ARC placed for
-the callable stays, so a heap callable is handled exactly as one packed
-without frame storage, and a frame one finds the frame marker in each, and
-the runtime's `roc_desc_closure_frame_or_heap` makes the choice when it
-builds the callable. A closure that repacks an allocation does not qualify,
-since the frame form would have to release that allocation. Under hot
-reloading the code reference is retained as for a heap callable and
-released by the runtime when it builds in the frame. Thus a polymorphic
-`|xs, x| xs.update(0, |inner| inner.append(x)) ?? xs` allocates no closure
-when `x` is a number, and one per call when `x` is a string, and a
-polymorphic `|xs, ys, y| xs.update(0, |_| ys.append(y)) ?? xs` handed an
-unshared `ys` allocates the closure and appends to `ys` in place.
+the frame region is placed. The rewrite gives it a fresh `frame_callable`
+dynamic local (`DynStorage.frame_callable`) with the record's descriptor as
+its `frame` operand: `frame_alloc` places that storage in the dynamic frame
+region beside the `frame` locals, sized by the descriptor, and the runtime's
+`roc_desc_closure_frame` builds the callable there. Whether the record holds
+reference-counted data is known only at run time, from the descriptor's
+`contains_refcounted` flag, so the runtime writes the counted or the uncounted
+word by that flag, and everything ARC placed for the callable stands. Thus a
+polymorphic `|xs, x| xs.update(0, |inner| inner.append(x)) ?? xs` allocates no
+closure whatever `x` is, and a polymorphic
+`|xs, ys, y| xs.update(0, |_| ys.append(y)) ?? xs` handed an unshared `ys`
+allocates nothing and appends to `ys` in place.
 
 A frame callable is laid out as a heap one, in storage of the statement's
 own that the backend reserves in its frame: 16 bytes whose last word is the
-refcount word, then the erased-callable header and the capture. Its refcount
-word is `utils.REFCOUNT_FRAME`, distinct from `REFCOUNT_STATIC_DATA`: the
-erased-callable retain, release and free do nothing when they read it, and
-it is never unique, so no repack, uniqueness test or capture move ever
-reuses frame storage, and a callee's ordinary ownership of its function
-parameter, including transferring it to an erased call's reuse channel or
-freeing it in a unique variant, is harmless. The retain and release test
+refcount word, then the erased-callable header and the capture. An uncounted
+one's refcount word, `utils.REFCOUNT_FRAME`, is distinct from
+`REFCOUNT_STATIC_DATA`: the erased-callable retain, release and free do
+nothing when they read it, and it is never unique, so a callee's ordinary
+ownership of its function parameter, including transferring it to an erased
+call's reuse channel or freeing it in a unique variant, is harmless. The retain and release test
 the word with the same atomicity as the count update they guard: a heap
 callable's count may be updated by another thread under atomic reference
 counting, so its word is then loaded atomically (monotonic, which costs a
-plain load on every target), while the frame marker itself is written once,
-before the callable is reachable, and never again. The dev backend, LLVM, wasm and
-the interpreter all build frame callables; each follows the flag. The
+plain load on every target), while a frame callable never leaves the thread
+running its frame. The dev backend, LLVM, wasm and
+the interpreter all build frame callables; each follows the placement. The
 interpreter keeps a frame callable in its activation's storage and, in a
 Debug build, retires it when the activation ends, so any later retain,
 release or call of it fails as a use after free.
@@ -22759,9 +22741,9 @@ Nothing a module emits depends on a module that imports it:
   units; Outcome-Conditioned Argument Restitution). That capability is a
   function of the worker's own body, so the variants a module carries are
   its published outcome variants and the variants its own calls demand;
-- each exported worker's non-escaping and capture-reusing function
-  parameters (`nonescaping_fn_params`, `capture_reuse_fn_params`, Frame
-  Callables) are functions of its body and its callees' published masks, and whether a caller in another module
+- each exported worker's non-escaping function parameters
+  (`nonescaping_fn_params`, Frame Callables) are a function of its body and
+  its callees' published masks, and whether a caller in another module
   passes it a frame callable changes nothing in the worker's object;
 - whether an exported worker takes a tail carry (`tail_carry`,
   Frame-Replacing Calls) is a function of its signature and of the same-SCC
@@ -30904,9 +30886,9 @@ generates constraints per statement:
   Operand occurrences that are stored into the new allocation must be owned
   at that occurrence (storage constraint). Inference treats every packing
   so, including one later rewritten into a frame callable: that rewrite runs
-  after ARC and the certifier and drops only the callable's own retains and
-  releases, its calls' transfers and its repack, releasing its capture
-  record where it dies (Frame Callables).
+  after ARC and the certifier, keeps a counted callable's ownership as it is,
+  and drops only its repack and the retains, releases and transfers of a
+  callable whose captures hold no reference-counted data (Frame Callables).
 - an image literal (`assign_literal` of a `str_literal`, `static_data` or
   `bytes_literal`) and an `assign_struct` or `assign_tag` with no refcounted
   operand: an immortal value (see Borrows Beyond One Lender).
@@ -30942,9 +30924,9 @@ generates constraints per statement:
   reads its captures out of the transferred allocation (see
   `erased_capture_load` below). A call whose result holds exactly one
   erased-callable slot (`result_reuse`) also consumes the unit there, because
-  the callee can repack a transferred allocation as its result. A frame
-  callable (Frame Callables) is never transferred: its refcount word makes
-  a callee's release of it, and any repack test, a no-op.
+  the callee can repack a transferred allocation as its result. A counted
+  frame callable (Frame Callables) is transferred like any other, and a
+  repack handed one packs into a fresh allocation.
 - dictionary calls are erased calls and follow the erased-call rule above.
   A type table argument and the descriptors and dictionaries read from it are
   pointer-sized opaque values that own nothing. Method selection is already encoded in the dictionary;
@@ -32242,7 +32224,7 @@ the worker's own body, the module's output still depends only on its own
 bodies and its imports, never on whether an importer calls the variant
 (Per-Module Output). An importer reaches the variant with the worker's
 function parameter masks, so the module solves the worker and its
-published variant to one pair of masks (Frame Callables).
+published variant to one mask (Frame Callables).
 
 An importing unit binds the table onto the worker's body-less external
 procedure with the rest of its interface. Its solve gives that procedure the
@@ -33839,9 +33821,11 @@ against the borrow typing rules:
 Frame callables (Frame Callables) are rewritten after certification, so the
 certifier checks the heap placement they replace. A Debug compiler then
 re-checks every frame packing on its own (`FrameCallables.verifyFrames`):
-no retain or release of the callable or its aliases remains, every call of
-it is made now and transfers nothing, and every direct call it is passed to
-keeps its frame and names a parameter its callee's mask keeps. A Debug
+every call of the callable is made now, every direct call it is passed to
+keeps its frame and names a parameter its callee's mask keeps, a callable
+whose captures may hold reference-counted data is counted, and an uncounted
+one is not retained, released or transferred by a local that holds nothing
+else. A Debug
 interpreter retires a frame callable when its activation ends, so a frame
 callable that outlived its call fails at its next retain, release or call.
 
@@ -34864,10 +34848,10 @@ largest variant's, a list of callables holds any number, a box holds its
 payload's, a nominal its backing's, and a type variable holds none). ARC sets
 `reuse_closure` when the closure dies at the call; a deferred `.boxy`
 transferring call's pending record carries the unit to the driver (Deferred
-Erased Calls). A frame callable (Frame Callables) takes part in none of
-this: its calls transfer nothing, its packing repacks nothing, and a callee
-that is handed one as its reuse input finds it never unique and releases it,
-which does nothing. Every erased-ABI procedure, codec workers included, declares
+Erased Calls). A frame callable's packing (Frame Callables) repacks nothing,
+and nothing repacks a frame callable: a callee handed a counted one as its
+reuse input may take its captures, and its repack, which finds no capacity,
+packs into a fresh allocation. Every erased-ABI procedure, codec workers included, declares
 its reuse argument, so every transferred unit is consumed.
 
 A `.boxy` dynamic closure's capture record carries its allocation's capture
@@ -34940,7 +34924,7 @@ A slot is frame storage laid out as a frame callable's ("Frame Callables"):
 16 bytes ending in the refcount word, then the erased-callable header and the
 capture bytes. The word before the refcount holds the slot's capture capacity.
 The refcount word of a slot holding `k` references is `REFCOUNT_FRAME + k`, so
-a slot is never confused with a heap allocation or an immortal frame callable:
+a slot is never confused with a heap allocation or an uncounted frame callable:
 an incref or decref of it adjusts the count, the last release runs the capture's
 drop callback and leaves the word at `REFCOUNT_FRAME`, and nothing frees it. A
 slot with one reference is unique for repacking, and a repack in place

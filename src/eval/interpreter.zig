@@ -601,7 +601,7 @@ pub const Interpreter = struct {
         /// The slots of the frame's `frame`- and `frame_callable`-storage
         /// dynamic locals, whose bytes the procedure's `frame_alloc` places.
         dyn_frame_slots: []u32 = &.{},
-        /// The storage of each frame packing (`PackedErasedFnData.frame`),
+        /// The storage of each frame packing (`LIR.PackPlacement`),
         /// sorted by statement.
         frame_callables: []FrameCallableSlot = &.{},
 
@@ -2394,7 +2394,7 @@ pub const Interpreter = struct {
         defer walk.deinit();
         while (try walk.next()) |stmt_id| {
             switch (self.store.getCFStmt(stmt_id)) {
-                .assign_packed_erased_fn => |assign| if (self.store.stmtRow(assign.data).frame) try packs.append(self.allocator, stmt_id),
+                .assign_packed_erased_fn => |assign| if (self.store.stmtRow(assign.data).placement != .heap) try packs.append(self.allocator, stmt_id),
                 .dyn => |dyn| if (self.store.stmtRow(dyn.data) == .erased_slot) try packs.append(self.allocator, stmt_id),
                 .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => {},
             }
@@ -3235,14 +3235,6 @@ pub const Interpreter = struct {
         }
     }
 
-    /// Whether the dynamic capture record `capture` holds reference-counted
-    /// data, by the descriptor in its first word.
-    fn captureHoldsRefcounted(self: *LirInterpreter, frame: *const Frame, capture: LocalId) Error!bool {
-        const record = try self.localBytes(frame, capture);
-        const record_desc: *const boxy.TypeDesc = @ptrFromInt(@as(*const usize, @ptrCast(@alignCast(record))).*);
-        return record_desc.flags.contains_refcounted;
-    }
-
     /// Call the erased callable `closure` in the uniform erased-callable
     /// ABI, as the native erased-call runtime does: an interpreted callee
     /// learns that its caller makes the calls it leaves pending.
@@ -4023,16 +4015,22 @@ pub const Interpreter = struct {
         }
         const result = try self.alloc(target_layout);
         const capture_size = erased_callable_context_capture_offset + capture_value_size;
-        const data_ptr = if (assign.frame) blk: {
-            // The callable lives in this frame; its refcount word is the
-            // frame marker, so retains and releases of it do nothing.
+        const data_ptr = if (assign.placement != .heap) blk: {
             const data = frameCallableData(frame, stmt_id);
-            @as(*isize, @ptrCast(@alignCast(data - @sizeOf(usize)))).* = builtins.utils.REFCOUNT_FRAME;
+            if (assign.placement == .counted_frame)
+                builtins.erased_callable.initCountedFrame(data)
+            else
+                builtins.erased_callable.initUncountedFrame(data);
             break :blk data;
         } else if (assign.reuse.get()) |reuse_local| blk: {
             const reuse_value = try self.getLocalChecked(frame, reuse_local);
             if (self.readBoxedDataPointer(reuse_value)) |reuse_ptr| {
-                if (builtins.erased_callable.payloadPtr(reuse_ptr).capture_size >= capture_size and
+                // Frame storage holds only what its capacity has room for.
+                const capacity = if (builtins.erased_callable.isSlot(reuse_ptr))
+                    builtins.erased_callable.slotCapacity(reuse_ptr)
+                else
+                    builtins.erased_callable.payloadPtr(reuse_ptr).capture_size;
+                if (capacity >= capture_size and
                     (assign.reuse_unique or builtins.erased_callable.isUnique(reuse_ptr)))
                 {
                     self.layoutRuntime().performErasedCallableFinalDrop(reuse_ptr, .decref, 1);
@@ -4067,9 +4065,9 @@ pub const Interpreter = struct {
             .none => null,
             .rc_helper => |helper| helper.layout_idx,
         };
-        // A frame callable is never dropped: the procedure releases its
-        // capture record, and it holds no owner.
-        const owner = if (assign.frame) null else self.retained_owner;
+        // A frame callable never outlives this activation, so it holds no
+        // owner.
+        const owner = if (assign.placement != .heap) null else self.retained_owner;
         const on_drop: ?builtins.erased_callable.OnDropFn = if (owner != null or capture_drop_kind != .none)
             &interpreterErasedCallableOnDrop
         else
@@ -9023,14 +9021,16 @@ pub const Interpreter = struct {
                 boxy.compiled.adapt(plan, dst, src, &self.roc_ops);
                 try self.finishResultStorage(frame, stmt_id, target, dst);
             },
-            // A closure placed at run time is built in its frame storage
-            // when its capture record holds no reference-counted data, and
-            // otherwise on the heap, as one without frame storage is.
-            .closure => |c| if (c.frame != null and !(c.heap_if_refcounted and try self.captureHoldsRefcounted(frame, c.capture))) {
+            .closure => |c| if (c.frame) |storage| {
                 const record = try self.localBytes(frame, c.capture);
                 const record_desc: *const boxy.TypeDesc = @ptrFromInt(@as(*const usize, @ptrCast(@alignCast(record))).*);
-                const data = try self.localBytes(frame, c.frame.?);
-                @as(*isize, @ptrCast(@alignCast(data - @sizeOf(usize)))).* = builtins.utils.REFCOUNT_FRAME;
+                const data = try self.localBytes(frame, storage);
+                // The descriptor says whether the callable's references
+                // need counting (design.md "Frame Callables").
+                if (record_desc.flags.contains_refcounted)
+                    builtins.erased_callable.initCountedFrame(data)
+                else
+                    builtins.erased_callable.initUncountedFrame(data);
                 self.writeInterpreterClosure(data, c.proc, record, record_desc, null);
                 try self.setWordTarget(frame, stmt_id, target, @intFromPtr(data));
             } else {
@@ -9065,7 +9065,10 @@ pub const Interpreter = struct {
                     if (@intFromPtr(payload.callable_fn_ptr) == @intFromPtr(&interpreterErasedCallableTrampoline)) {
                         const context = erasedCallableInterpreterContextFromPayload(old);
                         const old_record = erasedCallableInterpreterCaptureValuePtr(old);
-                        const capacity = @as(*align(1) const usize, @ptrCast(old_record + @sizeOf(usize))).*;
+                        const capacity = if (builtins.erased_callable.isSlot(old))
+                            builtins.erased_callable.slotCapacity(old) -| erased_callable_context_capture_offset
+                        else
+                            @as(*align(1) const usize, @ptrCast(old_record + @sizeOf(usize))).*;
                         const drop_kind: ErasedCallableCaptureDrop = @fromBackingInt(@intCast(context.drop_kind));
                         if (context.interpreter == self and (drop_kind == .desc or drop_kind == .desc_taken) and
                             record_desc.size <= capacity and (c.reuse_unique or builtins.erased_callable.isUnique(old)))

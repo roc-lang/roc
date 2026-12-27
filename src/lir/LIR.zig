@@ -1496,6 +1496,23 @@ pub const ErasedCallData = struct {
     drive: PendingDrive = .none,
 };
 
+/// Where a packing builds its callable (design.md "Frame Callables"). ARC
+/// leaves every packing on the heap; `lir/frame_callables.zig` then moves the
+/// ones whose callable never outlives the frame building it.
+pub const PackPlacement = enum(u8) {
+    /// A fresh allocation, or the repacked `reuse`.
+    heap,
+    /// Storage the procedure reserves for the statement, with
+    /// `utils.REFCOUNT_FRAME` as its reference count, so retains and releases
+    /// of the callable do nothing. Its captures hold no counted reference.
+    frame,
+    /// The same storage, holding one counted reference to the callable
+    /// (`utils.REFCOUNT_SLOT_UNIQUE`): retains, releases and transfers act as
+    /// on a heap callable, the last release drops the captures, and nothing
+    /// frees or repacks the storage.
+    counted_frame,
+};
+
 /// The fields of `CFStmt.assign_packed_erased_fn` other than its target and successor,
 /// stored out of line (see `StmtRowId`).
 pub const PackedErasedFnData = struct {
@@ -1518,13 +1535,8 @@ pub const PackedErasedFnData = struct {
     /// path when the old allocation is shared.
     reuse: collections.OptionalId(LocalId) = .none,
     reuse_unique: bool = false,
-    /// Set after ARC on a packing whose callable never outlives the frame
-    /// building it (design.md "Frame Callables"): the callable lives in
-    /// storage the procedure reserves for this statement, with the frame
-    /// marker as its reference count, so retains and releases of it do
-    /// nothing. Its capture record stays with the `capture` local, which
-    /// releases it where the callable dies. A frame packing has no `reuse`.
-    frame: bool = false,
+    /// Set after ARC. A packing placed in the frame has no `reuse`.
+    placement: PackPlacement = .heap,
 };
 
 /// The byte offset of word `index` of a type table whose words are
@@ -1678,19 +1690,13 @@ pub const DynOp = union(enum) {
     ///
     /// Set after ARC on a closure whose callable never outlives its frame
     /// (design.md "Frame Callables"): `frame` is a `frame_callable` local,
-    /// the callable is built in its storage with the frame marker as its
-    /// reference count, and its capture record stays with `capture`, which
-    /// releases it where the callable dies. Such a closure has no `reuse`.
-    ///
-    /// With `heap_if_refcounted`, the placement is decided at run time from
-    /// the capture record's descriptor: the callable is built in `frame`
-    /// when the record holds no reference-counted data, and as a fresh
-    /// allocation otherwise, which takes over the record's references. Every
-    /// retain, release and transfer ARC placed for the callable stays, so a
-    /// heap callable is handled exactly as one built without `frame`; on a
-    /// frame callable they find the frame marker and do nothing. Such a
+    /// the callable is built in its storage, and the runtime reads from the
+    /// record's descriptor which reference count it starts with:
+    /// `PackPlacement.counted_frame`'s when the record holds
+    /// reference-counted data, and `PackPlacement.frame`'s otherwise. Every
+    /// retain, release and transfer ARC placed for the callable stays. Such a
     /// closure has no `reuse`.
-    closure: struct { proc: LirProcSpecId, capture: LocalId, reuse: ?LocalId = null, reuse_unique: bool = false, frame: ?LocalId = null, heap_if_refcounted: bool = false },
+    closure: struct { proc: LirProcSpecId, capture: LocalId, reuse: ?LocalId = null, reuse_unique: bool = false, frame: ?LocalId = null },
     /// A `for` loop's step slot (design.md "Loop Step Slots"): the target, an
     /// owned `erased_callable` local, is an empty erased callable in storage
     /// of the statement's own, which the backend reserves in the frame with
@@ -2243,16 +2249,9 @@ pub const LirProcSpec = struct {
     /// Bit `i` set: parameter `i` is a function value this procedure never
     /// lets outlive its call (design.md "Frame Callables"), so a caller may
     /// pass it a callable built in the caller's own frame. Solved after ARC
-    /// for a procedure with a body (`FrameCallables.solveParams`); a
+    /// for a procedure with a body (`FrameCallables.run`); a
     /// body-less `external` proc gets the mask its object published.
     nonescaping_fn_params: u64 = 0,
-    /// Bit `i` set: some call may hand parameter `i`'s callable over to
-    /// its callee through the erased ABI's reuse channel, whose body then
-    /// finds the captures unshared when the callable dies there. A caller
-    /// keeps a callable whose captures hold reference-counted data on the
-    /// heap for such a parameter, so a capture the body updates is still
-    /// updated in place. Solved and published with `nonescaping_fn_params`.
-    capture_reuse_fn_params: u64 = 0,
 
     comptime {
         std.debug.assert(@sizeOf(LirProcSpec) == 256);

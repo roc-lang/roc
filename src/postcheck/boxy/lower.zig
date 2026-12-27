@@ -196,8 +196,6 @@ pub const ExportInterface = struct {
     /// a callable built in its own frame.
     nonescaping_fn_params: u64 = 0,
     /// The worker's function parameters a call may hand over through the
-    /// erased ABI's reuse channel (`LIR.LirProcSpec.capture_reuse_fn_params`).
-    capture_reuse_fn_params: u64 = 0,
     /// For a worker that takes a type table: its encoded needs list
     /// (`StoredFn.encodeNeeds`), which an importer fills its tables from.
     table_needs: []const u8 = &.{},
@@ -319,7 +317,6 @@ pub const ExportInterfaces = struct {
             .tail_carry = spec.tail_carry,
             .rc_outcomes = outcomes,
             .nonescaping_fn_params = spec.nonescaping_fn_params,
-            .capture_reuse_fn_params = spec.capture_reuse_fn_params,
             .table_needs = try self.arena.allocator().dupe(u8, table_needs),
             .slot_fills = try self.arena.allocator().dupe(u32, slot_fills),
             .template = boxy_export.template,
@@ -372,7 +369,6 @@ test "export interface snapshot owns the complete calling contract" {
         .tail_carry = true,
         .rc_outcomes = &.{ 0, 0, 1, 2 },
         .nonescaping_fn_params = 5,
-        .capture_reuse_fn_params = 4,
         .table_needs = "producer needs",
         .template = .some(4),
         .visible = true,
@@ -1814,7 +1810,6 @@ pub const Program = struct {
         proc.may_leave_pending = interface.may_leave_pending;
         proc.tail_carry = interface.tail_carry;
         proc.nonescaping_fn_params = interface.nonescaping_fn_params;
-        proc.capture_reuse_fn_params = interface.capture_reuse_fn_params;
         proc.rc_ret_conditions = self.result.store.addU32Span(interface.rc_ret_conditions) catch |err| switch (err) {
             error.OutOfMemory => invariant("out of memory binding an imported worker's interface"),
         };

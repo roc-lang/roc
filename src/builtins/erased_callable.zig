@@ -263,9 +263,9 @@ pub fn hotReloadAdjustedCapturePtr(capture_ptr: ?[*]u8) ?[*]u8 {
     return ptr + hot_reload_capture_prefix_size;
 }
 
-/// Whether `data_ptr` is a callable built in a procedure's frame
-/// (`utils.REFCOUNT_FRAME`): its retains, releases and frees do nothing, and
-/// the procedure that built it releases its capture. `atomicity` is that of
+/// Whether `data_ptr` is a callable built in a procedure's frame whose
+/// references are not counted, or are all released
+/// (`utils.REFCOUNT_FRAME`): its retains, releases and frees do nothing. `atomicity` is that of
 /// the count update the caller is about to make: a heap callable's count may
 /// be updated by other threads under `.atomic`, so its word is then read
 /// atomically.
@@ -287,9 +287,9 @@ fn refcountPtr(data_ptr: [*]u8) *isize {
 }
 
 /// Whether the erased callable `data_ptr` is uniquely owned: a heap
-/// callable whose count is one, or a loop step slot holding one reference
-/// (`utils.REFCOUNT_SLOT_UNIQUE`). A frame callable or static callable is
-/// never unique. A null pointer transfers nothing and is not unique.
+/// callable whose count is one, or a slot holding one reference
+/// (`utils.REFCOUNT_SLOT_UNIQUE`). An uncounted frame callable or static
+/// callable is never unique. A null pointer transfers nothing and is not unique.
 pub fn isUnique(data_ptr: ?[*]u8) bool {
     const ptr = data_ptr orelse return false;
     const refcount = utils.loadRefcountForUniqueness(refcountPtr(ptr));
@@ -327,18 +327,34 @@ pub fn initSlot(data_ptr: [*]u8, capacity: usize) void {
     };
 }
 
+/// Give the frame storage at `data_ptr` one counted reference to the
+/// callable about to be built there (design.md "Frame Callables"). Its
+/// capacity is zero, so nothing repacks it: only a callable that holds
+/// reference-counted captures is counted, and its captures never fit.
+pub fn initCountedFrame(data_ptr: [*]u8) void {
+    @as(*usize, @ptrCast(@alignCast(data_ptr - payload_alignment))).* = 0;
+    refcountPtr(data_ptr).* = utils.REFCOUNT_SLOT_UNIQUE;
+}
+
+/// Mark the callable about to be built in the frame storage at `data_ptr` as
+/// uncounted: its retains, releases and frees do nothing.
+pub fn initUncountedFrame(data_ptr: [*]u8) void {
+    refcountPtr(data_ptr).* = utils.REFCOUNT_FRAME;
+}
+
 /// The entry of a slot no packing has filled. The producer of a loop's
 /// iterator fills its slot or releases it, so nothing calls this.
 fn emptySlot(ops: *RocOps, _: ?[*]u8, _: ?[*]const u8, _: ?[*]u8, _: ?[*]u8, _: *?*const anyopaque) callconv(.c) void {
     utils.builtinInvariant(ops, "a call reached an empty loop step slot");
 }
 
-/// A retain of an erased callable whose refcount word is negative: a frame
-/// callable (`REFCOUNT_FRAME`), which counts nothing, or a loop step slot,
-/// which counts its references (design.md "Loop Step Slots"). A heap
-/// callable's word is never negative, so the inlined retain of every heap
-/// callable tests only the word's sign. A slot is retained and released a few
-/// times per loop rather than per step, so this stays out of line. In a debug
+/// A retain of an erased callable whose refcount word is negative: an
+/// uncounted frame callable (`REFCOUNT_FRAME`), or a loop step slot or
+/// counted frame callable, which counts its references (design.md "Loop Step
+/// Slots", "Frame Callables"). A heap callable's word is never negative, so
+/// the inlined retain of every heap callable tests only the word's sign. A
+/// slot is retained and released a few times per loop or per packing, so
+/// this stays out of line. In a debug
 /// build a freed callable's word is `POISON_VALUE`, also negative, which the
 /// heap path reports.
 noinline fn increfFrameOrSlot(ptr: [*]u8, amount: isize, roc_ops: *RocOps) void {

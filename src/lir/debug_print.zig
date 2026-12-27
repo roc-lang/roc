@@ -176,7 +176,7 @@ const Printer = struct {
                         try writer.print(" reuse=l{d}", .{@backingInt(reuse)});
                         if (s.reuse_unique) try writer.writeAll(" unique");
                     }
-                    if (s.frame) try writer.writeAll(" frame");
+                    if (s.placement != .heap) try writer.print(" {s}", .{@tagName(s.placement)});
                     try writer.writeByte('\n');
                     current = s_stmt.next;
                 },
@@ -467,7 +467,6 @@ const Printer = struct {
                 try writer.print(" p{d}", .{@backingInt(closure.proc)});
                 if (closure.reuse != null and closure.reuse_unique) try writer.writeAll(" reuse_unique");
                 if (closure.frame) |frame| try writer.print(" frame=l{d}", .{@backingInt(frame)});
-                if (closure.heap_if_refcounted) try writer.writeAll(" heap_if_refcounted");
             },
             .call_erased => |call| {
                 if (call.reuse_closure) try writer.writeAll(" owned");

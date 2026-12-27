@@ -2707,7 +2707,7 @@ pub fn BodyCloner(comptime Rewriter: type) type {
                             .frozen_capture_layout = s.frozen_capture_layout,
                             .reuse = .of(try self.mapMaybeLocal(s.reuse.get())),
                             .reuse_unique = s.reuse_unique,
-                            .frame = s.frame,
+                            .placement = s.placement,
                         }),
                         .next = inline_stmt.next,
                     } };

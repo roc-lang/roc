@@ -2539,16 +2539,14 @@ fn finishLoweredOutput(
     // built in their caller's frame for them (design.md "Frame Callables").
     // Both read the deferred and frame-replacing calls ARC emitted, after
     // the certifier checked ARC's placement, and run before tail drive
-    // stamps where pending calls run; a frame callable's capture release
-    // is a reference-count statement, which a handed-up call may precede.
+    // stamps where pending calls run.
     if (target.specialization_strategy == .boxy) {
         var frame_scope = PassStepScope.begin(target.timing, .frame_callables);
         defer frame_scope.end();
         const pairs = try allocator.alloc(FrameCallables.PublishedPair, published_variants.items.len);
         defer allocator.free(pairs);
         for (published_variants.items, pairs) |published, *pair| pair.* = .{ .worker = published.worker, .variant = published.variant };
-        try FrameCallables.solveParams(allocator, &lowered.lir_result.store, &lowered.lir_result.layouts, pairs);
-        _ = try FrameCallables.markFrames(allocator, &lowered.lir_result.store, &lowered.lir_result.layouts);
+        _ = try FrameCallables.run(allocator, &lowered.lir_result.store, &lowered.lir_result.layouts, pairs);
     }
 
     var tail_drive_scope = PassStepScope.begin(target.timing, .tail_drive);

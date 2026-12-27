@@ -277,11 +277,11 @@ pub fn roc_desc_closure_reuse(
 }
 
 /// `roc_desc_closure` built in the frame storage whose data pointer is
-/// `data` instead of an allocation (design.md "Frame Callables"): the
-/// refcount word before `data` becomes `utils.REFCOUNT_FRAME`, so retains
-/// and releases of the callable do nothing, and the record's references
-/// stay with the record, which the procedure releases where the callable
-/// dies. With a hot-reload drop, the capture is preceded by the hot-reload
+/// `data` instead of an allocation (design.md "Frame Callables"). When the
+/// record holds reference-counted data, the callable takes over its
+/// references and counts its own as a heap callable does, except that its
+/// last release frees nothing; otherwise retains and releases of it do
+/// nothing. With a hot-reload drop, the capture is preceded by the hot-reload
 /// header, with no code reference: the callable never outlives the frame
 /// that built it, whose code image the hot-reload entry holds.
 pub fn roc_desc_closure_frame(
@@ -292,35 +292,12 @@ pub fn roc_desc_closure_frame(
     hot_reload_copy: ?builtins.rc_callback_abi.RcIncrefFn,
 ) callconv(.c) [*]u8 {
     const record_desc = captureRecordDesc(record);
-    @as(*isize, @ptrCast(@alignCast(data - @sizeOf(usize)))).* = builtins.utils.REFCOUNT_FRAME;
+    if (record_desc.flags.contains_refcounted)
+        builtins.erased_callable.initCountedFrame(data)
+    else
+        builtins.erased_callable.initUncountedFrame(data);
     writeClosure(data, callable_fn, record, record_desc, record_desc.size, null, hot_reload_drop, hot_reload_copy);
     return data;
-}
-
-/// The closure of a site whose capture record's type this procedure knows
-/// only by its descriptor, and which a callee may take over through the
-/// erased call's reuse channel (design.md "Frame Callables"): built in the
-/// frame storage at `data` as `roc_desc_closure_frame` builds it when the
-/// record holds no reference-counted data, since a callee then gains nothing
-/// from unshared captures; otherwise a fresh allocation, as
-/// `roc_desc_closure` builds it, whose captures a callee can update in
-/// place. `hot_reload_code_ref` is a retained code reference for the
-/// allocation; a frame callable carries none, so it is released through
-/// `hot_reload_release`.
-pub fn roc_desc_closure_frame_or_heap(
-    callable_fn: builtins.erased_callable.CallableFnPtr,
-    record: [*]const u8,
-    data: [*]u8,
-    hot_reload_code_ref: ?*anyopaque,
-    hot_reload_drop: ?builtins.erased_callable.OnDropFn,
-    hot_reload_copy: ?builtins.rc_callback_abi.RcIncrefFn,
-    hot_reload_release: ?*const fn (?*anyopaque) callconv(.c) void,
-) callconv(.c) [*]u8 {
-    if (captureRecordDesc(record).flags.contains_refcounted) {
-        return roc_desc_closure(callable_fn, record, hot_reload_code_ref, hot_reload_drop, hot_reload_copy);
-    }
-    if (hot_reload_release) |release| release(hot_reload_code_ref);
-    return roc_desc_closure_frame(callable_fn, record, data, hot_reload_drop, hot_reload_copy);
 }
 
 /// Copy an erased worker's dynamic capture record at `capture` into `dst`,

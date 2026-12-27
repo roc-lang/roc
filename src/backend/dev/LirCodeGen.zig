@@ -8989,7 +8989,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     },
                     .assign_packed_erased_fn => |s| {
                         const assign = self.store.stmtRow(s.data);
-                        if (assign.frame) {
+                        if (assign.placement != .heap) {
                             // The 16-byte prefix ending in the refcount word,
                             // then the payload with any hot-reload header.
                             const capture_size: u32 = if (assign.capture_layout.get()) |layout_idx| self.getLayoutSize(layout_idx) else 0;
@@ -15652,6 +15652,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             on_copy: lir.LIR.ErasedCallableOnDrop,
             reuse: ?LocalId,
             reuse_unique: bool,
+            placement: lir.LIR.PackPlacement,
             /// The permanent slot of a frame packing (`stack_alloca_slots`).
             frame_slot: ?i32,
         ) Allocator.Error!ValueLocation {
@@ -15802,10 +15803,20 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
             if (frame_slot) |storage_slot| {
                 // The callable lives in the statement's permanent slot,
-                // 16-byte aligned, whose refcount word is the frame marker.
+                // 16-byte aligned, whose refcount word its placement names;
+                // a counted one also has a capacity of zero, so nothing
+                // repacks it.
                 const prefix: i32 = builtins.erased_callable.payload_alignment;
                 const reg = try self.allocTempGeneral();
-                try self.emitLoadImm(widths.word_width, reg, builtins.utils.REFCOUNT_FRAME);
+                if (placement == .counted_frame) {
+                    try self.emitLoadImm(widths.word_width, reg, 0);
+                    try self.emitStore(widths.word_width, frame_ptr, storage_slot, reg);
+                }
+                try self.emitLoadImm(widths.word_width, reg, switch (placement) {
+                    .heap => unreachable, // a heap packing has no permanent slot
+                    .frame => builtins.utils.REFCOUNT_FRAME,
+                    .counted_frame => builtins.utils.REFCOUNT_SLOT_UNIQUE,
+                });
                 try self.emitStore(widths.word_width, frame_ptr, storage_slot + prefix - @as(i32, @intCast(target_ptr_size)), reg);
                 try self.emitAddPtrImmAny(reg, frame_ptr, storage_slot + prefix);
                 try self.emitStore(widths.word_width, frame_ptr, heap_ptr_slot, reg);
@@ -20111,43 +20122,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     self.codegen.freeGeneral(reg);
                     try self.bindComponentAddress(dst_local);
                 },
-                .closure => |c| if (c.frame != null and c.heap_if_refcounted) {
-                    // Placed by the runtime from the capture record's
-                    // descriptor. Under hot reloading the code reference is
-                    // retained as for a heap callable, and the runtime
-                    // releases it when it builds in the frame.
-                    const fn_slot = self.codegen.allocStackSlot(8);
-                    try self.emitProcAddressToSlot(c.proc, fn_slot);
-                    var code_ref_slot: ?i32 = null;
-                    if (self.hotReloadEnabled()) {
-                        var retain = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-                        defer retain.deinit();
-                        try self.callBuiltin(&retain, .hot_reload_retain_current);
-                        code_ref_slot = self.codegen.allocStackSlot(8);
-                        try self.emitStore(widths.word_width, frame_ptr, code_ref_slot.?, ret_reg_0);
-                    }
-                    try builder.addMemArg(frame_ptr, fn_slot);
-                    try self.addBytesArg(&builder, c.capture);
-                    try builder.addMemArg(frame_ptr, try self.localSlot(c.frame.?));
-                    if (code_ref_slot) |slot| {
-                        try builder.addMemArg(frame_ptr, slot);
-                        inline for (.{ .hot_reload_erased_callable_drop, .hot_reload_erased_callable_copy, .hot_reload_leave }) |hot_reload_fn| {
-                            const builtin_slot = self.codegen.allocStackSlot(8);
-                            const reg = try self.allocTempGeneral();
-                            try self.emitBuiltinAddress(reg, hot_reload_fn);
-                            try self.emitStore(widths.word_width, frame_ptr, builtin_slot, reg);
-                            self.codegen.freeGeneral(reg);
-                            try builder.addMemArg(frame_ptr, builtin_slot);
-                        }
-                    } else {
-                        try builder.addImmArg(0);
-                        try builder.addImmArg(0);
-                        try builder.addImmArg(0);
-                        try builder.addImmArg(0);
-                    }
-                    try self.callBoxyRuntime(&builder, "roc_desc_closure_frame_or_heap");
-                    try self.bindReturnedScalar(dst_local);
-                } else if (c.frame) |frame| {
+                .closure => |c| if (c.frame) |frame| {
                     // Built in its frame storage. Under hot reloading it
                     // carries the hot-reload header with no code reference
                     // (see `generatePackedErasedFn`).
@@ -23089,7 +23064,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                                 assign.on_copy,
                                 assign.reuse.get(),
                                 assign.reuse_unique,
-                                if (assign.frame) self.stack_alloca_slots.get(assign_stmt.target) orelse unreachable // the proc prescan reserves a slot for every frame packing's target
+                                assign.placement,
+                                if (assign.placement != .heap) self.stack_alloca_slots.get(assign_stmt.target) orelse unreachable // the proc prescan reserves a slot for every frame packing's target
                                 else null,
                             );
                             try self.bindAssignedLocal(assign_stmt.target, value_loc);
