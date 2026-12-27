@@ -33,7 +33,7 @@ pub const CallableResolution = struct {
 /// Missing evaluator registry evidence propagates its terminal runtime error.
 pub const CallableResolver = struct {
     context: ?*anyopaque = null,
-    resolve: *const fn (?*anyopaque, [*]u8) error{RuntimeError}!CallableResolution = missingCallableResolver,
+    resolve: *const fn (?*anyopaque, [*]u8) (Allocator.Error || error{RuntimeError})!CallableResolution = missingCallableResolver,
 };
 
 /// The first export is the requested slot; all data-symbol relocation indices
@@ -889,7 +889,7 @@ fn BuilderOf(comptime GraphT: type) type {
 
 const Builder = BuilderOf(frozen_graph.Graph(AllocationKey));
 
-fn missingCallableResolver(_: ?*anyopaque, _: [*]u8) error{RuntimeError}!CallableResolution {
+fn missingCallableResolver(_: ?*anyopaque, _: [*]u8) (Allocator.Error || error{RuntimeError})!CallableResolution {
     invariant("native root exporter requires explicit erased callable identities");
 }
 
@@ -1132,7 +1132,7 @@ test "native root export preserves erased callable procedure and drop helper ide
     const Resolver = struct {
         proc: lir.LIR.LirProcSpecId,
         payload: [*]u8,
-        fn resolve(context: ?*anyopaque, data_ptr: [*]u8) error{RuntimeError}!CallableResolution {
+        fn resolve(context: ?*anyopaque, data_ptr: [*]u8) (Allocator.Error || error{RuntimeError})!CallableResolution {
             const self: *@This() = @ptrCast(@alignCast(context.?));
             std.debug.assert(data_ptr == self.payload);
             return .{ .proc = self.proc, .capture_ptr = data_ptr + builtins.erased_callable.capture_offset };
@@ -1154,7 +1154,7 @@ test "native root export preserves erased callable procedure and drop helper ide
     try std.testing.expectEqualStrings(text, exports[@backingInt(capture_pointer.target.data_symbol)].bytes[@intCast(capture_pointer.addend)..]);
 
     const MissingRegistry = struct {
-        fn resolve(_: ?*anyopaque, _: [*]u8) error{RuntimeError}!CallableResolution {
+        fn resolve(_: ?*anyopaque, _: [*]u8) (Allocator.Error || error{RuntimeError})!CallableResolution {
             return error.RuntimeError;
         }
     };

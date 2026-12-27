@@ -764,7 +764,7 @@ test "frozen root transcode maps erased worker and drop identities across target
     var string = builtins.str.RocStr.fromSliceSmall("capture");
     var pointer = @intFromPtr(&string);
     const Resolver = struct {
-        fn resolve(context: ?*anyopaque, data: [*]u8) error{RuntimeError}!@import("native_root_export.zig").CallableResolution {
+        fn resolve(context: ?*anyopaque, data: [*]u8) (Allocator.Error || error{RuntimeError})!@import("native_root_export.zig").CallableResolution {
             const proc: *const lir.LIR.LirProcSpecId = @ptrCast(@alignCast(context.?));
             return .{ .proc = proc.*, .capture_ptr = data };
         }

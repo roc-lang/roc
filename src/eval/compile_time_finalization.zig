@@ -6754,11 +6754,11 @@ const InterpreterProgram = struct {
 
     const resolveFunction = interpreter_static_data.resolveFunction;
 
-    fn resolveCallable(_: ?*anyopaque, data_ptr: [*]u8) error{RuntimeError}!NativeRootExport.CallableResolution {
+    fn resolveCallable(_: ?*anyopaque, data_ptr: [*]u8) (Allocator.Error || error{RuntimeError})!NativeRootExport.CallableResolution {
         return resolveInterpreterCallable(data_ptr);
     }
 
-    fn resolveStoredCallable(raw: ?*anyopaque, data_ptr: [*]u8) error{RuntimeError}!ConstStoreWriter.ErasedCallableResolution {
+    fn resolveStoredCallable(raw: ?*anyopaque, data_ptr: [*]u8) (Allocator.Error || error{RuntimeError})!ConstStoreWriter.ErasedCallableResolution {
         const callable = try resolveCallable(raw, data_ptr);
         return .{ .proc = callable.proc, .capture_ptr = callable.capture_ptr };
     }
@@ -7264,6 +7264,10 @@ const DevProgram = struct {
     /// The objects a linked program's code calls into.
     linked_images: ?*BoxyLinkedImages,
     image_selection: BoxyLinkedImages.Selection,
+    /// The compiled procedure at each code address, once a function value
+    /// has been read (`procedureAt`). Procedures sharing one address are
+    /// listed as the first of them.
+    procedures_by_address: ?std.AutoHashMapUnmanaged(usize, lir.LIR.LirProcSpecId) = null,
     /// The program's LIR, whose source file table locations index.
     lir_store: *const lir.LirStore,
     /// The program's lowering, whose module table reads the modules failure
@@ -7465,21 +7469,50 @@ const DevProgram = struct {
         return artifacts;
     }
 
-    fn resolveCallable(raw: ?*anyopaque, data_ptr: [*]u8) error{RuntimeError}!NativeRootExport.CallableResolution {
-        const self: *DevProgram = @ptrCast(@alignCast(raw.?));
-        const payload = builtins.erased_callable.payloadPtr(data_ptr);
-        const address = @intFromPtr(payload.callable_fn_ptr);
-        const base_address = @intFromPtr(self.executable.codePtr());
-        for (self.codegen.store.getProcSpecs(), 0..) |_, index| {
-            const proc: lir.LIR.LirProcSpecId = @fromBackingInt(@intCast(index));
-            const symbol = self.codegen.compiledProcSymbol(proc) orelse continue;
-            // The callable's captures follow the program's capture prefix.
-            if (base_address + symbol.code_start == address) return .{
-                .proc = proc,
-                .capture_ptr = builtins.erased_callable.capturePtr(data_ptr) + self.capture_prefix,
-            };
+    /// The program's own procedure whose code starts at `address`.
+    fn procedureAt(self: *DevProgram, address: usize) Allocator.Error!?lir.LIR.LirProcSpecId {
+        if (self.procedures_by_address == null) {
+            const base_address = @intFromPtr(self.executable.codePtr());
+            var procedures: std.AutoHashMapUnmanaged(usize, lir.LIR.LirProcSpecId) = .empty;
+            errdefer procedures.deinit(self.allocator);
+            for (self.codegen.store.getProcSpecs(), 0..) |_, index| {
+                const proc: lir.LIR.LirProcSpecId = @fromBackingInt(@intCast(index));
+                const symbol = self.codegen.compiledProcSymbol(proc) orelse continue;
+                const entry = try procedures.getOrPut(self.allocator, base_address + symbol.code_start);
+                if (!entry.found_existing) entry.value_ptr.* = proc;
+            }
+            self.procedures_by_address = procedures;
         }
-        finalizationInvariant("native callable omitted its emitted procedure identity");
+        return self.procedures_by_address.?.get(address);
+    }
+
+    /// Where the captures of the callable at `data_ptr` start: after the
+    /// program's capture prefix.
+    fn capturesOf(self: *const DevProgram, data_ptr: [*]u8) [*]u8 {
+        return builtins.erased_callable.capturePtr(data_ptr) + self.capture_prefix;
+    }
+
+    fn resolveCallable(raw: ?*anyopaque, data_ptr: [*]u8) (Allocator.Error || error{RuntimeError})!NativeRootExport.CallableResolution {
+        const self: *DevProgram = @ptrCast(@alignCast(raw.?));
+        const proc = try self.procedureAt(@intFromPtr(builtins.erased_callable.payloadPtr(data_ptr).callable_fn_ptr)) orelse
+            finalizationInvariant("native callable omitted its emitted procedure identity");
+        return .{ .proc = proc, .capture_ptr = self.capturesOf(data_ptr) };
+    }
+
+    /// The function value at `data_ptr` as its constant stores it: one of the
+    /// program's procedures, or a worker an object it links defines.
+    fn resolveStoredCallable(raw: ?*anyopaque, data_ptr: [*]u8) (Allocator.Error || error{RuntimeError})!ConstStoreWriter.ErasedCallableResolution {
+        const self: *DevProgram = @ptrCast(@alignCast(raw.?));
+        const address = @intFromPtr(builtins.erased_callable.payloadPtr(data_ptr).callable_fn_ptr);
+        if (try self.procedureAt(address)) |proc| return .{ .proc = proc, .capture_ptr = self.capturesOf(data_ptr) };
+        if (self.linked_images) |images| if (images.originAt(address)) |origin| switch (origin.what) {
+            .function => |identity| return .{
+                .external = .{ .owner = origin.owner, .identity = identity },
+                .capture_ptr = self.capturesOf(data_ptr),
+            },
+            .data => finalizationInvariant("a function value's code is at a type table's address"),
+        };
+        finalizationInvariant("dev backend erased callable result did not map to a compiled proc");
     }
 
     fn resolveFrozenFunction(raw: ?*anyopaque, relocation: backend.StaticDataRelocation) ?usize {
@@ -7594,6 +7627,7 @@ const DevProgram = struct {
         self.image_selection.deinit(self.allocator);
         self.allocator.destroy(self.root_allocator);
         self.entry_offsets.deinit();
+        if (self.procedures_by_address) |*procedures| procedures.deinit(self.allocator);
         self.executable.deinit();
         self.splice.deinit();
         self.codegen.deinit();
@@ -7744,56 +7778,13 @@ fn evalDevProgramRoots(
 
     if (run_context.had_oom.load(.acquire)) return error.OutOfMemory;
 
-    const DevResolver = struct {
-        codegen: *const backend.HostLirCodeGen,
-        store: *const lir.LirStore,
-        executable: *const backend.ExecutableMemory,
-        capture_prefix: u32,
-        images: ?*BoxyLinkedImages,
-
-        fn resolve(raw: ?*anyopaque, data_ptr: [*]u8) error{RuntimeError}!ConstStoreWriter.ErasedCallableResolution {
-            const self: *@This() = @ptrCast(@alignCast(raw.?));
-            const payload = builtins.erased_callable.payloadPtr(data_ptr);
-            const runtime_addr = @intFromPtr(payload.callable_fn_ptr);
-            for (self.store.getProcSpecs(), 0..) |_, proc_index| {
-                const proc_id: lir.LIR.LirProcSpecId = @fromBackingInt(@intCast(proc_index));
-                const symbol = self.codegen.compiledProcSymbol(proc_id) orelse continue;
-                const compiled_addr = @intFromPtr(self.executable.codePtr() + symbol.code_start);
-                if (compiled_addr == runtime_addr) {
-                    // The callable's captures follow the program's capture
-                    // prefix.
-                    return .{
-                        .proc = proc_id,
-                        .capture_ptr = builtins.erased_callable.capturePtr(data_ptr) + self.capture_prefix,
-                    };
-                }
-            }
-            if (self.images) |images| if (images.originAt(runtime_addr)) |origin| switch (origin.what) {
-                .function => |identity| return .{
-                    .external = .{ .owner = origin.owner, .identity = identity },
-                    .capture_ptr = builtins.erased_callable.capturePtr(data_ptr) + self.capture_prefix,
-                },
-                .data => finalizationInvariant("a function value's code is at a type table's address"),
-            };
-            finalizationInvariant("dev backend erased callable result did not map to a compiled proc");
-        }
-    };
-
-    var resolver = DevResolver{
-        .codegen = &native.codegen,
-        .store = &lowered.lir_result.store,
-        .executable = &native.executable,
-        .capture_prefix = lowered.lir_result.erased_capture_prefix,
-        .images = native.linked_images,
-    };
-
     if (options.store_lock) |lock| lock.lockUncancelable(options.std_io.?);
     defer if (options.store_lock) |lock| lock.unlock(options.std_io.?);
     const store_results_started_ns = if (options.timing) |timing| timing.start() else 0;
     if (lowered.boxy_functions) |retained| {
         if (native.linked_images) |images| retained.metadata = .{ .context = images, .get = BoxyLinkedImages.metadataFor, .dataAt = BoxyLinkedImages.dataAt };
     }
-    var writer = rootWriter(allocator, module, lowered, .{ .context = @ptrCast(&resolver), .resolve = DevResolver.resolve });
+    var writer = rootWriter(allocator, module, lowered, .{ .context = native, .resolve = DevProgram.resolveStoredCallable });
     defer writer.deinit();
 
     var had_problem = false;
@@ -9767,7 +9758,7 @@ test "shared frozen erased callables execute on interpreter dev and LLVM" {
     payload.callable_fn_ptr(foreign_host.ops(), @ptrCast(&direct_answer), null, builtins.erased_callable.capturePtr(payload_ptr), null, &out_desc);
     try std.testing.expectEqual(@as(u8, 1), direct_answer);
     const Resolver = struct {
-        fn resolve(_: ?*anyopaque, ptr: [*]u8) error{RuntimeError}!NativeRootExport.CallableResolution {
+        fn resolve(_: ?*anyopaque, ptr: [*]u8) (Allocator.Error || error{RuntimeError})!NativeRootExport.CallableResolution {
             const value = Interpreter.interpretedCallable(ptr).?;
             return .{ .proc = value.proc, .capture_ptr = value.capture_ptr };
         }
