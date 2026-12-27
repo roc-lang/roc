@@ -22335,28 +22335,42 @@ compose their dictionaries at the first read too, so a derived codec or map
 requirement of a scope, which no conversion reads, is never resolved from a
 type.
 
+A literal thunk converts at a closed type. Where such an instantiation is
+derived in a generic body, a literal's type can name the body's own variables
+(`go = |x, n| Wrap.W(x).ping(n)`, whose `ping` calls itself and holds a
+literal of `n`'s type). The body's scheme then has a literal requirement for
+that literal at that type, since the checked edge that reached the target
+forwarded it, and the derived target takes the body's own argument for it
+(`Body.scopeLiteralFor`), matched by the literal and its type.
+
 The types such an instantiation's scheme takes (`Program.instantiateTarget`)
 are first those its callable type relates, then those its own requirements
-determine: a requirement whose dispatcher is known resolves to a method, and
-each variable of the requirement's callable takes the type the method's type
-holds at its position. A method variable the callable names at two positions
-is one type, so a variable at one of them takes the type the other holds
-there: `List.map` at `(List(Bool), (Bool -> b)) -> List(U8)` fixes `b` to
+determine (`requirement_relation.zig`): a requirement whose dispatcher's head
+is known resolves to a method, and the method's type unifies with the
+requirement's callable. The relation unifies types over cells, each standing for a type
+not yet determined, so what a method leaves open in part is related in part:
+`nil = |_| []` returns a `List` whose element another requirement can still
+determine, and a tag the method returns joins the open row the requirement
+names. `List.map` at `(List(Bool), (Bool -> b)) -> List(U8)` fixes `b` to
 `U8`. A variable of the method that the callable leaves open is one the
 method's own requirements determine, the same way: `inner = |Wrap.W(x)|
 x.deep()` returns whatever `deep` returns. The relation is therefore over
 instances, each a scheme with what was known of its variables when a
 requirement reached it, solved once however many requirements reach it; an
 instance that determines more relates its readers again, so a recursion among
-methods is an instance that reads itself (`Program.RequirementRelation`). A
+methods is an instance that reads itself. A
 requirement that a generated equality or hash answers relates at that method's
 interface (`T, T -> Bool`, `T, Hasher -> Hasher`), as an override does, so in
 `|p, h| p.up.to_hash(p.across.to_hash(h))` the inner call returns a `Hasher`. A
-numeric variable nothing determines then takes its default, as checking
-defaults it, the scheme's own before those of the methods it reaches, and the
-requirements determine what follows from it
-(the result of `map` with a function returning that literal is `List(Dec)`)
-before any remaining variable seals.
+requirement on a variable of the body's own scope relates at the type the
+scope's requirement names, whose dictionary answers it. A numeric variable
+nothing determines then takes its default, as checking defaults it, and the
+requirements determine what follows from it (the result of `map` with a
+function returning that literal is `List(Dec)`) before any remaining variable
+seals. A method's literal that its callable names is its caller's to determine,
+and a scheme's literals wait for those of the methods it reads, whose results
+can still determine them (`instance_order.zig`), so the defaults do not depend
+on which requirement was related first.
 
 Every evidence parameter is a runtime dictionary, a numeral requirement's
 included: a body converts a literal through its dictionary wherever no
@@ -27598,7 +27612,11 @@ requirements. The selected target's signature need not state all of that
 callable: `inner = |Wrap.W(x)| x.deep()` returns whatever `deep` returns, so
 its result is fixed by its own requirement. What a target's signature leaves
 open, its own requirements therefore determine the same way
-(`TargetRequirementRelation`). That relation is over instances, each a target
+(`TargetRequirementRelation`). They relate only once every selected signature
+has, and only where a requirement whose receiver is known, or can become
+known, names a variable of a position still open (`requirementsMayDetermine`):
+signatures decide most substitutions, and those consult no requirement. That
+relation is over instances, each a target
 and the callable a requirement reached it at, solved once however many
 requirements reach it; an instance that determines more relates its readers
 again, and a recursion among methods is an instance that reads itself. A
@@ -27606,7 +27624,11 @@ requirement that a generated equality or hash answers relates to that method's
 type: equality compares two operands of one type to a `Bool`, and a hash
 returns the hasher it is given (`relateGeneratedMethod`). The work is bounded
 by the instances, not by the paths between them, and it ends as soon as the
-requested callable is determined. A target whose callable is still open after
+requested callable is determined. When nothing determines more, a literal that
+an instance's callable does not name takes checking's default, after those of
+the instances it reads (`instance_order.zig`); so does a literal of the
+requested scheme that neither its callable nor an enclosing scheme names
+(`defaultOwnLiteral`). A target whose callable is still open after
 its relation relates again once another requirement's target has determined
 more of the substitution. A receiver still open after the fixpoint forwards to
 the enclosing frame's requirement on the cell it shares with an enclosing

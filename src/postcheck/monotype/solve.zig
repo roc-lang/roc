@@ -549,6 +549,14 @@ pub const InterfaceConstraints = struct {
         }
     };
 
+    /// The open node `id` names, or null for a settled type.
+    pub fn openNode(self: InterfaceConstraints, id: NodeId) ?*const OpenNode {
+        return switch (self.nodes[@backingInt(id)]) {
+            .mono => null,
+            .open => |index| &self.open_nodes[index],
+        };
+    }
+
     /// Capture the constraints a relation produced over `roots`, including
     /// the finished-type witness of each open class.
     pub fn capture(graph: *InstGraph, allocator: Allocator, roots: []const NodeId) Allocator.Error!InterfaceConstraints {

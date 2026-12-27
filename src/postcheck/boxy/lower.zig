@@ -25,6 +25,7 @@ const Body = @import("body.zig");
 const Codec = @import("codec.zig");
 const const_schema = @import("const_schema.zig");
 const StoredFn = @import("stored_fn.zig");
+const RequirementRelation = @import("requirement_relation.zig");
 const Tables = @import("tables.zig");
 const ConstSchema = const_schema.ConstSchema;
 
@@ -869,6 +870,7 @@ fn hashTemplateName(hasher: *base.TypeDigestHasher, template: checked.TemplateNa
 pub const Bindings = union(enum) {
     dense: []const TypeId,
     sparse: *const Map,
+    hashed: *const HashedBindings,
 
     pub const Map = collections.DenseMapUnmanaged(u32, TypeId);
 
@@ -876,9 +878,24 @@ pub const Bindings = union(enum) {
         return switch (self) {
             .dense => |bound| if (index < bound.len) bound[index] else null,
             .sparse => |map| map.get(index),
+            .hashed => |map| map.get(index),
         };
     }
 };
+
+/// A type and the worker whose scope variables it names, null for a type that
+/// names none and so means the same in every scope.
+const ScopedType = struct {
+    scope: ?WorkerId,
+    ty: TypeId,
+
+    fn init(store: *const types.Store, scope: ?WorkerId, ty: TypeId) ScopedType {
+        return .{ .scope = if (store.isVariableFree(ty)) null else scope, .ty = ty };
+    }
+};
+
+/// Bindings of variables whose indices are far apart.
+pub const HashedBindings = std.AutoHashMapUnmanaged(u32, TypeId);
 
 /// A scheme variable's related type, absent when no relation fixed it.
 pub const Related = collections.OptionalId(TypeId);
@@ -1149,9 +1166,9 @@ pub const Program = struct {
     /// Method declarations are immutable callables, unlike ordinary closures.
     local_method_bindings: std.AutoHashMapUnmanaged(ExprKey, checked.LocalProcedureBinding) = .empty,
     /// `nominalOverrides` of each nominal type asked about.
-    nominal_overrides: collections.DenseMapUnmanaged(TypeId, NominalOverrides) = .empty,
+    nominal_overrides: std.AutoHashMapUnmanaged(ScopedType, NominalOverrides) = .empty,
     /// `composedInBody` of each type asked about.
-    composed_in_body: collections.DenseMapUnmanaged(TypeId, bool) = .empty,
+    composed_in_body: std.AutoHashMapUnmanaged(ScopedType, bool) = .empty,
     /// The nested procedure site of each lambda and closure expression.
     sites_by_expr: std.AutoHashMapUnmanaged(ExprKey, u32) = .empty,
     /// The first nested procedure site each default expression owns: a
@@ -2575,7 +2592,8 @@ pub const Program = struct {
         return kept;
     }
 
-    /// Instantiate `callee`'s scheme variables at `checked_subst` and `call_fn` in `env`.
+    /// Instantiate `callee`'s scheme variables at `checked_subst` and `call_fn` in `env`,
+    /// which names the scope variables of worker `scope`.
     pub fn boundTypesIn(
         self: *Program,
         site_module: ModuleIndex,
@@ -2583,6 +2601,7 @@ pub const Program = struct {
         callee: WorkerId,
         checked_subst: []const checked.CheckedTypeId,
         call_fn: ?TypeId,
+        scope: ?WorkerId,
     ) Allocator.Error![]TypeId {
         const target = self.worker(callee).*;
         const subst = try self.keptSubstitution(callee, checked_subst);
@@ -2602,7 +2621,7 @@ pub const Program = struct {
             break :blk try self.relateVariablesCapturing(self.allocator, &.{.{ formal, actual }}, target.scheme_vars.len, row_vars, target.row_nodes, captured);
         } else try self.allocator.alloc(Related, 0);
         defer self.allocator.free(related);
-        if (!recorded and related.len != 0) try self.relateThroughTargetRequirementsDefaulting(callee, related);
+        if (!recorded and related.len != 0) try self.relateThroughTargetRequirements(scope, callee, related);
         const site_types = self.module(site_module).types();
         for (bound, 0..) |*slot, index| {
             const ty = if (index < related.len) related[index].get() else null;
@@ -3122,15 +3141,6 @@ pub const Program = struct {
     /// at each of `row_nodes`' positions, as a whole: a nominal type stays
     /// that nominal type (`Worker.row_nodes`).
     pub fn relateVariablesCapturing(self: *Program, allocator: Allocator, roots: []const [2]TypeId, count: usize, row_vars: ?[]bool, row_nodes: []const RowNode, captured: ?[]Related) Allocator.Error![]Related {
-        return try self.relateVariablesAgreeing(allocator, roots, count, row_vars, row_nodes, captured, null);
-    }
-
-    /// `relateVariablesCapturing`, also recording in `agreements` each
-    /// variable the types relate at a second position to a different type:
-    /// the variable keeps the type of its first position, and the pair of
-    /// the two types it is related to, which a well-typed relation makes
-    /// equal, is appended.
-    fn relateVariablesAgreeing(self: *Program, allocator: Allocator, roots: []const [2]TypeId, count: usize, row_vars: ?[]bool, row_nodes: []const RowNode, captured: ?[]Related, agreements: ?*std.ArrayList([2]TypeId)) Allocator.Error![]Related {
         const store = &self.store;
         const bound = try allocator.alloc(Related, count);
         defer allocator.free(bound);
@@ -3148,10 +3158,6 @@ pub const Program = struct {
             };
             const formal = store.get(pair[0]);
             if (formal == .variable) {
-                if (agreements) |out| if (bound[formal.variable].get()) |first| {
-                    if (first != pair[1]) try out.append(allocator, .{ first, pair[1] });
-                    continue;
-                };
                 bound[formal.variable] = .some(pair[1]);
                 continue;
             }
@@ -3680,8 +3686,11 @@ pub const Program = struct {
     /// The override method entries a nominal type's descriptor carries, in
     /// `Methods` order (`is_eq`, `to_hash`, `to_inspect`): each method's
     /// dictionary entry and the types its scheme takes at `nominal_ty`.
-    pub fn nominalOverrides(self: *Program, nominal_ty: TypeId) Allocator.Error!NominalOverrides {
-        if (self.nominal_overrides.get(nominal_ty)) |memo| return memo;
+    /// `scope` is the worker whose scope variables the type names, or null
+    /// where it names none.
+    pub fn nominalOverrides(self: *Program, scope: ?WorkerId, nominal_ty: TypeId) Allocator.Error!NominalOverrides {
+        const key: ScopedType = .init(&self.store, scope, nominal_ty);
+        if (self.nominal_overrides.get(key)) |memo| return memo;
         const nominal = switch (self.store.get(nominal_ty)) {
             .nominal => |value| value,
             // A SIMD vector inspects through its builtin `to_inspect`.
@@ -3702,10 +3711,10 @@ pub const Program = struct {
                     const worker_id = try self.templateRefWorker(template);
                     const target_worker = self.worker(worker_id).*;
                     const formal = try self.store.intern(.{ .function = .{ .args = target_worker.params, .ret = target_worker.ret, .effectful = false } });
-                    const instance = try self.instantiateTarget(worker_id, formal, try self.overrideInterface(2, nominal_ty));
+                    const instance = try self.instantiateTarget(key.scope, worker_id, formal, try self.overrideInterface(2, nominal_ty));
                     result[2] = .{ .procedure = .{ .entry = try self.methodEntryWorker(worker_id), .target = worker_id, .bound = instance.bound, .dicts = instance.requirements } };
                 }
-                try self.nominal_overrides.put(self.allocator, nominal_ty, result);
+                try self.nominal_overrides.put(self.allocator, key, result);
                 return result;
             },
             .empty_record, .record, .tuple, .tag_union, .list, .box, .function, .variable => invariant("asked for the overrides of a non-nominal type"),
@@ -3723,11 +3732,11 @@ pub const Program = struct {
             const method_names = [_][]const u8{ "is_eq", "to_hash", "to_inspect" };
             for (method_names, &result, 0..) |method_name, *slot, method_index| {
                 const method = names.lookupMethodName(method_name) orelse continue;
-                const key: static_dispatch.MethodKey = .{ .owner = owner, .method = method };
+                const method_key: static_dispatch.MethodKey = .{ .owner = owner, .method = method };
                 // Inspection calls only an eligible `to_inspect`.
                 const target = if (std.mem.eql(u8, method_name, "to_inspect"))
-                    (registry.inspectOverride(key) orelse continue).target
-                else switch (registry.lookup(key) orelse continue) {
+                    (registry.inspectOverride(method_key) orelse continue).target
+                else switch (registry.lookup(method_key) orelse continue) {
                     // A type whose method checking rejected compares and
                     // hashes as checked-error code.
                     .rejected => {
@@ -3756,7 +3765,7 @@ pub const Program = struct {
                         const eval = self.callableEvalBinding(binding);
                         const entry = try self.callableEvalEntryWorker(nominal.decl.module, eval);
                         const wrapper = self.callableEvalWrapperId(eval);
-                        const instance = try self.instantiateTarget(wrapper, try self.entryFormal(entry), try self.overrideInterface(method_index, nominal_ty));
+                        const instance = try self.instantiateTarget(key.scope, wrapper, try self.entryFormal(entry), try self.overrideInterface(method_index, nominal_ty));
                         slot.* = .{ .procedure = .{ .entry = entry, .target = wrapper, .bound = instance.bound, .dicts = instance.requirements } };
                         continue;
                     },
@@ -3764,11 +3773,11 @@ pub const Program = struct {
                 const worker_id = try self.templateRefWorker(template);
                 const target_worker = self.worker(worker_id).*;
                 const formal = try self.store.intern(.{ .function = .{ .args = target_worker.params, .ret = target_worker.ret, .effectful = false } });
-                const instance = try self.instantiateTarget(worker_id, formal, try self.overrideInterface(method_index, nominal_ty));
+                const instance = try self.instantiateTarget(key.scope, worker_id, formal, try self.overrideInterface(method_index, nominal_ty));
                 slot.* = .{ .procedure = .{ .entry = try self.methodEntryWorker(worker_id), .target = worker_id, .bound = instance.bound, .dicts = instance.requirements } };
             }
         }
-        try self.nominal_overrides.put(self.allocator, nominal_ty, result);
+        try self.nominal_overrides.put(self.allocator, key, result);
         return result;
     }
 
@@ -3810,8 +3819,9 @@ pub const Program = struct {
     /// override's dictionary captures that type's descriptor, which the
     /// body's inputs give. A phantom argument leaves its nominal's layout
     /// committed but not the scheme of an override over it.
-    pub fn composedInBody(self: *Program, root: TypeId) Allocator.Error!bool {
-        if (self.composed_in_body.get(root)) |memo| return memo;
+    pub fn composedInBody(self: *Program, scope: ?WorkerId, root: TypeId) Allocator.Error!bool {
+        const root_key: ScopedType = .init(&self.store, scope, root);
+        if (self.composed_in_body.get(root_key)) |memo| return memo;
         var seen: collections.DenseMapUnmanaged(TypeId, void) = .empty;
         defer seen.deinit(self.allocator);
         var pending: std.ArrayList(TypeId) = .empty;
@@ -3819,7 +3829,7 @@ pub const Program = struct {
         try pending.append(self.allocator, root);
         const store = &self.store;
         const found = walk: while (pending.pop()) |ty| {
-            if (self.composed_in_body.get(ty)) |memo| {
+            if (self.composed_in_body.get(.init(store, scope, ty))) |memo| {
                 if (memo) break :walk true else continue;
             }
             if ((try seen.getOrPut(self.allocator, ty)).found_existing) continue;
@@ -3837,7 +3847,7 @@ pub const Program = struct {
                 },
                 .list, .box => |child| try pending.append(self.allocator, child),
                 .nominal => |nominal| {
-                    for (try self.nominalOverrides(ty)) |maybe| {
+                    for (try self.nominalOverrides(scope, ty)) |maybe| {
                         const override = maybe orelse continue;
                         switch (override) {
                             .local => break :walk true,
@@ -3852,14 +3862,14 @@ pub const Program = struct {
                 },
             }
         } else false;
-        try self.composed_in_body.put(self.allocator, root, found);
+        try self.composed_in_body.put(self.allocator, root_key, found);
         return found;
     }
 
     /// The type a nominal method override is called at: `is_eq` compares
     /// two values to a Bool, `to_hash` feeds one into the Builtin hasher,
     /// and `to_inspect` renders one as a Str.
-    fn overrideInterface(self: *Program, method_index: usize, nominal_ty: TypeId) Allocator.Error!TypeId {
+    pub fn overrideInterface(self: *Program, method_index: usize, nominal_ty: TypeId) Allocator.Error!TypeId {
         return switch (method_index) {
             0 => try self.store.intern(.{ .function = .{ .args = &.{ nominal_ty, nominal_ty }, .ret = try self.store.primitive(.bool), .effectful = false } }),
             1 => blk: {
@@ -3902,9 +3912,10 @@ pub const Program = struct {
     /// however many requirements resolve to it, so methods that call one
     /// another add an entry per call rather than one per path of calls.
     /// Checking keeps the instances a chain of requirements reaches finite,
-    /// so the graph is too.
-    pub fn dictionaryGraph(self: *Program, root: DictionaryRoot) Allocator.Error!DictionaryGraph {
-        var walk: DictionaryWalk = .{ .program = self };
+    /// so the graph is too. `scope` is the worker whose scope variables
+    /// `root` names, or null where its types are closed.
+    pub fn dictionaryGraph(self: *Program, scope: ?WorkerId, root: DictionaryRoot) Allocator.Error!DictionaryGraph {
+        var walk: DictionaryWalk = .{ .program = self, .scope = scope };
         defer walk.deinit();
         switch (root) {
             .requirement => |requirement| try walk.visit(requirement),
@@ -3931,7 +3942,7 @@ pub const Program = struct {
     /// dictionary that captures itself.
     pub fn dictionaryCapturesItself(self: *Program, target: WorkerId, bound: []const TypeId) Allocator.Error!bool {
         const instance = try self.targetRequirements(target, bound);
-        const graph = try self.dictionaryGraph(.{ .target = .{ .target = target, .instance = instance } });
+        const graph = try self.dictionaryGraph(null, .{ .target = .{ .target = target, .instance = instance } });
         for (graph.nodes) |node| switch (node.kind) {
             .target => |entry| if (entry.recursive) return true,
             .resolved, .shared => {},
@@ -3941,6 +3952,7 @@ pub const Program = struct {
 
     const DictionaryWalk = struct {
         program: *Program,
+        scope: ?WorkerId,
         nodes: std.ArrayList(DictionaryNode) = .empty,
         completion_order: std.ArrayList(u32) = .empty,
         frames: std.ArrayList(Frame) = .empty,
@@ -3996,10 +4008,10 @@ pub const Program = struct {
         fn visit(self: *DictionaryWalk, requirement: DictRequirement) Allocator.Error!void {
             const resolution = try self.program.resolveRequirement(requirement);
             switch (resolution) {
-                .target => |target| try self.enter(requirement, target, null, try self.program.targetAt(target, requirement.callable)),
+                .target => |target| try self.enter(requirement, target, null, try self.program.targetAt(self.scope, target, requirement.callable)),
                 // The wrapper's value is the method: the wrapper takes the
                 // instantiation relating the entry's type to the callable.
-                .callable_eval => |eval| try self.enter(requirement, eval.wrapper, eval.entry, try self.program.instantiateTarget(eval.wrapper, try self.program.entryFormal(eval.entry), requirement.callable)),
+                .callable_eval => |eval| try self.enter(requirement, eval.wrapper, eval.entry, try self.program.instantiateTarget(self.scope, eval.wrapper, try self.program.entryFormal(eval.entry), requirement.callable)),
                 .structural, .crash, .scope_variable, .derived => try self.addComplete(.{ .requirement = requirement, .kind = .{ .resolved = resolution } }),
             }
         }
@@ -4047,29 +4059,20 @@ pub const Program = struct {
 
     /// `target` instantiated at the callable `callable` its requirement
     /// names (`instantiateTarget`).
-    pub fn targetAt(self: *Program, target: WorkerId, callable: TypeId) Allocator.Error!TargetInstance {
+    pub fn targetAt(self: *Program, scope: ?WorkerId, target: WorkerId, callable: TypeId) Allocator.Error!TargetInstance {
         const target_worker = self.worker(target).*;
         const formal = try self.store.intern(.{ .function = .{ .args = target_worker.params, .ret = target_worker.ret, .effectful = false } });
-        return try self.instantiateTarget(target, formal, callable);
+        return try self.instantiateTarget(scope, target, formal, callable);
     }
-
-    /// Where placeholder variables start: a variable at or past this index
-    /// stands for a target's scheme variable `instantiateTarget` has not yet
-    /// determined, never for a worker's scope variable.
-    const placeholder_base: u32 = 1 << 30;
 
     /// `target` (a template's worker) instantiated by relating its type
     /// `formal` (over its scheme variables) to `actual`, as checking relates
     /// a selected target's scheme to the callable it is used at. A variable
-    /// `actual` leaves unrelated is one the target's own requirements fix: a
-    /// requirement whose dispatcher is determined resolves to a method whose
-    /// own type and requirements, related back to the requirement's callable,
-    /// determine the variables that callable names, until no requirement
-    /// determines more (`RequirementRelation`).
-    /// A numeric variable nothing determines takes its default, from which
-    /// the requirements determine more (`relateThroughTargetRequirementsDefaulting`);
-    /// any other variable nothing determines seals as a variable no use relates.
-    pub fn instantiateTarget(self: *Program, target: WorkerId, formal: TypeId, actual: TypeId) Allocator.Error!TargetInstance {
+    /// `actual` leaves unrelated is one the target's own requirements fix
+    /// (`relateThroughTargetRequirements`); a variable nothing determines
+    /// seals as a variable no use relates. `actual` is a type of the scope
+    /// of worker `scope`, or a closed type where that is null.
+    pub fn instantiateTarget(self: *Program, scope: ?WorkerId, target: WorkerId, formal: TypeId, actual: TypeId) Allocator.Error!TargetInstance {
         const target_worker = self.worker(target).*;
         const count = target_worker.scheme_vars.len;
         const captured = try self.allocator.alloc(Related, target_worker.row_nodes.len);
@@ -4077,7 +4080,7 @@ pub const Program = struct {
         @memset(captured, .none);
         const related = try self.relateVariablesCapturing(self.allocator, &.{.{ formal, actual }}, count, null, target_worker.row_nodes, captured);
         defer self.allocator.free(related);
-        try self.relateThroughTargetRequirementsDefaulting(target, related);
+        try self.relateThroughTargetRequirements(scope, target, related);
         const bound = try self.arena.allocator().alloc(TypeId, count);
         for (related, bound, target_worker.scheme_vars) |ty, *slot, variable| slot.* = ty.get() orelse try self.converter().sealedScheme(target_worker.module, variable);
         try self.fillRowNodes(target, bound, captured);
@@ -4101,422 +4104,69 @@ pub const Program = struct {
         return params;
     }
 
-    /// Fill the scheme variables of `target` that `related` leaves unrelated
-    /// from the requirements of its own evidence parameters, then from
-    /// numeric defaults: each variable still unrelated whose seal is its
-    /// numeric default takes that default, and the requirements relate what
-    /// it determines, until no variable is left to default: a literal whose
-    /// type nothing fixes has its default type, as checking defaults it, and
-    /// a type built from that literal's (the `List(b)` that `List.map`
-    /// returns for a function returning the literal) has that default inside
-    /// it, never a seal of its own.
-    pub fn relateThroughTargetRequirementsDefaulting(self: *Program, target: WorkerId, related: []Related) Allocator.Error!void {
+    /// The scheme of `target` (a template's worker), as a relation through
+    /// its requirements determines it. Allocates in `allocator`.
+    pub fn targetScheme(self: *Program, allocator: Allocator, target: WorkerId) Allocator.Error!RequirementRelation.Scheme {
         const target_worker = self.worker(target).*;
-        var relation = RequirementRelation.init(self);
-        defer relation.deinit();
-        try relation.run(.{
+        return .{
             .target = target,
             .module = target_worker.module,
             .vars = target_worker.scheme_vars,
-            .determinable = target_worker.scheme_vars.len - target_worker.row_nodes.len,
-            .params = try self.targetRequirementParams(relation.allocator(), target),
-        }, related, .numeric_defaults);
+            .row_nodes = target_worker.row_nodes,
+            .params = try self.targetRequirementParams(allocator, target),
+        };
     }
 
-    /// Fill the variables of `vars` (of `module`) that `related` leaves
-    /// unrelated from the requirements `params` (evidence parameters over
-    /// `vars`) (`RequirementRelation`).
-    pub fn relateThroughRequirements(self: *Program, module_index: ModuleIndex, vars: []const checked.CheckedTypeId, params: []const static_dispatch.EvidenceParamRecord, related: []Related) Allocator.Error!void {
-        var relation = RequirementRelation.init(self);
-        defer relation.deinit();
-        try relation.run(.{
+    /// Fill the scheme variables of `target` that `related`, types of the
+    /// scope of `scope`, leaves unrelated from the requirements of its own
+    /// evidence parameters, then from checking's defaults for the literals
+    /// those leave open, from which the requirements determine more: a
+    /// literal whose type nothing fixes has its default type, and a type
+    /// built from that literal's (the `List(b)` that `List.map` returns for
+    /// a function returning the literal) has that default inside it, never a
+    /// seal of its own.
+    pub fn relateThroughTargetRequirements(self: *Program, scope: ?WorkerId, target: WorkerId, related: []Related) Allocator.Error!void {
+        const scheme = try self.targetScheme(self.allocator, target);
+        defer self.allocator.free(scheme.params);
+        try RequirementRelation.determine(self, scope, scheme, related, .seal);
+    }
+
+    /// Fill the variables of `vars` (of `module`) that `related`, types of
+    /// the scope of `scope`, leaves unrelated from the requirements `params`
+    /// (evidence parameters over `vars`).
+    pub fn relateThroughRequirements(self: *Program, scope: ?WorkerId, module_index: ModuleIndex, vars: []const checked.CheckedTypeId, params: []const static_dispatch.EvidenceParamRecord, related: []Related) Allocator.Error!void {
+        try RequirementRelation.determine(self, scope, .{
             .target = null,
             .module = module_index,
             .vars = vars,
-            .determinable = vars.len,
+            .row_nodes = &.{},
             .params = params,
         }, related, .none);
     }
 
-    /// Determines the variables of a scheme from its requirements: a
-    /// requirement whose dispatcher is determined resolves to a method whose
-    /// own type, related back to the requirement's callable, determines the
-    /// variables that callable names, until no requirement determines more.
-    ///
-    /// A variable of the method that the requirement's callable leaves
-    /// undetermined is one the method's own requirements fix, the same way:
-    /// `inner = |Wrap.W(x)| x.deep()` returns whatever `deep` returns. So the
-    /// relation is over instances: a scheme with the types known of its
-    /// variables when a requirement reached it. Each instance is one entry of
-    /// a table however many requirements reach it, and one that determines
-    /// more requeues the instances that read it. A recursion among methods is
-    /// therefore an instance that reads itself, and the work is bounded by
-    /// the instances rather than by the paths between them. The relation
-    /// stops as soon as the root's variables are determined.
-    const RequirementRelation = struct {
-        program: *Program,
-        arena_state: base.SingleThreadArena,
-        instances: std.ArrayList(Instance) = .empty,
-        by_key: std.HashMapUnmanaged(Key, InstanceId, KeyContext, std.hash_map.default_max_load_percentage) = .empty,
-        /// The instances whose requirements have yet to be related, the next
-        /// one last.
-        pending: std.ArrayList(InstanceId) = .empty,
-
-        const InstanceId = u32;
-
-        const Scheme = struct {
-            /// The scheme's worker, or null for a generalized-local scope's.
-            target: ?WorkerId,
-            module: ModuleIndex,
-            vars: []const checked.CheckedTypeId,
-            /// How many leading variables a relation can determine; the row
-            /// nodes after them are filled by position (`fillRowNodes`).
-            determinable: usize,
-            params: []const static_dispatch.EvidenceParamRecord,
-        };
-
-        const Instance = struct {
-            scheme: Scheme,
-            related: []Related,
-            readers: std.ArrayList(InstanceId) = .empty,
-            queued: bool = false,
-
-            fn determined(self: *const Instance) bool {
-                return allDetermined(self.scheme, self.related);
-            }
-        };
-
-        const Defaults = enum { none, numeric_defaults };
-
-        /// What identifies an instance: a scheme's worker and what was known
-        /// of its variables when a requirement reached it.
-        const Key = struct { target: WorkerId, entry: []const Related };
-
-        const KeyContext = struct {
-            pub fn hash(_: KeyContext, key: Key) u64 {
-                var hasher = std.hash.Wyhash.init(0);
-                hasher.update(std.mem.asBytes(&key.target));
-                hasher.update(std.mem.sliceAsBytes(key.entry));
-                return hasher.final();
-            }
-
-            pub fn eql(_: KeyContext, left: Key, right: Key) bool {
-                return left.target == right.target and std.mem.eql(Related, left.entry, right.entry);
-            }
-        };
-
-        fn init(program: *Program) RequirementRelation {
-            return .{ .program = program, .arena_state = base.SingleThreadArena.init(program.allocator) };
-        }
-
-        fn deinit(self: *RequirementRelation) void {
-            self.arena_state.deinit();
-        }
-
-        fn allocator(self: *RequirementRelation) Allocator {
-            return self.arena_state.allocator();
-        }
-
-        fn allDetermined(scheme: Scheme, related: []const Related) bool {
-            for (related[0..scheme.determinable]) |ty| if (ty == .none) return false;
-            return true;
-        }
-
-        fn run(self: *RequirementRelation, scheme: Scheme, related: []Related, defaults: Defaults) Allocator.Error!void {
-            if (allDetermined(scheme, related)) return;
-            const root = try self.add(scheme, related);
-            while (true) {
-                while (self.pending.pop()) |id| {
-                    self.instances.items[id].queued = false;
-                    try self.relateInstance(id);
-                    if (self.instances.items[root].determined()) break;
-                }
-                if (self.instances.items[root].determined() or defaults == .none) break;
-                // The scheme's own literals default before those of the
-                // methods it reaches, which may name the same types.
-                if (try self.defaultNumerics(root)) continue;
-                var defaulted = false;
-                for (1..self.instances.items.len) |id| {
-                    if (try self.defaultNumerics(@intCast(id))) defaulted = true;
-                }
-                if (!defaulted) break;
-            }
-            @memcpy(related, self.instances.items[root].related);
-        }
-
-        fn add(self: *RequirementRelation, scheme: Scheme, entry: []const Related) Allocator.Error!InstanceId {
-            const id: InstanceId = @intCast(self.instances.items.len);
-            try self.instances.append(self.allocator(), .{
-                .scheme = scheme,
-                .related = try self.allocator().dupe(Related, entry),
-            });
-            if (scheme.target) |target| try self.by_key.putNoClobber(self.allocator(), .{ .target = target, .entry = try self.allocator().dupe(Related, entry) }, id);
-            try self.enqueue(id);
-            return id;
-        }
-
-        fn enqueue(self: *RequirementRelation, id: InstanceId) Allocator.Error!void {
-            const instance = &self.instances.items[id];
-            if (instance.queued) return;
-            instance.queued = true;
-            try self.pending.append(self.allocator(), id);
-        }
-
-        /// Relate `id` again, and every instance that reads it.
-        fn enqueueChanged(self: *RequirementRelation, id: InstanceId) Allocator.Error!void {
-            for (self.instances.items[id].readers.items) |reader| try self.enqueue(reader);
-            try self.enqueue(id);
-        }
-
-        /// The instance of `target` reached knowing `entry`, which `reader`
-        /// reads.
-        fn instanceAt(self: *RequirementRelation, target: WorkerId, entry: []const Related, reader: InstanceId) Allocator.Error!InstanceId {
-            const id = self.by_key.get(.{ .target = target, .entry = entry }) orelse blk: {
-                const target_worker = self.program.worker(target).*;
-                break :blk try self.add(.{
-                    .target = target,
-                    .module = target_worker.module,
-                    .vars = target_worker.scheme_vars,
-                    .determinable = target_worker.scheme_vars.len - target_worker.row_nodes.len,
-                    .params = try self.program.targetRequirementParams(self.allocator(), target),
-                }, entry);
-            };
-            const readers = &self.instances.items[id].readers;
-            if (std.mem.findScalar(InstanceId, readers.items, reader) == null) try readers.append(self.allocator(), reader);
-            return id;
-        }
-
-        /// Give each undetermined variable of `id` that has a numeric default
-        /// that default. Returns whether there was one.
-        fn defaultNumerics(self: *RequirementRelation, id: InstanceId) Allocator.Error!bool {
-            const instance = &self.instances.items[id];
-            var defaulted = false;
-            for (instance.related, instance.scheme.vars) |*slot, variable| {
-                if (slot.* != .none) continue;
-                slot.* = .some(try self.program.converter().numericDefault(instance.scheme.module, variable) orelse continue);
-                defaulted = true;
-            }
-            if (defaulted) try self.enqueueChanged(id);
-            return defaulted;
-        }
-
-        /// Relate each requirement of `id` at what is known of its variables.
-        fn relateInstance(self: *RequirementRelation, id: InstanceId) Allocator.Error!void {
-            const program = self.program;
-            const instance = self.instances.items[id];
-            const scheme = instance.scheme;
-            if (scheme.params.len == 0) return;
-            const related = instance.related;
-            const partial = try self.allocator().alloc(TypeId, related.len);
-            for (related, partial, 0..) |ty, *slot, index| slot.* = ty.get() orelse try program.store.variable(placeholder_base + @as(u32, @intCast(index)));
-            const env: types.Env = .{ .module = scheme.module, .vars = scheme.vars, .bound = partial };
-            const own = try self.allocator().alloc(TypeId, related.len);
-            for (own, 0..) |*slot, index| slot.* = try program.store.variable(@intCast(index));
-            const own_env: types.Env = .{ .module = scheme.module, .vars = scheme.vars, .bound = own };
-            var changed = false;
-            for (scheme.params) |param| {
-                const dispatcher = try program.converter().convert(scheme.module, param.dispatcher_ty, env);
-                if (try program.mentionsPlaceholder(dispatcher)) continue;
-                const callable = try program.converter().convert(scheme.module, param.callable_ty, env);
-                // A requirement that names no undetermined variable
-                // determines none.
-                if (!try program.mentionsPlaceholder(callable)) continue;
-                const method_ty = switch (try program.resolveRequirement(.{ .module = scheme.module, .method = param.method, .structural = param.structural.get(), .dispatcher = dispatcher, .callable = callable })) {
-                    .target => |method_target| try self.methodTypeAt(id, method_target, method_target, callable, &changed),
-                    // The wrapper's value is the method (`DictionaryWalk.visit`).
-                    .callable_eval => |eval| try self.methodTypeAt(id, eval.wrapper, eval.entry, callable, &changed),
-                    // A generated method's type is the one its derivation
-                    // implements. A scope variable's descriptor holds
-                    // whichever method its type has.
-                    .structural => |structural| if (program.store.get(dispatcher) == .variable)
-                        continue
-                    else
-                        try program.overrideInterface(@backingInt(structural.method), dispatcher),
-                    .crash, .scope_variable, .derived => continue,
+    /// The dictionary the scope of worker `id` holds for `method`, named in
+    /// `module_index`, on its scope variable `index`: its position among the
+    /// scope's dictionaries and the type its own requirement names, or null
+    /// when the scope holds none.
+    pub fn scopeRequirement(self: *Program, id: WorkerId, index: u32, module_index: ModuleIndex, method: checked_names.MethodNameId) Allocator.Error!?struct { position: usize, callable: TypeId } {
+        const scope_worker = self.worker(id).*;
+        if (index >= scope_worker.scheme_vars.len) invariant("a dispatcher variable is outside its worker's scope");
+        const variable = scope_worker.scheme_vars[index];
+        const method_text = self.module(module_index).nameStore().methodNameText(method);
+        const scope_names = self.module(scope_worker.module).nameStore();
+        var offset: usize = 0;
+        for (scope_worker.dict_scopes, scope_worker.dict_scope_params) |scope, params| {
+            for (scope, 0..) |param_index, position| {
+                const param = params[param_index];
+                if (param.dispatcher_ty != variable or !std.mem.eql(u8, scope_names.methodNameText(param.method), method_text)) continue;
+                return .{
+                    .position = offset + position,
+                    .callable = try self.converter().convert(scope_worker.module, param.callable_ty, (try self.scopeEnv(id)).*),
                 };
-                const back = try program.relateVariablesPartial(self.allocator(), &.{.{ try program.converter().convert(scheme.module, param.callable_ty, own_env), method_ty }}, related.len);
-                for (related, back) |*slot, determined| {
-                    if (slot.* != .none) continue;
-                    const ty = determined.get() orelse continue;
-                    if (try program.mentionsPlaceholder(ty)) continue;
-                    slot.* = .some(ty);
-                    changed = true;
-                }
             }
-            if (changed) try self.enqueueChanged(id);
+            offset += scope.len;
         }
-
-        /// The type of the method `method_entry` enters, whose worker is
-        /// `method_target`, at `callable`, a requirement's callable in the
-        /// scheme of `reader`: its variables the callable determines take
-        /// those types, those its own requirements determine take what they
-        /// do, and the rest stay placeholders. Sets `changed` where the
-        /// callable itself determines a variable of `reader`.
-        fn methodTypeAt(self: *RequirementRelation, reader: InstanceId, method_target: WorkerId, method_entry: WorkerId, callable: TypeId, changed: *bool) Allocator.Error!TypeId {
-            const program = self.program;
-            const related = self.instances.items[reader].related;
-            const method_worker = program.worker(method_target).*;
-            const method_formal = try program.entryFormal(method_entry);
-            var agreements: std.ArrayList([2]TypeId) = .empty;
-            const method_related = try program.relateVariablesAgreeing(self.allocator(), &.{.{ method_formal, callable }}, method_worker.scheme_vars.len, null, &.{}, null, &agreements);
-            // A method variable the callable names at two positions is one
-            // type, so a placeholder at one of them is the type the other
-            // holds there: `List.map` at the callable
-            // `(List(Bool), (Bool -> e)) -> List(U8)` fixes `e` to `U8`.
-            if (try program.relatePlaceholders(agreements.items, related)) changed.* = true;
-            if (method_worker.dictionary_params.len != 0) try self.relateMethodRequirements(reader, method_target, method_related);
-            const method_bound = try self.allocator().alloc(TypeId, method_related.len);
-            for (method_related, method_bound, 0..) |ty, *slot, index| slot.* = ty.get() orelse try program.store.variable(placeholder_base + @as(u32, @intCast(related.len + index)));
-            return try program.substitute(self.allocator(), method_formal, method_bound);
-        }
-
-        /// Fill the variables of `method_target` that `method_related` (its
-        /// relation to the callable of a requirement of `reader`) does not
-        /// determine from the method's own requirements. A type holding a
-        /// placeholder of `reader` is undetermined.
-        fn relateMethodRequirements(self: *RequirementRelation, reader: InstanceId, method_target: WorkerId, method_related: []Related) Allocator.Error!void {
-            const method_worker = self.program.worker(method_target).*;
-            const entry = try self.allocator().dupe(Related, method_related);
-            var undetermined = false;
-            for (entry, 0..) |*slot, index| {
-                if (slot.get()) |ty| if (try self.program.mentionsPlaceholder(ty)) {
-                    slot.* = .none;
-                };
-                if (slot.* == .none and index < method_worker.scheme_vars.len - method_worker.row_nodes.len) undetermined = true;
-            }
-            if (!undetermined) return;
-            const method = try self.instanceAt(method_target, entry, reader);
-            for (method_related, entry, self.instances.items[method].related) |*slot, known, determined| {
-                if (known == .none and determined != .none) slot.* = determined;
-            }
-        }
-    };
-
-    /// Fill the variables `related` leaves unrelated from `pairs`, each a
-    /// pair of types that are equal: where one side holds a variable's
-    /// placeholder (`placeholder_base`), the variable is the type the other
-    /// side holds at that position, once that type names no placeholder.
-    /// Returns whether any variable was filled.
-    fn relatePlaceholders(self: *Program, pairs: []const [2]TypeId, related: []Related) Allocator.Error!bool {
-        const store = &self.store;
-        var filled = false;
-        var pending: std.ArrayList([2]TypeId) = .empty;
-        defer pending.deinit(self.allocator);
-        try pending.appendSlice(self.allocator, pairs);
-        while (pending.pop()) |pair| {
-            if (pair[0] == pair[1]) continue;
-            const lhs = store.get(pair[0]);
-            const rhs = store.get(pair[1]);
-            const placeholder: ?struct { index: u32, ty: TypeId } = if (lhs == .variable and lhs.variable >= placeholder_base)
-                .{ .index = lhs.variable - placeholder_base, .ty = pair[1] }
-            else if (rhs == .variable and rhs.variable >= placeholder_base)
-                .{ .index = rhs.variable - placeholder_base, .ty = pair[0] }
-            else
-                null;
-            if (placeholder) |found| {
-                if (found.index >= related.len) invariant("a placeholder names a variable past the relation");
-                if (related[found.index] != .none or try self.mentionsPlaceholder(found.ty)) continue;
-                related[found.index] = .some(found.ty);
-                filled = true;
-                continue;
-            }
-            if (std.meta.activeTag(lhs) != std.meta.activeTag(rhs)) {
-                // A nominal shares its backing's representation, and Bool is
-                // the tag union `[False, True]`.
-                if (lhs == .nominal and lhs.nominal.has_backing) {
-                    try pending.append(self.allocator, .{ try self.converter().backing(pair[0]), pair[1] });
-                } else if (rhs == .nominal and rhs.nominal.has_backing) {
-                    try pending.append(self.allocator, .{ pair[0], try self.converter().backing(pair[1]) });
-                } else if (lhs == .primitive and lhs.primitive == .bool and rhs == .tag_union) {
-                    try pending.append(self.allocator, .{ try self.boolUnion(), pair[1] });
-                } else if (rhs == .primitive and rhs.primitive == .bool and lhs == .tag_union) {
-                    try pending.append(self.allocator, .{ pair[0], try self.boolUnion() });
-                }
-                continue;
-            }
-            switch (lhs) {
-                .list => |elem| try pending.append(self.allocator, .{ elem, rhs.list }),
-                .box => |payload| try pending.append(self.allocator, .{ payload, rhs.box }),
-                .tuple => |items| {
-                    const other = store.span(rhs.tuple);
-                    if (store.span(items).len == other.len) for (store.span(items), other) |a, b| try pending.append(self.allocator, .{ a, b });
-                },
-                .function => |function| {
-                    const other = rhs.function;
-                    if (store.span(function.args).len == store.span(other.args).len) {
-                        for (store.span(function.args), store.span(other.args)) |a, b| try pending.append(self.allocator, .{ a, b });
-                        try pending.append(self.allocator, .{ function.ret, other.ret });
-                    }
-                },
-                .nominal => |nominal| if (std.meta.eql(nominal.decl, rhs.nominal.decl)) {
-                    for (store.nominalArgs(nominal), store.nominalArgs(rhs.nominal)) |a, b| try pending.append(self.allocator, .{ a, b });
-                },
-                .record => |record| {
-                    const fields = store.fieldSpan(record.fields);
-                    const other = store.fieldSpan(rhs.record.fields);
-                    var matched: usize = 0;
-                    for (fields) |field| for (other) |candidate| {
-                        if (candidate.name != field.name) continue;
-                        try pending.append(self.allocator, .{ field.ty, candidate.ty });
-                        matched += 1;
-                    };
-                    // Rows naming the same fields have equal remainders.
-                    if (matched == fields.len and matched == other.len) {
-                        if (record.ext.get()) |ext| if (rhs.record.ext.get()) |other_ext| try pending.append(self.allocator, .{ ext, other_ext });
-                    }
-                },
-                .tag_union => |tag_union| {
-                    const tags = store.tagSpan(tag_union.tags);
-                    const other = store.tagSpan(rhs.tag_union.tags);
-                    var matched: usize = 0;
-                    for (tags) |tag| for (other) |candidate| {
-                        if (candidate.name != tag.name or store.span(candidate.payloads).len != store.span(tag.payloads).len) continue;
-                        for (store.span(tag.payloads), store.span(candidate.payloads)) |a, b| try pending.append(self.allocator, .{ a, b });
-                        matched += 1;
-                    };
-                    // Rows naming the same tags have equal remainders.
-                    if (matched == tags.len and matched == other.len) {
-                        if (tag_union.ext) |ext| if (rhs.tag_union.ext) |other_ext| try pending.append(self.allocator, .{ ext, other_ext });
-                    }
-                },
-                .primitive, .empty_record, .variable => {},
-            }
-        }
-        return filled;
-    }
-
-    /// Whether `root` names a placeholder variable (`placeholder_base`).
-    fn mentionsPlaceholder(self: *Program, root: TypeId) Allocator.Error!bool {
-        var visited: collections.DenseMapUnmanaged(TypeId, void) = .empty;
-        defer visited.deinit(self.allocator);
-        var stack: std.ArrayList(TypeId) = .empty;
-        defer stack.deinit(self.allocator);
-        try stack.append(self.allocator, root);
-        while (stack.pop()) |ty| {
-            if ((try visited.getOrPut(self.allocator, ty)).found_existing) continue;
-            switch (self.store.get(ty)) {
-                .variable => |index| if (index >= placeholder_base) return true,
-                .primitive, .empty_record => {},
-                .record => |record| {
-                    for (self.store.fieldSpan(record.fields)) |field| try stack.append(self.allocator, field.ty);
-                    if (record.ext.get()) |ext| try stack.append(self.allocator, ext);
-                    try stack.appendSlice(self.allocator, self.store.paddingTypes(record));
-                },
-                .tuple => |items| try stack.appendSlice(self.allocator, self.store.span(items)),
-                .tag_union => |tag_union| {
-                    for (self.store.tagSpan(tag_union.tags)) |tag| try stack.appendSlice(self.allocator, self.store.span(tag.payloads));
-                    if (tag_union.ext) |ext| try stack.append(self.allocator, ext);
-                },
-                .list => |elem| try stack.append(self.allocator, elem),
-                .box => |payload| try stack.append(self.allocator, payload),
-                .nominal => |nominal| try stack.appendSlice(self.allocator, self.store.nominalArgs(nominal)),
-                .function => |function| {
-                    try stack.appendSlice(self.allocator, self.store.span(function.args));
-                    try stack.append(self.allocator, function.ret);
-                },
-            }
-        }
-        return false;
+        return null;
     }
 
     /// What resolves `requirement`, seen from the module that states it: the
