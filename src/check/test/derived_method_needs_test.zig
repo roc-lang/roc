@@ -61,7 +61,7 @@ test "a derived is_eq needs is_eq of a parameter its type stores" {
         \\    }
         \\}
     ,
-        \\Test.Tagged.is_eq 1 method.is_eq: a, a, (a, a -> Bool) -> {}
+        \\Test.Tagged.is_eq 1 method.is_eq method.is_eq: item, item, (item, item -> Bool), item, (item, item -> Bool) -> {}
         \\
     );
 }
@@ -101,7 +101,7 @@ test "a derived is_eq needs what a stored type's own is_eq needs" {
         \\    }
         \\}
     ,
-        \\Test.Outer.is_eq 1 method.is_eq method.weird: a, a, (a, a -> Bool), a, (a -> Str) -> {}
+        \\Test.Outer.is_eq 1 method.weird method.is_eq: b, b, (b -> Str), b, (b, b -> Bool) -> {}
         \\
     );
 }

@@ -19304,11 +19304,15 @@ fn beginOpenRound(self: *Self, run: *DerivedNeedsRun, env: *Env, deferred_start:
     defer open.deinit(self.gpa);
     try self.collectTypeVariables(run.parameters.items, &open);
     const unchanged = open.items.len == run.open.items.len and for (run.open.items) |previous| {
-        if (std.mem.findScalar(Var, open.items, self.types.resolveVar(previous).var_) == null) break false;
+        const root = self.types.resolveVar(previous).var_;
+        for (open.items) |candidate| {
+            if (candidate == root) break;
+        } else break false;
     } else true;
     if (run.derived and unchanged) return false;
     run.derived = true;
-    std.mem.swap(std.ArrayListUnmanaged(Var), &run.open, &open);
+    run.open.clearRetainingCapacity();
+    try run.open.appendSlice(self.gpa, open.items);
     run.needs.clearRetainingCapacity();
     run.unavailable = false;
     run.dispatchers_start = self.instantiation_dispatchers.items.len;
