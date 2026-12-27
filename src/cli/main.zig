@@ -22140,6 +22140,8 @@ fn compileTimeCountLabel(count: eval.CompileTimeFinalization.Timing.Count) []con
         .images_selected => "Import images selected",
         .images_loaded => "Import images loaded",
         .progress_threads => "Slow-root progress threads",
+        .progress_looks => "Slow-root progress looks",
+        .root_graph_reads => "Root graph reads",
     };
 }
 

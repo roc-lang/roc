@@ -499,4 +499,5 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_15089_test.zig"));
     std.testing.refAllDecls(@import("test/issue_15089_stored_functions_test.zig"));
     std.testing.refAllDecls(@import("test/issue_15089_boxy_levels_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_15089_shared_reads_test.zig"));
 }

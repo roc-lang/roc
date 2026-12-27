@@ -38081,22 +38081,27 @@ completed value. The `.boxy` compile-time evaluator has no Solved program;
 it orders its roots from the checked modules alone
 (`eval/checked_root_graph.zig`, see Compile-Time Evaluation Strategy).
 
-Within one checked dependency-graph build, each reached procedure template's
-direct references are decoded once into shared arrays of callee template IDs
-and compile-time root IDs. Later roots replay those exact direct references
-instead of rescanning checked bodies and dispatch evidence. Evidence visitation
-belongs to the individual summary, so evidence shared by two templates appears
-in both summaries. Per-root template visitation still terminates recursive
-calls, and each root's final dependency list is sorted, deduplicated, and excludes
-itself. A read that also visits a pending constant's own entry wrapper
-shares the producer's dependencies rather than copying them into the reader.
-This is not a change in which templates the graph reaches: when scheduling
-only part of the graph, a read through an omitted wrapper still orders its
-reader after the producers that wrapper reaches. A value read that names
-only a slot (for example, a literal argument) does not visit its initializer.
-These summaries live only for this graph build and never enter checked
-modules or cache identities.
+Both graphs are as large as the code they are computed from, however many
+producers reach that code. Their first rows are the producers'. Each row after
+those is shared: it is what one function (`postcheck.ComptimeRootGraph`) or
+one procedure template (`eval/checked_root_graph.zig`) reads by itself, and
+names both the producers it reads and the shared rows it reaches. What a
+producer reads is every producer its row reaches through shared rows, and
+nothing copies that set into the producers reaching it. Evidence visitation
+belongs to the individual row, so evidence shared by two templates appears in
+both rows. Grouping (`ProducerGroups`) finds the strongly connected groups over
+all the rows at once, and a shared row passes on the deepest level it reaches
+without taking a level itself. Scheduling part of a graph chooses rows and
+changes none: a read through an omitted producer's wrapper still orders its
+reader after the producers that wrapper reaches. A read that names only a value
+(for example, a literal argument) does not reach the initializer's reads. The
+rows live only for one graph build and never enter checked modules or cache
+identities.
 
+A function value a value holds may have come from any value its producer
+reads, so in the Solved program's graph a producer that makes a value call
+reads what every function held by a value it reads reads, through any number
+of values: `h2 = { f: h1.f }` holds each function `h1` does.
 
 Each level is lowered as its own consumer of the Solved program once every
 level before it has run: a completed value that lowers as a construction is
@@ -40619,8 +40624,9 @@ procedure code generation, entry wrappers, import image selection, host
 splice, static data placement, program runs, root job setup, unit keys, the
 wait for every unit, module commit, checked cache writes) and counts the
 roots it completes by kind, its programs, batches, retry passes, units
-restored and built, import images selected and loaded, and slow-root
-progress threads. Its root counts separate the roots an evaluator ran from
+restored and built, import images selected and loaded, slow-root progress
+threads and the times they look over the running roots, and the reads its
+root graphs list. Its root counts separate the roots an evaluator ran from
 the roots the checked-value writer completed ("Value-Form Roots").
 
 Checked-artifact publication reports its steps (`PublicationTiming.Step`:

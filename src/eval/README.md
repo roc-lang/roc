@@ -99,6 +99,8 @@ Evaluation coverage lives in `src/eval/test/`:
   on LIR structure (TRMC pointer ops, detection/transform outcomes, inlining).
 - `checked_root_graph_test.zig`—Compile-time root dependency graph tests
   over checked programs built from source.
+- `slow_root_progress_test.zig`—Tests of the progress lines naming the
+  compile-time roots that run long.
 - `host_effects_runner.zig` / `host_effects_tests.zig`—Runtime host-effect
   coverage.
 - `runtime_host.zig`—Shared `RocOps` host with allocation leak checks and

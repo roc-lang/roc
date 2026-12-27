@@ -5152,6 +5152,13 @@ pub fn build(b: *std.Build) void {
     });
 
     test_suites.register(.{
+        .step_suffix = "slow-root-progress",
+        .description = "Run Zig tests of the progress lines of slow compile-time roots",
+        .compile = compiler_suites_test,
+        .namespace = "eval.test.slow_root_progress_test.",
+    });
+
+    test_suites.register(.{
         .step_suffix = "lir-inline",
         .description = "Run LIR inline Zig tests",
         .compile = compiler_suites_test,

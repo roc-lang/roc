@@ -2570,6 +2570,7 @@ fn evaluateRootsBoxy(
     var graph = try checked_root_graph.build(allocator, artifacts, roots);
     const graph_finished = if (base.dev_diagnostics.isSet(.trace_boxy_work)) (if (options.timing) |timing| nowNs(timing.std_io) else 0) else 0;
     Timing.finishStep(options.timing, graph_step_started, .root_graph);
+    Timing.addCount(options.timing, .root_graph_reads, graph.reads.len);
     defer graph.deinit(allocator);
     const specialized = try allocator.alloc(bool, roots.len);
     defer allocator.free(specialized);
@@ -2845,6 +2846,7 @@ pub const EarlyEvaluation = struct {
         const graph_started = Timing.startStep(options.timing);
         var graph = try checked_root_graph.build(allocator, artifacts, owned_roots);
         Timing.finishStep(options.timing, graph_started, .root_graph);
+        Timing.addCount(options.timing, .root_graph_reads, graph.reads.len);
         errdefer graph.deinit(allocator);
         var evaluations = try ModuleEvaluations.init(allocator, owned_modules, owned_roots, &graph);
         errdefer evaluations.deinit();
@@ -3982,7 +3984,10 @@ fn evaluateStaged(
     for (literal_roots, literals) |root, *literal| literal.* = .{ .module = root.module, .site = root.site };
     const producers: Producers = .{ .roots = roots, .literals = literals };
 
+    const graph_started = Timing.startStep(options.timing);
     var graph = try prepared.producerGraph(allocator, compile_time_root_count);
+    Timing.finishStep(options.timing, graph_started, .root_graph);
+    Timing.addCount(options.timing, .root_graph_reads, graph.reads.len);
     defer graph.deinit(allocator);
 
     const ProgramPtr = if (comptime compilerHostMustUseInterpreterForCtfe()) *InterpreterProgram else *DevProgram;
@@ -4786,7 +4791,8 @@ pub const Timing = struct {
         /// Within `value_form_roots`: each root's plan, layout and stored
         /// type from its result type, summed.
         value_form_root_schemas,
-        /// `checked_root_graph.build` over the pending roots.
+        /// The dependency graph of the roots to evaluate:
+        /// `checked_root_graph.build`, or `PreparedSolved.producerGraph`.
         root_graph,
         /// Whether each pending root's value holds a function.
         root_classification,
@@ -4840,6 +4846,10 @@ pub const Timing = struct {
         images_loaded,
         /// Threads spawned to report slow roots.
         progress_threads,
+        /// Times such a thread looked over the running batches' roots.
+        progress_looks,
+        /// Reads the dependency graphs of the roots to evaluate list.
+        root_graph_reads,
     };
 
     /// The number of `Step` members.
@@ -6053,7 +6063,6 @@ const DevRunContext = struct {
     program: *const DevProgram,
     jobs: []DevRootJob,
     std_io: ?std.Io,
-    progress_reporter: ?*DevProgressReporter,
     had_oom: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 };
 
@@ -6062,6 +6071,10 @@ const DevProgressThread = if (base.parallel.is_freestanding) struct {} else std.
 /// Prints a progress line for each root that runs long. One reporter serves
 /// an evaluation session: its thread starts with the first batch of roots
 /// and watches each batch's jobs while that batch runs.
+///
+/// A root is due no sooner than the slow-root threshold after it starts, so
+/// the thread looks at the jobs again at least that often (`nextWaitMs`) and
+/// a root that starts or finishes tells it nothing.
 const DevProgressReporter = struct {
     options: Options,
     /// The running batches, most recent first: one per program running its
@@ -6090,14 +6103,14 @@ const DevProgressReporter = struct {
     };
 
     /// Watch `batch`'s jobs until `endBatch`, starting the thread on the
-    /// first batch. Returns whether the reporter watches them.
-    fn beginBatch(self: *DevProgressReporter, batch: *Batch) std.Thread.SpawnError!bool {
-        if (comptime base.parallel.is_freestanding) return false;
-        if (self.options.stderr == null) return false;
-        if (self.options.std_io == null) return false;
-        if (batch.jobs.len == 0) return false;
-        if (self.options.slow_root_threshold_ns == 0) return false;
-        if (self.options.slow_root_period_ns == 0) return false;
+    /// first batch.
+    fn beginBatch(self: *DevProgressReporter, batch: *Batch) std.Thread.SpawnError!void {
+        if (comptime base.parallel.is_freestanding) return;
+        if (self.options.stderr == null) return;
+        if (self.options.std_io == null) return;
+        if (batch.jobs.len == 0) return;
+        if (self.options.slow_root_threshold_ns == 0) return;
+        if (self.options.slow_root_period_ns == 0) return;
         self.lock();
         defer self.unlock();
         if (self.thread == null) {
@@ -6107,7 +6120,6 @@ const DevProgressReporter = struct {
         batch.next = self.batches;
         batch.watched = true;
         self.batches = batch;
-        return true;
     }
 
     /// Stop watching `batch`'s jobs before they are freed.
@@ -6145,12 +6157,6 @@ const DevProgressReporter = struct {
         self.mutex.unlock(self.options.std_io.?);
     }
 
-    fn rootStarted(self: *DevProgressReporter) void {
-        if (comptime base.parallel.is_freestanding) return;
-        if (self.thread == null) return;
-        self.wake();
-    }
-
     fn wake(self: *DevProgressReporter) void {
         const io = self.options.std_io orelse return;
         _ = self.wake_epoch.fetchAdd(1, .acq_rel);
@@ -6162,25 +6168,18 @@ const DevProgressReporter = struct {
         while (!self.stop.load(.acquire)) {
             const epoch = self.wake_epoch.load(.acquire);
             const now = nowMs(io);
+            Timing.addCount(self.options.timing, .progress_looks, 1);
             self.lock();
             self.reportDue(now);
             const next_wait_ms = self.nextWaitMs(now);
             self.unlock();
             if (self.stop.load(.acquire)) break;
-            if (next_wait_ms) |wait_ms| {
-                if (wait_ms == 0) continue;
-                self.waitForWake(io, epoch, .{ .duration = .{
-                    .raw = std.Io.Duration.fromMilliseconds(std.math.cast(i64, wait_ms) orelse std.math.maxInt(i64)),
-                    .clock = .awake,
-                } });
-            } else {
-                self.waitForWake(io, epoch, .none);
-            }
+            if (next_wait_ms == 0) continue;
+            std.Io.futexWaitTimeout(io, u32, &self.wake_epoch.raw, epoch, .{ .duration = .{
+                .raw = std.Io.Duration.fromMilliseconds(std.math.cast(i64, next_wait_ms) orelse std.math.maxInt(i64)),
+                .clock = .awake,
+            } }) catch {};
         }
-    }
-
-    fn waitForWake(self: *DevProgressReporter, io: std.Io, epoch: u32, timeout: std.Io.Timeout) void {
-        std.Io.futexWaitTimeout(io, u32, &self.wake_epoch.raw, epoch, timeout) catch {};
     }
 
     fn reportDue(self: *DevProgressReporter, now: ProgressMillis) void {
@@ -6209,10 +6208,12 @@ const DevProgressReporter = struct {
         };
     }
 
-    fn nextWaitMs(self: *DevProgressReporter, now: ProgressMillis) ?ProgressMillis {
+    /// How long the thread can sleep from `now`: until the first running root
+    /// is due, or until a root starting now would be.
+    fn nextWaitMs(self: *const DevProgressReporter, now: ProgressMillis) ProgressMillis {
         const threshold = progressDurationMs(self.options.slow_root_threshold_ns);
         const period = progressDurationMs(self.options.slow_root_period_ns);
-        var next: ?ProgressMillis = null;
+        var next = threshold;
 
         var batch = self.batches;
         while (batch) |current| : (batch = current.next) for (current.jobs) |*job| {
@@ -6227,7 +6228,7 @@ const DevProgressReporter = struct {
                 if (last == 0) break :blk 0;
                 break :blk msUntilElapsed(now, last, period);
             };
-            if (next == null or wait < next.?) next = wait;
+            next = @min(next, wait);
         };
 
         return next;
@@ -7435,13 +7436,12 @@ fn evalDevProgramRoots(
     const execution_started_ns = if (options.timing) |timing| timing.start() else 0;
     const progress = options.dev_progress orelse finalizationInvariant("compile-time evaluation ran roots outside a session's progress reporter");
     var batch: DevProgressReporter.Batch = .{ .jobs = jobs[0..jobs_len] };
-    const watched = try progress.beginBatch(&batch);
+    try progress.beginBatch(&batch);
     defer progress.endBatch(&batch);
     var run_context = DevRunContext{
         .program = native,
         .jobs = jobs[0..jobs_len],
         .std_io = options.std_io,
-        .progress_reporter = if (watched) progress else null,
     };
     const max_threads = if (options.max_threads == 0)
         0
@@ -7585,7 +7585,6 @@ fn devRootWorker(_: Allocator, context: *DevRunContext, item_id: usize) void {
     job.start_ms.store(if (context.std_io) |io| nowMs(io) else 0, .release);
     job.last_progress_ms.store(0, .release);
     job.progress.store(@backingInt(DevRootProgressState.running), .release);
-    if (context.progress_reporter) |progress| progress.rootStarted();
 
     var root_call: DevRootCall = .{ .host = &job.host, .executable = &context.program.executable, .entry_offset = job.entry_offset, .ret = job.ret_buf.ptr };
     var crash_boundary = job.host.enterCrashBoundary();
@@ -7636,7 +7635,7 @@ fn saturatingAddMs(a: ProgressMillis, b: ProgressMillis) ProgressMillis {
 }
 
 fn progressDurationMs(ns: u64) ProgressMillis {
-    const ms = ns / std.time.ns_per_ms;
+    const ms = std.math.divCeil(u64, ns, std.time.ns_per_ms) catch unreachable;
     return @intCast(@min(ms, std.math.maxInt(ProgressMillis)));
 }
 
@@ -8908,6 +8907,98 @@ test "module evaluations examine each root a constant number of times" {
     try std.testing.expectEqual(4 * small, try evaluationRootVisits(64));
 }
 
+test "producers group by what they read through shared rows, whichever roots are pending" {
+    const allocator = std.testing.allocator;
+    const Read = checked_root_graph.Read;
+    var random = std.Random.DefaultPrng.init(15089);
+    const rng = random.random();
+    for (0..400) |_| {
+        // A random graph: the roots' rows, then the shared rows.
+        const root_count = rng.intRangeAtMost(u32, 1, 7);
+        const node_count = root_count + rng.uintAtMost(u32, 6);
+        var starts = std.ArrayList(u32).empty;
+        defer starts.deinit(allocator);
+        var reads = std.ArrayList(Read).empty;
+        defer reads.deinit(allocator);
+        const density = rng.intRangeAtMost(u32, 5, 30);
+        for (0..node_count) |_| {
+            try starts.append(allocator, @intCast(reads.items.len));
+            for (0..node_count) |node| {
+                if (rng.uintLessThan(u32, 100) >= density) continue;
+                try reads.append(allocator, .{ .node = @intCast(node), .through_wrapper = node < root_count and rng.boolean() });
+            }
+        }
+        try starts.append(allocator, @intCast(reads.items.len));
+        const graph: checked_root_graph.Graph = .{ .root_count = root_count, .starts = starts.items, .reads = reads.items };
+        var pending = std.ArrayList(u32).empty;
+        defer pending.deinit(allocator);
+        for (0..root_count) |root| if (rng.uintLessThan(u32, 4) != 0) try pending.append(allocator, @intCast(root));
+
+        // Which pending roots each pending root reads: those its row names,
+        // and those the shared rows and unlisted roots' rows it reaches name.
+        const count = pending.items.len;
+        const none = std.math.maxInt(usize);
+        var position_of: [16]usize = @splat(none);
+        for (pending.items, 0..) |root, position| position_of[root] = position;
+        var needs: [16][16]bool = @splat(@splat(false));
+        for (pending.items, 0..) |root, position| {
+            var reached: [16]bool = @splat(false);
+            var walk = std.ArrayList(u32).empty;
+            defer walk.deinit(allocator);
+            try walk.append(allocator, root);
+            while (walk.pop()) |node| for (graph.row(node)) |read| {
+                if (position_of[read.node] != none) {
+                    needs[position][position_of[read.node]] = true;
+                    continue;
+                }
+                if (read.node < root_count and !read.through_wrapper) continue;
+                if (reached[read.node]) continue;
+                reached[read.node] = true;
+                try walk.append(allocator, read.node);
+            };
+        }
+        for (0..count) |through| for (0..count) |from| for (0..count) |to| {
+            if (needs[from][through] and needs[through][to]) needs[from][to] = true;
+        };
+
+        var view = try PendingReads.init(allocator, &graph, pending.items);
+        defer view.deinit(allocator);
+        var groups = try ProducerGroups.build(allocator, &view);
+        defer groups.deinit(allocator);
+        var level_of: [16]usize = @splat(none);
+        for (0..groups.level_count) |level| {
+            var previous: ?usize = null;
+            for (groups.atLevel(level)) |group| {
+                try std.testing.expectEqual(level, group.level);
+                const members = groups.membersOf(group);
+                if (previous) |first| try std.testing.expect(first < members[0]);
+                previous = members[0];
+                try std.testing.expectEqual(needs[members[0]][members[0]], group.cyclic);
+                for (members) |member| {
+                    try std.testing.expectEqual(none, level_of[member]);
+                    level_of[member] = level;
+                }
+                // The group is every root its first member reads that reads
+                // it back.
+                for (0..count) |other| {
+                    const together = other == members[0] or (needs[members[0]][other] and needs[other][members[0]]);
+                    try std.testing.expectEqual(together, std.mem.findScalar(usize, members, other) != null);
+                }
+            }
+            try std.testing.expect(previous != null);
+        }
+        for (0..count) |position| {
+            // One level past the deepest root it reads outside its group.
+            var expected: usize = 0;
+            for (0..count) |other| {
+                if (!needs[position][other] or needs[other][position]) continue;
+                expected = @max(expected, level_of[other] + 1);
+            }
+            try std.testing.expectEqual(expected, level_of[position]);
+        }
+    }
+}
+
 test "compile-time progress elapsed rejects unset and future timestamps" {
     try std.testing.expectEqual(@as(?ProgressMillis, null), elapsedMs(10, 0));
     try std.testing.expectEqual(@as(?ProgressMillis, null), elapsedMs(10, 11));
@@ -8920,6 +9011,46 @@ test "compile-time progress wait avoids timestamp wraparound" {
     try std.testing.expectEqual(@as(ProgressMillis, 4), msUntilElapsed(16, 10, 10));
     try std.testing.expectEqual(@as(ProgressMillis, 0), msUntilElapsed(20, 10, 10));
     try std.testing.expectEqual(std.math.maxInt(ProgressMillis), msUntilElapsed(0, std.math.maxInt(ProgressMillis), 1));
+}
+
+test "the slow-root reporter looks again before any root can be due" {
+    const threshold = 3000;
+    const period = 1000;
+    var reporter = DevProgressReporter.init(.{
+        .strategy = .lss,
+        .slow_root_threshold_ns = threshold * std.time.ns_per_ms,
+        .slow_root_period_ns = period * std.time.ns_per_ms,
+    });
+    // With no batch, and with no root running, a root could start at once.
+    const now = 10_000;
+    try std.testing.expectEqual(threshold, reporter.nextWaitMs(now));
+    var jobs: [3]DevRootJob = undefined;
+    const progress = struct {
+        fn set(job: *DevRootJob, state: DevRootProgressState, started: ProgressMillis, reported: ProgressMillis) void {
+            job.progress = .init(@backingInt(state));
+            job.start_ms = .init(started);
+            job.last_progress_ms = .init(reported);
+        }
+    };
+    progress.set(&jobs[0], .done, 1, 0);
+    progress.set(&jobs[1], .pending, 0, 0);
+    progress.set(&jobs[2], .pending, 0, 0);
+    var batch: DevProgressReporter.Batch = .{ .jobs = &jobs };
+    reporter.batches = &batch;
+    try std.testing.expectEqual(threshold, reporter.nextWaitMs(now));
+    // The root that started first is due first.
+    progress.set(&jobs[1], .running, now - 100, 0);
+    progress.set(&jobs[2], .running, now - 700, 0);
+    try std.testing.expectEqual(threshold - 700, reporter.nextWaitMs(now));
+    // A reported root is due again a period after its last line.
+    progress.set(&jobs[2], .running, now - threshold - 400, now - 400);
+    try std.testing.expectEqual(period - 400, reporter.nextWaitMs(now));
+}
+
+test "a slow-root duration shorter than a millisecond is not zero" {
+    try std.testing.expectEqual(@as(ProgressMillis, 1), progressDurationMs(1));
+    try std.testing.expectEqual(@as(ProgressMillis, 1), progressDurationMs(std.time.ns_per_ms));
+    try std.testing.expectEqual(@as(ProgressMillis, 2), progressDurationMs(std.time.ns_per_ms + 1));
 }
 
 test "compile-time finalization declarations are referenced" {

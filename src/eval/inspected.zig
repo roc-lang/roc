@@ -652,6 +652,14 @@ pub const ComptimeProblemReporting = enum {
     report_comptime_problems,
 };
 
+/// How long a compile-time root runs before its first progress line and
+/// between later ones, and where the lines go.
+pub const SlowRootProgress = struct {
+    threshold_ns: u64,
+    period_ns: u64,
+    stderr: CompileTimeFinalization.Options.StderrWriter,
+};
+
 /// Options for `parseProgram`.
 pub const ParseOptions = struct {
     /// Waits on the published modules' key slots.
@@ -671,6 +679,8 @@ pub const ParseOptions = struct {
     strategy: base.SpecializationStrategy = .lss,
     /// Receives the compile-time events of the program's own roots.
     event_callback: ?CompileTimeFinalization.EventCallback = null,
+    /// Watches the program's own roots for ones that run long.
+    slow_root_progress: ?SlowRootProgress = null,
     /// Filesystem access for `import "path" as x : Str`/`: List(U8)`
     /// statements; the REPL passes its real `CoreCtx`.
     roc_ctx: ?CoreCtx = null,
@@ -1411,10 +1421,16 @@ pub fn parseProgram(
     // One strategy completes every module published here, so each module
     // holds the representation its readers' evaluator restores.
     const import_ctfe_options: CompileTimeFinalization.Options = .{ .strategy = options.strategy };
-    const ctfe_options: CompileTimeFinalization.Options = .{
+    var ctfe_options: CompileTimeFinalization.Options = .{
         .strategy = options.strategy,
         .event_callback = options.event_callback,
     };
+    if (options.slow_root_progress) |progress| {
+        ctfe_options.std_io = options.io;
+        ctfe_options.stderr = progress.stderr;
+        ctfe_options.slow_root_threshold_ns = progress.threshold_ns;
+        ctfe_options.slow_root_period_ns = progress.period_ns;
+    }
     const hoisted_roots: check.CheckedArtifact.HoistedRootSelection = switch (options.roots) {
         .eval, .inspected, .named_eval, .comptime_repl => .top_level,
         .published_only => .selected,
