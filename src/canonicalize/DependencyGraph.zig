@@ -547,6 +547,11 @@ const DemandAnalyzer = struct {
     summary_defs: []const CIR.Def.Idx,
     graph_def_set: collections.DenseMap(CIR.Def.Idx, void),
     pattern_to_def: collections.DenseMap(CIR.Pattern.Idx, CIR.Def.Idx),
+    /// The lambda each definition asked about evaluates to
+    /// (`lambdaFromDef`).
+    def_lambdas: collections.DenseMap(CIR.Def.Idx, ?CIR.Expr.Idx),
+    /// The definitions `lambdaFromDef` is following.
+    alias_chain: std.ArrayListUnmanaged(CIR.Def.Idx) = .empty,
     resolved_dispatch: std.AutoHashMapUnmanaged(Var, DispatchResolution) = .{},
     /// Dispatch roots by the expression that introduced them, for the derived
     /// comparisons and hashes.
@@ -612,6 +617,7 @@ const DemandAnalyzer = struct {
             .summary_defs = summary_defs,
             .graph_def_set = .init(allocator),
             .pattern_to_def = .init(allocator),
+            .def_lambdas = .init(allocator),
             .foreign = foreign,
             .derived_comparisons = .init(allocator),
             .scheme_use_by_node = .init(allocator),
@@ -702,6 +708,8 @@ const DemandAnalyzer = struct {
         }
         self.summaries.deinit();
         self.pattern_to_def.deinit();
+        self.def_lambdas.deinit();
+        self.alias_chain.deinit(self.allocator);
         self.graph_def_set.deinit();
         var resolved_iter = self.resolved_dispatch.valueIterator();
         while (resolved_iter.next()) |resolution| resolution.deinit(self.allocator);
@@ -773,7 +781,7 @@ const DemandAnalyzer = struct {
     /// walk read has grown since, which only recursion can cause.
     fn computeSummaries(self: *DemandAnalyzer) std.mem.Allocator.Error!void {
         for (self.summary_defs) |def_idx| {
-            const lambda_idx = self.lambdaFromDef(def_idx) orelse continue;
+            const lambda_idx = try self.lambdaFromDef(def_idx) orelse continue;
             if (self.cir.store.exprKind(lambda_idx) == .e_lambda) try self.summary_lambdas.put(lambda_idx, {});
         }
         defer self.summary_lambdas.clearRetainingCapacity();
@@ -785,7 +793,7 @@ const DemandAnalyzer = struct {
         var queue = std.ArrayList(CIR.Expr.Idx).empty;
         defer queue.deinit(self.allocator);
         for (self.summary_defs) |def_idx| {
-            const lambda_idx = self.lambdaFromDef(def_idx) orelse continue;
+            const lambda_idx = try self.lambdaFromDef(def_idx) orelse continue;
             if ((try stale.getOrPut(self.allocator, lambda_idx)).found_existing) continue;
             try queue.append(self.allocator, lambda_idx);
         }
@@ -911,38 +919,62 @@ const DemandAnalyzer = struct {
         }
     }
 
-    /// Resolve the lambda a def or expression evaluates to, following local
-    /// callable bindings and def-to-def alias chains (`f = g`) iteratively.
-    /// A cyclic alias chain (`a = b` / `b = a`) terminates as "no lambda".
-    fn lambdaFromDef(self: *const DemandAnalyzer, def_idx: CIR.Def.Idx) ?CIR.Expr.Idx {
-        const def = self.cir.store.getDef(def_idx);
-        return self.lambdaFromExprWithLocals(def.expr, null);
+    /// What an expression is as a function: a lambda, another name for a
+    /// definition, or a value computed some other way.
+    const NamedFn = union(enum) { lambda: CIR.Expr.Idx, def: CIR.Def.Idx, computed };
+
+    fn namedFn(self: *const DemandAnalyzer, expr_idx: CIR.Expr.Idx, local_callables: ?*const LocalCallables) NamedFn {
+        switch (self.cir.store.exprKind(expr_idx)) {
+            .e_lambda => return .{ .lambda = expr_idx },
+            .e_closure => return .{ .lambda = self.cir.store.exprView(expr_idx).e_closure.decode().lambda_idx },
+            .e_lookup_local => {
+                const pattern = self.cir.store.exprView(expr_idx).e_lookup_local.decode().pattern_idx;
+                if (local_callables) |locals| {
+                    if (locals.get(pattern)) |lambda| return .{ .lambda = lambda };
+                }
+                return if (self.pattern_to_def.get(pattern)) |def| .{ .def = def } else .computed;
+            },
+            else => return .computed,
+        }
     }
 
-    fn lambdaFromExprWithLocals(
-        self: *const DemandAnalyzer,
-        expr_idx: CIR.Expr.Idx,
-        local_callables: ?*const LocalCallables,
-    ) ?CIR.Expr.Idx {
-        var current = expr_idx;
-        // A def-alias chain is at most one hop per distinct def; anything
-        // longer than the number of defs is a cycle.
-        var hops_remaining: usize = self.summary_defs.len + 1;
-        while (hops_remaining > 0) : (hops_remaining -= 1) {
-            const expr = self.cir.store.getExpr(current);
-            const tag = std.meta.activeTag(expr);
-            if (tag == .e_lambda) return current;
-            if (tag == .e_closure) return expr.e_closure.lambda_idx;
-            if (tag != .e_lookup_local) return null;
-
-            const lookup = expr.e_lookup_local;
-            if (local_callables) |locals| {
-                if (locals.get(lookup.pattern_idx)) |lambda_idx| return lambda_idx;
+    /// The lambda a definition evaluates to, following definitions that only
+    /// name another (`f = g`). Definitions that name each other in a cycle
+    /// reach none. Every definition a chain passes is answered with it, so
+    /// each name in a chain is followed once.
+    fn lambdaFromDef(self: *DemandAnalyzer, def_idx: CIR.Def.Idx) std.mem.Allocator.Error!?CIR.Expr.Idx {
+        if (self.def_lambdas.get(def_idx)) |known| return known;
+        self.alias_chain.clearRetainingCapacity();
+        var current = def_idx;
+        const lambda: ?CIR.Expr.Idx = while (true) {
+            const known = try self.def_lambdas.getOrPut(current);
+            if (known.found_existing) break known.value_ptr.*;
+            // Reads as no lambda while its own chain is followed, so a cycle
+            // ends where it closes.
+            known.value_ptr.* = null;
+            try self.alias_chain.append(self.allocator, current);
+            switch (self.namedFn(self.cir.store.getDef(current).expr, null)) {
+                .lambda => |lambda| break lambda,
+                .def => |def| current = def,
+                .computed => break null,
             }
-            const def_idx = self.pattern_to_def.get(lookup.pattern_idx) orelse return null;
-            current = self.cir.store.getDef(def_idx).expr;
-        }
-        return null;
+        };
+        for (self.alias_chain.items) |def| self.def_lambdas.getPtr(def).?.* = lambda;
+        return lambda;
+    }
+
+    /// The lambda an expression evaluates to, following the local callable
+    /// bindings in scope and the definitions it names.
+    fn lambdaFromExpr(
+        self: *DemandAnalyzer,
+        expr_idx: CIR.Expr.Idx,
+        local_callables: *const LocalCallables,
+    ) std.mem.Allocator.Error!?CIR.Expr.Idx {
+        return switch (self.namedFn(expr_idx, local_callables)) {
+            .lambda => |lambda| lambda,
+            .def => |def| try self.lambdaFromDef(def),
+            .computed => null,
+        };
     }
 
     /// Record a lambda used as a value. Once checking has run, its body's
@@ -987,7 +1019,7 @@ const DemandAnalyzer = struct {
         current: *DemandSummary,
         def_idx: CIR.Def.Idx,
     ) std.mem.Allocator.Error!void {
-        const lambda_idx = self.lambdaFromDef(def_idx) orelse return;
+        const lambda_idx = try self.lambdaFromDef(def_idx) orelse return;
         const no_source_args = CIR.Expr.Span{ .span = base.DataSpan.empty() };
         try self.beginApplyLambdaSummary(walk, current, lambda_idx, no_source_args, null, null);
     }
@@ -1061,8 +1093,8 @@ const DemandAnalyzer = struct {
     /// name: a definition holding a value invokes whatever it holds, and a
     /// function does when its body calls a parameter or its summarized calls
     /// reach an invoking summary (`invoking`, from `invokingLambdas`).
-    fn defInvokes(self: *const DemandAnalyzer, def_idx: CIR.Def.Idx, invoking: *const std.AutoHashMapUnmanaged(CIR.Expr.Idx, void)) bool {
-        const lambda_idx = self.lambdaFromDef(def_idx) orelse return true;
+    fn defInvokes(self: *DemandAnalyzer, def_idx: CIR.Def.Idx, invoking: *const std.AutoHashMapUnmanaged(CIR.Expr.Idx, void)) std.mem.Allocator.Error!bool {
+        const lambda_idx = try self.lambdaFromDef(def_idx) orelse return true;
         const summary = self.summaries.getPtrConst(lambda_idx) orelse return false;
         // A called parameter invokes whatever the caller passes.
         if (summary.called_patterns.count() != 0) return true;
@@ -1075,7 +1107,7 @@ const DemandAnalyzer = struct {
         expr_idx: CIR.Expr.Idx,
         local_callables: *LocalCallables,
     ) std.mem.Allocator.Error!void {
-        if (self.lambdaFromExprWithLocals(expr_idx, local_callables)) |lambda_idx| {
+        if (try self.lambdaFromExpr(expr_idx, local_callables)) |lambda_idx| {
             try local_callables.put(pattern_idx, lambda_idx);
         }
     }
@@ -1348,7 +1380,7 @@ const DemandAnalyzer = struct {
                 return;
             }
             if (self.pattern_to_def.get(lookup.pattern_idx)) |def_idx| {
-                if (self.lambdaFromDef(def_idx)) |lambda_idx| {
+                if (try self.lambdaFromDef(def_idx)) |lambda_idx| {
                     try self.beginApplyLambdaSummary(walk, current, lambda_idx, call_args, ModuleEnv.nodeIdxFrom(call_func), .{ .apply_call_target = .{ .func = call_func, .args = call_args } });
                 } else {
                     // A definition holding a function value computed some
@@ -1360,7 +1392,7 @@ const DemandAnalyzer = struct {
             _ = try current.addCalledPattern(self.allocator, lookup.pattern_idx);
         } else if (tag == .e_lookup_associated_resolved) {
             if (self.associatedLocalDef(expr.e_lookup_associated_resolved)) |def_idx| {
-                if (self.lambdaFromDef(def_idx)) |lambda_idx| {
+                if (try self.lambdaFromDef(def_idx)) |lambda_idx| {
                     try self.beginApplyLambdaSummary(walk, current, lambda_idx, call_args, ModuleEnv.nodeIdxFrom(call_func), .{ .apply_call_target = .{ .func = call_func, .args = call_args } });
                 } else {
                     self.noteInvocation(current);
@@ -1399,7 +1431,7 @@ const DemandAnalyzer = struct {
                 return;
             }
             if (self.pattern_to_def.get(lookup.pattern_idx)) |def_idx| {
-                if (self.lambdaFromDef(def_idx)) |lambda_idx| {
+                if (try self.lambdaFromDef(def_idx)) |lambda_idx| {
                     try self.beginApplyLambdaSummary(walk, current, lambda_idx, empty_args, ModuleEnv.nodeIdxFrom(expr_idx), .{ .apply_called_value = expr_idx });
                 } else {
                     self.noteInvocation(current);
@@ -1409,7 +1441,7 @@ const DemandAnalyzer = struct {
             _ = try current.addCalledPattern(self.allocator, lookup.pattern_idx);
         } else if (tag == .e_lookup_associated_resolved) {
             if (self.associatedLocalDef(expr.e_lookup_associated_resolved)) |def_idx| {
-                if (self.lambdaFromDef(def_idx)) |lambda_idx| {
+                if (try self.lambdaFromDef(def_idx)) |lambda_idx| {
                     try self.beginApplyLambdaSummary(walk, current, lambda_idx, empty_args, ModuleEnv.nodeIdxFrom(expr_idx), .{ .apply_called_value = expr_idx });
                 } else {
                     self.noteInvocation(current);
@@ -1491,14 +1523,14 @@ const DemandAnalyzer = struct {
                     try self.noteFnValue(walk, current, lambda_idx);
                 } else if (self.pattern_to_def.get(lookup.pattern_idx)) |def_idx| {
                     try self.addGraphDep(current, def_idx);
-                    if (self.lambdaFromDef(def_idx)) |lambda_idx| try self.noteFnValue(walk, current, lambda_idx);
+                    if (try self.lambdaFromDef(def_idx)) |lambda_idx| try self.noteFnValue(walk, current, lambda_idx);
                 }
             },
             .e_lookup_associated_resolved => {
                 const resolved = self.cir.store.exprView(expr_idx).e_lookup_associated_resolved.decode();
                 if (self.associatedLocalDef(resolved)) |def_idx| {
                     try self.addGraphDep(current, def_idx);
-                    if (self.lambdaFromDef(def_idx)) |lambda_idx| try self.noteFnValue(walk, current, lambda_idx);
+                    if (try self.lambdaFromDef(def_idx)) |lambda_idx| try self.noteFnValue(walk, current, lambda_idx);
                 }
             },
             .e_call => {
@@ -1798,7 +1830,7 @@ const DemandAnalyzer = struct {
             .targets => |closure| {
                 if (closure.foreign_invokes) current.invokes = true;
                 for (closure.locals) |target_def| {
-                    const lambda_idx = self.lambdaFromDef(target_def) orelse continue;
+                    const lambda_idx = try self.lambdaFromDef(target_def) orelse continue;
                     try walk.push(self.allocator, .{ .apply_dispatch_target = lambda_idx });
                 }
             },
@@ -2199,8 +2231,8 @@ const DemandLinker = struct {
                     if (demand.invokes) break;
                     demand.invokes = invoking.contains(callee.*);
                 }
-                hands_over.* = !demand.invokes and analyzer.lambdaFromDef(def_idx) == null;
-                if (analyzer.defInvokes(def_idx, &invoking)) try defs.append(analyzer.allocator, def_idx);
+                hands_over.* = !demand.invokes and (try analyzer.lambdaFromDef(def_idx)) == null;
+                if (try analyzer.defInvokes(def_idx, &invoking)) try defs.append(analyzer.allocator, def_idx);
             }
         }
 
@@ -2987,3 +3019,53 @@ const TarjanState = struct {
         }
     }
 };
+
+test "following one name of a chain answers every name on it, and a cycle of names reaches no lambda" {
+    const parse = @import("parse");
+    const CoreCtx = @import("ctx").CoreCtx;
+    const Can = @import("Can.zig");
+    const BuiltinTestContext = @import("test/BuiltinTestContext.zig").BuiltinTestContext;
+    const allocator = std.testing.allocator;
+    const chain_len = 40;
+
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(allocator);
+    for (0..chain_len) |link| try source.print(allocator, "f{d} = f{d}\n", .{ link, link + 1 });
+    try source.print(allocator, "f{d} = |x| x\n", .{chain_len});
+    try source.appendSlice(allocator, "a = b\nb = c\nc = a\ninto_cycle = b\nvalue = 1\n");
+
+    var builtin_ctx = try BuiltinTestContext.init(allocator);
+    defer builtin_ctx.deinit();
+    var env = try ModuleEnv.init(allocator, source.items);
+    defer env.deinit();
+    try env.initCIRFields("Test");
+    const ast = try parse.file(allocator, &env.common);
+    defer ast.deinit();
+    var can = try Can.initModule(CoreCtx.testing(allocator, allocator), &env, ast, builtin_ctx.canInitContext());
+    defer can.deinit();
+    try can.canonicalizeFile();
+
+    const defs = env.store.sliceDefs(env.all_defs);
+    const Named = struct {
+        fn def(module: *const ModuleEnv, name: []const u8) error{TestExpectedDefNotFound}!CIR.Def.Idx {
+            for (module.store.sliceDefs(module.all_defs)) |def_idx| {
+                const pattern = module.store.getPattern(module.store.getDef(def_idx).pattern);
+                if (pattern == .assign and std.mem.eql(u8, module.getIdentText(pattern.assign.ident), name)) return def_idx;
+            }
+            return error.TestExpectedDefNotFound;
+        }
+    };
+
+    var analyzer = try DemandAnalyzer.init(&env, defs, defs, &.{}, null, allocator);
+    defer analyzer.deinit();
+    const lambda = (try analyzer.lambdaFromDef(try Named.def(&env, "f0"))) orelse return error.TestExpectedLambda;
+    try std.testing.expectEqual(env.store.getDef(try Named.def(&env, std.fmt.comptimePrint("f{d}", .{chain_len}))).expr, lambda);
+    try std.testing.expectEqual(@as(usize, chain_len + 1), analyzer.def_lambdas.count());
+    var answers = analyzer.def_lambdas.valueIterator();
+    while (answers.next()) |answer| try std.testing.expectEqual(@as(?CIR.Expr.Idx, lambda), answer.*);
+
+    for ([_][]const u8{ "into_cycle", "a", "b", "c", "value" }) |name| {
+        try std.testing.expectEqual(@as(?CIR.Expr.Idx, null), try analyzer.lambdaFromDef(try Named.def(&env, name)));
+    }
+    try std.testing.expectEqual(@as(usize, chain_len + 6), analyzer.def_lambdas.count());
+}

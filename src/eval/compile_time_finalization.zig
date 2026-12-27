@@ -6274,7 +6274,7 @@ fn resolveInterpreterCallable(data_ptr: [*]u8) NativeRootExport.CallableResoluti
 
 /// What a function value of the `.boxy` program `lowered`, of `code` with its
 /// capture record at `capture_ptr`, holds.
-fn heldByFunction(allocator: Allocator, lowered: *lir.CheckedPipeline.LoweredProgram, code: lir.CheckedPipeline.BoxyStoredFunctions.Code, capture_ptr: [*]u8) Allocator.Error!lir.CheckedPipeline.BoxyStoredFunctions.Held {
+fn heldByFunction(allocator: Allocator, lowered: *lir.CheckedPipeline.LoweredProgram, code: lir.CheckedPipeline.BoxyStoredFunctions.Code, capture_ptr: [*]u8) Allocator.Error!lir.CheckedPipeline.BoxyHeldValues {
     const retained = lowered.boxy_functions orelse finalizationInvariant("a function value reached a program that stores none");
     return retained.holds(allocator, &lowered.lir_result, code, capture_ptr);
 }

@@ -41,7 +41,7 @@ pub const BoxyCallable = struct {
     capture_ptr: [*]u8,
     /// Bytes the program reserves before the capture record.
     capture_prefix: u32,
-    held: lir.CheckedPipeline.BoxyStoredFunctions.Held,
+    held: lir.CheckedPipeline.BoxyHeldValues,
 };
 
 /// Evaluator callbacks supplying exact callable procedure and capture identities.
