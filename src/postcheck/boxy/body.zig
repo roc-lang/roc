@@ -724,6 +724,21 @@ const ReadingScope = struct {
     }
 };
 
+/// The dictionaries built for evidence nodes read in `scope`, while the
+/// evidence of one use that reaches them all is (`Builder.directDictionary`).
+const DirectDictionaries = struct {
+    scope: ReadingScope,
+    words: std.AutoHashMapUnmanaged(Key, Word) = .empty,
+
+    const Key = struct { node: static_dispatch.EvidenceNodeId, interface: ?TypeId };
+
+    /// `enclosing` where it is read in `own`'s scope, and otherwise `own`.
+    fn of(enclosing: ?*DirectDictionaries, own: *DirectDictionaries) *DirectDictionaries {
+        const outer = enclosing orelse return own;
+        return if (std.meta.eql(outer.scope, own.scope)) outer else own;
+    }
+};
+
 /// A scope a local procedure is declared in: that of a worker of this
 /// worker's chain, whose words this body received, or a declaration context,
 /// whose words it composes.
@@ -901,6 +916,11 @@ pub const Builder = struct {
     /// The innermost declaration context of the call instances whose
     /// dictionaries are being built (`Declaration`).
     declaration: ?*Declaration = null,
+    /// Whether the dictionary being built looked for a scope among the
+    /// declaration contexts around it.
+    read_declaration: bool = false,
+    /// The dictionaries of evidence nodes the one being built can reuse.
+    direct_dictionaries: ?*DirectDictionaries = null,
     /// The contexts of generalized locals this body is not nested in that
     /// nothing it builds instantiates, by scope, for those a worker of this
     /// worker's chain encloses (`unenteredScope`).
@@ -6951,6 +6971,7 @@ pub const Builder = struct {
     /// in this body is then this body's own, even while it builds the
     /// dictionaries of a call of its own procedure.
     fn localProcDeclaration(self: *Builder, lambda_expr: ExprId) Allocator.Error!?*Declaration {
+        self.read_declaration = true;
         const enclosing = try self.enclosingLocal(lambda_expr);
         if (enclosing == .none and self.declaration == null) return null;
         const owner = (try self.localProcOwnerTemplate(lambda_expr)) orelse return null;
@@ -7031,6 +7052,7 @@ pub const Builder = struct {
                 .template, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => break,
             }
         }
+        self.read_declaration = true;
         const innermost = self.declaration orelse return null;
         var next: ?*Declaration = innermost;
         while (next) |declaration| : (next = declaration.outer) {
@@ -9045,6 +9067,12 @@ pub const Builder = struct {
                 .source = .{ .call = .{ .evidence = evidence, .context = self.templateParamContext(callee, bound), .owner = evidence_owner, .site = self.readingScope() } },
                 .outer = self.declaration,
             };
+            // The slots' evidence shares its nodes.
+            const enclosing = self.direct_dictionaries;
+            defer self.direct_dictionaries = enclosing;
+            var own: DirectDictionaries = .{ .scope = self.readingScope() };
+            defer own.words.deinit(self.allocator);
+            self.direct_dictionaries = DirectDictionaries.of(enclosing, &own);
             for (hidden[bound.len..][0..count], 0..) |*dict, slot| {
                 dict.* = try self.declarationDictionary(&declaration, slot);
             }
@@ -9136,7 +9164,8 @@ pub const Builder = struct {
 
     /// The declaration context of the literal chain frame whose
     /// dictionaries are `composed`, when one is being built.
-    fn frameDeclaration(self: *const Builder, composed: []?Word) ?*Declaration {
+    fn frameDeclaration(self: *Builder, composed: []?Word) ?*Declaration {
+        self.read_declaration = true;
         var next = self.declaration;
         while (next) |declaration| : (next = declaration.outer) {
             switch (declaration.source) {
@@ -9328,7 +9357,6 @@ pub const Builder = struct {
     /// Resolve `evidence` (with optional `ref_index` in the current view's
     /// evidence table) to a dictionary word adapted to `interface`.
     pub fn dictionaryOfRef(self: *Builder, ref_index: ?u32, evidence: static_dispatch.CheckedEvidence, interface: ?TypeId) Allocator.Error!Word {
-        const table = self.view.view.static_dispatch_plans;
         switch (evidence.resolution) {
             // A dictionary of a scope in reach, the worker's own or one it
             // entered, has the storage of the interface that scope's
@@ -9360,76 +9388,7 @@ pub const Builder = struct {
                 const own = try self.program.dictionaryTypeAtEdge(self.allocator, declared, expected);
                 return try self.adaptDictionary(dictionary, own, expected);
             },
-            .direct => |node_id| {
-                const node = table.evidenceNode(node_id);
-                if (node.target.kind == .local_proc) {
-                    const fn_ty = (try self.instantiationCallable(node.instantiation)) orelse try self.convert(node.target.callable_ty);
-                    return try self.localMethodWord(node_id, fn_ty);
-                }
-                if (node.target.kind == .callable_binding) {
-                    // The entry restores the value when called, so the
-                    // dictionary holds the entry at the instance of the
-                    // binding's entry wrapper this edge names, adapted to
-                    // the callable type it is called at.
-                    const binding = self.program.callableEvalBinding(node.target.kind.callable_binding);
-                    const entry = try self.program.callableEvalEntryWorker(self.module, binding);
-                    const wrapper = self.program.callableEvalWrapperId(binding);
-                    const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
-                    const callable = try self.instantiationCallable(node.instantiation);
-                    // The wrapper takes no arguments and returns the method.
-                    const wrapper_fn: ?TypeId = if (callable) |method| try self.program.store.intern(.{ .function = .{ .args = &.{}, .ret = method, .effectful = false } }) else null;
-                    const hidden = switch (node.nested) {
-                        .resolved => try self.hiddenArgsAt(wrapper, subst, table.nestedEvidence(node), wrapper_fn, .{ .node = node_id }),
-                        .from_callable => try self.callableDerivedHidden(wrapper, subst, wrapper_fn),
-                        .through_alias => invariant("alias-scope evidence accompanies only an alias instantiation"),
-                    };
-                    defer self.allocator.free(hidden);
-                    const dictionary = try self.composeDictionary(entry, hidden);
-                    const expected = interface orelse callable orelse return dictionary;
-                    const bound = try self.boundTypesAt(wrapper, subst, wrapper_fn);
-                    defer self.allocator.free(bound);
-                    return try self.adaptDictionary(dictionary, try self.program.signatureAt(wrapper, try self.program.entryFormal(entry), bound), expected);
-                }
-                const target = try self.methodTargetWorker(node.target);
-                const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
-                switch (node.instantiation) {
-                    // The target takes the instantiation its callable or its
-                    // alias chain gives it, and its dictionary is adapted
-                    // from the target's own type there to the type its
-                    // consumer calls it at, as any other target's is.
-                    .derived_from_callable, .alias => |callable| {
-                        const instance = if (node.instantiation == .alias)
-                            try self.aliasTargetInstance(node, target, .{ .node = node_id })
-                        else
-                            try self.callableDerivedInstance(target, &.{}, try self.convert(callable));
-                        defer self.allocator.free(instance.hidden);
-                        const dictionary = try self.composeDictionary(try self.program.methodEntryWorker(target), instance.hidden);
-                        const target_worker = self.program.worker(target).*;
-                        const own_fn = try self.program.store.intern(.{ .function = .{ .args = target_worker.params, .ret = target_worker.ret, .effectful = false } });
-                        return try self.adaptDictionary(dictionary, try self.program.substitute(self.allocator, own_fn, instance.bound), interface orelse try self.convert(callable));
-                    },
-                    .monomorphic, .callable => {},
-                }
-                const callable = try self.instantiationCallable(node.instantiation);
-                const hidden = switch (node.nested) {
-                    .resolved => try self.hiddenArgsAt(target, subst, table.nestedEvidence(node), callable, .{ .node = node_id }),
-                    .from_callable => try self.callableDerivedHidden(target, subst, callable),
-                    .through_alias => invariant("alias-scope evidence accompanies only an alias instantiation"),
-                };
-                defer self.allocator.free(hidden);
-                const entry = try self.program.methodEntryWorker(target);
-                const dictionary = try self.composeDictionary(entry, hidden);
-                // A method whose signature stores record fields in presence
-                // slots, or holds rows its consumers' type widens, is adapted
-                // to the representation they call it with (design.md "Field
-                // Kinds", "Row Coercion Primitive").
-                const expected = interface orelse callable orelse return dictionary;
-                const target_worker = self.program.worker(target).*;
-                const bound = try self.boundTypesAt(target, subst, callable);
-                defer self.allocator.free(bound);
-                const own_fn = try self.program.store.intern(.{ .function = .{ .args = target_worker.params, .ret = target_worker.ret, .effectful = false } });
-                return try self.adaptDictionary(dictionary, try self.program.signatureAt(target, own_fn, bound), expected);
-            },
+            .direct => |node_id| return try self.directDictionary(node_id, interface),
             .structural => |structural| {
                 const method: lower.StructuralMethod = switch (structural.derivation) {
                     .equality => .is_eq,
@@ -9447,6 +9406,109 @@ pub const Builder = struct {
             .unreachable_value, .from_scheme => return try self.composeDictionary(try self.program.crashDictionaryWorker(self.module, .unreachable_value), &.{}),
             .from_callable => invariant("callable-derived evidence is resolved with the parameter it stands for (`paramDictionary`)"),
         }
+    }
+
+    /// The dictionary of evidence node `node_id`, adapted to `interface`.
+    /// Nodes share their nested nodes, so a use whose evidence reaches one
+    /// node along several paths builds its dictionary once: it depends on the
+    /// scope its evidence is read in, and otherwise only where it reaches a
+    /// local procedure, on the declaration contexts around it.
+    fn directDictionary(self: *Builder, node_id: static_dispatch.EvidenceNodeId, interface: ?TypeId) Allocator.Error!Word {
+        const table = self.view.view.static_dispatch_plans;
+        const has_nested = switch (table.evidenceNode(node_id).nested) {
+            .resolved => |nested| nested.len != 0,
+            .from_callable, .through_alias => false,
+        };
+        if (!has_nested) return try self.buildDirectDictionary(node_id, interface);
+
+        const enclosing = self.direct_dictionaries;
+        defer self.direct_dictionaries = enclosing;
+        var own: DirectDictionaries = .{ .scope = self.readingScope() };
+        defer own.words.deinit(self.allocator);
+        const built = DirectDictionaries.of(enclosing, &own);
+        self.direct_dictionaries = built;
+
+        const key: DirectDictionaries.Key = .{ .node = node_id, .interface = interface };
+        if (built.words.get(key)) |dictionary| return dictionary;
+        const enclosing_read = self.read_declaration;
+        self.read_declaration = false;
+        defer self.read_declaration = self.read_declaration or enclosing_read;
+        const dictionary = try self.buildDirectDictionary(node_id, interface);
+        // Nothing else reads the ones this node started.
+        if (!self.read_declaration and built != &own) try built.words.put(self.allocator, key, dictionary);
+        return dictionary;
+    }
+
+    fn buildDirectDictionary(self: *Builder, node_id: static_dispatch.EvidenceNodeId, interface: ?TypeId) Allocator.Error!Word {
+        const table = self.view.view.static_dispatch_plans;
+        const node = table.evidenceNode(node_id);
+        if (node.target.kind == .local_proc) {
+            const fn_ty = (try self.instantiationCallable(node.instantiation)) orelse try self.convert(node.target.callable_ty);
+            return try self.localMethodWord(node_id, fn_ty);
+        }
+        if (node.target.kind == .callable_binding) {
+            // The entry restores the value when called, so the
+            // dictionary holds the entry at the instance of the
+            // binding's entry wrapper this edge names, adapted to
+            // the callable type it is called at.
+            const binding = self.program.callableEvalBinding(node.target.kind.callable_binding);
+            const entry = try self.program.callableEvalEntryWorker(self.module, binding);
+            const wrapper = self.program.callableEvalWrapperId(binding);
+            const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
+            const callable = try self.instantiationCallable(node.instantiation);
+            // The wrapper takes no arguments and returns the method.
+            const wrapper_fn: ?TypeId = if (callable) |method| try self.program.store.intern(.{ .function = .{ .args = &.{}, .ret = method, .effectful = false } }) else null;
+            const hidden = switch (node.nested) {
+                .resolved => try self.hiddenArgsAt(wrapper, subst, table.nestedEvidence(node), wrapper_fn, .{ .node = node_id }),
+                .from_callable => try self.callableDerivedHidden(wrapper, subst, wrapper_fn),
+                .through_alias => invariant("alias-scope evidence accompanies only an alias instantiation"),
+            };
+            defer self.allocator.free(hidden);
+            const dictionary = try self.composeDictionary(entry, hidden);
+            const expected = interface orelse callable orelse return dictionary;
+            const bound = try self.boundTypesAt(wrapper, subst, wrapper_fn);
+            defer self.allocator.free(bound);
+            return try self.adaptDictionary(dictionary, try self.program.signatureAt(wrapper, try self.program.entryFormal(entry), bound), expected);
+        }
+        const target = try self.methodTargetWorker(node.target);
+        const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
+        switch (node.instantiation) {
+            // The target takes the instantiation its callable or its
+            // alias chain gives it, and its dictionary is adapted
+            // from the target's own type there to the type its
+            // consumer calls it at, as any other target's is.
+            .derived_from_callable, .alias => |callable| {
+                const instance = if (node.instantiation == .alias)
+                    try self.aliasTargetInstance(node, target, .{ .node = node_id })
+                else
+                    try self.callableDerivedInstance(target, &.{}, try self.convert(callable));
+                defer self.allocator.free(instance.hidden);
+                const dictionary = try self.composeDictionary(try self.program.methodEntryWorker(target), instance.hidden);
+                const target_worker = self.program.worker(target).*;
+                const own_fn = try self.program.store.intern(.{ .function = .{ .args = target_worker.params, .ret = target_worker.ret, .effectful = false } });
+                return try self.adaptDictionary(dictionary, try self.program.substitute(self.allocator, own_fn, instance.bound), interface orelse try self.convert(callable));
+            },
+            .monomorphic, .callable => {},
+        }
+        const callable = try self.instantiationCallable(node.instantiation);
+        const hidden = switch (node.nested) {
+            .resolved => try self.hiddenArgsAt(target, subst, table.nestedEvidence(node), callable, .{ .node = node_id }),
+            .from_callable => try self.callableDerivedHidden(target, subst, callable),
+            .through_alias => invariant("alias-scope evidence accompanies only an alias instantiation"),
+        };
+        defer self.allocator.free(hidden);
+        const entry = try self.program.methodEntryWorker(target);
+        const dictionary = try self.composeDictionary(entry, hidden);
+        // A method whose signature stores record fields in presence
+        // slots, or holds rows its consumers' type widens, is adapted
+        // to the representation they call it with (design.md "Field
+        // Kinds", "Row Coercion Primitive").
+        const expected = interface orelse callable orelse return dictionary;
+        const target_worker = self.program.worker(target).*;
+        const bound = try self.boundTypesAt(target, subst, callable);
+        defer self.allocator.free(bound);
+        const own_fn = try self.program.store.intern(.{ .function = .{ .args = target_worker.params, .ret = target_worker.ret, .effectful = false } });
+        return try self.adaptDictionary(dictionary, try self.program.signatureAt(target, own_fn, bound), expected);
     }
 
     /// The evidence parameters a dictionary vector stands for, and the types
@@ -10443,6 +10505,9 @@ pub const Builder = struct {
         const table = deferred.view.view.static_dispatch_plans;
         var pending = std.ArrayList(static_dispatch.CheckedEvidence).empty;
         defer pending.deinit(self.allocator);
+        // Evidence nodes share their nested nodes.
+        var visited: collections.DenseMapUnmanaged(static_dispatch.EvidenceNodeId, void) = .empty;
+        defer visited.deinit(self.allocator);
         try pending.append(self.allocator, deferred.evidence[param]);
         while (pending.pop()) |evidence| switch (evidence.resolution) {
             .constraint => |constraint| {
@@ -10453,6 +10518,7 @@ pub const Builder = struct {
                 if (below.composed[slot] == null) try demands.append(self.allocator, read);
             },
             .direct => |node_id| {
+                if ((try visited.getOrPut(self.allocator, node_id)).found_existing) continue;
                 const node = table.evidenceNode(node_id);
                 switch (node.target.kind) {
                     .procedure => {},

@@ -59649,12 +59649,20 @@ const BodyContext = struct {
     /// target nodes follow type nesting, so each is a frame of its own.
     const EvidenceTargetFrame = struct {
         node: static_dispatch.EvidenceNode,
-        retain_instantiation: bool,
+        key: MaterializedTarget,
         lookup: MethodLookup,
         target: *SpecEvidenceTarget,
         refs: []const static_dispatch.CheckedEvidence,
         params: []const static_dispatch.EvidenceParamRecord,
         nested: []SpecEvidence,
+    };
+
+    /// What decides the evidence of a target node wherever one checked
+    /// reference reaches it.
+    const MaterializedTarget = struct {
+        node: static_dispatch.EvidenceNodeId,
+        /// Whether the requirement the node satisfies relates its callable.
+        retains_instantiation: bool,
     };
 
     /// A vector of checked evidence references being materialized. Each
@@ -59702,6 +59710,10 @@ const BodyContext = struct {
         var frames = std.ArrayList(CheckedRefsFrame).empty;
         defer frames.deinit(self.allocator);
         try frames.append(self.allocator, root);
+        // Target nodes share their nested nodes, so each one with nested
+        // evidence materializes once and every path to it takes that target.
+        var materialized: std.AutoHashMapUnmanaged(MaterializedTarget, *const SpecEvidenceTarget) = .empty;
+        defer materialized.deinit(self.allocator);
         var delivered: ?SpecEvidence = null;
         while (true) {
             const frame = &frames.items[frames.items.len - 1];
@@ -59725,13 +59737,16 @@ const BodyContext = struct {
                 const ref = frame.refs[frame.next];
                 switch (ref.resolution) {
                     .direct => |node_id| {
-                        const target = try self.enterEvidenceTarget(
-                            site_view,
-                            site_view.static_dispatch_plans.evidenceNode(node_id),
-                            evidenceParamRequiresConstraintRelation(frame.param()),
-                            purpose,
-                        );
+                        const key: MaterializedTarget = .{
+                            .node = node_id,
+                            .retains_instantiation = evidenceParamRequiresConstraintRelation(frame.param()),
+                        };
                         frame.awaiting = .primary;
+                        if (materialized.get(key)) |target| {
+                            delivered = .{ .target = target };
+                            continue;
+                        }
+                        const target = try self.enterEvidenceTarget(site_view, key, purpose);
                         try frames.append(self.allocator, .{
                             .refs = target.refs,
                             .params = .{ .each = target.params },
@@ -59750,7 +59765,11 @@ const BodyContext = struct {
             const finished = frames.pop().?;
             delivered = switch (finished.owner) {
                 .root => return,
-                .target => |target| .{ .target = try self.finishEvidenceTarget(site_view, target, purpose) },
+                .target => |frame_target| blk: {
+                    const target = try self.finishEvidenceTarget(site_view, frame_target, purpose);
+                    if (frame_target.refs.len != 0) try materialized.put(self.allocator, frame_target.key, target);
+                    break :blk .{ .target = target };
+                },
                 .contracts => |primary| blk: {
                     const original = evidenceCallableContracts(primary);
                     var changed: ?[]SpecEvidence = if (original.len == finished.out.len) null else try arena.alloc(SpecEvidence, finished.out.len);
@@ -59801,10 +59820,10 @@ const BodyContext = struct {
     fn enterEvidenceTarget(
         self: *BodyContext,
         site_view: ModuleView,
-        node: static_dispatch.EvidenceNode,
-        retain_instantiation: bool,
+        key: MaterializedTarget,
         purpose: EvidenceMaterializationPurpose,
     ) Allocator.Error!EvidenceTargetFrame {
+        const node = site_view.static_dispatch_plans.evidenceNode(key.node);
         const base_lookup: MethodLookup = switch (node.target.kind) {
             .procedure => |procedure| .{
                 .view = self.builder.moduleForDigest(names.procTemplateModuleDigest(procedure.template)),
@@ -59827,7 +59846,7 @@ const BodyContext = struct {
         const target = try self.builder.evidence_arena.allocator().create(SpecEvidenceTarget);
         var frame: EvidenceTargetFrame = .{
             .node = node,
-            .retain_instantiation = retain_instantiation,
+            .key = key,
             .lookup = lookup,
             .target = target,
             .refs = &.{},
@@ -59875,7 +59894,7 @@ const BodyContext = struct {
         frame.target.* = .{
             .view = frame.lookup.view,
             .target = frame.node.target,
-            .instantiation = if (frame.retain_instantiation) switch (frame.node.instantiation) {
+            .instantiation = if (frame.key.retains_instantiation) switch (frame.node.instantiation) {
                 .monomorphic => null,
                 .callable, .alias, .derived_from_callable => |callable_ty| .{ .view = site_view, .callable_ty = callable_ty },
             } else null,

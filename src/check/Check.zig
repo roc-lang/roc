@@ -49712,7 +49712,8 @@ fn unifyIfRelates(self: *Self, site: SpeculationSite, a: Var, b: Var, env: *Env,
 ///
 /// Already-resolved and generalized (let-polymorphic) literals are skipped to
 /// preserve let-polymorphism; entries appended mid-finalize by instantiation
-/// are intentionally outside the snapshot.
+/// are intentionally outside the snapshot, except the ones beneath held
+/// relations, whose targets are selected only then.
 fn finalizeLiteralDefaults(self: *Self, env: *Env) std.mem.Allocator.Error!void {
     try self.runLiteralDefaultingRounds(env, .{ .finalize = .{
         .literal_count = self.open_literal_vars.items.len,
@@ -51781,7 +51782,8 @@ fn isNominalOverDistinctUnconstrainedVars(self: *Self, func: types_mod.Func) boo
 /// boundary. Both lengths are SNAPSHOTS taken before the first round: committing
 /// a default appends fresh vars (the default itself, method instantiations) to
 /// the same worklist / pool entry, and those must never be rescanned by a later
-/// round.
+/// round. Only where held relations select targets do the rounds take a longer
+/// prefix, whose new literals are the ones beneath those targets.
 const LiteralDefaultUniverse = union(enum) {
     /// `finalizeLiteralDefaults`: the first `literal_count` entries of the
     /// open-literal worklist; a candidate is still flex, not generalized
@@ -51851,6 +51853,8 @@ const LiteralDefaultUniverse = union(enum) {
 /// strict partial order over the gathered literals, and a finite strict
 /// partial order has a minimal element, which waits on nothing. A commit
 /// always resolves the var away from flex, so rounds <= snapshot length + 1.
+/// The snapshot grows only while relations are held, and each of those selects
+/// one target.
 /// The per-round cascade terminates by `checkStaticDispatchConstraints`' own
 /// consume-or-re-defer contract (see `anyDeferredDispatchReceiverResolved`)
 /// and its semantic dispatch-cycle detection.
@@ -51931,15 +51935,10 @@ fn runLiteralDefaultingRounds(self: *Self, env: *Env, universe: LiteralDefaultUn
         }
         if (self.literal_defaulting_open_roots.items.len == 0) {
             if (!try self.releaseHeldAfterDefaults(env)) return;
-            // The literals beneath the target it selected are among the
-            // universe's too.
-            candidates_len = switch (universe) {
-                .finalize => self.open_literal_vars.items.len,
-                .boundary => |boundary| env.var_pool.getVarsForRank(boundary.rank).len,
-                .unit => unreachable, // no round has this universe
-            };
+            candidates_len = self.literalCandidatesLen(env, universe);
             continue;
         }
+        const held_any = env.held_selections.items.len != 0;
         const round_records_start = self.default_decided_records.items.len;
         const has_receiver_copies = try self.indexPendingRequirementCopies();
         try self.commitGatheredLiterals(universe, has_receiver_copies, env);
@@ -51948,9 +51947,20 @@ fn runLiteralDefaultingRounds(self: *Self, env: *Env, universe: LiteralDefaultUn
         try self.quiesceConstraints(env, true);
         try self.checkInstantiatedStaticDispatchConstraints(env, true, .ordinary);
         try self.quiesceConstraints(env, true);
+        if (held_any) candidates_len = self.literalCandidatesLen(env, universe);
 
         try self.retractUndecidedDefaultRecords(round_records_start);
     }
+}
+
+/// How many candidates `universe` has once held relations may have selected
+/// targets: the literals beneath those targets are among its own.
+fn literalCandidatesLen(self: *Self, env: *Env, universe: LiteralDefaultUniverse) usize {
+    return switch (universe) {
+        .finalize => self.open_literal_vars.items.len,
+        .boundary => |boundary| env.var_pool.getVarsForRank(boundary.rank).len,
+        .unit => unreachable, // no round has this universe
+    };
 }
 
 /// Steps 1b to 3 of a defaulting round (`runLiteralDefaultingRounds`), over the

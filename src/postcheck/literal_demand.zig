@@ -271,11 +271,15 @@ pub const LiteralDemand = struct {
         var result: Flags = .{};
         var pending = std.ArrayList(static_dispatch.CheckedEvidence).empty;
         defer pending.deinit(allocator);
+        // Evidence nodes share their nested nodes.
+        var visited = collections.DenseMap(static_dispatch.EvidenceNodeId, void).init(allocator);
+        defer visited.deinit();
         try pending.appendSlice(allocator, evidence);
         while (pending.pop()) |entry| {
             try pending.appendSlice(allocator, plans.evidence_refs.items()[entry.callable_contracts.start..][0..entry.callable_contracts.len]);
             switch (entry.resolution) {
                 .direct => |node_id| {
+                    if ((try visited.getOrPut(node_id)).found_existing) continue;
                     const node = plans.evidenceNode(node_id);
                     switch (node.target.kind) {
                         .procedure => |procedure| result = result.merge(self.templateFlags(procedure.template)),
@@ -572,8 +576,12 @@ const Builder = struct {
     fn addEvidenceNode(self: *Builder, from: NodeId, plans: *const static_dispatch.StaticDispatchPlanTable, root: static_dispatch.EvidenceNodeId) Allocator.Error!void {
         var pending = std.ArrayList(static_dispatch.EvidenceNodeId).empty;
         defer pending.deinit(self.allocator);
+        // Evidence nodes share their nested nodes.
+        var visited = collections.DenseMap(static_dispatch.EvidenceNodeId, void).init(self.allocator);
+        defer visited.deinit();
         try pending.append(self.allocator, root);
         while (pending.pop()) |node_id| {
+            if ((try visited.getOrPut(node_id)).found_existing) continue;
             const node = plans.evidenceNode(node_id);
             switch (node.target.kind) {
                 .procedure => |procedure| try self.addEdge(from, try self.templateNode(procedure.template)),

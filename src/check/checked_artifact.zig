@@ -25497,6 +25497,11 @@ fn publishLiteralArgumentRoots(
         edge_template_pairs: std.AutoHashMapUnmanaged(struct { edge: u32, template: u32 }, void) = .empty,
         stack: std.ArrayListUnmanaged(static_dispatch.EvidenceNodeId) = .empty,
         visited_derivations: collections.DenseMapUnmanaged(static_dispatch.GeneratedCodecDerivationId, void) = .empty,
+        /// Each evidence node whose edges, with those of every node its
+        /// evidence reaches, are recorded for a template. Evidence nodes
+        /// share their nested nodes, so a walk that forgot them would take
+        /// every path through the evidence.
+        visited_nodes: std.AutoHashMapUnmanaged(struct { node: static_dispatch.EvidenceNodeId, template: ?u32 }, void) = .empty,
         /// The substitutions composed through alias chains, which the edges
         /// hold and the collection owns.
         composed_substs: std.ArrayListUnmanaged([]const CheckedTypeId) = .empty,
@@ -25530,8 +25535,10 @@ fn publishLiteralArgumentRoots(
         /// The dispatch edges of `node_id` and of every node its evidence
         /// reaches.
         fn nodes(self: *@This(), node_id: static_dispatch.EvidenceNodeId, scope: ?ScopeKey, owner_expr: CIR.Expr.Idx) Allocator.Error!void {
+            const template = if (scope) |key| key.template else null;
             try self.stack.append(self.allocator, node_id);
             while (self.stack.pop()) |id| {
+                if ((try self.visited_nodes.getOrPut(self.allocator, .{ .node = id, .template = template })).found_existing) continue;
                 const node = self.plans.evidenceNode(id);
                 switch (node.target.kind) {
                     .procedure => |procedure| if (node.instantiation == .alias) {
@@ -25953,6 +25960,7 @@ fn publishLiteralArgumentRoots(
     defer collector.edge_template_pairs.deinit(allocator);
     defer collector.stack.deinit(allocator);
     defer collector.visited_derivations.deinit(allocator);
+    defer collector.visited_nodes.deinit(allocator);
     defer {
         for (collector.composed_substs.items) |slice| allocator.free(slice);
         collector.composed_substs.deinit(allocator);
