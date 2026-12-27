@@ -15766,7 +15766,9 @@ delivering a result the annotation promised for every type for one type
 only, and is reported as the body not fitting the annotation. A rejection
 is reported at the body value and retires it, exactly as an immediate
 rejection does, after the relation is rolled back so the report shows the
-type the enclosing function determined. Only a relation to an ANNOTATED
+type the enclosing function determined. Several results can wait for one
+variable; once one of them rejects it, the others retire their values without
+another report. Only a relation to an ANNOTATED
 result waits (`Check.ResultTarget`); a relation that infers a result is
 what determines it, and relates the value's type as it stands. The body's
 coercion record names the annotated result itself as the wide type, since
@@ -15776,6 +15778,28 @@ cell (Closed Result Rows At Template Boundaries).
 `test/snapshots/deferred_result_relation.md` pins the accepted and rejected
 sides, and `test/cli/DestructuredStepWidenedMatch.roc` runs the widened
 calls inside the enclosing function on every backend.
+
+A `_` hole in the annotation declares nothing (Free Payload Variables Close
+Per Use), so there is no annotation there for the body to be verified
+against. Once the body is related to its annotation, and before the
+definition generalizes, a variable standing at a hole, or inside the type the
+body gave one, is related at once, as a relation that infers a result is
+(`Check.relateInferredResultPositions`): `one = "a"` with `item : {} -> _` and
+`item = |_| one` gives `item` the one type of `one`, and quantifying the hole
+instead would give each use a type nothing relates to `one`. The body can also
+give a hole the type of a position the annotation writes, as `T(p, p)` does at
+`[T(AB, _)]`; `p` then stands at the written position too, so it waits, and the
+hole is quantified with the declared type. That relation makes the two
+positions one class, so the written positions are recorded before the body is
+checked (`Check.collectDeclaredPositions`). A hole inside a
+position the annotation does write, as in `inner : {} -> Try(_, [Bad])` with
+`inner = |_| p`, is not known until `p` is: the position waits like any other,
+its declared rows are quantified, and the hole is held at the rank of `p`
+(`DeferredResultRelation.holes_rank`), so every use of `inner` shares it and
+the discharge relates it to `p` rather than to a fresh rigid. If a boundary
+finds that a scope further out owns `p`, it lowers the hole with it
+(`Check.holdResultHolesAtRank`). Accepted and rejected sides are pinned by
+the `issue 14088` tests in `type_checking_integration.zig`.
 
 A forwarder's argument and result rows can be one class. The copy separates
 only the result, so the argument row stays closed, and a call at a tag the
@@ -20143,6 +20167,12 @@ site to any family below must classify it here.
 
 Other solved-graph mutations:
 
+- `relateInferredResultPositions` and `holdResultHolesAtRank`—policy: Row
+  Subsumption, "Deferred result relations". A result relation waiting for an
+  enclosing scope whose position is a `_` hole, and no position the annotation
+  writes, is related at once, and a hole
+  inside a position that keeps waiting is pinned at the rank of the variable
+  the relation waits for (`pinReachableVarsAtRank`).
 - `keepRequirementVarsWeak`—policy: Polymorphic Constants. At a polymorphic
   constant's generalization boundary, every class at the boundary's rank that
   carries a requirement, with every class the requirement reaches, is pinned
@@ -38217,6 +38247,28 @@ exact stack range to report: a fault within `stack_overflow_proximity` of the
 stack pointer is reported as a stack overflow, and every other `SIGSEGV` is
 reported as a segmentation fault together with its fault address.
 
+The Linux runtime names the Roc functions on the stack when a program an
+optimizing build produced crashes. It walks the stack with the executable's
+unwind tables (`src/default_platform/stack_walk.zig`; see "Unwind Tables"),
+so it visits every frame, and no generated function keeps a frame pointer for
+its sake. A signal can stop a function anywhere, so that walk starts from all
+of the interrupted registers. A caller's frame is looked up by its call, the
+byte before the return address: a call that never returns can be its
+function's last instruction, and then the return address is in the next
+function.
+
+Which function a frame belongs to comes from a record the LLVM backend
+attaches to each function it compiles from a procedure
+(`src/default_platform/proc_record.zig`), with the procedure's name and
+location. LLVM writes the record together with the function's final code range,
+and drops it when it drops the function. A record therefore keeps no function
+alive and hides none from the inliner. A frame outside every recorded range
+is not a source function's and is not printed: builtins, reference-counting
+helpers, the runtime itself, and procedures the compiler made with neither a
+name nor a location in the source have no records. A procedure compiled to a body
+and an adapter that unpacks its arguments has a record for each, which say
+which they are, so the two frames of one call print once.
+
 The macOS runtime (`c_runtime.zig`) handles `SIGSEGV` and `SIGBUS`, the
 signal Darwin raises for a fault in the guard region below a stack, on an
 alternate signal stack. It classifies both with `classifyFault` from the
@@ -39477,7 +39529,9 @@ handling, which walks frame pointers (see "Compile-Time Constants").
 
 The native objects Roc's own build compiles for programs are built with
 LLVM and asynchronous unwind tables: the builtins object, the Boxy runtime
-object, the machine-code shim and the interpreter shim. Zig's self-hosted
+object, the machine-code shim, the interpreter shim, and the default
+platforms' runtime and compiler-rt objects. The Linux process entry point
+marks its return address undefined, which ends a walk of the stack. Zig's self-hosted
 backend omits `.eh_frame` from a stripped object, so those objects never use
 it. The interpreter's hosted-call trampoline is assembly, and states its
 frame with CFI directives, or SEH directives on Windows.
