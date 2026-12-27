@@ -12071,19 +12071,82 @@ const AnnotationRowExtensions = struct {
     }
 };
 
-/// Whether any nominal declaration this module knows opens to a row that an
-/// argument extends. Each declaration is looked at once, when an annotation
-/// first follows it, and none after one is found.
+/// Whether any nominal declaration this module knows has a row in its backing
+/// that an argument extends. Each declaration is looked at once, when an
+/// annotation first follows it, and none after one is found. A declaration a
+/// backing names has an entry of its own, so only the backing itself is walked.
 fn someDeclarationExtendsRows(self: *Self) Allocator.Error!bool {
     // A declaration's backing is final before any annotation is generated.
     std.debug.assert(self.type_decl_validity_final);
     const extensions = &self.annotation_row_extensions;
     const count: u32 = @intCast(self.types.nominalDeclCount());
+    if (extensions.any or extensions.decls_seen == count) return extensions.any;
+
+    self.closed_walk_seen.beginTraversal();
+    defer self.closed_walk_seen.endTraversal();
     while (!extensions.any and extensions.decls_seen < count) : (extensions.decls_seen += 1) {
-        const extension = try self.nominalBackingExtension(@fromBackingInt(extensions.decls_seen), &extensions.labels);
-        extensions.any = extension.tag_rows or extension.record_rows;
+        const decl = self.types.getNominalDecl(@fromBackingInt(extensions.decls_seen));
+        if (decl.isValid()) extensions.any = try self.backingHasExtendedRow(decl.backing);
     }
     return extensions.any;
+}
+
+/// Whether a row `backing` reaches ends at a type variable. The caller owns the
+/// `closed_walk_seen` traversal, which several backings may share.
+fn backingHasExtendedRow(self: *Self, backing: Var) Allocator.Error!bool {
+    const stack = &self.type_visit_stack;
+    const stack_base = stack.items.len;
+    defer stack.items.len = stack_base;
+    try stack.append(self.gpa, backing);
+    while (stack.items.len > stack_base) {
+        const resolved = self.types.resolveVar(stack.pop().?);
+        if (try self.closed_walk_seen.testAndInsert(resolved.var_)) continue;
+        switch (resolved.desc.content) {
+            .flex, .rigid, .field_presence, .err => {},
+            .alias => |alias| {
+                try stack.append(self.gpa, self.types.getAliasBackingVar(alias));
+                try stack.appendSlice(self.gpa, self.types.sliceAliasArgs(alias));
+            },
+            .structure => |flat_type| switch (flat_type) {
+                .tuple => |tuple| try stack.appendSlice(self.gpa, self.types.sliceVars(tuple.elems)),
+                .nominal_type => |nominal| try stack.appendSlice(self.gpa, self.types.sliceNominalArgs(nominal)),
+                .fn_pure, .fn_effectful, .fn_unbound => |func| {
+                    try stack.appendSlice(self.gpa, self.types.sliceVars(func.args));
+                    try stack.append(self.gpa, func.ret);
+                },
+                .record => |record| {
+                    if (self.extensionIsTypeVariable(record.ext)) return true;
+                    for (self.types.getRecordFieldsSlice(record.fields).items(.presence)) |presence| {
+                        try stack.append(self.gpa, presence.typeVar());
+                    }
+                    try stack.append(self.gpa, record.ext);
+                },
+                .tag_union => |tag_union| {
+                    if (self.extensionIsTypeVariable(tag_union.ext)) return true;
+                    for (self.types.getTagsSlice(tag_union.tags).items(.args)) |tag_args| {
+                        try stack.appendSlice(self.gpa, self.types.sliceVars(tag_args));
+                    }
+                    try stack.append(self.gpa, tag_union.ext);
+                },
+                .empty_record, .empty_tag_union => {},
+            },
+        }
+    }
+    return false;
+}
+
+/// Whether a row's extension is a type variable, through any aliases of it.
+fn extensionIsTypeVariable(self: *Self, ext: Var) bool {
+    var current = ext;
+    var guard = types_mod.debug.IterationGuard.init("extensionIsTypeVariable");
+    while (true) {
+        guard.tick();
+        switch (self.types.resolveVar(current).desc.content) {
+            .alias => |alias| current = self.types.getAliasBackingVar(alias),
+            .flex, .rigid => return true,
+            .structure, .field_presence, .err => return false,
+        }
+    }
 }
 
 /// Reject the annotation whose type was just generated at `anno` if it writes
