@@ -16075,9 +16075,11 @@ its scrutinee's row has an arm (`tagVariantCount`), since the other variant
 of a repeated label cannot reach it. Variants of one label are ordered by the
 digests of their payload types when the row is lowered
 (`Lowerer.orderRepeatedLabels`), so two rows holding the same variants are one
-Lambda Mono type. `.boxy` never meets a repeated label: a checked row lists a
-label once, and Boxy's rows are checked rows, so its descriptors and its
-runtime treat a label named twice in one row as a compiler bug.
+Lambda Mono type. `.boxy` rows never hold a repeated label: a checked row lists
+a label once, and converting or substituting a row that a nominal argument
+extends keeps one entry of each label (Row Union Normalization), so Boxy's
+descriptors and its runtime treat a label named twice in one row as a compiler
+bug.
 
 **The host boundary.** A host is compiled before the Roc program against the
 rows its declarations wrote, so a host row cannot join a wider one. Every tag
@@ -17022,8 +17024,9 @@ Nine consumers keep the rule exact:
 - Substituting a checked type's formals (`CheckedTypeSubstitution`) omits from
   the outer row part each tag or field that the row substituted for its
   extension repeats, and keeps the shared suffix as it is.
-- Boxy type conversion joins a closed remainder to the row it ends and keeps one
-  entry of each label (`dropRepeatedLabels`).
+- Boxy type conversion and substitution join a remainder that is a row, open or
+  closed, to the row it ends and keep one entry of each label
+  (`dropRepeatedLabels`, `Program.rewriteTypeWithRowNodes`).
 - Monotype's instantiation graph flattens a row's extension chain and keeps one
   entry of each label (`InstGraph.flattenTagRow`, `InstGraph.flattenRecordRow`).
 - Type rendering (`TypeWriter`, and the snapshot diff's row gatherers) shows
@@ -17046,9 +17049,11 @@ or not a value has them. Generating them validated the rows they write, so only
 the nominal applications they hold are checked. A type declaration publishes
 the applications it writes too. Those are opened before any value is checked
 (`Check.validateDeclaredApplications`), each in a copy whose type variables are
-rigid, and one that conflicts makes its declaration invalid (Type Declaration
-Template Validity), so it is reported once, at the declaration, however many
-values use it.
+rigid, those of an enclosing function included (Body-Local Type Context), and
+one that conflicts makes its declaration invalid (Type Declaration Template
+Validity), so it is reported once, at the declaration, however many values use
+it. An occurrence that holds an already reported error cannot relate to
+another one either. That makes the row an error too, with no report of its own.
 
 The settled walk owns isolated scratch shared across all its output roots and
 released when the walk ends. Its module-sized visited set must not enlarge the
@@ -20378,7 +20383,10 @@ Other solved-graph mutations:
   would have made them.
 - `finalizeTypeDeclarationValidity` and occurs-check poisoning
   (`setVarContent(.err)`)—policy: Type Declaration Template Validity (above)
-  and diagnostic recovery after an already reported problem.
+  and diagnostic recovery after an already reported problem. Its last step,
+  `validateDeclaredApplications`, opens copies of the nominal applications the
+  declarations write and applies Row Union Normalization (above) to the rows
+  they build; every relation it makes is on such a copy, never on a template.
 - `validateNominalDeclArgumentGrowth` (`setVarContent(.err)`)—policy:
   argument-growth validation in Type Declaration Template Validity (above). A
   declaration whose recursion admits no finite instantiation set is poisoned
@@ -20492,7 +20500,9 @@ Other solved-graph mutations:
 - `validateSettledValueRows`—policy: Row Union Normalization (above). A walk
   over every settled tag and record row normalizes the rows that repeat a
   label; rows with invalid content or conflicting occurrences are set to `err`
-  after every diagnostic has snapshotted the graph, so no checked module data
+  after every diagnostic has snapshotted the graph, a frozen one for every
+  reference to it (`Store.rejectClass`, Shared Ground Types), so no checked
+  module data
   can contain an invalid row. A tag row whose open tail also ends a record row
   is invalid content: a row variable is one kind of row, and a variable that
   is only ever a row's tail (a rigid written as both `{ ..a }` and `[A, ..a]`)

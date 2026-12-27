@@ -2,6 +2,7 @@
 //! lists. The occurrences are one tag (design.md "Row Union Normalization"),
 //! so one branch for that tag covers it.
 
+const std = @import("std");
 const TestEnv = @import("./TestEnv.zig");
 
 test "issue 15079: a match covers a tag repeated by a nominal type's row argument" {
@@ -251,6 +252,32 @@ test "issue 15079: a conflicting application is reported once wherever the modul
         \\    Wrap(_) => "w"
         \\}
         },
+        // In a function whose type variable the declaration names.
+        .{ .title = "Conflicting Tag", .source =
+        \\T(r) := [A(Str), ..r]
+        \\
+        \\wrap : a -> Str
+        \\wrap = |_| {
+        \\    Local := [Held(T([A(a)])), Empty]
+        \\    l : Local
+        \\    l = Empty
+        \\    match l {
+        \\        Held(_) => "h"
+        \\        Empty => "e"
+        \\    }
+        \\}
+        },
+        .{ .title = "Conflicting Tag", .source =
+        \\T(a, r) := [A(a), ..r]
+        \\
+        \\wrap : a, b -> Str
+        \\wrap = |_, _| {
+        \\    Local : T(a, [A(b)])
+        \\    show : Local -> Str
+        \\    show = |_| "x"
+        \\    ""
+        \\}
+        },
     };
     for (cases) |case| {
         var env = try TestEnv.init("Test", case.source);
@@ -313,4 +340,68 @@ test "issue 15079: a reference to an invalid alias does not read an earlier inst
     defer env.deinit();
 
     try env.assertOneCanError("Undeclared Type Variable");
+}
+
+test "issue 15079: a declaration inside a function repeats a tag that holds the function's type variable" {
+    const source =
+        \\T(a, r) := [A(a), ..r]
+        \\
+        \\wrap : a, (a -> Str) -> Str
+        \\wrap = |x, show| {
+        \\    Local := [Held(T(a, [A(a), B])), Empty]
+        \\    text : Local -> Str
+        \\    text = |l| match l {
+        \\        Held(A(v)) => show(v)
+        \\        Held(B) => "b"
+        \\        Empty => "e"
+        \\    }
+        \\    text(Held(A(x)))
+        \\}
+        \\
+        \\shown = wrap("x", |s| s)
+    ;
+    var env = try TestEnv.init("Test", source);
+    defer env.deinit();
+
+    try env.assertNoErrors();
+}
+
+test "issue 15079: a repeated label whose payload is an error is not reported as a conflict" {
+    const sources = [_][]const u8{
+        \\T(r) := [A(Str), ..r]
+        \\
+        \\show : T([A(Missing), B]) -> Str
+        \\show = |t| match t {
+        \\    A(_) => "a"
+        \\    B => "b"
+        \\}
+        ,
+        \\R(r) := { a : List(Str), ..r }
+        \\
+        \\Al : R({ a : List(Missing), b : Str })
+        \\
+        \\get : Al -> Str
+        \\get = |r| r.b
+        ,
+    };
+    for (sources) |source| {
+        var env = try TestEnv.init("Test", source);
+        defer env.deinit();
+
+        try env.assertOneCanError("Undeclared Type");
+        try std.testing.expectEqual(@as(usize, 0), env.checker.problems.problems.items.len);
+    }
+}
+
+test "issue 15079: a conflicting label is reported next to one whose payload is an error" {
+    const source =
+        \\T(r) := [A(Str), B(Str), ..r]
+        \\
+        \\Al : T([A(Missing), B(U64)])
+    ;
+    var env = try TestEnv.init("Test", source);
+    defer env.deinit();
+
+    try std.testing.expectEqual(@as(usize, 1), env.checker.problems.problems.items.len);
+    try std.testing.expect(env.checker.problems.problems.items[0] == .row_label_conflict);
 }

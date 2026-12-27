@@ -11686,6 +11686,10 @@ const RowLabelConflict = struct {
     name: Ident.Idx,
     outer: RowLabelOccurrence,
     inner: RowLabelOccurrence,
+    /// Whether an error one of the occurrences holds is what keeps them from
+    /// relating. That error is reported where it was found, so the row is
+    /// poisoned without a report of its own.
+    erroneous: bool = false,
 };
 
 /// One occurrence of a label along a row's extension chain.
@@ -11849,7 +11853,8 @@ fn normalizeRowUnion(self: *Self, row: Var, env: *Env) Allocator.Error!?RowLabel
 }
 
 /// The first repeated occurrence pair, in order, whose relation fails or makes
-/// an acyclic `row` anonymously recursive once every earlier pair is related.
+/// an acyclic `row` anonymously recursive once every earlier pair is related,
+/// or, when there is none, the first an existing error keeps from relating.
 /// The relations are probed together against throwaway problem stores and
 /// always rolled back, so this records nothing and needs no checker
 /// bookkeeping; only a set known to hold is then related for real. Only
@@ -11858,34 +11863,49 @@ fn firstRowLabelConflict(self: *Self, row: Var, pairs: []const RowLabelConflict)
     const row_acyclic = (try occurs.occurs(self.types, &self.occurs_scratch, row)) == .valid;
     var probe = self.beginProbe(.row_label_conflict, null);
     defer self.probeDiscard(&probe);
+    var first_erroneous: ?RowLabelConflict = null;
     for (pairs) |pair| {
-        if (!try self.probeRepeatedRowLabel(&probe, pair.outer, pair.inner)) return pair;
+        const result = try self.probeRepeatedRowLabel(&probe, pair.outer, pair.inner);
+        if (!result.isAccepted()) return pair;
         if (row_acyclic and (try occurs.occurs(self.types, &self.occurs_scratch, row)) != .valid) return pair;
+        if (!result.isEstablished() and first_erroneous == null) {
+            first_erroneous = .{ .name = pair.name, .outer = pair.outer, .inner = pair.inner, .erroneous = true };
+        }
     }
-    return null;
+    return first_erroneous;
 }
 
-fn probeRepeatedRowLabel(self: *Self, probe: *Probe, outer: RowLabelOccurrence, inner: RowLabelOccurrence) Allocator.Error!bool {
+/// Relate every payload, or the value type and the kind, of two occurrences
+/// of one label in `probe`. A mismatch of any of them is the result, and
+/// otherwise an existing error that kept one from relating is.
+fn probeRepeatedRowLabel(self: *Self, probe: *Probe, outer: RowLabelOccurrence, inner: RowLabelOccurrence) Allocator.Error!unifier.Result {
+    var all: unifier.Result = .unified;
     switch (outer.payload) {
         .tag => |outer_args| {
             const inner_args = inner.payload.tag;
-            if (outer_args.len() != inner_args.len()) return false;
+            if (outer_args.len() != inner_args.len()) return .mismatch;
             for (self.types.sliceVars(outer_args), self.types.sliceVars(inner_args)) |outer_arg, inner_arg| {
-                if (!(try self.probeRelate(probe, outer_arg, inner_arg, .{})).isEstablished()) return false;
+                const result = try self.probeRelate(probe, outer_arg, inner_arg, .{});
+                if (!result.isAccepted()) return result;
+                if (!result.isEstablished()) all = result;
             }
         },
         .field => |outer_presence| {
             const outer_value, const outer_kind = rowFieldAxes(outer_presence);
             const inner_value, const inner_kind = rowFieldAxes(inner.payload.field);
-            if (!(try self.probeRelate(probe, outer_value, inner_value, .{})).isEstablished()) return false;
+            const value_result = try self.probeRelate(probe, outer_value, inner_value, .{});
+            if (!value_result.isAccepted()) return value_result;
+            if (!value_result.isEstablished()) all = value_result;
             if (outer_kind != null or inner_kind != null) {
                 const outer_kind_var = outer_kind orelse try self.types.freshFromContent(.{ .field_presence = .required });
                 const inner_kind_var = inner_kind orelse try self.types.freshFromContent(.{ .field_presence = .required });
-                if (!(try self.probeRelate(probe, outer_kind_var, inner_kind_var, .{})).isEstablished()) return false;
+                const kind_result = try self.probeRelate(probe, outer_kind_var, inner_kind_var, .{});
+                if (!kind_result.isAccepted()) return kind_result;
+                if (!kind_result.isEstablished()) all = kind_result;
             }
         },
     }
-    return true;
+    return all;
 }
 
 /// A field's value type and, unless it is required, its kind variable.
@@ -12086,6 +12106,7 @@ const OpeningConflict = struct {
 /// Report `conflict` in `row`, which an opening of `nominal` built, once for
 /// every copy of the application.
 fn reportOpeningConflict(self: *Self, nominal: types_mod.NominalType, row: Var, conflict: RowLabelConflict, value: ?Var, env: *Env) Allocator.Error!void {
+    if (conflict.erroneous) return;
     const reported = try self.reported_opening_conflicts.getOrPut(self.gpa, .{
         .decl = self.types.lookupNominalDecl(nominal),
         .label = conflict.name,
@@ -12098,6 +12119,7 @@ fn reportOpeningConflict(self: *Self, nominal: types_mod.NominalType, row: Var, 
 /// Report `conflict` in `row` and note that its inner occurrence's part is
 /// reported, so no opening of a nominal application reports it again.
 fn reportRowConflict(self: *Self, row: Var, conflict: RowLabelConflict, value: ?Var, env: *Env) Allocator.Error!void {
+    if (conflict.erroneous) return;
     try self.reported_row_conflict_parts.put(self.gpa, self.types.resolveVar(conflict.inner.part_var).var_, {});
     try self.reportRowUnionConflict(row, conflict, value, env);
 }
@@ -13538,7 +13560,9 @@ fn finalizeTypeDeclarationValidity(self: *Self, env: *Env) std.mem.Allocator.Err
 /// is opened after every one it depends on, and not at all when one of those is
 /// invalid. Each application is opened in a copy whose type variables are
 /// rigid, since relating a row's occurrences must neither choose a formal nor
-/// write to the template.
+/// write to the template. That includes the variables of an enclosing function
+/// (design.md "Body-Local Type Context"), which are the same type at every use
+/// of the declaration but not a type the declaration can choose.
 fn validateDeclaredApplications(self: *Self, env: *Env) Allocator.Error!bool {
     const trace = tracy.trace(@src());
     defer trace.end();
@@ -13570,6 +13594,7 @@ fn validateDeclaredApplications(self: *Self, env: *Env) Allocator.Error!bool {
         }
     }
     if (suspects.items.len == 0) return false;
+    try self.decideLocalTypeContexts();
 
     const Dependencies = std.ArrayListUnmanaged(u32);
     const dependencies = try self.gpa.alloc(Dependencies, self.type_decl_statements.items.len);
@@ -13587,6 +13612,8 @@ fn validateDeclaredApplications(self: *Self, env: *Env) Allocator.Error!bool {
     defer steps.deinit(self.gpa);
     var invalid_rows: std.ArrayListUnmanaged(Var) = .empty;
     defer invalid_rows.deinit(self.gpa);
+    var context_copies: std.ArrayListUnmanaged(Instantiator.SharedSubtree) = .empty;
+    defer context_copies.deinit(self.gpa);
     var found = false;
     for (suspects.items) |first| {
         try steps.append(self.gpa, .{ .decl = first.decl, .leave = false });
@@ -13606,11 +13633,23 @@ fn validateDeclaredApplications(self: *Self, env: *Env) Allocator.Error!bool {
                 self.type_decl_invalid.items[step.decl] = true;
                 continue;
             }
-            const statement_var = ModuleEnv.varFrom(self.type_decl_statements.items[step.decl]);
+            const statement_idx = self.type_decl_statements.items[step.decl];
+            const statement_var = ModuleEnv.varFrom(statement_idx);
+            context_copies.clearRetainingCapacity();
+            for (self.localTypeContext(statement_idx)) |anno| {
+                // A platform abstract type is already a rigid of the module.
+                if (self.isPlatformAbstractTypeBinder(anno)) continue;
+                const name = self.cir.store.typeAnnoView(anno).rigid_var.get(.name);
+                try context_copies.append(self.gpa, .{
+                    .source = ModuleEnv.varFrom(anno),
+                    .copy = try self.freshFromContent(.{ .rigid = types_mod.Rigid.init(name) }, env, self.getRegionAt(ModuleEnv.varFrom(anno))),
+                });
+            }
             for (suspects.items) |suspect| {
                 if (suspect.decl != step.decl) continue;
                 var instantiator = self.baseInstantiator(env.rank(), .fresh_rigid);
                 instantiator.polarity_var_behavior = .close;
+                instantiator.shared_subtrees = context_copies.items;
                 const copy = try self.instantiateVarHelp(suspect.application, &instantiator, env, .use_last_var, false, .none);
                 try self.validateSettledNominalBackings(env, &.{.{ .application = copy, .origin = statement_var }}, &invalid_rows);
                 if (invalid_rows.items.len == 0) continue;

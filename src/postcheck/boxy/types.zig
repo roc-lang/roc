@@ -2046,13 +2046,14 @@ pub const Converter = struct {
                     .empty_record => null,
                     .pending, .field_kind, .err, .flex, .rigid, .alias, .record, .tuple, .nominal, .function, .tag_union, .empty_tag_union => children[child_index],
                 };
-                // A remainder that converted to a closed record joins this row.
+                // A remainder that converted to a record joins this row, which
+                // then ends as that record does.
                 var joined = false;
                 if (ext) |ext_ty| switch (self.store.get(ext_ty)) {
                     .empty_record => ext = null,
-                    .record => |ext_record| if (ext_record.ext == .none) {
+                    .record => |ext_record| {
                         try fields.appendSlice(allocator, self.store.fieldSpan(ext_record.fields));
-                        ext = null;
+                        ext = ext_record.ext.get();
                         joined = true;
                     },
                     .variable => {},
@@ -2102,13 +2103,11 @@ pub const Converter = struct {
                 var joined = false;
                 if (ext) |ext_ty| switch (self.store.get(ext_ty)) {
                     .tag_union => |ext_union| {
-                        if (ext_union.ext == null) {
-                            for (self.store.tagSpan(ext_union.tags)) |tag| {
-                                try tags.append(allocator, .{ .name = tag.name, .payloads = self.store.span(tag.payloads) });
-                            }
-                            ext = null;
-                            joined = true;
+                        for (self.store.tagSpan(ext_union.tags)) |tag| {
+                            try tags.append(allocator, .{ .name = tag.name, .payloads = self.store.span(tag.payloads) });
                         }
+                        ext = ext_union.ext;
+                        joined = true;
                     },
                     .variable => {},
                     .primitive, .empty_record, .record, .tuple, .list, .box, .nominal, .function => invariant("a tag row's remainder converted to a non-tag type"),

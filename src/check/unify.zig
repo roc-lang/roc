@@ -4469,9 +4469,9 @@ const Unifier = struct {
     /// the rest along `vars.b`'s; a failure is that row's conflict.
     ///
     /// A relation of two rows schedules its duplicates last, so they relate
-    /// first: a conflict stops the relation before it writes anything, with
-    /// both rows as they were for the checker to report, and no later
-    /// mismatch of the relation is taken for the row's.
+    /// first: a conflict stops the relation while both rows still hold every
+    /// occurrence for the checker to report, and no later mismatch of the
+    /// relation is taken for the row's.
     fn relateChainDuplicateFields(self: *Self, vars: *const ResolvedVarDescs, a_duplicates_end: usize) Error!void {
         while (self.scratch.chain_duplicate_fields.pop()) |duplicate| {
             const on_mismatch: MismatchHandling = .{ .record_repeated_label_row = repeatedLabelRow(vars, self.scratch.chain_duplicate_fields.items.len, a_duplicates_end) };
