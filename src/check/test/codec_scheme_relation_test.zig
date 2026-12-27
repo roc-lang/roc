@@ -3,6 +3,10 @@
 //! instance, so the definition's scheme is exactly what its uses instantiated,
 //! and every use owns its own state and error row (design.md "Parked Codec
 //! Relations Validate A Private Instance").
+const std = @import("std");
+const can = @import("can");
+const ModuleEnv = can.ModuleEnv;
+
 const TestEnv = @import("TestEnv.zig");
 
 const prelude =
