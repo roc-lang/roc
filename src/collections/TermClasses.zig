@@ -556,13 +556,16 @@ pub fn TermClasses(comptime Term: type) type {
         }
 
         /// A hash of the blocks of the partition just made, which divides one
-        /// cycle and took `rounds`, that every equal cycle shares.
+        /// cycle and took `rounds`, that every equal cycle shares. The step
+        /// past the rounds that told the blocks apart takes in every block's
+        /// parts, so cycles that lead to different classes differ in it even
+        /// when labels alone told their blocks apart.
         fn signatureOf(self: *Self, allocator: Allocator, rounds: usize) Allocator.Error!u64 {
             const signatures = &self.signatures;
             signatures.clearRetainingCapacity();
             for (self.blocks.items) |block| try signatures.append(allocator, self.items.items[block.item].label);
             const set = &self.signature_set;
-            for (0..rounds) |_| {
+            for (0..rounds + 1) |_| {
                 self.next_signatures.clearRetainingCapacity();
                 for (self.blocks.items, signatures.items) |block, own| {
                     var hash = std.hash.Wyhash.init(own);
@@ -650,6 +653,8 @@ const TestGraph = struct {
     const Vertex = struct { label: u8, ordered: []const u32 = &.{}, run: []const u32 = &.{} };
 
     vertices: []const Vertex,
+    /// Counts the comparisons of two labels.
+    label_comparisons: ?*usize = null,
 
     pub fn label(self: TestGraph, term: u32) Allocator.Error!u64 {
         // Labels collide in pairs, and `labelsMatch` tells them apart.
@@ -658,6 +663,7 @@ const TestGraph = struct {
     }
 
     pub fn labelsMatch(self: TestGraph, a: u32, b: u32) Allocator.Error!bool {
+        if (self.label_comparisons) |count| count.* += 1;
         return self.vertices[a].label == self.vertices[b].label and self.vertices[a].ordered.len == self.vertices[b].ordered.len;
     }
 
@@ -814,4 +820,30 @@ test "a long chain of terms is numbered without recursion, visiting each term on
     for (0..len) |index| _ = try classes.classOf(gpa, graph, @intCast(index));
     try std.testing.expectEqual(len, classes.termCount());
     try std.testing.expectEqual(len, classes.classes.items.len);
+}
+
+test "a cycle is compared with the cycles it may equal, not with every one of its labels" {
+    const gpa = std.testing.allocator;
+    var classes: TestGraph.Classes = .{};
+    defer classes.deinit(gpa);
+    // Each cycle is two terms of different labels, the first of which leads to
+    // the cycle before it.
+    const cycles = 2000;
+    const vertices = try gpa.alloc(TestGraph.Vertex, 2 * cycles);
+    defer gpa.free(vertices);
+    const parts = try gpa.alloc([3]u32, cycles);
+    defer gpa.free(parts);
+    for (parts, 0..) |*part, index| {
+        const first: u32 = @intCast(2 * index);
+        part.* = .{ first + 1, first -| 2, first };
+        vertices[first] = .{ .label = 0, .ordered = part[0..if (index == 0) 1 else 2] };
+        vertices[first + 1] = .{ .label = 2, .ordered = part[2..] };
+    }
+    var comparisons: usize = 0;
+    const graph: TestGraph = .{ .vertices = vertices, .label_comparisons = &comparisons };
+    _ = try classes.classOf(gpa, graph, 2 * cycles - 2);
+    try std.testing.expectEqual(2 * cycles, classes.termCount());
+    try std.testing.expectEqual(2 * cycles, classes.classes.items.len);
+    try std.testing.expectEqual(cycles, classes.cycles.items.len);
+    try std.testing.expect(comparisons <= 8 * cycles);
 }

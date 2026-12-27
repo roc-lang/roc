@@ -4,8 +4,11 @@
 //! Constants the chain never reads, modules it never uses, other functions of
 //! the module its functions come from, and code the functions it holds call
 //! must cost the same beside a long chain as beside a short one, and a link
-//! must cost the same however many links come before it. The cost is counted as
-//! the bytes the build requests.
+//! must cost the same however many links come before it. The cost is counted in
+//! the build's allocations: how many it makes, which work done piece by piece
+//! raises, and how many of them could hold something about everything beside
+//! the chain, which a table made anew for each link raises. A table the links
+//! share is reallocated as it grows, but only a few times in all.
 
 const std = @import("std");
 const roc_target = @import("roc_target");
@@ -16,11 +19,23 @@ const TestError = compile_build.InitError || compile_build.BuildRootError ||
     std.mem.Allocator.Error ||
     error{ TestExpectedEqual, TestUnexpectedResult, LinkCostGrewWithWholeProgram };
 
-/// Sums the bytes the build requests. Every growth is a fresh request, so the
-/// count does not depend on whether the child allocator could grow in place.
+/// What a build allocates.
+const Cost = struct {
+    requests: i64 = 0,
+    /// The requests of at least `CountingAllocator.large` bytes.
+    large_requests: i64 = 0,
+
+    fn minus(self: Cost, other: Cost) Cost {
+        return .{ .requests = self.requests - other.requests, .large_requests = self.large_requests - other.large_requests };
+    }
+};
+
+/// Counts what the build allocates. Every growth is a fresh request, so the
+/// counts do not depend on whether the child allocator could grow in place.
 const CountingAllocator = struct {
     child: std.mem.Allocator,
-    requested_bytes: usize = 0,
+    large: usize,
+    cost: Cost = .{},
 
     fn allocator(self: *CountingAllocator) std.mem.Allocator {
         return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = std.mem.Allocator.noResize, .remap = std.mem.Allocator.noRemap, .free = free } };
@@ -28,7 +43,8 @@ const CountingAllocator = struct {
 
     fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
         const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
-        self.requested_bytes += len;
+        self.cost.requests += 1;
+        if (len >= self.large) self.cost.large_requests += 1;
         return self.child.rawAlloc(len, alignment, ret_addr);
     }
 
@@ -59,9 +75,9 @@ const Links = enum {
 };
 
 /// Build a module with a chain of `links` records of functions beside what
-/// `beside` holds, check that every constant is stored, and report the bytes
-/// the build requested.
-fn buildBytes(shape: Links, links: usize, beside: Beside) TestError!usize {
+/// `beside` holds, check that every constant is stored, and report what the
+/// build allocated, with requests of at least `large` bytes the large ones.
+fn buildCost(shape: Links, links: usize, beside: Beside, large: usize) TestError!Cost {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -112,7 +128,7 @@ fn buildBytes(shape: Links, links: usize, beside: Beside) TestError!usize {
     const path = try tmp.dir.realPathFileAlloc(io, "Levels.roc", gpa);
     defer gpa.free(path);
 
-    var counting = CountingAllocator{ .child = gpa };
+    var counting = CountingAllocator{ .child = gpa, .large = large };
     var build = try compile_build.BuildEnv.init(counting.allocator(), .single_threaded, 1, roc_target.RocTarget.detectNative(), cwd, io, .boxy);
     defer build.deinit();
     try build.build(path);
@@ -134,49 +150,58 @@ fn buildBytes(shape: Links, links: usize, beside: Beside) TestError!usize {
         constants += 1;
     }
     try std.testing.expectEqual(links + 1 + beside.constants, constants);
-    return counting.requested_bytes;
+    return counting.cost;
 }
 
-/// Require each of the `count` things `beside` holds to cost a longer chain at
-/// most `allowed` bytes more for each added link.
-fn expectLinksIndependentOf(beside: Beside, count: usize, allowed: usize) TestError!void {
+/// Require a chain's links to cost the same beside the `count` things
+/// `beside` holds as beside nothing. A link that did one thing for each of
+/// them, or made one table of them, would add at least one request for each
+/// link, and a table holding a word for each is large.
+fn expectLinksIndependentOf(beside: Beside, count: usize) TestError!void {
     const short_chain = 2;
-    const long_chain = 42;
-    const beside_short = try buildBytes(.held, short_chain, beside) - try buildBytes(.held, short_chain, .{});
-    const beside_long = try buildBytes(.held, long_chain, beside) - try buildBytes(.held, long_chain, .{});
-    const added = (long_chain - short_chain) * count;
-    if (beside_long > beside_short + added * allowed) {
-        std.debug.print("{any} cost {d} bytes beside a chain of {d} and {d} beside a chain of {d}: {d} bytes each for each added link, allowed {d}\n", .{
-            beside, beside_short, short_chain, beside_long, long_chain, (beside_long - beside_short) / added, allowed,
+    const long_chain = 322;
+    const large = count * @sizeOf(u32);
+    const links = (try buildCost(.held, long_chain, .{}, large)).minus(try buildCost(.held, short_chain, .{}, large));
+    const links_beside = (try buildCost(.held, long_chain, beside, large)).minus(try buildCost(.held, short_chain, beside, large));
+    const added = links_beside.minus(links);
+    const allowed = (long_chain - short_chain) / 2;
+    if (added.requests > allowed or added.large_requests > allowed) {
+        std.debug.print("{d} links cost {any} beside nothing and {any} beside {any}: at most {d} more allowed\n", .{
+            long_chain - short_chain, links, links_beside, beside, allowed,
         });
         return error.LinkCostGrewWithWholeProgram;
     }
 }
 
 test "issue 15089: a link of functions costs no work for constants it does not read (boxy)" {
-    try expectLinksIndependentOf(.{ .constants = 200 }, 200, 4);
+    try expectLinksIndependentOf(.{ .constants = 200 }, 200);
 }
 
 test "issue 15089: a link of functions costs no work for modules it does not use (boxy)" {
-    try expectLinksIndependentOf(.{ .modules = 24 }, 24, 32);
+    try expectLinksIndependentOf(.{ .modules = 24 }, 24);
 }
 
 test "issue 15089: a link of functions costs no work for functions beside the ones it holds (boxy)" {
-    try expectLinksIndependentOf(.{ .library_functions = 200 }, 200, 4);
+    try expectLinksIndependentOf(.{ .library_functions = 200 }, 200);
 }
 
 test "issue 15089: a link of functions costs no work for the code they call (boxy)" {
-    try expectLinksIndependentOf(.{ .called_functions = 200 }, 200, 4);
+    try expectLinksIndependentOf(.{ .called_functions = 200 }, 200);
 }
 
-/// Require a chain twice as long to add at most twice the bytes.
+/// Require twice as many links to cost twice as much. A link that did work
+/// for each link before it would cost four times as much, and so would one
+/// that made a table of them, which is large from the first links counted.
 fn expectLinksIndependentOfLength(shape: Links) TestError!void {
-    const at_40 = try buildBytes(shape, 40, .{});
-    const at_80 = try buildBytes(shape, 80, .{});
-    const at_160 = try buildBytes(shape, 160, .{});
-    const allowed = 2 * (at_80 - at_40) + (at_80 - at_40) / 4;
-    if (at_160 - at_80 > allowed) {
-        std.debug.print("{t} links cost {d}, {d} and {d} bytes at 40, 80 and 160: at most {d} allowed for the last 80\n", .{ shape, at_40, at_80, at_160, allowed });
+    const large = 80 * @sizeOf(u32);
+    const at_80 = try buildCost(shape, 80, .{}, large);
+    const at_160 = try buildCost(shape, 160, .{}, large);
+    const at_320 = try buildCost(shape, 320, .{}, large);
+    const first = at_160.minus(at_80);
+    const second = at_320.minus(at_160);
+    const slack = 40;
+    if (4 * second.requests > 9 * first.requests or 4 * second.large_requests > 9 * first.large_requests + slack) {
+        std.debug.print("{t} links cost {any} from 80 to 160 and {any} from 160 to 320\n", .{ shape, first, second });
         return error.LinkCostGrewWithWholeProgram;
     }
 }
