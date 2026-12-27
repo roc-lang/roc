@@ -88,13 +88,15 @@ fn expectListSetListNotRetained(
 }
 
 /// `--opt=speed` and `--opt=size --specialize=yes` compile specialized code.
+/// `--opt=dev --specialize=yes`, the third entry, does so unoptimized.
 /// `--opt=size`, `--opt=speed --specialize=no` and `--opt=dev`, the last entry,
 /// compile unspecialized code.
 const modes = [_]harness.LirLoweringOptions{
     .{ .inline_mode = .wrappers },
     .{ .inline_mode = .wrappers, .optimized_lir = true },
+    .{ .dev_lir = true },
     .{ .specialization_strategy = .boxy, .optimized_lir = true },
-    .{ .specialization_strategy = .boxy, .owned_proc_signatures = true },
+    .{ .specialization_strategy = .boxy },
 };
 
 fn expectInPlace(roc_source: []const u8) harness.LowerToLirHarnessError!void {
@@ -371,4 +373,25 @@ test "issue 13702: releasing a record a consuming helper read part of" {
     ), mode, struct {
         fn inspect(_: *const lir.LirStore, _: *const layout.Store) harness.LowerToLirHarnessError!void {}
     }.inspect);
+}
+
+test "issue 13702: a helper also passed to a builtin does not retain the list where the app calls it" {
+    // The code `List.map` compiles to calls `advance` with the signature its
+    // types determine. The app's own call still leaves the list to `List.set`.
+    try expectInPlace(
+        \\advance = |s| {
+        \\    x = s.tick + 1
+        \\    (x + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0) + 0
+        \\}
+        \\
+        \\main! = |args| {
+        \\    n = args.len()
+        \\    s = { bytes: List.repeat(n.to_u8_wrap(), 98304), tick: n }
+        \\    others = List.map([{ bytes: List.repeat(n.to_u8_wrap(), 4), tick: n }], advance)
+        \\    bytes = s.bytes.set(1, 3)?
+        \\    tick = advance(s)
+        \\    echo!("${bytes.get(1)?.to_str()}/${tick.to_str()}/${others.len().to_str()}")
+        \\    Ok({})
+        \\}
+    );
 }

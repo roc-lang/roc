@@ -140,6 +140,16 @@ pub fn roc_desc_field_release_box(desc: *const TypeDesc, base: ?[*]u8, field_ind
     compiled.fieldReleaseBox(desc, valuePtr(base), field_index, ops());
 }
 
+/// The C-ABI form of `compiled.fieldTake`.
+pub fn roc_desc_field_take(desc: *const TypeDesc, base: ?[*]u8, field_index: u32, dst: ?[*]u8) callconv(.c) void {
+    compiled.fieldTake(desc, valuePtr(base), field_index, valuePtr(dst), ops());
+}
+
+/// The C-ABI form of `compiled.fieldDecref`.
+pub fn roc_desc_field_decref(desc: *const TypeDesc, base: ?[*]u8, field_index: u32) callconv(.c) void {
+    compiled.fieldDecref(desc, valuePtr(base), field_index, ops());
+}
+
 /// The C-ABI form of `compiled.tagPayloadReleaseBox`.
 pub fn roc_desc_tag_payload_release_box(desc: *const TypeDesc, base: ?[*]u8) callconv(.c) void {
     compiled.tagPayloadReleaseBox(desc, valuePtr(base), ops());

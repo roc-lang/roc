@@ -9007,7 +9007,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                                 unreachable; // a slot statement always has a target
                             try self.stack_alloca_slots.put(target, self.codegen.allocStackSlot(size));
                         },
-                        .frame_alloc, .table_entry, .copy, .field_addr, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record, .record_update, .tag, .list, .box, .slot_alloc, .slot_store, .eq, .hash, .inspect, .call_erased, .closure, .view, .adapt => {},
+                        .frame_alloc, .table_entry, .copy, .field_addr, .release_field, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record, .record_update, .tag, .list, .box, .slot_alloc, .slot_store, .eq, .hash, .inspect, .call_erased, .closure, .view, .adapt => {},
                     },
                     .assign_ref,
                     .assign_literal,
@@ -19777,6 +19777,34 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try self.codegen.patchJump(skip, self.codegen.currentOffset());
         }
 
+        /// `dyn_release_field` (`compiled.fieldDecref`).
+        fn generateDynFieldRelease(self: *Self, record: LocalId, field: u32) Allocator.Error!void {
+            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+            defer builder.deinit();
+            try self.addWordArg(&builder, self.localDyn(record).?.desc);
+            try self.addBytesArg(&builder, record);
+            try self.addIndexArg(&builder, switch (self.store.dynFieldAccess(record, field)) {
+                .index => |field_index| field_index,
+                .rest => unreachable, // ARC releases the rest of an open row's record through its own descriptor
+            });
+            try self.callBoxyRuntime(&builder, "roc_desc_field_decref");
+        }
+
+        /// A stamped take of a field into dynamic frame storage
+        /// (`compiled.fieldTake`).
+        fn generateDynFieldTake(self: *Self, dst_local: LocalId, record: LocalId, field_index: LIR.DynIndex) Allocator.Error!void {
+            try self.spillAllVectorLocals();
+            const dst = try self.dynTarget(dst_local);
+            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+            defer builder.deinit();
+            try self.addWordArg(&builder, self.localDyn(record).?.desc);
+            try self.addBytesArg(&builder, record);
+            try self.addIndexArg(&builder, field_index);
+            try addTargetArg(&builder, dst);
+            try self.callBoxyRuntime(&builder, "roc_desc_field_take");
+            try self.finishTarget(dst_local, dst);
+        }
+
         /// Release the slot a stamped field take left
         /// (`LIR.RefExtra.releases_recursion_box`).
         fn generateDynFieldReleaseBox(self: *Self, record: LocalId, field_index: LIR.DynIndex) Allocator.Error!void {
@@ -19943,11 +19971,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         fn generateDyn(self: *Self, target_or_null: ?LocalId, op: LIR.DynOp) Allocator.Error!void {
             try self.spillAllVectorLocals();
             if (op == .frame_alloc) return self.generateDynFrameAlloc();
+            if (op == .release_field) return self.generateDynFieldRelease(op.release_field.base, op.release_field.field);
             const dst_local = target_or_null orelse base.invariant("LIR/codegen invariant violated: dyn {s} has no dst_local", .{@tagName(op)});
             var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
             defer builder.deinit();
             switch (op) {
-                .frame_alloc => unreachable, // handled above
+                .frame_alloc, .release_field => unreachable, // handled above
                 .erased_slot => |slot| {
                     const storage = self.stack_alloca_slots.get(dst_local) orelse unreachable; // the proc prescan reserves a slot for every step slot's target
                     const data_offset = storage + @as(i32, builtins.erased_callable.payload_alignment);
@@ -22973,7 +23002,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         .assign_ref => |assign| {
                             if (assign.op.kind == .field and self.localDyn(assign.op.source) != null) {
                                 switch (self.store.dynFieldAccess(assign.op.source, assign.op.index)) {
-                                    .index => |field_index| {
+                                    .index => |field_index| if (self.store.stmtRowOrDefault(assign.extra).releases_recursion_box and self.localDyn(assign.target) != null) {
+                                        try self.generateDynFieldTake(assign.target, assign.op.source, field_index);
+                                    } else {
                                         try self.generateDyn(assign.target, .{ .field_addr = .{ .base = assign.op.source, .desc = self.localDyn(assign.op.source).?.desc, .field_index = field_index } });
                                         if (self.store.stmtRowOrDefault(assign.extra).releases_recursion_box) try self.generateDynFieldReleaseBox(assign.op.source, field_index);
                                     },

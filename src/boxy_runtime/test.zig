@@ -1070,6 +1070,38 @@ test "a field take releases its recursion box and leaves the moved value owned" 
     }
 }
 
+test "a field moves out of its record in one call, and the fields left behind release in their slots" {
+    var env = Env.init();
+    defer env.deinit();
+    const ops = env.ops();
+    const boxed = env.descs.recursiveBox(desc_mod.strDesc());
+    const desc = env.descs.nominal(env.descs.args(&.{ desc_mod.strDesc(), boxed }), null, false);
+    const baseline = env.allocations();
+    for ([_]u32{ 0, 1 }) |taken| {
+        for ([_]bool{ false, true }) |shared| {
+            const plain = bigStr("a heap string stored directly in its record field", ops);
+            const inside = bigStr("a heap string stored behind a recursion box field", ops);
+            var record: Slot = .{};
+            compiled.buildRecord(desc, record.ptr(), &.{ @ptrCast(&plain), @ptrCast(&inside) }, ops);
+            if (shared) walk.incref(desc, record.ptr(), 1, ops);
+
+            var moved: RocStr = undefined;
+            compiled.fieldTake(desc, record.ptr(), taken, @ptrCast(&moved), ops);
+            compiled.fieldDecref(desc, record.ptr(), 1 - taken, ops);
+            // Only the moved string is left, unless another holder keeps the
+            // record's two strings and its box.
+            try testing.expectEqual(baseline + @as(usize, if (shared) 3 else 1), env.allocations());
+            try testing.expectEqualStrings(([_][]const u8{
+                "a heap string stored directly in its record field",
+                "a heap string stored behind a recursion box field",
+            })[taken], moved.asSlice());
+            moved.decref(ops);
+            if (shared) walk.decref(desc, record.ptr(), ops);
+            try testing.expectEqual(baseline, env.allocations());
+        }
+    }
+}
+
 test "a tag payload take releases its recursion box and leaves the moved value owned" {
     var env = Env.init();
     defer env.deinit();

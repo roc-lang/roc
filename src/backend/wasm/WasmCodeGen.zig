@@ -3660,6 +3660,7 @@ const WasmPlanExtra = struct {
                 .erased_slot,
                 .table_entry,
                 .copy,
+                .release_field,
                 .list_item_addr,
                 .box_payload_addr,
                 .tag_discriminant,
@@ -8574,7 +8575,15 @@ fn generateCFStmtNode(self: *Self, work: *std.ArrayList(StmtWork), wa: Allocator
         .assign_ref => |assign| {
             if (assign.op.kind == .field and self.localDyn(assign.op.source) != null) {
                 switch (self.store.dynFieldAccess(assign.op.source, assign.op.index)) {
-                    .index => |field_index| {
+                    .index => |field_index| if (self.store.stmtRowOrDefault(assign.extra).releases_recursion_box and self.localDyn(assign.target) != null) {
+                        const target = try self.dynTarget(assign.target);
+                        try self.emitProcLocal(self.localDyn(assign.op.source).?.desc);
+                        try self.emitBytesAddress(assign.op.source);
+                        try self.emitDynIndex(field_index);
+                        try self.emitTargetAddress(target);
+                        try self.emitBoxyRuntimeCall(.field_take);
+                        try self.finishTarget(assign.target, target);
+                    } else {
                         try self.generateDyn(assign.target, .{ .field_addr = .{ .base = assign.op.source, .desc = self.localDyn(assign.op.source).?.desc, .field_index = field_index } });
                         // Release the slot a stamped field take left
                         // (`LIR.RefExtra.releases_recursion_box`).
@@ -10040,9 +10049,19 @@ fn emitDynIndex(self: *Self, index: LIR.DynIndex) Allocator.Error!void {
 
 fn generateDyn(self: *Self, target_or_null: ?ProcLocalId, op: LIR.DynOp) Allocator.Error!void {
     if (op == .frame_alloc) return self.generateDynFrameAlloc();
+    if (op == .release_field) {
+        const release = op.release_field;
+        try self.emitProcLocal(self.localDyn(release.base).?.desc);
+        try self.emitBytesAddress(release.base);
+        try self.emitDynIndex(switch (self.store.dynFieldAccess(release.base, release.field)) {
+            .index => |field_index| field_index,
+            .rest => unreachable, // ARC releases the rest of an open row's record through its own descriptor
+        });
+        return self.emitBoxyRuntimeCall(.field_decref);
+    }
     const dst = target_or_null orelse wasmInvariantFmt("WASM/codegen invariant violated: dyn {s} has no target", .{@tagName(op)});
     switch (op) {
-        .frame_alloc => unreachable, // handled above
+        .frame_alloc, .release_field => unreachable, // handled above
         .erased_slot => |slot| {
             // Frame memory of this statement's own, 16-byte aligned: the
             // capacity word, the refcount word, then the payload. Nothing

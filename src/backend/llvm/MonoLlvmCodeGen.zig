@@ -4594,7 +4594,7 @@ pub const MonoLlvmCodeGen = struct {
                     // A dictionary's entry is called through the address
                     // its composition takes.
                     .dyn => |dyn_stmt| switch (self.store.stmtRow(dyn_stmt.data)) {
-                        .frame_alloc, .erased_slot, .table_entry, .copy, .field_addr, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record, .record_update, .tag, .list, .box, .slot_alloc, .slot_store, .eq, .hash, .inspect, .call_erased, .closure, .view, .adapt => {},
+                        .frame_alloc, .erased_slot, .table_entry, .copy, .field_addr, .release_field, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record, .record_update, .tag, .list, .box, .slot_alloc, .slot_store, .eq, .hash, .inspect, .call_erased, .closure, .view, .adapt => {},
                     },
                     .init_uninitialized, .assign_ref, .assign_call_erased, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => {},
                 }
@@ -5303,10 +5303,25 @@ pub const MonoLlvmCodeGen = struct {
                 try work.append(wa, .{ .node = dyn_stmt.next });
             },
             .assign_ref => |assign| {
-                try self.emitAssignRef(assign.target, assign.op);
-                // Release the slot a stamped field take left
+                // A stamped take releases the slot the value leaves
                 // (`LIR.RefExtra.releases_recursion_box`).
-                if (self.store.stmtRowOrDefault(assign.extra).releases_recursion_box) {
+                const releases_box = self.store.stmtRowOrDefault(assign.extra).releases_recursion_box;
+                if (releases_box and assign.op.kind == .field and self.localDyn(assign.target) != null) {
+                    const ptr_ty = try self.ptrType();
+                    try self.materializeLocalIfDeferred(assign.op.source);
+                    _ = try self.callBoxyRuntime("roc_desc_field_take", .void, &.{ ptr_ty, ptr_ty, .i32, ptr_ty }, &.{
+                        try self.wordValue(self.localDyn(assign.op.source).?.desc),
+                        try self.bytesAddress(assign.op.source),
+                        switch (self.store.dynFieldAccess(assign.op.source, assign.op.index)) {
+                            .index => |field_index| try self.dynIndexValue(field_index),
+                            .rest => unreachable, // the rest of an open row's record is never boxable
+                        },
+                        try self.targetAddress(assign.target),
+                    });
+                    return try work.append(wa, .{ .node = assign.next });
+                }
+                try self.emitAssignRef(assign.target, assign.op);
+                if (releases_box) {
                     const ptr_ty = try self.ptrType();
                     const desc = try self.wordValue(self.localDyn(assign.op.source).?.desc);
                     const bytes = try self.bytesAddress(assign.op.source);
@@ -13588,14 +13603,28 @@ pub const MonoLlvmCodeGen = struct {
         };
     }
 
+    /// `dyn_release_field` (`compiled.fieldDecref`).
+    fn emitDynFieldRelease(self: *MonoLlvmCodeGen, base_local: LocalId, field: u32) Error!void {
+        const ptr_ty = try self.ptrType();
+        _ = try self.callBoxyRuntime("roc_desc_field_decref", .void, &.{ ptr_ty, ptr_ty, .i32 }, &.{
+            try self.wordValue(self.localDyn(base_local).?.desc),
+            try self.bytesAddress(base_local),
+            switch (self.store.dynFieldAccess(base_local, field)) {
+                .index => |field_index| try self.dynIndexValue(field_index),
+                .rest => unreachable, // ARC releases the rest of an open row's record through its own descriptor
+            },
+        });
+    }
+
     fn emitDyn(self: *MonoLlvmCodeGen, target_or_null: ?LocalId, op: lir.LIR.DynOp) Error!void {
         try lir.DynOps.Operands.of(op).each(self.store, self, materializeDynOperand);
         if (op == .frame_alloc) return self.emitDynFrameAlloc();
+        if (op == .release_field) return self.emitDynFieldRelease(op.release_field.base, op.release_field.field);
         const target = target_or_null orelse llvmInvariantFmt("dyn {s} has no target", .{@tagName(op)});
         const builder, const wip = try self.builderAndWip();
         const ptr_ty = try self.ptrType();
         switch (op) {
-            .frame_alloc => unreachable, // handled above
+            .frame_alloc, .release_field => unreachable, // handled above
             .erased_slot => |step_slot| {
                 // The 16-byte prefix ending in the refcount word, then the
                 // payload. Generated code reserves no hot-reload header.

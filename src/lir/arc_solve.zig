@@ -1925,6 +1925,7 @@ pub fn findOutcomeRefinement(
                 .table_entry,
                 .copy,
                 .field_addr,
+                .release_field,
                 .list_item_addr,
                 .box_payload_addr,
                 .tag_payload_addr,
@@ -2128,7 +2129,7 @@ fn forEachSameValueBinding(
             .alias => |source| if (dyn_stmt.target) |target| {
                 if (target != source) try visit(context, target, source, false);
             },
-            .none, .borrow_component, .borrow_operands, .construct, .call_erased => {},
+            .none, .borrow_component, .release_component, .borrow_operands, .construct, .call_erased => {},
         },
         .str_match => |str_match_stmt| {
             const steps = store.getStrMatchSteps(store.stmtRow(str_match_stmt.data).steps);
@@ -2496,7 +2497,7 @@ fn computeOutcomeRestitution(
                         }
                         const op = store.stmtRow(dyn_stmt.data);
                         switch (DynOps.ownership(op)) {
-                            .none, .borrow_component, .alias, .borrow_operands => {},
+                            .none, .borrow_component, .release_component, .alias, .borrow_operands => {},
                             // Constructed operands move their entry unit into
                             // the result, which cannot promise restitution.
                             .construct => {
@@ -5565,6 +5566,7 @@ fn liftDynStmtFacts(solver: *Solver, current: LIR.CFStmtId, target: ?LIR.LocalId
     };
     switch (DynOps.ownership(op)) {
         .none => if (target) |defined| try solver.binding_facts.append(allocator, .{ .fresh = defined }),
+        .release_component => solveInvariant("a field was released before ARC"),
         .borrow_component => |base| {
             const defined = target orelse solveInvariant("ARC dyn component read had no target");
             if (solver.domain.indexOf(base) == null) {
@@ -6090,7 +6092,7 @@ fn computeVisibilityFromLift(
                     }
                 };
                 switch (DynOps.ownership(op)) {
-                    .none => {},
+                    .none, .release_component => {},
                     .borrow_component => |base| addEdge(&sets, carries, @backingInt(dyn_stmt.target.?), @backingInt(base)),
                     .alias => |source| addEdge(&sets, carries, @backingInt(dyn_stmt.target.?), @backingInt(source)),
                     .construct, .borrow_operands => {
@@ -8790,7 +8792,7 @@ fn computeUniquenessDetailed(
                 const op = store.stmtRow(dyn_stmt.data);
                 if (dyn_stmt.target) |target| marks.trackDef(&has_def, &multi_def, target);
                 switch (DynOps.ownership(op)) {
-                    .none => {},
+                    .none, .release_component => {},
                     .borrow_component, .borrow_operands => marks.destroy(&foreign_def, dyn_stmt.target.?),
                     .alias => |source| {
                         const target = dyn_stmt.target.?;

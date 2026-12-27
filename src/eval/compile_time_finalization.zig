@@ -1013,7 +1013,6 @@ fn compileTimeTarget(options: Options, solved_policy: lir.CheckedPipeline.Solved
         // Specialization records procedure names for every consumer of the
         // program; a runtime consumer's diagnostics read them.
         .site_code_keys = true,
-        .owned_proc_signatures = true,
         .post_check_executor = options.post_check_executor,
         .timing = if (options.timing) |timing| &timing.lowering else null,
     };

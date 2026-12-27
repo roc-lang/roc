@@ -14877,7 +14877,7 @@ fn optimizedDbgWarningsForBuild(
     };
 }
 
-test "native test generic procedures use the ordinary native dev representation and ownership policy" {
+test "native test generic procedures use the ordinary native dev representation and LIR policy" {
     const native = RocTarget.detectNative();
     const tests = checkedRuntimeLoweringConfig(.{ .test_plan = .{ .requests = &.{}, .metadata = &.{} } }, .dev, .lss, native);
     const build = checkedRuntimeLoweringConfig(.linked_output, .dev, .lss, native);
@@ -14886,7 +14886,6 @@ test "native test generic procedures use the ordinary native dev representation 
     try std.testing.expectEqual(build.target.erased_capture_prefix, tests.target.erased_capture_prefix);
     try std.testing.expectEqual(build.target.target_usize, tests.target.target_usize);
     try std.testing.expectEqual(build.target.inline_expects, tests.target.inline_expects);
-    try std.testing.expect(build.target.owned_proc_signatures);
 }
 
 fn lowerCheckedSourceToLir(
@@ -21117,6 +21116,7 @@ fn passStepLabel(step: lir.CheckedPipeline.PassStep) []const u8 {
         .erased_owner => "Erased Owner",
         .return_slot => "Return Slot",
         .str_append => "Str Append",
+        .stable_signatures => "Stable Signatures",
         .constant_operands => "Constant Operands",
         .tag_reachability => "Tag Reachability",
         .reachable_procs_before_arc => "Reachable Procs",
@@ -21195,7 +21195,7 @@ fn recordLirPassDetail(reporter: *progress.Reporter, snapshot: lir.CheckedPipeli
                 after_len += 1;
                 after_total +|= ns;
             },
-            .erased_owner, .return_slot, .str_append, .constant_operands, .tag_reachability, .reachable_procs_before_arc, .prune_proc_params, .scoped_gvn, .sink_pure => {
+            .erased_owner, .return_slot, .str_append, .stable_signatures, .constant_operands, .tag_reachability, .reachable_procs_before_arc, .prune_proc_params, .scoped_gvn, .sink_pure => {
                 before[before_len] = .{ .name = passStepLabel(step), .ns = ns };
                 before_len += 1;
             },

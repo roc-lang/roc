@@ -18,6 +18,9 @@ pub const Ownership = union(enum) {
     /// The target borrows from `source` (a component address or a load of a
     /// component's bytes).
     borrow_component: LocalId,
+    /// The unit of one component of the local is released in place; there is
+    /// no target.
+    release_component: LocalId,
     /// The target is an alias of `source`'s value.
     alias: LocalId,
     /// The value operands are consumed into the owned target.
@@ -43,6 +46,7 @@ pub fn ownership(op: DynOp) Ownership {
         .table_entry => .borrow_operands,
         .copy => |copy| .{ .alias = copy.src },
         .field_addr => |field| .{ .borrow_component = field.base },
+        .release_field => |field| .{ .release_component = field.base },
         .list_item_addr => |elem| .{ .borrow_component = elem.list },
         .box_payload_addr => |payload| .{ .borrow_component = payload.box },
         .tag_payload_addr => |payload| .{ .borrow_component = payload.base },
@@ -94,6 +98,7 @@ pub const Operands = struct {
                 result.single(field.desc);
                 result.dynIndex(field.field_index);
             },
+            .release_field => |field| result.single(field.base),
             .list_item_addr => |elem| {
                 result.single(elem.list);
                 result.single(elem.elem_desc);
@@ -214,7 +219,7 @@ pub fn constructedValues(store: *const LirStore, allocator: std.mem.Allocator, o
             try out.append(allocator, closure.capture);
             if (closure.reuse) |reuse| try out.append(allocator, reuse);
         },
-        .frame_alloc, .erased_slot, .table_entry, .copy, .field_addr, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .eq, .hash, .inspect, .call_erased, .view, .adapt => unreachable, // only construct operations consume value operands
+        .frame_alloc, .erased_slot, .table_entry, .copy, .field_addr, .release_field, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .eq, .hash, .inspect, .call_erased, .view, .adapt => unreachable, // only construct operations consume value operands
     }
 }
 
@@ -263,6 +268,7 @@ pub fn remapOperands(store: *LirStore, op: DynOp, context: anytype, comptime map
         .table_entry => |entry| .{ .table_entry = .{ .table = try Remap.one(context, entry.table), .index = entry.index } },
         .copy => |copy| .{ .copy = .{ .src = try Remap.one(context, copy.src), .desc = try Remap.one(context, copy.desc) } },
         .field_addr => |field| .{ .field_addr = .{ .base = try Remap.one(context, field.base), .desc = try Remap.one(context, field.desc), .field_index = try Remap.dynIndex(context, field.field_index) } },
+        .release_field => |field| .{ .release_field = .{ .base = try Remap.one(context, field.base), .field = field.field } },
         .list_item_addr => |elem| .{ .list_item_addr = .{ .list = try Remap.one(context, elem.list), .elem_desc = try Remap.one(context, elem.elem_desc), .index = try Remap.one(context, elem.index) } },
         .box_payload_addr => |payload| .{ .box_payload_addr = .{ .box = try Remap.one(context, payload.box), .desc = try Remap.one(context, payload.desc) } },
         .tag_discriminant => |tag| .{ .tag_discriminant = .{ .base = try Remap.one(context, tag.base), .desc = try Remap.one(context, tag.desc) } },

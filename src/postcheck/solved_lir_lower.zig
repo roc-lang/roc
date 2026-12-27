@@ -120,8 +120,6 @@ pub const LiteralRootShare = union(enum) {
 pub const Options = struct {
     /// Give site-named procedures a stable code identity.
     site_code_keys: bool = false,
-    /// Explicit dev ownership policy, independent of cache availability.
-    owned_proc_signatures: bool = false,
     /// Non-owning runtime bytes before the entrypoint's typed capture.
     erased_capture_prefix: u32 = 0,
     inline_plan: SolvedInline.Plan = .{},
@@ -904,7 +902,6 @@ const Lowerer = struct {
     completed_erased_members: ?*const CompletedErasedMembers,
     host_boundary_digests: bool,
     site_code_keys: bool,
-    owned_proc_signatures: bool,
     erased_capture_prefix: u32,
     /// This consumer's explicit share of the producer's roots and requests.
     root_manifest: ?RootManifest,
@@ -1384,7 +1381,6 @@ const Lowerer = struct {
             .completed_erased_members = options.completed_erased_members,
             .host_boundary_digests = options.host_boundary_digests,
             .site_code_keys = options.site_code_keys,
-            .owned_proc_signatures = options.owned_proc_signatures,
             .erased_capture_prefix = options.erased_capture_prefix,
             .root_manifest = options.root_manifest,
             .fn_queue_index = 0,
@@ -1603,8 +1599,7 @@ const Lowerer = struct {
         self.result.deinit();
     }
 
-    /// The explicit owned-ABI policy pins every procedure. Otherwise, mark
-    /// every procedure with a code key that code without one can call
+    /// Mark every procedure with a code key that code without one can call
     /// (`LIR.LirProcSpec.stable_signature`): a member of a lambda set in the
     /// signature of a procedure without a code key, or an app function such
     /// a procedure's code reaches (`Lifted.Program.appCalleesReachedBy`).
@@ -1614,13 +1609,6 @@ const Lowerer = struct {
     /// from a pack, so every program marks the same procedures. Every
     /// specialization of a marked source function is marked.
     fn markStableSignatures(self: *Lowerer) Common.LowerError!void {
-        if (self.owned_proc_signatures) {
-            for (self.fn_entries.items) |entry| {
-                const proc = entry.proc.get() orelse continue;
-                self.result.store.getProcSpecPtr(proc).stable_signature = true;
-            }
-            return;
-        }
         // Without code keys no procedure is stable.
         if (!self.site_code_keys) return;
         const stable_sources = try self.allocator.alloc(bool, self.solved.lifted.fnCount());

@@ -15421,7 +15421,6 @@ fn runCheckOnly(
         .config = .{
             .specialization_strategy = .boxy,
             .erased_capture_prefix = @import("builtins").erased_callable.hot_reload_capture_prefix_size,
-            .owned_proc_signatures = true,
         },
         .opt = "dev",
         .inline_expects = false,
@@ -15484,7 +15483,6 @@ fn runWithoutCache(allocator: Allocator, mode: Mode, max_threads: usize, path: [
         .config = .{
             .specialization_strategy = .boxy,
             .erased_capture_prefix = @import("builtins").erased_callable.hot_reload_capture_prefix_size,
-            .owned_proc_signatures = true,
         },
         .opt = "dev",
         .inline_expects = false,
@@ -15720,7 +15718,6 @@ fn runEditLoop(allocator: Allocator, path: []const u8, cache: []const u8) CheckO
         .config = .{
             .specialization_strategy = .boxy,
             .erased_capture_prefix = @import("builtins").erased_callable.hot_reload_capture_prefix_size,
-            .owned_proc_signatures = true,
         },
         .opt = "dev",
         .inline_expects = false,
@@ -15936,7 +15933,7 @@ test "Boxy no-object notifications settle both sides of a pending diamond" {
     // on the order in which workers check the modules.
     coord.boxy_object_lowering = .{
         .target = target,
-        .config = .{ .specialization_strategy = .boxy, .owned_proc_signatures = true },
+        .config = .{ .specialization_strategy = .boxy },
         .opt = "dev",
         .inline_expects = false,
     };

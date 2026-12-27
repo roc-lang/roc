@@ -909,8 +909,6 @@ pub const Builder = struct {
     /// innermost last.
     type_descs: collections.DenseMapUnmanaged(TypeId, LocalId) = .empty,
     product_shapes: collections.DenseMapUnmanaged(TypeId, LIR.StmtRowId(LIR.ProductShape)) = .empty,
-    /// Some shape in `product_shapes` marks a field boxable.
-    has_boxable_shape: bool = false,
 
     constant_slots: collections.DenseMapUnmanaged(LocalId, LIR.StaticDataId) = .empty,
     /// The recipes of the hidden words this body reads (`tables.zig`).
@@ -1382,7 +1380,6 @@ pub const Builder = struct {
         const positions: []const LocalId = if (rest != null) try self.openRowPositions(structural) else &.{};
         defer self.allocator.free(positions);
         const shape = try self.productShapeFields(0, components, if (any_boxable) boxable else &.{}, positions);
-        if (any_boxable) self.has_boxable_shape = true;
         try self.product_shapes.put(self.allocator, ty, shape);
         return shape;
     }
@@ -2800,9 +2797,6 @@ pub const Builder = struct {
 
     /// Whether any local of this procedure lives in the dynamic frame region.
     fn hasDynamicFrame(self: *const Builder) bool {
-        // ARC releases a boxable field it does not take through a frame
-        // temporary of its own.
-        if (self.has_boxable_shape) return true;
         for (self.frame_locals.items) |local| {
             const dyn = self.store.localDyn(local) orelse continue;
             if (dyn.storage == .frame) return true;
@@ -10760,7 +10754,7 @@ pub const Builder = struct {
                         // must remain an explicit operation.
                         if (dyn.desc != self.store.localDyn(result).?.desc) return false;
                     },
-                    .frame_alloc, .erased_slot, .table_entry, .copy, .field_addr, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record_update, .list, .box, .slot_alloc, .slot_store, .eq, .hash, .inspect, .closure, .view, .adapt => return false,
+                    .frame_alloc, .erased_slot, .table_entry, .copy, .field_addr, .release_field, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record_update, .list, .box, .slot_alloc, .slot_store, .eq, .hash, .inspect, .closure, .view, .adapt => return false,
                 }
                 op.target = result;
             },

@@ -190,11 +190,9 @@ pub const LirLoweringOptions = struct {
     spec_constr_clone_inlining: lir.CheckedPipeline.SpecConstrCloneInlining = .all_calls,
     spec_constr_call_pattern_copies: lir.CheckedPipeline.SpecConstrCallPatternCopies = .beside_original,
     consume_dead_boxes: bool = false,
-    /// Fix every procedure's signature independent of its body, as
-    /// specialized dev builds do
-    /// (`CheckedPipeline.TargetConfig.owned_proc_signatures`), so no
-    /// procedure loses a parameter it never reads.
-    owned_proc_signatures: bool = false,
+    /// Remove the procedure parameters nothing reads
+    /// (`CheckedPipeline.TargetConfig.prune_proc_params`), as every build does.
+    prune_proc_params: bool = true,
     /// Restore eligible stored constants as internal readonly static values,
     /// the way a linked output does.
     include_internal_static_data: bool = false,
@@ -1292,7 +1290,7 @@ fn loweringTarget(opts: LirLoweringOptions) lir.CheckedPipeline.TargetConfig {
         .spec_constr_call_pattern_copies = opts.spec_constr_call_pattern_copies,
         .prove_uniqueness = !opts.dev_lir,
         .specialize_arc_modes = opts.optimized_lir,
-        .owned_proc_signatures = opts.dev_lir or opts.owned_proc_signatures,
+        .prune_proc_params = .{ .value = opts.prune_proc_params },
         .site_code_keys = opts.dev_lir,
         .zero_dict_seed = opts.dev_lir,
         .reuse_boxes = !opts.dev_lir,

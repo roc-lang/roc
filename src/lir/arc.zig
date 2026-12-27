@@ -2016,14 +2016,6 @@ fn variantIdentity(sig_table: arc_sig.SigTable, source: LIR.ProcIdentity, demand
     return key.finish();
 }
 
-/// The code key of a variant of a procedure with code key `source_key`: the
-/// source's code with the variant's demand, which its identity names.
-fn variantCodeKey(source_key: [32]u8, identity: LIR.ProcIdentity) [32]u8 {
-    var key = (LIR.ProcIdentity{ .bytes = source_key }).deriving("arc-variant-code");
-    key.update(&identity.bytes);
-    return key.finish().bytes;
-}
-
 /// Mode-specialized proc variants keyed by demanded ownership vector.
 const VariantTable = struct {
     map: std.AutoHashMap(VariantSelector, LIR.LirProcSpecId),
@@ -2053,9 +2045,7 @@ const VariantTable = struct {
         const variant = try store.addProcSpec(.{
             .name = store.freshSyntheticSymbol(),
             .identity = identity,
-            // A site-named source's code is named by its code key, and so is
-            // every variant emitted from that code.
-            .code_key = if (source_spec.code_key) |source_key| variantCodeKey(source_key, identity) else null,
+            .code_key = identity.derivedCodeKey(source_spec.code_key),
             .args = source_spec.args,
             .erased_reuse_arg = source_spec.erased_reuse_arg,
             .erased_call_args = source_spec.erased_call_args,
@@ -3585,6 +3575,7 @@ const Inserter = struct {
                 }
                 switch (DynOps.ownership(op)) {
                     .none, .borrow_operands, .call_erased => {},
+                    .release_component => arcInvariant("a field was released before ARC"),
                     .borrow_component, .alias => if (step.retain_assign_ref_target) {
                         next = try self.retainLocalIfRc(dyn_stmt.target.?, .{ .stmt = at, .reason = .alias_bind }, next);
                     },
@@ -6257,6 +6248,7 @@ const Inserter = struct {
         };
         step.retain_assign_ref_target = false;
         switch (DynOps.ownership(op)) {
+            .release_component => arcInvariant("a field was released before ARC"),
             .none, .borrow_operands => {
                 step.pre_release = if (try self.transferForFreshBind(owned, target)) self.releaseDecision(target) else null;
             },
@@ -9192,7 +9184,9 @@ const Inserter = struct {
     }
 
     /// Release the stored units in `slots` of the struct `source`, whose
-    /// slots start at `slot_base` among the set's. A field all of whose
+    /// slots start at `slot_base` among the set's. A dynamic or boxable field
+    /// of a dynamic product is released in its slot through the product's
+    /// descriptor (`DynOp.release_field`). Any other field all of whose
     /// refcounted slots are released is taken whole into a temporary and
     /// released through its layout's helper; a struct field with only some
     /// released is read as a view, marked with the slots it no longer holds,
@@ -9219,16 +9213,23 @@ const Inserter = struct {
             var coverage: SlotCoverage = .{};
             self.slotCoverage(slots, field.layout, first, &coverage);
             if (!coverage.in) continue;
-            // A boxable field leaves its slot when it is taken, so its
-            // temporary holds the value in storage of its own.
+            const is_dynamic = self.layouts.getLayout(field.layout).tag == .dynamic;
+            if (field.boxable or (is_dynamic and self.store.dynFieldAccess(source, @intCast(field.index)) == .index)) {
+                std.debug.assert(!coverage.out);
+                tail = try self.store.addCFStmt(.{ .dyn = .{
+                    .target = null,
+                    .data = try self.store.addStmtRow(LIR.DynOp, .{ .release_field = .{ .base = source, .field = @intCast(field.index) } }),
+                    .next = tail,
+                } }, self.rcOrigin(cause, .decref, local));
+                continue;
+            }
             const temp = try self.store.addLocal(.{
                 .layout_idx = field.layout,
-                .dyn = if (self.layouts.getLayout(field.layout).tag == .dynamic) .{ .desc = field.desc.?, .storage = if (field.boxable) .frame else .view } else null,
+                .dyn = if (is_dynamic) .{ .desc = field.desc.?, .storage = .view } else null,
             });
             try self.dismantle_temps.append(self.lane_allocator, temp);
             const read_op: LIR.RefOp = LIR.RefOp.field(source, @intCast(field.index));
             if (coverage.out) {
-                std.debug.assert(!field.boxable);
                 tail = try self.releaseSlotsFrom(local, temp, first, slots, cause, tail);
                 tail = try self.store.addCFStmt(.{ .assign_ref = .{
                     .target = temp,
@@ -9250,10 +9251,7 @@ const Inserter = struct {
             tail = try self.store.addCFStmt(.{ .assign_ref = .{
                 .target = temp,
                 .op = read_op,
-                .extra = try self.store.addOptionalStmtRow(LIR.RefExtra, .{
-                    .take_kind = .take,
-                    .releases_recursion_box = field.boxable,
-                }),
+                .extra = try self.store.addOptionalStmtRow(LIR.RefExtra, .{ .take_kind = .take }),
                 .next = tail,
             } }, self.dismantleOrigin(cause, local));
         }
@@ -25426,7 +25424,7 @@ test "ARC dynamic product takes independently stored fields and preserves aliase
     }
 }
 
-test "ARC stamps the box release on every take of a boxable dynamic product field" {
+test "ARC takes a boxable dynamic product field with a box release and releases the others in their slots" {
     var d = try DynFixture.init();
     defer d.deinit();
     const record_desc = try d.desc();
@@ -25448,26 +25446,40 @@ test "ARC stamps the box release on every take of a boxable dynamic product fiel
     _ = try insert(&d.f.store, &d.f.layouts, .{ .roots = &.{proc}, .specialize = false });
     try testing.expectEqual(@as(usize, 0), d.f.countRc(field, .incref));
     try d.f.expectRc(param, 0, 0, 0);
-    // The field moved to the append and the one released in its place both
-    // leave their slots by a stamped take into storage of their own.
-    var seen = [_]bool{ false, false };
+    // The field moved to the append leaves its slot by a stamped take into
+    // storage of its own, and the other is released where the record stores it.
+    var taken = [_]usize{ 0, 0 };
+    var release: ?LIR.CFStmtId = null;
     for (0..d.f.store.cfStmtCount()) |stmt_index| {
-        const stmt = d.f.store.getCFStmtImmediate(@fromBackingInt(@intCast(@as(u32, @intCast(stmt_index)))));
+        const stmt_id: LIR.CFStmtId = @fromBackingInt(@intCast(@as(u32, @intCast(stmt_index))));
+        const stmt = d.f.store.getCFStmtImmediate(stmt_id);
+        if (stmt.* == .dyn) {
+            const op = d.f.store.stmtRow(stmt.dyn.data);
+            if (op != .release_field) continue;
+            try testing.expectEqual(@as(?LIR.CFStmtId, null), release);
+            try testing.expectEqual(param, op.release_field.base);
+            try testing.expectEqual(@as(u32, 1), op.release_field.field);
+            release = stmt_id;
+        }
         if (stmt.* != .assign_ref) continue;
         const assign = stmt.assign_ref;
         const extra = d.f.store.stmtRowOrDefault(assign.extra);
         if (assign.op.kind != .field or assign.op.source != param or extra.take_kind != .take) continue;
         try testing.expect(extra.releases_recursion_box);
         try testing.expectEqual(LIR.DynStorage.frame, d.f.store.getLocal(assign.target).dyn.?.storage);
-        seen[assign.op.index] = true;
+        taken[assign.op.index] += 1;
     }
-    try testing.expectEqualSlices(bool, &.{ true, true }, &seen);
+    try testing.expectEqualSlices(usize, &.{ 1, 0 }, &taken);
     var diag: arc_certify.Diagnostic = .{};
     const sigs = [_]arc_sig.RcSig{.{}};
     arc_certify.certifyStore(testing.allocator, &d.f.store, &d.f.layouts, .{ .sigs = &sigs }, &.{proc}, &diag) catch |err| {
         std.debug.print("boxable dynamic product certification failed: {any}\n", .{diag});
         return err;
     };
+    // The record no longer holds the field that moved out, so a release of
+    // that field, which also leaves the other one held, is rejected.
+    d.f.store.getCFStmtPtr(release.?).dyn.data = try d.f.store.addStmtRow(LIR.DynOp, .{ .release_field = .{ .base = param, .field = 0 } });
+    try testing.expectError(error.Certification, arc_certify.certifyStore(testing.allocator, &d.f.store, &d.f.layouts, .{ .sigs = &sigs }, &.{proc}, &diag));
 }
 
 test "ARC erased argument products take fields and preserve prefix and scalar reads" {

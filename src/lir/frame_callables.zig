@@ -254,8 +254,13 @@ const DefCollector = struct {
     }
 };
 
-fn isRcStmt(stmt: LIR.CFStmt) bool {
-    return stmt == .incref or stmt == .decref or stmt == .free;
+/// Whether `stmt` only retains or releases, in whole or one field at a time.
+fn isRcStmt(store: *const LirStore, stmt: LIR.CFStmt) bool {
+    return switch (stmt) {
+        .incref, .decref, .free => true,
+        .dyn => |dyn| store.stmtRow(dyn.data) == .release_field,
+        else => false,
+    };
 }
 
 /// The capture field `stmt` reads out of `container`, if it reads one by
@@ -341,7 +346,7 @@ fn collectUses(
         if (store.localLayout(container) == .opaque_ptr and store.localDyn(container) == null) continue;
         for (uses.of(container)) |stmt_id| {
             const stmt = store.getCFStmt(stmt_id);
-            if (isRcStmt(stmt)) continue;
+            if (isRcStmt(store, stmt)) continue;
             const field = fieldRead(store, stmt, container) orelse return uses;
             if (isErased(store, layouts, field.local)) try scratch.fields.append(allocator, field);
         }
@@ -423,6 +428,7 @@ pub fn classifyUse(store: *const LirStore, stmt_id: CFStmtId, local: LocalId) Us
             .table_entry,
             .copy,
             .field_addr,
+            .release_field,
             .list_item_addr,
             .box_payload_addr,
             .tag_discriminant,
@@ -536,7 +542,7 @@ const ParamSolver = struct {
         if (uses.recordDefs(record) != 1) return null;
         const record_uses = uses.of(record);
         for (record_uses) |stmt_id| {
-            if (isRcStmt(self.store.getCFStmt(stmt_id))) continue;
+            if (isRcStmt(self.store, self.store.getCFStmt(stmt_id))) continue;
             const packing = Packing.of(self.store, stmt_id) orelse return null;
             if (packing.capture != record) return null;
         }

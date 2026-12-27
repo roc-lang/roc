@@ -21761,6 +21761,9 @@ descriptor explicitly as an operand:
   stored discriminant and directly indexes the descriptor's variant table.
   Nominal unwrapping, recursion boxes, and zero-sized payload addressing
   remain explicit descriptor rules.
+- `dyn_release_field(base, field)` releases the value field `field` of `base`
+  stores, in its slot. ARC emits it for a field a dying record still holds;
+  no other stage does.
 - `dyn_tag(dst, desc, discriminant, payloads)` builds the variant at
   `discriminant`, an index operand as `dyn_field_addr`'s is.
 - `dyn_eq`, `dyn_hash`, and `dyn_inspect` call the descriptor-guided runtime
@@ -22662,8 +22665,9 @@ nothing to a callable whose refcount word is `REFCOUNT_FRAME` (Frame
 Callables), and the wasm backend's inline erased-callable reference counts
 test the same word. The Boxy runtime reads descriptors and nothing else: descriptor-guided copy,
 incref, decref, equality, hashing, inspection, and representation
-adaptation, component addressing and construction, the release of the
-recursion box a field take leaves, the list operations that take an item
+adaptation, component addressing and construction, the take of a field or
+payload with the release of the recursion box it leaves, the release of a
+field in its slot, the list operations that take an item
 descriptor, and the shared capture drop. It composes,
 interns, and allocates no descriptor or dictionary, and holds no state of its
 own: no cache, no lock, no atomic, and no thread-local. It has no procedure
@@ -29815,9 +29819,7 @@ initializer, and every procedure a statement, const plan, or data value takes
 the address of. Beyond that, the procedure has a body and the Roc ABI, has no
 hosted or erased-call role, and is neither stable
 (`LIR.LirProcSpec.stable_signature`), exported, a module worker, external,
-linked, nor a static initializer. A specialized dev build fixes every signature
-(`owned_proc_signatures` marks every procedure stable), so there no procedure
-qualifies and the normalization reads no statement.
+linked, nor a static initializer.
 
 Compaction remaps every statement of every body, and records each direct call
 of a procedure whose parameters may change as it does, with the procedure
@@ -30777,18 +30779,26 @@ every field whose inline size some substitution leaves unbounded, a type
 variable included. Type arguments reached only through a list, explicit box,
 or callable do not affect inline size. ARC stamps a take of a boxable field
 (`RefExtra.releases_recursion_box`): the read moves the value into storage of
-the target's own, and the backend then releases the slot through the
-product's descriptor (`roc_desc_field_release_box`). A slot that is a
+the target's own and then releases the slot through the product's descriptor,
+which is one runtime call for a target in frame storage
+(`roc_desc_field_take`) and a read followed by `roc_desc_field_release_box`
+for a committed layout. A slot that is a
 recursion box holding the last reference frees its allocation without
 releasing the value that left; one that other holders share gives the moved
 value a reference of its own and drops the slot's reference to the box; a
 slot that is the value itself holds nothing further. A boxable field is
 never an ownership-complete field read of its product, so its units leave
-only by a stamped take, and ARC releases a boxable field it does not take by
-taking it into a frame temporary and releasing that. A boxable field whose
+only by a stamped take or by a release in its slot. A boxable field whose
 committed layout is a struct spreads over several slots of one box, so its
 read is never a view of its product's slots: ARC moves it, retains it, or
 releases it whole, and never one of its slots through the box.
+
+ARC releases the dynamic and boxable fields that a dying dynamic product
+still holds, other than an open row's rest, where the product stores them:
+`dyn.release_field` names the product and the field and is one runtime call
+(`roc_desc_field_decref`), so a field left behind is never addressed, copied
+out, or given frame storage. The statement defines nothing, only ARC emits
+it, and the certifier spends the product's unit for that field on it.
 
 A dynamic tag union has no enumerated shape, but each of its payload reads
 names the variant it reads: the read sits under the arm that matched the tag,
@@ -32231,21 +32241,41 @@ general mode specialization. All forms run the identical solver and therefore
 may differ only in optional RC placement and proc count, never observable
 program results.
 
-Dev mode retains standalone procedures (`.procedures`). Its explicit
-`owned_proc_signatures` policy pins each procedure to the type-determined
-owned base ABI, with demand holes borrowed and returns owned. Compile-time
-evaluation selects the same policy. Optimized runtime consumers keep inferred
-base signatures. Mandatory outcome-restitution variants remain available to
-callers that can demand them. Generated code names its procedure by content
-identity and its locals by position in the procedure's frame.
+Dev mode retains standalone procedures (`.procedures`). ARC infers their base
+signatures from their bodies, as in every other build, and compile-time
+evaluation, which lowers with a dev build's settings, infers the same ones.
+Generated code names its procedure by content identity and its locals by
+position in the procedure's frame.
 
-Dev procedure ownership policy is explicit input to direct LIR lowering, not
-inferred from cache hits, source locations, or the presence of code keys.
-`LirPolicy` preserves it across shared-program consumer continuations. The
-existing site-call stability rule still applies to consumers that infer base
-signatures but use site code keys. Standalone dev procedures trade call-boundary
-optimization for a stable ownership ABI; tag-case fusion, TRMC, and loop
-append promotion retain their existing meaning and eligibility.
+### Procedure Signatures And Edits
+
+A specialized dev build and compile-time evaluation name an app's procedures by
+site (`site_code_keys`), so that editing an app function's body leaves every
+procedure reaching it from outside the app unchanged ("Object Symbol Names"). Code calling
+a procedure depends on its ownership signature, and an inferred signature
+follows the body, so a procedure that code outside the app can call is stable
+(`LIR.LirProcSpec.stable_signature`): ARC pins it to the signature its types
+determine, with every argument owned and whole, demand holes borrowed, and the
+result owned. `markStableSignatures` marks exactly these procedures: the
+members of the lambda sets in the signature of a procedure without a code key,
+and the app functions such a procedure's code reaches.
+
+Code with a code key is compiled again whenever a body it calls changes, so its
+calls need no fixed signature. Through one, a caller that updates one field of
+a record after passing the record to a function that reads another would retain
+the updated field for the call, and the update would copy it. So
+`StableSignatures` gives each stable procedure that such code calls, and whose
+arguments can hold refcounted data, a second version with the same body and an
+inferred signature, and points those calls at it. The stable procedure stays
+for the callers its signature is fixed for, and compaction drops it when it has
+none. A call variant (`BodyClone.cloneCallVariant`) can be called by whatever
+calls its source, so a stable procedure's variants are stable, and each derived
+procedure's code key follows from its source's
+(`LIR.ProcIdentity.derivedCodeKey`).
+
+The step runs before compaction, so unread-parameter pruning, borrowed read
+slots, and every other signature improvement apply to the second version as to
+any procedure this program alone calls.
 
 ### Outcome-Conditioned Argument Restitution
 
@@ -33845,10 +33875,8 @@ moved, stored or returned whole somewhere, so it has no row; outcome
 restitution names only such parameters, and the two never meet. Pinned
 procedures (roots, hosted, erased-callable, and stable-signature procedures)
 publish none, since a caller compiled against one body could otherwise be
-paired with another. So a specialized dev build, whose procedures are all
-stable, publishes none, and a call there needs every field of its argument. An
-unspecialized dev build fixes no signature this way, and publishes rows as an
-optimized build does. An exported worker's object publishes the slots its body
+paired with another ("Procedure Signatures And Edits"). A dev build publishes
+rows as an optimized build does. An exported worker's object publishes the slots its body
 never reads with the rest of its solved signature
 (`LirProcSpec.rc_param_unread_slots`, Per-Module Output), and they are the
 rows of the body-less external procedure an importer calls.

@@ -1,8 +1,7 @@
 //! Regression for https://github.com/roc-lang/roc/issues/13269: a zero-sized
 //! capture argument needs a reaching definition just like any other argument.
-//! Nothing reads a zero-sized capture, so these programs fix every
-//! procedure's signature, as specialized dev builds do, to keep the argument
-//! passed.
+//! Nothing reads a zero-sized capture, so these programs keep the parameters
+//! nothing reads, and with them the argument.
 
 const std = @import("std");
 const layout = @import("layout");
@@ -19,7 +18,7 @@ test "issue 13269: specialized call defines its zero-sized capture argument" {
         \\    c(0, |_| a)
         \\    Ok({})
         \\}
-    , .{ .specialization_strategy = .lss, .owned_proc_signatures = true }, expectDefinedCapture);
+    , .{ .specialization_strategy = .lss, .prune_proc_params = false }, expectDefinedCapture);
 }
 
 test "issue 13269: a tagged callable's empty captures are defined in their arms" {
@@ -32,7 +31,7 @@ test "issue 13269: a tagged callable's empty captures are defined in their arms"
         \\    echo!(Str.inspect(c(0, f)))
         \\    Ok({})
         \\}
-    , .{ .specialization_strategy = .lss, .owned_proc_signatures = true }, expectDefinedTaggedCaptures);
+    , .{ .specialization_strategy = .lss, .prune_proc_params = false }, expectDefinedTaggedCaptures);
 }
 
 fn expectDefinedCapture(store: *const lir.LirStore, layouts: *const layout.Store) harness.LowerToLirHarnessError!void {

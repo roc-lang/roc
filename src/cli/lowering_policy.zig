@@ -80,7 +80,8 @@ pub fn zeroDictSeedForOpt(opt: OptLevel) bool {
     };
 }
 
-/// Give dev procedures stable code keys for hot reload (`TargetConfig.site_code_keys`).
+/// Name a dev build's app procedures by site, so an edit of one leaves the code
+/// outside the app that reaches it unchanged (`TargetConfig.site_code_keys`).
 pub fn siteCodeKeysForOpt(opt: OptLevel) bool {
     return switch (opt) {
         .dev => true,
@@ -217,7 +218,6 @@ pub fn checkedRuntimeLoweringConfig(
             .list_in_place_map = listInPlaceMapForOpt(opt, specialization_strategy),
             .zero_dict_seed = zeroDictSeedForOpt(opt),
             .site_code_keys = siteCodeKeysForOpt(opt),
-            .owned_proc_signatures = opt == .dev,
             .tag_reachability = tagReachabilityForOpt(opt),
             .scoped_gvn = optimizeLirForOpt(opt),
             .sink_pure = optimizeLirForOpt(opt),

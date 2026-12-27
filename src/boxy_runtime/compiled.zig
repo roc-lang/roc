@@ -149,6 +149,30 @@ pub fn fieldReleaseBox(desc: *const TypeDesc, base: [*]u8, field_index: u32, ops
     releaseSlotBox(field.desc, base + field.offset, ops);
 }
 
+/// Move field `field_index` of the record or tuple at `base` to `dst`: its
+/// value's bytes are copied there, and then its slot is released as
+/// `fieldReleaseBox` does.
+pub fn fieldTake(desc: *const TypeDesc, base: [*]u8, field_index: u32, dst: [*]u8, ops: *RocOps) void {
+    const record = recordOf(desc, ops);
+    if (field_index >= record.count) invariant(ops, "a field index past its record's fields");
+    const field = record.fieldBySemanticIndex(field_index);
+    const slot = base + field.offset;
+    if (field.desc.kind != .recursive_box) return walk.copyBytes(dst, slot, field.desc.size);
+    walk.copyBytes(dst, componentAddr(field.desc, slot), field.desc.child.?.size);
+    releaseSlotBox(field.desc, slot, ops);
+}
+
+/// Release the value field `field_index` of the record or tuple at `base`
+/// stores, in its slot: a slot that is a recursion box gives up its reference
+/// to the box, and the last one releases what the box holds.
+pub fn fieldDecref(desc: *const TypeDesc, base: [*]u8, field_index: u32, ops: *RocOps) void {
+    if (!desc.flags.contains_refcounted) return;
+    const record = recordOf(desc, ops);
+    if (field_index >= record.count) invariant(ops, "a field index past its record's fields");
+    const field = record.fieldBySemanticIndex(field_index);
+    if (field.desc.flags.contains_refcounted) walk.decref(field.desc, base + field.offset, ops);
+}
+
 /// `fieldReleaseBox` for the only payload of the active variant of the tag
 /// union at `base`.
 pub fn tagPayloadReleaseBox(desc: *const TypeDesc, base: [*]u8, ops: *RocOps) void {

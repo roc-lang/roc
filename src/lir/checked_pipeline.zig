@@ -33,6 +33,7 @@ const TagReachability = @import("tag_reachability.zig");
 const ScopedGvn = @import("scoped_gvn.zig");
 const SinkPure = @import("sink_pure.zig");
 const ReachableProcs = @import("reachable_procs.zig");
+const StableSignatures = @import("stable_signatures.zig");
 const PruneProcParams = @import("prune_proc_params.zig");
 const DebugPrint = @import("debug_print.zig");
 const PassDump = @import("pass_dump.zig");
@@ -287,14 +288,14 @@ pub const TargetConfig = struct {
     host_boundary_digests: bool = false,
     /// Give site-named procedures stable code identities across consumers.
     site_code_keys: bool = false,
-    /// Keep the dev procedure ownership ABI independent of caller demand.
-    /// Optimized consumers leave this off and infer their base signatures.
-    owned_proc_signatures: bool = false,
     /// Thread slack counters through loop-carried append-only lists so the
     /// per-element ownership and capacity checks amortize. Always on outside
     /// tests; shape-comparison tests turn it off because promotion
     /// intentionally changes the loop skeleton of qualifying sides.
     promote_loop_appends: base.TestSwitch(true) = .{},
+    /// Remove the procedure parameters nothing reads. Always on outside tests;
+    /// tests turn it off to inspect a parameter their program never reads.
+    prune_proc_params: base.TestSwitch(true) = .{},
     /// Let Monotype replay completed interface summaries. Always on outside
     /// tests; tests turn it off to expand every interface request freshly,
     /// which must lower the same program.
@@ -946,6 +947,8 @@ pub const PassStep = enum {
     erased_owner,
     return_slot,
     str_append,
+    /// Giving callers with a code key their own versions of stable procedures.
+    stable_signatures,
     /// Lowering 128-bit division by constants and Dec multiplication by
     /// literals to multiplies and shifts.
     constant_operands,
@@ -1581,8 +1584,8 @@ pub const LirPolicy = struct {
     list_in_place_map: bool,
     host_boundary_digests: bool,
     site_code_keys: bool,
-    owned_proc_signatures: bool,
     promote_loop_appends: base.TestSwitch(true),
+    prune_proc_params: base.TestSwitch(true),
     fuse_tag_cases: bool,
     reuse_boxes: bool,
     thread_confined_rc: bool,
@@ -2247,7 +2250,6 @@ fn generateConsumerLir(prepared: *PreparedSolved, consumer: Consumer) LowerResou
     var lowered = try postcheck.SolvedLirLower.runBorrowed(allocator, target.target_usize, &prepared.program, .{
         .root_manifest = consumer.roots,
         .site_code_keys = target.site_code_keys,
-        .owned_proc_signatures = target.owned_proc_signatures,
         .inline_plan = prepared.inline_plan.view(),
         .post_check_executor = target.post_check_executor,
         .inline_expects = target.inline_expects,
@@ -2419,6 +2421,13 @@ fn finishLoweredOutput(
     try StrAppend.run(&lowered.lir_result.store, &lowered.lir_result.layouts);
     str_append_scope.end();
     PassDump.program(&lowered.lir_result, "after_str_append");
+    // Only a program whose procedures have code keys has stable ones.
+    if (target.site_code_keys) {
+        var stable_signatures_scope = PassStepScope.begin(target.timing, .stable_signatures);
+        try StableSignatures.run(allocator, &lowered.lir_result.store, &lowered.lir_result.layouts);
+        stable_signatures_scope.end();
+        PassDump.program(&lowered.lir_result, "after_stable_signatures");
+    }
     var constant_operands_scope = PassStepScope.begin(target.timing, .constant_operands);
     try ConstantOperands.run(&lowered.lir_result.store);
     constant_operands_scope.end();
@@ -2442,7 +2451,7 @@ fn finishLoweredOutput(
     // value at the call, which keeps it shared past any consuming use before
     // the call (design.md "Unread Procedure-Parameter Pruning").
     var prune_params_scope = PassStepScope.begin(target.timing, .prune_proc_params);
-    try PruneProcParams.runWithCalls(allocator, &lowered.lir_result.store, &entered.entered, &entered.calls, compact_guarded);
+    if (target.prune_proc_params.enabled()) try PruneProcParams.runWithCalls(allocator, &lowered.lir_result.store, &entered.entered, &entered.calls, compact_guarded);
     prune_params_scope.end();
     PassDump.program(&lowered.lir_result, "after_prune_proc_params");
     if (target.scoped_gvn) {
@@ -2879,13 +2888,13 @@ fn checkedPipelineInvariant(comptime message: []const u8) noreturn {
     base.invariant("checked pipeline invariant violated: {s}", .{message});
 }
 
-test "LIR ownership policy survives shared consumer continuation without a cache" {
-    for ([_]bool{ false, true }) |owned| {
-        const producer: TargetConfig = .{ .owned_proc_signatures = owned };
+test "LIR policy survives shared consumer continuation without a cache" {
+    for ([_]bool{ false, true }) |specialize| {
+        const producer: TargetConfig = .{ .specialize_arc_modes = specialize };
         const policy = LirPolicy.fromTarget(producer);
-        var consumer: TargetConfig = .{ .owned_proc_signatures = !owned };
+        var consumer: TargetConfig = .{ .specialize_arc_modes = !specialize };
         policy.applyTo(&consumer);
-        try std.testing.expectEqual(owned, consumer.owned_proc_signatures);
+        try std.testing.expectEqual(specialize, consumer.specialize_arc_modes);
     }
 }
 

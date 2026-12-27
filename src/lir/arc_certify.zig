@@ -2985,6 +2985,35 @@ const Certifier = struct {
         return self.layouts.ownershipSlotCount(self.store.getLocal(origin).layout_idx);
     }
 
+    /// Consumes the stored units of `slots` of `value` itself.
+    fn consumeOwnSlots(self: *Certifier, state: *State, value: ValueId, slots: SlotRange) CertifyError!bool {
+        if (try self.parentUnit(state, value, slots, try self.valueWalkScratch(), null, .consume)) return true;
+        // The units the value holds by name can be ones it raised for itself,
+        // while the unit it was taken with is still counted where it was read
+        // from. The slots are then of that one.
+        if (!try self.tryClaim(state, value)) return false;
+        try state.addBalance(value, 1);
+        return try self.parentUnit(state, value, slots, try self.valueWalkScratch(), null, .consume);
+    }
+
+    /// Releasing a field in its slot spends the unit the product stores there,
+    /// exactly as taking the field and releasing what was taken does.
+    fn releaseField(self: *Certifier, state: *State, record: LIR.LocalId, index: u32) CertifyError!void {
+        self.diag.context_local = record;
+        self.diag.context_proc = self.current_proc;
+        const fields = arc_dismantle.ProductFields.of(self.store, self.layouts, record) orelse
+            return self.fail("release of field {d} of local {d}, which has no ownership shape", .{ index, @backingInt(record) });
+        if (self.store.localDyn(record) == null or index >= fields.len() or self.store.dynFieldAccess(record, index) != .index)
+            return self.fail("release of field {d} of local {d}, which has no such slot", .{ index, @backingInt(record) });
+        const value = state.valueOf(record);
+        const slots: SlotRange = .{
+            .first = fields.slotBase(index),
+            .count = self.layouts.ownershipSlotCount(fields.at(index).layout),
+        };
+        if (value == no_value or !try self.consumeOwnSlots(state, value, slots))
+            return self.fail("release of field {d} of local {d} without its ownership unit", .{ index, @backingInt(record) });
+    }
+
     /// Consumes the stored units of the slots of argument `local` that a
     /// call's callee reads (`reads`), which are all an owned position with a
     /// read-slot row receives. The caller keeps the others.
@@ -2996,15 +3025,7 @@ const Certifier = struct {
         for (0..self.originSlotCount(value)) |index| {
             const slot: u32 = @intCast(index);
             if (!required.contains(slot) or !reads.has(self.store, slot)) continue;
-            const own: SlotRange = .{ .first = slot, .count = 1 };
-            if (try self.parentUnit(state, value, own, try self.valueWalkScratch(), null, .consume)) continue;
-            // The units the value holds by name can be ones it raised for
-            // itself, while the unit it was taken with is still counted where
-            // it was read from. The call receives slots of that one.
-            if (try self.tryClaim(state, value)) {
-                try state.addBalance(value, 1);
-                if (try self.parentUnit(state, value, own, try self.valueWalkScratch(), null, .consume)) continue;
-            }
+            if (try self.consumeOwnSlots(state, value, .{ .first = slot, .count = 1 })) continue;
             self.diag.context_local = local;
             self.diag.context_proc = self.current_proc;
             return self.fail("call consumed slot {d} of local {d} without its ownership unit", .{ slot, @backingInt(local) });
@@ -6748,6 +6769,7 @@ const Certifier = struct {
                         .table_entry,
                         .copy,
                         .field_addr,
+                        .release_field,
                         .list_item_addr,
                         .box_payload_addr,
                         .tag_payload_addr,
@@ -8136,8 +8158,9 @@ const Certifier = struct {
         self.dyn_operands.clearRetainingCapacity();
         try DynOps.Operands.of(op).appendAll(self.store, self.allocator, &self.dyn_operands);
         const ownership = DynOps.ownership(op);
-        if (target == null and op != .frame_alloc) return self.fail("dyn {s} has no target", .{@tagName(op)});
-        if (target != null and op == .frame_alloc) return self.fail("dyn frame_alloc has a target", .{});
+        const defines_nothing = op == .frame_alloc or op == .release_field;
+        if (target == null and !defines_nothing) return self.fail("dyn {s} has no target", .{@tagName(op)});
+        if (target != null and defines_nothing) return self.fail("dyn {s} has a target", .{@tagName(op)});
         for (self.dyn_operands.items) |operand| _ = try self.requireLive(state, operand);
         switch (ownership) {
             .none => {
@@ -8160,6 +8183,7 @@ const Certifier = struct {
                     _ = try self.bindFresh(state, defined, 0, &.{state.valueOf(base_local)});
                 }
             },
+            .release_component => |record| try self.releaseField(state, record, op.release_field.field),
             .alias => |source| {
                 const defined = target.?;
                 if (defined == source) return self.fail("dyn copy into its own source {d}", .{@backingInt(source)});

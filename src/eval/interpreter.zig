@@ -8830,9 +8830,17 @@ pub const Interpreter = struct {
 
     fn execDyn(self: *LirInterpreter, frame: *Frame, stmt_id: CFStmtId, target_or_null: ?LocalId, op: LIR.DynOp) Error!void {
         if (op == .frame_alloc) return self.dynFrameAlloc(frame);
+        if (op == .release_field) {
+            const release = op.release_field;
+            const index = switch (self.store.dynFieldAccess(release.base, release.field)) {
+                .index => |index| try self.indexAt(frame, index),
+                .rest => unreachable, // ARC releases the rest of an open row's record through its own descriptor
+            };
+            return boxy.compiled.fieldDecref(try self.descAt(frame, self.store.getLocal(release.base).dyn.?.desc), try self.localBytes(frame, release.base), index, &self.roc_ops);
+        }
         const target = try self.requireDynTarget(target_or_null, op);
         switch (op) {
-            .frame_alloc => unreachable, // handled above
+            .frame_alloc, .release_field => unreachable, // handled above
             .erased_slot => |slot| {
                 const data = frameCallableData(frame, stmt_id);
                 builtins.erased_callable.initSlot(data, erased_callable_context_capture_offset + slot.capacity);

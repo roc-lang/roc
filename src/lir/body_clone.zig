@@ -1971,6 +1971,9 @@ fn callVariantIdentity(
 /// `rewriter` and whose arguments are `spec.leading_args` followed by the
 /// source's own. The source proc is left untouched; callers cache the result
 /// so one variant serves every fused call site.
+///
+/// Whatever calls the source may call the variant, so the variant of a stable
+/// procedure is stable, and its code is named by the source's.
 pub fn cloneCallVariant(
     comptime Rewriter: type,
     store: *LirStore,
@@ -1978,6 +1981,30 @@ pub fn cloneCallVariant(
     source: LIR.LirProcSpecId,
     rewriter: Rewriter,
     spec: CallVariantSpec,
+) Allocator.Error!LIR.LirProcSpecId {
+    const identity = try callVariantIdentity(store, layouts, store.getProcSpecImmediate(source).identity, spec);
+    const variant = try cloneInto(Rewriter, store, source, rewriter, spec, identity);
+    store.getProcSpecPtr(variant).stable_signature = store.getProcSpecImmediate(source).stable_signature;
+    return variant;
+}
+
+/// Clone `source` unchanged, under the identity `role` derives from its own.
+pub fn cloneProc(store: *LirStore, source: LIR.LirProcSpecId, role: []const u8) Allocator.Error!LIR.LirProcSpecId {
+    const spec = store.getProcSpec(source);
+    const clone = try cloneInto(struct {}, store, source, .{}, .{ .leading_args = &.{}, .ret_layout = spec.ret_layout }, spec.identity.derived(role, ""));
+    const cloned = store.getProcSpecPtr(clone);
+    cloned.shapes = spec.shapes;
+    cloned.stack_probe = spec.stack_probe;
+    return clone;
+}
+
+fn cloneInto(
+    comptime Rewriter: type,
+    store: *LirStore,
+    source: LIR.LirProcSpecId,
+    rewriter: Rewriter,
+    spec: CallVariantSpec,
+    identity: LIR.ProcIdentity,
 ) Allocator.Error!LIR.LirProcSpecId {
     const source_spec = store.getProcSpec(source);
     const source_body = source_spec.body.get() orelse
@@ -2031,7 +2058,8 @@ pub fn cloneCallVariant(
 
     const variant = try store.addProcSpec(.{
         .name = store.freshSyntheticSymbol(),
-        .identity = try callVariantIdentity(store, layouts, source_spec.identity, spec),
+        .identity = identity,
+        .code_key = identity.derivedCodeKey(source_spec.code_key),
         .args = try store.addLocalSpan(variant_args.items),
         .erased_reuse_arg = .of(erased_reuse_arg),
         .frame_locals = try store.addLocalSpan(frame_locals.items[0..unique_len]),

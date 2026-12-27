@@ -1,7 +1,7 @@
 # repro for https://github.com/roc-lang/roc/issues/13702
 #
 # Each step sets one byte of a record's list, then passes the old record to a
-# helper that reads only its `tick`. The update runs in place in every optimized
+# helper that reads only its `tick`. The update runs in place in every
 # build, whether the helper is in this module or another. Copying the 32 MiB
 # list on each of the 200,000 steps would take many minutes.
 import Ticks

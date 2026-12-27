@@ -481,6 +481,7 @@ const Printer = struct {
                 .immediate => |index| try writer.print(" #{d}", .{index}),
                 .local => {},
             },
+            .release_field => |field| try writer.print(" #{d}", .{field.field}),
             .tag => |tag| switch (tag.discriminant) {
                 .immediate => |discriminant| try writer.print(" #{d}", .{discriminant}),
                 .local => {},

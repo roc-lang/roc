@@ -82,12 +82,11 @@ fn expectHostAbiCallablesUseErasedRepresentation(
 }
 
 test "host ABI callable positions commit erased layouts without collapsing outer boxes" {
-    // The provided functions ignore their arguments, so their signatures are
-    // fixed, as specialized dev builds fix them, to keep each parameter to
-    // inspect.
+    // The provided functions ignore their arguments, so unread parameters stay
+    // to keep each one to inspect.
     try harness.runAppPathLirInspection(
         "test/postcheck/provided_callable_boundary/app.roc",
-        .{ .owned_proc_signatures = true },
+        .{ .prune_proc_params = false },
         expectHostAbiCallablesUseErasedRepresentation,
     );
 }

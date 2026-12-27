@@ -42,6 +42,7 @@ pub const LocalWrites = @import("LocalWrites.zig");
 /// Struct-typed join parameters split into per-field parameters before ARC.
 pub const PruneJoinParams = @import("prune_join_params.zig");
 pub const PruneProcParams = @import("prune_proc_params.zig");
+pub const StableSignatures = @import("stable_signatures.zig");
 pub const ScalarizeJoins = @import("scalarize_joins.zig");
 pub const TagCaseFusion = @import("tag_case_fusion.zig");
 pub const KnownTagJump = @import("known_tag_jump.zig");
@@ -201,6 +202,7 @@ test "lir tests" {
     std.testing.refAllDecls(DynMetadata);
     std.testing.refAllDecls(PruneJoinParams);
     std.testing.refAllDecls(PruneProcParams);
+    std.testing.refAllDecls(StableSignatures);
     std.testing.refAllDecls(ScalarizeJoins);
     std.testing.refAllDecls(ComptimeValueGuards);
     std.testing.refAllDecls(RangeProve);
