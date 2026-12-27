@@ -1820,6 +1820,10 @@ deciding_plain_rank: ?Rank = null,
 /// Whether a method call on a plain record or tag union is waiting for its
 /// definition's boundary (`deciding_plain_rank`).
 plain_decisions_waiting: bool = false,
+/// Whether methods are being decided whose rejections wait for literals to
+/// take their defaults (`PostponedRejection`).
+postponing_rejections: bool = false,
+postponed_rejections: std.ArrayListUnmanaged(PostponedRejection) = .empty,
 /// The walk `waitsForPlainDecision` runs over a compared value's data.
 plain_wait_pending: std.ArrayListUnmanaged(PlainWaitStep) = .empty,
 /// The classes the walk visited, in order. When it found an undecided tail,
@@ -2536,6 +2540,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .reporting_annotated_row_value = .lexical,
     .deciding_plain_rank = .lexical,
     .plain_decisions_waiting = .settled,
+    .postponing_rejections = .lexical,
+    .postponed_rejections = .settled,
     .plain_wait_pending = .scratch,
     .plain_wait_visited = .scratch,
     .plain_wait_seen = .scratch,
@@ -51417,7 +51423,9 @@ fn finalizeTypes(self: *Self, env: *Env, scope: FinalizeScope) std.mem.Allocator
         // Before literals take their defaults, so a decision can still give
         // them their types, as at a definition's boundary.
         try self.liftPendingWidenedSources(env, self.first_pending_widened_lift, .boundary_open);
+        self.postponing_rejections = true;
         try self.decidePlainMethodsAtBoundary(env);
+        self.postponing_rejections = false;
         try self.finalizeLiteralDefaults(env);
 
         // Committing a default can spawn deferred static-dispatch
@@ -51440,6 +51448,7 @@ fn finalizeTypes(self: *Self, env: *Env, scope: FinalizeScope) std.mem.Allocator
     // their defaulted types. Lift any widened source whose copy lifted during
     // defaulting/tuple access before plain-row dispatch decisions run.
     try self.liftPendingWidenedSources(env, self.first_pending_widened_lift, .boundary_open);
+    try self.reportPostponedRejections(env);
     self.deciding_plain_rank = .outermost;
     if (self.plain_decisions_waiting) {
         self.plain_decisions_waiting = false;
@@ -51865,7 +51874,12 @@ fn runLiteralDefaultingRounds(
                 }
             },
         }
-        if (self.literal_defaulting_open_roots.items.len == 0) return;
+        if (self.literal_defaulting_open_roots.items.len == 0) {
+            // The module's are reported with the rest of its plain-type
+            // decisions (`finalizeTypes`).
+            if (universe == .boundary) try self.reportPostponedRejections(env);
+            return;
+        }
         // --- 1a. Relate the known tuple accesses, and decide the open rows ---
         // no gathered literal can determine. Either can determine a gathered
         // literal.
@@ -66225,6 +66239,9 @@ fn decideRowsBeforeLiterals(self: *Self, boundary: *OpenRowBoundary, literals: [
 
     try self.readUndetermined(boundary, literals);
     defer boundary.endHoldingBack(self);
+    std.debug.assert(!self.postponing_rejections);
+    self.postponing_rejections = true;
+    defer self.postponing_rejections = false;
     var decided = false;
     while (try self.decideNextOpenRows(boundary, env)) decided = true;
     try boundary.unplaced.appendSlice(self.gpa, boundary.held_back.items);
@@ -75142,6 +75159,73 @@ fn stringLiteralRegionOfConversion(self: *Self, constraint: StaticDispatchConstr
     return first;
 }
 
+/// A rejection found while deciding what literals wait for. It determines
+/// nothing a literal could take, so it is reported once they have their
+/// defaults, showing the types they end up with.
+const PostponedRejection = struct {
+    dispatcher_var: Var,
+    constraint: StaticDispatchConstraint,
+    report: Report,
+    owner_expr: ?CIR.Expr.Idx,
+    context: Context = undefined, // `postponeRejection` sets it
+
+    const Report = union(enum) {
+        constraint: struct { kind: ConstraintErrorKind, explicit_error_expr: ?CIR.Expr.Idx },
+        /// The part that keeps the equality from being derived.
+        equality: ?Var,
+        map,
+    };
+    /// What a report reads from the relation being resolved.
+    const Context = struct {
+        relation_owner: problem.RelationOwner,
+        scheme_root: @FieldType(Self, "active_scheme_root"),
+        annotated_row_value: ?Var,
+    };
+};
+
+/// Keep `rejection` for `reportPostponedRejections` when rejections wait.
+/// Returns whether it was kept. A probe's rejection is its own outcome.
+fn postponeRejection(self: *Self, rejection: PostponedRejection) Allocator.Error!bool {
+    if (!self.postponing_rejections or self.probe_depth != 0) return false;
+    var postponed = rejection;
+    postponed.context = .{
+        .relation_owner = self.relation_owner,
+        .scheme_root = self.active_scheme_root,
+        .annotated_row_value = self.reporting_annotated_row_value,
+    };
+    try self.postponed_rejections.append(self.gpa, postponed);
+    return true;
+}
+
+fn reportPostponedRejections(self: *Self, env: *Env) Allocator.Error!void {
+    std.debug.assert(!self.postponing_rejections);
+    if (self.postponed_rejections.items.len == 0) return;
+    const scheme_root = self.active_scheme_root;
+    defer self.active_scheme_root = scheme_root;
+    const annotated_row_value = self.reporting_annotated_row_value;
+    defer self.reporting_annotated_row_value = annotated_row_value;
+    for (self.postponed_rejections.items) |rejection| {
+        const relation = try self.enterRelation(rejection.context.relation_owner);
+        self.active_scheme_root = rejection.context.scheme_root;
+        self.reporting_annotated_row_value = rejection.context.annotated_row_value;
+        switch (rejection.report) {
+            .constraint => |report| try self.reportConstraintErrorAt(
+                rejection.dispatcher_var,
+                rejection.constraint,
+                report.kind,
+                env,
+                report.explicit_error_expr,
+                rejection.owner_expr,
+            ),
+            .equality => |blocker| try self.reportEqualityError(rejection.dispatcher_var, rejection.constraint, env, rejection.owner_expr, blocker),
+            .map => try self.reportDerivedMapError(rejection.dispatcher_var, rejection.constraint, env, rejection.owner_expr),
+        }
+        try self.leaveRelation(relation);
+    }
+    self.postponed_rejections.clearRetainingCapacity();
+    try self.checkAllConstraints(env);
+}
+
 const ConstraintErrorKind = union(enum) {
     missing_method: problem.DispatcherDoesNotImplMethod.DispatcherType,
     /// The dispatcher's type derives the method, but this part of the type
@@ -75184,6 +75268,12 @@ fn reportConstraintErrorAt(
     explicit_error_expr: ?CIR.Expr.Idx,
     owner_expr: ?CIR.Expr.Idx,
 ) Allocator.Error!void {
+    if (try self.postponeRejection(.{
+        .dispatcher_var = dispatcher_var,
+        .constraint = constraint,
+        .report = .{ .constraint = .{ .kind = kind, .explicit_error_expr = explicit_error_expr } },
+        .owner_expr = owner_expr,
+    })) return;
     if (try self.constraintErrorAlreadyReported(dispatcher_var, constraint, env, explicit_error_expr)) return;
 
     // An obligation that relating two requirements of one method deferred
@@ -75357,6 +75447,12 @@ fn reportEqualityError(
     failure_expr: ?CIR.Expr.Idx,
     derive_blocker: ?Var,
 ) Allocator.Error!void {
+    if (try self.postponeRejection(.{
+        .dispatcher_var = dispatcher_var,
+        .constraint = constraint,
+        .report = .{ .equality = derive_blocker },
+        .owner_expr = failure_expr,
+    })) return;
     if (try self.constraintErrorAlreadyReported(dispatcher_var, constraint, env, failure_expr)) return;
 
     const snapshot = try self.snapshotVarForError(dispatcher_var);
@@ -75425,6 +75521,12 @@ fn reportDerivedMapError(
     env: *Env,
     owner_expr: ?CIR.Expr.Idx,
 ) Allocator.Error!void {
+    if (try self.postponeRejection(.{
+        .dispatcher_var = dispatcher_var,
+        .constraint = constraint,
+        .report = .map,
+        .owner_expr = owner_expr,
+    })) return;
     if (try self.constraintErrorAlreadyReported(dispatcher_var, constraint, env, null)) return;
 
     const snapshot = try self.snapshotVarForError(dispatcher_var);

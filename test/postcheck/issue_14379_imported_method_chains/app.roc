@@ -1,4 +1,4 @@
-app [main!] { pf: platform "../platform/main.roc" }
+app [main!] { pf: platform "../../fx/platform/main.roc" }
 
 import pf.Stdout
 import Lib

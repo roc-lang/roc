@@ -16694,6 +16694,31 @@ test "issue 14379 - comparisons nested side by side are decided from the outside
     }
 }
 
+test "issue 14379 - a rejected comparison shows the types its literals take" {
+    inline for (.{ "check = |_| {", "expect {" }) |header| {
+        inline for (.{
+            .{ "R(1, |x| x) == R(1, |x| x)", "[R(Dec, b -> b)]" },
+            .{ "R(Ok({ id: 1, f: |x| x })) == R(Ok({ id: 1, f: |x| x }))", "[R([Ok({ f: b -> b, id: Dec })])]" },
+            .{ "same(R(\"a\", |x| x), R(\"a\", |x| x))", "[R(Str, b -> b)]" },
+        }) |case| {
+            var test_env = try TestEnv.init("Test", "same = |l, r| l == r\n\n" ++ header ++ "\n    " ++ case[0] ++ "\n}");
+            defer test_env.deinit();
+            try test_env.assertOneTypeProblemMsgContains("Type Does Not Support Equality", case[1]);
+        }
+    }
+}
+
+test "issue 14379 - a method missing from a value in an expect shows the types its literals take" {
+    inline for (.{
+        .{ "{ id: 1 }.foo()", "{ id: Dec }" },
+        .{ "R({ id: 1 }).foo()", "[R({ id: Dec })]" },
+    }) |case| {
+        var test_env = try TestEnv.init("Test", "expect " ++ case[0]);
+        defer test_env.deinit();
+        try test_env.assertOneTypeProblemMsgContains("Missing Method", case[1]);
+    }
+}
+
 test "issue 14379 - an operator on lists nested in tags rejects a function at any depth" {
     inline for (.{ "T([{s}])", "T([U([{s}])])", "T([U([V([{s}])])])" }) |shape| {
         const value = std.fmt.comptimePrint(shape, .{"|x| x + 1"});
