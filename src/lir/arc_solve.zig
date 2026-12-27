@@ -5348,7 +5348,9 @@ const BorrowPlaces = struct {
     binding: *const BindingResult,
     /// The bindings that borrow through each local alone.
     borrowers: EdgeRows,
-    /// The borrows of each lender's place that merge several lenders.
+    /// The borrows that merge several lenders, once for each anchor, and
+    /// their indices by anchor.
+    merged: std.ArrayList(u32),
     merges: EdgeRows,
     /// The ordered uses of the procedure a query last asked about.
     order: ?UseOrder = null,
@@ -5363,25 +5365,31 @@ const BorrowPlaces = struct {
         const absent: u32 = @intCast(local_count);
         const lenders = try allocator.alloc(u32, local_count);
         defer allocator.free(lenders);
-        const merged = try allocator.alloc(u32, local_count);
-        defer allocator.free(merged);
-        for (lenders, merged, 0..) |*lender, *merge, index| {
+        var merged = std.ArrayList(u32).empty;
+        errdefer merged.deinit(allocator);
+        var anchors = std.ArrayList(u32).empty;
+        defer anchors.deinit(allocator);
+        for (lenders, 0..) |*lender, index| {
             const local: u32 = @intCast(index);
             lender.* = absent;
-            merge.* = absent;
             if (!binding.borrowed.isSet(local) or paramIsBorrowed(solver, local)) continue;
-            // A borrow that merges several lenders reads through more than
-            // any one of them, so it counts as a read of the whole place.
-            if (solver.join_param.isSet(local)) {
-                merge.* = binding.leader[local];
-                continue;
-            }
-            switch (solver.defs[local]) {
-                .borrow_capable => |source| lender.* = source,
-                .borrow_many => merge.* = binding.leader[local],
-                .immortal => {},
+            const merges_lenders = solver.join_param.isSet(local) or switch (solver.defs[local]) {
+                .borrow_capable => |source| lends: {
+                    lender.* = source;
+                    break :lends false;
+                },
+                .borrow_many => true,
+                .immortal => false,
                 .none, .multi, .fresh => solveInvariant("ARC borrowed binding had no lender link"),
-            }
+            };
+            if (!merges_lenders) continue;
+            // A borrow that merges several lenders reads through more than
+            // any one of them, so it counts as a read of the whole place of
+            // each.
+            const extras = binding.extrasOf(local);
+            try anchors.append(allocator, binding.leader[local]);
+            try anchors.appendSlice(allocator, extras);
+            try merged.appendNTimes(allocator, local, extras.len + 1);
         }
         var borrowers = try EdgeRows.build(allocator, local_count + 1, lenders);
         errdefer borrowers.deinit(allocator);
@@ -5389,13 +5397,15 @@ const BorrowPlaces = struct {
             .solver = solver,
             .binding = binding,
             .borrowers = borrowers,
-            .merges = try EdgeRows.build(allocator, local_count + 1, merged),
+            .merged = merged,
+            .merges = try EdgeRows.build(allocator, local_count, anchors.items),
         };
     }
 
     fn deinit(self: *BorrowPlaces, allocator: Allocator) void {
         if (self.order) |*order| order.deinit();
         self.borrowers.deinit(allocator);
+        self.merged.deinit(allocator);
         self.merges.deinit(allocator);
         self.rest.deinit(allocator);
         self.through.deinit(allocator);
@@ -5433,7 +5443,7 @@ const BorrowPlaces = struct {
     fn restReadAfter(self: *BorrowPlaces, lender: u32, target: u32, from: u32, inclusive: bool) SolveError!bool {
         const allocator = self.solver.allocator;
         self.rest.clearRetainingCapacity();
-        try self.rest.appendSlice(allocator, self.merges.row(self.binding.leader[target]));
+        for (self.merges.row(self.binding.leader[target])) |index| try self.rest.append(allocator, self.merged.items[index]);
         try self.rest.append(allocator, lender);
         while (self.rest.pop()) |member| {
             if (member == target) continue;

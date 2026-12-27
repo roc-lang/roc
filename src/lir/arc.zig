@@ -28906,11 +28906,15 @@ const FrameCallableTest = struct {
 
     /// Give a procedure that packs callables the shape its lowering records,
     /// and every procedure an identity of its own.
-    fn run(self: *FrameCallableTest, packers: []const LIR.LirProcSpecId) Allocator.Error!void {
+    fn prepare(self: *FrameCallableTest, packers: []const LIR.LirProcSpecId) void {
         for (0..self.f.store.procSpecCount()) |index| {
             self.f.store.getProcSpecPtr(@fromBackingInt(@intCast(index))).identity = LIR.ProcIdentity.forTest(@intCast(index + 1));
         }
         for (packers) |proc| self.f.store.getProcSpecPtr(proc).shapes.erased_pack = true;
+    }
+
+    fn run(self: *FrameCallableTest, packers: []const LIR.LirProcSpecId) Allocator.Error!void {
+        self.prepare(packers);
         _ = try insert(&self.f.store, &self.f.layouts, .{ .roots = packers, .frame_callables = true });
     }
 
@@ -29227,22 +29231,32 @@ test "ARC frame callables: a callable passed to a worker that may own its parame
     try testing.expectEqual(@as(usize, 0), t.f.countRc(s, .incref));
 }
 
-test "ARC frame callables: a wrapper passed to a consumer leaves its operand's unit to a callable read later" {
-    // take(w) = w.0; forward(w) = take(w)
-    // f() = { s = fresh; g = || bytes(s); g() before or after { r = forward({ s }) }; r }
-    for ([_]bool{ false, true }) |several_captures| {
+test "ARC frame callables: a wrapper passed to a consumer borrows a value that a callable reads later" {
+    // take(w) = uppercase(w.0); forward(w) = take(w)
+    // f() = { s = fresh; g = || ...; g() before or after { r = forward({ s }) }; r }
+    // where g captures s alone, before another string, or after one.
+    const Captured = enum { alone, first, second };
+    for (std.enums.values(Captured)) |captured| {
         for ([_]bool{ false, true }) |read_after| {
             var t = try FrameCallableTest.init();
             defer t.deinit();
             const f = &t.f;
             const taken = try f.local(t.capture);
             const field = try f.local(.str);
-            const take = try f.addProc(&.{taken}, try f.assignRefField(field, taken, 0, try f.ret(field)), .str);
+            const changed = try f.local(.str);
+            const uppercase = try f.store.addCFStmt(.{ .assign_low_level = .{
+                .target = changed,
+                .op = .str_with_ascii_uppercased,
+                .rc_effect = try f.store.addRcEffect(LIR.LowLevel.str_with_ascii_uppercased.rcEffect()),
+                .args = try f.span(&.{field}),
+                .next = try f.ret(changed),
+            } }, .test_fixture);
+            const take = try f.addProc(&.{taken}, try f.assignRefField(field, taken, 0, uppercase), .str);
             const param = try f.local(t.capture);
             const forwarded = try f.local(.str);
             const forward = try f.addProc(&.{param}, try t.call(forwarded, take, &.{param}, try f.ret(forwarded)), .str);
 
-            const record_layout = if (several_captures) f.pair_str else t.capture;
+            const record_layout = if (captured == .alone) t.capture else f.pair_str;
             const reads = try t.lambda(record_layout, .reads);
             const s = try f.local(.str);
             const other = try f.local(.str);
@@ -29255,17 +29269,31 @@ test "ARC frame callables: a wrapper passed to a consumer leaves its operand's u
             if (read_after) body = try t.callErased(count, g, &.{}, body);
             body = try f.assignStruct(wrapped, &.{s}, try t.call(result, forward, &.{wrapped}, body));
             if (!read_after) body = try t.callErased(count, g, &.{}, body);
-            body = try f.assignStruct(record, if (several_captures) &.{ s, other } else &.{s}, try t.pack(g, reads, record, null, body));
+            const captures: []const LIR.LocalId = switch (captured) {
+                .alone => &.{s},
+                .first => &.{ s, other },
+                .second => &.{ other, s },
+            };
+            body = try f.assignStruct(record, captures, try t.pack(g, reads, record, null, body));
             const proc = try f.addProc(&.{}, try f.assignFreshStr(s, try f.assignFreshStr(other, body)), .str);
+
+            t.prepare(&.{proc});
+            {
+                const rc = try arc_solve.computeLocalContainsRefcounted(testing.allocator, &f.store, &f.layouts);
+                defer testing.allocator.free(rc);
+                var solution = try arc_solve.solveWithOptions(testing.allocator, &f.store, &f.layouts, rc, &.{proc}, true, true, .{ .frame_callables = true });
+                defer solution.deinit();
+                try testing.expect(solution.isLentCallable(g));
+                try testing.expectEqual(read_after, solution.isBorrowed(wrapped));
+            }
+
             try t.run(&.{proc});
             try t.expectPlacement(proc, g, .frame);
-            // The wrapper takes the string where nothing needs it afterwards.
-            // Where the callable still reads it, the string keeps its unit and
-            // the wrapper borrows.
             try f.expectRc(g, 0, 0, 0);
             try f.expectRc(record, 0, 0, 0);
-            try f.expectRc(wrapped, 0, 0, 0);
-            try f.expectRc(s, 0, if (read_after) 1 else 0, 0);
+            // A string whose last read is the call reaches `take` without a
+            // retain. One the callable still reads is retained once for it.
+            try testing.expectEqual(@as(usize, @intFromBool(read_after)), f.countRc(s, .incref) + f.countRc(wrapped, .incref));
         }
     }
 }
