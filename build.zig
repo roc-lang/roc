@@ -2234,6 +2234,10 @@ const wasm_static_lib_carts = [_]WasmStaticLibCart{
     .{ .app = "issue_12785_big_record_match_static_lib_app.roc", .options = &.{"--opt=dev"}, .output = "issue_12785_big_record_match_static_lib_app.wasm", .run_args = &.{ "--expected", "1.0 4.0 9.0 21" } },
     .{ .app = "issue_12785_big_record_match_static_lib_app.roc", .options = &.{ "--opt=dev", "--specialize=no" }, .output = "issue_12785_big_record_match_boxy_static_lib_app.wasm", .run_args = &.{ "--expected", "1.0 4.0 9.0 21" } },
     .{ .app = "issue_12785_big_record_match_static_lib_app.roc", .options = &.{"--opt=dev"}, .output = "issue_12785_big_record_match_v1_static_lib_app.wasm", .target = "wasm32v1", .run_args = &.{ "--expected", "1.0 4.0 9.0 21" } },
+    // A large copy does not recurse, with bulk copies and with WebAssembly
+    // 1.0's `memcpy`.
+    .{ .app = "large_copy_static_lib_app.roc", .options = &.{"--opt=dev"}, .output = "large_copy_static_lib_app.wasm", .run_args = &.{ "--expected", "8388608" } },
+    .{ .app = "large_copy_static_lib_app.roc", .options = &.{"--opt=dev"}, .output = "large_copy_v1_static_lib_app.wasm", .target = "wasm32v1", .run_args = &.{ "--expected", "8388608" } },
     // UTF-8 and UTF-16 decoding report the same errors and lossy output with
     // the wasm32 builtins' simd128 kernels as with wasm32v1's scalar ones.
     .{ .app = "utf_errors_at_every_position_static_lib_app.roc", .options = &.{"--opt=dev"}, .output = "utf_errors_at_every_position_static_lib_app.wasm", .run_args = &.{ "--expected", "ok" } },
@@ -4718,6 +4722,41 @@ pub fn build(b: *std.Build) void {
         });
     }
 
+    // The Linux default platform object built for the host with the shipped
+    // object's settings, linked into a test that calls its allocation functions
+    // in forked children. The runtime builds only for Linux, so elsewhere the
+    // test is built without the object and skips.
+    {
+        const heap_test = b.addTest(.{
+            .name = "default_platform_heap_test",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("test/default-platform-heap/linux_heap_test.zig"),
+                .target = target,
+                .optimize = .debug,
+            }),
+        });
+        configureBackend(heap_test, target);
+        if (target.result.os.tag == .linux) {
+            // `roc` links the runtime with LLD, whose unwind table layout and weak
+            // symbols the runtime depends on.
+            heap_test.use_llvm = true;
+            heap_test.use_lld = true;
+            heap_test.root_module.addObject(addDefaultPlatformObject(
+                b,
+                roc_modules,
+                "roc_default_linux_runtime_heap_test",
+                b.path("src/default_platform/linux_runtime.zig"),
+                target,
+                false,
+            ));
+        }
+        test_suites.register(.{
+            .step_suffix = "default-platform-heap",
+            .description = "Check that the Linux default platform allocates when the program break cannot grow",
+            .compile = heap_test,
+        });
+    }
+
     if (main_exe_result.machine_code_shim_archive_check) |machine_code_shim_archive_check| {
         run_check_machine_code_shim_archive_step.dependOn(machine_code_shim_archive_check);
     }
@@ -6411,6 +6450,34 @@ fn configureProgramObject(step: *Step.Compile, target: ResolvedTarget) void {
     if (!target.result.cpu.arch.isWasm()) step.use_llvm = true;
 }
 
+/// How an object made from Zig's compiler-rt is compiled.
+const CompilerRtOptions = struct {
+    target: ResolvedTarget,
+    optimize: OptimizeMode,
+    strip: ?bool,
+    omit_frame_pointer: ?bool = null,
+    unwind_tables: ?std.builtin.UnwindTables = null,
+    single_threaded: ?bool = null,
+};
+
+/// Zig's compiler-rt as a position-independent root module. Every object that
+/// carries compiler-rt's C memory routines is built from this module.
+fn compilerRtModule(b: *std.Build, options: CompilerRtOptions) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = std.Build.LazyPath.zig_lib.path(b, "compiler_rt.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+        .strip = options.strip,
+        .omit_frame_pointer = options.omit_frame_pointer,
+        .unwind_tables = options.unwind_tables,
+        .single_threaded = options.single_threaded,
+        .pic = true,
+        // As in Zig's own compiler-rt build. Without it, LLVM turns the loop in
+        // `memcpy` into a call to `memcpy`, which overflows the stack on large copies.
+        .no_builtin = true,
+    });
+}
+
 /// A default platform's runtime object for `target`, with or without the
 /// process entry point.
 fn addDefaultPlatformObject(
@@ -6763,33 +6830,6 @@ fn addUtf8KernelBitcode(b: *std.Build, comptime kernel_name: []const u8, query: 
     obj.use_llvm = true;
     obj.bundle_compiler_rt = false;
     return bitcodeWithoutObject(obj);
-}
-
-const CompilerRtOptions = struct {
-    target: ResolvedTarget,
-    optimize: OptimizeMode,
-    strip: bool,
-    omit_frame_pointer: ?bool = null,
-    unwind_tables: ?std.builtin.UnwindTables = null,
-    single_threaded: ?bool = null,
-};
-
-/// The toolchain's compiler-rt, as every object and bitcode file that carries
-/// it into a program builds it. As in Zig's own compiler-rt build, builtin
-/// recognition is off: with it on, LLVM turns the loop in `memcpy` into a call
-/// to `memcpy`, which overflows the stack on large copies.
-fn compilerRtModule(b: *std.Build, options: CompilerRtOptions) *std.Build.Module {
-    return b.createModule(.{
-        .root_source_file = std.Build.LazyPath.zig_lib.path(b, "compiler_rt.zig"),
-        .target = options.target,
-        .optimize = options.optimize,
-        .strip = options.strip,
-        .omit_frame_pointer = options.omit_frame_pointer,
-        .unwind_tables = options.unwind_tables,
-        .single_threaded = options.single_threaded,
-        .pic = true,
-        .no_builtin = true,
-    });
 }
 
 /// LLVM bitcode for src/builtins/llvm_private_runtime.zig compiled for
