@@ -768,6 +768,22 @@ test "postponing a repeated method call changes neither what checks nor what is 
             ,
         },
         .{
+            .name = "a constant that nothing but the end of checking decides",
+            .problems = 0,
+            .source =
+            \\T := [T].{
+            \\    a0 = |t, n| { x: t.a1(n).x, y: t.b1(n).y }
+            \\    a1 = |t, n| { x: t.a2(n).x, y: t.b2(n).y }
+            \\    b1 = |t, n| { x: t.a2(n).x, y: t.b2(n).y }
+            \\    a2 = |t, n| { x: t.a3(n).x, y: t.b3(n).y }
+            \\    b2 = |t, n| { x: t.b3(n).x, y: t.a3(n).y }
+            \\    a3 = |_, n| { x: 1, y: n }
+            \\    b3 = |_, n| { x: n, y: [] }
+            \\}
+            \\result = T.T.a0("q")
+            ,
+        },
+        .{
             .name = "a number constant that later definitions decide differently",
             .problems = 1,
             .source =

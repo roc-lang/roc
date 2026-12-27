@@ -51867,9 +51867,12 @@ fn runLiteralDefaultingRounds(self: *Self, env: *Env, universe: LiteralDefaultUn
     // of each step. Safe despite cascade reentrancy: every buffer is cleared
     // before use and never read across the step-4 cascade.
 
-    var pool_len: usize = switch (universe) {
+    // How many of the module's open literals, or of the boundary's variables,
+    // a round looks at.
+    var candidates_len: usize = switch (universe) {
+        .finalize => |finalize| finalize.literal_count,
         .boundary => |boundary| boundary.pool_len,
-        .finalize, .unit => 0,
+        .unit => unreachable, // a unit defaults its literals one round at a time (`defaultUnitLiterals`)
     };
     while (true) {
         // --- 1. Gather the still-open literal roots (deduped). ---
@@ -51878,9 +51881,9 @@ fn runLiteralDefaultingRounds(self: *Self, env: *Env, universe: LiteralDefaultUn
         self.literal_defaulting_seen_roots.clearRetainingCapacity();
         self.literal_candidate_scanned_roots.clearRetainingCapacity();
         switch (universe) {
-            .unit => unreachable, // a unit defaults its literals one round at a time (`defaultUnitLiterals`)
-            .finalize => |finalize| {
-                for (self.open_literal_vars.items[0..finalize.literal_count]) |literal_var| {
+            .unit => unreachable, // no round has this universe
+            .finalize => {
+                for (self.open_literal_vars.items[0..candidates_len]) |literal_var| {
                     const resolved = self.types.resolveVar(literal_var);
                     if (resolved.desc.content != .flex) continue;
                     if (resolved.desc.rank == .generalized) continue;
@@ -51906,7 +51909,7 @@ fn runLiteralDefaultingRounds(self: *Self, env: *Env, universe: LiteralDefaultUn
                 // reallocated it) but scan only the snapshotted prefix: defaulting
                 // appends fresh default vars to this same pool entry, and those
                 // must not be rescanned.
-                for (env.var_pool.getVarsForRank(boundary.rank)[0..pool_len]) |pool_var| {
+                for (env.var_pool.getVarsForRank(boundary.rank)[0..candidates_len]) |pool_var| {
                     const resolved = self.types.resolveVar(pool_var);
                     if (resolved.desc.content != .flex) continue;
                     if (resolved.desc.rank != boundary.rank) continue;
@@ -51928,9 +51931,13 @@ fn runLiteralDefaultingRounds(self: *Self, env: *Env, universe: LiteralDefaultUn
         }
         if (self.literal_defaulting_open_roots.items.len == 0) {
             if (!try self.releaseHeldAfterDefaults(env)) return;
-            // The literals beneath the target it selected are this
-            // boundary's too.
-            pool_len = env.var_pool.getVarsForRank(env.rank()).len;
+            // The literals beneath the target it selected are among the
+            // universe's too.
+            candidates_len = switch (universe) {
+                .finalize => self.open_literal_vars.items.len,
+                .boundary => |boundary| env.var_pool.getVarsForRank(boundary.rank).len,
+                .unit => unreachable, // no round has this universe
+            };
             continue;
         }
         const round_records_start = self.default_decided_records.items.len;
