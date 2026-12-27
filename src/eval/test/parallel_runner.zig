@@ -1697,6 +1697,7 @@ fn canDiagnosticIsError(diag: anytype) bool {
         .ident_not_in_scope,
         .read_uninitialized_var,
         .self_referential_definition,
+        .recursive_value,
         .circular_value_definition,
         .local_reference_before_definition,
         .mutually_recursive_local_definitions,
