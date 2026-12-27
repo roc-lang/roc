@@ -95,6 +95,24 @@ Held(a) := [H(a)].{
 	}
 }
 
+Coin := [C].{
+	code : Coin -> U64
+	code = |_| 5
+}
+
+Word := [W].{
+	code : Word -> Str
+	code = |_| "five!"
+}
+
+# `first` never looks at its argument, but the method it hands it to does.
+Relay := [R].{
+	last = |_, x| x.code()
+	first = |t, x| t.last(x)
+	coins = |t, n| if (n == 0) 0 else t.first(Coin.C) + t.coins(n - 1)
+	words = |t, n| if (n == 0) 0 else t.first(Word.W).count_utf8_bytes() + t.words(n - 1)
+}
+
 Literal := [I].{
 	id = |_, x| x
 	text = |t| t.id(5).to_str()
@@ -121,6 +139,7 @@ main! = |args| {
 	echo!("scope equality ${equal_in_scope(Key.K(3), n).to_str()}\n")
 	held = Held.H(Holder.I(A.A))
 	echo!("generated equality ${Str.inspect({ held, n } == { held, n })}\n")
+	echo!("relayed ${Relay.R.coins(n).to_str()} ${Relay.R.words(n).to_str()}\n")
 	echo!("literal ${Literal.I.other(n).to_str()}\n")
 	echo!("own literal ${Literal.I.own(n).to_str()}\n")
 	echo!("literal order ${Literal.I.order(n).to_str()}\n")
