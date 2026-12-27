@@ -17083,6 +17083,41 @@ test "issue 14379 - a method missing from a value in an expect shows the types i
     }
 }
 
+test "issue 14379 - a literal a decided comparison's is_eq passes on takes its default before a row it determines is decided" {
+    // Choosing `W.is_eq` copies its `5`, whose default gives `get` its result
+    // and so says which tags the other comparison's value can have.
+    inline for (.{ "check = |_| ", "expect " }) |opening| {
+        inline for (.{
+            "[Foo(w)] == [Foo(w)] or [R({s})] == [R(w.get().{s}(w.get()))]",
+            "[R({s})] == [R(w.get().{s}(w.get()))] or [Foo(w)] == [Foo(w)]",
+            "[Foo(w)] == [Foo(w)] or [R([S([T({s})])])] == [R([S([T(w.get().{s}(w.get()))])])]",
+        }) |comparisons| {
+            const declarations =
+                \\W(a) := [V(U64)].{
+                \\    of : {} -> W(a)
+                \\    of = |_| W.V(1)
+                \\    holds : W(a), a -> Bool
+                \\    holds = |_, _| True
+                \\    get : W(a) -> a
+                \\    get = |_| crash "no value"
+                \\    is_eq = |l, _| l.holds(5)
+                \\}
+                \\
+            ++ opening ++ "{\n    w = W.of({})\n    ";
+            {
+                var test_env = try TestEnv.init("Test", declarations ++ std.fmt.comptimePrint(comparisons, .{ "Before", "order_relative_to" }) ++ "\n}");
+                defer test_env.deinit();
+                try test_env.assertNoErrors();
+            }
+            {
+                var test_env = try TestEnv.init("Test", declarations ++ std.fmt.comptimePrint(comparisons, .{ "LT", "compare" }) ++ "\n}");
+                defer test_env.deinit();
+                try test_env.assertOneTypeError("Missing Method");
+            }
+        }
+    }
+}
+
 test "issue 14379 - an operator on lists nested in tags rejects a function at any depth" {
     inline for (.{ "T([{s}])", "T([U([{s}])])", "T([U([V([{s}])])])" }) |shape| {
         const value = std.fmt.comptimePrint(shape, .{"|x| x + 1"});
