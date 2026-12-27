@@ -88,6 +88,24 @@ test "a derived encoder_for needs what a stored type's own encoder_for needs" {
     );
 }
 
+test "a derived is_eq needs what a stored type's own is_eq needs" {
+    try expectNeeds(
+        \\Test :: [].{
+        \\    Inner(b) :: { b : b }.{
+        \\        is_eq : Inner(b), Inner(b) -> Bool where [b.weird : b -> Str]
+        \\        is_eq = |x, y| x.b.weird() == y.b.weird()
+        \\    }
+        \\
+        \\    Outer(a) :: { inner : Inner(a) }.{
+        \\        is_eq : _
+        \\    }
+        \\}
+    ,
+        \\Test.Outer.is_eq 1 method.is_eq method.weird: a, a, (a, a -> Bool), a, (a -> Str) -> {}
+        \\
+    );
+}
+
 test "a derived to_hash needs to_hash of a parameter its type stores" {
     try expectNeeds(
         \\Test :: [].{

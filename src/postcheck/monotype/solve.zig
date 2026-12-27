@@ -552,15 +552,68 @@ pub const InterfaceConstraints = struct {
     /// Capture the constraints a relation produced over `roots`, including
     /// the finished-type witness of each open class.
     pub fn capture(graph: *InstGraph, allocator: Allocator, roots: []const NodeId) Allocator.Error!InterfaceConstraints {
-        return try captureRoots(graph, allocator, roots, &.{}, &.{}, .record);
+        return try captureRoots(graph, allocator, roots, &.{}, &.{}, .record, null);
     }
 
     /// Capture a request's input interface. An open class's finished-type
     /// witness says how the requester's graph reached the class, not what
     /// the request constrains, so the input omits it.
     pub fn captureRequest(graph: *InstGraph, allocator: Allocator, roots: []const NodeId) Allocator.Error!InterfaceConstraints {
-        return try captureRoots(graph, allocator, roots, &.{}, &.{}, .omit);
+        return try captureRoots(graph, allocator, roots, &.{}, &.{}, .omit, null);
     }
+
+    /// Capture a request's input interface, as `captureRequest` does, and the
+    /// graph cells it stands for.
+    pub fn captureRequestWithCells(
+        graph: *InstGraph,
+        allocator: Allocator,
+        roots: []const NodeId,
+    ) Allocator.Error!struct { input: InterfaceConstraints, cells: RequestCells } {
+        var cells: RequestCells.Builder = .{};
+        const input = try captureRoots(graph, allocator, roots, &.{}, &.{}, .omit, &cells);
+        return .{ .input = input, .cells = .{ .nodes = cells.nodes.items, .kinds = cells.kinds.items } };
+    }
+
+    /// The graph cells a captured request stands for, in capture order: the
+    /// nodes a relation can still bind or that carry evidence of their own,
+    /// and the undetermined field kinds. Requests of equal identity list
+    /// corresponding cells at corresponding positions, so two such requests
+    /// are the same request in the graph exactly when their cells are.
+    pub const RequestCells = struct {
+        nodes: []const Cell,
+        kinds: []const FieldKindId,
+
+        pub const Cell = struct {
+            /// The class in the requesting graph.
+            source: NodeId,
+            /// The node's index in the capture.
+            captured: NodeId,
+            /// Whether the class is an unbound variable.
+            variable: bool,
+        };
+
+        const Builder = struct {
+            nodes: std.ArrayList(Cell) = .empty,
+            kinds: std.ArrayList(FieldKindId) = .empty,
+        };
+
+        /// Whether `other`, the cells of a request of equal identity, are
+        /// these same cells of `graph`.
+        pub fn sameCells(self: RequestCells, graph: *InstGraph, other: RequestCells) bool {
+            if (self.nodes.len != other.nodes.len or self.kinds.len != other.kinds.len) return false;
+            for (self.nodes, other.nodes) |left, right| {
+                if (!graph.sameClass(left.source, right.source)) return false;
+            }
+            for (self.kinds, other.kinds) |left, right| {
+                if (graph.findFieldKind(left) != graph.findFieldKind(right)) return false;
+            }
+            return true;
+        }
+
+        pub fn dupe(self: RequestCells, allocator: Allocator) Allocator.Error!RequestCells {
+            return .{ .nodes = try allocator.dupe(Cell, self.nodes), .kinds = try allocator.dupe(FieldKindId, self.kinds) };
+        }
+    };
 
     /// Capture a request's input interface, as `captureRequest` does, with
     /// each representation-neutral class in `holes` recorded as an
@@ -575,7 +628,7 @@ pub const InterfaceConstraints = struct {
         holes: []const NodeId,
         hole_classes: []MaybeNodeId,
     ) Allocator.Error!InterfaceConstraints {
-        return try captureRoots(graph, allocator, roots, holes, hole_classes, .omit);
+        return try captureRoots(graph, allocator, roots, holes, hole_classes, .omit, null);
     }
 
     /// Whether a capture records each open class's finished-type witness.
@@ -588,6 +641,7 @@ pub const InterfaceConstraints = struct {
         holes: []const NodeId,
         hole_classes: []MaybeNodeId,
         finished_witnesses: FinishedWitnesses,
+        cells: ?*RequestCells.Builder,
     ) Allocator.Error!InterfaceConstraints {
         std.debug.assert(holes.len == hole_classes.len);
         @memset(hole_classes, .none);
@@ -623,6 +677,7 @@ pub const InterfaceConstraints = struct {
             .hole_positions = hole_positions,
             .hole_classes = hole_classes,
             .finished_witnesses = finished_witnesses,
+            .cells = cells,
             .node_ids = scratch.node_ids,
             .kind_ids = scratch.kind_ids,
             .shareable = scratch.shareable,
@@ -726,6 +781,32 @@ pub const InterfaceConstraints = struct {
         return self.instantiateFrom(graph, GraphDomain{});
     }
 
+    /// Instantiate a request captured with its cells, writing to `variables`
+    /// the node standing for each variable among `cells`, in their order.
+    pub fn instantiateWithVariables(
+        self: InterfaceConstraints,
+        graph: *InstGraph,
+        cells: RequestCells,
+        variables: []NodeId,
+    ) Allocator.Error![]const NodeId {
+        const node_ids = try graph.allocator.alloc(NodeId, self.nodes.len);
+        defer graph.allocator.free(node_ids);
+        try self.instantiateNodes(graph, node_ids, GraphDomain{});
+        var next: usize = 0;
+        for (cells.nodes) |cell| if (cell.variable) {
+            variables[next] = node_ids[@backingInt(cell.captured)];
+            next += 1;
+        };
+        std.debug.assert(next == variables.len);
+        return try self.instantiatedRoots(graph, node_ids);
+    }
+
+    fn instantiatedRoots(self: InterfaceConstraints, graph: *InstGraph, node_ids: []const NodeId) Allocator.Error![]const NodeId {
+        const roots = try graph.arena().alloc(NodeId, self.roots.len);
+        for (self.roots, roots) |root, *out| out.* = node_ids[@backingInt(root)];
+        return roots;
+    }
+
     /// Instantiate constraints whose settled leaves and names belong to
     /// another store domain, reading them in place: `domain.mapScalar` maps
     /// each leaf and name into the graph's stores as instantiation reaches it.
@@ -733,9 +814,7 @@ pub const InterfaceConstraints = struct {
         const node_ids = try graph.allocator.alloc(NodeId, self.nodes.len);
         defer graph.allocator.free(node_ids);
         try self.instantiateNodes(graph, node_ids, domain);
-        const roots = try graph.arena().alloc(NodeId, self.roots.len);
-        for (self.roots, roots) |root, *out| out.* = node_ids[@backingInt(root)];
-        return roots;
+        return try self.instantiatedRoots(graph, node_ids);
     }
 
     /// Instantiate every captured node, writing the graph node standing for
@@ -1020,6 +1099,9 @@ pub const InterfaceConstraints = struct {
         hole_positions: ?*const collections.DenseMapUnmanaged(NodeId, u32) = null,
         hole_classes: []MaybeNodeId = &.{},
         finished_witnesses: FinishedWitnesses,
+        /// Receives the graph cells the capture stands for, when the
+        /// requester needs them. Such a capture has no holes.
+        cells: ?*RequestCells.Builder = null,
 
         const hole_scan_limit = 16;
 
@@ -1101,6 +1183,7 @@ pub const InterfaceConstraints = struct {
                     .finish_kind => |finish| {
                         const source = self.graph.field_kinds.items[@backingInt(finish.root)];
                         var lookup = CaptureLookup{ .capture = self, .allocator = self.allocator };
+                        if (self.cells) |cells| if (source.resolved == null) try cells.kinds.append(self.allocator, finish.root);
                         self.kinds.items[@backingInt(finish.id)] = try mapValue(&lookup, Kind, .{ .resolved = source.resolved, .cells = self.graph.fieldKindClassCells(finish.root) });
                     },
                     .source => |source| if (try self.beginNode(source)) |open| try self.pushCaptureFrame(frames, open),
@@ -1230,6 +1313,12 @@ pub const InterfaceConstraints = struct {
                 });
                 if (!group.found_existing) group.value_ptr.* = next_group;
                 captured.related_group = .of(group.value_ptr.*);
+            }
+            if (self.cells) |cells| {
+                const variable = captured.content == .unresolved;
+                if (variable or captured.source != .none or captured.constructor_evidence or captured.private_backing or captured.related_group != .none) {
+                    try cells.nodes.append(self.allocator, .{ .source = root, .captured = self.node_ids.get(root).?, .variable = variable });
+                }
             }
             self.open_nodes.items[frame.open_index] = captured;
             switch (self.finished_witnesses) {
@@ -4229,6 +4318,100 @@ pub const InstGraph = struct {
     /// Whether two live cells already belong to the same union-find class.
     pub fn sameClass(self: *InstGraph, left: NodeId, right: NodeId) bool {
         return self.find(left) == self.find(right);
+    }
+
+    /// Whether two live nodes denote one type: they have the same structure
+    /// down to unresolved cells, each of which denotes only its own class.
+    /// Aliases are transparent, and nominal applications are the same when
+    /// their declarations and arguments are. Nothing is related.
+    pub fn sameType(self: *InstGraph, raw_left: NodeId, raw_right: NodeId) Allocator.Error!bool {
+        const Pair = struct { left: NodeId, right: NodeId };
+        var pending = std.ArrayList(Pair).empty;
+        defer pending.deinit(self.allocator);
+        // Pairs already found alike or being compared, which a recursive
+        // structural type reaches again.
+        var assumed = std.AutoHashMapUnmanaged(Pair, void).empty;
+        defer assumed.deinit(self.allocator);
+        try pending.append(self.allocator, .{ .left = raw_left, .right = raw_right });
+        while (pending.pop()) |raw_pair| {
+            const pair: Pair = .{ .left = try self.aliasedNode(raw_pair.left), .right = try self.aliasedNode(raw_pair.right) };
+            if (pair.left == pair.right) continue;
+            const left = try self.rootContent(pair.left);
+            const right = try self.rootContent(pair.right);
+            if (std.meta.activeTag(left) != std.meta.activeTag(right)) return false;
+            switch (left) {
+                .redirect, .leaf => unreachable, // rootContent reads a class root and expands its leaf
+                .unresolved, .hole => return false,
+                .primitive => |primitive| if (primitive != right.primitive) return false,
+                .erased => |digest| if (!std.mem.eql(u8, &digest.bytes, &right.erased.bytes)) return false,
+                .empty_tag_union, .empty_record, .zst => {},
+                .list => |item| try pending.append(self.allocator, .{ .left = item, .right = right.list }),
+                .box => |item| try pending.append(self.allocator, .{ .left = item, .right = right.box }),
+                .tuple => |items| {
+                    if (items.len != right.tuple.len) return false;
+                    if ((try assumed.getOrPut(self.allocator, pair)).found_existing) continue;
+                    for (items, right.tuple) |left_item, right_item| try pending.append(self.allocator, .{ .left = left_item, .right = right_item });
+                },
+                .func => |function| {
+                    if (function.args.len != right.func.args.len) return false;
+                    if ((try assumed.getOrPut(self.allocator, pair)).found_existing) continue;
+                    for (function.args, right.func.args) |left_arg, right_arg| try pending.append(self.allocator, .{ .left = left_arg, .right = right_arg });
+                    try pending.append(self.allocator, .{ .left = function.ret, .right = right.func.ret });
+                },
+                .named => |named| {
+                    const other = right.named;
+                    if (named.kind != other.kind or
+                        !sameTypeDef(named.def, other.def) or
+                        named.builtin_owner != other.builtin_owner or
+                        named.args.len != other.args.len) return false;
+                    if ((try assumed.getOrPut(self.allocator, pair)).found_existing) continue;
+                    for (named.args, other.args) |left_arg, right_arg| try pending.append(self.allocator, .{ .left = left_arg, .right = right_arg });
+                },
+                .tag_union => {
+                    if ((try assumed.getOrPut(self.allocator, pair)).found_existing) continue;
+                    // A flattened row's tags are sorted by label.
+                    const left_row = try self.flattenTagRow(pair.left);
+                    const right_row = try self.flattenTagRow(pair.right);
+                    if (left_row.tags.len != right_row.tags.len) return false;
+                    for (left_row.tags, right_row.tags) |left_tag, right_tag| {
+                        if (left_tag.name != right_tag.name or left_tag.payloads.len != right_tag.payloads.len) return false;
+                        for (left_tag.payloads, right_tag.payloads) |left_payload, right_payload| {
+                            try pending.append(self.allocator, .{ .left = left_payload, .right = right_payload });
+                        }
+                    }
+                    try pending.append(self.allocator, .{ .left = left_row.ext, .right = right_row.ext });
+                },
+                .record => {
+                    if ((try assumed.getOrPut(self.allocator, pair)).found_existing) continue;
+                    const left_row = try self.flattenRecordRow(pair.left);
+                    const right_row = try self.flattenRecordRow(pair.right);
+                    if (left_row.fields.len != right_row.fields.len) return false;
+                    for (left_row.fields, 0..) |left_field, index| {
+                        const right_field = if (right_row.fields[index].name == left_field.name)
+                            right_row.fields[index]
+                        else for (right_row.fields) |field| {
+                            if (field.name == left_field.name) break field;
+                        } else return false;
+                        try pending.append(self.allocator, .{ .left = self.fieldValueNode(left_field), .right = self.fieldValueNode(right_field) });
+                    }
+                    try pending.append(self.allocator, .{ .left = left_row.ext, .right = right_row.ext });
+                },
+            }
+        }
+        return true;
+    }
+
+    /// The class root a node denotes once its alias wrappers are read
+    /// through.
+    fn aliasedNode(self: *InstGraph, raw_node: NodeId) Allocator.Error!NodeId {
+        var node = self.find(raw_node);
+        while (true) {
+            const node_content = try self.rootContent(node);
+            if (node_content != .named or node_content.named.kind != .alias) return node;
+            const backing = node_content.named.backing.get() orelse
+                Common.invariant("instantiation type comparison reached an alias without backing");
+            node = self.find(backing.node);
+        }
     }
 
     fn relatedNamedInstanceRoot(self: *InstGraph, node: NodeId) NodeId {
