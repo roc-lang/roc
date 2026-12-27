@@ -62,6 +62,10 @@ pub const Pieces = struct {
     /// retained once.
     data_owners: []const *CodeExcerpt.DataOwner = &.{},
     helper_aliases: []const HelperAlias,
+    /// The content name of each `distinct` constant the pieces the backend
+    /// produced hold, which naming what the unit's image holds reads. Empty
+    /// for decoded pieces, whose image is already described.
+    distinct_data: []const CodeExcerpt.DistinctDatum = &.{},
 
     pub fn deinit(self: *Pieces) void {
         self.set.deinit();

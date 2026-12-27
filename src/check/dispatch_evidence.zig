@@ -104,6 +104,13 @@ pub const EvidenceParam = struct {
     path_node: collections.OptionalU32 = .none,
     path_len: u32 = 0,
 
+    /// The value the requirement's method is called on: for a requirement a
+    /// row variable holds about the record or tag union that row ends, that
+    /// value; otherwise the dispatcher (design.md "Methods On Open Rows").
+    pub fn receiver(self: EvidenceParam) Var {
+        return self.constraint.openRowValue() orelse self.dispatcher_var;
+    }
+
     pub const Source = union(enum) {
         scheme_callable,
         /// Exact checked expression whose dispatch constraint introduced the
@@ -751,7 +758,7 @@ fn emitConstraints(
             const param_index = existing.?;
             const param = &out.items[param_index];
             const callable = store.resolveVar(constraint.fn_var).var_;
-            if (callable != store.resolveVar(param.constraint.fn_var).var_) {
+            if (!store.callableHasRoot(param.constraint.fn_var, callable)) {
                 if (try scratch.recordContractClass(gpa, param_index, callable)) {
                     try scratch.contract_entries.append(gpa, .{ .param = param_index, .constraint = constraint });
                     param.contract_len += 1;

@@ -295,12 +295,7 @@ NO CHANGE
 								(e-num (value "0"))))))
 				(s-expect
 					(e-block
-						(s-let
-							(p-tuple
-								(patterns
-									(p-runtime-error (tag "var_reassigned_in_expect"))
-									(p-assign (ident "extra"))))
-							(e-runtime-error (tag "erroneous_value_expr")))
+						(s-runtime-error (tag "erroneous_value_expr"))
 						(e-runtime-error (tag "erroneous_value_expr")
 							(e-runtime-error (tag "erroneous_value_expr")
 								(e-lookup-local
@@ -330,7 +325,7 @@ NO CHANGE
 							(e-block
 								(s-reassign
 									(p-var-assign (ident "$left"))
-									(e-dispatch-call (method "plus") (constraint-fn-var 325)
+									(e-dispatch-call (method "plus") (constraint-fn-var 323)
 										(receiver
 											(e-lookup-local
 												(p-var-assign (ident "$left"))))
@@ -361,13 +356,13 @@ NO CHANGE
 						(e-tag (name "True"))))
 				(s-reassign
 					(p-var-assign (ident "$count"))
-					(e-dispatch-call (method "plus") (constraint-fn-var 338)
+					(e-dispatch-call (method "plus") (constraint-fn-var 336)
 						(receiver
 							(e-lookup-local
 								(p-var-assign (ident "$count"))))
 						(args
 							(e-num (value "1")))))
-				(e-dispatch-call (method "plus") (constraint-fn-var 325)
+				(e-dispatch-call (method "plus") (constraint-fn-var 323)
 					(receiver
 						(e-dispatch-call (method "minus") (constraint-fn-var 296)
 							(receiver

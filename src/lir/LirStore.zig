@@ -1929,6 +1929,22 @@ pub fn getU32Span(self: *const Self, span: U32Span) StoreSpanBorrow(u32, "u32s")
     return self.borrowStoreSpan(u32, "u32s", getU32Span, span);
 }
 
+/// The slots of parameter `position` that `proc_spec.rc_param_unread_slots`
+/// names unread, as a span of slot numbers. Empty for a position with no
+/// group; the caller decides whether the position is borrowed.
+pub fn paramUnreadSlots(self: *const Self, proc_spec: LirProcSpec, position: usize) U32Span {
+    const words = self.getU32Span(proc_spec.rc_param_unread_slots);
+    var cursor: u32 = 0;
+    while (cursor < words.len) {
+        const count = GuardedList.at(words, cursor + 1);
+        if (GuardedList.at(words, cursor) == position) {
+            return .{ .start = proc_spec.rc_param_unread_slots.start + cursor + 2, .len = count };
+        }
+        cursor += 2 + count;
+    }
+    return .empty();
+}
+
 /// Intern the canonical erased-call argument layout for an ordered signature.
 pub fn internErasedCallArgsPlan(
     self: *Self,

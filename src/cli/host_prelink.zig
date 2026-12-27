@@ -346,9 +346,6 @@ pub const KeyInput = struct {
     pie: bool = false,
     /// For a shared library, the symbols it exports; sorted, distinct.
     exports: []const []const u8 = &.{},
-    /// A Mach-O host's unwind room class (`macho/HostPrelink.zig`); 0 for
-    /// every other host, which has no room.
-    unwind_class: u8 = 0,
     /// The platform's link items as its header names them, relative to its
     /// target directory, in order, with the app's position.
     link_items: []const []const u8,
@@ -382,7 +379,6 @@ pub fn key(input: KeyInput) [32]u8 {
     hasher.update(&.{@intFromBool(input.shared)});
     hasher.update(&.{@intFromBool(input.pie)});
     hashList(&hasher, input.exports);
-    hasher.update(&.{input.unwind_class});
     hashList(&hasher, input.link_items);
     if (input.bundle_hash) |bundle| {
         hasher.update(&.{1});

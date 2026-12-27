@@ -239,8 +239,7 @@ DECLARATION HAS NO VALUE - fuzz_crash_029.md:13:1:13:7
 			(annotation-end)
 			(line-break)
 			(line-break)
-			(annotated code "provides")
-			(reflow " is reserved by Roc, so it cannot be used as a name in this position.")
+			(reflow "Names that start with lowercase letters are value names or record field names, depending on the surrounding syntax.")
 			(line-break)
 			(line-break)
 			(source-region (file "fuzz_crash_029.md") (start 14 2) (end 14 10) (annotation error) (line-text "\tprovides # Cd"))))
@@ -439,7 +438,7 @@ KwPackages,
 LowerIdent,
 OpenCurly,
 LowerIdent,OpColon,StringStart,StringPart,StringEnd,Comma,LowerIdent,CloseCurly,
-KwProvides,
+LowerIdent,
 OpenSquare,UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,Comma,OpenRound,LowerIdent,
 LowerIdent,Comma,
 CloseSquare,

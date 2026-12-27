@@ -92,8 +92,9 @@ y = x + 1
 In contrast, this gives no error because all the assignments in the cycle are assigning to functions:
 
 ```roc
-x = |arg| if arg >= 1 { y(arg + 1) } else { 0 }
-y = |arg| if arg <= 9 { x(arg + 1) } else { 0 }
+x = |arg| if (arg >= 1) y(arg + 1) else 0
+
+y = |arg| if (arg <= 9) x(arg + 1) else 0
 ```
 
 ### Reassignment with `var` {#reassignment}
@@ -463,6 +464,9 @@ implements those effects. A platform opts in by providing an
 `expect!` gives a compile-time error from every command (rather than a test that silently never
 runs). A module that's tested without any platform, like a [type module](modules#type-modules) in a
 package, runs its `expect!`s using the same built-in host that provides `echo!`.
+
+An isolated host is also what lets [`roc repl`](repl#running-effects) run a platform's effects at
+its prompt.
 
 ### Inline `expect`
 
