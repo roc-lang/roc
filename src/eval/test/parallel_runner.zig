@@ -304,6 +304,14 @@ const EvalTimings = struct {
     dev_ns: u64 = 0,
     wasm_ns: u64 = 0,
     llvm_ns: u64 = 0,
+
+    /// The part of a test's `duration_ns` that no phase above covers: mostly
+    /// publishing and lowering its modules.
+    fn otherNs(self: EvalTimings, duration_ns: u64) u64 {
+        const phases = self.parse_ns +| self.canonicalize_ns +| self.typecheck_ns +|
+            self.interpreter_ns +| self.dev_ns +| self.wasm_ns +| self.llvm_ns;
+        return duration_ns -| phases;
+    }
 };
 
 const TestResult = struct {
@@ -2318,7 +2326,7 @@ fn padding(name_len: usize) []const u8 {
 }
 
 /// Write compact timing breakdown for PASS output (verbose mode).
-fn writeTimingBreakdown(t: EvalTimings) void {
+fn writeTimingBreakdown(t: EvalTimings, duration_ns: u64) void {
     std.debug.print("  [", .{});
     const fields = [_]struct { name: []const u8, ns: u64 }{
         .{ .name = "parse", .ns = t.parse_ns },
@@ -2328,6 +2336,7 @@ fn writeTimingBreakdown(t: EvalTimings) void {
         .{ .name = "dev", .ns = t.dev_ns },
         .{ .name = "wasm", .ns = t.wasm_ns },
         .{ .name = "llvm", .ns = t.llvm_ns },
+        .{ .name = "other", .ns = t.otherNs(duration_ns) },
     };
     var first = true;
     for (fields) |f| {
@@ -2547,6 +2556,8 @@ fn printPerformanceSummary(gpa: std.mem.Allocator, tests: []const TestCase, resu
     defer wasm_times.deinit(gpa);
     var llvm_times: std.ArrayListUnmanaged(u64) = .empty;
     defer llvm_times.deinit(gpa);
+    var other_times: std.ArrayListUnmanaged(u64) = .empty;
+    defer other_times.deinit(gpa);
 
     for (results) |r| {
         const t = r.timings;
@@ -2557,6 +2568,8 @@ fn printPerformanceSummary(gpa: std.mem.Allocator, tests: []const TestCase, resu
         if (t.dev_ns > 0) try dev_times.append(gpa, t.dev_ns);
         if (t.wasm_ns > 0) try wasm_times.append(gpa, t.wasm_ns);
         if (t.llvm_ns > 0) try llvm_times.append(gpa, t.llvm_ns);
+        const other_ns = t.otherNs(r.duration_ns);
+        if (other_ns > 0) try other_times.append(gpa, other_ns);
     }
 
     std.debug.print("\n=== Performance Summary (ms) ===\n", .{});
@@ -2568,6 +2581,7 @@ fn printPerformanceSummary(gpa: std.mem.Allocator, tests: []const TestCase, resu
     harness.printStatsRow("dev", computeTimingStats(dev_times.items));
     harness.printStatsRow("wasm", computeTimingStats(wasm_times.items));
     harness.printStatsRow("llvm", computeTimingStats(llvm_times.items));
+    harness.printStatsRow("other", computeTimingStats(other_times.items));
 
     // Slowest 5 tests by total duration
     const TopEntry = struct {
@@ -2593,7 +2607,7 @@ fn printPerformanceSummary(gpa: std.mem.Allocator, tests: []const TestCase, resu
             const tc = tests[entry.idx];
             const ms = nsToMs(r.duration_ns);
             std.debug.print("    {d}. {s}  ({d:.1}ms)", .{ rank, tc.name, ms });
-            writeTimingBreakdown(r.timings);
+            writeTimingBreakdown(r.timings, r.duration_ns);
         }
     }
 }
