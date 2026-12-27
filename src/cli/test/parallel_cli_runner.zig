@@ -895,6 +895,9 @@ const CustomCase = enum {
     glue_rust_tests,
     roc_test_skips_url_dependency_expects,
     issue_12592_inference_reuse_current_tests,
+    echo_releases_strings,
+    issue_14450_closed_stdout,
+    issue_14450_closed_stderr,
 };
 
 const Skip = union(enum) {
@@ -911,6 +914,9 @@ const forced_ice_skip: Skip = if (builtin.mode == .debug) .never else .{ .always
 /// (`wasmFastLinkApplies` in src/cli/main.zig); elsewhere LLD links it, so a
 /// case checking what the composer reports runs only on Linux.
 const wasm_composed_link_skip: Skip = if (builtin.os.tag == .linux) .never else .{ .always = "the wasm dev build composes its output only on Linux hosts" };
+
+/// `ulimit -v`, which limits how much memory a program can map.
+const address_space_limit_skip: Skip = if (builtin.os.tag == .linux) .never else .{ .always = "requires ulimit -v" };
 
 /// The roc binary under test is also built with this runner's
 /// `-Ddev-diagnostics`, so `build_options.dev_diagnostics` says whether it
@@ -1232,6 +1238,9 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .glue_rust_tests,
         .roc_test_skips_url_dependency_expects,
         .issue_12592_inference_reuse_current_tests,
+        .echo_releases_strings,
+        .issue_14450_closed_stdout,
+        .issue_14450_closed_stderr,
         => .host_only,
     };
 }
@@ -1915,6 +1924,9 @@ const issue_13911_shared_closures_in_nominal_stdout =
     "second at 6: [False, False, True]\n";
 
 const echo_cases = [_]CliCase{
+    .{ .id = 0, .suite = .echo, .name = "issue 15103: echo! releases each string it writes (speed)", .backend = .speed, .skip = address_space_limit_skip, .body = .{ .custom = .echo_releases_strings } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14450: roc started without stdout keeps the program's output out of its own files (interpreter)", .backend = .interpreter, .skip = .{ .windows = "closes a stream with a POSIX shell" }, .body = .{ .custom = .issue_14450_closed_stdout } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14450: roc started without stderr keeps the program's dbg output out of its own files (interpreter)", .backend = .interpreter, .skip = .{ .windows = "closes a stream with a POSIX shell" }, .body = .{ .custom = .issue_14450_closed_stderr } },
     .{ .id = 0, .suite = .echo, .name = "issue 13911: closures in a nominal's backing extended in two places call their own bodies (dev, --specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=yes" }, .roc_file = "test/echo/issue_13911_shared_closures_in_nominal.roc", .stdout_exact = issue_13911_shared_closures_in_nominal_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "issue 13911: closures in a nominal's backing extended in two places call their own bodies (size, --specialize=yes)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size", "--specialize=yes" }, .roc_file = "test/echo/issue_13911_shared_closures_in_nominal.roc", .stdout_exact = issue_13911_shared_closures_in_nominal_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "issue 13911: closures in a nominal's backing extended in two places call their own bodies (speed, --specialize=yes)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed", "--specialize=yes" }, .roc_file = "test/echo/issue_13911_shared_closures_in_nominal.roc", .stdout_exact = issue_13911_shared_closures_in_nominal_stdout } } },
@@ -8871,6 +8883,9 @@ fn runCustomCase(
         .glue_rust_tests => customGlueRustTests(io, allocator, &env, &timer, timeout_ms),
         .roc_test_skips_url_dependency_expects => customRocTestSkipsUrlDependencyExpects(io, allocator, &env, &timer, timeout_ms),
         .issue_12592_inference_reuse_current_tests => customIssue12592(io, allocator, &env, &timer, timeout_ms),
+        .echo_releases_strings => customEchoReleasesStrings(io, allocator, &env, &timer, timeout_ms),
+        .issue_14450_closed_stdout => customIssue14450ClosedStream(io, allocator, &env, &timer, timeout_ms, "test/echo/large_echo_output.roc", ">&-", .{ .args = &.{}, .exit = .not_panic, .stdout_exact = "", .not_contains = &no_panic_or_invariant_needles }),
+        .issue_14450_closed_stderr => customIssue14450ClosedStream(io, allocator, &env, &timer, timeout_ms, "test/echo/large_dbg_output.roc", "2>&-", .{ .args = &.{}, .stdout_exact = "done\n" }),
     };
 
     if (result) |failure| {
@@ -13937,6 +13952,39 @@ fn customIssue12946NestedFunctionConstantsSharedCache(io: std.Io, allocator: All
         })) |failure| return failure;
     }
     return null;
+}
+
+/// `echo!` takes ownership of its string and releases it, so a program that
+/// echoes 100 MB of separately allocated strings runs in 32 MB.
+fn customEchoReleasesStrings(io: std.Io, allocator: Allocator, env: *const CaseEnv, timer: *harness.Timer, timeout_ms: u64) ?TestResult {
+    const output_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "many_large_echoes" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate output path: {}", .{err});
+    const out_arg = outputArg(allocator, output_path) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate output arg: {}", .{err});
+    if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
+        .args = &.{ "build", "--opt=speed", "--no-cache", out_arg },
+        .roc_file = "test/echo/many_large_echoes.roc",
+        .exit = .success,
+    })) |failure| return failure;
+    return runRawAndCheck(io, allocator, env, timer, timeout_ms, &.{
+        "/bin/sh", "-c", "ulimit -v 32768 && exec \"$0\" > /dev/null", output_path,
+    }, env.dirs.work_dir, .{
+        .args = &.{},
+        .exit = .success,
+        .stderr_exact = "",
+    });
+}
+
+/// Repro for https://github.com/roc-lang/roc/issues/14450: a standard stream
+/// that was closed before `roc` started is not replaced by the shared memory
+/// `roc` runs the program from. `redirect` is the shell redirection that closes
+/// the stream.
+fn customIssue14450ClosedStream(io: std.Io, allocator: Allocator, env: *const CaseEnv, timer: *harness.Timer, timeout_ms: u64, app: []const u8, comptime redirect: []const u8, expected: CommandCase) ?TestResult {
+    const roc_file = absoluteFromProjectRoot(allocator, app) catch |err|
+        return customInfraFailure(allocator, timer, "failed to resolve app path: {}", .{err});
+    return runRawAndCheck(io, allocator, env, timer, timeout_ms, &.{
+        "/bin/sh", "-c", "exec \"$0\" \"$@\" " ++ redirect, roc_binary_path, "--opt=interpreter", "--no-cache", roc_file,
+    }, project_root_path, expected);
 }
 
 /// `roc test --specialize=no` reports the same outcomes for programs whose
