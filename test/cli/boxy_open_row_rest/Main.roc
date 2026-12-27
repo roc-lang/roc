@@ -21,17 +21,15 @@ strip = |{ value: _, ..rest }| rest
 
 push = |r, x| { ..r, items: r.items.append(x) }
 
-push_rest = |{ items, ..rest }, x| { ..rest, items: items.append(x) }
+push_rest = |{ tag: _, ..rest }, x| { ..rest, items: rest.items.append(x) }
 
 without_items = |{ items: _, ..rest }| rest
 
-restore_items = |f, r| { ..f(r), items: r.items.append("restored") }
+recount = |f, r| { ..f(r), count: r.count + r.items.len() }
 
-both = |{ a, ..x }, { b, ..y }| ({ ..x, a: a + 1 }, { ..y, b: b + 1 })
+swap = |{ a, ..x }, { b, ..y }| ({ ..x, b: b + a }, { ..y, a: a + b })
 
-# Nothing calls this: declaring it is enough to give the nominal an argument that
-# names a field the nominal's declaration names too.
-retag = |Main.Bag.{ tag, ..rest }| Main.Bag.{ ..rest, tag: tag.concat("!") }
+untag = |Main.Bag.{ tag, ..rest }| (tag, rest)
 
 same : { ..a } -> { ..a }
 same = |r| r
@@ -90,16 +88,19 @@ expect {
     same({}) == {} and same({ items: ["kept"] }).items == ["kept"]
 }
 
-# A function value's row variable stands for a record naming the field written
-# outside it.
+# A rest a function value returns is updated with a field left in it.
 expect {
     r = { count: 7.U64, items: ["kept"] }
-    restored = restore_items(without_items, r)
-    restored.items == ["kept", "restored"] and restored.count == 7 and without_items(r).count == 7
+    recount(without_items, r) == { count: 8 } and r.items == ["kept"]
 }
 
-# Each rest holds the field its own pattern takes out of the record.
+# Each rest is updated with the field the other pattern takes out.
 expect {
-    (p, q) = both({ a: 1.U64, b: 2.U64 }, { a: 3.U64, b: 4.U64 })
-    p == { a: 2, b: 2 } and q == { a: 3, b: 5 }
+    (p, q) = swap({ a: 1.U64, b: 2.U64 }, { a: 3.U64, b: 4.U64 })
+    p == { b: 5 } and q == { a: 5 }
+}
+
+# A nominal's rest is the record its argument names.
+expect {
+    untag(Main.Bag.{ tag: "a long heap allocated tag string", count: 7.U64 }) == ("a long heap allocated tag string", { count: 7 })
 }

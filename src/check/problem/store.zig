@@ -315,6 +315,7 @@ pub const Store = struct {
                     .polymorphic_recursion,
                     .local_type_escape,
                     .row_label_conflict,
+                    .rest_field_taken,
                     .polymorphic_value,
                     .polymorphic_var_annotation,
                     .polymorphic_value_annotation,

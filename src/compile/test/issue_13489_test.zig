@@ -88,9 +88,9 @@ test "issue 13489 boxy push via record update on an open row moves the list out"
     );
 }
 
-test "issue 13489 boxy push via a rest pattern on an open row moves the list out" {
+test "issue 13489 boxy push onto a list held in a pattern's rest moves the list out" {
     try harness.expectLirInspectionWithOptions(
-        source("|{ items, ..rest }, x| { ..rest, items: items.append(x) }"),
+        source("|{ tag: _, ..rest }, x| { ..rest, items: rest.items.append(x) }"),
         .{ .specialization_strategy = .boxy },
         inspect,
     );

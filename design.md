@@ -16073,7 +16073,7 @@ digests of their payload types when the row is lowered
 (`Lowerer.orderRepeatedLabels`), so two rows holding the same variants are one
 Lambda Mono type. `.boxy` never meets a repeated label: a checked row lists a
 label once, and Boxy merges a row with the row it substitutes for its variable
-(Row Union Normalization), so its descriptors and its runtime treat a label
+(Hidden Row Instances), so its descriptors and its runtime treat a label
 named twice in one row as a compiler bug.
 
 **The host boundary.** A host is compiled before the Roc program against the
@@ -16946,40 +16946,49 @@ builds with runtime safety while a checker writes to the store
 
 ### Row Union Normalization
 
-A tag union or record row denotes the union of its labels. When a label occurs more than
-once along one row's extension chain, the occurrences name one tag or field:
-tag payloads are equal (same count, pairwise), and a field's value types and
-kinds are equal exactly, with a required occurrence making the field
-required. The row means what it would mean with only the innermost
-occurrence. Occurrences whose relation fails, or would make the row
-anonymously recursive, are a type error.
+A tag union or record row denotes the union of its labels. When a tag occurs
+more than once along one row's extension chain, the occurrences name one tag:
+their payloads are equal (same count, pairwise). The row means what it would
+mean with only the innermost occurrence. Occurrences whose relation fails, or
+would make the row anonymously recursive, are a type error.
 
-A record pattern's rest binder has the type of the source row's extension, so
-its record holds a field the pattern destructures exactly when that type names
-the field: `|{ items, ..rest }| { ..rest, items: [] }` binds `rest` to a record
-with `items` in it, whose value is the source's (`.boxy`:
-`Builder.emitRecordRest`; Monotype: `BodyContext.recordRestNodeForPattern`).
+A record row names each field once. A field that occurs more than once along
+one record row's extension chain is a type error whatever the occurrences'
+types are: `{ items : a, ..r }` says that `r` stands for the record's other
+fields, so `r` never stands for a record that has `items`.
+
+A record pattern's rest binder has the type of the matched row's extension, so
+it holds the fields the pattern does not name and never gains one the pattern
+does. `|{ items, ..rest }| { ..rest, items: [] }` is rejected, as an update
+that names any other missing field is. A read, update, or unset of a taken-out
+field on the binder itself is reported where it is written, and relates
+nothing (`Check.reportFieldTakenFromRest`). Every other way the rest could gain
+the field, such as passing it to a function that reads the field, or updating
+the result of a function that returns it, makes the matched record's row repeat
+the field, which is that row's conflict.
 
 A chain can repeat a label only when a row's tail is shared with a type that
 is not unified with the row itself; `?` composition's residual tails are one
 producer, a nominal backing opened with a row argument that its declaration
-extends (`T([B(U8)])` with `T(r) := [A([B, ..r])]`) is another, and any future
-record composition would be a third. Ordinary
+extends (`T([B(U8)])` with `T(r) := [A([B, ..r])]`) is another, and a record
+pattern's rest, or a row variable an annotation names twice, is a third. Ordinary
 unification never introduces a repeat, because relating two rows partitions
 their labels.
 
 Six consumers keep the rule exact:
 
-- Unification relates every repeated occurrence it gathers to the first one
-  (`relateChainDuplicateTags` / `relateChainDuplicateFields`), so a relation
-  that flattens a chain never discards a repeated occurrence's payload. When
-  occurrences fail to relate, the conflict belongs to the row, not to the
+- Unification relates every repeated tag it gathers to the first one
+  (`relateChainDuplicateTags`), so a relation that flattens a chain never
+  discards a repeated occurrence's payload, and rejects every repeated field
+  (`rejectChainDuplicateFields`). When
+  occurrences fail to relate, or are a field's, the conflict belongs to the row, not to the
   relation: the unifier stops and names the row (`Scratch.repeatedLabelRow`),
   and the checker, outside speculative probes, normalizes that row and relates
   the operands again. A conflicting repeat is reported once, as the row's
   conflicting-label report, never also as a mismatch of the relation that
   found it.
-- `normalizeRowUnion` relates each repeated occurrence to the next one out,
+- `normalizeRowUnion` returns a record row's first repeated field as the row's
+  conflict. In a tag row it relates each repeated occurrence to the next one out,
   then rewrites the row part that holds the outer copy to omit it. Inner
   parts may be shared by other types (a callback's own error row) and keep
   their labels; the outer part's meaning is unchanged by the omission. The
@@ -20133,7 +20142,7 @@ site to any family below must classify it here.
   determines the row exactly, so the marker redirects to the empty tag
   union—the same outcome instantiation's `.close` behavior produces.
 - `redirectEmptiedRowPart` (`RedirectRule.row_union_normalization`)—policy:
-  Row Union Normalization (above). A row part every one of whose labels also
+  Row Union Normalization (above). A tag row part every one of whose tags also
   occurs further along its chain denotes its extension once the occurrences
   are related, so it redirects there with the lower of the two ranks.
 - `linkUseCallables` (`RedirectRule.deferred_requirement_callable`)—
@@ -20479,13 +20488,15 @@ Other solved-graph mutations:
   labels (`validateSettledNominalBackings`): `T([B(U8)])` with
   `T(r) := [A([B, ..r])]` builds `[B, ..[B(U8)]]`, a conflicting tag, and
   `T({ a : U8 })` builds a tag row ending in a record, invalid content; either
-  way the application becomes `err`. Alias declarations, which no
+  way the application becomes `err`. A record row that extends its
+  argument conflicts with any argument naming one of its fields: `T({ a : U8 })`
+  with `T(r) := { a : U8, ..r }`. Alias declarations, which no
   value reaches, apply the same rule in `validateAliasRows`. A requirement the
   shared row variable states on such a tag row asks for a method of a type that
   does not exist, so it is dropped with the row; the variable's requirements on
   its record rows stay.
 - `omitRowLabels` (`setVarContent`)—policy: Row Union Normalization
-  (above). Rewrites the row part holding an outer copy of a repeated label to
+  (above). Rewrites the tag row part holding an outer copy of a repeated tag to
   omit it, after relating the occurrences through ordinary unification.
 - `recordInspectOverrideInstances`—policy: Inspect Overrides (above). One
   probe per `to_inspect` declaration instantiates the method's scheme as

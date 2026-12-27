@@ -4107,7 +4107,7 @@ const Unifier = struct {
         const a_gathered_fields = try self.gatherRow(.record, .{ .fields = a_fields, .ext = a_ext });
         const a_duplicates_end = self.scratch.chain_duplicate_fields.items.len;
         const b_gathered_fields = try self.gatherRow(.record, .{ .fields = b_fields, .ext = b_ext });
-        try self.relateChainDuplicateFields(vars, a_duplicates_end);
+        try self.rejectChainDuplicateFields(vars, a_duplicates_end);
 
         // Then partition the fields
         const partitioned = try self.partitionRow(
@@ -4451,36 +4451,16 @@ const Unifier = struct {
         }
         return entries.rangeToEnd(start);
     }
-    /// A field repeated along one row's extension chain is the same field:
-    /// its value types and kinds are equal exactly (design.md "Row Union
-    /// Normalization"), with no relation-specific kind relaxation. The
-    /// duplicates before `a_duplicates_end` repeat along `vars.a`'s chain and
-    /// the rest along `vars.b`'s; a failure is that row's conflict.
-    fn relateChainDuplicateFields(self: *Self, vars: *const ResolvedVarDescs, a_duplicates_end: usize) Error!void {
-        while (self.scratch.chain_duplicate_fields.pop()) |duplicate| {
-            const on_mismatch: MismatchHandling = .{ .record_repeated_label_row = repeatedLabelRow(vars, self.scratch.chain_duplicate_fields.items.len, a_duplicates_end) };
-            const first = duplicate.first.decode();
-            const repeated = duplicate.repeated.decode();
-            switch (first) {
-                .required => |first_var| switch (repeated) {
-                    .required => |repeated_var| try self.scheduleGuardedPair(first_var, repeated_var, on_mismatch),
-                    .unknown => |unknown| {
-                        try self.scheduleGuardedPair(first_var, unknown.var_, on_mismatch);
-                        try self.scheduleGuardedPair(try self.fresh(vars, .{ .field_presence = .required }), unknown.presence, on_mismatch);
-                    },
-                },
-                .unknown => |first_unknown| switch (repeated) {
-                    .required => |repeated_var| {
-                        try self.scheduleGuardedPair(first_unknown.var_, repeated_var, on_mismatch);
-                        try self.scheduleGuardedPair(first_unknown.presence, try self.fresh(vars, .{ .field_presence = .required }), on_mismatch);
-                    },
-                    .unknown => |unknown| {
-                        try self.scheduleGuardedPair(first_unknown.var_, unknown.var_, on_mismatch);
-                        try self.scheduleGuardedPair(first_unknown.presence, unknown.presence, on_mismatch);
-                    },
-                },
-            }
-        }
+    /// A record row names each field once (design.md "Row Union
+    /// Normalization"), so a field repeated along one row's extension chain is
+    /// that row's conflict. The duplicates before `a_duplicates_end` repeat
+    /// along `vars.a`'s chain and the rest along `vars.b`'s.
+    fn rejectChainDuplicateFields(self: *Self, vars: *const ResolvedVarDescs, a_duplicates_end: usize) Error!void {
+        const count = self.scratch.chain_duplicate_fields.items.len;
+        if (count == 0) return;
+        self.scratch.chain_duplicate_fields.clearRetainingCapacity();
+        self.scratch.mismatch_evidence.repeated_label_row = repeatedLabelRow(vars, count - 1, a_duplicates_end);
+        return error.TypeMismatch;
     }
 
     /// A tag repeated along one row's extension chain is the same tag: its
@@ -4522,7 +4502,8 @@ const Unifier = struct {
     /// * the final tail extension variable, which is either a flex var or an empty row
     ///
     /// An entry repeated along the chain keeps its first occurrence here;
-    /// `relateChainDuplicateFields` / `relateChainDuplicateTags` relates each repeat to it.
+    /// `rejectChainDuplicateFields` rejects the repeat and
+    /// `relateChainDuplicateTags` relates each one to it.
     fn gatherRow(self: *Self, comptime kind: RowKind, start: kind.Row()) Error!GatheredRow(kind) {
         // first, copy from the store's MultiList into scratch's regular list,
         // capturing the insertion range

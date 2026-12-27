@@ -54,6 +54,7 @@ pub const NumberDoesNotFit = types.NumberDoesNotFit;
 pub const NegativeUnsignedInt = types.NegativeUnsignedInt;
 pub const InvalidNumericLiteral = types.InvalidNumericLiteral;
 pub const TupleAccessNeedsAnnotation = types.TupleAccessNeedsAnnotation;
+pub const RestFieldTaken = types.RestFieldTaken;
 pub const OptionalAccessOfRequiredField = types.OptionalAccessOfRequiredField;
 pub const DerivedParserErrorRow = types.DerivedParserErrorRow;
 pub const DerivedCodecOpenRecord = types.DerivedCodecOpenRecord;

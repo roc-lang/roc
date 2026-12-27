@@ -383,6 +383,9 @@ pending_record_updates: std.ArrayList(PendingRecordUpdate) = .empty,
 /// whose kind is still flex at a boundary that does not own its rank is
 /// retained for the scope that does (see `judgeRecordDestructBinds`).
 pending_record_destructs: std.ArrayList(PendingRecordDestruct) = .empty,
+/// Each record pattern's `..rest` binder, and the record pattern it belongs to
+/// (see `patternTakingFieldFromRest`).
+record_rest_binders: collections.DenseMapUnmanaged(CIR.Pattern.Idx, CIR.Pattern.Idx) = .empty,
 /// The pending fields whose payload can be instantiated before the
 /// kind is known, indexed by the source binder, not its solved class.
 pending_destruct_schemes: collections.DenseMapUnmanaged(Var, PendingDestructScheme) = .empty,
@@ -2101,6 +2104,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .instantiated_field_kind_watermark = .keyed,
     .pending_record_updates = .boundary,
     .pending_record_destructs = .boundary,
+    .record_rest_binders = .keyed,
     .pending_destruct_schemes = .keyed,
     .pending_default_seen = .keyed,
     .predeclaring_annotation = .lexical,
@@ -11675,17 +11679,7 @@ const RowLabelOccurrence = struct {
     },
 };
 
-/// design.md "Row Union Normalization". A label repeated along the extension
-/// chain from `row` names one field or tag. Relate every repeated occurrence
-/// to the next one out, then rewrite each row part holding an outer copy to
-/// omit it. Inner parts can be shared by other types (a callback's own error
-/// row, for example) and keep their labels; omitting an outer copy preserves
-/// the row's meaning. Occurrences whose relation fails, or would make an
-/// acyclic row anonymously recursive, conflict. Relations can bind other
-/// tails and expose further repeats, so the chain is rescanned until none
-/// remain; each pass removes at least one label. The repeated pairs of a pass
-/// relate together or not at all, so a conflicting pair is returned for the
-/// caller to report with nothing related.
+/// Storage `normalizeRowUnion` scans a row's extension chain with.
 const RowUnionScratch = struct {
     parts: std.ArrayListUnmanaged(Var) = .empty,
     part_labels: std.ArrayListUnmanaged(Content) = .empty,
@@ -11720,6 +11714,20 @@ const RowUnionScratch = struct {
     }
 };
 
+/// design.md "Row Union Normalization". A record row names each field once, so
+/// a field repeated along the extension chain from `row` conflicts, and
+/// nothing is related or rewritten.
+///
+/// A tag repeated along the chain names one tag. Relate every repeated
+/// occurrence to the next one out, then rewrite each row part holding an outer
+/// copy to omit it. Inner parts can be shared by other types (a callback's own
+/// error row, for example) and keep their labels; omitting an outer copy
+/// preserves the row's meaning. Occurrences whose relation fails, or would
+/// make an acyclic row anonymously recursive, conflict. Relations can bind
+/// other tails and expose further repeats, so the chain is rescanned until
+/// none remain; each pass removes at least one label. The repeated pairs of a
+/// pass relate together or not at all, so a conflicting pair is returned for
+/// the caller to report with nothing related.
 fn normalizeRowUnion(self: *Self, row: Var, env: *Env) Allocator.Error!?RowLabelConflict {
     std.debug.assert(self.probe_depth == 0 and !self.types.probeOpen());
     var scratch = self.row_union_scratch;
@@ -11791,6 +11799,7 @@ fn normalizeRowUnion(self: *Self, row: Var, env: *Env) Allocator.Error!?RowLabel
             try pairs.append(self.gpa, .{ .name = label.name, .outer = outer.value, .inner = label.occurrence });
         }
         if (pairs.items.len == 0) return null;
+        if (row_kind.? == .fields) return pairs.items[0];
 
         // Pairs relate in order. The first whose relation fails, or makes an
         // acyclic row anonymously recursive, is the row's conflict. The whole
@@ -11813,7 +11822,6 @@ fn normalizeRowUnion(self: *Self, row: Var, env: *Env) Allocator.Error!?RowLabel
         // Pairs run outermost first, so an occurrence's own clearing is known
         // before the next one in reads it.
         for (pairs.items) |pair| {
-            if (pair.inner.payload != .tag) continue;
             const outer_pattern_only = self.rowLabelPatternOnly(pair.outer) and !isListedRowLabel(unmarked.items, pair.outer.part, pair.outer.index);
             if (!outer_pattern_only and self.rowLabelPatternOnly(pair.inner)) try unmarked.append(self.gpa, pair.inner);
         }
@@ -11841,61 +11849,26 @@ fn firstRowLabelConflict(self: *Self, row: Var, pairs: []const RowLabelConflict)
 }
 
 fn probeRepeatedRowLabel(self: *Self, probe: *Probe, outer: RowLabelOccurrence, inner: RowLabelOccurrence) Allocator.Error!bool {
-    switch (outer.payload) {
-        .tag => |outer_args| {
-            const inner_args = inner.payload.tag;
-            if (outer_args.len() != inner_args.len()) return false;
-            for (self.types.sliceVars(outer_args), self.types.sliceVars(inner_args)) |outer_arg, inner_arg| {
-                if (!(try self.probeRelate(probe, outer_arg, inner_arg, .{})).isEstablished()) return false;
-            }
-        },
-        .field => |outer_presence| {
-            const outer_value, const outer_kind = rowFieldAxes(outer_presence);
-            const inner_value, const inner_kind = rowFieldAxes(inner.payload.field);
-            if (!(try self.probeRelate(probe, outer_value, inner_value, .{})).isEstablished()) return false;
-            if (outer_kind != null or inner_kind != null) {
-                const outer_kind_var = outer_kind orelse try self.types.freshFromContent(.{ .field_presence = .required });
-                const inner_kind_var = inner_kind orelse try self.types.freshFromContent(.{ .field_presence = .required });
-                if (!(try self.probeRelate(probe, outer_kind_var, inner_kind_var, .{})).isEstablished()) return false;
-            }
-        },
+    const outer_args = outer.payload.tag;
+    const inner_args = inner.payload.tag;
+    if (outer_args.len() != inner_args.len()) return false;
+    for (self.types.sliceVars(outer_args), self.types.sliceVars(inner_args)) |outer_arg, inner_arg| {
+        if (!(try self.probeRelate(probe, outer_arg, inner_arg, .{})).isEstablished()) return false;
     }
     return true;
 }
 
-/// A field's value type and, unless it is required, its kind variable.
-fn rowFieldAxes(presence: types_mod.RecordField.Presence) struct { Var, ?Var } {
-    return switch (presence.decode()) {
-        .required => |value| .{ value, null },
-        .unknown => |unknown| .{ unknown.var_, unknown.presence },
-    };
-}
-
-/// Relate a repeated label occurrence to the one outside it, exactly: tag
-/// payloads are equal, and a field's value types and kinds are equal.
-/// `firstRowLabelConflict` has already probed the pair, so this relation
-/// succeeds.
+/// Relate a repeated tag occurrence to the one outside it, exactly: their
+/// payloads are equal. `firstRowLabelConflict` has already probed the pair, so
+/// this relation succeeds.
 fn relateRepeatedRowLabel(self: *Self, outer: RowLabelOccurrence, inner: RowLabelOccurrence, env: *Env) Allocator.Error!bool {
-    switch (outer.payload) {
-        .tag => |outer_args| {
-            const inner_args = inner.payload.tag;
-            if (outer_args.len() != inner_args.len()) return false;
-            for (self.types.sliceVars(outer_args), self.types.sliceVars(inner_args)) |outer_arg, inner_arg| {
-                if (!try self.relateRepeatedRowLabelAxis(outer_arg, inner_arg, env)) return false;
-            }
-            return true;
-        },
-        .field => |outer_presence| {
-            const outer_value, const outer_kind = rowFieldAxes(outer_presence);
-            const inner_value, const inner_kind = rowFieldAxes(inner.payload.field);
-            if (!try self.relateRepeatedRowLabelAxis(outer_value, inner_value, env)) return false;
-            if (outer_kind == null and inner_kind == null) return true;
-            const region = self.getRegionAt(outer_value);
-            const outer_kind_var = outer_kind orelse try self.freshFromContent(.{ .field_presence = .required }, env, region);
-            const inner_kind_var = inner_kind orelse try self.freshFromContent(.{ .field_presence = .required }, env, region);
-            return try self.relateRepeatedRowLabelAxis(outer_kind_var, inner_kind_var, env);
-        },
+    const outer_args = outer.payload.tag;
+    const inner_args = inner.payload.tag;
+    if (outer_args.len() != inner_args.len()) return false;
+    for (self.types.sliceVars(outer_args), self.types.sliceVars(inner_args)) |outer_arg, inner_arg| {
+        if (!try self.relateRepeatedRowLabelAxis(outer_arg, inner_arg, env)) return false;
     }
+    return true;
 }
 
 /// One axis of `relateRepeatedRowLabel`.
@@ -11939,19 +11912,7 @@ fn omitRowLabels(self: *Self, part_var: Var, part: u32, omitted: []const RowLabe
             const range = try self.types.appendTags(kept.items);
             try self.types.setVarContent(resolved.var_, .{ .structure = .{ .tag_union = .{ .tags = range, .ext = tag_union.ext } } });
         },
-        .record => |record| {
-            const fields = self.types.getRecordFieldsSlice(record.fields);
-            if (omitted_count == fields.len) return self.redirectEmptiedRowPart(resolved.var_, record.ext);
-            var kept: std.ArrayListUnmanaged(types_mod.RecordField) = .empty;
-            defer kept.deinit(self.gpa);
-            for (fields.items(.name), fields.items(.presence), 0..) |name, presence, index| {
-                if (isListedRowLabel(omitted, part, index)) continue;
-                try kept.append(self.gpa, .{ .name = name, .presence = presence });
-            }
-            const range = try self.types.appendRecordFields(kept.items);
-            try self.types.setVarContent(resolved.var_, .{ .structure = .{ .record = .{ .fields = range, .ext = record.ext } } });
-        },
-        .empty_record, .empty_tag_union, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => unreachable, // the row scan collects only tag-union and record parts and rescans if any part's content changed
+        .record, .empty_record, .empty_tag_union, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => unreachable, // only a tag row's labels are omitted, and the row is scanned again if any part's content changed
     }
 }
 
@@ -35044,6 +35005,7 @@ fn stepPatternCheck(
                         _ = try self.unify(destruct_var, field_pattern_var, env);
                         try self.types.requireRecordRow(field_pattern_var);
                         state.mb_ext_var = field_pattern_var;
+                        try self.record_rest_binders.put(self.gpa, destruct.kind.Rest, pattern_idx);
                     },
                 }
             }
@@ -38475,7 +38437,49 @@ const RecordUpdateCheck = struct {
     field_index: u32 = 0,
     field_kind_var: Var = undefined,
     record_being_updated_name: ?Ident.Idx = null,
+    /// Whether the update names a field the base's own pattern took out.
+    names_taken_field: bool = false,
 };
+
+/// The record pattern whose `..rest` binder `record` reads, when that pattern
+/// takes the field `name` out of the record it matches.
+fn patternTakingFieldFromRest(self: *const Self, record: CIR.Expr.Idx, name: Ident.Idx) ?CIR.Pattern.Idx {
+    const pattern = self.record_rest_binders.get(self.localLookupPattern(record) orelse return null) orelse return null;
+    const destructs = self.cir.store.patternView(pattern).record_destructure.get(.destructs);
+    for (self.cir.store.sliceRecordDestructs(destructs)) |destruct_idx| {
+        const destruct = self.cir.store.getRecordDestruct(destruct_idx);
+        switch (destruct.kind) {
+            .Required, .SubPattern => if (destruct.label.eql(name)) return pattern,
+            .Rest => {},
+        }
+    }
+    return null;
+}
+
+/// A record pattern's rest never holds a field the pattern takes out
+/// (design.md "Row Union Normalization"). Report a use of such a field on the
+/// rest binder itself where it is written, and say whether it was one. Every
+/// other way a rest could gain the field makes the matched record's row repeat
+/// it, which is reported as the row's conflict.
+fn reportFieldTakenFromRest(
+    self: *Self,
+    record: CIR.Expr.Idx,
+    field_name: Ident.Idx,
+    field_region: Region,
+    use: problem.RestFieldTaken.Use,
+) Allocator.Error!bool {
+    const pattern = self.patternTakingFieldFromRest(record, field_name) orelse return false;
+    _ = try self.problems.appendProblem(.{
+        .rest_field_taken = .{
+            .field_name = field_name,
+            .field_region = field_region,
+            .rest_name = self.getExprPatternIdent(record) orelse unreachable, // `patternTakingFieldFromRest` found a lookup of a rest binder, which is a name
+            .pattern_region = self.cir.store.getPatternRegion(pattern),
+            .use = use,
+        },
+    });
+    return true;
+}
 
 fn recordUpdateFieldContext(
     self: *Self,
@@ -38516,6 +38520,12 @@ fn resumeRecordUpdateCheck(self: *Self, task: *ExprTask, state: *RecordUpdateChe
         },
         .field => field_relation: {
             const field = self.cir.store.getRecordField(fields[state.field_index]);
+            const update_field_region = self.cir.store.getNodeRegion(ModuleEnv.nodeIdxFrom(fields[state.field_index]));
+            if (try self.reportFieldTakenFromRest(record_being_updated_expr, field.name, update_field_region, .update)) {
+                state.names_taken_field = true;
+                state.field_index += 1;
+                break :field_relation;
+            }
             // An erroneous field value has no value to write into the base
             // row; relating it would write its error into the base's type.
             // The update is retired below.
@@ -38595,6 +38605,11 @@ fn resumeRecordUpdateCheck(self: *Self, task: *ExprTask, state: *RecordUpdateChe
         const field = self.cir.store.getUnsetField(field_idx);
         const field_region = self.cir.store.getNodeRegion(ModuleEnv.nodeIdxFrom(field_idx));
 
+        if (try self.reportFieldTakenFromRest(record_being_updated_expr, field.name, field_region, .update)) {
+            state.names_taken_field = true;
+            continue;
+        }
+
         const field_var = try self.fresh(env, expr_region);
         const presence_var = try self.fresh(env, expr_region);
         try self.optional_field_accesses.append(self.gpa, .{
@@ -38621,6 +38636,12 @@ fn resumeRecordUpdateCheck(self: *Self, task: *ExprTask, state: *RecordUpdateChe
             .record_region = self.cir.store.getExprRegion(record_being_updated_expr),
             .record_name = state.record_being_updated_name,
         } });
+    }
+
+    if (state.names_taken_field) {
+        try self.markErroneous(expr_var);
+        try self.markErroneousValueExpr(frame.expr_idx);
+        return .done;
     }
 
     // An update with an erroneous base or field value is retired: it
@@ -41104,6 +41125,13 @@ fn resumeFieldAccessCheck(self: *Self, task: *ExprTask, state: *SingleChildCheck
         const access_var = ModuleEnv.varFrom(access_idx);
         const access_region = self.cir.store.getFieldAccessSegmentRegion(access_idx);
         try self.setVarRank(access_var, env);
+
+        if (i == 0 and try self.reportFieldTakenFromRest(field_access.receiver, access.name, access_region, .access)) {
+            try self.markErroneous(expr_var);
+            try self.markErroneousValueExpr(expr_idx);
+            access_failed = true;
+            break;
+        }
 
         // Every segment's var is the FIELD's value type—for `.?` segments
         // too, so chains keep accessing the underlying value. The
@@ -52343,7 +52371,7 @@ fn deduplicateGeneralizedDispatchRequirements(
     self.type_schemes.items[scheme_idx].dispatch_requirements.shrinkRetainingCapacity(write);
 }
 
-test "row union normalization relates repeated labels and omits outer copies" {
+test "row union normalization relates repeated tags and rejects repeated fields" {
     const TestEnv = @import("test/TestEnv.zig");
     var test_env = try TestEnv.initExprOpen("RowUnion", "1.U64");
     defer test_env.deinit();
@@ -52354,7 +52382,8 @@ test "row union normalization relates repeated labels and omits outer copies" {
     const a = try test_env.module_env.insertIdent(Ident.for_text("a"));
     const b = try test_env.module_env.insertIdent(Ident.for_text("b"));
 
-    // A record part whose only field repeats further out denotes its extension.
+    // A field repeated along a record row conflicts, and its occurrences stay
+    // unrelated.
     {
         const outer_value = try store.fresh();
         const inner_value = try store.fresh();
@@ -52369,9 +52398,10 @@ test "row union normalization relates repeated labels and omits outer copies" {
             .fields = try store.appendRecordFields(&.{.{ .name = a, .presence = .required(outer_value) }}),
             .ext = inner,
         } } });
-        try std.testing.expectEqual(@as(?RowLabelConflict, null), try checker.normalizeRowUnion(row, &env));
-        try std.testing.expectEqual(store.resolveVar(outer_value).var_, store.resolveVar(inner_value).var_);
-        try std.testing.expectEqual(store.resolveVar(inner).var_, store.resolveVar(row).var_);
+        const conflict = (try checker.normalizeRowUnion(row, &env)) orelse return error.TestExpectedConflict;
+        try std.testing.expect(conflict.name.eql(a));
+        try std.testing.expect(!store.sameClass(outer_value, inner_value));
+        try std.testing.expect(!store.sameClass(row, inner));
     }
 
     // A tag part keeps its other tags; the shared inner part is unchanged.

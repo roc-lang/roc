@@ -3509,8 +3509,8 @@ pub const Store = struct {
         /// the marker closes: it redirects to the empty tag union, the same
         /// outcome instantiation's `.close` behavior produces.
         derivation_marker_ext_closure,
-        /// (ii) design.md "Row Union Normalization": a row part whose every
-        /// label also occurs further along its extension chain denotes that
+        /// (ii) design.md "Row Union Normalization": a tag row part whose
+        /// every tag also occurs further along its extension chain denotes that
         /// extension once the repeated occurrences are related.
         row_union_normalization,
         /// Mechanism, design.md "Deferred requirement callables": a use's
