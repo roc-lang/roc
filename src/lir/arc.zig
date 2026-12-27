@@ -17299,36 +17299,40 @@ test "uniqueness: multiply-defined unique call result is born from every definit
     try testing.expectEqual(@as(u64, 1), f.uniqueArgsFor(appended));
 }
 
-test "uniqueness: pass-through callee result keeps the caller's check" {
-    var f = try ArcTest.init(testing.allocator);
-    defer f.deinit();
+test "uniqueness: pass-through callee result keeps the caller's check while the caller holds another handle" {
+    for ([_]bool{ false, true }) |reads_again| {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
 
-    // Callee returns its own parameter: the caller may hold other handles
-    // to the value, so the return never solves unique.
-    const param = try f.local(f.list_i64);
-    const callee_ret = try f.ret(param);
-    const callee = try f.addProc(&.{param}, callee_ret, f.list_i64);
+        // The callee returns its own parameter, so its result is unique
+        // exactly when the argument was and the caller keeps no other handle
+        // to it.
+        const param = try f.local(f.list_i64);
+        const callee_ret = try f.ret(param);
+        const callee = try f.addProc(&.{param}, callee_ret, f.list_i64);
 
-    const list = try f.local(f.list_i64);
-    const got = try f.local(f.list_i64);
-    const elem = try f.local(.i64);
-    const appended = try f.local(f.list_i64);
-    const result = try f.local(.i64);
-    const ret = try f.ret(result);
-    const result_assign = try f.assignI64(result, 1, ret);
-    const append = try f.assignLowLevel(appended, &.{ got, elem }, LIR.LowLevel.RcEffect.runtimeUniqueness(1), result_assign);
-    const elem_assign = try f.assignI64(elem, 5, append);
-    const call = try f.store.addCFStmt(.{ .assign_call = .{
-        .target = got,
-        .proc = callee,
-        .args = try f.span(&.{list}),
-        .next = elem_assign,
-    } }, .test_fixture);
-    const body = try f.assignList(list, &.{}, call);
-    _ = try f.addProc(&.{}, body, .i64);
+        const list = try f.local(f.list_i64);
+        const got = try f.local(f.list_i64);
+        const elem = try f.local(.i64);
+        const appended = try f.local(f.list_i64);
+        const len = try f.local(.u64);
+        const result = try f.local(.i64);
+        var after = try f.assignI64(result, 1, try f.ret(result));
+        if (reads_again) after = try f.assignLowLevel(len, &.{list}, LIR.LowLevel.RcEffect.none(), after);
+        const append = try f.assignLowLevel(appended, &.{ got, elem }, LIR.LowLevel.RcEffect.runtimeUniqueness(1), after);
+        const elem_assign = try f.assignI64(elem, 5, append);
+        const call = try f.store.addCFStmt(.{ .assign_call = .{
+            .target = got,
+            .proc = callee,
+            .args = try f.span(&.{list}),
+            .next = elem_assign,
+        } }, .test_fixture);
+        const body = try f.assignList(list, &.{}, call);
+        _ = try f.addProc(&.{}, body, .i64);
 
-    try f.run();
-    try testing.expectEqual(@as(u64, 0), f.uniqueArgsFor(appended));
+        try f.run();
+        try testing.expectEqual(@as(u64, if (reads_again) 0 else 1), f.uniqueArgsFor(appended));
+    }
 }
 
 test "uniqueness: root callee result keeps the caller's check" {

@@ -42,16 +42,56 @@ fn isListSetWorker(store: *const lir.LirStore, proc: lir.LIR.LirProcSpecId) bool
     return std.mem.eql(u8, name, "Builtin.List.set") or std.mem.startsWith(u8, name, "Builtin.List.set@");
 }
 
-/// Where each local that names another value of its procedure got it: the
-/// local it renames, or the field of a record it reads.
+/// Where each local that names another value got it: the local it renames, the
+/// field of a record it reads, or the argument a procedure it calls returns.
 const ValueSources = struct {
     const Source = struct { local: lir.LIR.LocalId, field: ?u32 };
+    const Call = struct { proc: lir.LIR.LirProcSpecId, args: lir.LIR.LocalSpan };
+    const Param = struct { proc: lir.LIR.LirProcSpecId, position: usize };
 
     reads: collections.DenseMap(lir.LIR.LocalId, Source),
     records: collections.DenseMap(lir.LIR.LocalId, lir.LIR.LocalSpan),
+    calls: collections.DenseMap(lir.LIR.LocalId, Call),
+    params: collections.DenseMap(lir.LIR.LocalId, Param),
+    /// The position of the parameter each procedure returns as it was given.
+    returned: collections.DenseMap(lir.LIR.LirProcSpecId, usize),
+
+    fn init(allocator: std.mem.Allocator) ValueSources {
+        return .{ .reads = .init(allocator), .records = .init(allocator), .calls = .init(allocator), .params = .init(allocator), .returned = .init(allocator) };
+    }
+
+    fn deinit(self: *ValueSources) void {
+        self.reads.deinit();
+        self.records.deinit();
+        self.calls.deinit();
+        self.params.deinit();
+        self.returned.deinit();
+    }
+
+    fn noteParams(self: *ValueSources, store: *const lir.LirStore, proc: lir.LIR.LirProcSpecId) std.mem.Allocator.Error!void {
+        const params = store.getLocalSpan(store.getProcSpec(proc).args);
+        for (0..GuardedList.borrowLen(params)) |position| {
+            try self.params.put(GuardedList.at(params, position), .{ .proc = proc, .position = position });
+        }
+    }
+
+    fn noteReturn(self: *ValueSources, store: *const lir.LirStore, value: lir.LIR.LocalId) std.mem.Allocator.Error!void {
+        var name = value;
+        while (self.sourceOf(store, name)) |renamed| name = renamed;
+        const param = self.params.get(name) orelse return;
+        try self.returned.put(param.proc, param.position);
+    }
+
+    /// The parameter a procedure returned as it was given to define `local`.
+    fn returnedParam(self: *const ValueSources, store: *const lir.LirStore, local: lir.LIR.LocalId) ?lir.LIR.LocalId {
+        const call = self.calls.get(local) orelse return null;
+        const position = self.returned.get(call.proc) orelse return null;
+        return GuardedList.at(store.getLocalSpan(store.getProcSpec(call.proc).args), position);
+    }
 
     fn note(self: *ValueSources, stmt: lir.LIR.CFStmt) std.mem.Allocator.Error!void {
         if (stmt == .assign_struct) try self.records.put(stmt.assign_struct.target, stmt.assign_struct.fields);
+        if (stmt == .assign_call) try self.calls.put(stmt.assign_call.target, .{ .proc = stmt.assign_call.proc, .args = stmt.assign_call.args });
         if (stmt != .assign_ref) return;
         const op = stmt.assign_ref.op;
         const field: ?u32 = switch (op.kind) {
@@ -63,8 +103,12 @@ const ValueSources = struct {
     }
 
     /// The local `local` renames, through any record it was stored in and
-    /// read back out of, or null when it names its own value.
+    /// read back out of and any procedure that returned it as it was given,
+    /// or null when it names its own value.
     fn sourceOf(self: *const ValueSources, store: *const lir.LirStore, local: lir.LIR.LocalId) ?lir.LIR.LocalId {
+        if (self.calls.get(local)) |call| {
+            return GuardedList.at(store.getLocalSpan(call.args), self.returned.get(call.proc) orelse return null);
+        }
         const read = self.reads.get(local) orelse return null;
         const field = read.field orelse return read.local;
         var record = read.local;
@@ -87,15 +131,17 @@ fn listSetRetains(store: *const lir.LirStore) harness.LowerToLirHarnessError!usi
     defer set_args.deinit(allocator);
     var increfs: std.ArrayList(lir.LIR.LocalId) = .empty;
     defer increfs.deinit(allocator);
-    var sources: ValueSources = .{ .reads = .init(allocator), .records = .init(allocator) };
-    defer sources.reads.deinit();
-    defer sources.records.deinit();
+    var returns: std.ArrayList(lir.LIR.LocalId) = .empty;
+    defer returns.deinit(allocator);
+    var sources: ValueSources = .init(allocator);
+    defer sources.deinit();
 
     var pending: std.ArrayList(lir.LIR.CFStmtId) = .empty;
     defer pending.deinit(allocator);
     var seen = collections.DenseMap(lir.LIR.CFStmtId, void).init(allocator);
     defer seen.deinit();
-    for (store.getProcSpecs()) |proc| {
+    for (store.getProcSpecs(), 0..) |proc, index| {
+        try sources.noteParams(store, @fromBackingInt(@as(u32, @intCast(index))));
         if (proc.body.get()) |body| try pending.append(allocator, body);
     }
     while (pending.pop()) |id| {
@@ -103,6 +149,7 @@ fn listSetRetains(store: *const lir.LirStore) harness.LowerToLirHarnessError!usi
         const stmt = store.getCFStmt(id);
         try sources.note(stmt);
         if (stmt == .incref) try increfs.append(allocator, stmt.incref.value);
+        if (stmt == .ret) try returns.append(allocator, stmt.ret.value);
         if (stmt == .assign_low_level and stmt.assign_low_level.op == .list_set) {
             try set_args.append(allocator, GuardedList.at(store.getLocalSpan(stmt.assign_low_level.args), 0));
         }
@@ -112,10 +159,13 @@ fn listSetRetains(store: *const lir.LirStore) harness.LowerToLirHarnessError!usi
         try lir.BodyClone.appendSuccessors(store, &pending, id, allocator);
     }
     try std.testing.expect(set_args.items.len > 0);
+    for (returns.items) |value| try sources.noteReturn(store, value);
     for (set_args.items) |arg| {
         var name: ?lir.LIR.LocalId = arg;
         while (name) |local| : (name = sources.sourceOf(store, local)) {
             if ((try set_lists.getOrPut(local)).found_existing) break;
+            // A procedure that returned the list may have retained it.
+            if (sources.returnedParam(store, local)) |param| try set_lists.put(param, {});
         }
     }
 
