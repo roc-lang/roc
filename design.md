@@ -7933,6 +7933,18 @@ whole value as each use has it, so printing it renders the nominal type a use
 lifted it into in both lowering modes. Neither a commitment nor a lift
 changes a layout, so neither costs anything at run time.
 
+A constant is stored at its own type, and a use of it may lift a record or tag
+union of that type, so under `.lss` a value of the bare structure meets its
+nominal type in Lambda Solved, which relates the two through the nominal's
+backing (`Solver.liftedPairBacking`). An opaque type's module lifts its own
+records and tag unions into it as any nominal type's does, so an opaque type
+relates to those two structures the same way: visibility was checking's to
+decide, and the relation only carries callable flow between two values of one
+layout. Checking lifts no other structure, so an opaque `Id :: U64` still
+relates to no bare `U64` (Row Joins). Pinned by `issue_14377_test.zig`,
+`constant_instance_read_test.zig` and
+`test/echo/lifted_constant_instances.roc`.
+
 ### Record Row Variables
 
 A record pattern's `..rest` binder has the type of the record's other fields,
@@ -8763,17 +8775,34 @@ sealing would fix in the reading body, as `pick : [Purple, Mauve]` read by
 nothing that closes its row. The lookup of a destructuring scheme alias,
 lowered at a use of a name it binds, is named by that use's edge
 (`BodyContext.destructured_alias_use`). A forwarded use in a specialization of
-a top-level scheme reads the instance its closed type names: the variables
-the instance is forwarded over are the scheme's, which the specialization
-fixes, and every other variable of the read's type is decided (Decided
-Variables), which checking sealed the instance's root at its one
-instantiation. The read takes that instantiation for those variables before
-it compares types (`InstGraph.specializationChoiceTypeViewForNode`), as the
+a top-level scheme, and a call of a method bound to a polymorphic callable
+binding, read the instance the constant's own type names at the substitution
+the read's type gives the constant's scheme (`BodyContext.constantInstanceNode`),
+which is the type checking gave the instance's root. The read's type itself can
+differ from it by a lift (Uncommitted Record Tails): `id = { f: |x| x.n }.f`
+called as a method of `S := { n : U64 }` is an `S -> U64`, and its instance is
+a `{ n : U64 } -> U64`. A read whose type is an instance's own names that
+instance without the substitution, which would give the same type. The
+variables the instance is forwarded over are the
+scheme's, which the specialization fixes, and every other variable of the
+instance's type is decided (Decided Variables), which checking sealed the
+instance's root at its one instantiation. The read takes that instantiation
+for those variables before it compares types (`InstGraph.specializationChoiceTypeViewForNode`), as the
 graph's relation freeze would give them; `items = match node { Leaf(_, x)
 => [x], Empty => [] }` reads `node` at `Leaf`'s `_` payload, which no
-instance of `items` fixes. A read that finds no instance is a compiler bug,
-with one exception: an instance only inspection reaches is computed where it
-is read. Inspection calls a `to_inspect` override whose owner takes type
+instance of `items` fixes. A body specialized at a result row its request
+determines (Closed Result Rows At Template Boundaries) can hold a wider row
+than the one checking instantiated its template at, and checking names no
+instance at the wider one. Its read takes an instance whose rows the read's
+include (`TypeMatchMode.right_rows_include_left`) and whose value the reading
+program has, at the instance's own row, under a `row_widen` to the read's (Row
+Joins). The variable that row ends in
+is an input of nothing in the template's type, and the only constraints it
+can carry are the ones closing a row discharges, `is_eq` and `to_hash`, which
+behave alike at every row holding a value's tag. So every such instance holds
+one value. A read that finds no instance whose value the reading program has is
+a compiler bug, with one exception: an instance only inspection reaches is
+computed where it is read. Inspection calls a `to_inspect` override whose owner takes type
 arguments (`T(a) -> Str`) at whatever arguments the inspected value has, in
 generic code too, where `Str.inspect` carries no requirement that could
 forward an instance to a caller, so no checked edge can name at a closed type
@@ -8814,7 +8843,8 @@ use instantiates the lookup all the same; and the use's edge
 lookup's substitution with those variables at the use's types. The lookup
 itself is no edge. Boxy lowers the declaration at each use and reads the
 lookup's literal arguments from the use's edge (`Builder.destructured_use`);
-Monotype reads the instance its closed type names. A variable of the declaration the name does not mention, and any
+Monotype reads the instance at the constant's own type, as a forwarded use
+does. A variable of the declaration the name does not mention, and any
 variable no scheme around an edge quantifies and that is not decided, is
 fixed by no use: the instance at such a type is a sealed root, as a literal
 there is converted at the sealed type, so every read names an instance.
@@ -16535,8 +16565,8 @@ same-label tags only when their payloads could unify without a structural
 conflict (`Solver.typesCompatible`, which asks ahead of time exactly what
 `unifyRoots` would raise an invariant on: a different kind of type, a
 different primitive, records with different fields, a different arity, a
-named type whose backing unification may not read against a bare structure,
-as an opaque `Id :: U64` against `U64`); otherwise both stay, as two variants
+named type that no lift relates to the bare structure (Uncommitted Record
+Tails), as an opaque `Id :: U64` against `U64`); otherwise both stay, as two variants
 of one label. That is sound because a
 label names one variant within any static type: a constructor or pattern is
 written at one static type, which lists the label once, and its own payload
@@ -28689,7 +28719,7 @@ constraints are completed in source order, with the expected-slot relation
 applied before entering a child and finished after it returns. Loop, join, and
 return scopes remain active for exactly their original lexical extent.
 
-Structural unification, including inspectable nominal-backing relations, runs
+Structural unification, including lifted pairs' nominal-backing relations, runs
 on one explicit work stack. A backing relation isolates an interned structural
 operand once, schedules that working variable against the backing, and defers
 its link action. Nested backing relations reuse the isolated variable instead
