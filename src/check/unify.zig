@@ -2057,7 +2057,8 @@ const Unifier = struct {
                     try self.unifyGuarded(vars.a.var_, backing_var);
                 }
             },
-            .structure => {
+            .structure => |b_flat| {
+                try self.refuseRecordInOwnTail(vars, b_flat);
                 try self.recordDeferredConstraint(vars, a_flex.constraints);
                 try self.merge(vars, b_content);
             },
@@ -2235,6 +2236,7 @@ const Unifier = struct {
         switch (b_content) {
             .flex => |b_flex| {
                 if (vars.b.desc.flags.uncommitted_record_tail) return self.unifyUncommittedWithStructure(vars, .b, a_flat_type);
+                try self.refuseRecordInOwnTail(vars, a_flat_type);
                 try self.recordDeferredConstraint(vars, b_flex.constraints);
                 try self.merge(vars, Content{ .structure = a_flat_type });
             },
@@ -2638,7 +2640,7 @@ const Unifier = struct {
     /// Freshly minted vars are recorded in `scratch.fresh_vars` so the caller
     /// of `unify` performs the same region/rank bookkeeping it does for every
     /// other var unification creates.
-    fn openNominalBacking(self: *Self, vars: *const ResolvedVarDescs, nominal: NominalType) std.mem.Allocator.Error!OpenedNominal {
+    fn openNominalBacking(self: *Self, vars: *const ResolvedVarDescs, nominal: NominalType, direction: NominalDirection) std.mem.Allocator.Error!OpenedNominal {
         const decl_idx = self.types_store.lookupNominalDecl(nominal) orelse {
             if (nominal.sourceDecl().present) {
                 // Invariant: every keyed nominal application in a store can
@@ -2712,6 +2714,14 @@ const Unifier = struct {
         while (fresh_int < now) : (fresh_int += 1) {
             _ = self.scratch.fresh_vars.appendAssumeCapacity(@fromBackingInt(@intCast(fresh_int)));
         }
+        try self.scratch.opened_applications.append(self.scratch.gpa, .{
+            .minted_start = baseline,
+            .minted_end = now,
+            .application = switch (direction) {
+                .a_is_nominal => vars.a.var_,
+                .b_is_nominal => vars.b.var_,
+            },
+        });
 
         try self.scratch.opened_nominals.append(self.scratch.gpa, .{
             .decl = decl_idx,
@@ -2793,6 +2803,31 @@ const Unifier = struct {
                 },
                 .flex, .rigid, .field_presence, .err => return false,
             }
+        }
+    }
+
+    /// A record's extension holds only its other fields (design.md "Row Union
+    /// Normalization"), so a variable ending a record row that names a field
+    /// never stands for that record: `r = { items : a, ..r }` has no solution.
+    /// A tag row with such a tail is the row of its own tags (`rowForMerge`).
+    fn refuseRecordInOwnTail(self: *Self, vars: *const ResolvedVarDescs, flat_type: FlatType) error{TypeMismatch}!void {
+        if (flat_type != .record) return;
+        var row = flat_type.record;
+        var names_field = false;
+        var guard = types_mod.debug.IterationGuard.init("refuseRecordInOwnTail");
+        while (true) {
+            names_field = names_field or row.fields.len() != 0;
+            var ext = self.types_store.resolveVar(row.ext);
+            while (ext.desc.content == .alias) {
+                guard.tick();
+                ext = self.types_store.resolveVar(self.types_store.getAliasBackingVar(ext.desc.content.alias));
+            }
+            if (ext.desc_idx == vars.a.desc_idx or ext.desc_idx == vars.b.desc_idx) {
+                return if (names_field) error.TypeMismatch else {};
+            }
+            if (ext.desc.content != .structure or ext.desc.content.structure != .record) return;
+            guard.tick();
+            row = ext.desc.content.structure.record;
         }
     }
 
@@ -3064,7 +3099,7 @@ const Unifier = struct {
 
         // Open the declaration: instantiate its backing template with this
         // application's actual args.
-        const nominal_backing_var = switch (try self.openNominalBacking(vars, nominal_type)) {
+        const nominal_backing_var = switch (try self.openNominalBacking(vars, nominal_type, direction)) {
             .opened => |v| v,
             .no_decl => return error.TypeMismatch,
         };
@@ -3297,7 +3332,7 @@ const Unifier = struct {
 
         // Open the declaration: instantiate its backing template with this
         // application's actual args.
-        const opened_backing = switch (try self.openNominalBacking(vars, nominal_type)) {
+        const opened_backing = switch (try self.openNominalBacking(vars, nominal_type, direction)) {
             .opened => |v| v,
             .no_decl => return error.TypeMismatch,
         };
@@ -3616,6 +3651,7 @@ const Unifier = struct {
                 try self.merge(vars, .{ .structure = .empty_record });
             },
             .record => |record| {
+                try self.refuseRecordInOwnTail(vars, flat);
                 if (record.fields.len() != 0) {
                     // A use's record is the one its binding built or took
                     // apart, and gains no field.
@@ -4465,10 +4501,12 @@ const Unifier = struct {
 
     /// A tag repeated along one row's extension chain is the same tag: its
     /// payloads are equal (design.md "Row Union Normalization"). The
-    /// duplicates before `a_duplicates_end` repeat along `vars.a`'s chain and
-    /// the rest along `vars.b`'s; a failure is that row's conflict.
-    fn relateChainDuplicateTags(self: *Self, vars: *const ResolvedVarDescs, a_duplicates_end: usize) Error!void {
-        while (self.scratch.chain_duplicate_tags.pop()) |duplicate| {
+    /// duplicates from `duplicates_start` to `a_duplicates_end` repeat along
+    /// `vars.a`'s chain and the rest along `vars.b`'s; a failure is that row's
+    /// conflict.
+    fn relateChainDuplicateTags(self: *Self, vars: *const ResolvedVarDescs, duplicates_start: usize, a_duplicates_end: usize) Error!void {
+        while (self.scratch.chain_duplicate_tags.items.len > duplicates_start) {
+            const duplicate = self.scratch.chain_duplicate_tags.pop().?;
             const row = repeatedLabelRow(vars, self.scratch.chain_duplicate_tags.items.len, a_duplicates_end);
             if (duplicate.first.len() != duplicate.repeated.len()) {
                 self.scratch.mismatch_evidence.repeated_label_row = row;
@@ -4971,15 +5009,16 @@ const Unifier = struct {
             if (try self.growMemberRow(.tag_union, vars, a_tag_union, b_tag_union)) return;
         }
 
-        // Every relation drains its chain duplicates before returning, so the
-        // ones gathered here split exactly into `a`'s and then `b`'s.
-        std.debug.assert(self.scratch.chain_duplicate_tags.items.len == 0);
+        // Every relation drains the chain duplicates it gathers before
+        // returning, so the ones gathered here split exactly into `a`'s and
+        // then `b`'s, above those of a relation this one runs inside.
+        const duplicates_start = self.scratch.chain_duplicate_tags.items.len;
+        errdefer self.scratch.chain_duplicate_tags.shrinkRetainingCapacity(duplicates_start);
         const marked_copies_start: u32 = @intCast(self.scratch.marked_tag_copies.items.len);
         // Unwrap all fields for tag unions, erroring on invalid ext var
         const a_gathered_tags = try self.gatherRow(.tag_union, a_tag_union);
         const a_duplicates_end = self.scratch.chain_duplicate_tags.items.len;
         const b_gathered_tags = try self.gatherRow(.tag_union, b_tag_union);
-        try self.relateChainDuplicateTags(vars, a_duplicates_end);
 
         // Then partition the tags
         const partitioned = try self.partitionRow(
@@ -5138,6 +5177,11 @@ const Unifier = struct {
                 try self.unifyGuardedNext(a_gathered_tags.ext, only_in_b_var);
             },
         }
+
+        // Scheduled last, the repeated occurrences relate before the merge of
+        // the two rows, which keeps one occurrence of each tag: a row whose
+        // occurrences conflict still has them both when it is reported.
+        try self.relateChainDuplicateTags(vars, duplicates_start, a_duplicates_end);
     }
 
     /// Given a list of shared tags & a list of extended tags, unify the shared tags.
@@ -6475,6 +6519,10 @@ pub const Scratch = struct {
     // guard needs. Reset per unify call; probes bracket whole unify calls, so a
     // discarded probe never leaves a memo entry dangling.
     opened_nominals: std.ArrayListUnmanaged(OpenedNominalMemo),
+
+    /// The nominal application each opening of this unify call was made for,
+    /// with the variables the opening minted (`repeatedLabelRow`).
+    opened_applications: std.ArrayListUnmanaged(OpenedApplication),
     opened_nominal_args: VarSafeList,
     // Whether each entry of `opened_nominals` may outlive this unify call:
     // an opening whose minted vars are all structure carries no variable
@@ -6494,6 +6542,14 @@ pub const Scratch = struct {
 
     // Constraint function vars currently being unified (separate from visited_vars to match legacy mark behavior)
     constraint_visited_vars: VarSafeList,
+
+    /// A nominal application whose backing the current unify call opened, and the
+    /// variables the opening minted.
+    const OpenedApplication = struct {
+        minted_start: u32,
+        minted_end: u32,
+        application: Var,
+    };
 
     pub const OpenedNominalMemo = struct {
         decl: types_mod.NominalDecl.Idx,
@@ -6633,6 +6689,7 @@ pub const Scratch = struct {
             .visited_vars = try VarSafeList.initCapacity(gpa, 16),
             .open_var_map = collections.EpochMap(types_mod.Var, types_mod.Var).init(gpa),
             .opened_nominals = .empty,
+            .opened_applications = .empty,
             .opened_nominal_persistable = .empty,
             .chain_duplicate_fields = .empty,
             .chain_duplicate_tags = .empty,
@@ -6691,6 +6748,7 @@ pub const Scratch = struct {
         self.constraint_visited_vars.deinit(self.gpa);
         self.open_var_map.deinit();
         self.opened_nominals.deinit(self.gpa);
+        self.opened_applications.deinit(self.gpa);
         self.opened_nominal_args.deinit(self.gpa);
         self.chain_duplicate_fields.deinit(self.gpa);
         self.chain_duplicate_tags.deinit(self.gpa);
@@ -6702,9 +6760,21 @@ pub const Scratch = struct {
     }
 
     /// The row whose own repeated label stopped the last relation, when one
-    /// did (design.md "Row Union Normalization").
+    /// did (design.md "Row Union Normalization"). A row the relation minted by
+    /// opening a nominal application's backing belongs to that application,
+    /// which is returned instead: every later relation of the application
+    /// opens a row of its own that repeats the label.
     pub fn repeatedLabelRow(self: *const Scratch) ?Var {
-        return self.mismatch_evidence.repeated_label_row;
+        var row = self.mismatch_evidence.repeated_label_row orelse return null;
+        // An opening's application can only be minted by an earlier opening.
+        var index = self.opened_applications.items.len;
+        while (index > 0) {
+            index -= 1;
+            const opening = self.opened_applications.items[index];
+            const raw: u32 = @backingInt(row);
+            if (raw >= opening.minted_start and raw < opening.minted_end) row = opening.application;
+        }
+        return row;
     }
 
     /// Reset the scratch arrays, retaining the allocated memory
@@ -6744,6 +6814,7 @@ pub const Scratch = struct {
         self.visited_index_pairs = 0;
         self.constraint_visited_vars.clearRetainingCapacity();
         self.opened_nominals.clearRetainingCapacity();
+        self.opened_applications.clearRetainingCapacity();
         self.opened_nominal_args.clearRetainingCapacity();
         self.opened_nominal_persistable.clearRetainingCapacity();
         self.chain_duplicate_fields.clearRetainingCapacity();

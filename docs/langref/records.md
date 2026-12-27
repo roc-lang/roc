@@ -225,7 +225,7 @@ The other fields never include `name`, because a record has each of its fields o
 So this gives an error at compile time:
 
 ```roc
-drop_name : { name : Str, ..others } -> { ..others }
+drop_name : { name : Str, ..others } -> others
 drop_name = |{ name: _, ..rest }| rest
 
 shout = |person| { ..drop_name(person), name: "SAM" } # ERROR! drop_name's answer has no name field

@@ -11978,8 +11978,21 @@ fn normalizeReportedDuplicateRow(self: *Self, value: ?Var, env: *Env) Allocator.
 }
 
 /// Normalize `row` during inference. Conflicting occurrences are reported at
-/// `value`, when known, and the row becomes `err`.
+/// `value`, when known, and the row becomes `err`. A relation names a nominal
+/// application as its row when the backing it opened for the application holds
+/// the conflict (`Scratch.repeatedLabelRow`), and the application becomes `err`.
 fn normalizeRowUnionOrReport(self: *Self, row: Var, value: ?Var, env: *Env) Allocator.Error!void {
+    if (self.types.resolveThroughAliases(row).desc.content.unwrapNominalType() != null) {
+        const already_reported: collections.DenseMapUnmanaged(Var, void) = .empty;
+        var invalid: std.ArrayListUnmanaged(Var) = .empty;
+        defer invalid.deinit(self.gpa);
+        const application = self.types.resolveThroughAliases(row).var_;
+        try self.validateSettledNominalBackings(env, &.{.{ .application = application, .origin = value orelse application }}, &already_reported, &invalid);
+        // The opening the relation made and this one have the same rows.
+        std.debug.assert(invalid.items.len != 0);
+        for (invalid.items) |var_| try self.types.setVarContent(var_, .err);
+        return;
+    }
     if (try self.normalizeRowUnion(row, env)) |conflict| {
         try self.reportRowUnionConflict(row, conflict, value, env);
         try self.types.setVarContent(row, .err);
