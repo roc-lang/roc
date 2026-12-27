@@ -28,6 +28,7 @@ const snapshot_mod = @import("snapshot.zig");
 const exhaustive = @import("exhaustive.zig");
 const FlexWaiters = @import("flex_waiters.zig");
 const QueuedRelations = @import("queued_relations.zig");
+const ClassEntries = @import("class_entries.zig");
 const PendingChoices = @import("pending_choices.zig");
 const ExhaustivenessContext = @import("exhaustiveness_context.zig");
 const hoist_roots = @import("can").HoistRoots;
@@ -724,11 +725,10 @@ settled_static_dispatch_constraint_fns: collections.DenseMapUnmanaged(Var, void)
 scheme_requirement_holders: std.AutoHashMapUnmanaged(Var, collections.OptionalU32) = .empty,
 scheme_requirement_holder_links: std.ArrayListUnmanaged(SchemeRequirementHolder) = .empty,
 unretired_requirement_fns: std.ArrayListUnmanaged(Var) = .empty,
-/// `Store.staticDispatchRejectionChanges` when every scheme was last looked
-/// at, and whether a dispatch was recorded as derived from a rejected one
-/// since.
-retired_rejection_changes: u64 = 0,
-rejected_dispatch_derived: bool = false,
+/// What failures look up in the checker's lists.
+failure_index: FailureIndex = .{},
+/// The literal kinds `varLiteralKind` read.
+literal_kinds: LiteralKinds = .{},
 /// The schemes captured by the group frames now open that a boundary around
 /// them may retire.
 nested_schemes: NestedSchemes = .{},
@@ -741,6 +741,8 @@ scheme_requirement_positions: SchemeRequirementPositions = .{},
 pattern_literals: std.AutoHashMapUnmanaged(Var, CIR.Node.Idx) = .empty,
 /// How many schemes and requirements retirements have looked at.
 test_scheme_retirement_visits: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
+/// How many pending tuple accesses boundaries looked at.
+test_tuple_access_visits: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
 /// The context each waiting obligation was last re-deferred in (see
 /// `waitingObligationUnchanged`).
 waiting_obligations: std.AutoHashMapUnmanaged(WaitingObligationKey, WaitingObligationContext) = .empty,
@@ -2264,13 +2266,14 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .scheme_requirement_holders = .keyed,
     .scheme_requirement_holder_links = .keyed,
     .unretired_requirement_fns = .keyed,
-    .retired_rejection_changes = .keyed,
-    .rejected_dispatch_derived = .keyed,
+    .failure_index = .keyed,
+    .literal_kinds = .keyed,
     .nested_schemes = .frame_partitioned,
     .scratch_retiring_schemes = .scratch,
     .scheme_requirement_positions = .scratch,
     .pattern_literals = .keyed,
     .test_scheme_retirement_visits = .scratch,
+    .test_tuple_access_visits = .scratch,
     .waiting_obligations = .keyed,
     .draining_numeric_default_pass = .lexical,
     .waiting_context_epoch = .keyed,
@@ -9676,6 +9679,9 @@ const PendingTupleAccess = struct {
     result_var: Var,
     elem_index: u32,
     expr: CIR.Expr.Idx,
+    /// The rank of the scope whose boundary judges it next: the one it was
+    /// written in, and after that boundary the one around it.
+    rank: Rank,
 };
 
 const TupleAccessResolution = enum { resolved, pending, rejected };
@@ -10013,7 +10019,7 @@ fn adoptUnifyScratch(self: *Self, env: *Env, actual: Var, owner: DeferredDispatc
 /// caused, so it reports as that.
 fn noteInterpolationTie(self: *Self, problem_idx: problem.Problem.Idx) std.mem.Allocator.Error!void {
     const mismatch = &self.problems.problems.items[@backingInt(problem_idx)].type_mismatch;
-    const entry = self.interpolationTieFor(mismatch.*) orelse return;
+    const entry = try self.interpolationTieFor(mismatch.*) orelse return;
     mismatch.interpolation_tie = .{
         .interpolation_region = switch (entry.interpolation.regions) {
             .this_module => entry.interpolation.expr_region.get(),
@@ -10032,22 +10038,23 @@ fn noteInterpolationTie(self: *Self, problem_idx: problem.Problem.Idx) std.mem.A
 /// decides, since an unrelated part of the use's type can have the item type's
 /// class. A mismatch found while relating one value to its item type is the value's own
 /// report.
-fn interpolationTieFor(self: *Self, mismatch: problem.TypeMismatch) ?InstantiatedInterpolationOwner {
+fn interpolationTieFor(self: *Self, mismatch: problem.TypeMismatch) Allocator.Error!?InstantiatedInterpolationOwner {
     if (mismatch.context == .interpolation_part) return null;
     const failed = self.unify_scratch.mismatch_evidence.leaf_occurrences orelse return null;
 
     if (self.instantiated_interpolation_owners.items.len == 0) return null;
-    var index = self.instantiated_interpolation_owners.items.len;
-    while (index > 0) {
-        index -= 1;
-        const entry = self.instantiated_interpolation_owners.items[index];
-        if (entry.interpolation.interpolated_parts.len() < 2) continue;
-        const item_var = entry.interpolation.item_var;
-        if (!types_mod.sameOccurrence(item_var, failed.expected) and !types_mod.sameOccurrence(item_var, failed.actual)) continue;
-        if (!self.currentRelationRelatesUse(entry.use_expr)) continue;
-        return entry;
+    const entries = try self.failureEntries(.instantiated_interpolation_item);
+    var latest: ?u32 = null;
+    for ([_]Var{ failed.expected, failed.actual }) |occurrence| {
+        var named = entries.ofVar(.instantiated_interpolation_item, occurrence);
+        while (named.next()) |found| {
+            const entry = self.instantiated_interpolation_owners.items[found.item];
+            if (entry.interpolation.interpolated_parts.len() < 2) continue;
+            if (!self.currentRelationRelatesUse(entry.use_expr)) continue;
+            latest = if (latest) |index| @max(index, found.item) else found.item;
+        }
     }
-    return null;
+    return self.instantiated_interpolation_owners.items[latest orelse return null];
 }
 
 /// Whether the relation being checked relates the value `use_expr` produced:
@@ -10252,7 +10259,7 @@ fn refineMethodTypeMismatch(self: *Self, problem_idx: problem.Problem.Idx) Alloc
         self.problems.problems.items[@backingInt(problem_idx)] = try self.methodConflictProblem(merged.conflict, merged.first_fn_var, merged.use_var, requirement_fn_var);
         return;
     }
-    const requirement = self.instantiatedDispatchCopy(requirement_fn_var) orelse return;
+    const requirement = try self.instantiatedDispatchCopy(requirement_fn_var) orelse return;
     const failure = try self.copiedRequirementFailure(requirement, ctx.method_type.owner_expr) orelse return;
     self.problems.problems.items[@backingInt(problem_idx)].type_mismatch.copied_requirement = failure.copied;
 }
@@ -14251,10 +14258,19 @@ fn resolvePendingTupleAccess(
 fn judgeTupleAccessesAtBoundary(self: *Self, env: *Env) Allocator.Error!void {
     std.debug.assert(self.probe_depth == 0);
     const boundary_rank = env.rank();
-    var write_i: usize = 0;
-    var read_i: usize = 0;
+    // The accesses of the enclosing scopes were all pending before this scope
+    // was entered, so this boundary's are the last ones.
+    const accesses = self.pending_tuple_accesses.items;
+    var start = accesses.len;
+    while (start > 0 and @backingInt(accesses[start - 1].rank) >= @backingInt(boundary_rank)) start -= 1;
+    if (builtin.is_test) self.test_tuple_access_visits += accesses.len - start;
+    if (builtin.mode == .debug) {
+        for (accesses[0..start]) |pending| std.debug.assert(@backingInt(pending.rank) < @backingInt(boundary_rank));
+    }
+    var write_i = start;
+    var read_i = start;
     while (read_i < self.pending_tuple_accesses.items.len) : (read_i += 1) {
-        const pending = self.pending_tuple_accesses.items[read_i];
+        var pending = self.pending_tuple_accesses.items[read_i];
         const result = self.types.resolveVar(pending.result_var);
         const owned = result.desc.rank != .generalized and
             @backingInt(result.desc.rank) >= @backingInt(boundary_rank);
@@ -14281,6 +14297,9 @@ fn judgeTupleAccessesAtBoundary(self: *Self, env: *Env) Allocator.Error!void {
             },
             .pending => {},
         }
+        // A scope that quantifies nothing leaves its accesses to the scope
+        // that quantifies its variables.
+        if (env.var_pool.generalizesInnermostScope()) pending.rank = boundary_rank.prev();
         self.pending_tuple_accesses.items[write_i] = pending;
         write_i += 1;
     }
@@ -17140,7 +17159,7 @@ fn mkFlexWithFromNumeralConstraint(
     try self.unifyWith(flex_var, flex_content, env);
 
     if (source_node) |node_idx| {
-        try self.cir.recordNumeralDispatchPlan(node_idx, flex_var, fn_var, pattern_failure_owner);
+        try self.recordLiteralPlan(node_idx, .numeral, flex_var, fn_var, literalPatternOwner(pattern_failure_owner));
         if (pattern_failure_owner != null) try self.notePatternLiteral(node_idx, fn_var);
     }
     try self.recordOpenLiteralVar(flex_var, constraint_range, occurrence_failure_expr);
@@ -17203,7 +17222,7 @@ fn mkFlexWithFromQuoteConstraint(
     };
     const fn_var = try self.freshFromContent(func_content, env, region);
     if (source_node) |node_idx| {
-        try self.cir.recordQuoteDispatchPlan(node_idx, flex_var, fn_var, pattern_failure_owner);
+        try self.recordLiteralPlan(node_idx, .quote, flex_var, fn_var, literalPatternOwner(pattern_failure_owner));
         if (pattern_failure_owner != null) try self.notePatternLiteral(node_idx, fn_var);
     }
 
@@ -17279,7 +17298,7 @@ fn checkConcreteBuiltinNumeral(
     info.explicit_suffix = suffix != null;
     if (validateBuiltinFromNumeralLiteral(kind, info) != null) return false;
     try self.unifyWith(occurrence_var, try self.mkBuiltinNumberTypeContentFromKind(kind), env);
-    try self.cir.store.recordLiteralDispatchPlan(node_idx, .numeral, occurrence_var, null, null);
+    try self.recordLiteralPlan(node_idx, .numeral, occurrence_var, null, null);
     return true;
 }
 
@@ -17331,7 +17350,7 @@ fn deferNumeralConversion(
         .constraints = StaticDispatchConstraint.SafeList.Range.empty(),
         .literal = .numeral,
     } }, env);
-    try self.cir.store.recordLiteralDispatchPlan(node_idx, .numeral, occurrence_var, null, null);
+    try self.recordLiteralPlan(node_idx, .numeral, occurrence_var, null, null);
     try self.pending_literals.append(self.gpa, .{
         .node = node_idx,
         .kind = .numeral,
@@ -17365,7 +17384,7 @@ fn deferQuoteConversion(
         .constraints = StaticDispatchConstraint.SafeList.Range.empty(),
         .literal = .quote,
     } }, env);
-    try self.cir.store.recordLiteralDispatchPlan(node_idx, .quote, occurrence_var, null, null);
+    try self.recordLiteralPlan(node_idx, .quote, occurrence_var, null, null);
     try self.pending_literals.append(self.gpa, .{
         .node = node_idx,
         .kind = .quote,
@@ -17414,7 +17433,7 @@ fn deferPatternLiteralConversion(
             .quote => .quote,
         },
     } }, env);
-    try self.cir.store.recordLiteralDispatchPlan(node_idx, switch (kind) {
+    try self.recordLiteralPlan(node_idx, switch (kind) {
         .numeral => .numeral,
         .quote => .quote,
     }, pattern_var, null, @backingInt(ctx.failure_owner));
@@ -21663,7 +21682,7 @@ fn debugWalkPins(self: *Self, first_literal: usize, first_lambda: usize) Allocat
         }
         if (by == .interface_or_literal) {
             for (self.open_literal_vars.items[first_literal..]) |literal_var| {
-                if (self.varLiteralKind(literal_var) != null) try self.collectReachableVars(literal_var, &reached);
+                if (try self.varLiteralKind(literal_var) != null) try self.collectReachableVars(literal_var, &reached);
             }
         }
         if (by == .lambda_param) {
@@ -21806,6 +21825,228 @@ fn ownDispatchRelation(expr: CIR.Expr.Idx) problem.RelationOwner {
     return .of(.operands, expr, 0);
 }
 
+/// What failures look up instead of searching the checker's lists for it
+/// (design.md "Failures Are Looked Up, Not Searched For"). Each question first
+/// adds what the lists it reads gained since the last one, so a module without
+/// a failure adds nothing.
+const FailureIndex = struct {
+    entries: ClassEntries = .{},
+    /// How many leading items of each list `entries` was given.
+    default_records: usize = 0,
+    dispatchers: usize = 0,
+    literal_uses: usize = 0,
+    interpolation_owners: usize = 0,
+    open_numerals: usize = 0,
+    retired_plans: usize = 0,
+    interpolation_numerals: usize = 0,
+    for_loops: usize = 0,
+    /// Whether `entries` was given the literal plans, and the nodes whose plan
+    /// was recorded since.
+    has_literal_plans: bool = false,
+    planned_nodes: std.ArrayListUnmanaged(CIR.Node.Idx) = .empty,
+    /// The entries of the default-decided records it was given, in the order of
+    /// the records, and the requirements those records hold.
+    record_entries: std.ArrayListUnmanaged(RecordEntry) = .empty,
+    recorded_requirements: std.ArrayListUnmanaged(RecordedRequirement) = .empty,
+    /// The latest scheme use recorded at each node, and the one before each use
+    /// at its node.
+    use_of_node: collections.DenseMapUnmanaged(u32, u32) = .empty,
+    next_use_of_node: std.ArrayListUnmanaged(collections.OptionalU32) = .empty,
+    /// How many leading `scheme_requirement_holder_links` hold a callable whose
+    /// rejection is watched for, and every such callable.
+    holder_links: usize = 0,
+    watched_fns: collections.DenseMapUnmanaged(Var, void) = .empty,
+    /// The latest dispatch derived from each callable, and the one before each
+    /// derivation from its parent.
+    latest_derived: collections.DenseMapUnmanaged(Var, u32) = .empty,
+    next_derived: std.ArrayListUnmanaged(collections.OptionalU32) = .empty,
+    /// The callables found rejected or derived from a rejected one.
+    inactive_fns: collections.DenseMapUnmanaged(Var, void) = .empty,
+    /// The calls to mutable variables, by where their arguments are.
+    var_calls: var_uses.VarCalls = .{},
+    /// What one lookup collects.
+    found: std.ArrayListUnmanaged(u32) = .empty,
+    /// How many items were looked at outside `entries`.
+    test_work: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
+
+    const RecordEntry = struct { record: u32, entry: u32 };
+    const RecordedRequirement = struct { record: u32, fn_name: Ident.Idx };
+
+    pub fn deinit(self: *FailureIndex, gpa: Allocator) void {
+        self.entries.deinit(gpa);
+        self.planned_nodes.deinit(gpa);
+        self.record_entries.deinit(gpa);
+        self.recorded_requirements.deinit(gpa);
+        self.use_of_node.deinit(gpa);
+        self.next_use_of_node.deinit(gpa);
+        self.watched_fns.deinit(gpa);
+        self.latest_derived.deinit(gpa);
+        self.next_derived.deinit(gpa);
+        self.inactive_fns.deinit(gpa);
+        self.var_calls.deinit(gpa);
+        self.found.deinit(gpa);
+    }
+};
+
+/// The entries of the checker's lists by the variables they name, holding every
+/// item `list` has now.
+fn failureEntries(self: *Self, list: ClassEntries.List) Allocator.Error!*ClassEntries {
+    std.debug.assert(!self.types.probeOpen());
+    const index = &self.failure_index;
+    const entries = &index.entries;
+    switch (list) {
+        .default_record, .default_requirement => while (index.default_records < self.default_decided_records.items.len) : (index.default_records += 1) {
+            const record_idx: u32 = @intCast(index.default_records);
+            const record = self.default_decided_records.items[record_idx];
+            try index.record_entries.append(self.gpa, .{
+                .record = record_idx,
+                .entry = try entries.add(self.gpa, self.types, .default_record, record_idx, record.var_),
+            });
+            for (self.types.sliceStaticDispatchConstraints(record.constraints)) |constraint| {
+                const requirement: u32 = @intCast(index.recorded_requirements.items.len);
+                try index.recorded_requirements.append(self.gpa, .{ .record = record_idx, .fn_name = constraint.fn_name });
+                try index.record_entries.append(self.gpa, .{
+                    .record = record_idx,
+                    .entry = try entries.add(self.gpa, self.types, .default_requirement, requirement, constraint.fn_var),
+                });
+            }
+        },
+        .literal_target, .literal_fn => {
+            if (!index.has_literal_plans) {
+                index.has_literal_plans = true;
+                for (self.cir.store.literalDispatchPlans()) |plan| try self.addLiteralPlanEntries(plan);
+            }
+            for (index.planned_nodes.items) |node_idx| {
+                if (self.cir.store.literalDispatchPlanForNode(node_idx)) |plan| try self.addLiteralPlanEntries(plan);
+            }
+            index.planned_nodes.clearRetainingCapacity();
+        },
+        .retired_literal_target, .retired_literal_fn => while (index.retired_plans < self.retired_literal_dispatch_plans.items.len) : (index.retired_plans += 1) {
+            const plan_idx: u32 = @intCast(index.retired_plans);
+            const plan = self.retired_literal_dispatch_plans.items[plan_idx];
+            _ = try entries.add(self.gpa, self.types, .retired_literal_target, plan_idx, @fromBackingInt(@intCast(plan.target_var)));
+            if (plan.fnVar()) |fn_var| _ = try entries.add(self.gpa, self.types, .retired_literal_fn, plan_idx, fn_var);
+        },
+        .instantiated_fn => while (index.dispatchers < self.instantiation_dispatchers.items.len) : (index.dispatchers += 1) {
+            const dispatcher = self.instantiation_dispatchers.items[index.dispatchers];
+            for (self.types.sliceStaticDispatchConstraints(dispatcher.constraints)) |copied| {
+                _ = try entries.add(self.gpa, self.types, .instantiated_fn, @intCast(index.dispatchers), copied.fn_var);
+            }
+        },
+        .instantiated_literal_fn => while (index.literal_uses < self.instantiated_literal_conversion_uses.items.len) : (index.literal_uses += 1) {
+            const fn_var = self.instantiated_literal_conversion_uses.items[index.literal_uses].fn_var;
+            _ = try entries.add(self.gpa, self.types, .instantiated_literal_fn, @intCast(index.literal_uses), fn_var);
+        },
+        .instantiated_interpolation_fn, .instantiated_interpolation_item => while (index.interpolation_owners < self.instantiated_interpolation_owners.items.len) : (index.interpolation_owners += 1) {
+            const owner = self.instantiated_interpolation_owners.items[index.interpolation_owners];
+            const owner_idx: u32 = @intCast(index.interpolation_owners);
+            _ = try entries.add(self.gpa, self.types, .instantiated_interpolation_fn, owner_idx, owner.fn_var);
+            _ = try entries.add(self.gpa, self.types, .instantiated_interpolation_item, owner_idx, owner.interpolation.item_var);
+        },
+        .open_numeral_fn => while (index.open_numerals < self.open_numeral_literals.items.len) : (index.open_numerals += 1) {
+            const literal = self.open_numeral_literals.items[index.open_numerals];
+            const fn_var = self.types.getStaticDispatchConstraintAt(literal.constraint_index).fn_var;
+            _ = try entries.add(self.gpa, self.types, .open_numeral_fn, @intCast(index.open_numerals), fn_var);
+        },
+        .interpolation_numeral => while (index.interpolation_numerals < self.interpolation_part_numerals.items.len) : (index.interpolation_numerals += 1) {
+            const numeral = self.interpolation_part_numerals.items[index.interpolation_numerals];
+            _ = try entries.add(self.gpa, self.types, .interpolation_numeral, @intCast(index.interpolation_numerals), numeral.var_);
+        },
+        .for_loop_fn => while (index.for_loops < self.cir.for_loop_dispatch_plans.items().len) : (index.for_loops += 1) {
+            const plan = self.cir.for_loop_dispatch_plans.items()[index.for_loops];
+            _ = try entries.add(self.gpa, self.types, .for_loop_fn, @intCast(index.for_loops), @fromBackingInt(@intCast(plan.iter_fn_var)));
+        },
+        // `QueuedRelations.addCallables` and `watchForRejection` add these.
+        .queued_fn, .rejectable_fn => {},
+    }
+    return entries;
+}
+
+/// The items of `list` that name a variable of `var_`'s class, in no particular
+/// order.
+fn failureEntriesOfClass(self: *Self, list: ClassEntries.List, var_: Var) Allocator.Error!ClassEntries.ClassIterator {
+    return (try self.failureEntries(list)).ofClass(self.gpa, self.types, list, var_);
+}
+
+/// The first item of `list` that names exactly `var_`.
+fn firstEntryOfVar(self: *Self, list: ClassEntries.List, var_: Var) Allocator.Error!?u32 {
+    var named = (try self.failureEntries(list)).ofVar(list, var_);
+    var first: ?u32 = null;
+    while (named.next()) |found| first = if (first) |item| @min(item, found.item) else found.item;
+    return first;
+}
+
+fn sortUnique(items: *std.ArrayListUnmanaged(u32)) void {
+    std.sort.pdq(u32, items.items, {}, std.sort.asc(u32));
+    var write: usize = 0;
+    for (items.items) |item| {
+        if (write != 0 and items.items[write - 1] == item) continue;
+        items.items[write] = item;
+        write += 1;
+    }
+    items.shrinkRetainingCapacity(write);
+}
+
+/// Record the dispatch plan of a literal node.
+fn recordLiteralPlan(
+    self: *Self,
+    node_idx: CIR.Node.Idx,
+    kind: LiteralDispatchPlan.Kind,
+    target_var: Var,
+    fn_var: ?Var,
+    pattern_failure_owner: ?u32,
+) Allocator.Error!void {
+    try self.cir.store.recordLiteralDispatchPlan(node_idx, kind, target_var, fn_var, pattern_failure_owner);
+    if (self.failure_index.has_literal_plans) try self.failure_index.planned_nodes.append(self.gpa, node_idx);
+}
+
+fn literalPatternOwner(failure_owner: ?CIR.Node.Idx) ?u32 {
+    return if (failure_owner) |owner| @backingInt(owner) else null;
+}
+
+/// Add the live plan of a literal node, unless its node is there by the same
+/// variables.
+fn addLiteralPlanEntries(self: *Self, plan: LiteralDispatchPlan) Allocator.Error!void {
+    try self.addLiteralPlanEntry(.literal_target, plan.node_idx, @fromBackingInt(@intCast(plan.target_var)));
+    if (plan.fnVar()) |fn_var| try self.addLiteralPlanEntry(.literal_fn, plan.node_idx, fn_var);
+}
+
+fn addLiteralPlanEntry(self: *Self, list: ClassEntries.List, node: u32, var_: Var) Allocator.Error!void {
+    const entries = &self.failure_index.entries;
+    var named = entries.ofVar(list, var_);
+    while (named.next()) |found| if (found.item == node) return;
+    _ = try entries.add(self.gpa, self.types, list, node, var_);
+}
+
+/// The plan of the literal node `found` names by its plan's target or callable,
+/// unless the literal was retired or its plan names another one by now.
+fn liveLiteralPlan(self: *Self, comptime list: enum { literal_target, literal_fn }, found: ClassEntries.Found) ?LiteralDispatchPlan {
+    if (self.cir.store.literalDispatchPlanForNode(@fromBackingInt(@intCast(found.item)))) |plan| {
+        const named = switch (list) {
+            .literal_target => plan.target_var == @backingInt(found.occurrence),
+            .literal_fn => plan.fnVar() == found.occurrence,
+        };
+        if (named) return plan;
+    }
+    self.failure_index.entries.remove(found.entry);
+    return null;
+}
+
+/// Append the position of each entry of the queue that holds the relation of
+/// `constraint`, in order.
+fn appendQueuedPositions(self: *Self, env: *Env, constraint: StaticDispatchConstraint, positions: *std.ArrayListUnmanaged(u32)) Allocator.Error!void {
+    const entries = &self.failure_index.entries;
+    const queued = &env.queued_relations;
+    const work_before = queued.test_work;
+    defer if (builtin.is_test) {
+        self.test_queued_relation_visits += queued.test_work - work_before;
+    };
+    try queued.addCallables(self.gpa, self.types, env.deferred_static_dispatch_constraints.items(), entries);
+    var callables = try entries.ofClass(self.gpa, self.types, .queued_fn, constraint.fn_var);
+    while (callables.next()) |callable| try queued.appendPositionsOf(self.gpa, callable.occurrence, constraint.fn_name, positions);
+    sortUnique(positions);
+}
+
 /// The source expression whose checked value becomes invalid when this
 /// dispatch constraint fails. A constraint copied out of a generalized scheme
 /// belongs to the use that instantiated it, whatever its origin: its
@@ -21816,75 +22057,64 @@ fn ownDispatchRelation(expr: CIR.Expr.Idx) problem.RelationOwner {
 fn constraintSourceExpr(
     self: *Self,
     constraint: StaticDispatchConstraint,
-) ?CIR.Expr.Idx {
-    if (self.instantiatedConstraintUseExpr(constraint)) |expr_idx| return expr_idx;
+) Allocator.Error!?CIR.Expr.Idx {
+    if (try self.instantiatedConstraintUseExpr(constraint)) |expr_idx| return expr_idx;
     if (constraintIntroExpr(constraint)) |expr_idx| return expr_idx;
     const literal_kind = constraint.origin.literalKind() orelse return null;
     if (literal_kind == .interpolation) return null;
-    var pattern_failure_expr: ?CIR.Expr.Idx = null;
 
-    for (self.cir.store.literalDispatchPlans()) |plan| {
+    // The first literal in the module's node order, an expression before any
+    // pattern.
+    var literal_node: ?u32 = null;
+    var pattern: ?struct { node: u32, failure_expr: CIR.Expr.Idx } = null;
+    var named = (try self.failureEntries(.literal_fn)).ofVar(.literal_fn, constraint.fn_var);
+    while (named.next()) |found| {
+        const plan = self.liveLiteralPlan(.literal_fn, found) orelse continue;
         if (!literalDispatchPlanMatchesConstraint(plan, constraint)) continue;
         const node_idx: CIR.Node.Idx = @fromBackingInt(@intCast(plan.node_idx));
         if (isExprNodeTag(self.cir.store.nodes.get(node_idx).tag)) {
-            return @fromBackingInt(@intCast(plan.node_idx));
+            literal_node = if (literal_node) |node| @min(node, plan.node_idx) else plan.node_idx;
+            continue;
         }
-        if (pattern_failure_expr == null) {
-            if (plan.patternFailureOwner(&self.cir.store)) |raw| pattern_failure_expr = self.literalFailureOwnerExpr(@fromBackingInt(@intCast(raw)));
-        }
+        if (pattern) |earlier| if (earlier.node <= plan.node_idx) continue;
+        const raw = plan.patternFailureOwner(&self.cir.store) orelse continue;
+        const failure_expr = self.literalFailureOwnerExpr(@fromBackingInt(@intCast(raw))) orelse continue;
+        pattern = .{ .node = plan.node_idx, .failure_expr = failure_expr };
     }
-    return pattern_failure_expr;
+    if (literal_node) |node| return @fromBackingInt(@intCast(node));
+    return if (pattern) |found| found.failure_expr else null;
 }
 
 /// The expression that instantiated this constraint out of a generalized
 /// scheme, or null for a constraint no instantiation copied. Instantiation
 /// mints the copy's callable var and records the copied range with its
 /// instantiating expression in `instantiation_dispatchers`, so the raw
-/// callable identifies that use exactly. Only failure paths ask, so the scan
-/// costs nothing when dispatch succeeds.
-fn instantiatedConstraintUseExpr(self: *const Self, constraint: StaticDispatchConstraint) ?CIR.Expr.Idx {
+/// callable identifies that use exactly. Only failure paths ask.
+fn instantiatedConstraintUseExpr(self: *Self, constraint: StaticDispatchConstraint) Allocator.Error!?CIR.Expr.Idx {
     if (self.constraintIsLiteralConversion(constraint)) {
-        for (self.instantiated_literal_conversion_uses.items) |copied| {
-            if (copied.fn_var == constraint.fn_var) return copied.use_expr;
-        }
-        return null;
+        const use = try self.firstEntryOfVar(.instantiated_literal_fn, constraint.fn_var) orelse return null;
+        return self.instantiated_literal_conversion_uses.items[use].use_expr;
     }
-    for (self.instantiation_dispatchers.items) |dispatcher| {
-        for (self.types.sliceStaticDispatchConstraints(dispatcher.constraints)) |copied| {
-            if (copied.fn_var == constraint.fn_var) return dispatcher.instantiation_expr.get();
-        }
-    }
-    return null;
+    const dispatcher = try self.firstEntryOfVar(.instantiated_fn, constraint.fn_var) orelse return null;
+    return self.instantiation_dispatchers.items[dispatcher].instantiation_expr.get();
 }
 
 /// The dispatch constraint whose callable is `fn_var` when it is a copy an
 /// instantiation made out of a generalized scheme (see
 /// `instantiatedConstraintUseExpr`). Only failure paths ask.
-fn instantiatedDispatchCopy(self: *const Self, fn_var: Var) ?StaticDispatchConstraint {
-    for (self.instantiation_dispatchers.items) |dispatcher| {
-        for (self.types.sliceStaticDispatchConstraints(dispatcher.constraints)) |copied| {
-            if (copied.fn_var == fn_var) return copied;
-        }
-    }
-    return null;
+fn instantiatedDispatchCopy(self: *Self, fn_var: Var) Allocator.Error!?StaticDispatchConstraint {
+    const dispatcher = try self.firstEntryOfVar(.instantiated_fn, fn_var) orelse return null;
+    return for (self.types.sliceStaticDispatchConstraints(self.instantiation_dispatchers.items[dispatcher].constraints)) |copied| {
+        if (copied.fn_var == fn_var) break copied;
+    } else base.invariant("an instantiation dispatcher lost the constraint it copied", .{});
 }
 
 /// Whether this constraint is a copy an instantiation made out of a
 /// generalized scheme (see `instantiatedConstraintUseExpr`). Only failure
 /// paths ask.
-fn constraintWasInstantiated(self: *const Self, constraint: StaticDispatchConstraint) bool {
-    if (self.constraintIsLiteralConversion(constraint)) {
-        for (self.instantiated_literal_conversion_uses.items) |copied| {
-            if (copied.fn_var == constraint.fn_var) return true;
-        }
-        return false;
-    }
-    for (self.instantiation_dispatchers.items) |dispatcher| {
-        for (self.types.sliceStaticDispatchConstraints(dispatcher.constraints)) |copied| {
-            if (copied.fn_var == constraint.fn_var) return true;
-        }
-    }
-    return false;
+fn constraintWasInstantiated(self: *Self, constraint: StaticDispatchConstraint) Allocator.Error!bool {
+    if (self.constraintIsLiteralConversion(constraint)) return self.literalConversionWasCopied(constraint.fn_var);
+    return try self.firstEntryOfVar(.instantiated_fn, constraint.fn_var) != null;
 }
 
 /// What the report of a failed obligation says when the obligation is a copy
@@ -21904,8 +22134,8 @@ fn copiedRequirementFailure(
     constraint: StaticDispatchConstraint,
     owner_expr: ?CIR.Expr.Idx,
 ) Allocator.Error!?CopiedRequirementFailure {
-    const use_expr = self.instantiatedConstraintUseExpr(constraint) orelse return null;
-    const source = self.schemeRequirementOfCopy(use_expr, constraint);
+    const use_expr = try self.instantiatedConstraintUseExpr(constraint) orelse return null;
+    const source = try self.schemeRequirementOfCopy(use_expr, constraint);
     // A function stored where it is written copies its own type, not
     // another definition's.
     if (source) |copy| if (copy.slot == .nested_function_use) return null;
@@ -21932,7 +22162,7 @@ fn copiedRequirementFailure(
         for (self.types.sliceStaticDispatchConstraints(constraints_range)) |scheme_constraint| {
             const fn_root = self.types.resolveVar(scheme_constraint.fn_var).var_;
             if (self.types.callableHasRoot(scheme_constraint.fn_var, source_fn_root)) {
-                failure.string_literal_region = self.stringLiteralRegionOfConversion(scheme_constraint);
+                failure.string_literal_region = try self.stringLiteralRegionOfConversion(scheme_constraint);
                 continue;
             }
             if (failure.copied.shared_method != null) continue;
@@ -21949,24 +22179,42 @@ fn copiedRequirementFailure(
 /// recorded substitution, which pairs every copied requirement's callable
 /// with its copy.
 fn schemeRequirementOfCopy(
-    self: *const Self,
+    self: *Self,
     use_expr: CIR.Expr.Idx,
     constraint: StaticDispatchConstraint,
-) ?struct { slot: ModuleEnv.SchemeUseRecord.Slot, scheme_root: Var, fn_var: Var } {
+) Allocator.Error!?SchemeRequirementSource {
+    std.debug.assert(!self.types.probeOpen());
+    const index = &self.failure_index;
+    const records = self.cir.scheme_uses.items();
+    try index.next_use_of_node.ensureTotalCapacity(self.gpa, records.len);
+    while (index.next_use_of_node.items.len < records.len) {
+        const record_idx: u32 = @intCast(index.next_use_of_node.items.len);
+        const latest = try index.use_of_node.getOrPut(self.gpa, records[record_idx].node_idx);
+        index.next_use_of_node.appendAssumeCapacity(if (latest.found_existing) .some(latest.value_ptr.*) else .none);
+        latest.value_ptr.* = record_idx;
+    }
+    // A node's uses are linked latest first, and its first use decides.
+    var source: ?SchemeRequirementSource = null;
+    var next: collections.OptionalU32 = if (index.use_of_node.get(@backingInt(use_expr))) |record_idx| .some(record_idx) else .none;
     const pairs = self.cir.scheme_use_pairs.items();
-    for (self.cir.scheme_uses.items()) |record| {
-        if (record.node_idx != @backingInt(use_expr)) continue;
+    while (next.get()) |record_idx| {
+        next = index.next_use_of_node.items[record_idx];
+        const record = records[record_idx];
+        if (builtin.is_test) index.test_work += 1 + record.pairs_len;
         for (pairs[record.pairs_start..][0..record.pairs_len]) |pair| {
             if (pair.fresh_var != @backingInt(constraint.fn_var)) continue;
-            return .{
+            source = .{
                 .slot = @fromBackingInt(@intCast(record.slot_kind)),
                 .scheme_root = @fromBackingInt(@intCast(record.scheme_root)),
                 .fn_var = @fromBackingInt(@intCast(pair.old_var)),
             };
+            break;
         }
     }
-    return null;
+    return source;
 }
+
+const SchemeRequirementSource = struct { slot: ModuleEnv.SchemeUseRecord.Slot, scheme_root: Var, fn_var: Var };
 
 /// Collect the type variables `var_`'s type mentions, without following
 /// their requirements.
@@ -22301,28 +22549,6 @@ fn literalPlanKind(kind: StaticDispatchConstraint.LiteralKind) ?LiteralDispatchP
     };
 }
 
-fn literalDispatchPlanMatches(
-    self: *Self,
-    plan: LiteralDispatchPlan,
-    plan_kind: LiteralDispatchPlan.Kind,
-    dispatcher_root: Var,
-) bool {
-    return plan.dispatchKind() == plan_kind and
-        self.types.classHasRoot(@fromBackingInt(@intCast(plan.target_var)), dispatcher_root);
-}
-
-fn matchingLiteralDispatchPlan(
-    self: *Self,
-    plans: []const LiteralDispatchPlan,
-    plan_kind: LiteralDispatchPlan.Kind,
-    dispatcher_root: Var,
-) ?LiteralDispatchPlan {
-    for (plans) |plan| {
-        if (self.literalDispatchPlanMatches(plan, plan_kind, dispatcher_root)) return plan;
-    }
-    return null;
-}
-
 fn literalPatternFailureExprForConstraint(
     self: *Self,
     constraint: StaticDispatchConstraint,
@@ -22370,17 +22596,24 @@ fn collectLiteralFailureOccurrences(
     fn_root: Var,
     plan_kind: ?LiteralDispatchPlan.Kind,
 ) Allocator.Error!void {
-    for (self.cir.store.literalDispatchPlans()) |plan| {
+    const nodes = &self.failure_index.found;
+    nodes.clearRetainingCapacity();
+    var merged = try self.failureEntriesOfClass(.literal_fn, fn_root);
+    while (merged.next()) |found| {
+        const plan = self.liveLiteralPlan(.literal_fn, found) orelse continue;
         if (plan_kind) |kind| {
             if (plan.dispatchKind() != kind) continue;
         }
-        const plan_fn_var = plan.fnVar() orelse continue;
-        if (!self.types.callableHasRoot(plan_fn_var, fn_root)) continue;
-        const node_idx: CIR.Node.Idx = @fromBackingInt(@intCast(plan.node_idx));
+        try nodes.append(self.gpa, plan.node_idx);
+    }
+    sortUnique(nodes);
+    for (nodes.items) |node| {
+        const node_idx: CIR.Node.Idx = @fromBackingInt(@intCast(node));
         if (isExprNodeTag(self.cir.store.nodes.get(node_idx).tag)) {
-            try occurrences.exprs.append(self.gpa, @fromBackingInt(@intCast(plan.node_idx)));
+            try occurrences.exprs.append(self.gpa, @fromBackingInt(@intCast(node)));
             continue;
         }
+        const plan = self.cir.store.literalDispatchPlanForNode(node_idx).?;
         const owner: CIR.Node.Idx = @fromBackingInt(@intCast(plan.patternFailureOwner(&self.cir.store) orelse continue));
         for (occurrences.pattern_owners.items) |recorded| {
             if (recorded == owner) break;
@@ -22407,8 +22640,7 @@ fn rejectLiteralFailureOccurrences(self: *Self, occurrences: *const LiteralFailu
 }
 
 /// Reject every source occurrence represented by a merged literal relation.
-/// The scan is failure-only: successful dispatch never pays for occurrence
-/// recovery.
+/// Only failure paths ask.
 fn poisonLiteralFailureOwners(
     self: *Self,
     deferred: DeferredConstraintCheck,
@@ -22429,11 +22661,8 @@ fn poisonLiteralFailureOwners(
 /// Whether `fn_var` is the callable of a literal conversion that
 /// instantiation copied out of a scheme for a use
 /// (`instantiated_literal_conversion_uses`).
-fn literalConversionWasCopied(self: *const Self, fn_var: Var) bool {
-    for (self.instantiated_literal_conversion_uses.items) |copied| {
-        if (copied.fn_var == fn_var) return true;
-    }
-    return false;
+fn literalConversionWasCopied(self: *Self, fn_var: Var) Allocator.Error!bool {
+    return try self.firstEntryOfVar(.instantiated_literal_fn, fn_var) != null;
 }
 
 /// Reject a failing requirement at the source literals it belongs to, if it
@@ -22465,9 +22694,9 @@ fn poisonSourceLiteralConversionFailure(
             self.component_derivation_by_child_fn_var.get(fn_var) orelse return false;
         // A derivation's parent is a dispatch that selected a target. Only a
         // literal relation's callable is named by a literal dispatch plan.
-        if (self.literalDispatchPlanKindForFn(fn_var)) |kind| plan_kind = kind;
+        if (try self.literalDispatchPlanKindForFn(fn_var)) |kind| plan_kind = kind;
     }
-    if (self.literalConversionWasCopied(fn_var)) return false;
+    if (try self.literalConversionWasCopied(fn_var)) return false;
 
     var occurrences: LiteralFailureOccurrences = .{};
     defer occurrences.deinit(self.gpa);
@@ -22479,13 +22708,14 @@ fn poisonSourceLiteralConversionFailure(
 
 /// The kind of the source literal whose conversion relation `fn_var` is, if
 /// a literal dispatch plan of this module names it.
-fn literalDispatchPlanKindForFn(self: *Self, fn_var: Var) ?LiteralDispatchPlan.Kind {
-    const fn_root = self.types.resolveVar(fn_var).var_;
-    for (self.cir.store.literalDispatchPlans()) |plan| {
-        const plan_fn_var = plan.fnVar() orelse continue;
-        if (self.types.callableHasRoot(plan_fn_var, fn_root)) return plan.dispatchKind();
+fn literalDispatchPlanKindForFn(self: *Self, fn_var: Var) Allocator.Error!?LiteralDispatchPlan.Kind {
+    var first: ?LiteralDispatchPlan = null;
+    var merged = try self.failureEntriesOfClass(.literal_fn, fn_var);
+    while (merged.next()) |found| {
+        const plan = self.liveLiteralPlan(.literal_fn, found) orelse continue;
+        if (first == null or plan.node_idx < first.?.node_idx) first = plan;
     }
-    return null;
+    return if (first) |plan| plan.dispatchKind() else null;
 }
 
 /// The failure expression `constraint` resolves under (`dispatchSiteOf`):
@@ -22636,7 +22866,7 @@ fn poisonConstraintFailureSource(
     constraint: StaticDispatchConstraint,
     explicit_expr: ?CIR.Expr.Idx,
 ) Allocator.Error!void {
-    const expr_idx = explicit_expr orelse self.constraintSourceExpr(constraint) orelse return;
+    const expr_idx = explicit_expr orelse try self.constraintSourceExpr(constraint) orelse return;
     const expr_kind = self.cir.store.exprKind(expr_idx);
     if (expr_kind == .e_runtime_error) return;
     if (expr_kind == .e_lambda or expr_kind == .e_closure) {
@@ -22646,7 +22876,7 @@ fn poisonConstraintFailureSource(
     const diagnostic_idx = try self.cir.addDiagnostic(.{ .erroneous_value_expr = .{
         .region = self.cir.store.getExprRegion(expr_idx),
     } });
-    if (self.rejectedRequirementInstantiatedElsewhere(constraint, expr_idx)) {
+    if (try self.rejectedRequirementInstantiatedElsewhere(constraint, expr_idx)) {
         try self.recordRejectedInstantiations(constraint);
         try self.replaceExprWithRuntimeError(expr_idx, diagnostic_idx);
     } else {
@@ -22667,13 +22897,10 @@ fn recordRejectedInstantiations(self: *Self, constraint: StaticDispatchConstrain
         followed_edges += 1;
         std.debug.assert(followed_edges <= self.dispatch_derivations.items.len);
     }
-    const relation_root = self.types.resolveVar(relation_fn).var_;
-    for (self.instantiation_dispatchers.items) |dispatcher| {
-        const instantiation_expr = dispatcher.instantiation_expr.get() orelse continue;
-        const carries_relation = for (self.types.sliceStaticDispatchConstraints(dispatcher.constraints)) |candidate| {
-            if (self.types.callableHasRoot(candidate.fn_var, relation_root)) break true;
-        } else false;
-        if (carries_relation) try self.rejected_instantiation_exprs.put(self.gpa, instantiation_expr, {});
+    var copies = try self.failureEntriesOfClass(.instantiated_fn, relation_fn);
+    while (copies.next()) |found| {
+        const instantiation_expr = self.instantiation_dispatchers.items[found.item].instantiation_expr.get() orelse continue;
+        try self.rejected_instantiation_exprs.put(self.gpa, instantiation_expr, {});
     }
 }
 
@@ -22696,7 +22923,7 @@ fn rejectedRequirementInstantiatedElsewhere(
     self: *Self,
     constraint: StaticDispatchConstraint,
     owner: CIR.Expr.Idx,
-) bool {
+) Allocator.Error!bool {
     var relation_fn = constraint.fn_var;
     var followed_edges: usize = 0;
     while (self.dispatch_derivation_by_child_fn_var.get(relation_fn)) |parent| {
@@ -22704,14 +22931,10 @@ fn rejectedRequirementInstantiatedElsewhere(
         followed_edges += 1;
         std.debug.assert(followed_edges <= self.dispatch_derivations.items.len);
     }
-    const relation_root = self.types.resolveVar(relation_fn).var_;
     var instantiated_elsewhere = false;
-    for (self.instantiation_dispatchers.items) |dispatcher| {
-        const instantiation_expr = dispatcher.instantiation_expr.get() orelse continue;
-        const carries_relation = for (self.types.sliceStaticDispatchConstraints(dispatcher.constraints)) |candidate| {
-            if (self.types.callableHasRoot(candidate.fn_var, relation_root)) break true;
-        } else false;
-        if (!carries_relation) continue;
+    var copies = try self.failureEntriesOfClass(.instantiated_fn, relation_fn);
+    while (copies.next()) |found| {
+        const instantiation_expr = self.instantiation_dispatchers.items[found.item].instantiation_expr.get() orelse continue;
         if (instantiation_expr == owner) return false;
         instantiated_elsewhere = true;
     }
@@ -22833,7 +23056,7 @@ fn poisonConstraintFailure(
     // receiver's obligation with a literal conversion (`"a"..="z"` holds the
     // quote's conversion beside the operator's `range_inclusive_to`): the
     // operator is the expression that cannot run.
-    if (constraint.origin != .where_clause and !self.constraintWasInstantiated(constraint)) {
+    if (constraint.origin != .where_clause and !try self.constraintWasInstantiated(constraint)) {
         if (constraintIntroExpr(constraint)) |expr_idx| {
             return self.poisonConstraintFailureSource(constraint, expr_idx);
         }
@@ -22843,18 +23066,12 @@ fn poisonConstraintFailure(
     // replay for the same solved obligation. Resolve that ownership only on the
     // failure path, by the obligation's callable: unrelated constraints can
     // have one receiver type, and must not acquire each other's owners.
-    const fn_root = self.types.resolveVar(constraint.fn_var).var_;
+    var positions: std.ArrayListUnmanaged(u32) = .empty;
+    defer positions.deinit(self.gpa);
+    try self.appendQueuedPositions(env, constraint, &positions);
     var found_owner = false;
-    for (env.deferred_static_dispatch_constraints.items()) |deferred| {
-        var owns_relation = false;
-        for (self.types.sliceStaticDispatchConstraints(deferred.constraints)) |candidate| {
-            if (!candidate.fn_name.eql(constraint.fn_name)) continue;
-            if (!self.types.callableHasRoot(candidate.fn_var, fn_root)) continue;
-            owns_relation = true;
-            break;
-        }
-        if (!owns_relation) continue;
-
+    for (positions.items) |position| {
+        const deferred = env.deferred_static_dispatch_constraints.items()[position];
         if (explicitDeferredConstraintFailureExpr(deferred)) |owner_expr| {
             try self.poisonConstraintFailureSource(constraint, owner_expr);
             found_owner = true;
@@ -37887,7 +38104,7 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
             switch (leaf) {
                 .numeral => {
                     try self.takeLiteralRulePart(expr_var, part, env);
-                    try self.cir.store.recordLiteralDispatchPlan(ModuleEnv.nodeIdxFrom(expr_idx), .numeral, expr_var, null, null);
+                    try self.recordLiteralPlan(ModuleEnv.nodeIdxFrom(expr_idx), .numeral, expr_var, null, null);
                 },
                 .empty_record => {
                     try self.record_constructions.append(self.gpa, expr_idx);
@@ -38561,7 +38778,7 @@ fn checkConcreteBuiltinQuote(
     const nominal = self.types.resolveThroughAliases(context.var_).desc.content.unwrapNominalType() orelse return false;
     if (!self.nominalIsBuiltinStrType(nominal)) return false;
     try self.unifyWith(occurrence_var, self.builtinStrContent(), env);
-    try self.cir.store.recordLiteralDispatchPlan(node_idx, .quote, occurrence_var, null, null);
+    try self.recordLiteralPlan(node_idx, .quote, occurrence_var, null, null);
     return true;
 }
 
@@ -38660,7 +38877,7 @@ fn resumeStrCheck(self: *Self, task: *ExprTask, state: *StrCheck, env: *Env, chi
     const rule_part = if (state.did_err or state.has_interpolation) null else try self.literalTypingRulePart(expr_idx, &frame.nested_expected);
     if (rule_part) |part| {
         try self.takeLiteralRulePart(expr_var, part, env);
-        try self.cir.store.recordLiteralDispatchPlan(ModuleEnv.nodeIdxFrom(expr_idx), .quote, expr_var, null, null);
+        try self.recordLiteralPlan(ModuleEnv.nodeIdxFrom(expr_idx), .quote, expr_var, null, null);
     } else if (state.did_err) {
         // If any segment errored, propagate that error to the root string
         try self.markErroneous(expr_var);
@@ -38974,6 +39191,7 @@ fn resumeTupleAccessCheck(self: *Self, task: *ExprTask, state: *SingleChildCheck
         .result_var = expr_var,
         .elem_index = tuple_access.elem_index,
         .expr = expr_idx,
+        .rank = env.rank(),
     };
     switch (try self.resolvePendingTupleAccess(pending, env, false)) {
         .resolved => {},
@@ -43729,7 +43947,7 @@ fn rejectValuelessMethodDispatch(
     }
     if (!use.isValueless()) return false;
     if (use == .valueless and !self.contextUseReportsRequirement(constraint.fn_var)) {
-        if (failure_expr orelse self.constraintSourceExpr(constraint)) |expr_idx| {
+        if (failure_expr orelse try self.constraintSourceExpr(constraint)) |expr_idx| {
             _ = try self.problems.appendProblem(.{ .annotation_only_value_use = .{
                 .region = self.cir.store.getExprRegion(expr_idx),
             } });
@@ -45808,8 +46026,8 @@ fn finishBinopExpr(
                     => unreachable, // the enclosing prong matches only arithmetic operators
                 };
 
-            const lhs_is_from_numeral = self.varLiteralKind(lhs_var) == .numeral;
-            const rhs_is_from_numeral = self.varLiteralKind(rhs_var) == .numeral;
+            const lhs_is_from_numeral = try self.varLiteralKind(lhs_var) == .numeral;
+            const rhs_is_from_numeral = try self.varLiteralKind(rhs_var) == .numeral;
 
             if (lhs_is_from_numeral and try self.reportDefinitelyInvalidNumericBinopOperand(rhs_var, expr_var, expr_idx, binop.op, .rhs, env, expr_region)) {
                 return;
@@ -52343,7 +52561,7 @@ fn runLiteralDefaultingRounds(self: *Self, env: *Env, universe: LiteralDefaultUn
                     if (resolved.desc.content != .flex) continue;
                     if (resolved.desc.rank == .generalized) continue;
                     if (try self.literal_candidate_scanned_roots.testAndInsert(resolved.var_)) continue;
-                    if (self.varLiteralKind(resolved.var_) == null) continue;
+                    if (try self.varLiteralKind(resolved.var_) == null) continue;
                     const gop = try self.literal_defaulting_seen_roots.getOrPut(resolved.var_);
                     if (gop.found_existing) continue;
                     try self.literal_defaulting_open_roots.append(self.gpa, resolved.var_);
@@ -52359,7 +52577,7 @@ fn runLiteralDefaultingRounds(self: *Self, env: *Env, universe: LiteralDefaultUn
                     if (resolved.desc.content != .flex) continue;
                     if (resolved.desc.rank != boundary.rank) continue;
                     if (try self.literal_candidate_scanned_roots.testAndInsert(resolved.var_)) continue;
-                    if (self.varLiteralKind(resolved.var_) == null) continue;
+                    if (try self.varLiteralKind(resolved.var_) == null) continue;
                     // A signature-reachable literal stays open (let-polymorphic) and
                     // generalizes—quotes and interpolations included (interpolations
                     // are publishable while open thanks to the checked-interpolation
@@ -52398,7 +52616,7 @@ fn runLiteralDefaultingRounds(self: *Self, env: *Env, universe: LiteralDefaultUn
         {
             var any_quote = false;
             for (self.literal_defaulting_open_roots.items) |root| {
-                if (self.varLiteralKind(root) == .quote) {
+                if (try self.varLiteralKind(root) == .quote) {
                     any_quote = true;
                     break;
                 }
@@ -52406,7 +52624,7 @@ fn runLiteralDefaultingRounds(self: *Self, env: *Env, universe: LiteralDefaultUn
             if (any_quote) {
                 var write_idx: usize = 0;
                 for (self.literal_defaulting_open_roots.items) |root| {
-                    if (self.varLiteralKind(root) != .quote) continue;
+                    if (try self.varLiteralKind(root) != .quote) continue;
                     self.literal_defaulting_open_roots.items[write_idx] = root;
                     write_idx += 1;
                 }
@@ -52460,7 +52678,7 @@ fn runLiteralDefaultingRounds(self: *Self, env: *Env, universe: LiteralDefaultUn
         var committed_any = false;
         for (self.literal_defaulting_open_roots.items) |root| {
             if (self.literal_defaulting_waiting.contains(root)) continue;
-            const kind = self.varLiteralKind(root) orelse unreachable; // gather left this root flex with literal-conversion provenance
+            const kind = try self.varLiteralKind(root) orelse unreachable; // gather left this root flex with literal-conversion provenance
             try self.commitGatheredLiteral(root, kind, universe, env);
             committed_any = true;
         }
@@ -52668,7 +52886,7 @@ fn boundaryWarningBeforeCommit(self: *Self, literal_root: Var) std.mem.Allocator
     return .{
         .leaks_into_signature = if (is_int_unbound) false else try self.boundaryDefaultLeaksIntoSignature(literal_root),
         .region = self.literalSourceRegion(literal_root) orelse self.getRegionAt(literal_root),
-        .kind = self.varLiteralKind(literal_root) orelse unreachable, // every commit path reaches here for a still-flex var with literal-conversion provenance
+        .kind = try self.varLiteralKind(literal_root) orelse unreachable, // every commit path reaches here for a still-flex var with literal-conversion provenance
     };
 }
 
@@ -54415,33 +54633,15 @@ fn unifyEquivalentGeneralizedCallables(self: *Self, retained_fn_var: Var, duplic
 /// consumed or rejected. A receiver becoming concrete, rigid, aliased, or
 /// erroneous is not by itself evidence that this relation was visited.
 ///
-/// Only a scheme holding a callable that settled since the last retirement, or
-/// that it got settled, has such a requirement. A rejection reaches other
-/// callables through the classes it joins and the dispatches derived from it,
-/// so after one every scheme is looked at.
+/// Only a scheme holding a callable that settled or was rejected since the last
+/// retirement, or that was when the scheme got it, has such a requirement.
 fn retireResolvedTypeSchemeRequirements(self: *Self) Allocator.Error!void {
-    const rejection_changes = self.types.staticDispatchRejectionChanges();
-    const rejected = self.cir.rejected_static_dispatches.items().len != 0 and
-        (rejection_changes != self.retired_rejection_changes or self.rejected_dispatch_derived);
-    self.retired_rejection_changes = rejection_changes;
-    self.rejected_dispatch_derived = false;
+    if (self.cir.rejected_static_dispatches.items().len != 0) try self.noteRejectedRequirements();
 
     // The schemes that may have no requirement left.
     const emptied = &self.scratch_retiring_schemes;
     emptied.clearRetainingCapacity();
-    if (rejected) {
-        for (0..self.type_schemes.items.len) |scheme_idx| {
-            const requirements = &self.type_schemes.items[scheme_idx].dispatch_requirements;
-            var write: usize = 0;
-            for (0..requirements.places.items.len) |read| {
-                if (builtin.is_test) self.test_scheme_retirement_visits += 1;
-                if (requirements.places.items[read].empty) continue;
-                if (!try self.schemeRequirementRetires(scheme_idx, read)) self.keepSchemeRequirement(scheme_idx, &write, read);
-            }
-            self.endSchemeRequirements(scheme_idx, write);
-            if (write == 0) try emptied.append(self.gpa, @intCast(scheme_idx));
-        }
-    } else for (self.unretired_requirement_fns.items) |fn_var| {
+    for (self.unretired_requirement_fns.items) |fn_var| {
         var next = self.scheme_requirement_holders.get(fn_var) orelse .none;
         while (next.get()) |link| {
             if (builtin.is_test) self.test_scheme_retirement_visits += 1;
@@ -54469,6 +54669,68 @@ fn retireResolvedTypeSchemeRequirements(self: *Self) Allocator.Error!void {
             }
         }
     }
+}
+
+/// Add each callable holding a requirement that became inactive since the last
+/// call (`staticDispatchConstraintIsInactive`) to `unretired_requirement_fns`:
+/// one whose class was rejected, and one derived from such a callable, however
+/// far. `addSchemeRequirement` adds one that was inactive when its scheme got
+/// it.
+fn noteRejectedRequirements(self: *Self) Allocator.Error!void {
+    std.debug.assert(!self.types.probeOpen());
+    const index = &self.failure_index;
+    const links = self.scheme_requirement_holder_links.items;
+    while (index.holder_links < links.len) : (index.holder_links += 1) {
+        const holder = links[index.holder_links];
+        const scheme_idx = self.typeSchemeIndexForRoot(holder.scheme_root) orelse continue;
+        const places = self.type_schemes.items[scheme_idx].dispatch_requirements.places.items;
+        if (holder.place >= places.len) continue;
+        const place = places[holder.place];
+        if (place.empty or !std.meta.eql(place.holder, .some(@intCast(index.holder_links)))) continue;
+        try self.watchForRejection(place.requirement.constraint.fn_var);
+    }
+
+    const inactive = &index.found;
+    inactive.clearRetainingCapacity();
+    const derivations = self.dispatch_derivations.items;
+    try index.next_derived.ensureTotalCapacity(self.gpa, derivations.len);
+    while (index.next_derived.items.len < derivations.len) {
+        const derivation_idx: u32 = @intCast(index.next_derived.items.len);
+        const parent = derivations[derivation_idx].parent_fn_var;
+        const latest = try index.latest_derived.getOrPut(self.gpa, parent);
+        index.next_derived.appendAssumeCapacity(if (latest.found_existing) .some(latest.value_ptr.*) else .none);
+        latest.value_ptr.* = derivation_idx;
+        try self.watchForRejection(parent);
+        if (index.inactive_fns.contains(parent)) try inactive.append(self.gpa, @backingInt(derivations[derivation_idx].child_fn_var));
+    }
+
+    const from_ancestors = inactive.items.len;
+    try index.entries.takeRejected(self.gpa, self.types, inactive);
+    // A callable that was inactive already is looked at again when its own
+    // class is rejected, which is what retires a generated codec's requirement.
+    for (inactive.items[from_ancestors..]) |fn_var| try self.noteUnretiredRequirement(@fromBackingInt(@intCast(fn_var)));
+    while (inactive.pop()) |raw| {
+        const fn_var: Var = @fromBackingInt(@intCast(raw));
+        if (builtin.is_test) index.test_work += 1;
+        if ((try index.inactive_fns.getOrPut(self.gpa, fn_var)).found_existing) continue;
+        try self.noteUnretiredRequirement(fn_var);
+        var next: collections.OptionalU32 = if (index.latest_derived.get(fn_var)) |latest| .some(latest) else .none;
+        while (next.get()) |derivation_idx| {
+            next = index.next_derived.items[derivation_idx];
+            try inactive.append(self.gpa, @backingInt(derivations[derivation_idx].child_fn_var));
+        }
+    }
+}
+
+/// Have `ClassEntries.takeRejected` give `fn_var` once its class is rejected.
+fn watchForRejection(self: *Self, fn_var: Var) Allocator.Error!void {
+    const index = &self.failure_index;
+    if ((try index.watched_fns.getOrPut(self.gpa, fn_var)).found_existing) return;
+    _ = try index.entries.add(self.gpa, self.types, .rejectable_fn, @backingInt(fn_var), fn_var);
+}
+
+fn noteUnretiredRequirement(self: *Self, fn_var: Var) Allocator.Error!void {
+    if (self.scheme_requirement_holders.contains(fn_var)) try self.unretired_requirement_fns.append(self.gpa, fn_var);
 }
 
 /// Whether the requirement a scheme has at `place` retires, noting one that
@@ -55885,15 +56147,14 @@ fn appendBoundaryLocalKinds(
 /// The expression whose checking instantiated the scheme that introduced this
 /// dispatch constraint (for a codec, the `Json.parse` or `Json.to_str` lookup).
 /// Searched only when reporting a failure.
-fn dispatchInstantiationExpr(self: *Self, constraint: StaticDispatchConstraint) ?CIR.Expr.Idx {
-    const fn_root = self.types.resolveVar(constraint.fn_var).var_;
-    for (self.instantiation_dispatchers.items) |dispatcher| {
-        const expr_idx = dispatcher.instantiation_expr.get() orelse continue;
-        for (self.types.sliceStaticDispatchConstraints(dispatcher.constraints)) |copied| {
-            if (self.types.callableHasRoot(copied.fn_var, fn_root)) return expr_idx;
-        }
+fn dispatchInstantiationExpr(self: *Self, constraint: StaticDispatchConstraint) Allocator.Error!?CIR.Expr.Idx {
+    var first: ?u32 = null;
+    var copies = try self.failureEntriesOfClass(.instantiated_fn, constraint.fn_var);
+    while (copies.next()) |found| {
+        if (self.instantiation_dispatchers.items[found.item].instantiation_expr == .none) continue;
+        first = if (first) |item| @min(item, found.item) else found.item;
     }
-    return null;
+    return self.instantiation_dispatchers.items[first orelse return null].instantiation_expr.get();
 }
 
 const OpenRecordCodec = struct {
@@ -55916,7 +56177,7 @@ fn reportDerivedCodecOpenRecord(
     // destructuring or annotating fixes it.
     const region = self.derivedCodecDiagnosticRegion(
         constraint,
-        self.dispatchInstantiationExpr(constraint) orelse failure_expr,
+        try self.dispatchInstantiationExpr(constraint) orelse failure_expr,
         self.deferredEntryRegion(deferred),
     );
     const snapshot = try self.snapshotVarForError(deferred.var_);
@@ -56003,7 +56264,7 @@ fn boundaryDefaultsReceiver(self: *Self, defaulting: BoundaryDefaulting, resolve
     return switch (defaulting) {
         .none => false,
         .gated => resolved.desc.rank == rank and
-            self.varLiteralKind(resolved.var_) != null and
+            try self.varLiteralKind(resolved.var_) != null and
             !try self.boundaryReaches(resolved.var_),
     };
 }
@@ -56018,7 +56279,7 @@ fn boundaryHasLiteralCandidate(self: *Self, env: *Env) Allocator.Error!bool {
         if (resolved.desc.content != .flex) continue;
         if (resolved.desc.rank != rank) continue;
         if (try self.literal_candidate_scanned_roots.testAndInsert(resolved.var_)) continue;
-        if (self.varLiteralKind(resolved.var_) == null) continue;
+        if (try self.varLiteralKind(resolved.var_) == null) continue;
         return true;
     }
     return false;
@@ -56495,7 +56756,7 @@ fn varHasPendingOpenLiteralForDerived(
                     // A presence variable is a field-kind fact, never a literal carrier.
                     .err, .rigid, .field_presence => continue,
                     .flex => {
-                        if (resolved.desc.rank != .generalized and self.varLiteralKind(resolved.var_) != null) return true;
+                        if (resolved.desc.rank != .generalized and try self.varLiteralKind(resolved.var_) != null) return true;
                         continue;
                     },
                 }
@@ -56582,18 +56843,54 @@ fn literalSourceRegion(self: *Self, var_: Var) ?Region {
 /// set, never stored. Returns null if the var carries no literal-conversion
 /// constraint. The kind tie-break lives in the defaulting oracle
 /// (src/types/literal_defaulting.zig), the one implementation every stage uses.
-fn varLiteralKind(self: *Self, var_: Var) ?StaticDispatchConstraint.LiteralKind {
+fn varLiteralKind(self: *Self, var_: Var) Allocator.Error!?StaticDispatchConstraint.LiteralKind {
     const resolved = self.types.resolveVar(var_);
     if (resolved.desc.content != .flex) return null;
-    const constraints = self.types.sliceStaticDispatchConstraints(resolved.desc.content.flex.constraints);
+    const range = resolved.desc.content.flex.constraints;
     // A deferred literal counts as its conversion constraint would, under
     // the oracle's precedence: numeral, then quote.
     return switch (resolved.desc.content.flex.literal) {
         .numeral, .numeral_and_quote => .numeral,
-        .quote => if (literal_defaulting.dominantKind(self.literalMethodIdents(), constraints) == .numeral) .numeral else .quote,
-        .none => literal_defaulting.dominantKind(self.literalMethodIdents(), constraints),
+        .quote => if (try self.literalKindOfRange(range) == .numeral) .numeral else .quote,
+        .none => try self.literalKindOfRange(range),
     };
 }
+
+/// The literal kind of a constraint range (`literal_defaulting.dominantKind`).
+/// A range grows in place while a variable gains constraints
+/// (`Store.appendStaticDispatchConstraintsAfter`), so of a long one only what
+/// it gained since the last question is read.
+fn literalKindOfRange(self: *Self, range: StaticDispatchConstraint.SafeList.Range) Allocator.Error!?StaticDispatchConstraint.LiteralKind {
+    const constraints = self.types.sliceStaticDispatchConstraints(range);
+    if (constraints.len < LiteralKinds.min_len) return literal_defaulting.dominantKind(self.literalMethodIdents(), constraints);
+    const start: u32 = @backingInt(range.start);
+    const read: LiteralKinds.Read = self.literal_kinds.by_start.get(start) orelse .{ .len = 0, .kind = null };
+    if (read.len > constraints.len) return literal_defaulting.dominantKind(self.literalMethodIdents(), constraints);
+    if (builtin.is_test) self.literal_kinds.test_work += 1 + constraints.len - read.len;
+    const gained = literal_defaulting.dominantKind(self.literalMethodIdents(), constraints[read.len..]);
+    const kind = literal_defaulting.dominantOf(read.kind, gained);
+    // What an open probe appended can still be taken back.
+    if (read.len != constraints.len and !self.types.probeOpen()) {
+        try self.literal_kinds.by_start.put(self.gpa, start, .{ .len = @intCast(constraints.len), .kind = kind });
+    }
+    if (std.debug.runtime_safety) std.debug.assert(std.meta.eql(kind, literal_defaulting.dominantKind(self.literalMethodIdents(), constraints)));
+    return kind;
+}
+
+/// The literal kind of the leading constraints of each long range, by where it
+/// starts.
+const LiteralKinds = struct {
+    by_start: std.AutoHashMapUnmanaged(u32, Read) = .empty,
+    /// How many constraints were read.
+    test_work: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
+
+    const Read = struct { len: u32, kind: ?StaticDispatchConstraint.LiteralKind };
+    const min_len = 16;
+
+    pub fn deinit(self: *LiteralKinds, gpa: Allocator) void {
+        self.by_start.deinit(gpa);
+    }
+};
 
 // --- Per-kind literal facts, each an exhaustive `switch (LiteralKind)` ---------
 //
@@ -56620,7 +56917,7 @@ fn commitLiteralDefault(self: *Self, literal_var: Var, kind: StaticDispatchConst
     switch (kind) {
         .numeral => {
             const default_var = try self.commitNumeralDefault(literal_var, env);
-            self.noteNumeralDefaulted(literal_var);
+            try self.noteNumeralDefaulted(literal_var);
             return default_var;
         },
         .quote, .interpolation => return try self.commitQuoteDefault(literal_var, env),
@@ -56632,15 +56929,15 @@ fn commitLiteralDefault(self: *Self, literal_var: Var, kind: StaticDispatchConst
 /// (`interpolation_part_numerals`).
 fn recordInterpolationPartNumerals(self: *Self) Allocator.Error!void {
     for (self.literal_defaulting_open_roots.items) |root| {
-        if (self.varLiteralKind(root) != .interpolation) continue;
+        if (try self.varLiteralKind(root) != .interpolation) continue;
         const flex = self.types.resolveVar(root).desc.content.flex;
         for (self.types.sliceStaticDispatchConstraints(flex.constraints)) |constraint| {
             if (constraint.origin.literalKind() != .interpolation) continue;
             const parts = self.types.getInterpolationMetadata(constraint.interpolationIdx()).interpolated_parts;
             for (0..parts.len()) |part_i| {
                 const part_var = self.types.resolveVar(self.types.getInterpolationPartAt(parts, @intCast(part_i)).var_).var_;
-                if (self.varLiteralKind(part_var) != .numeral) continue;
-                if (self.interpolationPartNumeral(part_var) != null) continue;
+                if (try self.varLiteralKind(part_var) != .numeral) continue;
+                if (try self.interpolationPartNumeral(part_var) != null) continue;
                 try self.interpolation_part_numerals.append(self.gpa, .{
                     .var_ = part_var,
                     .snapshot = try self.snapshots.snapshotVarForError(self.types, &self.type_writer, part_var),
@@ -56651,18 +56948,18 @@ fn recordInterpolationPartNumerals(self: *Self) Allocator.Error!void {
     }
 }
 
-fn interpolationPartNumeral(self: *Self, var_: Var) ?*InterpolationPartNumeral {
-    const root = self.types.resolveVar(var_).var_;
-    for (self.interpolation_part_numerals.items) |*entry| {
-        if (self.types.classHasRoot(entry.var_, root)) return entry;
-    }
-    return null;
+/// The first of `interpolation_part_numerals` in `var_`'s class.
+fn interpolationPartNumeral(self: *Self, var_: Var) Allocator.Error!?*InterpolationPartNumeral {
+    if (self.interpolation_part_numerals.items.len == 0) return null;
+    var numerals = try self.failureEntriesOfClass(.interpolation_numeral, var_);
+    var first: ?u32 = null;
+    while (numerals.next()) |found| first = if (first) |item| @min(item, found.item) else found.item;
+    return &self.interpolation_part_numerals.items[first orelse return null];
 }
 
 /// Note that literal defaulting just committed `literal_var`'s default.
-fn noteNumeralDefaulted(self: *Self, literal_var: Var) void {
-    if (self.interpolation_part_numerals.items.len == 0) return;
-    if (self.interpolationPartNumeral(literal_var)) |entry| entry.defaulted = true;
+fn noteNumeralDefaulted(self: *Self, literal_var: Var) Allocator.Error!void {
+    if (try self.interpolationPartNumeral(literal_var)) |entry| entry.defaulted = true;
 }
 
 /// Commit Str, the default for string literals, to `literal_var` through the
@@ -56737,27 +57034,44 @@ fn retractUndecidedDefaultRecords(self: *Self, start: usize) Allocator.Error!voi
         write_idx += 1;
     }
     self.default_decided_records.shrinkRetainingCapacity(write_idx);
+
+    const index = &self.failure_index;
+    if (index.default_records <= start) return;
+    index.default_records = start;
+    while (index.record_entries.getLastOrNull()) |last| {
+        if (last.record < start) break;
+        index.entries.remove(last.entry);
+        index.record_entries.items.len -= 1;
+    }
+    while (index.recorded_requirements.getLastOrNull()) |last| {
+        if (last.record < start) break;
+        index.recorded_requirements.items.len -= 1;
+    }
 }
 
 /// The latest record of the defaulting decision that chose `var_`'s class,
 /// or null when no default chose it. The descriptor flag answers the common
-/// question in constant time; the record list is searched only when the class
-/// was default-decided, which happens on the diagnostic path.
-fn defaultDecidedRecordFor(self: *const Self, var_: Var) ?usize {
+/// question without the records.
+fn defaultDecidedRecordFor(self: *Self, var_: Var) Allocator.Error!?usize {
     if (!self.types.varDefaultDecided(var_)) return null;
-    return self.defaultDecidedRecordOfClass(var_);
+    return try self.defaultDecidedRecordOfClass(var_);
 }
 
 /// The latest record of a defaulting decision whose variable is in `var_`'s
 /// class, which a default chose. Diagnostic path only.
-fn defaultDecidedRecordOfClass(self: *const Self, var_: Var) usize {
-    const root = self.types.resolveVar(var_).var_;
-    var idx = self.default_decided_records.items.len;
-    while (idx > 0) {
-        idx -= 1;
-        if (self.types.classHasRoot(self.default_decided_records.items[idx].var_, root)) return idx;
-    }
-    base.invariant("type checker invariant violated: default-decided class has no default-decided record", .{});
+fn defaultDecidedRecordOfClass(self: *Self, var_: Var) Allocator.Error!usize {
+    var latest: ?u32 = null;
+    var records = try self.failureEntriesOfClass(.default_record, var_);
+    while (records.next()) |found| latest = if (latest) |record| @max(record, found.item) else found.item;
+    return latest orelse base.invariant("type checker invariant violated: default-decided class has no default-decided record", .{});
+}
+
+/// Collect the default-decided records whose variable is in `var_`'s class, in
+/// order, into `out`.
+fn defaultDecidedRecordsOfClass(self: *Self, var_: Var, out: *std.ArrayListUnmanaged(u32)) Allocator.Error!void {
+    var records = try self.failureEntriesOfClass(.default_record, var_);
+    while (records.next()) |found| try out.append(self.gpa, found.item);
+    std.sort.pdq(u32, out.items, {}, std.sort.asc(u32));
 }
 
 /// Snapshot `var_` as the program wrote it: every class a defaulting decision
@@ -56769,51 +57083,16 @@ fn defaultDecidedRecordOfClass(self: *const Self, var_: Var) usize {
 fn snapshotPreDefaultType(self: *Self, var_: Var, stating_record: ?usize) Allocator.Error!snapshot_mod.SnapshotContentIdx {
     std.debug.assert(self.probe_depth == 0);
 
-    // A class can hold several recorded variables (a footprint variable that
-    // a later round gathered again, or two recorded classes the default
-    // merged); its pre-default requirements are the union of theirs. The
-    // class of `stating_record` shows that record's requirements alone:
-    // whether a default has merged another recorded variable into it yet
-    // depends on the order dispatches were checked in.
-    const stating_root: ?Var = if (stating_record) |idx|
-        self.types.resolveVar(self.default_decided_records.items[idx].var_).var_
-    else
-        null;
-    var groups: std.AutoArrayHashMapUnmanaged(Var, PreDefaultGroup) = .empty;
-    defer {
-        for (groups.values()) |*group| group.constraints.deinit(self.gpa);
-        groups.deinit(self.gpa);
-    }
-    for (self.default_decided_records.items, 0..) |record, record_idx| {
-        const resolved = self.types.resolveVar(record.var_);
-        if (resolved.desc.content == .flex) continue;
-        if (stating_root) |root| if (resolved.isRootedAt(root) and stating_record.? != record_idx) continue;
-        const entry = try groups.getOrPut(self.gpa, resolved.var_);
-        const record_name: ?Ident.Idx = if (record.name.isNone()) null else record.name;
-        if (!entry.found_existing) entry.value_ptr.* = .{ .name = record_name, .constraints = .empty };
-        if (entry.value_ptr.name == null) entry.value_ptr.name = record_name;
-        recorded: for (self.types.sliceStaticDispatchConstraints(record.constraints)) |constraint| {
-            for (entry.value_ptr.constraints.items) |existing| {
-                if (existing.fn_var == constraint.fn_var and existing.fn_name.eql(constraint.fn_name)) continue :recorded;
-            }
-            try entry.value_ptr.constraints.append(self.gpa, constraint);
-        }
-    }
-
-    var views: SnapshotStore.FlexViews = .empty;
-    defer views.deinit(self.gpa);
-    try views.ensureTotalCapacity(self.gpa, groups.count());
-    var groups_iter = groups.iterator();
-    while (groups_iter.next()) |entry| {
-        views.putAssumeCapacity(entry.key_ptr.*, .{
-            .name = entry.value_ptr.name,
-            .constraints = entry.value_ptr.constraints.items,
-        });
-    }
-
+    var views: PreDefaultViews = .{
+        .check = self,
+        .stating_record = stating_record,
+        .stating_root = if (stating_record) |idx| self.types.resolveVar(self.default_decided_records.items[idx].var_).var_ else null,
+        .arena = .init(self.gpa),
+    };
+    defer views.arena.deinit();
     self.type_writer.omit_literal_conversion_constraints = true;
     defer self.type_writer.omit_literal_conversion_constraints = false;
-    return try self.snapshots.snapshotVarForErrorWithFlexViews(self.types, &self.type_writer, var_, &views);
+    return try self.snapshots.snapshotVarForErrorWithFlexViews(self.types, &self.type_writer, var_, &views.interface);
 }
 
 /// Snapshot `var_` for a report made once the module's types are settled,
@@ -56826,28 +57105,72 @@ fn snapshotSettledVarForError(self: *Self, var_: Var) Allocator.Error!snapshot_m
     return self.snapshotPreDefaultType(var_, null);
 }
 
-const PreDefaultGroup = struct {
-    name: ?Ident.Idx,
-    constraints: std.ArrayListUnmanaged(StaticDispatchConstraint),
+/// How `snapshotPreDefaultType` shows each class a snapshot reaches.
+const PreDefaultViews = struct {
+    interface: SnapshotStore.FlexViews = .{ .viewOf = undeterminedView },
+    check: *Self,
+    stating_record: ?usize,
+    stating_root: ?Var,
+    /// Holds the views, by class root, and their requirements.
+    arena: std.heap.ArenaAllocator,
+    views: std.AutoArrayHashMapUnmanaged(Var, SnapshotStore.FlexView) = .empty,
+
+    /// The undetermined variable the class rooted at `root` was, unless no
+    /// record names it.
+    ///
+    /// A class can hold several recorded variables (a footprint variable that
+    /// a later round gathered again, or two recorded classes the default
+    /// merged); its pre-default requirements are the union of theirs. The
+    /// class of `stating_record` shows that record's requirements alone:
+    /// whether a default has merged another recorded variable into it yet
+    /// depends on the order dispatches were checked in.
+    fn undeterminedView(interface: *SnapshotStore.FlexViews, root: Var) Allocator.Error!?SnapshotStore.FlexView {
+        const self: *PreDefaultViews = @alignCast(@fieldParentPtr("interface", interface));
+        if (self.views.get(root)) |view| return view;
+        const check = self.check;
+        if (check.types.resolveVar(root).desc.content == .flex) return null;
+        const arena = self.arena.allocator();
+        var records: std.ArrayListUnmanaged(u32) = .empty;
+        defer records.deinit(check.gpa);
+        if (self.stating_root != null and self.stating_root.? == root) {
+            try records.append(check.gpa, @intCast(self.stating_record.?));
+        } else try check.defaultDecidedRecordsOfClass(root, &records);
+        if (records.items.len == 0) return null;
+
+        var name: ?Ident.Idx = null;
+        var constraints: std.ArrayListUnmanaged(StaticDispatchConstraint) = .empty;
+        var stated: std.AutoArrayHashMapUnmanaged(Var, void) = .empty;
+        for (records.items) |record_idx| {
+            const record = check.default_decided_records.items[record_idx];
+            if (name == null and !record.name.isNone()) name = record.name;
+            for (check.types.sliceStaticDispatchConstraints(record.constraints)) |constraint| {
+                if (builtin.is_test) check.failure_index.test_work += 1;
+                if (records.items.len > 1 and (try stated.getOrPut(arena, constraint.fn_var)).found_existing) continue;
+                try constraints.append(arena, constraint);
+            }
+        }
+        const view: SnapshotStore.FlexView = .{ .name = name, .constraints = constraints.items };
+        try self.views.put(arena, root, view);
+        return view;
+    }
 };
 
 /// The record of the variable that stated `constraint` before its default,
 /// among the records of the class `class_record_idx` names: the latest whose
 /// recorded requirements hold it. `class_record_idx` itself when none does
 /// (a requirement the default's own method selection derived).
-fn defaultDecidedRecordStating(self: *const Self, class_record_idx: usize, constraint: StaticDispatchConstraint) usize {
+fn defaultDecidedRecordStating(self: *Self, class_record_idx: usize, constraint: StaticDispatchConstraint) Allocator.Error!usize {
     const records = self.default_decided_records.items;
     const class_root = self.types.resolveVar(records[class_record_idx].var_).var_;
-    const fn_root = self.types.resolveVar(constraint.fn_var).var_;
-    var idx = class_record_idx + 1;
-    while (idx > 0) {
-        idx -= 1;
-        if (!self.types.classHasRoot(records[idx].var_, class_root)) continue;
-        for (self.types.sliceStaticDispatchConstraints(records[idx].constraints)) |recorded| {
-            if (recorded.fn_name.eql(constraint.fn_name) and self.types.callableHasRoot(recorded.fn_var, fn_root)) return idx;
-        }
+    var latest: ?usize = null;
+    var stated = try self.failureEntriesOfClass(.default_requirement, constraint.fn_var);
+    while (stated.next()) |found| {
+        const recorded = self.failure_index.recorded_requirements.items[found.item];
+        if (recorded.record > class_record_idx or !recorded.fn_name.eql(constraint.fn_name)) continue;
+        if (latest) |record| if (recorded.record <= record) continue;
+        if (self.types.classHasRoot(records[recorded.record].var_, class_root)) latest = recorded.record;
     }
-    return class_record_idx;
+    return latest orelse class_record_idx;
 }
 
 /// The mutable variable a literal of `kind` at `literal_region` and a
@@ -56859,36 +57182,54 @@ fn sharedLiteralThroughVar(
     kind: StaticDispatchConstraint.LiteralKind,
     literal_region: Region,
     root: Var,
-) ?problem.UndeterminedType.ThroughVar {
+) Allocator.Error!?problem.UndeterminedType.ThroughVar {
     const store = &self.cir.store;
-    const reported = var_uses.varCallWithArgument(store, literal_region) orelse return null;
+    const calls = &self.failure_index.var_calls;
+    try calls.update(self.gpa, store);
+    const reported = calls.withArgument(store, literal_region) orelse return null;
     const other_plan_kind: LiteralDispatchPlan.Kind = switch (kind) {
         .numeral => .quote,
         .quote, .interpolation => .numeral,
     };
-    for ([_][]const LiteralDispatchPlan{ store.literalDispatchPlans(), self.retired_literal_dispatch_plans.items }) |plans| {
-        for (plans) |plan| {
-            if (!self.literalDispatchPlanMatches(plan, other_plan_kind, root)) continue;
-            const region = store.getNodeRegion(@fromBackingInt(@intCast(plan.node_idx)));
-            if (sameVarOtherCall(store, reported, region)) return .{ .ident = reported.ident, .other_literal_region = region };
+    for ([_]ClassEntries.List{ .literal_target, .retired_literal_target }) |list| {
+        var first: ?Region = null;
+        var literals = try self.failureEntriesOfClass(list, root);
+        while (literals.next()) |found| {
+            const region = self.literalRegionOfEntry(list, found, other_plan_kind) orelse continue;
+            if (first) |earlier| if (earlier.start.offset <= region.start.offset) continue;
+            if (sameVarOtherCall(calls, store, reported, region)) first = region;
         }
+        if (first) |region| return .{ .ident = reported.ident, .other_literal_region = region };
     }
     if (kind != .numeral) return null;
-    for (self.default_decided_records.items) |record| {
-        if (!self.types.classHasRoot(record.var_, root)) continue;
-        for (self.types.sliceStaticDispatchConstraints(record.constraints)) |constraint| {
+    var records: std.ArrayListUnmanaged(u32) = .empty;
+    defer records.deinit(self.gpa);
+    try self.defaultDecidedRecordsOfClass(root, &records);
+    for (records.items) |record_idx| {
+        for (self.types.sliceStaticDispatchConstraints(self.default_decided_records.items[record_idx].constraints)) |constraint| {
             if (constraint.origin.literalKind() != .interpolation) continue;
-            const region = self.firstInterpolationRegion(&.{constraint}) orelse continue;
-            if (sameVarOtherCall(store, reported, region)) return .{ .ident = reported.ident, .other_literal_region = region };
+            const region = try self.firstInterpolationRegion(&.{constraint}) orelse continue;
+            if (sameVarOtherCall(calls, store, reported, region)) return .{ .ident = reported.ident, .other_literal_region = region };
         }
     }
     return null;
 }
 
+/// The region of the literal whose plan `found` names by its target, when the
+/// plan is still one of `list` and of `plan_kind`.
+fn literalRegionOfEntry(self: *Self, list: ClassEntries.List, found: ClassEntries.Found, plan_kind: LiteralDispatchPlan.Kind) ?Region {
+    const plan = if (list == .literal_target)
+        self.liveLiteralPlan(.literal_target, found) orelse return null
+    else
+        self.retired_literal_dispatch_plans.items[found.item];
+    if (plan.dispatchKind() != plan_kind) return null;
+    return self.cir.store.getNodeRegion(@fromBackingInt(@intCast(plan.node_idx)));
+}
+
 /// Whether `region` is an argument of a call to the variable `reported`
 /// calls, other than `reported`'s own call.
-fn sameVarOtherCall(store: *const CIR.NodeStore, reported: var_uses.VarCall, region: Region) bool {
-    const other = var_uses.varCallWithArgument(store, region) orelse return false;
+fn sameVarOtherCall(calls: *var_uses.VarCalls, store: *const CIR.NodeStore, reported: var_uses.VarCall, region: Region) bool {
+    const other = calls.withArgument(store, region) orelse return false;
     return other.binder == reported.binder and other.call != reported.call;
 }
 
@@ -56925,7 +57266,7 @@ fn reportUndeterminedType(
     // failed requirement on. A default can merge two recorded variables'
     // classes (two literals a selected method makes one type), and whether
     // it has yet depends on the order dispatches were checked in.
-    const stating_idx = self.defaultDecidedRecordStating(record_idx, constraint);
+    const stating_idx = try self.defaultDecidedRecordStating(record_idx, constraint);
     const record = self.default_decided_records.items[stating_idx];
     const reported = try self.undetermined_type_reported.getOrPut(self.gpa, record.var_);
     if (reported.found_existing) return;
@@ -56940,12 +57281,12 @@ fn reportUndeterminedType(
                 if (self.types.constraintNumeralInfo(constraint)) |info|
                     info.region
                 else
-                    self.undeterminedTypeUseRegion(constraint, owner_expr),
+                    try self.undeterminedTypeUseRegion(constraint, owner_expr),
             },
             .quote, .interpolation => .{
                 .string_literal_shared_with_number,
-                self.stringLiteralRegionOfConversion(constraint) orelse
-                    self.undeterminedTypeUseRegion(constraint, owner_expr),
+                try self.stringLiteralRegionOfConversion(constraint) orelse
+                    try self.undeterminedTypeUseRegion(constraint, owner_expr),
             },
         };
         _ = try self.problems.appendProblem(.{ .static_dispatch = .{ .undetermined_type = .{
@@ -56954,7 +57295,7 @@ fn reportUndeterminedType(
             .requirements_snapshot = null,
             .method_name = constraint.fn_name,
             .is_binop = false,
-            .through_var = self.sharedLiteralThroughVar(kind, literal_region, self.types.resolveVar(record.var_).var_),
+            .through_var = try self.sharedLiteralThroughVar(kind, literal_region, self.types.resolveVar(record.var_).var_),
         } } });
         return;
     }
@@ -56964,7 +57305,7 @@ fn reportUndeterminedType(
     // and otherwise the class's. Any other defaulted type is reported at the
     // use that owns the failed requirement.
     var subject: problem.UndeterminedType.Subject = .value;
-    var region: Region = self.undeterminedTypeUseRegion(constraint, owner_expr);
+    var region: Region = try self.undeterminedTypeUseRegion(constraint, owner_expr);
     var builtin_candidates_lack_method = false;
     const root = self.types.resolveVar(record.var_).var_;
     const stated_constraints = self.types.sliceStaticDispatchConstraints(record.constraints);
@@ -56974,19 +57315,24 @@ fn reportUndeterminedType(
             .quote, .interpolation => .string_literal,
         };
         if (self.firstNumeralRegion(kind, stated_constraints) orelse
-            self.firstLiteralRegionInClass(kind, root, stated_constraints)) |literal_region| region = literal_region;
+            try self.firstLiteralRegionInClass(kind, root, stated_constraints)) |literal_region| region = literal_region;
         builtin_candidates_lack_method = try self.builtinLiteralCandidatesLackMethod(kind, constraint.fn_name);
-    } else literal: for (self.default_decided_records.items[0 .. record_idx + 1]) |candidate| {
-        if (!self.types.classHasRoot(candidate.var_, root)) continue;
-        const recorded_constraints = self.types.sliceStaticDispatchConstraints(candidate.constraints);
-        const kind = literal_defaulting.dominantKind(self.literalMethodIdents(), recorded_constraints) orelse continue;
-        subject = switch (kind) {
-            .numeral => .number_literal,
-            .quote, .interpolation => .string_literal,
-        };
-        if (self.firstLiteralRegionInClass(kind, root, recorded_constraints)) |literal_region| region = literal_region;
-        builtin_candidates_lack_method = try self.builtinLiteralCandidatesLackMethod(kind, constraint.fn_name);
-        break :literal;
+    } else literal: {
+        var records: std.ArrayListUnmanaged(u32) = .empty;
+        defer records.deinit(self.gpa);
+        try self.defaultDecidedRecordsOfClass(root, &records);
+        for (records.items) |candidate_idx| {
+            if (candidate_idx > record_idx) break;
+            const recorded_constraints = self.types.sliceStaticDispatchConstraints(self.default_decided_records.items[candidate_idx].constraints);
+            const kind = literal_defaulting.dominantKind(self.literalMethodIdents(), recorded_constraints) orelse continue;
+            subject = switch (kind) {
+                .numeral => .number_literal,
+                .quote, .interpolation => .string_literal,
+            };
+            if (try self.firstLiteralRegionInClass(kind, root, recorded_constraints)) |literal_region| region = literal_region;
+            builtin_candidates_lack_method = try self.builtinLiteralCandidatesLackMethod(kind, constraint.fn_name);
+            break :literal;
+        }
     }
 
     const requirements_snapshot = try self.snapshotPreDefaultType(dispatcher_var, stating_idx);
@@ -57044,8 +57390,8 @@ fn nominalHasMethod(self: *Self, nominal_type: types_mod.NominalType, method_nam
 
 /// The source region of the first literal of `kind` in the class rooted at
 /// `root`, whose constraints are `constraints`. Numerals and quotes are found
-/// through their dispatch plans, which are recorded at the literal sites in
-/// source order. Interpolations record no dispatch plan; each carries its own
+/// through their dispatch plans, live ones before retired ones.
+/// Interpolations record no dispatch plan; each carries its own
 /// region on its `from_interpolation` constraint, and unification never folds
 /// two of those together, so the class's constraints hold every one.
 fn firstLiteralRegionInClass(
@@ -57053,25 +57399,31 @@ fn firstLiteralRegionInClass(
     kind: StaticDispatchConstraint.LiteralKind,
     root: Var,
     constraints: []const StaticDispatchConstraint,
-) ?Region {
+) Allocator.Error!?Region {
     const plan_kind = literalPlanKind(kind) orelse return self.firstInterpolationRegion(constraints);
-    const plan = self.matchingLiteralDispatchPlan(self.cir.store.literalDispatchPlans(), plan_kind, root) orelse
-        self.matchingLiteralDispatchPlan(self.retired_literal_dispatch_plans.items, plan_kind, root) orelse
-        return null;
-    return self.cir.store.getNodeRegion(@fromBackingInt(@intCast(plan.node_idx)));
+    for ([_]ClassEntries.List{ .literal_target, .retired_literal_target }) |list| {
+        var first: ?Region = null;
+        var literals = try self.failureEntriesOfClass(list, root);
+        while (literals.next()) |found| {
+            const region = self.literalRegionOfEntry(list, found, plan_kind) orelse continue;
+            if (first == null or region.start.offset < first.?.start.offset) first = region;
+        }
+        if (first) |region| return region;
+    }
+    return null;
 }
 
 /// The earliest source region among the interpolations in `constraints`. An
 /// imported copy is located at the use that instantiated it (design.md
 /// "Builtin Str Interpolation Part Compatibility").
-fn firstInterpolationRegion(self: *Self, constraints: []const StaticDispatchConstraint) ?Region {
+fn firstInterpolationRegion(self: *Self, constraints: []const StaticDispatchConstraint) Allocator.Error!?Region {
     var first: ?Region = null;
     for (constraints) |constraint| {
         if (constraint.origin.literalKind() != .interpolation) continue;
         const region = switch (self.types.getInterpolationMetadata(constraint.interpolationIdx()).regions) {
             .this_module => self.types.getInterpolationMetadata(constraint.interpolationIdx()).expr_region.get() orelse
                 base.invariant("an interpolation's literal conversion carries no interpolation metadata", .{}),
-            .imported => self.cir.store.getExprRegion(self.instantiatedInterpolationOwner(constraint) orelse continue),
+            .imported => self.cir.store.getExprRegion(try self.instantiatedInterpolationOwner(constraint) orelse continue),
         };
         if (first == null or region.start.offset < first.?.start.offset) first = region;
     }
@@ -57082,8 +57434,8 @@ fn undeterminedTypeUseRegion(
     self: *Self,
     constraint: StaticDispatchConstraint,
     owner_expr: ?CIR.Expr.Idx,
-) Region {
-    const expr_idx = owner_expr orelse self.constraintSourceExpr(constraint) orelse
+) Allocator.Error!Region {
+    const expr_idx = owner_expr orelse try self.constraintSourceExpr(constraint) orelse
         return self.getRegionAt(constraint.fn_var);
     return self.cir.store.getExprRegion(expr_idx);
 }
@@ -59247,9 +59599,6 @@ fn recordDispatchDerivations(
             .child_fn_var = constraint.fn_var,
             .parent_fn_var = derived_parent,
         });
-        if (self.types.varStaticDispatchRejected(derived_parent) or self.dispatchDerivationHasRejectedAncestor(derived_parent)) {
-            self.rejected_dispatch_derived = true;
-        }
         // A probe can roll the child back, and its var with it.
         if (self.probe_depth == 0 and !self.commit_probe_active) {
             if (self.use_instance_by_fn_var.get(parent_fn_var)) |use_idx| {
@@ -65063,7 +65412,7 @@ inline fn processDeferredDispatchEntryRelations(
                     },
                     .suppressed_by_error, .problem, .mismatch => {
                         if (fn_result == .mismatch and receiver_default_decided and !use_reports) {
-                            const record_idx = self.defaultDecidedRecordOfClass(deferred_constraint.var_);
+                            const record_idx = try self.defaultDecidedRecordOfClass(deferred_constraint.var_);
                             try self.reportUndeterminedType(record_idx, deferred_constraint.var_, constraint, failure_expr);
                         }
                         try self.poisonConstraintFailure(deferred_constraint.var_, constraint, env, failure_expr);
@@ -65285,7 +65634,7 @@ fn constrainInterpolationPartToStr(self: *Self, part: InterpolationPartMetadata,
     };
 
     if (!compatible) {
-        const defaulted_numeral: ?SnapshotContentIdx = if (self.interpolationPartNumeral(part.var_)) |entry|
+        const defaulted_numeral: ?SnapshotContentIdx = if (try self.interpolationPartNumeral(part.var_)) |entry|
             if (entry.defaulted) entry.snapshot else null
         else
             null;
@@ -65330,13 +65679,13 @@ fn satisfyBuiltinStrInterpolation(
         const report_region: ?Region = if (did_err and metadata.regions == .imported)
             null
         else
-            self.interpolationPartReportRegion(constraint, part, failure_expr);
+            try self.interpolationPartReportRegion(constraint, part, failure_expr);
         did_err = (try self.constrainInterpolationPartToStr(part, report_region, expected_str_var, env)) or did_err;
     }
 
     if (did_err) {
         try self.markStaticDispatchRejected(constraint);
-        const owner = self.sourceInterpolationOf(constraint) orelse failure_expr orelse self.instantiatedInterpolationOwner(constraint);
+        const owner = self.sourceInterpolationOf(constraint) orelse failure_expr orelse try self.instantiatedInterpolationOwner(constraint);
         try self.poisonConstraintFailureSource(constraint, owner);
         return true;
     }
@@ -65356,10 +65705,10 @@ fn interpolationPartReportRegion(
     constraint: StaticDispatchConstraint,
     part: InterpolationPartMetadata,
     failure_expr: ?CIR.Expr.Idx,
-) Region {
+) Allocator.Error!Region {
     return switch (self.types.getInterpolationMetadata(constraint.interpolationIdx()).regions) {
         .this_module => part.region,
-        .imported => if (failure_expr orelse self.instantiatedInterpolationOwner(constraint)) |owner|
+        .imported => if (failure_expr orelse try self.instantiatedInterpolationOwner(constraint)) |owner|
             self.cir.store.getExprRegion(owner)
         else
             self.getRegionAt(constraint.fn_var),
@@ -65380,12 +65729,11 @@ fn sourceInterpolationOf(self: *const Self, constraint: StaticDispatchConstraint
 
 /// The use that instantiated this generalized interpolation copy, if it is
 /// one (`instantiated_interpolation_owners`).
-fn instantiatedInterpolationOwner(self: *Self, constraint: StaticDispatchConstraint) ?CIR.Expr.Idx {
-    const fn_root = self.types.resolveVar(constraint.fn_var).var_;
-    for (self.instantiated_interpolation_owners.items) |entry| {
-        if (self.types.callableHasRoot(entry.fn_var, fn_root)) return entry.owner;
-    }
-    return null;
+fn instantiatedInterpolationOwner(self: *Self, constraint: StaticDispatchConstraint) Allocator.Error!?CIR.Expr.Idx {
+    var first: ?u32 = null;
+    var copies = try self.failureEntriesOfClass(.instantiated_interpolation_fn, constraint.fn_var);
+    while (copies.next()) |found| first = if (first) |item| @min(item, found.item) else found.item;
+    return self.instantiated_interpolation_owners.items[first orelse return null].owner;
 }
 
 /// Relate each of an interpolation's parts to its item type, reporting a
@@ -65425,7 +65773,7 @@ fn relateInterpolationPartsToItem(
         // part must leave as it is, so each part relates to an occurrence.
         const part_item_var = try self.freshOccurrence(item_var, self.getRegionAt(item_var));
         const result = try self.unifyInContext(part_item_var, part.var_, env, .{
-            .interpolation_part = self.interpolationPartReportRegion(constraint, part, failure_expr),
+            .interpolation_part = try self.interpolationPartReportRegion(constraint, part, failure_expr),
         });
         did_err = did_err or result.isProblem() or self.types.resolveVar(part.var_).desc.content == .err;
     }
@@ -65437,7 +65785,7 @@ fn relateInterpolationPartsToItem(
         // dispatcher parameter that constraintSourceExpr does not consult.
         try self.poisonConstraintFailureSource(
             constraint,
-            failure_expr orelse self.instantiatedInterpolationOwner(constraint),
+            failure_expr orelse try self.instantiatedInterpolationOwner(constraint),
         );
     }
 }
@@ -67651,7 +67999,7 @@ fn collectDerivedCodecOpenRecordParts(
         if (exts) |out| {
             const ext = self.types.resolveVar(content.structure.record.ext);
             if (ext.desc.content != .flex) continue;
-            if (self.varLiteralKind(ext.var_) != null) continue;
+            if (try self.varLiteralKind(ext.var_) != null) continue;
             try out.append(self.gpa, ext.var_);
         }
     }
@@ -68098,7 +68446,7 @@ fn reportInvalidBuiltinFromNumeralLiteral(
 
     // Constraint merging retains aggregate fit facts, while this occurrence
     // table retains the source literal responsible for a concrete rejection.
-    const rejected_entry = self.firstRejectedOpenNumeral(constraint, num_kind);
+    const rejected_entry = try self.firstRejectedOpenNumeral(constraint, num_kind);
     const rejected_constraint = if (rejected_entry) |entry| self.openNumeralConstraint(entry) else constraint;
     return try self.rejectInvalidBuiltinNumeralOccurrence(dispatcher_var, rejected_constraint, num_kind);
 }
@@ -68111,20 +68459,21 @@ fn firstRejectedOpenNumeral(
     self: *Self,
     requested_constraint: StaticDispatchConstraint,
     num_kind: CIR.NumKind,
-) ?OpenNumeralLiteral {
-    var first_rejected: ?OpenNumeralLiteral = null;
-    for (self.open_numeral_literals.items) |entry| {
+) Allocator.Error!?OpenNumeralLiteral {
+    var first_rejected: ?u32 = null;
+    var merged = try self.failureEntriesOfClass(.open_numeral_fn, requested_constraint.fn_var);
+    while (merged.next()) |found| {
+        const entry = self.open_numeral_literals.items[found.item];
         const constraint = self.types.getStaticDispatchConstraintAt(entry.constraint_index);
-        if (!self.types.sameCallable(constraint.fn_var, requested_constraint.fn_var)) continue;
         const info = self.types.constraintNumeralInfo(constraint) orelse continue;
         if (validateBuiltinFromNumeralLiteral(num_kind, info) != null) {
             // Raw constraint fn vars retain occurrence identity even when
             // unification puts several callables in one rejected class.
             if (constraint.fn_var == requested_constraint.fn_var) return entry;
-            if (first_rejected == null) first_rejected = entry;
+            first_rejected = if (first_rejected) |item| @min(item, found.item) else found.item;
         }
     }
-    return first_rejected;
+    return self.open_numeral_literals.items[first_rejected orelse return null];
 }
 
 fn reportInvalidBuiltinFromNumeralInfo(
@@ -68166,7 +68515,7 @@ fn rejectInvalidBuiltinNumeralOccurrence(
 ) Allocator.Error!bool {
     const num_literal = self.types.constraintNumeralInfo(constraint) orelse return false;
     if (validateBuiltinFromNumeralLiteral(num_kind, num_literal) == null) return false;
-    const failure_expr = constraintIntroExpr(constraint) orelse self.constraintSourceExpr(constraint);
+    const failure_expr = constraintIntroExpr(constraint) orelse try self.constraintSourceExpr(constraint);
     if (self.staticDispatchConstraintIsInactive(constraint)) {
         try self.poisonConstraintFailureSource(constraint, failure_expr);
         return true;
@@ -68189,7 +68538,7 @@ fn reportUnmaterializableNumeralLiteral(
 ) Allocator.Error!bool {
     const num_literal = self.types.constraintNumeralInfo(constraint) orelse return false;
     if (num_literal.can_materialize_numeral) return false;
-    const failure_expr = constraintIntroExpr(constraint) orelse self.constraintSourceExpr(constraint);
+    const failure_expr = constraintIntroExpr(constraint) orelse try self.constraintSourceExpr(constraint);
     if (self.staticDispatchConstraintIsInactive(constraint)) {
         try self.poisonConstraintFailureSource(constraint, failure_expr);
         return true;
@@ -74923,7 +75272,7 @@ fn checkFlexVarConstraintCompatibility(
         if (!target_accepted) reported: {
             // A materialized default is a type the program never wrote, so
             // its failure is reported as the undetermined type it is.
-            if (self.defaultDecidedRecordFor(var_)) |record_idx| {
+            if (try self.defaultDecidedRecordFor(var_)) |record_idx| {
                 try self.reportUndeterminedType(record_idx, var_, constraint, options.error_expr);
                 try self.poisonConstraintFailureSource(constraint, options.error_expr);
                 try self.markStaticDispatchRejected(constraint);
@@ -75536,21 +75885,21 @@ fn markStaticDispatchFnRejected(self: *Self, fn_var: Var) Allocator.Error!void {
 /// records its source node and its callable; an interpolation carries its own.
 /// Literals whose conversions are one relation have one callable class, and
 /// the first of them in source order is where it is reported.
-fn stringLiteralRegionOfConversion(self: *Self, constraint: StaticDispatchConstraint) ?Region {
+fn stringLiteralRegionOfConversion(self: *Self, constraint: StaticDispatchConstraint) Allocator.Error!?Region {
     switch (constraint.origin.literalKind() orelse return null) {
         .numeral => return null,
         .interpolation => return self.firstInterpolationRegion(&.{constraint}),
         .quote => {},
     }
     var first: ?Region = null;
-    for ([_][]const LiteralDispatchPlan{
-        self.cir.store.literalDispatchPlans(),
-        self.retired_literal_dispatch_plans.items,
-    }) |plans| {
-        for (plans) |plan| {
+    for ([_]ClassEntries.List{ .literal_fn, .retired_literal_fn }) |list| {
+        var literals = try self.failureEntriesOfClass(list, constraint.fn_var);
+        while (literals.next()) |found| {
+            const plan = if (list == .literal_fn)
+                self.liveLiteralPlan(.literal_fn, found) orelse continue
+            else
+                self.retired_literal_dispatch_plans.items[found.item];
             if (plan.dispatchKind() != .quote) continue;
-            const plan_fn_var = plan.fnVar() orelse continue;
-            if (!self.types.sameClass(plan_fn_var, constraint.fn_var)) continue;
             const region = self.cir.store.getNodeRegion(@fromBackingInt(@intCast(plan.node_idx)));
             if (first == null or region.start.offset < first.?.start.offset) first = region;
         }
@@ -75613,7 +75962,7 @@ fn reportConstraintErrorAt(
         return;
     }
 
-    if (self.defaultDecidedRecordFor(dispatcher_var)) |record_idx| {
+    if (try self.defaultDecidedRecordFor(dispatcher_var)) |record_idx| {
         try self.reportUndeterminedType(record_idx, dispatcher_var, constraint, explicit_error_expr orelse owner_expr);
         try self.poisonConstraintFailure(dispatcher_var, constraint, env, explicit_error_expr);
         try self.markStaticDispatchRejected(constraint);
@@ -75628,7 +75977,7 @@ fn reportConstraintErrorAt(
     const string_literal_region = if (copied_failure) |failure|
         failure.string_literal_region
     else
-        self.stringLiteralRegionOfConversion(constraint);
+        try self.stringLiteralRegionOfConversion(constraint);
     const copied: ?problem.CopiedRequirement = if (copied_failure) |failure| failure.copied else null;
     const local_type_escape: ?problem.LocalTypeEscapeCause = if (probeContextVariable(self, dispatcher_var)) |variable|
         .{ .context_variable = variable }
@@ -75655,6 +76004,7 @@ fn reportConstraintErrorAt(
                     .method_name = constraint.fn_name,
                     .origin = constraint.origin,
                     .owner_region = owner_region,
+                    .plain_for_over_stream = try self.isPlainForOverStream(dispatcher_var, constraint),
                     .num_literal = self.types.constraintNumeralInfo(constraint),
                     .string_literal_region = string_literal_region,
                     .copied = copied,
@@ -75745,6 +76095,15 @@ fn literalTypeComesFromReportedExpr(self: *Self, dispatcher_var: Var, constraint
 fn constraintOwnerRegion(self: *Self, owner_expr: ?CIR.Expr.Idx) ?Region {
     const expr_idx = owner_expr orelse return null;
     return self.cir.store.getExprRegion(expr_idx);
+}
+
+/// Whether `constraint` is the `iter` call of a plain `for` loop over a value of
+/// type `Stream`.
+fn isPlainForOverStream(self: *Self, dispatcher_var: Var, constraint: StaticDispatchConstraint) Allocator.Error!bool {
+    const nominal = self.types.resolveVar(dispatcher_var).desc.content.unwrapNominalType() orelse return false;
+    if (!nominal.ident.ident_idx.eql(self.cir.idents.builtin_stream)) return false;
+    var loops = try self.failureEntriesOfClass(.for_loop_fn, constraint.fn_var);
+    return loops.next() != null;
 }
 
 /// The part of a type that keeps a derived `is_eq` or `to_hash` from being

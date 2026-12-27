@@ -548,13 +548,14 @@ fn takeClassEvents(self: *PendingChoices, gpa: Allocator, store: *Store) Allocat
         switch (event) {
             .changed => |class| if (self.nodeOfClass(class)) |node| try self.noteChanged(gpa, node),
             // What reached the class through that variable no longer does.
-            .left => |class| if (self.nodeOfClass(class)) |node| try self.reissueReaching(gpa, node),
+            .left => |left| if (self.nodeOfClass(left.class)) |node| try self.reissueReaching(gpa, node),
             .merged => |merge| try self.joinNodes(gpa, merge.from, merge.into),
             .freed => |class| if (self.nodeOfClass(class)) |node| {
                 self.retireOwn(node);
                 try self.reissueReaching(gpa, node);
                 try self.setNodeOfClass(gpa, class, .none);
             },
+            .rejected => unreachable, // only the reader of failures gets rejections
         }
     }
     store.clearClassEvents(.method_choices);

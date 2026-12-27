@@ -10,6 +10,7 @@
 //! through evaluation.
 
 const std = @import("std");
+const Check = @import("../Check.zig");
 const TestEnv = @import("./TestEnv.zig");
 
 // https://github.com/roc-lang/roc/issues/14123
@@ -411,8 +412,89 @@ const Shape = enum {
     decided_strings,
 };
 
+/// Programs with many calls that checking rejects.
+const Rejected = enum {
+    /// Functions that each have a requirement of their own, and beside each a
+    /// call to a method a string literal does not have.
+    calls,
+    /// Calls to different missing methods of one outer string.
+    shared_string,
+    /// Outer strings a function each calls a missing method on.
+    outer_strings,
+    /// Calls to a missing method of a number literal.
+    numbers,
+    /// Calls to a missing method of an interpolation.
+    interpolations,
+    /// Calls to a method `Str` has, with an argument of the wrong type.
+    wrong_arguments,
+    /// Uses of one function that calls a method its argument does not have.
+    uses,
+    /// Uses of a function annotated with that requirement.
+    annotated_uses,
+    /// Functions in one function, each called with such an argument.
+    called_functions,
+    /// The same functions, each called in a function of its own.
+    called_nested_functions,
+    /// Missing methods called in functions nested in one function.
+    nested_functions,
+    /// Missing methods called in one function's body.
+    one_function,
+    /// Calls to one method whose own requirement its argument does not have.
+    derived_calls,
+    /// Records of a field and a missing method's result.
+    records,
+    /// Number literals too large for their annotated types.
+    large_numbers,
+    /// Mutable functions called with a number and then with a string.
+    mutable_functions,
+    /// Functions that read an item of an argument that may be any tuple.
+    tuple_items,
+    /// Interpolations of a number literal, in one function.
+    number_parts,
+    /// `for` loops over a number.
+    loops,
+
+    fn write(self: Rejected, w: *std.Io.Writer, count: usize) std.Io.Writer.Error!void {
+        switch (self) {
+            .shared_string => try w.writeAll("str = \"12\"\n\n"),
+            .uses => try w.writeAll("f = |x| x.nope()\n\n"),
+            .annotated_uses => try w.writeAll("f : a -> U64 where [a.nope : a -> U64]\nf = |x| x.nope()\n\n"),
+            .called_functions, .called_nested_functions, .nested_functions, .one_function => try w.writeAll("f = |str, i| {\n"),
+            .derived_calls => try w.writeAll("A := [A(U64)].{\n    go : A, a -> U64 where [a.nope : a -> U64]\n    go = |_, x| x.nope()\n}\n\n"),
+            .mutable_functions, .number_parts => try w.writeAll("f = |_| {\n"),
+            .calls, .outer_strings, .numbers, .interpolations, .wrong_arguments, .records, .large_numbers, .tuple_items, .loops => {},
+        }
+        for (0..count) |i| switch (self) {
+            .calls => try w.print("f{d} = |x| x.keep{d}()\n\ng{d} = |_| \"a\".nope{d}()\n\n", .{ i, i, i, i }),
+            .shared_string => try w.print("f{d} = |i| str.nope{d}(i)\n\n", .{ i, i }),
+            .outer_strings => try w.print("str{d} = \"12\"\n\nf{d} = |i| str{d}.nope(i)\n\n", .{ i, i, i }),
+            .numbers => try w.print("f{d} = |_| 3.nope()\n\n", .{i}),
+            .interpolations => try w.print("f{d} = |x| \"a${{x}}b\".nope()\n\n", .{i}),
+            .wrong_arguments => try w.print("f{d} = |_| \"a\".concat(1.U64)\n\n", .{i}),
+            .uses, .annotated_uses => try w.print("u{d} = |_| f(\"a\")\n\n", .{i}),
+            .called_functions => try w.print("    f{d} = |s| s.keep(str)\n    _r{d} = f{d}(\"a\")\n", .{ i, i, i }),
+            .called_nested_functions => try w.print("    f{d} = |s| s.keep(str)\n    _r{d} = |_| f{d}(\"a\")\n", .{ i, i, i }),
+            .nested_functions => try w.print("    _f{d} = |j| \"a\".nope(str.get(i + j))\n", .{i}),
+            .one_function => try w.print("    _r{d} = \"a\".nope(str)\n", .{i}),
+            .derived_calls => try w.print("u{d} = |x| (x.keep(), A.A(1).go(\"a\"))\n\n", .{i}),
+            .records => try w.print("f{d} = |r| {{ a: r.x, b: \"k\".nope{d}(r) }}\n\n", .{ i, i }),
+            .large_numbers => try w.print("f{d} : U8\nf{d} = 300\n\n", .{ i, i }),
+            .tuple_items => try w.print("f{d} = |t| t.0\n\n", .{i}),
+            .number_parts => try w.print("    _r{d} = \"a${{1}}b\"\n", .{i}),
+            .loops => try w.print("f{d} = |_| {{\n    for _ in 1.U64 {{}}\n    0.U64\n}}\n\n", .{i}),
+            .mutable_functions => try w.print("    var $g{d} = |x| [x]\n    _a{d} = $g{d}(1)\n    _b{d} = $g{d}(\"a\")\n", .{ i, i, i, i, i }),
+        };
+        switch (self) {
+            .called_functions, .called_nested_functions, .nested_functions, .one_function => try w.writeAll("    (str, i)\n}\n"),
+            .mutable_functions, .number_parts => try w.writeAll("    0.U64\n}\n"),
+            .calls, .shared_string, .outer_strings, .numbers, .interpolations, .wrong_arguments, .uses, .annotated_uses, .derived_calls, .records, .large_numbers, .tuple_items, .loops => {},
+        }
+    }
+};
+
 /// What the checker's passes over open method choices, and over the literals,
-/// requirements and schemes that wait for them, have looked at.
+/// requirements and schemes that wait for them, have looked at, and what its
+/// failures looked up.
 const Work = struct {
     choices: usize,
     waiting: usize,
@@ -426,6 +508,12 @@ const Work = struct {
     same_method: usize,
     queued: usize,
     interpolations: usize,
+    failures: usize,
+    failure_lists: usize,
+    var_calls: usize,
+    literal_kinds: usize,
+    snapshots: usize,
+    tuple_accesses: usize,
 };
 
 /// The work of checking `count` matches or functions.
@@ -511,6 +599,21 @@ fn workOf(shape: Shape, count: usize) TestEnv.TestEnvError!Work {
     if (shape == .shared_result) {
         for (checker.problems.problems.items) |item| try std.testing.expect(item == .comptime_condition);
     } else try env.assertNoErrors();
+    return workIn(checker);
+}
+
+/// The work of checking a program with `count` rejected calls.
+fn rejectedWorkOf(shape: Rejected, count: usize) TestEnv.TestEnvError!Work {
+    var source = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer source.deinit();
+    try shape.write(&source.writer, count);
+    var env = try TestEnv.init("Test", source.written());
+    defer env.deinit();
+    try std.testing.expectEqual(count, env.checker.problems.problems.items.len);
+    return workIn(&env.checker);
+}
+
+fn workIn(checker: *const Check) Work {
     return .{
         .choices = checker.pending_choices.test_work,
         .waiting = checker.flex_waiters.test_work,
@@ -524,6 +627,12 @@ fn workOf(shape: Shape, count: usize) TestEnv.TestEnvError!Work {
         .same_method = checker.test_same_method_visits,
         .queued = checker.test_queued_relation_visits,
         .interpolations = checker.test_interpolation_visits,
+        .failures = checker.failure_index.entries.test_work,
+        .failure_lists = checker.failure_index.test_work,
+        .var_calls = checker.failure_index.var_calls.test_work,
+        .literal_kinds = checker.literal_kinds.test_work,
+        .snapshots = checker.snapshots.test_capture_steps,
+        .tuple_accesses = checker.test_tuple_access_visits,
     };
 }
 
@@ -546,19 +655,36 @@ fn rereadOffset(shape: Shape) usize {
 test "issue 14123: matches on outer method results take linear work" {
     var linear = true;
     for (std.enums.values(Shape)) |shape| {
-        const small = try workOf(shape, 32);
-        const middle = try workOf(shape, 64);
-        const large = try workOf(shape, 128);
-        inline for (@typeInfo(Work).@"struct".field_names) |pass| {
-            const works = [_]usize{ @field(small, pass), @field(middle, pass), @field(large, pass) };
-            // Each count can only grow with the program.
-            const grew = works[2] - works[1];
-            const expected = 2 * (works[1] - works[0]);
-            if (@max(grew, expected) - @min(grew, expected) > rereadOffset(shape)) {
-                linear = false;
-                std.debug.print("{t}, {s}: 32: {d}; 64: {d}; 128: {d}\n", .{ shape, pass, works[0], works[1], works[2] });
-            }
-        }
+        const works = [_]Work{ try workOf(shape, 32), try workOf(shape, 64), try workOf(shape, 128) };
+        if (!growsLinearly(@tagName(shape), works, rereadOffset(shape))) linear = false;
     }
     try std.testing.expect(linear);
+}
+
+// Each rejected call looks up what concerns it, however many others the module
+// has, so each further one adds the same work.
+test "issue 14123: rejected calls take linear work" {
+    var linear = true;
+    for (std.enums.values(Rejected)) |shape| {
+        const works = [_]Work{ try rejectedWorkOf(shape, 32), try rejectedWorkOf(shape, 64), try rejectedWorkOf(shape, 128) };
+        if (!growsLinearly(@tagName(shape), works, 0)) linear = false;
+    }
+    try std.testing.expect(linear);
+}
+
+/// Whether each count of the work at 32, 64 and 128 matches, functions or calls
+/// grew in proportion, within `offset`.
+fn growsLinearly(name: []const u8, works: [3]Work, offset: usize) bool {
+    var linear = true;
+    inline for (@typeInfo(Work).@"struct".field_names) |pass| {
+        const counts = [_]usize{ @field(works[0], pass), @field(works[1], pass), @field(works[2], pass) };
+        // Each count can only grow with the program.
+        const grew = counts[2] - counts[1];
+        const expected = 2 * (counts[1] - counts[0]);
+        if (@max(grew, expected) - @min(grew, expected) > offset) {
+            linear = false;
+            std.debug.print("{s}, {s}: 32: {d}; 64: {d}; 128: {d}\n", .{ name, pass, counts[0], counts[1], counts[2] });
+        }
+    }
+    return linear;
 }

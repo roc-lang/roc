@@ -370,7 +370,7 @@ pub const Store = struct {
     format_context: ?FormatContext = null,
     /// Classes the capture in progress shows as undetermined variables
     /// instead of their solved content (`snapshotVarForErrorWithFlexViews`).
-    flex_views: ?*const FlexViews = null,
+    flex_views: ?*FlexViews = null,
     test_capture_steps: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
     test_format_work: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
 
@@ -382,8 +382,12 @@ pub const Store = struct {
         constraints: []const types.StaticDispatchConstraint,
     };
 
-    /// The classes a capture shows as undetermined variables, by root.
-    pub const FlexViews = std.AutoArrayHashMapUnmanaged(Var, FlexView);
+    /// Which classes a capture shows as undetermined variables. The capture
+    /// asks about each class it reaches, by root, and a view's constraints stay
+    /// valid until it ends.
+    pub const FlexViews = struct {
+        viewOf: *const fn (*FlexViews, Var) std.mem.Allocator.Error!?FlexView,
+    };
 
     pub fn initCapacity(gpa: Allocator, capacity: usize) std.mem.Allocator.Error!Self {
         return .{
@@ -620,7 +624,7 @@ pub const Store = struct {
         return self.pending_values.pop().?;
     }
 
-    /// `snapshotVarForError`, showing each class `views` names, by root, as
+    /// `snapshotVarForError`, showing each class `views` names as
     /// the undetermined variable its view describes rather than its solved
     /// content. The store is only read.
     pub fn snapshotVarForErrorWithFlexViews(
@@ -628,7 +632,7 @@ pub const Store = struct {
         store: *const TypesStore,
         type_writer: *TypeWriter,
         var_: types.Var,
-        views: *const FlexViews,
+        views: *FlexViews,
     ) std.mem.Allocator.Error!SnapshotContentIdx {
         std.debug.assert(self.flex_views == null);
         self.flex_views = views;
@@ -638,9 +642,9 @@ pub const Store = struct {
 
     /// The content a capture reads for a resolved class: its solved content,
     /// or the undetermined variable a flex view shows it as.
-    fn viewedContent(self: *const Self, resolved: types.ResolvedVarDesc) ViewedContent {
+    fn viewedContent(self: *const Self, resolved: types.ResolvedVarDesc) std.mem.Allocator.Error!ViewedContent {
         if (self.flex_views) |views| {
-            if (views.get(resolved.var_)) |view| return .{ .flex_view = view };
+            if (try views.viewOf(views, resolved.var_)) |view| return .{ .flex_view = view };
         }
         return .{ .solved = resolved.desc.content };
     }
@@ -666,7 +670,7 @@ pub const Store = struct {
         // If we've already reached this variable on the current path, then
         // return it as a recursive type. Try to extract the name from the
         // content for better error messages.
-        const viewed = self.viewedContent(resolved);
+        const viewed = try self.viewedContent(resolved);
         if (self.seen_vars.contains(resolved.var_)) {
             const recursive_name: ?Ident.Idx = if (viewed == .flex_view) viewed.flex_view.name else switch (resolved.desc.content) {
                 .flex => |flex| flex.name,

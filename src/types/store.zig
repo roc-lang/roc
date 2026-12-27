@@ -273,12 +273,19 @@ const ClassObservers = struct {
         }
     }
 
-    /// A variable of `class` is about to leave it.
-    fn noteLeft(self: *ClassObservers, gpa: Allocator, class: DescStore.Idx) Allocator.Error!void {
+    /// `occurrence`, or without one, any number of variables, are about to
+    /// leave `class`.
+    fn noteLeft(self: *ClassObservers, gpa: Allocator, class: DescStore.Idx, occurrence: ?Var) Allocator.Error!void {
         const observed = self.of(class);
         for (&self.events, 0..) |*events, reader| {
-            if (observed.isTrackedBy(reader)) try events.append(gpa, .{ .left = class });
+            if (observed.isTrackedBy(reader)) try events.append(gpa, .{ .left = .{ .class = class, .occurrence = occurrence } });
         }
+    }
+
+    /// The static dispatch of `class` is rejected and was not before.
+    fn noteRejected(self: *ClassObservers, gpa: Allocator, class: DescStore.Idx) Allocator.Error!void {
+        const reader = @backingInt(ClassReader.failures);
+        if (self.of(class).isTrackedBy(reader)) try self.events[reader].append(gpa, .{ .rejected = class });
     }
 
     /// Every variable of `from` joined `into`.
@@ -316,7 +323,7 @@ const ClassObservers = struct {
         const events = &self.events[reader];
         while (events.items.len > len) {
             switch (events.pop().?) {
-                .changed => {},
+                .changed, .rejected => {},
                 .merged => |merge| {
                     self.observed.items[@backingInt(merge.from)].setTrackedBy(reader, true);
                     self.observed.items[@backingInt(merge.into)].setTrackedBy(reader, merge.into_was_tracked);
@@ -365,14 +372,18 @@ pub const ClassEvent = union(enum) {
     changed: ClassIdx,
     /// Every variable of `from` joined `into`, which is tracked from here on.
     merged: struct { from: ClassIdx, into: ClassIdx, into_was_tracked: bool },
-    /// A variable of the class left it for a class of its own.
-    left: ClassIdx,
+    /// Variables of the class left it for a class of their own: `occurrence`
+    /// alone, or without one, any number of them.
+    left: struct { class: ClassIdx, occurrence: ?Var },
     /// No variable is left in the class.
     freed: ClassIdx,
+    /// The class's static dispatch was rejected (`varStaticDispatchRejected`).
+    /// Only `ClassReader.failures` gets these.
+    rejected: ClassIdx,
 };
 
 /// Who reads the changes of the classes it tracks (`Store.trackClass`).
-pub const ClassReader = enum { method_choices, waiting_work };
+pub const ClassReader = enum { method_choices, waiting_work, failures };
 
 const class_readers = std.enums.values(ClassReader);
 
@@ -705,11 +716,6 @@ pub const Store = struct {
     /// are recorded for a reader (`trackClass`). Runtime-only: never
     /// serialized, cloned, or relocated.
     class_observers: ClassObservers = .{},
-
-    /// Counts every write that may have rejected the dispatch of a variable
-    /// (`varStaticDispatchRejected`).
-    /// Runtime-only: never serialized, cloned, or relocated.
-    rejection_changes: u64 = 0,
 
     /// Descriptors a scan recorded as settled (see `SettledDescs`).
     /// Runtime-only: never serialized, cloned, or relocated.
@@ -2290,19 +2296,13 @@ pub const Store = struct {
             if (self.settled_descs.contains(idx)) self.settled_descs.clear();
             if (self.function_free_descs.contains(idx)) self.function_free_descs.clear();
         }
-        self.noteRejection(old_word, row.word);
+        try self.noteRejection(idx, old_word, row.word);
         self.descs.setRow(idx, row);
     }
 
-    /// Before a descriptor's word goes from `old` to `new`.
-    inline fn noteRejection(self: *Self, old: Desc.Word, new: Desc.Word) void {
-        if (new.bits.static_dispatch_rejected and !old.bits.static_dispatch_rejected) self.rejection_changes += 1;
-    }
-
-    /// Before a class is created with `row`: the variable a rejected one is
-    /// created for may have been in none.
-    inline fn noteRejectedClass(self: *Self, row: Desc.Row) void {
-        if (row.word.bits.static_dispatch_rejected) self.rejection_changes += 1;
+    /// Before the word of descriptor `idx` goes from `old` to `new`.
+    inline fn noteRejection(self: *Self, idx: DescStore.Idx, old: Desc.Word, new: Desc.Word) Allocator.Error!void {
+        if (new.bits.static_dispatch_rejected and !old.bits.static_dispatch_rejected) try self.class_observers.noteRejected(self.gpa, idx);
     }
 
     /// In-place write of a descriptor's word alone: its flags or rank, never
@@ -2318,7 +2318,7 @@ pub const Store = struct {
         std.debug.assert(word.kind == self.descs.getWord(idx).kind and word.literal() == self.descs.getWord(idx).literal());
         std.debug.assert(word.uncommittedTail() == self.descs.getWord(idx).uncommittedTail());
         try self.journalDescWrite(family, idx);
-        self.noteRejection(self.descs.getWord(idx), word);
+        try self.noteRejection(idx, self.descs.getWord(idx), word);
         self.descs.setWord(idx, word);
     }
 
@@ -2368,7 +2368,8 @@ pub const Store = struct {
 
     /// Record every change of `class` for `reader`: a change of its content, a
     /// variable that leaves it and, when it joins another class, the class it
-    /// joined. A rank or flag write is no change.
+    /// joined. A rank or flag write is no change, except that `.failures` learns
+    /// of a rejection.
     pub fn trackClass(self: *Self, reader: ClassReader, class: ClassIdx) Allocator.Error!void {
         std.debug.assert(!self.probe_open);
         (try self.class_observers.observe(self.gpa, class)).setTrackedBy(@backingInt(reader), true);
@@ -2454,7 +2455,6 @@ pub const Store = struct {
     /// `appendClass` for a descriptor already encoded.
     fn appendClassRow(self: *Self, row: Desc.Row, checked_var: Var) Allocator.Error!DescStore.Idx {
         self.debugAssertUnsealed();
-        self.noteRejectedClass(row);
         if (self.takeFreeDesc()) |desc_idx| {
             // An open probe sets the free list aside, so a reissued
             // descriptor is never one a probe may restore.
@@ -2471,7 +2471,6 @@ pub const Store = struct {
     /// `appendClassRow` into descriptor and root metadata room reserved
     /// earlier.
     inline fn appendClassRowAssumeCapacity(self: *Self, row: Desc.Row, checked_var: Var) Allocator.Error!DescStore.Idx {
-        self.noteRejectedClass(row);
         if (self.takeFreeDesc()) |desc_idx| {
             try self.setDescRowUnguarded(.plain, desc_idx, row);
             try self.setRootMeta(.plain, desc_idx, .{ .checked_var = checked_var });
@@ -3313,7 +3312,7 @@ pub const Store = struct {
             try self.setRootMeta(.plain, storage.desc_idx, .{
                 .checked_var = storage.storage_var,
             });
-            try self.class_observers.noteLeft(self.gpa, storage.desc_idx);
+            try self.class_observers.noteLeft(self.gpa, storage.desc_idx, null);
         }
         try self.setSlot(.plain, Self.varToSlotIdx(target_var), .{ .root = desc_idx });
         // A storage root takes its whole subtree to the fresh flex, so its
@@ -3487,12 +3486,6 @@ pub const Store = struct {
     pub fn varStaticDispatchRejected(self: *const Self, target_var: Var) bool {
         std.debug.assert(@backingInt(target_var) < self.len());
         return self.flagsOf(target_var).static_dispatch_rejected;
-    }
-
-    /// While this count stays the same, `varStaticDispatchRejected` holds for no
-    /// variable it did not hold for.
-    pub fn staticDispatchRejectionChanges(self: *const Self) u64 {
-        return self.rejection_changes;
     }
 
     /// Record that the vars in `[start, end)`, minted by opening a nominal
@@ -5095,8 +5088,6 @@ pub const Store = struct {
         try self.setSlot(family, Self.varToSlotIdx(child.storage_var), .{ .redirect = parent.storage_var });
         const orphaned = if (std.meta.eql(destination_desc_idx, a.desc_idx)) b.desc_idx else a.desc_idx;
         if (!std.meta.eql(orphaned, destination_desc_idx)) {
-            const merged_word = self.descs.getWord(destination_desc_idx);
-            if (merged_word.bits.static_dispatch_rejected) self.noteRejection(self.descs.getWord(orphaned), merged_word);
             if (self.class_observers.of(orphaned).tracked_by != 0) try self.class_observers.noteMerged(self.gpa, orphaned, destination_desc_idx);
         }
     }
@@ -5888,7 +5879,7 @@ pub const Store = struct {
         std.debug.assert(!self.probe_open);
         const checked_var = class.meta.checked_var;
         std.debug.assert(occurrence != checked_var);
-        try self.class_observers.noteLeft(self.gpa, class.desc_idx);
+        try self.class_observers.noteLeft(self.gpa, class.desc_idx, occurrence);
 
         if (self.getUnionRank(occurrence) == 0) {
             // The class has at least two members, so its storage root has a

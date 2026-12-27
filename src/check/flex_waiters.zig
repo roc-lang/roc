@@ -124,13 +124,15 @@ fn takeEvents(self: *FlexWaiters, gpa: Allocator, store: *Store) Allocator.Error
                 try self.release(gpa, chain);
             },
             .changed, .left => {},
+            .rejected => unreachable, // only the reader of failures gets rejections
         }
     }
     for (events) |event| {
         const class = switch (event) {
-            .changed, .left => |class| class,
+            .changed => |class| class,
+            .left => |left| left.class,
             .merged => |merge| merge.into,
-            .freed => continue,
+            .freed, .rejected => continue,
         };
         const chain = self.waiting.get(class) orelse continue;
         if (event != .left and store.resolveVar(store.classVar(class)).desc.content == .flex) continue;

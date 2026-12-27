@@ -5433,23 +5433,6 @@ pub fn exactNumeral(self: *const Self, literal: NumeralLiteral) types_mod.numera
     };
 }
 
-/// Record the checked `from_numeral` function for a numeric expression.
-pub fn recordNumeralDispatchPlan(
-    self: *Self,
-    node_idx: Node.Idx,
-    target_var: TypeVar,
-    fn_var: TypeVar,
-    pattern_failure_owner: ?CIR.Node.Idx,
-) std.mem.Allocator.Error!void {
-    try self.store.recordLiteralDispatchPlan(
-        node_idx,
-        .numeral,
-        target_var,
-        fn_var,
-        if (pattern_failure_owner) |expr_idx| @backingInt(expr_idx) else null,
-    );
-}
-
 /// Return the checked `from_numeral` function for a numeric expression.
 pub fn numeralDispatchPlanForNode(self: *const Self, node_idx: Node.Idx) ?NodeStore.LiteralDispatchPlan {
     const plan = self.store.literalDispatchPlanForNode(node_idx) orelse return null;
@@ -5463,23 +5446,6 @@ pub fn finalizeLiteralDispatchResolution(
     resolution: NodeStore.LiteralDispatchPlan.Resolution,
 ) void {
     self.store.finalizeLiteralDispatchResolution(node_idx, resolution);
-}
-
-/// Record the checked `from_quote` function for a string literal node.
-pub fn recordQuoteDispatchPlan(
-    self: *Self,
-    node_idx: Node.Idx,
-    target_var: TypeVar,
-    fn_var: TypeVar,
-    pattern_failure_owner: ?CIR.Node.Idx,
-) std.mem.Allocator.Error!void {
-    try self.store.recordLiteralDispatchPlan(
-        node_idx,
-        .quote,
-        target_var,
-        fn_var,
-        if (pattern_failure_owner) |expr_idx| @backingInt(expr_idx) else null,
-    );
 }
 
 /// Record a constrained-scheme use for static-dispatch evidence.

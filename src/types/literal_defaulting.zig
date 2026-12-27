@@ -90,6 +90,13 @@ pub fn dominantKind(
     return if (has_quote) .quote else if (has_interpolation) .interpolation else null;
 }
 
+/// The dominant kind of two constraint lists together, from that of each.
+pub fn dominantOf(a: ?LiteralKind, b: ?LiteralKind) ?LiteralKind {
+    if (a == .numeral or b == .numeral) return .numeral;
+    if (a == .quote or b == .quote) return .quote;
+    return a orelse b;
+}
+
 /// The default target type for a literal kind. Exhaustive over `LiteralKind`:
 /// adding a kind fails to compile until its default is chosen here.
 pub fn defaultTargetForKind(kind: LiteralKind) DefaultTarget {

@@ -18739,9 +18739,10 @@ A boundary finds the entries it can retire without reading every scheme the
 module recorded: each requirement names the schemes that hold it, so consuming
 or rejecting a relation leads to its entries; a scheme is judged against its
 binding's structure by the boundary that records it; and nested schemes are
-kept by capture rank. A rejection can also reach a relation through the
-derivation of another dispatch, so each new rejection in a module that has one
-judges every scheme again.
+kept by capture rank. A rejection can also reach a relation through the class
+its callable joined or the derivation of another dispatch, so the type store
+says which classes were rejected, and each derivation is found from its parent
+(Failures Are Looked Up, Not Searched For).
 The checked-module boundary rejects any remaining ordinary checker-local
 requirement and empties the checker-local scheme index, so no import can observe
 a root type after such a requirement was silently discarded. A successfully
@@ -27724,6 +27725,38 @@ instantiated at a decided type is a literal argument root checking
 evaluates", with their rejected counterparts; and by the CLI tests named
 "issue 11726".
 
+#### Failures Are Looked Up, Not Searched For
+
+Reporting a failure takes facts the checker recorded about the variables the
+failure names: which use copied a requirement, which literal a conversion is
+of, what a class was before its default, which queued entries hold a relation.
+Each fact is in a list of the module's, and reading the list for each failure
+would make a module with many failures cost the square of their number. So a
+failure asks an index instead (`Check.FailureIndex`), and finding what concerns
+it costs what its own class holds.
+
+`ClassEntries` maps a variable to the list items that name it, and a type class
+to the items that name any of its variables. The checker does not fill it while
+it records those lists. The first question about a list adds what the list has,
+and each later one adds what the list gained. Almost every question is a
+failure's, so a module without one adds nothing, except where an interpolation
+copied from an import, or one with a number literal among its parts, asks about
+its own list while it is checked. From then on the type store reports what happens to the
+classes that have items (`Store.trackClass`, for `ClassReader.failures`): two
+classes that joined join their items, and a variable that left its class takes
+its items along. An item that is withdrawn (a record whose class stayed
+undetermined, a literal whose plan was retired) is removed.
+
+The same events say when a class's dispatch is rejected, which is what leads
+from a rejection to the scheme requirements it retires. The callables of the
+schemes' requirements and the parents of derived dispatches are the items there,
+and a rejected parent leads on to every dispatch derived from it.
+
+No question is asked while a probe is open, because the index holds only what
+the checker keeps. Where several items could answer, the one recorded first, or
+the literal that comes first in the source, does, so the answer does not depend
+on the order classes joined in.
+
 #### Diagnostics About Defaulted Types
 
 A default is a type the checker chose, not one the program wrote, so no
@@ -27761,8 +27794,8 @@ mismatch. Such a variable is recorded only so a report about a chosen class can
 show it as the program wrote it. Unification and mismatch poisoning preserve the flag, as they preserve
 `static_dispatch_rejected`. A record whose class the decision left flex is
 withdrawn along with its flag, since a later relation can still determine it.
-The dispatch failure paths consult only the flag; the record list is read on
-the diagnostic path alone. The dispatch pass reads a receiver's flag once
+The dispatch failure paths consult only the flag; the records are looked up on
+the diagnostic path alone (Failures Are Looked Up, Not Searched For). The dispatch pass reads a receiver's flag once
 for each queued entry, before checking the entry's requirements: a
 requirement the default satisfies can merge the receiver's class into a
 frozen class shared with other uses of the same type (see "Shared Ground

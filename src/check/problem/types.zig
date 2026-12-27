@@ -1343,6 +1343,9 @@ pub const DispatcherDoesNotImplMethod = struct {
     /// violation is reported there. Null for an ownerless definition-site
     /// constraint, which is reported at its own provenance.
     owner_region: ?base.Region = null,
+    /// Whether this is the `iter` call of a plain `for` loop whose operand is a
+    /// `Stream`, which only `for!` can consume.
+    plain_for_over_stream: bool = false,
     /// Optional numeric literal info for `from_literal` constraints of kind `numeral`
     num_literal: ?types_mod.NumeralInfo = null,
     /// Source region of the string literal for `from_literal` constraints of
