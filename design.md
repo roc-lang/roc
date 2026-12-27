@@ -8287,6 +8287,25 @@ the definition around it, as one that names an enclosing type variable does, so
 it is never a promoted local procedure (`Check.LocalProcedureCandidate`), and
 its evidence comes from the enclosing scheme.
 
+The same is true inside a recursive local function, which is a binding group of
+one. In
+
+```roc
+label = |n| {
+	is_big = |m| m > 1.U64 and label(m - 1) == "small"
+	if is_big(n) "big" else "small"
+}
+```
+
+declared in a function body, `is_big : U64 -> Bool` compares texts of the type
+each use of `label` chooses, and only `label`'s scheme states what that type
+must have. So a local function that refers to a function around it whose type
+was still being inferred is never promoted when that function's scheme has a
+requirement its own type does not carry
+(`Check.markCandidatesNeedingEnclosingRequirements`). This is decided once
+every type is settled, for a reference written as a name and for one a dispatch
+selects.
+
 A method of a type declared in a function body is the exception, because a
 dispatch outside the function can select it, where there is no enclosing scheme
 to ask. In
@@ -8370,6 +8389,20 @@ is that of `show`'s own `{ v : a }`. The boundary records such references
 (`Check.scheme_supplied_references`), and an expression that evaluates one is
 never a compile-time root or a condition known at compile time
 (`finalizeContextualDispatches`).
+
+A function that refers only to itself needs no propagation, but its references
+take its own requirements the same way. In
+
+```roc
+show = |n| if n == 0.U64 7 else if Str.inspect(show(0)) == "7.0" 1 else 2
+```
+
+`show(0)` has the type each use of `show` chooses, so whether the condition
+holds is decided at each use. Every reference that shares the type of a
+function whose scheme has a requirement is therefore one that takes a
+requirement from the scheme around it, in a top-level function
+(`shareInFlightRequirements`) and in a local one
+(`Check.recursive_local_lookups`).
 
 Every definition of the group takes the requirements in the order the boundary
 collected them, so evidence parameters do not depend on which reference was
