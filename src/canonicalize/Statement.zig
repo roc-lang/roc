@@ -101,8 +101,9 @@ pub const Statement = union(enum) {
     /// expect [1,2,3].len() == 3
     /// ```
     ///
-    /// `expect!` is the effectful kind: written only at the top level, and
+    /// `expect!` is the effectful kind: valid only at the top level, and
     /// run only by `roc test` through the platform's isolated-effects host.
+    /// One inside a body keeps this kind and is a reported error.
     s_expect: struct {
         body: Expr.Idx,
         kind: CIR.ExpectKind,

@@ -85,6 +85,9 @@ const ExpectEffectSlotId = enum(u32) { _ };
 
 const ExpectEffectSlot = struct {
     region: Region,
+    /// The kind the expect was written with. An `expect!` has a slot only
+    /// inside a body, where canonicalization reported it.
+    kind: CIR.ExpectKind,
     /// The condition the effect makes erroneous.
     body: CIR.Expr.Idx,
     /// What makes the condition effectful, if anything does.
@@ -1234,6 +1237,9 @@ hoist_nested_validations: std.AutoHashMapUnmanaged(CIR.Expr.Idx, hoist_roots.Val
 /// Sparse roots selected during checking. Publication consumes this slice and
 /// turns the entries into checked compile-time roots.
 selected_hoisted_roots: std.ArrayListUnmanaged(hoist_roots.SelectedHoistedRoot) = .empty,
+/// Whether `pruneSelectedHoistedRootsAfterSolving` has decided the selected
+/// roots. No code is replaced from then on.
+hoisted_roots_final: bool = false,
 /// Local function bindings whose right-hand side is a lambda or closure,
 /// keyed by binding pattern: the candidates for promotion to procedures of
 /// their own (`hoist_roots.PromotedLocalProcedure`). Checking marks a
@@ -2350,6 +2356,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .hoist_validation_count = .keyed,
     .hoist_nested_validations = .keyed,
     .selected_hoisted_roots = .keyed,
+    .hoisted_roots_final = .keyed,
     .local_procedure_candidates = .settled,
     .local_procedure_candidate_stack = .frame_stack,
     .rigid_var_intros = .keyed,
@@ -8968,6 +8975,7 @@ fn invalidateExprSubtreeMetadataWithScratch(
     root: CIR.Expr.Idx,
     work: *std.ArrayListUnmanaged(CIR.Expr.Idx),
 ) Allocator.Error!void {
+    std.debug.assert(!self.hoisted_roots_final);
     work.clearRetainingCapacity();
     try self.markHoistInvalidatedExprChildren(root, work);
     var next: usize = 0;
@@ -18908,25 +18916,21 @@ pub fn finishChecking(self: *Self) std.mem.Allocator.Error!void {
     try self.reportNonExhaustiveForPatterns(env);
 
     try self.publishStructuralComponents();
-    try self.pruneSelectedHoistedRootsAfterSolving();
+    try self.rejectCapturingMethods();
+    try self.markErroneousTopLevelExtractions();
     try self.withdrawProblemsOfVoidRelations();
-    // Pruning can mark a destructured name erroneous; its uses are poisoned
-    // like those of any other erroneous binding.
     try self.poisonErroneousValueUses();
     try self.publishDispatchRelationMerges();
     try self.finalizeLiteralDispatchResolutions();
-    // Rejecting a strict value cycle or an effectful expect replaces a whole
-    // body with a runtime error, which can discard a promoted local procedure
-    // or a selected root. Those sets are decided again from the surviving
-    // tree whenever either step discarded any expression.
-    const invalidated_before_late_rejections = self.hoist_invalidated_exprs.count();
     try self.finalizeTopLevelDemandDependencies();
     try self.finalizeExpectEffectSlots();
-    if (self.hoist_invalidated_exprs.count() != invalidated_before_late_rejections) {
-        try self.pruneSelectedHoistedRootsAfterSolving();
-        try self.poisonErroneousValueUses();
-    }
     try self.removeRetiredClosureCaptures();
+
+    // Every step that can replace rejected code has run, so the promoted
+    // procedures and selected roots are decided from the bodies publication
+    // sees (design.md "Compile-Time Constants and Hoisted Roots").
+    try self.finalizePromotedLocalProcedures();
+    try self.pruneSelectedHoistedRootsAfterSolving();
     try self.finalizeComptimeConditions();
 
     try self.verifyPredeclaredSchemeUsesRecorded();
@@ -19712,9 +19716,30 @@ fn debugAssertNominalDeclTableComplete(self: *const Self) void {
     }
 }
 
+/// Mark each name a top-level destructure extracts erroneous when its type, or
+/// the destructured value's type, failed checking: the name has no value to
+/// evaluate, so every use of it is poisoned like a use of an erroneous plain
+/// def.
+fn markErroneousTopLevelExtractions(self: *Self) Allocator.Error!void {
+    // A store that has never held error content has no erroneous type.
+    if (!self.types.mayContainErrorState()) return;
+    for (self.selected_hoisted_roots.items) |root| {
+        if (root.body != .pattern_extraction or !self.selectedHoistedRootIsTopLevel(root)) continue;
+        const pattern = root.pattern.get() orelse
+            base.invariant("check invariant violated: pattern extraction hoisted root had no binding pattern", .{});
+        if (try self.canonical_key_writer.containsError(ModuleEnv.varFrom(pattern)) or
+            try self.canonical_key_writer.containsError(ModuleEnv.varFrom(root.expr)))
+        {
+            try self.markErroneousValuePattern(pattern);
+        }
+    }
+}
+
+/// Decide which selected roots are kept. Runs once, after the last step that
+/// can replace code: a root inside replaced code has no body to evaluate.
 fn pruneSelectedHoistedRootsAfterSolving(self: *Self) Allocator.Error!void {
-    try self.rejectCapturingMethods();
-    try self.finalizePromotedLocalProcedures();
+    std.debug.assert(!self.hoisted_roots_final);
+    self.hoisted_roots_final = true;
 
     const root_count = self.selected_hoisted_roots.items.len;
     const keep_roots = try self.gpa.alloc(bool, root_count);
@@ -19992,15 +20017,15 @@ fn hoistedRootIsIntrinsicallyKept(
             root.value_kind = if (is_function) .callable_binding else .data_constant;
             if (self.selectedHoistedRootIsTopLevel(root.*)) {
                 // A top-level name whose type, or whose destructured value's
-                // type, failed checking has no value to evaluate. The binder
-                // is erroneous from here on so that every use of the name is
-                // poisoned like a use of an erroneous plain def.
-                const has_error = try self.canonical_key_writer.containsError(type_var) or
-                    try self.canonical_key_writer.containsError(ModuleEnv.varFrom(root.expr));
-                if (has_error) {
-                    if (root.pattern.get()) |pattern| try self.markErroneousValuePattern(pattern);
-                }
-                return !has_error;
+                // type, failed checking has no value to evaluate
+                // (`markErroneousTopLevelExtractions`). A name that is
+                // erroneous for another reason keeps its root, whose
+                // evaluation reaches the error.
+                const pattern = root.pattern.get() orelse
+                    base.invariant("check invariant violated: pattern extraction hoisted root had no binding pattern", .{});
+                if (!self.erroneous_value_patterns.contains(pattern)) return true;
+                return !(try self.canonical_key_writer.containsError(type_var) or
+                    try self.canonical_key_writer.containsError(ModuleEnv.varFrom(root.expr)));
             }
             return try self.hoistedRootTypeIsConcrete(concreteness, .callable_binding, type_var);
         }
@@ -22405,6 +22430,7 @@ fn replaceExprWithRuntimeErrorAfterOperands(
     diagnostic_idx: CIR.Diagnostic.Idx,
     sequence: RetiredOperandSequence,
 ) Allocator.Error!void {
+    std.debug.assert(!self.hoisted_roots_final);
     const recorded = self.retired_operand_pool.items[sequence.start..][0..sequence.len];
     var kept_len: usize = 0;
     for (recorded) |operand| {
@@ -24457,10 +24483,15 @@ fn finalizeExpectEffectSlots(self: *Self) Allocator.Error!void {
 
     for (self.expect_effect_slots.items) |slot| {
         const cause = slot.cause orelse continue;
-        _ = try self.problems.appendProblem(.{ .effectful_expect = .{
-            .region = slot.region,
-            .cause = cause,
-        } });
+        switch (slot.kind) {
+            .pure => _ = try self.problems.appendProblem(.{ .effectful_expect = .{
+                .region = slot.region,
+                .cause = cause,
+            } }),
+            // Running effects is what an `expect!` is for. Its place is the
+            // mistake, and canonicalization reported that.
+            .effectful => {},
+        }
         // The diagnostic owns the failure, so the condition becomes the
         // checked runtime error every checker-owned problem leaves behind.
         // Effects are known only now, after the general erroneous-expression
@@ -40135,7 +40166,7 @@ fn startStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *S
         },
         .s_expect => |expr_stmt| {
             self.markCurrentHoistObservableEffect();
-            statement.kind = .{ .expect = try self.beginExpectBody(stmt_region, expr_stmt.body) };
+            statement.kind = .{ .expect = try self.beginExpectBody(stmt_region, expr_stmt.kind, expr_stmt.body) };
             child_request.* = .{ .expr = expr_stmt.body, .expected = expectBodyExpected(statement_expected) };
             return .child;
         },
@@ -40789,9 +40820,9 @@ fn expectBodyExpected(expected: *const Expected) Expected {
     return expected.suppressComptimeConditionWarnings().guardHoistSelection();
 }
 
-fn beginExpectBody(self: *Self, expect_region: Region, body: CIR.Expr.Idx) std.mem.Allocator.Error!ExpectBodyScope {
+fn beginExpectBody(self: *Self, expect_region: Region, kind: CIR.ExpectKind, body: CIR.Expr.Idx) std.mem.Allocator.Error!ExpectBodyScope {
     const slot: ExpectEffectSlotId = @fromBackingInt(@intCast(self.expect_effect_slots.items.len));
-    try self.expect_effect_slots.append(self.gpa, .{ .region = expect_region, .body = body });
+    try self.expect_effect_slots.append(self.gpa, .{ .region = expect_region, .kind = kind, .body = body });
 
     const saved_slot = self.current_expect_effect_slot;
     self.current_expect_effect_slot = slot;
@@ -40814,7 +40845,7 @@ fn checkExpectBody(
     expected: *const Expected,
     expect_region: Region,
 ) std.mem.Allocator.Error!Fx {
-    const scope = try self.beginExpectBody(expect_region, body);
+    const scope = try self.beginExpectBody(expect_region, .pure, body);
     errdefer self.abortExpectBody(scope);
     const does_fx = try self.checkExpr(body, env, &expectBodyExpected(expected));
     self.finishExpectBody(scope, does_fx);
@@ -40844,7 +40875,7 @@ fn resumeExpectCheck(self: *Self, task: *ExprTask, state: *ExpectCheck, env: *En
     }
 
     self.markCurrentHoistObservableEffect();
-    state.scope = try self.beginExpectBody(frame.expr_region, expect.body);
+    state.scope = try self.beginExpectBody(frame.expr_region, .pure, expect.body);
     child_request.* = .{ .expr = expect.body, .expected = expectBodyExpected(&frame.nested_expected.forStatement()) };
     return .child;
 }
@@ -69156,7 +69187,6 @@ fn finalizeLiteralDispatchResolutions(self: *Self) Allocator.Error!void {
     }
     if (failed_pattern_owners.items.len != 0 or failed_exprs.items.len != 0) {
         try self.poisonErroneousValueExprs();
-        try self.pruneSelectedHoistedRootsAfterSolving();
         try self.poisonErroneousValueUses();
     }
 }

@@ -4490,8 +4490,8 @@ fn varReassignedInExpectDiagnostic(self: *Self, ident: Ident.Idx, pattern_idx: P
     } };
 }
 
-/// The kind of a top-level `expect`, which is the kind it was written with.
-fn topLevelExpectKind(kind: AST.ExpectKind) CIR.ExpectKind {
+/// The kind an `expect` was written with.
+fn writtenExpectKind(kind: AST.ExpectKind) CIR.ExpectKind {
     return switch (kind) {
         .pure => .pure,
         .effectful => .effectful,
@@ -4499,14 +4499,14 @@ fn topLevelExpectKind(kind: AST.ExpectKind) CIR.ExpectKind {
 }
 
 /// The kind of an `expect` inside a body. Only `roc test` runs an `expect!`,
-/// so one written inside a body is reported and canonicalized as the pure
-/// `expect` an inline statement can be.
+/// so one written inside a body is reported here. It keeps its kind, which
+/// tells checking that the mistake in it is already reported.
 fn inlineExpectKind(self: *Self, kind: AST.ExpectKind, region: Region) std.mem.Allocator.Error!CIR.ExpectKind {
     switch (kind) {
         .pure => {},
         .effectful => try self.env.pushDiagnostic(Diagnostic{ .effectful_expect_not_top_level = .{ .region = region } }),
     }
-    return .pure;
+    return writtenExpectKind(kind);
 }
 
 /// The diagnostic for a `break` with no loop to exit. Directly inside an
@@ -5157,7 +5157,7 @@ fn finishAssociatedExpect(
     if (capture) |active| body.idx = try self.finishExpectCaptureRoot(active, body.idx, region);
     const stmt_idx = try self.env.addStatement(Statement{ .s_expect = .{
         .body = body.idx,
-        .kind = if (work.owner_is_module_visible) topLevelExpectKind(work.expect.kind) else try self.inlineExpectKind(work.expect.kind, region),
+        .kind = if (work.owner_is_module_visible) writtenExpectKind(work.expect.kind) else try self.inlineExpectKind(work.expect.kind, region),
     } }, region);
     if (capture) |active| try self.recordExpectCaptures(active, stmt_idx);
 
@@ -5826,7 +5826,7 @@ pub fn canonicalizeFile(
                 // Create expect statement
                 const expect_stmt = Statement{ .s_expect = .{
                     .body = expect_body,
-                    .kind = topLevelExpectKind(e.kind),
+                    .kind = writtenExpectKind(e.kind),
                 } };
                 const expect_stmt_idx = try self.env.addStatement(expect_stmt, region);
                 if (capture) |active| try self.recordExpectCaptures(active, expect_stmt_idx);
