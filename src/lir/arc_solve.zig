@@ -1237,7 +1237,8 @@ const LendableCallables = struct {
     holders: collections.DenseMapUnmanaged(u32, u32) = .empty,
     /// The packing statements that build one.
     packs: collections.DenseMapUnmanaged(LIR.CFStmtId, void) = .empty,
-    /// The capture records whose binding an `aggregate` fact decides.
+    /// The capture records built for one of them alone. Each borrows exactly
+    /// when its callable does.
     records: collections.DenseMapUnmanaged(u32, void) = .empty,
     /// The uses that take a unit of a callable that has one, by callable:
     /// demanding the callable demands each of these locals.
@@ -4304,8 +4305,7 @@ fn noteAggregate(solver: *Solver, stmt_id: LIR.CFStmtId) SolveError!void {
 /// takes a callable's unit takes this one's (`LendableCallables.wants`).
 fn collectLendableCallables(solver: *Solver, sites: []const FrameCallables.Site) SolveError!void {
     const allocator = solver.allocator;
-    var records: collections.DenseMapUnmanaged(LIR.LocalId, void) = .empty;
-    defer records.deinit(allocator);
+    const records = &solver.lendable.records;
     for (sites) |site| {
         if (site.callables.len == 0) continue;
         const callable = solver.domain.indexOf(site.target) orelse solveInvariant("ARC frame callable was outside the ARC-local domain");
@@ -4315,13 +4315,13 @@ fn collectLendableCallables(solver: *Solver, sites: []const FrameCallables.Site)
             try solver.lendable.holders.put(allocator, index, callable);
         }
         const record = site.capture orelse continue;
-        if (solver.domain.indexOf(record) == null) continue;
+        const record_index = solver.domain.indexOf(record) orelse continue;
         try solver.binding_facts.append(allocator, .{ .aggregate_unit = .{ .target = site.target, .source = record } });
         for (captureRecordsOf(solver.capture_records.items, site.lambda)) |loaded| {
             if (solver.domain.indexOf(loaded.record) == null) continue;
             try solver.binding_facts.append(allocator, .{ .capture_take = .{ .target = loaded.record, .source = site.target } });
         }
-        if (site.sole_capture) try records.put(allocator, record, {});
+        if (site.sole_capture) try records.put(allocator, record_index, {});
     }
     if (records.count() == 0) return;
 
@@ -4331,7 +4331,7 @@ fn collectLendableCallables(solver: *Solver, sites: []const FrameCallables.Site)
     // belongs to its owner, which releases it after the callable's last use.
     var kept: usize = 0;
     for (solver.lender_borrows.items) |borrow| {
-        if (records.contains(borrow.flow.target)) continue;
+        if (solver.domain.indexOf(borrow.flow.target)) |target| if (records.contains(target)) continue;
         solver.lender_borrows.items[kept] = borrow;
         kept += 1;
     }
@@ -4342,8 +4342,7 @@ fn collectLendableCallables(solver: *Solver, sites: []const FrameCallables.Site)
         if (fact != .aggregate) continue;
         const build = builtRecord(solver, fact.aggregate);
         const record = build.target;
-        if (!records.contains(record)) continue;
-        try solver.lendable.records.put(allocator, solver.domain.indexOf(record).?, {});
+        if (!records.contains(solver.domain.indexOf(record) orelse continue)) continue;
         const fields = solver.store.getLocalSpan(build.fields);
         for (0..GuardedList.borrowLen(fields)) |position| {
             const field = GuardedList.at(fields, position);
@@ -4599,6 +4598,12 @@ fn isLentCallable(solver: *const Solver, index: u32) bool {
     return !solver.demand[callable];
 }
 
+/// Whether the ARC local `index` is the record built for a frame callable that
+/// borrows its captures under the demands made so far.
+fn isLentRecord(solver: *const Solver, index: u32) bool {
+    return solver.lendable.records.count() != 0 and solver.lendable.records.contains(index) and !solver.demand[index];
+}
+
 /// The single-unit aggregates, capture records, immortal values and join
 /// parameters: the bindings that borrow only because borrowing is optional
 /// for them, and that own their value when it is consumed. An immortal
@@ -4745,6 +4750,8 @@ fn demandConsumedMergedBorrows(
             if (visited.isSet(source)) continue;
             visited.set(source);
             if (solver.demand[source] or !binding.borrowed.isSet(source)) continue;
+            // Nothing takes a unit from a callable that borrows its captures.
+            if (isLentCallable(solver, source)) continue;
             try appendDefSources(solver, source, &work);
             if (merged_borrows.isSet(source)) {
                 solver.demand[source] = true;
@@ -4769,6 +4776,7 @@ fn demandConsumedMergedBorrows(
                 continue;
             }
             if (solver.demand[source] or !binding.borrowed.isSet(source)) continue;
+            if (isLentCallable(solver, source)) continue;
             if (merged_borrows.isSet(source)) {
                 try asked.append(allocator, places.ask(source));
                 continue;
@@ -4809,7 +4817,6 @@ fn demandConsumedMergedBorrows(
         if (visited.isSet(source)) continue;
         visited.set(source);
         if (solver.demand[source] or !binding.borrowed.isSet(source)) continue;
-        // Nothing takes a unit from a callable that borrows its captures.
         if (isLentCallable(solver, source)) continue;
         if (merged_borrows.isSet(source)) {
             solver.demand[source] = true;
@@ -5053,8 +5060,9 @@ const OperandPlaces = struct {
 
     /// Collects the statements that need the unit of the place at `path` of
     /// `root`. Reading a part out of a value into a borrow needs nothing;
-    /// the reads of that borrow do. The reads of another merged borrow of
-    /// the place are not counted: only building it is.
+    /// the reads of that borrow do, and so do the reads of a callable that
+    /// borrows it as a capture. The reads of another merged borrow of the
+    /// place are not counted: only building it is.
     fn collectReads(self: *OperandPlaces, root: u32) SolveError!void {
         const solver = self.solver;
         const allocator = solver.allocator;
@@ -5102,6 +5110,12 @@ const OperandPlaces = struct {
             stmt.assign_call.target
         else if (stmt == .assign_low_level)
             stmt.assign_low_level.target
+        else if (stmt == .assign_struct)
+            stmt.assign_struct.target
+        else if (stmt == .assign_packed_erased_fn)
+            stmt.assign_packed_erased_fn.target
+        else if (stmt == .dyn)
+            stmt.dyn.target orelse return null
         else
             return null;
         const local = self.solver.domain.indexOf(target) orelse return null;
@@ -5109,12 +5123,17 @@ const OperandPlaces = struct {
     }
 
     /// Whether `local` is an undemanded borrow of `lender` other than a
-    /// merged one.
+    /// merged one. A callable that borrows its captures, and the record built
+    /// for it, always count: nothing takes a unit from either, so the captures
+    /// stay needed until the callable's last read.
     fn borrowsFrom(self: *const OperandPlaces, local: u32, lender: u32) bool {
-        if (self.merged_borrows.isSet(local) or self.solver.demand[local]) return false;
-        return switch (self.solver.defs[local]) {
+        const solver = self.solver;
+        if (solver.demand[local]) return false;
+        if (self.merged_borrows.isSet(local) and !isLentCallable(solver, local) and !isLentRecord(solver, local)) return false;
+        return switch (solver.defs[local]) {
             .borrow_capable => |source| source == lender,
-            .borrow_many, .immortal, .none, .multi, .fresh => false,
+            .borrow_many => |range| std.mem.findScalar(u32, solver.many_sources.items[range.start..][0..range.len], lender) != null,
+            .immortal, .none, .multi, .fresh => false,
         };
     }
 };

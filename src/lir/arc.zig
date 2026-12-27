@@ -29205,6 +29205,71 @@ test "ARC frame callables: a value passed beside a callable that borrows it keep
     try t.f.expectRc(s, 1, 1, 0);
 }
 
+test "ARC frame callables: a callable passed to a worker that may own its parameters still borrows its captures" {
+    // f(s) = { g = || bytes(s); ignore(g); 0 }, where another module may call `ignore`.
+    var t = try FrameCallableTest.init();
+    defer t.deinit();
+    const reads = try t.lambda(t.capture, .reads);
+    const zero = try t.f.local(.i64);
+    const ignore = try t.f.addProc(&.{try t.f.local(t.erased)}, try t.f.assignI64(zero, 0, try t.f.ret(zero)), .i64);
+    t.f.store.getProcSpecPtr(ignore).exported = true;
+    const s = try t.f.local(.str);
+    const record = try t.f.local(t.capture);
+    const g = try t.f.local(t.erased);
+    const result = try t.f.local(.i64);
+    const use = try t.call(result, ignore, &.{g}, try t.f.ret(result));
+    const build = try t.f.assignStruct(record, &.{s}, try t.pack(g, reads, record, null, use));
+    const proc = try t.f.addProc(&.{s}, build, .i64);
+    try t.run(&.{proc});
+    try t.expectPlacement(proc, g, .frame);
+    try t.f.expectRc(g, 0, 0, 0);
+    try t.f.expectRc(record, 0, 0, 0);
+    try testing.expectEqual(@as(usize, 0), t.f.countRc(s, .incref));
+}
+
+test "ARC frame callables: a wrapper passed to a consumer leaves its operand's unit to a callable read later" {
+    // take(w) = w.0; forward(w) = take(w)
+    // f() = { s = fresh; g = || bytes(s); g() before or after { r = forward({ s }) }; r }
+    for ([_]bool{ false, true }) |several_captures| {
+        for ([_]bool{ false, true }) |read_after| {
+            var t = try FrameCallableTest.init();
+            defer t.deinit();
+            const f = &t.f;
+            const taken = try f.local(t.capture);
+            const field = try f.local(.str);
+            const take = try f.addProc(&.{taken}, try f.assignRefField(field, taken, 0, try f.ret(field)), .str);
+            const param = try f.local(t.capture);
+            const forwarded = try f.local(.str);
+            const forward = try f.addProc(&.{param}, try t.call(forwarded, take, &.{param}, try f.ret(forwarded)), .str);
+
+            const record_layout = if (several_captures) f.pair_str else t.capture;
+            const reads = try t.lambda(record_layout, .reads);
+            const s = try f.local(.str);
+            const other = try f.local(.str);
+            const record = try f.local(record_layout);
+            const g = try f.local(t.erased);
+            const count = try f.local(.u64);
+            const wrapped = try f.local(t.capture);
+            const result = try f.local(.str);
+            var body = try f.ret(result);
+            if (read_after) body = try t.callErased(count, g, &.{}, body);
+            body = try f.assignStruct(wrapped, &.{s}, try t.call(result, forward, &.{wrapped}, body));
+            if (!read_after) body = try t.callErased(count, g, &.{}, body);
+            body = try f.assignStruct(record, if (several_captures) &.{ s, other } else &.{s}, try t.pack(g, reads, record, null, body));
+            const proc = try f.addProc(&.{}, try f.assignFreshStr(s, try f.assignFreshStr(other, body)), .str);
+            try t.run(&.{proc});
+            try t.expectPlacement(proc, g, .frame);
+            // The wrapper takes the string where nothing needs it afterwards.
+            // Where the callable still reads it, the string keeps its unit and
+            // the wrapper borrows.
+            try f.expectRc(g, 0, 0, 0);
+            try f.expectRc(record, 0, 0, 0);
+            try f.expectRc(wrapped, 0, 0, 0);
+            try f.expectRc(s, 0, if (read_after) 1 else 0, 0);
+        }
+    }
+}
+
 test "ARC frame callables: a value passed to the callable that borrows it keeps the callable's unit" {
     // f() = { s = fresh; g = |x| ...; g(s); 0 }, where g captures s.
     var t = try FrameCallableTest.init();
