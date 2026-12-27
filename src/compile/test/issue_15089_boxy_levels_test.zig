@@ -1,11 +1,11 @@
 //! Tests that `.boxy` compile-time evaluation of a chain of constants holding
 //! functions costs each link work in proportion to what that link lowers.
 //!
-//! A function value can be read only once it is stored, so each link of the
-//! chain is a program of its own. Constants the chain never reads, modules it
-//! never uses, and other functions of the module its functions come from must
-//! cost the same beside a long chain as beside a short one. The cost is
-//! counted as the bytes the build requests.
+//! Constants the chain never reads, modules it never uses, other functions of
+//! the module its functions come from, and code the functions it holds call
+//! must cost the same beside a long chain as beside a short one, and a link
+//! must cost the same however many links come before it. The cost is counted as
+//! the bytes the build requests.
 
 const std = @import("std");
 const roc_target = @import("roc_target");
@@ -45,12 +45,23 @@ const Beside = struct {
     /// Functions the chain does not use in the module whose functions it
     /// holds.
     library_functions: usize = 0,
+    /// Functions of the chain's module that a function it holds calls, each
+    /// calling the next.
+    called_functions: usize = 0,
+};
+
+/// What the chain's links hold.
+const Links = enum {
+    /// Both functions of the link before.
+    held,
+    /// A function made from the one before.
+    made,
 };
 
 /// Build a module with a chain of `links` records of functions beside what
 /// `beside` holds, check that every constant is stored, and report the bytes
 /// the build requested.
-fn buildBytes(links: usize, beside: Beside) TestError!usize {
+fn buildBytes(shape: Links, links: usize, beside: Beside) TestError!usize {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -77,18 +88,24 @@ fn buildBytes(links: usize, beside: Beside) TestError!usize {
         try library.appendSlice(gpa, "}\n");
         try tmp.dir.writeFile(io, .{ .sub_path = "Library.roc", .data = library.items });
     }
-    try source.appendSlice(gpa,
-        \\import Library
-        \\
-        \\step : U64 -> U64
-        \\step = |n| n + 1
-        \\
-        \\h0 = { a: Library.adder(1), b: |n| step(n) + 1 }
-        \\
-    );
-    for (1..links) |i| try source.print(gpa, "h{d} = {{ a: h{d}.b, b: h{d}.a }}\n", .{ i, i - 1, i - 1 });
-    try source.print(gpa, "\nresult : U64\nresult = (h{d}.a)(40)\n", .{links - 1});
-    for (0..beside.constants) |i| try source.print(gpa, "\nu{d} : U64\nu{d} = step({d})\n", .{ i, i, i });
+    try source.appendSlice(gpa, "import Library\n\n");
+    for (0..beside.called_functions) |i| {
+        try source.print(gpa, "called{d} : U64 -> U64\ncalled{d} = |n| called{d}(n) + {d}\n\n", .{ i, i, i + 1, i });
+    }
+    try source.print(gpa, "called{d} : U64 -> U64\ncalled{d} = |n| n\n\n", .{ beside.called_functions, beside.called_functions });
+    switch (shape) {
+        .held => {
+            try source.appendSlice(gpa, "h0 = { a: Library.adder(1), b: |n| called0(n) + 2 }\n");
+            for (1..links) |i| try source.print(gpa, "h{d} = {{ a: h{d}.b, b: h{d}.a }}\n", .{ i, i - 1, i - 1 });
+            try source.print(gpa, "\nresult : U64\nresult = (h{d}.a)(40)\n", .{links - 1});
+        },
+        .made => {
+            try source.appendSlice(gpa, "make : (U64 -> U64) -> (U64 -> U64)\nmake = |f| |n| f(n) + called0(0)\n\nh0 = make(Library.adder(1))\n");
+            for (1..links) |i| try source.print(gpa, "h{d} = make(h{d})\n", .{ i, i - 1 });
+            try source.print(gpa, "\nresult : U64\nresult = h{d}(40)\n", .{links - 1});
+        },
+    }
+    for (0..beside.constants) |i| try source.print(gpa, "\nu{d} : U64\nu{d} = called0({d})\n", .{ i, i, i });
     try tmp.dir.writeFile(io, .{ .sub_path = "Levels.roc", .data = source.items });
     const cwd = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(cwd);
@@ -112,7 +129,7 @@ fn buildBytes(links: usize, beside: Beside) TestError!usize {
     };
     var constants: usize = 0;
     for (artifact.compile_time_roots.roots.items()) |root| {
-        if (root.kind != .constant) continue;
+        if (root.kind != .constant and root.kind != .callable_binding) continue;
         try std.testing.expect(root.payloadFor(.boxy) == .const_node);
         constants += 1;
     }
@@ -125,8 +142,8 @@ fn buildBytes(links: usize, beside: Beside) TestError!usize {
 fn expectLinksIndependentOf(beside: Beside, count: usize, allowed: usize) TestError!void {
     const short_chain = 2;
     const long_chain = 42;
-    const beside_short = try buildBytes(short_chain, beside) - try buildBytes(short_chain, .{});
-    const beside_long = try buildBytes(long_chain, beside) - try buildBytes(long_chain, .{});
+    const beside_short = try buildBytes(.held, short_chain, beside) - try buildBytes(.held, short_chain, .{});
+    const beside_long = try buildBytes(.held, long_chain, beside) - try buildBytes(.held, long_chain, .{});
     const added = (long_chain - short_chain) * count;
     if (beside_long > beside_short + added * allowed) {
         std.debug.print("{any} cost {d} bytes beside a chain of {d} and {d} beside a chain of {d}: {d} bytes each for each added link, allowed {d}\n", .{
@@ -146,4 +163,28 @@ test "issue 15089: a link of functions costs no work for modules it does not use
 
 test "issue 15089: a link of functions costs no work for functions beside the ones it holds (boxy)" {
     try expectLinksIndependentOf(.{ .library_functions = 200 }, 200, 4);
+}
+
+test "issue 15089: a link of functions costs no work for the code they call (boxy)" {
+    try expectLinksIndependentOf(.{ .called_functions = 200 }, 200, 4);
+}
+
+/// Require a chain twice as long to add at most twice the bytes.
+fn expectLinksIndependentOfLength(shape: Links) TestError!void {
+    const at_40 = try buildBytes(shape, 40, .{});
+    const at_80 = try buildBytes(shape, 80, .{});
+    const at_160 = try buildBytes(shape, 160, .{});
+    const allowed = 2 * (at_80 - at_40) + (at_80 - at_40) / 4;
+    if (at_160 - at_80 > allowed) {
+        std.debug.print("{t} links cost {d}, {d} and {d} bytes at 40, 80 and 160: at most {d} allowed for the last 80\n", .{ shape, at_40, at_80, at_160, allowed });
+        return error.LinkCostGrewWithWholeProgram;
+    }
+}
+
+test "issue 15089: a link holding the functions before it costs the same at any length (boxy)" {
+    try expectLinksIndependentOfLength(.held);
+}
+
+test "issue 15089: a link made from the function before it costs the same at any length (boxy)" {
+    try expectLinksIndependentOfLength(.made);
 }
