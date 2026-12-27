@@ -399,6 +399,14 @@ pub const SpecBuilder = struct {
         };
     }
 
+    /// Whether any specialization is filed in the lookup bucket of
+    /// `identity`'s callable, dispatch context, and type digest. Exact type and
+    /// evidence equality are not checked, so a hit only says a lookup at
+    /// `identity` may succeed.
+    pub fn bucketOccupied(self: *SpecBuilder, identity: Ast.SpecIdentity) bool {
+        return !self.lookup.get(SpecLookupAddress.fromIdentity(identity)).isEmpty();
+    }
+
     /// Find the specialization a request at `identity` should reuse.
     pub fn find(self: *SpecBuilder, identity: Ast.SpecIdentity, evidence: EvidenceView) std.mem.Allocator.Error!?LookupResult {
         return try self.findInScope(identity, evidence);

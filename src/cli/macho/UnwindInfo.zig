@@ -144,15 +144,10 @@ pub const Entry = struct {
 };
 
 /// The size of the table `write` makes of `host` and `app_count` app
-/// functions, at most `hostSize(host) + appSize(app_count)`.
+/// functions.
 pub fn size(host: Host, app_count: usize) u64 {
     if (app_count == 0) return host.bytes.len;
     return hostPart(host) + appSize(app_count);
-}
-
-/// The most of a table `write` makes that `host` takes, whatever the app.
-pub fn hostSize(host: Host) u64 {
-    return @max(host.bytes.len, hostPart(host));
 }
 
 /// The host's part of a table with app functions: its header, arrays and
@@ -343,10 +338,9 @@ test "the app's functions follow the host's in pages of their own" {
     const out = try allocator.alloc(u8, @intCast(size(host, app.len)));
     defer allocator.free(out);
     write(host, out, app, app_end);
-    // The room a patch link sizes from the parts holds the table.
-    try std.testing.expect(out.len <= hostSize(host) + appSize(app.len));
+    // The host's part of the table takes no more than its own table did.
+    try std.testing.expect(out.len <= host_bytes.items.len + appSize(app.len));
     try std.testing.expectEqual(host_bytes.items.len, size(host, 0));
-    try std.testing.expect(size(host, 0) <= hostSize(host) + appSize(0));
 
     // The host's functions keep their encodings; nothing covers the space
     // between the host and the app, or past the app.

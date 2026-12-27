@@ -3402,7 +3402,11 @@ Builtin :: [].{
 		prepended = |rest, item|
 			Iter.{
 				len_if_known: match rest.len_if_known {
-					Ok(n) => Ok(n + 1)
+					Ok(n) => if n == 18446744073709551615 {
+						Err(Unknown)
+					} else {
+						Ok(n + 1)
+					}
 					Err(Unknown) => Err(Unknown)
 				},
 				step: {
@@ -3532,6 +3536,62 @@ Builtin :: [].{
 					}
 			}
 
+		## Run the given function on each item of an iterator, and return an
+		## iterator that yields every item of each iterator it returns, in order.
+		##
+		## Only the outer iterator and one inner iterator are held at a time, so
+		## the cost of an item does not grow with the number of inner iterators.
+		## In a chain of [Iter.concat], each item goes through many of the
+		## chain's `concat`s instead.
+		##
+		## You may know a similar function named `flat_map` or `concat_map` in other languages.
+		## ```roc
+		## expect [1.U64, 2, 3].iter().join_map(|n| (0..<n).iter()).collect() == [0, 0, 1, 0, 1, 2]
+		##
+		## expect ["ab", "", "c"].iter().join_map(|s| s.to_utf8().iter()).collect() == [97, 98, 99]
+		## ```
+		join_map : Iter(a), (a -> Iter(b)) -> Iter(b)
+		join_map = |iterator, transform| {
+			# `current` is the inner iterator being drained, or `NoInner` before
+			# the first item and after an inner iterator finishes. Advancing to
+			# the next inner iterator yields `Skip`, so every step does constant
+			# work even when many inner iterators in a row are empty.
+			make = |outer, current|
+				Iter.{
+					len_if_known: match outer.len_if_known {
+						Ok(outer_len) =>
+							if outer_len == 0 {
+								match current {
+									Ok(inner) => inner.len_if_known
+									Err(NoInner) => Ok(0)
+								}
+							} else {
+								Err(Unknown)
+							}
+						Err(Unknown) => Err(Unknown)
+					},
+					step: {
+						||
+							match current {
+								Ok(inner) =>
+									match Iter.next(inner) {
+										One({ item, rest }) => One({ item, rest: make(outer, Ok(rest)) })
+										Skip({ rest }) => Skip({ rest: make(outer, Ok(rest)) })
+										Done => Skip({ rest: make(outer, Err(NoInner)) })
+									}
+								Err(NoInner) =>
+									match Iter.next(outer) {
+										Done => Done
+										Skip({ rest }) => Skip({ rest: make(rest, Err(NoInner)) })
+										One({ item, rest }) => Skip({ rest: make(rest, Ok(transform(item))) })
+									}
+							}
+					},
+				}
+
+			make(iterator, Err(NoInner))
+		}
+
 		## Returns an iterator that pairs each item with its position among the
 		## items this iterator yields. The first yielded item gets index `0`, and
 		## the index only advances for items that are actually yielded.
@@ -3587,7 +3647,7 @@ Builtin :: [].{
 		## values instead.
 		## ```roc
 		## expect [1.I64, 2, 3, 4].iter()
-		## 	   .keep_oks(|n| if n.is_even() Ok(n) else Err(n))
+		## 	   .keep_oks(|n| if (n.is_even()) Ok(n) else Err(n))
 		## 	   .collect() == [2, 4]
 		## ```
 		keep_oks : Iter(before), (before -> Try(after, _err)) -> Iter(after)
@@ -3615,7 +3675,7 @@ Builtin :: [].{
 		## values instead.
 		## ```roc
 		## expect [1.I64, 2, 3, 4].iter()
-		## 	   .keep_errs(|n| if n.is_even() Ok(n) else Err(n))
+		## 	   .keep_errs(|n| if (n.is_even()) Ok(n) else Err(n))
 		## 	   .collect() == [1, 3]
 		## ```
 		keep_errs : Iter(before), (before -> Try(_ok, after)) -> Iter(after)
@@ -5133,7 +5193,7 @@ Builtin :: [].{
 		## the values it wrapped in `Ok`. Items the function maps to `Err` are
 		## dropped. Use [List.keep_errs] to keep the `Err` values instead.
 		## ```roc
-		## expect [1.I64, 2, 3, 4].keep_oks(|n| if n.is_even() { Ok(n) } else { Err({}) }) == [2, 4]
+		## expect [1.I64, 2, 3, 4].keep_oks(|n| if (n.is_even()) Ok(n) else Err({})) == [2, 4]
 		## ```
 		keep_oks : List(before), (before -> Try(after, _err)) -> List(after)
 		keep_oks = |list, transform| {
@@ -5190,7 +5250,7 @@ Builtin :: [].{
 		## the values it wrapped in `Err`. Items the function maps to `Ok` are
 		## dropped. Use [List.keep_oks] to keep the `Ok` values instead.
 		## ```roc
-		## expect [1.I64, 2, 3, 4].keep_errs(|n| if n.is_even() { Ok(n) } else { Err(n) }) == [1, 3]
+		## expect [1.I64, 2, 3, 4].keep_errs(|n| if (n.is_even()) Ok(n) else Err(n)) == [1, 3]
 		## ```
 		keep_errs : List(before), (before -> Try(_ok, after)) -> List(after)
 		keep_errs = |list, transform| {
@@ -5261,12 +5321,43 @@ Builtin :: [].{
 					},
 			)
 
+		## Count how many times each distinct item occurs in a list. Returns a
+		## [Dict] from each item to its count (its frequency in the list).
+		##
+		## The entries are in the order each item first appears in the list. When
+		## several items are equal, the first of them becomes the key.
+		##
+		## To count only the items for which a function returns `Bool.True`,
+		## use [List.count_if].
+		## ```roc
+		## expect ["a", "b", "a", "c", "a"].tally() == Dict.from_list([("a", 3), ("b", 1), ("c", 1)])
+		## expect [3, 1, 3, 2].tally().to_list() == [(3, 2), (1, 1), (2, 1)]
+		## ```
+		tally : List(a) -> Dict(a, U64)
+			where [a.is_eq : a, a -> Bool, a.to_hash : a, Hasher -> Hasher]
+		tally = |list|
+			List.fold(
+				list,
+				Dict.empty(),
+				|counts, item| match counts {
+					HashMap(data) => match dict_find(data, item) {
+						Found(found) => {
+							# Keep the first key, like Set.insert, rather than Dict.update's latest one.
+							(key, _) = list_get_unsafe(data.entries, found.entry_index)
+							entries = list_set_unsafe(data.entries, found.entry_index, (key, found.value + 1))
+							HashMap({ entries, buckets: data.buckets, max_entries_before_grow: data.max_entries_before_grow, shifts: data.shifts })
+						}
+						Missing(missing) => HashMap(dict_insert_absent_data(data, missing, item, 1))
+					}
+				},
+			)
+
 		## Like [List.map], but the transform can fail. Runs a `Try`-returning
 		## function on each item and collects the `Ok` values. Stops at the first
 		## `Err` and returns it, so the result is either all the transformed values
 		## or the first failure.
 		## ```roc
-		## expect [1.I64, 2, 3].map_try(|n| if n < 3 { Ok(n) } else { Err(TooBig) }) == Err(TooBig)
+		## expect [1.I64, 2, 3].map_try(|n| if (n < 3) Ok(n) else Err(TooBig)) == Err(TooBig)
 		## ```
 		map_try : List(a), (a -> Try(b, err)) -> Try(List(b), err)
 		map_try = |list, transform| {
@@ -5415,7 +5506,7 @@ Builtin :: [].{
 		## Like [List.fold], but the step function can fail. Threads `state` through
 		## the list, and if a step returns `Err`, stops and returns it.
 		## ```roc
-		## expect [1.I64, 2, 3].fold_try(0, |sum, n| if n < 3 { Ok(sum + n) } else { Err(Stop) }) == Err(Stop)
+		## expect [1.I64, 2, 3].fold_try(0, |sum, n| if (n < 3) Ok(sum + n) else Err(Stop)) == Err(Stop)
 		## ```
 		fold_try : List(item), state, (state, item -> Try(state, err)) -> Try(state, err)
 		fold_try = |list, initial, step| {
@@ -6721,24 +6812,27 @@ Builtin :: [].{
 		## refilling it does not allocate. A dictionary built at compile time
 		## clears to a new empty dictionary with that dictionary's capacity.
 		##
-		## A dictionary that shares its entries with another reference clears to
-		## an empty dictionary with a capacity of 0 without allocating. The other
-		## reference's entries are left alone.
+		## A dictionary that shares any of its storage with another reference
+		## clears to an empty dictionary with a capacity of 0 without allocating.
+		## The other reference's entries are left alone. Overwriting or mapping
+		## the values of a shared dictionary gives the result entries of its own,
+		## but it still shares the original's hash table.
 		clear : Dict(k, v) -> Dict(k, v)
 		clear = |dict| match dict {
 			HashMap(data) => {
 				entries = List.clear(data.entries)
-				if List.capacity(entries) == 0 {
-					# The entries were shared (or held no room), so the cleared
-					# dictionary has no room either: drop the bucket table
-					# rather than copy it.
-					HashMap({ entries, buckets: [], max_entries_before_grow: 0, shifts: dict_shifts_for_current_seed(dict_initial_shifts) })
+				# When the entries left no room there is nothing to keep a table
+				# for. Otherwise the table is cleared by the same rule as the
+				# entries, so one another reference holds is dropped, not copied.
+				buckets = if (List.capacity(entries) == 0) [] else dict_clear_buckets(data.buckets)
+				if List.is_empty(buckets) {
+					HashMap({ entries, buckets, max_entries_before_grow: 0, shifts: dict_shifts_for_current_seed(dict_initial_shifts) })
 				} else {
 					HashMap({
 						entries,
-						buckets: List.map(data.buckets, |_| dict_empty_bucket),
+						buckets,
 						max_entries_before_grow: data.max_entries_before_grow,
-						shifts: data.shifts,
+						shifts: dict_shifts_for_current_seed(data.shifts),
 					})
 				}
 			}
@@ -7060,24 +7154,36 @@ Builtin :: [].{
 		##            .keep_if(|(_k, v)| v >= 18)
 		##            .len() == 2
 		## ```
+		## ## Performance Details
+		##
+		## A unique dictionary (nothing else refers to its storage) is filtered in
+		## place. It allocates nothing and keeps its capacity.
+		##
+		## If the dictionary is shared and every pair is kept, Roc returns the
+		## original dictionary unaltered. Otherwise the result gets storage of its
+		## own, sized for the pairs it had and kept rather than for any extra
+		## capacity the original had reserved.
 		keep_if : Dict(k, v), ((k, v) -> Bool) -> Dict(k, v)
 			where [k.to_hash : k, Hasher -> Hasher]
 		keep_if = |dict, predicate| match dict {
 			HashMap(data) => {
 				length = List.len(data.entries)
-				var $entries = List.with_capacity(length)
-				var $index = 0
-				while $index < length {
-					(key, value) = list_get_unsafe(data.entries, $index)
-					if predicate((key, value)) {
-						$entries = List.append($entries, (key, value))
+				entries = List.keep_if(data.entries, predicate)
+				kept = List.len(entries)
+				if kept == length {
+					# Every entry kept its index, so the bucket table still
+					# describes them.
+					HashMap({ entries, buckets: data.buckets, max_entries_before_grow: data.max_entries_before_grow, shifts: data.shifts })
+				} else {
+					table = { buckets: data.buckets, max_entries_before_grow: data.max_entries_before_grow, shifts: data.shifts }
+					metadata = dict_empty_table(table, kept)
+					if List.is_empty(metadata.buckets) {
+						Dict.empty()
+					} else {
+						buckets = dict_fill_buckets_from_entries(metadata.buckets, entries, metadata.shifts)
+						HashMap({ entries, buckets, max_entries_before_grow: metadata.max_entries_before_grow, shifts: metadata.shifts })
 					}
-					$index = $index + 1
 				}
-				empty_buckets = List.map(data.buckets, |_| dict_empty_bucket)
-				shifts = dict_shifts_for_current_seed(data.shifts)
-				buckets = dict_fill_buckets_from_entries(empty_buckets, $entries, shifts)
-				HashMap({ entries: $entries, buckets, max_entries_before_grow: data.max_entries_before_grow, shifts })
 			}
 		}
 
@@ -7092,6 +7198,9 @@ Builtin :: [].{
 		##            .drop_if(|(_k, v)| v >= 18)
 		##            .len() == 1
 		## ```
+		## ## Performance Details
+		##
+		## `Dict.drop_if` has the same performance characteristics as [Dict.keep_if].
 		drop_if : Dict(k, v), ((k, v) -> Bool) -> Dict(k, v)
 			where [k.to_hash : k, Hasher -> Hasher]
 		drop_if = |dict, predicate| Dict.keep_if(dict, |pair| !predicate(pair))
@@ -7248,7 +7357,7 @@ Builtin :: [].{
 		## ```roc
 		## alter = |possible_value| match possible_value {
 		## 	Err(Missing) => Ok(Bool.False)
-		## 	Ok(value) => if value Err(Missing) else Ok(Bool.True)
+		## 	Ok(value) => if (value) Err(Missing) else Ok(Bool.True)
 		## }
 		##
 		## expect Dict.is_eq(
@@ -17228,7 +17337,9 @@ Builtin :: [].{
 			## ```
 			rem_by : Dec, Dec -> Dec
 
-			## Return the absolute difference between two [Dec] values.
+			## Return the absolute difference between two [Dec] values. Crashes if the
+			## difference is greater than [Dec.highest], as in
+			## `Dec.abs_diff(Dec.lowest, 0)`.
 			## ```roc
 			## expect Dec.abs_diff(2.5, 5.0) == 2.5
 			##
@@ -24598,6 +24709,58 @@ dict_allocate_buckets_for_capacity = |requested| {
 	}
 }
 
+# Returns an empty bucket table to fill with `needed` entries. The given table is
+# emptied in place when nothing else refers to it. Otherwise the result is a new
+# table sized for those entries, so a shared table is never copied.
+dict_empty_table : Dict.DictMetadata, U64 -> Dict.DictMetadata
+dict_empty_table = |table, needed| {
+	buckets = list_map_prepare_reuse(table.buckets)
+	if list_owned_unique(buckets) == 1 {
+		{
+			buckets: dict_empty_owned_buckets(buckets),
+			max_entries_before_grow: table.max_entries_before_grow,
+			shifts: dict_shifts_for_current_seed(table.shifts),
+		}
+	} else {
+		dict_allocate_buckets_for_capacity(needed)
+	}
+}
+
+# Empties a bucket table as `List.clear` empties a list: in place when nothing
+# else refers to it, into a new table when it was built at compile time, and
+# otherwise to no table at all.
+dict_clear_buckets : List(Dict.DictBucket) -> List(Dict.DictBucket)
+dict_clear_buckets = |table| {
+	buckets = list_map_prepare_reuse(table)
+	if list_owned_unique(buckets) == 1 {
+		dict_empty_owned_buckets(buckets)
+	} else {
+		bucket_count = List.len(buckets)
+		var $cleared = List.clear(buckets)
+		if List.capacity($cleared) > 0 {
+			var $index = 0
+			while $index < bucket_count {
+				$cleared = list_append_unsafe($cleared, dict_empty_bucket)
+				$index = $index + 1
+			}
+		}
+		$cleared
+	}
+}
+
+# Empties every bucket of a table nothing else refers to.
+dict_empty_owned_buckets : List(Dict.DictBucket) -> List(Dict.DictBucket)
+dict_empty_owned_buckets = |buckets| {
+	bucket_count = List.len(buckets)
+	var $emptied = buckets
+	var $index = 0
+	while $index < bucket_count {
+		$emptied = list_move_in_unsafe($emptied, $index, dict_empty_bucket)
+		$index = $index + 1
+	}
+	$emptied
+}
+
 dict_add_capacity : U64, U64 -> U64
 dict_add_capacity = |a, b|
 	if b > U64.highest - a {
@@ -24654,7 +24817,14 @@ dict_ensure_capacity = |data, desired| {
 	if desired <= data.max_entries_before_grow {
 		data
 	} else {
-		metadata = dict_allocate_buckets_for_capacity(desired)
+		# `Dict.clear` can leave an entry list with room and no table. The next
+		# table is sized for that room, so refilling it does not grow again.
+		table_capacity = if List.is_empty(data.buckets) {
+			desired.max(List.capacity(data.entries).min(dict_max_entry_count))
+		} else {
+			desired
+		}
+		metadata = dict_allocate_buckets_for_capacity(table_capacity)
 		entries_len = List.len(data.entries)
 		entries = List.reserve(data.entries, desired - entries_len)
 		buckets = dict_fill_buckets_from_entries(metadata.buckets, entries, metadata.shifts)

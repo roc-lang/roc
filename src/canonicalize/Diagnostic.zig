@@ -18,6 +18,9 @@ pub const DeclaredTypeKind = enum(u8) {
     @"opaque",
     where_alias,
     nominal,
+    /// The body of a nominal or opaque declaration, as opposed to its header,
+    /// where a bare underscore would be a type parameter.
+    nominal_backing,
 
     /// The headline of an underscore diagnostic for this declaration.
     pub fn underscoreHeadline(self: DeclaredTypeKind) []const u8 {
@@ -26,6 +29,7 @@ pub const DeclaredTypeKind = enum(u8) {
             .where_alias => "Underscores are not allowed in where alias declarations.",
             .@"opaque" => "A bare underscore is not allowed in opaque type declarations.",
             .nominal => "A bare underscore is not allowed in nominal type declarations.",
+            .nominal_backing => "Underscores are not allowed in nominal type declarations.",
         };
     }
 
@@ -34,7 +38,7 @@ pub const DeclaredTypeKind = enum(u8) {
         return switch (self) {
             .alias, .where_alias => "Underscore In Type Alias",
             .@"opaque" => "Underscore In Opaque Type",
-            .nominal => "Underscore In Nominal Type",
+            .nominal, .nominal_backing => "Underscore In Nominal Type",
         };
     }
 };
@@ -232,6 +236,20 @@ pub const Diagnostic = union(enum) {
         region: Region,
     },
     var_across_function_boundary: struct {
+        region: Region,
+    },
+    /// A function reads a `var` declared outside it.
+    var_captured_by_function: struct {
+        ident: Ident.Idx,
+        /// The name the error suggests for a constant holding the var's value.
+        constant: Ident.Idx,
+        region: Region,
+    },
+    /// A method of a type declared in a function body reads a `var` of that
+    /// function. The method couldn't read a constant holding the var's value
+    /// either, because methods never capture.
+    var_captured_by_method: struct {
+        ident: Ident.Idx,
         region: Region,
     },
     /// The left side of a var update call (`x->f(args)`) names a binding
@@ -605,6 +623,8 @@ pub const Diagnostic = union(enum) {
             .default_not_allowed_on_local_type_decl => |d| d.region,
             .record_default_reference_cycle => |d| d.region,
             .var_across_function_boundary => |d| d.region,
+            .var_captured_by_function => |d| d.region,
+            .var_captured_by_method => |d| d.region,
             .var_update_call_target_immutable => |d| d.region,
             .var_update_call_target_field => |d| d.region,
             .var_update_call_target_not_binding => |d| d.region,

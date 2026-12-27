@@ -11,7 +11,7 @@ n = d.len()
 ~~~
 # EXPECTED
 TYPE MISMATCH - infinite_type_use_of_rejected_constant.md:1:52:1:53
-INFINITE TYPE - infinite_type_use_of_rejected_constant.md:1:1:1:55
+INFINITE TYPE - infinite_type_use_of_rejected_constant.md:1:1:1:2
 INFINITE TYPE - infinite_type_use_of_rejected_constant.md:3:5:3:6
 # PROBLEMS
 ~~~clojure
@@ -35,11 +35,11 @@ INFINITE TYPE - infinite_type_use_of_rejected_constant.md:3:5:3:6
 	(report
 		(severity runtime_error)
 		(title "Infinite Type")
-		(region (start 1 1) (end 1 55))
+		(region (start 1 1) (end 1 2))
 		(headline
 			(reflow "I am inferring a weird self-referential type."))
 		(document
-			(source-region (file "infinite_type_use_of_rejected_constant.md") (start 1 1) (end 1 55) (annotation error) (line-text "d = Dict.empty().update(1.I64, |value| value.ok_or(0))"))
+			(source-region (file "infinite_type_use_of_rejected_constant.md") (start 1 1) (end 1 2) (annotation error) (line-text "d = Dict.empty().update(1.I64, |value| value.ok_or(0))"))
 			(line-break)
 			(reflow "Here is my best effort at writing down the type. You will see")
 			(reflow " ")

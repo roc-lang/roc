@@ -1,7 +1,7 @@
-//! Coverage for the generalization nesting limit: a rank is 14 bits, so a
+//! Coverage for the generalization nesting limit: a rank is 13 bits, so a
 //! generalization scope nested inside one at `Rank.deepest` gets no rank of
 //! its own, and the module reports that once. Reaching `Rank.deepest` takes
-//! 16,382 nested scopes, so these tests lower the deepest rank the checker's
+//! 8,190 nested scopes, so these tests lower the deepest rank the checker's
 //! envs give a scope; the counting is the same at any limit.
 
 const std = @import("std");
@@ -27,7 +27,7 @@ const nested_functions =
     \\}
 ;
 
-fn rankAt(depth: u14) Rank {
+fn rankAt(depth: u13) Rank {
     return @fromBackingInt(depth);
 }
 

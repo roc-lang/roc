@@ -86,7 +86,11 @@ const Printer = struct {
                         .list_reinterpret => try writer.print("ref.list_reinterpret l{d}", .{@backingInt(s.op.source)}),
                         .nominal => try writer.print("ref.nominal l{d}", .{@backingInt(s.op.source)}),
                     }
-                    if (self.store.stmtRowOrDefault(s.extra).take_kind == .take) try writer.writeAll(" take");
+                    switch (self.store.stmtRowOrDefault(s.extra).take_kind) {
+                        .none => {},
+                        .take => try writer.writeAll(" take"),
+                        .supply => try writer.writeAll(" supply"),
+                    }
                     if (self.store.stmtRowOrDefault(s.extra).releases_recursion_box) try writer.writeAll(" release_box");
                     const absent_fields = self.store.getU32Span(self.store.stmtRowOrDefault(s.extra).residual_shell_absent_fields);
                     if (absent_fields.len != 0) {
@@ -463,6 +467,7 @@ const Printer = struct {
                 try writer.print(" p{d}", .{@backingInt(closure.proc)});
                 if (closure.reuse != null and closure.reuse_unique) try writer.writeAll(" reuse_unique");
                 if (closure.frame) |frame| try writer.print(" frame=l{d}", .{@backingInt(frame)});
+                if (closure.heap_if_refcounted) try writer.writeAll(" heap_if_refcounted");
             },
             .call_erased => |call| {
                 if (call.reuse_closure) try writer.writeAll(" owned");

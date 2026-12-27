@@ -152,6 +152,18 @@ Since values in Roc are immutable, a closure captures the captured value itself,
 location in memory that might change later. So `add_five` will always add 5, no matter what
 happens after it was created. (See [Performance](#performance) for how closures are stored.)
 
+A function can only capture constants. Capturing a [variable](naming#var-keyword) gives an error
+at compile time. To use a variable's current value in a closure, you can assign it to a constant
+first, and capture that:
+
+```roc
+var $amount = 1
+$amount = $amount + 4
+
+amount = $amount
+add_amount = |n| n + amount # `|n| n + $amount` would be an error
+```
+
 ## Purity Inference
 
 Roc infers which functions are pure and which are effectful.
@@ -212,14 +224,14 @@ for `a`:
 
 ```roc
 countdown : U64, a -> a
-countdown = |count, x| if count == 0 x else countdown(count - 1, x)
+countdown = |count, x| if (count == 0) x else countdown(count - 1, x)
 ```
 
 However, this gives an error at compile time:
 
 ```roc
 depth : U64, a -> U64
-depth = |n, x| if n == 0 0 else 1 + depth(n - 1, [x]) # ERROR! Passes List(a) where depth takes a.
+depth = |n, x| if (n == 0) 0 else 1 + depth(n - 1, [x]) # ERROR! Passes List(a) where depth takes a.
 ```
 
 Calling `depth(3, "hi")` would call `depth` with a `Str`, then a `List(Str)`, then a
@@ -234,7 +246,7 @@ Passing the same type variables in a different order is an error too:
 
 ```roc
 swap : U64, a, b -> U64
-swap = |n, x, y| if n == 0 0 else 1 + swap(n - 1, y, x) # ERROR! Passes b for a and a for b.
+swap = |n, x, y| if (n == 0) 0 else 1 + swap(n - 1, y, x) # ERROR! Passes b for a and a for b.
 ```
 
 The rule only applies to a function calling itself, whether directly or by way of other

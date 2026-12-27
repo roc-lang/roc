@@ -110,7 +110,7 @@ NO CHANGE
 						(elems
 							(e-typed-int (value "1") (type "U64"))
 							(e-runtime-error (tag "erroneous_value_expr")))))
-				(e-dispatch-call (method "plus") (constraint-fn-var 244)
+				(e-dispatch-call (method "plus") (constraint-fn-var 235)
 					(receiver
 						(e-lookup-local
 							(p-assign (ident "a"))))

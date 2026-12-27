@@ -390,6 +390,14 @@ const Extractor = struct {
         var seen_paths = std.StringHashMapUnmanaged(void).empty;
         defer seen_paths.deinit(self.gpa);
 
+        // The type declarations that ask the compiler to derive a method.
+        var deriving_decls = collections.DenseMapUnmanaged(can.CIR.Statement.Idx, void).empty;
+        defer deriving_decls.deinit(self.gpa);
+        for (module_env.store.sliceDefs(module_env.all_defs)) |def_idx| {
+            const expr = module_env.store.getExpr(module_env.store.getDef(def_idx).expr);
+            if (expr == .e_derived_method) try deriving_decls.put(self.gpa, expr.e_derived_method.owner, {});
+        }
+
         // Type declaration statements (nominal and alias, including nested
         // associated types—their names are already dotted).
         const stmts_slice = module_env.store.sliceStatements(module_env.all_statements);
@@ -422,7 +430,11 @@ const Extractor = struct {
                 return self.fail(.unpublished_public_type, "exposed type declaration has no published checked root");
 
             const non_exhaustive = stmt == .s_nominal_decl and stmt.s_nominal_decl.is_non_exhaustive;
-            const kind = try self.itemKindForTypeDecl(&view, names, root, non_exhaustive);
+            var kind = try self.itemKindForTypeDecl(&view, names, root, non_exhaustive);
+            switch (kind) {
+                .nominal => |*nominal| nominal.derives_methods = deriving_decls.contains(stmt_idx),
+                .value, .alias => {},
+            }
             try self.api.addItem(module_index, .{ .path = path, .kind = kind });
         }
 

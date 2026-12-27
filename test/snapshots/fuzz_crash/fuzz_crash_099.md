@@ -199,9 +199,9 @@ main! = |_args| {
 				(p-assign (ident "_args")))
 			(e-block
 				(s-dbg
-					(e-dispatch-call (method "insert") (constraint-fn-var 284)
+					(e-dispatch-call (method "insert") (constraint-fn-var 271)
 						(receiver
-							(e-call (constraint-fn-var 282)
+							(e-call (constraint-fn-var 269)
 								(e-lookup-external
 									(builtin))))
 						(args
@@ -240,7 +240,7 @@ main! = |_args| {
 										(capture (ident "b")))
 									(e-lambda
 										(args)
-										(e-dispatch-call (method "plus") (constraint-fn-var 323)
+										(e-dispatch-call (method "plus") (constraint-fn-var 308)
 											(receiver
 												(e-lookup-local
 													(p-assign (ident "a"))))

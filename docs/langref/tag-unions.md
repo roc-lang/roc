@@ -263,15 +263,37 @@ describe = |origin| match origin {
 This applies everywhere `Origin` is matched on, including in the module that defines it, so when
 a later version of `Origin` adds a tag, every `match` on an `Origin` already has a branch for it.
 
-Adding a tag still changes `Origin`'s type, though, so it's a breaking change for a package. For
-example, a function without a type annotation like `|o| match o { ListMap => 1, IterMap => 2 }`
-takes the structural tag union `[IterMap, ListMap]`, and
-[structural-nominal compatibility](#structural-nominal-compatibility) lets code pass it an `Origin`
-for as long as `Origin` has exactly those tags. Once `Origin` gains a tag, that call no longer
-compiles.
-
 The `_` branch here is never reported as unreachable, even though it doesn't match any tag
 `Origin` has today.
+
+For the same reason that every `match` on an `Origin` needs that branch, an `Origin` can't be
+passed to a function whose `match` handles only the tags `Origin` lists today, even when that
+function has no type annotation:
+
+```roc
+count_of = |o| match o {
+    ListMap => 1
+    IterMap => 2
+    ListSort => 3
+}
+
+origin : Origin
+origin = ListMap
+
+count = count_of(origin) # ERROR! Origin may gain more tags later, and count_of has no branch for them.
+```
+
+Without the `..`, this would be fine:
+[structural-nominal compatibility](#structural-nominal-compatibility) would let `count_of` take
+an `Origin`, since `count_of` handles every tag it has. With the `..`, `count_of` needs a branch
+like `_ => 4`, and then it can take an `Origin`. This is the same rule as for a `match` on an
+`Origin` directly, and it applies however the value reaches the `match`: as an argument, inside a
+record or a payload like `Ok(origin)`, or through a function like
+[`List.map`](../List#map).
+
+Together, these rules mean adding a tag to a non-exhaustive tag union isn't a breaking change.
+Any code that compiled before the new tag was added still compiles after, so a package can add
+tags to one in a minor version, and [`roc bump`](packages#package-versions) treats it that way.
 
 Patterns outside `match` can't cover every value of a non-exhaustive tag union, so they give the
 same error as [any other pattern that might not match](pattern-matching#destructuring), even when
@@ -290,7 +312,7 @@ unwrap = |single| {
 Like any other pattern outside `match`, one of these is allowed on a value
 [computed at compile time](compile-time#patterns-on-compile-time-values) that turns out to match it.
 
-Apart from matching, the `..` changes nothing. Creating values,
+Apart from matching, and which functions can take the type because of it, the `..` changes nothing. Creating values,
 [compiler-derived methods](static-dispatch#compiler-derived-methods), and the
 [memory layout](#memory-layout) are all exactly the same as for the same declaration without
 the `..`, and there's no type variable for other tags the way there is in a
@@ -332,10 +354,10 @@ union type you wrote out in an annotation. An annotation means exactly the type 
 ```roc
 Light := [Red, Green]
 
-pick_inferred = |n| if n > 0 Red else Green
+pick_inferred = |n| if (n > 0) Red else Green
 
 pick : U64 -> [Red, Green]
-pick = |n| if n > 0 Red else Green
+pick = |n| if (n > 0) Red else Green
 
 a : Light
 a = pick_inferred(1) # This is fine.

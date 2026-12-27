@@ -149,15 +149,10 @@ pub const Token = struct {
         KwExposing,
         KwFor,
         KwForBang,
-        KwGenerates,
-        KwHas,
         KwHosted,
         KwIf,
-        KwImplements,
         KwImport,
-        KwImports,
         KwIn,
-        KwInterface,
         KwMatch,
         KwModule,
         KwPackage,
@@ -170,7 +165,6 @@ pub const Token = struct {
         KwVar,
         KwWhere,
         KwWhile,
-        KwWith,
         KwBreak,
 
         MalformedUnknownToken,
@@ -258,15 +252,10 @@ pub const Token = struct {
                 .KwExposing,
                 .KwFor,
                 .KwForBang,
-                .KwGenerates,
-                .KwHas,
                 .KwHosted,
                 .KwIf,
-                .KwImplements,
                 .KwImport,
-                .KwImports,
                 .KwIn,
-                .KwInterface,
                 .KwMatch,
                 .KwModule,
                 .KwPackage,
@@ -279,7 +268,6 @@ pub const Token = struct {
                 .KwVar,
                 .KwWhere,
                 .KwWhile,
-                .KwWith,
                 .KwBreak,
                 => false,
 
@@ -420,15 +408,10 @@ pub const Token = struct {
                 .KwExposing,
                 .KwFor,
                 .KwForBang,
-                .KwGenerates,
-                .KwHas,
                 .KwHosted,
                 .KwIf,
-                .KwImplements,
                 .KwImport,
-                .KwImports,
                 .KwIn,
-                .KwInterface,
                 .KwMatch,
                 .KwModule,
                 .KwPackage,
@@ -441,7 +424,6 @@ pub const Token = struct {
                 .KwVar,
                 .KwWhere,
                 .KwWhile,
-                .KwWith,
                 .KwBreak,
                 => .keyword,
 
@@ -577,50 +559,57 @@ pub const Token = struct {
         }
     }
 
+    /// Words reserved everywhere in a file. The tokenizer turns each into its
+    /// keyword token, so none of them can be used as a name.
     pub const keywords = std.StaticStringMap(Tag).initComptime(.{
         .{ "and", .OpAnd },
-        .{ "app", .KwApp },
         .{ "as", .KwAs },
+        .{ "break", .KwBreak },
         .{ "crash", .KwCrash },
         .{ "dbg", .KwDbg },
         .{ "else", .KwElse },
         .{ "expect", .KwExpect },
         .{ "expect!", .KwExpectBang },
-        .{ "exposes", .KwExposes },
         .{ "exposing", .KwExposing },
         .{ "for", .KwFor },
         .{ "for!", .KwForBang },
-        .{ "generates", .KwGenerates },
-        .{ "has", .KwHas },
-        .{ "hosted", .KwHosted },
         .{ "if", .KwIf },
-        .{ "implements", .KwImplements },
         .{ "import", .KwImport },
-        .{ "imports", .KwImports },
         .{ "in", .KwIn },
-        .{ "interface", .KwInterface },
         .{ "match", .KwMatch },
-        .{ "module", .KwModule },
         .{ "or", .OpOr },
+        .{ "return", .KwReturn },
+        .{ "var", .KwVar },
+        .{ "where", .KwWhere },
+        .{ "while", .KwWhile },
+    });
+
+    /// Words that are keywords only in a module header. The tokenizer emits
+    /// each of them as a `LowerIdent`, so they are ordinary names everywhere
+    /// else in the file. When the header parser accepts one of them as a
+    /// keyword, it retags that token with the keyword tag here, so the token
+    /// buffer records exactly which occurrences are header keywords.
+    pub const header_keywords = std.StaticStringMap(Tag).initComptime(.{
+        .{ "app", .KwApp },
+        .{ "exposes", .KwExposes },
+        .{ "hosted", .KwHosted },
+        .{ "module", .KwModule },
         .{ "package", .KwPackage },
         .{ "packages", .KwPackages },
         .{ "platform", .KwPlatform },
         .{ "provides", .KwProvides },
         .{ "requires", .KwRequires },
-        .{ "return", .KwReturn },
         .{ "targets", .KwTargets },
-        .{ "var", .KwVar },
-        .{ "where", .KwWhere },
-        .{ "while", .KwWhile },
-        .{ "with", .KwWith },
-        .{ "break", .KwBreak },
     });
 
     /// The source spelling of a keyword token, or null for any other token.
-    /// Read from `keywords`, so the recognizer and every writer of keyword
-    /// text share one table.
+    /// Read from `keywords` and `header_keywords`, so the recognizers and every
+    /// writer of keyword text share those tables.
     pub fn keywordText(tag: Tag) ?[]const u8 {
         for (keywords.keys(), keywords.values()) |text, keyword_tag| {
+            if (keyword_tag == tag) return text;
+        }
+        for (header_keywords.keys(), header_keywords.values()) |text, keyword_tag| {
             if (keyword_tag == tag) return text;
         }
         return null;
@@ -628,11 +617,11 @@ pub const Token = struct {
 
     comptime {
         @setEvalBranchQuota(100_000);
-        // A keyword token tag without a spelling in `keywords` could be
-        // neither recognized nor written back out.
+        // A keyword token tag without a spelling in `keywords` or
+        // `header_keywords` could be neither recognized nor written back out.
         for (std.meta.fieldNames(Tag)) |name| {
             if (std.mem.startsWith(u8, name, "Kw") and keywordText(@field(Tag, name)) == null) {
-                @compileError("keyword token " ++ name ++ " has no spelling in Token.keywords");
+                @compileError("keyword token " ++ name ++ " has no spelling in Token.keywords or Token.header_keywords");
             }
         }
     }
@@ -1537,7 +1526,8 @@ pub const Tokenizer = struct {
                             }
                             try self.pushTokenNormalHere(gpa, tag, start);
                         } else if (n == '?') {
-                            const begins_field = if (self.cursor.peekAt(2)) |c|
+                            const var_prefix_len = self.varSpelledPrefixLenAt(2);
+                            const begins_field = var_prefix_len > 0 or if (self.cursor.peekAt(2)) |c|
                                 (c >= 'a' and c <= 'z') or c >= 0x80
                             else
                                 false;
@@ -1548,6 +1538,7 @@ pub const Tokenizer = struct {
                                 // permitted; `.`/`?`/the lowercase field name stay adjacent.
                                 self.cursor.pos += 2;
                                 const text_start = self.cursor.pos;
+                                self.cursor.pos += var_prefix_len;
                                 const valid = self.cursor.chompIdentGeneral();
                                 const tag: Token.Tag = if (valid)
                                     if (sp) .DotQuestionLowerIdent else .NoSpaceDotQuestionLowerIdent
@@ -1560,10 +1551,14 @@ pub const Tokenizer = struct {
                                 self.cursor.pos += 1;
                                 try self.pushTokenNormalHere(gpa, .Dot, start);
                             }
-                        } else if (n >= 'a' and n <= 'z') {
+                        } else if ((n >= 'a' and n <= 'z') or self.varSpelledPrefixLenAt(1) > 0) {
+                            // A `.$name` or `._$name` field is tokenized like any other so
+                            // the parser can report its name once.
+                            const var_prefix_len = self.varSpelledPrefixLenAt(1);
                             var tag: Token.Tag = if (sp) .DotLowerIdent else .NoSpaceDotLowerIdent;
                             self.cursor.pos += 1;
                             const text_start = self.cursor.pos;
+                            self.cursor.pos += var_prefix_len;
                             if (!self.cursor.chompIdentGeneral()) {
                                 tag = .MalformedDotUnicodeIdent;
                             }
@@ -1841,6 +1836,14 @@ pub const Tokenizer = struct {
                                 tok = .MalformedNamedUnderscoreUnicode;
                             }
                             try self.pushTokenInternedHere(gpa, tok, start, start);
+                        } else if (self.varSpelledPrefixLenAt(0) == 2) {
+                            // `_$name`: an intentionally unused `var`
+                            var tag: Token.Tag = .LowerIdent;
+                            self.cursor.pos += 2;
+                            if (!self.cursor.chompIdentGeneral()) {
+                                tag = .MalformedUnicodeIdent;
+                            }
+                            try self.pushTokenInternedHere(gpa, tag, start, start);
                         } else {
                             self.cursor.pos += 1;
                             try self.pushTokenNormalHere(gpa, .Underscore, start);
@@ -1974,6 +1977,17 @@ pub const Tokenizer = struct {
             // Everything else suggests binary minus
             else => false,
         };
+    }
+
+    /// The length of the `$` or `_$` prefix of a `var`-spelled name starting
+    /// `lookahead` bytes ahead, or 0 if no such name starts there.
+    fn varSpelledPrefixLenAt(self: *Tokenizer, lookahead: u32) u32 {
+        const prefix_len: u32 = switch (self.cursor.peekAt(lookahead) orelse return 0) {
+            '$' => 1,
+            '_' => if (self.cursor.peekAt(lookahead + 1) == '$') 2 else return 0,
+            else => return 0,
+        };
+        return if (std.ascii.isLower(self.cursor.peekAt(lookahead + prefix_len) orelse 0)) prefix_len else 0;
     }
 
     pub fn tokenizeStringLikeLiteral(self: *Tokenizer, gpa: std.mem.Allocator) std.mem.Allocator.Error!void {
@@ -2330,6 +2344,12 @@ fn rebuildBufferForTesting(buf: []const u8, tokens: *TokenizedBuffer, alloc: std
                     for (1..length) |_| {
                         try buf2.append('z');
                     }
+                } else if (length > 2 and buf[region.start.offset] == '_') {
+                    try buf2.append('_');
+                    try buf2.append('$');
+                    for (2..length) |_| {
+                        try buf2.append('z');
+                    }
                 } else {
                     for (0..length) |_| {
                         try buf2.append('z');
@@ -2634,15 +2654,10 @@ fn rebuildBufferForTesting(buf: []const u8, tokens: *TokenizedBuffer, alloc: std
             .KwExposing,
             .KwFor,
             .KwForBang,
-            .KwGenerates,
-            .KwHas,
             .KwHosted,
             .KwIf,
-            .KwImplements,
             .KwImport,
-            .KwImports,
             .KwIn,
-            .KwInterface,
             .KwModule,
             .KwPackage,
             .KwPackages,
@@ -2655,7 +2670,6 @@ fn rebuildBufferForTesting(buf: []const u8, tokens: *TokenizedBuffer, alloc: std
             .KwMatch,
             .KwWhere,
             .KwWhile,
-            .KwWith,
             .KwBreak,
             => try buf2.appendSlice(Token.keywordText(token.tag).?),
 
@@ -2690,6 +2704,10 @@ fn rebuildBufferForTesting(buf: []const u8, tokens: *TokenizedBuffer, alloc: std
 test "keyword text is the inverse of keyword recognition" {
     for (Token.keywords.keys(), Token.keywords.values()) |text, tag| {
         try std.testing.expectEqualStrings(text, Token.keywordText(tag).?);
+    }
+    for (Token.header_keywords.keys(), Token.header_keywords.values()) |text, tag| {
+        try std.testing.expectEqualStrings(text, Token.keywordText(tag).?);
+        try std.testing.expectEqual(@as(?Token.Tag, null), Token.keywords.get(text));
     }
     try std.testing.expectEqual(@as(?[]const u8, null), Token.keywordText(.LowerIdent));
     try std.testing.expectEqual(@as(?[]const u8, null), Token.keywordText(.OpPlus));
@@ -3058,6 +3076,13 @@ test "tokenizer" {
     try testTokenization(gpa, "$123", &[_]Token.Tag{ .MalformedUnknownToken, .Int });
     try testTokenization(gpa, "$ ", &[_]Token.Tag{.MalformedUnknownToken});
     try testTokenization(gpa, "$foo $bar", &[_]Token.Tag{ .LowerIdent, .LowerIdent });
+    try testTokenization(gpa, "_$foo", &[_]Token.Tag{.LowerIdent});
+    try testTokenization(gpa, "_$foo = $bar", &[_]Token.Tag{ .LowerIdent, .OpAssign, .LowerIdent });
+    try testTokenization(gpa, "_$Foo", &[_]Token.Tag{ .Underscore, .UpperIdent });
+    try testTokenization(gpa, "_$", &[_]Token.Tag{ .Underscore, .MalformedUnknownToken });
+    try testTokenization(gpa, "a.$foo", &[_]Token.Tag{ .LowerIdent, .NoSpaceDotLowerIdent });
+    try testTokenization(gpa, "a._$foo", &[_]Token.Tag{ .LowerIdent, .NoSpaceDotLowerIdent });
+    try testTokenization(gpa, "a.?$foo", &[_]Token.Tag{ .LowerIdent, .NoSpaceDotQuestionLowerIdent });
 
     // Carriage return handling
     try testTokenization(gpa, "a\r\nb", &[_]Token.Tag{ .LowerIdent, .LowerIdent }); // Windows line ending
@@ -3096,14 +3121,14 @@ test "optional record field access tokenization" {
     try testTokenization(gpa, "record.?field(", &.{ .LowerIdent, .NoSpaceDotQuestionLowerIdent, .NoSpaceOpenRound });
     try testTokenization(gpa, "record.?field-1", &.{ .LowerIdent, .NoSpaceDotQuestionLowerIdent, .OpBinaryMinus, .Int });
 
-    // Only the adjacent `.?lowercase` spelling forms the composite token.
+    // Only the adjacent `.?lowercase` spelling (or `.?$name` and `.?_$name`,
+    // which the parser rejects as field names) forms the composite token.
     // Keeping malformed boundaries split gives the parser precise tokens for
     // its optional-access diagnostic and recovery.
     try testTokenization(gpa, "record.?", &.{ .LowerIdent, .Dot, .NoSpaceOpQuestion });
     try testTokenization(gpa, "record.?Field", &.{ .LowerIdent, .Dot, .NoSpaceOpQuestion, .UpperIdent });
     try testTokenization(gpa, "record.?0", &.{ .LowerIdent, .Dot, .NoSpaceOpQuestion, .Int });
     try testTokenization(gpa, "record.?_field", &.{ .LowerIdent, .Dot, .NoSpaceOpQuestion, .NamedUnderscore });
-    try testTokenization(gpa, "record.?$field", &.{ .LowerIdent, .Dot, .NoSpaceOpQuestion, .LowerIdent });
     try testTokenization(gpa, "record.? field", &.{ .LowerIdent, .Dot, .NoSpaceOpQuestion, .LowerIdent });
     try testTokenization(gpa, "record. ?field", &.{ .LowerIdent, .Dot, .OpQuestion, .LowerIdent });
     try testTokenization(gpa, "record.??field", &.{ .LowerIdent, .Dot, .OpDoubleQuestion, .LowerIdent });

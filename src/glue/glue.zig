@@ -496,8 +496,9 @@ fn checkGlueSpec(
         _ = try build_env.renderDiagnostics(stderr, report_config);
         return error.CompilationFailed;
     };
-    _ = try build_env.renderDiagnostics(stderr, report_config);
-    if (!build_env.executable_artifacts_finalized) {
+    // A spec with errors does not say what files it means to generate.
+    const diagnostics = try build_env.renderDiagnostics(stderr, report_config);
+    if (diagnostics.errors > 0 or !build_env.executable_artifacts_finalized) {
         return error.CompilationFailed;
     }
 
@@ -5837,6 +5838,12 @@ test "glue platform schema lock rejects field rename addition and type mutation"
             const destination = try std.fs.path.join(gpa, &.{ "platform", entry.name });
             defer gpa.free(destination);
             try source_dir.copyFile(entry.name, tmp.dir, destination, io, .{});
+        }
+        // These modules hold a glue spec's helper functions, which read the
+        // marshalled records' fields. No marshalled record reaches one, so
+        // each is empty here and the mutated platform still checks.
+        inline for (.{ "ArgShape", "GlueInput", "TypeNamePlan", "TypeTable" }) |helper| {
+            try tmp.dir.writeFile(io, .{ .sub_path = "platform/" ++ helper ++ ".roc", .data = helper ++ " := [].{}\n" });
         }
         const mutation_path = try std.fs.path.join(gpa, &.{ "platform", mutation.path });
         defer gpa.free(mutation_path);
