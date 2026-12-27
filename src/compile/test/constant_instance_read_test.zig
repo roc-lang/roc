@@ -199,3 +199,28 @@ test "a platform's wider specialization passes over the app's instances of a con
         \\main = |t| t.concat(Str.inspect((narrow, wide)))
     );
 }
+
+test "a platform's inspection computes a constant only the app has an instance root of" {
+    try expectSpecializesInEveryKeyOrder(
+        \\Items :: [].{
+        \\    empty = []
+        \\
+        \\    Bag(a) := { items : List(a) }.{
+        \\        to_inspect : Bag(a) -> Str
+        \\        to_inspect = |bag| bag.items.concat(empty).len().to_str()
+        \\    }
+        \\
+        \\    bag : Bag(Str)
+        \\    bag = { items: ["a"] }
+        \\}
+    ,
+        \\start : Str
+        \\start = Str.inspect(Items.bag)
+    ,
+        \\none : List(Str)
+        \\none = Items.empty
+        \\
+        \\main : Str -> Str
+        \\main = |t| t.concat(none.len().to_str())
+    );
+}

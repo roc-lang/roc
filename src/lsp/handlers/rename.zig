@@ -74,6 +74,7 @@ pub fn handler(comptime ServerType: type) type {
                         .scope_unavailable => "this binding's scope could not be determined, so the rename could not be checked for safety",
                         .declaration_not_isolated => "this binding's declaration is not written as a plain name, so renaming it would rewrite the surrounding source",
                         .ambiguous_method => "not every use of this associated function has an unambiguous editable name",
+                        .required_by_platform => "the platform requires this name, so it cannot be renamed",
                         .changes_resolution => "renaming would change which bindings the document refers to or introduce a declaration conflict",
                     };
                     try self.sendError(id, .request_failed, message);
@@ -83,10 +84,10 @@ pub fn handler(comptime ServerType: type) type {
 
                     var edits: std.ArrayList(TextEdit) = .empty;
                     defer edits.deinit(self.allocator);
-                    for (result.regions) |range| {
+                    for (result.regions, result.new_texts) |range, new_text| {
                         try edits.append(self.allocator, .{
                             .range = toRange(range),
-                            .newText = new_name,
+                            .newText = new_text,
                         });
                     }
 
