@@ -1890,6 +1890,14 @@ const Unifier = struct {
         try self.processGuardedPair(a_var, b_var);
     }
 
+    /// Relate the extensions of two tag rows. The rows' repeated tags relate
+    /// before anything else does (`relateChainDuplicateTags`), so the
+    /// extensions wait for them when there are any.
+    fn unifyTagRowExts(self: *Self, a_ext: Var, b_ext: Var) Error!void {
+        if (self.scratch.chain_duplicate_tags.items.len == 0) return self.unifyGuardedNext(a_ext, b_ext);
+        try self.unifyGuarded(a_ext, b_ext);
+    }
+
     /// Unify two vars
     /// Internal entry point for unification logic.
     fn unifyVars(self: *Self, vars: *const ResolvedVarDescs) Error!void {
@@ -4105,9 +4113,9 @@ const Unifier = struct {
         // First, unwrap all fields for record, erroring if we encounter an
         // invalid record ext var
         const a_gathered_fields = try self.gatherRow(.record, .{ .fields = a_fields, .ext = a_ext });
+        errdefer self.scratch.chain_duplicate_fields.clearRetainingCapacity();
         const a_duplicates_end = self.scratch.chain_duplicate_fields.items.len;
         const b_gathered_fields = try self.gatherRow(.record, .{ .fields = b_fields, .ext = b_ext });
-        try self.relateChainDuplicateFields(vars, a_duplicates_end);
 
         // Then partition the fields
         const partitioned = try self.partitionRow(
@@ -4214,6 +4222,8 @@ const Unifier = struct {
                 try self.unifyGuarded(only_in_a_var, b_gathered_ext);
             },
         }
+
+        try self.relateChainDuplicateFields(vars, a_duplicates_end);
     }
 
     const RowExtension = enum { exactly_the_same, a_extends_b, b_extends_a, both_extend };
@@ -4451,11 +4461,17 @@ const Unifier = struct {
         }
         return entries.rangeToEnd(start);
     }
+
     /// A field repeated along one row's extension chain is the same field:
     /// its value types and kinds are equal exactly (design.md "Row Union
     /// Normalization"), with no relation-specific kind relaxation. The
     /// duplicates before `a_duplicates_end` repeat along `vars.a`'s chain and
     /// the rest along `vars.b`'s; a failure is that row's conflict.
+    ///
+    /// A relation of two rows schedules its duplicates last, so they relate
+    /// first: a conflict stops the relation before it writes anything, with
+    /// both rows as they were for the checker to report, and no later
+    /// mismatch of the relation is taken for the row's.
     fn relateChainDuplicateFields(self: *Self, vars: *const ResolvedVarDescs, a_duplicates_end: usize) Error!void {
         while (self.scratch.chain_duplicate_fields.pop()) |duplicate| {
             const on_mismatch: MismatchHandling = .{ .record_repeated_label_row = repeatedLabelRow(vars, self.scratch.chain_duplicate_fields.items.len, a_duplicates_end) };
@@ -4486,14 +4502,19 @@ const Unifier = struct {
     /// A tag repeated along one row's extension chain is the same tag: its
     /// payloads are equal (design.md "Row Union Normalization"). The
     /// duplicates before `a_duplicates_end` repeat along `vars.a`'s chain and
-    /// the rest along `vars.b`'s; a failure is that row's conflict.
+    /// the rest along `vars.b`'s; a failure is that row's conflict. Scheduled
+    /// last, as `relateChainDuplicateFields` is.
     fn relateChainDuplicateTags(self: *Self, vars: *const ResolvedVarDescs, a_duplicates_end: usize) Error!void {
-        while (self.scratch.chain_duplicate_tags.pop()) |duplicate| {
-            const row = repeatedLabelRow(vars, self.scratch.chain_duplicate_tags.items.len, a_duplicates_end);
+        // A payload count that differs is found before any pair is scheduled,
+        // whose handler would name its own row.
+        for (self.scratch.chain_duplicate_tags.items, 0..) |duplicate, index| {
             if (duplicate.first.len() != duplicate.repeated.len()) {
-                self.scratch.mismatch_evidence.repeated_label_row = row;
+                self.scratch.mismatch_evidence.repeated_label_row = repeatedLabelRow(vars, index, a_duplicates_end);
                 return error.TypeMismatch;
             }
+        }
+        while (self.scratch.chain_duplicate_tags.pop()) |duplicate| {
+            const row = repeatedLabelRow(vars, self.scratch.chain_duplicate_tags.items.len, a_duplicates_end);
             const on_mismatch: MismatchHandling = .{ .record_repeated_label_row = row };
             var arg_idx: u32 = duplicate.first.len();
             while (arg_idx > 0) {
@@ -4997,8 +5018,8 @@ const Unifier = struct {
         // Unwrap all fields for tag unions, erroring on invalid ext var
         const a_gathered_tags = try self.gatherRow(.tag_union, a_tag_union);
         const a_duplicates_end = self.scratch.chain_duplicate_tags.items.len;
+        errdefer self.scratch.chain_duplicate_tags.clearRetainingCapacity();
         const b_gathered_tags = try self.gatherRow(.tag_union, b_tag_union);
-        try self.relateChainDuplicateTags(vars, a_duplicates_end);
 
         // Then partition the tags
         const partitioned = try self.partitionRow(
@@ -5076,7 +5097,7 @@ const Unifier = struct {
                 );
 
                 // Unify exts
-                try self.unifyGuardedNext(a_gathered_tags.ext, b_gathered_tags.ext);
+                try self.unifyTagRowExts(a_gathered_tags.ext, b_gathered_tags.ext);
             },
             .a_extends_b => {
                 // Create a new variable of a tag_union with only a's uniq tags
@@ -5094,7 +5115,7 @@ const Unifier = struct {
                 );
 
                 // Unify the sub tag_union with b's ext
-                try self.unifyGuardedNext(only_in_a_var, b_gathered_tags.ext);
+                try self.unifyTagRowExts(only_in_a_var, b_gathered_tags.ext);
             },
             .b_extends_a => {
                 // Create a new variable of a tag_union with only b's uniq tags
@@ -5112,7 +5133,7 @@ const Unifier = struct {
                 );
 
                 // Unify the sub tag_union with a's ext
-                try self.unifyGuardedNext(a_gathered_tags.ext, only_in_b_var);
+                try self.unifyTagRowExts(a_gathered_tags.ext, only_in_b_var);
             },
             .both_extend => {
                 // Create a shared extension variable first
@@ -5154,9 +5175,11 @@ const Unifier = struct {
 
                 // Unify the sub tag_unions with exts
                 try self.unifyGuarded(only_in_a_var, b_gathered_tags.ext);
-                try self.unifyGuardedNext(a_gathered_tags.ext, only_in_b_var);
+                try self.unifyTagRowExts(a_gathered_tags.ext, only_in_b_var);
             },
         }
+
+        try self.relateChainDuplicateTags(vars, a_duplicates_end);
     }
 
     /// Given a list of shared tags & a list of extended tags, unify the shared tags.

@@ -298,6 +298,7 @@ test "check tests" {
     std.testing.refAllDecls(@import("test/nested_type_names_test.zig"));
     std.testing.refAllDecls(@import("test/nested_type_shadowing_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14330_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_15079_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14176_test.zig"));
 
     // Cross-module monomorphization tests

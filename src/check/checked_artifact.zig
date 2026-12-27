@@ -7428,11 +7428,24 @@ fn cloneCheckedTypeBuildPayload(
             } };
         },
         .record => |record| blk: {
+            const labels = try substitution.addedSuffixLabels(store, .record, record.ext, cloned, target, allocator);
+            var kept: usize = record.fields.len;
+            if (labels) |suffix| for (record.fields) |field| {
+                kept -= @intFromBool(suffix.contains(@backingInt(field.name)));
+            };
             const fields: []const CheckedRecordField = if (record.fields.len == 0) &.{} else fields_blk: {
-                const out = try allocator.alloc(CheckedRecordField, record.fields.len);
-                for (record.fields, out) |field, *slot| {
+                const out = try allocator.alloc(CheckedRecordField, kept);
+                errdefer allocator.free(out);
+                var written: usize = 0;
+                for (record.fields) |field| {
                     const ty = cloned.typeId();
-                    slot.* = .{
+                    if (labels) |suffix| if (suffix.get(@backingInt(field.name))) |at| {
+                        const existing = store.payload(at.row).record.fields.get(at.index);
+                        if (ty != existing.ty) try substitution.checkPayloadPair(allocator, ty, existing.ty);
+                        if (field.kind.undeterminedVariable() != null) _ = cloned.typeId();
+                        continue;
+                    };
+                    out[written] = .{
                         .name = field.name,
                         .ty = ty,
                         .kind = if (field.kind.undeterminedVariable() != null) kind: {
@@ -7447,6 +7460,7 @@ fn cloneCheckedTypeBuildPayload(
                             };
                         } else field.kind,
                     };
+                    written += 1;
                 }
                 break :fields_blk out;
             };
@@ -7480,19 +7494,9 @@ fn cloneCheckedTypeBuildPayload(
             } };
         },
         .tag_union => |tag_union| blk: {
-            // The source row was normalized before publication. Only tags
-            // introduced by substituting its extension can repeat a head
-            // label. Keep the shared suffix intact and omit the outer copy.
-            const ext: CheckedTypeId = @fromBackingInt(cloned.items[cloned.items.len - 1]);
-            const suffix = if (try substitution.boundActual(store, tag_union.ext)) |actual|
-                if (store.payloadTag(actual) == .tag_union) actual else null
-            else
-                substitution.added_suffixes.get(ext);
-            if (suffix) |actual| {
-                try substitution.added_suffixes.put(allocator, target, actual);
-                const labels = try substitution.suffixLabels(store, actual, allocator);
+            if (try substitution.addedSuffixLabels(store, .tag_union, tag_union.ext, cloned, target, allocator)) |labels| {
                 var kept: usize = 0;
-                for (tag_union.tags) |tag| kept += @intFromBool(!labels.contains(tag.name));
+                for (tag_union.tags) |tag| kept += @intFromBool(!labels.contains(@backingInt(tag.name)));
                 const out = try allocator.alloc(CheckedTag, kept);
                 var written: usize = 0;
                 errdefer {
@@ -7500,7 +7504,7 @@ fn cloneCheckedTypeBuildPayload(
                     allocator.free(out);
                 }
                 for (tag_union.tags) |tag| {
-                    if (labels.get(tag.name)) |at| {
+                    if (labels.get(@backingInt(tag.name))) |at| {
                         const existing = store.payload(at.row).tag_union.tags.get(at.index);
                         if (existing.args.len != tag.args.len) checkedArtifactInvariant("substitution changed the arity of a repeated tag", .{});
                         for (existing.args) |arg| {
@@ -9635,8 +9639,11 @@ fn checkedTypeIdentityChildren(children: anytype, payload: CheckedTypePayload) A
 /// each formal stands for its actual. It keeps each cloned source root's
 /// image, so a root reached again reuses it.
 pub const CheckedTypeSubstitution = struct {
-    const TagLocation = struct { row: CheckedTypeId, index: u32 };
-    const Labels = collections.DenseMapUnmanaged(canonical.TagLabelId, TagLocation);
+    const RowKind = enum { record, tag_union };
+    const LabelLocation = struct { row: CheckedTypeId, index: u32 };
+    /// The innermost occurrence of each label of one row, by its tag label id
+    /// or, for a record row, its field label id.
+    const Labels = collections.DenseMapUnmanaged(u32, LabelLocation);
     added_suffixes: collections.DenseMapUnmanaged(CheckedTypeId, CheckedTypeId) = .empty,
     suffix_indexes: collections.DenseMapUnmanaged(CheckedTypeId, Labels) = .empty,
     payload_pairs: std.ArrayListUnmanaged([2]CheckedTypeId) = .empty,
@@ -9696,7 +9703,33 @@ pub const CheckedTypeSubstitution = struct {
         return null;
     }
 
-    fn suffixLabels(self: *CheckedTypeSubstitution, store: *const CheckedTypeStore, actual: CheckedTypeId, allocator: Allocator) Allocator.Error!*const Labels {
+    /// The labels a row of `kind` gains by substituting its extension, `ext`
+    /// in the source and the last of `cloned`, or null when it gains none.
+    /// `target` is the row's clone. A source row was normalized before
+    /// publication, so only these labels can repeat one of its own. The
+    /// shared suffix keeps a repeated label, and the row's clone omits it.
+    fn addedSuffixLabels(
+        self: *CheckedTypeSubstitution,
+        store: *const CheckedTypeStore,
+        comptime kind: RowKind,
+        ext: CheckedTypeId,
+        cloned: *const CheckedTypeProjectResults,
+        target: CheckedTypeId,
+        allocator: Allocator,
+    ) Allocator.Error!?*const Labels {
+        const cloned_ext: CheckedTypeId = @fromBackingInt(cloned.items[cloned.items.len - 1]);
+        if (cloned_ext == ext) return null;
+        const suffix = if (try self.boundActual(store, ext)) |actual| actual: {
+            var row = actual;
+            while (store.payloadTag(row) == .alias) row = store.payload(row).alias.backing;
+            if (store.payloadTag(row) != @field(std.meta.Tag(CheckedTypePayload), @tagName(kind))) return null;
+            break :actual row;
+        } else self.added_suffixes.get(cloned_ext) orelse return null;
+        try self.added_suffixes.put(allocator, target, suffix);
+        return try self.suffixLabels(store, kind, suffix, allocator);
+    }
+
+    fn suffixLabels(self: *CheckedTypeSubstitution, store: *const CheckedTypeStore, comptime kind: RowKind, actual: CheckedTypeId, allocator: Allocator) Allocator.Error!*const Labels {
         const entry = try self.suffix_indexes.getOrPut(allocator, actual);
         if (entry.found_existing) return entry.value_ptr;
         entry.value_ptr.* = .empty;
@@ -9705,11 +9738,19 @@ pub const CheckedTypeSubstitution = struct {
         defer seen.deinit(allocator);
         while (!(try seen.getOrPut(allocator, row)).found_existing) {
             const payload = store.payload(row);
-            if (payload != .tag_union) break;
-            var tags = payload.tag_union.tags.iterator();
+            if (payload == .alias) {
+                row = payload.alias.backing;
+                continue;
+            }
+            if (payload != @field(std.meta.Tag(CheckedTypePayload), @tagName(kind))) break;
+            const part = @field(payload, @tagName(kind));
+            var entries = switch (kind) {
+                .record => part.fields.iterator(),
+                .tag_union => part.tags.iterator(),
+            };
             var index: u32 = 0;
-            while (tags.next()) |tag| : (index += 1) try entry.value_ptr.put(allocator, tag.name, .{ .row = row, .index = index });
-            row = payload.tag_union.ext;
+            while (entries.next()) |label| : (index += 1) try entry.value_ptr.put(allocator, @backingInt(label.name), .{ .row = row, .index = index });
+            row = part.ext;
         }
         return entry.value_ptr;
     }
@@ -44784,6 +44825,45 @@ test "issue 13213 substituting a row tail preserves the union of repeated tags" 
     const expected = try store.rootKey(closed);
     const actual = try store.rootKey(instantiated);
     try std.testing.expectEqualSlices(u8, &expected.bytes, &actual.bytes);
+}
+
+test "substituting a row tail preserves the union of repeated fields" {
+    const allocator = std.testing.allocator;
+    // The argument is written directly or through an alias.
+    for ([_]bool{ false, true }) |through_alias| {
+        var names = canonical.CanonicalNameStore.init(allocator);
+        defer names.deinit();
+        var store = CheckedTypeStore{};
+        defer store.deinit(allocator);
+        try attachTestSynthesizedKeys(allocator, &store, &names);
+
+        const label = try names.internRecordFieldLabel("name");
+        const tail = try testRowTail(allocator, &store, .{ .flex = .{} });
+        const empty = try store.appendSyntheticPayloadRoot(allocator, .empty_record);
+        const value = try store.appendSyntheticPayloadRoot(allocator, .empty_tag_union);
+        const open = try store.appendSyntheticPayloadRoot(allocator, .{ .record = .{
+            .fields = try allocator.dupe(CheckedRecordField, &.{.{ .name = label, .ty = value, .kind = .required }}),
+            .ext = tail,
+        } });
+        const closed = try store.appendSyntheticPayloadRoot(allocator, .{ .record = .{
+            .fields = try allocator.dupe(CheckedRecordField, &.{.{ .name = label, .ty = value, .kind = .required }}),
+            .ext = empty,
+        } });
+        const actual = if (through_alias) try store.appendSyntheticPayloadRoot(allocator, .{ .alias = .{
+            .name = try names.internTypeName("Fields"),
+            .origin_module = try names.internModuleIdentity(&(@as([32]u8, @splat(0x69)))),
+            .owner_module = testCheckedModuleKey(105).digest(),
+            .backing = closed,
+        } }) else closed;
+        var substitution = CheckedTypeSubstitution.init(allocator, &.{tail}, &.{actual});
+        defer substitution.deinit();
+        const instantiated = try store.cloneCheckedTypeRootSubstituting(allocator, open, &substitution);
+
+        // { name, ..{ name } } denotes { name }, including for canonical identity.
+        const expected = try store.rootKey(closed);
+        const found = try store.rootKey(instantiated);
+        try std.testing.expectEqualSlices(u8, &expected.bytes, &found.bytes);
+    }
 }
 
 test "a literal requirement's instantiation is closed exactly when every variable is decided" {

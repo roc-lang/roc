@@ -1038,9 +1038,13 @@ pub const PatternResolveError = error{
 // Helper types and functions for pattern resolution
 
 const UnionResult = union(enum) {
-    success: Union,
+    success: GatheredUnion,
     not_a_union,
 };
+
+/// A union and, when gathering its tags already needed them, its constructor
+/// ids by name.
+const GatheredUnion = struct { info: Union, names: ?TagIdsByName = null };
 
 /// Extract union information from a type variable.
 /// Filters out uninhabited constructors at construction time.
@@ -1138,26 +1142,26 @@ fn nonExhaustiveBackingUnion(
     nominal: types.NominalType,
 ) error{OutOfMemory}!UnionResult {
     var current = backing_var;
-    var union_info: Union = while (true) {
+    var gathered: GatheredUnion = while (true) {
         const backing = try resolveType(type_store, current);
         switch (backing.desc.content) {
             .alias => |alias| current = type_store.getAliasBackingVar(alias),
             .structure => |flat| switch (flat) {
                 .tag_union => |tag_union| switch (try buildUnionFromTagUnion(allocator, type_store, tag_union, true)) {
-                    .success => |info| break info,
+                    .success => |success| break success,
                     .not_a_union => unreachable, // buildUnionFromTagUnion always succeeds
                 },
-                .empty_tag_union => break .{
+                .empty_tag_union => break .{ .info = .{
                     .alternatives = try unlistedTagsAlternatives(allocator, &.{}),
                     .render_as = .tag,
-                },
+                } },
                 .record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record => return .not_a_union,
             },
             .flex, .rigid, .field_presence, .err => return .not_a_union,
         }
     };
-    union_info.non_exhaustive_nominal = nominal.ident.ident_idx;
-    return .{ .success = union_info };
+    gathered.info.non_exhaustive_nominal = nominal.ident.ident_idx;
+    return .{ .success = gathered };
 }
 
 /// `listed` followed by the one alternative that stands for every tag a union
@@ -1181,6 +1185,8 @@ fn unlistedTagsAlternatives(allocator: std.mem.Allocator, listed: []const CtorIn
 /// IMPORTANT: This function follows extension chains to gather ALL tags.
 /// Tag unions from unification may have tags split across the main union
 /// and its extension chain (e.g., [Normal, ..ext] where ext = [HasEmpty, ..]).
+/// A tag repeated along the chain is one alternative, at its outermost
+/// position with its innermost payload (design.md "Row Union Normalization").
 /// With `unlisted_tags`, the union is a non-exhaustive declaration's closed
 /// backing, and gets the open alternative its closed row does not.
 fn buildUnionFromTagUnion(
@@ -1192,6 +1198,9 @@ fn buildUnionFromTagUnion(
     // Gather all tags by following the extension chain
     var all_tags: std.ArrayList(GatheredTag) = .empty;
     defer all_tags.deinit(allocator);
+    // Only a tag of an outer part can repeat, so a row whose tags are all in
+    // one part never needs the ids gathered so far by name.
+    var names: ?TagIdsByName = null;
 
     var is_open = false;
     var flex_extension: ?Var = null;
@@ -1211,7 +1220,21 @@ fn buildUnionFromTagUnion(
         const tag_names = tags_slice.items(.name);
         const tag_args = tags_slice.items(.args);
 
+        if (names == null and tag_names.len != 0 and all_tags.items.len != 0) {
+            var ids: TagIdsByName = .empty;
+            try ids.ensureTotalCapacity(allocator, all_tags.items.len + tag_names.len);
+            for (all_tags.items, 0..) |tag, i| try ids.putNoClobber(allocator, tag.name.idx, @fromBackingInt(@intCast(i)));
+            names = ids;
+        }
         for (tag_names, tag_args) |name, args_range| {
+            if (names) |*ids| {
+                const gop = try ids.getOrPut(allocator, name.idx);
+                if (gop.found_existing) {
+                    all_tags.items[gop.value_ptr.toInt()].args = args_range;
+                    continue;
+                }
+                gop.value_ptr.* = @fromBackingInt(@intCast(all_tags.items.len));
+            }
             try all_tags.append(allocator, .{ .name = name, .args = args_range });
         }
 
@@ -1310,9 +1333,12 @@ fn buildUnionFromTagUnion(
     }
 
     return .{ .success = .{
-        .alternatives = alternatives,
-        .render_as = .tag,
-        .flex_extension = flex_extension,
+        .info = .{
+            .alternatives = alternatives,
+            .render_as = .tag,
+            .flex_extension = flex_extension,
+        },
+        .names = names,
     } };
 }
 
@@ -1680,6 +1706,12 @@ const InhabitedGraph = struct {
                 self.rowEntry(item.key).?.position = null;
                 continue;
             }
+            if (!conjunction and !in_cycle and item.tags != null and try self.repeatsInnerTag(item.key.root)) {
+                self.nodes.items[target].kind = .any;
+                try self.flatUnion(target, item.key.root);
+                self.rowEntry(item.key).?.position = null;
+                continue;
+            }
             if (in_cycle) {
                 try self.edge(item.index, target);
             } else {
@@ -1709,6 +1741,77 @@ const InhabitedGraph = struct {
             if (component) |index| try self.finishUnion(index, false);
         }
         return path.items[0].index;
+    }
+
+    /// The tag-bearing parts of a union row's extension chain, outermost
+    /// first. A cyclic chain's parts can come twice before the walk ends.
+    const TagParts = struct {
+        graph: *const InhabitedGraph,
+        root: Var,
+        /// A row the walk passed; coming back to it closes a cycle.
+        passed: ?Var = null,
+        steps: usize = 0,
+        next_passed_at: usize = 1,
+
+        fn next(self: *TagParts) Allocator.Error!?types.Tag.SafeMultiList.Range {
+            const store = self.graph.store;
+            while (true) {
+                const root = resolveRoot(store, self.root);
+                if (self.graph.known_empty.contains(root) or self.passed == root) return null;
+                self.steps += 1;
+                if (self.steps == self.next_passed_at) {
+                    self.passed = root;
+                    self.next_passed_at *= 2;
+                }
+                switch ((try resolveType(store, root)).desc.content) {
+                    .alias => |alias| self.root = store.getAliasBackingVar(alias),
+                    .structure => |flat| {
+                        if (flat != .tag_union) return null;
+                        self.root = flat.tag_union.ext;
+                        if (flat.tag_union.tags.len() != 0) return flat.tag_union.tags;
+                    },
+                    .flex, .rigid, .field_presence, .err => return null,
+                }
+            }
+        }
+    };
+
+    /// Whether the outermost part of the union row at `root` has a tag that a
+    /// part inside it repeats.
+    fn repeatsInnerTag(self: *InhabitedGraph, root: Var) Allocator.Error!bool {
+        var parts: TagParts = .{ .graph = self, .root = root };
+        const outer = try parts.next() orelse return false;
+        var inner = try parts.next() orelse return false;
+        var names: std.AutoHashMapUnmanaged(Ident.Idx, void) = .empty;
+        defer names.deinit(self.gpa);
+        for (self.store.getTagsSlice(outer).items(.name)) |name| try names.put(self.gpa, name, {});
+        while (true) {
+            for (self.store.getTagsSlice(inner).items(.name)) |name| {
+                if (names.contains(name)) return true;
+            }
+            inner = try parts.next() orelse return false;
+        }
+    }
+
+    /// Give `target` one alternative for each label of the union row at
+    /// `root`. The occurrences of a repeated tag have equal payloads (design.md
+    /// "Row Union Normalization"), so it has a value only when each
+    /// occurrence's payload does, even where checking has yet to relate them.
+    fn flatUnion(self: *InhabitedGraph, target: usize, root: Var) Allocator.Error!void {
+        var parts: TagParts = .{ .graph = self, .root = root };
+        var groups: std.AutoHashMapUnmanaged(Ident.Idx, usize) = .empty;
+        defer groups.deinit(self.gpa);
+        while (try parts.next()) |tags| {
+            const slice = self.store.getTagsSlice(tags);
+            for (slice.items(.name), slice.items(.args)) |name, args| {
+                const group = try groups.getOrPut(self.gpa, name);
+                if (!group.found_existing) {
+                    group.value_ptr.* = try self.node();
+                    try self.edge(target, group.value_ptr.*);
+                }
+                for (self.store.sliceVars(args)) |arg| try self.typeEdge(group.value_ptr.*, arg);
+            }
+        }
     }
 
     fn expand(self: *InhabitedGraph, root: Var, index: usize) Allocator.Error!void {
@@ -2149,7 +2252,7 @@ fn isSketchedPatternInhabited(
                             try pending.append(allocator, .{ .pattern = .{ .pattern = arg, .type_var = field_type } });
                         }
                     } else {
-                        const arg_types = try getCtorArgTypes(type_store, builtin_idents, at.type_var, ctor.tag_id);
+                        const arg_types = try getCtorArgTypes(type_store, builtin_idents, at.type_var);
                         if (arg_types.len() != ctor.args.len) return error.TypeError;
                         for (ctor.args, 0..) |arg, i| {
                             try pending.append(allocator, .{ .pattern = .{ .pattern = arg, .type_var = arg_types.get(type_store, i) } });
@@ -2188,11 +2291,11 @@ const TagFamilies = collections.DenseMapUnmanaged(Var, TagFamily);
 fn tagFamily(allocator: Allocator, store: *TypeStore, idents: BuiltinIdents, column: Var) PatternResolveError!TagFamily {
     const root = resolveRoot(store, column);
     if (idents.tag_families) |families| if (families.get(root)) |family| return family;
-    const info = switch (try getUnionFromType(allocator, store, idents, root)) {
-        .success => |u| u,
+    const gathered = switch (try getUnionFromType(allocator, store, idents, root)) {
+        .success => |success| success,
         .not_a_union => return error.TypeError,
     };
-    const family: TagFamily = .{ .info = info, .names = try tagIdsByName(allocator, info) };
+    const family: TagFamily = .{ .info = gathered.info, .names = gathered.names orelse try tagIdsByName(allocator, gathered.info) };
     if (idents.tag_families) |families| try families.put(allocator, root, family);
     return family;
 }
@@ -2284,7 +2387,7 @@ pub fn collectAlternativePayloadBlockers(
     defer blockers.deinit(type_store.gpa);
     for (unions) |union_var| {
         const union_info = switch (try getUnionFromType(allocator, type_store, builtin_idents, union_var)) {
-            .success => |union_info| union_info,
+            .success => |success| success.info,
             .not_a_union => continue,
         };
         const union_root = source_store.resolveVar(union_var).var_;
@@ -2300,7 +2403,7 @@ pub fn collectAlternativePayloadBlockers(
                 } else false;
                 if (is_root and ctorNeverConstructed(root.tags, union_info, alt)) continue;
             }
-            const arg_types = try getCtorArgTypes(type_store, builtin_idents, union_var, alt.tag_id);
+            const arg_types = alt.tagArgs();
             for (0..arg_types.len()) |offset| {
                 const arg_type = arg_types.get(type_store, offset);
                 // Template-owned blockers cannot be returned to the solver.
@@ -2336,12 +2439,12 @@ pub fn collectAlternativeVariablePayloads(
     defer payloads.deinit(type_store.gpa);
     for (unions) |union_var| {
         const union_info = switch (try getUnionFromType(allocator, type_store, builtin_idents, union_var)) {
-            .success => |union_info| union_info,
+            .success => |success| success.info,
             .not_a_union => continue,
         };
         for (union_info.alternatives) |alt| {
             if (ctorNameIdent(alt.name) == null) continue;
-            const arg_types = try getCtorArgTypes(type_store, builtin_idents, union_var, alt.tag_id);
+            const arg_types = alt.tagArgs();
             for (0..arg_types.len()) |offset| {
                 const arg_type = arg_types.get(type_store, offset);
                 if (!try type_store.hasSourceDependencies(arg_type)) continue;
@@ -2356,13 +2459,7 @@ pub fn collectAlternativeVariablePayloads(
     }
 }
 
-/// Get the argument types for a constructor.
-/// For nominal types with type arguments (like Try(A, B)), we need to return
-/// the actual type arguments, not the backing type's unsubstituted type params.
-///
-/// IMPORTANT: This function follows extension chains to find the tag at the given index.
-/// Tag unions from unification may have tags split across the main union
-/// and its extension chain (e.g., [Normal, ..ext] where ext = [HasEmpty, ..]).
+/// The argument types of one constructor.
 const CtorArgTypes = union(enum) {
     vars: Var.SafeList.Range,
     record_fields: types.RecordField.SafeMultiList.Range,
@@ -2388,68 +2485,15 @@ const CtorArgTypes = union(enum) {
     }
 };
 
-fn getCtorArgTypes(type_store: *TypeStore, builtin_idents: BuiltinIdents, type_var: Var, tag_id: TagId) std.mem.Allocator.Error!CtorArgTypes {
+/// The argument types of the only constructor of the tuple or record `type_var`
+/// is, through aliases and nominal backings. A tag union's constructors carry
+/// their own (`CtorInfo.tagArgs`).
+fn getCtorArgTypes(type_store: *TypeStore, builtin_idents: BuiltinIdents, type_var: Var) std.mem.Allocator.Error!CtorArgTypes {
     // Aliases and nominal backings are followed in a loop.
     var current = type_var;
     while (true) {
         const resolved = try resolveType(type_store, current);
         const content = resolved.desc.content;
-
-        if (content.unwrapTagUnion()) |tag_union| {
-            // Follow extension chain to find the tag at the given index
-            var current_tags = tag_union.tags;
-            var current_ext = tag_union.ext;
-            var current_offset: usize = 0;
-            const target_idx = @backingInt(tag_id);
-
-            // Track seen extension variables to detect cycles
-            var seen_exts = collections.DenseMap(Var, void).init(type_store.gpa);
-            defer seen_exts.deinit();
-
-            while (true) {
-                // Check if the target index is in this level
-                if (target_idx < current_offset + current_tags.count) {
-                    const local_idx = target_idx - current_offset;
-                    return .{ .vars = type_store.getTagAt(current_tags, @intCast(local_idx)).args };
-                }
-
-                // Move to the extension
-                current_offset += current_tags.count;
-                const ext_resolved = try resolveType(type_store, current_ext);
-                const ext_var = ext_resolved.var_;
-
-                // Cycle detection: have we seen this variable before?
-                const gop = try seen_exts.getOrPut(ext_var);
-                if (gop.found_existing) {
-                    // Cycle detected - tag not found
-                    break;
-                }
-
-                const ext_content = ext_resolved.desc.content;
-
-                switch (ext_content) {
-                    .structure => |flat_type| switch (flat_type) {
-                        .tag_union => |ext_tu| {
-                            current_tags = ext_tu.tags;
-                            current_ext = ext_tu.ext;
-                        },
-                        .record,
-                        .tuple,
-                        .nominal_type,
-                        .fn_pure,
-                        .fn_effectful,
-                        .fn_unbound,
-                        .empty_record,
-                        .empty_tag_union,
-                        => break,
-                    },
-                    .alias => |alias| {
-                        current_ext = type_store.getAliasBackingVar(alias);
-                    },
-                    .flex, .rigid, .field_presence, .err => break,
-                }
-            }
-        }
 
         // Follow aliases and nominal types
         switch (content) {
@@ -2550,14 +2594,13 @@ pub const ColumnTypes = struct {
     pub fn specializeByConstructor(
         self: ColumnTypes,
         allocator: std.mem.Allocator,
-        tag_id: TagId,
         expected_arity: usize,
     ) error{ OutOfMemory, TypeError }!ColumnTypes {
         // Column types must be available. If not, it indicates a compiler bug.
         std.debug.assert(self.types.len > 0);
 
-        // Look up the tag's payload types from types[0]
-        const payload_types = try getCtorArgTypes(self.type_store, self.builtin_idents, self.types[0], tag_id);
+        // Look up the constructor's payload types from types[0]
+        const payload_types = try getCtorArgTypes(self.type_store, self.builtin_idents, self.types[0]);
         return self.specializeByPayloads(allocator, payload_types, expected_arity);
     }
 
@@ -3398,7 +3441,7 @@ const ExhaustiveCtx = struct {
                         },
                         .tag_union => |tag_union| {
                             const union_info = switch (try buildUnionFromTagUnion(allocator, store, tag_union, false)) {
-                                .success => |info| info,
+                                .success => |success| success.info,
                                 .not_a_union => break :expand,
                             };
                             for (union_info.alternatives) |alt| {
@@ -3495,7 +3538,7 @@ const ExhaustiveCtx = struct {
                             else
                                 try buildUnionFromTagUnion(allocator, store, tag_union, false);
                             const union_info = switch (union_result) {
-                                .success => |info| info,
+                                .success => |success| success.info,
                                 .not_a_union => break :expand,
                             };
                             for (union_info.alternatives) |alt| {
@@ -4179,7 +4222,7 @@ fn exhaustiveResume(
                 const specialized_types = switch (ctors.union_info.render_as) {
                     .record => |record| try ctors.column_types.specializeByRecordPattern(allocator, record),
                     .tag => try ctors.column_types.specializeByPayloads(allocator, alt.tagArgs(), alt.arity),
-                    .opaque_type, .tuple => try ctors.column_types.specializeByConstructor(allocator, alt.tag_id, alt.arity),
+                    .opaque_type, .tuple => try ctors.column_types.specializeByConstructor(allocator, alt.arity),
                 };
                 ctors.alt = alt;
                 ctors.specialized = specialized;
@@ -4427,7 +4470,7 @@ fn usefulNext(
             const specialized_types = switch (union_info.render_as) {
                 .record => |record| try frame.column_types.specializeByRecordPattern(allocator, record),
                 .tag => try frame.column_types.specializeByPayloads(allocator, alt.tagArgs(), alt.arity),
-                .opaque_type, .tuple => try frame.column_types.specializeByConstructor(allocator, alt.tag_id, alt.arity),
+                .opaque_type, .tuple => try frame.column_types.specializeByConstructor(allocator, alt.arity),
             };
 
             const extended = try wildcardRow(allocator, alt.arity, rest);
@@ -4602,7 +4645,7 @@ fn usefulEnter(
             // Use field-name-based lookup for records, positional for everything else
             const specialized_types = switch (merged_union_info.render_as) {
                 .record => |record| try column_types.specializeByRecordPattern(allocator, record),
-                .tag, .opaque_type, .tuple => try column_types.specializeByConstructor(allocator, kc.tag_id, kc.args.len),
+                .tag, .opaque_type, .tuple => try column_types.specializeByConstructor(allocator, kc.args.len),
             };
 
             // Expand current pattern's args to match merged field set

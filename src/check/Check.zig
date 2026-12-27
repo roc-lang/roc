@@ -295,6 +295,15 @@ where_alias_substitutions: RigidSubstitutions = .empty,
 /// capacity for the next one. Relating labels can normalize another row,
 /// which then finds it empty and allocates its own.
 row_union_scratch: RowUnionScratch = .{},
+/// The inner row part of every conflict between occurrences of a repeated
+/// label that has been reported, so a conflict that several rows opened from
+/// one application meet is reported once.
+reported_row_conflict_parts: collections.DenseMapUnmanaged(Var, void) = .empty,
+/// Every nominal application whose backing, opened with its arguments, is
+/// known to hold a row whose repeated label conflicts. Such an application is
+/// no type, so a relation that opens it is suppressed like a relation to an
+/// error.
+conflicting_applications: collections.DenseMapUnmanaged(Var, void) = .empty,
 /// Storage of the most recently finished
 /// `deduplicateGeneralizedDispatchRequirements`, kept like
 /// `row_union_scratch`; null until the first one finishes.
@@ -2077,6 +2086,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .rigid_var_substitutions = .scratch,
     .where_alias_substitutions = .scratch,
     .row_union_scratch = .scratch,
+    .reported_row_conflict_parts = .keyed,
+    .conflicting_applications = .keyed,
     .dispatch_dedup_scratch = .scratch,
     .use_positions_scratch = .scratch,
     .hoist_transaction_pool = .scratch,
@@ -9676,12 +9687,17 @@ fn runUnifyWithDispatchOwner(self: *Self, a: Var, b: Var, env: *Env, opts: *cons
     // A row repeating a label whose occurrences do not relate conflicts on
     // its own, whatever it is related to: normalizing it reports that
     // conflict once (design.md "Row Union Normalization"), and the operands
-    // are related again with the row normalized or poisoned.
+    // are related again with the row normalized or poisoned. A nominal
+    // application that builds such a row has no backing to relate.
     var result = try unifier.unify(&unify_env, a, b, opts, .return_row);
     while (result == .mismatch) {
         const row = self.unify_scratch.repeatedLabelRow() orelse break;
         try self.adoptUnifyScratch(env, b, owner);
-        try self.normalizeRowUnionOrReport(row, b, env);
+        try self.normalizeRepeatingRow(row, b, env);
+        if (self.isConflictingApplication(row)) {
+            result = .suppressed_by_error;
+            break;
+        }
         result = try unifier.unify(&unify_env, a, b, opts, .return_row);
     }
     try self.finishUnify(result, b, env, owner);
@@ -11183,17 +11199,14 @@ fn validateSettledValueRows(self: *Self, env: *Env, walk: *SettledWalk) std.mem.
 
     // Row roots are in ascending var order, so normalization order, and
     // therefore every diagnostic, is independent of traversal order.
-    var reported_inner_parts: collections.DenseMapUnmanaged(Var, void) = .empty;
-    defer reported_inner_parts.deinit(self.gpa);
     for (repeating_rows.items) |row_root| {
         if (try self.normalizeRowUnion(row_root, env)) |conflict| {
-            try self.reportRowUnionConflict(row_root, conflict, semantic_row_roots.get(row_root), env);
-            try reported_inner_parts.put(self.gpa, self.types.resolveVar(conflict.inner.part_var).var_, {});
+            try self.reportRowUnionConflictOnce(row_root, conflict, semantic_row_roots.get(row_root), env);
             try invalid_rows.append(self.gpa, row_root);
         }
     }
 
-    try self.validateSettledNominalBackings(env, walk.nominal_applications.items, &reported_inner_parts, &invalid_rows);
+    try self.validateSettledNominalBackings(env, walk.nominal_applications.items, &invalid_rows);
 
     // Delay recovery until every diagnostic has snapshotted the settled graph;
     // poisoning a shared suffix earlier would make the result depend on root
@@ -11248,7 +11261,6 @@ fn validateSettledNominalBackings(
     self: *Self,
     env: *Env,
     applications: []const SettledNominalApplication,
-    reported_inner_parts: *const collections.DenseMapUnmanaged(Var, void),
     invalid_rows: *std.ArrayListUnmanaged(Var),
 ) std.mem.Allocator.Error!void {
     if (applications.len == 0) return;
@@ -11319,13 +11331,7 @@ fn validateSettledNominalBackings(
             known.key_ptr.* = try key_arena.allocator().dupe(u8, key.items);
             known.value_ptr.* = entry.owner;
 
-            // A conflict shows the opened rows at the declaration's backing,
-            // which is in this module's source only when declared here.
-            const decl = self.types.getNominalDecl(decl_idx);
-            const opening_region = if (decl.origin_module == self.cir.selfModuleIdentity())
-                self.getRegionAt(decl.backing)
-            else
-                self.getRegionAt(entry.owner);
+            const opening_region = self.openedRowRegion(nominal, entry.owner);
             const minted_start: u32 = @intCast(self.types.len());
             const opened = (try self.openNominalBackingForApp(nominal, env, opening_region)) orelse continue;
 
@@ -11434,12 +11440,7 @@ fn validateSettledNominalBackings(
                 } else if (!repeats) {
                     continue;
                 } else if (try self.normalizeRowUnion(row, env)) |conflict| {
-                    // A conflict another settled row already reported, as the
-                    // row a constructor opened from this same application,
-                    // is reported once.
-                    if (!reported_inner_parts.contains(self.types.resolveVar(conflict.inner.part_var).var_)) {
-                        try self.reportRowUnionConflict(row, conflict, entry.origin, env);
-                    }
+                    try self.reportRowUnionConflictOnce(row, conflict, entry.origin, env);
                 } else continue;
                 try poisoned.put(self.gpa, entry.owner, {});
                 try invalid_rows.append(self.gpa, entry.owner);
@@ -11964,9 +11965,6 @@ fn redirectEmptiedRowPart(self: *Self, part_var: Var, ext: Var) Allocator.Error!
     try self.types.dangerousSetVarRedirect(.row_union_normalization, part_var, ext);
 }
 
-/// Report two occurrences of one label that cannot be the same field or tag,
-/// each shown as a closed single-label row at the row's source. The row is
-/// poisoned by the caller once every diagnostic has snapshotted the graph.
 /// Report the two occurrences of a label that cannot be one tag or field,
 /// each as a closed single-label row at the source of the row part holding it.
 /// `value` is the published root whose type holds the row, when known.
@@ -12011,11 +12009,56 @@ fn normalizeReportedDuplicateRow(self: *Self, value: ?Var, env: *Env) Allocator.
     return true;
 }
 
+/// Normalize the row that stopped a relation (`Scratch.repeatedLabelRow`):
+/// `row` itself, or, when it is a nominal application, the row its opened
+/// backing is. Relating the opening's occurrences relates the application's
+/// own arguments, so a later opening repeats the label without a conflict.
+/// An opening that conflicts makes the application a conflicting one.
+fn normalizeRepeatingRow(self: *Self, row: Var, value: ?Var, env: *Env) Allocator.Error!void {
+    const resolved = self.types.resolveVar(row);
+    const nominal = switch (resolved.desc.content) {
+        .structure => |flat_type| switch (flat_type) {
+            .nominal_type => |nominal| nominal,
+            .record, .tag_union, .tuple, .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .empty_tag_union => return self.normalizeRowUnionOrReport(row, value, env),
+        },
+        .alias, .flex, .rigid, .field_presence, .err => return self.normalizeRowUnionOrReport(row, value, env),
+    };
+    if (self.conflicting_applications.contains(resolved.var_)) return;
+    const opened = (try self.openNominalBackingForApp(nominal, env, self.openedRowRegion(nominal, row))) orelse unreachable; // the relation that named this application opened its backing
+    if (try self.normalizeRowUnion(opened, env)) |conflict| {
+        try self.reportRowUnionConflictOnce(opened, conflict, value, env);
+        try self.conflicting_applications.put(self.gpa, resolved.var_, {});
+    }
+}
+
+fn isConflictingApplication(self: *const Self, row: Var) bool {
+    return self.conflicting_applications.count() != 0 and self.conflicting_applications.contains(self.types.resolveVar(row).var_);
+}
+
+/// The region of the rows an opening of `nominal`, applied at `application`,
+/// builds for a conflict report: the declaration's backing, which is in this
+/// module's source only when declared here, or else the application.
+fn openedRowRegion(self: *Self, nominal: types_mod.NominalType, application: Var) Region {
+    if (self.types.lookupNominalDecl(nominal)) |decl_idx| {
+        const decl = self.types.getNominalDecl(decl_idx);
+        if (decl.origin_module == self.cir.selfModuleIdentity()) return self.getRegionAt(decl.backing);
+    }
+    return self.getRegionAt(application);
+}
+
+/// Report `conflict` unless another row holding the same inner occurrence
+/// already reported it, as a row opened from the same application does.
+fn reportRowUnionConflictOnce(self: *Self, row: Var, conflict: RowLabelConflict, value: ?Var, env: *Env) Allocator.Error!void {
+    const reported = try self.reported_row_conflict_parts.getOrPut(self.gpa, self.types.resolveVar(conflict.inner.part_var).var_);
+    if (reported.found_existing) return;
+    try self.reportRowUnionConflict(row, conflict, value, env);
+}
+
 /// Normalize `row` during inference. Conflicting occurrences are reported at
 /// `value`, when known, and the row becomes `err`.
 fn normalizeRowUnionOrReport(self: *Self, row: Var, value: ?Var, env: *Env) Allocator.Error!void {
     if (try self.normalizeRowUnion(row, env)) |conflict| {
-        try self.reportRowUnionConflict(row, conflict, value, env);
+        try self.reportRowUnionConflictOnce(row, conflict, value, env);
         try self.types.setVarContent(row, .err);
     }
 }
@@ -49175,6 +49218,7 @@ fn probeRelate(self: *Self, probe: *Probe, a: Var, b: Var, opts: unifier.Options
     const result = try unifier.unify(&unify_env, a, b, &unify_opts, .return_row);
     if (result == .mismatch and probe.repeated_label_row == null) {
         if (self.unify_scratch.repeatedLabelRow()) |row| {
+            if (self.isConflictingApplication(row)) return .suppressed_by_error;
             if (self.types.predatesProbe(row)) probe.repeated_label_row = .{ .row = row, .actual = b };
         }
     }
@@ -49221,7 +49265,7 @@ fn probeNo(self: *Self, probe: *Probe) Allocator.Error!void {
     self.discardProbe(probe);
     if (probe.repeated_label_row) |repeated| {
         const env = probe.env orelse unreachable; // a relation that can repeat a label runs in a probe with an env
-        try self.normalizeRowUnionOrReport(repeated.row, repeated.actual, env);
+        try self.normalizeRepeatingRow(repeated.row, repeated.actual, env);
     }
 }
 

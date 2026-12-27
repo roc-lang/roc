@@ -1554,6 +1554,21 @@ pub const TagInput = struct {
     payloads: []const TypeId,
 };
 
+/// Keep one entry of each label of a row's `entries`, which are sorted by
+/// label. A remainder that joins a row can repeat a label the row names, and
+/// checking has related the two occurrences, so they are one field or tag
+/// (design.md "Row Union Normalization").
+pub fn dropRepeatedLabels(comptime Entry: type, entries: *std.ArrayList(Entry)) void {
+    if (entries.items.len == 0) return;
+    var kept: usize = 1;
+    for (entries.items[1..]) |entry| {
+        if (entry.name == entries.items[kept - 1].name) continue;
+        entries.items[kept] = entry;
+        kept += 1;
+    }
+    entries.shrinkRetainingCapacity(kept);
+}
+
 /// A node to intern, with its children as slices.
 pub const NodeInput = union(enum) {
     primitive: Primitive,
@@ -2032,11 +2047,13 @@ pub const Converter = struct {
                     .pending, .field_kind, .err, .flex, .rigid, .alias, .record, .tuple, .nominal, .function, .tag_union, .empty_tag_union => children[child_index],
                 };
                 // A remainder that converted to a closed record joins this row.
+                var joined = false;
                 if (ext) |ext_ty| switch (self.store.get(ext_ty)) {
                     .empty_record => ext = null,
                     .record => |ext_record| if (ext_record.ext == .none) {
                         try fields.appendSlice(allocator, self.store.fieldSpan(ext_record.fields));
                         ext = null;
+                        joined = true;
                     },
                     .variable => {},
                     .primitive, .tuple, .tag_union, .list, .box, .nominal, .function => invariant("a record row's remainder converted to a non-record type"),
@@ -2049,6 +2066,7 @@ pub const Converter = struct {
                         return s.nameLessThan(a.name, b.name);
                     }
                 }.lessThan);
+                if (joined) dropRepeatedLabels(Field, fields);
                 return try self.store.intern(.{ .record = .{ .fields = fields.items, .ext = ext, .tail_node = tail_node } });
             },
             .tag_union => |tag_union| {
@@ -2081,8 +2099,7 @@ pub const Converter = struct {
                     .empty_tag_union => null,
                     .pending, .field_kind, .err, .flex, .rigid, .alias, .record, .tuple, .nominal, .function, .empty_record, .tag_union => children[child_index],
                 };
-                var ext_payload_copies: std.ArrayList(TypeId) = .empty;
-                defer ext_payload_copies.deinit(allocator);
+                var joined = false;
                 if (ext) |ext_ty| switch (self.store.get(ext_ty)) {
                     .tag_union => |ext_union| {
                         if (ext_union.ext == null) {
@@ -2090,6 +2107,7 @@ pub const Converter = struct {
                                 try tags.append(allocator, .{ .name = tag.name, .payloads = self.store.span(tag.payloads) });
                             }
                             ext = null;
+                            joined = true;
                         }
                     },
                     .variable => {},
@@ -2101,6 +2119,7 @@ pub const Converter = struct {
                         return s.nameLessThan(a.name, b.name);
                     }
                 }.lessThan);
+                if (joined) dropRepeatedLabels(TagInput, tags);
                 return try self.store.intern(.{ .tag_union = .{ .tags = tags.items, .ext = ext, .tail_node = self.tailNodeOf(module, ty, env) } });
             },
             .nominal => |nominal| return try self.nominalNode(module, nominal, children),

@@ -3609,6 +3609,7 @@ pub const Program = struct {
                             const own = fields.items.len;
                             try fields.appendSlice(gpa, self.store.fieldSpan(ext_record.fields));
                             try mergeSortedFields(allocator, &self.store, fields.items, own);
+                            types.dropRepeatedLabels(types.Field, fields);
                             ext = ext_record.ext.get();
                         },
                         .variable => {},

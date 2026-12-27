@@ -877,6 +877,51 @@ test "unify - a repeated label whose occurrences conflict is the repeating row's
     }
 }
 
+test "unify - a conflicting repeated label stops a relation before it changes either row" {
+    for ([_]bool{ false, true }) |is_field| {
+        var env = try TestEnv.init(std.testing.allocator);
+        defer env.deinit();
+        const store = &env.module_env.types;
+        const outer_payload = try store.freshFromContent(.{ .structure = .empty_record });
+        const inner_payload = try store.freshFromContent(.{ .structure = .empty_tag_union });
+        const other_payload = try store.fresh();
+        const row, const other = if (is_field) blk: {
+            const inner = try store.freshFromContent((try env.mkRecordOpen(&.{try env.mkRecordField("name", inner_payload)})).content);
+            break :blk .{
+                try store.freshFromContent((try env.mkRecord(&.{try env.mkRecordField("name", outer_payload)}, inner)).content),
+                try store.freshFromContent((try env.mkRecordOpen(&.{try env.mkRecordField("name", other_payload)})).content),
+            };
+        } else blk: {
+            const inner = try store.freshFromContent((try env.mkTagUnionOpen(&.{try env.mkTag("Oops", &.{inner_payload})})).content);
+            break :blk .{
+                try store.freshFromContent((try env.mkTagUnion(&.{try env.mkTag("Oops", &.{outer_payload})}, inner)).content),
+                try store.freshFromContent((try env.mkTagUnionOpen(&.{try env.mkTag("Oops", &.{other_payload})})).content),
+            };
+        };
+        const row_content = store.resolveVar(row).desc.content;
+        const other_content = store.resolveVar(other).desc.content;
+
+        try std.testing.expectEqual(.mismatch, try env.unifyRepeatedLabelRows(row, other, .{}, .return_row));
+        try std.testing.expectEqual(store.resolveVar(row).var_, store.resolveVar(env.scratch.repeatedLabelRow().?).var_);
+        try std.testing.expectEqual(row_content, store.resolveVar(row).desc.content);
+        try std.testing.expectEqual(other_content, store.resolveVar(other).desc.content);
+        try std.testing.expect(store.resolveVar(other_payload).desc.content == .flex);
+    }
+}
+
+test "unify - a mismatch of a relation is not the conflict of a row whose repeated labels relate" {
+    var env = try TestEnv.init(std.testing.allocator);
+    defer env.deinit();
+    const store = &env.module_env.types;
+    const inner = try store.freshFromContent((try env.mkTagUnionClosed(&.{try env.mkTag("Oops", &.{try store.fresh()})})).content);
+    const row = try store.freshFromContent((try env.mkTagUnion(&.{try env.mkTag("Oops", &.{try store.fresh()})}, inner)).content);
+    const other = try store.freshFromContent((try env.mkTagUnionOpen(&.{try env.mkTag("Other", &.{})})).content);
+
+    const result = try env.unifyRepeatedLabelRows(row, other, .{}, .return_row);
+    try std.testing.expect(result.isProblem());
+    try std.testing.expectEqual(null, env.scratch.repeatedLabelRow());
+}
+
 test "unify - identical" {
     const gpa = std.testing.allocator;
 

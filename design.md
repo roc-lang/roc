@@ -16947,7 +16947,7 @@ record composition would be a third. Ordinary
 unification never introduces a repeat, because relating two rows partitions
 their labels.
 
-Five consumers keep the rule exact:
+Eight consumers keep the rule exact:
 
 - Unification relates every repeated occurrence it gathers to the first one
   (`relateChainDuplicateTags` / `relateChainDuplicateFields`), so a relation
@@ -16957,7 +16957,15 @@ Five consumers keep the rule exact:
   and the checker, outside speculative probes, normalizes that row and relates
   the operands again. A conflicting repeat is reported once, as the row's
   conflicting-label report, never also as a mismatch of the relation that
-  found it.
+  found it. A relation of two rows relates their repeated occurrences before
+  anything else, so a conflict stops it while both rows still hold every
+  occurrence, and a mismatch that comes later is the relation's own. When the
+  repeating row is the opened backing of a nominal application, the unifier
+  names the application, whose opening it discards: the checker opens the
+  backing again and normalizes that. An opening that conflicts makes the
+  application a conflicting one (`Check.conflicting_applications`), which no
+  later relation opens; each is suppressed like a relation to an error, and the
+  settled walk poisons the application.
 - `normalizeRowUnion` relates each repeated occurrence to the next one out,
   then rewrites the row part that holds the outer copy to omit it. Inner
   parts may be shared by other types (a callback's own error row) and keep
@@ -16989,6 +16997,15 @@ Five consumers keep the rule exact:
   source tail it gathers after relating heads, which those relations can
   expose. A conflict is reported at the contribution. A projected row never
   holds a label twice.
+- Exhaustiveness opens nominal backings of its own, so it gathers a repeated
+  tag as one alternative with its innermost payload. A repeated tag has a value
+  only if every occurrence's payload does, since inference may not have related
+  them yet (`InhabitedGraph.flatUnion`).
+- Substituting a checked type's formals (`CheckedTypeSubstitution`) omits from
+  the outer row part each tag or field that the row substituted for its
+  extension repeats, and keeps the shared suffix as it is.
+- Boxy type conversion joins a closed remainder to the row it ends and keeps one
+  entry of each label (`dropRepeatedLabels`).
 - Type rendering (`TypeWriter`, and the snapshot diff's row gatherers) shows
   each label once, with its innermost occurrence, since that is what the row
   means. A conflicting repeat is the conflicting-label report's to show.
@@ -17103,6 +17120,10 @@ repeated two extensions down), by `src/check/test/issue_11621_test.zig`
 (recursive functions using `?`, directly, mutually, through a generalized
 helper, and through dispatch), and by the chain-duplicate unifier tests and the
 `normalizeRowUnion` test in `src/check/Check.zig`, which cover records.
+`src/check/test/issue_15079_test.zig` pins matches, constructions and
+conflicts of a nominal type whose row argument repeats a declared label, and
+`test/echo/issue_15079_repeated_row_labels.roc` runs such types under both
+specialization strategies.
 `src/check/test/issue_12677_test.zig` pins `?` composition and rendering of
 a repeated tag, and a conflicting repeat reported once whether a `?`
 composition or a plain relation finds it.
