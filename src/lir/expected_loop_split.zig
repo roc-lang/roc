@@ -46,17 +46,19 @@ const Expectations = BranchExpectation.Expectations;
 /// Split every loop of one procedure that qualifies.
 pub fn runProc(store: *LirStore, proc_id: LIR.LirProcSpecId, allocator: Allocator, analysis: *BodyClone.AnalysisScratch, joins: *BodyClone.JoinParamIndex) Allocator.Error!void {
     const proc_body = BodyClone.rewritableProcBody(store, proc_id) orelse return;
-    // The second versions made so far. Each is its loop as written, uncommon
-    // arms included, and is not split again.
-    var copies = collections.DenseMap(JoinPointId, void).init(allocator);
-    defer copies.deinit();
+    // The loops split so far and their second versions. A second version is
+    // its loop as written, uncommon arms included, and a split loop keeps any
+    // uncommon arm whose joins declare more than their parameters; neither is
+    // split again.
+    var settled = collections.DenseMap(JoinPointId, void).init(allocator);
+    defer settled.deinit();
     var new_locals: std.ArrayList(LocalId) = .empty;
     defer new_locals.deinit(allocator);
     var arms: std.ArrayList(CFStmtId) = .empty;
     defer arms.deinit(allocator);
 
-    while (try findLoop(store, proc_body, allocator, analysis, &copies, &arms)) |join_stmt| {
-        try splitLoop(store, proc_body, join_stmt, arms.items, allocator, analysis, joins, &copies, &new_locals);
+    while (try findLoop(store, proc_body, allocator, analysis, &settled, &arms)) |join_stmt| {
+        try splitLoop(store, proc_body, join_stmt, arms.items, allocator, analysis, joins, &settled, &new_locals);
     }
 
     if (new_locals.items.len == 0) return;
@@ -114,7 +116,8 @@ fn walkCommonCase(
     return continues;
 }
 
-/// A loop to split: a join that is not a second version, whose body
+/// A loop to split: a join that is neither split already nor a second
+/// version, whose body
 /// encloses no other loop and whose join declares its parameters and
 /// nothing else, where the common case jumps back to the loop and so does
 /// an uncommon arm. `arms` receives the expected switches of the loop's
@@ -124,11 +127,16 @@ fn findLoop(
     proc_body: CFStmtId,
     allocator: Allocator,
     analysis: *BodyClone.AnalysisScratch,
-    copies: *const collections.DenseMap(JoinPointId, void),
+    settled: *const collections.DenseMap(JoinPointId, void),
     arms: *std.ArrayList(CFStmtId),
 ) Allocator.Error!?CFStmtId {
-    var expectations = try Expectations.collect(store, proc_body, allocator, null);
+    var switches: std.ArrayList(CFStmtId) = .empty;
+    defer switches.deinit(allocator);
+    var expectations = try Expectations.collect(store, proc_body, allocator, &switches);
     defer expectations.deinit();
+    for (switches.items) |stmt| {
+        if (expectedSwitch(store, &expectations, stmt) != null) break;
+    } else return null;
 
     var join_stmts: std.ArrayList(CFStmtId) = .empty;
     defer join_stmts.deinit(allocator);
@@ -142,7 +150,7 @@ fn findLoop(
 
     for (join_stmts.items) |join_stmt| {
         const join = store.getCFStmtImmediate(join_stmt).join;
-        if (copies.contains(join.id)) continue;
+        if (settled.contains(join.id)) continue;
         if (join.extra != .none) continue;
 
         arms.clearRetainingCapacity();
@@ -184,7 +192,7 @@ fn splitLoop(
     allocator: Allocator,
     analysis: *BodyClone.AnalysisScratch,
     joins: *BodyClone.JoinParamIndex,
-    copies: *collections.DenseMap(JoinPointId, void),
+    settled: *collections.DenseMap(JoinPointId, void),
     new_locals: *std.ArrayList(LocalId),
 ) Allocator.Error!void {
     const join = store.getCFStmtImmediate(join_stmt).join;
@@ -201,7 +209,8 @@ fn splitLoop(
     const copy_id = joins.freshJoinPoint();
     const rest_id = joins.freshJoinPoint();
     const copy_stmt = try BodyClone.cloneLoop(store, join, copy_id, proc_body, &joins.next_join_point, analysis, allocator, new_locals, exits.items, origin);
-    try copies.put(copy_id, {});
+    try settled.put(copy_id, {});
+    try settled.put(join.id, {});
 
     // The exits are declared around both versions, and the copy around the
     // loop, so the loop moves under them and the outermost declaration takes

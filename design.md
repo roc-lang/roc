@@ -29458,7 +29458,11 @@ uncommon arm. Which arm is uncommon is read from
 pass marks cold defaults from: a Bool switch whose condition is a
 `bool_likely` result reached through pure aliases from a single definition.
 The split asks nothing else of the loop and guesses nothing about how often
-the arm runs: the expectation is the builtin author's statement.
+the arm runs: the expectation is the builtin author's statement. A procedure
+with no `bool_likely` marker (`ProcShapes.branch_expectation`, recorded as
+its statements are added) is admitted to neither this phase nor
+`branch_expectation`, so the phases cost nothing where there is nothing to
+read.
 
 `List.from_iter` is written against this: its room test
 `bool_likely($appended < cap)` selects the unchecked append, and the

@@ -2086,7 +2086,10 @@ pub const ProcShapes = packed struct(u32) {
     /// A 128-bit integer or Dec literal, which such an operation may take as
     /// an operand.
     wide_literal: bool = false,
-    reserved: u12 = 0,
+    /// A `bool_likely` marker, the only source of a branch expectation the
+    /// procedure-local rewrites read.
+    branch_expectation: bool = false,
+    reserved: u11 = 0,
 
     pub fn merged(self: ProcShapes, other: ProcShapes) ProcShapes {
         return @bitCast(@as(u32, @bitCast(self)) | @as(u32, @bitCast(other)));

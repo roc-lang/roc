@@ -577,14 +577,14 @@ fn phaseAdmits(store: *const LirStore, phase: Phase, proc: LIR.LirProcSpecId) bo
 /// Whether `shapes` admit a body to the phase.
 fn shapesAdmit(shapes: LIR.ProcShapes, phase: Phase) bool {
     return switch (phase) {
-        .branch_expectation => shapes.switch_stmt,
+        .branch_expectation => shapes.switch_stmt and shapes.branch_expectation,
         .trmc => shapes.self_call,
         .loop_append => shapes.loop,
         .prune_join_params => shapes.join_param,
         .tag_fusion => shapes.switch_stmt and (shapes.join_param or shapes.tag_build),
         .scalarize => shapes.join_aggregate_param or shapes.struct_build or shapes.tag_build,
         .range => shapes.checked_arithmetic or shapes.checked_division or shapes.switch_stmt or shapes.unsigned_compare or shapes.simd_concat_shift,
-        .expected_loop_split => shapes.loop and shapes.switch_stmt,
+        .expected_loop_split => shapes.loop and shapes.switch_stmt and shapes.branch_expectation,
         .box_reuse => shapes.box_box,
     };
 }
