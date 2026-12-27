@@ -26,12 +26,12 @@ LocalMethodLiteralsLib :: [].{
 			encode_str = |value, state| {
 				empty : List(a)
 				empty = []
-				if Str.is_empty(Str.concat(value, Str.repeat("!", List.len(empty)))) Ok(state) else Ok(state + 3)
+				if (Str.is_empty(Str.concat(value, Str.repeat("!", List.len(empty))))) Ok(state) else Ok(state + 3)
 			}
 
 			encode_u64 : U64, t -> Try(t, [])
 				where [t.plus : t, t -> t, t.from_numeral : Numeral -> Try(t, [InvalidNumeral(Str)])]
-			encode_u64 = |value, state| if value == 0 Ok(state) else Ok(state + 5)
+			encode_u64 = |value, state| if (value == 0) Ok(state) else Ok(state + 5)
 		}
 		encoder_of : value -> (value, s -> Try(s, []))
 			where [value.encoder_for : Format -> (value, s -> Try(s, []))]
