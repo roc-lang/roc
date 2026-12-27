@@ -8293,6 +8293,9 @@ class the requirement reaches:
   finalization (`final_codec_dispatch_constraints`), and a requirement the
   body copied from a scheme onto a receiver it shares with an enclosing scope,
   which waits in `instantiation_dispatchers` until that receiver is grounded;
+- every dispatch still held back because its derivation has an answer for its
+  state (Pending Dispatch Requirements In Type Schemes), which hides requirements of
+  its own;
 - the undetermined field kind of a record literal and a record literal's
   uncommitted tail (the rule below).
 
@@ -17958,11 +17961,63 @@ arguments and before its result relates to anything whenever an edge is held.
 
 The other held edges wait for the boundary of the definition or inner lambda
 they belong to, since a call's later arguments, anything later in the body and a
-literal's default can all solve a type too. A boundary first has some of them
-select their targets (`selectPublishedDispatches`): the ones with an unknown in
-the type it publishes or in an enclosing scope, because generalizing publishes
-the requirements on those variables and must know them all. The rest stay held
-while literals take their defaults.
+literal's default can all solve a type too. Generalizing publishes the
+requirements on the variables of the type it publishes and must know them all, and
+a held edge has not derived its own. So a boundary settles each held edge with an
+unknown that is in the published type or that a requirement relates to one that
+is, directly or through others (`settlePublishedSelections`). It repeats these
+steps until no such edge is held, taking the first that has anything to do:
+
+1. Relate the requirements for one method on each variable it generalizes to one
+   another, as it does with no edge held.
+2. Make held states the same wherever no program can tell them apart
+   (`mergeHeldStates`, below), and close all but one of them.
+3. Give the literals their defaults that no requirement relates to the published
+   type or to anything the boundary does not decide. Nothing can decide those
+   differently, and they are often all that keeps two states apart.
+4. Have the remaining edges it must settle select their targets.
+
+The rest stay held while the other literals take their defaults.
+
+An unknown is not only a type variable: a function whose effect is undecided and
+a row that may still lift into a nominal type are each decided by whatever they
+meet, so they count as well.
+
+**States no program can tell apart.** Two held edges with one answer, or a held
+edge and the edge its answer came from, differ only in which unknowns they hold.
+Two such unknowns are made the same in either of two cases:
+
+- Everything required of one is required of the other once each unknown those
+  requirements relate to it stands for its counterpart, and nothing relates
+  either of them to the published type or to anything the boundary does not
+  decide (`unknownsMatch`). What is required beneath a held edge counts, and is
+  the same for two edges with the same answer. Whatever decides one then decides
+  the other alike. The element type of a list that is always empty, which nothing
+  requires anything of, is the simplest case.
+- The boundary generalizes a variable both states share, and a requirement on it
+  that both have mentions them. A type has one method of each name, so
+  generalizing relates the two callables anyway
+  (`relateSameMethodRequirementsAtBoundary`), but only once both requirements
+  exist.
+
+**Requirements an enclosing scope decides.** An inner lambda's boundary neither
+defaults nor generalizes the variables of the scopes around it. A requirement on
+such a variable stays pending there and is published with the lambda's scheme,
+whose every use makes the requirement for itself (Frozen Scheme Relations, below).
+A held edge whose own requirements are all on such variables is treated the same
+way: the edge itself is the requirement the scheme publishes
+(`captureHeldSchemeRequirements`), and it stays held until the scope that decides
+its unknowns reaches its boundary. Selecting its target at the inner boundary
+would publish one requirement for every path through the methods beneath it.
+
+**Constants.** A polymorphic constant's variables that carry a requirement stay
+undecided until something else in the module decides them (Polymorphic
+Constants), so its held edges are left held with them, in `Env.weak_selections`.
+A drain releases one as soon as inference learns more about it, and the end of
+checking takes up the rest. A variable the constant publishes that nothing
+requires anything of does generalize, so first every held edge that mentions one
+selects its target (`settleConstantSelections`). A function whose held edges a
+weak constant decides leaves them in the same place.
 
 A literal's default depends on which literals wait on which others
 (`runLiteralDefaultingRounds`), and a held edge has not derived the requirements
@@ -17979,20 +18034,23 @@ a literal beneath the edge must stay open and may still decide one of the
 unknowns, each edge with that state needs literals of its own and selects its
 target before the boundary defaults any.
 
-Once no literal is left to default, the edges still held are released one at a
-time, the longest held first, and the literals beneath each take their defaults
-before the next (`releaseHeldAfterDefaults`). When its state differs from its
-answer's only in unknowns that have no requirement and are not in the type the
-boundary publishes, such as the element type of a list that is always empty,
-those unknowns are made the same and it closes. Otherwise it selects its own
-target, as the new unit for its state. No edge is held once a boundary ends.
+Once no literal is left to default, the edges still held whose states no program
+can tell apart close, and when there are none, the longest held edge selects its
+own target, as the new unit for its state. The literals beneath it take their
+defaults before the next is taken up (`releaseHeldAfterDefaults`). No edge is
+held once a boundary ends, other than the ones an enclosing scope or a weak
+constant decides.
 
 An answer can depend on a relation that is still waiting, because that relation
 repeats an ancestor's state up to renaming. Edges with such an answer wait with
 it, and if inference finishes and rejects that relation, every use of the answer
 is rejected without a report of its own: the cause is the one already reported.
-A callable that holds an error, or a row that may still lift into a nominal type,
-has no copy, so an edge with that state selects its own target.
+A copy leaves out what an undecided effect depends on, which the edges beneath
+the answer's own edge still hold, and it keeps a row's freedom to lift into a
+nominal type. A callable that holds an error has no copy, and neither has one
+whose result alone holds a row that the target itself builds, since each use
+decides separately whether that row lifts. An edge with such a state selects its
+own target.
 
 An edge that closes this way has the other edge's own evidence, under the same
 substitution, unless that evidence leads back to it. Only the finished
@@ -20372,8 +20430,21 @@ Other solved-graph mutations:
   already selected as a unit relates its callable, through a probe that is kept
   only when it succeeds, to a fresh instance of what that unit left of the
   selected edge's callable. An edge the relation contradicts selects its own
-  target, which reports the conflict. An answer whose unit left a row that may
-  still lift, or an error, is never related to anything.
+  target, which reports the conflict. An answer whose unit left an error, or whose
+  result alone holds a row its target builds, is never related to anything.
+- `mergeEquivalentStates`—mechanism: Pending Dispatch Requirements In Type Schemes
+  (above). At a boundary, relates the unknowns of two held dispatch states of one
+  shape when nothing can tell them apart (`unknownsMatch`), or when the boundary
+  is about to relate them anyway. It changes no published type and decides no
+  variable. Accepted side: `issue_14847_test.zig` ("a use of layered methods
+  does not select targets for every path, whatever is still undecided");
+  states that differ in something the program can observe stay apart ("two
+  results of one method on an enclosing function's argument keep their own
+  types", same file).
+- `settleIsolatedUnknowns`—mechanism: the same section. Gives a literal its
+  default before a boundary's other literals when no requirement relates it to
+  the published type or to anything the boundary does not decide, which is the
+  default the boundary's own rounds would give it.
 - structural-origin retirement (`retiredRequirementCallableUnified`,
   `unifyEquivalentGeneralizedCallables` committed probe)—policy: Pending
   Dispatch Requirements In Type Schemes (above). A copied requirement whose

@@ -1439,6 +1439,13 @@ held_reach_heads: std.AutoHashMapUnmanaged(Var, u32) = .empty,
 held_reaches: std.ArrayListUnmanaged(HeldReach) = .empty,
 scratch_dispatch_unknowns: std.ArrayListUnmanaged(Var) = .empty,
 scratch_other_unknowns: std.ArrayListUnmanaged(Var) = .empty,
+/// The first held relation of each shape an answer left (`mergeHeldStates`).
+held_state_firsts: std.AutoHashMapUnmanaged(HeldStateShape, Var) = .empty,
+/// The variables an indexed held relation would require something of.
+held_requirement_roots: std.AutoHashMapUnmanaged(Var, void) = .empty,
+/// Scratch for `unknownsMatch`: which variable stands for which.
+scratch_matched_unknowns: std.AutoHashMapUnmanaged(Var, Var) = .empty,
+scratch_matched_sources: std.AutoHashMapUnmanaged(Var, Var) = .empty,
 /// The edges that closed on an ancestor.
 repeated_dispatch_edges: std.ArrayListUnmanaged(RepeatedDispatchEdge) = .empty,
 /// The edges that selected a binding their derivation had already selected
@@ -2383,6 +2390,10 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .held_reaches = .scratch,
     .scratch_dispatch_unknowns = .scratch,
     .scratch_other_unknowns = .scratch,
+    .held_state_firsts = .scratch,
+    .held_requirement_roots = .scratch,
+    .scratch_matched_unknowns = .scratch,
+    .scratch_matched_sources = .scratch,
     .repeated_dispatch_edges = .keyed,
     .restated_target_edges = .keyed,
     .dispatch_replay_sources = .keyed,
@@ -3222,9 +3233,13 @@ const HeldDispatchState = struct {
     unknowns_start: u32,
 };
 
+const HeldStateShape = struct { answer: u32, shape_hash: u64 };
+
 /// An unknown part of an answer's state: the kind of literal whose type it
-/// is, if one beneath the answer's edge made it one.
-const AnswerUnknown = struct { literal: ?StaticDispatchConstraint.LiteralKind };
+/// is, if any, and whether anything beneath the answer's edge requires
+/// something of it. What its other uses require of it is on it for every edge
+/// with that state to see.
+const AnswerUnknown = struct { literal: ?StaticDispatchConstraint.LiteralKind, has_requirement: bool };
 
 /// The requirements on unknown `from`, or on what they reach in turn, mention
 /// unknown `to`.
@@ -3284,6 +3299,8 @@ const SelectionUnit = struct {
     held_start: usize,
     literals_start: usize,
     next_pool_var: usize,
+    /// How many type variables there were before the unit selected its edge.
+    first_var: u64,
     /// Where the records of its last defaults start, once it made some, and
     /// whether the drain was already reporting defaulted receivers.
     default_records_start: ?usize = null,
@@ -9551,6 +9568,13 @@ const Env = struct {
     /// for their state (`answerRepeatedSelection`), the longest held first. No pass has anything to do for one before a drain releases
     /// it, so they wait outside the queue.
     held_selections: std.ArrayListUnmanaged(DeferredConstraintCheck) = .empty,
+    /// The held relations that finished definitions of the module left. The
+    /// types of its weak constants decide them, which something else in the
+    /// module, or the end of checking, decides (`keepRequirementVarsWeak`).
+    /// `weak_generation` is the watched-class generation in which none had
+    /// changed.
+    weak_selections: std.ArrayListUnmanaged(DeferredConstraintCheck) = .empty,
+    weak_generation: u64 = 0,
     /// How many leading deferred entries the last pass over them retained
     /// as obligations waiting exactly as before. A drain leaves this prefix
     /// in place, as that pass would retain each entry again, until a logged
@@ -9606,6 +9630,7 @@ const Env = struct {
         self.var_pool.deinit();
         self.deferred_static_dispatch_constraints.deinit(gpa);
         self.held_selections.deinit(gpa);
+        self.weak_selections.deinit(gpa);
         self.clean_index.deinit(gpa);
         self.clean_links.deinit(gpa);
     }
@@ -9638,6 +9663,7 @@ const Env = struct {
         try self.var_pool.ensureRanksThrough(to);
         self.deferred_static_dispatch_constraints.clearRetainingCapacity();
         self.held_selections.clearRetainingCapacity();
+        self.weak_selections.clearRetainingCapacity();
         self.clearClean();
         self.truncateParked(0);
     }
@@ -10904,7 +10930,7 @@ test "a replay shape records every flag relating can observe and no defaulting d
             c.scratch_replay_shape_vars.clearRetainingCapacity();
             c.scratch_ground_vars.clearRetainingCapacity();
             try c.scratch_ground_vars.append(c.gpa, var_);
-            (try c.appendReplayShapeWalk()).?;
+            (try c.appendReplayShapeWalk(.distinct)).?;
             return std.testing.allocator.dupe(u8, c.scratch_replay_shape.items);
         }
     };
@@ -18520,6 +18546,8 @@ fn publishInterfaceEarly(self: *Self, env: *Env) std.mem.Allocator.Error!bool {
     // A rejected definition can still be marked erroneous for its importers.
     if (self.problems.len() != 0 or file.early_reports.problems.items.len != 0) return false;
     if (try self.sharedDispatchCanBeRejected()) return false;
+    // A selection still held can be rejected once its types are decided.
+    if (env.weak_selections.items.len != 0) return false;
 
     file.published = try checking_interface.publish(self.cir, &file.scope, .{
         .context = self,
@@ -22541,7 +22569,7 @@ fn poisonConstraintFailure(
     // have one receiver type, and must not acquire each other's owners.
     const fn_root = self.types.resolveVar(constraint.fn_var).var_;
     var found_owner = false;
-    for ([_][]const DeferredConstraintCheck{ env.deferred_static_dispatch_constraints.items(), env.held_selections.items }) |relations| {
+    for ([_][]const DeferredConstraintCheck{ env.deferred_static_dispatch_constraints.items(), env.held_selections.items, env.weak_selections.items }) |relations| {
         for (relations) |deferred| {
             var owns_relation = false;
             for (self.types.sliceStaticDispatchConstraints(deferred.constraints)) |candidate| {
@@ -27545,7 +27573,13 @@ fn finishRecursiveGroupBoundary(self: *Self, defs: []const CIR.Def.Idx, member_r
 
 fn finishGroup(self: *Self, state: *GroupActivity, env: *Env) std.mem.Allocator.Error!CheckActivityStep {
     std.debug.assert(env.rank() == state.base_rank);
-    std.debug.assert(env.held_selections.items.len == 0);
+    if (env.rank() == .outermost and env.held_selections.items.len != 0) {
+        // Only the module's weak constants decide these.
+        const weak_start = env.weak_selections.items.len;
+        try env.weak_selections.appendSlice(self.gpa, env.held_selections.items);
+        env.held_selections.clearRetainingCapacity();
+        try self.watchWeakSelections(env, weak_start);
+    }
     // Invariant B: every dispatch obligation this group discovered was
     // resolved at its boundary.
     std.debug.assert(self.pending_dispatch_targets.items.len ==
@@ -27630,7 +27664,7 @@ fn stepBoundary(self: *Self, state: *BoundaryActivity, input: ?CheckActivityResu
     // pattern=body unifications run after their bodies' dispatch passes,
     // and they can pin a recursive call's result (e.g. #9885's
     // `reverse(rest).append(first)`). Resolve those before generalizing.
-    try self.checkStaticDispatchConstraintsHolding(env, .keep);
+    try self.checkStaticDispatchConstraints(env, false);
     state.stage = .targets_resolved;
     return .{ .push = .{ .pending_targets = .{} } };
 }
@@ -27788,7 +27822,7 @@ fn stepPendingTargets(self: *Self, state: *PendingTargetsActivity, env: *Env) st
     const top = state.top orelse self.currentFramePendingTargetsTop();
     state.top = top;
     if (self.pending_dispatch_targets.items.len <= top) {
-        if (resumed) try self.checkStaticDispatchConstraintsHolding(env, .keep);
+        if (resumed) try self.checkStaticDispatchConstraints(env, false);
         if (self.pending_dispatch_targets.items.len <= top) {
             if (self.waitingDispatchUseTargetGroup()) |waiting_target_group| return ensureGroupStep(waiting_target_group, true);
             return checkActivityDone(.none);
@@ -36549,10 +36583,8 @@ const ExprCheckFrame = struct {
             }
         }
 
-        // Check any accumulated static dispatch constraints. An inner lambda
-        // defaults its own literals next, so what it holds back is released.
-        const is_inner_lambda = self.should_generalize and env.rank() != checker.currentGroupBoundaryRank();
-        try checker.checkStaticDispatchConstraintsHolding(env, if (is_inner_lambda) .release else .keep);
+        // Check any accumulated static dispatch constraints.
+        try checker.checkStaticDispatchConstraints(env, false);
 
         // A frame that does not generalize publishes its annotation's scheme
         // as it stands; a group member's scheme is published by its group's
@@ -36583,7 +36615,11 @@ const ExprCheckFrame = struct {
                 // requirement-carrying variables leave the boundary first, so
                 // boundary defaulting decides none of them: they stay weak, as
                 // a weak value's are.
-                if (self.generalizes_constant) try checker.keepRequirementVarsWeak(env, self.instantiation_dispatchers_start);
+                if (self.generalizes_constant) {
+                    const roots = [_]BoundaryRoot{.{ .owner = self.expr_var_raw, .interface = self.expr_var }};
+                    try checker.settleConstantSelections(&roots, self.instantiation_dispatchers_start, env);
+                    try checker.keepRequirementVarsWeak(env, self.instantiation_dispatchers_start);
+                }
                 return .boundary;
             }
             // Inner lambda: boundary defaulting runs first—it must see
@@ -40832,7 +40868,7 @@ fn resumeCallCheck(self: *Self, task: *ExprTask, state: *CallCheck, env: *Env, c
                     // that argument's formal slot already holds the types the
                     // method gave it (design.md "Call Arguments Relate In
                     // Order").
-                    try self.checkStaticDispatchConstraintsHolding(env, .keep);
+                    try self.checkStaticDispatchConstraints(env, false);
                 }
             }
             state.arg_index += 1;
@@ -40903,7 +40939,7 @@ fn resumeCallCheck(self: *Self, task: *ExprTask, state: *CallCheck, env: *Env, c
     // the callee's composed `?` row, which may repeat tags its heads list
     // (design.md "Try Return-Row Composition"); relating the result first
     // would split those tags as if the tail could not hold them.
-    if (env.held_selections.items.len != 0 or env.unsettledRelationCount() > state.unsettled_at_start) try self.checkStaticDispatchConstraintsHolding(env, .keep);
+    if (env.held_selections.items.len != 0 or env.unsettledRelationCount() > state.unsettled_at_start) try self.checkStaticDispatchConstraints(env, false);
 
     // A callee the call shape rejected for being no function (such as a
     // rigid variable, which the rejected owned relation leaves as it was)
@@ -41334,7 +41370,7 @@ fn resumeMethodCallCheck(self: *Self, task: *ExprTask, state: *MethodCallCheck, 
                     try self.noteHoistDispatchDependency(receiver_var, method_call.method_name, closed.scheme_var);
                     // Relations queued before this call settle here, as they
                     // do when a call's own relation is drained.
-                    try self.checkStaticDispatchConstraintsHolding(env, .keep);
+                    try self.checkStaticDispatchConstraints(env, false);
                     state.closed = true;
                     state.eager_constraint_fn_var = closed.scheme_var;
                     break :closed;
@@ -41367,7 +41403,7 @@ fn resumeMethodCallCheck(self: *Self, task: *ExprTask, state: *MethodCallCheck, 
                     constraint_fn_var,
                     .method_call,
                 );
-                try self.checkStaticDispatchConstraintsHolding(env, .keep);
+                try self.checkStaticDispatchConstraints(env, false);
                 state.eager_constraint_fn_var = constraint_fn_var;
                 if (arg_expr_idxs.len != 0 and self.cir.store.exprKind(expr_idx) != .e_runtime_error) {
                     try self.seedCallResultFromContext(&frame.nested_expected, state.result_var, env);
@@ -43529,9 +43565,43 @@ fn topLevelConstantGeneralizes(self: *const Self, def_idx: CIR.Def.Idx) bool {
 /// such class is pinned at the enclosing rank, so it stays one weak variable
 /// shared by every use, as a weak value's variables are.
 fn keepRequirementVarsWeak(self: *Self, env: *Env, instantiation_dispatchers_start: usize) std.mem.Allocator.Error!void {
-    const outer_rank = env.rank().prev();
     var pending: std.ArrayListUnmanaged(Var) = .empty;
     defer pending.deinit(self.gpa);
+    try self.appendRequiredVars(&pending, env, instantiation_dispatchers_start);
+    // What a held relation requires is known only once it selects its target,
+    // so everything in it stays undecided as long as it is held.
+    const weak_start = env.weak_selections.items.len;
+    var kept: usize = 0;
+    for (env.held_selections.items) |held| {
+        const constraint = self.types.sliceStaticDispatchConstraints(held.constraints)[0];
+        // One a scope around the constant's own definition is still checking.
+        if (@backingInt(self.types.resolveVar(constraint.fn_var).desc.rank) < @backingInt(env.rank())) {
+            env.held_selections.items[kept] = held;
+            kept += 1;
+            continue;
+        }
+        try pending.appendSlice(self.gpa, &.{ held.var_, constraint.fn_var });
+        try env.weak_selections.append(self.gpa, held);
+    }
+    env.held_selections.shrinkRetainingCapacity(kept);
+    try self.pinWeakClasses(&pending, env.rank().prev(), env);
+    try self.watchWeakSelections(env, weak_start);
+}
+
+/// Watch what may change about the `Env.weak_selections` from `start` on.
+fn watchWeakSelections(self: *Self, env: *Env, start: usize) std.mem.Allocator.Error!void {
+    if (start == 0) env.weak_generation = self.types.watchedClassGeneration();
+    for (env.weak_selections.items[start..]) |held| {
+        const state = self.held_dispatch_states.get(self.types.sliceStaticDispatchConstraints(held.constraints)[0].fn_var).?;
+        for (self.held_dispatch_unknowns.items[state.unknowns_start..][0..self.dispatch_answers.items[state.answer].unknowns_len]) |unknown| {
+            try self.types.watchClass(self.types.resolveDescIdx(unknown));
+        }
+    }
+}
+
+/// Append every type variable of the innermost scope that carries a
+/// requirement, and everything a waiting relation is a requirement on.
+fn appendRequiredVars(self: *Self, pending: *std.ArrayListUnmanaged(Var), env: *Env, instantiation_dispatchers_start: usize) std.mem.Allocator.Error!void {
     for (env.var_pool.getVarsForRank(env.rank())) |var_| {
         const resolved = self.types.resolveVar(var_);
         const constraints = switch (resolved.desc.content) {
@@ -43567,10 +43637,6 @@ fn keepRequirementVarsWeak(self: *Self, env: *Env, instantiation_dispatchers_sta
         try pending.append(self.gpa, deferred.var_);
         for (self.types.sliceStaticDispatchConstraints(deferred.constraints)) |constraint| try pending.append(self.gpa, constraint.fn_var);
     }
-    for (env.held_selections.items) |deferred| {
-        try pending.append(self.gpa, deferred.var_);
-        for (self.types.sliceStaticDispatchConstraints(deferred.constraints)) |constraint| try pending.append(self.gpa, constraint.fn_var);
-    }
     for (env.deferred_static_dispatch_constraints.items()) |deferred| {
         try pending.append(self.gpa, deferred.var_);
         for (self.types.sliceStaticDispatchConstraints(deferred.constraints)) |constraint| try pending.append(self.gpa, constraint.fn_var);
@@ -43596,7 +43662,6 @@ fn keepRequirementVarsWeak(self: *Self, env: *Env, instantiation_dispatchers_sta
         try pending.append(self.gpa, parked.dispatcher_var);
         try pending.append(self.gpa, parked.constraint.fn_var);
     }
-    try self.pinWeakClasses(&pending, outer_rank, env);
 }
 
 /// Keep every class a recursive group's weak value member reaches out of the
@@ -43626,13 +43691,20 @@ fn keepWeakGroupMembersWeak(self: *Self, defs: []const CIR.Def.Idx, env: *Env) s
 /// them generalizes at the boundary being judged: each stays one weak variable
 /// shared by every use. Consumes `pending`.
 fn pinWeakClasses(self: *Self, pending: *std.ArrayListUnmanaged(Var), outer_rank: Rank, env: *Env) std.mem.Allocator.Error!void {
-    var seen: collections.DenseMapUnmanaged(Var, void) = .empty;
-    defer seen.deinit(self.gpa);
+    var weak: collections.DenseMapUnmanaged(Var, void) = .empty;
+    defer weak.deinit(self.gpa);
+    try self.collectWeakClasses(pending, &weak);
+    var classes = weak.keyIterator();
+    while (classes.next()) |class| try self.pinVarAtRank(class.*, outer_rank, env);
+}
+
+/// Collect every class that `pending` reaches, through requirements as well,
+/// and no scheme has generalized.
+fn collectWeakClasses(self: *Self, pending: *std.ArrayListUnmanaged(Var), weak: *collections.DenseMapUnmanaged(Var, void)) std.mem.Allocator.Error!void {
     while (pending.pop()) |var_| {
         const resolved = self.types.resolveVar(var_);
         if (resolved.desc.rank == .generalized) continue;
-        if ((try seen.getOrPut(self.gpa, resolved.var_)).found_existing) continue;
-        try self.pinVarAtRank(resolved.var_, outer_rank, env);
+        if ((try weak.getOrPut(self.gpa, resolved.var_)).found_existing) continue;
         switch (resolved.desc.content) {
             .err, .field_presence => {},
             .flex => |flex| for (self.types.sliceStaticDispatchConstraints(flex.constraints)) |constraint| try pending.append(self.gpa, constraint.fn_var),
@@ -44174,7 +44246,7 @@ fn appendPendingMethodChoiceSignatures(self: *Self, roots: []const Var, env: *En
         try signature_vars.append(self.gpa, receiver);
         try self.appendReceiverConstraintSignatures(receiver, signature_vars);
     }
-    for ([_][]const DeferredConstraintCheck{ env.deferred_static_dispatch_constraints.items(), env.held_selections.items }) |relations| {
+    for ([_][]const DeferredConstraintCheck{ env.deferred_static_dispatch_constraints.items(), env.held_selections.items, env.weak_selections.items }) |relations| {
         for (relations) |deferred| {
             try signature_vars.append(self.gpa, deferred.var_);
             for (self.types.sliceStaticDispatchConstraints(deferred.constraints)) |constraint| try signature_vars.append(self.gpa, constraint.fn_var);
@@ -51054,6 +51126,9 @@ fn finalizeTypes(self: *Self, env: *Env, scope: FinalizeScope) std.mem.Allocator
     try self.checkPendingDefaults(env);
     // Finalization reads every pending relation's callables.
     try self.linkAllDeferredUses();
+    // No other definition is left to decide what the constants left undecided.
+    try env.held_selections.appendSlice(self.gpa, env.weak_selections.items);
+    env.weak_selections.clearRetainingCapacity();
     try self.judgeFieldKindsAtBoundary(env);
     try self.dischargeDeferredResultRelations(env);
 
@@ -51486,6 +51561,16 @@ fn runLiteralDefaultingRounds(self: *Self, env: *Env, universe: LiteralDefaultUn
                     if (gop.found_existing) continue;
                     try self.literal_defaulting_open_roots.append(self.gpa, resolved.var_);
                 }
+                // The ones beneath a held relation do not exist yet.
+                if (self.held_literal_kinds.count() != 0) for (env.held_selections.items) |held| {
+                    const state = self.held_dispatch_states.get(self.types.sliceStaticDispatchConstraints(held.constraints)[0].fn_var).?;
+                    for (self.held_dispatch_unknowns.items[state.unknowns_start..][0..self.dispatch_answers.items[state.answer].unknowns_len]) |unknown| {
+                        const resolved = self.types.resolveVar(unknown);
+                        if (resolved.desc.content != .flex or resolved.desc.rank == .generalized or !self.held_literal_kinds.contains(resolved.var_)) continue;
+                        if ((try self.literal_defaulting_seen_roots.getOrPut(resolved.var_)).found_existing) continue;
+                        try self.literal_defaulting_open_roots.append(self.gpa, resolved.var_);
+                    }
+                };
             },
             .boundary => |boundary| {
                 // Re-fetch the pool slice each round (commits may have grown and
@@ -53891,8 +53976,31 @@ fn captureEscapedSchemeDispatchRequirements(
     env: *Env,
 ) Allocator.Error!void {
     try self.captureSchemeDispatchRequirements(roots, env, null);
+    try self.captureHeldSchemeRequirements(roots, env);
     self.assertSchemeRequirementBoundaryQuiescent(roots);
     for (roots) |root| try self.captured_scheme_owners.put(self.gpa, root.owner, {});
+}
+
+/// Publish each held relation of these roots with the scheme that owns it. An
+/// enclosing scope decides what it requires (`dispatchSelectionIsEnclosing`),
+/// so each use of the scheme makes the selection for itself.
+fn captureHeldSchemeRequirements(self: *Self, roots: []const BoundaryRoot, env: *const Env) Allocator.Error!void {
+    for (env.held_selections.items) |held| {
+        const constraint = self.types.sliceStaticDispatchConstraints(held.constraints)[0];
+        const owner = self.prospectiveSchemeOwner(self.dispatchRelationOwner(constraint.fn_var)) orelse continue;
+        for (roots) |root| {
+            if (root.owner != owner) continue;
+            const scheme_idx = try self.ensureTypeScheme(owner, env.rank());
+            try self.type_schemes.items[scheme_idx].dispatch_requirements.append(self.gpa, .{
+                .receiver_var = held.var_,
+                .constraint = constraint,
+                .deferred_generated_codec = false,
+                .pristine_codec_is_scheme_only = false,
+                .failure_expr = .of(if (held.failure_expr.get()) |expr| @as(CIR.Expr.Idx, @fromBackingInt(expr)) else constraintIntroExpr(constraint)),
+                .structural_origin = .{ .receiver_var = held.var_, .constraint_fn_var = constraint.fn_var },
+            });
+        }
+    }
 }
 
 fn addSchemeDispatchRequirementsToBoundaryReachability(
@@ -54180,7 +54288,7 @@ fn boundaryDefaultsReceiver(self: *Self, defaulting: BoundaryDefaulting, resolve
         .none => false,
         .gated => resolved.desc.rank == rank and
             !self.boundary_reachable_vars.contains(resolved.var_) and
-            self.varLiteralKind(resolved.var_) != null,
+            self.openLiteralKind(resolved.var_) != null,
     };
 }
 
@@ -54236,7 +54344,8 @@ fn collectBoundaryReachableVars(self: *Self, roots: []const BoundaryRoot) std.me
 /// revisited until a pass relates no new interpolation. Returns whether any
 /// same-method requirements were related.
 fn relateBoundaryRequirements(self: *Self, roots: []const BoundaryRoot, env: *Env) std.mem.Allocator.Error!bool {
-    const defaulting: BoundaryDefaulting = if (try self.boundaryHasLiteralCandidate(env)) .gated else .none;
+    try self.indexHeldUnknowns(env.held_selections.items);
+    const defaulting: BoundaryDefaulting = if (self.held_literal_kinds.count() != 0 or try self.boundaryHasLiteralCandidate(env)) .gated else .none;
     var related_interpolations: std.AutoHashMapUnmanaged(Var, void) = .empty;
     defer related_interpolations.deinit(self.gpa);
     var related_methods = false;
@@ -54262,17 +54371,21 @@ fn defaultLiteralsAtGeneralizationBoundaryMultiRoot(
     defer boundary_codecs.deinit(self.gpa);
 
     try self.settlePendingLiterals(env, .boundary);
-    try self.selectPublishedDispatches(roots, env);
-    try self.settleBoundaryLocalDerivedCodecRecords(roots, env);
+    while (true) {
+        try self.settleBoundaryLocalDerivedCodecRecords(roots, env);
 
-    // Generalization publishes a complete scheme: its root type plus every
-    // unresolved method relation the definition owns. Capture those relations
-    // even when this boundary has no literal candidates of its own.
-    try self.captureSchemeDispatchRequirements(roots, env, &boundary_codecs);
+        // Generalization publishes a complete scheme: its root type plus every
+        // unresolved method relation the definition owns. Capture those relations
+        // even when this boundary has no literal candidates of its own.
+        try self.captureSchemeDispatchRequirements(roots, env, &boundary_codecs);
 
-    if (try self.relateBoundaryRequirements(roots, env)) {
-        try self.checkStaticDispatchConstraints(env, false);
-        try self.checkAllConstraints(env);
+        if (try self.relateBoundaryRequirements(roots, env)) {
+            try self.checkStaticDispatchConstraints(env, false);
+            try self.checkAllConstraints(env);
+        }
+        // A held relation that selects its target here adds requirements to
+        // capture and to relate.
+        if (!try self.settlePublishedSelections(roots, env)) break;
     }
     // Before literals take their defaults, so a decision can still give them
     // their types; relations this boundary's own work queues are decided at
@@ -54549,7 +54662,8 @@ fn deferredDispatchRelationIsQueued(
 /// held back from it.
 fn deferredDispatchRelationIsWaiting(self: *const Self, env: *const Env, receiver_var: Var, fn_var: Var) bool {
     return self.deferredDispatchRelationIsQueued(env.deferred_static_dispatch_constraints.items(), receiver_var, fn_var) or
-        self.deferredDispatchRelationIsQueued(env.held_selections.items, receiver_var, fn_var);
+        self.deferredDispatchRelationIsQueued(env.held_selections.items, receiver_var, fn_var) or
+        self.deferredDispatchRelationIsQueued(env.weak_selections.items, receiver_var, fn_var);
 }
 
 /// How many of `fn_vars` name a callable whose dispatch relation is now
@@ -54585,6 +54699,7 @@ fn anyDeferredDispatchReceiverResolved(self: *Self, env: *Env) Allocator.Error!b
     for (env.held_selections.items) |held| {
         if (try self.heldDispatchStateChanged(held)) return true;
     }
+    if (try self.changedWeakSelection(env) != null) return true;
     for (env.deferred_static_dispatch_constraints.items()[self.unchangedParkedPrefix(env)..]) |deferred| {
         if (self.types.resolveVar(deferred.var_).desc.content == .flex) continue;
         if (deferred.waiting_on_target_def or deferred.waiting_on_repeated_state) continue;
@@ -59157,10 +59272,10 @@ fn encodeDispatchReplayShape(
     constraint: StaticDispatchConstraint,
     method_lookup: StaticDispatchMethodBinding,
 ) Allocator.Error!?u64 {
-    return self.encodeDispatchShapeOf(dispatcher_var, constraint, dispatchReplayBinding(method_lookup));
+    return self.encodeDispatchShapeOf(dispatcher_var, constraint, dispatchReplayBinding(method_lookup), .distinct);
 }
 
-fn encodeDispatchShapeOf(self: *Self, dispatcher_var: Var, constraint: StaticDispatchConstraint, binding: DispatchReplayBinding) Allocator.Error!?u64 {
+fn encodeDispatchShapeOf(self: *Self, dispatcher_var: Var, constraint: StaticDispatchConstraint, binding: DispatchReplayBinding, frozen: FrozenShapes) Allocator.Error!?u64 {
     const out = &self.scratch_replay_shape;
     out.clearRetainingCapacity();
     self.scratch_replay_shape_vars.clearRetainingCapacity();
@@ -59180,14 +59295,26 @@ fn encodeDispatchShapeOf(self: *Self, dispatcher_var: Var, constraint: StaticDis
     try out.append(self.gpa, @intFromBool(receiver_is_first_arg));
     if (!receiver_is_first_arg) try stack.append(self.gpa, dispatcher_var);
     try stack.append(self.gpa, constraint.fn_var);
-    try self.appendReplayShapeWalk() orelse return null;
+    try self.appendReplayShapeWalk(frozen) orelse return null;
     return std.hash.Wyhash.hash(0, out.items);
 }
+
+/// The flags of a class that a relation can observe, whether or not its
+/// storage is shared with a frozen copy.
+fn flagsIgnoringStorage(all: types_mod.types.DescriptorFlags) types_mod.types.DescriptorFlags {
+    var flags = all.relational();
+    flags.frozen = false;
+    return flags;
+}
+
+/// Whether a type that several uses share (`DescriptorFlags.frozen`) has a
+/// shape of its own or the shape of any other such type.
+const FrozenShapes = enum { distinct, same };
 
 /// Encode the types on `scratch_ground_vars` into `scratch_replay_shape`,
 /// numbering variables in `scratch_replay_shape_vars`; null when one of them
 /// holds an error.
-fn appendReplayShapeWalk(self: *Self) Allocator.Error!?void {
+fn appendReplayShapeWalk(self: *Self, frozen: FrozenShapes) Allocator.Error!?void {
     const out = &self.scratch_replay_shape;
     const stack = &self.scratch_ground_vars;
     while (stack.pop()) |next| {
@@ -59199,7 +59326,10 @@ fn appendReplayShapeWalk(self: *Self) Allocator.Error!?void {
             continue;
         }
         seen.value_ptr.* = @intCast(self.scratch_replay_shape_vars.count() - 1);
-        const relational_flags: u16 = @bitCast(resolved.desc.flags.relational());
+        const relational_flags: u16 = @bitCast(switch (frozen) {
+            .distinct => resolved.desc.flags.relational(),
+            .same => flagsIgnoringStorage(resolved.desc.flags),
+        });
         try out.appendSlice(self.gpa, &.{ @truncate(relational_flags), @truncate(relational_flags >> 8) });
         // Children are pushed in reverse, so they are encoded in order.
         switch (resolved.desc.content) {
@@ -60592,7 +60722,7 @@ fn encodeUseReplayShape(self: *Self, scheme_root: Var, instance_root: Var) Alloc
     stack.clearRetainingCapacity();
     try appendReplayWord(out, self.gpa, @backingInt(self.types.resolveVar(scheme_root).var_));
     try stack.append(self.gpa, instance_root);
-    try self.appendReplayShapeWalk() orelse return null;
+    try self.appendReplayShapeWalk(.distinct) orelse return null;
     return std.hash.Wyhash.hash(0, out.items);
 }
 
@@ -61894,7 +62024,7 @@ fn answerRepeatedSelection(
         return .waits;
     }
     const root = self.derivationRootAbove(parent_constraint_fn_var).?;
-    const hash = try self.dispatchAnswerHash(root, dispatcher_var, constraint, method_lookup) orelse return .select;
+    var hash = try self.dispatchAnswerHash(root, dispatcher_var, constraint, method_lookup) orelse return .select;
 
     var selects_now = false;
     if (self.held_dispatch_states.getPtr(constraint.fn_var)) |state| {
@@ -61926,7 +62056,7 @@ fn answerRepeatedSelection(
         };
     }
 
-    if (self.findDispatchAnswer(hash, root, self.scratch_replay_shape.items)) |answer_idx| {
+    while (self.findDispatchAnswer(hash, root, self.scratch_replay_shape.items)) |answer_idx| {
         const answer = self.dispatch_answers.items[answer_idx];
         if (answer.callable.get()) |callable| {
             const taught = try self.instantiateVar(callable, env, .{ .explicit = region }, .none);
@@ -61937,16 +62067,20 @@ fn answerRepeatedSelection(
                 .closed => |method_var| return .{ .closed = method_var },
                 .unsolved, .different, .unlisted => {},
             }
+            const taught_hash = (try self.dispatchAnswerHash(root, dispatcher_var, constraint, method_lookup)) orelse return .select;
+            if (!selects_now and taught_hash != answer.taught_hash) {
+                // Its own types make more of the answer than the unit's did,
+                // so it has a different state, which may have an answer too.
+                if (taught_hash == hash) break;
+                hash = taught_hash;
+                continue;
+            }
             if (!selects_now) {
                 switch (self.dispatchAnswerProgress(answer_idx)) {
                     .blocked => |blocked_on| self.blockInnermostUnit(blocked_on),
                     .rejected, .finished => {},
                 }
-                const taught_hash = (try self.dispatchAnswerHash(root, dispatcher_var, constraint, method_lookup)) orelse return .select;
-                // Its unknowns are the answer's only while it has the shape
-                // the unit left.
-                if (taught_hash != answer.taught_hash) return .select;
-                try self.collectDispatchUnknowns(&self.scratch_dispatch_unknowns);
+                try self.collectDispatchUnknowns(constraint.fn_var, &self.scratch_dispatch_unknowns);
                 const unknowns_start: u32 = @intCast(self.held_dispatch_unknowns.items.len);
                 try self.held_dispatch_unknowns.appendSlice(self.gpa, self.scratch_dispatch_unknowns.items);
                 if (self.selection_units.items.len != 0) {
@@ -61966,21 +62100,15 @@ fn answerRepeatedSelection(
                 drain.entry_is_held = true;
                 return .waits;
             }
+            hash = taught_hash;
+            break;
         } else return .select;
-        const taught_hash = (try self.dispatchAnswerHash(root, dispatcher_var, constraint, method_lookup)) orelse return .select;
-        drain.opened_unit = .{
-            .answer = try self.openDispatchAnswer(taught_hash, root),
-            .first = env.deferred_static_dispatch_constraints.items().len,
-            .pool_start = env.var_pool.getVarsForRank(env.rank()).len,
-            .receiver_var = dispatcher_var,
-            .binding = dispatchReplayBinding(method_lookup),
-        };
-        return .select;
     }
     drain.opened_unit = .{
         .answer = try self.openDispatchAnswer(hash, root),
         .first = env.deferred_static_dispatch_constraints.items().len,
         .pool_start = env.var_pool.getVarsForRank(env.rank()).len,
+        .first_var = self.types.len(),
         .receiver_var = dispatcher_var,
         .binding = dispatchReplayBinding(method_lookup),
     };
@@ -62054,7 +62182,7 @@ fn waitsForHeldSelection(self: *const Self, fn_var: Var, blocked_on: Var) bool {
 /// Encode an obligation's state into `scratch_replay_shape` and hash it
 /// within the derivation of `root`, or null when it holds an error.
 fn dispatchAnswerHash(self: *Self, root: u32, dispatcher_var: Var, constraint: StaticDispatchConstraint, method_lookup: StaticDispatchMethodBinding) Allocator.Error!?u64 {
-    const shape = try self.encodeDispatchReplayShape(dispatcher_var, constraint, method_lookup) orelse return null;
+    const shape = try self.encodeDispatchShapeOf(dispatcher_var, constraint, dispatchReplayBinding(method_lookup), .same) orelse return null;
     return std.hash.Wyhash.hash(shape, std.mem.asBytes(&root));
 }
 
@@ -62090,7 +62218,7 @@ fn openDispatchAnswer(self: *Self, hash: u64, root: u32) Allocator.Error!u32 {
 
 /// Process everything the edge just selected for `constraint_fn_var` requires
 /// before any other queued relation, to find its state's answer.
-fn beginSelectionUnit(self: *Self, env: *Env, drain: *const StaticDispatchDrain, answer: u32, constraint: StaticDispatchConstraint, receiver_var: Var, binding: DispatchReplayBinding, first: usize, pool_start: usize) Allocator.Error!void {
+fn beginSelectionUnit(self: *Self, env: *Env, drain: *const StaticDispatchDrain, answer: u32, constraint: StaticDispatchConstraint, receiver_var: Var, binding: DispatchReplayBinding, first: usize, pool_start: usize, first_var: u64) Allocator.Error!void {
     if (self.selection_units.items.len != 0) try self.gatherUnitLiterals(env, &self.selection_units.items[self.selection_units.items.len - 1]);
     const done_ranges_start = self.unit_done_ranges.items.len;
     try self.selection_units.append(self.gpa, .{
@@ -62109,6 +62237,7 @@ fn beginSelectionUnit(self: *Self, env: *Env, drain: *const StaticDispatchDrain,
         .held_start = env.held_selections.items.len,
         .literals_start = self.unit_literals.items.len,
         .next_pool_var = pool_start,
+        .first_var = first_var,
         .was_default_pass = drain.is_numeric_default_pass,
     });
 }
@@ -62232,21 +62361,33 @@ fn endSelectionUnit(self: *Self, env: *Env, drain: *StaticDispatchDrain) Allocat
 
 /// A copy of a selected edge's callable whose variables are all quantified,
 /// so each use of the answer relates its own state to a fresh instance. Null
-/// when the callable holds an error or a row that may still lift into a
-/// nominal type, which no copy can stand for.
+/// when no copy can stand for the callable: it holds an error, or its result
+/// holds the tail of a record construction that its arguments do not. That
+/// tail is one variable every selection shares.
+/// The copy leaves out which functions decide an undecided effect, so it is
+/// undecided on its own, as every new obligation's effect is: a held relation
+/// takes its effect from the edge it closes on or selects. It also leaves out
+/// that a tail of its arguments is a construction's, which each state's own
+/// tail says for itself.
 fn copyAnswerCallable(self: *Self, root: Var) Allocator.Error!?Var {
     var copies: collections.DenseMapUnmanaged(Var, Var) = .empty;
     defer copies.deinit(self.gpa);
     var order: std.ArrayListUnmanaged(Var) = .empty;
     defer order.deinit(self.gpa);
+    const root_func = self.types.resolveThroughAliases(root).desc.content.unwrapFunc() orelse return null;
     const stack = &self.scratch_ground_vars;
     stack.clearRetainingCapacity();
+    // The arguments' parts are all copied before anything else is.
     try stack.append(self.gpa, root);
+    try stack.appendSlice(self.gpa, self.types.sliceVars(root_func.args));
+    var in_arguments = true;
     while (stack.pop()) |next| {
+        if (stack.items.len == 0) in_arguments = false;
         const resolved = self.types.resolveVar(next);
         const entry = try copies.getOrPut(self.gpa, resolved.var_);
         if (entry.found_existing) continue;
-        if (self.types.mayStillLift(resolved)) return null;
+        const flags = resolved.desc.flags;
+        if (!in_arguments and flags.uncommitted_record_tail and !flags.uncommitted_copy) return null;
         switch (resolved.desc.content) {
             .err => return null,
             .rigid => {
@@ -62256,6 +62397,11 @@ fn copyAnswerCallable(self: *Self, root: Var) Allocator.Error!?Var {
             .flex, .field_presence, .alias, .structure => {},
         }
         const copy = try self.types.freshFromContentWithRank(.{ .flex = types_mod.Flex.init() }, .generalized);
+        if (flags.uncommitted_copy) try self.types.dangerousSetVarDesc(copy, .{
+            .content = .{ .flex = types_mod.Flex.init() },
+            .rank = .generalized,
+            .flags = flags.copied(),
+        });
         try self.setVarRegion(copy, self.getRegionAt(resolved.var_));
         entry.value_ptr.* = copy;
         try order.append(self.gpa, resolved.var_);
@@ -62270,7 +62416,6 @@ fn copyAnswerCallable(self: *Self, root: Var) Allocator.Error!?Var {
                 .fn_pure, .fn_effectful, .fn_unbound => |func| {
                     try stack.append(self.gpa, func.ret);
                     try stack.appendSlice(self.gpa, self.types.sliceVars(func.args));
-                    try stack.appendSlice(self.gpa, self.types.sliceVars(func.effect_deps));
                 },
                 .tuple => |tuple| try stack.appendSlice(self.gpa, self.types.sliceVars(tuple.elems)),
                 .nominal_type => |nominal| try stack.appendSlice(self.gpa, self.types.sliceNominalArgs(nominal)),
@@ -62297,7 +62442,7 @@ fn copyAnswerCallable(self: *Self, root: Var) Allocator.Error!?Var {
         const desc = self.types.resolveVar(original).desc;
         if (desc.content == .flex) continue;
         try self.types.dangerousSetVarDesc(copies.get(original).?, .{
-            .content = try self.frozenContent(&copies, desc.content),
+            .content = try self.frozenContent(&copies, contentWithoutEffectDependencies(desc.content)),
             .rank = .generalized,
             .flags = desc.flags.copied(),
         });
@@ -62305,15 +62450,38 @@ fn copyAnswerCallable(self: *Self, root: Var) Allocator.Error!?Var {
     return copies.get(self.types.resolveVar(root).var_).?;
 }
 
+fn contentWithoutEffectDependencies(content: types_mod.Content) types_mod.Content {
+    var own = content;
+    if (own == .structure) switch (own.structure) {
+        .fn_pure, .fn_effectful, .fn_unbound => |*func| func.effect_deps = Var.SafeList.Range.empty(),
+        .record, .tuple, .nominal_type, .empty_record, .tag_union, .empty_tag_union => {},
+    };
+    return own;
+}
+
+/// Whether inference may still decide something about `class` itself: which
+/// type it is, whether a function has an effect, or whether a row lifts into a
+/// nominal type.
+fn isUndecidedClass(self: *const Self, class: types_mod.ResolvedVarDesc) bool {
+    return switch (class.desc.content) {
+        .flex => true,
+        .structure => |flat| flat == .fn_unbound or self.types.mayStillLift(class),
+        .rigid, .alias, .field_presence, .err => false,
+    };
+}
+
 /// The unknown parts of the state last encoded into `scratch_replay_shape`, in
-/// the order it numbers them.
-fn collectDispatchUnknowns(self: *Self, out: *std.ArrayListUnmanaged(Var)) Allocator.Error!void {
+/// the order it numbers them. `callable` is the state's own, whose effect its
+/// target decides.
+fn collectDispatchUnknowns(self: *Self, callable: Var, out: *std.ArrayListUnmanaged(Var)) Allocator.Error!void {
+    const own = self.types.resolveThroughAliases(callable).var_;
     try out.resize(self.gpa, self.scratch_replay_shape_vars.count());
     var walked = self.scratch_replay_shape_vars.iterator();
     while (walked.next()) |entry| out.items[entry.value_ptr.*] = entry.key_ptr.*;
     var len: usize = 0;
     for (out.items) |var_| {
-        if (self.types.resolveVar(var_).desc.content != .flex) continue;
+        const resolved = self.types.resolveVar(var_);
+        if (resolved.var_ == own or !self.isUndecidedClass(resolved)) continue;
         out.items[len] = var_;
         len += 1;
     }
@@ -62326,15 +62494,18 @@ fn indexHeldUnknowns(self: *Self, held: []const DeferredConstraintCheck) Allocat
     self.held_literal_kinds.clearRetainingCapacity();
     self.held_reach_heads.clearRetainingCapacity();
     self.held_reaches.clearRetainingCapacity();
+    self.held_requirement_roots.clearRetainingCapacity();
     for (held) |entry| {
         const constraint = self.types.sliceStaticDispatchConstraints(entry.constraints)[0];
         const state = self.held_dispatch_states.get(constraint.fn_var).?;
         const answer = self.dispatch_answers.items[state.answer];
         const unknowns = self.held_dispatch_unknowns.items[state.unknowns_start..][0..answer.unknowns_len];
         for (unknowns, self.dispatch_answer_unknowns.items[answer.unknowns_start..][0..answer.unknowns_len]) |unknown, known| {
-            const kind = known.literal orelse continue;
+            if (!known.has_requirement) continue;
             const resolved = self.types.resolveVar(unknown);
             if (resolved.desc.content != .flex) continue;
+            try self.held_requirement_roots.put(self.gpa, resolved.var_, {});
+            const kind = known.literal orelse continue;
             const gop = try self.held_literal_kinds.getOrPut(self.gpa, resolved.var_);
             // A number's type decides over a string's, as it does for the
             // literals of one class.
@@ -62363,8 +62534,18 @@ fn openLiteralKind(self: *Self, root: Var) ?StaticDispatchConstraint.LiteralKind
 /// Fill `literal_defaulting_footprint` with everything the requirements on
 /// `root` reach, through pending use copies and the indexed held relations.
 fn collectLiteralFootprint(self: *Self, root: Var, has_receiver_copies: bool) Allocator.Error!void {
+    return self.collectFootprintCreatedSince(root, 0, has_receiver_copies);
+}
+
+/// `collectLiteralFootprint` without the requirements on `root` itself that
+/// are older than `first_var`.
+fn collectFootprintCreatedSince(self: *Self, root: Var, first_var: u64, has_receiver_copies: bool) Allocator.Error!void {
     const footprint = &self.literal_defaulting_footprint;
-    try self.collectConstraintSignatureReachable(self.types.resolveVar(root).desc.content.flex.constraints, footprint);
+    footprint.clearRetainingCapacity();
+    for (self.types.sliceStaticDispatchConstraints(self.types.resolveVar(root).desc.content.flex.constraints)) |constraint| {
+        if (constraint.origin == .from_literal or @backingInt(constraint.fn_var) < first_var) continue;
+        try self.collectReachableVars(constraint.fn_var, footprint);
+    }
     if (has_receiver_copies) try self.collectReceiverCopyFootprint(root);
     if (self.held_reach_heads.count() == 0) return;
     const pending = &self.scratch_other_unknowns;
@@ -62428,13 +62609,14 @@ fn defaultUnitLiterals(self: *Self, env: *Env, drain: *StaticDispatchDrain, unit
     self.unit_literals.shrinkRetainingCapacity(kept);
     if (kept == unit.literals_start) return false;
 
-    _ = try self.encodeDispatchShapeOf(unit.receiver_var, unit.constraint, unit.binding) orelse return false;
-    try self.collectDispatchUnknowns(&self.scratch_dispatch_unknowns);
+    _ = try self.encodeDispatchShapeOf(unit.receiver_var, unit.constraint, unit.binding, .same) orelse return false;
+    try self.collectDispatchUnknowns(unit.constraint.fn_var, &self.scratch_dispatch_unknowns);
     const has_receiver_copies = try self.indexPendingRequirementCopies();
     var outside = self.reach_marks.acquire();
     defer self.reach_marks.release(&outside);
     for (self.scratch_dispatch_unknowns.items) |unknown| {
         try outside.insert(unknown);
+        if (self.types.resolveVar(unknown).desc.content != .flex) continue;
         try self.collectLiteralFootprint(unknown, has_receiver_copies);
         var reached = self.literal_defaulting_footprint.keyIterator();
         while (reached.next()) |var_| try outside.insert(var_.*);
@@ -62458,11 +62640,11 @@ fn defaultUnitLiterals(self: *Self, env: *Env, drain: *StaticDispatchDrain, unit
 /// Record, for the answer of a unit that is ending, which of its state's
 /// unknowns are literals' types and which reach which.
 fn describeAnswerUnknowns(self: *Self, env: *Env, unit: *const SelectionUnit) Allocator.Error!void {
-    const hash = try self.encodeDispatchShapeOf(unit.receiver_var, unit.constraint, unit.binding) orelse return;
+    const hash = try self.encodeDispatchShapeOf(unit.receiver_var, unit.constraint, unit.binding, .same) orelse return;
     const answer = &self.dispatch_answers.items[unit.answer];
     answer.taught_hash = std.hash.Wyhash.hash(hash, std.mem.asBytes(&answer.root));
     const unknowns = &self.scratch_dispatch_unknowns;
-    try self.collectDispatchUnknowns(unknowns);
+    try self.collectDispatchUnknowns(unit.constraint.fn_var, unknowns);
     answer.unknowns_start = @intCast(self.dispatch_answer_unknowns.items.len);
     answer.unknowns_len = @intCast(unknowns.items.len);
     answer.reaches_start = @intCast(self.dispatch_answer_reaches.items.len);
@@ -62470,8 +62652,17 @@ fn describeAnswerUnknowns(self: *Self, env: *Env, unit: *const SelectionUnit) Al
     try self.indexHeldUnknowns(env.held_selections.items[unit.held_start..]);
     const has_receiver_copies = try self.indexPendingRequirementCopies();
     for (unknowns.items, 0..) |unknown, from| {
-        try self.dispatch_answer_unknowns.append(self.gpa, .{ .literal = self.openLiteralKind(unknown) });
-        try self.collectLiteralFootprint(unknown, has_receiver_copies);
+        const resolved = self.types.resolveVar(unknown);
+        const is_open = resolved.desc.content == .flex;
+        try self.dispatch_answer_unknowns.append(self.gpa, .{
+            .literal = self.openLiteralKind(unknown),
+            .has_requirement = is_open and (self.openLiteralKind(unknown) != null or self.held_requirement_roots.contains(resolved.var_) or
+                for (self.types.sliceStaticDispatchConstraints(resolved.desc.content.flex.constraints)) |requirement| {
+                    if (@backingInt(requirement.fn_var) >= unit.first_var) break true;
+                } else false),
+        });
+        if (!is_open) continue;
+        try self.collectFootprintCreatedSince(unknown, unit.first_var, has_receiver_copies);
         for (unknowns.items, 0..) |other, to| {
             if (from == to or !self.literal_defaulting_footprint.contains(other)) continue;
             try self.dispatch_answer_reaches.append(self.gpa, .{ .from = @intCast(from), .to = @intCast(to) });
@@ -62488,73 +62679,541 @@ fn describeAnswerUnknowns(self: *Self, env: *Env, unit: *const SelectionUnit) Al
     }
 }
 
-/// Have every held relation whose own requirements this boundary may need
-/// select its target: one with an unknown in the type the boundary publishes
-/// or in an enclosing scope, or whose literals may decide its unknowns.
-/// Generalizing publishes the requirements on the type's variables, and those
-/// a held relation would add are not known until it selects.
-fn selectPublishedDispatches(self: *Self, roots: []const BoundaryRoot, env: *Env) Allocator.Error!void {
-    while (env.held_selections.items.len != 0) {
-        try self.collectBoundaryReachableVars(roots);
-        var forces_any = false;
-        for (env.held_selections.items) |held| {
-            if (self.dispatchSelectionIsEnclosing(env, held)) continue;
-            const constraint = self.types.sliceStaticDispatchConstraints(held.constraints)[0];
-            const state = self.held_dispatch_states.getPtr(constraint.fn_var).?;
-            const answer = self.dispatch_answers.items[state.answer];
-            state.is_forced = answer.needs_own_literals;
-            for (self.held_dispatch_unknowns.items[state.unknowns_start..][0..answer.unknowns_len]) |unknown| {
-                const resolved = self.types.resolveVar(unknown);
-                if (resolved.desc.content == .flex and
-                    (resolved.desc.rank != env.rank() or self.boundary_reachable_vars.contains(resolved.var_))) state.is_forced = true;
-            }
-            forces_any = forces_any or state.is_forced;
+/// The parts of a boundary's types that are still undecided, joined wherever a
+/// requirement relates them, in either direction and through any number of
+/// others.
+const UnknownComponents = struct {
+    gpa: Allocator,
+    nodes: std.AutoHashMapUnmanaged(Var, u32) = .empty,
+    /// Each node's parent. The first node stands for everything the boundary
+    /// does not decide.
+    parents: std.ArrayListUnmanaged(u32) = .empty,
+    /// How many nodes each component has, by its first node.
+    sizes: std.ArrayListUnmanaged(u32) = .empty,
+    /// Scratch for `holdsWhole`.
+    held_nodes: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    /// What the held relations would require of each variable: the sum of a
+    /// hash for each of their answers' unknowns it is.
+    held_requirements: std.AutoHashMapUnmanaged(Var, u64) = .empty,
+
+    const published: u32 = 0;
+
+    fn init(gpa: Allocator) Allocator.Error!UnknownComponents {
+        var self: UnknownComponents = .{ .gpa = gpa };
+        errdefer self.deinit();
+        try self.parents.append(gpa, published);
+        return self;
+    }
+
+    fn deinit(self: *UnknownComponents) void {
+        self.nodes.deinit(self.gpa);
+        self.parents.deinit(self.gpa);
+        self.sizes.deinit(self.gpa);
+        self.held_requirements.deinit(self.gpa);
+        self.held_nodes.deinit(self.gpa);
+    }
+
+    fn node(self: *UnknownComponents, root: Var) Allocator.Error!u32 {
+        const entry = try self.nodes.getOrPut(self.gpa, root);
+        if (!entry.found_existing) {
+            entry.value_ptr.* = @intCast(self.parents.items.len);
+            try self.parents.append(self.gpa, entry.value_ptr.*);
         }
-        if (!forces_any) return;
-        try self.checkStaticDispatchConstraintsHolding(env, .keep);
+        return self.first(entry.value_ptr.*);
+    }
+
+    fn first(self: *UnknownComponents, start: u32) u32 {
+        var current = start;
+        while (self.parents.items[current] != current) {
+            self.parents.items[current] = self.parents.items[self.parents.items[current]];
+            current = self.parents.items[current];
+        }
+        return current;
+    }
+
+    fn join(self: *UnknownComponents, a: u32, b: u32) void {
+        const kept = @min(self.first(a), self.first(b));
+        const joined = @max(self.first(a), self.first(b));
+        self.parents.items[joined] = kept;
+    }
+
+    fn countNodes(self: *UnknownComponents) Allocator.Error!void {
+        try self.sizes.appendNTimes(self.gpa, 0, self.parents.items.len);
+        for (0..self.parents.items.len) |index| self.sizes.items[self.first(@intCast(index))] += 1;
+    }
+
+    /// Whether `roots`, which are distinct, hold every node of each component
+    /// they hold any node of. One that is no node is related to nothing.
+    fn holdsWhole(self: *UnknownComponents, roots: *const std.AutoHashMapUnmanaged(Var, Var)) Allocator.Error!bool {
+        self.held_nodes.clearRetainingCapacity();
+        var remaining: usize = 0;
+        var iter = roots.keyIterator();
+        while (iter.next()) |root| {
+            const component = self.first(self.nodes.get(root.*) orelse continue);
+            if (!(try self.held_nodes.getOrPut(self.gpa, component)).found_existing) remaining += self.sizes.items[component];
+            remaining -= 1;
+        }
+        return remaining == 0;
+    }
+
+    /// Whether something this boundary does not decide may decide `root`.
+    fn isPublished(self: *UnknownComponents, root: Var) bool {
+        return self.first(self.nodes.get(root) orelse return false) == published;
+    }
+};
+
+/// Whether a boundary relates the requirements for one method on a type
+/// variable to each other, as it does for each variable it generalizes.
+const BoundaryRequirements = enum { related, separate };
+
+/// Join everything undecided in `types` to each other and to `joined`, and to
+/// everything the boundary does not decide when one belongs to an enclosing
+/// scope. A variable's own requirements are not part of its type.
+fn joinOpenVars(self: *Self, components: *UnknownComponents, types: []const Var, joined: ?u32, env: *const Env) Allocator.Error!void {
+    var pending: std.ArrayList(Var) = .empty;
+    defer pending.deinit(self.gpa);
+    var seen = self.reach_marks.acquire();
+    defer self.reach_marks.release(&seen);
+    var component = joined;
+    try pending.appendSlice(self.gpa, types);
+    while (pending.pop()) |var_| {
+        const resolved = self.types.resolveVar(var_);
+        if (seen.contains(resolved.var_)) continue;
+        try seen.insert(resolved.var_);
+        switch (resolved.desc.content) {
+            .flex => {
+                const own = try components.node(resolved.var_);
+                if (resolved.desc.rank != env.rank()) components.join(own, UnknownComponents.published);
+                if (component) |other| components.join(own, other) else component = own;
+            },
+            .rigid => {
+                if (component) |other| components.join(other, UnknownComponents.published);
+                component = UnknownComponents.published;
+            },
+            .structure, .alias, .field_presence, .err => {
+                if (self.isUndecidedClass(resolved)) {
+                    const own = try components.node(resolved.var_);
+                    if (resolved.desc.rank != env.rank()) components.join(own, UnknownComponents.published);
+                    if (component) |other| components.join(own, other) else component = own;
+                }
+                try self.appendTypeChildren(resolved.desc.content, &pending);
+            },
+        }
     }
 }
 
-/// Once no literal is left to default, have the longest held relation of this
-/// boundary select its target, unless its state differs from its answer's
-/// only in unknowns that nothing constrains. False when none is held.
-fn releaseHeldAfterDefaults(self: *Self, env: *Env) Allocator.Error!bool {
-    const constraint = for (env.held_selections.items) |held| {
-        if (!self.dispatchSelectionIsEnclosing(env, held)) break self.types.sliceStaticDispatchConstraints(held.constraints)[0];
-    } else return false;
-    try self.mergeUnconstrainedUnknowns(constraint, env);
-    self.held_dispatch_states.getPtr(constraint.fn_var).?.is_forced = true;
-    try self.checkStaticDispatchConstraintsHolding(env, .keep);
+/// Join what a waiting relation relates. One on a type that is still open is a
+/// requirement of that type; any other waits for something the boundary does
+/// not decide.
+fn joinWaitingRelation(self: *Self, components: *UnknownComponents, receiver_var: Var, constraints: StaticDispatchConstraint.SafeList.Range, env: *const Env) Allocator.Error!void {
+    const receiver = self.types.resolveVar(receiver_var);
+    const joined = if (receiver.desc.content == .flex) try components.node(receiver.var_) else UnknownComponents.published;
+    try self.joinOpenVars(components, &.{receiver_var}, joined, env);
+    for (self.types.sliceStaticDispatchConstraints(constraints)) |constraint| {
+        // Its target decides the callable's own effect.
+        const callable = self.types.resolveThroughAliases(constraint.fn_var).desc.content.unwrapFunc() orelse {
+            try self.joinOpenVars(components, &.{constraint.fn_var}, joined, env);
+            continue;
+        };
+        try self.joinOpenVars(components, self.types.sliceVars(callable.args), joined, env);
+        try self.joinOpenVars(components, &.{callable.ret}, joined, env);
+    }
+}
+
+/// Which of this boundary's open variables the requirements on them relate,
+/// those the indexed held relations would add included. Everything reachable
+/// from `boundary_reachable_vars` counts as published, and so does everything a
+/// pending judgment has yet to look at.
+fn collectUnknownComponents(self: *Self, components: *UnknownComponents, env: *Env) Allocator.Error!void {
+    const published = UnknownComponents.published;
+    self.literal_candidate_scanned_roots.clearRetainingCapacity();
+    for (env.var_pool.getVarsForRank(env.rank())) |pool_var| {
+        const resolved = self.types.resolveVar(pool_var);
+        if (resolved.desc.content != .flex or resolved.desc.content.flex.constraints.isEmpty()) continue;
+        if (try self.literal_candidate_scanned_roots.testAndInsert(resolved.var_)) continue;
+        try self.joinWaitingRelation(components, resolved.var_, resolved.desc.content.flex.constraints, env);
+    }
+    for (env.held_selections.items) |held| {
+        const constraint = self.types.sliceStaticDispatchConstraints(held.constraints)[0];
+        const state = self.held_dispatch_states.get(constraint.fn_var).?;
+        const answer = self.dispatch_answers.items[state.answer];
+        const unknowns = self.held_dispatch_unknowns.items[state.unknowns_start..][0..answer.unknowns_len];
+        for (self.dispatch_answer_reaches.items[answer.reaches_start..][0..answer.reaches_len]) |reach| {
+            try self.joinOpenVars(components, &.{ unknowns[reach.from], unknowns[reach.to] }, null, env);
+        }
+        for (unknowns, self.dispatch_answer_unknowns.items[answer.unknowns_start..][0..answer.unknowns_len], 0..) |unknown, known, position| {
+            if (!known.has_requirement) continue;
+            const required = try components.held_requirements.getOrPut(self.gpa, self.types.resolveVar(unknown).var_);
+            if (!required.found_existing) required.value_ptr.* = 0;
+            required.value_ptr.* +%= std.hash.Wyhash.hash(position, std.mem.asBytes(&state.answer));
+        }
+    }
+
+    for (env.deferred_static_dispatch_constraints.items()) |waiting| try self.joinWaitingRelation(components, waiting.var_, waiting.constraints, env);
+    for (self.scratch_deferred_static_dispatch_constraints.sliceFromStart(0)) |waiting| try self.joinWaitingRelation(components, waiting.var_, waiting.constraints, env);
+    for (self.pending_scheme_requirement_dispatchers.items) |dispatcher_idx| {
+        const dispatcher = self.instantiation_dispatchers.items[dispatcher_idx];
+        try self.joinWaitingRelation(components, dispatcher.dispatcher_var, dispatcher.constraints, env);
+    }
+    for (self.final_codec_dispatch_constraints.items) |parked| try self.joinOpenVars(components, &.{ parked.dispatcher_var, parked.constraint.fn_var }, published, env);
+    for (self.open_recursive_dispatches.items) |open| try self.joinOpenVars(components, &.{open.constraint.fn_var}, published, env);
+    for (self.pending_tuple_accesses.items) |pending| try self.joinOpenVars(components, &.{ pending.tuple_var, pending.result_var }, published, env);
+    for (self.pending_record_destructs.items) |pending| try self.joinOpenVars(components, &.{ pending.payload_var, pending.binder_var }, published, env);
+    for (self.deferred_result_relations.items) |pending| try self.joinOpenVars(components, &.{ pending.escaped, pending.placeholder, pending.expected }, published, env);
+    for (self.pending_predeclared_scheme_uses.items) |pending| try self.joinOpenVars(components, &.{pending.use_var}, published, env);
+    for (self.postponed_exhaustiveness.items) |postponed| try self.joinOpenVars(components, &.{switch (postponed.site) {
+        .match => |match_expr| ModuleEnv.varFrom(self.cir.store.getExpr(match_expr).e_match.cond),
+        .destructure => |destructure| destructure.value_var,
+    }}, published, env);
+
+    var nodes = components.nodes.iterator();
+    while (nodes.next()) |entry| {
+        if (self.boundary_reachable_vars.contains(entry.key_ptr.*)) components.join(entry.value_ptr.*, published);
+    }
+    try components.countNodes();
+}
+
+/// Bring the held relations whose own requirements this boundary may need
+/// closer to being settled, and return whether there were any: those with an
+/// unknown that a requirement relates to the type the boundary publishes or to
+/// an enclosing scope, and those whose own literals may decide their unknowns.
+/// Generalizing publishes the requirements on the type's variables, and the
+/// ones a held relation would add are not known until it selects its target.
+/// Such relations often differ only in unknowns that nothing published
+/// relates to, whose defaults nothing else can change, so those are settled
+/// first, and relations that this makes the same close on one another.
+fn settlePublishedSelections(self: *Self, roots: []const BoundaryRoot, env: *Env) Allocator.Error!bool {
+    if (env.held_selections.items.len == 0) return false;
+    try self.collectBoundaryReachableVars(roots);
+    try self.indexHeldUnknowns(env.held_selections.items);
+    var components = try UnknownComponents.init(self.gpa);
+    defer components.deinit();
+    try self.collectUnknownComponents(&components, env);
+
+    var needs_any = false;
+    for (env.held_selections.items) |held| needs_any = needs_any or self.boundaryNeedsSelection(held, &components, env);
+    if (!needs_any) return false;
+    if (try self.settleIsolatedUnknowns(&components, env)) return true;
+    for (env.held_selections.items) |held| {
+        if (!self.boundaryNeedsSelection(held, &components, env)) continue;
+        const constraint = self.types.sliceStaticDispatchConstraints(held.constraints)[0];
+        self.held_dispatch_states.getPtr(constraint.fn_var).?.is_forced = true;
+    }
+    try self.checkStaticDispatchConstraints(env, false);
     return true;
 }
 
-/// Make a held relation's unknowns those of the edge that found its answer
-/// when none of them has a requirement or is part of what the boundary
-/// publishes, so no program can tell them apart.
-fn mergeUnconstrainedUnknowns(self: *Self, constraint: StaticDispatchConstraint, env: *Env) Allocator.Error!void {
+fn boundaryNeedsSelection(self: *Self, held: DeferredConstraintCheck, components: *UnknownComponents, env: *const Env) bool {
+    if (self.dispatchSelectionIsEnclosing(env, held)) return false;
+    const constraint = self.types.sliceStaticDispatchConstraints(held.constraints)[0];
     const state = self.held_dispatch_states.get(constraint.fn_var).?;
     const answer = self.dispatch_answers.items[state.answer];
-    const edge = self.dispatch_target_instantiations.items[answer.edge.get() orelse return];
-    if (answer.reaches_len != 0 or answer.blocked_on != .none or self.types.varStaticDispatchRejected(edge.constraint_fn_var)) return;
-    const own_hash = try self.encodeDispatchShapeOf(state.receiver_var, constraint, state.binding) orelse return;
-    try self.collectDispatchUnknowns(&self.scratch_dispatch_unknowns);
-    var source = constraint;
-    source.fn_var = edge.constraint_fn_var;
-    const source_hash = try self.encodeDispatchShapeOf(edge.receiver_var, source, state.binding) orelse return;
-    if (own_hash != source_hash) return;
-    try self.collectDispatchUnknowns(&self.scratch_other_unknowns);
-    for ([_][]const Var{ self.scratch_dispatch_unknowns.items, self.scratch_other_unknowns.items }) |unknowns| {
-        for (unknowns) |unknown| {
-            const resolved = self.types.resolveVar(unknown);
-            const flex = resolved.desc.content.flex;
-            if (flex.literal != .none or flex.constraints.len() != 0 or resolved.desc.rank != env.rank() or
-                self.boundary_reachable_vars.contains(resolved.var_)) return;
+    if (answer.needs_own_literals) return true;
+    for (self.held_dispatch_unknowns.items[state.unknowns_start..][0..answer.unknowns_len]) |unknown| {
+        const resolved = self.types.resolveVar(unknown);
+        if (resolved.desc.content != .flex) continue;
+        if (resolved.desc.rank != env.rank() or self.boundary_reachable_vars.contains(resolved.var_) or components.isPublished(resolved.var_)) return true;
+    }
+    return false;
+}
+
+/// Make held relations the same that no program can tell apart, and when there
+/// are none, give defaults to the literals that no requirement relates to
+/// anything the boundary does not decide. False when neither changed anything.
+fn settleIsolatedUnknowns(self: *Self, components: *UnknownComponents, env: *Env) Allocator.Error!bool {
+    if (try self.mergeHeldStates(components, .related, env)) {
+        try self.checkStaticDispatchConstraints(env, false);
+        return true;
+    }
+
+    const roots = &self.literal_defaulting_open_roots;
+    roots.clearRetainingCapacity();
+    self.literal_defaulting_seen_roots.clearRetainingCapacity();
+    for (env.var_pool.getVarsForRank(env.rank())) |pool_var| {
+        const resolved = self.types.resolveVar(pool_var);
+        if (resolved.desc.content != .flex or resolved.desc.rank != env.rank()) continue;
+        if (self.openLiteralKind(resolved.var_) == null) continue;
+        if (self.boundary_reachable_vars.contains(resolved.var_) or components.isPublished(resolved.var_)) continue;
+        if ((try self.literal_defaulting_seen_roots.getOrPut(resolved.var_)).found_existing) continue;
+        try roots.append(self.gpa, resolved.var_);
+    }
+    if (roots.items.len == 0) return false;
+    const records_start = self.default_decided_records.items.len;
+    const has_receiver_copies = try self.indexPendingRequirementCopies();
+    try self.commitGatheredLiterals(.unit, has_receiver_copies, env);
+    try self.quiesceConstraints(env, true);
+    try self.checkInstantiatedStaticDispatchConstraints(env, true, .ordinary);
+    try self.quiesceConstraints(env, true);
+    try self.retractUndecidedDefaultRecords(records_start);
+    return true;
+}
+
+/// Have the held relations of a polymorphic constant select their targets
+/// wherever that may decide whether one of the constant's variables carries a
+/// requirement, which keeps it out of the constant's scheme
+/// (`keepRequirementVarsWeak`). A variable the constant publishes that nothing
+/// known requires anything of generalizes, so no relation may still mention it
+/// then. Every other relation stays held with the constant's variables.
+fn settleConstantSelections(self: *Self, roots: []const BoundaryRoot, instantiation_dispatchers_start: usize, env: *Env) Allocator.Error!void {
+    if (env.held_selections.items.len == 0) return;
+    try self.settlePendingLiterals(env, .boundary);
+    var pending: std.ArrayListUnmanaged(Var) = .empty;
+    defer pending.deinit(self.gpa);
+    var weak: collections.DenseMapUnmanaged(Var, void) = .empty;
+    defer weak.deinit(self.gpa);
+    var blocking: std.ArrayListUnmanaged(Var) = .empty;
+    defer blocking.deinit(self.gpa);
+    while (env.held_selections.items.len != 0) {
+        try self.collectBoundaryReachableVars(roots);
+        try self.indexHeldUnknowns(env.held_selections.items);
+        pending.clearRetainingCapacity();
+        weak.clearRetainingCapacity();
+        blocking.clearRetainingCapacity();
+        try self.appendRequiredVars(&pending, env, instantiation_dispatchers_start);
+        for (env.held_selections.items) |held| {
+            const state = self.held_dispatch_states.get(self.types.sliceStaticDispatchConstraints(held.constraints)[0].fn_var).?;
+            const answer = self.dispatch_answers.items[state.answer];
+            const unknowns = self.held_dispatch_unknowns.items[state.unknowns_start..][0..answer.unknowns_len];
+            for (unknowns, self.dispatch_answer_unknowns.items[answer.unknowns_start..][0..answer.unknowns_len]) |unknown, known| {
+                if (known.has_requirement) try pending.append(self.gpa, unknown);
+            }
+            for (self.dispatch_answer_reaches.items[answer.reaches_start..][0..answer.reaches_len]) |reach| try pending.append(self.gpa, unknowns[reach.to]);
+        }
+        try self.collectWeakClasses(&pending, &weak);
+        for (env.held_selections.items) |held| {
+            if (self.dispatchSelectionIsEnclosing(env, held)) continue;
+            const fn_var = self.types.sliceStaticDispatchConstraints(held.constraints)[0].fn_var;
+            const state = self.held_dispatch_states.get(fn_var).?;
+            for (self.held_dispatch_unknowns.items[state.unknowns_start..][0..self.dispatch_answers.items[state.answer].unknowns_len]) |unknown| {
+                const resolved = self.types.resolveVar(unknown);
+                if (!self.isUndecidedClass(resolved) or resolved.desc.rank != env.rank()) continue;
+                if (!self.boundary_reachable_vars.contains(resolved.var_) or weak.contains(resolved.var_)) continue;
+                try blocking.append(self.gpa, fn_var);
+                break;
+            }
+        }
+        // Relations no program can tell apart close here, where a variable that
+        // nothing requires anything of has yet to generalize.
+        var components = try UnknownComponents.init(self.gpa);
+        defer components.deinit();
+        try self.collectUnknownComponents(&components, env);
+        if (!try self.mergeHeldStates(&components, .separate, env)) {
+            if (blocking.items.len == 0) return;
+            for (blocking.items) |fn_var| self.held_dispatch_states.getPtr(fn_var).?.is_forced = true;
+        }
+        try self.checkStaticDispatchConstraints(env, false);
+    }
+}
+
+/// Once no literal is left to default, have the held relations of this
+/// boundary that no program can tell apart close on one another or, when there
+/// are none, the longest held one select its target. False when none is held.
+fn releaseHeldAfterDefaults(self: *Self, env: *Env) Allocator.Error!bool {
+    if (env.held_selections.items.len == 0) return false;
+    var components = try UnknownComponents.init(self.gpa);
+    defer components.deinit();
+    try self.indexHeldUnknowns(env.held_selections.items);
+    try self.collectUnknownComponents(&components, env);
+    if (!try self.mergeHeldStates(&components, .separate, env)) {
+        const constraint = for (env.held_selections.items) |held| {
+            if (!self.dispatchSelectionIsEnclosing(env, held)) break self.types.sliceStaticDispatchConstraints(held.constraints)[0];
+        } else return false;
+        self.held_dispatch_states.getPtr(constraint.fn_var).?.is_forced = true;
+    }
+    try self.checkStaticDispatchConstraints(env, false);
+    return true;
+}
+
+/// Make the held relations of this boundary the same wherever no program can
+/// tell their states apart, and have each one that is now the same as another
+/// select its target, so that all but one of them close. Each is compared with
+/// the edge that found its answer, unless inference has since learned more
+/// about that edge, and with the first other held relation of the same shape.
+/// Returns whether there were any.
+fn mergeHeldStates(self: *Self, components: *UnknownComponents, requirements: BoundaryRequirements, env: *Env) Allocator.Error!bool {
+    self.held_state_firsts.clearRetainingCapacity();
+    var merged_any = false;
+    for (env.held_selections.items) |held| {
+        if (self.dispatchSelectionIsEnclosing(env, held)) continue;
+        const constraint = self.types.sliceStaticDispatchConstraints(held.constraints)[0];
+        const state = self.held_dispatch_states.getPtr(constraint.fn_var).?;
+        const answer = self.dispatch_answers.items[state.answer];
+        if (answer.blocked_on != .none) continue;
+        if (answer.edge.get()) |edge_idx| {
+            const edge = self.dispatch_target_instantiations.items[edge_idx];
+            if (!self.types.varStaticDispatchRejected(edge.constraint_fn_var) and
+                try self.mergeEquivalentStates(constraint, edge.constraint_fn_var, edge.receiver_var, components, requirements, env))
+            {
+                state.is_forced = true;
+                merged_any = true;
+                continue;
+            }
+        }
+        const first = try self.held_state_firsts.getOrPut(self.gpa, .{ .answer = state.answer, .shape_hash = state.shape_hash });
+        if (!first.found_existing) {
+            first.value_ptr.* = constraint.fn_var;
+            continue;
+        }
+        const first_state = self.held_dispatch_states.getPtr(first.value_ptr.*).?;
+        if (!try self.mergeEquivalentStates(constraint, first.value_ptr.*, first_state.receiver_var, components, requirements, env)) continue;
+        state.is_forced = true;
+        first_state.is_forced = true;
+        merged_any = true;
+    }
+    return merged_any;
+}
+
+/// Make the unknowns of a held relation's state those of another state of the
+/// same binding wherever no program can tell them apart: where everything
+/// required of either is required of the other and neither is related to what
+/// the boundary publishes (`unknownsMatch`), and, at a boundary that relates the
+/// requirements it generalizes, where a requirement on an unknown both states
+/// share mentions them. Both states have that requirement, a type has one
+/// method of each name, and so the boundary relates the two callables
+/// (`relateSameMethodRequirementsAtBoundary`). Returns whether that left the
+/// two states the same.
+fn mergeEquivalentStates(self: *Self, constraint: StaticDispatchConstraint, other_fn_var: Var, other_receiver_var: Var, components: *UnknownComponents, requirements: BoundaryRequirements, env: *Env) Allocator.Error!bool {
+    const state = self.held_dispatch_states.get(constraint.fn_var).?;
+    const answer = self.dispatch_answers.items[state.answer];
+    const own_hash = try self.encodeDispatchShapeOf(state.receiver_var, constraint, state.binding, .same) orelse return false;
+    try self.collectDispatchUnknowns(constraint.fn_var, &self.scratch_dispatch_unknowns);
+    var other = constraint;
+    other.fn_var = other_fn_var;
+    const other_hash = try self.encodeDispatchShapeOf(other_receiver_var, other, state.binding, .same) orelse return false;
+    if (own_hash != other_hash) return false;
+    try self.collectDispatchUnknowns(other_fn_var, &self.scratch_other_unknowns);
+    const own_unknowns = self.scratch_dispatch_unknowns.items;
+    const other_unknowns = self.scratch_other_unknowns.items;
+    // A state that has changed since it was held has unknowns of its own.
+    if (own_unknowns.len != answer.unknowns_len or other_unknowns.len != own_unknowns.len) return false;
+    // Relating two functions or two rows relates the variables in them, so
+    // those are related once every variable is the same.
+    var same = true;
+    for ([_]bool{ true, false }) |relates_vars| {
+        if (!same) return false;
+        for (own_unknowns, other_unknowns, 0..) |own_unknown, other_unknown, position| {
+            const own_class = self.types.resolveVar(own_unknown);
+            if (own_class.sameClassAs(self.types.resolveVar(other_unknown))) continue;
+            if ((own_class.desc.content == .flex) != relates_vars) continue;
+            const is_related = requirements == .related and for (self.dispatch_answer_reaches.items[answer.reaches_start..][0..answer.reaches_len]) |reach| {
+                if (reach.to == position and
+                    self.types.variableHasRoot(own_unknowns[reach.from], self.types.resolveVar(other_unknowns[reach.from]).var_) and
+                    self.boundaryGeneralizesReceiver(own_unknowns[reach.from], env)) break true;
+            } else false;
+            // A finished scheme's variable stands for a different one in each
+            // use of the scheme, and the boundary relates those of every use
+            // alike.
+            if ((own_class.desc.rank == .generalized) != (self.types.resolveVar(other_unknown).desc.rank == .generalized)) {
+                same = false;
+            } else if (is_related) {
+                const related = try self.unify(own_unknown, other_unknown, env);
+                std.debug.assert(related.isEstablished());
+            } else if (try self.unknownsMatch(own_unknown, other_unknown, components, env)) {
+                var matched = self.scratch_matched_unknowns.iterator();
+                while (matched.next()) |pair| {
+                    const related = try self.unify(pair.key_ptr.*, pair.value_ptr.*, env);
+                    std.debug.assert(related.isEstablished());
+                }
+            } else {
+                same = false;
+            }
         }
     }
-    for (self.scratch_dispatch_unknowns.items, self.scratch_other_unknowns.items) |own, other| {
-        const related = try self.unify(own, other, env);
+    if (!same) return false;
+    const own_callable = self.types.resolveThroughAliases(constraint.fn_var).desc.content.unwrapFunc().?;
+    const other_callable = self.types.resolveThroughAliases(other_fn_var).desc.content.unwrapFunc().?;
+    for (0..own_callable.args.len()) |index| {
+        const related = try self.unify(self.types.sliceVars(own_callable.args)[index], self.types.sliceVars(other_callable.args)[index], env);
         std.debug.assert(related.isEstablished());
     }
+    const related = try self.unify(own_callable.ret, other_callable.ret, env);
+    std.debug.assert(related.isEstablished());
+    return true;
+}
+
+/// Whether nothing can tell two unknowns apart: neither they nor anything
+/// requirements relate to them is related to something the boundary publishes
+/// or does not decide, and what is required of one, by a waiting relation or
+/// beneath a held one, is what is required of the other once each unknown the
+/// requirements relate to it stands for its counterpart. Leaves the
+/// counterparts in `scratch_matched_unknowns`.
+fn unknownsMatch(self: *Self, source_unknown: Var, target_unknown: Var, components: *UnknownComponents, env: *const Env) Allocator.Error!bool {
+    const targets = &self.scratch_matched_unknowns;
+    const sources = &self.scratch_matched_sources;
+    targets.clearRetainingCapacity();
+    sources.clearRetainingCapacity();
+    self.scratch_replay_walked.clearRetainingCapacity();
+    self.scratch_replay_walk.clearRetainingCapacity();
+    try self.scratch_replay_walk.append(self.gpa, .{ .source = source_unknown, .target = target_unknown });
+    while (self.scratch_replay_walk.pop()) |pair| {
+        const source = self.types.resolveVar(pair.source);
+        const target = self.types.resolveVar(pair.target);
+        // What the two share is not theirs alone, and neither is anything
+        // open in it, whose component `holdsWhole` then finds incomplete.
+        if (source.sameClassAs(target)) continue;
+        if ((try self.scratch_replay_walked.getOrPut(self.gpa, .{ .source = source.var_, .target = target.var_ })).found_existing) continue;
+        if (std.meta.activeTag(source.desc.content) != std.meta.activeTag(target.desc.content) or
+            flagsIgnoringStorage(source.desc.flags) != flagsIgnoringStorage(target.desc.flags)) return false;
+        if (self.isUndecidedClass(source) != self.isUndecidedClass(target)) return false;
+        if (self.isUndecidedClass(source)) {
+            for ([_]types_mod.ResolvedVarDesc{ source, target }) |unknown| {
+                if (unknown.desc.rank != env.rank() or self.boundary_reachable_vars.contains(unknown.var_) or components.isPublished(unknown.var_)) return false;
+            }
+            if (components.held_requirements.get(source.var_) != components.held_requirements.get(target.var_)) return false;
+            const known_target = try targets.getOrPut(self.gpa, source.var_);
+            const known_source = try sources.getOrPut(self.gpa, target.var_);
+            // Each stands for one other. A pair seen before is not walked again.
+            if (known_target.found_existing or known_source.found_existing) return false;
+            known_target.value_ptr.* = target.var_;
+            known_source.value_ptr.* = source.var_;
+        }
+        switch (source.desc.content) {
+            .flex => |flex| {
+                const other = target.desc.content.flex;
+                if (flex.literal != .none or other.literal != .none) return false;
+                if (!try self.pairRequirements(flex.constraints, other.constraints, false)) return false;
+                if (!try self.pairRequirements(other.constraints, flex.constraints, true)) return false;
+            },
+            .rigid, .err => return false,
+            .field_presence, .alias, .structure => {
+                if (source.desc.content == .structure) {
+                    if (std.meta.activeTag(source.desc.content.structure) != std.meta.activeTag(target.desc.content.structure)) return false;
+                }
+                if (!try self.pairDispatchReplayChildren(source.desc.content, target.desc.content)) return false;
+            },
+        }
+    }
+    return try components.holdsWhole(targets) and try components.holdsWhole(sources);
+}
+
+/// Pair the callable of each of `requirements` with that of the first of
+/// `others` for the same method, `reversed` telling which of the two is the
+/// source. False when a method has none there or a literal made one of them.
+fn pairRequirements(self: *Self, requirements: StaticDispatchConstraint.SafeList.Range, others: StaticDispatchConstraint.SafeList.Range, reversed: bool) Allocator.Error!bool {
+    for (self.types.sliceStaticDispatchConstraints(requirements)) |requirement| {
+        const counterpart = for (self.types.sliceStaticDispatchConstraints(others)) |other| {
+            if (other.fn_name.eql(requirement.fn_name)) break other;
+        } else return false;
+        if (requirement.origin.literalKind() != null or counterpart.origin.literalKind() != null) return false;
+        const callable = self.types.resolveThroughAliases(requirement.fn_var).desc.content.unwrapFunc() orelse return false;
+        const other_callable = self.types.resolveThroughAliases(counterpart.fn_var).desc.content.unwrapFunc() orelse return false;
+        const own_args = self.types.sliceVars(callable.args);
+        const other_args = self.types.sliceVars(other_callable.args);
+        try self.pairReplayVars(if (reversed) other_args else own_args, if (reversed) own_args else other_args) orelse return false;
+        try self.scratch_replay_walk.append(self.gpa, if (reversed)
+            .{ .source = other_callable.ret, .target = callable.ret }
+        else
+            .{ .source = callable.ret, .target = other_callable.ret });
+    }
+    return true;
+}
+
+/// Whether the boundary relates what `receiver` requires: it generalizes the
+/// variable rather than giving a literal its default.
+fn boundaryGeneralizesReceiver(self: *Self, receiver: Var, env: *const Env) bool {
+    const resolved = self.types.resolveVar(receiver);
+    if (resolved.desc.content != .flex or resolved.desc.rank != env.rank()) return false;
+    return self.boundary_reachable_vars.contains(resolved.var_) or self.openLiteralKind(resolved.var_) == null;
 }
 
 /// Whether inference has learned more about a held relation's state than the
@@ -62564,7 +63223,7 @@ fn heldDispatchStateChanged(self: *Self, held: DeferredConstraintCheck) Allocato
     if (self.staticDispatchConstraintIsInactive(constraint)) return true;
     const state = self.held_dispatch_states.get(constraint.fn_var).?;
     const root = self.dispatch_answers.items[state.answer].root;
-    const shape = try self.encodeDispatchShapeOf(state.receiver_var, constraint, state.binding) orelse return true;
+    const shape = try self.encodeDispatchShapeOf(state.receiver_var, constraint, state.binding, .same) orelse return true;
     return std.hash.Wyhash.hash(shape, std.mem.asBytes(&root)) != state.shape_hash;
 }
 
@@ -63674,18 +64333,6 @@ fn checkStaticDispatchConstraints(self: *Self, env: *Env, is_numeric_default_pas
     try self.checkStaticDispatchConstraintsFrom(env, is_numeric_default_pass, 0);
 }
 
-/// `checkStaticDispatchConstraints` for a pass whose group frame has yet to
-/// finish its boundary's `PendingTargetsActivity`, which releases whatever the
-/// pass still holds back.
-fn checkStaticDispatchConstraintsHolding(self: *Self, env: *Env, holds: DispatchHolding) std.mem.Allocator.Error!void {
-    try self.settlePendingLiterals(env, .introduced);
-    var drain = self.beginStaticDispatchDrain(env, false, 0, if (self.group_stack.items.len != 0) holds else .release);
-    switch (try self.resumeStaticDispatchDrain(env, &drain, .validate)) {
-        .done => {},
-        .stopped => unreachable, // only a queueing drain stops
-    }
-}
-
 /// Drain a dispatch suffix without replaying the enclosing relation. Generated
 /// codec methods must settle their own requirements before closing error rows.
 /// A drain of deferred static-dispatch relations that can stop between two
@@ -63699,6 +64346,8 @@ const StaticDispatchDrain = struct {
     settled_relations_before: usize,
     is_numeric_default_pass: bool,
     holds: DispatchHolding,
+    /// Whether this drain releases the `Env.weak_selections` that changed.
+    releases_weak: bool,
     /// The part of `Env.held_selections` this drain can release starts at
     /// `held_start`. It looks at them in turn from `held_next`, and has looked
     /// at the last `held_scanned` of them since it last processed a relation.
@@ -63711,7 +64360,7 @@ const StaticDispatchDrain = struct {
     entry_is_held: bool = false,
     /// The answer whose edge the relation being processed just selected, and
     /// the queue position its requirements start at.
-    opened_unit: ?struct { answer: u32, first: usize, pool_start: usize, receiver_var: Var, binding: DispatchReplayBinding } = null,
+    opened_unit: ?struct { answer: u32, first: usize, pool_start: usize, first_var: u64, receiver_var: Var, binding: DispatchReplayBinding } = null,
     /// The first of `selection_units` this drain opened.
     units_start: usize,
     /// The next of the drain's own `repeated_selections`, and the first.
@@ -63739,7 +64388,7 @@ const DispatchHolding = enum {
     release,
     /// Keep them: a call's own arguments, anything after it in the body, or a
     /// literal's default can still solve their types. A boundary releases what
-    /// it needs (`selectPublishedDispatches`, `releaseHeldAfterDefaults`).
+    /// it needs (`settlePublishedSelections`, `releaseHeldAfterDefaults`).
     keep,
 };
 
@@ -64063,6 +64712,7 @@ fn beginStaticDispatchDrain(self: *Self, env: *const Env, is_numeric_default_pas
         .is_numeric_default_pass = is_numeric_default_pass,
         .holds = holds,
         .held_start = held_start,
+        .releases_weak = releases_earlier,
         .held_next = held_start,
         .units_start = self.selection_units.items.len,
         .next_repeated = self.repeated_selections.items.len,
@@ -64074,6 +64724,15 @@ fn beginStaticDispatchDrain(self: *Self, env: *const Env, is_numeric_default_pas
 /// it selects its target whether or not its state is solved. False when none
 /// is to be released.
 fn releaseHeldDispatchSelection(self: *Self, env: *Env, drain: *StaticDispatchDrain) Allocator.Error!bool {
+    if (drain.releases_weak) {
+        if (try self.changedWeakSelection(env)) |index| {
+            const held = env.weak_selections.orderedRemove(index);
+            self.held_dispatch_states.getPtr(self.types.sliceStaticDispatchConstraints(held.constraints)[0].fn_var).?.is_held = false;
+            drain.released_entry = env.deferred_static_dispatch_constraints.items().len;
+            _ = try env.deferred_static_dispatch_constraints.append(self.gpa, held);
+            return true;
+        }
+    }
     if (drain.held_start == env.held_selections.items.len) return false;
     while (drain.held_scanned < env.held_selections.items.len - drain.held_start) {
         const count = env.held_selections.items.len;
@@ -64103,16 +64762,46 @@ fn releaseHeldDispatchSelection(self: *Self, env: *Env, drain: *StaticDispatchDr
     return false;
 }
 
-/// Whether every relation of a held entry belongs to a scope around the
-/// current one, whose boundary releases it: an inner lambda's boundary
-/// neither defaults nor generalizes a variable of an enclosing scope.
-fn dispatchSelectionIsEnclosing(self: *const Self, env: *const Env, held: DeferredConstraintCheck) bool {
-    if (self.group_stack.items.len == 0 or @backingInt(env.rank()) <= @backingInt(self.currentGroupBoundaryRank())) return false;
-    for (self.types.sliceStaticDispatchConstraints(held.constraints)) |constraint| {
-        const rank = self.types.resolveVar(constraint.fn_var).desc.rank;
-        if (rank == .generalized or @backingInt(rank) >= @backingInt(env.rank())) return false;
+/// The position of a relation in `Env.weak_selections` that inference has
+/// learned more about, or null when there is none.
+fn changedWeakSelection(self: *Self, env: *Env) Allocator.Error!?usize {
+    const generation = self.types.watchedClassGeneration();
+    if (env.weak_selections.items.len == 0 or env.weak_generation == generation) return null;
+    for (env.weak_selections.items, 0..) |held, index| {
+        const constraint = self.types.sliceStaticDispatchConstraints(held.constraints)[0];
+        const state = self.held_dispatch_states.get(constraint.fn_var).?;
+        const unknowns = self.held_dispatch_unknowns.items[state.unknowns_start..][0..self.dispatch_answers.items[state.answer].unknowns_len];
+        // A state changes only where it is unknown, so one whose unknowns are
+        // still the same plain variables has not.
+        const is_unchanged = for (unknowns) |unknown| {
+            const resolved = self.types.resolveVar(unknown);
+            if (resolved.var_ != unknown or resolved.desc.content != .flex or resolved.desc.flags.flexOnly()) break false;
+        } else true;
+        if (is_unchanged and !self.staticDispatchConstraintIsInactive(constraint)) continue;
+        if (try self.heldDispatchStateChanged(held)) return index;
     }
-    return true;
+    env.weak_generation = generation;
+    return null;
+}
+
+/// Whether an enclosing scope decides what a held relation requires. A
+/// boundary neither defaults nor generalizes a variable of an enclosing scope,
+/// so it leaves such a relation held, as it leaves a requirement on such a
+/// variable pending, and publishes it with the scheme that owns it
+/// (`captureHeldSchemeRequirements`).
+fn dispatchSelectionIsEnclosing(self: *const Self, env: *const Env, held: DeferredConstraintCheck) bool {
+    const state = self.held_dispatch_states.get(self.types.sliceStaticDispatchConstraints(held.constraints)[0].fn_var).?;
+    const answer = self.dispatch_answers.items[state.answer];
+    if (answer.needs_own_literals) return false;
+    const unknowns = self.held_dispatch_unknowns.items[state.unknowns_start..][0..answer.unknowns_len];
+    var is_enclosing = false;
+    for (unknowns, self.dispatch_answer_unknowns.items[answer.unknowns_start..][0..answer.unknowns_len]) |unknown, known| {
+        const rank = self.types.resolveVar(unknown).desc.rank;
+        if (rank != .generalized and @backingInt(rank) < @backingInt(env.rank())) {
+            is_enclosing = true;
+        } else if (known.has_requirement) return false;
+    }
+    return is_enclosing;
 }
 
 /// Give back a drain's held receivers without finishing it.
@@ -64894,7 +65583,7 @@ inline fn processDeferredDispatchEntryRelations(
                         if (opened_unit) |opened| {
                             // A relation that waited is its entry's only one.
                             std.debug.assert(constraints_len == 1);
-                            try self.beginSelectionUnit(env, drain, opened.answer, constraint, opened.receiver_var, opened.binding, opened.first, opened.pool_start);
+                            try self.beginSelectionUnit(env, drain, opened.answer, constraint, opened.receiver_var, opened.binding, opened.first, opened.pool_start, opened.first_var);
                         }
                     },
                     .suppressed_by_error, .problem, .mismatch => {

@@ -428,11 +428,12 @@ fn receiverLayerSelections(depth: usize, result: LayerResult) TestEnv.TestEnvErr
 
 test "calls whose results are only receivers select targets in proportion to the calls" {
     for (std.enums.values(LayerResult)) |result| {
-        const shallow = try receiverLayerSelections(4, result);
-        const deep = try receiverLayerSelections(8, result);
-        // Twice the layers make twice the calls.
-        if (deep > 4 * shallow) std.debug.print("{t}: 4 layers select {d}, 8 layers {d}\n", .{ result, shallow, deep });
-        try std.testing.expect(deep <= 4 * shallow);
+        const shallow = try receiverLayerSelections(6, result);
+        const deep = try receiverLayerSelections(12, result);
+        // Twice the layers make a little over twice the calls: the first and
+        // the last layer make fewer than the others.
+        if (deep > 3 * shallow) std.debug.print("{t}: 6 layers select {d}, 12 layers {d}\n", .{ result, shallow, deep });
+        try std.testing.expect(deep <= 3 * shallow);
     }
 }
 
@@ -477,4 +478,335 @@ test "methods that call each other with undetermined results are rejected in wor
     }
     try std.testing.expect(large.selections <= 6 * small.selections);
     try std.testing.expect(large.problems <= 12);
+}
+
+/// Layers of two unannotated methods that each call both methods of the next
+/// layer, and one use of the first layer.
+const LayeredProgram = struct {
+    name: []const u8,
+    /// A method of every layer but the last, `@` standing for the next layer's
+    /// number, and one of the last layer.
+    method: []const u8,
+    last_method: []const u8,
+    use: []const u8,
+
+    /// The method targets checking selects with `depth` layers.
+    fn selections(self: LayeredProgram, depth: usize) !usize {
+        var source = std.Io.Writer.Allocating.init(std.testing.allocator);
+        defer source.deinit();
+        const w = &source.writer;
+        try w.writeAll("T := [T].{\n");
+        for (0..depth) |layer| {
+            for ("ab") |side| {
+                try w.print("    {c}{d} = ", .{ side, layer });
+                if (layer + 1 == depth) {
+                    try w.writeAll(self.last_method);
+                } else {
+                    var parts = std.mem.splitScalar(u8, self.method, '@');
+                    try w.writeAll(parts.first());
+                    while (parts.next()) |part| try w.print("{d}{s}", .{ layer + 1, part });
+                }
+                try w.writeAll("\n");
+            }
+        }
+        try w.print("}}\n\n{s}\n", .{self.use});
+
+        var env = try TestEnv.initOpen("Test", source.written());
+        defer env.deinit();
+        try env.assertNoErrors();
+        return env.checker.dispatch_target_instantiations.items.len;
+    }
+};
+
+test "a use of layered methods does not select targets for every path, whatever is still undecided" {
+    const programs = [_]LayeredProgram{
+        .{
+            .name = "a requirement on a generalized argument",
+            .method = "|t, n| t.a@(n).concat(t.b@(n))",
+            .last_method = "|_, n| n",
+            .use = "f = |n| T.T.a0(n)\nresult = f(\"a\")\nresult2 = f([1.U8])",
+        },
+        .{
+            .name = "a requirement on the argument of an enclosing function",
+            .method = "|t, n| t.a@(n).concat(t.b@(n))",
+            .last_method = "|_, n| n",
+            .use = "f = |n| {\n    g = |_| T.T.a0(n)\n    g(1.U64)\n}\nresult = f(\"a\")",
+        },
+        .{
+            .name = "the types of two strings",
+            .method = "|t, n, m| t.a@(m, n.concat(m)).concat(t.b@(n, m))",
+            .last_method = "|_, n, m| n.concat(m)",
+            .use = "result = T.T.a0(\"a\", \"b\")",
+        },
+        .{
+            .name = "the element type of an empty list",
+            .method = "|t, n| if t.a@(n - 1).len() == t.b@(n - 1).len() [] else []",
+            .last_method = "|_, _| []",
+            .use = "result = T.T.a0(2)",
+        },
+        .{
+            .name = "the type of a list's number literals",
+            .method = "|t, n| if t.a@(n - 1).len() == t.b@(n - 1).len() [1] else [2]",
+            .last_method = "|_, _| [7]",
+            .use = "result : U64\nresult = T.T.a0(2).len()",
+        },
+        .{
+            .name = "the tags of a result",
+            .method = "|t, n| if t.a@(n) == t.b@(n) Red else Blue",
+            .last_method = "|_, _| Red",
+            .use = "result = T.T.a0(2)",
+        },
+        .{
+            .name = "the kinds of a result's fields",
+            .method = "|t, n| if t.a@(n).x == t.b@(n).x { x: \"p\" } else { x: \"q\" }",
+            .last_method = "|_, _| { x: \"z\" }",
+            .use = "result = T.T.a0(2)",
+        },
+        .{
+            .name = "the effect of a returned function",
+            .method = "|t, n| |x| (t.a@(n))((t.b@(n))(x))",
+            .last_method = "|_, _| |x| x",
+            .use = "result = (T.T.a0(2))(\"a\")",
+        },
+    };
+    for (programs) |program| {
+        const counts = [_]usize{ try program.selections(7), try program.selections(10), try program.selections(13) };
+        // Paths double with each layer, so selecting for each path would add
+        // eight times as many targets for the last three layers as for the
+        // three before. The calls of each layer add at most a few for every
+        // layer above it.
+        if (counts[2] - counts[1] <= 2 * (counts[1] - counts[0])) continue;
+        std.debug.print("{s}: 7, 10 and 13 layers select {any} targets\n", .{ program.name, counts });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "postponing a repeated method call changes neither what checks nor what is rejected" {
+    const Program = struct { name: []const u8, problems: usize, source: []const u8 };
+    const programs = [_]Program{
+        .{
+            .name = "a literal argument of a method that a postponed call also requires",
+            .problems = 0,
+            .source =
+            \\T := [T].{
+            \\    top = |t, r1, r2, n| t.a(r1, n).concat(t.a(r2, n))
+            \\    a = |_, r, n| r.foo(n)
+            \\}
+            \\Q := [Q].{
+            \\    foo : Q, U64 -> Str
+            \\    foo = |_, n| n.to_str()
+            \\}
+            \\f = |r1, r2| {
+            \\    a = T.T.top(r1, r2, 3.U64)
+            \\    b = r2.foo(1)
+            \\    a.concat(b)
+            \\}
+            \\result = f(Q.Q, Q.Q)
+            ,
+        },
+        .{
+            .name = "the same with the calls inside an inner function",
+            .problems = 0,
+            .source =
+            \\T := [T].{
+            \\    top = |t, r1, r2, n| t.a(r1, n).concat(t.a(r2, n))
+            \\    a = |_, r, n| r.foo(n)
+            \\}
+            \\Q := [Q].{
+            \\    foo : Q, U64 -> Str
+            \\    foo = |_, n| n.to_str()
+            \\}
+            \\f = |r1, r2| {
+            \\    g = |_| T.T.top(r1, r2, 3.U64)
+            \\    b = r2.foo(1)
+            \\    g({}).concat(b)
+            \\}
+            \\result = f(Q.Q, Q.Q)
+            ,
+        },
+        .{
+            .name = "two results of one method on an enclosing function's argument keep their own types",
+            .problems = 0,
+            .source =
+            \\T := [T].{
+            \\    a = |t, n| (t.b(n), t.c(n))
+            \\    b = |t, n| t.d(n)
+            \\    c = |t, n| t.d(n)
+            \\    d = |_, n| n.foo()
+            \\}
+            \\V := [V].{
+            \\    foo : V -> List(_a)
+            \\    foo = |_| []
+            \\}
+            \\f = |n| {
+            \\    g = |_| T.T.a(n)
+            \\    p = g(1.U64)
+            \\    _q = V.foo(n)
+            \\    (p.0.append(1.U8), p.1.append("s"))
+            \\}
+            \\result = f(V.V)
+            ,
+        },
+        .{
+            .name = "uses of an inner function share what an enclosing argument already decided",
+            .problems = 2,
+            .source =
+            \\T := [T].{
+            \\    a = |t, n| (t.b(n), t.c(n))
+            \\    b = |t, n| t.d(n)
+            \\    c = |t, n| t.d(n)
+            \\    d = |_, n| n.foo()
+            \\}
+            \\V := [V].{
+            \\    foo : V -> List(_a)
+            \\    foo = |_| []
+            \\}
+            \\f = |n| {
+            \\    g = |_| T.T.a(n)
+            \\    _q = V.foo(n)
+            \\    p = g(1.U64)
+            \\    r = g("x")
+            \\    (p.0.append(1.U8), p.1.append("s"), r.0.append("s"), r.1.append(1.U8))
+            \\}
+            \\result = f(V.V)
+            ,
+        },
+        .{
+            .name = "each use of an inner function has its own argument type",
+            .problems = 0,
+            .source =
+            \\T := [T].{
+            \\    a = |t, n, m| (t.b(n, m), t.c(n, m))
+            \\    b = |t, n, m| t.d(n, m)
+            \\    c = |t, n, m| t.d(n, m)
+            \\    d = |_, n, m| n.foo(m)
+            \\}
+            \\V := [V].{
+            \\    foo : V, m -> List(m)
+            \\    foo = |_, m| [m]
+            \\}
+            \\f = |n| {
+            \\    g = |m| T.T.a(n, m)
+            \\    _q = V.foo(n, 1.U8)
+            \\    p = g(1.U64)
+            \\    r = g("x")
+            \\    (p.0.append(2.U64), p.1, r.0.append("s"), r.1)
+            \\}
+            \\result = f(V.V)
+            ,
+        },
+        .{
+            .name = "a missing method on the result of a postponed call",
+            .problems = 1,
+            .source =
+            \\T := [T].{
+            \\    a = |t, n, m| (t.b(n, m), t.c(n, m))
+            \\    b = |t, n, m| t.d(n, m)
+            \\    c = |t, n, m| t.d(n, m)
+            \\    d = |_, n, m| n.foo(m).bar()
+            \\}
+            \\f = |n| {
+            \\    g = |m| T.T.a(n, m)
+            \\    g("x")
+            \\}
+            \\V := [V].{
+            \\    foo = |_, m| m
+            \\}
+            \\result = f(V.V)
+            ,
+        },
+        .{
+            .name = "two functions one method returns",
+            .problems = 0,
+            .source =
+            \\T := [T].{
+            \\    a = |t, n| (t.b(n), t.c(n))
+            \\    b = |t, n| t.d(n)
+            \\    c = |t, n| t.d(n)
+            \\    d = |_, n| |x| n(x)
+            \\}
+            \\run! = |f!, x| f!(x)
+            \\one = |f, x| f(x)
+            \\f = |g| {
+            \\    p = T.T.a(g)
+            \\    (one(p.0, "a"), one(p.1, "b"))
+            \\}
+            \\result = f(|s| s)
+            ,
+        },
+        .{
+            .name = "a constant whose type another constant decides",
+            .problems = 0,
+            .source =
+            \\T := [T].{
+            \\    a = |t, n| (t.b(n), t.c(n))
+            \\    b = |t, n| t.d(n)
+            \\    c = |t, n| t.d(n)
+            \\    d = |_, n| n.concat(n)
+            \\}
+            \\weak = T.T.a("s")
+            \\next = T.T.a(weak.0)
+            \\use : Str
+            \\use = next.1
+            ,
+        },
+        .{
+            .name = "a number constant that a later definition decides",
+            .problems = 0,
+            .source =
+            \\T := [T].{
+            \\    a = |t, n| (t.b(n), t.c(n))
+            \\    b = |t, n| t.d(n)
+            \\    c = |t, n| t.d(n)
+            \\    d = |_, n| n + 1
+            \\}
+            \\weak = T.T.a(2)
+            \\use : U8
+            \\use = weak.0
+            \\other : U8
+            \\other = weak.1
+            ,
+        },
+        .{
+            .name = "a number constant that later definitions decide differently",
+            .problems = 1,
+            .source =
+            \\T := [T].{
+            \\    a = |t, n| (t.b(n), t.c(n))
+            \\    b = |t, n| t.d(n)
+            \\    c = |t, n| t.d(n)
+            \\    d = |_, n| n + 1
+            \\}
+            \\weak = T.T.a(2)
+            \\use : U8
+            \\use = weak.0
+            \\other : Str
+            \\other = weak.1
+            ,
+        },
+        .{
+            .name = "a constant that every use gives its own type",
+            .problems = 0,
+            .source =
+            \\T := [T].{
+            \\    a = |t, n| (t.b(n), t.c(n))
+            \\    b = |t, n| t.d(n)
+            \\    c = |t, n| t.d(n)
+            \\    d = |_, _| []
+            \\}
+            \\poly = T.T.a(2)
+            \\use = poly.0.append(1.U8)
+            \\other = poly.0.append("s")
+            \\third = poly.1.append("s")
+            \\fourth = poly.1.append(1.U64)
+            ,
+        },
+    };
+    for (programs) |program| {
+        var env = try TestEnv.initOpen("Test", program.source);
+        defer env.deinit();
+        if (env.checker.problems.len() == program.problems) continue;
+        std.debug.print("{s}: {d} problems\n", .{ program.name, env.checker.problems.len() });
+        return error.TestUnexpectedResult;
+    }
 }
