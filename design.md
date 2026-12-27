@@ -17940,12 +17940,12 @@ relation of its own. An edge that repeats a target of its derivation waits until
 the scope that queued it has nothing else to process, since another relation may
 yet solve its types. If no edge with its state has been selected that way
 before, it is then selected as a unit: its requirements, and everything they
-select in turn, are processed before any other queued relation. Relations the edge did not derive wait until
-the unit ends (`setAsideUnitOutsiders`), so nothing from outside takes part in
-its answer. The answer is a quantified copy of the edge's callable as the unit
-left it. This is an order of processing, like settling a use's relations as one
-unit below, and it is not an order any program can depend on: those relations
-were all on the worklist together.
+select in turn, are processed before any other queued relation. Relations the
+edge did not derive wait until the unit ends (`setAsideUnitOutsiders`), so
+nothing from outside takes part in its answer. The answer is a quantified copy
+of the edge's callable as the unit left it. This is an order of processing, like
+settling a use's relations as one unit below, and it is not an order any program
+can depend on: those relations were all on the worklist together.
 
 A later edge with that state relates its callable to a fresh instance of the
 answer, which teaches it exactly the types that selecting its target would. When
@@ -17962,11 +17962,12 @@ arguments and before its result relates to anything whenever an edge is held.
 The other held edges wait for the boundary of the definition or inner lambda
 they belong to, since a call's later arguments, anything later in the body and a
 literal's default can all solve a type too. Generalizing publishes the
-requirements on the variables of the type it publishes and must know them all, and
-a held edge has not derived its own. So a boundary settles each held edge with an
-unknown that is in the published type or that a requirement relates to one that
-is, directly or through others (`settlePublishedSelections`). It repeats these
-steps until no such edge is held, taking the first that has anything to do:
+requirements on the variables of the type it publishes and must know them all,
+and a held edge has not derived its own. So a boundary settles each held edge
+with an unknown that is in the published type or that a requirement relates to
+one that is, directly or through others (`settlePublishedSelections`). It
+repeats these steps until no such edge is held, taking the first that has
+anything to do:
 
 1. Relate the requirements for one method on each variable it generalizes to one
    another, as it does with no edge held.
@@ -17992,8 +17993,8 @@ Two such unknowns are made the same in either of two cases:
   either of them to the published type or to anything the boundary does not
   decide (`unknownsMatch`). What is required beneath a held edge counts, and is
   the same for two edges with the same answer. Whatever decides one then decides
-  the other alike. The element type of a list that is always empty, which nothing
-  requires anything of, is the simplest case.
+  the other alike. The element type of a list that is always empty, which
+  nothing requires anything of, is the simplest case.
 - The boundary generalizes a variable both states share, and a requirement on it
   that both have mentions them. A type has one method of each name, so
   generalizing relates the two callables anyway
@@ -18003,12 +18004,13 @@ Two such unknowns are made the same in either of two cases:
 **Requirements an enclosing scope decides.** An inner lambda's boundary neither
 defaults nor generalizes the variables of the scopes around it. A requirement on
 such a variable stays pending there and is published with the lambda's scheme,
-whose every use makes the requirement for itself (Frozen Scheme Relations, below).
-A held edge whose own requirements are all on such variables is treated the same
-way: the edge itself is the requirement the scheme publishes
-(`captureHeldSchemeRequirements`), and it stays held until the scope that decides
-its unknowns reaches its boundary. Selecting its target at the inner boundary
-would publish one requirement for every path through the methods beneath it.
+whose every use makes the requirement for itself (Frozen Scheme Relations,
+below). A held edge whose own requirements are all on such variables is treated
+the same way: the edge itself is the requirement the scheme publishes
+(`captureHeldSchemeRequirements`), and it stays held until the scope that
+decides its unknowns reaches its boundary. Selecting its target at the inner
+boundary would publish one requirement for every path through the methods
+beneath it.
 
 **Constants.** A polymorphic constant's variables that carry a requirement stay
 undecided until something else in the module decides them (Polymorphic
@@ -20430,17 +20432,18 @@ Other solved-graph mutations:
   already selected as a unit relates its callable, through a probe that is kept
   only when it succeeds, to a fresh instance of what that unit left of the
   selected edge's callable. An edge the relation contradicts selects its own
-  target, which reports the conflict. An answer whose unit left an error, or whose
-  result alone holds a row its target builds, is never related to anything.
-- `mergeEquivalentStates`—mechanism: Pending Dispatch Requirements In Type Schemes
-  (above). At a boundary, relates the unknowns of two held dispatch states of one
-  shape when nothing can tell them apart (`unknownsMatch`), or when the boundary
-  is about to relate them anyway. It changes no published type and decides no
-  variable. Accepted side: `issue_14847_test.zig` ("a use of layered methods
-  does not select targets for every path, whatever is still undecided");
-  states that differ in something the program can observe stay apart ("two
-  results of one method on an enclosing function's argument keep their own
-  types", same file).
+  target, which reports the conflict. An answer whose unit left an error, or
+  whose result alone holds a row its target builds, is never related to
+  anything.
+- `mergeEquivalentStates`—mechanism: Pending Dispatch Requirements In Type
+  Schemes (above). At a boundary, relates the unknowns of two held dispatch
+  states of one shape when nothing can tell them apart (`unknownsMatch`), or
+  when the boundary is about to relate them anyway. It changes no published type
+  and decides no variable. Accepted side: `issue_14847_test.zig` ("a use of
+  layered methods does not select targets for every path, whatever is still
+  undecided"); states that differ in something the program can observe stay
+  apart ("two results of one method on an enclosing function's argument keep
+  their own types", same file).
 - `settleIsolatedUnknowns`—mechanism: the same section. Gives a literal its
   default before a boundary's other literals when no requirement relates it to
   the published type or to anything the boundary does not decide, which is the

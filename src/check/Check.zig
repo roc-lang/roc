@@ -3231,6 +3231,9 @@ const HeldDispatchState = struct {
     is_forced: bool = false,
     /// Its state's unknown parts, in `held_dispatch_unknowns`.
     unknowns_start: u32,
+    /// Whether nothing had decided the effect of its callable, which is not
+    /// one of those parts.
+    effect_is_open: bool,
 };
 
 const HeldStateShape = struct { answer: u32, shape_hash: u64 };
@@ -9565,8 +9568,9 @@ const Env = struct {
     /// then solved for at the end
     deferred_static_dispatch_constraints: DeferredConstraintCheck.SafeList,
     /// The relations held back because their derivation already has an answer
-    /// for their state (`answerRepeatedSelection`), the longest held first. No pass has anything to do for one before a drain releases
-    /// it, so they wait outside the queue.
+    /// for their state (`answerRepeatedSelection`), the longest held first. No
+    /// pass has anything to do for one before a drain releases it, so they wait
+    /// outside the queue.
     held_selections: std.ArrayListUnmanaged(DeferredConstraintCheck) = .empty,
     /// The held relations that finished definitions of the module left. The
     /// types of its weak constants decide them, which something else in the
@@ -27824,8 +27828,8 @@ fn stepPendingTargets(self: *Self, state: *PendingTargetsActivity, env: *Env) st
     if (self.pending_dispatch_targets.items.len <= top) {
         if (resumed) try self.checkStaticDispatchConstraints(env, false);
         if (self.pending_dispatch_targets.items.len <= top) {
-            if (self.waitingDispatchUseTargetGroup()) |waiting_target_group| return ensureGroupStep(waiting_target_group, true);
-            return checkActivityDone(.none);
+            const waiting_target_group = self.waitingDispatchUseTargetGroup() orelse return checkActivityDone(.none);
+            return ensureGroupStep(waiting_target_group, true);
         }
     }
     const target_def = self.pending_dispatch_targets.pop().?;
@@ -36583,7 +36587,7 @@ const ExprCheckFrame = struct {
             }
         }
 
-        // Check any accumulated static dispatch constraints.
+        // Check any accumulated static dispatch constraints
         try checker.checkStaticDispatchConstraints(env, false);
 
         // A frame that does not generalize publishes its annotation's scheme
@@ -51620,97 +51624,95 @@ fn runLiteralDefaultingRounds(self: *Self, env: *Env, universe: LiteralDefaultUn
 /// Steps 1b to 3 of a defaulting round (`runLiteralDefaultingRounds`), over the
 /// literals gathered in `literal_defaulting_open_roots`.
 fn commitGatheredLiterals(self: *Self, universe: LiteralDefaultUniverse, has_receiver_copies: bool, env: *Env) Allocator.Error!void {
+    try self.recordInterpolationPartNumerals();
+
+    // --- 1b. Default quote literals before numerals. ---
+    // Step 2 finds what a literal's methods reach through the method
+    // constraints on the literal's own variable. A use of a generalized
+    // definition whose body calls a method on a module-level string
+    // literal copies the body's numerals, and no constraint on the
+    // literal's variable reaches the copies: with `weak = "a,b,c"` and a
+    // method whose body is `weak.split_on(",").get(0)`, each use of the
+    // method has its own `0`, which is `get`'s `U64` index. Resolving
+    // every open quote first, and letting step 4's cascade propagate the
+    // dispatches that unblocks, determines those numerals before any
+    // numeral defaults.
+    //
+    // Numerals are only held back while a quote is actually open; once the
+    // quote round(s) have cascaded, numerals default through the steps
+    // below. The quote/numeral split is a pure function of the gathered
+    // kinds, so order-independence is preserved, and termination holds
+    // because every non-empty round still commits at least one literal (a
+    // quote if any is open, else a numeral).
     {
-        try self.recordInterpolationPartNumerals();
-
-        // --- 1b. Default quote literals before numerals. ---
-        // Step 2 finds what a literal's methods reach through the method
-        // constraints on the literal's own variable. A use of a generalized
-        // definition whose body calls a method on a module-level string
-        // literal copies the body's numerals, and no constraint on the
-        // literal's variable reaches the copies: with `weak = "a,b,c"` and a
-        // method whose body is `weak.split_on(",").get(0)`, each use of the
-        // method has its own `0`, which is `get`'s `U64` index. Resolving
-        // every open quote first, and letting step 4's cascade propagate the
-        // dispatches that unblocks, determines those numerals before any
-        // numeral defaults.
-        //
-        // Numerals are only held back while a quote is actually open; once the
-        // quote round(s) have cascaded, numerals default through the steps
-        // below. The quote/numeral split is a pure function of the gathered
-        // kinds, so order-independence is preserved, and termination holds
-        // because every non-empty round still commits at least one literal (a
-        // quote if any is open, else a numeral).
-        {
-            var any_quote = false;
+        var any_quote = false;
+        for (self.literal_defaulting_open_roots.items) |root| {
+            if (self.openLiteralKind(root) == .quote) {
+                any_quote = true;
+                break;
+            }
+        }
+        if (any_quote) {
+            var write_idx: usize = 0;
             for (self.literal_defaulting_open_roots.items) |root| {
-                if (self.openLiteralKind(root) == .quote) {
-                    any_quote = true;
-                    break;
-                }
+                if (self.openLiteralKind(root) != .quote) continue;
+                self.literal_defaulting_open_roots.items[write_idx] = root;
+                write_idx += 1;
             }
-            if (any_quote) {
-                var write_idx: usize = 0;
-                for (self.literal_defaulting_open_roots.items) |root| {
-                    if (self.openLiteralKind(root) != .quote) continue;
-                    self.literal_defaulting_open_roots.items[write_idx] = root;
-                    write_idx += 1;
-                }
-                self.literal_defaulting_open_roots.shrinkRetainingCapacity(write_idx);
-            }
+            self.literal_defaulting_open_roots.shrinkRetainingCapacity(write_idx);
         }
-
-        // --- 2. Find which gathered literals reach which. ---
-        // Everything this round's commits can choose—each gathered literal and
-        // each still-flex variable a gathered literal's method signatures
-        // reach—is recorded with its pre-default content before anything
-        // commits.
-        self.literal_defaulting_reaches.clearRetainingCapacity();
-        for (self.literal_defaulting_open_roots.items) |root| {
-            try self.recordDefaultDecidedVar(root, .chosen);
-        }
-        for (self.literal_defaulting_open_roots.items) |root| {
-            const constraint_range = self.types.resolveVar(root).desc.content.flex.constraints;
-            const own_requirements = self.rangeHasNonLiteralConstraint(constraint_range);
-            if (!own_requirements and !(has_receiver_copies and self.literalHasReceiverCopies(root)) and
-                !self.held_reach_heads.contains(root)) continue;
-
-            try self.collectLiteralFootprint(root, has_receiver_copies);
-            var fp_iter = self.literal_defaulting_footprint.keyIterator();
-            while (fp_iter.next()) |fp_var| {
-                // Only a still-flex variable can be determined by a method
-                // signature.
-                if (self.types.resolveVar(fp_var.*).desc.content != .flex) continue;
-                try self.recordDefaultDecidedVar(fp_var.*, .reached);
-                if (self.types.variableHasRoot(fp_var.*, root)) continue;
-                if (!self.literal_defaulting_seen_roots.contains(fp_var.*)) continue;
-                try self.literal_defaulting_reaches.put(self.gpa, .{ .from = root, .to = fp_var.* }, {});
-            }
-        }
-
-        // --- 3. Commit every literal that waits on no other. ---
-        // A literal waits on each literal that reaches it and that it does not
-        // reach back. A commit unifies one gathered root with its default and
-        // nothing else, so every gathered root is still flex with its
-        // literal-conversion provenance when its turn comes, and the order of
-        // the commits is unobservable.
-        self.literal_defaulting_waiting.clearRetainingCapacity();
-        var reach_iter = self.literal_defaulting_reaches.keyIterator();
-        while (reach_iter.next()) |reach| {
-            if (self.literal_defaulting_reaches.contains(.{ .from = reach.to, .to = reach.from })) continue;
-            try self.literal_defaulting_waiting.put(reach.to, {});
-        }
-        var committed_any = false;
-        for (self.literal_defaulting_open_roots.items) |root| {
-            if (self.literal_defaulting_waiting.contains(root)) continue;
-            const kind = self.openLiteralKind(root) orelse unreachable; // gather left this root flex with literal-conversion provenance
-            try self.commitGatheredLiteral(root, kind, universe, env);
-            committed_any = true;
-        }
-        // Waiting is a strict partial order, so some gathered literal waits
-        // on nothing (see TERMINATION).
-        std.debug.assert(committed_any);
     }
+
+    // --- 2. Find which gathered literals reach which. ---
+    // Everything this round's commits can choose—each gathered literal and
+    // each still-flex variable a gathered literal's method signatures
+    // reach—is recorded with its pre-default content before anything
+    // commits.
+    self.literal_defaulting_reaches.clearRetainingCapacity();
+    for (self.literal_defaulting_open_roots.items) |root| {
+        try self.recordDefaultDecidedVar(root, .chosen);
+    }
+    for (self.literal_defaulting_open_roots.items) |root| {
+        const constraint_range = self.types.resolveVar(root).desc.content.flex.constraints;
+        const own_requirements = self.rangeHasNonLiteralConstraint(constraint_range);
+        if (!own_requirements and !(has_receiver_copies and self.literalHasReceiverCopies(root)) and
+            !self.held_reach_heads.contains(root)) continue;
+
+        try self.collectLiteralFootprint(root, has_receiver_copies);
+        var fp_iter = self.literal_defaulting_footprint.keyIterator();
+        while (fp_iter.next()) |fp_var| {
+            // Only a still-flex variable can be determined by a method
+            // signature.
+            if (self.types.resolveVar(fp_var.*).desc.content != .flex) continue;
+            try self.recordDefaultDecidedVar(fp_var.*, .reached);
+            if (self.types.variableHasRoot(fp_var.*, root)) continue;
+            if (!self.literal_defaulting_seen_roots.contains(fp_var.*)) continue;
+            try self.literal_defaulting_reaches.put(self.gpa, .{ .from = root, .to = fp_var.* }, {});
+        }
+    }
+
+    // --- 3. Commit every literal that waits on no other. ---
+    // A literal waits on each literal that reaches it and that it does not
+    // reach back. A commit unifies one gathered root with its default and
+    // nothing else, so every gathered root is still flex with its
+    // literal-conversion provenance when its turn comes, and the order of
+    // the commits is unobservable.
+    self.literal_defaulting_waiting.clearRetainingCapacity();
+    var reach_iter = self.literal_defaulting_reaches.keyIterator();
+    while (reach_iter.next()) |reach| {
+        if (self.literal_defaulting_reaches.contains(.{ .from = reach.to, .to = reach.from })) continue;
+        try self.literal_defaulting_waiting.put(reach.to, {});
+    }
+    var committed_any = false;
+    for (self.literal_defaulting_open_roots.items) |root| {
+        if (self.literal_defaulting_waiting.contains(root)) continue;
+        const kind = self.openLiteralKind(root) orelse unreachable; // gather left this root flex with literal-conversion provenance
+        try self.commitGatheredLiteral(root, kind, universe, env);
+        committed_any = true;
+    }
+    // Waiting is a strict partial order, so some gathered literal waits
+    // on nothing (see TERMINATION).
+    std.debug.assert(committed_any);
 }
 
 /// Commit one gathered literal root to its default—plus, at a generalization
@@ -62095,6 +62097,7 @@ fn answerRepeatedSelection(
                     .shape_hash = taught_hash,
                     .is_held = true,
                     .unknowns_start = unknowns_start,
+                    .effect_is_open = self.callableEffectIsOpen(constraint.fn_var),
                 });
                 try env.held_selections.append(self.gpa, try self.deferredEntryOf(constraint, repeat_entry.deferred));
                 drain.entry_is_held = true;
@@ -63222,9 +63225,20 @@ fn heldDispatchStateChanged(self: *Self, held: DeferredConstraintCheck) Allocato
     const constraint = self.types.sliceStaticDispatchConstraints(held.constraints)[0];
     if (self.staticDispatchConstraintIsInactive(constraint)) return true;
     const state = self.held_dispatch_states.get(constraint.fn_var).?;
-    const root = self.dispatch_answers.items[state.answer].root;
+    const answer = self.dispatch_answers.items[state.answer];
+    // A state changes only where it is unknown, so one whose unknowns are
+    // still the same plain variables has not.
+    for (self.held_dispatch_unknowns.items[state.unknowns_start..][0..answer.unknowns_len]) |unknown| {
+        const resolved = self.types.resolveVar(unknown);
+        if (resolved.var_ != unknown or resolved.desc.content != .flex or resolved.desc.flags.flexOnly()) break;
+    } else if (state.effect_is_open == self.callableEffectIsOpen(constraint.fn_var)) return false;
     const shape = try self.encodeDispatchShapeOf(state.receiver_var, constraint, state.binding, .same) orelse return true;
-    return std.hash.Wyhash.hash(shape, std.mem.asBytes(&root)) != state.shape_hash;
+    return std.hash.Wyhash.hash(shape, std.mem.asBytes(&answer.root)) != state.shape_hash;
+}
+
+fn callableEffectIsOpen(self: *const Self, callable: Var) bool {
+    const content = self.types.resolveThroughAliases(callable).desc.content;
+    return content == .structure and content.structure == .fn_unbound;
 }
 
 /// The root of the derivation that an edge whose parent is
@@ -63457,8 +63471,8 @@ fn compareTypeOutlines(self: *const Self, a: *const TypeOutline, b: *const TypeO
 /// variables, as both stand now, so whatever inference later learns about one
 /// applies to the other. A row that may still lift into a nominal type is as
 /// unsolved as a variable: two equal ones can lift into different types. Two
-/// equal rows stored in different orders are not
-/// recognized, which only leaves the obligation to be discharged on its own.
+/// equal rows stored in different orders are not recognized, which only leaves
+/// the obligation to be discharged on its own.
 fn matchDispatchStates(
     self: *Self,
     edge: DispatchTargetInstantiation,
@@ -64768,16 +64782,6 @@ fn changedWeakSelection(self: *Self, env: *Env) Allocator.Error!?usize {
     const generation = self.types.watchedClassGeneration();
     if (env.weak_selections.items.len == 0 or env.weak_generation == generation) return null;
     for (env.weak_selections.items, 0..) |held, index| {
-        const constraint = self.types.sliceStaticDispatchConstraints(held.constraints)[0];
-        const state = self.held_dispatch_states.get(constraint.fn_var).?;
-        const unknowns = self.held_dispatch_unknowns.items[state.unknowns_start..][0..self.dispatch_answers.items[state.answer].unknowns_len];
-        // A state changes only where it is unknown, so one whose unknowns are
-        // still the same plain variables has not.
-        const is_unchanged = for (unknowns) |unknown| {
-            const resolved = self.types.resolveVar(unknown);
-            if (resolved.var_ != unknown or resolved.desc.content != .flex or resolved.desc.flags.flexOnly()) break false;
-        } else true;
-        if (is_unchanged and !self.staticDispatchConstraintIsInactive(constraint)) continue;
         if (try self.heldDispatchStateChanged(held)) return index;
     }
     env.weak_generation = generation;
