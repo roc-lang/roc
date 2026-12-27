@@ -2822,7 +2822,7 @@ const Unifier = struct {
                 guard.tick();
                 ext = self.types_store.resolveVar(self.types_store.getAliasBackingVar(ext.desc.content.alias));
             }
-            if (ext.desc_idx == vars.a.desc_idx or ext.desc_idx == vars.b.desc_idx) {
+            if (ext.sameClassAs(vars.a) or ext.sameClassAs(vars.b)) {
                 return if (names_field) error.TypeMismatch else {};
             }
             if (ext.desc.content != .structure or ext.desc.content.structure != .record) return;
