@@ -832,6 +832,26 @@ test "unify - a field repeated along one row's chain is a conflict whatever its 
     }
 }
 
+test "unify - a record row naming a field never ends in itself" {
+    for ([_]enum { fields, no_fields, tags }{ .fields, .no_fields, .tags }) |case| {
+        for ([_]bool{ false, true }) |row_is_actual| {
+            var env = try TestEnv.init(std.testing.allocator);
+            defer env.deinit();
+            const store = &env.module_env.types;
+            const tail = try store.fresh();
+            const middle = try store.freshFromContent((try env.mkRecord(&.{}, tail)).content);
+            const row = try store.freshFromContent(switch (case) {
+                .fields => (try env.mkRecord(&.{try env.mkRecordField("name", try store.fresh())}, middle)).content,
+                .no_fields => (try env.mkRecord(&.{}, middle)).content,
+                .tags => (try env.mkTagUnion(&.{try env.mkTag("Name", &.{})}, tail)).content,
+            });
+            const a, const b = if (row_is_actual) .{ tail, row } else .{ row, tail };
+            const result = try env.unify(a, b);
+            try std.testing.expectEqual(case == .fields, result.isProblem());
+        }
+    }
+}
+
 test "unify - a repeated label whose occurrences conflict is the repeating row's conflict" {
     for ([_]enum { tag_payload, tag_arity, field }{ .tag_payload, .tag_arity, .field }) |case| {
         for ([_]bool{ false, true }) |row_is_actual| {
