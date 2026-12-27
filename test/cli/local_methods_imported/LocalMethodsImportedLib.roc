@@ -74,6 +74,21 @@ LocalMethodsImportedLib :: [].{
 			encoder_for : Format -> (Inner, Str -> Try(Str, []))
 			encoder_for = LocalMethodsImportedLib.encode_text
 		}
+		encoder = encoder_of(Inner.In(x))
+		|state| encoder(Inner.In(x), state)
+	}
+
+	# The same, reached through the codec of a record that holds the type.
+	through_name_in_record : a -> (Str -> Try(Str, []))
+		where [a.status : a -> Str]
+	through_name_in_record = |x| {
+		Inner := [In(a)].{
+			text : Inner -> Str
+			text = |In(v)| v.status()
+
+			encoder_for : Format -> (Inner, Str -> Try(Str, []))
+			encoder_for = LocalMethodsImportedLib.encode_text
+		}
 		encoder = encoder_of({ inner: Inner.In(x) })
 		|state| encoder({ inner: Inner.In(x) }, state)
 	}
