@@ -594,20 +594,16 @@ platform_use_copies: std.ArrayListUnmanaged(PlatformUseCopy) = .empty,
 /// sequentially scoped), so this is always a single self/enclosing chain.
 local_processing_ptrns: collections.DenseMapUnmanaged(CIR.Pattern.Idx, LocalDefProcessed) = .{},
 
-/// Binder patterns of local block-statement (`s_decl`) value declarations
-/// whose RHS is currently being type-checked. Canonicalization rejects an eager
-/// self-reference, so a lookup that reaches one of these binders is delayed
-/// through a function in the value's own RHS. Checking records each such
-/// lookup as a recursive value reference, which publication turns into the
-/// declaration's explicit recursive-binding fact.
-local_value_processing_ptrns: collections.DenseMapUnmanaged(CIR.Pattern.Idx, void) = .{},
-
 /// Every local binding root (`x = ..` / `var $x = ..` statement pattern)
 /// encountered while checking, in solve order. When the settled walk finds an
 /// infinite type, these are checked before the top-level defs, so a cycle a
 /// local binding's type reaches is reported at that binding
 /// (`rejectSettledInfiniteTypes`).
 local_binding_roots: std.ArrayListUnmanaged(LocalBindingRoot) = .empty,
+
+/// Every reference canonicalization rejected as a recursive value, in check
+/// order. Reported once types settle (`reportSelfReferences`).
+self_references: std.ArrayListUnmanaged(SelfReference) = .empty,
 
 /// Every capture slot declaration of a diagrammed `expect`
 /// (`ModuleEnv.expectSlotDeclUnit`), in solve order. A slot binds no
@@ -849,6 +845,10 @@ direct_callee_scheme: ?Var = null,
 /// Set when that callee names a compiler-derived associated method; the call
 /// then dispatches the method on the method's owner type.
 derived_method_callee: ?DerivedMethodCallee = null,
+/// The callee of each call of a derived method by name that was retired for an
+/// erroneous argument. It names a dispatch and not a value, so evaluating the
+/// call evaluates only the arguments (`appendEvaluationOperands`).
+retired_derived_method_callees: collections.DenseMapUnmanaged(CIR.Expr.Idx, void) = .empty,
 /// Nonzero while checking code reached only through a closure body that is not
 /// the immediate callee of the current call expression. Recursive references
 /// reached under this depth are delayed dependencies, not strict value cycles.
@@ -2163,8 +2163,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .platform_requirement_solutions = .keyed,
     .platform_use_copies = .keyed,
     .local_processing_ptrns = .lexical,
-    .local_value_processing_ptrns = .lexical,
     .local_binding_roots = .settled,
+    .self_references = .settled,
     .expect_slot_decls = .settled,
     .expect_value_captures = .settled,
     .enclosing_func_name = .lexical,
@@ -2218,6 +2218,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .direct_callee_expr = .lexical,
     .direct_callee_scheme = .lexical,
     .derived_method_callee = .lexical,
+    .retired_derived_method_callees = .keyed,
     .delayed_dependency_depth = .lexical,
     .checking_executable_root = .lexical,
     .checking_binding_rhs = .lexical,
@@ -3846,6 +3847,19 @@ const LocalBindingRoot = struct {
         statement: CIR.Statement.Idx,
         expr: CIR.Expr.Idx,
     },
+};
+
+/// A reference to a local value from a function inside the value's own
+/// definition (`CIR.Diagnostic.recursive_value`).
+const SelfReference = struct {
+    /// The rejected reference.
+    expr: CIR.Expr.Idx,
+    ident: Ident.Idx,
+    /// The value's binder.
+    pattern: CIR.Pattern.Idx,
+    /// The definition, when it binds `pattern` alone. Null for a name that is
+    /// one part of a destructured definition.
+    definition: ?struct { expr: CIR.Expr.Idx, performs_effects: bool } = null,
 };
 
 const LocalDefProcessed = struct {
@@ -7074,6 +7088,89 @@ fn rejectCapturingMethods(self: *Self) Allocator.Error!void {
         try self.markErroneousValueExpr(method.expr);
         try self.markErroneousValuePattern(pattern);
     }
+}
+
+/// Report each local value a function inside its own definition refers to,
+/// once per name, at the first reference. A function defined that way is
+/// invalid recursion, which a plain lambda fixes; any other value would hold a
+/// reference to itself.
+fn reportSelfReferences(self: *Self) Allocator.Error!void {
+    if (self.self_references.items.len == 0) return;
+    const SourceOrder = struct {
+        fn lessThan(store: *const CIR.NodeStore, a: SelfReference, b: SelfReference) bool {
+            return store.getExprRegion(a.expr).start.offset < store.getExprRegion(b.expr).start.offset;
+        }
+    };
+    std.mem.sort(SelfReference, self.self_references.items, &self.cir.store, SourceOrder.lessThan);
+
+    var reported: collections.DenseMapUnmanaged(CIR.Pattern.Idx, void) = .empty;
+    defer reported.deinit(self.gpa);
+    var scope: LexicalScope = .{};
+    defer scope.deinit(self.gpa);
+    for (self.self_references.items) |reference| {
+        if ((try reported.getOrPut(self.gpa, reference.pattern)).found_existing) continue;
+        const region = self.cir.store.getExprRegion(reference.expr);
+        const arity = self.callableArity(ModuleEnv.varFrom(reference.pattern)) orelse {
+            _ = try self.problems.appendProblem(.{ .recursive_value = .{ .ident = reference.ident, .region = region } });
+            continue;
+        };
+        var called = false;
+        var wrapping: ?problem.InvalidRecursion.Wrapping = null;
+        if (reference.definition) |definition| {
+            try self.collectLexicalScope(definition.expr, &scope);
+            called = self.scopeCalls(&scope, reference.expr);
+            if (!definition.performs_effects and !try self.scopeReturnsFromOutside(&scope)) wrapping = .{
+                .name = self.cir.store.getPatternRegion(reference.pattern),
+                .definition = self.cir.store.getExprRegion(definition.expr),
+                .arity = arity,
+                .parenthesize = !self.isCallOfName(definition.expr),
+            };
+        }
+        _ = try self.problems.appendProblem(.{ .invalid_recursion = .{
+            .ident = reference.ident,
+            .region = region,
+            .called = called,
+            .wrapping = wrapping,
+        } });
+    }
+}
+
+/// Whether an expression in `scope` calls `callee`.
+fn scopeCalls(self: *const Self, scope: *const LexicalScope, callee: CIR.Expr.Idx) bool {
+    for (scope.order.items) |expr| {
+        const call = self.cir.store.exprAs(expr, .e_call) orelse continue;
+        if (call.func == callee) return true;
+    }
+    return false;
+}
+
+/// Whether evaluating `scope` can return from a function around it.
+fn scopeReturnsFromOutside(self: *const Self, scope: *const LexicalScope) Allocator.Error!bool {
+    const store = &self.cir.store;
+    // The scope lists a lambda before anything in its body.
+    var lambdas: collections.DenseMapUnmanaged(CIR.Expr.Idx, void) = .empty;
+    defer lambdas.deinit(self.gpa);
+    for (scope.order.items) |expr| {
+        if (self.exprNodeTag(expr) == .expr_lambda) {
+            try lambdas.put(self.gpa, expr, {});
+        } else if (store.exprAs(expr, .e_return)) |ret| {
+            if (!lambdas.contains(ret.lambda)) return true;
+        } else if (store.exprAs(expr, .e_block)) |block| {
+            for (store.sliceStatements(block.stmts)) |stmt_idx| {
+                const ret = store.statementAs(stmt_idx, .s_return) orelse continue;
+                if (!lambdas.contains(ret.lambda)) return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// Whether `expr` is written as a name applied to arguments, `f(x)`.
+fn isCallOfName(self: *const Self, expr: CIR.Expr.Idx) bool {
+    const call = self.cir.store.exprAs(expr, .e_call) orelse return false;
+    const callee_kind = self.cir.store.exprKind(call.func);
+    if (callee_kind != .e_lookup_local and callee_kind != .e_lookup_external) return false;
+    return self.cir.store.getExprRegion(call.func).start.offset == self.cir.store.getExprRegion(expr).start.offset;
 }
 
 /// Debug-only invariant check: every value of an enclosing function body that
@@ -12243,6 +12340,8 @@ fn retireCodeReachingRejectedCycles(self: *Self, rejected: []const Var) Allocato
 /// - A `match` or `for` whose branch or loop pattern reaches one reads a value
 ///   of that type, so it is retired the same way.
 /// - A statement binding a pattern whose type reaches one binds nothing.
+/// - A declaration without a body has no code to retire, so neither its
+///   expression nor the statement that declares it in a block changes.
 fn retireCodeReachingErrors(self: *Self) Allocator.Error!void {
     if (!self.types.mayContainErrorState()) return;
     const tags = self.cir.store.nodes.field(.tag);
@@ -12277,12 +12376,15 @@ fn retireCodeReachingErrors(self: *Self) Allocator.Error!void {
         if (!isExprNodeTag(tag)) continue;
         const expr_idx: CIR.Expr.Idx = @fromBackingInt(@as(u32, @intCast(node_slot)));
         const kind = self.cir.store.exprKind(expr_idx);
-        // A declaration the host or nothing implements has no body to
-        // retire, and what else is wrong with it is still reported.
-        if (kind == .e_runtime_error or kind == .e_anno_only or kind == .e_hosted_lambda) continue;
+        // What else is wrong with a declaration that has no body is still
+        // reported.
+        if (kind == .e_runtime_error or exprStandsForNoBody(kind)) continue;
         if (self.cir.store.exprAs(expr_idx, .e_block)) |block| {
             for (self.cir.store.sliceStatements(block.stmts)) |statement| {
                 if (self.cir.expectSlotDeclUnit(statement) != null) continue;
+                if (self.statementValueExpr(statement)) |value| {
+                    if (exprStandsForNoBody(self.cir.store.exprKind(value))) continue;
+                }
                 patterns.found = false;
                 try self.visitStatementChildren(statement, &patterns);
                 if (patterns.found) try self.retireStatementReachingError(statement, &reaching);
@@ -12741,7 +12843,7 @@ fn schemeUseInstantiatesDefinition(record: ModuleEnv.SchemeUseRecord) bool {
     const slot: ModuleEnv.SchemeUseRecord.Slot = @fromBackingInt(@intCast(record.slot_kind));
     return switch (slot) {
         .value_use, .nested_function_use, .dispatch_target => true,
-        .shared_value_use, .recursive_dispatch_target, .recursive_reference, .recursive_value_reference, .where_method_use, .platform_requirement => false,
+        .shared_value_use, .recursive_dispatch_target, .recursive_reference, .where_method_use, .platform_requirement => false,
     };
 }
 
@@ -12773,7 +12875,7 @@ fn schemeUseExpr(self: *const Self, record_index: u32) CIR.Expr.Idx {
                     if (varListContains(owned, fn_var) or varListContains(linked, fn_var)) break use.record;
                 } else base.invariant("type checker invariant violated: a dispatch target's requirement belongs to no expression of this module", .{});
             },
-            .shared_value_use, .recursive_dispatch_target, .recursive_reference, .recursive_value_reference, .where_method_use => base.invariant("type checker invariant violated: a scheme use that instantiates no definition was asked for its expression", .{}),
+            .shared_value_use, .recursive_dispatch_target, .recursive_reference, .where_method_use => base.invariant("type checker invariant violated: a scheme use that instantiates no definition was asked for its expression", .{}),
         }
     }
 }
@@ -16011,31 +16113,6 @@ fn recordSharedSchemeUse(
     try self.cir.recordSchemeUse(node_idx, slot, slot_data, scheme_root, &.{});
 }
 
-/// Add or remove every binder of a local value declaration's pattern in
-/// `local_value_processing_ptrns`.
-fn setLocalValueBindersProcessing(self: *Self, pattern: CIR.Pattern.Idx, processing: bool) std.mem.Allocator.Error!void {
-    if (self.cir.store.patternKind(pattern) == .assign) {
-        if (processing) {
-            try self.local_value_processing_ptrns.put(self.gpa, pattern, {});
-        } else {
-            _ = self.local_value_processing_ptrns.remove(pattern);
-        }
-        return;
-    }
-    var binders: std.ArrayList(CIR.Pattern.Idx) = .empty;
-    defer binders.deinit(self.gpa);
-    var scratch: std.ArrayList(CIR.Pattern.Idx) = .empty;
-    defer scratch.deinit(self.gpa);
-    try DependencyGraph.appendPatternBinders(self.cir, pattern, &binders, &scratch, self.gpa);
-    for (binders.items) |binder| {
-        if (processing) {
-            try self.local_value_processing_ptrns.put(self.gpa, binder, {});
-        } else {
-            _ = self.local_value_processing_ptrns.remove(binder);
-        }
-    }
-}
-
 fn recordRecursiveReference(self: *Self, node_idx: u32, scheme_root: Var) std.mem.Allocator.Error!void {
     try self.recordSharedSchemeUse(node_idx, .recursive_reference, 0, scheme_root);
 }
@@ -18382,6 +18459,7 @@ pub fn checkBodies(self: *Self, skip_numeric_defaults: bool) std.mem.Allocator.E
     try self.recheckNominalConstructorBackings(env);
     try self.rejectEscapingLocalTypes();
     try self.rejectPolymorphicRecursion();
+    try self.reportSelfReferences();
     try self.identifyReplacedTemplates(env);
     try self.reportPatternOnlyMatchTags();
 
@@ -25364,6 +25442,7 @@ pub fn checkExprRepl(self: *Self, expr_idx: CIR.Expr.Idx) std.mem.Allocator.Erro
     }
     try self.recheckNominalConstructorBackings(&env);
     try self.rejectPolymorphicRecursion();
+    try self.reportSelfReferences();
     try self.identifyReplacedTemplates(&env);
     try self.reportPatternOnlyMatchTags();
 
@@ -37774,13 +37853,6 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                 break :blk;
             }
 
-            // A local value referencing itself from a function in its own
-            // RHS. The value is mid-check, so its type is not generalized and
-            // the ordinary tail below shares its var monomorphically.
-            if (self.local_value_processing_ptrns.contains(lookup.pattern_idx)) {
-                try self.recordSharedSchemeUse(@backingInt(expr_idx), .recursive_value_reference, 0, pat_var);
-            }
-
             if (try self.instantiatePendingDestruct(pat_var, frame, env)) break :blk;
             const resolved_pat = self.types.resolveVar(pat_var);
             if (resolved_pat.desc.rank == Rank.generalized or self.isBindingSchemeVar(pat_var)) {
@@ -37975,7 +38047,13 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                 try self.markErroneous(expr_var);
             }
         },
-        .e_runtime_error => {
+        .e_runtime_error => |runtime_error| {
+            const diagnostic = self.cir.store.getDiagnostic(runtime_error.diagnostic);
+            if (diagnostic == .recursive_value) try self.self_references.append(self.gpa, .{
+                .expr = expr_idx,
+                .ident = diagnostic.recursive_value.ident,
+                .pattern = diagnostic.recursive_value.pattern,
+            });
             try self.markErroneous(expr_var);
         },
         .e_deferred_import_ref => base.invariant("check invariant violated: deferred import reference reached checking", .{}),
@@ -39143,6 +39221,9 @@ const DeclStatementCheck = struct {
     saved_func_name: ?Ident.Idx = null,
     func_name_saved: bool = false,
     expectation: Expected = undefined,
+    /// Where `self_references` ended before this declaration's value was
+    /// checked.
+    self_references_start: usize = 0,
     saved_active_scheme_root: ?Var = null,
     /// The enclosing bound while this declaration's annotation bounds its body.
     saved_bounding_annotation: ?CIR.Annotation.Idx = null,
@@ -39306,6 +39387,7 @@ fn startStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *S
                 .decl_is_fn = decl_is_fn,
                 .decl_predeclared = decl_predeclared,
                 .decl_fn_frame = decl_is_fn and !decl_predeclared,
+                .self_references_start = self.self_references.items.len,
             } };
             const decl = &statement.kind.decl;
 
@@ -39372,8 +39454,6 @@ fn startStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *S
                     .def_name = self.getPatternIdent(decl_stmt.pattern),
                     .pattern_idx = decl_stmt.pattern,
                 });
-            } else {
-                try self.setLocalValueBindersProcessing(decl_stmt.pattern, true);
             }
 
             // The binding pattern belongs to the enclosing scope; the
@@ -39693,7 +39773,10 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
                 _ = self.local_processing_ptrns.remove(decl_stmt.pattern);
                 _ = self.predeclared_local_annotations.remove(decl_stmt.pattern);
             } else {
-                try self.setLocalValueBindersProcessing(decl_stmt.pattern, false);
+                for (self.self_references.items[decl.self_references_start..]) |*reference| {
+                    if (reference.pattern != decl_stmt.pattern) continue;
+                    reference.definition = .{ .expr = decl_stmt.expr, .performs_effects = child_does_fx.isEffectful() };
+                }
             }
 
             // This statement is a binding root, which reports an infinite
@@ -42999,7 +43082,7 @@ fn appendEvaluationOperands(self: *Self, expr_idx: CIR.Expr.Idx, pool: *std.Arra
         .e_runtime_error => try pool.appendSlice(self.gpa, store.sliceExpr(store.exprView(expr_idx).e_runtime_error.get(.evaluated))),
         .e_call => {
             const call = store.exprView(expr_idx).e_call.decode();
-            try pool.append(self.gpa, call.func);
+            if (!self.retired_derived_method_callees.contains(call.func)) try pool.append(self.gpa, call.func);
             try pool.appendSlice(self.gpa, store.sliceExpr(call.args));
         },
         .e_method_call => {
@@ -43473,6 +43556,12 @@ fn isFunctionDef(store: *const CIR.NodeStore, expr_idx: CIR.Expr.Idx) bool {
         kind == .e_anno_only or
         kind == .e_derived_method or
         kind == .e_hosted_lambda;
+}
+
+/// Whether an expression stands for the missing body of a declaration: one
+/// that is only an annotation, a derived method, or a hosted function.
+fn exprStandsForNoBody(kind: CIR.Expr.Kind) bool {
+    return kind == .e_anno_only or kind == .e_derived_method or kind == .e_hosted_lambda;
 }
 
 fn exprDefinesMethod(self: *const Self, expr_idx: CIR.Expr.Idx) bool {
@@ -50104,7 +50193,7 @@ fn checkDefaultRestrictions(self: *Self) std.mem.Allocator.Error!void {
             // A shared use copies no vars (it shares the in-flight
             // definition's), so it has no fresh pairs to seed; the walk
             // reaches the shared body through the ordinary reference edge.
-            .shared_value_use, .recursive_dispatch_target, .recursive_reference, .recursive_value_reference, .platform_requirement => {},
+            .shared_value_use, .recursive_dispatch_target, .recursive_reference, .platform_requirement => {},
             // A where-method use carries a complete structural copy map, but
             // only to relate callable identities during checked-artifact construction.
             // It has no child dispatch requirements and is not an edge in the default walk.
@@ -60804,7 +60893,7 @@ fn freezeUseReplaySource(self: *Self, source_idx: u32, env: *Env) Allocator.Erro
             .recursive_dispatch_target => {
                 if (self.scratch_freeze_map.contains(self.types.resolveVar(@fromBackingInt(@intCast(written.slot_data))).var_)) return;
             },
-            .value_use, .nested_function_use, .shared_value_use, .recursive_reference, .recursive_value_reference, .where_method_use, .platform_requirement => {},
+            .value_use, .nested_function_use, .shared_value_use, .recursive_reference, .where_method_use, .platform_requirement => {},
         }
     }
     const frozen_root = try self.frozenUseRoot(use.instance_root);
@@ -69508,7 +69597,11 @@ fn stepDerivedMethodCall(self: *Self, task: *ExprTask, state: *CallCheck, env: *
         child_request.* = .{ .expr = arg_expr_idxs[state.arg_index], .expected = frame.nested_expected.forStatement() };
         return .child;
     }
-    if (try self.retireCallLikeExprWithErroneousOperands(expr_idx, expr_var, arg_expr_idxs)) return .done;
+    if (try self.callLikeOperandsContainErroneousValue(arg_expr_idxs)) {
+        try self.retired_derived_method_callees.put(self.gpa, call.func, {});
+        _ = try self.retireCallLikeExprForErroneousOperands(expr_idx, expr_var, true);
+        return .done;
+    }
 
     var arg_vars_sfa_buffer: [16 * @sizeOf(Var)]u8 align(@alignOf(usize)) = undefined;
     var arg_vars_sfa = std.heap.BufferFirstAllocator.init(&arg_vars_sfa_buffer, self.gpa);

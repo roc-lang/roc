@@ -224,15 +224,6 @@ test "unfinished binding contexts restore after lambdas without rejecting old va
         \\    recurse(input)
         \\}
         ,
-        \\|input| {
-        \\    val = {
-        \\        read_later = || val
-        \\        _unused = read_later
-        \\        input
-        \\    }
-        \\    val
-        \\}
-        ,
     };
     for (sources) |source| {
         var env = try TestEnv.init(source);
@@ -266,4 +257,125 @@ test "unfinished binding contexts restore after lambdas without rejecting old va
         if (diagnostic == .self_referential_definition) count += 1;
     }
     try testing.expectEqual(@as(usize, 1), count);
+    try testing.expectEqual(@as(usize, 1), rejectedRecursiveValues(&env));
+}
+
+/// The number of references `source` rejects as recursive values, which
+/// checking reports. Canonicalizing must report nothing itself and leave no
+/// definition in progress.
+fn recursiveValueCount(source: []const u8) ScopingTestError!usize {
+    var env = try TestEnv.init(source);
+    defer env.deinit();
+    _ = try env.canonicalizeExpr();
+    const diagnostics = try env.getDiagnostics();
+    defer testing.allocator.free(diagnostics);
+    for (diagnostics) |diagnostic| std.debug.print("Unexpected {s} in:\n{s}\n", .{ @tagName(diagnostic), source });
+    try testing.expectEqual(@as(usize, 0), diagnostics.len);
+    try testing.expectEqual(@as(u32, 0), env.can.defining_bound_positions.count());
+    return rejectedRecursiveValues(&env);
+}
+
+fn rejectedRecursiveValues(env: *const TestEnv) usize {
+    const nodes = &env.module_env.store.nodes;
+    var count: usize = 0;
+    for (0..nodes.len()) |raw| {
+        if (nodes.get(@fromBackingInt(@intCast(raw))).tag == .diag_recursive_value) count += 1;
+    }
+    return count;
+}
+
+test "recursive value: a function inside a local value's definition refers to the value" {
+    const Case = struct { source: []const u8, cycles: usize };
+    const cases = [_]Case{
+        // A record holding the function.
+        .{ .cycles = 1, .source =
+        \\|_| {
+        \\    thing = { call: |{}| thing }
+        \\    thing
+        \\}
+        },
+        // A call given the function.
+        .{ .cycles = 1, .source =
+        \\|same| {
+        \\    count = same(|n| if n == 0 0 else count(n - 1))
+        \\    count
+        \\}
+        },
+        // Every binder of a destructured definition.
+        .{ .cycles = 2, .source =
+        \\|_| {
+        \\    { even, odd } = { even: |x| odd(x), odd: |x| even(x) }
+        \\    (even, odd)
+        \\}
+        },
+        // A binder that is not the function's own.
+        .{ .cycles = 1, .source =
+        \\|base| {
+        \\    (f, n) = (|{}| n, base)
+        \\    (f, n)
+        \\}
+        },
+        // Branches and blocks are not functions, whatever they end in.
+        .{ .cycles = 2, .source =
+        \\|flag| {
+        \\    step = if flag { |n| step(n) } else { |n| n }
+        \\    block = {
+        \\        |n| block(n)
+        \\    }
+        \\    (step, block)
+        \\}
+        },
+        // Through a nested function, and a value defined inside a function.
+        .{ .cycles = 2, .source =
+        \\|same| {
+        \\    outer = same(|n| {
+        \\        inner = same(|m| (inner, outer, n, m))
+        \\        inner
+        \\    })
+        \\    outer
+        \\}
+        },
+        // Record punning and interpolation are references too.
+        .{ .cycles = 2, .source =
+        \\|same| {
+        \\    pun = same(|{}| { pun })
+        \\    text = same(|{}| "${text}")
+        \\    (pun, text)
+        \\}
+        },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("in:\n{s}\n", .{case.source});
+        try testing.expectEqual(case.cycles, try recursiveValueCount(case.source));
+    }
+}
+
+test "recursive value: recursive functions and references to finished values are accepted" {
+    const sources = [_][]const u8{
+        // Parentheses around a function change nothing.
+        \\|n| {
+        \\    count = (|m| if m == 0 0 else count(m - 1))
+        \\    count(n)
+        \\}
+        ,
+        // A recursive function defined inside another value's definition.
+        \\|same| {
+        \\    value = same(|n| {
+        \\        again = |m| if m == 0 0 else again(m - 1)
+        \\        again(n)
+        \\    })
+        \\    value
+        \\}
+        ,
+        // A finished sibling.
+        \\|same| {
+        \\    first = same(|n| n)
+        \\    second = same(|n| first(n))
+        \\    second
+        \\}
+        ,
+    };
+    for (sources) |source| {
+        try testing.expectEqual(@as(usize, 0), try recursiveValueCount(source));
+    }
 }

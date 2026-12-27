@@ -353,6 +353,8 @@ pub const Store = struct {
                     .default_constrains_type_parameter,
                     .recursive_default_value,
                     .circular_value_definition,
+                    .invalid_recursion,
+                    .recursive_value,
                     .literal_defaulted,
                     .redundant_pattern,
                     .unmatchable_pattern,

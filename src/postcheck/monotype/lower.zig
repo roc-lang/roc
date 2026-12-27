@@ -22348,25 +22348,6 @@ const BodyDraftStore = struct {
         return id;
     }
 
-    /// A local holding a reassignable binder's value at a closure's
-    /// declaration, which the closure captures in place of the binder. It is
-    /// not a version of the binder, so it carries no binder and its own
-    /// generated capture identity: a later reassignment rebinds the binder
-    /// and leaves the snapshot as it was.
-    fn addCaptureSnapshotLocal(
-        self: *BodyDraftStore,
-        symbol: Common.Symbol,
-        ty: DraftTypeCell,
-    ) Allocator.Error!DraftLocalId {
-        const id = try self.addLocal(symbol, ty, null, null);
-        const index = @backingInt(id);
-        if (index > checked.CaptureId.max_generated_index) {
-            Common.invariant("Monotype body had too many locals for provisional capture identity");
-        }
-        self.locals.items[index].identity.setCaptureId(checked.CaptureId.generatedLift(index));
-        return id;
-    }
-
     fn addExprSpan(self: *BodyDraftStore, ids: []const DraftExprId) Allocator.Error!DraftSpan(DraftExprId) {
         const start: u32 = @intCast(self.expr_ids.items.len);
         try self.expr_ids.appendSlice(self.allocator, ids);
@@ -30643,14 +30624,8 @@ const BodyContext = struct {
         ctx: *BodyContext,
         binders: []BinderId,
         binder_count: usize,
-        /// Binders whose declaration-context local replaced the requesting
-        /// body's local, with the local to restore.
-        replaced: []ReplacedBinder,
-        replaced_count: usize,
         typed_binders: []TypedBinder,
         typed_binder_count: usize,
-
-        const ReplacedBinder = struct { binder: BinderId, local: DraftLocalId };
 
         fn deinit(self: *InstalledLocalProcContext) void {
             for (self.binders[0..self.binder_count]) |binder| {
@@ -30658,11 +30633,6 @@ const BodyContext = struct {
                     Common.invariant("installed local procedure binder disappeared before context restoration");
                 }
             }
-            for (self.replaced[0..self.replaced_count]) |replaced| {
-                self.ctx.binders.put(replaced.binder, replaced.local) catch
-                    Common.invariant("restoring a replaced local procedure binder needed new capacity");
-            }
-            self.ctx.allocator.free(self.replaced);
             for (self.typed_binders[0..self.typed_binder_count]) |binder| {
                 if (!self.ctx.typed_binders.remove(binder)) {
                     Common.invariant("installed typed local procedure binder disappeared before context restoration");
@@ -30682,17 +30652,10 @@ const BodyContext = struct {
             self.allocator.free(binders);
             return err;
         };
-        const replaced = self.allocator.alloc(InstalledLocalProcContext.ReplacedBinder, context.entries.len) catch |err| {
-            self.allocator.free(typed_binders);
-            self.allocator.free(binders);
-            return err;
-        };
         var installed = InstalledLocalProcContext{
             .ctx = self,
             .binders = binders,
             .binder_count = 0,
-            .replaced = replaced,
-            .replaced_count = 0,
             .typed_binders = typed_binders,
             .typed_binder_count = 0,
         };
@@ -30706,18 +30669,7 @@ const BodyContext = struct {
             switch (entry.kind) {
                 0 => {
                     const binder: BinderId = @fromBackingInt(entry.binder);
-                    if (self.binders.get(binder)) |requesting| {
-                        // A captured reassignable binder's value is its
-                        // snapshot at the declaration
-                        // (`snapshotReassignableCaptures`), which the
-                        // requesting body's current local no longer holds.
-                        if (requesting != local and self.localProcSnapshotsBinder(context.declaration.expr, binder)) {
-                            try self.binders.put(binder, local);
-                            installed.replaced[installed.replaced_count] = .{ .binder = binder, .local = requesting };
-                            installed.replaced_count += 1;
-                        }
-                        continue;
-                    }
+                    if (self.binders.contains(binder)) continue;
                     try self.binders.put(binder, local);
                     installed.binders[installed.binder_count] = binder;
                     installed.binder_count += 1;
@@ -37861,7 +37813,7 @@ const BodyContext = struct {
         /// Produce a typed block's expression data rather than its expression.
         as_data: bool = false,
         result_node: NodeId = undefined,
-        stage: enum { start, statements, statement, uninhabited_statement, expanded, recursive_direct, final_expr, discarded_final } = .start,
+        stage: enum { start, statements, statement, uninhabited_statement, expanded, final_expr, discarded_final } = .start,
         saved_guard_frames: RuntimeDemandGuardFrameStack = undefined,
         lowered: LoweredStatements = .{ .items = &.{}, .len = 0, .termination = .none },
         index: usize = 0,
@@ -37874,10 +37826,6 @@ const BodyContext = struct {
         expanded: ExpandedPatternStatement = undefined,
         /// The binders an expanded stateful pattern statement reassigns. Owned.
         expanded_merge_binders: []MergeBinder = &.{},
-        recursive_binders: []BinderId = &.{},
-        recursive_locals: []DraftLocalId = &.{},
-        recursive_direct_pat: DraftPatId = undefined,
-        recursive_direct_cell: DraftTypeCell = undefined,
         /// The cell of the zero-branch match consuming a proven-uninhabited
         /// final value's scrutinee.
         final_wrap: ?DraftTypeCell = null,
@@ -70974,10 +70922,6 @@ const BodyContext = struct {
         self.restoreSourceLocation(&task.statement_saved);
         self.allocator.free(task.expanded_merge_binders);
         task.expanded_merge_binders = &.{};
-        self.allocator.free(task.recursive_binders);
-        task.recursive_binders = &.{};
-        self.allocator.free(task.recursive_locals);
-        task.recursive_locals = &.{};
         if (task.stage != .start) {
             self.runtime_demand_guard_frames = task.saved_guard_frames;
             self.allocator.free(task.lowered.items);
@@ -71010,27 +70954,6 @@ const BodyContext = struct {
                 if (!try self.finishBlockStatement(task, .{ .stmt = null, .termination = termination })) return self.beginBlockTail(task);
                 task.stage = .statements;
             },
-            .recursive_direct => {
-                const saved_loc = self.builder.current_loc;
-                defer self.builder.current_loc = saved_loc;
-                const saved_region = self.builder.current_region;
-                defer self.builder.current_region = saved_region;
-                const region = self.view.bodies.statementRegion(task.statement);
-                self.builder.current_loc = try self.sourceLocFor(region);
-                self.builder.current_region = region;
-                const value = input.?.exprValue();
-                const requested_cell = task.recursive_direct_cell;
-                switch (requested_cell) {
-                    .sealed => |requested_ty| switch (self.exprTypeCell(value)) {
-                        .sealed => |produced_ty| self.assertSameType(requested_ty, produced_ty, "recursive declaration value produced a different sealed type"),
-                        .graph_node => Common.invariant("recursive declaration value produced a graph-backed type for a sealed request"),
-                    },
-                    .graph_node => |requested_node| try relateRequestComponent(self.graph, requested_node, try self.exprTypeCell(value).toGraphNode(self.graph)),
-                }
-                const stmt = try self.addStmt(.{ .let_ = .{ .pat = task.recursive_direct_pat, .value = value, .recursive = true } });
-                if (!try self.finishBlockStatement(task, .{ .stmt = stmt, .termination = .none })) return self.beginBlockTail(task);
-                task.stage = .statements;
-            },
             .final_expr => return self.finishBlockFinal(task, input.?.exprValue()),
             .discarded_final => {
                 const final_result = input.?.statementValue();
@@ -71046,10 +70969,7 @@ const BodyContext = struct {
             // A destructuring scheme alias's declaration computes nothing
             // where it stands: each use lowers the match (`stepDestructuredAlias`).
             if (self.view.bodies.index().isDestructuredAliasDecl(statement)) continue;
-            var snapshots: std.ArrayList(DraftStmtId) = .empty;
-            defer snapshots.deinit(self.allocator);
-            try self.registerLocalAssociatedProcedures(statement, &snapshots);
-            for (snapshots.items) |stmt| try task.lowered.append(self.allocator, stmt);
+            try self.registerLocalAssociatedProcedures(statement);
             // Checking records divergence per statement, and marks a block
             // divergent when any statement in it diverges. That output
             // decides whether callers demand the block's own type from its
@@ -71061,12 +70981,9 @@ const BodyContext = struct {
             const statement_diverges = try self.checkedStatementDivergesInLoweredRuntime(statement);
             if (!statement_diverges and !self.checkedStatementHasRuntimeEffect(statement)) continue;
             if (self.blockStatementLocalProcDecl(statement)) |decl| {
-                // Declaring a local procedure runs nothing but the snapshots
-                // of its reassignable captures.
+                // Declaring a local procedure runs nothing.
                 if (!self.view.bodies.binder(self.localProcBinder(decl.pattern)).is_scheme_alias) {
-                    snapshots.clearRetainingCapacity();
-                    try self.registerLocalProc(decl.pattern, decl.expr, statement, &snapshots);
-                    for (snapshots.items) |stmt| try task.lowered.append(self.allocator, stmt);
+                    try self.registerLocalProc(decl.pattern, decl.expr, statement);
                 }
                 continue;
             }
@@ -71076,12 +70993,6 @@ const BodyContext = struct {
             if (!statement_diverges) {
                 if (try self.uninhabitedStatementScrutineeStep(statement)) |step| {
                     task.stage = .uninhabited_statement;
-                    return step;
-                }
-            }
-            if (!statement_diverges) {
-                if (try self.beginRecursiveDeclStatement(task)) |step| {
-                    task.stage = .recursive_direct;
                     return step;
                 }
             }
@@ -71215,10 +71126,6 @@ const BodyContext = struct {
     fn finishBlockStatement(self: *BodyContext, task: *BlockTask, result: LoweredStatement) Allocator.Error!bool {
         self.restoreSourceLocation(&task.statement_saved);
         if (result.stmt) |stmt| try task.lowered.append(self.allocator, stmt);
-        if (task.recursive_binders.len != 0) {
-            if (!statementTerminationIsNone(result.termination)) Common.invariant("non-divergent recursive declaration terminated its block");
-            try self.finishRecursiveDeclStatement(task);
-        }
         {
             var timing_scope = BodyWorkTimingScope.begin(self.builder.timing, .reachability);
             defer timing_scope.end();
@@ -71325,114 +71232,6 @@ const BodyContext = struct {
             .none => true,
             .checked_control_transfer, .uninhabited => false,
         };
-    }
-
-    /// Reserve a recursive declaration's binders before its initializer lowers.
-    fn beginRecursiveDeclStatement(self: *BodyContext, task: *BlockTask) Allocator.Error!?LowerStep {
-        const statement = self.view.bodies.statement(task.statement);
-        const decl = switch (statement.data) {
-            .decl => |decl| decl,
-            .promoted_proc, .var_, .var_uninitialized, .reassign, .crash, .dbg, .expr, .expect, .for_, .while_, .infinite_loop, .breakable_loop, .break_, .return_, .import_, .rejected_method_decl, .alias_decl, .where_alias_decl, .nominal_decl, .type_anno, .type_var_alias, .runtime_error => return null,
-        };
-        if (!self.view.bodies.declIsRecursive(task.statement) or self.statementDeclIsLocalProc(decl.pattern, decl.expr)) return null;
-        const saved_loc = self.builder.current_loc;
-        defer self.builder.current_loc = saved_loc;
-        const saved_region = self.builder.current_region;
-        defer self.builder.current_region = saved_region;
-        self.builder.current_loc = try self.sourceLocFor(statement.source_region);
-        self.builder.current_region = statement.source_region;
-        const merge_binders: []MergeBinder = switch (checkedExpr(self.view, ExprSite.read(decl.expr)).data) {
-            .if_, .match_, .for_ => try self.stateMergeBinders(try self.exprStateMergeBinders(ExprSite.read(decl.expr))),
-            .numeral, .str_from_quote, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .hosted_lambda, .run_low_level, .row_coerce => try self.allocator.alloc(MergeBinder, 0),
-        };
-        defer self.allocator.free(merge_binders);
-        if (merge_binders.len == 0 and self.view.bodies.patternDataKind(decl.pattern) == .assign) {
-            const pattern = decl.pattern;
-            const expr = decl.expr;
-            const requested_cell: DraftTypeCell = if (try self.graphFreeResultTypeForExpr(ExprSite.read(expr))) |ty|
-                .{ .sealed = ty }
-            else
-                DraftTypeCell.fromGraphNode(try self.lowerExprTypeNode(ExprSite.read(expr)));
-            if (requested_cell == .graph_node) {
-                try self.constrainCheckedInterfaceToCell(self.view.bodies.patternType(pattern), requested_cell);
-            }
-            const pat = try self.lowerShapeFreePatternAtCell(pattern, requested_cell);
-            task.recursive_direct_pat = pat;
-            task.recursive_direct_cell = requested_cell;
-            return requestLowerChild(self, ExprSite.read(expr), requested_cell);
-        }
-        var pattern_binders = std.ArrayList(BinderRestore).empty;
-        defer pattern_binders.deinit(self.allocator);
-        try self.savePatternBinders(decl.pattern, &pattern_binders);
-        task.recursive_binders = try self.allocator.alloc(BinderId, pattern_binders.items.len + merge_binders.len);
-        const binders = task.recursive_binders;
-        task.recursive_locals = try self.allocator.alloc(DraftLocalId, binders.len);
-        const recursive_locals = task.recursive_locals;
-        for (pattern_binders.items, 0..) |item, index| {
-            const cell = DraftTypeCell.fromGraphNode(try self.instNode(checkedBinderType(self.view, item.binder)));
-            const local = try self.addLocalWithBinderCell(self.builder.symbols.fresh(), cell, item.binder);
-            try self.bindLocalName(local, item.binder);
-            try self.binders.put(item.binder, local);
-            binders[index] = item.binder;
-            recursive_locals[index] = local;
-        }
-        // A reassigned `var` keeps its previous version while the value is
-        // lowered; only the statement's result version is recursive-bound.
-        for (merge_binders, pattern_binders.items.len..) |merge, index| {
-            const local = try self.addLocalWithBinderCell(self.builder.symbols.fresh(), merge.ty, merge.binder);
-            try self.bindLocalName(local, merge.binder);
-            binders[index] = merge.binder;
-            recursive_locals[index] = local;
-        }
-
-        return null;
-    }
-
-    /// Wrap the initializer's ordinary statements in its recursive tuple binding.
-    fn finishRecursiveDeclStatement(self: *BodyContext, task: *BlockTask) Allocator.Error!void {
-        const saved_loc = self.builder.current_loc;
-        defer self.builder.current_loc = saved_loc;
-        const saved_region = self.builder.current_region;
-        defer self.builder.current_region = saved_region;
-        const region = self.view.bodies.statementRegion(task.statement);
-        self.builder.current_loc = try self.sourceLocFor(region);
-        self.builder.current_region = region;
-        const binders = task.recursive_binders;
-        const recursive_locals = task.recursive_locals;
-        defer {
-            self.allocator.free(task.recursive_binders);
-            task.recursive_binders = &.{};
-            self.allocator.free(task.recursive_locals);
-            task.recursive_locals = &.{};
-        }
-        const item_nodes = try self.graph.arena().alloc(NodeId, binders.len);
-        const items = try self.allocator.alloc(DraftExprId, binders.len);
-        defer self.allocator.free(items);
-        const pats = try self.allocator.alloc(DraftPatId, binders.len);
-        defer self.allocator.free(pats);
-        for (binders, recursive_locals, 0..) |binder, recursive_local, index| {
-            const bound = self.binders.get(binder) orelse
-                Common.invariant("recursive declaration lowering did not bind one of its binders");
-            const bound_cell = self.localTypeCell(bound);
-            const recursive_cell = self.localTypeCell(recursive_local);
-            item_nodes[index] = try bound_cell.toGraphNode(self.graph);
-            try relateRequestComponent(self.graph, try recursive_cell.toGraphNode(self.graph), item_nodes[index]);
-            items[index] = try self.addExprWithTypeCell(bound_cell, .{ .local = bound });
-            pats[index] = try self.addPatWithTypeCell(recursive_cell, .{ .bind = recursive_local });
-            try self.binders.put(binder, recursive_local);
-        }
-        const tuple_cell = DraftTypeCell.fromGraphNode(try self.graph.newNode(.{ .tuple = item_nodes }));
-        const tuple = try self.addExprWithTypeCell(tuple_cell, .{ .tuple = try self.addExprSpan(items) });
-        const value = try self.addExprWithTypeCell(tuple_cell, .{ .block = .{
-            .statements = try self.addStmtSpan(task.lowered.items[task.statement_start..task.lowered.len]),
-            .final_expr = tuple,
-        } });
-        task.lowered.len = task.statement_start;
-        try task.lowered.append(self.allocator, try self.addStmt(.{ .let_ = .{
-            .pat = try self.addPatWithTypeCell(tuple_cell, .{ .tuple = try self.addPatSpan(pats) }),
-            .value = value,
-            .recursive = true,
-        } }));
     }
 
     /// Start a pattern statement that binds several block statements, its
@@ -72537,7 +72336,6 @@ const BodyContext = struct {
         pattern_id: CIR.Pattern.Idx,
         expr: CIR.Expr.Idx,
         context_anchor: CIR.Statement.Idx,
-        snapshots: *std.ArrayList(DraftStmtId),
     ) Allocator.Error!void {
         try self.registerLocalProcDeclaration(.{
             .module = self.view.key.bytes,
@@ -72545,13 +72343,12 @@ const BodyContext = struct {
             .expr = expr,
             .context_anchor = context_anchor,
             .method = false,
-        }, snapshots);
+        });
     }
 
     fn registerLocalAssociatedProcedures(
         self: *BodyContext,
         statement_id: CIR.Statement.Idx,
-        snapshots: *std.ArrayList(DraftStmtId),
     ) Allocator.Error!void {
         const entries = self.view.local_proc_methods.forAnchor(statement_id);
         if (entries.len == 0) return;
@@ -72564,36 +72361,27 @@ const BodyContext = struct {
                 .expr = local.expr,
                 .context_anchor = local.context_anchor,
                 .method = true,
-            }, snapshots);
+            });
         }
     }
 
-    /// Register a local procedure's declaration context. A closure's
-    /// captures are the values its captured binders hold at its declaration,
-    /// while a reassignable binder keeps one local that each reassignment
-    /// rebinds. So each captured reassignable binder's current value is
-    /// bound to a snapshot local at the declaration (appended to
-    /// `snapshots`, to run where the declaration does), and the context
-    /// names the snapshot, which every construction of the procedure's
-    /// callable and its body read.
+    /// Register a local procedure's declaration context. Every binder a
+    /// closure captures keeps the value it holds at the closure's
+    /// declaration, because canonicalization rejects a closure that reads a
+    /// `var` declared outside it.
     fn registerLocalProcDeclaration(
         self: *BodyContext,
         declaration: DraftLocalProcDeclaration,
-        snapshots: *std.ArrayList(DraftStmtId),
     ) Allocator.Error!void {
         const address = declaration.address();
         const current = try self.captureLocalProcContext(declaration);
         defer self.releaseLocalProcContext(current);
-        const existing_context: ?LocalProcContext = if (self.local_proc_contexts.get(address)) |existing_id| blk: {
+        if (self.local_proc_contexts.get(address)) |existing_id| {
             const raw_existing = @backingInt(existing_id);
             if (raw_existing >= self.draft.local_proc_contexts.items.len) {
                 Common.invariant("local procedure binder referenced an unknown declaration context");
             }
-            break :blk self.draft.local_proc_contexts.items[raw_existing];
-        } else null;
-        try self.snapshotReassignableCaptures(declaration.expr, current.entries, if (existing_context) |existing| existing.entries else null, snapshots);
-
-        if (existing_context) |existing| {
+            const existing = self.draft.local_proc_contexts.items[raw_existing];
             if (!moduleBytesEqual(existing.declaration.module, declaration.module) or
                 existing.declaration.binder != declaration.binder or
                 existing.declaration.expr != declaration.expr)
@@ -72607,57 +72395,6 @@ const BodyContext = struct {
             const context_id: DraftLocalProcContextId = @fromBackingInt(@intCast(@as(u32, @intCast(self.draft.local_proc_contexts.items.len))));
             try self.draft.local_proc_contexts.append(self.allocator, try self.cloneLocalProcContext(current));
             try self.putLocalProcContext(address, context_id);
-        }
-    }
-
-    /// Whether the declared closure `expr` captures the reassignable
-    /// `binder`, whose declaration-time value it then reads from a snapshot.
-    fn localProcSnapshotsBinder(self: *BodyContext, expr: CIR.Expr.Idx, binder: BinderId) bool {
-        if (!self.view.bodies.binder(binder).reassignable) return false;
-        const captures = switch (checkedExpr(self.view, ExprSite.read(expr)).data) {
-            .closure => |closure| closure.captures,
-            .lambda, .numeral, .str_from_quote, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level, .row_coerce => return false,
-        };
-        for (captures) |capture_idx| {
-            if (self.view.bodies.capture(capture_idx).pattern == binder) return true;
-        }
-        return false;
-    }
-
-    /// Point each of `entries` whose binder the declared closure `expr`
-    /// captures and that is reassignable at a snapshot local bound to the
-    /// binder's current value, appending that binding to `snapshots`. A
-    /// declaration lowered again reuses the snapshot locals its first
-    /// lowering recorded (`existing`).
-    fn snapshotReassignableCaptures(
-        self: *BodyContext,
-        expr: CIR.Expr.Idx,
-        entries: []LexicalBinderEntry,
-        existing: ?[]const LexicalBinderEntry,
-        snapshots: *std.ArrayList(DraftStmtId),
-    ) Allocator.Error!void {
-        for (entries, 0..) |*entry, index| {
-            if (entry.kind != 0) continue;
-            const binder: BinderId = @fromBackingInt(entry.binder);
-            if (!self.localProcSnapshotsBinder(expr, binder)) continue;
-
-            const current: DraftLocalId = @fromBackingInt(entry.local);
-            const cell = self.localTypeCell(current);
-            const snapshot: DraftLocalId = if (existing) |recorded| blk: {
-                if (recorded.len != entries.len or recorded[index].binder != entry.binder) {
-                    Common.invariant("local procedure declaration lowered again with a different lexical context");
-                }
-                break :blk @fromBackingInt(recorded[index].local);
-            } else blk: {
-                const local = try self.draft.addCaptureSnapshotLocal(self.builder.symbols.fresh(), cell);
-                try self.bindLocalName(local, binder);
-                break :blk local;
-            };
-            try snapshots.append(self.allocator, try self.addStmt(.{ .let_ = .{
-                .pat = try self.addPatWithTypeCell(cell, .{ .bind = snapshot }),
-                .value = try self.addExprWithTypeCell(cell, .{ .local = current }),
-            } }));
-            entry.local = @backingInt(snapshot);
         }
     }
 

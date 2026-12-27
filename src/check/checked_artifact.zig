@@ -11217,7 +11217,7 @@ test "body analyses read state merges, divergence and inspect elision from the c
                 .match_ => {
                     const binders = try bodies.stateMergeBinders(expr);
                     try testing.expectEqual(@as(usize, 1), binders.len);
-                    try testing.expect(bodies.binder(binders[0]).reassignable);
+                    try testing.expectEqual(.var_assign, module.moduleEnvConst().store.patternKind(binders[0]));
                     try testing.expect(!try bodies.exprDiverges(expr, .run));
                     saw_match = true;
                 },
@@ -11302,12 +11302,12 @@ test "checked binder mutability comes from the CIR var tag, not identifier spell
         if (ident != mutable_ident and ident != immutable_ident) continue;
 
         if (!bodies.index().reachesPattern(source_pattern)) return error.TestUnexpectedResult;
-        const binder = bodies.binder(source_pattern);
+        const kind = module.moduleEnvConst().store.patternKind(source_pattern);
         if (ident == mutable_ident) {
-            try testing.expect(binder.reassignable);
+            try testing.expectEqual(.var_assign, kind);
             saw_mutable = true;
         } else {
-            try testing.expect(!binder.reassignable);
+            try testing.expectEqual(.assign, kind);
             saw_immutable = true;
         }
     }
@@ -14966,7 +14966,7 @@ fn sealCheckedProcedureTemplateRefs(
                     @fromBackingInt(@intCast(record.scheme_root)),
                     {},
                 ),
-                .nested_function_use, .dispatch_target, .recursive_dispatch_target, .recursive_reference, .recursive_value_reference, .where_method_use, .platform_requirement => {},
+                .nested_function_use, .dispatch_target, .recursive_dispatch_target, .recursive_reference, .where_method_use, .platform_requirement => {},
             }
         }
 
@@ -16493,7 +16493,7 @@ const EvidencePass = struct {
                     const root_entry = try self.where_method_use_by_fn_root.getOrPut(root);
                     if (!root_entry.found_existing) root_entry.value_ptr.* = @intCast(i);
                 },
-                .nested_function_use, .recursive_reference, .recursive_value_reference, .platform_requirement => {},
+                .nested_function_use, .recursive_reference, .platform_requirement => {},
             }
         }
         // A relation checking folded into a retained same-name relation
@@ -19243,7 +19243,7 @@ const EvidencePass = struct {
             .shared_value_use => .defer_resolution,
             .nested_function_use => .from_callable,
             .value_use => value_use,
-            .dispatch_target, .recursive_dispatch_target, .recursive_reference, .recursive_value_reference => .commit,
+            .dispatch_target, .recursive_dispatch_target, .recursive_reference => .commit,
             .platform_requirement => unreachable, // platform solutions publish their source-free root edge, never expression-site evidence
             .where_method_use => unreachable, // rejected above
         };
@@ -40718,6 +40718,7 @@ fn scanLoweringVisibleNames(module_env: *const ModuleEnv, visitor: anytype) Allo
             .diag_ident_not_in_scope,
             .diag_read_uninitialized_var,
             .diag_self_referential_definition,
+            .diag_recursive_value,
             .diag_circular_value_definition,
             .diag_local_reference_before_definition,
             .diag_mutually_recursive_local_definitions,
@@ -40751,6 +40752,8 @@ fn scanLoweringVisibleNames(module_env: *const ModuleEnv, visitor: anytype) Allo
             .diag_redundant_expose_main_type,
             .diag_invalid_main_type_rename_in_exposing,
             .diag_var_across_function_boundary,
+            .diag_var_captured_by_function,
+            .diag_var_captured_by_method,
             .diag_var_update_call_target_immutable,
             .diag_var_update_call_target_field,
             .diag_var_update_call_target_not_binding,

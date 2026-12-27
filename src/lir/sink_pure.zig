@@ -13,7 +13,7 @@
 //! - A statement is never sunk past a write to any of its read operands, never
 //!   sunk across a `join.body` edge (only along the exact 1-to-1 `join ->
 //!   join.remainder` fallthrough edge when `JoinExtra` is empty), never sunk
-//!   across `.dyn` (`frame_alloc` / `slot_store`, with all `local.dyn.?.desc`
+//!   across `.dyn` (`frame_alloc`, with all `local.dyn.?.desc`
 //!   and `ProductShape.descriptors` and `positions` additionally pinned at procedure entry),
 //!   never sunk across writes to dynamic `.boxy` locals (`Local.dyn != null`,
 //!   which overwrite frame buffers potentially aliased by `.view` locals),

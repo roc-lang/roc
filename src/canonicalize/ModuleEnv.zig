@@ -720,12 +720,6 @@ pub const SchemeUseRecord = extern struct {
         /// the platform solution owns this record, not an expression-use table.
         /// `slot_data` is the instantiated callable's raw type variable.
         platform_requirement,
-        /// A reference to a block-local value binding from inside that
-        /// binding's own value. Canonicalization rejects an eager
-        /// self-reference, so the reference is delayed through a function and
-        /// the binding is a recursive value. The record carries no evidence or
-        /// substitution.
-        recursive_value_reference,
         /// One body dispatch's per-use instantiation of its where-method
         /// signature. `slot_data` is the body's constraint callable and
         /// `scheme_root` is the pristine where-method signature callable.
@@ -2500,6 +2494,8 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
 
             break :blk report;
         },
+        // Checking reports it, once it knows whether the value is a function.
+        .recursive_value => base.invariant("canonicalization reported a recursive value itself", .{}),
         .circular_value_definition => |data| blk: {
             const region_info = self.calcRegionInfo(data.region);
             const ident_name = self.getIdent(data.ident);
@@ -3226,6 +3222,35 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             try report.document.addReflowingText("Variables declared with ");
             try report.document.addKeyword("var");
             try report.document.addReflowingText(" can only be reassigned within the same function scope.");
+
+            break :blk report;
+        },
+        inline .var_captured_by_function, .var_captured_by_method => |data, tag| blk: {
+            const region_info = self.calcRegionInfo(data.region);
+
+            var report = try Report.init(allocator, "Closing Over A Var", "", .runtime_error, .source);
+            const ident_name = try report.addOwnedString(self.getIdent(data.ident));
+            try report.headline.addReflowingText("This function can't use ");
+            try report.headline.addUnqualifiedSymbol(ident_name);
+            try report.headline.addReflowingText(", because it is a ");
+            try report.headline.addKeyword("var");
+            try report.headline.addReflowingText(" declared outside the function.");
+
+            try self.addOwnedSourceRegionTo(&report, region_info, .error_highlight, filename);
+            try report.document.addLineBreak();
+            if (tag == .var_captured_by_method) {
+                try report.document.addReflowingText("Methods can't capture values from the function body around them. Pass ");
+                try report.document.addUnqualifiedSymbol(ident_name);
+                try report.document.addReflowingText(" to the method as an argument instead.");
+                break :blk report;
+            }
+            try report.document.addReflowingText("Functions can't close over a ");
+            try report.document.addKeyword("var");
+            try report.document.addReflowingText(", because it might be reassigned after the function is defined. Instead, you can assign its value to a constant outside the function, and use that constant inside the function:");
+            try report.document.addLineBreaks(2);
+            const example = try std.fmt.allocPrint(allocator, "{s} = {s}", .{ self.getIdent(data.constant), ident_name });
+            defer allocator.free(example);
+            try report.document.addCodeBlock(try report.addOwnedString(example));
 
             break :blk report;
         },
@@ -5238,7 +5263,7 @@ pub fn visitSealHolders(self: *Self, visitor: anytype) void {
         visitor.rawVar(&use.scheme_root);
         switch (@as(SchemeUseRecord.Slot, @fromBackingInt(use.slot_kind))) {
             .nested_function_use, .dispatch_target, .recursive_dispatch_target, .platform_requirement, .where_method_use => visitor.rawVar(&use.slot_data),
-            .value_use, .shared_value_use, .recursive_reference, .recursive_value_reference => {},
+            .value_use, .shared_value_use, .recursive_reference => {},
         }
     }
     for (self.scheme_use_pairs.items()) |*pair| {
