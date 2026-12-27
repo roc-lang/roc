@@ -73,11 +73,11 @@ TYPE MISMATCH - let_polymorphism_records.md:8:7:8:14
 			(reflow " ")
 			(annotated code "+")
 			(reflow " ")
-			(reflow "operator doesn't work on functions, but this is a function:"))
+			(reflow "operator doesn't work on functions."))
 		(document
 			(source-region (file "let_polymorphism_records.md") (start 48 6) (end 48 17) (annotation error) (line-text "\t1 + update_data"))
 			(line-break)
-			(reflow "Its type is:")
+			(reflow "This is a function, whose type is:")
 			(line-break)
 			(line-break)
 			(annotation-start code-block)
