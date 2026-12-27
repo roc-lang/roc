@@ -7538,10 +7538,9 @@ pub const InstGraph = struct {
         return .{ .tags = flat_tags, .ext = ext };
     }
 
-    /// The fields a record row names, each label once. A chain repeats a label
-    /// when a row's tail stands for a record that names the label too; the
-    /// occurrences are one field at one type (design.md "Row Union
-    /// Normalization"), and the flattened row keeps the outermost.
+    /// The fields a record row names, each label once. In an instance whose
+    /// row names a label again along its chain (design.md "Hidden Row
+    /// Instances"), the flattened row keeps the outermost occurrence.
     fn flattenRecordRow(self: *InstGraph, raw_root: NodeId) Allocator.Error!FlatRecordRow {
         const root = self.find(raw_root);
         const root_content = try self.rootContent(root);

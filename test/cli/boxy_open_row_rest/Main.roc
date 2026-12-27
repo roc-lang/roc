@@ -31,6 +31,11 @@ swap = |{ a, ..x }, { b, ..y }| ({ ..x, b: b + a }, { ..y, a: a + b })
 
 untag = |Main.Bag.{ tag, ..rest }| (tag, rest)
 
+strips : r -> List({ items : U64, ..r } -> r)
+strips = |_| [|{ items: _, ..rest }| rest]
+
+count_strips = |{ n: _, ..rest }| strips(rest).len()
+
 same : { ..a } -> { ..a }
 same = |r| r
 
@@ -103,4 +108,10 @@ expect {
 # A nominal's rest is the record its argument names.
 expect {
     untag(Main.Bag.{ tag: "a long heap allocated tag string", count: 7.U64 }) == ("a long heap allocated tag string", { count: 7 })
+}
+
+# The functions in the list take a record with a second `items`, which no value
+# has, so they compile and nothing calls them.
+expect {
+    count_strips({ n: 1.U64, items: 3.U64 }) == 1 and count_strips({ n: 1.U64, items: "three" }) == 1
 }

@@ -26374,6 +26374,7 @@ const BodyContext = struct {
         rest_local: DraftLocalId,
         rest_node: NodeId,
         rest_cell: DraftTypeCell,
+        destructs: []const CIR.Pattern.RecordDestruct.Idx,
         before_guard: bool,
     };
 
@@ -70010,7 +70011,7 @@ const BodyContext = struct {
                     const rest_node = try self.recordRestNodeForPattern(value_node, destructs, child);
                     const rest_cell = DraftTypeCell.fromGraphNode(rest_node);
                     prepared[index] = .{
-                        .value = try self.lowerRecordRestValueWithTypeCell(value, value_node, rest_cell, rest_node),
+                        .value = try self.lowerRecordRestValueWithTypeCell(value, value_node, rest_cell, rest_node, destructs),
                         .cell = rest_cell,
                         .shell = try self.lowerPatternPlanPlaceholderAtNode(child, rest_node, &pending),
                         .pending = pending,
@@ -70074,18 +70075,27 @@ const BodyContext = struct {
         value_node: NodeId,
         rest_cell: DraftTypeCell,
         rest_node: NodeId,
+        destructs: []const CIR.Pattern.RecordDestruct.Idx,
     ) Allocator.Error!DraftExprId {
-        try self.relateRecordRestNodeToSource(value_node, rest_node);
         const rest_fields = try self.allocator.dupe(InstField, (try self.graph.recordNodes(rest_node)).fields);
         defer self.allocator.free(rest_fields);
         std.mem.sort(InstField, rest_fields, self.nameStore(), instRecordFieldLessThan);
         const fields = try self.allocator.alloc(DraftFieldExpr, rest_fields.len);
         defer self.allocator.free(fields);
         for (rest_fields, 0..) |field, i| {
+            if (try self.recordRestFieldHasNoSource(destructs, field.name)) {
+                fields[i] = .{
+                    .name = field.name,
+                    .value = try self.runtimeCrashExprAtCell(DraftTypeCell.fromGraphNode(field.ty), "A record cannot have the same field twice."),
+                };
+                continue;
+            }
+            const source_field_node = try self.graph.recordFieldNode(value_node, field.name);
+            try self.graph.unify(field.ty, source_field_node);
             fields[i] = .{
                 .name = field.name,
                 .value = try self.addExprWithTypeCell(
-                    DraftTypeCell.fromGraphNode(try self.graph.recordFieldNode(value_node, field.name)),
+                    DraftTypeCell.fromGraphNode(source_field_node),
                     .{ .field_access = .{
                         .receiver = value,
                         .segments = try self.draft.addFieldAccessSegmentSpan(&.{.{ .field = field.name }}),
@@ -70098,23 +70108,12 @@ const BodyContext = struct {
         });
     }
 
-    fn relateRecordRestNodeToSource(
-        self: *BodyContext,
-        source_node: NodeId,
-        rest_node: NodeId,
-    ) Allocator.Error!void {
-        const rest_fields = (try self.graph.recordNodes(rest_node)).fields;
-        for (rest_fields) |field| {
-            try self.graph.unify(field.ty, try self.graph.recordFieldNode(source_node, field.name));
-        }
-    }
-
     /// The record a pattern's rest binder holds: the source's fields without
     /// the ones the pattern destructures. The binder's checked type is the
-    /// source row's extension, which can name a destructured field too, as an
-    /// update of the rest that supplies the field makes it do. The two
-    /// occurrences are one field of the source (design.md "Row Union
-    /// Normalization"), so the rest holds that field as well.
+    /// source row's extension. In an instance whose source row would name a
+    /// field twice (design.md "Hidden Row Instances"), that type names a
+    /// destructured field too, and the rest keeps the type's own field, which
+    /// no source value supplies (`recordRestFieldHasNoSource`).
     fn recordRestNodeForPattern(
         self: *BodyContext,
         source_node: NodeId,
@@ -70122,24 +70121,27 @@ const BodyContext = struct {
         rest_pattern: CIR.Pattern.Idx,
     ) Allocator.Error!NodeId {
         const checked_rest_node = try self.lowerTypeNode(self.view.bodies.patternType(rest_pattern));
-        var left_out: collections.DenseMapUnmanaged(names.RecordFieldNameId, void) = .empty;
-        defer left_out.deinit(self.allocator);
+        var taken: collections.DenseMapUnmanaged(names.RecordFieldNameId, void) = .empty;
+        defer taken.deinit(self.allocator);
         for (destructs) |destruct_idx| {
             const destruct = self.view.bodies.recordDestruct(destruct_idx);
             switch (destruct.kind) {
                 .required, .sub_pattern => {
-                    try left_out.put(self.allocator, try recordFieldName(self.nameStoreMut(), self.view, destruct.label), {});
+                    try taken.put(self.allocator, try recordFieldName(self.nameStoreMut(), self.view, destruct.label), {});
                 },
                 .rest => {},
             }
         }
-        for ((try self.graph.recordRowNodes(checked_rest_node)).fields) |field| _ = left_out.remove(field.name);
 
         const source_fields = (try self.graph.recordNodes(source_node)).fields;
-        var remaining = try std.ArrayList(InstField).initCapacity(self.allocator, source_fields.len);
+        const named_fields = (try self.graph.recordRowNodes(checked_rest_node)).fields;
+        var remaining = try std.ArrayList(InstField).initCapacity(self.allocator, source_fields.len + named_fields.len);
         defer remaining.deinit(self.allocator);
         for (source_fields) |field| {
-            if (!left_out.contains(field.name)) remaining.appendAssumeCapacity(field);
+            if (!taken.contains(field.name)) remaining.appendAssumeCapacity(field);
+        }
+        for (named_fields) |field| {
+            if (taken.contains(field.name)) remaining.appendAssumeCapacity(field);
         }
 
         const rest_node = if (remaining.items.len == 0)
@@ -70151,6 +70153,19 @@ const BodyContext = struct {
             } });
         try self.graph.unify(checked_rest_node, rest_node);
         return rest_node;
+    }
+
+    /// Whether a rest's field `name` is one its own pattern destructures. No
+    /// record names a field twice, so no value reaches such a pattern.
+    fn recordRestFieldHasNoSource(self: *BodyContext, destructs: []const CIR.Pattern.RecordDestruct.Idx, name: names.RecordFieldNameId) Allocator.Error!bool {
+        for (destructs) |destruct_idx| {
+            const destruct = self.view.bodies.recordDestruct(destruct_idx);
+            switch (destruct.kind) {
+                .required, .sub_pattern => if (try recordFieldName(self.nameStoreMut(), self.view, destruct.label) == name) return true,
+                .rest => {},
+            }
+        }
+        return false;
     }
 
     fn runtimeCrashExpr(self: *BodyContext, ty: Type.TypeId, message: []const u8) Allocator.Error!DraftExprId {
@@ -71695,6 +71710,7 @@ const BodyContext = struct {
                         value_node,
                         rest_cell,
                         rest_node,
+                        destructs,
                     );
                     try lowered.append(self.allocator, try self.addStmt(.{ .let_ = .{
                         .pat = try self.lowerPatternAtNode(child, rest_node),
@@ -73832,6 +73848,7 @@ const BodyContext = struct {
             .rest_local = rest_local,
             .rest_node = try rest_cell.toGraphNode(self.graph),
             .rest_cell = rest_cell,
+            .destructs = self.view.bodies.pattern(pat_run.frames.items[index].kind.record.pattern).data.record_destructure,
             .before_guard = needed_by_guard,
         });
     }
@@ -73896,6 +73913,7 @@ const BodyContext = struct {
                 binding.source_node,
                 binding.rest_cell,
                 binding.rest_node,
+                binding.destructs,
             );
             const stmt = try self.addStmt(.{ .let_ = .{
                 .pat = try self.addPatWithTypeCell(binding.rest_cell, .{ .bind = binding.rest_local }),

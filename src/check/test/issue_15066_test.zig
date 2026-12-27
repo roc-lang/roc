@@ -178,7 +178,7 @@ test "issue 15066: a nominal's record argument cannot repeat a declared field, h
 }
 
 test "issue 15066: a nominal's tag argument cannot repeat a declared tag with another payload, however a value is used" {
-    inline for (.{ "0", "match t { A(n) => n, _ => 0 }", "match t { T.A(n) => n, _ => 0 }" }) |body| {
+    inline for (.{ "0", "match t { A(n) => n\n _ => 0 }", "match t { T.A(n) => n\n _ => 0 }" }) |body| {
         var env = try TestEnv.init("Test", "T(r) := [A(U8), ..r]\n\nf : T([A(Str), B]) -> U8\nf = |t| " ++ body ++ "\n");
         defer env.deinit();
         try env.assertTypeErrorTitles(&.{"Conflicting Tag"});

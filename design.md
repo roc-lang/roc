@@ -16965,7 +16965,11 @@ field on the binder itself is reported where it is written, and relates
 nothing (`Check.reportFieldTakenFromRest`). Every other way the rest could gain
 the field, such as passing it to a function that reads the field, or updating
 the result of a function that returns it, makes the matched record's row repeat
-the field, which is that row's conflict.
+the field, which is that row's conflict. For the same reason a record row that
+names a field never ends in itself: `r = { items : a, ..r }`, as when a function
+passes its own rest to itself, is a mismatch of the relation that would make it
+so (`Unifier.refuseRecordInOwnTail`). A tag row ending in itself is the row of
+its own tags (`rowForMerge`).
 
 A chain can repeat a label only when a row's tail is shared with a type that
 is not unified with the row itself; `?` composition's residual tails are one
@@ -16975,7 +16979,7 @@ pattern's rest, or a row variable an annotation names twice, is a third. Ordinar
 unification never introduces a repeat, because relating two rows partitions
 their labels.
 
-Six consumers keep the rule exact:
+Five consumers keep the rule exact, and instances keep it after checking:
 
 - Unification relates every repeated tag it gathers to the first one
   (`relateChainDuplicateTags`), so a relation that flattens a chain never
@@ -16984,7 +16988,12 @@ Six consumers keep the rule exact:
   occurrences fail to relate, or are a field's, the conflict belongs to the row, not to the
   relation: the unifier stops and names the row (`Scratch.repeatedLabelRow`),
   and the checker, outside speculative probes, normalizes that row and relates
-  the operands again. A conflicting repeat is reported once, as the row's
+  the operands again. Repeated tags relate before the two rows merge, since
+  the merged row keeps one occurrence of each. When the row is one the relation
+  minted by opening a nominal application's backing, the unifier names the
+  application instead: every relation of it opens a row that repeats the label,
+  so the checker validates the application's opening
+  (`validateSettledNominalBackings`) and the application becomes `err`. A conflicting repeat is reported once, as the row's
   conflicting-label report, never also as a mismatch of the relation that
   found it.
 - `normalizeRowUnion` returns a record row's first repeated field as the row's
@@ -17019,16 +17028,30 @@ Six consumers keep the rule exact:
   source tail it gathers after relating heads, which those relations can
   expose. A conflict is reported at the contribution. A projected row never
   holds a label twice.
-- Substituting a record or tag row for a row's variable can repeat a label the
-  row writes outside the variable: `{ items : a, ..r }` with `r` standing for
-  `{ items : a, count : U64 }`. The checked store's substitution omits the
-  outer copy (`CheckedTypeSubstitution`), Boxy's type rewrite and conversion
-  merge the two rows' fields into one run, and Monotype's flattened rows keep
-  the outermost occurrence (`InstGraph.flattenRecordRow`, `flattenTagRow`), so
-  each names a label once.
+- Substituting a row for a row's variable after checking lists each label
+  once (Hidden Row Instances, below).
 - Type rendering (`TypeWriter`, and the snapshot diff's row gatherers) shows
   each label once, with its innermost occurrence, since that is what the row
   means. A conflicting repeat is the conflicting-label report's to show.
+
+**Hidden Row Instances.** Checking relates the types a use can see. A generic
+body can build a row its own signature does not show: with
+`strips : r -> List({ items : a, ..r } -> r)`, the type of
+`|{ n: _, ..rest }| strips(rest).len()` says nothing about `items`, so a caller
+may pass a record that has it, and the instance of the body then substitutes
+`{ items : U64 }` for the variable of `{ items : a, ..r }`. No value has that
+row's type, since no record names a field twice, so such an instance holds no
+record of it and never runs a function that takes one; but the instance is
+compiled, and its rows still name each label once. The checked store's
+substitution omits the outer copy (`CheckedTypeSubstitution`), Boxy's type
+rewrite and conversion merge the two rows' fields into one run, and Monotype's
+flattened rows keep the outermost occurrence (`InstGraph.flattenRecordRow`,
+`flattenTagRow`). A record pattern in such an instance has a rest whose type
+names a field the pattern takes out; nothing supplies that field, and Monotype
+gives it a crash, which no value reaches
+(`BodyContext.recordRestFieldHasNoSource`). A tag row's occurrences are one tag
+when their payloads agree, and otherwise two variants of one label (One label,
+two payload types).
 
 Before checking seals the solver store, every tag and record row reachable
 from a type the checked module provides is checked once; rows that repeat a label
@@ -29373,8 +29396,7 @@ Named record-rest binders are derived values, not durable pattern decisions.
 Monotype pattern lowering removes the rest binder from the record pattern,
 captures that exact record occurrence in a compiler-generated local, and
 constructs the remainder record explicitly from the solved field cells: the
-fields the pattern does not destructure, and any destructured field the
-binder's own type names (Row Union Normalization). When
+fields the pattern does not destructure. When
 the guard uses the remainder, the match branch owns an irrefutable statement
 span that runs after the structural pattern succeeds and before the guard; its
 locals remain in scope for the branch body. A remainder used only by the body

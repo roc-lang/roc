@@ -3464,7 +3464,7 @@ pub const Program = struct {
 
     /// Merges a row's own fields, `fields[0..own]`, with its remainder's,
     /// `fields[own..]`, by label, given that each run is sorted already. A
-    /// label both name is one field (design.md "Row Union Normalization").
+    /// label both name is listed once (design.md "Hidden Row Instances").
     fn mergeSortedFields(allocator: Allocator, store: *const types.Store, fields: *std.ArrayList(types.Field), own: usize) Allocator.Error!void {
         const items = fields.items;
         if (own == 0 or own == items.len) return;

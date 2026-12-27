@@ -1,9 +1,8 @@
-//! Regression test for https://github.com/roc-lang/roc/issues/15066.
+//! Regression tests for https://github.com/roc-lang/roc/issues/15066.
 //!
-//! A function takes a field out of a record with a rest pattern, then puts
-//! that field back in an update of the rest. Under the settings
-//! `--opt=dev --specialize=yes` uses, the program must lower to LIR, and the
-//! returned record must hold the updated field and every untouched field.
+//! A record pattern's `..rest` holds the fields the pattern does not name.
+//! Under the settings `--opt=dev --specialize=yes` uses, programs that take
+//! records apart that way must lower to LIR and give the right values.
 const std = @import("std");
 const eval = @import("eval");
 const lir = @import("lir");
@@ -67,50 +66,39 @@ fn expectAppRunsSuccessfully(lowered: *const lir.CheckedPipeline.LoweredProgram)
     };
 }
 
-test "issue 15066: a record rest updated with the field its pattern took out keeps every field" {
+test "issue 15066: a record rest holds, reads and updates the fields its pattern leaves in every pattern position" {
     try harness.runLoweredInspection(
-        \\push_rest = |{ items, ..rest }, x| { ..rest, items: items.append(x) }
-        \\
-        \\main! = |_| {
-        \\    r = push_rest({ count: 7.U64, items: ["kept"] }, "next")
-        \\    if r.items != ["kept", "next"] {
-        \\        Err(Exit(1))
-        \\    } else if r.count != 7 {
-        \\        Err(Exit(2))
-        \\    } else {
-        \\        Ok({})
-        \\    }
-        \\}
-    , dev_options, expectAppRunsSuccessfully);
-}
-
-test "issue 15066: a rest reads a field its pattern destructures in every pattern position" {
-    try harness.runLoweredInspection(
-        \\parameter = |{ items, ..rest }| items.len() + rest.items.len() + rest.count
+        \\parameter = |{ count, ..rest }| rest.items.len() + count
         \\
         \\statement = |r| {
-        \\    { items, ..rest } = r
-        \\    { ..rest, items: items.append("next") }
+        \\    { count: _, ..rest } = r
+        \\    { ..rest, items: rest.items.append("next") }
         \\}
         \\
         \\guarded = |r| match r {
-        \\    { items, ..rest } if rest.items.len() < 2 => { ..rest, items: items.append("next") }
-        \\    { items: _, ..rest } => rest
+        \\    { count, ..rest } if rest.items.len() < count => { ..rest, items: rest.items.append("next") }
+        \\    { count: _, ..rest } => rest
         \\}
         \\
-        \\nested = |{ inner: { items, ..deep }, ..rest }| { ..rest, inner: { ..deep, items: items.append("next") } }
+        \\nested = |{ inner: { count: _, ..deep }, ..rest }| ({ ..deep, items: deep.items.append("next") }, rest)
+        \\
+        \\strip = |{ count: _, ..rest }| rest
+        \\
+        \\push_stripped = |f, r| { ..f(r), items: r.items.append("next") }
         \\
         \\main! = |_| {
-        \\    r = { count: 7.U64, items: ["kept"] }
-        \\    if parameter(r) != 9 {
+        \\    r = { count: 2.U64, items: ["kept"], tag: "t" }
+        \\    full = { count: 1.U64, items: ["kept"], tag: "t" }
+        \\    pushed = { items: ["kept", "next"], tag: "t" }
+        \\    if parameter(r) != 3 {
         \\        Err(Exit(1))
-        \\    } else if statement(r) != { count: 7, items: ["kept", "next"] } {
+        \\    } else if statement(r) != pushed {
         \\        Err(Exit(2))
-        \\    } else if guarded(guarded(r)) != { count: 7, items: ["kept", "next"] } {
+        \\    } else if guarded(r) != pushed or guarded(full) != { items: ["kept"], tag: "t" } {
         \\        Err(Exit(3))
-        \\    } else if nested({ inner: r, name: "outer" }) != { inner: { count: 7, items: ["kept", "next"] }, name: "outer" } {
+        \\    } else if nested({ inner: r, name: "outer" }) != (pushed, { name: "outer" }) {
         \\        Err(Exit(4))
-        \\    } else if statement({ items: [] }) != { items: ["next"] } {
+        \\    } else if push_stripped(strip, r) != pushed {
         \\        Err(Exit(5))
         \\    } else {
         \\        Ok({})
@@ -119,18 +107,26 @@ test "issue 15066: a rest reads a field its pattern destructures in every patter
     , dev_options, expectAppRunsSuccessfully);
 }
 
-test "issue 15066: a row variable stands for a record naming the field written outside it" {
-    try harness.runLoweredInspection(
-        \\strip = |{ items: _, ..rest }| rest
-        \\
-        \\put_back = |r, x| { ..strip(r), items: r.items.append(x) }
-        \\
-        \\main! = |_| {
-        \\    if put_back({ count: 7.U64, items: ["kept"] }, "next") != { count: 7, items: ["kept", "next"] } {
-        \\        Err(Exit(1))
-        \\    } else {
-        \\        Ok({})
-        \\    }
-        \\}
-    , dev_options, expectAppRunsSuccessfully);
+// The signature of `count_strips` does not show that the functions its body
+// counts take a record with a second `items`, so its callers can pass a record
+// that has one. No value has that record's type, so nothing can call them.
+test "issue 15066: a generic function's instance whose hidden record type names a field twice still runs" {
+    inline for (.{ "3.U64", "\"three\"" }) |items| {
+        try harness.runLoweredInspection(
+            \\strips : r -> List({ items : U64, ..r } -> r)
+            \\strips = |_| [|{ items: _, ..rest }| rest]
+            \\
+            \\count_strips = |{ n: _, ..rest }| strips(rest).len()
+            \\
+            \\main! = |_| {
+            \\    if count_strips({ n: 1.U64, tag: "t", items:
+        ++ " " ++ items ++
+            \\ }) == 1 {
+            \\        Ok({})
+            \\    } else {
+            \\        Err(Exit(1))
+            \\    }
+            \\}
+        , dev_options, expectAppRunsSuccessfully);
+    }
 }

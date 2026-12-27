@@ -2032,8 +2032,8 @@ pub const Converter = struct {
                     .pending, .field_kind, .err, .flex, .rigid, .alias, .record, .tuple, .nominal, .function, .tag_union, .empty_tag_union => children[child_index],
                 };
                 // A remainder that converted to a closed record joins this
-                // row. A label both name is one field (design.md "Row Union
-                // Normalization"), and the row's own sorts first.
+                // row. A label both name is listed once (design.md "Hidden Row
+                // Instances"), and the row's own sorts first.
                 if (ext) |ext_ty| switch (self.store.get(ext_ty)) {
                     .empty_record => ext = null,
                     .record => |ext_record| if (ext_record.ext == .none) {
