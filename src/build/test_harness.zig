@@ -1063,6 +1063,143 @@ pub const MemoryFailure = struct {
     }
 };
 
+/// Frees each allocation when the test frees it, and every one still live when
+/// `reclaim` is called. A process that runs many tests gives each of them this
+/// allocator, so that a test holds only the memory it has not freed, as it does
+/// in a process of its own, and leaves nothing behind for the next test.
+///
+/// One thread at a time may use it.
+const ReclaimingAllocator = struct {
+    child_allocator: Allocator,
+    /// The `Header` of every live allocation.
+    live: std.DoublyLinkedList = .{},
+
+    /// Sits right before the bytes the test was given.
+    const Header = struct {
+        node: std.DoublyLinkedList.Node = .{},
+        /// The length the test asked for.
+        len: usize,
+        alignment: Alignment,
+    };
+
+    const Alignment = std.mem.Alignment;
+
+    fn allocator(self: *ReclaimingAllocator) Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    /// Free every allocation the test has not freed.
+    fn reclaim(self: *ReclaimingAllocator) void {
+        while (self.live.popFirst()) |node| {
+            const header: *Header = @fieldParentPtr("node", node);
+            const bytes = @as([*]u8, @ptrCast(header)) + @sizeOf(Header);
+            self.child_allocator.rawFree(
+                block(bytes[0..header.len], header.alignment),
+                blockAlignment(header.alignment),
+                @returnAddress(),
+            );
+        }
+    }
+
+    /// Bytes from the start of a block to the test's bytes, which leaves room
+    /// for the header and keeps the test's alignment.
+    fn prefixLen(alignment: Alignment) usize {
+        return blockAlignment(alignment).forward(@sizeOf(Header));
+    }
+
+    fn blockAlignment(alignment: Alignment) Alignment {
+        return alignment.max(.of(Header));
+    }
+
+    fn headerOf(bytes: [*]u8) *Header {
+        return @ptrCast(@alignCast(bytes - @sizeOf(Header)));
+    }
+
+    /// The whole block of the child allocator that holds `memory`.
+    fn block(memory: []u8, alignment: Alignment) []u8 {
+        const prefix_len = prefixLen(alignment);
+        return (memory.ptr - prefix_len)[0 .. prefix_len + memory.len];
+    }
+
+    /// Write the header of the block at `base` and list it as live.
+    fn track(self: *ReclaimingAllocator, base: [*]u8, len: usize, alignment: Alignment) [*]u8 {
+        const bytes = base + prefixLen(alignment);
+        const header = headerOf(bytes);
+        header.* = .{ .len = len, .alignment = alignment };
+        self.live.append(&header.node);
+        return bytes;
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *ReclaimingAllocator = @ptrCast(@alignCast(ctx));
+        const block_len = std.math.add(usize, prefixLen(alignment), len) catch return null;
+        const base = self.child_allocator.rawAlloc(block_len, blockAlignment(alignment), ret_addr) orelse return null;
+        return self.track(base, len, alignment);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *ReclaimingAllocator = @ptrCast(@alignCast(ctx));
+        const block_len = std.math.add(usize, prefixLen(alignment), new_len) catch return false;
+        if (!self.child_allocator.rawResize(block(memory, alignment), blockAlignment(alignment), block_len, ret_addr)) return false;
+        headerOf(memory.ptr).len = new_len;
+        return true;
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *ReclaimingAllocator = @ptrCast(@alignCast(ctx));
+        const block_len = std.math.add(usize, prefixLen(alignment), new_len) catch return null;
+        // The header may move with the block, so it is off the list meanwhile.
+        const header = headerOf(memory.ptr);
+        self.live.remove(&header.node);
+        const base = self.child_allocator.rawRemap(block(memory, alignment), blockAlignment(alignment), block_len, ret_addr) orelse {
+            self.live.append(&header.node);
+            return null;
+        };
+        return self.track(base, new_len, alignment);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: Alignment, ret_addr: usize) void {
+        const self: *ReclaimingAllocator = @ptrCast(@alignCast(ctx));
+        self.live.remove(&headerOf(memory.ptr).node);
+        self.child_allocator.rawFree(block(memory, alignment), blockAlignment(alignment), ret_addr);
+    }
+};
+
+test "memory a test frees is reusable within that test" {
+    // Room for one of the blocks below at a time.
+    var buffer: [1024]u8 align(64) = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&buffer);
+    var test_memory: ReclaimingAllocator = .{ .child_allocator = fixed.allocator() };
+    const gpa = test_memory.allocator();
+    for (0..100) |_| {
+        const bytes = try gpa.alloc(u8, 700);
+        gpa.free(bytes);
+    }
+    try std.testing.expectEqual(@as(usize, 0), fixed.end_index);
+}
+
+test "memory a test leaves unfreed is reclaimed" {
+    // `std.testing.allocator` reports any allocation that is still live, and
+    // any free whose length or alignment differs from the allocation's.
+    var test_memory: ReclaimingAllocator = .{ .child_allocator = std.testing.allocator };
+    const gpa = test_memory.allocator();
+    for (0..3) |_| {
+        const aligned = try gpa.alignedAlloc(u8, .@"64", 100);
+        try std.testing.expect(std.mem.isAligned(@intFromPtr(aligned.ptr), 64));
+        _ = try gpa.alloc(u8, 1);
+        const freed = try gpa.alloc(u64, 10);
+
+        var grown: std.ArrayList(u32) = .empty;
+        for (0..5000) |i| try grown.append(gpa, @intCast(i));
+        for (grown.items, 0..) |item, i| try std.testing.expectEqual(i, item);
+        grown.shrinkAndFree(gpa, 10);
+
+        gpa.free(freed);
+        test_memory.reclaim();
+        try std.testing.expectEqual(@as(?*std.DoublyLinkedList.Node, null), test_memory.live.first);
+    }
+}
+
 /// Configuration for the process pool. The runner provides type-specific
 /// callbacks for test execution, serialization, and deserialization.
 pub fn PoolConfig(comptime Spec: type, comptime Result: type) type {
@@ -1072,8 +1209,9 @@ pub fn PoolConfig(comptime Spec: type, comptime Result: type) type {
         /// unfreed; the pool reclaims it once the result is serialized. The
         /// forked child and the one-shot worker pass `std.heap.smp_allocator`
         /// and reclaim by exiting; the persistent worker and the sequential
-        /// fallback, which run many tests in one process, pass an arena they
-        /// reset between tests.
+        /// fallback, which run many tests in one process, pass a
+        /// `ReclaimingAllocator` over it. Either way a test's frees take
+        /// effect at once, so its memory use is what it holds, on every host.
         runTest: *const fn (std.Io, Allocator, Spec, u64) Result,
         /// Serialize a result to the pipe fd.
         ///
@@ -1590,8 +1728,8 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
             }
             if (!cli.worker_stream) return false;
 
-            var arena = collections.SingleThreadArena.init(std.heap.smp_allocator);
-            defer arena.deinit();
+            var test_memory: ReclaimingAllocator = .{ .child_allocator = std.heap.smp_allocator };
+            defer test_memory.reclaim();
             const stdout_handle = stdoutFd();
             const stdin_handle = stdinFd();
 
@@ -1608,11 +1746,11 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
                 const idx = std.fmt.parseInt(usize, line, 10) catch continue;
                 if (idx >= specs.len) continue;
 
-                const result = cfg.runTest(io, arena.allocator(), specs[idx], timeoutForSpec(specs[idx], timeout_ms));
+                const result = cfg.runTest(io, test_memory.allocator(), specs[idx], timeoutForSpec(specs[idx], timeout_ms));
                 cfg.serializeStreamed(stdout_handle, result);
-                // Result bytes have reached the parent. Idle workers must not
-                // retain a previous test's potentially multi-GiB arena.
-                _ = arena.reset(.free_all);
+                // The result bytes have reached the parent, so nothing the
+                // test left unfreed is needed.
+                test_memory.reclaim();
             }
         }
 
@@ -1628,14 +1766,13 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
             timeout_ms: u64,
             pool_start_ns: u64,
         ) void {
-            var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
-            defer arena.deinit();
+            var test_memory: ReclaimingAllocator = .{ .child_allocator = std.heap.smp_allocator };
             for (specs, 0..) |spec, i| {
-                _ = arena.reset(.retain_capacity);
+                defer test_memory.reclaim();
                 const start_ns = monotonicNs() -| pool_start_ns;
                 if (cfg.onTestStarted) |cb| cb(spec);
                 const test_timeout_ms = timeoutForSpec(spec, timeout_ms);
-                const unstable_result = cfg.runTest(io, arena.allocator(), spec, test_timeout_ms);
+                const unstable_result = cfg.runTest(io, test_memory.allocator(), spec, test_timeout_ms);
                 results[i] = cfg.stabilizeResult(gpa, unstable_result);
                 recordSpan(spans, i, 0, start_ns, monotonicNs() -| pool_start_ns);
             }
