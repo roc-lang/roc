@@ -38,6 +38,7 @@ const CIR = can.CIR;
 const ModuleEnv = can.ModuleEnv;
 const DependencyGraph = can.DependencyGraph;
 const PatternRefutability = can.PatternRefutability;
+const TreeForm = can.NodeStore.TreeForm;
 const Allocator = std.mem.Allocator;
 const Ident = base.Ident;
 const Region = base.Region;
@@ -186,6 +187,12 @@ return_constraints: std.ArrayListUnmanaged(ReturnConstraint) = .empty,
 try_return_conditions: collections.DenseMap(Var, CIR.Expr.Idx),
 /// Host origins of unchanged error returns produced by a lambda's plain `?`.
 try_lambda_host_origins: collections.DenseMap(CIR.Expr.Idx, Ident.Idx),
+/// The `?` conditions each lambda returns the errors of, in checking order,
+/// until `resolveHostErrorOrigins` traces them: an imported callee's origin is
+/// known only once its module is completely checked.
+try_lambda_conditions: std.ArrayListUnmanaged(struct { lambda: CIR.Expr.Idx, condition: CIR.Expr.Idx }) = .empty,
+/// What the check of a whole module holds between its three parts.
+file_check: ?FileCheck = null,
 /// Stack of active lambda-owned return constraint ranges.
 return_constraint_frames: std.ArrayListUnmanaged(ReturnConstraintFrame) = .empty,
 /// Lambda-local inventory and projections for directed error-row composition.
@@ -461,9 +468,6 @@ final_codec_instance_templates: collections.DenseMapUnmanaged(Var, Var) = .empty
 /// `final_codec_instance_copy_pairs`, by the instance's callable.
 final_codec_instance_copies: collections.DenseMapUnmanaged(Var, CodecInstanceCopies) = .empty,
 final_codec_instance_copy_pairs: std.ArrayListUnmanaged(Instantiator.SharedSubtree) = .empty,
-/// The copies a generated codec method target's instantiation reads instead
-/// of copying those variables again (`instantiateGeneratedCodecMethodTarget`).
-codec_instance_copies: []const Instantiator.SharedSubtree = &.{},
 /// The context arguments of the application a method target is selected on,
 /// each with the context variable of the method's type it substitutes, while
 /// that target's scheme is instantiated (`receiverContext`).
@@ -475,10 +479,10 @@ method_receiver_context: []const Instantiator.SharedSubtree = &.{},
 /// derivations that led to a relation is explicit.
 codec_derivation_frames: std.ArrayListUnmanaged(CodecDerivationFrame) = .empty,
 /// The requirements registered while a derivation ran, in order, each with
-/// that derivation's frame.
+/// that derivation's frame and the scheme's requirement it is a copy of.
 codec_derivation_children: std.ArrayListUnmanaged(CodecDerivationChild) = .empty,
-/// `codec_derivation_children` keyed by the requirement's callable.
-codec_derivation_frame_by_child_fn_var: collections.DenseMapUnmanaged(Var, u32) = .empty,
+/// Each requirement's index in `codec_derivation_children`, by its callable.
+codec_derivation_child_by_fn_var: collections.DenseMapUnmanaged(Var, u32) = .empty,
 /// The frame of the derivation currently validating, whose method
 /// instantiations register their requirements as its children.
 active_codec_derivation_frame: ?u32 = null,
@@ -527,6 +531,11 @@ builtin_types_copied: bool = false,
 ident_to_var_map: std.AutoHashMap(Ident.Idx, Var),
 /// Vars that originated as single-quote (.int_unbound) literals.
 int_unbound_vars: collections.DenseMap(Var, void),
+/// The callables of the scheme requirements reported as beginning a chain of
+/// codec derivations that never recurs. The scheme's own instance and each of
+/// its uses walk that chain at variables of their own, so the scheme's
+/// requirement is what identifies the error.
+reported_codec_chains: collections.DenseMapUnmanaged(Var, void) = .empty,
 /// Sparse effect slots for actual expect bodies. Static-dispatch watchers name
 /// these slots; constraint copying and unification therefore cannot manufacture
 /// or lose an expect context.
@@ -548,6 +557,8 @@ closed_dispatch_targets: std.AutoArrayHashMapUnmanaged(Var, ClosedDispatchTarget
 current_expect_effect_slot: ?ExpectEffectSlotId = null,
 /// Dense table of top-level patterns, and whether their defs have been processed.
 top_level_ptrns: std.ArrayListUnmanaged(?DefProcessed),
+/// The definition behind each pattern of `ModuleEnv.bodyless_local_defs`.
+bodyless_local_ptrns: collections.DenseMapUnmanaged(CIR.Pattern.Idx, CIR.Def.Idx) = .{},
 /// Read-only platform requirement surface used only when checking an app root.
 platform_requirements: ?PlatformRequirementInput = null,
 /// How this module's compile-time roots are established, which decides
@@ -1205,6 +1216,13 @@ runtime_error_call_callees: collections.DenseMapUnmanaged(CIR.Expr.Idx, void) = 
 /// Top-level-equivalent expressions checked in a guarded hoist position. A
 /// root whose expression is in this set is published as a guarded root.
 hoist_guarded_exprs: std.AutoHashMapUnmanaged(CIR.Expr.Idx, void) = .{},
+/// How many destructure validations checking has recorded.
+hoist_validation_count: u32 = 0,
+/// The validations recorded inside each hoist-eligible expression that has
+/// any. A root of the expression evaluates them: pruning keeps no root of a
+/// runtime body whose expression holds a lambda, so none of them waits on a
+/// call.
+hoist_nested_validations: std.AutoHashMapUnmanaged(CIR.Expr.Idx, hoist_roots.ValidationRange) = .{},
 /// Sparse roots selected during checking. Publication consumes this slice and
 /// turns the entries into checked compile-time roots.
 selected_hoisted_roots: std.ArrayListUnmanaged(hoist_roots.SelectedHoistedRoot) = .empty,
@@ -1530,6 +1548,11 @@ nested_template_links: std.ArrayListUnmanaged(NestedTemplateLink) = .empty,
 /// unification.
 dispatch_derivations: std.ArrayListUnmanaged(DispatchDerivation) = .empty,
 dispatch_derivation_by_child_fn_var: collections.DenseMapUnmanaged(Var, Var) = .empty,
+/// The callables of the requirements `copyContextRequirements` copied, in
+/// order. The use that fixed the context argument carries and reports the same
+/// requirement, so a copy's failure only rejects it
+/// (`contextUseReportsRequirement`).
+context_requirement_copies: std.AutoArrayHashMapUnmanaged(Var, void) = .empty,
 /// Per method name, the constraint names that instantiating any binding of
 /// that name can mint as child dispatch relations. A name is summarized once
 /// every binding's scheme is final, which it then stays. Keys and names are
@@ -1612,6 +1635,9 @@ module_declares_local_methods: ?bool = null,
 /// Names of the methods this module declares in function bodies, gathered
 /// with `module_declares_local_methods`.
 local_method_names: std.ArrayListUnmanaged(Ident.Idx) = .empty,
+/// The declaration of every method a type in a function body declares, filled
+/// with `module_declares_local_methods`.
+local_method_vars: collections.DenseMapUnmanaged(Var, void) = .empty,
 /// The candidate stack where each dispatch constraint was created, keyed by
 /// its constraint callable. Recorded only in a module that declares a method
 /// in a function body, as the sites a promotion dependency is read from.
@@ -2018,6 +2044,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .return_constraints = .frame_partitioned,
     .try_return_conditions = .keyed,
     .try_lambda_host_origins = .keyed,
+    .try_lambda_conditions = .settled,
+    .file_check = .lexical,
     .return_constraint_frames = .frame_stack,
     .try_return_rows = .scratch,
     .try_row_fixpoints = .frame_stack,
@@ -2100,11 +2128,10 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .final_codec_instance_templates = .keyed,
     .final_codec_instance_copies = .keyed,
     .final_codec_instance_copy_pairs = .keyed,
-    .codec_instance_copies = .lexical,
     .method_receiver_context = .lexical,
     .codec_derivation_frames = .keyed,
     .codec_derivation_children = .keyed,
-    .codec_derivation_frame_by_child_fn_var = .keyed,
+    .codec_derivation_child_by_fn_var = .keyed,
     .active_codec_derivation_frame = .lexical,
     .codec_derivation_recurrences = .frame_partitioned,
     .checking_final_codec_dispatch_constraints = .lexical,
@@ -2122,12 +2149,14 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .builtin_types_copied = .input,
     .ident_to_var_map = .scratch,
     .int_unbound_vars = .keyed,
+    .reported_codec_chains = .keyed,
     .expect_effect_slots = .settled,
     .expect_dispatch_effect_watchers = .settled,
     .successful_dispatch_fn_vars = .settled,
     .closed_dispatch_targets = .settled,
     .current_expect_effect_slot = .lexical,
     .top_level_ptrns = .keyed,
+    .bodyless_local_ptrns = .keyed,
     .platform_requirements = .input,
     .validation = .input,
     .platform_required_defs = .keyed,
@@ -2261,6 +2290,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .rejected_instantiation_exprs = .keyed,
     .runtime_error_call_callees = .keyed,
     .hoist_guarded_exprs = .keyed,
+    .hoist_validation_count = .keyed,
+    .hoist_nested_validations = .keyed,
     .selected_hoisted_roots = .keyed,
     .local_procedure_candidates = .settled,
     .local_procedure_candidate_stack = .frame_stack,
@@ -2372,6 +2403,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .nested_template_links = .keyed,
     .dispatch_derivations = .keyed,
     .dispatch_derivation_by_child_fn_var = .keyed,
+    .context_requirement_copies = .keyed,
     .method_name_mints = .keyed,
     .scheme_mint_names = .keyed,
     .method_mint_names = .keyed,
@@ -2403,6 +2435,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .component_derivation_by_child_fn_var = .keyed,
     .module_declares_local_methods = .keyed,
     .local_method_names = .keyed,
+    .local_method_vars = .keyed,
     .dispatch_candidate_frames = .keyed,
     .dispatch_candidate_frame_patterns = .keyed,
     .local_type_context_depths = .keyed,
@@ -2595,6 +2628,19 @@ fn predeclaredSchemeVar(self: *const Self, def_idx: CIR.Def.Idx) ?Var {
     return self.predeclared_scheme_vars.items[nodeSlot(def_idx)];
 }
 
+/// The predeclared scheme that stands in for a definition's own scheme, or
+/// null once the definition's own scheme is published and every use
+/// instantiates that. A checked member of a recursive group still on the
+/// stack has not reached the boundary that publishes its scheme.
+fn standInSchemeVar(self: *const Self, def_idx: CIR.Def.Idx) ?Var {
+    const scheme_var = self.predeclaredSchemeVar(def_idx) orelse return null;
+    const definition = self.topLevelPattern(self.cir.store.getDef(def_idx).pattern) orelse return scheme_var;
+    return switch (definition.status) {
+        .not_processed, .processing => scheme_var,
+        .processed => if (self.defInOnStackGroup(def_idx)) scheme_var else null,
+    };
+}
+
 fn setPredeclaredSchemeVar(self: *Self, def_idx: CIR.Def.Idx, scheme_var: Var) void {
     self.predeclared_scheme_vars.items[nodeSlot(def_idx)] = scheme_var;
 }
@@ -2747,6 +2793,12 @@ const TypeScheme = struct {
     /// requirement that settles after that is logged in
     /// `late_settled_scheme_requirements`.
     requirements_copied: bool = false,
+    /// Whether the scope that declares this scheme's binding has closed. Its
+    /// requirements are published then, and only a method of a body-local type
+    /// keeps its scheme afterwards: the type can leave the scope that declares
+    /// it, so a dispatch on it can still instantiate the method. Such a scheme
+    /// serves instantiation alone and is itself no pending obligation.
+    left_scope: bool = false,
 };
 
 const StructuralSchemeRequirementOrigin = struct {
@@ -3552,6 +3604,80 @@ fn copySchemeDispatchRequirement(
     };
 }
 
+/// Copy the requirements a context variable's where clause declares for a
+/// method instance that reads the variable as `sub.copy`, a determined type
+/// (design.md "Body-Local Type Context"). The variable itself is substituted
+/// rather than copied, so nothing else in the instantiation copies them. A
+/// context argument that is a variable carries its own requirements, and the
+/// instance's evidence resolves through that variable.
+fn copyContextRequirements(
+    self: *Self,
+    sub: Instantiator.SharedSubtree,
+    instantiator: *Instantiator,
+    out: *std.ArrayListUnmanaged(InstantiatedSchemeDispatchRequirement),
+) std.mem.Allocator.Error!void {
+    switch (self.types.resolveThroughAliases(sub.copy).desc.content) {
+        .structure => {},
+        .flex, .rigid, .field_presence, .err => return,
+        .alias => unreachable, // resolveThroughAliases never stops at an alias
+    }
+    const range = staticDispatchConstraintsOf(self.types.resolveVar(sub.source).desc.content);
+    var index: usize = 0;
+    while (index < range.len()) : (index += 1) {
+        // Instantiation can grow the constraint list, so re-slice each time.
+        const declared = self.types.sliceStaticDispatchConstraints(range)[index];
+        const constraint = try instantiator.instantiateStaticDispatchConstraint(declared, true);
+        try self.context_requirement_copies.put(self.gpa, constraint.fn_var, {});
+        try out.append(self.gpa, .{
+            .scheme_receiver_var = sub.source,
+            .receiver_var = sub.copy,
+            .scheme_fn_var = declared.fn_var,
+            .scheme_value = declared.openRowValue(),
+            .constraint = constraint,
+            .deferred_generated_codec = false,
+            .structural_origin = .{
+                .receiver_var = sub.copy,
+                .constraint_fn_var = constraint.fn_var,
+            },
+        });
+    }
+}
+
+/// Append a pair of itself for each variable a method instance shares with
+/// the declaration its receiver applies: the variables of `sub.source`'s
+/// requirements, where `sub.copy` is a variable, which carries requirements
+/// of its own (`copyContextRequirements`). Only an imported declaration's
+/// need one. This module publishes the types of its own annotations, but an
+/// imported declaration's formals are copies no annotation of this module
+/// names, so the instance's record is what publishes theirs.
+fn appendSharedContextRequirementPairs(
+    self: *Self,
+    sub: Instantiator.SharedSubtree,
+    var_map: *const collections.EpochMap(Var, Var),
+) std.mem.Allocator.Error!void {
+    // A formal of this module's own declarations is its annotation's node.
+    if (@backingInt(sub.source) < self.binding_scheme_nodes.bit_length) return;
+    switch (self.types.resolveThroughAliases(sub.copy).desc.content) {
+        .flex, .rigid => {},
+        .structure, .field_presence, .err => return,
+        .alias => unreachable, // resolveThroughAliases never stops at an alias
+    }
+    const range = staticDispatchConstraintsOf(self.types.resolveVar(sub.source).desc.content);
+    var shared: std.ArrayListUnmanaged(Var) = .empty;
+    defer shared.deinit(self.gpa);
+    for (self.types.sliceStaticDispatchConstraints(range)) |constraint| {
+        try self.canonical_key_writer.appendIdentityVarsFromVar(constraint.fn_var, &shared);
+    }
+    for (shared.items) |var_| {
+        const root = self.types.resolveVar(var_).var_;
+        if (var_map.get(root) != null) continue;
+        try self.scratch_evidence_pairs.append(self.gpa, .{
+            .old_var = @backingInt(root),
+            .fresh_var = @backingInt(root),
+        });
+    }
+}
+
 /// Append the (scheme var -> fresh var) evidence substitutions contributed by
 /// copied explicit requirements to `scratch_evidence_pairs`: the receiver
 /// pair when the copy detached from the scheme receiver, and always the
@@ -3593,7 +3719,7 @@ fn registerInstantiatedSchemeRequirement(
         try self.recordDispatchDerivations(constraint_range, parent_fn_var);
     }
     if (self.active_codec_derivation_frame) |frame| {
-        try self.recordCodecDerivationChild(requirement.constraint.fn_var, frame);
+        try self.recordCodecDerivationChild(requirement.constraint.fn_var, requirement.scheme_fn_var, frame);
     }
     if (instantiation_expr != null) {
         try self.noteHoistDispatchDependency(requirement.receiver_var, requirement.constraint.fn_name, requirement.constraint.fn_var);
@@ -3933,6 +4059,8 @@ const HoistFrame = struct {
     binding_pattern: collections.OptionalId(CIR.Pattern.Idx),
     candidate_start: usize,
     deferred_dependency_start: usize,
+    /// How many validations checking had recorded when the frame opened.
+    validation_start: u32,
     promotion_dependency: collections.OptionalId(HoistPromotionDependencyId) = .none,
     has_runtime_dependency: bool = false,
     has_contextual_dependency: bool = false,
@@ -3969,7 +4097,8 @@ const HoistPatternValidation = hoist_roots.PatternValidation;
 
 const HoistDeferredPatternValidation = struct {
     validation: HoistPatternValidation,
-    owner_expr: ?CIR.Expr.Idx = null,
+    /// The validation's place in the order checking recorded them.
+    position: u32,
 };
 
 const HoistDeferredRoot = union(enum) {
@@ -4216,7 +4345,7 @@ const HoistSelectionTransaction = struct {
     const RootFinish = union(enum) {
         expr: struct { expr: CIR.Expr.Idx, pattern: ?CIR.Pattern.Idx },
         extraction: struct { pattern: CIR.Pattern.Idx, extraction: HoistPatternExtraction },
-        validation: struct { validation: HoistPatternValidation, owner_expr: ?CIR.Expr.Idx },
+        validation: HoistDeferredPatternValidation,
     };
 
     /// Pending staging work, innermost last. A root stages its expression's
@@ -4280,12 +4409,12 @@ const HoistSelectionTransaction = struct {
 
     fn stagePatternValidationRoot(
         self: *HoistSelectionTransaction,
-        validation: HoistPatternValidation,
-        owner_expr: ?CIR.Expr.Idx,
+        deferred: HoistDeferredPatternValidation,
     ) Allocator.Error!u32 {
+        const validation = deferred.validation;
         if (self.checker.hoist_selected_pattern_validations.get(validation.scrutinee_pattern)) |root_index| return root_index;
         if (self.staged_pattern_validations.get(validation.scrutinee_pattern)) |root_index| return root_index;
-        return self.runRoot(.{ .validation = .{ .validation = validation, .owner_expr = owner_expr } }, null, validation.base_expr);
+        return self.runRoot(.{ .validation = deferred }, null, validation.base_expr);
     }
 
     fn stageBindingRoot(
@@ -4390,6 +4519,7 @@ const HoistSelectionTransaction = struct {
                 try self.staged_roots.append(gpa, .{
                     .expr = expr_root.expr,
                     .pattern = .of(expr_root.pattern),
+                    .validations = self.checker.hoist_nested_validations.get(expr_root.expr) orelse .{},
                     .guarded = self.checker.hoist_guarded_exprs.contains(expr_root.expr),
                 });
                 try self.staged_exprs.put(gpa, expr_root.expr, root_index);
@@ -4402,19 +4532,22 @@ const HoistSelectionTransaction = struct {
                     .expr = extraction_root.extraction.base_expr,
                     .pattern = .some(extraction_root.pattern),
                     .body = .{ .pattern_extraction = extraction_root.extraction },
+                    .validations = self.checker.hoist_nested_validations.get(extraction_root.extraction.base_expr) orelse .{},
                     .guarded = self.checker.hoist_guarded_exprs.contains(extraction_root.extraction.base_expr),
                 });
                 try self.stageBindingAssociation(extraction_root.pattern, root_index);
             },
-            .validation => |validation_root| {
+            .validation => |deferred| {
+                const validation = deferred.validation;
+                const nested = self.checker.hoist_nested_validations.get(validation.base_expr);
                 try self.staged_roots.append(gpa, .{
-                    .expr = validation_root.validation.base_expr,
-                    .body = .{ .pattern_validation = validation_root.validation },
+                    .expr = validation.base_expr,
+                    .body = .{ .pattern_validation = validation },
                     .value_kind = .discarded,
-                    .validation_owner_expr = .of(validation_root.owner_expr),
-                    .guarded = self.checker.hoist_guarded_exprs.contains(validation_root.validation.base_expr),
+                    .validations = .{ .start = if (nested) |range| range.start else deferred.position, .end = deferred.position },
+                    .guarded = self.checker.hoist_guarded_exprs.contains(validation.base_expr),
                 });
-                try self.staged_pattern_validations.put(gpa, validation_root.validation.scrutinee_pattern, root_index);
+                try self.staged_pattern_validations.put(gpa, validation.scrutinee_pattern, root_index);
             },
         }
         return root_index;
@@ -4743,6 +4876,12 @@ const CodecInstanceCopies = struct {
 const CodecDerivationFrame = struct {
     kind: ModuleEnv.GeneratedCodecDerivation.Kind,
     parent: ?u32,
+    /// The scheme's requirement the relation is a copy of, when a method
+    /// instantiation required the relation (`CodecDerivationChild`).
+    requirement_fn_var: ?Var = null,
+    /// Whether an ancestor that is a derivation of the same requirement
+    /// embeds in this one (`placeCodecDerivation`).
+    embeds_ancestor: bool = false,
     /// The copies of the private instance the derivation validates, or of
     /// the one its parent validates (`final_codec_instance_copies`).
     instance_copies: CodecInstanceCopies = .{},
@@ -4760,6 +4899,10 @@ const CodecDerivationFrame = struct {
 /// A requirement registered while the derivation `frame` ran.
 const CodecDerivationChild = struct {
     child_fn_var: Var,
+    /// The callable of the scheme's requirement the child is a copy of. A
+    /// requirement of a variable the instantiation shared is not a copy, and
+    /// is its own.
+    requirement_fn_var: Var,
     frame: u32,
 };
 
@@ -5240,6 +5383,12 @@ fn initAssumePrepared(
         entry.value_ptr.* = @intCast(record_idx);
     }
 
+    var bodyless_local_ptrns: collections.DenseMapUnmanaged(CIR.Pattern.Idx, CIR.Def.Idx) = .{};
+    errdefer bodyless_local_ptrns.deinit(gpa);
+    for (cir.bodyless_local_defs.items()) |def_idx| {
+        try bodyless_local_ptrns.put(gpa, cir.store.getDef(def_idx).pattern, def_idx);
+    }
+
     self.* = .{
         .gpa = gpa,
         .types = types,
@@ -5282,6 +5431,7 @@ fn initAssumePrepared(
         .ident_to_var_map = std.AutoHashMap(Ident.Idx, Var).init(gpa),
         .int_unbound_vars = collections.DenseMap(Var, void).init(gpa),
         .top_level_ptrns = try initNodeSlots(?DefProcessed, gpa, node_count, null),
+        .bodyless_local_ptrns = bodyless_local_ptrns,
         .def_group = try initNodeSlots(collections.OptionalU32, gpa, node_count, .none),
         .predeclared_scheme_vars = try initNodeSlots(?Var, gpa, node_count, null),
         .type_schemes = rehydrated_type_schemes,
@@ -5348,6 +5498,7 @@ const deinit_exempt_types = [_]type{ std.mem.Allocator, BuiltinContext, Exhausti
 pub fn deinit(self: *Self) void {
     if (std.debug.runtime_safety) self.types.debug_idents = null;
     if (self.check_order) |*order| order.deinit();
+    if (self.file_check) |*file| file.deinit(self);
     for (self.type_schemes.items) |*scheme| {
         scheme.indexed_vars.deinit(self.gpa);
         scheme.dispatch_requirements.deinit(self.gpa);
@@ -6477,7 +6628,12 @@ fn rejectEscapingLocalTypes(self: *Self) Allocator.Error!void {
     const collector: Collector = .{ .work = &work, .judge = &judge, .gpa = gpa };
     for (walked.items) |def_idx| {
         std.debug.assert(judge.inside.items.len == 0);
-        try work.append(gpa, .{ .expr = self.cir.store.getDef(def_idx).expr });
+        const def = self.cir.store.getDef(def_idx);
+        // The definition's body encloses every binding in it, so its own
+        // type variables are in context there.
+        try work.append(gpa, .leave_owner);
+        try work.append(gpa, .{ .expr = def.expr });
+        try work.append(gpa, .{ .enter_owner = def.pattern });
         while (work.pop()) |item| switch (item) {
             .leave_owner => _ = judge.inside.pop(),
             .expr => |expr| {
@@ -6790,6 +6946,19 @@ fn dispatchDerivationParent(self: *const Self, fn_var: Var) ?Var {
     return self.component_derivation_by_child_fn_var.get(fn_var);
 }
 
+/// Whether `fn_var` is a requirement `copyContextRequirements` copied, or
+/// derives from one. The use of the enclosing function that fixed the context
+/// argument carries the same requirement and dispatches it the same way, so it
+/// reports any failure and this relation is only rejected.
+fn contextUseReportsRequirement(self: *const Self, fn_var: Var) bool {
+    if (self.context_requirement_copies.count() == 0) return false;
+    var current = fn_var;
+    while (!self.context_requirement_copies.contains(current)) {
+        current = self.dispatchDerivationParent(current) orelse return false;
+    }
+    return true;
+}
+
 /// The parent a relation's dispatch edge records when its target is selected:
 /// its recorded derivation edge, or, for a component of a structural
 /// comparison or hash, the nearest dispatch edge the comparison descends from.
@@ -6816,6 +6985,8 @@ fn dispatchLineageParent(self: *const Self, fn_var: Var) ?Var {
 const LocalMethod = struct {
     expr: CIR.Expr.Idx,
     name: Ident.Idx,
+    /// Whether its declaration or right-hand side is a checked error.
+    rejected: bool,
 };
 
 /// POLICY: methods never capture (design.md "Methods Never Capture"). A
@@ -6827,21 +6998,29 @@ const LocalMethod = struct {
 /// crashes. A reference to another method relies on that method alone, which
 /// this check judges on its own. A method is an associated binding that is a
 /// local procedure; any other associated binding is a value of its body. Every
-/// associated binding whose right-hand side is a checked error binds a
-/// rejected method, so its name binds nothing either.
+/// associated binding whose declaration or right-hand side is a checked error
+/// binds a rejected method, so its name binds nothing either.
+///
+/// What a method refers to is what its source says (`TreeForm.source`): a
+/// reference inside an expression checking rejected is a capture like any
+/// other, and the closure's capture list, which canonicalization wrote, holds
+/// it whether or not a checked expression still reads it.
 fn rejectCapturingMethods(self: *Self) Allocator.Error!void {
     if (!try self.moduleDeclaresLocalMethods()) return;
 
     var methods: std.AutoArrayHashMapUnmanaged(CIR.Pattern.Idx, LocalMethod) = .empty;
     defer methods.deinit(self.gpa);
     for (self.cir.method_defs.entries.items()) |entry| {
-        if (self.cir.store.nodes.get(entry.value.type_node_idx).tag != .statement_decl) continue;
-        const decl = self.cir.store.statementView(@fromBackingInt(@intCast(@backingInt(entry.value.type_node_idx)))).s_decl.decode();
+        if (self.cir.store.sourceNode(entry.value.type_node_idx).tag != .statement_decl) continue;
+        const statement: CIR.Statement.Idx = @fromBackingInt(@intCast(@backingInt(entry.value.type_node_idx)));
+        const decl = self.cir.store.statementFieldsIn(.source, statement, .s_decl);
+        const rejected = self.cir.store.statementKind(statement) == .s_runtime_error or
+            self.cir.store.exprKind(decl.expr) == .e_runtime_error;
         // An associated value that is not a local procedure is no method:
         // nothing dispatches to it, and it is a value of the body declaring
         // its type like any other local binding.
-        if ((try self.localProcedureTargetPattern(self.cir, entry.value)) == null) continue;
-        try methods.put(self.gpa, decl.pattern, .{ .expr = decl.expr, .name = entry.key.methodIdent() });
+        if (!rejected and (try self.localProcedureTargetPattern(self.cir, entry.value)) == null) continue;
+        try methods.put(self.gpa, decl.pattern, .{ .expr = decl.expr, .name = entry.key.methodIdent(), .rejected = rejected });
     }
     // Reports follow source order.
     const SourceOrder = struct {
@@ -6857,7 +7036,7 @@ fn rejectCapturingMethods(self: *Self) Allocator.Error!void {
     var captures = LocalFunctionCaptures{ .checker = self, .methods = &methods };
     defer captures.deinit();
     for (methods.values()) |method| {
-        if (self.cir.store.exprKind(method.expr) == .e_runtime_error) continue;
+        if (method.rejected) continue;
         try captures.collectOuterRefs(method.expr);
     }
     try captures.settle();
@@ -6867,7 +7046,7 @@ fn rejectCapturingMethods(self: *Self) Allocator.Error!void {
     var reported: collections.DenseMapUnmanaged(CIR.Pattern.Idx, void) = .empty;
     defer reported.deinit(self.gpa);
     for (methods.keys(), methods.values()) |pattern, method| {
-        if (self.cir.store.exprKind(method.expr) == .e_runtime_error) {
+        if (method.rejected) {
             try self.markErroneousValuePattern(pattern);
             continue;
         }
@@ -6875,7 +7054,7 @@ fn rejectCapturingMethods(self: *Self) Allocator.Error!void {
         // Each name the method refers to is reported once, at its first use.
         reported.clearRetainingCapacity();
         for (scope.order.items) |expr| {
-            const referenced = self.localLookupPattern(expr) orelse continue;
+            const referenced = self.sourceLookupPattern(expr) orelse continue;
             if (!captures.isOuterRef(&scope, referenced)) continue;
             const captured = captures.valueReachedBy(referenced) orelse continue;
             if ((try reported.getOrPut(self.gpa, referenced)).found_existing) continue;
@@ -6886,6 +7065,7 @@ fn rejectCapturingMethods(self: *Self) Allocator.Error!void {
                 .region = self.cir.store.getExprRegion(expr),
             } });
         }
+        self.debugAssertMethodCapturesReported(&scope, &captures, &reported);
         if (reported.count() == 0) continue;
         const diagnostic_idx = try self.cir.addDiagnostic(.{ .erroneous_value_expr = .{
             .region = self.cir.store.getExprRegion(method.expr),
@@ -6896,10 +7076,42 @@ fn rejectCapturingMethods(self: *Self) Allocator.Error!void {
     }
 }
 
+/// Debug-only invariant check: every value of an enclosing function body that
+/// a closure of a method's right-hand side lists as a capture was reported.
+/// Post-check lowering reads those lists, and canonicalization adds a binding
+/// to one only for a lookup it keeps in the closure's body.
+fn debugAssertMethodCapturesReported(
+    self: *const Self,
+    scope: *const LexicalScope,
+    captures: *const LocalFunctionCaptures,
+    reported: *const collections.DenseMapUnmanaged(CIR.Pattern.Idx, void),
+) void {
+    if (builtin.mode != .debug) return;
+    for (scope.order.items) |expr| {
+        if (self.cir.store.exprKindIn(.source, expr) != .e_closure) continue;
+        const span = self.cir.store.exprFieldsIn(.source, expr, .e_closure).captures;
+        for (self.cir.store.sliceCaptures(span)) |capture_idx| {
+            const pattern = self.cir.store.getCapture(capture_idx).pattern_idx;
+            if (!captures.isOuterRef(scope, pattern) or captures.valueReachedBy(pattern) == null) continue;
+            if (reported.contains(pattern)) continue;
+            base.invariant("type checker invariant violated: a method's closure captures '{s}', which its body never refers to", .{
+                if (self.getPatternIdent(pattern)) |ident| self.cir.getIdentStoreConst().getText(ident) else "_",
+            });
+        }
+    }
+}
+
 /// The binding a local lookup reads, or null for any other expression.
 fn localLookupPattern(self: *const Self, expr: CIR.Expr.Idx) ?CIR.Pattern.Idx {
     if (self.exprNodeTag(expr) != .expr_var) return null;
     return self.cir.store.exprView(expr).e_lookup_local.get(.pattern_idx);
+}
+
+/// The binding a local lookup written in source reads, whether or not
+/// checking rejected the lookup, or null for any other expression.
+fn sourceLookupPattern(self: *const Self, expr: CIR.Expr.Idx) ?CIR.Pattern.Idx {
+    if (self.cir.store.exprKindIn(.source, expr) != .e_lookup_local) return null;
+    return self.cir.store.exprFieldsIn(.source, expr, .e_lookup_local).pattern_idx;
 }
 
 /// An expression's node tag, read without decoding the expression.
@@ -6926,7 +7138,8 @@ fn exprIsFunctionDef(self: *const Self, expr: CIR.Expr.Idx) bool {
 /// binding whose right-hand side is a lambda, a closure, or another local name
 /// is function-like: it reaches whatever the names its right-hand side refers
 /// to from outside it reach. Every other local binding, and every parameter or
-/// pattern binder, is a value. Top-level names and methods reach nothing.
+/// pattern binder, is a value. Top-level names, methods and declarations with no
+/// implementation (`ModuleEnv.bodyless_local_defs`) reach nothing.
 const LocalFunctionCaptures = struct {
     checker: *Self,
     methods: *const std.AutoArrayHashMapUnmanaged(CIR.Pattern.Idx, LocalMethod),
@@ -6955,13 +7168,14 @@ const LocalFunctionCaptures = struct {
     fn isOuterRef(self: *const LocalFunctionCaptures, scope: *const LexicalScope, pattern: CIR.Pattern.Idx) bool {
         if (scope.patterns.contains(pattern)) return false;
         if (self.checker.patternIsTopLevel(pattern)) return false;
+        if (self.checker.bodyless_local_ptrns.contains(pattern)) return false;
         return !self.methods.contains(pattern);
     }
 
-    /// The right-hand side of a function-like local binding.
+    /// The right-hand side of a function-like local binding, as written.
     fn functionLikeExpr(self: *LocalFunctionCaptures, pattern: CIR.Pattern.Idx) Allocator.Error!?CIR.Expr.Idx {
-        const expr = (try self.checker.localDeclExprForPattern(pattern)) orelse return null;
-        const data_kind = self.checker.cir.store.exprKind(expr);
+        const expr = (try self.checker.localDeclExprForPatternIn(.source, pattern)) orelse return null;
+        const data_kind = self.checker.cir.store.exprKindIn(.source, expr);
         return if (data_kind == .e_lambda or data_kind == .e_closure or data_kind == .e_lookup_local) expr else null;
     }
 
@@ -6979,7 +7193,7 @@ const LocalFunctionCaptures = struct {
         const gpa = self.checker.gpa;
         try self.checker.collectLexicalScope(root, &self.scope);
         for (self.scope.order.items) |expr| {
-            const referenced = self.checker.localLookupPattern(expr) orelse continue;
+            const referenced = self.checker.sourceLookupPattern(expr) orelse continue;
             if (!self.isOuterRef(&self.scope, referenced)) continue;
             if (owner) |function| {
                 const link = try collections.nextBiasedId(self.ref_links.items.len);
@@ -7032,8 +7246,8 @@ const LocalFunctionCaptures = struct {
     }
 };
 
-/// The expressions of one expression's lexical subtree, in pre-order, and the
-/// patterns bound inside it.
+/// The expressions of one expression's lexical subtree as written in source,
+/// in pre-order, and the patterns bound inside it.
 const LexicalScope = struct {
     patterns: collections.DenseMapUnmanaged(CIR.Pattern.Idx, void) = .empty,
     order: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty,
@@ -7060,7 +7274,7 @@ fn collectLexicalScope(self: *Self, root: CIR.Expr.Idx, scope: *LexicalScope) Al
     while (stack.pop()) |expr| {
         try scope.order.append(self.gpa, expr);
         const start = stack.items.len;
-        try self.visitExprChildren(expr, LexicalScopePusher{ .checker = self, .stack = stack, .scope = scope });
+        try self.visitExprChildrenIn(.source, expr, LexicalScopePusher{ .checker = self, .stack = stack, .scope = scope });
         std.mem.reverse(CIR.Expr.Idx, stack.items[start..]);
     }
 }
@@ -7081,6 +7295,7 @@ const LexicalScopePusher = struct {
     fn reassignTarget(_: LexicalScopePusher, _: CIR.Pattern.Idx) Allocator.Error!void {}
 };
 
+/// Collect `root` and every pattern nested in it, as written in source.
 fn collectPatternSubtree(
     self: *Self,
     root: CIR.Pattern.Idx,
@@ -7091,7 +7306,7 @@ fn collectPatternSubtree(
     try pending.append(self.gpa, root);
     while (pending.pop()) |pattern| {
         try out.put(self.gpa, pattern, {});
-        try self.pushCirSubpatterns(pending, pattern);
+        try self.pushCirPatternChildren(pending, self.cir.store.getSourcePattern(pattern));
     }
 }
 
@@ -7171,6 +7386,7 @@ fn openHoistFrame(self: *Self, expr: CIR.Expr.Idx, binding_rhs: bool, hoist_posi
         .binding_pattern = .of(if (binding_rhs) self.checking_binding_rhs_pattern else null),
         .candidate_start = self.hoist_expr_candidates.items.len,
         .deferred_dependency_start = self.hoist_deferred_roots.items.len,
+        .validation_start = self.hoist_validation_count,
     });
     self.last_hoist_result = null;
 }
@@ -7224,9 +7440,8 @@ fn finishHoistFrame(self: *Self, expr: CIR.Expr.Idx, does_fx: Fx) Allocator.Erro
         roles.binding_value;
     const current_covers_children = (can_cover_children and !frame.binding_rhs) or binding_rhs_can_cover_children;
     // Any eligible binding RHS suppresses smaller expression candidates, but
-    // only a pattern that can publish that RHS as a binding root may become a
-    // prospective owner for its deferred validation. Other patterns must
-    // bubble validation to an enclosing root or retain a dedicated validation root.
+    // only a pattern that can publish that RHS as a binding root evaluates
+    // the binding dependencies deferred within it.
     const current_covers_deferred_roots = current_covers_children and
         (!frame.binding_rhs or
             (if (frame.binding_pattern.get()) |pattern| self.patternCanOwnHoistedBindingRoot(pattern) else false));
@@ -7249,6 +7464,10 @@ fn finishHoistFrame(self: *Self, expr: CIR.Expr.Idx, does_fx: Fx) Allocator.Erro
     if (records_guarded_expr) {
         try self.hoist_guarded_exprs.ensureUnusedCapacity(self.gpa, 1);
     }
+    const records_nested_validations = semantically_eligible and self.hoist_validation_count != frame.validation_start;
+    if (records_nested_validations) {
+        try self.hoist_nested_validations.ensureUnusedCapacity(self.gpa, 1);
+    }
 
     const has_deferred_roots = self.hoist_deferred_roots.items.len > frame.deferred_dependency_start;
     const should_flush_deferred_roots = selection_allowed and has_deferred_roots and
@@ -7264,8 +7483,7 @@ fn finishHoistFrame(self: *Self, expr: CIR.Expr.Idx, does_fx: Fx) Allocator.Erro
             }
         }
         if (should_flush_deferred_roots) {
-            // Binding roots go first so post-solve pruning can let a kept live
-            // extraction subsume the dedicated validation root.
+            // A validation root follows the binding roots it may read.
             for (self.hoist_deferred_roots.items[frame.deferred_dependency_start..]) |deferred| {
                 switch (deferred) {
                     .binding => |pattern| _ = try transaction.stageBindingRoot(pattern),
@@ -7275,7 +7493,7 @@ fn finishHoistFrame(self: *Self, expr: CIR.Expr.Idx, does_fx: Fx) Allocator.Erro
             for (self.hoist_deferred_roots.items[frame.deferred_dependency_start..]) |deferred| {
                 switch (deferred) {
                     .binding => {},
-                    .pattern_validation => |pending| _ = try transaction.stagePatternValidationRoot(pending.validation, pending.owner_expr),
+                    .pattern_validation => |pending| _ = try transaction.stagePatternValidationRoot(pending),
                 }
             }
         }
@@ -7296,18 +7514,15 @@ fn finishHoistFrame(self: *Self, expr: CIR.Expr.Idx, does_fx: Fx) Allocator.Erro
     if (!selection_allowed or should_flush_deferred_roots) {
         self.hoist_deferred_roots.shrinkRetainingCapacity(frame.deferred_dependency_start);
     } else if (current_covers_deferred_roots) {
-        // The current expression may become the maximal selected owner. Keep a
-        // distinct validation root until post-solve pruning proves that it did,
-        // but consume binding dependencies that the expression evaluates locally.
+        // The expression evaluates its binding dependencies locally. Whether a
+        // published root evaluates a validation is known only at publication,
+        // so every validation stays deferred until it is staged.
         var retained = frame.deferred_dependency_start;
         for (self.hoist_deferred_roots.items[frame.deferred_dependency_start..]) |deferred| {
             switch (deferred) {
                 .binding => {},
-                .pattern_validation => |pending| {
-                    self.hoist_deferred_roots.items[retained] = .{ .pattern_validation = .{
-                        .validation = pending.validation,
-                        .owner_expr = expr,
-                    } };
+                .pattern_validation => {
+                    self.hoist_deferred_roots.items[retained] = deferred;
                     retained += 1;
                 },
             }
@@ -7316,6 +7531,10 @@ fn finishHoistFrame(self: *Self, expr: CIR.Expr.Idx, does_fx: Fx) Allocator.Erro
     }
 
     if (records_guarded_expr) self.hoist_guarded_exprs.putAssumeCapacity(expr, {});
+    if (records_nested_validations) self.hoist_nested_validations.putAssumeCapacity(expr, .{
+        .start = frame.validation_start,
+        .end = self.hoist_validation_count,
+    });
 
     const completed = CompletedHoistResult{
         .promotion_dependency = frame.promotion_dependency.get(),
@@ -7663,6 +7882,7 @@ fn moduleDeclaresLocalMethods(self: *Self) Allocator.Error!bool {
     if (self.module_declares_local_methods) |declares| return declares;
     for (self.cir.method_defs.entries.items()) |entry| {
         if (self.cir.store.nodes.get(entry.value.type_node_idx).tag != .statement_decl) continue;
+        try self.local_method_vars.put(self.gpa, ModuleEnv.varFrom(entry.value.type_node_idx), {});
         const name = entry.key.methodIdent();
         for (self.local_method_names.items) |existing| {
             if (existing.eql(name)) break;
@@ -7673,6 +7893,15 @@ fn moduleDeclaresLocalMethods(self: *Self) Allocator.Error!bool {
     return declares;
 }
 
+/// Whether `scheme` is the scheme of a method declared by a body-local type.
+fn schemeBindsLocalMethod(self: *Self, scheme: *const TypeScheme) Allocator.Error!bool {
+    if (!try self.moduleDeclaresLocalMethods()) return false;
+    for (scheme.indexed_vars.items) |indexed_var| {
+        if (self.local_method_vars.contains(indexed_var)) return true;
+    }
+    return false;
+}
+
 fn moduleDeclaresLocalMethodNamed(self: *Self, name: Ident.Idx) Allocator.Error!bool {
     if (!try self.moduleDeclaresLocalMethods()) return false;
     for (self.local_method_names.items) |existing| {
@@ -7681,21 +7910,29 @@ fn moduleDeclaresLocalMethodNamed(self: *Self, name: Ident.Idx) Allocator.Error!
     return false;
 }
 
-/// The right-hand side of the local declaration binding `pattern`.
+/// The right-hand side of the local declaration binding `pattern`, or null
+/// when no declaration binds it, a rejected one included.
 fn localDeclExprForPattern(self: *Self, pattern: CIR.Pattern.Idx) Allocator.Error!?CIR.Expr.Idx {
-    const statement = (try self.localDeclForPattern(pattern)) orelse return null;
-    return self.cir.store.statementView(statement).s_decl.get(.expr);
+    return self.localDeclExprForPatternIn(.checked, pattern);
 }
 
-/// The `s_decl` statement binding `pattern`.
+/// `localDeclExprForPattern` in the tree's `form`: as written in source, a
+/// rejected declaration still has its right-hand side.
+fn localDeclExprForPatternIn(self: *Self, comptime form: TreeForm, pattern: CIR.Pattern.Idx) Allocator.Error!?CIR.Expr.Idx {
+    const statement = (try self.localDeclForPattern(pattern)) orelse return null;
+    if (self.cir.store.statementKindIn(form, statement) != .s_decl) return null;
+    return self.cir.store.statementFieldsIn(form, statement, .s_decl).expr;
+}
+
+/// The statement written as a declaration binding `pattern`.
 fn localDeclForPattern(self: *Self, pattern: CIR.Pattern.Idx) Allocator.Error!?CIR.Statement.Idx {
     if (!self.local_decls_indexed) {
         var raw_node: u32 = CIR.Node.first_idx;
         const node_count: u32 = @intCast(self.cir.store.nodes.len());
         while (raw_node < node_count) : (raw_node += 1) {
-            if (self.cir.store.nodes.get(@fromBackingInt(@intCast(raw_node))).tag != .statement_decl) continue;
+            if (self.cir.store.sourceNode(@fromBackingInt(@intCast(raw_node))).tag != .statement_decl) continue;
             const statement: CIR.Statement.Idx = @fromBackingInt(@intCast(raw_node));
-            try self.local_decl_by_pattern.put(self.gpa, self.cir.store.statementView(statement).s_decl.get(.pattern), statement);
+            try self.local_decl_by_pattern.put(self.gpa, self.cir.store.statementFieldsIn(.source, statement, .s_decl).pattern, statement);
         }
         self.local_decls_indexed = true;
     }
@@ -7800,9 +8037,8 @@ fn recordHoistPatternProvenance(
 
 /// A pending destructure diagnostic is a strict compile-time demand on the
 /// complete scrutinee, independent of whether any binder is later referenced.
-/// Keep the demand pending until the maximal eligible enclosing expression is
-/// known; only then can selection decide whether that expression owns the
-/// validation or a dedicated validation root is necessary.
+/// Checked publication drops the resulting validation root when another
+/// published root evaluates the destructure.
 fn recordHoistPatternValidationCandidate(
     self: *Self,
     pattern: CIR.Pattern.Idx,
@@ -7833,8 +8069,14 @@ fn recordHoistPatternValidationCandidate(
             .scrutinee_pattern = pattern,
             .erase_runtime = !try self.patternIntroducesValueBinding(pattern),
         },
+        .position = self.nextHoistValidationPosition(),
     } });
     self.problems.markPendingStaticExhaustivenessEmpirical(.{ .destructure_pattern = pattern });
+}
+
+fn nextHoistValidationPosition(self: *Self) u32 {
+    defer self.hoist_validation_count += 1;
+    return self.hoist_validation_count;
 }
 
 fn patternIntroducesValueBinding(self: *const Self, root: CIR.Pattern.Idx) Allocator.Error!bool {
@@ -8243,7 +8485,10 @@ fn ensureHoistedPatternExtractionRoot(
 fn ensureHoistedPatternValidationRoot(self: *Self, validation: HoistPatternValidation) Allocator.Error!u32 {
     var transaction = HoistSelectionTransaction.init(self);
     defer transaction.deinit();
-    const root_index = try transaction.stagePatternValidationRoot(validation, null);
+    const root_index = try transaction.stagePatternValidationRoot(.{
+        .validation = validation,
+        .position = self.nextHoistValidationPosition(),
+    });
     try transaction.commit();
     return root_index;
 }
@@ -8411,38 +8656,43 @@ fn markHoistInvalidatedExprChildren(
 /// expression, each pattern it binds, and the pattern a reassignment writes.
 /// A `return`'s lambda encloses the statement, so it is not a child.
 fn visitStatementChildren(self: *const Self, statement: CIR.Statement.Idx, visitor: anytype) Allocator.Error!void {
-    switch (self.cir.store.statementKind(statement)) {
+    return self.visitStatementChildrenIn(.checked, statement, visitor);
+}
+
+/// `visitStatementChildren` in the tree's `form`.
+fn visitStatementChildrenIn(self: *const Self, comptime form: TreeForm, statement: CIR.Statement.Idx, visitor: anytype) Allocator.Error!void {
+    switch (self.cir.store.statementKindIn(form, statement)) {
         .s_decl => {
-            const decl = self.cir.store.statementView(statement).s_decl.decode();
+            const decl = self.cir.store.statementFieldsIn(form, statement, .s_decl);
             try visitor.boundPattern(decl.pattern);
             try visitor.expr(decl.expr);
         },
         .s_var => {
-            const var_ = self.cir.store.statementView(statement).s_var.decode();
+            const var_ = self.cir.store.statementFieldsIn(form, statement, .s_var);
             try visitor.boundPattern(var_.pattern_idx);
             try visitor.expr(var_.expr);
         },
         .s_reassign => {
-            const reassign = self.cir.store.statementView(statement).s_reassign.decode();
+            const reassign = self.cir.store.statementFieldsIn(form, statement, .s_reassign);
             try visitor.reassignTarget(reassign.pattern_idx);
             try visitor.expr(reassign.expr);
         },
-        .s_var_uninitialized => try visitor.boundPattern(self.cir.store.statementView(statement).s_var_uninitialized.get(.pattern_idx)),
-        .s_dbg => try visitor.expr(self.cir.store.statementView(statement).s_dbg.get(.expr)),
-        .s_expr => try visitor.expr(self.cir.store.statementView(statement).s_expr.get(.expr)),
-        .s_expect => try visitor.expr(self.cir.store.statementView(statement).s_expect.get(.body)),
+        .s_var_uninitialized => try visitor.boundPattern(self.cir.store.statementFieldsIn(form, statement, .s_var_uninitialized).pattern_idx),
+        .s_dbg => try visitor.expr(self.cir.store.statementFieldsIn(form, statement, .s_dbg).expr),
+        .s_expr => try visitor.expr(self.cir.store.statementFieldsIn(form, statement, .s_expr).expr),
+        .s_expect => try visitor.expr(self.cir.store.statementFieldsIn(form, statement, .s_expect).body),
         .s_for => {
-            const for_ = self.cir.store.statementView(statement).s_for.decode();
+            const for_ = self.cir.store.statementFieldsIn(form, statement, .s_for);
             try visitor.boundPattern(for_.patt);
             try visitor.expr(for_.expr);
             try visitor.expr(for_.body);
         },
         inline .s_while, .s_infinite_loop, .s_breakable_loop => |kind| {
-            const while_ = @field(self.cir.store.statementView(statement), @tagName(kind)).decode();
+            const while_ = self.cir.store.statementFieldsIn(form, statement, kind);
             try visitor.expr(while_.cond);
             try visitor.expr(while_.body);
         },
-        .s_return => try visitor.expr(self.cir.store.statementView(statement).s_return.get(.expr)),
+        .s_return => try visitor.expr(self.cir.store.statementFieldsIn(form, statement, .s_return).expr),
         .s_crash,
         .s_break,
         .s_import,
@@ -8452,7 +8702,7 @@ fn visitStatementChildren(self: *const Self, statement: CIR.Statement.Idx, visit
         .s_type_anno,
         .s_type_var_alias,
         => {},
-        .s_runtime_error => for (self.cir.store.sliceExpr(self.cir.store.statementView(statement).s_runtime_error.get(.evaluated))) |child| try visitor.expr(child),
+        .s_runtime_error => for (self.cir.store.sliceExpr(self.cir.store.statementFieldsIn(form, statement, .s_runtime_error).evaluated)) |child| try visitor.expr(child),
     }
 }
 
@@ -8460,12 +8710,17 @@ fn visitStatementChildren(self: *const Self, statement: CIR.Statement.Idx, visit
 /// expression and each pattern it binds. A `return`'s lambda encloses the
 /// expression, so it is not a child.
 fn visitExprChildren(self: *const Self, expr: CIR.Expr.Idx, visitor: anytype) Allocator.Error!void {
-    switch (self.cir.store.exprKind(expr)) {
-        .e_str => for (self.cir.store.sliceExpr(self.cir.store.exprView(expr).e_str.get(.span))) |child| try visitor.expr(child),
-        .e_list => for (self.cir.store.sliceExpr(self.cir.store.exprView(expr).e_list.get(.elems))) |child| try visitor.expr(child),
-        .e_tuple => for (self.cir.store.sliceExpr(self.cir.store.exprView(expr).e_tuple.get(.elems))) |child| try visitor.expr(child),
+    return self.visitExprChildrenIn(.checked, expr, visitor);
+}
+
+/// `visitExprChildren` in the tree's `form`.
+fn visitExprChildrenIn(self: *const Self, comptime form: TreeForm, expr: CIR.Expr.Idx, visitor: anytype) Allocator.Error!void {
+    switch (self.cir.store.exprKindIn(form, expr)) {
+        .e_str => for (self.cir.store.sliceExpr(self.cir.store.exprFieldsIn(form, expr, .e_str).span)) |child| try visitor.expr(child),
+        .e_list => for (self.cir.store.sliceExpr(self.cir.store.exprFieldsIn(form, expr, .e_list).elems)) |child| try visitor.expr(child),
+        .e_tuple => for (self.cir.store.sliceExpr(self.cir.store.exprFieldsIn(form, expr, .e_tuple).elems)) |child| try visitor.expr(child),
         .e_match => {
-            const match = self.cir.store.exprView(expr).e_match.decode();
+            const match = self.cir.store.exprFieldsIn(form, expr, .e_match);
             try visitor.expr(match.cond);
             for (self.cir.store.sliceMatchBranches(match.branches)) |branch_idx| {
                 const branch = self.cir.store.getMatchBranch(branch_idx);
@@ -8477,7 +8732,7 @@ fn visitExprChildren(self: *const Self, expr: CIR.Expr.Idx, visitor: anytype) Al
             }
         },
         .e_if => {
-            const if_ = self.cir.store.exprView(expr).e_if.decode();
+            const if_ = self.cir.store.exprFieldsIn(form, expr, .e_if);
             for (self.cir.store.sliceIfBranches(if_.branches)) |branch_idx| {
                 const branch = self.cir.store.getIfBranch(branch_idx);
                 try visitor.expr(branch.cond);
@@ -8486,78 +8741,78 @@ fn visitExprChildren(self: *const Self, expr: CIR.Expr.Idx, visitor: anytype) Al
             try visitor.expr(if_.final_else);
         },
         .e_call => {
-            const call = self.cir.store.exprView(expr).e_call.decode();
+            const call = self.cir.store.exprFieldsIn(form, expr, .e_call);
             try visitor.expr(call.func);
             for (self.cir.store.sliceExpr(call.args)) |child| try visitor.expr(child);
         },
         .e_record => {
-            const record = self.cir.store.exprView(expr).e_record.decode();
+            const record = self.cir.store.exprFieldsIn(form, expr, .e_record);
             for (self.cir.store.sliceRecordFields(record.fields)) |field_idx| {
                 try visitor.expr(self.cir.store.getRecordField(field_idx).value);
             }
             if (record.ext) |ext| try visitor.expr(ext);
         },
         .e_block => {
-            const block = self.cir.store.exprView(expr).e_block.decode();
-            for (self.cir.store.sliceStatements(block.stmts)) |statement| try self.visitStatementChildren(statement, visitor);
+            const block = self.cir.store.exprFieldsIn(form, expr, .e_block);
+            for (self.cir.store.sliceStatements(block.stmts)) |statement| try self.visitStatementChildrenIn(form, statement, visitor);
             try visitor.expr(block.final_expr);
         },
-        .e_tag => for (self.cir.store.sliceExpr(self.cir.store.exprView(expr).e_tag.get(.args))) |child| try visitor.expr(child),
-        .e_nominal => try visitor.expr(self.cir.store.exprView(expr).e_nominal.get(.backing_expr)),
-        .e_nominal_external => try visitor.expr(self.cir.store.exprView(expr).e_nominal_external.get(.backing_expr)),
-        .e_closure => try visitor.expr(self.cir.store.exprView(expr).e_closure.get(.lambda_idx)),
+        .e_tag => for (self.cir.store.sliceExpr(self.cir.store.exprFieldsIn(form, expr, .e_tag).args)) |child| try visitor.expr(child),
+        .e_nominal => try visitor.expr(self.cir.store.exprFieldsIn(form, expr, .e_nominal).backing_expr),
+        .e_nominal_external => try visitor.expr(self.cir.store.exprFieldsIn(form, expr, .e_nominal_external).backing_expr),
+        .e_closure => try visitor.expr(self.cir.store.exprFieldsIn(form, expr, .e_closure).lambda_idx),
         .e_lambda => {
-            const lambda = self.cir.store.exprView(expr).e_lambda.decode();
+            const lambda = self.cir.store.exprFieldsIn(form, expr, .e_lambda);
             for (self.cir.store.slicePatterns(lambda.args)) |arg| try visitor.boundPattern(arg);
             try visitor.expr(lambda.body);
         },
         .e_binop => {
-            const binop = self.cir.store.exprView(expr).e_binop.decode();
+            const binop = self.cir.store.exprFieldsIn(form, expr, .e_binop);
             try visitor.expr(binop.lhs);
             try visitor.expr(binop.rhs);
         },
-        .e_unary_minus => try visitor.expr(self.cir.store.exprView(expr).e_unary_minus.get(.expr)),
-        .e_field_access => try visitor.expr(self.cir.store.exprView(expr).e_field_access.get(.receiver)),
+        .e_unary_minus => try visitor.expr(self.cir.store.exprFieldsIn(form, expr, .e_unary_minus).expr),
+        .e_field_access => try visitor.expr(self.cir.store.exprFieldsIn(form, expr, .e_field_access).receiver),
         inline .e_method_call, .e_dispatch_call => |kind| {
-            const call = @field(self.cir.store.exprView(expr), @tagName(kind)).decode();
+            const call = self.cir.store.exprFieldsIn(form, expr, kind);
             try visitor.expr(call.receiver);
             for (self.cir.store.sliceExpr(call.args)) |child| try visitor.expr(child);
         },
         .e_interpolation => {
-            const interpolation = self.cir.store.exprView(expr).e_interpolation.decode();
+            const interpolation = self.cir.store.exprFieldsIn(form, expr, .e_interpolation);
             try visitor.expr(interpolation.first);
             for (self.cir.store.sliceExpr(interpolation.parts)) |child| try visitor.expr(child);
         },
         .e_structural_eq => {
-            const eq = self.cir.store.exprView(expr).e_structural_eq.decode();
+            const eq = self.cir.store.exprFieldsIn(form, expr, .e_structural_eq);
             try visitor.expr(eq.lhs);
             try visitor.expr(eq.rhs);
         },
         .e_structural_hash => {
-            const hash = self.cir.store.exprView(expr).e_structural_hash.decode();
+            const hash = self.cir.store.exprFieldsIn(form, expr, .e_structural_hash);
             try visitor.expr(hash.value);
             try visitor.expr(hash.hasher);
         },
         .e_method_eq => {
-            const eq = self.cir.store.exprView(expr).e_method_eq.decode();
+            const eq = self.cir.store.exprFieldsIn(form, expr, .e_method_eq);
             try visitor.expr(eq.lhs);
             try visitor.expr(eq.rhs);
         },
-        .e_type_method_call => for (self.cir.store.sliceExpr(self.cir.store.exprView(expr).e_type_method_call.get(.args))) |child| try visitor.expr(child),
-        .e_type_dispatch_call => for (self.cir.store.sliceExpr(self.cir.store.exprView(expr).e_type_dispatch_call.get(.args))) |child| try visitor.expr(child),
-        .e_tuple_access => try visitor.expr(self.cir.store.exprView(expr).e_tuple_access.get(.tuple)),
-        .e_dbg => try visitor.expr(self.cir.store.exprView(expr).e_dbg.get(.expr)),
-        .e_expect_err => try visitor.expr(self.cir.store.exprView(expr).e_expect_err.get(.expr)),
-        .e_expect => try visitor.expr(self.cir.store.exprView(expr).e_expect.get(.body)),
-        .e_return => try visitor.expr(self.cir.store.exprView(expr).e_return.get(.expr)),
+        .e_type_method_call => for (self.cir.store.sliceExpr(self.cir.store.exprFieldsIn(form, expr, .e_type_method_call).args)) |child| try visitor.expr(child),
+        .e_type_dispatch_call => for (self.cir.store.sliceExpr(self.cir.store.exprFieldsIn(form, expr, .e_type_dispatch_call).args)) |child| try visitor.expr(child),
+        .e_tuple_access => try visitor.expr(self.cir.store.exprFieldsIn(form, expr, .e_tuple_access).tuple),
+        .e_dbg => try visitor.expr(self.cir.store.exprFieldsIn(form, expr, .e_dbg).expr),
+        .e_expect_err => try visitor.expr(self.cir.store.exprFieldsIn(form, expr, .e_expect_err).expr),
+        .e_expect => try visitor.expr(self.cir.store.exprFieldsIn(form, expr, .e_expect).body),
+        .e_return => try visitor.expr(self.cir.store.exprFieldsIn(form, expr, .e_return).expr),
         .e_for => {
-            const for_ = self.cir.store.exprView(expr).e_for.decode();
+            const for_ = self.cir.store.exprFieldsIn(form, expr, .e_for);
             try visitor.boundPattern(for_.patt);
             try visitor.expr(for_.expr);
             try visitor.expr(for_.body);
         },
-        .e_run_low_level => for (self.cir.store.sliceExpr(self.cir.store.exprView(expr).e_run_low_level.get(.args))) |child| try visitor.expr(child),
-        .e_runtime_error => for (self.cir.store.sliceExpr(self.cir.store.exprView(expr).e_runtime_error.get(.evaluated))) |child| try visitor.expr(child),
+        .e_run_low_level => for (self.cir.store.sliceExpr(self.cir.store.exprFieldsIn(form, expr, .e_run_low_level).args)) |child| try visitor.expr(child),
+        .e_runtime_error => for (self.cir.store.sliceExpr(self.cir.store.exprFieldsIn(form, expr, .e_runtime_error).evaluated)) |child| try visitor.expr(child),
         .e_num,
         .e_frac_f32,
         .e_frac_f64,
@@ -8664,6 +8919,8 @@ const HoistSelectionTestState = struct {
         checker.hoist_retired_binders = .{};
         checker.rejected_instantiation_exprs = .{};
         checker.hoist_guarded_exprs = .{};
+        checker.hoist_validation_count = 0;
+        checker.hoist_nested_validations = .{};
         checker.selected_hoisted_roots = .empty;
         checker.last_hoist_result = null;
         checker.hoist_promotion_dependencies = .empty;
@@ -8703,6 +8960,7 @@ const HoistSelectionTestState = struct {
         self.checker.hoist_retired_binders.deinit(self.allocator);
         self.checker.rejected_instantiation_exprs.deinit(self.allocator);
         self.checker.hoist_guarded_exprs.deinit(self.allocator);
+        self.checker.hoist_nested_validations.deinit(self.allocator);
         for (self.checker.selected_hoisted_roots.items) |*root| {
             hoist_roots.deinitSelectedRoot(self.allocator, root);
         }
@@ -9739,24 +9997,16 @@ fn appendTypeMismatch(
     actual: Var,
     ctx: problem.Context,
 ) std.mem.Allocator.Error!problem.Problem.Idx {
-    var diagnostic_ctx = ctx;
-    if (diagnostic_ctx == .try_operator) {
-        if (self.try_return_conditions.get(actual)) |condition| {
-            diagnostic_ctx.try_operator.hosted_origin = try self.tryHostedErrorOrigin(condition, false);
-        }
-    }
     const expected_snapshot = try self.snapshotVarForError(expected);
     const actual_snapshot = try self.snapshotVarForError(actual);
     const unify_env = self.unifyEnv();
     const evidence = try unifier.snapshotMismatchEvidence(&unify_env);
     const leaf = try unifier.snapshotMismatchLeaf(&unify_env);
     const host_fixed_row = try self.varReachesHostFixedRow(actual);
-    const host_fixed_origin: ?Ident.Idx = if (!host_fixed_row)
-        null
-    else if (diagnostic_ctx == .try_operator)
-        diagnostic_ctx.try_operator.hosted_origin
-    else if (self.exprAtVar(actual)) |expr_idx|
-        try self.tryHostedErrorOrigin(expr_idx, false)
+    const host_origin_value: ?CIR.Expr.Idx = if (ctx == .try_operator)
+        self.try_return_conditions.get(actual)
+    else if (host_fixed_row)
+        self.exprAtVar(actual)
     else
         null;
     const method_conflict = try unifier.snapshotMismatchMethodConflict(&unify_env);
@@ -9768,11 +10018,11 @@ fn appendTypeMismatch(
             .actual_snapshot = actual_snapshot,
         },
         .actual_region = self.getRegionAt(actual),
-        .context = diagnostic_ctx,
+        .context = ctx,
         .evidence = evidence,
         .leaf = leaf,
         .host_fixed_row = host_fixed_row,
-        .host_fixed_origin = host_fixed_origin,
+        .host_origin_value = host_origin_value,
         .method_conflict = method_conflict,
         .local_type_escape = unifier.localTypeEscapeCause(&unify_env, expected, actual),
         .record_tail_refusal = self.unify_scratch.record_tail_refusal,
@@ -9781,7 +10031,7 @@ fn appendTypeMismatch(
     } });
     try self.decideStrConversion(
         problem_idx,
-        diagnostic_ctx,
+        ctx,
         self.types.resolveThroughAliases(expected).desc.content,
         self.types.resolveThroughAliases(actual).desc.content,
     );
@@ -9905,7 +10155,7 @@ fn nominalStrConversion(
             self.cir,
             try @constCast(self.cir).insertIdent(base.Ident.for_text(method.text())),
         ) orelse continue;
-        methods.method_vars.set(method, ModuleEnv.varFrom(lookup.binding.type_node_idx));
+        methods.method_vars.set(method, self.viewOf(lookup.env).varOf(lookup.binding.type_node_idx));
         method_env = lookup.env;
     }
     // A type's methods are all declared in its own module.
@@ -9972,7 +10222,8 @@ fn strMethodsConversion(
 /// take that value alone and return the builtin `Str`, or a builtin `Try`
 /// whose `Ok` type is the builtin `Str`.
 fn strMethodResult(self: *const Self, method_env: *const ModuleEnv, owner_decl: ?u32, method_var: Var) StrMethodResult {
-    const method_types: *const types_mod.Store = if (method_env == self.cir) self.types else &method_env.types;
+    const method_module = self.viewOf(method_env);
+    const method_types = method_module.store();
     const func = switch (method_types.resolveThroughAliases(method_var).desc.content) {
         .structure => |flat| switch (flat) {
             .fn_pure, .fn_effectful, .fn_unbound => |func| func,
@@ -9984,7 +10235,7 @@ fn strMethodResult(self: *const Self, method_env: *const ModuleEnv, owner_decl: 
     switch (method_types.resolveThroughAliases(method_types.sliceVars(func.args)[0]).desc.content) {
         .flex, .rigid => {},
         .structure => |flat| switch (flat) {
-            .nominal_type => |receiver| if (receiver.origin_module != method_env.selfModuleIdentity() or
+            .nominal_type => |receiver| if (copy_import.SourceNames.ofView(method_module).self_identity.get() != receiver.origin_module or
                 receiver.sourceDeclOptional() != owner_decl) return .unusable,
             .record, .tuple, .tag_union, .empty_record, .empty_tag_union, .fn_pure, .fn_effectful, .fn_unbound => return .unusable,
         },
@@ -10657,6 +10908,130 @@ test "a replay shape records every flag relating can observe and no defaulting d
     try std.testing.expect(std.mem.order(u8, written_shape, backing_shape) != .eq);
 }
 
+/// What the parts of one settled row, from its head to its end, say about it.
+const SettledRow = struct {
+    kind: enum { tags, fields },
+    /// The part whose content is no part of a row of this kind.
+    invalid_at: ?Var = null,
+    /// The type variable the row ends at.
+    open_tail: ?Var = null,
+    /// Whether two parts hold the same label.
+    repeats: bool = false,
+};
+
+/// Reads settled rows, reusing its sets from one row to the next.
+const SettledRowScanner = struct {
+    seen_names: std.AutoHashMapUnmanaged(Ident.Idx, void) = .empty,
+    seen_parts: collections.DenseMapUnmanaged(Var, void) = .empty,
+
+    fn deinit(scanner: *SettledRowScanner, gpa: Allocator) void {
+        scanner.seen_names.deinit(gpa);
+        scanner.seen_parts.deinit(gpa);
+    }
+
+    fn scan(scanner: *SettledRowScanner, checker: *const Self, row_root: Var) Allocator.Error!SettledRow {
+        const gpa = checker.gpa;
+        scanner.seen_names.clearRetainingCapacity();
+        scanner.seen_parts.clearRetainingCapacity();
+        var row: SettledRow = .{ .kind = switch (checker.types.resolveVar(row_root).desc.content.structure) {
+            .record => .fields,
+            .tag_union, .empty_record, .empty_tag_union, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => .tags,
+        } };
+        var current = row_root;
+        while (true) {
+            const resolved = checker.types.resolveVar(current);
+            if ((try scanner.seen_parts.getOrPut(gpa, resolved.var_)).found_existing) return row;
+
+            switch (resolved.desc.content) {
+                .alias => |alias| current = checker.types.getAliasBackingVar(alias),
+                .structure => |flat_type| switch (row.kind) {
+                    .tags => switch (flat_type) {
+                        .tag_union => |tag_union| {
+                            for (checker.types.getTagsSlice(tag_union.tags).items(.name)) |name| {
+                                if ((try scanner.seen_names.getOrPut(gpa, name)).found_existing) row.repeats = true;
+                            }
+                            current = tag_union.ext;
+                        },
+                        .empty_tag_union => return row,
+                        .record,
+                        .tuple,
+                        .nominal_type,
+                        .fn_pure,
+                        .fn_effectful,
+                        .fn_unbound,
+                        .empty_record,
+                        => {
+                            row.invalid_at = resolved.var_;
+                            return row;
+                        },
+                    },
+                    .fields => switch (flat_type) {
+                        .record => |record| {
+                            for (checker.types.getRecordFieldsSlice(record.fields).items(.name)) |name| {
+                                if ((try scanner.seen_names.getOrPut(gpa, name)).found_existing) row.repeats = true;
+                            }
+                            current = record.ext;
+                        },
+                        .tag_union, .empty_record, .empty_tag_union, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => return row,
+                    },
+                },
+                .flex, .rigid => {
+                    row.open_tail = resolved.var_;
+                    return row;
+                },
+                .err => return row,
+                .field_presence => {
+                    row.invalid_at = resolved.var_;
+                    return row;
+                },
+            }
+        }
+    }
+};
+
+/// Whether the end of the module's checking leaves each of `published` as it
+/// is, so an interface may publish them before that. The end of checking
+/// rejects a type that contains itself (`rejectSettledInfiniteTypes`) and
+/// normalizes or rejects a row that repeats a label, holds what is no part of
+/// it, or shares its tail with a row of the other kind, whether the type
+/// writes the row or opening a nominal application builds it
+/// (`validateSettledValueRows`). Those are the only rewrites it makes to a
+/// type without an unquantified variable. An application whose arguments could
+/// build such a row is one of them here without opening it, because opening
+/// one mints types.
+fn publishedTypesAreFinal(context: *anyopaque, published: []const Var) Allocator.Error!bool {
+    const self: *Self = @ptrCast(@alignCast(context));
+    var walk = try SettledWalk.init(self.gpa, self.types);
+    defer walk.deinit(self.gpa);
+    var row_roots: collections.DenseMapUnmanaged(Var, Var) = .empty;
+    defer row_roots.deinit(self.gpa);
+    for (published) |var_| try self.walkSettledRoot(var_, &walk, &row_roots);
+    if (walk.cycles.items.len != 0) return false;
+
+    var scanner: SettledRowScanner = .{};
+    defer scanner.deinit(self.gpa);
+    // The kind of the rows that end at each type variable.
+    var tail_kinds: collections.DenseMapUnmanaged(Var, @FieldType(SettledRow, "kind")) = .empty;
+    defer tail_kinds.deinit(self.gpa);
+    var rows = row_roots.keyIterator();
+    while (rows.next()) |row_root| {
+        const row = try scanner.scan(self, row_root.*);
+        if (row.invalid_at != null or row.repeats) return false;
+        const tail = row.open_tail orelse continue;
+        const known = try tail_kinds.getOrPut(self.gpa, tail);
+        if (!known.found_existing) known.value_ptr.* = row.kind;
+        if (known.value_ptr.* != row.kind) return false;
+    }
+
+    var extended_labels: ExtendedLabels = .{};
+    defer extended_labels.deinit(self.gpa);
+    for (walk.nominal_applications.items) |reached| {
+        const nominal = self.types.resolveVar(reached.application).desc.content.structure.nominal_type;
+        if (try self.openingCanBuildInvalidRow(nominal, &extended_labels)) return false;
+    }
+    return true;
+}
+
 /// Validate every tag and record row reachable from a checked value after
 /// inference has settled. Source annotations are validated when they are
 /// materialized, but instantiating an inferred open row can repeat a label
@@ -10734,10 +11109,8 @@ fn validateSettledValueRows(self: *Self, env: *Env, walk: *SettledWalk) std.mem.
         }
     }.lessThan);
 
-    var seen_names: std.AutoHashMapUnmanaged(Ident.Idx, void) = .empty;
-    defer seen_names.deinit(self.gpa);
-    var seen_parts: collections.DenseMapUnmanaged(Var, void) = .empty;
-    defer seen_parts.deinit(self.gpa);
+    var scanner: SettledRowScanner = .{};
+    defer scanner.deinit(self.gpa);
     var invalid_rows: std.ArrayListUnmanaged(Var) = .empty;
     defer invalid_rows.deinit(self.gpa);
     var repeating_rows: std.ArrayListUnmanaged(Var) = .empty;
@@ -10760,89 +11133,29 @@ fn validateSettledValueRows(self: *Self, env: *Env, walk: *SettledWalk) std.mem.
     defer mixed_tails.deinit(self.gpa);
 
     for (row_roots.items) |row_root| {
-        seen_names.clearRetainingCapacity();
-        seen_parts.clearRetainingCapacity();
-        const row_kind: enum { tags, fields } = switch (self.types.resolveVar(row_root).desc.content.structure) {
-            .record => .fields,
-            .tag_union, .empty_record, .empty_tag_union, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => .tags,
-        };
-        var current = row_root;
-        var invalid_at: ?Var = null;
-        var open_tail: ?Var = null;
-        var repeats = false;
-
-        while (true) {
-            const resolved = self.types.resolveVar(current);
-            if (seen_parts.contains(resolved.var_)) break;
-            try seen_parts.put(self.gpa, resolved.var_, {});
-
-            switch (resolved.desc.content) {
-                .alias => |alias| current = self.types.getAliasBackingVar(alias),
-                .structure => |flat_type| switch (row_kind) {
-                    .tags => switch (flat_type) {
-                        .tag_union => |tag_union| {
-                            for (self.types.getTagsSlice(tag_union.tags).items(.name)) |name| {
-                                if ((try seen_names.getOrPut(self.gpa, name)).found_existing) repeats = true;
-                            }
-                            current = tag_union.ext;
-                        },
-                        .empty_tag_union => break,
-                        .record,
-                        .tuple,
-                        .nominal_type,
-                        .fn_pure,
-                        .fn_effectful,
-                        .fn_unbound,
-                        .empty_record,
-                        => {
-                            invalid_at = resolved.var_;
-                            break;
-                        },
-                    },
-                    .fields => switch (flat_type) {
-                        .record => |record| {
-                            for (self.types.getRecordFieldsSlice(record.fields).items(.name)) |name| {
-                                if ((try seen_names.getOrPut(self.gpa, name)).found_existing) repeats = true;
-                            }
-                            current = record.ext;
-                        },
-                        .tag_union, .empty_record, .empty_tag_union, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => break,
-                    },
-                },
-                .flex, .rigid => {
-                    open_tail = resolved.var_;
-                    break;
-                },
-                .err => break,
-                .field_presence => {
-                    invalid_at = resolved.var_;
-                    break;
-                },
-            }
-        }
-
-        if (open_tail) |tail| {
-            std.debug.assert(invalid_at == null);
-            switch (row_kind) {
+        const row = try scanner.scan(self, row_root);
+        if (row.open_tail) |tail| {
+            std.debug.assert(row.invalid_at == null);
+            switch (row.kind) {
                 .fields => {
                     const entry = try record_row_tails.getOrPut(self.gpa, tail);
                     if (!entry.found_existing) entry.value_ptr.* = row_root;
                 },
                 .tags => {
-                    try tag_row_tails.append(self.gpa, .{ .row = row_root, .tail = tail, .repeats = repeats });
+                    try tag_row_tails.append(self.gpa, .{ .row = row_root, .tail = tail, .repeats = row.repeats });
                     continue;
                 },
             }
         }
 
-        if (invalid_at) |bad_var| {
+        if (row.invalid_at) |bad_var| {
             const problem_idx = try self.reportInvalidRow(.tag_union, bad_var, env, self.getRegionAt(row_root), .none);
             // The row head introduces the content that conflicts with its
             // extension. Keep the offending suffix snapshot, but blame that head.
             self.problems.problems.items[@backingInt(problem_idx)].type_mismatch.types.actual_var = row_root;
             self.problems.problems.items[@backingInt(problem_idx)].type_mismatch.actual_region = self.getRegionAt(row_root);
             try invalid_rows.append(self.gpa, row_root);
-        } else if (repeats) {
+        } else if (row.repeats) {
             try repeating_rows.append(self.gpa, row_root);
         }
     }
@@ -10986,17 +11299,8 @@ fn validateSettledNominalBackings(
                 },
                 .alias, .flex, .rigid, .field_presence, .err => continue,
             };
-            // Only an argument the opening can put at the end of a row with
-            // a label of its own, or that is no row of the kind that row
-            // extends, can make the opened rows invalid.
             const decl_idx = self.types.lookupNominalDecl(nominal) orelse continue;
-            const extension = try self.nominalBackingExtension(decl_idx, &extended_labels);
-            if (!extension.tag_rows and !extension.record_rows) continue;
-            const labels = extended_labels.slice(extension);
-            const args_can_conflict = for (self.types.sliceNominalArgs(nominal)) |arg| {
-                if (!self.argumentExtendsCleanly(arg, extension, labels)) break true;
-            } else false;
-            if (!args_can_conflict) continue;
+            if (!try self.openingCanBuildInvalidRow(nominal, &extended_labels)) continue;
 
             key.clearRetainingCapacity();
             try key.appendSlice(self.gpa, std.mem.asBytes(&@as(u32, @backingInt(decl_idx))));
@@ -11149,6 +11453,21 @@ fn validateSettledNominalBackings(
 fn identIn(labels: []const Ident.Idx, name: Ident.Idx) bool {
     for (labels) |label| {
         if (label == name) return true;
+    }
+    return false;
+}
+
+/// Whether opening the backing of `nominal` could build a row that is invalid
+/// or repeats a label. Only an argument the opening can put at the end of a
+/// row with a label of its own, or that is no row of the kind that row
+/// extends, can do that.
+fn openingCanBuildInvalidRow(self: *Self, nominal: types_mod.NominalType, extended_labels: *ExtendedLabels) Allocator.Error!bool {
+    const decl_idx = self.types.lookupNominalDecl(nominal) orelse return false;
+    const extension = try self.nominalBackingExtension(decl_idx, extended_labels);
+    if (!extension.tag_rows and !extension.record_rows) return false;
+    const labels = extended_labels.slice(extension);
+    for (self.types.sliceNominalArgs(nominal)) |arg| {
+        if (!self.argumentExtendsCleanly(arg, extension, labels)) return true;
     }
     return false;
 }
@@ -12664,11 +12983,21 @@ fn rejectPolymorphicRecursion(self: *Self) std.mem.Allocator.Error!void {
     }
     if (!any_rejected) return;
 
+    // Uses are reported in source order.
+    var rejected_uses: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty;
+    defer rejected_uses.deinit(self.gpa);
+    for (rejected, 0..) |is_rejected, record_index| {
+        if (is_rejected) try rejected_uses.append(self.gpa, self.schemeUseExpr(@intCast(record_index)));
+    }
+    std.mem.sort(CIR.Expr.Idx, rejected_uses.items, &self.cir.store, struct {
+        fn lessThan(store: *const CIR.NodeStore, a: CIR.Expr.Idx, b: CIR.Expr.Idx) bool {
+            return store.getExprRegion(a).start.offset < store.getExprRegion(b).start.offset;
+        }
+    }.lessThan);
+
     var reported_regions: std.ArrayListUnmanaged(Region) = .empty;
     defer reported_regions.deinit(self.gpa);
-    for (rejected, 0..) |is_rejected, record_index| {
-        if (!is_rejected) continue;
-        const expr_idx = self.schemeUseExpr(@intCast(record_index));
+    for (rejected_uses.items) |expr_idx| {
         const region = self.cir.store.getExprRegion(expr_idx);
         const already_reported = for (reported_regions.items) |reported| {
             if (reported.start.offset == region.start.offset and reported.end.offset == region.end.offset) break true;
@@ -14242,7 +14571,6 @@ fn instantiateVarPolarized(
     else
         null;
     const reads_every_recorded_subtree = recorded_subtrees != null and
-        self.codec_instance_copies.len == 0 and
         self.method_receiver_context.len == 0 and
         self.typeDeclTemplateContext(var_to_instantiate).len == 0;
     var opened_marker_exts: std.ArrayListUnmanaged(Instantiator.OpenedMarkerExt) = .empty;
@@ -14718,6 +15046,23 @@ fn expectedTypeBackup(self: *Self, expected_var: Var, env: *Env) std.mem.Allocat
     return .{ .var_ = copy, .shared = false };
 }
 
+/// The pristine copy `expectedTypeBackup` takes, for an annotation the body
+/// generated. A type variable the annotation names from an enclosing
+/// annotation belongs to that annotation's definition, so the copy shares it,
+/// exactly as the annotation's predeclared scheme does
+/// (`predeclareAnnotationSchemeHelp`): a binding whose body is rejected keeps
+/// the type its annotation declares, and that type names the enclosing
+/// variable itself.
+fn generatedAnnotationBackup(self: *Self, annotation_idx: CIR.Annotation.Idx, env: *Env) std.mem.Allocator.Error!ExpectedTypeBackup {
+    const anno_var = ModuleEnv.varFrom(annotation_idx);
+    var enclosing_vars: std.ArrayListUnmanaged(Var) = .empty;
+    defer enclosing_vars.deinit(self.gpa);
+    try self.collectEnclosingRigidVars(annotation_idx, &enclosing_vars);
+    if (enclosing_vars.items.len == 0) return self.expectedTypeBackup(anno_var, env);
+    const copy = try self.instantiateVarOrphanSharingVars(anno_var, env, env.rank(), .use_last_var, enclosing_vars.items);
+    return .{ .var_ = copy, .shared = false };
+}
+
 /// The pristine copy of a taken-over annotation that its predeclared scheme
 /// already is (`takeOverRetainedAnnotation`), or null when the scheme is not
 /// one. The scheme was copied from the very generation the body took over,
@@ -15099,6 +15444,53 @@ fn instantiateVarHelp(
     return self.instantiateVarHelpFromScheme(var_to_instantiate, var_to_instantiate, instantiator, env, region_behavior, force_type_scheme_root, evidence);
 }
 
+/// Put in `instantiator.var_map` what an instance of `var_to_instantiate`
+/// does not copy: the variables it shares, and the ones its context already
+/// has a copy of.
+fn seedInstantiation(self: *Self, instantiator: *Instantiator, var_to_instantiate: Var) Allocator.Error!void {
+    // Vars the caller asked to share keep their identity in the copy: the
+    // walk's `var_map` lookup resolves them to themselves instead of minting
+    // a placeholder.
+    for (instantiator.share_vars) |shared_var| {
+        const resolved_shared = self.types.resolveVar(shared_var);
+        try instantiator.var_map.put(resolved_shared.var_, resolved_shared.var_);
+    }
+    // A platform abstract type is a rigid of the module, which an instance
+    // shares by rank. A faithful copy that ignores ranks shares it by name:
+    // the type it copies means the module's own type wherever it is used.
+    if (instantiator.rank_behavior == .ignore_rank and instantiator.rigid_behavior == .fresh_rigid) {
+        for (self.cir.for_clause_aliases.items()) |abstract| {
+            const binder = self.cir.store.statementView(abstract.alias_stmt_idx).s_alias_decl.get(.anno);
+            const binder_var = self.types.resolveVar(ModuleEnv.varFrom(binder)).var_;
+            try instantiator.var_map.put(binder_var, binder_var);
+        }
+    }
+    for (instantiator.shared_subtrees) |subtree| {
+        try instantiator.var_map.put(self.types.resolveVar(subtree.source).var_, subtree.copy);
+    }
+    for (self.method_receiver_context) |sub| {
+        try instantiator.var_map.put(self.types.resolveVar(sub.source).var_, sub.copy);
+    }
+    // An instance of a body-local type declaration's template shares the
+    // declaration's context variables, which the template lists themselves
+    // (design.md "Body-Local Type Context"): every use inside the body means
+    // the body's own variables, including uses generated before the
+    // enclosing annotation makes its variable rigid. Once the enclosing
+    // function generalizes its rigid variable, an instance copies it like
+    // any other generalized variable.
+    for (self.typeDeclTemplateContext(var_to_instantiate)) |rigid| {
+        // A platform abstract type is a rigid of the module's outermost
+        // rank from before any template is generated, so an instance
+        // shares it by rank. It is no variable of the instantiating rank to
+        // register there: a declaration body instantiates at the
+        // generalized rank, below it.
+        if (self.isPlatformAbstractTypeBinder(rigid)) continue;
+        const context = self.types.resolveVar(ModuleEnv.varFrom(rigid));
+        if (context.desc.content == .rigid and context.desc.rank == .generalized) continue;
+        try instantiator.var_map.put(context.var_, context.var_);
+    }
+}
+
 fn instantiateVarHelpFromScheme(
     self: *Self,
     var_to_instantiate: Var,
@@ -15135,40 +15527,7 @@ fn instantiateVarHelpFromScheme(
     instantiator.constrained_row_tail_copies = &row_tail_copies;
     defer instantiator.constrained_row_tail_copies = null;
 
-    // Vars the caller asked to share keep their identity in the copy: the
-    // walk's `var_map` lookup resolves them to themselves instead of minting
-    // a placeholder.
-    for (instantiator.share_vars) |shared_var| {
-        const resolved_shared = self.types.resolveVar(shared_var);
-        try instantiator.var_map.put(resolved_shared.var_, resolved_shared.var_);
-    }
-    for (instantiator.shared_subtrees) |subtree| {
-        try instantiator.var_map.put(self.types.resolveVar(subtree.source).var_, subtree.copy);
-    }
-    for (self.codec_instance_copies) |copy| {
-        try instantiator.var_map.put(self.types.resolveVar(copy.source).var_, copy.copy);
-    }
-    for (self.method_receiver_context) |sub| {
-        try instantiator.var_map.put(self.types.resolveVar(sub.source).var_, sub.copy);
-    }
-    // An instance of a body-local type declaration's template shares the
-    // declaration's context variables, which the template lists themselves
-    // (design.md "Body-Local Type Context"): every use inside the body means
-    // the body's own variables, including uses generated before the
-    // enclosing annotation makes its variable rigid. Once the enclosing
-    // function generalizes its rigid variable, an instance copies it like
-    // any other generalized variable.
-    for (self.typeDeclTemplateContext(var_to_instantiate)) |rigid| {
-        // A platform abstract type is a rigid of the module's outermost
-        // rank from before any template is generated, so an instance
-        // shares it by rank. It is no variable of the instantiating rank to
-        // register there: a declaration body instantiates at the
-        // generalized rank, below it.
-        if (self.isPlatformAbstractTypeBinder(rigid)) continue;
-        const context = self.types.resolveVar(ModuleEnv.varFrom(rigid));
-        if (context.desc.content == .rigid and context.desc.rank == .generalized) continue;
-        try instantiator.var_map.put(context.var_, context.var_);
-    }
+    try self.seedInstantiation(instantiator, var_to_instantiate);
 
     // Every variable the instantiation creates from here on is one of its
     // copies.
@@ -15217,6 +15576,9 @@ fn instantiateVarHelpFromScheme(
             shape_validation,
             &self.instantiated_requirements_stack,
         );
+    }
+    for (self.method_receiver_context) |sub| {
+        try self.copyContextRequirements(sub, instantiator, &self.instantiated_requirements_stack);
     }
 
     const deferring = instantiator.deferred_slots != null;
@@ -15271,6 +15633,7 @@ fn instantiateVarHelpFromScheme(
     var deferred_saved = false;
     if (evidence.recordsSchemeUse()) {
         try self.appendSchemeRequirementEvidencePairs(self.instantiated_requirements_stack.items[requirements_start..]);
+        for (self.method_receiver_context) |sub| try self.appendSharedContextRequirementPairs(sub, instantiator.var_map);
         try self.canonicalizeSchemeUsePairs(&self.scratch_evidence_pairs);
         // Nonempty substitutions already require a record; only an empty
         // substitution needs to query whether shared requirements need one.
@@ -15519,8 +15882,17 @@ inline fn registerInstantiatedVar(
                 try self.recordDispatchDerivations(fresh_constraints, parent_fn_var);
             }
             if (self.active_codec_derivation_frame) |frame| {
-                for (self.types.sliceStaticDispatchConstraints(fresh_constraints)) |c| {
-                    try self.recordCodecDerivationChild(c.fn_var, frame);
+                const scheme_constraints = self.types.sliceStaticDispatchConstraints(
+                    self.types.variableConstraintsAt(self.types.resolveVarWord(old).desc_idx),
+                );
+                for (self.types.sliceStaticDispatchConstraints(fresh_constraints), 0..) |c, index| {
+                    // A copied variable's requirements are copies of the
+                    // scheme variable's, in order.
+                    const requirement_fn_var = if (index < scheme_constraints.len) source: {
+                        const scheme_fn_var = self.types.resolveVar(scheme_constraints[index].fn_var).var_;
+                        break :source if (var_map.get(scheme_fn_var) == c.fn_var) scheme_fn_var else c.fn_var;
+                    } else c.fn_var;
+                    try self.recordCodecDerivationChild(c.fn_var, requirement_fn_var, frame);
                 }
             }
             const constraints = self.types.sliceStaticDispatchConstraints(fresh_constraints);
@@ -17440,8 +17812,9 @@ fn ensureBuiltinNominalDeclEntries(self: *Self) Allocator.Error!void {
         self.types,
         &statements,
         &self.var_map,
-        builtin_env,
-        self.cir,
+        null,
+        .of(builtin_env),
+        .of(self.cir),
         self.gpa,
     );
 
@@ -17525,11 +17898,18 @@ const PendingRecordDestruct = struct {
 };
 
 /// Type-check every def in the module, including the numeric-literal
-/// defaulting rounds at finalize (see `checkFileInternal`), then canonicalize
+/// defaulting rounds at finalize (see `checkBodies`), then canonicalize
 /// and seal the solved type store: every later stage only reads it. The
 /// finished module then gives up the growth room of its CIR and side lists.
 pub fn checkFile(self: *Self) std.mem.Allocator.Error!void {
-    try self.checkFileInternal(false);
+    _ = try self.checkInterface();
+    try self.checkBodies(false);
+    try self.finishFile();
+}
+
+/// `finishChecking`, then seal the finished module.
+pub fn finishFile(self: *Self) std.mem.Allocator.Error!void {
+    try self.finishChecking();
     self.printSpeculationStats();
     try self.sealTypes();
     try self.cir.releaseUnusedCapacity();
@@ -17624,15 +18004,94 @@ fn printSpeculationStats(self: *const Self) void {
     }
 }
 
-/// `checkFile` for a test that drives solver machinery on the checked module
-/// or builds solver state in it: the type store stays open, and a test that
-/// then reads the module as checked output seals it first.
-pub fn checkFileLeavingStoreOpen(self: *Self) std.mem.Allocator.Error!void {
-    if (comptime !builtin.is_test) @compileError("checkFileLeavingStoreOpen is test scaffolding");
-    try self.checkFileInternal(false);
+/// What one module's check holds between `checkInterface`, `checkBodies` and
+/// `finishChecking`.
+const FileCheck = struct {
+    env: Env,
+    scope: checking_dependencies.Scope,
+    /// What the interface left for the end, once it is published.
+    published: ?checking_interface.Published = null,
+    /// What checking a group for the interface reported.
+    early_reports: EarlyReports = .{},
+
+    fn deinit(self: *FileCheck, check: *Self) void {
+        check.env_pool.release(self.env);
+        self.scope.deinit();
+        if (self.published) |*published| published.deinit(check.gpa);
+        self.early_reports.deinit(check.gpa);
+    }
+};
+
+/// The reports of the groups checked for the interface. Each group's are held
+/// here until `checkBodies` reaches it, so a module reports in dependency
+/// order whichever groups its interface needed.
+const EarlyReports = struct {
+    problems: std.ArrayListUnmanaged(problem.Problem) = .empty,
+    problem_owners: std.ArrayListUnmanaged(problem.RelationOwner) = .empty,
+    exhaustiveness: std.ArrayListUnmanaged(ProblemStore.PendingStaticExhaustiveness) = .empty,
+    /// The groups that reported anything, in dependency order.
+    groups: std.ArrayListUnmanaged(Group) = .empty,
+    /// How many of `groups` `checkBodies` has reported.
+    reported: usize = 0,
+
+    const Group = struct {
+        index: u32,
+        problems_end: usize,
+        exhaustiveness_end: usize,
+    };
+
+    fn deinit(self: *EarlyReports, gpa: Allocator) void {
+        self.problems.deinit(gpa);
+        self.problem_owners.deinit(gpa);
+        self.exhaustiveness.deinit(gpa);
+        self.groups.deinit(gpa);
+    }
+};
+
+/// Move what checking group `group_index` reported, everything past the given
+/// counts, into the held reports.
+fn holdEarlyReports(self: *Self, group_index: u32, problems_start: usize, exhaustiveness_start: usize) std.mem.Allocator.Error!void {
+    try self.claimRecordedProblems();
+    const pending = &self.problems.pending_static_exhaustiveness;
+    if (self.problems.len() == problems_start and pending.items.len == exhaustiveness_start) return;
+    const held = &self.file_check.?.early_reports;
+    try held.problems.appendSlice(self.gpa, self.problems.problems.items[problems_start..]);
+    try held.problem_owners.appendSlice(self.gpa, self.problem_owners.items[problems_start..]);
+    try held.exhaustiveness.appendSlice(self.gpa, pending.items[exhaustiveness_start..]);
+    try held.groups.append(self.gpa, .{
+        .index = group_index,
+        .problems_end = held.problems.items.len,
+        .exhaustiveness_end = held.exhaustiveness.items.len,
+    });
+    self.truncateProblems(problems_start);
+    pending.shrinkRetainingCapacity(exhaustiveness_start);
 }
 
-fn checkFileInternal(self: *Self, skip_numeric_defaults: bool) std.mem.Allocator.Error!void {
+/// Report what checking group `group_index` for the interface found.
+fn reportHeldGroup(self: *Self, group_index: u32) std.mem.Allocator.Error!void {
+    const held = &self.file_check.?.early_reports;
+    if (held.reported == held.groups.items.len) return;
+    const group = held.groups.items[held.reported];
+    if (group.index != group_index) return;
+    const problems_start, const exhaustiveness_start = if (held.reported == 0) .{ 0, 0 } else start: {
+        const previous = held.groups.items[held.reported - 1];
+        break :start .{ previous.problems_end, previous.exhaustiveness_end };
+    };
+    held.reported += 1;
+    try self.claimRecordedProblems();
+    try self.problems.problems.appendSlice(self.gpa, held.problems.items[problems_start..group.problems_end]);
+    try self.problem_owners.appendSlice(self.gpa, held.problem_owners.items[problems_start..group.problems_end]);
+    try self.problems.pending_static_exhaustiveness.appendSlice(self.gpa, held.exhaustiveness.items[exhaustiveness_start..group.exhaustiveness_end]);
+}
+
+/// Check everything the module's importers read, and publish it (design.md
+/// "Publishing An Interface Early"). Returns whether it was published: a
+/// module whose public types its unchecked bodies can still decide publishes
+/// when it is completely checked instead.
+///
+/// Every import must have published its interface. None needs to be
+/// completely checked.
+pub fn checkInterface(self: *Self) std.mem.Allocator.Error!bool {
     const trace = tracy.trace(@src());
     defer trace.end();
 
@@ -17652,8 +18111,12 @@ fn checkFileInternal(self: *Self, skip_numeric_defaults: bool) std.mem.Allocator
     try self.collectHostBoundaryAnnotations();
 
     // Create a solver env
-    var env = try self.env_pool.acquire();
-    defer self.env_pool.release(env);
+    {
+        var scope = try checking_interface.makeScope(self.gpa, self.cir, self.builtin_ctx.builtin_module, self.imported_modules, self.owner_modules);
+        errdefer scope.deinit();
+        self.file_check = .{ .env = try self.env_pool.acquire(), .scope = scope };
+    }
+    const env = &self.file_check.?.env;
 
     std.debug.assert(env.rank() == .generalized);
 
@@ -17667,7 +18130,7 @@ fn checkFileInternal(self: *Self, skip_numeric_defaults: bool) std.mem.Allocator
         const builtin_stmt_idx = self.cir.store.statementAt(self.cir.builtin_statements, stmt_offset);
         // If the statement is a type declaration, then generate the it's type
         // The resulting generalized type is saved at the type var slot at `stmt_idx`
-        try self.generateStmtTypeDeclType(builtin_stmt_idx, &env);
+        try self.generateStmtTypeDeclType(builtin_stmt_idx, env);
     }
 
     // Reserve every canonical type constructor from canonicalization's explicit
@@ -17681,12 +18144,12 @@ fn checkFileInternal(self: *Self, skip_numeric_defaults: bool) std.mem.Allocator
 
         switch (stmt) {
             .s_alias_decl => |alias| {
-                try self.setVarRank(stmt_var, &env);
-                try self.predeclareAliasDecl(stmt_var, alias, &env);
+                try self.setVarRank(stmt_var, env);
+                try self.predeclareAliasDecl(stmt_var, alias, env);
             },
             .s_nominal_decl => |nominal| {
-                try self.setVarRank(stmt_var, &env);
-                try self.predeclareNominalDecl(stmt_var, nominal, &env);
+                try self.setVarRank(stmt_var, env);
+                try self.predeclareNominalDecl(stmt_var, nominal, env);
             },
             .s_decl,
             .s_var,
@@ -17717,7 +18180,7 @@ fn checkFileInternal(self: *Self, skip_numeric_defaults: bool) std.mem.Allocator
     if (self.cir.for_clause_aliases.len() != 0) {
         try env.var_pool.pushRank();
         defer env.var_pool.popRank();
-        try self.bindPlatformAbstractTypes(&env);
+        try self.bindPlatformAbstractTypes(env);
     }
 
     // First pass: generate types for each type declaration
@@ -17729,10 +18192,10 @@ fn checkFileInternal(self: *Self, skip_numeric_defaults: bool) std.mem.Allocator
 
         switch (stmt) {
             .s_alias_decl, .s_nominal_decl => {
-                _ = try self.ensureTypeDeclGenerated(stmt_idx, &env);
+                _ = try self.ensureTypeDeclGenerated(stmt_idx, env);
             },
             .s_runtime_error => {
-                try self.setVarRank(stmt_var, &env);
+                try self.setVarRank(stmt_var, env);
                 try self.markErroneous(stmt_var);
             },
             // Annotation-context declarations; generated below, once
@@ -17773,13 +18236,13 @@ fn checkFileInternal(self: *Self, skip_numeric_defaults: bool) std.mem.Allocator
         const stmt_idx = self.cir.store.statementAt(self.cir.all_statements, stmt_offset);
         switch (self.cir.store.statementKind(stmt_idx)) {
             .s_where_alias_decl => {
-                _ = try self.ensureTypeDeclGenerated(stmt_idx, &env);
+                _ = try self.ensureTypeDeclGenerated(stmt_idx, env);
             },
             .s_type_anno => {
                 const type_anno = self.cir.store.statementView(stmt_idx).s_type_anno.decode();
                 const stmt_var = ModuleEnv.varFrom(stmt_idx);
-                try self.setVarRank(stmt_var, &env);
-                try self.generateStandaloneTypeAnno(stmt_var, type_anno, &env);
+                try self.setVarRank(stmt_var, env);
+                try self.generateStandaloneTypeAnno(stmt_var, type_anno, env);
             },
             .s_alias_decl,
             .s_nominal_decl,
@@ -17822,9 +18285,9 @@ fn checkFileInternal(self: *Self, skip_numeric_defaults: bool) std.mem.Allocator
 
     // Process requires_types annotations for platforms
     // This ensures the type store has the actual types for platform requirements
-    try self.processRequiresTypes(&env);
+    try self.processRequiresTypes(env);
 
-    try self.processAppPlatformRequirements(&env);
+    try self.processAppPlatformRequirements(env);
 
     // Declare every annotated def's scheme before any body is checked, then
     // check defs as binding groups in dependency order. A name reference
@@ -17832,13 +18295,25 @@ fn checkFileInternal(self: *Self, skip_numeric_defaults: bool) std.mem.Allocator
     // def; dispatch-discovered dependencies resolve at group boundaries.
     try self.setupCheckOrder();
     try self.rejectTopLevelValueAnnotations();
-    try self.predeclareAnnotatedDefSchemes(&env);
+    try self.predeclareAnnotatedDefSchemes(env);
+    return self.publishInterfaceEarly(env);
+}
+
+/// Check every body and top-level statement, and settle what they decide.
+/// Reads imports only through their published interfaces.
+pub fn checkBodies(self: *Self, skip_numeric_defaults: bool) std.mem.Allocator.Error!void {
+    const trace = tracy.trace(@src());
+    defer trace.end();
+
+    const env = &self.file_check.?.env;
     const group_count: u32 = @intCast(self.check_order.?.sccs.len);
     var group_index: u32 = 0;
     while (group_index < group_count) : (group_index += 1) {
-        try self.ensureGroupChecked(group_index, &env);
+        try self.ensureGroupChecked(group_index, env);
+        try self.reportHeldGroup(group_index);
         std.debug.assert(env.rank() == .outermost);
     }
+    std.debug.assert(self.file_check.?.early_reports.reported == self.file_check.?.early_reports.groups.items.len);
     try self.releaseRetainedAnnotations();
 
     // Finally, type-check top-level statements (like expect)
@@ -17855,16 +18330,16 @@ fn checkFileInternal(self: *Self, skip_numeric_defaults: bool) std.mem.Allocator
                 // Check the body expression. An `expect!` body may run
                 // effects, so it has no effect slot to report them through.
                 switch (expr_stmt.kind) {
-                    .pure => _ = try self.checkExpectBody(expr_stmt.body, &env, &Expected.none(), stmt_region),
-                    .effectful => _ = try self.checkExpr(expr_stmt.body, &env, &expectBodyExpected(&Expected.none())),
+                    .pure => _ = try self.checkExpectBody(expr_stmt.body, env, &Expected.none(), stmt_region),
+                    .effectful => _ = try self.checkExpr(expr_stmt.body, env, &expectBodyExpected(&Expected.none())),
                 }
                 const body_var: Var = ModuleEnv.varFrom(expr_stmt.body);
 
                 // Expects must be bool expressions
-                _ = try self.checkBoolOperand(expr_stmt.body, stmt_region, .expect, &env);
+                _ = try self.checkBoolOperand(expr_stmt.body, stmt_region, .expect, env);
 
                 // Unify statement var with body var
-                _ = try self.unify(stmt_var, body_var, &env);
+                _ = try self.unify(stmt_var, body_var, env);
             },
             .s_decl,
             .s_var,
@@ -17890,27 +18365,39 @@ fn checkFileInternal(self: *Self, skip_numeric_defaults: bool) std.mem.Allocator
         }
     }
 
-    try self.instantiatePlatformRequirementUses(&env);
-    try self.finalizeTypes(&env, .{ .module = .{ .skip_numeric_defaults = skip_numeric_defaults } });
+    try self.instantiatePlatformRequirementUses(env);
+    try self.finalizeTypes(env, .{ .module = .{ .skip_numeric_defaults = skip_numeric_defaults } });
 
     // Check generated-codec error demands against their owners' annotated
     // rows now that nothing further unifies: a codec can be validated during
     // finalize, long after its owner's body was checked.
-    try self.runLateImplicitOpenExtAudit(&env);
+    try self.runLateImplicitOpenExtAudit(env);
 
     {
         var settled_walk = try SettledWalk.init(self.gpa, self.types);
         defer settled_walk.deinit(self.gpa);
-        try self.validateSettledValueRows(&env, &settled_walk);
-        try self.rejectSettledInfiniteTypes(settled_walk.cycles.items, null, &env);
+        try self.validateSettledValueRows(env, &settled_walk);
+        try self.rejectSettledInfiniteTypes(settled_walk.cycles.items, null, env);
     }
-    try self.recheckNominalConstructorBackings(&env);
+    try self.recheckNominalConstructorBackings(env);
     try self.rejectEscapingLocalTypes();
     try self.rejectPolymorphicRecursion();
-    try self.identifyReplacedTemplates(&env);
+    try self.identifyReplacedTemplates(env);
     try self.reportPatternOnlyMatchTags();
 
     try self.rejectEffectfulCompileTimeExecutableRoots();
+}
+
+/// Finish checking the module, which needs facts about its imports' bodies:
+/// every module it reaches must be completely checked.
+pub fn finishChecking(self: *Self) std.mem.Allocator.Error!void {
+    const trace = tracy.trace(@src());
+    defer trace.end();
+
+    const env = &self.file_check.?.env;
+    try self.retireOmissionsOfRejectedForeignDefaults();
+    try self.resolveHostErrorOrigins();
+
     // Publish diagnostic origins while the producer still owns its private
     // imports. Consumers use these summaries, never transitively reopen them.
     var hosted_origins = HostedErrorOrigins.init(self.gpa);
@@ -17931,19 +18418,19 @@ fn checkFileInternal(self: *Self, skip_numeric_defaults: bool) std.mem.Allocator
     // commit. In particular, a stored function's monomorphic error row can own
     // an equality requirement captured by another definition's scheme.
     // Keep the late annotation audit above these commitments.
-    try self.closeWeakValueImplicitOpenExts(&env);
-    try self.closeTopLevelValueRows(&env);
-    try self.commitUncommittedTails(&env);
-    try self.decideOpenRowsAtModuleEnd(&env);
-    try self.groundUnquantifiedLiteralParameters(&env);
-    if (try self.anyDeferredDispatchReceiverResolved(&env)) {
-        try self.checkStaticDispatchConstraints(&env, true);
-        try self.checkAllConstraints(&env);
+    try self.closeWeakValueImplicitOpenExts(env);
+    try self.closeTopLevelValueRows(env);
+    try self.commitUncommittedTails(env);
+    try self.decideOpenRowsAtModuleEnd(env);
+    try self.groundUnquantifiedLiteralParameters(env);
+    if (try self.anyDeferredDispatchReceiverResolved(env)) {
+        try self.checkStaticDispatchConstraints(env, true);
+        try self.checkAllConstraints(env);
         // Defaults enqueue their attached relations. Drain the use/codec work
         // those relations create, without rescanning every stored scheme.
-        try self.finalizeGeneratedCodecConstraintsToQuiescence(&env, .instantiated);
+        try self.finalizeGeneratedCodecConstraintsToQuiescence(env, .instantiated);
     }
-    try self.freezeBoundaryCodecDerivations(&env);
+    try self.freezeBoundaryCodecDerivations(env);
     try self.reportPolymorphicTopLevelValues();
 
     try self.checkPlatformHostedSection();
@@ -17963,8 +18450,8 @@ fn checkFileInternal(self: *Self, skip_numeric_defaults: bool) std.mem.Allocator
 
     try self.reportPolymorphicExecutableRootResults();
 
-    try self.reportNonExhaustiveLambdaParams(&env);
-    try self.reportNonExhaustiveForPatterns(&env);
+    try self.reportNonExhaustiveLambdaParams(env);
+    try self.reportNonExhaustiveForPatterns(env);
 
     try self.pruneSelectedHoistedRootsAfterSolving();
     try self.withdrawProblemsOfVoidRelations();
@@ -18000,12 +18487,219 @@ fn checkFileInternal(self: *Self, skip_numeric_defaults: bool) std.mem.Allocator
     try self.publishCallableCheckingFacts();
     try self.recordErroneousNodes();
     try self.recordCheckingOutputs();
-    var checking_scope = try checking_interface.makeScope(self.gpa, self.cir, self.builtin_ctx.builtin_module, self.imported_modules, self.owner_modules);
-    defer checking_scope.deinit();
-    try checking_interface.publish(self.cir, &checking_scope, defReference);
+    try self.resolveHostErrorOrigins();
+    const file = &self.file_check.?;
+    if (file.published == null) {
+        file.published = (try checking_interface.publish(self.cir, &file.scope, .{
+            .context = self,
+            .typeOf = settledTypeOf,
+            .isBindingScheme = settledIsBindingScheme,
+            .positions = interfacePositions,
+            .isSettled = interfaceNodeIsSettled,
+            .typesAreFinal = publishedTypesAreFinal,
+        }, .given)).?;
+    } else self.debugAssertEarlyInterfaceComplete();
+    try checking_interface.complete(self.cir, &file.scope, &file.published.?);
+    file.deinit(self);
+    self.file_check = null;
 
     self.debugAssertNominalDeclTableComplete();
     self.debugAssertFramesBalanced();
+}
+
+/// Publish the interface before any body that cannot decide it is checked.
+///
+/// An annotated definition whose type has no variables is its declared scheme.
+/// Every other definition is checked here (`closeInterfaceGroups`): a body can
+/// add relations to its scheme's variables that each use must satisfy
+/// (`BindingSchemeCodecRequirement`), and decides which `where` methods a use
+/// needs (`markWhereClauseBodyRequired`).
+fn publishInterfaceEarly(self: *Self, env: *Env) std.mem.Allocator.Error!bool {
+    switch (self.cir.module_kind) {
+        .type_module, .package, .hosted, .module => {},
+        // No module being checked at the same time imports these.
+        .app, .default_app, .platform, .malformed => return false,
+    }
+    if (self.cir.module_role == .builtin) return false;
+
+    var needed = try std.DynamicBitSetUnmanaged.initEmpty(self.gpa, self.check_order.?.sccs.len);
+    defer needed.deinit(self.gpa);
+    for (self.cir.common.exposed_items.items.entries.items()) |entry| {
+        const node = entry.value.valueDefNode() orelse continue;
+        const def_idx = self.interfaceDefOf(@fromBackingInt(node)) orelse continue;
+        try self.noteInterfaceGroup(def_idx, &needed);
+    }
+    for (self.cir.method_defs.entries.items()) |entry| try self.noteInterfaceGroup(entry.value.def_idx, &needed);
+    try self.closeInterfaceGroups(&needed);
+    // Groups are numbered in dependency order.
+    var groups = needed.iterator(.{});
+    while (groups.next()) |group_index| {
+        const problems_start = self.problems.len();
+        const exhaustiveness_start = self.problems.pending_static_exhaustiveness.items.len;
+        try self.ensureGroupChecked(@intCast(group_index), env);
+        try self.holdEarlyReports(@intCast(group_index), problems_start, exhaustiveness_start);
+        std.debug.assert(env.rank() == .outermost);
+    }
+    const file = &self.file_check.?;
+    // A rejected definition can still be marked erroneous for its importers.
+    if (self.problems.len() != 0 or file.early_reports.problems.items.len != 0) return false;
+
+    file.published = try checking_interface.publish(self.cir, &file.scope, .{
+        .context = self,
+        .typeOf = declaredTypeOf,
+        .isBindingScheme = declaredIsBindingScheme,
+        .positions = interfacePositions,
+        .isSettled = interfaceNodeIsSettled,
+        .typesAreFinal = publishedTypesAreFinal,
+    }, .required);
+    return file.published != null;
+}
+
+fn noteInterfaceGroup(self: *Self, def_idx: CIR.Def.Idx, needed: *std.DynamicBitSetUnmanaged) std.mem.Allocator.Error!void {
+    if (self.predeclaredSchemeVar(def_idx)) |scheme_var| {
+        if (try self.varIsGround(scheme_var)) return;
+    }
+    if (self.defGroupIndex(def_idx)) |group_index| needed.set(group_index);
+}
+
+/// Add every group that has to be checked before the last of `needed` is.
+///
+/// Those are the groups `needed` depends on, and the ones that could change
+/// what checking `needed` finds. A definition whose type is neither declared
+/// nor generalized has one type that all its uses share and refine, so what a
+/// use sees depends on which uses were checked before it. Every group that
+/// reaches such a definition therefore keeps its place among the others that
+/// do.
+fn closeInterfaceGroups(self: *Self, needed: *std.DynamicBitSetUnmanaged) std.mem.Allocator.Error!void {
+    const order = &self.check_order.?;
+    const end = 1 + (needed.findLastSet() orelse return);
+    // Whether each group reaches a needed definition whose uses share a type.
+    var reaches_shared = try std.DynamicBitSetUnmanaged.initEmpty(self.gpa, end);
+    defer reaches_shared.deinit(self.gpa);
+    while (true) {
+        // A group's dependencies are numbered before it.
+        var dependent = end;
+        while (dependent > 0) {
+            dependent -= 1;
+            if (!needed.isSet(dependent)) continue;
+            for (order.dependenciesOf(@intCast(dependent))) |dependency| needed.set(dependency);
+        }
+        var added = false;
+        for (0..end) |group_index| {
+            const reaches = (needed.isSet(group_index) and self.groupUsesShareType(order.sccs[group_index].defs)) or
+                for (order.dependenciesOf(@intCast(group_index))) |dependency| {
+                    if (reaches_shared.isSet(dependency)) break true;
+                } else false;
+            if (!reaches) continue;
+            reaches_shared.set(group_index);
+            if (needed.isSet(group_index)) continue;
+            needed.set(group_index);
+            added = true;
+        }
+        if (!added) return;
+    }
+}
+
+/// Whether a group has a definition whose uses can share, rather than
+/// instantiate, a type its own body does not determine.
+fn groupUsesShareType(self: *const Self, defs: []const CIR.Def.Idx) bool {
+    for (defs) |def_idx| {
+        if (self.predeclaredSchemeVar(def_idx) != null) continue;
+        if (!isFunctionDef(&self.cir.store, self.cir.store.getDef(def_idx).expr)) return true;
+    }
+    return false;
+}
+
+/// The definition whose type a source node carries, if it is one's.
+fn interfaceDefOf(self: *const Self, node_idx: CIR.Node.Idx) ?CIR.Def.Idx {
+    return self.cir.topLevelDefOwner(node_idx);
+}
+
+/// The type importers see for a node before the module's bodies are checked:
+/// the declared scheme of a definition whose body is still to be checked, or
+/// the node's own type.
+fn declaredTypeOf(context: *anyopaque, node_idx: CIR.Node.Idx) Var {
+    const self: *const Self = @ptrCast(@alignCast(context));
+    if (self.cir.store.nodes.get(node_idx).tag == .annotation) {
+        const annotation_idx: CIR.Annotation.Idx = @fromBackingInt(@backingInt(node_idx));
+        if (self.predeclared_slots.get(annotation_idx)) |slots| return slots.scheme_var;
+    }
+    if (self.interfaceDefOf(node_idx)) |def_idx| {
+        const checked = if (self.topLevelPattern(self.cir.store.getDef(def_idx).pattern)) |processing_def|
+            processing_def.status == .processed
+        else
+            false;
+        if (!checked) if (self.predeclaredSchemeVar(def_idx)) |scheme_var| return scheme_var;
+    }
+    return ModuleEnv.varFrom(node_idx);
+}
+
+fn declaredIsBindingScheme(context: *anyopaque, node_idx: CIR.Node.Idx) bool {
+    const self: *const Self = @ptrCast(@alignCast(context));
+    return self.isBindingSchemeVar(declaredTypeOf(context, node_idx));
+}
+
+/// The type importers see for a node of a completely checked module.
+fn settledTypeOf(_: *anyopaque, node_idx: CIR.Node.Idx) Var {
+    return ModuleEnv.varFrom(node_idx);
+}
+
+fn settledIsBindingScheme(context: *anyopaque, node_idx: CIR.Node.Idx) bool {
+    const self: *const Self = @ptrCast(@alignCast(context));
+    return self.cir.nodeIsBindingScheme(node_idx);
+}
+
+fn interfacePositions(context: *anyopaque, statement: CIR.Statement.Idx) std.mem.Allocator.Error!?[]const annotation_positions.Positions {
+    const self: *Self = @ptrCast(@alignCast(context));
+    return self.declarationPositions(self.cir, statement);
+}
+
+/// Whether the relations a use of `node_idx`'s scheme must satisfy are known.
+/// A scheme still holding one publishes it when checking ends.
+fn interfaceNodeIsSettled(context: *anyopaque, node_idx: CIR.Node.Idx) bool {
+    const self: *const Self = @ptrCast(@alignCast(context));
+    for (self.retired_binding_scheme_codec_requirements.items) |requirement| {
+        if (requirement.node_idx == @backingInt(node_idx)) return false;
+    }
+    for ([_]Var{ ModuleEnv.varFrom(node_idx), declaredTypeOf(context, node_idx) }) |scheme_var| {
+        const index = self.type_scheme_by_var.get(scheme_var) orelse continue;
+        const scheme = &self.type_schemes.items[index];
+        // A scheme whose scope has closed published its requirements then.
+        if (scheme.left_scope) continue;
+        if (scheme.dispatch_requirements.items.len != 0) return false;
+    }
+    return true;
+}
+
+/// Checking the remaining bodies found no relation that a use of an already
+/// published scheme had to satisfy.
+fn debugAssertEarlyInterfaceComplete(self: *const Self) void {
+    if (builtin.mode != .debug) return;
+    for (self.cir.checking_dependency.interface.?.roots.items()) |root| {
+        if (self.cir.bindingSchemeCodecRequirementsForNode(@fromBackingInt(root.node)).len == 0) continue;
+        base.invariant("node {d} of module '{s}' gained a scheme requirement after its interface was published", .{ root.node, self.cir.module_name });
+    }
+}
+
+/// Name the host function each recorded mismatch's value comes from, for the
+/// report. An imported function's origin is a fact of its body, so this waits
+/// until every import is completely checked.
+fn resolveHostErrorOrigins(self: *Self) std.mem.Allocator.Error!void {
+    for (self.try_lambda_conditions.items) |entry| {
+        if (self.try_lambda_host_origins.contains(entry.lambda)) continue;
+        const origin = try self.traceHostedErrorOrigin(entry.condition, false, null) orelse continue;
+        try self.try_lambda_host_origins.put(entry.lambda, origin);
+    }
+    self.try_lambda_conditions.clearRetainingCapacity();
+    for (self.problems.problems.items) |*recorded| {
+        if (recorded.* != .type_mismatch) continue;
+        const mismatch = &recorded.type_mismatch;
+        const value = mismatch.host_origin_value orelse continue;
+        mismatch.host_origin_value = null;
+        const origin = try self.traceHostedErrorOrigin(value, false, null);
+        if (mismatch.context == .try_operator) mismatch.context.try_operator.hosted_origin = origin;
+        if (mismatch.host_fixed_row) mismatch.host_fixed_origin = origin;
+    }
 }
 
 /// Record the selected compile-time roots, the promoted local procedures,
@@ -20316,11 +21010,17 @@ fn hoistedCallableDefForExpr(
     expr: CIR.Expr.Idx,
 ) ?HoistedCallableDef {
     return switch (module.store.exprKind(expr)) {
-        .e_lookup_local => hoistedTopLevelDefForNode(module, ModuleEnv.nodeIdxFrom(module.store.exprView(expr).e_lookup_local.get(.pattern_idx))),
+        .e_lookup_local => .{
+            .module = module,
+            .def = module.topLevelDefOwner(ModuleEnv.nodeIdxFrom(module.store.exprView(expr).e_lookup_local.get(.pattern_idx))) orelse return null,
+        },
         .e_lookup_external => blk: {
             const external = module.store.exprView(expr).e_lookup_external.decode();
             const imported_module = self.hoistedImportedModule(module, external.module_idx) orelse break :blk null;
-            break :blk hoistedTopLevelDefForNode(imported_module, @fromBackingInt(@intCast(external.target_node_idx)));
+            break :blk .{
+                .module = imported_module,
+                .def = self.viewOf(imported_module).definitionOfNode(@fromBackingInt(@intCast(external.target_node_idx))) orelse break :blk null,
+            };
         },
         .e_lookup_associated_resolved => blk: {
             const resolved = module.store.exprView(expr).e_lookup_associated_resolved.decode();
@@ -20395,11 +21095,6 @@ fn hoistedImportedModule(
     const module_idx = module.imports.getResolvedModule(import_idx) orelse return null;
     if (module_idx >= self.imported_modules.len) base.invariant("resolved checking imports belong to the explicit import scope", .{});
     return self.imported_modules[module_idx];
-}
-
-fn hoistedTopLevelDefForNode(module: *const ModuleEnv, node: CIR.Node.Idx) ?HoistedCallableDef {
-    const def = module.topLevelDefOwner(node) orelse return null;
-    return .{ .module = module, .def = def };
 }
 
 fn exprHasDedicatedLiteralConversionRoot(self: *Self, expr: CIR.Expr.Idx) bool {
@@ -24177,11 +24872,13 @@ fn processAppPlatformRequirements(self: *Self, env: *Env) std.mem.Allocator.Erro
         try alias_source_substitutions.put(binding.platform_alias_source, app_type_var);
     }
 
+    const platform = ModuleView.imported(input.env);
     for (input.env.requires_types.items(), 0..) |required_type, requires_idx| {
         const required_ident = try self.copyPlatformIdent(input.env, required_type.ident);
         const instantiated = try self.instantiatePlatformRequiredType(
             input,
             required_type,
+            requires_idx,
             env,
             &alias_var_substitutions,
             &alias_source_substitutions,
@@ -24225,7 +24922,7 @@ fn processAppPlatformRequirements(self: *Self, env: *Env) std.mem.Allocator.Erro
                 .expected_var = instantiated.expected_var,
                 .required_ident = required_ident,
                 .platform_region = required_type.region,
-                .is_function = input.env.types.varResolvesToFunction(ModuleEnv.varFrom(required_type.type_anno)),
+                .is_function = platform.store().varResolvesToFunction(platform.varOf(ModuleEnv.nodeIdxFrom(required_type.type_anno))),
             };
         }
 
@@ -24233,7 +24930,7 @@ fn processAppPlatformRequirements(self: *Self, env: *Env) std.mem.Allocator.Erro
             .requires_idx = @intCast(requires_idx),
             .def = def_idx,
             .solved_var = instantiated.expected_var,
-            .is_function = input.env.types.varResolvesToFunction(ModuleEnv.varFrom(required_type.type_anno)),
+            .is_function = platform.store().varResolvesToFunction(platform.varOf(ModuleEnv.nodeIdxFrom(required_type.type_anno))),
             .identity_vars = instantiated.identity_vars,
         });
         identity_vars_owned = false;
@@ -24323,6 +25020,7 @@ fn instantiatePlatformRequiredType(
     self: *Self,
     input: PlatformRequirementInput,
     required_type: ModuleEnv.RequiredType,
+    requires_idx: usize,
     env: *Env,
     alias_var_substitutions: *const collections.DenseMap(Var, Var),
     alias_source_substitutions: *const std.AutoHashMap(copy_import.AliasSource, Var),
@@ -24330,16 +25028,11 @@ fn instantiatePlatformRequiredType(
     // Enumerate the requirement type's identity variables (flex/rigid) in the
     // platform's store, in canonical slot order—the same first-encounter
     // order the platform's published requirement payload assigns them.
-    const platform_identity_vars = try canonical_type_keys.identityVarsFromVar(
-        self.gpa,
-        &input.env.types,
-        input.env,
-        ModuleEnv.varFrom(required_type.type_anno),
-    );
-    defer self.gpa.free(platform_identity_vars);
+    const platform = ModuleView.imported(input.env);
+    const platform_identity_vars = platform.interface.?.requirementIdentities(requires_idx);
 
     const copied = try self.copyVarWithSourceSubstitutions(
-        ModuleEnv.varFrom(required_type.type_anno),
+        platform.varOf(ModuleEnv.nodeIdxFrom(required_type.type_anno)),
         input.env,
         required_type.region,
         alias_var_substitutions,
@@ -24415,6 +25108,7 @@ fn collectForClauseAliasBindings(
     bindings: *std.ArrayListUnmanaged(ForClauseAliasBinding),
 ) std.mem.Allocator.Error!void {
     std.debug.assert(env.rank() == .outermost);
+    const platform = ModuleView.imported(input.env);
     for (input.env.requires_types.items()) |required_type| {
         const aliases = input.env.for_clause_aliases.sliceRange(required_type.type_aliases);
         for (aliases) |alias| {
@@ -24424,7 +25118,7 @@ fn collectForClauseAliasBindings(
                 base.invariant("platform requirement for-clause alias referenced a non-alias statement", .{});
             }
             const alias_anno = alias_statement.?.anno;
-            const platform_alias_resolved = input.env.types.resolveVar(ModuleEnv.varFrom(alias.alias_stmt_idx));
+            const platform_alias_resolved = platform.store().resolveVar(platform.varOf(ModuleEnv.nodeIdxFrom(alias.alias_stmt_idx)));
             const platform_alias_content = platform_alias_resolved.desc.content;
             if (platform_alias_content != .alias) {
                 base.invariant("platform requirement for-clause alias statement had no alias type", .{});
@@ -24436,7 +25130,7 @@ fn collectForClauseAliasBindings(
                     base.invariant("platform requirement for-clause alias had no source declaration", .{});
                 },
             };
-            const platform_identity_var = input.env.types.resolveVar(ModuleEnv.varFrom(alias_anno)).var_;
+            const platform_identity_var = platform.store().resolveVar(platform.varOf(ModuleEnv.nodeIdxFrom(alias_anno))).var_;
             const app_type_var = try self.fresh(env, self.appModuleRegion());
             try bindings.append(self.gpa, .{
                 .platform_alias_stmt_idx = alias.alias_stmt_idx,
@@ -24651,6 +25345,8 @@ pub fn checkExprRepl(self: *Self, expr_idx: CIR.Expr.Idx) std.mem.Allocator.Erro
     _ = try self.checkExpr(expr_idx, &env, &Expected.none());
 
     try self.finalizeTypes(&env, .{ .repl_expr = expr_idx });
+    try self.retireOmissionsOfRejectedForeignDefaults();
+    try self.resolveHostErrorOrigins();
     try self.reportPolymorphicConstrainedExpr(expr_idx);
 
     // Polarity's two settled-state steps, in the one order they may run in
@@ -26209,13 +26905,16 @@ fn enclosingRigidLookup(cir: *const ModuleEnv, nodes: []const CIR.TypeAnno.Idx, 
 }
 
 /// Append the var of every enclosing annotation's type variable that this
-/// annotation looks up.
+/// annotation names: one it looks up, or one a body-local type it names has
+/// in its context, which each application of that type lists (design.md
+/// "Body-Local Type Context").
 fn collectEnclosingRigidVars(
     self: *Self,
     annotation_idx: CIR.Annotation.Idx,
     out: *std.ArrayListUnmanaged(Var),
 ) std.mem.Allocator.Error!void {
-    if (!self.cir.store.getAnnotation(annotation_idx).mentions_type_var) return;
+    const module_has_contexts = self.local_type_context_rigids.items.len != 0;
+    if (!module_has_contexts and !self.cir.store.getAnnotation(annotation_idx).mentions_type_var) return;
     var stack_allocator_state_buffer: [1024]u8 align(@alignOf(usize)) = undefined;
     var stack_allocator_state = std.heap.BufferFirstAllocator.init(&stack_allocator_state_buffer, self.gpa);
     const stack_allocator = stack_allocator_state.allocator();
@@ -26223,8 +26922,24 @@ fn collectEnclosingRigidVars(
     defer nodes.deinit(stack_allocator);
     try self.collectAnnotationTypeAnnos(annotation_idx, &nodes, stack_allocator);
     for (nodes.items) |anno_idx| {
-        const ref = enclosingRigidLookup(self.cir, nodes.items, anno_idx) orelse continue;
-        try out.append(self.gpa, ModuleEnv.varFrom(ref));
+        if (enclosingRigidLookup(self.cir, nodes.items, anno_idx)) |ref| {
+            try out.append(self.gpa, ModuleEnv.varFrom(ref));
+        }
+        if (!module_has_contexts) continue;
+        const named = switch (self.cir.store.typeAnnoKind(anno_idx)) {
+            .lookup => self.cir.store.typeAnnoView(anno_idx).lookup.get(.base),
+            .apply => self.cir.store.typeAnnoView(anno_idx).apply.decode().base,
+            .underscore, .rigid_var, .rigid_var_lookup, .malformed, .tag_union, .tag, .tuple, .record, .@"fn", .parens => continue,
+        };
+        switch (named) {
+            .local => |local| for (self.localTypeContext(local.decl_idx)) |rigid| {
+                // A platform abstract type belongs to the module, not to an
+                // enclosing annotation.
+                if (self.isPlatformAbstractTypeBinder(rigid)) continue;
+                try out.append(self.gpa, ModuleEnv.varFrom(rigid));
+            },
+            .builtin, .external, .external_identity, .pending => {},
+        }
     }
 }
 
@@ -30465,6 +31180,19 @@ fn annotationPositionOwner(context: *const anyopaque, owner: *const ModuleEnv, i
     return self.moduleEnvForIdentity(owner, identity).env;
 }
 
+/// The positions an import's interface publishes for one of its declarations.
+fn publishedDeclarationPositions(context: *const anyopaque, owner: *const ModuleEnv, statement: CIR.Statement.Idx) annotation_positions.Published {
+    const self: *const Self = @ptrCast(@alignCast(context));
+    const interface = self.viewOf(owner).interface orelse return .none;
+    const declaration = interface.declaration(@backingInt(statement)) orelse
+        base.invariant("an imported type declaration is published by its module's interface", .{});
+    return switch (declaration.formals) {
+        .invalid => .invalid,
+        .abstract => .abstract,
+        .positioned => .{ .positions = interface.positions.items()[declaration.positions.start..][0..declaration.positions.len] },
+    };
+}
+
 /// Where a type application's arguments stand, by their formals. A
 /// declaration's positions are borrowed from `nominal_positions`.
 const ApplicationPositions = union(enum) {
@@ -30487,6 +31215,7 @@ fn positionOwnerResolver(self: *const Self) annotation_positions.OwnerResolver {
         .context = self,
         .builtin_owner = self.builtin_ctx.builtin_module,
         .resolve = annotationPositionOwner,
+        .published = publishedDeclarationPositions,
     };
 }
 
@@ -30502,7 +31231,7 @@ fn applicationPositions(self: *Self, apply: CIR.TypeAnno.Apply) std.mem.Allocato
     };
 }
 
-fn declarationPositions(self: *Self, owner: *const ModuleEnv, statement: CIR.Statement.Idx) std.mem.Allocator.Error!?[]annotation_positions.Positions {
+fn declarationPositions(self: *Self, owner: *const ModuleEnv, statement: CIR.Statement.Idx) std.mem.Allocator.Error!?[]const annotation_positions.Positions {
     return try annotation_positions.declarationPositions(self.gpa, self.positionOwnerResolver(), &self.nominal_positions, .{ .owner = owner, .statement = statement });
 }
 
@@ -30527,9 +31256,7 @@ fn aliasArgumentUnused(context: *anyopaque, alias: types_mod.Alias, index: u32) 
     const self: *Self = @ptrCast(@alignCast(context));
     const statement = alias.source_decl.toOptional() orelse return true; // Compiler abstract alias arguments are bookkeeping.
     const owner = self.moduleEnvForIdentity(self.cir, alias.origin_module).env;
-    for (owner.for_clause_aliases.items()) |abstract| {
-        if (@backingInt(abstract.alias_stmt_idx) == statement) return true;
-    }
+    if (annotation_positions.isAbstract(self.positionOwnerResolver(), .{ .owner = owner, .statement = @fromBackingInt(@intCast(statement)) })) return true;
     const positions = (try self.declarationPositions(owner, @fromBackingInt(@intCast(statement)))) orelse return null; // Rejected source has no argument-usage facts.
     std.debug.assert(index < positions.len);
     return positions[index].isUnused();
@@ -30549,13 +31276,11 @@ fn rejectWhereAliasInTypePosition(
         .local => |local| self.cir.store.statementKind(local.decl_idx) == .s_where_alias_decl,
         .external => |ext| blk: {
             const ext_ref = (try self.resolveVarFromExternal(ext.module_idx, ext.target_node_idx)) orelse break :blk false;
-            const stmt: CIR.Statement.Idx = @fromBackingInt(@intCast(@backingInt(ext_ref.other_cir_node_idx)));
-            break :blk ext_ref.other_cir.store.statementKind(stmt) == .s_where_alias_decl;
+            break :blk self.viewOf(ext_ref.other_cir).declarationKind(@backingInt(ext_ref.other_cir_node_idx)) == .where_alias;
         },
         .external_identity => |ext| blk: {
             const ext_ref = (try self.resolveVarFromExternalIdentity(ext.module_identity, ext.target_node_idx)) orelse break :blk false;
-            const stmt: CIR.Statement.Idx = @fromBackingInt(@intCast(@backingInt(ext_ref.other_cir_node_idx)));
-            break :blk ext_ref.other_cir.store.statementKind(stmt) == .s_where_alias_decl;
+            break :blk self.viewOf(ext_ref.other_cir).declarationKind(@backingInt(ext_ref.other_cir_node_idx)) == .where_alias;
         },
         .builtin, .pending => false,
     };
@@ -30805,37 +31530,17 @@ fn resolveExternalWhereAlias(
         // Canonicalization already reported the unresolved import.
         return null;
     };
-    const decl = switch (ext_ref.other_cir.store.getStatement(@fromBackingInt(@intCast(@backingInt(ext_ref.other_cir_node_idx))))) {
-        .s_where_alias_decl => |decl| decl,
-        .s_decl,
-        .s_var,
-        .s_var_uninitialized,
-        .s_reassign,
-        .s_crash,
-        .s_dbg,
-        .s_expr,
-        .s_expect,
-        .s_for,
-        .s_while,
-        .s_infinite_loop,
-        .s_breakable_loop,
-        .s_break,
-        .s_return,
-        .s_import,
-        .s_alias_decl,
-        .s_nominal_decl,
-        .s_type_anno,
-        .s_type_var_alias,
-        .s_runtime_error,
-        => return try self.reportNotAWhereAlias(name, region),
-    };
+    const declaring = self.viewOf(ext_ref.other_cir);
+    const declaration = @backingInt(ext_ref.other_cir_node_idx);
+    if (declaring.declarationKind(declaration) != .where_alias) return try self.reportNotAWhereAlias(name, region);
 
     // Each parameter is copied on its own. Every type variable a where
     // alias's constraints can mention is either the receiver or a
     // parameter, and both are substituted by name below, so the copies
     // do not need to share variables with each other.
-    for (ext_ref.other_cir.store.sliceTypeAnnos(ext_ref.other_cir.store.getTypeHeader(decl.header).args)) |param_anno_idx| {
-        const param_ref = (try self.copyVarFromOtherModule(ext_ref.other_cir, ModuleEnv.nodeIdxFrom(param_anno_idx))) orelse return null;
+    var index: usize = 0;
+    while (declaring.whereAliasParameter(declaration, index)) |param_node| : (index += 1) {
+        const param_ref = (try self.copyVarFromOtherModule(ext_ref.other_cir, param_node)) orelse return null;
         try params_scratch.append(self.gpa, param_ref.local_var);
     }
     return ResolvedWhereAlias{
@@ -36110,9 +36815,9 @@ fn beginExprCheckFrame(
     } else if (materialized_annotation) |annotation_idx| {
         const anno_var = ModuleEnv.varFrom(annotation_idx);
         const anno_backup = if (took_over)
-            self.retainedAnnotationBackup(annotation_idx) orelse try self.expectedTypeBackup(anno_var, env)
+            self.retainedAnnotationBackup(annotation_idx) orelse try self.generatedAnnotationBackup(annotation_idx, env)
         else
-            try self.expectedTypeBackup(anno_var, env);
+            try self.generatedAnnotationBackup(annotation_idx, env);
         frame.expr_var = try self.fresh(env, expr_region);
         frame.mb_anno_vars = AnnoVars{
             .anno_var = anno_var,
@@ -36761,17 +37466,17 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
             const pat_var = ModuleEnv.varFrom(lookup.pattern_idx);
 
             const mb_processing_def = self.topLevelPattern(lookup.pattern_idx);
-            const mb_referenced_def: ?CIR.Def = if (mb_processing_def) |processing_def|
-                self.cir.store.getDef(processing_def.def_idx)
+            const mb_referenced_def: ?CIR.Def.Idx = if (mb_processing_def) |processing_def|
+                processing_def.def_idx
             else
-                null;
-            if (mb_referenced_def) |referenced_def| {
-                switch (defReference(self.cir, referenced_def)) {
+                self.bodyless_local_ptrns.get(lookup.pattern_idx);
+            if (mb_referenced_def) |def_idx| {
+                switch (self.viewOf(self.cir).use(def_idx)) {
                     .derived_method => |derived| {
                         try self.checkDerivedMethodReference(expr_idx, expr_var, self.cir, true, derived, expr_region, env);
                         break :blk;
                     },
-                    .valueless => {
+                    .valueless, .unsupported_generated_method => {
                         try self.reportValuelessDeclarationUse(expr_var, expr_region);
                         break :blk;
                     },
@@ -36804,7 +37509,7 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
             });
 
             if (mb_processing_def) |processing_def| {
-                const referenced_def = mb_referenced_def.?;
+                const referenced_def = self.cir.store.getDef(processing_def.def_idx);
                 // A reference to an annotated def whose body has not been
                 // checked yet instantiates the pre-declared scheme—the
                 // uniform rule: annotated references never need the body.
@@ -37122,18 +37827,17 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
             // With WaitingForDependencies phase, dependencies are guaranteed to be Done
             // before canonicalization, so target_node_idx is always valid.
             if (try self.resolveVarFromExternal(ext.module_idx, ext.target_node_idx)) |ext_ref| {
-                const target_def: CIR.Def.Idx = @fromBackingInt(@intCast(@backingInt(ext_ref.other_cir_node_idx)));
                 // An exposed name bound by a top-level destructure points at
                 // its binder pattern rather than a def; only a def can be a
                 // generated method marker or an annotation-only declaration.
-                const target_is_def = ext_ref.other_cir.store.nodes.fieldItem(.tag, ext_ref.other_cir_node_idx) == .def;
-                const reference: DefReference = if (target_is_def)
-                    defReference(ext_ref.other_cir, ext_ref.other_cir.store.getDef(target_def))
+                const target = self.viewOf(ext_ref.other_cir);
+                const reference: ModuleView.Use = if (target.definitionAtNode(ext_ref.other_cir_node_idx)) |target_def|
+                    target.use(target_def)
                 else
                     .value;
                 if (reference == .derived_method) {
                     try self.checkDerivedMethodReference(expr_idx, expr_var, ext_ref.other_cir, false, reference.derived_method, expr_region, env);
-                } else if (reference == .valueless) {
+                } else if (reference.isValueless()) {
                     try self.reportValuelessDeclarationUse(expr_var, expr_region);
                 } else if (reference == .non_effectful_hosted) {
                     try self.markNonEffectfulHostedDeclarationUse(expr_idx, expr_var);
@@ -37239,7 +37943,7 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
             // This is similar to e_anno_only - the implementation is provided by the host.
             if (expected.annotation) |annotation_idx| {
                 const annotation_var = ModuleEnv.varFrom(annotation_idx);
-                if (!hostedAnnotationIsEffectful(self.cir, annotation_idx)) {
+                if (!self.hostedAnnotationIsEffectful(annotation_idx)) {
                     _ = try self.problems.appendProblem(.{ .hosted_function_not_effectful = .{
                         .region = self.cir.store.getAnnotationRegion(annotation_idx),
                     } });
@@ -42472,14 +43176,9 @@ const AssociatedLookupResolution = struct {
     module_identity: base.ModuleIdentity.Idx,
 };
 
-fn staticDispatchBindingIsDerivedMarker(lookup: StaticDispatchMethodBinding) bool {
-    return derivedMethodDef(lookup.env, lookup.binding.def_idx) != null;
-}
-
-fn staticDispatchBindingIsUnsupportedGeneratedMethod(lookup: StaticDispatchMethodBinding) bool {
-    const def = lookup.env.store.getDef(lookup.binding.def_idx);
-    const expr = lookup.env.store.exprAs(def.expr, .e_anno_only) orelse return false;
-    return expr.kind == .unsupported_generated_method;
+/// What a dispatch to the selected method reaches.
+fn methodUse(self: *const Self, lookup: StaticDispatchMethodBinding) ModuleView.Use {
+    return self.viewOf(lookup.env).use(lookup.binding.def_idx);
 }
 
 /// Reject a dispatch whose method declaration names no value, or is a hosted
@@ -42495,15 +43194,14 @@ fn rejectValuelessMethodDispatch(
     env: *Env,
     failure_expr: ?CIR.Expr.Idx,
 ) Allocator.Error!bool {
-    if (hostedDeclarationIsNotEffectful(lookup.env, lookup.binding.def_idx) or
-        methodAnnotationErroneous(lookup))
-    {
+    const use = self.methodUse(lookup);
+    if (use == .non_effectful_hosted or self.methodAnnotationErroneous(lookup)) {
         try self.poisonConstraintFailure(dispatcher_var, constraint, env, failure_expr);
         try self.markStaticDispatchRejected(constraint);
         return true;
     }
-    if (!annotationOnlyValueDef(lookup.env, lookup.binding.def_idx)) return false;
-    if (!staticDispatchBindingIsUnsupportedGeneratedMethod(lookup)) {
+    if (!use.isValueless()) return false;
+    if (use == .valueless and !self.contextUseReportsRequirement(constraint.fn_var)) {
         if (failure_expr orelse self.constraintSourceExpr(constraint)) |expr_idx| {
             _ = try self.problems.appendProblem(.{ .annotation_only_value_use = .{
                 .region = self.cir.store.getExprRegion(expr_idx),
@@ -42520,9 +43218,8 @@ fn rejectValuelessMethodDispatch(
 /// instantiation that dispatch reaches. The dispatch is rejected instead. The
 /// method's own module records this on the annotation when it generates the
 /// annotation's type, which happens before any dispatch can select the method.
-fn methodAnnotationErroneous(lookup: StaticDispatchMethodBinding) bool {
-    const annotation_idx = lookup.env.store.getDef(lookup.binding.def_idx).annotation orelse return false;
-    return lookup.env.store.getAnnotation(annotation_idx).erroneous;
+fn methodAnnotationErroneous(self: *const Self, lookup: StaticDispatchMethodBinding) bool {
+    return self.viewOf(lookup.env).annotationErroneous(lookup.binding.def_idx);
 }
 
 /// A direct-mapped memo of method lookups made with this module's method
@@ -42569,14 +43266,13 @@ fn lookupStaticDispatchMethodBinding(
         if (slot.owner_env == owner_env and slot.owner_source_decl == decl and slot.method_ident.eql(method_ident)) {
             break :memo slot.binding;
         }
-        const found = owner_env.lookupMethodBindingFromTwoEnvsAndDeclConst(decl, method_source_env, method_ident);
+        const found = self.viewOf(owner_env).method(decl, method_source_env.getIdent(method_ident));
         slot.* = .{ .owner_env = owner_env, .owner_source_decl = decl, .method_ident = method_ident, .binding = found };
         break :memo found;
-    } else owner_env.lookupMethodBindingFromTwoEnvsAndDeclConst(
-        owner_source_decl,
-        method_source_env,
-        method_ident,
-    )) orelse return null;
+    } else if (owner_source_decl) |decl|
+        self.viewOf(owner_env).method(decl, method_source_env.getIdent(method_ident))
+    else
+        null) orelse return null;
 
     return .{
         .env = owner_env,
@@ -42606,7 +43302,7 @@ fn ownerEnvForOriginModule(
 
     if (self.owner_envs_by_identity.get(origin_hash.*)) |owner| {
         if (owner.env.module_role != .builtin or owner.is_this_module) {
-            debugAssertOwnerEnvSourceDecl(owner.env, owner_source_decl, context);
+            self.debugAssertOwnerDeclaresType(owner.env, owner_source_decl, context);
             return .{ owner.env, owner.is_this_module };
         }
     }
@@ -42617,9 +43313,12 @@ fn ownerEnvForOriginModule(
     );
 }
 
-fn debugAssertOwnerEnvSourceDecl(candidate: *const ModuleEnv, source_decl: u32, context: []const u8) void {
+fn debugAssertOwnerDeclaresType(self: *const Self, candidate: *const ModuleEnv, source_decl: u32, context: []const u8) void {
     if (builtin.mode != .debug) return;
-    if (ownerModuleEnvSourceDeclMatches(candidate, source_decl)) return;
+    if (self.viewOf(candidate).declarationKind(source_decl)) |kind| switch (kind) {
+        .alias, .nominal => return,
+        .where_alias, .rejected => {},
+    };
     base.invariant(
         "type checker invariant violated: {s} owner resolved by content identity to module '{s}' whose node {d} is not a type declaration",
         .{ context, candidate.module_name, source_decl },
@@ -42705,70 +43404,22 @@ fn methodTypeVarFromOriginalEnv(
     };
 }
 
-/// A declaration that carries a type annotation and names no value. Builtin.roc
-/// writes its compiler-owned intrinsic wrappers this way and post-check lowering
-/// supplies their bodies, so those do name a value. A platform package's hosted
-/// declarations reach checking as `e_hosted_lambda`, which this never sees;
-/// `Coordinator.enable_hosted_transform` selects that rewrite and every entry
-/// point that compiles a platform sets it, so a hosted declaration is never an
-/// annotation without a body by the time checking runs. Every other annotation
-/// without a body has nothing to evaluate.
-fn annotationOnlyValueDef(module_env: *const ModuleEnv, def_idx: CIR.Def.Idx) bool {
-    const def = module_env.store.getDef(def_idx);
-    const expr = module_env.store.exprAs(def.expr, .e_anno_only) orelse return false;
-    return !can.BuiltinLowLevel.isBuiltinModule(module_env) or
-        !can.BuiltinLowLevel.isIntrinsicAnnotation(module_env, expr.ident);
+const ModuleView = can.ModuleView;
+
+/// How this check reads `env`, which is this module or one it imports. An
+/// import is read only through its published interface.
+fn viewOf(self: *const Self, env: *const ModuleEnv) ModuleView {
+    return if (env == self.cir) .source(env) else .imported(env);
 }
 
-/// A hosted declaration whose declared type is not an effectful function.
-/// Every function the host provides is effectful, so checking reports such a
-/// declaration where it is written, and every use of it is erroneous and
-/// therefore crashes. The declaration itself stays hosted, so the platform's
-/// hosted section and the host's dispatch slots do not depend on its type.
-///
-/// Definitions are checked in dependency order and a hosted declaration has
-/// no dependencies, so its annotation type is final wherever it is referenced.
-fn hostedDeclarationIsNotEffectful(module_env: *const ModuleEnv, def_idx: CIR.Def.Idx) bool {
-    const def = module_env.store.getDef(def_idx);
-    if (module_env.store.exprKind(def.expr) != .e_hosted_lambda) return false;
-    const annotation_idx = def.annotation orelse return false;
-    return !hostedAnnotationIsEffectful(module_env, annotation_idx);
-}
-
-/// What a reference to a def reaches when it is not an ordinary value, by the
-/// rules `derivedMethodDef`, `annotationOnlyValueDef`, and
-/// `hostedDeclarationIsNotEffectful` state. These depend only on the def's
-/// expression kind, so the def's expression is decoded only when it has one
-/// of those kinds.
+const checking_dependencies = @import("checking_dependencies.zig");
 const checking_interface = @import("checking_interface.zig");
-const DefReference = checking_interface.Definition;
 
-fn defReference(module_env: *const ModuleEnv, def: CIR.Def) DefReference {
-    const tag = module_env.store.nodes.fieldItem(.tag, ModuleEnv.nodeIdxFrom(def.expr));
-    if (tag == .expr_derived_method) {
-        return .{ .derived_method = module_env.store.exprView(def.expr).e_derived_method.decode() };
-    }
-    if (tag == .expr_anno_only) {
-        const anno_only = module_env.store.exprView(def.expr).e_anno_only.decode();
-        const valueless = !can.BuiltinLowLevel.isBuiltinModule(module_env) or
-            !can.BuiltinLowLevel.isIntrinsicAnnotation(module_env, anno_only.ident);
-        return if (valueless) .valueless else .value;
-    }
-    if (tag == .expr_hosted_lambda) {
-        const annotation_idx = def.annotation orelse return .value;
-        if (!hostedAnnotationIsEffectful(module_env, annotation_idx)) return .non_effectful_hosted;
-    }
-    // An erroneous annotation declares no type, so a use relates nothing to
-    // it (design.md "Every Rejection Is Explicit Recovery").
-    const annotation_idx = def.annotation orelse return .value;
-    return if (module_env.store.getAnnotation(annotation_idx).erroneous) .erroneous_annotation else .value;
-}
-
-/// Whether a hosted declaration's annotation is an effectful function type.
-/// An annotation that failed to resolve has already been reported, so it
-/// counts as effectful here rather than adding a second report.
-fn hostedAnnotationIsEffectful(module_env: *const ModuleEnv, annotation_idx: CIR.Annotation.Idx) bool {
-    return switch (module_env.types.resolveThroughAliases(ModuleEnv.varFrom(annotation_idx)).desc.content) {
+/// Whether the type of a hosted declaration's annotation in this module is an
+/// effectful function. An annotation that failed to resolve has already been
+/// reported, so it counts as effectful here rather than adding a second report.
+fn hostedAnnotationIsEffectful(self: *const Self, annotation_idx: CIR.Annotation.Idx) bool {
+    return switch (self.types.resolveThroughAliases(ModuleEnv.varFrom(annotation_idx)).desc.content) {
         .alias => unreachable, // resolveThroughAliases follows alias backings until the content is not an alias
         .err => true,
         .structure => |flat| flat == .fn_effectful,
@@ -44168,10 +44819,6 @@ fn unchangedTryErrorReturn(module: *const ModuleEnv, match: CIR.Expr.Match) ?CIR
 /// CIR reference and result edges, including imported aliases; never infer a
 /// host from a type's shape or reuse this walk to admit a widening relation.
 /// Constructors, dispatch, and value-carried callables end the known path.
-fn tryHostedErrorOrigin(self: *Self, condition: CIR.Expr.Idx, called: bool) Allocator.Error!?Ident.Idx {
-    return self.traceHostedErrorOrigin(condition, called, null);
-}
-
 // Each expression has separate value and called-result origins. A null slot
 // is unvisited; Ident.Idx.NONE records a completed walk with no hosted origin.
 const HostedErrorOrigins = collections.DenseMap(CIR.Expr.Idx, [2]?Ident.Idx);
@@ -44814,7 +45461,8 @@ fn classifyOperatorMethodSignature(
     else signature: {
         // Read the declaration's type where it is declared first, so only a
         // qualifying method is copied into this module here.
-        if (!varIsClosedNominalFunction(&method_lookup.env.types, ModuleEnv.varFrom(method_lookup.binding.type_node_idx), 2)) {
+        const method_types = ModuleView.imported(method_lookup.env);
+        if (!varIsClosedNominalFunction(method_types.store(), method_types.varOf(method_lookup.binding.type_node_idx), 2)) {
             return .open;
         }
         break :signature try self.importedMethodScheme(method_lookup);
@@ -44840,10 +45488,8 @@ fn classifyOperatorMethodSignature(
     // by the drain.
     if (self.probe_depth != 0 or
         self.types.varDefaultDecided(lhs_var) or
-        staticDispatchBindingIsDerivedMarker(method_lookup) or
-        methodAnnotationErroneous(method_lookup) or
-        hostedDeclarationIsNotEffectful(method_lookup.env, def_idx) or
-        annotationOnlyValueDef(method_lookup.env, def_idx))
+        self.methodUse(method_lookup) != .value or
+        self.methodAnnotationErroneous(method_lookup))
     {
         return .open;
     }
@@ -44929,16 +45575,15 @@ fn closedMethodCall(
     // A dispatch to a declaration with no callable value, or to a derived
     // method, is judged by the drain.
     const def_idx = method_lookup.binding.def_idx;
-    if (staticDispatchBindingIsDerivedMarker(method_lookup) or
-        methodAnnotationErroneous(method_lookup) or
-        hostedDeclarationIsNotEffectful(method_lookup.env, def_idx) or
-        annotationOnlyValueDef(method_lookup.env, def_idx))
+    if (self.methodUse(method_lookup) != .value or
+        self.methodAnnotationErroneous(method_lookup))
     {
         return null;
     }
     // Read the declaration's type where it is declared first, so only a
     // qualifying method is copied into this module here.
-    if (!varIsClosedNominalFunction(&method_lookup.env.types, ModuleEnv.varFrom(method_lookup.binding.type_node_idx), arg_count + 1)) {
+    const method_types = ModuleView.imported(method_lookup.env);
+    if (!varIsClosedNominalFunction(method_types.store(), method_types.varOf(method_lookup.binding.type_node_idx), arg_count + 1)) {
         return null;
     }
 
@@ -45960,43 +46605,48 @@ fn copyImportedBindingSchemeCodecRequirements(
     source_node: CIR.Node.Idx,
     copied_scheme_root: Var,
 ) Allocator.Error!void {
-    const source_requirements = source_env.bindingSchemeCodecRequirementsForNode(source_node);
+    const source = ModuleView.imported(source_env);
+    const source_requirements = source.codecRequirements(source_node);
     if (source_requirements.len == 0) return;
 
     const scheme_idx = try self.ensureTypeScheme(copied_scheme_root, .generalized);
     const first_new_var: usize = @intCast(self.types.len());
     for (source_requirements) |source_requirement| {
-        const source_constraint = source_env.types.getStaticDispatchConstraintAt(source_requirement.constraint_index);
+        const source_constraint = source.store().getStaticDispatchConstraintAt(source_requirement.constraint_index);
 
         // Generated codec requirements cannot carry any metadata shape; each
         // belongs to another method family and would require its own
         // source-node/value-pool rebasing rules at this boundary.
-        std.debug.assert(source_env.types.derivedMapPlan(source_constraint.fn_var) == null);
+        std.debug.assert(source.store().derivedMapPlan(source_constraint.fn_var) == null);
         std.debug.assert(source_constraint.interpolationIdx() == .none);
         std.debug.assert(source_constraint.numeralIdx() == .none);
 
         const receiver_var = try copy_import.copyVar(
-            &source_env.types,
+            source.store(),
             self.types,
             @fromBackingInt(@intCast(source_requirement.receiver_var)),
             &self.var_map,
             null,
-            source_env,
-            self.cir,
+            null,
+            copy_import.SourceNames.ofView(source),
+            .of(self.cir),
             self.gpa,
+            .keep,
         );
         var constraint = source_constraint;
         constraint.fn_var = try copy_import.copyVar(
-            &source_env.types,
+            source.store(),
             self.types,
             source_constraint.fn_var,
             &self.var_map,
             null,
-            source_env,
-            self.cir,
+            null,
+            copy_import.SourceNames.ofView(source),
+            .of(self.cir),
             self.gpa,
+            .keep,
         );
-        const method_text = source_env.getIdentStoreConst().getText(source_constraint.fn_name);
+        const method_text = copy_import.SourceNames.ofView(source).idents.getText(source_constraint.fn_name);
         constraint.fn_name = try self.cir.insertIdent(Ident.for_text(method_text));
         // Source expression indices are module-local. Every instantiated copy
         // records its destination use expression separately as `failure_expr`.
@@ -46279,13 +46929,13 @@ fn checkResolvedAssociatedTarget(
     region: Region,
     env: *Env,
 ) Allocator.Error!void {
-    const target_def = target_env.store.getDef(target_def_idx);
-    switch (defReference(target_env, target_def)) {
+    const target = self.viewOf(target_env);
+    switch (target.use(target_def_idx)) {
         .derived_method => |derived| {
             try self.checkDerivedMethodReference(expr_idx, expr_var, target_env, is_this_module, derived, region, env);
             return;
         },
-        .valueless => {
+        .valueless, .unsupported_generated_method => {
             try self.reportValuelessDeclarationUse(expr_var, region);
             return;
         },
@@ -46300,8 +46950,9 @@ fn checkResolvedAssociatedTarget(
         .value => {},
     }
 
-    if (is_this_module and (self.rejected_value_annotations.contains(target_def.pattern) or
-        self.erroneous_value_patterns.contains(target_def.pattern)))
+    const target_pattern = target.definitionPattern(target_def_idx);
+    if (is_this_module and (self.rejected_value_annotations.contains(target_pattern) or
+        self.erroneous_value_patterns.contains(target_pattern)))
     {
         try self.markErroneousNameUse(expr_idx, expr_var);
         return;
@@ -46425,6 +47076,8 @@ fn copyVarWithSourceSubstitutions(
     const trace = tracy.trace(@src());
     defer trace.end();
 
+    const source = ModuleView.imported(other_module_env);
+
     // First, reset state
     self.var_map.clearRetainingCapacity();
     if (source_var_substitutions) |substitutions| {
@@ -46437,14 +47090,16 @@ fn copyVarWithSourceSubstitutions(
     // Copy the var from the dest type store into this type store
     const first_new_var: usize = @intCast(self.types.len());
     const copied_var = try copy_import.copyVar(
-        &other_module_env.*.types,
+        source.store(),
         self.types,
         other_module_var,
         &self.var_map,
         source_alias_substitutions,
-        other_module_env,
-        self.cir,
+        null,
+        copy_import.SourceNames.ofView(source),
+        .of(self.cir),
         self.gpa,
+        .quantify,
     );
 
     const region = if (mb_region) |region| region else base.Region.zero();
@@ -46837,35 +47492,14 @@ fn externalNamedNominalDecl(
 
 /// Canonicalization names only nominal and alias declarations as the type of
 /// a nominal construction or pattern.
-fn nominalUseAliasName(self: *Self, decl_env: *const ModuleEnv, decl_idx: CIR.Statement.Idx) Allocator.Error!?Ident.Idx {
-    return switch (decl_env.store.statementKind(decl_idx)) {
-        .s_nominal_decl => null,
-        .s_alias_decl => blk: {
-            const alias = decl_env.store.statementView(decl_idx).s_alias_decl.decode();
-            const name = decl_env.store.getTypeHeader(alias.header).name;
-            if (decl_env == self.cir) break :blk name;
-            break :blk try self.cir.insertIdent(Ident.for_text(decl_env.getIdent(name)));
-        },
-        .s_decl,
-        .s_var,
-        .s_var_uninitialized,
-        .s_reassign,
-        .s_crash,
-        .s_dbg,
-        .s_expr,
-        .s_expect,
-        .s_for,
-        .s_while,
-        .s_infinite_loop,
-        .s_breakable_loop,
-        .s_break,
-        .s_return,
-        .s_import,
-        .s_where_alias_decl,
-        .s_type_anno,
-        .s_type_var_alias,
-        .s_runtime_error,
-        => base.invariant("type checker invariant violated: a nominal construction names a statement that is not a nominal or alias declaration", .{}),
+fn nominalUseAliasName(self: *Self, declaring: *const ModuleEnv, decl_idx: CIR.Statement.Idx) Allocator.Error!?Ident.Idx {
+    const view = self.viewOf(declaring);
+    const kind = view.declarationKind(@backingInt(decl_idx)) orelse
+        unreachable; // canonicalization names only type declarations here
+    return switch (kind) {
+        .nominal => null,
+        .alias => try self.cir.insertIdent(Ident.for_text(view.declarationName(@backingInt(decl_idx)).?)),
+        .where_alias, .rejected => unreachable, // canonicalization names only nominal and alias declarations here
     };
 }
 
@@ -47910,12 +48544,16 @@ fn poisonErroneousValueUses(self: *Self) Allocator.Error!void {
     // problems has no occurrence to retire.
     const occurrences_may_be_poisoned = self.problems.problems.items.len != 0;
     for (self.value_lookup_tracking.items) |entry| {
-        if (self.cir.store.exprKind(entry.expr_idx) == .e_runtime_error) continue;
-
         const pattern_var = ModuleEnv.varFrom(entry.pattern_idx);
-        if (!self.erroneous_value_patterns.contains(entry.pattern_idx) and
-            self.types.resolveVar(pattern_var).desc.content != .err)
-        {
+        const binds_nothing = self.erroneous_value_patterns.contains(entry.pattern_idx) or
+            self.types.resolveVar(pattern_var).desc.content == .err;
+        if (self.cir.store.exprKind(entry.expr_idx) == .e_runtime_error) {
+            // A use retired for its own occurrence no longer reads the
+            // binder, whose other uses are retired here.
+            if (binds_nothing) try self.retired_use_binders.put(self.gpa, entry.pattern_idx, {});
+            continue;
+        }
+        if (!binds_nothing) {
             if (occurrences_may_be_poisoned) try self.retireErroneousLookupOccurrence(entry.expr_idx);
             continue;
         }
@@ -48201,6 +48839,7 @@ const InstantiationMark = struct {
     accepted_nominal_constructor_backings_len: usize,
     dispatch_target_instantiations_len: usize,
     dispatch_derivations_len: usize,
+    context_requirement_copies_len: usize,
     nested_template_links_len: usize,
     codec_derivation_frames_len: usize,
     generated_codec_recurrences_len: usize,
@@ -48300,6 +48939,7 @@ const InstantiationMark = struct {
         // probe drops.
         self.check.instantiated_field_kinds.shrinkRetainingCapacity(self.instantiated_field_kinds_len);
         self.check.shrinkDispatchDerivationsTo(self.dispatch_derivations_len);
+        self.check.context_requirement_copies.shrinkRetainingCapacity(self.context_requirement_copies_len);
         self.check.nested_template_links.shrinkRetainingCapacity(self.nested_template_links_len);
         self.check.codec_derivation_frames.shrinkRetainingCapacity(self.codec_derivation_frames_len);
         self.check.cir.generated_codec_recurrences.shrinkRetainingCapacity(self.generated_codec_recurrences_len);
@@ -48363,6 +49003,7 @@ fn markInstantiations(self: *Self, mark: *InstantiationMark, env: ?*Env) void {
     const accepted_nominal_constructor_backings_len = self.accepted_nominal_constructor_backings.items.len;
     const dispatch_target_instantiations_len = self.dispatch_target_instantiations.items.len;
     const dispatch_derivations_len = self.dispatch_derivations.items.len;
+    const context_requirement_copies_len = self.context_requirement_copies.count();
     const nested_template_links_len = self.nested_template_links.items.len;
     const component_derivations_len = self.component_derivations.items.len;
     const component_derived_relations_len = self.component_derived_relations.items.len;
@@ -48409,6 +49050,7 @@ fn markInstantiations(self: *Self, mark: *InstantiationMark, env: ?*Env) void {
         .accepted_nominal_constructor_backings_len = accepted_nominal_constructor_backings_len,
         .dispatch_target_instantiations_len = dispatch_target_instantiations_len,
         .dispatch_derivations_len = dispatch_derivations_len,
+        .context_requirement_copies_len = context_requirement_copies_len,
         .nested_template_links_len = nested_template_links_len,
         .codec_derivation_frames_len = self.codec_derivation_frames.items.len,
         .generated_codec_recurrences_len = self.cir.generated_codec_recurrences.items().len,
@@ -49383,7 +50025,6 @@ fn distributeRecordOmittedDefaults(self: *Self) Allocator.Error!void {
 /// default at each site's monotype.)
 fn checkDefaultRestrictions(self: *Self) std.mem.Allocator.Error!void {
     try self.distributeRecordOmittedDefaults();
-    try self.retireOmissionsOfRejectedForeignDefaults();
     // Every judgment and retirement below is per pending default, so a
     // module with none has nothing to build or sweep: gating here keeps the
     // evidence indexes (and `dispatch_scheme_uses`' loud release-mode
@@ -52084,14 +52725,15 @@ fn appendTemplatesBetween(
 
 /// Whether a definition that holds the creation template `template_root`, or
 /// a copy of it, as a requirement of its own scheme has a type reachable
-/// through the closing boundary's interface. A scheme dropped when its
-/// definition left scope is no longer in the index, and escaped nothing.
+/// through the closing boundary's interface. A scheme whose definition left
+/// scope escaped nothing.
 fn nestedTemplateEscapes(
     self: *Self,
     template_root: Var,
     interface_vars: *const collections.EpochBitSet(Var, .unlisted),
 ) bool {
     for (self.type_schemes.items) |scheme| {
+        if (scheme.left_scope) continue;
         if (!interface_vars.contains(self.types.resolveVar(scheme.root_var).var_)) continue;
         for (scheme.dispatch_requirements.items) |requirement| {
             const fn_var = self.types.resolveVar(requirement.constraint.fn_var);
@@ -52582,6 +53224,10 @@ fn retireStructurallyPublishedTypeSchemeRequirements(
     var scheme_idx: usize = 0;
     while (scheme_idx < self.type_schemes.items.len) {
         const scheme = &self.type_schemes.items[scheme_idx];
+        if (scheme.left_scope) {
+            scheme_idx += 1;
+            continue;
+        }
         const scheme_root_published = published_vars.contains(self.types.resolveVar(scheme.root_var).var_);
         if (!scheme_root_published and
             std.meta.eql(scheme.capture_group_index, self.currentGroupIndex()) and
@@ -52590,8 +53236,11 @@ fn retireStructurallyPublishedTypeSchemeRequirements(
             // This scheme belongs to a nested lexical frame of the closing
             // boundary's own group and its root did not escape through the
             // closing interface. No later source expression can name it, so
-            // retaining checker-only requirements would manufacture an
-            // obligation after the binding left scope. The capture group must
+            // its requirements are no obligation once the binding leaves
+            // scope. A method of a type declared in the frame is still
+            // reached without being named, by a dispatch on a value of that
+            // type or by a codec derived through it, so its scheme stays for
+            // those uses to instantiate (`left_scope`). The capture group must
             // match by identity: ranks are a shared depth counter, so a
             // sibling module-level group checked one rank deeper inside this
             // boundary (resolving a pending dispatch target) owns live
@@ -52611,6 +53260,11 @@ fn retireStructurallyPublishedTypeSchemeRequirements(
                 if (self.staticDispatchConstraintIsInactive(requirement.constraint)) continue;
                 if (requirement.deferred_generated_codec or try self.requirementReachesUnrootedSchemeVar(scheme.root_var, requirement))
                     try self.publishBindingSchemeCodecRequirement(scheme, requirement, .retired);
+            }
+            if (try self.schemeBindsLocalMethod(scheme)) {
+                scheme.left_scope = true;
+                scheme_idx += 1;
+                continue;
             }
             self.removeTypeSchemeAt(scheme_idx);
             continue;
@@ -52735,6 +53389,7 @@ fn finalizeTypeSchemeRequirementsAtCheckedBoundary(self: *Self) Allocator.Error!
     }
 
     for (self.type_schemes.items) |scheme| {
+        if (scheme.left_scope) continue;
         const scheme_is_err = self.types.resolveVar(scheme.root_var).desc.content == .err;
         for (scheme.dispatch_requirements.items) |requirement| {
             if (self.staticDispatchConstraintIsInactive(requirement.constraint)) continue;
@@ -52833,16 +53488,33 @@ fn activateSchemeDeferredCodecConstraints(
     for (roots) |root| {
         const scheme_idx = self.typeSchemeIndexForRoot(root.owner) orelse continue;
         for (self.type_schemes.items[scheme_idx].dispatch_requirements.items) |*requirement| {
-            // A relation still parked for finalization that reaches this
-            // scheme's quantified variables is a template too: validating it
-            // in place would rewrite variables its uses already copied.
-            if (!requirement.pristine_codec_is_scheme_only and
-                self.parkedCodecPhase(requirement.constraint.fn_var) == .final and
-                try self.typeHasGeneralizedVar(requirement.constraint.fn_var))
-            {
-                requirement.pristine_codec_is_scheme_only = true;
-                requirement.validates_final_instance = true;
-                try self.copyRelationToEnclosingScope(requirement.*, env);
+            const parked = !requirement.pristine_codec_is_scheme_only and
+                self.parkedCodecPhase(requirement.constraint.fn_var) == .final;
+            if (parked or (requirement.pristine_codec_is_scheme_only and hasEnclosingDefinition(env.rank()))) {
+                if (try self.typeHasGeneralizedVar(requirement.constraint.fn_var)) {
+                    // A relation still parked for finalization that reaches
+                    // this scheme's quantified variables is a template too:
+                    // validating it in place would rewrite variables its uses
+                    // already copied.
+                    if (parked) {
+                        requirement.pristine_codec_is_scheme_only = true;
+                        requirement.validates_final_instance = true;
+                    }
+                    if (parked or !try self.codecInputsAwaitUse(requirement.constraint)) {
+                        try self.copyRelationToEnclosingScope(requirement.*, env);
+                    }
+                } else if (try self.relationAwaitsEnclosingInference(requirement.*, env.rank())) {
+                    // One that names no variable of this scheme is the
+                    // enclosing scope's own relation, which its scheme
+                    // carries whether or not anything uses this definition.
+                    try self.recordSchemeRequirementCandidate(
+                        requirement.receiver_var,
+                        requirement.constraint,
+                        .{ .scheme_copy = requirement.failure_expr.get() },
+                        requirement.structural_origin,
+                        requirement.deferred_generated_codec,
+                    );
+                }
             }
             if (!requirement.pristine_codec_is_scheme_only) continue;
             std.debug.assert(requirement.deferred_generated_codec);
@@ -52852,30 +53524,67 @@ fn activateSchemeDeferredCodecConstraints(
     }
 }
 
+/// Whether `requirement`'s relation reaches a variable of a scope enclosing
+/// the boundary at `rank` that inference can still determine
+/// (`enclosingVarsAwaitInference`).
+fn relationAwaitsEnclosingInference(self: *Self, requirement: SchemeDispatchRequirement, rank: Rank) Allocator.Error!bool {
+    if (!hasEnclosingDefinition(rank)) return false;
+    var relation_vars = self.reach_sets.acquire();
+    defer self.reach_sets.release(&relation_vars);
+    try self.collectReachableVars(requirement.receiver_var, &relation_vars);
+    try self.collectReachableVars(requirement.constraint.fn_var, &relation_vars);
+    return self.enclosingVarsAwaitInference(&relation_vars, rank);
+}
+
 /// What a template relation says about a variable of an enclosing scope holds
 /// of that scope's values whether or not anything uses the definition, so the
 /// scope receives one copy of the relation, made as a use's would be: its
 /// variables quantified here are fresh, the enclosing scope's stay shared. A
 /// definition nothing uses has no other way to reach the enclosing scheme,
 /// whose uses validate the copy at their own types.
+///
+/// A variable the definition's annotation declares is rigid in the copy, with
+/// its `where` clause, and belongs to no scheme: only a use of the definition
+/// chooses its type, so a use of the enclosing scope validates the copy for
+/// every type the clause admits.
+///
+/// A relation that reaches only rigid variables of the enclosing scopes says
+/// nothing about them that their annotations do not: the definition's private
+/// final instance keeps them rigid (`finalCodecRelationInstance`), so it
+/// proves the relation at every type a use of those scopes can choose.
 fn copyRelationToEnclosingScope(
     self: *Self,
     requirement: SchemeDispatchRequirement,
     env: *Env,
 ) Allocator.Error!void {
     const rank = env.rank();
+    if (!hasEnclosingDefinition(rank)) return;
     var relation_vars = self.reach_sets.acquire();
     defer self.reach_sets.release(&relation_vars);
     try self.collectReachableVars(requirement.receiver_var, &relation_vars);
     try self.collectReachableVars(requirement.constraint.fn_var, &relation_vars);
-    if (!self.refinableVarsEscapeRank(&relation_vars, rank)) return;
+    if (!self.enclosingVarsAwaitInference(&relation_vars, rank)) return;
 
     self.var_map.clearRetainingCapacity();
+    var declared_instantiator = self.baseInstantiator(.outermost, .fresh_rigid);
+    declared_instantiator.polarity_var_behavior = .close;
+    var relation_iter = relation_vars.constKeyIterator();
+    while (relation_iter.next()) |var_| {
+        const resolved = self.types.resolveVar(var_);
+        const rigid = switch (resolved.desc.content) {
+            .rigid => |rigid| rigid,
+            .flex, .alias, .structure, .field_presence, .err => continue,
+        };
+        if (resolved.desc.rank != .generalized) continue;
+        // A row marker is no variable a use chooses.
+        if (rigid.name.eql(self.cir.idents.polarity_var) or rigid.name.eql(self.cir.idents.open_ext)) continue;
+        _ = try declared_instantiator.instantiateVar(var_);
+    }
     var instantiator = self.baseInstantiator(@fromBackingInt(@backingInt(rank) - 1), .fresh_flex);
     instantiator.polarity_var_behavior = .close;
     const copy = (try self.copySchemeDispatchRequirement(requirement, &instantiator, false)) orelse
         unreachable; // skip_shared_receiver_copies is false, so every requirement is copied
-    const region = self.getRegionAt(requirement.receiver_var);
+    const region = if (requirement.failure_expr.get()) |expr| self.cir.store.getExprRegion(expr) else self.getRegionAt(requirement.receiver_var);
     const context: InstantiatedVarContext = .{
         .records_scheme_use = false,
         .target_fn_var = null,
@@ -52929,7 +53638,7 @@ fn schemeCandidateUsesGeneratedCodec(
                     self.cir,
                     candidate.constraint.fn_name,
                 ) orelse break :blk false;
-                break :blk staticDispatchBindingIsDerivedMarker(method);
+                break :blk self.methodUse(method) == .derived_method;
             },
             .record,
             .tuple,
@@ -53053,6 +53762,26 @@ fn refinableVarsEscapeRank(self: *Self, vars: *const collections.EpochBitSet(Var
     return false;
 }
 
+/// Whether a definition encloses the generalization boundary at `rank`, so a
+/// variable can belong to one.
+fn hasEnclosingDefinition(rank: Rank) bool {
+    return @backingInt(rank) > @backingInt(Rank.outermost) + 1;
+}
+
+/// Whether any var in `vars` belongs to a definition enclosing the boundary at
+/// `rank` and is one inference can still determine, rather than a rigid
+/// variable that definition's annotation declares.
+fn enclosingVarsAwaitInference(self: *Self, vars: *const collections.EpochBitSet(Var, .insertion), rank: Rank) bool {
+    var iter = vars.constKeyIterator();
+    while (iter.next()) |var_| {
+        const resolved = self.types.resolveVar(var_);
+        if (resolved.desc.content == .rigid or !self.laterUseCanRefine(var_)) continue;
+        const var_rank = @backingInt(resolved.desc.rank);
+        if (var_rank > @backingInt(Rank.outermost) and var_rank < @backingInt(rank)) return true;
+    }
+    return false;
+}
+
 /// A codec's output error row is a constraint result, not an input to shape
 /// selection. Settled inputs can produce those constraints before the result
 /// generalizes, while the exact calls wait for final row settlement. Adds the
@@ -53063,10 +53792,7 @@ fn codecInputsAreSettledAtBoundary(
     inputs: *collections.EpochBitSet(Var, .insertion),
     rank: Rank,
 ) Allocator.Error!bool {
-    const factory = self.types.resolveThroughAliases(constraint.fn_var).desc.content.unwrapFunc() orelse return false;
-    for (self.types.sliceVars(factory.args)) |arg| try self.collectReachableVars(arg, inputs);
-    const runtime = self.types.resolveThroughAliases(factory.ret).desc.content.unwrapFunc() orelse return false;
-    for (self.types.sliceVars(runtime.args)) |arg| try self.collectReachableVars(arg, inputs);
+    if (!try self.collectCodecInputs(constraint, inputs)) return false;
 
     var iter = inputs.keyIterator();
     while (iter.next()) |var_| {
@@ -53087,6 +53813,39 @@ fn codecInputsAreSettledAtBoundary(
         }
     }
     return true;
+}
+
+/// Add every variable the inputs of the generated codec relation `constraint`
+/// reach to `inputs`: the arguments of its factory and of the function the
+/// factory returns. Returns false when the relation's shape is still open, so
+/// its inputs are not all known.
+fn collectCodecInputs(
+    self: *Self,
+    constraint: StaticDispatchConstraint,
+    inputs: *collections.EpochBitSet(Var, .insertion),
+) Allocator.Error!bool {
+    const factory = self.types.resolveThroughAliases(constraint.fn_var).desc.content.unwrapFunc() orelse return false;
+    for (self.types.sliceVars(factory.args)) |arg| try self.collectReachableVars(arg, inputs);
+    const runtime = self.types.resolveThroughAliases(factory.ret).desc.content.unwrapFunc() orelse return false;
+    for (self.types.sliceVars(runtime.args)) |arg| try self.collectReachableVars(arg, inputs);
+    return true;
+}
+
+/// Whether an input of the generated codec relation `constraint` has a part
+/// inference left open and its definition quantifies. Only a use of the
+/// definition settles that part, so nothing can validate the relation, or a
+/// copy of it, before one does.
+fn codecInputsAwaitUse(self: *Self, constraint: StaticDispatchConstraint) Allocator.Error!bool {
+    var inputs = self.reach_sets.acquire();
+    defer self.reach_sets.release(&inputs);
+    if (!try self.collectCodecInputs(constraint, &inputs)) return true;
+
+    var iter = inputs.constKeyIterator();
+    while (iter.next()) |var_| {
+        const resolved = self.types.resolveVar(var_);
+        if (resolved.desc.content == .flex and resolved.desc.rank == .generalized) return true;
+    }
+    return false;
 }
 
 /// Move every still-open dispatch relation owned by this generalization
@@ -53850,6 +54609,7 @@ fn checkGroundedStoredTypeSchemeRequirementsAtFinalization(
     while (true) {
         var appended = false;
         for (self.type_schemes.items) |scheme| {
+            if (scheme.left_scope) continue;
             for (scheme.dispatch_requirements.items) |requirement| {
                 if (requirement.pristine_codec_is_scheme_only) continue;
                 if (self.settled_static_dispatch_constraint_fns.contains(requirement.constraint.fn_var) or
@@ -54686,6 +55446,12 @@ fn groundUnquantifiedLiteralParameters(self: *Self, env: *Env) std.mem.Allocator
     }
     var synthetic = self.synthetic_binding_schemes.keyIterator();
     while (synthetic.next()) |scheme_var| try stack.append(self.gpa, scheme_var.*);
+    // A defaulted field's expression is a scheme of its own (design.md
+    // "Defaulted Fields"): every construction that omits the field
+    // instantiates the expression's type at the field's, so a copy of a
+    // declaration parameter that type mentions is fixed there.
+    var defaults = self.pending_default_seen.keyIterator();
+    while (defaults.next()) |default_expr| try stack.append(self.gpa, ModuleEnv.varFrom(default_expr.*));
     while (stack.pop()) |current| {
         const resolved = self.types.resolveVar(current);
         if ((try reached.getOrPut(resolved.var_)).found_existing) continue;
@@ -55625,10 +56391,7 @@ fn processReturnConstraints(self: *Self, env: *Env, lambda_idx: CIR.Expr.Idx, an
     const constraints = self.return_constraints.items[frame.start..];
     for (constraints) |constraint| {
         const condition = self.try_return_conditions.get(ModuleEnv.varFrom(constraint.actual_expr)) orelse continue;
-        if (try self.tryHostedErrorOrigin(condition, false)) |origin| {
-            try self.try_lambda_host_origins.put(lambda_idx, origin);
-            break;
-        }
+        try self.try_lambda_conditions.append(self.gpa, .{ .lambda = lambda_idx, .condition = condition });
     }
     const lambda_body = self.cir.store.exprView(lambda_idx).e_lambda.get(.body);
     const body_tail_try = try self.tailTrySuffixExpr(lambda_body);
@@ -56512,35 +57275,38 @@ fn importedOwnerContextSubstitutions(
     owner_statement: u32,
     substitutions: *collections.DenseMap(Var, Var),
 ) Allocator.Error!void {
-    const source_origin = source_env.selfModuleIdentity();
-    const source_decl_idx = source_env.types.lookupNominalDeclByKey(source_origin, owner_statement) orelse return;
-    const source_decl = source_env.types.getNominalDecl(source_decl_idx);
+    const source = ModuleView.imported(source_env);
+    const source_store = source.store();
+    const source_origin = copy_import.SourceNames.ofView(source).self_identity.get() orelse return;
+    const source_decl_idx = source_store.lookupNominalDeclByKey(source_origin, owner_statement) orelse return;
+    const source_decl = source_store.getNominalDecl(source_decl_idx);
     if (source_decl.flags.context_len == 0) return;
 
     self.var_map.clearRetainingCapacity();
     const first_new_var: usize = @intCast(self.types.len());
     try copy_import.ensureNominalDeclsForStatements(
-        &source_env.types,
+        source_store,
         self.types,
         &.{owner_statement},
         &self.var_map,
-        source_env,
-        self.cir,
+        null,
+        copy_import.SourceNames.ofView(source),
+        .of(self.cir),
         self.gpa,
     );
     try self.postProcessCopiedVars(first_new_var, Region.zero());
 
-    const translated_origin = self.cir.lookupModuleIdentity(source_env.moduleIdentityHash(source_origin)) orelse
+    const translated_origin = self.cir.lookupModuleIdentity(copy_import.SourceNames.ofView(source).identityHash(source_origin)) orelse
         base.invariant("type checker invariant violated: the module declaring an imported method has no identity in the importing module", .{});
     const dest_decl_idx = self.types.lookupNominalDeclByKey(translated_origin, owner_statement) orelse
         base.invariant("type checker invariant violated: an imported body-local type's declaration was not copied", .{});
     const dest_decl = self.types.getNominalDecl(dest_decl_idx);
     const declared = source_decl.declaredFormalCount();
-    const source_formals = source_env.types.sliceVars(source_decl.formals);
+    const source_formals = source_store.sliceVars(source_decl.formals);
     const dest_formals = self.types.sliceVars(dest_decl.formals);
     std.debug.assert(source_formals.len == dest_formals.len);
     for (source_formals[declared..], dest_formals[declared..]) |source_formal, dest_formal| {
-        try substitutions.put(source_env.types.resolveVar(source_formal).var_, dest_formal);
+        try substitutions.put(source_store.resolveVar(source_formal).var_, dest_formal);
     }
 }
 
@@ -56564,13 +57330,13 @@ fn importedSchemeFromSourceOwnedBy(
     // The cached graph is the generalized import scheme, not a use. Keep it
     // source-owned and regionless; each fresh instantiation below receives its
     // own use-site region and can be unified or rejected independently.
-    const source_var = ModuleEnv.varFrom(type_node_idx);
+    const source_var = ModuleView.imported(source_env).varOf(type_node_idx);
     var owner_context = collections.DenseMap(Var, Var).init(self.gpa);
     defer owner_context.deinit();
     if (owner_statement) |statement| try self.importedOwnerContextSubstitutions(source_env, statement, &owner_context);
     const scheme_var = try self.copyVarWithSourceSubstitutions(source_var, source_env, null, &owner_context, null);
     errdefer self.discardImportedSchemeMetadata(scheme_var);
-    if (source_env.nodeIsBindingScheme(type_node_idx)) {
+    if (ModuleView.imported(source_env).isBindingScheme(type_node_idx)) {
         try self.markBindingSchemeVar(scheme_var);
         // copyVar leaves the source-to-destination map intact. Requirements
         // must use it too, preserving every variable shared with the type.
@@ -57137,17 +57903,18 @@ fn methodNameMints(self: *Self, name: MethodNameId) Allocator.Error!?[]const Met
             },
         };
         self.scratch_method_mint_requirements.clearRetainingCapacity();
-        for (env.bindingSchemeCodecRequirementsForNode(binding.type_node_idx)) |requirement| {
+        const module = ModuleView.imported(env);
+        for (module.codecRequirements(binding.type_node_idx)) |requirement| {
             try self.scratch_method_mint_requirements.append(self.gpa, .{
                 .receiver = @fromBackingInt(@intCast(requirement.receiver_var)),
-                .constraint = env.types.getStaticDispatchConstraintAt(requirement.constraint_index),
+                .constraint = module.store().getStaticDispatchConstraintAt(requirement.constraint_index),
                 .requires_instantiation = false,
             });
         }
         try self.appendSchemeMintNames(
-            env,
-            &env.types,
-            ModuleEnv.varFrom(binding.type_node_idx),
+            copy_import.SourceNames.ofView(module).idents,
+            module.store(),
+            module.varOf(binding.type_node_idx),
             self.scratch_method_mint_requirements.items,
             &binding_names,
         );
@@ -57194,7 +57961,15 @@ fn buildMethodNameBindings(self: *Self) Allocator.Error!void {
         });
     }
     for (try self.methodBindingEnvs()) |env| {
-        for (env.method_defs.entries.items()) |entry| {
+        if (ModuleView.imported(env).interface) |interface| {
+            for (interface.methods.items()) |method| {
+                try bindings.append(self.gpa, .{
+                    .name = try self.method_mint_names.internMethodIdent(&interface.idents, method.name),
+                    .owner = .{ .imported = env },
+                    .binding = method.binding,
+                });
+            }
+        } else for (env.method_defs.entries.items()) |entry| {
             try bindings.append(self.gpa, .{
                 .name = try self.method_mint_names.internMethodIdent(env.getIdentStoreConst(), entry.key.methodIdent()),
                 .owner = .{ .imported = env },
@@ -57275,7 +58050,7 @@ fn appendLocalSchemeMintNames(
             });
         }
     }
-    try self.appendSchemeMintNames(self.cir, self.types, root, self.scratch_method_mint_requirements.items, out);
+    try self.appendSchemeMintNames(self.cir.getIdentStoreConst(), self.types, root, self.scratch_method_mint_requirements.items, out);
 }
 
 /// Append the name of every constraint that instantiating the scheme rooted
@@ -57285,7 +58060,7 @@ fn appendLocalSchemeMintNames(
 /// receiver. Names are interned in the shared reachability identity domain.
 fn appendSchemeMintNames(
     self: *Self,
-    env: *const ModuleEnv,
+    idents: *const Ident.Store,
     store: *const types_mod.Store,
     root: Var,
     requirements: []const dispatch_evidence.SchemeRequirement,
@@ -57310,7 +58085,7 @@ fn appendSchemeMintNames(
         );
     }
     for (self.scratch_method_mint_params.items) |param| {
-        try out.append(self.gpa, try self.method_mint_names.internMethodIdent(env.getIdentStoreConst(), param.constraint.fn_name));
+        try out.append(self.gpa, try self.method_mint_names.internMethodIdent(idents, param.constraint.fn_name));
     }
 }
 
@@ -58287,9 +59062,9 @@ fn localValueMethodBinding(self: *Self, method_lookup: StaticDispatchMethodBindi
             },
             .e_lookup_external, .e_lookup_associated_resolved => {
                 const def = self.hoistedCallableDefForExpr(self.cir, expr) orelse return true;
-                const def_pattern = def.module.store.getDef(def.def).pattern;
-                const def_types: *const types_mod.Store = if (def.module == self.cir) self.types else &def.module.types;
-                return def_types.resolveThroughAliases(ModuleEnv.varFrom(def_pattern)).desc.content.unwrapFunc() == null;
+                const def_types = self.viewOf(def.module);
+                const def_pattern = def_types.definitionPattern(def.def);
+                return def_types.store().resolveThroughAliases(def_types.varOf(ModuleEnv.nodeIdxFrom(def_pattern))).desc.content.unwrapFunc() == null;
             },
             .e_lookup_associated_local, .e_lookup_associated, .e_lookup_required, .e_deferred_import_ref, .e_num, .e_frac_f32, .e_frac_f64, .e_dec, .e_dec_small, .e_num_from_numeral, .e_typed_int, .e_typed_frac, .e_typed_num_from_numeral, .e_str_segment, .e_str, .e_bytes_literal, .e_list, .e_empty_list, .e_tuple, .e_match, .e_if, .e_record, .e_empty_record, .e_block, .e_tag, .e_nominal, .e_nominal_external, .e_zero_argument_tag, .e_call, .e_binop, .e_unary_minus, .e_field_access, .e_method_call, .e_dispatch_call, .e_interpolation, .e_structural_eq, .e_structural_hash, .e_method_eq, .e_type_method_call, .e_type_dispatch_call, .e_tuple_access, .e_crash, .e_dbg, .e_expect_err, .e_expect, .e_ellipsis, .e_return, .e_break, .e_for, .e_run_low_level => return true,
         }
@@ -58964,7 +59739,7 @@ fn varIsStructure(self: *const Self, var_: Var, comptime tag: std.meta.Tag(types
 /// `content` with each child replaced by its frozen copy.
 fn frozenContent(self: *Self, copies: *const collections.DenseMapUnmanaged(Var, Var), content: types_mod.Content) Allocator.Error!types_mod.Content {
     return switch (content) {
-        .flex, .rigid, .err => unreachable, // freezeTypeGraphRoots rejects graphs with flex, rigid, or err content, and the replay caller passes only presence, alias, or structure content
+        .flex, .rigid, .err => unreachable, // freezeTypeGraphRoots rejects graphs with flex, rigid, or err content
         .field_presence => content,
         .alias => |alias| blk: {
             const backing = self.frozenCopy(copies, self.types.getAliasBackingVar(alias));
@@ -60339,7 +61114,7 @@ fn replayDispatchTarget(
     if (!try self.pairDispatchReplayInstance(replay_source.frozen_root, constraint.fn_var)) return null;
     var expected_callable_tree: std.ArrayListUnmanaged(u8) = .empty;
     defer expected_callable_tree.deinit(self.gpa);
-    if (std.debug.runtime_safety) try self.verifyDispatchReplayAgainstFresh(replay_source, constraint, method_lookup, &expected_callable_tree);
+    if (std.debug.runtime_safety) try self.verifyDispatchReplayAgainstFresh(replay_source, dispatcher_var, constraint, method_lookup, &expected_callable_tree);
 
     try self.dispatch_target_instantiations.ensureUnusedCapacity(self.gpa, 1);
     try self.dispatch_target_instantiation_by_fn_var.ensureUnusedCapacity(self.gpa, 1);
@@ -60409,6 +61184,7 @@ fn replayDispatchTarget(
 fn verifyDispatchReplayAgainstFresh(
     self: *Self,
     replay_source: DispatchReplaySource,
+    dispatcher_var: Var,
     constraint: StaticDispatchConstraint,
     method_lookup: StaticDispatchMethodBinding,
     expected_callable: *std.ArrayListUnmanaged(u8),
@@ -60425,7 +61201,7 @@ fn verifyDispatchReplayAgainstFresh(
     {
         var probe = self.beginProbe(.dispatch_replay_check, null);
         defer self.probeDiscard(&probe);
-        const fresh_instance = try self.copySchemeForReplayCheck(scheme_root);
+        const fresh_instance = try self.instantiateMethodForReplayCheck(scheme_root, dispatcher_var, method_lookup);
         if (!(try self.probeRelate(&probe, fresh_instance, constraint.fn_var, .{})).isEstablished()) {
             base.invariant("a replayed dispatch edge's callable does not relate to a fresh instance of its method", .{});
         }
@@ -60437,75 +61213,37 @@ fn verifyDispatchReplayAgainstFresh(
     }
 }
 
-/// A copy of the scheme at `root` for `verifyDispatchReplayAgainstFresh`:
-/// its generalized classes are copied, as instantiation copies them, without
-/// registering anything with a solver environment, and the rest is shared.
-fn copySchemeForReplayCheck(self: *Self, root: Var) Allocator.Error!Var {
-    var copies: collections.DenseMapUnmanaged(Var, Var) = .empty;
-    defer copies.deinit(self.gpa);
-    var order: std.ArrayListUnmanaged(Var) = .empty;
-    defer order.deinit(self.gpa);
-    var stack: std.ArrayListUnmanaged(Var) = .empty;
-    defer stack.deinit(self.gpa);
-    try stack.append(self.gpa, root);
-    while (stack.pop()) |next| {
-        const resolved = self.types.resolveVar(next);
-        const entry = try copies.getOrPut(self.gpa, resolved.var_);
-        if (entry.found_existing) continue;
-        if (resolved.desc.rank != .generalized) {
-            entry.value_ptr.* = resolved.var_;
-            continue;
-        }
-        entry.value_ptr.* = try self.types.freshFromContentWithRank(.{ .flex = types_mod.Flex.init() }, .outermost);
-        try order.append(self.gpa, resolved.var_);
-        switch (resolved.desc.content) {
-            .flex, .rigid, .err, .field_presence => {},
-            .alias => |alias| {
-                try stack.append(self.gpa, self.types.getAliasBackingVar(alias));
-                try stack.appendSlice(self.gpa, self.types.sliceAliasAllArgs(alias));
-            },
-            .structure => |flat| switch (flat) {
-                .empty_record, .empty_tag_union => {},
-                .fn_pure, .fn_effectful, .fn_unbound => |func| {
-                    try stack.append(self.gpa, func.ret);
-                    try stack.appendSlice(self.gpa, self.types.sliceVars(func.args));
-                    try stack.appendSlice(self.gpa, self.types.sliceVars(func.effect_deps));
-                },
-                .tuple => |tuple| try stack.appendSlice(self.gpa, self.types.sliceVars(tuple.elems)),
-                .nominal_type => |nominal| try stack.appendSlice(self.gpa, self.types.sliceNominalArgs(nominal)),
-                .record => |record| {
-                    try stack.append(self.gpa, record.ext);
-                    const fields = self.types.getRecordFieldsSlice(record.fields);
-                    for (fields.items(.presence)) |presence| switch (presence.decode()) {
-                        .required => |field_var| try stack.append(self.gpa, field_var),
-                        .unknown => |unknown| {
-                            try stack.append(self.gpa, unknown.var_);
-                            try stack.append(self.gpa, unknown.presence);
-                        },
-                    };
-                },
-                .tag_union => |tag_union| {
-                    try stack.append(self.gpa, tag_union.ext);
-                    const tags = self.types.getTagsSlice(tag_union.tags);
-                    for (tags.items(.args)) |args| try stack.appendSlice(self.gpa, self.types.sliceVars(args));
-                },
-            },
-        }
-    }
-    for (order.items) |original| {
-        const original_content = self.types.resolveVar(original).desc.content;
-        const content: types_mod.Content = switch (original_content) {
-            .flex, .rigid => .{ .flex = types_mod.Flex.init() },
-            .err => .err,
-            .field_presence, .alias => try self.frozenContent(&copies, original_content),
-            .structure => |flat| switch (flat) {
-                .fn_unbound => |func| .{ .structure = .{ .fn_unbound = try self.frozenFunc(&copies, func) } },
-                .empty_record, .empty_tag_union, .fn_pure, .fn_effectful, .tuple, .nominal_type, .record, .tag_union => try self.frozenContent(&copies, original_content),
-            },
-        };
-        try self.types.dangerousSetVarDesc(copies.get(original).?, .{ .content = content, .rank = .outermost });
-    }
-    return copies.get(self.types.resolveVar(root).var_).?;
+/// The instance of a selected method's scheme that
+/// `verifyDispatchReplayAgainstFresh` compares a replay with: what
+/// `instantiateDispatchTargetMethodVar` instantiates for the same edge,
+/// without its dispatch requirements and without registering anything with a
+/// solver environment. Runs inside the check's probe.
+fn instantiateMethodForReplayCheck(
+    self: *Self,
+    scheme_root: Var,
+    dispatcher_var: Var,
+    method_lookup: StaticDispatchMethodBinding,
+) Allocator.Error!Var {
+    std.debug.assert(self.types.probeOpen());
+    const is_type_scheme = method_lookup.is_this_module and self.isBindingSchemeVar(scheme_root);
+    if (!is_type_scheme and self.types.resolveVar(scheme_root).desc.rank != .generalized) return scheme_root;
+
+    var receiver_context = try self.receiverContext(dispatcher_var);
+    defer receiver_context.deinit(self.gpa);
+    const context_before = self.method_receiver_context;
+    defer self.method_receiver_context = context_before;
+    self.method_receiver_context = receiver_context.subs();
+
+    var instantiator = self.baseInstantiator(.outermost, .fresh_flex);
+    instantiator.polarity_var_behavior = .close;
+    instantiator.purpose = .expected_shape;
+    if (is_type_scheme) instantiator.share_vars = self.holeSharedVars(scheme_root) orelse &.{};
+    self.var_map.clearRetainingCapacity();
+    try self.seedInstantiation(&instantiator, scheme_root);
+    return if (is_type_scheme)
+        instantiator.instantiateTypeScheme(scheme_root)
+    else
+        instantiator.instantiateVar(scheme_root);
 }
 
 /// End every freeze once checking is done. The type store checks that each
@@ -62259,7 +62997,7 @@ inline fn processDeferredDispatchEntryRelations(
                     );
                     continue;
                 };
-                if (staticDispatchBindingIsDerivedMarker(method_lookup)) {
+                if (self.methodUse(method_lookup) == .derived_method) {
                     const kind = self.derivedMethodKind(constraint.fn_name) orelse {
                         base.invariant("derived-method marker registered for unsupported method", .{});
                     };
@@ -62307,10 +63045,10 @@ inline fn processDeferredDispatchEntryRelations(
                 const method_is_this_module = method_lookup.is_this_module;
                 const method_binding = method_lookup.binding;
                 const def_idx = method_binding.def_idx;
-                const def = method_env.store.getDef(def_idx);
                 var cycle_method_expr_var: ?Var = null;
                 var predeclared_scheme_for_method: ?Var = null;
                 if (method_is_this_module) {
+                    const def = self.cir.store.getDef(def_idx);
                     if (self.topLevelPattern(def.pattern)) |processing_def| {
                         switch (try self.resolveLocalDispatchTargetByStatus(
                             deferred_constraint,
@@ -62347,18 +63085,20 @@ inline fn processDeferredDispatchEntryRelations(
                 // "Row Joins"), so it satisfies no requirement whose result
                 // reaches a tag row.
                 if (constraint.origin == .where_clause and
-                    method_env.store.exprKind(def.expr) == .e_hosted_lambda and
+                    self.viewOf(method_env).isHosted(def_idx) and
                     try self.varReachesHostFixedRow(method_var))
                 {
-                    const use_region = if (failure_expr orelse constraintIntroExpr(constraint)) |use_expr|
-                        self.cir.store.getExprRegion(use_expr)
-                    else
-                        self.getRegionAt(constraint.fn_var);
-                    _ = try self.problems.appendProblem(.{ .hosted_where_requirement = .{
-                        .region = use_region,
-                        .dispatcher_name = nominal_type.ident.ident_idx,
-                        .method_name = constraint.fn_name,
-                    } });
+                    if (!self.contextUseReportsRequirement(constraint.fn_var)) {
+                        const use_region = if (failure_expr orelse constraintIntroExpr(constraint)) |use_expr|
+                            self.cir.store.getExprRegion(use_expr)
+                        else
+                            self.getRegionAt(constraint.fn_var);
+                        _ = try self.problems.appendProblem(.{ .hosted_where_requirement = .{
+                            .region = use_region,
+                            .dispatcher_name = nominal_type.ident.ident_idx,
+                            .method_name = constraint.fn_name,
+                        } });
+                    }
                     try self.poisonConstraintFailure(deferred_constraint.var_, constraint, env, failure_expr);
                     try self.markStaticDispatchRejected(constraint);
                     continue;
@@ -62388,8 +63128,9 @@ inline fn processDeferredDispatchEntryRelations(
                         .owner_expr = failure_expr,
                     },
                 };
+                const use_reports = self.contextUseReportsRequirement(constraint.fn_var);
                 const fn_result = fn_result: {
-                    if (self.probe_depth != 0) {
+                    if (self.probe_depth != 0 or use_reports) {
                         break :fn_result try self.runUnify(
                             method_var,
                             constraint.fn_var,
@@ -62446,7 +63187,7 @@ inline fn processDeferredDispatchEntryRelations(
                         if (self.dispatch_replay_candidates.count() != 0) try self.recordDispatchReplaySource(constraint.fn_var);
                     },
                     .suppressed_by_error, .problem, .mismatch => {
-                        if (fn_result == .mismatch and receiver_default_decided) {
+                        if (fn_result == .mismatch and receiver_default_decided and !use_reports) {
                             const record_idx = self.defaultDecidedRecordOfClass(deferred_constraint.var_);
                             try self.reportUndeterminedType(record_idx, deferred_constraint.var_, constraint, failure_expr);
                         }
@@ -62895,7 +63636,7 @@ fn pushStructuralDeriveComponents(
         // directly.
         .nominal_type => |nominal| {
             const method_lookup = self.nominalEqHashMethod(nominal, derivation) orelse return false;
-            if (!staticDispatchBindingIsDerivedMarker(method_lookup)) return true;
+            if (self.methodUse(method_lookup) != .derived_method) return true;
             if (self.nominalIsBuiltinDecl(nominal, .box)) return false;
             try pending.appendSlice(self.gpa, self.types.sliceNominalArgs(nominal));
             if (self.nominalDeclBackingTemplate(nominal)) |template| try pending.append(self.gpa, template);
@@ -63490,7 +64231,7 @@ fn varDeriveComponentObligations(
                 },
                 .nominal_type => |nominal| blk: {
                     const method_lookup = self.nominalEqHashMethod(nominal, derivation) orelse break :blk;
-                    if (!staticDispatchBindingIsDerivedMarker(method_lookup)) {
+                    if (self.methodUse(method_lookup) != .derived_method) {
                         if (admit_rigids) break :blk;
                         // The nominal's own method is the component comparison:
                         // dispatch it exactly like a direct comparison would.
@@ -64950,7 +65691,7 @@ fn derivedCodecUncheckedTarget(self: *Self, direction: DerivedCodecDirection, ro
                         self.cir,
                         method_name,
                     ) orelse continue;
-                    if (!isGeneratedStructuralCodecMethodBinding(method, kind)) {
+                    if (!self.isGeneratedStructuralCodecMethodBinding(method, kind)) {
                         // A declared codec's requirements on the type's
                         // arguments are ordinary dispatch obligations of its
                         // instantiation, which wait on their own targets.
@@ -68073,11 +68814,20 @@ fn beginImplicitParse(self: *Self, request: ImplicitParseRequest, env: *Env) All
         .err_tags_before = err_tags_before,
     };
     errdefer self.endImplicitParse(run);
-    if (try self.recurredCodecDerivation(.parser, constraint_fn_var, &.{ dispatcher_var, encoding_var, state_var }, &run.walk)) |frame| {
-        self.endImplicitParse(run);
-        try self.recurCodecDerivation(frame, constraint, runtime_fn_var, env);
-        return null;
-    }
+    const required_by = self.codecDerivationChildOf(constraint_fn_var);
+    const embeds_ancestor = switch (try self.placeCodecDerivation(.parser, required_by, &.{ dispatcher_var, encoding_var, state_var }, &run.walk)) {
+        .begins => |begins| begins.embeds_ancestor,
+        .recurs => |frame| {
+            try self.recurCodecDerivation(frame, constraint, runtime_fn_var, env);
+            self.endImplicitParse(run);
+            return null;
+        },
+        .never_recurs => |chain| {
+            try self.rejectNeverRecurringCodec(dispatcher_var, constraint, env, failure_expr, chain.ancestor_dispatcher, chain.requirement_fn_var);
+            self.endImplicitParse(run);
+            return null;
+        },
+    };
     // A dispatcher that derives its own codec is validated against the shape
     // that codec is generated from, not against the name in front of it, and
     // everything below is inside that shape for the rest of this constraint.
@@ -68088,7 +68838,9 @@ fn beginImplicitParse(self: *Self, request: ImplicitParseRequest, env: *Env) All
     try self.appendTagRowNames(err_var, &run.err_tags_before);
     run.codec_frame = try self.beginCodecDerivationFrame(.{
         .kind = .parser,
-        .parent = self.codecDerivationParentOf(constraint_fn_var),
+        .parent = if (required_by) |child| child.frame else null,
+        .requirement_fn_var = if (required_by) |child| child.requirement_fn_var else null,
+        .embeds_ancestor = embeds_ancestor,
         .relation_fn_var = constraint_fn_var,
         .dispatcher_var = dispatcher_var,
         .runtime_fn_var = runtime_fn_var,
@@ -68227,9 +68979,12 @@ fn satisfyImplicitEncoderForConstraint(
     defer self.scratch_generated_codec_calls.shrinkRetainingCapacity(generated_calls_start);
     var walk = DerivedCodecWalk.init(self.gpa, generated_calls_start);
     defer walk.deinit();
-    if (try self.recurredCodecDerivation(.encoder, constraint_fn_var, &.{ dispatcher_var, encoding_var, state_var }, &walk)) |frame| {
-        return try self.recurCodecDerivation(frame, constraint, shape.runtime_fn, env);
-    }
+    const required_by = self.codecDerivationChildOf(constraint_fn_var);
+    const embeds_ancestor = switch (try self.placeCodecDerivation(.encoder, required_by, &.{ dispatcher_var, encoding_var, state_var }, &walk)) {
+        .begins => |begins| begins.embeds_ancestor,
+        .recurs => |frame| return try self.recurCodecDerivation(frame, constraint, shape.runtime_fn, env),
+        .never_recurs => |chain| return try self.rejectNeverRecurringCodec(dispatcher_var, constraint, env, owner_expr, chain.ancestor_dispatcher, chain.requirement_fn_var),
+    };
     // A dispatcher that derives its own codec is validated against the shape
     // that codec is generated from, not against the name in front of it, and
     // everything below is inside that shape for the rest of this constraint.
@@ -68242,7 +68997,9 @@ fn satisfyImplicitEncoderForConstraint(
     try self.appendTagRowNames(err_var, &err_tags_before);
     const frame = try self.beginCodecDerivationFrame(.{
         .kind = .encoder,
-        .parent = self.codecDerivationParentOf(constraint_fn_var),
+        .parent = if (required_by) |child| child.frame else null,
+        .requirement_fn_var = if (required_by) |child| child.requirement_fn_var else null,
+        .embeds_ancestor = embeds_ancestor,
         .relation_fn_var = constraint_fn_var,
         .dispatcher_var = dispatcher_var,
         .runtime_fn_var = shape.runtime_fn,
@@ -68284,46 +69041,128 @@ fn satisfyImplicitEncoderForConstraint(
 }
 
 /// Note that a requirement registered while the derivation `frame` ran came
-/// from that derivation. A requirement keeps the first derivation it came from.
-fn recordCodecDerivationChild(self: *Self, child_fn_var: Var, frame: u32) Allocator.Error!void {
-    const entry = try self.codec_derivation_frame_by_child_fn_var.getOrPut(self.gpa, child_fn_var);
+/// from that derivation, as a copy of the scheme's requirement
+/// `requirement_fn_var`. A requirement keeps the first derivation it came from.
+fn recordCodecDerivationChild(self: *Self, child_fn_var: Var, requirement_fn_var: Var, frame: u32) Allocator.Error!void {
+    const entry = try self.codec_derivation_child_by_fn_var.getOrPut(self.gpa, child_fn_var);
     if (entry.found_existing) return;
-    errdefer _ = self.codec_derivation_frame_by_child_fn_var.remove(child_fn_var);
-    entry.value_ptr.* = frame;
-    try self.codec_derivation_children.append(self.gpa, .{ .child_fn_var = child_fn_var, .frame = frame });
+    errdefer _ = self.codec_derivation_child_by_fn_var.remove(child_fn_var);
+    entry.value_ptr.* = @intCast(self.codec_derivation_children.items.len);
+    try self.codec_derivation_children.append(self.gpa, .{
+        .child_fn_var = child_fn_var,
+        .requirement_fn_var = requirement_fn_var,
+        .frame = frame,
+    });
 }
 
-/// The derivation whose method instantiation required this relation. A
-/// private instance of a parked relation came from wherever its template did.
-fn codecDerivationParentOf(self: *const Self, constraint_fn_var: Var) ?u32 {
-    if (self.codec_derivation_frame_by_child_fn_var.get(constraint_fn_var)) |frame| return frame;
-    const template = self.final_codec_instance_templates.get(constraint_fn_var) orelse return null;
-    return self.codec_derivation_frame_by_child_fn_var.get(template);
+/// The record of the derivation whose method instantiation required this
+/// relation. A private instance of a parked relation came from wherever its
+/// template did.
+fn codecDerivationChildOf(self: *const Self, constraint_fn_var: Var) ?CodecDerivationChild {
+    const index = self.codec_derivation_child_by_fn_var.get(constraint_fn_var) orelse index: {
+        const template = self.final_codec_instance_templates.get(constraint_fn_var) orelse return null;
+        break :index self.codec_derivation_child_by_fn_var.get(template) orelse return null;
+    };
+    return self.codec_derivation_children.items[index];
 }
 
-/// The derivation, among the chain of derivations that required this
-/// relation, that the relation asks for again: one of the same kind whose
-/// value shape, format, and state are the relation's (`key_vars`, in that
-/// order). Every derivation's parent was recorded before it, so the chain ends.
-fn recurredCodecDerivation(
+/// What identifies a generated codec's derivation: the value shape, the
+/// format, and the state.
+const CodecDerivationKey = [3]Var;
+
+fn codecDerivationFrameKey(frame: *const CodecDerivationFrame) CodecDerivationKey {
+    return .{ frame.dispatcher_var, frame.encoding_var, frame.state_var };
+}
+
+/// Where a relation stands in the chain of derivations that required it
+/// (design.md "Codec Derivation Recurrence").
+const CodecDerivationPlace = union(enum) {
+    /// The relation asks again for this derivation of its chain.
+    recurs: u32,
+    /// The relation continues a chain that never recurs a derivation.
+    never_recurs: struct {
+        /// The value shape of an ancestor that embeds in the relation.
+        ancestor_dispatcher: Var,
+        /// The callable of the scheme requirement the chain repeats.
+        requirement_fn_var: Var,
+    },
+    /// The relation begins a derivation of its own.
+    begins: struct {
+        /// Whether an ancestor of the same requirement embeds in it.
+        embeds_ancestor: bool,
+    },
+};
+
+/// Place a relation of the given `kind` and `key` in its chain, which starts
+/// at the derivation that required it. Every derivation's parent was recorded
+/// before it, so the chain ends.
+///
+/// The derivation of a scheme's requirement instantiates the methods its key
+/// selects. A derivation of the same requirement whose key embeds in the
+/// relation's therefore selects at least those methods again, and requires
+/// the relation once more, larger or at other variables. One such step can
+/// come from the types a use supplied; a second along one chain can only come
+/// from the chain itself.
+fn placeCodecDerivation(
     self: *Self,
     kind: ModuleEnv.GeneratedCodecDerivation.Kind,
-    constraint_fn_var: Var,
-    key_vars: *const [3]Var,
+    required_by: ?CodecDerivationChild,
+    key: *const CodecDerivationKey,
     walk: *DerivedCodecWalk,
-) Allocator.Error!?u32 {
-    var ancestor = self.codecDerivationParentOf(constraint_fn_var);
+) Allocator.Error!CodecDerivationPlace {
+    const child = required_by orelse return .{ .begins = .{ .embeds_ancestor = false } };
+    var ancestor: ?u32 = child.frame;
     while (ancestor) |index| {
-        const frame = self.codec_derivation_frames.items[index];
-        if (frame.kind == kind and
-            try self.derivedCodecVarsEql(key_vars, &.{ frame.dispatcher_var, frame.encoding_var, frame.state_var }, walk))
-        {
-            return index;
+        const frame = &self.codec_derivation_frames.items[index];
+        if (frame.kind == kind and try self.derivedCodecVarsEql(key, &codecDerivationFrameKey(frame), walk)) {
+            return .{ .recurs = index };
         }
         std.debug.assert(frame.parent == null or frame.parent.? < index);
         ancestor = frame.parent;
     }
-    return null;
+
+    self.scratch_embed_memo.clearRetainingCapacity();
+    self.scratch_embed_active_pairs.clearRetainingCapacity();
+    self.scratch_embed_cut_count = 0;
+    var embeds_ancestor = false;
+    ancestor = child.frame;
+    while (ancestor) |index| {
+        const frame = &self.codec_derivation_frames.items[index];
+        ancestor = frame.parent;
+        if (frame.kind != kind) continue;
+        const ancestor_requirement = frame.requirement_fn_var orelse continue;
+        if (!self.types.sameCallable(ancestor_requirement, child.requirement_fn_var)) continue;
+        const embeds = for (codecDerivationFrameKey(frame), key) |ancestor_part, part| {
+            if (try self.dispatchReceiverEmbedGrade(ancestor_part, part) == .none) break false;
+        } else true;
+        if (!embeds) continue;
+        if (frame.embeds_ancestor) return .{ .never_recurs = .{
+            .ancestor_dispatcher = frame.dispatcher_var,
+            .requirement_fn_var = self.types.resolveVar(child.requirement_fn_var).var_,
+        } };
+        embeds_ancestor = true;
+    }
+    return .{ .begins = .{ .embeds_ancestor = embeds_ancestor } };
+}
+
+/// Reject a relation that continues a chain that never recurs a derivation.
+/// The chain is reported once for the scheme requirement it repeats
+/// (`reported_codec_chains`).
+fn rejectNeverRecurringCodec(
+    self: *Self,
+    dispatcher_var: Var,
+    constraint: StaticDispatchConstraint,
+    env: *Env,
+    failure_expr: ?CIR.Expr.Idx,
+    ancestor_dispatcher: Var,
+    requirement_fn_var: Var,
+) Allocator.Error!void {
+    if ((try self.reported_codec_chains.getOrPut(self.gpa, requirement_fn_var)).found_existing) {
+        try self.poisonConstraintFailure(dispatcher_var, constraint, env, failure_expr);
+        try self.markStaticDispatchRejected(constraint);
+        return;
+    }
+    try self.rejectRecursiveStaticDispatch(dispatcher_var, constraint, env, failure_expr, ancestor_dispatcher);
 }
 
 fn beginCodecDerivationFrame(self: *Self, frame: CodecDerivationFrame) Allocator.Error!u32 {
@@ -68394,7 +69233,7 @@ fn resolveCodecDerivationRecurrence(self: *Self, recurrence: CodecDerivationRecu
 fn shrinkCodecDerivationChildrenTo(self: *Self, new_len: usize) void {
     while (self.codec_derivation_children.items.len > new_len) {
         const child = self.codec_derivation_children.pop().?;
-        const did_remove = self.codec_derivation_frame_by_child_fn_var.remove(child.child_fn_var);
+        const did_remove = self.codec_derivation_child_by_fn_var.remove(child.child_fn_var);
         std.debug.assert(did_remove);
     }
 }
@@ -68610,11 +69449,6 @@ const DerivedMethodCallee = struct {
     method_name: Ident.Idx,
 };
 
-fn derivedMethodDef(module_env: *const ModuleEnv, def_idx: CIR.Def.Idx) ?DerivedMethod {
-    const expr = module_env.store.exprAs(module_env.store.getDef(def_idx).expr, .e_derived_method) orelse return null;
-    return expr;
-}
-
 fn derivedMethodName(self: *const Self, kind: CIR.DerivedMethodKind) Ident.Idx {
     const idents = self.cir.idents;
     return switch (kind) {
@@ -68743,9 +69577,9 @@ fn markErroneousNameUse(self: *Self, expr_idx: CIR.Expr.Idx, expr_var: Var) Allo
 /// type's backing shape, so its obligations are the shape's obligations.
 /// Canonicalization stamps the requested kind on the marker, which is the only
 /// authority on what the declaration asked for.
-fn isGeneratedStructuralCodecMethodBinding(method: StaticDispatchMethodBinding, kind: CIR.DerivedMethodKind) bool {
-    const expr = method.env.store.exprAs(method.env.store.getDef(method.binding.def_idx).expr, .e_derived_method) orelse return false;
-    return expr.kind == kind;
+fn isGeneratedStructuralCodecMethodBinding(self: *const Self, method: StaticDispatchMethodBinding, kind: CIR.DerivedMethodKind) bool {
+    const use = self.methodUse(method);
+    return use == .derived_method and use.derived_method.kind == kind;
 }
 
 /// The shape a derived codec's obligations belong to, or null when the
@@ -68779,7 +69613,7 @@ fn generatedStructuralCodecBackingVar(
         self.cir,
         method_ident,
     ) orelse return null;
-    if (!isGeneratedStructuralCodecMethodBinding(method, kind)) return null;
+    if (!self.isGeneratedStructuralCodecMethodBinding(method, kind)) return null;
     // Open the shape before recording the application: a declaration the
     // checker already rejected has no shape to walk, and the nominal
     // validation this falls back to has to see an unrecorded application to
@@ -69051,7 +69885,7 @@ fn instantiateGeneratedCodecMethodTarget(
 ) Allocator.Error!Var {
     const method_type_var: Var = ModuleEnv.varFrom(method_lookup.binding.type_node_idx);
     const predeclared_scheme = if (method_lookup.is_this_module)
-        self.predeclaredSchemeVar(method_lookup.binding.def_idx)
+        self.standInSchemeVar(method_lookup.binding.def_idx)
     else
         null;
     const scheme_var = if (method_lookup.is_this_module)
@@ -69070,16 +69904,6 @@ fn instantiateGeneratedCodecMethodTarget(
         },
     };
     const method_var = if (method_lookup.is_this_module) local: {
-        // Within a private instance's derivation, a variable of the instance's
-        // template that the method's type names (the enclosing function's
-        // variable, for a method of a type declared in its body) is the
-        // instance's copy of it, as everywhere else in that instance.
-        const copies_before = self.codec_instance_copies;
-        defer self.codec_instance_copies = copies_before;
-        if (self.active_codec_derivation_frame) |frame| {
-            const copies = self.codec_derivation_frames.items[frame].instance_copies;
-            self.codec_instance_copies = self.final_codec_instance_copy_pairs.items[copies.start..][0..copies.len];
-        }
         var receiver_context = try self.receiverContext(receiver_var);
         defer receiver_context.deinit(self.gpa);
         const context_before = self.method_receiver_context;
@@ -71256,7 +72080,7 @@ fn stepDerivedParseNominal(
     // error row), so two contexts that agree on that key cannot freeze
     // disagreeing contracts. A CUSTOM nominal parser instead settles its own
     // declared error type before enforcing equality with the format below.
-    const generated_parser = isGeneratedStructuralCodecMethodBinding(method_lookup, .parser);
+    const generated_parser = self.isGeneratedStructuralCodecMethodBinding(method_lookup, .parser);
     const child_err_var = if (generated_parser) err_var else try self.fresh(env, region);
     const expected_ret = try self.freshParseResultTryVar(nominal_var, state_var, child_err_var, env, region);
     const expected_runtime_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{state_var}, expected_ret), env, region);
@@ -71977,7 +72801,7 @@ fn stepDerivedEncodeNominal(
         },
     });
     frame.nominal = .{
-        .generated = isGeneratedStructuralCodecMethodBinding(method_lookup, .encoder),
+        .generated = self.isGeneratedStructuralCodecMethodBinding(method_lookup, .encoder),
         .child_err_var = err_var,
         .expected_fn = expected_fn,
         .expected_runtime_fn = expected_runtime_fn,
@@ -72986,8 +73810,10 @@ fn reportConstraintErrorAt(
 /// lookup). Its callable identifies it, not its receiver: unrelated uses can
 /// have one receiver class (design.md "Shared Ground Types"), and each call of
 /// a method the receiver lacks is a mistake of its own. The platform's use of
-/// a definition copies each requirement twice (`rejectedInPlatformUse`). When
-/// this requirement was already reported, poison this replay's failure site and return true so
+/// a definition copies each requirement twice (`rejectedInPlatformUse`), and a
+/// use of an enclosing function reports what fixes that function's variables
+/// (`contextUseReportsRequirement`). When this requirement was already reported,
+/// poison this replay's failure site and return true so
 /// the caller reports nothing new.
 fn constraintErrorAlreadyReported(
     self: *Self,
@@ -72997,7 +73823,8 @@ fn constraintErrorAlreadyReported(
     explicit_error_expr: ?CIR.Expr.Idx,
 ) Allocator.Error!bool {
     if (!self.types.varStaticDispatchRejected(constraint.fn_var)) {
-        if (!self.literalTypeComesFromReportedExpr(dispatcher_var, constraint) and !self.rejectedInPlatformUse(constraint)) return false;
+        if (!self.literalTypeComesFromReportedExpr(dispatcher_var, constraint) and !self.rejectedInPlatformUse(constraint) and
+            !self.contextUseReportsRequirement(constraint.fn_var)) return false;
         try self.markStaticDispatchRejected(constraint);
     }
 
