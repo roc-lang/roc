@@ -3728,21 +3728,32 @@ fn copySchemeDispatchRequirement(
     instantiator: *Instantiator,
     skip_shared_receiver_copies: bool,
 ) std.mem.Allocator.Error!?InstantiatedSchemeDispatchRequirement {
-    // A generated codec requirement's receiver is copied as a scheme of
-    // its own, whose reachability its callable's copy depends on.
-    const deferred_slots = instantiator.deferred_slots;
-    if (requirement.deferred_generated_codec) instantiator.deferred_slots = null;
-    defer instantiator.deferred_slots = deferred_slots;
-    const receiver_var = if (requirement.deferred_generated_codec)
-        try instantiator.instantiateTypeScheme(requirement.receiver_var)
-    else
-        try instantiator.instantiateVar(requirement.receiver_var);
+    if (requirement.deferred_generated_codec) {
+        // The callable's copy depends on this relation's own reachability, so
+        // it is made now.
+        const deferred_slots = instantiator.deferred_slots;
+        instantiator.deferred_slots = null;
+        defer instantiator.deferred_slots = deferred_slots;
+        const copy = try instantiator.instantiateRelation(requirement.receiver_var, requirement.constraint, true);
+        return self.instantiatedSchemeRequirement(requirement, copy.receiver_var, copy.constraint, instantiator);
+    }
+    const receiver_var = try instantiator.instantiateVar(requirement.receiver_var);
     if (skip_shared_receiver_copies and
         self.types.sameClass(receiver_var, requirement.receiver_var))
     {
         return null;
     }
     const constraint = try instantiator.instantiateStaticDispatchConstraint(requirement.constraint, true);
+    return self.instantiatedSchemeRequirement(requirement, receiver_var, constraint, instantiator);
+}
+
+fn instantiatedSchemeRequirement(
+    self: *Self,
+    requirement: SchemeDispatchRequirement,
+    receiver_var: Var,
+    constraint: StaticDispatchConstraint,
+    instantiator: *const Instantiator,
+) InstantiatedSchemeDispatchRequirement {
     return .{
         .scheme_receiver_var = requirement.receiver_var,
         .receiver_var = receiver_var,

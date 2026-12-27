@@ -842,7 +842,8 @@ pub const Instantiator = struct {
     /// skipped, so no monomorphic node is copied for it.
     reach_known_empty: bool = false,
     /// After `instantiateTypeScheme` walked a root's reachability: whether a
-    /// monomorphic structural node reaches a generalized variable.
+    /// monomorphic structural node reaches a generalized variable, or could
+    /// under a node `var_map` held, which the walk does not enter.
     monomorphic_reach: bool = false,
     /// When set, a copied requirement whose callable is generalized and not
     /// yet copied keeps naming the scheme's callable instead of a copy, and
@@ -1170,7 +1171,7 @@ pub const Instantiator = struct {
             self.skip_generalized_reachability = false;
             self.reach_known_empty = true;
         } else {
-            try self.computeGeneralizedReachability(initial_var);
+            try self.computeCopyReachability(&.{initial_var});
             self.reach_known_empty = false;
         }
         const previous = self.copy_scheme_structure;
@@ -1182,6 +1183,39 @@ pub const Instantiator = struct {
         const copy = try self.instantiateVarHelp(initial_var, true);
         if (self.effect_copies.start != null) self.effect_copies.end = @intCast(self.store.len());
         return copy;
+    }
+
+    /// The receiver and the constraint of one relation, copied together.
+    pub const RelationCopy = struct {
+        receiver_var: Var,
+        constraint: StaticDispatchConstraint,
+    };
+
+    /// Copy a relation a scheme holds beside its root under this
+    /// instantiator's `var_map`. Its receiver and its callable name the same
+    /// variables, so every node of either from which a variable the copy
+    /// replaces is reachable is copied, whatever its rank: a scheme's own
+    /// relation is copied before its definition generalizes when a member of
+    /// the same recursive group uses the definition at other types.
+    ///
+    /// `force_receiver_copy` copies the receiver's root even when the copy
+    /// replaces nothing it reaches. The callable's root always is.
+    pub fn instantiateRelation(
+        self: *Self,
+        receiver_var: Var,
+        constraint: StaticDispatchConstraint,
+        force_receiver_copy: bool,
+    ) std.mem.Allocator.Error!RelationCopy {
+        try self.computeCopyReachability(&.{ receiver_var, constraint.fn_var });
+        self.reach_known_empty = false;
+        const previous = self.copy_scheme_structure;
+        self.copy_scheme_structure = true;
+        defer self.copy_scheme_structure = previous;
+        const receiver_copy = try self.instantiateVarHelp(receiver_var, force_receiver_copy);
+        return .{
+            .receiver_var = receiver_copy,
+            .constraint = try self.instantiateStaticDispatchConstraint(constraint, true),
+        };
     }
 
     /// Copy a requirement callable that an instantiation of a type scheme
@@ -1200,15 +1234,16 @@ pub const Instantiator = struct {
         return self.instantiateVarHelp(deferred.source, deferred.force_root_copy);
     }
 
-    /// Fill `Scratch.reach_state` for every node reachable from `root`: true
-    /// when a generalized variable is reachable from that node. The walk
-    /// follows exactly the child edges the copy follows, stops at monomorphic
-    /// flex and rigid leaves (shared, so their constraints are shared too),
-    /// and records every edge by its child. Reachability then propagates from
-    /// each generalized node to its parents along those edges with a
-    /// worklist, which visits every node and edge at most once whatever the
-    /// sharing or recursion in the graph.
-    fn computeGeneralizedReachability(self: *Self, root: Var) std.mem.Allocator.Error!void {
+    /// Fill `Scratch.reach_state` for every node reachable from `roots`: true
+    /// when a node the copy replaces is reachable from that node, which is a
+    /// generalized variable or one `var_map` already gives another variable.
+    /// The walk follows exactly the child edges the copy follows, stops at
+    /// monomorphic flex and rigid leaves (shared, so their constraints are
+    /// shared too) and at nodes in `var_map`, and records every edge by its
+    /// child. Reachability then propagates from each replaced node to its
+    /// parents along those edges with a worklist, which visits every node and
+    /// edge at most once whatever the sharing or recursion in the graph.
+    fn computeCopyReachability(self: *Self, roots: []const Var) std.mem.Allocator.Error!void {
         const machine = self.scratch();
         const reach_heads = machine.reachHeads(self.store.gpa);
         const reach_state = machine.reachState(self.store.gpa);
@@ -1217,9 +1252,8 @@ pub const Instantiator = struct {
         machine.reach_stack.clearRetainingCapacity();
         reach_state.clearRetainingCapacity();
 
-        const root_resolved = self.store.resolveVarWord(root);
-        try reach_state.put(root_resolved.var_, schemeCopiesNode(root_resolved.word));
-        try machine.reach_stack.append(self.store.gpa, root_resolved.var_);
+        self.monomorphic_reach = false;
+        for (roots) |root| try self.enterReachNode(self.store.resolveVarWord(root));
 
         while (machine.reach_stack.pop()) |parent| {
             const resolved = self.store.resolveVar(parent);
@@ -1280,7 +1314,7 @@ pub const Instantiator = struct {
             }
         }
 
-        self.monomorphic_reach = false;
+        if (self.monomorphic_reach) return;
         var reached = reach_state.iterator();
         while (reached.next()) |entry| {
             if (!entry.value_ptr.*) continue;
@@ -1342,8 +1376,22 @@ pub const Instantiator = struct {
             .next = if (head.found_existing) .some(head.value_ptr.*) else .none,
         });
         head.value_ptr.* = edge_idx;
+        try self.enterReachNode(resolved);
+    }
+
+    /// Give a node its own state on its first visit, and schedule its children
+    /// unless the copy never enters it.
+    fn enterReachNode(self: *Self, resolved: TypesStore.ResolvedVarWord) std.mem.Allocator.Error!void {
+        const machine = self.scratch();
         const entry = try machine.reach_state.?.getOrPut(resolved.var_);
         if (entry.found_existing) return;
+        if (self.var_map.count() > 0) {
+            if (self.var_map.get(resolved.var_)) |copy| {
+                entry.value_ptr.* = copy != resolved.var_;
+                self.monomorphic_reach = true;
+                return;
+            }
+        }
         entry.value_ptr.* = schemeCopiesNode(resolved.word);
         try machine.reach_stack.append(self.store.gpa, resolved.var_);
     }
