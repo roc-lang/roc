@@ -27828,7 +27828,13 @@ is statically unreachable, a derivable method's (`is_eq`, `to_hash`) included:
 no value of the var's type exists, so the dispatch never runs, and nothing has
 related its callable to the derived method's signature. In
 `List.map([], |x| x.is_eq(x))` the call's result is whatever the list's use
-says, a `Str` as well as a `Bool`.
+says, a `Str` as well as a `Bool`. A requirement on an open row is not about
+the row variable but about the record or tag union that ends in it, and that
+value exists whatever becomes of the variable: `[Foo, ..e]` holds a `Foo`.
+When no edge pins the row, the value is the plain type (Methods On Open Rows),
+so `is_eq` and `to_hash` are the derived ones, wherever the value sits. In
+`w == w` with `w : [Val(Try(U8, [Foo, ..e])), Other]`, comparing the `Try`
+compares its error at `[Foo]`.
 The checked module data selects no default owner of its own: a dispatcher
 still flex when a module's checked data is written is one checking did not
 default, so no value reaches its dispatch (the parameter of a function value

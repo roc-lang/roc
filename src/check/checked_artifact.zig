@@ -16758,6 +16758,7 @@ const EvidencePass = struct {
                     self.types.resolveVar(forwarded.dispatcher_var).var_,
                     self.types.resolveVar(forwarded.dispatcher_var).var_,
                     call.method,
+                    null,
                     forwarded.evidence_var,
                     chain,
                     .defer_resolution,
@@ -18180,9 +18181,9 @@ const EvidencePass = struct {
                         .root_default => if (try self.rootDefaultObligation(flex.constraints, dispatcher_ty, method, structural_kind, constraint_fn_var)) |step| return step,
                         .defer_resolution, .commit => {},
                     }
-                    return self.resolveVarObligation(resolved.var_, resolved.var_, method, constraint_fn_var, chain, policy);
+                    return self.resolveVarObligation(resolved.var_, resolved.var_, method, structural_kind, constraint_fn_var, chain, policy);
                 },
-                .rigid => return self.resolveVarObligation(resolved.var_, resolved.var_, method, constraint_fn_var, chain, policy),
+                .rigid => return self.resolveVarObligation(resolved.var_, resolved.var_, method, structural_kind, constraint_fn_var, chain, policy),
                 // A transparent alias dispatches exactly as its backing does
                 // (design.md "Type Alias Invariant"), including a backing that
                 // is a where-constrained variable. `dispatcher_ty` stays the
@@ -18197,7 +18198,7 @@ const EvidencePass = struct {
                     // holds the requirement (design.md "Methods On Open Rows").
                     switch (flat) {
                         .record, .tag_union => if (self.openRowOfStructure(resolved.var_)) |row| {
-                            return self.resolveVarObligation(row, resolved.var_, method, constraint_fn_var, chain, policy);
+                            return self.resolveVarObligation(row, resolved.var_, method, structural_kind, constraint_fn_var, chain, policy);
                         },
                         .empty_record, .empty_tag_union, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => {},
                     }
@@ -18283,6 +18284,7 @@ const EvidencePass = struct {
         dispatcher_root: Var,
         called_value: Var,
         method: canonical.MethodNameId,
+        structural_kind: ?static_dispatch.StructuralKind,
         constraint_fn_var: ?Var,
         chain: []const ChainLevel,
         policy: UnpinnedPolicy,
@@ -18310,19 +18312,31 @@ const EvidencePass = struct {
             .commit, .root_default => {},
         }
 
-        // Not an evidence param of any enclosing callable, so no edge pins
-        // it, and checking resolved no default for it: a dispatcher checking
-        // defaults is unified with its default owner before publication
+        // Not an evidence param of any enclosing callable, so no edge pins it.
+        // An open row nothing supplies stands for no field or tag, so the
+        // value that ends in it is the plain record or tag union of those it
+        // has, which exists and has the derived `is_eq` and `to_hash`
+        // (design.md "Methods On Open Rows"). Checking related each such call
+        // to the derived method's signature when it decided the call, or gave
+        // the call that signature itself for a component of a derived one.
+        // A generated codec is answered above from the derivation checking
+        // recorded, and a derived map needs the payload checking selected.
+        if (dispatcher_root != called_value) if (structural_kind) |kind| switch (kind) {
+            .equality, .hash => return .{ .resolved = .{ .structural = try self.structuralDerivation(kind, constraint_fn_var) } },
+            .parser, .encoder, .map, .map_effectful => {},
+        };
+
+        // Checking resolved no default for the dispatcher: one it defaults is
+        // unified with its default owner before publication
         // (`flexConstraintCompatibility`), after validating the owner's
         // method against the dispatch's callable. A still-flex dispatcher
         // here is one no value ever reaches (a parameter of a function value
         // nothing calls), so its dispatch is unreachable rather than a call
         // of a default owner's method, whose signature nothing validated
         // against the callable: such a call would lower with operands the
-        // method does not take.
-        // That holds for a method the compiler can derive too: no value
-        // exists to compare, hash, encode, or map (design.md "The default
-        // rule").
+        // method does not take. That holds for a method the compiler can
+        // derive too: no value exists to compare, hash, encode, or map
+        // (design.md "The default rule").
         return .{ .resolved = .@"unreachable" };
     }
 
