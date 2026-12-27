@@ -2033,7 +2033,10 @@ checker recovery. The recovery rules:
   is retired the same way, and a statement binding such a pattern binds
   nothing. A type variable reaches the signatures its requirements state,
   because lowering instantiates them with it. A declaration without a body
-  (annotation-only or hosted) has no code to retire and stays as it is. The
+  (annotation-only, derived or hosted), at top level or in a function body, has
+  no code to retire and stays as it is. A call that names a derived method and
+  is retired for an erroneous argument evaluates its arguments only, because
+  the method's name is no value. The
   sweep reports nothing: every error it meets has a report. It runs only for a
   module whose type store has held an error, so a module without errors does no
   work for it.
@@ -4769,13 +4772,24 @@ construct as a declaration. Identifier references do not report this warning,
 and neither parsing nor identifier interning treats `$` as a mutability marker.
 Lowering reads a binder's reassignability directly from its CIR pattern tag.
 
-Canonicalization reports a read of a `var` that some path to it has not
+A `var` belongs to the function that declares it. Canonicalization rejects any
+use of a `var` from inside another function, however deeply nested: a read
+reports `var_captured_by_function` and becomes a runtime error, and a write
+reports `var_across_function_boundary`. So no closure's capture list ever names
+a `var`, every captured binder keeps the value it holds where the closure is
+declared, and no later stage decides which of a `var`'s values a closure sees.
+An `expect` is not a function, so an `expect` inside a function can read that
+function's `var`s ("Control Flow and Var Writes Inside `expect`" says which it
+can write). The report suggests a name for a constant to hold the value: the
+`var`'s name without its `$`, with `current_` before it as often as it takes to
+get a name that is neither taken nor reserved. A read from a method of a type
+declared inside the `var`'s function reports `var_captured_by_method` instead,
+which says to pass the value as an argument, because a method can't capture a
+constant either ("Methods Never Capture").
+
+Canonicalization also reports a read of a `var` that some path to it has not
 assigned, and replaces that read with a runtime error
-(`DefiniteInitAnalyzer`). A closure reads the variables it captures when it is
-created, so creating one that captures an unassigned `var` is such a read,
-whichever lookups its body reaches: every lookup of the `var` in the closure's
-body, unreachable ones included, is reported and replaced, and the `var` leaves
-the capture list of the closure and of every closure nested in it.
+(`DefiniteInitAnalyzer`).
 
 Canonicalization also outputs two exact module-global value-definition lists.
 The selected-name list contains one definition for each source-visible value
@@ -37925,6 +37939,13 @@ Roc or interpreter wrapper exports the platform's declared entrypoint, which
 receives process arguments from that runtime and returns the exit status.
 The explicit synthetic-platform flag selects these link inputs; builds using
 an application-declared platform consume that platform's own inputs.
+
+`echo!` is designed to minimize overhead. It deliberately does not handle a
+write that fails because stdout is broken, closed, full or non-blocking:
+output can be lost, and nothing promises that the program reports the loss or
+that its exit status shows it. An application that needs reliable output uses a
+platform that provides it.
+
 The interpreter archive imports only its runtime dependencies. On Linux it
 uses direct OS operations without libc, so compiler-only libraries cannot
 introduce libc requirements into the freestanding default-platform program.
