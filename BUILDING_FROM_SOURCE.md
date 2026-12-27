@@ -2,6 +2,8 @@
 
 If you run into any problems getting Roc built from source, please ask for help in the `#beginners` channel on [Roc Zulip](https://roc.zulipchat.com) (the fastest way), or create an issue in this repo!
 
+See [Supported Systems](docs/supported-systems.md#building-the-compiler) for the systems you can build on, and the memory and disk space a build needs.
+
 ## Recommended way
 
 [Download Zig 0.17.1](https://ziglang.org/download/) and add it to your PATH.
@@ -148,9 +150,11 @@ ranges, including kernel bounds, glibc versions and Android API levels.
 
 ## CPU requirements
 
-Builds target the baseline instruction set for their architecture, so the `roc`
-binary you build runs on any CPU of that architecture: baseline x86-64 (2003) or
-armv8.0-a. You do not need to pick a build for your specific CPU.
+Builds target the oldest CPUs the compiler supports, so the `roc` binary you
+build runs on the same CPUs as a released one: any x86-64 CPU, or any arm64 CPU
+with the SHA-256 instructions. You do not need to pick a build for your specific
+CPU. [Supported Systems](docs/supported-systems.md#running-the-compiler) says
+which machines those are.
 
 To trade that portability for speed on a machine you know, pass `-Dcpu`:
 
@@ -166,7 +170,8 @@ A binary built for a CPU level above the one it runs on dies with `Illegal
 instruction` (SIGILL) at startup, before printing anything.
 
 This is the CPU level of the `roc` binary itself. The CPU level that compiled
-Roc *programs* target is a separate setting with its own floor.
+Roc *programs* target is a separate setting with its own floor, described in
+[CPU Levels](docs/supported-systems.md#cpu-levels).
 
 ## Windows Notes
 
