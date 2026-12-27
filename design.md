@@ -17556,15 +17556,16 @@ the applications it writes too. Those are opened before any value is checked
 rigid, those of an enclosing function included (Body-Local Type Context), and
 one that conflicts makes its declaration invalid (Type Declaration Template
 Validity), so it is reported once, at the declaration, however many values use
-it. An annotation's applications, with those of the
-method requirements its type variables state, are opened the same way as soon as
-its type is generated (`Check.rejectConflictingAnnotation`), before the body or
-any use is related to it: one that conflicts is reported at the annotation, which
-becomes an erroneous annotation and so declares no type (Every Rejection Is
-Explicit Recovery). A where alias's requirements are opened when it is
-declared, and one that conflicts makes the alias erroneous. Only a module that
-knows a declaration with a row an argument extends looks at its annotations. An occurrence that holds an already reported error cannot relate to
-another one either. That makes the row an error too, with no report of its own.
+it. An annotation's applications, with those of the method requirements its type
+variables state, are opened the same way as soon as its type is generated
+(`Check.rejectConflictingAnnotation`), before the body or any use is related to
+it: one that conflicts is reported at the annotation, which becomes an erroneous
+annotation and so declares no type (Every Rejection Is Explicit Recovery). A
+where alias's requirements are opened when it is declared, and one that
+conflicts makes the alias erroneous. Only a module that knows a declaration with
+a row an argument extends looks at its annotations. An occurrence that holds an
+already reported error cannot relate to another one either. That makes the row
+an error too, with no report of its own.
 
 The settled walk owns isolated scratch shared across all its output roots and
 released when the walk ends. Its module-sized visited set must not enlarge the

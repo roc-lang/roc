@@ -533,6 +533,10 @@ test "issue 15079: a conflict nested in an annotation's type is reported once, a
             \\x.Picks : where [x.pick : x -> W([A(U64), B])]
         },
         .{ .source = tags ++
+            \\use : [C, ..r] -> Str where [r.pick : r -> W([A(U64), B])]
+            \\use = |_| ""
+        },
+        .{ .source = tags ++
             \\x.Picks(r) : where [x.pick : x -> W(r)]
             \\
             \\use : a -> Str where [a.Picks([A(U64), B])]
@@ -616,6 +620,20 @@ test "issue 15079: a body can use a required method's result whose type repeats 
         \\
         \\use : a -> Str where [a.pick : a -> R({ a : Str, b : Str })]
         \\use = |x| x.pick().b
+        ,
+        // The requirement is on a row variable, so on every value the row ends.
+        \\T(r) := [A(Str), ..r]
+        \\
+        \\use : [C, ..r] -> Str where [r.pick : r -> T([A(Str), B])]
+        \\use = |x| match x.pick() {
+        \\    A(s) => s
+        \\    B => "b"
+        \\}
+        ,
+        \\T(r) := [A(Str), ..r]
+        \\
+        \\use : { c : Str, ..r } -> Str where [r.pick : r -> T([A(Str), B])]
+        \\use = |_| ""
         ,
         \\T(r) := [A(Str), ..r]
         \\
