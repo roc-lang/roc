@@ -17354,8 +17354,8 @@ test "issue 13416 List.sort_with and List.map fold layout-resolved matches under
 // sets holding `n` members of one lambda on each side. With `mixed`, the
 // closures alternate between two instances, capturing an `I64` or a `U8`, so
 // some candidate pairings are unequal. Doubling `n` must at most about double
-// the member trials and the type pairs compared; the second increase is at
-// most twice the first.
+// what is numbered to classify them; the second increase is at most twice the
+// first.
 fn repeatedMemberSource(allocator: std.mem.Allocator, n: usize, mixed: bool) (std.mem.Allocator.Error || std.Io.Writer.Error)![]u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
@@ -17390,20 +17390,16 @@ fn repeatedMemberSource(allocator: std.mem.Allocator, n: usize, mixed: bool) (st
 fn expectMemberMatchingLinear(mixed: bool) TestError!void {
     const allocator = std.testing.allocator;
     const sizes = [_]usize{ 8, 16, 32 };
-    var trials: [sizes.len]usize = undefined;
-    var pairs: [sizes.len]usize = undefined;
+    var terms: [sizes.len]usize = undefined;
     for (sizes, 0..) |n, index| {
         const source = try repeatedMemberSource(allocator, n, mixed);
         defer allocator.free(source);
         var specialized: postcheck.LambdaSolved.Instances.Census = .{};
         _ = try lambdaSolvedSetCensusInOrder(source, .none, .binding_groups, null, &specialized);
-        trials[index] = specialized.member_trials;
-        pairs[index] = specialized.compared_pairs;
+        terms[index] = specialized.numbered_terms;
     }
-    const linear = trials[2] - trials[1] <= 2 * (trials[1] - trials[0]) + 2 and
-        pairs[2] - pairs[1] <= 2 * (pairs[1] - pairs[0]) + 2;
-    if (!linear) {
-        std.debug.print("member trials at n = 8, 16, 32: {any}; compared pairs: {any}\n", .{ trials, pairs });
+    if (terms[0] == 0 or terms[2] - terms[1] > 2 * (terms[1] - terms[0]) + 2) {
+        std.debug.print("terms numbered at n = 8, 16, 32: {any}\n", .{terms});
         return error.TestUnexpectedResult;
     }
 }

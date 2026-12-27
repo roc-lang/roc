@@ -8,11 +8,12 @@
 
 const std = @import("std");
 const base = @import("base");
+const lir = @import("lir");
 const roc_target = @import("roc_target");
 const compile_build = @import("../compile_build.zig");
 const harness = @import("lower_to_lir_harness.zig");
 
-const TestError = compile_build.InitError || compile_build.BuildRootError ||
+const TestError = harness.LowerToLirHarnessError || compile_build.InitError || compile_build.BuildRootError ||
     std.Io.Dir.WriteFileError || std.Io.Dir.RealPathFileAllocError ||
     std.mem.Allocator.Error ||
     error{ TestExpectedEqual, TestUnexpectedResult };
@@ -84,6 +85,37 @@ test "issue 15089: unannotated constants that hold functions are stored (lss)" {
 test "issue 15089: unannotated constants that hold functions are stored (boxy)" {
     try expectChainStored(9, .boxy);
     try expectChainStored(60, .boxy);
+}
+
+/// What lambda-set instance discovery numbers when a program reads the last
+/// of `links` constants, each a function made from the one before.
+fn numberedTerms(links: usize) TestError!usize {
+    const gpa = std.testing.allocator;
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(gpa);
+    try source.appendSlice(gpa,
+        \\make : (U64 -> U64) -> (U64 -> U64)
+        \\make = |f| |n| f(n) + 1
+        \\
+        \\h0 : U64 -> U64
+        \\h0 = |n| n
+        \\
+    );
+    for (1..links) |i| try source.print(gpa, "h{d} : U64 -> U64\nh{d} = make(h{d})\n", .{ i, i, i - 1 });
+    try source.print(gpa, "\nmain! = |args| {{\n    echo!(h{d}(List.len(args)).to_str())\n    Ok({{}})\n}}\n", .{links - 1});
+    var metrics: lir.CheckedPipeline.WorkMetrics = .{};
+    try harness.expectLowersToLirWithOptions(source.items, .{ .work_metrics_out = &metrics });
+    // Each link holds a different function, so each is an instance.
+    try std.testing.expect(metrics.lambda_instances >= links - 1);
+    return metrics.lambda_instance_terms;
+}
+
+test "issue 15089: telling apart a chain of functions made from functions is linear work" {
+    const at_16 = try numberedTerms(16);
+    const at_32 = try numberedTerms(32);
+    const at_64 = try numberedTerms(64);
+    try std.testing.expect(at_32 > at_16);
+    try std.testing.expect(at_64 - at_32 <= 2 * (at_32 - at_16) + 8);
 }
 
 const unread_crash_source =

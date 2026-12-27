@@ -58,6 +58,8 @@ pub const LoopForest = @import("LoopForest.zig");
 pub const DisjointSets = @import("DisjointSets.zig");
 /// Strongly connected components in topological order.
 pub const scc = @import("scc.zig");
+/// Class numbers for possibly cyclic terms, equal exactly for equal terms.
+pub const TermClasses = @import("TermClasses.zig").TermClasses;
 /// Compressed adjacency lists.
 pub const csr = @import("csr.zig");
 /// Developer-diagnostic counters for table storage work.
@@ -175,6 +177,7 @@ test "collections tests" {
     std.testing.refAllDecls(@import("LoopForest.zig"));
     std.testing.refAllDecls(@import("DisjointSets.zig"));
     std.testing.refAllDecls(@import("scc.zig"));
+    std.testing.refAllDecls(@import("TermClasses.zig"));
     std.testing.refAllDecls(@import("csr.zig"));
     std.testing.refAllDecls(@import("storage_work.zig"));
     std.testing.refAllDecls(@import("optional_id.zig"));

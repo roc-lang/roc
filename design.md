@@ -29116,51 +29116,37 @@ instance is an occurrence. A chain is not a further occurrence: it reads its
 head through the rest of it, so it denotes its head's occurrence under the
 instance the rest of it was assigned, which is known by lookup because every
 group the rest reads through is visited first. Occurrences are compared as
-infinite types: from the images of every scheme node, each read through the
+infinite types: by the images of every scheme node, each read through the
 occurrence's chain (its base instantiation, read through the chain of the
-instance it is read under), pairs of types are assumed equal while their
-parts are compared, so cycles close. Discovery asks the solver for those
-images (`Instances.ImageSource`), which makes and expands only the ones a
-comparison reaches. The function types' images alone do not
+instance it is read under). Discovery asks the solver for those
+images (`Instances.ImageSource`), which makes and expands only the ones it
+reads. The function types' images alone do not
 single out an instantiation: one set can hold two members of one lambda at
 two instantiations, whose captures a path from the function type cannot tell
-apart. Members compare by lambda and by their occurrences, which compare the
-same way unless their group is already visited, when they compare by
-instance. A set orders its members by lambda and then by instantiation, and
+apart. Members compare by lambda, by captures and by their occurrences, which
+compare the same way unless their group is already visited, when they compare
+by instance. A set orders its members by lambda and then by instantiation, and
 that order says nothing about which of one lambda's members are equal, so two
 sets compare each lambda's members as sets: every member on one side must
 equal some member on the other (lowering keeps one member per lambda and
-instance). A lambda held once on each side compares directly; otherwise each
-candidate pairing is a trial, compared to completion under the assumptions
-already made, and a failed trial takes back everything it assumed. Any other
-difference fails the whole comparison, so equality is exact: the assumed
-pairs are a bisimulation. So that no occurrence is compared with every
-earlier instance, discovery first keys each occurrence by its scheme nodes'
-outer constructors and distinct lambda symbols, which equal occurrences share.
-An occurrence whose key no earlier one has is an instance of its own. The
-instances of one key are sorted into a decision tree by where they differ.
-When an occurrence equals none of the instances at a leaf, discovery walks it
-and the leaf's first instance in step, as the comparison does, to the nearest
-pair of parts that differ locally, entering a lambda's members only where
-each side holds that lambda once. The path to that pair splits the leaf: an
-occurrence reads a label along the path (what each part on it holds apart
-from its children, with a run of one lambda's members read as the set of
-what they read), and equal occurrences read equal labels, so an occurrence is
-compared only with the instances under its own label, and an occurrence
-whose label is new there is a new instance without comparison. Instances no
-path tells apart stay at one leaf and are compared in turn. Neither the key
-nor a label decides equality: the comparison does. Labels are read with
-explicit frame storage, and test builds check every group's instances against
-comparing each occurrence with every earlier instance of its key.
-While one group's occurrences are classified, comparisons reuse each other's
-proofs. A pair of types an earlier successful comparison related is equal,
-so a later comparison skips it. A failed trial's members are unequal whatever
-was assumed around them, because a comparison reaches a mismatch only through
-pairs it compared and never through an assumption, so the same pairing is
-never tried again. Neither carries over to the next group: once a group is
-classified, its instances and classes change what its types resolve to.
-Equal occurrences are one instance, and
-each pair of types their comparison related becomes one class.
+instance).
+
+No occurrence is compared with another. Discovery first keys each occurrence
+by its scheme nodes' outer constructors and distinct lambda symbols, which
+equal occurrences share. An occurrence whose key no other has is an instance of
+its own, and nothing below its scheme nodes is read. The occurrences that share
+a key are numbered (`collections.TermClasses`), as is everything they reach:
+types, members and occurrences get equal numbers exactly when they are equal as
+infinite types. What lies on no cycle is numbered from the numbers of its
+parts, by one hash table lookup confirmed exactly. What lies on one cycle is
+numbered together, once everything the cycle reaches is: it is partitioned
+until every block agrees on what its items hold and on their parts' blocks,
+together with any cycle numbered before that it may repeat, whose numbers it
+then takes. So each type is read once however many occurrences reach it, and
+telling a group's occurrences apart costs what they reach together, not what
+each pair of them shares. Numbers do not outlive the visit: once a group is
+classified, its instances and classes change what its types resolve to. Equal
+occurrences are one instance, and the types with one number become one class.
 
 A group's first instance belongs to the global environment, which every type
 outside a further instance reads. Each further instance is an environment of
@@ -29215,7 +29201,7 @@ function to one procedure, which Direct LIR interns once and every such
 instance's calls reach. So when a group gets further instances, discovery
 also records for each of its functions at each further instance the first
 instance whose signature (arguments, result and the function's own captures)
-compares equal under the comparison procedure identity makes
+is equal as procedure identity renders it, numbering signatures the same way
 (`Table.specFnProcedure`), and the uses of those spec functions are summed.
 A function passed a different boxed closure at each of many call sites is
 then one procedure with many calls, not many single-use bodies.

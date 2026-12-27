@@ -4,13 +4,13 @@
 //! into one of the group's instances. Here `apply` is instantiated once per
 //! handler, and each handler gives it a distinct instance: the same wrapper
 //! lambda, capturing a different handler. Placing those occurrences must
-//! not compare each one against every instance found before it, so the
-//! number of whole-occurrence comparisons grows linearly with the handlers.
+//! not compare each one against every instance found before it, so what
+//! discovery numbers to tell them apart grows linearly with the handlers.
 const std = @import("std");
 const lir = @import("lir");
 const harness = @import("lower_to_lir_harness.zig");
 
-fn comparisons(handlers: usize) harness.LowerToLirHarnessError!usize {
+fn numberedTerms(handlers: usize) harness.LowerToLirHarnessError!usize {
     const gpa = std.testing.allocator;
     var source: std.ArrayList(u8) = .empty;
     defer source.deinit(gpa);
@@ -31,22 +31,22 @@ fn comparisons(handlers: usize) harness.LowerToLirHarnessError!usize {
 
     var metrics: lir.CheckedPipeline.WorkMetrics = .{};
     try harness.expectLowersToLirWithOptions(source.items, .{ .work_metrics_out = &metrics });
-    return metrics.lambda_instance_comparisons;
+    return metrics.lambda_instance_terms;
 }
 
-test "issue 13412: lambda-set instance discovery compares occurrences linearly" {
-    const at_16 = try comparisons(16);
-    const at_32 = try comparisons(32);
-    const at_64 = try comparisons(64);
+test "issue 13412: lambda-set instance discovery tells occurrences apart in linear work" {
+    const at_16 = try numberedTerms(16);
+    const at_32 = try numberedTerms(32);
+    const at_64 = try numberedTerms(64);
 
     const first_stretch = at_32 - at_16;
     const second_stretch = at_64 - at_32;
     if (second_stretch > first_stretch * 5 / 2) {
         std.debug.print(
-            "lambda-set instance discovery made {d}, {d} and {d} occurrence comparisons for 16, 32 and 64 handlers\n",
+            "lambda-set instance discovery numbered {d}, {d} and {d} terms for 16, 32 and 64 handlers\n",
             .{ at_16, at_32, at_64 },
         );
-        return error.InstanceComparisonsGrewSuperlinearly;
+        return error.InstanceWorkGrewSuperlinearly;
     }
 }
 
@@ -61,8 +61,8 @@ test "issue 13412: occurrences differing only deep inside their types are told a
     // `keep` is instantiated twice at record types nested `depth` deep,
     // whose innermost fields hold the same wrapper lambda capturing
     // different handlers. Every level is a node of `keep`'s scheme, so
-    // keying, comparing and telling apart the two occurrences, which share
-    // a key and differ only in that capture, each meet `depth` levels.
+    // keying and numbering the two occurrences, which share a key and differ
+    // only in that capture, each meet `depth` levels.
     const gpa = std.testing.allocator;
     var source: std.ArrayList(u8) = .empty;
     defer source.deinit(gpa);
@@ -82,38 +82,64 @@ test "issue 13412: occurrences differing only deep inside their types are told a
     try result;
 }
 
-test "issue 13412: occurrences sort into the instances comparing every earlier instance finds" {
-    // Instance discovery checks its classes against that full scan in test
-    // builds. Here equal occurrences recur, occurrences differ in the
-    // lambda, in what it captures, and in how many lambdas a set holds, and
-    // several share a key.
-    try harness.expectLowersToLir(
-        \\wrap = |f| |x| f(x)
-        \\
-        \\apply = |g| g(1)
-        \\
-        \\main! = |args| {
-        \\    n = List.len(args)
-        \\    m = n + 1
-        \\    inc = |x| x + 1
-        \\    add_n = |x| x + n
-        \\    add_m = |x| x + m
-        \\    either = if n > 2 inc else add_n
-        \\    other = if n > 3 add_m else add_n
-        \\    a = apply(wrap(inc))
-        \\    b = apply(wrap(add_n))
-        \\    c = apply(wrap(inc))
-        \\    d = apply(wrap(either))
-        \\    e = apply(wrap(other))
-        \\    f = apply(wrap(add_n))
-        \\    g = apply(wrap(either))
-        \\    h = apply(wrap(wrap(inc)))
-        \\    i = apply(wrap(wrap(add_m)))
-        \\    j = apply(wrap(wrap(inc)))
-        \\    k = apply(inc)
-        \\    l = apply(add_n)
-        \\    echo!((a + b + c + d + e + f + g + h + i + j + k + l).to_str())
+const distinct_occurrences =
+    \\wrap = |f| |x| f(x)
+    \\
+    \\apply = |g| g(1)
+    \\
+    \\main! = |args| {
+    \\    n = List.len(args)
+    \\    m = n + 1
+    \\    inc = |x| x + 1
+    \\    add_n = |x| x + n
+    \\    add_m = |x| x + m
+    \\    either = if n > 2 inc else add_n
+    \\    other = if n > 3 add_m else add_n
+    \\    a = apply(wrap(inc))
+    \\    b = apply(wrap(add_n))
+    \\    d = apply(wrap(either))
+    \\    e = apply(wrap(other))
+    \\    h = apply(wrap(wrap(inc)))
+    \\    i = apply(wrap(wrap(add_m)))
+    \\    k = apply(inc)
+    \\    l = apply(add_n)
+    \\
+;
+
+fn instances(rest: []const u8) harness.LowerToLirHarnessError!usize {
+    const gpa = std.testing.allocator;
+    const source = try std.mem.concat(gpa, u8, &.{ distinct_occurrences, rest });
+    defer gpa.free(source);
+    var metrics: lir.CheckedPipeline.WorkMetrics = .{};
+    try harness.expectLowersToLirWithOptions(source, .{ .work_metrics_out = &metrics });
+    return metrics.lambda_instances;
+}
+
+test "issue 13412: equal occurrences that share a key are one instance, and unequal ones are not" {
+    // The occurrences differ in the lambda, in what it captures, and in how
+    // many lambdas a set holds, and several share a key.
+    const distinct = try instances(
+        \\    echo!((a + b + d + e + h + i + k + l).to_str())
         \\    Ok({})
         \\}
     );
+    // Each of these repeats an occurrence above.
+    const repeated = try instances(
+        \\    c = apply(wrap(inc))
+        \\    f = apply(wrap(add_n))
+        \\    g = apply(wrap(either))
+        \\    j = apply(wrap(wrap(inc)))
+        \\    echo!((a + b + d + e + h + i + k + l + c + f + g + j).to_str())
+        \\    Ok({})
+        \\}
+    );
+    try std.testing.expectEqual(distinct, repeated);
+    // This one differs from every occurrence above only two wrappers deep.
+    const another = try instances(
+        \\    o = apply(wrap(wrap(add_n)))
+        \\    echo!((a + b + d + e + h + i + k + l + o).to_str())
+        \\    Ok({})
+        \\}
+    );
+    try std.testing.expect(another > distinct);
 }

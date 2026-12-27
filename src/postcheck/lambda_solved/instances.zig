@@ -23,7 +23,6 @@
 //! the group's own types with the instance's images for its scheme nodes.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const collections = @import("collections");
 const GuardedList = collections.GuardedList;
 const diagnostics = @import("base").dev_diagnostics;
@@ -72,8 +71,8 @@ pub const Census = struct {
     /// most any group has.
     instances: usize = 0,
     max_instances: usize = 0,
-    /// Instances whose functions' procedure identities equal an earlier
-    /// instance's: they differ only in erased callables' members or in a
+    /// Instances each of whose functions lowers to an earlier instance's
+    /// procedure: they differ only in erased callables' members or in a
     /// function's own callable set. Counted only with the diagnostic set.
     identity_equal_instances: usize = 0,
     /// Functions and expressions the further instances lower, against the
@@ -81,13 +80,9 @@ pub const Census = struct {
     instance_fns: usize = 0,
     instance_exprs: usize = 0,
     exprs: usize = 0,
-    /// Whole-occurrence comparisons (`instancesEqual`) made while placing
-    /// occurrences into their groups' instances.
-    instance_comparisons: usize = 0,
-    /// Member trials (`memberTrial`) begun while classifying occurrences,
-    /// and the type pairs whose contents those comparisons compared.
-    member_trials: usize = 0,
-    compared_pairs: usize = 0,
+    /// Types, occurrences and members numbered (`Discovery.numbers`) to tell
+    /// occurrences and procedures apart.
+    numbered_terms: usize = 0,
 };
 
 /// An instantiation read under an instance: a row made in, or named by, a
@@ -637,72 +632,46 @@ pub fn discover(allocator: Allocator, program: *Ast.Program, images: ImageSource
 /// instantiation it denotes.
 const Alias = struct { named: Occ, base: Occ };
 
-/// A type, occurrence or lambda-set member reached from an occurrence of a
-/// group being classified, as `Discovery.instancesEqual` compares them.
+/// What occurrences and procedures are told apart by: something reached from
+/// an occurrence of the group being visited.
 const Probe = union(enum) {
     /// A resolved type.
     ty: Ref,
     occ: Occ,
     /// The member at `index` of the resolved callable set `set`.
     member: struct { set: Ref, index: u32 },
+    /// What procedure identity renders of the function at `position` of the
+    /// group `occ` instantiates: its arguments, its result and its own
+    /// captures, not its own callable set.
+    signature: struct { occ: Occ, position: u32 },
+    /// The signatures of every function of the group `Occ` instantiates.
+    signatures: Occ,
 };
 
-/// A probe's children: `ordered` are compared pairwise in order; `members`
-/// are runs of one lambda's members, `run_lens` long, each compared as a
-/// set.
-const ProbeChildren = struct {
-    ordered: std.ArrayList(Probe) = .empty,
-    members: std.ArrayList(Probe) = .empty,
-    run_lens: std.ArrayList(u32) = .empty,
+/// Numbers probes, equal ones alike.
+const Numbers = collections.TermClasses(Probe);
 
-    fn clear(self: *ProbeChildren) void {
-        self.ordered.clearRetainingCapacity();
-        self.members.clearRetainingCapacity();
-        self.run_lens.clearRetainingCapacity();
+/// How `Numbers` reads a probe.
+const ProbeTerms = struct {
+    discovery: *Discovery,
+
+    pub fn label(self: ProbeTerms, probe: Probe) Allocator.Error!u64 {
+        return try self.discovery.probeLabel(probe);
     }
 
-    fn deinit(self: *ProbeChildren, allocator: Allocator) void {
-        self.ordered.deinit(allocator);
-        self.members.deinit(allocator);
-        self.run_lens.deinit(allocator);
+    pub fn labelsMatch(self: ProbeTerms, a: Probe, b: Probe) Allocator.Error!bool {
+        return try self.discovery.probeLabelsMatch(a, b);
+    }
+
+    pub fn parts(self: ProbeTerms, probe: Probe, out: *Numbers.Parts) Allocator.Error!void {
+        try self.discovery.probeParts(probe, out);
     }
 };
 
-/// A pair of probes `Discovery.witnessPath` reached, the pair it was reached
-/// from, and the step taken from there.
-const WitnessPair = struct { a: Probe, b: Probe, parent: u32, step: u32 };
+/// The first instance with some key, and whether it has its number. An
+/// instance whose key no other has needs none.
+const FirstOfKey = struct { class: u32, numbered: bool = false };
 
-/// A probe `Discovery.pathLabel` is reading: its own label, its children
-/// along the path (in `path_probes`), and the labels those read so far (in
-/// `path_labels`).
-const PathFrame = struct {
-    own: u64,
-    depth: u32,
-    probes_start: u32,
-    probes_len: u32 = 0,
-    next: u32 = 0,
-    labels_start: u32,
-};
-
-/// One `occurrenceKey`'s instances, sorted by where they differ. A split
-/// reads a path from each occurrence (`Discovery.pathLabel`), and equal
-/// occurrences read equal labels, so an occurrence can equal only the
-/// instances under its own label. A leaf holds instances no path has told
-/// apart.
-const Decision = union(enum) {
-    leaf: std.ArrayList(u32),
-    split: struct { path: []u32, children: std.AutoHashMapUnmanaged(u64, u32) },
-
-    fn deinit(self: *Decision, allocator: Allocator) void {
-        switch (self.*) {
-            .leaf => |*classes| classes.deinit(allocator),
-            .split => |*split| {
-                allocator.free(split.path);
-                split.children.deinit(allocator);
-            },
-        }
-    }
-};
 const Discovery = struct {
     allocator: Allocator,
     program: *Ast.Program,
@@ -726,42 +695,18 @@ const Discovery = struct {
     /// from the start, and a generalized group once it is visited.
     classified: std.DynamicBitSetUnmanaged = .{},
 
-    // Equality scratch.
-    assumed: std.AutoHashMapUnmanaged([2]Ref, void) = .empty,
-    assumed_occs: std.AutoHashMapUnmanaged([2]Occ, void) = .empty,
-    pending: std.ArrayList([2]Ref) = .empty,
-    /// How many member trials (`memberTrial`) enclose the comparison now,
-    /// and the assumptions made inside them, which a failed trial takes
-    /// back.
-    trial_depth: u32 = 0,
-    trial_assumed: std.ArrayList([2]Ref) = .empty,
-    trial_assumed_occs: std.ArrayList([2]Occ) = .empty,
-    /// Within one group's classification: the types earlier successful
-    /// comparisons showed equal, as a union-find from each joined type to
-    /// its parent, and the member pairs a trial showed unequal. A
-    /// comparison reaches a mismatch only through pairs it compared, never
-    /// through an assumption, so a failed trial's members are unequal
-    /// whatever was assumed around it. Both stay true while the group's
-    /// occurrences are classified, and are cleared when the next group's
-    /// visit starts.
-    proven_equal: std.AutoHashMapUnmanaged(Ref, Ref) = .empty,
-    proven_unequal: std.AutoHashMapUnmanaged([2]EnvMember, void) = .empty,
-    /// Whether comparisons follow procedure identity (`proc_identity.zig`):
-    /// erased callables by their source function type only, and a
-    /// function's own callable set not at all.
+    /// The numbers of what the group being visited is told apart by. Two
+    /// probes have one number exactly when they are equal as infinite types.
+    /// Once a group is classified, its instances and classes change what its
+    /// types resolve to, so no number outlives the visit that gave it.
+    numbers: Numbers = .{},
+    /// Whether numbers follow procedure identity (`proc_identity.zig`), which
+    /// renders an erased callable by its source function type only.
     relaxed: bool = false,
     /// Pairs of equal types, recorded once their group's instances are
     /// known.
     merges: std.ArrayList([2]Ref) = .empty,
     heads: std.ArrayList(Type.InstId) = .empty,
-    decisions: std.ArrayList(Decision) = .empty,
-    witness_queue: std.ArrayList(WitnessPair) = .empty,
-    witness_seen: std.AutoHashMapUnmanaged([2]Probe, void) = .empty,
-    probe_children: [2]ProbeChildren = .{ .{}, .{} },
-    path_frames: std.ArrayList(PathFrame) = .empty,
-    path_probes: std.ArrayList(Probe) = .empty,
-    path_labels: std.ArrayList(u64) = .empty,
-    path_children: ProbeChildren = .{},
 
     fn init(allocator: Allocator, program: *Ast.Program, images: ImageSource) Allocator.Error!Discovery {
         return .{ .allocator = allocator, .program = program, .images = images };
@@ -776,24 +721,9 @@ const Discovery = struct {
         self.allocator.free(self.group_images);
         self.occ_seen.deinit(self.allocator);
         self.classified.deinit(self.allocator);
-        self.assumed.deinit(self.allocator);
-        self.assumed_occs.deinit(self.allocator);
-        self.pending.deinit(self.allocator);
-        self.trial_assumed.deinit(self.allocator);
-        self.trial_assumed_occs.deinit(self.allocator);
-        self.proven_equal.deinit(self.allocator);
-        self.proven_unequal.deinit(self.allocator);
+        self.numbers.deinit(self.allocator);
         self.merges.deinit(self.allocator);
         self.heads.deinit(self.allocator);
-        for (self.decisions.items) |*decision| decision.deinit(self.allocator);
-        self.decisions.deinit(self.allocator);
-        self.witness_queue.deinit(self.allocator);
-        self.witness_seen.deinit(self.allocator);
-        for (&self.probe_children) |*children| children.deinit(self.allocator);
-        self.path_frames.deinit(self.allocator);
-        self.path_probes.deinit(self.allocator);
-        self.path_labels.deinit(self.allocator);
-        self.path_children.deinit(self.allocator);
     }
 
     fn table(self: *Discovery) *Table {
@@ -1020,8 +950,6 @@ const Discovery = struct {
         var reps: std.ArrayList(Occ) = .empty;
         defer reps.deinit(self.allocator);
         self.merges.clearRetainingCapacity();
-        self.proven_equal.clearRetainingCapacity();
-        self.proven_unequal.clearRetainingCapacity();
 
         // Every group a chain of this group reads through is classified
         // now, so each named occurrence denotes a known base occurrence.
@@ -1034,9 +962,9 @@ const Discovery = struct {
         }
         self.group_named[group].clearAndFree(self.allocator);
 
-        // Instances are numbered once every occurrence is placed, so
-        // comparisons meet this group's occurrences as types, not as
-        // numbered instances.
+        // Instances get their environments once every occurrence is placed, so
+        // this group's occurrences are told apart as types, not as
+        // instances.
         var classes: std.ArrayList(u32) = .empty;
         defer classes.deinit(self.allocator);
         const occs = try self.allocator.dupe(Occ, self.group_occs[group].items);
@@ -1046,25 +974,33 @@ const Discovery = struct {
             try classes.append(self.allocator, 0);
         } else if (occs.len > 1) {
             // An occurrence whose key no earlier one has starts an instance
-            // of its own; the rest are sorted among their key's instances
-            // (`placeOccurrence`).
-            for (self.decisions.items) |*decision| decision.deinit(self.allocator);
-            self.decisions.clearRetainingCapacity();
-            var roots: std.AutoHashMapUnmanaged(u64, u32) = .empty;
-            defer roots.deinit(self.allocator);
+            // of its own. The rest are numbered, along with the first of
+            // their key, and equal occurrences have equal numbers.
+            self.forgetNumbers();
+            var first_of_key: std.AutoHashMapUnmanaged(u64, FirstOfKey) = .empty;
+            defer first_of_key.deinit(self.allocator);
+            var class_of_number: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+            defer class_of_number.deinit(self.allocator);
             for (occs) |occ| {
-                const root = try roots.getOrPut(self.allocator, try self.occurrenceKey(group, occ));
-                if (root.found_existing) {
-                    try classes.append(self.allocator, try self.placeOccurrence(root.value_ptr.*, occ, &reps));
-                } else {
-                    const class: u32 = @intCast(reps.items.len);
-                    root.value_ptr.* = try self.newLeaf(class);
-                    try reps.append(self.allocator, occ);
-                    try classes.append(self.allocator, class);
-                }
+                const added: u32 = @intCast(reps.items.len);
+                const first = try first_of_key.getOrPut(self.allocator, try self.occurrenceKey(group, occ));
+                const class = if (first.found_existing) known: {
+                    if (!first.value_ptr.numbered) {
+                        first.value_ptr.numbered = true;
+                        try class_of_number.put(self.allocator, try self.numberOf(.{ .occ = reps.items[first.value_ptr.class] }), first.value_ptr.class);
+                    }
+                    const known = try class_of_number.getOrPut(self.allocator, try self.numberOf(.{ .occ = occ }));
+                    if (!known.found_existing) known.value_ptr.* = added;
+                    break :known known.value_ptr.*;
+                } else new: {
+                    first.value_ptr.* = .{ .class = added };
+                    break :new added;
+                };
+                if (class == added) try reps.append(self.allocator, occ);
+                try classes.append(self.allocator, class);
             }
+            try self.mergeEqualTypes();
         }
-        if (builtin.is_test) try self.expectFullScanClasses(group, occs, classes.items);
         for (occs, classes.items) |occ, class| try self.setClass(occ, class);
         for (aliases.items) |alias| try self.setClass(alias.named, t.classOf(alias.base));
         // The identity row reads the group's first instance, which for a
@@ -1080,23 +1016,6 @@ const Discovery = struct {
             // the delayed images living in them expand in place.
             try self.images.open(group);
             return;
-        }
-        if (diagnostics.isSet(.lambda_solve_stats) and reps.items.len > 1) {
-            // Relaxed comparisons decide a coarser equality, so what the
-            // strict ones proved unequal does not carry over.
-            self.proven_unequal.clearRetainingCapacity();
-            self.relaxed = true;
-            defer self.relaxed = false;
-            for (reps.items[1..], 1..) |later, later_index| {
-                for (reps.items[0..later_index]) |earlier| {
-                    const merges_before = self.merges.items.len;
-                    defer self.merges.shrinkRetainingCapacity(merges_before);
-                    if (try self.instancesEqual(earlier, later)) {
-                        t.census.identity_equal_instances += 1;
-                        break;
-                    }
-                }
-            }
         }
         t.census.instances += reps.items.len;
         t.census.max_instances = @max(t.census.max_instances, reps.items.len);
@@ -1221,31 +1140,42 @@ const Discovery = struct {
     fn assignProcedures(self: *Discovery, group: u32, reps: []const Occ) Allocator.Error!void {
         const t = self.table();
         const fns = self.program.binding_groups.group(group);
+        self.forgetNumbers();
         self.relaxed = true;
         defer self.relaxed = false;
-        var buckets: std.AutoHashMapUnmanaged(u64, std.ArrayList(u32)) = .empty;
-        defer {
-            var lists = buckets.valueIterator();
-            while (lists.next()) |list| list.deinit(self.allocator);
-            buckets.deinit(self.allocator);
-        }
-        for (fns, 0..) |fn_id, position| {
-            var lists = buckets.valueIterator();
-            while (lists.next()) |list| list.clearRetainingCapacity();
-            for (reps, 0..) |rep, class| {
-                const bucket = try buckets.getOrPut(self.allocator, try self.procedureKey(rep, fn_id, position));
-                if (!bucket.found_existing) bucket.value_ptr.* = .empty;
-                const same: ?u32 = for (bucket.value_ptr.items) |earlier| {
-                    const merges_before = self.merges.items.len;
-                    defer self.merges.shrinkRetainingCapacity(merges_before);
-                    if (try self.fnProceduresEqual(reps[earlier], rep, fn_id, position)) break earlier;
-                } else null;
-                if (same) |earlier| {
-                    const spec = t.specFn(fn_id, t.classEnv(group, @intCast(class)));
-                    t.spec_fns.items[@backingInt(spec) - t.fn_count].procedure = t.specFn(fn_id, t.classEnv(group, earlier));
-                } else {
-                    try bucket.value_ptr.append(self.allocator, @intCast(class));
+        var first_of_key: std.AutoHashMapUnmanaged(u64, FirstOfKey) = .empty;
+        defer first_of_key.deinit(self.allocator);
+        var class_of_number: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+        defer class_of_number.deinit(self.allocator);
+        for (fns, 0..) |fn_id, position_index| {
+            const position: u32 = @intCast(position_index);
+            first_of_key.clearRetainingCapacity();
+            class_of_number.clearRetainingCapacity();
+            for (reps, 0..) |rep, class_index| {
+                const class: u32 = @intCast(class_index);
+                const first = try first_of_key.getOrPut(self.allocator, try self.procedureKey(rep, position));
+                if (!first.found_existing) {
+                    first.value_ptr.* = .{ .class = class };
+                    continue;
                 }
+                if (!first.value_ptr.numbered) {
+                    first.value_ptr.numbered = true;
+                    try class_of_number.put(self.allocator, try self.numberOf(.{ .signature = .{ .occ = reps[first.value_ptr.class], .position = position } }), first.value_ptr.class);
+                }
+                const same = try class_of_number.getOrPut(self.allocator, try self.numberOf(.{ .signature = .{ .occ = rep, .position = position } }));
+                if (!same.found_existing) {
+                    same.value_ptr.* = class;
+                    continue;
+                }
+                const spec = t.specFn(fn_id, t.classEnv(group, class));
+                t.spec_fns.items[@backingInt(spec) - t.fn_count].procedure = t.specFn(fn_id, t.classEnv(group, same.value_ptr.*));
+            }
+        }
+        if (diagnostics.isSet(.lambda_solve_stats)) {
+            var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
+            defer seen.deinit(self.allocator);
+            for (reps) |rep| {
+                if ((try seen.getOrPut(self.allocator, try self.numberOf(.{ .signatures = rep }))).found_existing) t.census.identity_equal_instances += 1;
             }
         }
     }
@@ -1254,15 +1184,15 @@ const Discovery = struct {
     /// `position` one procedure: each signature type's outer constructor,
     /// the lambdas of a callable set, an erased callable's source function
     /// type, and how many captures the function's own member carries.
-    /// `fnProceduresEqual` decides the rest.
-    fn procedureKey(self: *Discovery, occ: Occ, fn_id: Lifted.FnId, position: usize) Allocator.Error!u64 {
+    /// The signature's number (`Probe.signature`) decides the rest.
+    fn procedureKey(self: *Discovery, occ: Occ, position: u32) Allocator.Error!u64 {
         const store = self.types();
-        const fn_ref = try self.fnSignature(try self.occChain(occ), occ.row, position);
-        const signature = store.get(fn_ref.ty).func;
+        const signature = try self.fnSignature(occ, position);
+        const func = store.get(signature.ty).func;
         var hash = std.hash.Wyhash.init(0);
-        for (0..signature.args.count()) |index| try self.hashProcedureKeyType(&hash, .{ .ty = store.spanItem(signature.args, index), .env = fn_ref.env });
-        try self.hashProcedureKeyType(&hash, .{ .ty = signature.ret, .env = fn_ref.env });
-        const captures = try self.ownCaptures(.{ .ty = signature.callable, .env = fn_ref.env }, self.program.lifted.getFn(fn_id).symbol);
+        for (0..func.args.count()) |index| try self.hashProcedureKeyType(&hash, .{ .ty = store.spanItem(func.args, index), .env = signature.env });
+        try self.hashProcedureKeyType(&hash, .{ .ty = func.ret, .env = signature.env });
+        const captures = try self.signatureCaptures(occ, signature, position);
         std.hash.autoHash(&hash, if (captures) |own| own.span.count() else std.math.maxInt(usize));
         return hash.final();
     }
@@ -1274,7 +1204,7 @@ const Discovery = struct {
         switch (value) {
             .lambda_set => |members| {
                 // Multiplicity of a lambda is not a discriminator: members
-                // at equivalent instantiations count once (`membersMatch`).
+                // at equivalent instantiations count once (`probeParts`).
                 var i: usize = 0;
                 while (i < members.count()) {
                     std.hash.autoHash(hash, self.types().memberItem(members, i).lambda);
@@ -1286,23 +1216,42 @@ const Discovery = struct {
         }
     }
 
-    /// Whether the function at `position` of the group `rep` and `other`
-    /// instantiate has signatures procedure identity renders alike. Runs
-    /// with `relaxed` set; the caller takes back the merges it records.
-    fn fnProceduresEqual(self: *Discovery, rep: Occ, other: Occ, fn_id: Lifted.FnId, position: usize) Allocator.Error!bool {
-        self.assumed.clearRetainingCapacity();
-        self.assumed_occs.clearRetainingCapacity();
-        self.pending.clearRetainingCapacity();
-        if (!try self.pushIdentityRoot(try self.occChain(rep), rep.row, try self.occChain(other), fn_id, position)) return false;
-        return try self.drain(0);
+    fn forgetNumbers(self: *Discovery) void {
+        self.numbers.clearRetainingCapacity();
     }
 
-    // Equality of occurrences as infinite types.
+    /// The number of `probe` among what has been numbered since
+    /// `forgetNumbers`.
+    fn numberOf(self: *Discovery, probe: Probe) Allocator.Error!u32 {
+        const numbered = self.numbers.termCount();
+        const number = try self.numbers.classOf(self.allocator, ProbeTerms{ .discovery = self }, probe);
+        self.table().census.numbered_terms += self.numbers.termCount() - numbered;
+        return number;
+    }
+
+    /// Record every type numbered since `forgetNumbers` as equal to the first
+    /// of its number.
+    fn mergeEqualTypes(self: *Discovery) Allocator.Error!void {
+        var first_of_number: std.AutoHashMapUnmanaged(u32, Ref) = .empty;
+        defer first_of_number.deinit(self.allocator);
+        for (0..self.numbers.termCount()) |index| {
+            const ref = switch (self.numbers.termAt(index)) {
+                .ty => |ref| ref,
+                .occ, .member, .signature, .signatures => continue,
+            };
+            const first = try first_of_number.getOrPut(self.allocator, self.numbers.classAt(index));
+            if (first.found_existing) {
+                try self.merges.append(self.allocator, .{ first.value_ptr.*, ref });
+            } else {
+                first.value_ptr.* = ref;
+            }
+        }
+    }
 
     /// Equal occurrences agree on every scheme node's outer constructor and
     /// on the lambda symbols in each callable set. Index those necessary
     /// conditions once per occurrence; captures, nested types, instantiations
-    /// and hash collisions are still decided by `instancesEqual`.
+    /// and hash collisions are told apart by their numbers.
     fn occurrenceKey(self: *Discovery, group: u32, occ: Occ) Allocator.Error!u64 {
         const chain = try self.occChain(occ);
         const poly_ = self.poly();
@@ -1317,7 +1266,7 @@ const Discovery = struct {
                 .link, .unbound, .primitive, .named, .record, .tuple, .tag_union, .list, .box, .func, .zst, .hole, .mono, .image => continue,
             };
             // Multiplicity of a lambda is not a discriminator: members at
-            // equivalent instantiations count once (`membersMatch`).
+            // equivalent instantiations count once (`probeParts`).
             var i: usize = 0;
             while (i < members.count()) {
                 std.hash.autoHash(&hash, self.types().memberItem(members, i).lambda);
@@ -1327,130 +1276,27 @@ const Discovery = struct {
         return hash.final();
     }
 
-    /// Whether `rep` and `other`, two occurrences of one group's
-    /// instantiations, give every scheme node equal images. Each pair of
-    /// types compared is assumed equal while its parts are compared, so
-    /// cycles close; any difference outside a member trial
-    /// (`memberTrial`) fails the whole comparison, so success means the
-    /// assumed pairs are a bisimulation. On success the pairs it
-    /// related are appended to `merges`.
-    fn instancesEqual(self: *Discovery, rep: Occ, other: Occ) Allocator.Error!bool {
-        self.assumed.clearRetainingCapacity();
-        self.assumed_occs.clearRetainingCapacity();
-        self.pending.clearRetainingCapacity();
-        if (self.relaxed) {
-            if (!try self.pushIdentityRoots(rep, other)) return false;
-        } else if (!try self.pushOccPair(rep, other)) return false;
-        return try self.drain(0);
+    /// The functions of the group `occ` instantiates.
+    fn groupFns(self: *Discovery, occ: Occ) []const Lifted.FnId {
+        return self.program.binding_groups.group(self.poly().row(occ.row).group);
     }
 
-    /// Compare the pending pairs above `base` and every pair they lead to.
-    fn drain(self: *Discovery, base: usize) Allocator.Error!bool {
-        while (self.pending.items.len > base) {
-            const pair = self.pending.pop().?;
-            const a = try self.resolved(pair[0]);
-            const b = try self.resolved(pair[1]);
-            if (std.meta.eql(a, b)) continue;
-            if (self.proven_equal.count() != 0 and std.meta.eql(self.provenClass(a), self.provenClass(b))) continue;
-            const entry = try self.assumed.getOrPut(self.allocator, .{ a, b });
-            if (entry.found_existing) continue;
-            if (self.trial_depth != 0) try self.trial_assumed.append(self.allocator, .{ a, b });
-            self.table().census.compared_pairs += 1;
-            if (!try self.contentsMatch(a, b)) return false;
-            try self.merges.append(self.allocator, .{ a, b });
-        }
-        return true;
-    }
-
-    /// The representative of the types earlier comparisons of this group's
-    /// occurrences showed equal to `ref`.
-    fn provenClass(self: *Discovery, ref: Ref) Ref {
-        var current = ref;
-        while (self.proven_equal.get(current)) |parent| current = parent;
-        return current;
-    }
-
-    fn proveEqual(self: *Discovery, a: Ref, b: Ref) Allocator.Error!void {
-        const kept = self.provenClass(a);
-        const joined = self.provenClass(b);
-        if (!std.meta.eql(kept, joined)) try self.proven_equal.put(self.allocator, joined, kept);
-    }
-
-    fn pushOccPair(self: *Discovery, a: Occ, b: Occ) Allocator.Error!bool {
-        if (std.meta.eql(a, b)) return true;
+    /// The function type at `occ` of the function at `position` of the group
+    /// `occ` instantiates.
+    fn fnSignature(self: *Discovery, occ: Occ, position: u32) Allocator.Error!Ref {
         const poly_ = self.poly();
-        const row_a = poly_.instantiations.items[@backingInt(a.row)];
-        const row_b = poly_.instantiations.items[@backingInt(b.row)];
-        if (row_a.group != row_b.group) return false;
-        // A classified group's occurrences compare by instance; until then
-        // they compare by their images.
-        if (self.classified.isSet(row_a.group)) {
-            try self.noteNewRows();
-            const t = self.table();
-            return t.classOf(try self.baseOcc(a)) == t.classOf(try self.baseOcc(b));
-        }
-        if (poly_.isIdentity(a.row) or poly_.isIdentity(b.row)) return false;
-        const entry = try self.assumed_occs.getOrPut(self.allocator, .{ a, b });
-        if (entry.found_existing) return true;
-        if (self.trial_depth != 0) try self.trial_assumed_occs.append(self.allocator, .{ a, b });
-        // Every scheme node's image, not only the function types': a set
-        // can hold two members of one lambda at two instantiations, so the
-        // path from a function type to a member's captures does not single
-        // out one instantiation's captures.
-        const chain_a = try self.occChain(a);
-        const chain_b = try self.occChain(b);
-        if (chain_a == chain_b) return true;
-        for (poly_.schemeNodes(poly_.schemes.items[row_a.group])) |node| {
-            const image_a = try self.chainImage(chain_a, node);
-            const image_b = try self.chainImage(chain_b, node);
-            try self.pending.append(self.allocator, .{ image_a, image_b });
-        }
-        return true;
-    }
-
-    /// The parts of two occurrences' function types a procedure identity
-    /// renders: arguments, results and the function's own captures, not its
-    /// own callable set.
-    fn pushIdentityRoots(self: *Discovery, a: Occ, b: Occ) Allocator.Error!bool {
-        const row = self.poly().instantiations.items[@backingInt(a.row)];
-        const chain_a = try self.occChain(a);
-        const chain_b = try self.occChain(b);
-        for (self.program.binding_groups.group(row.group), 0..) |fn_id, position| {
-            if (!try self.pushIdentityRoot(chain_a, a.row, chain_b, fn_id, position)) return false;
-        }
-        return true;
-    }
-
-    /// The signature of the function at `position` of the group `row`
-    /// instantiates, read through `chain`.
-    fn fnSignature(self: *Discovery, chain: Type.InstId, row: Type.InstId, position: usize) Allocator.Error!Ref {
-        const poly_ = self.poly();
-        const scheme = poly_.schemes.items[poly_.instantiations.items[@backingInt(row)].group];
+        const scheme = poly_.schemes.items[poly_.row(occ.row).group];
         const root = poly_.fn_roots.items[scheme.fn_roots_start + position];
-        return try self.resolved(try self.chainImage(chain, poly_.schemeNodes(scheme)[root]));
+        const chain = try self.occChain(occ);
+        return try self.resolved(try self.chainImage(chain, self.poly().schemeNodes(scheme)[root]));
     }
 
-    /// Push the parts of the signature of the function at `position` that
-    /// procedure identity renders, read through `chain_a` and `chain_b`.
-    fn pushIdentityRoot(self: *Discovery, chain_a: Type.InstId, row: Type.InstId, chain_b: Type.InstId, fn_id: Lifted.FnId, position: usize) Allocator.Error!bool {
-        const store = self.types();
-        const left_ref = try self.fnSignature(chain_a, row, position);
-        const right_ref = try self.fnSignature(chain_b, row, position);
-        const left = store.get(left_ref.ty).func;
-        const right = store.get(right_ref.ty).func;
-        if (!try self.pushSpanPairs(left.args, left_ref.env, right.args, right_ref.env)) return false;
-        try self.pending.append(self.allocator, .{ .{ .ty = left.ret, .env = left_ref.env }, .{ .ty = right.ret, .env = right_ref.env } });
-        const symbol = self.program.lifted.getFn(fn_id).symbol;
-        const left_captures = try self.ownCaptures(.{ .ty = left.callable, .env = left_ref.env }, symbol) orelse return false;
-        const right_captures = try self.ownCaptures(.{ .ty = right.callable, .env = right_ref.env }, symbol) orelse return false;
-        if (left_captures.span.count() != right_captures.span.count()) return false;
-        for (0..left_captures.span.count()) |index| {
-            try self.pending.append(self.allocator, .{
-                .{ .ty = store.captureItem(left_captures.span, index).ty, .env = left_captures.env },
-                .{ .ty = store.captureItem(right_captures.span, index).ty, .env = right_captures.env },
-            });
-        }
-        return true;
+    /// The captures of the function at `position` in its own callable set,
+    /// which its function type `signature` holds.
+    fn signatureCaptures(self: *Discovery, occ: Occ, signature: Ref, position: u32) Allocator.Error!?EnvSpan {
+        const callable = self.types().get(signature.ty).func.callable;
+        const symbol = self.program.lifted.getFn(self.groupFns(occ)[position]).symbol;
+        return try self.ownCaptures(.{ .ty = callable, .env = signature.env }, symbol);
     }
 
     const EnvSpan = struct { span: Type.Span, env: Env };
@@ -1467,325 +1313,40 @@ const Discovery = struct {
         return null;
     }
 
-    fn pushSpanPairs(self: *Discovery, a: Type.Span, a_env: Env, b: Type.Span, b_env: Env) Allocator.Error!bool {
-        if (a.count() != b.count()) return false;
-        const store = self.types();
-        for (0..a.count()) |index| {
-            try self.pending.append(self.allocator, .{ .{ .ty = store.spanItem(a, index), .env = a_env }, .{ .ty = store.spanItem(b, index), .env = b_env } });
-        }
-        return true;
-    }
-
-    fn pushPair(self: *Discovery, a: Type.TypeVarId, a_env: Env, b: Type.TypeVarId, b_env: Env) Allocator.Error!void {
-        try self.pending.append(self.allocator, .{ .{ .ty = a, .env = a_env }, .{ .ty = b, .env = b_env } });
-    }
-
-    fn contentsMatch(self: *Discovery, a: Ref, b: Ref) Allocator.Error!bool {
-        const store = self.types();
-        const left = store.get(a.ty);
-        const right = store.get(b.ty);
-        if (!contentsMatchLocally(store, left, right, self.relaxed)) return false;
-        switch (left) {
-            .link, .unbound, .mono, .image, .zst, .hole, .primitive => {},
-            .list => |elem| try self.pushPair(elem, a.env, right.list, b.env),
-            .box => |elem| try self.pushPair(elem, a.env, right.box, b.env),
-            .tuple => |items| return try self.pushSpanPairs(items, a.env, right.tuple, b.env),
-            .func => |func| {
-                if (!try self.pushSpanPairs(func.args, a.env, right.func.args, b.env)) return false;
-                try self.pushPair(func.callable, a.env, right.func.callable, b.env);
-                try self.pushPair(func.ret, a.env, right.func.ret, b.env);
-            },
-            .record => |fields| {
-                const other = right.record;
-                for (0..fields.count()) |index| {
-                    const lf = store.fieldItem(fields, index);
-                    const rf = store.fieldItem(other, index);
-                    try self.pushPair(lf.ty, a.env, rf.ty, b.env);
-                    if (lf.value_ty.get()) |value| try self.pushPair(value, a.env, rf.value_ty.get().?, b.env);
-                }
-            },
-            .tag_union => |tags| {
-                const other = right.tag_union;
-                for (0..tags.count()) |index| {
-                    if (!try self.pushSpanPairs(store.tagItem(tags, index).payloads, a.env, store.tagItem(other, index).payloads, b.env)) return false;
-                }
-            },
-            .named => |named| {
-                const other = right.named;
-                if (!try self.pushSpanPairs(named.args, a.env, other.args, b.env)) return false;
-                if (named.backing.get()) |backing| try self.pushPair(backing.ty, a.env, other.backing.get().?.ty, b.env);
-                for (0..named.declared_order.count()) |index| {
-                    switch (store.declaredFieldItem(named.declared_order, index)) {
-                        .named => {},
-                        .padding => |padding| try self.pushPair(padding, a.env, store.declaredFieldItem(other.declared_order, index).padding, b.env),
-                    }
-                }
-            },
-            .lambda_set => |members| return try self.membersMatch(members, a.env, right.lambda_set, b.env),
-            .erased => |erased| {
-                if (self.relaxed) return true;
-                const other = right.erased;
-                if (erased.abi_fn) |abi_fn| try self.pushPair(abi_fn, a.env, other.abi_fn.?, b.env);
-                return try self.membersMatch(erased.members, a.env, other.members, b.env);
-            },
-        }
-        return true;
-    }
-
-    // Sorting a group's occurrences by where they differ.
-
-    /// Checks `classes` against comparing each of `occs` with every instance
-    /// of its `occurrenceKey` found before it and taking the first equal
-    /// one, which the decision tree must agree with exactly. The comparisons
-    /// it makes leave no merges and no counts behind.
-    fn expectFullScanClasses(self: *Discovery, group: u32, occs: []const Occ, classes: []const u32) Allocator.Error!void {
-        if (occs.len < 2) return;
-        const t = self.table();
-        const census = t.census;
-        defer t.census = census;
-        var reps: std.ArrayList(Occ) = .empty;
-        defer reps.deinit(self.allocator);
-        var buckets: std.AutoHashMapUnmanaged(u64, std.ArrayList(u32)) = .empty;
-        defer {
-            var lists = buckets.valueIterator();
-            while (lists.next()) |list| list.deinit(self.allocator);
-            buckets.deinit(self.allocator);
-        }
-        for (occs, classes) |occ, class| {
-            const bucket = try buckets.getOrPut(self.allocator, try self.occurrenceKey(group, occ));
-            if (!bucket.found_existing) bucket.value_ptr.* = .empty;
-            const full_scan_class = for (bucket.value_ptr.items) |candidate| {
-                const merges_before = self.merges.items.len;
-                const equal = try self.instancesEqual(reps.items[candidate], occ);
-                self.merges.shrinkRetainingCapacity(merges_before);
-                if (equal) break candidate;
-            } else new: {
-                const candidate: u32 = @intCast(reps.items.len);
-                try bucket.value_ptr.append(self.allocator, candidate);
-                try reps.append(self.allocator, occ);
-                break :new candidate;
-            };
-            if (full_scan_class != class) Common.invariant("lambda-set instance discovery's decision tree disagreed with comparing every instance of a key");
-        }
-    }
-
-    /// The class of `occ` among the instances under `root`, a decision of
-    /// one `occurrenceKey`: the instance it equals, or a new instance
-    /// appended to `reps`. A leaf's instances are compared in turn; when
-    /// none equals `occ`, a path telling `occ` from the first of them splits
-    /// the leaf, so a later occurrence follows its label to its candidates.
-    fn placeOccurrence(self: *Discovery, root: u32, occ: Occ, reps: *std.ArrayList(Occ)) Allocator.Error!u32 {
-        const t = self.table();
-        var at = root;
-        while (true) {
-            switch (self.decisions.items[at]) {
-                .split => |split| {
-                    const label = try self.pathLabel(.{ .occ = occ }, split.path);
-                    const entry = try self.decisions.items[at].split.children.getOrPut(self.allocator, label);
-                    if (entry.found_existing) {
-                        at = entry.value_ptr.*;
-                        continue;
-                    }
-                    // No instance under this split reads `occ`'s label.
-                    const class: u32 = @intCast(reps.items.len);
-                    entry.value_ptr.* = try self.newLeaf(class);
-                    try reps.append(self.allocator, occ);
-                    return class;
-                },
-                .leaf => |leaf| {
-                    for (leaf.items) |class| {
-                        const merges_before = self.merges.items.len;
-                        t.census.instance_comparisons += 1;
-                        if (try self.instancesEqual(reps.items[class], occ)) {
-                            for (self.merges.items[merges_before..]) |pair| try self.proveEqual(pair[0], pair[1]);
-                            return class;
-                        }
-                        self.merges.shrinkRetainingCapacity(merges_before);
-                    }
-                    const class: u32 = @intCast(reps.items.len);
-                    try reps.append(self.allocator, occ);
-                    const path = try self.witnessPath(reps.items[leaf.items[0]], occ) orelse {
-                        try self.decisions.items[at].leaf.append(self.allocator, class);
-                        return class;
-                    };
-                    errdefer self.allocator.free(path);
-                    var children: std.AutoHashMapUnmanaged(u64, u32) = .empty;
-                    errdefer children.deinit(self.allocator);
-                    for (leaf.items) |leaf_class| try self.sortUnder(&children, leaf_class, try self.pathLabel(.{ .occ = reps.items[leaf_class] }, path));
-                    try self.sortUnder(&children, class, try self.pathLabel(.{ .occ = occ }, path));
-                    self.decisions.items[at].deinit(self.allocator);
-                    self.decisions.items[at] = .{ .split = .{ .path = path, .children = children } };
-                    return class;
-                },
-            }
-        }
-    }
-
-    fn newLeaf(self: *Discovery, class: u32) Allocator.Error!u32 {
-        const at: u32 = @intCast(self.decisions.items.len);
-        var classes: std.ArrayList(u32) = .empty;
-        try classes.append(self.allocator, class);
-        errdefer classes.deinit(self.allocator);
-        try self.decisions.append(self.allocator, .{ .leaf = classes });
-        return at;
-    }
-
-    fn sortUnder(self: *Discovery, children: *std.AutoHashMapUnmanaged(u64, u32), class: u32, label: u64) Allocator.Error!void {
-        const entry = try children.getOrPut(self.allocator, label);
-        if (entry.found_existing) {
-            try self.decisions.items[entry.value_ptr.*].leaf.append(self.allocator, class);
-        } else {
-            entry.value_ptr.* = try self.newLeaf(class);
-        }
-    }
-
-    /// A path from `rep` and `occ` to a pair of probes with different
-    /// labels, found by walking the two in step as `instancesEqual` does,
-    /// nearest pairs first. The walk enters a lambda's members only where
-    /// each side holds the lambda once, the one pairing of them; with none
-    /// to try, it finds no path.
-    fn witnessPath(self: *Discovery, rep: Occ, occ: Occ) Allocator.Error!?[]u32 {
-        const queue = &self.witness_queue;
-        queue.clearRetainingCapacity();
-        self.witness_seen.clearRetainingCapacity();
-        try queue.append(self.allocator, .{ .a = .{ .occ = rep }, .b = .{ .occ = occ }, .parent = std.math.maxInt(u32), .step = 0 });
-        var at: u32 = 0;
-        while (at < queue.items.len) : (at += 1) {
-            const pair = queue.items[at];
-            if (std.meta.eql(pair.a, pair.b)) continue;
-            if ((try self.witness_seen.getOrPut(self.allocator, .{ pair.a, pair.b })).found_existing) continue;
-            if (try self.probeLabel(pair.a) != try self.probeLabel(pair.b)) {
-                var len: usize = 0;
-                var walk = at;
-                while (queue.items[walk].parent != std.math.maxInt(u32)) : (walk = queue.items[walk].parent) len += 1;
-                const path = try self.allocator.alloc(u32, len);
-                walk = at;
-                while (len > 0) : (walk = queue.items[walk].parent) {
-                    len -= 1;
-                    path[len] = queue.items[walk].step;
-                }
-                return path;
-            }
-            // Equal labels with different shapes are a collision, and lead
-            // nowhere.
-            if (!self.probesMatchLocally(pair.a, pair.b)) continue;
-            const left = &self.probe_children[0];
-            const right = &self.probe_children[1];
-            left.clear();
-            right.clear();
-            try self.probeChildren(pair.a, left);
-            try self.probeChildren(pair.b, right);
-            for (left.ordered.items, right.ordered.items, 0..) |a, b, index| {
-                try queue.append(self.allocator, .{ .a = a, .b = b, .parent = at, .step = @intCast(index) });
-            }
-            var left_start: usize = 0;
-            var right_start: usize = 0;
-            for (left.run_lens.items, right.run_lens.items, 0..) |left_len, right_len, run_index| {
-                if (left_len == 1 and right_len == 1) try queue.append(self.allocator, .{
-                    .a = left.members.items[left_start],
-                    .b = right.members.items[right_start],
-                    .parent = at,
-                    .step = @intCast(left.ordered.items.len + run_index),
-                });
-                left_start += left_len;
-                right_start += right_len;
-            }
-        }
-        return null;
-    }
-
-    /// What `probe` reads along `path`: its label, then what the child the
-    /// step names reads along the rest. A step past the ordered children
-    /// names a run of members, which reads the set of what its members
-    /// read, as `membersMatch` compares runs. Equal probes read equal labels.
-    fn pathLabel(self: *Discovery, probe: Probe, path: []const u32) Allocator.Error!u64 {
-        const frames = &self.path_frames;
-        const labels = &self.path_labels;
-        frames.clearRetainingCapacity();
-        self.path_probes.clearRetainingCapacity();
-        labels.clearRetainingCapacity();
-        try self.pushPathFrame(probe, path, 0);
-        while (true) {
-            const top = &frames.items[frames.items.len - 1];
-            if (top.next < top.probes_len) {
-                const child = self.path_probes.items[top.probes_start + top.next];
-                const child_depth = top.depth + 1;
-                top.next += 1;
-                try self.pushPathFrame(child, path, child_depth);
-                continue;
-            }
-            const frame = frames.pop().?;
-            const read = labels.items[frame.labels_start..];
-            std.mem.sortUnstable(u64, read, {}, std.sort.asc(u64));
-            var hash = std.hash.Wyhash.init(0);
-            std.hash.autoHash(&hash, frame.own);
-            for (read, 0..) |label, index| {
-                if (index != 0 and read[index - 1] == label) continue;
-                std.hash.autoHash(&hash, label);
-            }
-            labels.shrinkRetainingCapacity(frame.labels_start);
-            self.path_probes.shrinkRetainingCapacity(frame.probes_start);
-            if (frames.items.len == 0) return hash.final();
-            try labels.append(self.allocator, hash.final());
-        }
-    }
-
-    /// Starts reading `probe`, `depth` steps along `path`: its own label,
-    /// and the children the next step names.
-    fn pushPathFrame(self: *Discovery, probe: Probe, path: []const u32, depth: u32) Allocator.Error!void {
-        const probes = &self.path_probes;
-        var frame: PathFrame = .{
-            .own = try self.probeLabel(probe),
-            .depth = depth,
-            .probes_start = @intCast(probes.items.len),
-            .labels_start = @intCast(self.path_labels.items.len),
-        };
-        if (depth < path.len) {
-            const children = &self.path_children;
-            children.clear();
-            try self.probeChildren(probe, children);
-            const step = path[depth];
-            if (step < children.ordered.items.len) {
-                try probes.append(self.allocator, children.ordered.items[step]);
-            } else {
-                const run_index = step - children.ordered.items.len;
-                if (run_index < children.run_lens.items.len) {
-                    var start: usize = 0;
-                    for (children.run_lens.items[0..run_index]) |len| start += len;
-                    try probes.appendSlice(self.allocator, children.members.items[start..][0..children.run_lens.items[run_index]]);
-                }
-            }
-            frame.probes_len = @intCast(probes.items.len - frame.probes_start);
-        }
-        try self.path_frames.append(self.allocator, frame);
-    }
-
-    /// The probes `instancesEqual` compares `probe`'s parts as, in the
-    /// order it pairs them.
-    fn probeChildren(self: *Discovery, probe: Probe, children: *ProbeChildren) Allocator.Error!void {
+    /// The parts of `probe`. A set orders its members by lambda, then by
+    /// instantiation, and can hold one lambda at several instantiations,
+    /// whose order says nothing about which of them are equal; and lowering
+    /// keeps one member per lambda and instance (`canonicalMembers`). So the
+    /// members of each lambda are a run, compared as a set.
+    fn probeParts(self: *Discovery, probe: Probe, out: *Numbers.Parts) Allocator.Error!void {
         const store = self.types();
         switch (probe) {
             .occ => |occ| {
                 const poly_ = self.poly();
                 const row = poly_.instantiations.items[@backingInt(occ.row)];
-                // A classified group's occurrence, or an identity one, is
-                // compared whole (`pushOccPair`).
+                // A classified group's occurrences are told apart by
+                // instance, and an identity one equals only itself. Until a
+                // group is classified, its occurrences are every scheme
+                // node's image, not only the function types': a set can hold
+                // two members of one lambda at two instantiations, so the
+                // path from a function type to a member's captures does not
+                // single out one instantiation's captures.
                 if (self.classified.isSet(row.group) or poly_.isIdentity(occ.row)) return;
                 const chain = try self.occChain(occ);
                 for (poly_.schemeNodes(poly_.schemes.items[row.group])) |node| {
-                    try children.ordered.append(self.allocator, .{ .ty = try self.resolved(try self.chainImage(chain, node)) });
+                    try out.ordered.append(self.allocator, .{ .ty = try self.resolved(try self.chainImage(chain, node)) });
                 }
             },
             .member => |at| {
                 const member = store.memberItem(callableMembers(store, at.set), at.index);
-                try children.ordered.append(self.allocator, .{ .occ = self.table().occOf(self.program, member.inst, at.set.env) });
+                try out.ordered.append(self.allocator, .{ .occ = self.table().occOf(self.program, member.inst, at.set.env) });
                 for (0..member.captures.count()) |index| {
-                    try self.appendTy(&children.ordered, store.captureItem(member.captures, index).ty, at.set.env);
+                    try self.appendTy(&out.ordered, store.captureItem(member.captures, index).ty, at.set.env);
                 }
             },
             .ty => |ref| {
                 const env = ref.env;
-                const ordered = &children.ordered;
+                const ordered = &out.ordered;
                 switch (store.get(ref.ty)) {
                     .link, .unbound, .mono, .image, .zst, .hole, .primitive => {},
                     .list => |elem| try self.appendTy(ordered, elem, env),
@@ -1812,12 +1373,23 @@ const Discovery = struct {
                             .padding => |padding| try self.appendTy(ordered, padding, env),
                         };
                     },
-                    .lambda_set => |members| try self.appendRuns(children, ref, members),
-                    .erased => |erased| {
+                    .lambda_set => |members| try self.appendRuns(out, ref, members),
+                    .erased => |erased| if (!self.relaxed) {
                         if (erased.abi_fn) |abi_fn| try self.appendTy(ordered, abi_fn, env);
-                        try self.appendRuns(children, ref, erased.members);
+                        try self.appendRuns(out, ref, erased.members);
                     },
                 }
+            },
+            .signature => |at| {
+                const signature = try self.fnSignature(at.occ, at.position);
+                const captures = try self.signatureCaptures(at.occ, signature, at.position) orelse return;
+                const func = store.get(signature.ty).func;
+                try self.appendSpan(&out.ordered, func.args, signature.env);
+                try self.appendTy(&out.ordered, func.ret, signature.env);
+                for (0..captures.span.count()) |index| try self.appendTy(&out.ordered, store.captureItem(captures.span, index).ty, captures.env);
+            },
+            .signatures => |occ| for (0..self.groupFns(occ).len) |position| {
+                try out.ordered.append(self.allocator, .{ .signature = .{ .occ = occ, .position = @intCast(position) } });
             },
         }
     }
@@ -1830,12 +1402,12 @@ const Discovery = struct {
         for (0..items.count()) |index| try self.appendTy(list, self.types().spanItem(items, index), env);
     }
 
-    fn appendRuns(self: *Discovery, children: *ProbeChildren, set: Ref, members: Type.Span) Allocator.Error!void {
+    fn appendRuns(self: *Discovery, out: *Numbers.Parts, set: Ref, members: Type.Span) Allocator.Error!void {
         var start: usize = 0;
         while (start < members.count()) {
             const end = lambdaRunEnd(self.types(), members, start);
-            for (start..end) |index| try children.members.append(self.allocator, .{ .member = .{ .set = set, .index = @intCast(index) } });
-            try children.run_lens.append(self.allocator, @intCast(end - start));
+            for (start..end) |index| try out.members.append(self.allocator, .{ .member = .{ .set = set, .index = @intCast(index) } });
+            try out.run_lens.append(self.allocator, @intCast(end - start));
             start = end;
         }
     }
@@ -1848,8 +1420,7 @@ const Discovery = struct {
         };
     }
 
-    /// A hash of what `probe` holds apart from its children, which probes
-    /// `instancesEqual` finds equal share.
+    /// A hash of what `probe` holds apart from its parts.
     fn probeLabel(self: *Discovery, probe: Probe) Allocator.Error!u64 {
         var hash = std.hash.Wyhash.init(0);
         std.hash.autoHash(&hash, std.meta.activeTag(probe));
@@ -1903,11 +1474,24 @@ const Discovery = struct {
                     .lambda_set => |members| hashLambdas(store, &hash, members),
                     .erased => |erased| {
                         std.hash.autoHash(&hash, erased.source_fn_ty.bytes);
+                        if (self.relaxed) return hash.final();
                         std.hash.autoHash(&hash, erased.abi_fn == null);
                         hashLambdas(store, &hash, erased.members);
                     },
                 }
             },
+            .signature => |at| {
+                const signature = try self.fnSignature(at.occ, at.position);
+                std.hash.autoHash(&hash, at.position);
+                std.hash.autoHash(&hash, self.types().get(signature.ty).func.args.count());
+                if (try self.signatureCaptures(at.occ, signature, at.position)) |captures| {
+                    std.hash.autoHash(&hash, captures.span.count());
+                } else {
+                    // Equal only to itself.
+                    std.hash.autoHash(&hash, at.occ);
+                }
+            },
+            .signatures => {},
         }
         return hash.final();
     }
@@ -1920,21 +1504,43 @@ const Discovery = struct {
         }
     }
 
-    /// Whether probes `a` and `b` agree on everything but their children.
-    fn probesMatchLocally(self: *Discovery, a: Probe, b: Probe) bool {
+    /// Whether probes `a` and `b` agree on everything but their parts.
+    fn probeLabelsMatch(self: *Discovery, a: Probe, b: Probe) Allocator.Error!bool {
         if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
         const store = self.types();
-        return switch (a) {
-            .occ => |occ| self.poly().instantiations.items[@backingInt(occ.row)].group == self.poly().instantiations.items[@backingInt(b.occ.row)].group,
-            .member => |at| store.memberItem(callableMembers(store, at.set), at.index).captures.count() ==
-                store.memberItem(callableMembers(store, b.member.set), b.member.index).captures.count(),
-            .ty => |ref| contentsMatchLocally(store, store.get(ref.ty), store.get(b.ty.ty), false),
-        };
+        switch (a) {
+            .occ => |occ| {
+                const poly_ = self.poly();
+                const group = poly_.row(occ.row).group;
+                if (group != poly_.row(b.occ.row).group) return false;
+                if (self.classified.isSet(group)) {
+                    try self.noteNewRows();
+                    const t = self.table();
+                    return t.classOf(try self.baseOcc(occ)) == t.classOf(try self.baseOcc(b.occ));
+                }
+                return !poly_.isIdentity(occ.row) and !poly_.isIdentity(b.occ.row);
+            },
+            .member => |at| {
+                const left = store.memberItem(callableMembers(store, at.set), at.index);
+                const right = store.memberItem(callableMembers(store, b.member.set), b.member.index);
+                return left.lambda == right.lambda and left.captures.count() == right.captures.count();
+            },
+            .ty => |ref| return contentsMatchLocally(store, store.get(ref.ty), store.get(b.ty.ty), self.relaxed),
+            .signature => |at| {
+                if (at.position != b.signature.position) return false;
+                const left = try self.fnSignature(at.occ, at.position);
+                const right = try self.fnSignature(b.signature.occ, at.position);
+                if (store.get(left.ty).func.args.count() != store.get(right.ty).func.args.count()) return false;
+                const left_captures = try self.signatureCaptures(at.occ, left, at.position) orelse return false;
+                const right_captures = try self.signatureCaptures(b.signature.occ, right, at.position) orelse return false;
+                return left_captures.span.count() == right_captures.span.count();
+            },
+            .signatures => return true,
+        }
     }
 
-    /// Whether two contents agree on everything but the types they hold, as
-    /// `contentsMatch` requires before comparing those. A type with no
-    /// content of its own is equal only to itself.
+    /// Whether two contents agree on everything but the types they hold. A
+    /// type with no content of its own is equal only to itself.
     fn contentsMatchLocally(store: *const Type.Store, left: Type.Content, right: Type.Content, relaxed: bool) bool {
         if (std.meta.activeTag(left) != std.meta.activeTag(right)) return false;
         switch (left) {
@@ -2013,102 +1619,13 @@ const Discovery = struct {
         return left == a.count() and right == b.count();
     }
 
-    /// Whether two sets hold the same members. A set is ordered by lambda,
-    /// then by instantiation, and can hold one lambda at several
-    /// instantiations, whose order says nothing about which of them are
-    /// equal; and lowering keeps one member per lambda and instance
-    /// (`canonicalMembers`). So the members of each lambda are compared as
-    /// sets: every member of one side must equal some member of the other.
-    /// A lambda held once on each side has one candidate and is compared
-    /// directly; otherwise each candidate pairing is a trial.
-    fn membersMatch(self: *Discovery, a: Type.Span, a_env: Env, b: Type.Span, b_env: Env) Allocator.Error!bool {
-        const store = self.types();
-        var left: usize = 0;
-        var right: usize = 0;
-        while (left < a.count() or right < b.count()) {
-            if (left == a.count() or right == b.count()) return false;
-            const lambda = store.memberItem(a, left).lambda;
-            if (store.memberItem(b, right).lambda != lambda) return false;
-            const left_end = lambdaRunEnd(store, a, left);
-            const right_end = lambdaRunEnd(store, b, right);
-            if (left_end - left == 1 and right_end - right == 1) {
-                if (!try self.pushMemberPair(store.memberItem(a, left), a_env, store.memberItem(b, right), b_env)) return false;
-            } else {
-                for (left..left_end) |left_index| {
-                    const member = store.memberItem(a, left_index);
-                    const found = for (right..right_end) |right_index| {
-                        if (try self.memberTrial(member, a_env, store.memberItem(b, right_index), b_env)) break true;
-                    } else false;
-                    if (!found) return false;
-                }
-                for (right..right_end) |right_index| {
-                    const member = store.memberItem(b, right_index);
-                    const found = for (left..left_end) |left_index| {
-                        if (try self.memberTrial(store.memberItem(a, left_index), a_env, member, b_env)) break true;
-                    } else false;
-                    if (!found) return false;
-                }
-            }
-            left = left_end;
-            right = right_end;
-        }
-        return true;
-    }
-
     fn lambdaRunEnd(store: *const Type.Store, members: Type.Span, start: usize) usize {
         const lambda = store.memberItem(members, start).lambda;
         var end = start + 1;
         while (end < members.count() and store.memberItem(members, end).lambda == lambda) end += 1;
         return end;
     }
-
-    fn pushMemberPair(self: *Discovery, lm: Type.FnMember, a_env: Env, rm: Type.FnMember, b_env: Env) Allocator.Error!bool {
-        const store = self.types();
-        const t = self.table();
-        if (!try self.pushOccPair(t.occOf(self.program, lm.inst, a_env), t.occOf(self.program, rm.inst, b_env))) return false;
-        if (lm.captures.count() != rm.captures.count()) return false;
-        for (0..lm.captures.count()) |capture| {
-            try self.pushPair(store.captureItem(lm.captures, capture).ty, a_env, store.captureItem(rm.captures, capture).ty, b_env);
-        }
-        return true;
-    }
-
-    /// Whether two members are equal, compared to completion under the
-    /// assumptions already made. A trial that fails takes back every
-    /// assumption and merge it made, so a failed pairing leaves the
-    /// comparison as it was; a trial that succeeds keeps them. Every kept
-    /// assumption is then either a pair of equal types or part of a
-    /// comparison that fails as a whole, so the comparison stays exact.
-    fn memberTrial(self: *Discovery, lm: Type.FnMember, a_env: Env, rm: Type.FnMember, b_env: Env) Allocator.Error!bool {
-        const key: [2]EnvMember = .{ .{ .member = lm, .env = a_env }, .{ .member = rm, .env = b_env } };
-        if (self.proven_unequal.contains(key)) return false;
-        const base = self.pending.items.len;
-        const merges_before = self.merges.items.len;
-        const assumed_before = self.trial_assumed.items.len;
-        const assumed_occs_before = self.trial_assumed_occs.items.len;
-        self.table().census.member_trials += 1;
-        self.trial_depth += 1;
-        defer {
-            self.trial_depth -= 1;
-            if (self.trial_depth == 0) {
-                self.trial_assumed.clearRetainingCapacity();
-                self.trial_assumed_occs.clearRetainingCapacity();
-            }
-        }
-        if (try self.pushMemberPair(lm, a_env, rm, b_env) and try self.drain(base)) return true;
-        for (self.trial_assumed.items[assumed_before..]) |pair| _ = self.assumed.remove(pair);
-        for (self.trial_assumed_occs.items[assumed_occs_before..]) |pair| _ = self.assumed_occs.remove(pair);
-        self.trial_assumed.shrinkRetainingCapacity(assumed_before);
-        self.trial_assumed_occs.shrinkRetainingCapacity(assumed_occs_before);
-        self.pending.shrinkRetainingCapacity(base);
-        self.merges.shrinkRetainingCapacity(merges_before);
-        try self.proven_unequal.put(self.allocator, key, {});
-        return false;
-    }
 };
-
-/// A member of a callable set, read under an environment.
-const EnvMember = struct { member: Type.FnMember, env: Env };
 
 /// The parts of a generic group's bodies, and which of their types depend on
 /// the group's instance.
