@@ -17032,18 +17032,18 @@ Five consumers keep the rule exact, and instances keep it after checking:
 - Unification relates every repeated tag it gathers to the first one
   (`relateChainDuplicateTags`), so a relation that flattens a chain never
   discards a repeated occurrence's payload, and rejects every repeated field
-  (`rejectChainDuplicateFields`). When
-  occurrences fail to relate, or are a field's, the conflict belongs to the row, not to the
-  relation: the unifier stops and names the row (`Scratch.repeatedLabelRow`),
-  and the checker, outside speculative probes, normalizes that row and relates
-  the operands again. Repeated tags relate before the two rows merge, since
-  the merged row keeps one occurrence of each. When the row is one the relation
-  minted by opening a nominal application's backing, the unifier names the
-  application instead: every relation of it opens a row that repeats the label,
-  so the checker validates the application's opening
-  (`validateSettledNominalBackings`) and the application becomes `err`. A conflicting repeat is reported once, as the row's
-  conflicting-label report, never also as a mismatch of the relation that
-  found it.
+  (`rejectChainDuplicateFields`). When occurrences fail to relate, or are a
+  field's, the conflict belongs to the row, not to the relation: the unifier
+  stops and names the row (`Scratch.repeatedLabelRow`), and the checker, outside
+  speculative probes, normalizes that row and relates the operands again.
+  Repeated tags relate before the two rows merge, since the merged row keeps one
+  occurrence of each. When the row is one the relation minted by opening a
+  nominal application's backing, the unifier names the application instead:
+  every relation of it opens a row that repeats the label, so the checker
+  validates the application's opening (`validateSettledNominalBackings`) and the
+  application becomes `err`. A conflicting repeat is reported once, as the row's
+  conflicting-label report, never also as a mismatch of the relation that found
+  it.
 - `normalizeRowUnion` returns a record row's first repeated field as the row's
   conflict. In a tag row it relates each repeated occurrence to the next one out,
   then rewrites the row part that holds the outer copy to omit it. Inner
