@@ -11995,89 +11995,96 @@ fn someDeclarationExtendsRows(self: *Self) Allocator.Error!bool {
 }
 
 /// Reject the annotation whose type was just generated at `anno` if it writes
-/// a nominal application that is no type, because opening its backing builds a
-/// row that is invalid or whose repeated label conflicts. The conflict is
-/// reported at the annotation, and the annotation becomes an error before
-/// anything is related to it, so neither the body nor a use of the value
-/// reports it again.
+/// a nominal application that is no type (`annotationConflicts`). It becomes an
+/// error before anything is related to it, so neither the body nor a use of the
+/// value reports the conflict again.
+fn rejectConflictingAnnotation(self: *Self, anno: Var, env: *Env) Allocator.Error!void {
+    if (try self.annotationConflicts(anno, env)) try self.types.rejectClass(anno);
+}
+
+/// Whether the type generated for an annotation at `anno`, or a method
+/// requirement its type variables state, holds a nominal application that is no
+/// type, because opening its backing builds a row that is invalid or whose
+/// repeated label conflicts. Each one is reported at the annotation or
+/// requirement that writes it.
 ///
 /// Like a declaration's applications (`validateDeclaredApplications`), each is
 /// opened in a copy whose type variables are rigid, so the annotation keeps the
 /// type it states.
-fn rejectConflictingAnnotation(self: *Self, anno: Var, where: ?CIR.WhereClause.Span, env: *Env) Allocator.Error!void {
-    if (!try self.someDeclarationExtendsRows()) return;
+fn annotationConflicts(self: *Self, anno: Var, env: *Env) Allocator.Error!bool {
+    if (!try self.someDeclarationExtendsRows()) return false;
 
     var applications: std.ArrayListUnmanaged(SettledNominalApplication) = .empty;
     defer applications.deinit(self.gpa);
-    {
-        self.closed_walk_seen.beginTraversal();
-        defer self.closed_walk_seen.endTraversal();
-        try self.appendSuspectApplications(anno, anno, &applications);
-        if (where) |where_span| {
-            for (self.cir.store.sliceWhereClauses(where_span)) |where_idx| {
-                const generated: CIR.TypeAnno.Idx = switch (self.cir.store.getWhereClause(where_idx)) {
-                    .w_method => |method| method.anno,
-                    .w_alias => |alias| alias.alias,
-                    .w_malformed => continue,
-                };
-                const generated_var = ModuleEnv.varFrom(generated);
-                try self.appendSuspectApplications(generated_var, generated_var, &applications);
-            }
-        }
-    }
-    if (applications.items.len == 0) return;
+    try self.collectSuspectApplications(anno, &applications);
+    if (applications.items.len == 0) return false;
 
     for (applications.items) |*reached| reached.application = try self.copyApplicationToOpen(reached.application, &.{}, env);
     var invalid_rows: std.ArrayListUnmanaged(Var) = .empty;
     defer invalid_rows.deinit(self.gpa);
     try self.validateSettledNominalBackings(env, applications.items, &invalid_rows);
-    if (invalid_rows.items.len != 0) try self.types.rejectClass(anno);
+    return invalid_rows.items.len != 0;
 }
 
 /// Append each nominal application `root` reaches whose opening could build a
-/// row that is invalid or repeats a label.
-fn appendSuspectApplications(self: *Self, root: Var, origin: Var, applications: *std.ArrayListUnmanaged(SettledNominalApplication)) Allocator.Error!void {
+/// row that is invalid or repeats a label. A method requirement that a type
+/// variable states is walked as a root of its own, the origin of what it holds.
+fn collectSuspectApplications(self: *Self, root: Var, applications: *std.ArrayListUnmanaged(SettledNominalApplication)) Allocator.Error!void {
+    self.closed_walk_seen.beginTraversal();
+    defer self.closed_walk_seen.endTraversal();
+    var roots: std.ArrayListUnmanaged(Var) = .empty;
+    defer roots.deinit(self.gpa);
+    try roots.append(self.gpa, root);
+
     const stack = &self.type_visit_stack;
     const stack_base = stack.items.len;
     defer stack.items.len = stack_base;
-    try stack.append(self.gpa, root);
-    while (stack.items.len > stack_base) {
-        const resolved = self.types.resolveVar(stack.pop().?);
-        if (try self.closed_walk_seen.testAndInsert(resolved.var_)) continue;
-        switch (resolved.desc.content) {
-            .flex, .rigid, .field_presence, .err => {},
-            .alias => |alias| {
-                try stack.append(self.gpa, self.types.getAliasBackingVar(alias));
-                try stack.appendSlice(self.gpa, self.types.sliceAliasArgs(alias));
-            },
-            .structure => |flat_type| switch (flat_type) {
-                .tuple => |tuple| try stack.appendSlice(self.gpa, self.types.sliceVars(tuple.elems)),
-                .nominal_type => |nominal| {
-                    const args = self.types.sliceNominalArgs(nominal);
-                    if (args.len == 0) continue;
-                    if (try self.openingCanBuildInvalidRow(nominal, &self.annotation_row_extensions.labels)) {
-                        try applications.append(self.gpa, .{ .application = resolved.var_, .origin = origin });
-                    }
-                    try stack.appendSlice(self.gpa, args);
+    var next_root: usize = 0;
+    while (next_root < roots.items.len) : (next_root += 1) {
+        const origin = roots.items[next_root];
+        try stack.append(self.gpa, origin);
+        while (stack.items.len > stack_base) {
+            const resolved = self.types.resolveVar(stack.pop().?);
+            if (try self.closed_walk_seen.testAndInsert(resolved.var_)) continue;
+            switch (resolved.desc.content) {
+                .flex, .rigid => {
+                    const constraints = contentConstraintRange(resolved.desc.content) orelse unreachable; // contentConstraintRange returns a range for flex and rigid content
+                    for (self.types.sliceStaticDispatchConstraints(constraints)) |constraint| try roots.append(self.gpa, constraint.fn_var);
                 },
-                .fn_pure, .fn_effectful, .fn_unbound => |func| {
-                    try stack.appendSlice(self.gpa, self.types.sliceVars(func.args));
-                    try stack.append(self.gpa, func.ret);
+                .field_presence, .err => {},
+                .alias => |alias| {
+                    try stack.append(self.gpa, self.types.getAliasBackingVar(alias));
+                    try stack.appendSlice(self.gpa, self.types.sliceAliasArgs(alias));
                 },
-                .record => |record| {
-                    for (self.types.getRecordFieldsSlice(record.fields).items(.presence)) |presence| {
-                        try stack.append(self.gpa, presence.typeVar());
-                    }
-                    try stack.append(self.gpa, record.ext);
+                .structure => |flat_type| switch (flat_type) {
+                    .tuple => |tuple| try stack.appendSlice(self.gpa, self.types.sliceVars(tuple.elems)),
+                    .nominal_type => |nominal| {
+                        const args = self.types.sliceNominalArgs(nominal);
+                        if (args.len == 0) continue;
+                        if (try self.openingCanBuildInvalidRow(nominal, &self.annotation_row_extensions.labels)) {
+                            try applications.append(self.gpa, .{ .application = resolved.var_, .origin = origin });
+                        }
+                        try stack.appendSlice(self.gpa, args);
+                    },
+                    .fn_pure, .fn_effectful, .fn_unbound => |func| {
+                        try stack.appendSlice(self.gpa, self.types.sliceVars(func.args));
+                        try stack.append(self.gpa, func.ret);
+                    },
+                    .record => |record| {
+                        for (self.types.getRecordFieldsSlice(record.fields).items(.presence)) |presence| {
+                            try stack.append(self.gpa, presence.typeVar());
+                        }
+                        try stack.append(self.gpa, record.ext);
+                    },
+                    .tag_union => |tag_union| {
+                        for (self.types.getTagsSlice(tag_union.tags).items(.args)) |tag_args| {
+                            try stack.appendSlice(self.gpa, self.types.sliceVars(tag_args));
+                        }
+                        try stack.append(self.gpa, tag_union.ext);
+                    },
+                    .empty_record, .empty_tag_union => {},
                 },
-                .tag_union => |tag_union| {
-                    for (self.types.getTagsSlice(tag_union.tags).items(.args)) |tag_args| {
-                        try stack.appendSlice(self.gpa, self.types.sliceVars(tag_args));
-                    }
-                    try stack.append(self.gpa, tag_union.ext);
-                },
-                .empty_record, .empty_tag_union => {},
-            },
+            }
         }
     }
 }
@@ -15164,6 +15171,13 @@ fn instantiateWhereMethodForUse(self: *Self, signature_var: Var, env: *Env, regi
     self.var_map.clearRetainingCapacity();
     const use_var = try instantiator.instantiateVar(signature_var);
     try self.setCopiedVarsRegion(instantiator.var_map, region);
+    // The copies belong to the scope that uses the method, so the boundary
+    // that closes the scope decides their ranks.
+    var copies = instantiator.var_map.iterator();
+    while (copies.next()) |copy| {
+        const resolved = self.types.resolveVarWord(copy.value_ptr.*);
+        if (!resolved.word.flags().frozen) try env.var_pool.addVarToRank(copy.value_ptr.*, resolved.word.rank);
+    }
     return use_var;
 }
 
@@ -25735,7 +25749,7 @@ fn processRequiresTypes(self: *Self, env: *Env) std.mem.Allocator.Error!void {
             .opening = .as_written,
             .host_fixed = false,
         } }, .pos);
-        try self.rejectConflictingAnnotation(ModuleEnv.varFrom(required_type.type_anno), null, env);
+        try self.rejectConflictingAnnotation(ModuleEnv.varFrom(required_type.type_anno), env);
     }
 }
 
@@ -29792,7 +29806,7 @@ fn generateStandaloneTypeAnno(
             try self.markErroneous(anno_var);
         }
     }
-    try self.rejectConflictingAnnotation(anno_var, type_anno.where, env);
+    try self.rejectConflictingAnnotation(anno_var, env);
 
     // Unify the statement variable with the generated annotation type
     _ = try self.unify(stmt_var, anno_var, env);
@@ -30074,7 +30088,7 @@ fn generateAnnotationType(self: *Self, annotation_idx: CIR.Annotation.Idx, env: 
     if (host_fixed) try self.markHostFixedRows(ModuleEnv.varFrom(annotation.anno));
 
     try self.stateRowVariableRequirementsOnTheirValues(ModuleEnv.varFrom(annotation.anno), env);
-    try self.rejectConflictingAnnotation(ModuleEnv.varFrom(annotation.anno), annotation.where, env);
+    try self.rejectConflictingAnnotation(ModuleEnv.varFrom(annotation.anno), env);
 
     // Redirect the root annotation to inner annotation
     _ = try self.unify(annotation_var, ModuleEnv.varFrom(annotation.anno), env);
@@ -33359,7 +33373,7 @@ fn stepDeclGen(self: *Self, frame: *DeclGenFrame, input: ?TypeGenResult, env: *E
                 self.closed_walk_seen.beginTraversal();
                 defer self.closed_walk_seen.endTraversal();
                 break :blk try self.whereSignaturesContainError(where_alias.where);
-            };
+            } or try self.annotationConflicts(ModuleEnv.varFrom(where_alias.receiver), env);
             if (erroneous) {
                 try self.markErroneous(ModuleEnv.varFrom(where_alias.receiver));
                 try self.markErroneous(decl_var);

@@ -509,6 +509,38 @@ test "issue 15079: a conflict nested in an annotation's type is reported once, a
         \\
         \\shown = show(Wrap(B), "x", "y")
         },
+        // A method requirement writes the type.
+        .{ .source = tags ++
+            \\use : a -> Str where [a.pick : a -> W([A(U64), B])]
+            \\use = |x| match x.pick() {
+            \\    Wrap(B) => "b"
+            \\    _ => ""
+            \\}
+        },
+        .{ .source = tags ++
+            \\x.Picks : where [x.pick : x -> W([A(U64), B])]
+            \\
+            \\one : a -> Str where [a.Picks]
+            \\one = |x| match x.pick() {
+            \\    Wrap(B) => "b"
+            \\    _ => ""
+            \\}
+            \\
+            \\two : a -> Str where [a.Picks]
+            \\two = |x| one(x)
+        },
+        .{ .source = tags ++
+            \\x.Picks : where [x.pick : x -> W([A(U64), B])]
+        },
+        .{ .source = tags ++
+            \\x.Picks(r) : where [x.pick : x -> W(r)]
+            \\
+            \\use : a -> Str where [a.Picks([A(U64), B])]
+            \\use = |x| match x.pick() {
+            \\    Wrap(B) => "b"
+            \\    _ => ""
+            \\}
+        },
         // No annotation writes the type; the call's arguments make it.
         .{ .source = tags ++
             \\both : W(r), r -> Str
@@ -568,4 +600,47 @@ test "issue 15079: an annotation may leave a repeated tag's payload to be inferr
     defer env.deinit();
 
     try env.assertNoErrors();
+}
+
+test "issue 15079: a body can use a required method's result whose type repeats a label" {
+    const sources = [_][]const u8{
+        \\T(r) := [A(Str), ..r]
+        \\
+        \\use : a -> Str where [a.pick : a -> T([A(Str), B])]
+        \\use = |x| match x.pick() {
+        \\    A(s) => s
+        \\    B => "b"
+        \\}
+        ,
+        \\R(r) := { a : Str, ..r }
+        \\
+        \\use : a -> Str where [a.pick : a -> R({ a : Str, b : Str })]
+        \\use = |x| x.pick().b
+        ,
+        \\T(r) := [A(Str), ..r]
+        \\
+        \\W(a) := [Wrap(T(a)), None]
+        \\
+        \\x.Picks(r) : where [x.pick : x -> W(r)]
+        \\
+        \\use : a -> Str where [a.Picks([A(Str), B])]
+        \\use = |x| match x.pick() {
+        \\    Wrap(A(s)) => s
+        \\    Wrap(B) => "b"
+        \\    None => ""
+        \\}
+        \\
+        \\P := [P].{
+        \\    pick : P -> W([A(Str), B])
+        \\    pick = |_| Wrap(A("p"))
+        \\}
+        \\
+        \\shown = use(P.P)
+    };
+    for (sources) |source| {
+        var env = try TestEnv.init("Test", source);
+        defer env.deinit();
+
+        try env.assertNoErrors();
+    }
 }
