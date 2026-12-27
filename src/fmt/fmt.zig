@@ -365,7 +365,9 @@ pub fn formatStdin(gpa: std.mem.Allocator, options: Options, io: std.Io, stdin: 
     const migrates_record_assignments = migrations.record_assignments;
 
     var stdout_buffer: [4096]u8 = undefined;
-    var stdout_writer = stdout.writer(io, &stdout_buffer);
+    // Stdout is a stream: write at its current position, which is not the
+    // start when it is a file the shell already wrote to.
+    var stdout_writer = stdout.writerStreaming(io, &stdout_buffer);
     try formatAstWithOptions(parse_ast.*, &stdout_writer.interface, options);
     if (migrates_record_assignments) {
         try stderr.writeAll("Corrected record field separators `=` to `:` from stdin.\n");
@@ -6205,7 +6207,7 @@ const MeaningSummary = struct {
                     const region = ast.tokens.resolve(@intCast(index));
                     try literals.append(gpa, source[region.start.offset..region.end.offset]);
                 },
-                .EndOfFile, .Float, .StringStart, .StringEnd, .MultilineStringStart, .Int, .MalformedNumberBadSuffix, .MalformedNumberUnicodeSuffix, .MalformedNumberNoDigits, .MalformedNumberNoExponentDigits, .MalformedNumberMisplacedSeparator, .MalformedInvalidUnicodeEscapeSequence, .MalformedInvalidEscapeSequence, .UpperIdent, .LowerIdent, .MalformedUnicodeIdent, .Underscore, .DotInt, .NoSpaceDotInt, .DotLowerIdent, .NoSpaceDotLowerIdent, .DotQuestionLowerIdent, .NoSpaceDotQuestionLowerIdent, .DotUpperIdent, .NoSpaceDotUpperIdent, .MalformedDotUnicodeIdent, .MalformedNoSpaceDotUnicodeIdent, .MalformedDotQuestionUnicodeIdent, .MalformedNoSpaceDotQuestionUnicodeIdent, .NamedUnderscore, .MalformedNamedUnderscoreUnicode, .OpaqueName, .MalformedOpaqueNameUnicode, .MalformedOpaqueNameWithoutName, .OpenRound, .CloseRound, .OpenSquare, .CloseSquare, .OpenCurly, .CloseCurly, .OpenStringInterpolation, .CloseStringInterpolation, .NoSpaceOpenRound, .OpPlus, .OpStar, .OpPizza, .OpAssign, .OpBinaryMinus, .OpUnaryMinus, .OpNotEquals, .OpBang, .OpAnd, .OpAmpersand, .OpQuestion, .OpDoubleQuestion, .OpOr, .OpBar, .OpDoubleSlash, .OpSlash, .OpPercent, .OpCaret, .OpGreaterThanOrEq, .OpGreaterThan, .OpLessThanOrEq, .OpBackArrow, .OpLessThan, .OpDoubleDotLessThan, .OpDoubleDotEquals, .OpEquals, .OpColonEqual, .OpDoubleColon, .NoSpaceOpQuestion, .Comma, .Dot, .DoubleDot, .TripleDot, .DotStar, .OpColon, .OpArrow, .OpFatArrow, .OpBackslash, .KwApp, .KwAs, .KwCrash, .KwDbg, .KwElse, .KwExpect, .KwExpectBang, .KwExposes, .KwExposing, .KwFor, .KwForBang, .KwGenerates, .KwHas, .KwHosted, .KwIf, .KwImplements, .KwImport, .KwImports, .KwIn, .KwInterface, .KwMatch, .KwModule, .KwPackage, .KwPackages, .KwPlatform, .KwProvides, .KwRequires, .KwReturn, .KwTargets, .KwVar, .KwWhere, .KwWhile, .KwWith, .KwBreak, .MalformedUnknownToken => {},
+                .EndOfFile, .Float, .StringStart, .StringEnd, .MultilineStringStart, .Int, .MalformedNumberBadSuffix, .MalformedNumberUnicodeSuffix, .MalformedNumberNoDigits, .MalformedNumberNoExponentDigits, .MalformedNumberMisplacedSeparator, .MalformedInvalidUnicodeEscapeSequence, .MalformedInvalidEscapeSequence, .UpperIdent, .LowerIdent, .MalformedUnicodeIdent, .Underscore, .DotInt, .NoSpaceDotInt, .DotLowerIdent, .NoSpaceDotLowerIdent, .DotQuestionLowerIdent, .NoSpaceDotQuestionLowerIdent, .DotUpperIdent, .NoSpaceDotUpperIdent, .MalformedDotUnicodeIdent, .MalformedNoSpaceDotUnicodeIdent, .MalformedDotQuestionUnicodeIdent, .MalformedNoSpaceDotQuestionUnicodeIdent, .NamedUnderscore, .MalformedNamedUnderscoreUnicode, .OpaqueName, .MalformedOpaqueNameUnicode, .MalformedOpaqueNameWithoutName, .OpenRound, .CloseRound, .OpenSquare, .CloseSquare, .OpenCurly, .CloseCurly, .OpenStringInterpolation, .CloseStringInterpolation, .NoSpaceOpenRound, .OpPlus, .OpStar, .OpPizza, .OpAssign, .OpBinaryMinus, .OpUnaryMinus, .OpNotEquals, .OpBang, .OpAnd, .OpAmpersand, .OpQuestion, .OpDoubleQuestion, .OpOr, .OpBar, .OpDoubleSlash, .OpSlash, .OpPercent, .OpCaret, .OpGreaterThanOrEq, .OpGreaterThan, .OpLessThanOrEq, .OpBackArrow, .OpLessThan, .OpDoubleDotLessThan, .OpDoubleDotEquals, .OpEquals, .OpColonEqual, .OpDoubleColon, .NoSpaceOpQuestion, .Comma, .Dot, .DoubleDot, .TripleDot, .DotStar, .OpColon, .OpArrow, .OpFatArrow, .OpBackslash, .KwApp, .KwAs, .KwCrash, .KwDbg, .KwElse, .KwExpect, .KwExpectBang, .KwExposes, .KwExposing, .KwFor, .KwForBang, .KwHosted, .KwIf, .KwImport, .KwIn, .KwMatch, .KwModule, .KwPackage, .KwPackages, .KwPlatform, .KwProvides, .KwRequires, .KwReturn, .KwTargets, .KwVar, .KwWhere, .KwWhile, .KwBreak, .MalformedUnknownToken => {},
             }
         }
 
@@ -6838,6 +6840,32 @@ test "issue 12749: multiline strings preserve trailing whitespace" {
     }
     try formatFilePath(gpa, tmp.dir, "multiline.roc", &unformatted, .{}, io, &stderr.writer);
     try std.testing.expectEqual(@as(usize, 0), unformatted.items.len);
+}
+
+test "formatStdin writes at stdout's current position" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const source = try tmp.dir.createFile(io, "input.roc", .{});
+    try source.writeStreamingAll(io, "x =   1\n");
+    source.close(io);
+
+    var stderr = std.Io.Writer.Allocating.init(gpa);
+    defer stderr.deinit();
+
+    const stdin = try tmp.dir.openFile(io, "input.roc", .{});
+    defer stdin.close(io);
+    // Stdout already holds output written before `roc fmt --stdin` ran, as in
+    // `{ echo header; roc fmt --stdin < input.roc; } > out`.
+    const stdout = try tmp.dir.createFile(io, "stdout", .{});
+    defer stdout.close(io);
+    try stdout.writeStreamingAll(io, "header line\n");
+    try formatStdin(gpa, .{}, io, stdin, stdout, &stderr.writer);
+    const output = try tmp.dir.readFileAlloc(io, "stdout", gpa, .limited(1024));
+    defer gpa.free(output);
+    try std.testing.expectEqualStrings("header line\nx = 1\n", output);
 }
 
 test "issue 12749: multiline string whitespace survives interpolation and type suffixes" {

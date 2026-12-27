@@ -269,7 +269,7 @@ pub fn main(init: std.process.Init) !void {
         if (shards.len > slots) fail("this host has {d} shards that restore a build artifact, more than the {d} slots CI packs", .{ shards.len, slots });
         if (slot < shards.len) {
             var stdout_buffer: [256]u8 = undefined;
-            var stdout = Io.File.stdout().writer(io, &stdout_buffer);
+            var stdout = Io.File.stdout().writerStreaming(io, &stdout_buffer);
             try stdout.interface.print("{s}\n", .{shards[slot].name});
             try stdout.interface.flush();
         }

@@ -74,18 +74,28 @@ pub fn defaultOutcomeMask(outcomes: []const Outcome, branches: anytype) ?ParamMa
     var mask: ParamMask = std.math.maxInt(ParamMask);
     var any = false;
     for (outcomes) |outcome| {
-        var explicit = false;
-        for (0..GuardedList.borrowLen(branches)) |index| {
-            if (GuardedList.at(branches, index).value == outcome.discriminant) {
-                explicit = true;
-                break;
-            }
-        }
-        if (explicit) continue;
+        if (outcomeHasExplicitArm(outcome, branches)) continue;
         any = true;
         mask &= outcome.restituted_params;
     }
     return if (any) mask else null;
+}
+
+/// Parameters some but not all of the outcomes reaching a switch's default
+/// arm restitute. The arm cannot tell whether it received such a unit.
+pub fn defaultOutcomeConflict(outcomes: []const Outcome, branches: anytype) ParamMask {
+    var restituted_by_some: ParamMask = 0;
+    for (outcomes) |outcome| {
+        if (!outcomeHasExplicitArm(outcome, branches)) restituted_by_some |= outcome.restituted_params;
+    }
+    return restituted_by_some & ~(defaultOutcomeMask(outcomes, branches) orelse 0);
+}
+
+fn outcomeHasExplicitArm(outcome: Outcome, branches: anytype) bool {
+    for (0..GuardedList.borrowLen(branches)) |index| {
+        if (GuardedList.at(branches, index).value == outcome.discriminant) return true;
+    }
+    return false;
 }
 
 /// One conditionally unique part of a proc's returned value
@@ -166,6 +176,15 @@ pub const RcSig = struct {
     /// leaves the caller's argument with exactly the holders it had.
     /// ABI-pinned signatures claim none.
     read_only_params: ParamMask = 0,
+    /// Bit i set means owned argument position i may reach a runtime
+    /// uniqueness check: the body consumes the parameter's unit, directly or
+    /// through pure same-value aliases, at an operand an operation consumes
+    /// and may check at runtime to mutate in place
+    /// (`RcEffect.may_runtime_uniqueness_check_args`) or at an
+    /// owned argument position of a direct callee whose signature sets that
+    /// position's bit. A caller holding a borrow of the argument across the
+    /// call keeps the argument's count above 1 there, and the check copies.
+    checked_params: ParamMask = 0,
     /// Bit i set means argument position i is treated as born-unique inside
     /// the proc body: the call site proved its dying argument unique, so
     /// runtime uniqueness checks that consume the parameter go check-free.
