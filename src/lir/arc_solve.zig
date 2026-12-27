@@ -4571,7 +4571,9 @@ const OperandPlaces = struct {
     /// operand's place. An operand without a place never hands a unit over,
     /// and neither does one that is read after every use. An operand that is
     /// itself an undemanded merged borrow holds no unit of its own, so the
-    /// question passes to each of its own operands.
+    /// question passes to each of its own operands. A capture record has no
+    /// operand to wait for: `erased_capture_take` acquires its values apart
+    /// from the allocation holding them, so their units are always free.
     fn takesUnit(self: *OperandPlaces, local: u32) SolveError!bool {
         const solver = self.solver;
         const first = self.merged_defs.row(local);
@@ -4583,6 +4585,7 @@ const OperandPlaces = struct {
         var next: usize = 0;
         while (next < self.holders.count()) : (next += 1) {
             const holder = self.holders.keys()[next];
+            if (self.isCaptureRecord(holder)) return true;
             const defs = self.merged_defs.row(holder);
             if (solver.join_param.isSet(holder) and self.boundToAUnit(holder, defs.len)) return true;
             for (defs) |index| {
@@ -4604,8 +4607,7 @@ const OperandPlaces = struct {
         return !retains;
     }
 
-    /// Whether `local` is an erased frame's capture record, which takes its
-    /// captures out of the allocation it is loaded from when it is demanded.
+    /// Whether `local` is an erased frame's capture record.
     fn isCaptureRecord(self: *const OperandPlaces, local: u32) bool {
         const stmt = self.solver.def_stmt[local].get() orelse return false;
         const defining = self.solver.store.getCFStmtImmediate(@fromBackingInt(@intCast(stmt))).*;

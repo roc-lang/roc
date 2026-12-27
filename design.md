@@ -31272,13 +31272,14 @@ exactly as before these rules, when:
   payload of a box, and any part of one have no place, because no unit of
   theirs is ever free: a merged borrow of one stays borrowed here. An operand
   that is itself a merged borrow holds no unit of its own, so what counts is
-  whether one of the values it was made from can hand one over; a capture
-  record can, since it takes its captures out of their allocation. A constant has
-  no unit either, so a join parameter that takes an item on one path and a
-  constant on another stays borrowed. A join parameter has one operand per
-  written value and is demanded when any of them passes this test: the
-  procedure takes the unit on those paths, and every other path pays one
-  retain whether the parameter owns or borrows;
+  whether one of the values it was made from can hand one over. A capture
+  record always can: `erased_capture_take` acquires its values apart from the
+  allocation holding them. A constant has no unit to hand over, so a join
+  parameter that takes an item on one path and a constant on another stays
+  borrowed. A join parameter has one operand per written value and is demanded
+  when any of them passes this test: the procedure takes the unit on those
+  paths, and every other path pays one retain whether the parameter owns or
+  borrows;
 - it, or a borrowed binding that borrows through it, is an argument at a
   borrowed position of a worker another module may call, other than a
   borrowed return's lender or a demand hole: dismantle analysis selects that

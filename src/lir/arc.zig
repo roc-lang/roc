@@ -11509,6 +11509,128 @@ test "ARC takes an erased frame's captures only for what consumes them or the al
     }
 }
 
+test "ARC takes an erased frame's captures for a procedure one of them is forwarded to" {
+    // The forwarded wrapper holds a captured list, holds one that is read
+    // again after the call, or is a join parameter that holds a captured list
+    // on one path and an item of a captured list on the other.
+    const Held = enum { capture, capture_read_after, capture_or_item };
+    for (std.enums.values(Held)) |held| {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
+        const rows_layout = try f.layouts.insertList(f.list_i64);
+        const record_layout = try f.layouts.putStructFields(&.{
+            .{ .index = 0, .layout = f.list_i64 },
+            .{ .index = 1, .layout = rows_layout },
+        });
+        const wrapped_layout = try f.layouts.putStructFields(&.{
+            .{ .index = 0, .layout = f.list_i64 },
+            .{ .index = 1, .layout = .i64 },
+        });
+        // take(wrapped): field = wrapped.0; changed = mutate(field); ret changed
+        const taken = try f.local(wrapped_layout);
+        const field = try f.local(f.list_i64);
+        const changed = try f.local(f.list_i64);
+        const take = try f.addProc(&.{taken}, try f.assignRefField(field, taken, 0, try f.assignLowLevel(
+            changed,
+            &.{field},
+            LIR.LowLevel.RcEffect.runtimeUniqueness(1),
+            try f.ret(changed),
+        )), f.list_i64);
+        // forward(wrapped): forwarded = take(wrapped); ret forwarded
+        const param = try f.local(wrapped_layout);
+        const forwarded = try f.local(f.list_i64);
+        const forward = try f.addProc(&.{param}, try f.store.addCFStmt(.{ .assign_call = .{
+            .proc = take,
+            .target = forwarded,
+            .args = try f.span(&.{param}),
+            .next = try f.ret(forwarded),
+        } }, .test_fixture), f.list_i64);
+
+        // worker(capture, owner): record = captures; items = record.0;
+        // result = forward({ items, zero }) or forward(chosen); ret result
+        const capture = try f.local(.opaque_ptr);
+        const owner = try f.local(try f.layouts.insertErasedCallable());
+        const record = try f.local(record_layout);
+        const items = try f.local(f.list_i64);
+        const rows = try f.local(rows_layout);
+        const row = try f.local(f.list_i64);
+        const zero = try f.local(.i64);
+        const len = try f.local(.i64);
+        const wrapped_items = try f.local(wrapped_layout);
+        const wrapped_row = try f.local(wrapped_layout);
+        const chosen = try f.local(wrapped_layout);
+        const result = try f.local(f.list_i64);
+        const ret = try f.ret(result);
+        const call = try f.store.addCFStmt(.{ .assign_call = .{
+            .proc = forward,
+            .target = result,
+            .args = try f.span(&.{if (held == .capture_or_item) chosen else wrapped_items}),
+            .next = if (held == .capture_read_after) try f.assignLowLevel(len, &.{items}, LIR.LowLevel.RcEffect.none(), ret) else ret,
+        } }, .test_fixture);
+        var body = if (held != .capture_or_item) try f.assignStruct(wrapped_items, &.{ items, zero }, call) else choose: {
+            const join_id = f.freshJoinPointId();
+            const jump_items = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+            const choose_items = try f.assignStruct(wrapped_items, &.{ items, zero }, try f.setLocal(chosen, wrapped_items, .initialize_join_param, jump_items));
+            const jump_row = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+            const choose_row = try f.assignStruct(wrapped_row, &.{ row, zero }, try f.setLocal(chosen, wrapped_row, .initialize_join_param, jump_row));
+            const join = try f.store.addCFStmt(.{ .join = .{
+                .id = join_id,
+                .params = try f.span(&.{chosen}),
+                .body = call,
+                .remainder = try f.switchStmt(zero, choose_items, choose_row, null),
+            } }, .test_fixture);
+            break :choose try f.assignRefField(rows, record, 1, try f.assignListGet(row, rows, zero, join));
+        };
+        body = try f.assignI64(zero, 0, try f.assignRefField(items, record, 0, body));
+        const load: LIR.LowLevel = .erased_capture_load;
+        body = try f.store.addCFStmt(.{ .assign_low_level = .{
+            .target = record,
+            .op = load,
+            .rc_effect = try f.store.addRcEffect(load.rcEffect()),
+            .args = try f.span(&.{ capture, owner }),
+            .next = body,
+        } }, .test_fixture);
+        const plan = try f.store.internErasedCallArgsPlan(&f.layouts, &.{});
+        const worker = try f.addProc(&.{ capture, owner }, body, f.list_i64);
+        const spec = f.store.getProcSpecPtr(worker);
+        spec.abi = .erased_callable;
+        spec.erased_capture_arg = .of(capture);
+        spec.erased_reuse_arg = .of(owner);
+        spec.erased_call_args = .of(plan);
+
+        {
+            const rc = try arc_solve.computeLocalContainsRefcounted(testing.allocator, &f.store, &f.layouts);
+            defer testing.allocator.free(rc);
+            var solution = try arc_solve.solve(testing.allocator, &f.store, &f.layouts, rc, &.{}, true);
+            defer solution.deinit();
+            const passed = if (held == .capture_or_item) chosen else wrapped_items;
+            for ([_]LIR.LocalId{ record, wrapped_items, passed }) |local| {
+                try testing.expectEqual(held == .capture_read_after, solution.isBorrowed(local));
+            }
+        }
+
+        // `insert` certifies its output.
+        try f.run();
+        var emitted: ?LIR.LowLevel = null;
+        var walk = try body_clone.ReachableStmts.initWithAllocator(&f.store, f.store.getProcSpec(worker).body.get().?, testing.allocator);
+        defer walk.deinit();
+        while (try walk.next()) |stmt_id| {
+            const stmt = f.store.getCFStmtImmediate(stmt_id).*;
+            if (stmt == .assign_low_level and stmt.assign_low_level.target == record) emitted = stmt.assign_low_level.op;
+        }
+        const expected: LIR.LowLevel = if (held == .capture_read_after) .erased_capture_load_borrowed else .erased_capture_take;
+        try testing.expectEqual(expected, emitted.?);
+        // A captured list whose last read is the call reaches `take` without a
+        // retain. One read again afterwards is retained once for `take`, and so
+        // is an item, which has no unit to hand over.
+        for ([_]LIR.LocalId{ owner, record, rows, chosen }) |local| {
+            try testing.expectEqual(@as(usize, 0), f.countRc(local, .incref));
+        }
+        try testing.expectEqual(@as(usize, @intFromBool(held == .capture_read_after)), f.countRc(items, .incref) + f.countRc(wrapped_items, .incref));
+        try testing.expectEqual(@as(usize, @intFromBool(held == .capture_or_item)), f.countRc(row, .incref) + f.countRc(wrapped_row, .incref));
+    }
+}
+
 test "ARC preserves erased callable repack reuse" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
@@ -25826,6 +25948,101 @@ test "ARC views a dynamic capture record and the values it only reads in place" 
         for ([_]LIR.LocalId{ owner, record, read, taken }) |local| try testing.expectEqual(@as(usize, 0), d.f.countRc(local, .incref));
         try d.expectDynamicRcShape();
     }
+}
+
+test "ARC keeps a dynamic capture record in the frame when a captured value is forwarded to a consumer" {
+    var d = try DynFixture.init();
+    defer d.deinit();
+    const Products = struct {
+        /// The shape of a record of two dynamic fields described by `field`.
+        fn pair(fixture: *DynFixture, field: LIR.LocalId) Allocator.Error!@FieldType(LIR.Local, "product") {
+            return try fixture.f.store.addStmtRow(LIR.ProductShape, .{
+                .layouts = try fixture.f.store.addU32Span(&.{ @backingInt(fixture.dynamic), @backingInt(fixture.dynamic) }),
+                .slots = try fixture.f.store.addU32Span(&.{ 0, 1, 2 }),
+                .descriptors = try fixture.f.span(&.{ field, field }),
+            });
+        }
+    };
+    // take(pair): field = pair.0; changed = mutate(field); ret changed
+    const take_pair_desc = try d.desc();
+    const take_field_desc = try d.desc();
+    const taken = try d.value(take_pair_desc, .param);
+    d.f.store.getLocalPtr(taken).product = try Products.pair(&d, take_field_desc);
+    const field = try d.value(take_field_desc, .frame);
+    const changed = try d.value(take_field_desc, .result);
+    const mutate = try d.f.assignLowLevel(changed, &.{field}, LIR.LowLevel.RcEffect.runtimeUniqueness(1), try d.f.ret(changed));
+    const take = try d.proc(&.{ take_pair_desc, take_field_desc, taken }, try d.f.assignRefField(field, taken, 0, mutate), d.dynamic, changed);
+
+    // forward(pair): forwarded = take(pair); ret forwarded
+    const forward_pair_desc = try d.desc();
+    const forward_field_desc = try d.desc();
+    const param = try d.value(forward_pair_desc, .param);
+    d.f.store.getLocalPtr(param).product = try Products.pair(&d, forward_field_desc);
+    const forwarded = try d.value(forward_field_desc, .result);
+    const forward = try d.proc(&.{ forward_pair_desc, forward_field_desc, param }, try d.f.store.addCFStmt(.{ .assign_call = .{
+        .proc = take,
+        .target = forwarded,
+        .args = try d.f.span(&.{ forward_pair_desc, forward_field_desc, param }),
+        .next = try d.f.ret(forwarded),
+    } }, .test_fixture), d.dynamic, forwarded);
+
+    // worker(table, capture, owner): record = captures; pair = record.1;
+    // read = record.2; len = len(read); result = forward(pair); ret result
+    const capture = try d.f.local(.opaque_ptr);
+    const owner = try d.f.local(try d.f.layouts.insertErasedCallable());
+    const table = try d.desc();
+    const record_desc = try d.desc();
+    const word_desc = try d.desc();
+    const pair_desc = try d.desc();
+    const field_desc = try d.desc();
+    const record = try d.value(record_desc, .frame);
+    d.f.store.getLocalPtr(record).product = try d.f.store.addStmtRow(LIR.ProductShape, .{
+        .layouts = try d.f.store.addU32Span(&.{ @backingInt(layout_mod.Idx.opaque_ptr), @backingInt(d.dynamic), @backingInt(d.dynamic) }),
+        .slots = try d.f.store.addU32Span(&.{ 0, 0, 1, 2 }),
+        .descriptors = try d.f.span(&.{ word_desc, pair_desc, field_desc }),
+    });
+    const pair = try d.value(pair_desc, .frame);
+    d.f.store.getLocalPtr(pair).product = try Products.pair(&d, field_desc);
+    const read = try d.value(field_desc, .frame);
+    const len = try d.f.local(.u64);
+    const result = try d.value(field_desc, .result);
+    var body = try d.f.store.addCFStmt(.{ .assign_call = .{
+        .proc = forward,
+        .target = result,
+        .args = try d.f.span(&.{ pair_desc, field_desc, pair }),
+        .next = try d.f.ret(result),
+    } }, .test_fixture);
+    body = try d.f.assignRefField(read, record, 2, try d.f.assignLowLevel(len, &.{read}, .{}, body));
+    body = try d.f.assignRefField(pair, record, 1, body);
+    const load: LIR.LowLevel = .erased_capture_load;
+    body = try d.f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = record,
+        .op = load,
+        .rc_effect = try d.f.store.addRcEffect(load.rcEffect()),
+        .args = try d.f.span(&.{ capture, owner }),
+        .next = body,
+    } }, .test_fixture);
+    for ([_]LIR.LocalId{ record_desc, word_desc, pair_desc, field_desc }, 0..) |desc, index| {
+        body = try d.op(desc, .{ .table_entry = .{ .table = table, .index = @intCast(index) } }, body);
+    }
+    const plan = try d.f.store.internErasedCallArgsPlan(&d.f.layouts, &.{.opaque_ptr});
+    const worker = try d.proc(&.{ table, capture, owner }, body, d.dynamic, result);
+    const spec = d.f.store.getProcSpecPtr(worker);
+    spec.abi = .erased_callable;
+    spec.erased_capture_arg = .of(capture);
+    spec.erased_reuse_arg = .of(owner);
+    spec.erased_call_args = .of(plan);
+
+    // `insert` certifies its output.
+    try d.run(&.{worker});
+
+    // The record owns the pair `take` changes in place, so its bytes are the
+    // frame's own, not a view of a closure another call may share. The value
+    // only read stays a view of them.
+    try testing.expectEqual(LIR.DynStorage.frame, d.f.store.localDyn(record).?.storage);
+    try testing.expectEqual(LIR.DynStorage.view, d.f.store.localDyn(read).?.storage);
+    for ([_]LIR.LocalId{ owner, record, pair, read }) |local| try testing.expectEqual(@as(usize, 0), d.f.countRc(local, .incref));
+    try d.expectDynamicRcShape();
 }
 
 test "only a consumer that counts string literals as image data drops their releases" {
