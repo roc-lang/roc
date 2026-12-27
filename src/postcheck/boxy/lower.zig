@@ -3836,7 +3836,7 @@ pub const Program = struct {
     }
 
     /// Whether the runtime walkers define what a nominal's methods do.
-    fn walkersDefine(builtin_nominal: ?checked.CheckedBuiltinNominal) bool {
+    pub fn walkersDefine(builtin_nominal: ?checked.CheckedBuiltinNominal) bool {
         return switch (builtin_nominal orelse return false) {
             .try_, .dict, .set => true,
             .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .list, .box, .iter, .stream, .fields, .field, .crypto_sha256_digest, .crypto_sha256_hasher, .crypto_blake3_digest, .crypto_blake3_hasher => false,

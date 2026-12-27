@@ -12137,7 +12137,11 @@ variable reaches the method its caller's evidence selected. The overrides of
 one contract in one scope are reserved before their methods are built, so a
 method that compares through the same contract captures the descriptor that
 holds it. One walk reads every contract a comparison reaches, each under the
-environment that names its types' variables, once (`overridesOf`).
+environment that names its types' variables, once (`overridesOf`). A component
+that is a `List`, `Try`, `Dict` or `Set` takes no override of its own: the
+runtime walkers compare and hash what it holds (`Program.walkersDefine`), so
+the walk goes on to the evidence nested in the component's, and the types it
+holds take the overrides that evidence gives them.
 
 A descriptor also holds methods no dispatch in its scope can perform:
 `Set.len` composes the descriptor of `Set(item)`, whose `is_eq` compares

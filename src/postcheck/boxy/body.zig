@@ -2444,8 +2444,9 @@ pub const Builder = struct {
     }
 
     /// The overrides the sources of `walk` give: the nominal type each
-    /// dispatches on takes its method, a builtin container's elements give
-    /// theirs, and a derived comparison its contract's. Overrides read under
+    /// dispatches on takes its method, the elements of a builtin container
+    /// (`List`, and those `Program.walkersDefine` names) give theirs, and a
+    /// derived comparison its contract's. Overrides read under
     /// `key` are recorded for it before their methods are built, so a method
     /// that compares through the same contract takes them.
     fn overridesOf(self: *Builder, walk: *OverrideWalk, key: ?ComparisonKey) Allocator.Error![]const Tables.ScopedOverride {
@@ -2483,7 +2484,11 @@ pub const Builder = struct {
                     };
                     if (node) |known| if (known.determined_by_type) continue;
                     const ty = try self.convert(evidence.dispatcher_ty);
-                    if (self.program.store.get(ty) == .nominal) {
+                    const takes_override = switch (self.program.store.get(ty)) {
+                        .nominal => |nominal| !Program.walkersDefine(nominal.builtin),
+                        .primitive, .empty_record, .record, .tuple, .tag_union, .list, .box, .function, .variable => false,
+                    };
+                    if (takes_override) {
                         if ((try given.getOrPut(self.allocator, .{ .nominal = ty, .slot = source.slot })).found_existing) continue;
                         const recipe = try self.recipes.reserve();
                         try reserved.append(self.allocator, .{ .slot = source.slot, .env = source.env, .evidence = evidence, .nominal = ty, .recipe = recipe });

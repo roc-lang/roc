@@ -123,6 +123,15 @@ main! = |_| {
 	table = |k| Table.T(Dict.empty().insert(Coded.L(k), 1), Set.empty().insert(Coded.L(k)))
 	line!("containers", [table("k") == table("k"), table("k") == table("j")])
 
+	# Containers whose entries hold the component below other containers
+	sets = |k| { a: Set.empty().insert(Set.empty().insert(Coded.L(k))) }
+	line!("nested sets", [sets("k") == sets("k"), sets("k") == sets("j"), Set.from_list([sets("k"), sets("k"), sets("j")]).len() == 2])
+	keys = |k| { a: Dict.empty().insert({ b: [Coded.L(k)] }, 1.U8) }
+	line!("nested keys", [keys(1.U8) == keys(1), keys(1) == keys(2), Set.from_list([keys(1), keys(1), keys(2)]).len() == 2])
+	tries : Str -> { a : Dict(Try(Coded(Str), Coded(U8)), Try(Coded(Str), Str)) }
+	tries = |k| { a: Dict.empty().insert(Ok(Coded.L(k)), Ok(Coded.L(k))).insert(Err(Coded.L(1)), Err(k)) }
+	line!("nested tries", [tries("k") == tries("k"), tries("k") == tries("j"), Set.from_list([tries("k"), tries("k"), tries("j")]).len() == 2])
+
 	turn = |s| Turn.X(Coded.L(s), Turn.X(Coded.L(1), Turn.End))
 	line!("changing", [turn("a") == turn("a"), turn("a") == turn("b")])
 

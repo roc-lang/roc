@@ -769,7 +769,10 @@ pub const StaticDescs = struct {
                 .box => |payload| if (self.store.isErasedBoxPayload(payload)) return,
                 .nominal => |nominal| {
                     if (nominal.builtin == .bool) return;
-                    if (try self.overrideCallable(key, op) != null) return;
+                    if (try self.overrideCallable(key, op) != null) {
+                        if (lower.Program.walkersDefine(nominal.builtin)) types.invariant("a type whose methods the walkers define was given an override");
+                        return;
+                    }
                     const collection = collectionOf(nominal);
                     if (op == .inspect and nominal.is_opaque and collection == .none) return;
                     const backing = try self.layouts.converter.backing(ty);

@@ -13391,6 +13391,9 @@ const derived_component_evidence_stdout =
     \\recursive list: True False
     \\mutual: True False
     \\containers: True False
+    \\nested sets: True False True
+    \\nested keys: True False True
+    \\nested tries: True False True
     \\changing: True False
     \\constant: True False
     \\no payload: False True True True False
