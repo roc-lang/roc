@@ -893,6 +893,10 @@ const Skip = union(enum) {
     never,
     always: []const u8,
     windows: []const u8,
+    /// Skipped when `roc` itself is a glibc program, as it is in a `-Dhost-only`
+    /// Debug build on a glibc Linux host. The runner is built for the target
+    /// `roc` is built for, so it reads this from its own.
+    glibc: []const u8,
 };
 
 /// The roc binary under test is built in this runner's optimize mode, and
@@ -6893,9 +6897,9 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "issue 12503: a cached constant read at joined rows with a repeated label is restored at its declared row (interpreter)", .backend = .interpreter, .body = .{ .custom = .stored_root_declared_row } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12503: a cached constant read at joined rows with a repeated label is restored at its declared row (dev)", .backend = .dev, .body = .{ .custom = .stored_root_declared_row } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12859: roc test validates an initializer roc build left pending whose nominal the test root declares (--specialize=no, dev)", .backend = .dev, .timeout_ms = 600_000, .body = .{ .custom = .issue_12859_build_then_test_boxy } },
-    .{ .id = 0, .suite = .subcommands, .name = "issue 12859: roc test validates an initializer roc build left pending whose nominal the test root declares (--specialize=no, interpreter)", .backend = .interpreter, .timeout_ms = 600_000, .body = .{ .custom = .issue_12859_build_then_test_boxy } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 12859: roc test validates an initializer roc build left pending whose nominal the test root declares (--specialize=no, interpreter)", .backend = .interpreter, .skip = .{ .glibc = "the interpreter backend builds only for the native glibc target, which this test platform does not list" }, .timeout_ms = 600_000, .body = .{ .custom = .issue_12859_build_then_test_boxy } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12859: roc test validates an initializer roc build left pending whose nominal the test root declares (--specialize=yes, dev)", .backend = .dev, .timeout_ms = 600_000, .body = .{ .custom = .issue_12859_build_then_test_lss } },
-    .{ .id = 0, .suite = .subcommands, .name = "issue 12859: roc test validates an initializer roc build left pending whose nominal the test root declares (--specialize=yes, interpreter)", .backend = .interpreter, .timeout_ms = 600_000, .body = .{ .custom = .issue_12859_build_then_test_lss } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 12859: roc test validates an initializer roc build left pending whose nominal the test root declares (--specialize=yes, interpreter)", .backend = .interpreter, .skip = .{ .glibc = "the interpreter backend builds only for the native glibc target, which this test platform does not list" }, .timeout_ms = 600_000, .body = .{ .custom = .issue_12859_build_then_test_lss } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 11389: roc check succeeds on a cache roc test wrote", .body = .{ .custom = .issue_11389_check_after_test_shared_cache } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 11495: Boxy pairing keeps app body types across shared platform cache hits", .body = .{ .custom = .issue_11495_paired_body_types } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test dbg transcript is the same across backends and cached replays", .backend = .speed, .body = .{ .custom = .dbg_transcript_same_across_backends } },
@@ -7061,7 +7065,7 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "roc test runs pure expects for a wasm-only platform (issue 9668)", .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--no-cache" }, .roc_file = "test/cli/issue_9668_wasm_only_platform.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "1 test passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "shared libraries" }, .{ .stream = .stderr, .text = ".so/.dylib/.dll" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc explains wasm-only Shared output as a wasm module (issue 9668)", .body = .{ .command = .{ .args = &.{"--no-cache"}, .roc_file = "test/cli/issue_9668_wasm_only_platform.roc", .exit = .failure, .contains = &.{ .{ .stream = .stderr, .text = "targets wasm32" }, .{ .stream = .stderr, .text = ".wasm module" }, .{ .stream = .stderr, .text = "roc build" }, .{ .stream = .stderr, .text = "wasm artifact" } }, .not_contains = &.{.{ .stream = .stderr, .text = ".so/.dylib/.dll" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc --opt=dev rejects non executable targets", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--target=wasm32" }, .roc_file = "test/wasm/app.roc", .exit = .failure, .contains_any = &.{.{ .needles = &.{ .{ .stream = .stderr, .text = "only produces static libraries" }, .{ .stream = .stderr, .text = "target not supported" }, .{ .stream = .stderr, .text = "unsupported target" } } }} } } },
-    .{ .id = 0, .suite = .subcommands, .name = "roc build returns exit code 2 for warnings (interpreter)", .backend = .interpreter, .body = .{ .custom = .build_warning } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc build returns exit code 2 for warnings (interpreter)", .backend = .interpreter, .skip = .{ .glibc = "the interpreter backend builds only for the native glibc target, which this test platform does not list" }, .body = .{ .custom = .build_warning } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build returns exit code 2 for warnings (dev)", .backend = .dev, .body = .{ .custom = .build_warning } },
     .{ .id = 0, .suite = .subcommands, .name = "roc check with -j1 succeeds on valid file", .body = .{ .command = .{ .args = &.{ "check", "--no-cache", "-j1" }, .roc_file = "test/cli/simple_success.roc" } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc check with --jobs=1 succeeds on valid file", .body = .{ .command = .{ .args = &.{ "check", "--no-cache", "--jobs=1" }, .roc_file = "test/cli/simple_success.roc" } } },
@@ -7656,6 +7660,7 @@ fn skipReason(skip: Skip) ?[]const u8 {
         .never => null,
         .always => |reason| reason,
         .windows => |reason| if (builtin.os.tag == .windows) reason else null,
+        .glibc => |reason| if (builtin.os.tag == .linux and builtin.abi.isGnu()) reason else null,
     };
 }
 
