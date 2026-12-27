@@ -448,6 +448,8 @@ const copied_diagnostic_shapes = [_]DiagnosticShape{
     .{ .cir = "default_not_allowed_on_local_type_decl", .tag = .diag_default_not_allowed_on_local_type_decl, .payload = null, .names = &.{} },
     .{ .cir = "module_header_deprecated", .tag = .diag_module_header_deprecated, .payload = null, .names = &.{} },
     .{ .cir = "var_across_function_boundary", .tag = .diag_var_across_function_boundary, .payload = null, .names = &.{} },
+    .{ .cir = "var_captured_by_function", .tag = .diag_var_captured_by_function, .payload = "diag_two_idents", .names = &.{ "ident", "constant" } },
+    .{ .cir = "var_captured_by_method", .tag = .diag_var_captured_by_method, .payload = "diag_single_ident", .names = &.{"ident"} },
     .{ .cir = "var_update_call_target_immutable", .tag = .diag_var_update_call_target_immutable, .payload = "diag_single_ident", .names = &.{"ident"} },
     .{ .cir = "var_update_call_target_field", .tag = .diag_var_update_call_target_field, .payload = null, .names = &.{} },
     .{ .cir = "var_update_call_target_not_binding", .tag = .diag_var_update_call_target_not_binding, .payload = null, .names = &.{} },
@@ -1100,6 +1102,8 @@ const DiagnosticNodeTag = enum {
     diag_pattern_not_canonicalized,
     diag_if_expr_without_else,
     diag_var_across_function_boundary,
+    diag_var_captured_by_function,
+    diag_var_captured_by_method,
     diag_var_update_call_target_immutable,
     diag_var_update_call_target_field,
     diag_var_update_call_target_not_binding,
@@ -1675,7 +1679,7 @@ pub fn deinit(store: *NodeStore) void {
 /// when adding/removing variants from ModuleEnv unions. Update these when modifying the unions.
 ///
 /// Count of the diagnostic nodes in the ModuleEnv
-pub const MODULEENV_DIAGNOSTIC_NODE_COUNT = 102;
+pub const MODULEENV_DIAGNOSTIC_NODE_COUNT = 104;
 /// Count of the expression nodes in the ModuleEnv
 pub const MODULEENV_EXPR_NODE_COUNT = 59;
 /// Count of the statement nodes in the ModuleEnv
@@ -3425,15 +3429,6 @@ pub fn sourceNode(store: *const NodeStore, node_idx: Node.Idx) Node {
     if (node.tag != .malformed) return node;
     const source_node = node.getPayload().malformed.source_node.get() orelse return node;
     return store.replaced_source_nodes.get(@fromBackingInt(@intCast(source_node)));
-}
-
-/// Keep only the first `len` captures of closure expression `closure_idx`.
-pub fn shrinkClosureCaptures(store: *NodeStore, closure_idx: CIR.Expr.Idx, len: u32) void {
-    const node = store.nodes.get(@fromBackingInt(@intCast(@backingInt(closure_idx))));
-    std.debug.assert(node.tag == .expr_closure);
-    const closure = &store.closure_data.items()[node.getPayload().expr_closure.closure_data_idx];
-    std.debug.assert(len <= closure.captures_len);
-    closure.captures_len = len;
 }
 
 /// Updates the body of an e_lambda expression.
@@ -6032,6 +6027,8 @@ pub fn addDiagnosticUnregistered(store: *NodeStore, reason: CIR.Diagnostic) Allo
         .default_not_allowed_on_local_type_decl,
         .record_default_reference_cycle,
         .var_across_function_boundary,
+        .var_captured_by_function,
+        .var_captured_by_method,
         .var_update_call_target_immutable,
         .var_update_call_target_field,
         .var_update_call_target_not_binding,
@@ -6217,6 +6214,8 @@ pub fn getDiagnostic(store: *const NodeStore, diagnostic: CIR.Diagnostic.Idx) CI
         .diag_pattern_not_canonicalized,
         .diag_if_expr_without_else,
         .diag_var_across_function_boundary,
+        .diag_var_captured_by_function,
+        .diag_var_captured_by_method,
         .diag_var_update_call_target_immutable,
         .diag_var_update_call_target_field,
         .diag_var_update_call_target_not_binding,
