@@ -46,6 +46,46 @@ test "explicit target layout and deferred entry allocations survive serializatio
     try std.testing.expectEqual(@as(u32, 0xdec04342), bitcode[0]);
 }
 
+test "a function's pcsections attachment is printed and serialized" {
+    var builder = try Builder.init(.{ .allocator = std.testing.allocator, .strip = true });
+    defer builder.deinit();
+
+    const function = try builder.addFunction(
+        try builder.fnType(.void, &.{}, .normal),
+        try builder.strtabString("recorded"),
+        .default,
+    );
+    function.setPcSections(try builder.metadataTuple(&.{
+        (try builder.metadataString("records")).toMetadata(),
+        try builder.metadataTuple(&.{
+            try builder.metadataConstant(try builder.intConst(.i32, 7)),
+            try builder.metadataConstant(try builder.stringConst(try builder.string("name"))),
+        }),
+    }), &builder);
+    var wip = try Builder.WipFunction.init(&builder, .{ .function = function, .strip = true });
+    defer wip.deinit();
+    wip.cursor = .{ .block = try wip.block(0, "entry") };
+    _ = try wip.retVoid();
+    try wip.finish();
+
+    var text = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer text.deinit();
+    try builder.print(&text.writer);
+    const ir = text.written();
+    try std.testing.expect(std.mem.find(u8, ir, "void @recorded() !pcsections !0 {") != null);
+    try std.testing.expect(std.mem.find(u8, ir, "!\"records\"") != null);
+    try std.testing.expect(std.mem.find(u8, ir, "i32 7") != null);
+    try std.testing.expect(std.mem.find(u8, ir, "[4 x i8] c\"name\"") != null);
+
+    const producer: Builder.Producer = .{ .name = "Roc", .version = .{ .major = 0, .minor = 0, .patch = 0 } };
+    const attached = try builder.toBitcode(std.testing.allocator, producer);
+    defer std.testing.allocator.free(attached);
+    function.ptr(&builder).pc_sections = .none;
+    const bare = try builder.toBitcode(std.testing.allocator, producer);
+    defer std.testing.allocator.free(bare);
+    try std.testing.expect(!std.mem.eql(u32, attached, bare));
+}
+
 test "successive module assembly contributions are preserved" {
     var builder = try Builder.init(.{ .allocator = std.testing.allocator });
     defer builder.deinit();
