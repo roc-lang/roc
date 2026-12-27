@@ -329,7 +329,7 @@ pub fn replaceVirtualModules(self: *ReplSession, modules: []const ModuleSource) 
 }
 
 fn prePublishedBuiltin(self: *ReplSession) eval.Inspected.PrePublishedBuiltin {
-    return eval.Inspected.PrePublishedBuiltin.fromModules(&self.builtin_modules);
+    return eval.Inspected.PrePublishedBuiltin.fromModules(self.builtin_modules);
 }
 
 /// Process one complete Roc REPL statement and return the user-visible output.
