@@ -58207,10 +58207,24 @@ fn dispatchStateIsAncestorObligation(
     value: ?Var,
     env: *Env,
 ) Allocator.Error!bool {
+    // Walking the two states side by side settles the usual repeat, whose
+    // parts are the ancestor's own. It leaves out the callables' own effects.
+    const ancestor_effect = callableEffectTag(self.types.resolveThroughAliases(ancestor.constraint_fn_var).desc.content);
+    const effect = callableEffectTag(self.types.resolveThroughAliases(constraint_fn_var).desc.content);
+    if (effect != null and effect == ancestor_effect and effect != .fn_unbound and
+        try self.matchDispatchStates(ancestor, dispatcher_var, constraint_fn_var) == .same) return true;
     const ancestor_key = try self.dispatchStateTypeKey(ancestor.receiver_var, ancestor.constraint_fn_var, value, env);
     if (!std.meta.eql(ancestor_key, state_type_key)) return false;
     return try self.identityVarsMatch(ancestor.receiver_var, dispatcher_var, value, env) and
         try self.identityVarsMatch(ancestor.constraint_fn_var, constraint_fn_var, value, env);
+}
+
+fn callableEffectTag(content: Content) ?std.meta.Tag(types_mod.FlatType) {
+    if (content != .structure) return null;
+    return switch (content.structure) {
+        .fn_pure, .fn_effectful, .fn_unbound => std.meta.activeTag(content.structure),
+        .tuple, .nominal_type, .record, .empty_record, .tag_union, .empty_tag_union => null,
+    };
 }
 
 /// Whether two types of equal key expose the same variables at each position.

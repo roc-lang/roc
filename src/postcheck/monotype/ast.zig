@@ -711,7 +711,7 @@ fn writeFnEvidence(
     head: ?u32,
     site_names: anytype,
 ) void {
-    writeBytes(hasher, "roc.monotype.fn_evidence.v7");
+    writeBytes(hasher, "roc.monotype.fn_evidence.v8");
     writeU32(hasher, @intCast(evidence.nodes.len));
     for (evidence.nodes) |entry| {
         writeU8(hasher, @backingInt(entry));
@@ -756,7 +756,7 @@ fn writeFnEvidence(
                 writeU32(hasher, use.callable_contracts);
                 writeU8(hasher, @intFromBool(use.independent_callable));
             },
-            .from_scheme => |index| writeU32(hasher, index),
+            .from_scheme, .repeated => |index| writeU32(hasher, index),
             .unreachable_value, .checked_error => {},
         }
     }
@@ -791,21 +791,17 @@ pub fn fnEvidenceEql(
         switch (left) {
             .target => |left_target| switch (right) {
                 .target => |right_target| {
-                    if (!fnEvidenceTargetEql(left_evidence.target(left_target).*, right_evidence.target(right_target).*)) return false;
+                    const left_payload = left_evidence.target(left_target);
+                    const right_payload = right_evidence.target(right_target);
+                    if (!fnEvidenceTargetEql(left_payload, right_payload) or !valueEql(left_payload.nested, right_payload.nested)) return false;
                 },
-                .structural, .from_callable, .from_scheme, .unreachable_value, .checked_error => return false,
+                .structural, .from_callable, .from_scheme, .unreachable_value, .checked_error, .repeated => return false,
             },
             .structural => |left_structural| switch (right) {
                 .structural => |right_structural| if (!left_evidence.structural(left_structural).identityEql(right_evidence.structural(right_structural).*)) return false,
-                .target, .from_callable, .from_scheme, .unreachable_value, .checked_error => return false,
+                .target, .from_callable, .from_scheme, .unreachable_value, .checked_error, .repeated => return false,
             },
-            .from_callable => |left_use| switch (right) {
-                .from_callable => |right_use| if (!std.meta.eql(left_use, right_use)) return false,
-                .target, .structural, .from_scheme, .unreachable_value, .checked_error => return false,
-            },
-            .from_scheme => |index| if (right != .from_scheme or right.from_scheme != index) return false,
-            .unreachable_value => if (right != .unreachable_value) return false,
-            .checked_error => if (right != .checked_error) return false,
+            .from_callable, .from_scheme, .unreachable_value, .checked_error, .repeated => if (!std.meta.eql(left, right)) return false,
         }
     }
     for (left_frames, right_frames) |left, right| {
@@ -814,7 +810,9 @@ pub fn fnEvidenceEql(
     return true;
 }
 
-fn fnEvidenceTargetEql(left: anytype, right: @TypeOf(left)) bool {
+/// Whether two target entries select the same target through the same checked
+/// callable, whatever their nested evidence.
+fn fnEvidenceTargetEql(left: *const check.ConstStore.ConstFnTargetEvidence, right: *const check.ConstStore.ConstFnTargetEvidence) bool {
     if (left.callable_contracts != right.callable_contracts) return false;
     if (!keyBytesEql(left.view, right.view)) return false;
     if (!methodTargetIdentityEql(left.method, left.method_callable_key, right.method, right.method_callable_key)) return false;
@@ -823,8 +821,223 @@ fn fnEvidenceTargetEql(left: anytype, right: @TypeOf(left)) bool {
         if (!keyBytesEql(left_instantiation.view, right_instantiation.view)) return false;
         if (!keyBytesEql(left_instantiation.callable_key, right_instantiation.callable_key)) return false;
     } else if (right.instantiation != null) return false;
-    return valueEql(left.nested, right.nested);
+    return true;
 }
+
+/// Finds evidence a stored vector already holds, so its writer repeats that
+/// evidence by index (`ConstFnEvidence.repeated`). Entries are matched by
+/// content, under exactly the identity `fnEvidenceEql` compares, so how much
+/// of the evidence shared memory while it was written never shows in the
+/// stored form: equal evidence is written as equal vectors.
+///
+/// A written entry is represented by the node a later occurrence of it
+/// takes: `.repeated` with its first node's index, or, for an entry with no
+/// payload and no callable contracts, the node itself.
+pub const FnEvidenceSharing = struct {
+    const Entry = check.ConstStore.ConstFnEvidence;
+    const Builder = check.ConstStore.ConstFnEvidenceBuilder;
+    const Range = struct { start: u32, len: u32 };
+    const Written = struct { node: u32, hash: u64, children: Range };
+    /// A source vector by the address and length of its entries, which the
+    /// writer keeps alive and unchanged while it writes.
+    const Source = struct { address: usize, len: usize };
+
+    /// The representatives of the entries written so far beneath each open
+    /// vector, innermost last.
+    open: std.ArrayList(Entry) = .empty,
+    /// The representatives `written` and `vectors` name.
+    representatives: std.ArrayList(Entry) = .empty,
+    written: std.ArrayList(Written) = .empty,
+    by_content: std.HashMapUnmanaged(u32, void, ByContent, std.hash_map.default_max_load_percentage) = .empty,
+    vectors: std.AutoHashMapUnmanaged(Source, Range) = .empty,
+
+    /// Hash an entry `written` holds.
+    const ByContent = struct {
+        written: []const Written,
+
+        pub fn hash(self: ByContent, index: u32) u64 {
+            return self.written[index].hash;
+        }
+
+        pub fn eql(_: ByContent, left: u32, right: u32) bool {
+            return left == right;
+        }
+    };
+
+    /// Compare a complete entry with those `written` holds.
+    const Candidate = struct {
+        node: u32,
+        hash_value: u64,
+        children: []const Entry,
+
+        const Context = struct {
+            sharing: *const FnEvidenceSharing,
+            evidence: check.ConstStore.ConstFnEvidenceVector,
+
+            pub fn hash(_: Context, candidate: Candidate) u64 {
+                return candidate.hash_value;
+            }
+
+            pub fn eql(self: Context, candidate: Candidate, index: u32) bool {
+                const earlier = self.sharing.written.items[index];
+                if (earlier.hash != candidate.hash_value) return false;
+                if (!payloadEql(self.evidence, candidate.node, earlier.node)) return false;
+                const children = self.sharing.span(earlier.children);
+                if (children.len != candidate.children.len) return false;
+                for (children, candidate.children) |left, right| {
+                    if (!std.meta.eql(left, right)) return false;
+                }
+                return true;
+            }
+        };
+    };
+
+    pub fn deinit(self: *FnEvidenceSharing, allocator: std.mem.Allocator) void {
+        self.open.deinit(allocator);
+        self.representatives.deinit(allocator);
+        self.written.deinit(allocator);
+        self.by_content.deinit(allocator);
+        self.vectors.deinit(allocator);
+    }
+
+    /// Start a lexical chain, whose entries repeat only one another.
+    pub fn beginChain(self: *FnEvidenceSharing, allocator: std.mem.Allocator) void {
+        self.open.clearRetainingCapacity();
+        self.representatives.clearRetainingCapacity();
+        self.written.clearRetainingCapacity();
+        // Clearing a map takes time in its capacity, which one large vector
+        // must not charge to every later one.
+        inline for (.{ &self.by_content, &self.vectors }) |map| {
+            if (map.capacity() > 256) map.clearAndFree(allocator) else map.clearRetainingCapacity();
+        }
+    }
+
+    fn span(self: *const FnEvidenceSharing, range: Range) []const Entry {
+        return self.representatives.items[range.start..][0..range.len];
+    }
+
+    fn retain(self: *FnEvidenceSharing, allocator: std.mem.Allocator, entries: []const Entry) std.mem.Allocator.Error!Range {
+        const start: u32 = @intCast(self.representatives.items.len);
+        try self.representatives.appendSlice(allocator, entries);
+        return .{ .start = start, .len = @intCast(entries.len) };
+    }
+
+    /// Write `entry`, which stands for itself wherever it occurs.
+    pub fn appendSmall(self: *FnEvidenceSharing, allocator: std.mem.Allocator, nodes: *Builder, entry: Entry) std.mem.Allocator.Error!void {
+        try nodes.appendSmall(allocator, entry);
+        try self.open.append(allocator, entry);
+    }
+
+    /// Write `source` again if this chain already holds all of it. Returns
+    /// whether it did.
+    pub fn repeatVector(self: *FnEvidenceSharing, allocator: std.mem.Allocator, nodes: *Builder, source: anytype) std.mem.Allocator.Error!bool {
+        const range = self.vectors.get(.{ .address = @intFromPtr(source.ptr), .len = source.len }) orelse return false;
+        for (self.span(range)) |entry| try self.appendSmall(allocator, nodes, entry);
+        return true;
+    }
+
+    /// Remember `source`, whose entries are the last ones written.
+    pub fn finishVector(self: *FnEvidenceSharing, allocator: std.mem.Allocator, source: anytype) std.mem.Allocator.Error!void {
+        const entries = try self.retain(allocator, self.open.items[self.open.items.len - source.len ..]);
+        try self.vectors.put(allocator, .{ .address = @intFromPtr(source.ptr), .len = source.len }, entries);
+    }
+
+    /// Where an entry with a payload or callable contracts starts.
+    pub const Start = struct { open: u32, node: u32, targets: u32, structurals: u32 };
+
+    pub fn beginEntry(self: *const FnEvidenceSharing, nodes: *const Builder) Start {
+        return .{
+            .open = @intCast(self.open.items.len),
+            .node = @intCast(nodes.nodes.items.len),
+            .targets = @intCast(nodes.targets.items.len),
+            .structurals = @intCast(nodes.structurals.items.len),
+        };
+    }
+
+    /// Finish the entry begun at `start`, now that everything beneath it is
+    /// written: keep it if this chain holds no equal entry, or else leave one
+    /// node naming the equal entry in its place.
+    pub fn finishEntry(self: *FnEvidenceSharing, allocator: std.mem.Allocator, nodes: *Builder, start: Start) std.mem.Allocator.Error!void {
+        const children = self.open.items[start.open..];
+        const evidence = nodes.vector();
+        const candidate: Candidate = .{ .node = start.node, .hash_value = contentHash(evidence, start.node, children), .children = children };
+        const found = try self.by_content.getOrPutContextAdapted(
+            allocator,
+            candidate,
+            Candidate.Context{ .sharing = self, .evidence = evidence },
+            ByContent{ .written = self.written.items },
+        );
+        if (found.found_existing) {
+            const first = self.written.items[found.key_ptr.*].node;
+            // Every entry beneath this one equals one beneath `first`, so
+            // nothing that stays names a node this drops.
+            nodes.nodes.shrinkRetainingCapacity(start.node);
+            nodes.targets.shrinkRetainingCapacity(start.targets);
+            nodes.structurals.shrinkRetainingCapacity(start.structurals);
+            self.open.shrinkRetainingCapacity(start.open);
+            return try self.appendSmall(allocator, nodes, .{ .repeated = first });
+        }
+        found.key_ptr.* = @intCast(self.written.items.len);
+        try self.written.append(allocator, .{ .node = start.node, .hash = candidate.hash_value, .children = try self.retain(allocator, children) });
+        self.open.shrinkRetainingCapacity(start.open);
+        try self.open.append(allocator, .{ .repeated = start.node });
+    }
+
+    fn contentHash(evidence: check.ConstStore.ConstFnEvidenceVector, node: u32, children: []const Entry) u64 {
+        var hasher = std.hash.Wyhash.init(0);
+        const entry = evidence.nodes[node];
+        writeU8(&hasher, @backingInt(entry));
+        writeU32(&hasher, evidence.trailingTrees(entry));
+        switch (entry) {
+            .target => |index| {
+                const target = evidence.target(index);
+                writeU32(&hasher, @backingInt(target.method.def_idx));
+                hasher.update(&target.view.bytes);
+                hasher.update(&target.method_callable_key.bytes);
+                if (target.instantiation) |instantiation| hasher.update(&instantiation.callable_key.bytes);
+            },
+            .structural => |index| if (evidence.structural(index).checked) |checked_structural| {
+                hasher.update(&checked_structural.dispatcherKey().bytes);
+                hasher.update(&checked_structural.callableKey().bytes);
+            },
+            .from_callable, .from_scheme, .unreachable_value, .checked_error, .repeated => {},
+        }
+        for (children) |child| {
+            writeU8(&hasher, @backingInt(child));
+            switch (child) {
+                .from_scheme, .repeated => |index| writeU32(&hasher, index),
+                .target, .structural, .from_callable, .unreachable_value, .checked_error => {},
+            }
+        }
+        return hasher.final();
+    }
+
+    /// Whether two entries of one vector are equal but for what is beneath
+    /// them.
+    fn payloadEql(evidence: check.ConstStore.ConstFnEvidenceVector, left_node: u32, right_node: u32) bool {
+        const left = evidence.nodes[left_node];
+        const right = evidence.nodes[right_node];
+        return switch (left) {
+            .target => |left_index| switch (right) {
+                .target => |right_index| blk: {
+                    const left_target = evidence.target(left_index);
+                    const right_target = evidence.target(right_index);
+                    if (!fnEvidenceTargetEql(left_target, right_target)) break :blk false;
+                    break :blk switch (left_target.nested) {
+                        .resolved => |nested| right_target.nested == .resolved and right_target.nested.resolved.count == nested.count,
+                        .from_callable => right_target.nested == .from_callable,
+                    };
+                },
+                .structural, .from_callable, .from_scheme, .unreachable_value, .checked_error, .repeated => false,
+            },
+            .structural => |left_index| switch (right) {
+                .structural => |right_index| evidence.structural(left_index).identityEql(evidence.structural(right_index).*),
+                .target, .from_callable, .from_scheme, .unreachable_value, .checked_error, .repeated => false,
+            },
+            .from_callable, .from_scheme, .unreachable_value, .checked_error, .repeated => std.meta.eql(left, right),
+        };
+    }
+};
 
 /// Whether two digest keys hold the same bytes, compared as whole slices
 /// rather than element by element.
@@ -1024,6 +1237,102 @@ test "function evidence identity uses checked callable type keys" {
         fnEvidenceDigest(symbolic_left, &symbolic_frames, 0),
         fnEvidenceDigest(independent, &symbolic_frames, 0),
     ));
+}
+
+/// Evidence whose every entry is a target, for tests of its stored form.
+const TestEvidence = struct {
+    def: u32,
+    nested: []const TestEvidence,
+
+    /// `depth` layers of two methods that each require both methods of the
+    /// layer below. With `share`, a layer's four references to the layer below
+    /// are two uses of one vector; without it, each has a copy of its own.
+    fn layers(arena: std.mem.Allocator, depth: u32, share: bool) std.mem.Allocator.Error![]const TestEvidence {
+        if (depth == 0) return &.{};
+        const below = try layers(arena, depth - 1, share);
+        const vector = try arena.alloc(TestEvidence, 2);
+        vector[0] = .{ .def = 2 * depth, .nested = below };
+        vector[1] = .{ .def = 2 * depth + 1, .nested = if (share) below else try layers(arena, depth - 1, share) };
+        return vector;
+    }
+
+    fn store(
+        vector: []const TestEvidence,
+        sharing: *FnEvidenceSharing,
+        nodes: *check.ConstStore.ConstFnEvidenceBuilder,
+    ) std.mem.Allocator.Error!void {
+        const gpa = std.testing.allocator;
+        if (vector.len == 0 or try sharing.repeatVector(gpa, nodes, vector)) return;
+        for (vector) |entry| {
+            const start = sharing.beginEntry(nodes);
+            try nodes.appendTarget(gpa, .{
+                .view = .{},
+                .method = .{
+                    .def_idx = @fromBackingInt(entry.def),
+                    .kind = .{ .structural = .parser },
+                    .callable_ty = @fromBackingInt(@intCast(5)),
+                },
+                .method_callable_key = .{},
+                .instantiation = null,
+                .nested = .from_callable,
+            });
+            try store(entry.nested, sharing, nodes);
+            nodes.targets.items[start.targets].nested = .{ .resolved = .{
+                .count = @intCast(entry.nested.len),
+                .subtree_len = @intCast(nodes.nodes.items.len - start.node - 1),
+            } };
+            try sharing.finishEntry(gpa, nodes, start);
+        }
+        try sharing.finishVector(gpa, vector);
+    }
+};
+
+test "issue 14847: equal evidence has one stored form, which holds each entry once" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var sharing: FnEvidenceSharing = .{};
+    defer sharing.deinit(gpa);
+    var stored: [2]check.ConstStore.ConstFnEvidenceBuilder = .{ .{}, .{} };
+    defer for (&stored) |*nodes| nodes.deinit(gpa);
+    for (&stored, [_]bool{ true, false }) |*nodes, share| {
+        sharing.beginChain(gpa);
+        try TestEvidence.store(try TestEvidence.layers(arena.allocator(), 8, share), &sharing, nodes);
+        // Eight layers of two entries, and what the second entry of each layer
+        // but the last repeats.
+        try std.testing.expectEqual(@as(usize, 16), nodes.targets.items.len);
+        try std.testing.expectEqual(@as(usize, 16 + 14), nodes.nodes.items.len);
+        try std.testing.expectEqual(
+            @as(?usize, nodes.nodes.items.len),
+            try check.ConstStore.ConstStore.evidenceVectorEnd(gpa, nodes.vector(), 0, 0, 2),
+        );
+    }
+    const frames = [_]check.ConstStore.ConstFnEvidenceFrame{
+        check.ConstStore.ConstFnEvidenceFrame.init(.root, null, 0, 2),
+    };
+    const left = stored[0].vector();
+    const right = stored[1].vector();
+    try std.testing.expect(fnEvidenceEql(left, &frames, 0, right, &frames, 0));
+    try std.testing.expectEqual(fnEvidenceDigest(left, &frames, 0), fnEvidenceDigest(right, &frames, 0));
+
+    // One entry that differs is written, and so is everything above it.
+    var other: check.ConstStore.ConstFnEvidenceBuilder = .{};
+    defer other.deinit(gpa);
+    const leaf = [_]TestEvidence{.{ .def = 1, .nested = &.{} }};
+    const leaf_copy = [_]TestEvidence{.{ .def = 1, .nested = &.{} }};
+    const different = [_]TestEvidence{.{ .def = 2, .nested = &.{} }};
+    const roots = [_]TestEvidence{
+        .{ .def = 3, .nested = &leaf },
+        .{ .def = 3, .nested = &leaf_copy },
+        .{ .def = 3, .nested = &different },
+    };
+    sharing.beginChain(gpa);
+    try TestEvidence.store(&roots, &sharing, &other);
+    try std.testing.expectEqualSlices(
+        check.ConstStore.ConstFnEvidence,
+        &.{ .{ .target = 0 }, .{ .target = 1 }, .{ .repeated = 0 }, .{ .target = 2 }, .{ .target = 3 } },
+        other.nodes.items,
+    );
 }
 
 fn writeFnDef(hasher: *TypeDigestHasher, name_store: *const names.NameStore, fn_def: FnDef) void {

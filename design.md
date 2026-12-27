@@ -25148,6 +25148,23 @@ template's checked function type to the specialization's concrete type
 (`ConstFn.owner_fn_ty`): a variable of the template can reach neither the
 stored function's type, nor a capture it stores, nor a retained method
 contract, and still decides which of the body's arms are reachable.
+Evidence is shared, not a tree: checking publishes one evidence node per
+selected edge, and every edge whose requirement that node satisfies names it.
+Methods that call one another reach one node along a number of paths that can
+double with every call between them, so each consumer of evidence visits a node,
+or a vector of materialized evidence, once however many paths lead to it.
+Monotype materializes a checked reference's node into one target that every
+path takes, and its walks and comparisons remember the vectors they have met
+(`SpecEvidenceVectors`, `SpecEvidencePairs`). Boxy builds the dictionary of a
+node for one interface once per reading scope (`DirectDictionaries`).
+Stored function evidence keeps the sharing. It is a pre-order list of entries in
+which an entry the same lexical chain already holds is a single node naming the
+first (`ConstFnEvidence.repeated`), so a stored vector is as long as its
+distinct entries and their references, and restoring it shares what it
+repeats. Entries are matched by content under the identity evidence digests
+compare, never by address (`FnEvidenceSharing`): equal evidence has equal
+stored vectors, whatever shared memory when it was stored, so digests and
+equality read the list as it is.
 Stored function evidence remains graph-free across root and cache boundaries.
 Entering a restored nested body recreates its lexical substitutions in that
 body's instantiation context, consuming saved callable/capture interfaces and

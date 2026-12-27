@@ -2774,75 +2774,31 @@ const StoredLocalEdges = std.ArrayList(*SpecEvidenceTarget);
 /// of it names a local procedure, a local procedure context of the draft
 /// that selected it, or a target substitution that draft recorded, which
 /// commits only with that draft.
-fn specEvidenceSelfContained(entry: SpecEvidence) bool {
-    return switch (entry) {
-        .target => |target| blk: {
-            if (target.target.kind == .local_proc or target.local_proc_context != null) break :blk false;
-            if (target.substitution) |substitution| if (substitution == .recorded) break :blk false;
-            switch (target.nested) {
-                .resolved => |nested| for (nested) |child| {
-                    if (!specEvidenceSelfContained(child)) break :blk false;
-                },
-                .synthesize => {},
-            }
-            for (target.callable_contracts) |contract| {
-                if (!specEvidenceSelfContained(contract)) break :blk false;
-            }
-            break :blk true;
+fn specEvidenceSelfContained(allocator: Allocator, evidence: []const SpecEvidence) Allocator.Error!bool {
+    var walk = SpecEvidenceWalk{};
+    defer walk.deinit(allocator);
+    var cursor = evidence;
+    while (try walk.next(allocator, &cursor)) |entry| switch (entry) {
+        .target => |target| {
+            if (target.target.kind == .local_proc or target.local_proc_context != null) return false;
+            if (target.substitution) |substitution| if (substitution == .recorded) return false;
         },
-        .structural => |structural| blk: {
-            for (structural.callable_contracts) |contract| {
-                if (!specEvidenceSelfContained(contract)) break :blk false;
-            }
-            for (structural.forwarded) |forwarded| {
-                if (!specEvidenceSelfContained(forwarded)) break :blk false;
-            }
-            break :blk true;
-        },
-        .from_callable => |from_callable| blk: {
-            for (from_callable.callable_contracts) |contract| {
-                if (!specEvidenceSelfContained(contract)) break :blk false;
-            }
-            break :blk true;
-        },
-        .from_scheme, .unreachable_value, .checked_error => true,
+        .structural, .from_callable, .from_scheme, .unreachable_value, .checked_error => {},
     };
+    return true;
 }
 
 /// Whether materialized evidence selects a local procedure, as a target or
 /// anywhere in a target's nested evidence and callable contracts.
-fn specEvidenceSelectsLocalProc(entry: SpecEvidence) bool {
-    switch (entry) {
-        .target => |target| {
-            if (target.target.kind == .local_proc) return true;
-            switch (target.nested) {
-                .resolved => |nested| for (nested) |child| {
-                    if (specEvidenceSelectsLocalProc(child)) return true;
-                },
-                .synthesize => {},
-            }
-            for (target.callable_contracts) |contract| {
-                if (specEvidenceSelectsLocalProc(contract)) return true;
-            }
-            return false;
-        },
-        .from_callable => |from_callable| {
-            for (from_callable.callable_contracts) |contract| {
-                if (specEvidenceSelectsLocalProc(contract)) return true;
-            }
-            return false;
-        },
-        .structural => |structural| {
-            for (structural.forwarded) |forwarded| {
-                if (specEvidenceSelectsLocalProc(forwarded)) return true;
-            }
-            for (structural.callable_contracts) |contract| {
-                if (specEvidenceSelectsLocalProc(contract)) return true;
-            }
-            return false;
-        },
-        .from_scheme, .unreachable_value, .checked_error => return false,
-    }
+fn specEvidenceSelectsLocalProc(allocator: Allocator, evidence: SpecEvidence) Allocator.Error!bool {
+    var walk = SpecEvidenceWalk{};
+    defer walk.deinit(allocator);
+    var cursor: []const SpecEvidence = &.{evidence};
+    while (try walk.next(allocator, &cursor)) |entry| switch (entry) {
+        .target => |target| if (target.target.kind == .local_proc) return true,
+        .structural, .from_callable, .from_scheme, .unreachable_value, .checked_error => {},
+    };
+    return false;
 }
 
 /// Whether relating `contract` to its requirements relates anything: only a
@@ -4672,44 +4628,66 @@ fn functionRequestNode(
     return source_fn;
 }
 
-const SpecEvidencePair = struct { a: SpecEvidence, b: SpecEvidence };
-
 fn specEvidenceEql(allocator: Allocator, a: SpecEvidence, b: SpecEvidence) Allocator.Error!bool {
     return try specEvidenceVectorEql(allocator, &.{a}, &.{b});
 }
 
-/// Nested evidence follows type nesting, so pairs are compared from a
+/// The pairs of evidence vectors a comparison has yet to compare.
+const SpecEvidencePairs = struct {
+    const Pair = struct { a: []const SpecEvidence, b: []const SpecEvidence };
+
+    pending: std.ArrayList(Pair) = .empty,
+    /// The vectors of each pair queued so far. Evidence shares its vectors,
+    /// so a pair is compared once however many paths lead to it.
+    queued: VisitedOnce(struct { a: usize, b: usize, len: usize }) = .{},
+
+    fn deinit(pairs: *SpecEvidencePairs, allocator: Allocator) void {
+        pairs.pending.deinit(allocator);
+        pairs.queued.deinit(allocator);
+    }
+
+    /// Queue `a` and `b` for comparison, unless they are one vector or their
+    /// lengths already differ. Returns whether they can still be equal.
+    fn queue(pairs: *SpecEvidencePairs, allocator: Allocator, a: []const SpecEvidence, b: []const SpecEvidence) Allocator.Error!bool {
+        if (a.len != b.len) return false;
+        if (a.len == 0 or a.ptr == b.ptr) return true;
+        if (try pairs.queued.first(allocator, .{ .a = @intFromPtr(a.ptr), .b = @intFromPtr(b.ptr), .len = a.len })) {
+            try pairs.pending.append(allocator, .{ .a = a, .b = b });
+        }
+        return true;
+    }
+};
+
+/// Nested evidence follows type nesting, so vectors are compared from a
 /// worklist rather than by recursion.
 fn specEvidenceVectorEql(allocator: Allocator, a: []const SpecEvidence, b: []const SpecEvidence) Allocator.Error!bool {
-    if (a.len != b.len) return false;
-    if (a.ptr == b.ptr) return true;
+    var pairs = SpecEvidencePairs{};
     // Most comparisons queue a few pairs; those stay on the stack.
-    var pending_buffer: [16 * @sizeOf(SpecEvidencePair)]u8 align(@alignOf(SpecEvidencePair)) = undefined;
-    var pending_storage = std.heap.BufferFirstAllocator.init(&pending_buffer, allocator);
-    const pending_allocator = pending_storage.allocator();
-    var pending = std.ArrayList(SpecEvidencePair).empty;
-    defer pending.deinit(pending_allocator);
-    for (a, b) |a_entry, b_entry| try pending.append(pending_allocator, .{ .a = a_entry, .b = b_entry });
-    while (pending.pop()) |pair| {
-        if (!try specEvidenceShallowEql(pending_allocator, pair.a, pair.b, &pending)) return false;
+    var pairs_buffer: [16 * @sizeOf(SpecEvidencePairs.Pair)]u8 align(@alignOf(SpecEvidencePairs.Pair)) = undefined;
+    var pairs_storage = std.heap.BufferFirstAllocator.init(&pairs_buffer, allocator);
+    const pairs_allocator = pairs_storage.allocator();
+    defer pairs.deinit(pairs_allocator);
+    if (!try pairs.queue(pairs_allocator, a, b)) return false;
+    while (pairs.pending.pop()) |pair| {
+        for (pair.a, pair.b) |a_entry, b_entry| {
+            if (!try specEvidenceShallowEql(pairs_allocator, a_entry, b_entry, &pairs)) return false;
+        }
     }
     return true;
 }
 
-/// Compare one evidence pair, queueing the pairs of its nested evidence.
+/// Compare one evidence pair, queueing the vectors beneath it.
 fn specEvidenceShallowEql(
     allocator: Allocator,
     a: SpecEvidence,
     b: SpecEvidence,
-    pending: *std.ArrayList(SpecEvidencePair),
+    pairs: *SpecEvidencePairs,
 ) Allocator.Error!bool {
-    const a_contracts = evidenceCallableContracts(a);
-    const b_contracts = evidenceCallableContracts(b);
-    if (a_contracts.len != b_contracts.len) return false;
-    for (a_contracts, b_contracts) |a_contract, b_contract| try pending.append(allocator, .{ .a = a_contract, .b = b_contract });
+    if (!try pairs.queue(allocator, evidenceCallableContracts(a), evidenceCallableContracts(b))) return false;
     return switch (a) {
         .target => |a_target| switch (b) {
             .target => |b_target| blk: {
+                if (a_target == b_target) break :blk true;
                 if (!Ast.valueEql(a_target.view.key, b_target.view.key)) break :blk false;
                 if (!try specMethodTargetEql(a_target, b_target)) break :blk false;
                 if (a_target.local_proc_context != b_target.local_proc_context) break :blk false;
@@ -4723,32 +4701,20 @@ fn specEvidenceShallowEql(
                 } else if (b_target.instantiation != null) {
                     break :blk false;
                 }
-                switch (a_target.nested) {
-                    .synthesize => if (b_target.nested != .synthesize) break :blk false,
+                break :blk switch (a_target.nested) {
+                    .synthesize => b_target.nested == .synthesize,
                     .resolved => |a_nested| switch (b_target.nested) {
-                        .synthesize => break :blk false,
-                        .resolved => |b_nested| {
-                            if (a_nested.len != b_nested.len) break :blk false;
-                            for (a_nested, b_nested) |a_entry, b_entry| {
-                                try pending.append(allocator, .{ .a = a_entry, .b = b_entry });
-                            }
-                        },
+                        .synthesize => false,
+                        .resolved => |b_nested| try pairs.queue(allocator, a_nested, b_nested),
                     },
-                }
-                break :blk true;
+                };
             },
             .structural, .from_callable, .from_scheme, .unreachable_value, .checked_error => false,
         },
         .structural => |a_structural| switch (b) {
-            .structural => |b_structural| blk: {
-                if (!try specStructuralEvidenceEql(a_structural, b_structural)) break :blk false;
-                // Equal contracts list their forwarded calls in one order.
-                if (a_structural.forwarded.len != b_structural.forwarded.len) break :blk false;
-                for (a_structural.forwarded, b_structural.forwarded) |a_entry, b_entry| {
-                    try pending.append(allocator, .{ .a = a_entry, .b = b_entry });
-                }
-                break :blk true;
-            },
+            // Equal contracts list their forwarded calls in one order.
+            .structural => |b_structural| try specStructuralEvidenceEql(a_structural, b_structural) and
+                try pairs.queue(allocator, a_structural.forwarded, b_structural.forwarded),
             .target, .from_callable, .from_scheme, .unreachable_value, .checked_error => false,
         },
         .from_callable => |a_use| switch (b) {
@@ -4802,28 +4768,70 @@ fn specMethodTargetEql(left: *const SpecEvidenceTarget, right: *const SpecEviden
         );
 }
 
+/// The keys a walk over shared evidence has met. A walk meeting few keys
+/// remembers none of them, since repeating that much costs less than a table;
+/// it then visits every later key once.
+fn VisitedOnce(comptime Key: type) type {
+    return struct {
+        const Self = @This();
+        const unremembered = 16;
+
+        met: usize = 0,
+        keys: std.AutoHashMapUnmanaged(Key, void) = .empty,
+
+        fn deinit(self: *Self, allocator: Allocator) void {
+            self.keys.deinit(allocator);
+        }
+
+        /// Whether the walk should visit `key`, which it now meets.
+        fn first(self: *Self, allocator: Allocator, key: Key) Allocator.Error!bool {
+            self.met += 1;
+            if (self.met <= unremembered) return true;
+            return !(try self.keys.getOrPut(allocator, key)).found_existing;
+        }
+    };
+}
+
+/// The evidence vectors a walk has yet to visit. Evidence shares its vectors,
+/// so each is queued once however many paths lead to it.
+const SpecEvidenceVectors = struct {
+    pending: std.ArrayList([]const SpecEvidence) = .empty,
+    queued: VisitedOnce(struct { address: usize, len: usize }) = .{},
+
+    fn deinit(vectors: *SpecEvidenceVectors, allocator: Allocator) void {
+        vectors.pending.deinit(allocator);
+        vectors.queued.deinit(allocator);
+    }
+
+    fn queue(vectors: *SpecEvidenceVectors, allocator: Allocator, vector: []const SpecEvidence) Allocator.Error!void {
+        if (vector.len == 0) return;
+        if (try vectors.queued.first(allocator, .{ .address = @intFromPtr(vector.ptr), .len = vector.len })) {
+            try vectors.pending.append(allocator, vector);
+        }
+    }
+};
+
 /// Every evidence vector nested in `evidence`, visited from a worklist.
 const SpecEvidenceWalk = struct {
-    pending: std.ArrayList([]const SpecEvidence) = .empty,
+    vectors: SpecEvidenceVectors = .{},
 
     fn deinit(walk: *SpecEvidenceWalk, allocator: Allocator) void {
-        walk.pending.deinit(allocator);
+        walk.vectors.deinit(allocator);
     }
 
     /// The next evidence entry; its callable contracts and a target's nested
     /// evidence are queued.
     fn next(walk: *SpecEvidenceWalk, allocator: Allocator, cursor: *[]const SpecEvidence) Allocator.Error!?SpecEvidence {
-        while (cursor.len == 0) cursor.* = walk.pending.pop() orelse return null;
+        while (cursor.len == 0) cursor.* = walk.vectors.pending.pop() orelse return null;
         const entry = cursor.*[0];
         cursor.* = cursor.*[1..];
-        const contracts = evidenceCallableContracts(entry);
-        if (contracts.len != 0) try walk.pending.append(allocator, contracts);
+        try walk.vectors.queue(allocator, evidenceCallableContracts(entry));
         switch (entry) {
             .target => |target| switch (target.nested) {
-                .resolved => |nested| try walk.pending.append(allocator, nested),
+                .resolved => |nested| try walk.vectors.queue(allocator, nested),
                 .synthesize => {},
             },
-            .structural => |structural| if (structural.forwarded.len != 0) try walk.pending.append(allocator, structural.forwarded),
+            .structural => |structural| try walk.vectors.queue(allocator, structural.forwarded),
             .from_callable, .from_scheme, .unreachable_value, .checked_error => {},
         }
         return entry;
@@ -5625,25 +5633,6 @@ const CheckedSpanKey = struct {
     span: usize,
     len: usize,
 };
-
-/// Whether evidence names a local procedure context anywhere, which belongs
-/// to the context that selected it.
-fn evidenceVectorHasLocalProcContext(vector: []const SpecEvidence) bool {
-    for (vector) |entry| {
-        switch (entry) {
-            .target => |target| {
-                if (target.local_proc_context != null) return true;
-                switch (target.nested) {
-                    .resolved => |nested| if (evidenceVectorHasLocalProcContext(nested)) return true,
-                    .synthesize => {},
-                }
-            },
-            .structural, .from_callable, .from_scheme, .unreachable_value, .checked_error => {},
-        }
-        if (evidenceVectorHasLocalProcContext(evidenceCallableContracts(entry))) return true;
-    }
-    return false;
-}
 
 /// `Builder.const_evidence_memo`'s key: an evidence chain's innermost vector
 /// and its frame count.
@@ -7285,6 +7274,9 @@ const Builder = struct {
     /// Cached stored form of the common empty root evidence chain (no parent,
     /// empty vector, `.root` lexical scope), avoiding per-call scratch work.
     empty_root_const_fn_evidence: ?StoredConstFnEvidence = null,
+    /// What the evidence chain being stored has written, so each part of it
+    /// is stored once.
+    evidence_sharing: Ast.FnEvidenceSharing = .{},
     /// Stored conversions by `Ast.fnEvidenceBucket`, each checked for exact
     /// equality before reuse.
     const_evidence_by_content: std.AutoHashMap(u64, StoredConstFnEvidence),
@@ -7718,6 +7710,7 @@ const Builder = struct {
         self.const_type_cache.deinit(self.allocator);
         self.const_evidence_memo.deinit();
         self.const_evidence_by_content.deinit();
+        self.evidence_sharing.deinit(self.allocator);
         self.stored_codec_edges.deinit(self.allocator);
         self.site_evidence_memo.deinit();
         self.checked_span_ground.deinit();
@@ -9939,6 +9932,7 @@ const Builder = struct {
         else
             inline_chain[0..chain_len];
 
+        self.evidence_sharing.beginChain(self.allocator);
         var inline_frames: [8]check.ConstStore.ConstFnEvidenceFrame = undefined;
         var frames_overflow = std.ArrayList(check.ConstStore.ConstFnEvidenceFrame).empty;
         defer frames_overflow.deinit(self.allocator);
@@ -10026,6 +10020,8 @@ const Builder = struct {
             while (current) |frame| : (current = frame.parent) {
                 try chain.append(self.allocator, frame);
             }
+            // Either chain is restored without the other.
+            self.evidence_sharing.beginChain(self.allocator);
             var index = chain.items.len;
             var parent: ?u32 = null;
             while (index > 0) {
@@ -10065,13 +10061,17 @@ const Builder = struct {
         };
     }
 
-    /// A stored evidence vector whose entries are serializing; `pending`
-    /// holds the entry whose nested vector or callable contracts are
-    /// serializing above it.
+    /// An evidence vector whose entries are being stored; `entry` is the one
+    /// whose nested evidence, callable contracts or forwarded evidence the
+    /// frames above store.
     const ConstFnEvidenceFrame = struct {
         evidence: []const SpecEvidence,
         next: usize = 0,
-        pending: ?struct { root_index: usize, stage: enum { nested, contracts, forwarded }, nested_start: usize } = null,
+        entry: ?struct {
+            start: Ast.FnEvidenceSharing.Start,
+            /// What to store next.
+            stage: enum { nested, contracts, forwarded, finish } = .nested,
+        } = null,
     };
 
     /// The forwarded evidence a structural entry carries, which follows its
@@ -10083,106 +10083,123 @@ const Builder = struct {
         };
     }
 
-    /// Serialize an evidence tree in pre-order: each entry's node, its
-    /// nested evidence, then its callable contracts. Nested evidence follows
-    /// type nesting, so each nested vector is a frame rather than a native
-    /// call.
+    /// Store an evidence vector in pre-order: each entry's node, its nested
+    /// evidence, its callable contracts, then its forwarded evidence. An
+    /// entry its lexical chain already holds is one node naming the first
+    /// (`Ast.FnEvidenceSharing`), and a vector the chain holds is not walked
+    /// again, so evidence takes work and space for its entries, not for the
+    /// paths that reach them. Nested evidence follows type nesting, so each
+    /// vector is a frame rather than a native call.
     fn appendConstFnEvidence(
         self: *Builder,
         nodes: *check.ConstStore.ConstFnEvidenceBuilder,
         evidence: []const SpecEvidence,
     ) Allocator.Error!void {
+        const sharing = &self.evidence_sharing;
         var frames = std.ArrayList(ConstFnEvidenceFrame).empty;
         defer frames.deinit(self.allocator);
-        try frames.append(self.allocator, .{ .evidence = evidence });
-        while (true) {
+        try self.storeEvidenceVector(nodes, &frames, evidence);
+        while (frames.items.len != 0) {
             const frame = &frames.items[frames.items.len - 1];
             if (frame.next == frame.evidence.len) {
-                const finished = frames.pop().?;
-                if (frames.items.len == 0) return;
-                const parent = &frames.items[frames.items.len - 1];
-                const pending = parent.pending.?;
-                parent.pending = null;
-                const entry = parent.evidence[parent.next];
-                switch (pending.stage) {
-                    .nested => {
-                        nodes.targets.items[nodes.nodes.items[pending.root_index].target].nested = .{ .resolved = .{
-                            .count = @intCast(finished.evidence.len),
-                            .subtree_len = @intCast(nodes.nodes.items.len - pending.nested_start),
-                        } };
-                        const contracts = evidenceCallableContracts(entry);
-                        if (contracts.len != 0) {
-                            parent.pending = .{ .root_index = pending.root_index, .stage = .contracts, .nested_start = nodes.nodes.items.len };
-                            try frames.append(self.allocator, .{ .evidence = contracts });
-                            continue;
-                        }
-                    },
-                    .contracts => {
-                        nodes.setCallableContracts(pending.root_index, @intCast(finished.evidence.len));
-                        const forwarded = storedForwardedEvidence(entry);
-                        if (forwarded.len != 0) {
-                            parent.pending = .{ .root_index = pending.root_index, .stage = .forwarded, .nested_start = nodes.nodes.items.len };
-                            try frames.append(self.allocator, .{ .evidence = forwarded });
-                            continue;
-                        }
-                    },
-                    .forwarded => {},
-                }
-                parent.next += 1;
+                try sharing.finishVector(self.allocator, frame.evidence);
+                _ = frames.pop();
                 continue;
             }
             const entry = frame.evidence[frame.next];
-            const root_index = nodes.nodes.items.len;
-            switch (entry) {
-                .target => |target| {
-                    // A resolved target's nested bounds are known once its
-                    // child vector has been serialized after it.
-                    try nodes.appendTarget(self.allocator, try constFnTargetPayload(target, .{ .resolved = .{ .count = 0, .subtree_len = 0 } }));
-                    switch (target.nested) {
-                        .synthesize => nodes.targets.items[nodes.targets.items.len - 1].nested = .from_callable,
-                        .resolved => |resolved| {
-                            frame.pending = .{ .root_index = root_index, .stage = .nested, .nested_start = nodes.nodes.items.len };
-                            try frames.append(self.allocator, .{ .evidence = resolved });
+            const storing = if (frame.entry) |*storing| storing else {
+                const start = sharing.beginEntry(nodes);
+                switch (entry) {
+                    .target => |target| try nodes.appendTarget(self.allocator, try constFnTargetPayload(target, .from_callable)),
+                    .structural => |structural| try nodes.appendStructural(self.allocator, .{
+                        .forwarded = @intCast(structural.forwarded.len),
+                        .derivation = structural.derivation,
+                        .checked = if (structural.checked) |checked_structural| .{ .recorded = .{
+                            .view = .{ .bytes = checked_structural.view.key.bytes },
+                            .dispatcher_key = try checked_structural.view.types.rootKey(checked_structural.evidence.dispatcher_ty),
+                            .dispatcher_ty = checked_structural.evidence.dispatcher_ty,
+                            .callable_key = try checked_structural.view.types.rootKey(checked_structural.evidence.callable_ty),
+                            .callable_ty = checked_structural.evidence.callable_ty,
+                            .generated_codec_derivation = .of(checked_structural.evidence.generated_codec_derivation),
+                            .generated_codec_content = codecEvidenceContent(checked_structural),
+                        } } else null,
+                    }),
+                    .from_callable => |use| {
+                        const node: check.ConstStore.ConstFnEvidence = .{ .from_callable = .{ .independent_callable = use.independent_callable } };
+                        if (use.callable_contracts.len == 0) {
+                            try sharing.appendSmall(self.allocator, nodes, node);
+                            frame.next += 1;
                             continue;
+                        }
+                        try nodes.appendSmall(self.allocator, node);
+                    },
+                    .from_scheme, .unreachable_value, .checked_error => {
+                        try sharing.appendSmall(self.allocator, nodes, switch (entry) {
+                            .from_scheme => |index| .{ .from_scheme = index },
+                            .unreachable_value => .unreachable_value,
+                            .checked_error => .checked_error,
+                            .target, .structural, .from_callable => unreachable, // the enclosing prong covers only the other three
+                        });
+                        frame.next += 1;
+                        continue;
+                    },
+                }
+                const contracts = evidenceCallableContracts(entry);
+                if (contracts.len != 0) nodes.setCallableContracts(start.node, @intCast(contracts.len));
+                frame.entry = .{ .start = start };
+                continue;
+            };
+            // Storing a vector pushes a frame, which can move this one.
+            switch (storing.stage) {
+                .nested => {
+                    storing.stage = .contracts;
+                    switch (entry) {
+                        .target => |target| switch (target.nested) {
+                            .resolved => |resolved| try self.storeEvidenceVector(nodes, &frames, resolved),
+                            .synthesize => {},
                         },
+                        .structural, .from_callable, .from_scheme, .unreachable_value, .checked_error => {},
                     }
                 },
-                .structural => |structural| try nodes.appendStructural(self.allocator, .{
-                    .forwarded = @intCast(structural.forwarded.len),
-                    .derivation = structural.derivation,
-                    .checked = if (structural.checked) |checked_structural| .{ .recorded = .{
-                        .view = .{ .bytes = checked_structural.view.key.bytes },
-                        .dispatcher_key = try checked_structural.view.types.rootKey(checked_structural.evidence.dispatcher_ty),
-                        .dispatcher_ty = checked_structural.evidence.dispatcher_ty,
-                        .callable_key = try checked_structural.view.types.rootKey(checked_structural.evidence.callable_ty),
-                        .callable_ty = checked_structural.evidence.callable_ty,
-                        .generated_codec_derivation = .of(checked_structural.evidence.generated_codec_derivation),
-                        .generated_codec_content = codecEvidenceContent(checked_structural),
-                    } } else null,
-                }),
-                .from_callable => |use| {
-                    try nodes.appendSmall(self.allocator, .{ .from_callable = .{
-                        .independent_callable = use.independent_callable,
-                    } });
+                .contracts => {
+                    switch (entry) {
+                        .target => |target| switch (target.nested) {
+                            // The nested bounds are known now that the nested
+                            // vector follows the target's node.
+                            .resolved => |resolved| nodes.targets.items[nodes.nodes.items[storing.start.node].target].nested = .{ .resolved = .{
+                                .count = @intCast(resolved.len),
+                                .subtree_len = @intCast(nodes.nodes.items.len - storing.start.node - 1),
+                            } },
+                            .synthesize => {},
+                        },
+                        .structural, .from_callable, .from_scheme, .unreachable_value, .checked_error => {},
+                    }
+                    storing.stage = .forwarded;
+                    try self.storeEvidenceVector(nodes, &frames, evidenceCallableContracts(entry));
                 },
-                .from_scheme => |index| try nodes.appendSmall(self.allocator, .{ .from_scheme = index }),
-                .unreachable_value => try nodes.appendSmall(self.allocator, .unreachable_value),
-                .checked_error => try nodes.appendSmall(self.allocator, .checked_error),
+                .forwarded => {
+                    storing.stage = .finish;
+                    try self.storeEvidenceVector(nodes, &frames, storedForwardedEvidence(entry));
+                },
+                .finish => {
+                    try sharing.finishEntry(self.allocator, nodes, storing.start);
+                    frame.entry = null;
+                    frame.next += 1;
+                },
             }
-            const contracts = evidenceCallableContracts(entry);
-            if (contracts.len != 0) {
-                frame.pending = .{ .root_index = root_index, .stage = .contracts, .nested_start = nodes.nodes.items.len };
-                try frames.append(self.allocator, .{ .evidence = contracts });
-                continue;
-            }
-            const forwarded = storedForwardedEvidence(entry);
-            if (forwarded.len != 0) {
-                frame.pending = .{ .root_index = root_index, .stage = .forwarded, .nested_start = nodes.nodes.items.len };
-                try frames.append(self.allocator, .{ .evidence = forwarded });
-                continue;
-            }
-            frame.next += 1;
         }
+    }
+
+    /// Store `evidence` from what its lexical chain already holds, or push
+    /// the frame that stores it.
+    fn storeEvidenceVector(
+        self: *Builder,
+        nodes: *check.ConstStore.ConstFnEvidenceBuilder,
+        frames: *std.ArrayList(ConstFnEvidenceFrame),
+        evidence: []const SpecEvidence,
+    ) Allocator.Error!void {
+        if (evidence.len == 0 or try self.evidence_sharing.repeatVector(self.allocator, nodes, evidence)) return;
+        try frames.append(self.allocator, .{ .evidence = evidence });
     }
 
     fn constFnTargetPayload(
@@ -11163,28 +11180,29 @@ const Builder = struct {
     fn specEvidenceLiteralFlags(self: *Builder, demand: *const LiteralDemand.LiteralDemand, evidence: []const SpecEvidence) Allocator.Error!LiteralDemand.Flags {
         var flags: LiteralDemand.Flags = .{};
         const unbounded: LiteralDemand.Flags = .{ .strict = true };
-        var pending = std.ArrayList(SpecEvidence).empty;
-        defer pending.deinit(self.allocator);
-        try pending.appendSlice(self.allocator, evidence);
-        while (pending.pop()) |entry| switch (entry) {
-            .target => |target| {
-                switch (target.target.kind) {
-                    .procedure => |procedure| flags = flags.merge(demand.templateFlags(procedure.template)),
-                    .local_proc, .callable_binding => return unbounded,
-                    .structural => {},
-                }
-                switch (target.nested) {
-                    .resolved => |nested| try pending.appendSlice(self.allocator, nested),
-                    // Synthesized from the target's instantiation, whose
-                    // types the request's own types already decided.
-                    .synthesize => {},
-                }
-                try pending.appendSlice(self.allocator, target.callable_contracts);
-            },
-            .structural => |structural| try pending.appendSlice(self.allocator, structural.callable_contracts),
-            .from_callable => |from_callable| try pending.appendSlice(self.allocator, from_callable.callable_contracts),
-            .from_scheme => return unbounded,
-            .unreachable_value, .checked_error => {},
+        var vectors = SpecEvidenceVectors{};
+        defer vectors.deinit(self.allocator);
+        try vectors.queue(self.allocator, evidence);
+        while (vectors.pending.pop()) |vector| for (vector) |entry| {
+            switch (entry) {
+                .target => |target| {
+                    switch (target.target.kind) {
+                        .procedure => |procedure| flags = flags.merge(demand.templateFlags(procedure.template)),
+                        .local_proc, .callable_binding => return unbounded,
+                        .structural => {},
+                    }
+                    switch (target.nested) {
+                        .resolved => |nested| try vectors.queue(self.allocator, nested),
+                        // Synthesized from the target's instantiation, whose
+                        // types the request's own types already decided.
+                        .synthesize => {},
+                    }
+                },
+                .structural, .from_callable => {},
+                .from_scheme => return unbounded,
+                .unreachable_value, .checked_error => {},
+            }
+            try vectors.queue(self.allocator, evidenceCallableContracts(entry));
         };
         return flags;
     }
@@ -11599,7 +11617,7 @@ const Builder = struct {
         const spec = &body_draft.sealed_template_specs.items[spec_index];
         if (spec.state != .deferred or spec.requires_local or spec.local_context_dependent or spec.codec_contract != null) return null;
         const evidence = spec.evidence orelse return null;
-        for (evidence) |entry| if (!specEvidenceSelfContained(entry)) return null;
+        if (!try specEvidenceSelfContained(self.allocator, evidence)) return null;
         const view = self.moduleForDigest(names.procTemplateModuleDigest(spec.template_ref));
         const template = view.templates.get(spec.template_ref.template);
         if (specJobCompletesOnCoordinator(template)) return null;
@@ -12522,7 +12540,7 @@ const Builder = struct {
         const structural_lexical_dependent = template.target != .hosted and
             (source_ctx.visible_local_method_contexts != 0 or source_ctx.restored_local_proc_scope != null) and
             (try specEvidenceContainsStructural(self.allocator, evidence) or
-                (codec_contract != null and source_ctx.activeCodecContractContainsLocalTarget()));
+                (codec_contract != null and try source_ctx.activeCodecContractContainsLocalTarget()));
         const lexical_context_key: ?names.TypeDigest = if (structural_lexical_dependent)
             try source_ctx.templateLexicalContextKey()
         else
@@ -30388,9 +30406,10 @@ const BodyContext = struct {
         if (first >= fn_value.evidence_frames.len) {
             Common.invariant("stored function omitted the declaring template's evidence for a local procedure it reaches");
         }
-        var cursor: usize = fn_value.evidence_frames[first].roots_start;
-        const chain = try self.materializeEvidenceFrames(restored.store_view, fn_value, owner, first, fn_value.evidence_frames.len, &cursor, local_edges);
-        if (cursor != fn_value.evidence.nodes.len) {
+        var reader = try StoredEvidenceReader.init(self.allocator, fn_value.evidence, fn_value.evidence_frames[first].roots_start);
+        defer reader.deinit(self.allocator);
+        const chain = try self.materializeEvidenceFrames(restored.store_view, fn_value, owner, first, fn_value.evidence_frames.len, &reader, local_edges);
+        if (reader.next != fn_value.evidence.nodes.len) {
             Common.invariant("stored declaring evidence contained unreferenced nodes");
         }
         self.restored_declaring_evidence = .{ .owner = owner, .chain = chain };
@@ -57213,7 +57232,7 @@ const BodyContext = struct {
         if (!self.builder.literal_roots) return value;
         // A conversion reaching a local procedure that needs its declaration
         // context runs where that context exists: in place, at runtime.
-        if (self.dispatchPlanSelectsLocalProc(plan)) return value;
+        if (try self.dispatchPlanSelectsLocalProc(plan)) return value;
         if (try self.literalArgumentRootValidates(expr_id, specializedLiteralKind(site), value_node)) return value;
         return try self.literalRootRead(expr_id, site, value, value_node);
     }
@@ -57451,51 +57470,62 @@ const BodyContext = struct {
 
     /// Whether a dispatch plan's resolution in this body selects a local
     /// procedure, as its target or anywhere in that target's nested evidence.
-    fn dispatchPlanSelectsLocalProc(self: *BodyContext, plan_id: ?static_dispatch.StaticDispatchPlanId) bool {
+    fn dispatchPlanSelectsLocalProc(self: *BodyContext, plan_id: ?static_dispatch.StaticDispatchPlanId) Allocator.Error!bool {
         const id = plan_id orelse return false;
         const plan = self.view.static_dispatch_plans.plans.items()[@backingInt(id)];
         return switch (plan.resolution) {
             .direct_closed => false,
-            .direct_parametric => |direct| self.checkedEvidenceNodeSelectsLocalProc(direct.evidence),
+            .direct_parametric => |direct| try self.checkedEvidenceNodeSelectsLocalProc(direct.evidence),
             .evidence_dependent => |dependent| if (self.evidence.at(dependent.index)) |entry|
-                specEvidenceSelectsLocalProc(selectCallableContract(entry, dependent.callable_contract) orelse entry)
+                try specEvidenceSelectsLocalProc(self.allocator, selectCallableContract(entry, dependent.callable_contract) orelse entry)
             else
                 false,
             .direct_pending, .structural, .checked_error, .@"unreachable" => false,
         };
     }
 
-    fn checkedEvidenceNodeSelectsLocalProc(self: *BodyContext, node_id: static_dispatch.EvidenceNodeId) bool {
+    /// Whether a checked target node, or anything its nested evidence and
+    /// callable contracts reach, selects a local procedure.
+    fn checkedEvidenceNodeSelectsLocalProc(self: *BodyContext, root: static_dispatch.EvidenceNodeId) Allocator.Error!bool {
         const plans = self.view.static_dispatch_plans;
-        const node = plans.evidenceNode(node_id);
-        if (node.target.kind == .local_proc) return true;
-        const nested = switch (node.nested) {
-            .resolved => plans.nestedEvidence(node),
-            .from_callable => return false,
-            // A block-local alias's scope belongs to this body's lexical
-            // context, as a local procedure's does.
-            .through_alias => switch ((node.target.alias orelse
-                Common.invariant("alias-scope evidence named a target with no alias binding")).binding) {
-                .local => return true,
-                .top_level => plans.aliasScopeEvidence(node),
-            },
-        };
-        for (nested) |evidence| {
-            if (self.checkedEvidenceSelectsLocalProc(evidence)) return true;
+        // Checked evidence shares its nodes, so each is visited once.
+        var visited = collections.DenseMap(static_dispatch.EvidenceNodeId, void).init(self.allocator);
+        defer visited.deinit();
+        var pending = std.ArrayList([]const static_dispatch.CheckedEvidence).empty;
+        defer pending.deinit(self.allocator);
+        var next_node: ?static_dispatch.EvidenceNodeId = root;
+        while (true) {
+            if (next_node) |node_id| {
+                next_node = null;
+                const node = plans.evidenceNode(node_id);
+                if (node.target.kind == .local_proc) return true;
+                switch (node.nested) {
+                    .resolved => try pending.append(self.allocator, plans.nestedEvidence(node)),
+                    .from_callable => {},
+                    // A block-local alias's scope belongs to this body's lexical
+                    // context, as a local procedure's does.
+                    .through_alias => switch ((node.target.alias orelse
+                        Common.invariant("alias-scope evidence named a target with no alias binding")).binding) {
+                        .local => return true,
+                        .top_level => try pending.append(self.allocator, plans.aliasScopeEvidence(node)),
+                    },
+                }
+            }
+            const refs = pending.pop() orelse return false;
+            if (refs.len == 0) continue;
+            if (refs.len > 1) try pending.append(self.allocator, refs[1..]);
+            const contracts = refs[0].callable_contracts;
+            if (contracts.len != 0) try pending.append(self.allocator, plans.evidence_refs.items()[contracts.start..][0..contracts.len]);
+            switch (refs[0].resolution) {
+                .direct => |child| if (!(try visited.getOrPut(child)).found_existing) {
+                    next_node = child;
+                },
+                .constraint => |constraint| if (self.evidence.at(constraint.index)) |entry| {
+                    if (try specEvidenceSelectsLocalProc(self.allocator, entry)) return true;
+                },
+                .structural, .from_callable, .from_scheme, .checked_error, .unreachable_value => {},
+            }
         }
-        return false;
-    }
-
-    fn checkedEvidenceSelectsLocalProc(self: *BodyContext, evidence: static_dispatch.CheckedEvidence) bool {
-        const plans = self.view.static_dispatch_plans;
-        for (plans.evidence_refs.items()[evidence.callable_contracts.start..][0..evidence.callable_contracts.len]) |contract| {
-            if (self.checkedEvidenceSelectsLocalProc(contract)) return true;
-        }
-        return switch (evidence.resolution) {
-            .direct => |child| self.checkedEvidenceNodeSelectsLocalProc(child),
-            .constraint => |constraint| if (self.evidence.at(constraint.index)) |entry| specEvidenceSelectsLocalProc(entry) else false,
-            .structural, .from_callable, .from_scheme, .checked_error, .unreachable_value => false,
-        };
     }
 
     /// A program whose compile-time roots are evaluated with it evaluates a
@@ -58427,10 +58457,11 @@ const BodyContext = struct {
         }
         const owner = ownerTemplateForConstFnDef(fn_value.fn_def);
         const owner_view = self.builder.moduleForDigest(names.procTemplateModuleDigest(owner));
-        var cursor: usize = 0;
-        const head_chain = try self.materializeEvidenceFrames(store_view, fn_value, owner, 0, head + 1, &cursor, local_edges);
+        var reader = try StoredEvidenceReader.init(self.allocator, fn_value.evidence, 0);
+        defer reader.deinit(self.allocator);
+        const head_chain = try self.materializeEvidenceFrames(store_view, fn_value, owner, 0, head + 1, &reader, local_edges);
         const own_end = if (head + 1 < frames.len) frames[head + 1].roots_start else fn_value.evidence.nodes.len;
-        if (cursor != own_end) {
+        if (reader.next != own_end) {
             Common.invariant("stored function evidence contained unreferenced nodes");
         }
         const expected_head: LexicalDispatchScope = switch (fn_value.fn_def) {
@@ -58494,7 +58525,7 @@ const BodyContext = struct {
         owner: names.ProcTemplate,
         first: usize,
         end: usize,
-        cursor: *usize,
+        reader: *StoredEvidenceReader,
         local_edges: *StoredLocalEdges,
     ) Allocator.Error!EvidenceChain {
         const frames = fn_value.evidence_frames;
@@ -58502,10 +58533,10 @@ const BodyContext = struct {
         const arena = self.builder.evidence_arena.allocator();
         const restored = try arena.alloc(EvidenceChain, end - first);
         for (frames[first..end], first..) |frame, index| {
-            if (frame.roots_start != cursor.*) {
+            if (frame.roots_start != reader.next) {
                 Common.invariant("stored function evidence frame roots were not contiguous");
             }
-            const vector = try self.materializeConstFnEvidenceVector(store_view, fn_value.evidence, cursor, frame.roots_len, local_edges);
+            const vector = try self.materializeConstFnEvidenceVector(store_view, fn_value.evidence, reader, frame.roots_len, local_edges);
             const scope: LexicalDispatchScope = switch (frame.scope()) {
                 .root => .root,
                 .generalized => |scope_id| .{ .generalized = @fromBackingInt(@intCast(scope_id)) },
@@ -58657,9 +58688,31 @@ const BodyContext = struct {
         forwarded_count: u32 = 0,
     };
 
+    /// How far a stored function's evidence has been restored, and the
+    /// restored entries a repeated one names.
+    const StoredEvidenceReader = struct {
+        next: usize,
+        /// The restored entry of each node, or empty when the evidence
+        /// repeats none.
+        restored: []*const SpecEvidence,
+
+        fn init(allocator: Allocator, evidence: check.ConstStore.ConstFnEvidenceVector, start: usize) Allocator.Error!StoredEvidenceReader {
+            const repeats = for (evidence.nodes[start..]) |node| {
+                if (node == .repeated) break true;
+            } else false;
+            return .{ .next = start, .restored = if (repeats) try allocator.alloc(*const SpecEvidence, evidence.nodes.len) else &.{} };
+        }
+
+        fn deinit(self: *StoredEvidenceReader, allocator: Allocator) void {
+            allocator.free(self.restored);
+        }
+    };
+
     /// Restore a pre-order evidence tree: each entry's node, its nested
-    /// evidence, then its callable contracts. Nested evidence follows type
-    /// nesting, so each nested vector is a frame rather than a native call.
+    /// evidence, its callable contracts, then its forwarded evidence. A
+    /// repeated entry is the restored entry it names, sharing everything
+    /// beneath it. Nested evidence follows type nesting, so each nested
+    /// vector is a frame rather than a native call.
     ///
     /// `store_view` is the module whose `ConstStore` holds the evidence, or
     /// null for evidence that never names a codec edge by content alone.
@@ -58668,7 +58721,7 @@ const BodyContext = struct {
         self: anytype,
         store_view: ?ModuleView,
         evidence: check.ConstStore.ConstFnEvidenceVector,
-        cursor: *usize,
+        reader: *StoredEvidenceReader,
         count: u32,
         local_edges: *StoredLocalEdges,
     ) Allocator.Error![]const SpecEvidence {
@@ -58686,7 +58739,7 @@ const BodyContext = struct {
                 parent.pending = null;
                 switch (pending) {
                     .nested => |nested| {
-                        if (cursor.* - nested.nested_start != nested.subtree_len) {
+                        if (reader.next - nested.nested_start != nested.subtree_len) {
                             Common.invariant("stored function nested evidence length differed from its subtree");
                         }
                         try self.finishStoredEvidenceTarget(nested.materialized, nested.stored, .{ .resolved = finished.out }, local_edges);
@@ -58713,9 +58766,10 @@ const BodyContext = struct {
                 parent.next += 1;
                 continue;
             }
-            if (cursor.* >= evidence.nodes.len) Common.invariant("stored function evidence ended before its declared vector length");
-            const stored = evidence.nodes[cursor.*];
-            cursor.* += 1;
+            if (reader.next >= evidence.nodes.len) Common.invariant("stored function evidence ended before its declared vector length");
+            const stored = evidence.nodes[reader.next];
+            if (reader.restored.len != 0) reader.restored[reader.next] = &frame.out[frame.next];
+            reader.next += 1;
             var contracts_target: ?*SpecEvidenceTarget = null;
             frame.out[frame.next] = switch (stored) {
                 .target => |target_index| blk: {
@@ -58726,7 +58780,7 @@ const BodyContext = struct {
                             frame.pending = .{ .nested = .{
                                 .materialized = materialized,
                                 .stored = target,
-                                .nested_start = cursor.*,
+                                .nested_start = reader.next,
                                 .subtree_len = resolved.subtree_len,
                             } };
                             try frames.append(self.allocator, .{ .out = try arena.alloc(SpecEvidence, resolved.count) });
@@ -58783,6 +58837,7 @@ const BodyContext = struct {
                 .from_scheme => |index| .{ .from_scheme = index },
                 .unreachable_value => .unreachable_value,
                 .checked_error => .checked_error,
+                .repeated => |first| reader.restored[first].*,
             };
             const contract_count = evidence.callableContracts(stored);
             if (contract_count != 0) {
@@ -59308,7 +59363,7 @@ const BodyContext = struct {
         var contract: []const SpecEvidence = &.{};
         const vector = try self.deriveCheckedEvidenceVectorKeepingContract(schema, subst, site_view, refs, purpose, &contract);
         if (key) |shared| {
-            if (!evidenceVectorHasLocalProcContext(contract) and !evidenceVectorHasLocalProcContext(vector)) {
+            if (!try specEvidenceRequiresLocalContext(self.allocator, contract) and !try specEvidenceRequiresLocalContext(self.allocator, vector)) {
                 try self.builder.site_evidence_memo.put(shared, .{ .contract = contract, .vector = vector });
             }
         }
@@ -65979,10 +66034,10 @@ const BodyContext = struct {
         return slots[0..len];
     }
 
-    fn activeCodecContractContainsLocalTarget(self: *const BodyContext) bool {
+    fn activeCodecContractContainsLocalTarget(self: *const BodyContext) Allocator.Error!bool {
         for (self.activeCodecCalls()) |call| switch (call.resolution) {
             .structural => {},
-            .forwarded => |evidence| if (specEvidenceSelectsLocalProc(evidence)) return true,
+            .forwarded => |evidence| if (try specEvidenceSelectsLocalProc(self.allocator, evidence)) return true,
             .callable => |node_id| switch (call.view.static_dispatch_plans.evidenceNode(node_id).target.kind) {
                 .local_proc => return true,
                 .procedure, .structural, .callable_binding => {},

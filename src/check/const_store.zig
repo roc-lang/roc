@@ -406,6 +406,15 @@ pub const ConstFnEvidence = union(enum(u8)) {
     from_scheme: u32,
     unreachable_value,
     checked_error,
+    /// The same evidence as the entry whose node has this index in the vector:
+    /// its payload, nested evidence, callable contracts and forwarded
+    /// evidence. The named node is that evidence's first in the entry's
+    /// lexical chain, and the whole of it comes before this one. An entry
+    /// with a payload or callable contracts is written once per chain and
+    /// repeated by index, so evidence reached along many paths takes space
+    /// for its entries rather than for its paths, and equal evidence has one
+    /// stored form.
+    repeated: u32,
 };
 
 /// One stored function's flattened evidence entries with the target and
@@ -431,7 +440,7 @@ pub const ConstFnEvidenceVector = struct {
     pub fn trailingTrees(self: ConstFnEvidenceVector, entry: ConstFnEvidence) u32 {
         return self.callableContracts(entry) + switch (entry) {
             .structural => |index| self.structurals[index].forwarded,
-            .target, .from_callable, .from_scheme, .unreachable_value, .checked_error => 0,
+            .target, .from_callable, .from_scheme, .unreachable_value, .checked_error, .repeated => 0,
         };
     }
 
@@ -441,7 +450,7 @@ pub const ConstFnEvidenceVector = struct {
             .target => |index| self.targets[index].callable_contracts,
             .structural => |index| self.structurals[index].callable_contracts,
             .from_callable => |use| use.callable_contracts,
-            .from_scheme, .unreachable_value, .checked_error => 0,
+            .from_scheme, .unreachable_value, .checked_error, .repeated => 0,
         };
     }
 };
@@ -480,7 +489,7 @@ pub const ConstFnEvidenceBuilder = struct {
     pub fn appendSmall(self: *ConstFnEvidenceBuilder, allocator: Allocator, entry: ConstFnEvidence) Allocator.Error!void {
         switch (entry) {
             .target, .structural => constStoreInvariant("evidence payload entries are appended with their payload"),
-            .from_callable, .from_scheme, .unreachable_value, .checked_error => {},
+            .from_callable, .from_scheme, .unreachable_value, .checked_error, .repeated => {},
         }
         try self.nodes.append(allocator, entry);
     }
@@ -491,7 +500,7 @@ pub const ConstFnEvidenceBuilder = struct {
             .target => |index| self.targets.items[index].callable_contracts = count,
             .structural => |index| self.structurals.items[index].callable_contracts = count,
             .from_callable => |*use| use.callable_contracts = count,
-            .from_scheme, .unreachable_value, .checked_error => constStoreInvariant("evidence entry without callable contracts was given some"),
+            .from_scheme, .unreachable_value, .checked_error, .repeated => constStoreInvariant("evidence entry without callable contracts was given some"),
         }
     }
 
@@ -1825,8 +1834,10 @@ pub const ConstStore = struct {
         if (head >= fn_value.evidence_frames.len) return false;
 
         var cursor: usize = 0;
+        var chain_start: usize = 0;
         for (fn_value.evidence_frames, 0..) |frame, index| {
             if (index == 0 or index == head + 1) {
+                chain_start = cursor;
                 if (frame.scope() != .root or frame.parent != .none) return false;
             } else {
                 switch (frame.scope()) {
@@ -1837,18 +1848,22 @@ pub const ConstStore = struct {
                 if (parent != index - 1) return false;
             }
             if (frame.roots_start != cursor) return false;
-            cursor = try evidenceVectorEnd(allocator, fn_value.evidence, cursor, frame.roots_len) orelse return false;
+            cursor = try evidenceVectorEnd(allocator, fn_value.evidence, chain_start, cursor, frame.roots_len) orelse return false;
         }
         return cursor == fn_value.evidence.nodes.len;
     }
 
     /// The end of a vector of `count` evidence trees starting at `start`, or
     /// null when a nested vector's declared subtree length disagrees with its
-    /// entries. Open nested vectors are kept on an explicit stack.
+    /// entries, or a repeated entry names no complete entry at or after
+    /// `chain_start`, where its lexical chain begins. Open nested vectors are
+    /// kept on an explicit stack.
     /// Callers validate node target/structural indices before this topology walk.
-    pub fn evidenceVectorEnd(allocator: Allocator, evidence: ConstFnEvidenceVector, start: usize, count: u32) Allocator.Error!?usize {
+    pub fn evidenceVectorEnd(allocator: Allocator, evidence: ConstFnEvidenceVector, chain_start: usize, start: usize, count: u32) Allocator.Error!?usize {
         const nodes = evidence.nodes;
         const Open = struct {
+            /// The entry this vector belongs to; null for the outermost.
+            owner: ?usize,
             remaining: u32,
             /// Where a nested vector's entries start, and how many nodes they
             /// must span; null for the outermost vector.
@@ -1856,7 +1871,7 @@ pub const ConstStore = struct {
         };
         var open = std.ArrayList(Open).empty;
         defer open.deinit(allocator);
-        try open.append(allocator, .{ .remaining = count, .nested = null });
+        try open.append(allocator, .{ .owner = null, .remaining = count, .nested = null });
         var cursor = start;
         while (open.items.len > 0) {
             const top = &open.items[open.items.len - 1];
@@ -1874,16 +1889,26 @@ pub const ConstStore = struct {
             // A node's nested vector precedes its callable contracts and
             // forwarded evidence, so those wait beneath it on the stack.
             const contracts = evidence.trailingTrees(node);
-            if (contracts != 0) try open.append(allocator, .{ .remaining = contracts, .nested = null });
+            if (contracts != 0) try open.append(allocator, .{ .owner = cursor - 1, .remaining = contracts, .nested = null });
             switch (node) {
                 .target => |target| {
                     switch (evidence.target(target).nested) {
                         .resolved => |nested| try open.append(allocator, .{
+                            .owner = cursor - 1,
                             .remaining = nested.count,
                             .nested = .{ .start = cursor, .subtree_len = nested.subtree_len },
                         }),
                         .from_callable => {},
                     }
+                },
+                .repeated => |first| {
+                    if (first < chain_start or first >= cursor - 1) return null;
+                    switch (nodes[first]) {
+                        .target, .structural => {},
+                        .from_callable => |use| if (use.callable_contracts == 0) return null,
+                        .from_scheme, .unreachable_value, .checked_error, .repeated => return null,
+                    }
+                    for (open.items) |vector| if (vector.owner == first) return null;
                 },
                 .structural, .from_callable, .from_scheme, .unreachable_value, .checked_error => {},
             }
@@ -1900,7 +1925,7 @@ pub const ConstStore = struct {
             .nested = .from_callable,
         }};
         const nodes = [_]ConstFnEvidence{.{ .target = 0 }};
-        try std.testing.expectEqual(@as(?usize, 1), try evidenceVectorEnd(std.testing.allocator, .{ .nodes = &nodes, .targets = &targets }, 0, 1));
+        try std.testing.expectEqual(@as(?usize, 1), try evidenceVectorEnd(std.testing.allocator, .{ .nodes = &nodes, .targets = &targets }, 0, 0, 1));
     }
 
     test "issue 11737: stored evidence validates callable contract topology" {
@@ -1910,9 +1935,26 @@ pub const ConstStore = struct {
             .checked_error,
             .unreachable_value,
         };
-        try std.testing.expectEqual(@as(?usize, 4), try evidenceVectorEnd(std.testing.allocator, .{ .nodes = &nodes }, 0, 2));
-        try std.testing.expectEqual(@as(?usize, null), try evidenceVectorEnd(std.testing.allocator, .{ .nodes = nodes[0..2] }, 0, 1));
-        try std.testing.expectEqual(@as(?usize, null), try evidenceVectorEnd(std.testing.allocator, .{ .nodes = &nodes }, 0, 3));
+        try std.testing.expectEqual(@as(?usize, 4), try evidenceVectorEnd(std.testing.allocator, .{ .nodes = &nodes }, 0, 0, 2));
+        try std.testing.expectEqual(@as(?usize, null), try evidenceVectorEnd(std.testing.allocator, .{ .nodes = nodes[0..2] }, 0, 0, 1));
+        try std.testing.expectEqual(@as(?usize, null), try evidenceVectorEnd(std.testing.allocator, .{ .nodes = &nodes }, 0, 0, 3));
+    }
+
+    test "issue 14847: a repeated evidence entry names a complete earlier entry of its chain" {
+        const contract: ConstFnEvidence = .{ .from_callable = .{ .callable_contracts = 1 } };
+        const valid = [_]ConstFnEvidence{ contract, .checked_error, .{ .repeated = 0 } };
+        try std.testing.expectEqual(@as(?usize, 3), try evidenceVectorEnd(std.testing.allocator, .{ .nodes = &valid }, 0, 0, 2));
+        // The entry belongs to another chain.
+        try std.testing.expectEqual(@as(?usize, null), try evidenceVectorEnd(std.testing.allocator, .{ .nodes = &valid }, 1, 0, 2));
+        // The entry encloses the one naming it.
+        const enclosing = [_]ConstFnEvidence{ contract, .{ .repeated = 0 } };
+        try std.testing.expectEqual(@as(?usize, null), try evidenceVectorEnd(std.testing.allocator, .{ .nodes = &enclosing }, 0, 0, 1));
+        // The entry is written wherever it occurs.
+        const small = [_]ConstFnEvidence{ .checked_error, .{ .repeated = 0 } };
+        try std.testing.expectEqual(@as(?usize, null), try evidenceVectorEnd(std.testing.allocator, .{ .nodes = &small }, 0, 0, 2));
+        // The entry comes later.
+        const later = [_]ConstFnEvidence{ .{ .repeated = 1 }, contract, .checked_error };
+        try std.testing.expectEqual(@as(?usize, null), try evidenceVectorEnd(std.testing.allocator, .{ .nodes = &later }, 0, 0, 2));
     }
 
     /// Writable space for `len` candidate blob bytes at the end of the blob
