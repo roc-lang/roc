@@ -59,3 +59,45 @@ fn expectMainSucceeds(lowered: *const lir.CheckedPipeline.LoweredProgram) harnes
 test "issue 15131: an unannotated function calling is_eq compares two records when specialized" {
     try harness.runLoweredInspection(source, .{ .specialization_strategy = .lss }, expectMainSucceeds);
 }
+
+/// Every use of one unannotated function gets the `is_eq` of its own argument
+/// types: the derived one, whose result a use may ignore, or a declared one,
+/// whose result need not be a `Bool`. A map over an empty list never calls it.
+const varied_uses_source =
+    \\Odd := { n : U64 }.{
+    \\    is_eq : Odd, U64 -> Str
+    \\    is_eq = |odd, k| if odd.n == k "same" else "different"
+    \\}
+    \\
+    \\same = |x, y| x.is_eq(y)
+    \\
+    \\main! = |args| {
+    \\    n = args.len()
+    \\    odd : Odd
+    \\    odd = { n: n }
+    \\    _ = same({ n: n }, { n: 1 })
+    \\    never : List(Str)
+    \\    never = List.map([], |x| same(x, x))
+    \\    if same(odd, 0) != "same" {
+    \\        Err(Exit(1))
+    \\    } else if same(odd, 1) != "different" {
+    \\        Err(Exit(2))
+    \\    } else if !same([(n, "a")], [(0, "a")]) {
+    \\        Err(Exit(3))
+    \\    } else if same({ inner: { n: n } }, { inner: { n: 1 } }) {
+    \\        Err(Exit(4))
+    \\    } else if never.len() != 0 {
+    \\        Err(Exit(5))
+    \\    } else {
+    \\        Ok({})
+    \\    }
+    \\}
+;
+
+test "issue 15131: each use of an unannotated is_eq call runs its own method when specialized" {
+    try harness.runLoweredInspection(varied_uses_source, .{ .specialization_strategy = .lss }, expectMainSucceeds);
+}
+
+test "issue 15131: each use of an unannotated is_eq call runs its own method when not specialized" {
+    try harness.runLoweredInspection(varied_uses_source, .{ .specialization_strategy = .boxy }, expectMainSucceeds);
+}
