@@ -1007,6 +1007,10 @@ widened_results: std.ArrayListUnmanaged(WidenedResult) = .empty,
 /// Judged at each generalization boundary against the boundary's rank
 /// (`dischargeDeferredResultRelations`).
 deferred_result_relations: std.ArrayListUnmanaged(DeferredResultRelation) = .empty,
+/// For each open expression frame whose annotation has a `_` hole, the classes
+/// of the annotation's written positions, as they were before the frame's body
+/// was checked (`collectDeclaredPositions`).
+declared_position_vars: std.ArrayListUnmanaged(Var) = .empty,
 /// The annotation whose definition's body check is about to generate it; its
 /// implicitly opened rows are bounded for the rest of that body check
 /// (`beginBoundedAnnotationRows`).
@@ -2102,6 +2106,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .widened_use_rows = .settled,
     .widened_results = .settled,
     .deferred_result_relations = .boundary,
+    .declared_position_vars = .lexical,
     .literal_field_kind_watermark = .keyed,
     .instantiated_field_kinds = .settled,
     .instantiated_field_kind_watermark = .keyed,
@@ -29743,7 +29748,8 @@ fn reachedVarEscapesResultRelation(self: *const Self, resolved: types_mod.Resolv
 /// result's position and the definition's scheme then quantifies like the
 /// rest of its annotation. The pending relation of `escaped` to that position
 /// is recorded for the scope that owns `escaped` (`DeferredResultRelation`);
-/// the caller fills in the result it was related to.
+/// the caller fills in the result it was related to and the widened result it
+/// belongs to.
 fn deferredResultPlaceholder(self: *Self, escaped: Var, use_expr: CIR.Expr.Idx, env: *Env, region: Region) std.mem.Allocator.Error!Var {
     const placeholder = try self.fresh(env, region);
     try self.deferred_result_relations.append(self.gpa, .{
@@ -29752,6 +29758,7 @@ fn deferredResultPlaceholder(self: *Self, escaped: Var, use_expr: CIR.Expr.Idx, 
         .expected = undefined,
         .value_expr = use_expr,
         .ctx = undefined,
+        .widened_result = undefined,
     });
     return placeholder;
 }
@@ -29936,10 +29943,6 @@ const ResultWidening = struct {
     /// The copy's placeholders in `deferred_result_relations`.
     deferred_start: u32,
     deferred_end: u32,
-
-    fn defers(self: ResultWidening) bool {
-        return self.deferred_end != self.deferred_start;
-    }
 };
 
 /// The widening copy for the value `expr_idx` produces, or null when its type
@@ -30156,15 +30159,17 @@ fn resolvedNominalOrNull(self: *const Self, var_: Var) ?types_mod.NominalType {
 /// now holds the result position that variable must relate to, and its
 /// deferred relation is completed with the result it was related to.
 fn recordResultWidening(self: *Self, widening: ResultWidening, expected: Var, ctx: problem.Context) std.mem.Allocator.Error!void {
+    const result_index: u32 = @intCast(self.widened_results.items.len);
     try self.widened_results.append(self.gpa, .{
         .expr_idx = widening.expr_idx,
         .rows_start = widening.rows_start,
         .rows_end = widening.rows_end,
-        .deferred = widening.defers(),
+        .deferred_count = widening.deferred_end - widening.deferred_start,
     });
     for (self.deferred_result_relations.items[widening.deferred_start..widening.deferred_end]) |*deferred| {
         deferred.expected = expected;
         deferred.ctx = ctx;
+        deferred.widened_result = result_index;
     }
     try self.cir.recordRowCoercedResult(ModuleEnv.nodeIdxFrom(widening.expr_idx), widening.wide_var);
 }
@@ -30187,10 +30192,11 @@ const WidenedResult = struct {
     expr_idx: CIR.Expr.Idx,
     rows_start: u32,
     rows_end: u32,
-    /// The copy stood a placeholder in for a variable of an enclosing scope:
-    /// the value's type is that scope's data, never the result's own class,
-    /// so the coercion between them always stands.
-    deferred: bool,
+    /// How many of the copy's placeholders stand at positions the annotation
+    /// declares, for variables of an enclosing scope: the value's type is
+    /// that scope's data, never the result's own class, so the coercion
+    /// between them always stands when there are any.
+    deferred_count: u32,
 };
 
 /// A result whose re-opened rows settled closed with exactly the value's own
@@ -30200,7 +30206,7 @@ const WidenedResult = struct {
 /// record stays.
 fn settleUnwidenedResults(self: *Self) std.mem.Allocator.Error!void {
     for (self.widened_results.items) |result| {
-        if (result.deferred) continue;
+        if (result.deferred_count != 0) continue;
         const rows = self.widened_use_rows.items[result.rows_start..result.rows_end];
         const unchanged = for (rows) |pair| {
             if (!self.varIsEmptyTagUnion(self.tagRowTail(pair.use_row))) break false;
@@ -36500,6 +36506,11 @@ const ExprCheckFrame = struct {
     /// For a polymorphic constant's frame, how many instantiated dispatchers
     /// were recorded before its right-hand side was checked.
     instantiation_dispatchers_start: usize,
+    /// How many result relations waited for an enclosing scope before this
+    /// frame's expression was checked.
+    deferred_result_relations_start: usize,
+    /// Where this frame's entries of `declared_position_vars` start.
+    declared_position_vars_start: usize,
     rank_pushed: bool,
     /// The hoist frame this frame opened for `expr_idx` is still open.
     hoist_frame_open: bool,
@@ -36521,6 +36532,7 @@ const ExprCheckFrame = struct {
         checker.instantiation_is_immediate_callee = self.previous_instantiation_is_immediate_callee;
         checker.instantiation_source_expr = self.previous_instantiation_source;
         checker.checking_binding_rhs_pattern = null;
+        checker.declared_position_vars.shrinkRetainingCapacity(self.declared_position_vars_start);
         self.active = false;
     }
 
@@ -36551,6 +36563,16 @@ const ExprCheckFrame = struct {
                 .annotation = self.annotation,
                 .binding_pattern = self.binding_pattern,
             });
+            if (self.annotation) |annotation_idx| {
+                if (annotation_result.isEstablished()) {
+                    try checker.relateInferredResultPositions(
+                        annotation_idx,
+                        self.deferred_result_relations_start,
+                        self.declared_position_vars_start,
+                        env,
+                    );
+                }
+            }
             // An annotation-only or hosted declaration has no body, whatever
             // its annotation says, so it has no executable value to retire:
             // every reference to one with an erroneous annotation is already
@@ -36744,7 +36766,7 @@ fn beginExprCheckFrame(
     // Each field is written in place, and the expected type is copied
     // straight from `expected`: a struct literal assigned to `frame.*` would
     // copy the expected type through a temporary.
-    comptime std.debug.assert(std.meta.fieldNames(ExprCheckFrame).len == 23);
+    comptime std.debug.assert(std.meta.fieldNames(ExprCheckFrame).len == 25);
     frame.expr_idx = expr_idx;
     frame.expr = expr;
     frame.expr_region = expr_region;
@@ -36764,6 +36786,8 @@ fn beginExprCheckFrame(
     frame.should_generalize = false;
     frame.generalizes_constant = false;
     frame.instantiation_dispatchers_start = self.instantiation_dispatchers.items.len;
+    frame.deferred_result_relations_start = self.deferred_result_relations.items.len;
+    frame.declared_position_vars_start = self.declared_position_vars.items.len;
     frame.rank_pushed = false;
     frame.hoist_frame_open = false;
     frame.annotation = null;
@@ -36866,6 +36890,7 @@ fn beginExprCheckFrame(
             .backup_shared = anno_backup.shared,
             .context = .type_annotation,
         };
+        try self.collectDeclaredPositions(annotation_idx);
         frame.nested_expected = expected.withMaterializedAnnotation(.{
             .var_ = anno_var,
             .context = .type_annotation,
@@ -39657,7 +39682,12 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
             else
                 try self.unify(decl_pattern_var, decl_expr_var, env);
 
-            if (decl_pattern_result.isProblem() or self.types.resolveVar(decl_expr_var).desc.content == .err) {
+            // A declaration with no body evaluates nothing, so an erroneous
+            // annotation leaves nothing to retire: each reference to it is
+            // erroneous at the reference.
+            if (!exprStandsForNoBody(self.cir.store.exprKind(decl_stmt.expr)) and
+                (decl_pattern_result.isProblem() or self.types.resolveVar(decl_expr_var).desc.content == .err))
+            {
                 try self.markErroneousValueExpr(decl_stmt.expr);
                 try self.rejectStatement(stmt_idx, .some(decl_stmt.expr));
             }
@@ -55910,7 +55940,131 @@ const DeferredResultRelation = struct {
     /// The value expression; a rejection reports at and retires it.
     value_expr: CIR.Expr.Idx,
     ctx: problem.Context,
+    /// The entry of `widened_results` whose copy holds the placeholder.
+    widened_result: u32,
+    /// The annotation that declares the result, once its definition's body is
+    /// related to it (`relateInferredResultPositions`).
+    annotation: ?CIR.Annotation.Idx = null,
+    /// The rank the annotation's `_` holes inside the result position are held
+    /// at, or the outermost rank when the position holds none.
+    holes_rank: Rank = .outermost,
 };
+
+/// Decide the `_` holes the result relations of one annotated definition
+/// reach, once its body is related to `annotation_idx` (design.md "Row
+/// Subsumption", "Deferred result relations"). The definition's own relations
+/// are the ones recorded from `start` on that no nested definition's
+/// annotation declares.
+///
+/// A hole declares nothing: its type is whatever the body gives it. A
+/// variable standing at a hole, or inside what the body made of one, is
+/// therefore related at once, exactly as an unannotated result relates it. A
+/// variable standing at a position the annotation wrote waits for its owner,
+/// also when the body gave a hole that same position's type, as `T(p, p)` does
+/// at `[T(AB, _)]`: the hole then has the declared type, and is quantified
+/// with it. A hole inside a position that waits is held at the variable's rank
+/// until then, so the definition's scheme shares it with the relation that
+/// will determine it instead of quantifying it.
+fn relateInferredResultPositions(
+    self: *Self,
+    annotation_idx: CIR.Annotation.Idx,
+    start: usize,
+    declared_start: usize,
+    env: *Env,
+) std.mem.Allocator.Error!void {
+    if (self.deferred_result_relations.items.len == start) return;
+    for (self.deferred_result_relations.items[start..]) |*pending| {
+        if (pending.annotation == null) pending.annotation = annotation_idx;
+    }
+    if (!self.cir.store.getAnnotation(annotation_idx).contains_underscore) return;
+
+    var holes: std.ArrayListUnmanaged(Var) = .empty;
+    defer holes.deinit(self.gpa);
+    try self.collectUnderscoreAnnoVars(annotation_idx, &holes);
+
+    var declared = self.reach_sets.acquire();
+    defer self.reach_sets.release(&declared);
+    var inferred = self.reach_sets.acquire();
+    defer self.reach_sets.release(&inferred);
+    // Relating a variable can merge the classes under two positions, so both
+    // sets are collected again after a pass that related any.
+    while (true) {
+        declared.clearRetainingCapacity();
+        for (self.declared_position_vars.items[declared_start..]) |position| {
+            try declared.insert(self.types.resolveVar(position).var_);
+        }
+        inferred.clearRetainingCapacity();
+        for (holes.items) |hole| try self.collectTypeStructureVars(hole, &inferred);
+        var related_any = false;
+        var retained = start;
+        for (start..self.deferred_result_relations.items.len) |index| {
+            const pending = self.deferred_result_relations.items[index];
+            const position = self.types.resolveVar(pending.placeholder).var_;
+            if (pending.annotation != annotation_idx or declared.contains(position) or !inferred.contains(position)) {
+                self.deferred_result_relations.items[retained] = pending;
+                retained += 1;
+                continue;
+            }
+            try self.relateDeferredResult(pending, .inferred, env);
+            self.widened_results.items[pending.widened_result].deferred_count -= 1;
+            try self.collectTypeStructureVars(pending.placeholder, &inferred);
+            related_any = true;
+        }
+        self.deferred_result_relations.shrinkRetainingCapacity(retained);
+        if (!related_any) break;
+    }
+
+    for (self.deferred_result_relations.items[start..]) |*pending| {
+        if (pending.annotation != annotation_idx) continue;
+        inferred.clearRetainingCapacity();
+        try self.collectTypeStructureVars(pending.placeholder, &inferred);
+        for (holes.items) |hole| {
+            const hole_class = self.types.resolveVar(hole).var_;
+            if (declared.contains(hole_class) or !inferred.contains(hole_class)) continue;
+            const owner_rank = self.types.resolveVar(pending.escaped).desc.rank;
+            try self.pinReachableVarsAtRank(hole, owner_rank, env);
+            pending.holes_rank = owner_rank;
+        }
+    }
+}
+
+/// Record the classes of every position `annotation_idx` writes, leaving out
+/// its `_` holes, before the body is checked against it. The body's relation
+/// can give a hole the type of a written position, and from then on the two
+/// are one class.
+fn collectDeclaredPositions(self: *Self, annotation_idx: CIR.Annotation.Idx) std.mem.Allocator.Error!void {
+    if (!self.cir.store.getAnnotation(annotation_idx).contains_underscore) return;
+    var holes: std.ArrayListUnmanaged(Var) = .empty;
+    defer holes.deinit(self.gpa);
+    try self.collectUnderscoreAnnoVars(annotation_idx, &holes);
+
+    var reached = self.reach_sets.acquire();
+    defer self.reach_sets.release(&reached);
+    // A hole already in the set is not walked into.
+    for (holes.items) |hole| try reached.insert(self.types.resolveVar(hole).var_);
+    const holes_len = reached.keys.items.len;
+    try self.collectTypeStructureVars(ModuleEnv.varFrom(annotation_idx), &reached);
+    try self.declared_position_vars.appendSlice(self.gpa, reached.keys.items[holes_len..]);
+}
+
+/// Keep the `_` holes inside a waiting relation's result position with the
+/// scope that owns the relation's variable, whose rank is `owner_rank`: an
+/// enclosing scope can turn out to own the variable after the holes were
+/// first held.
+fn holdResultHolesAtRank(self: *Self, pending: *DeferredResultRelation, owner_rank: Rank, env: *Env) std.mem.Allocator.Error!void {
+    if (@backingInt(pending.holes_rank) <= @backingInt(owner_rank)) return;
+    var holes: std.ArrayListUnmanaged(Var) = .empty;
+    defer holes.deinit(self.gpa);
+    try self.collectUnderscoreAnnoVars(pending.annotation.?, &holes);
+    var reached = self.reach_sets.acquire();
+    defer self.reach_sets.release(&reached);
+    try self.collectTypeStructureVars(pending.placeholder, &reached);
+    for (holes.items) |hole| {
+        if (!reached.contains(self.types.resolveVar(hole).var_)) continue;
+        try self.pinReachableVarsAtRank(hole, owner_rank, env);
+    }
+    pending.holes_rank = owner_rank;
+}
 
 /// Discharge every deferred result relation whose escaped variable this
 /// boundary owns: a variable at the boundary's rank is about to generalize
@@ -55926,17 +56080,25 @@ fn dischargeDeferredResultRelations(self: *Self, env: *Env) std.mem.Allocator.Er
     // A discharge can append relations of its own for variables of enclosing
     // ranks, which this loop then retains.
     while (index < self.deferred_result_relations.items.len) : (index += 1) {
-        const pending = self.deferred_result_relations.items[index];
+        var pending = self.deferred_result_relations.items[index];
         const resolved = self.types.resolveVar(pending.escaped);
+        // Several results can wait for one variable. A variable already
+        // rejected against one of them has its report, and no value of its
+        // type can deliver another.
+        if (resolved.desc.content == .err) {
+            try self.markErroneousValueExpr(self.resultValueExpr(pending.value_expr));
+            continue;
+        }
         if (resolved.desc.rank == .generalized) {
             base.invariant("a deferred result relation's variable generalized before the boundary owning it discharged the relation", .{});
         }
         if (@backingInt(resolved.desc.rank) < @backingInt(env.rank())) {
+            try self.holdResultHolesAtRank(&pending, resolved.desc.rank, env);
             self.deferred_result_relations.items[retained] = pending;
             retained += 1;
             continue;
         }
-        try self.dischargeDeferredResultRelation(pending, env);
+        try self.relateDeferredResult(pending, .declared, env);
     }
     self.deferred_result_relations.shrinkRetainingCapacity(retained);
     try self.liftPendingWidenedSources(env, self.first_pending_widened_lift, .boundary_open);
@@ -55956,8 +56118,14 @@ fn dischargeDeferredResultRelations(self: *Self, env: *Env) std.mem.Allocator.Er
 /// for every such variable, and a variable of the enclosing scope binding to
 /// one would make the body deliver it for one type only, which is reported
 /// as the body not fitting the annotation. A placeholder that never
-/// generalized (its definition did not) is the position itself.
-fn dischargeDeferredResultRelation(self: *Self, pending: DeferredResultRelation, env: *Env) std.mem.Allocator.Error!void {
+/// generalized (its definition did not) is the position itself, and so is a
+/// `_` hole inside the position, which the scheme shares.
+///
+/// An `.inferred` position is one the annotation left to the body. The
+/// relation determines it, so a variable an enclosing scope owns relates at
+/// once, and a rejection is a disagreement between the body's own results: it
+/// retires the value it reports and leaves both types as they were.
+fn relateDeferredResult(self: *Self, pending: DeferredResultRelation, position: enum { declared, inferred }, env: *Env) std.mem.Allocator.Error!void {
     const region = self.cir.store.getExprRegion(pending.value_expr);
     var instantiator = self.baseInstantiator(env.rank(), .fresh_rigid);
     instantiator.close_bounded_row_exts = true;
@@ -55978,7 +56146,7 @@ fn dischargeDeferredResultRelation(self: *Self, pending: DeferredResultRelation,
     const deferred_len = self.deferred_result_relations.items.len;
     var probe = self.beginProbe(.deferred_result, env);
     std.debug.assert(!self.result_relation_defers);
-    self.result_relation_defers = true;
+    self.result_relation_defers = position == .declared;
     const copy = try self.widenedClosedRowsCopy(pending.escaped, pending.value_expr, env, region, null);
     self.result_relation_defers = false;
     const related = copy orelse pending.escaped;
@@ -55988,6 +56156,15 @@ fn dischargeDeferredResultRelation(self: *Self, pending: DeferredResultRelation,
     if (accepted) accepted = !(try self.varReachesAny(pending.escaped, self.scratch_vars.sliceFromStart(rigids_start)));
     if (accepted) {
         try self.probeYes(&probe);
+        // The variable's own type can hold variables of scopes further out,
+        // whose relations wait as this one did.
+        for (self.deferred_result_relations.items[deferred_len..]) |*nested| {
+            nested.expected = pending.expected;
+            nested.ctx = pending.ctx;
+            nested.widened_result = pending.widened_result;
+            nested.annotation = pending.annotation;
+            nested.holes_rank = pending.holes_rank;
+        }
         return;
     }
     try self.probeNo(&probe);
@@ -56003,7 +56180,7 @@ fn dischargeDeferredResultRelation(self: *Self, pending: DeferredResultRelation,
     const result_expr = self.resultValueExpr(pending.value_expr);
     try self.recordRolledBackTypeMismatch(ModuleEnv.varFrom(result_expr), expected, pending.ctx);
     self.types.assertNoProbeOpen();
-    try self.types.poisonOnMismatch(target, pending.escaped);
+    if (position == .declared) try self.types.poisonOnMismatch(target, pending.escaped);
     try self.markErroneousValueExpr(result_expr);
 }
 
