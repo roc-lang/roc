@@ -16964,7 +16964,7 @@ record composition would be a third. Ordinary
 unification never introduces a repeat, because relating two rows partitions
 their labels.
 
-Eight consumers keep the rule exact:
+Nine consumers keep the rule exact:
 
 - Unification relates every repeated occurrence it gathers to the first one
   (`relateChainDuplicateTags` / `relateChainDuplicateFields`), so a relation
@@ -17023,6 +17023,8 @@ Eight consumers keep the rule exact:
   extension repeats, and keeps the shared suffix as it is.
 - Boxy type conversion joins a closed remainder to the row it ends and keeps one
   entry of each label (`dropRepeatedLabels`).
+- Monotype's instantiation graph flattens a row's extension chain and keeps one
+  entry of each label (`InstGraph.flattenTagRow`, `InstGraph.flattenRecordRow`).
 - Type rendering (`TypeWriter`, and the snapshot diff's row gatherers) shows
   each label once, with its innermost occurrence, since that is what the row
   means. A conflicting repeat is the conflicting-label report's to show.
