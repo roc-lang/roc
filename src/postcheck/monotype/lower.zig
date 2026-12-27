@@ -60158,7 +60158,11 @@ const BodyContext = struct {
         if (fn_nodes.args.len != 2) Common.invariant("a generated equality or hash requirement did not take two operands");
         if (kind == .hash) return try self.graph.unify(fn_nodes.args[1], fn_nodes.ret);
         try self.graph.unify(fn_nodes.args[0], fn_nodes.args[1]);
-        try self.graph.unify(try self.graph.importMonoIndependent(try self.primitiveType(.bool)), fn_nodes.ret);
+        // A result that is not open is the `Bool` checking related it to.
+        if (try self.graph.content(fn_nodes.ret) != .unresolved) return;
+        const builtin = self.builder.builtinModuleView() orelse Common.invariant("a generated equality requirement had no Builtin module");
+        const bool_declaration = builtin.types.builtinNominalDeclaration(.bool) orelse Common.invariant("the Builtin module declared no Bool");
+        try self.graph.unify(try self.graph.importMonoIndependent(try self.lowerTypeFromView(builtin, bool_declaration.declaration_root)), fn_nodes.ret);
     }
 
     /// Checked edges supply every target contract before receiver-based
