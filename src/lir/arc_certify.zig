@@ -1086,6 +1086,10 @@ const ValueInfo = struct {
     /// The read was stamped a take: the value claims its stored unit from
     /// `payload_source` and is never a view of the container's slots.
     payload_taken: bool = false,
+    /// The slot read can be a recursion box and the read was not stamped a
+    /// take: the value is in the box, so no later consumption of it moves
+    /// the slot's unit, which only a take that releases the box does.
+    payload_in_box: bool = false,
     /// The read was stamped a supply (`LIR.TakeKind.supply`): an incref of
     /// the value gives the container it was read from, through any chain of
     /// supply reads, one more unit of the slots it reaches.
@@ -1543,6 +1547,7 @@ const SummaryProvenance = struct {
     payload_source: OptionalU32 = .none,
     payload_projection: arc_dismantle.Projection = .none,
     payload_taken: bool = false,
+    payload_in_box: bool = false,
 };
 
 fn summaryProvenanceEql(a: ?*const SummaryProvenance, b: ?*const SummaryProvenance) bool {
@@ -1552,7 +1557,8 @@ fn summaryProvenanceEql(a: ?*const SummaryProvenance, b: ?*const SummaryProvenan
         std.mem.eql(u32, a.?.holder_reprs, b.?.holder_reprs) and
         a.?.payload_source == b.?.payload_source and
         a.?.payload_projection.eql(b.?.payload_projection) and
-        a.?.payload_taken == b.?.payload_taken;
+        a.?.payload_taken == b.?.payload_taken and
+        a.?.payload_in_box == b.?.payload_in_box;
 }
 
 /// Whether two proofs can join to one: they are the same proof, or they differ
@@ -1566,7 +1572,8 @@ fn summaryProofsJoinable(a: ?*const SummaryProvenance, b: ?*const SummaryProvena
         std.mem.eql(u32, a.?.holder_reprs, b.?.holder_reprs) and
         a.?.payload_source == b.?.payload_source and
         a.?.payload_projection.eql(b.?.payload_projection) and
-        a.?.payload_taken == b.?.payload_taken;
+        a.?.payload_taken == b.?.payload_taken and
+        a.?.payload_in_box == b.?.payload_in_box;
 }
 
 const SummaryProvenanceContext = struct {
@@ -1581,6 +1588,7 @@ const SummaryProvenanceContext = struct {
         hasher.update(std.mem.asBytes(&provenance.payload_source));
         hasher.update(std.mem.asBytes(&provenance.payload_projection));
         hasher.update(std.mem.asBytes(&provenance.payload_taken));
+        hasher.update(std.mem.asBytes(&provenance.payload_in_box));
         return hasher.final();
     }
 
@@ -1589,7 +1597,8 @@ const SummaryProvenanceContext = struct {
             std.mem.eql(u32, a.holder_reprs, b.holder_reprs) and
             a.payload_source == b.payload_source and
             a.payload_projection.eql(b.payload_projection) and
-            a.payload_taken == b.payload_taken;
+            a.payload_taken == b.payload_taken and
+            a.payload_in_box == b.payload_in_box;
     }
 };
 
@@ -2771,6 +2780,9 @@ const Certifier = struct {
             if (info.payload_source == no_value) break :walk false;
             const container = info.payload_source;
             if (info.payload_projection.isNone()) break :walk false;
+            // Consuming a value still in its slot's recursion box would leave
+            // the box behind.
+            if (mode == .consume and info.payload_in_box) break :walk false;
             const container_origin = self.values.items[container].origin;
             const container_layout_idx = self.store.getLocal(container_origin).layout_idx;
             const container_layout = self.layouts.getLayout(container_layout_idx);
@@ -2843,7 +2855,7 @@ const Certifier = struct {
                         return true;
                     }
                     if (!existing.eql(required)) {
-                        break :walk try self.claimRepeatedFields(state, container, required, range, mutations);
+                        break :walk try self.claimRepeatedFields(state, container, required, claim, mutations);
                     }
                     // A complete earlier claim set spent a whole unit, and
                     // settles against it. The field is then spent from an
@@ -2853,7 +2865,7 @@ const Certifier = struct {
                         try self.settleSpentClaims(state, container, existing, mutations);
                         const remaining = state.claimsOf(container);
                         if (remaining.intersects(claim)) {
-                            break :walk try self.claimRepeatedFields(state, container, required, range, mutations);
+                            break :walk try self.claimRepeatedFields(state, container, required, claim, mutations);
                         }
                         try self.claimContainerField(state, container, claim, remaining, mutations);
                         break :walk true;
@@ -2918,14 +2930,18 @@ const Certifier = struct {
     /// Credits the incref of a supply read's result to the container the
     /// supply chain was read from (`LIR.TakeKind.supply`). The incref is a
     /// real unit of exactly the slots the read reaches, so the container
-    /// holds one more unit of those slots: an undismantled container gains a
-    /// further unit with every other slot claimed, and a dismantling one gets
-    /// those slots back into the unit its claims describe. A whole-move site
-    /// raises the fields its container keeps this way, so the receiver takes
-    /// the container's original unit and the container keeps a unit missing
-    /// exactly the fields it gives up, which is the state an incref of the
-    /// whole container followed by a residual release of those fields
-    /// reaches.
+    /// gains a further unit with every other slot claimed. Those claims join
+    /// the claims of the units already being dismantled (`RepeatClaims`), so
+    /// a unit that gave the supplied slots away gets them back, and several
+    /// owners of one value can each raise the fields they keep. A supply that
+    /// nothing consumes stays in the balance and claims, where the leak check
+    /// finds it.
+    ///
+    /// A whole-move site raises the fields its container keeps this way, so
+    /// the receiver takes the container's original unit and the container
+    /// keeps a unit missing exactly the fields it gives up, which is the
+    /// state an incref of the whole container followed by a residual release
+    /// of those fields reaches.
     fn supplyContainerUnit(self: *Certifier, state: *State, value: ValueId, count: u32) CertifyError!void {
         const origin = self.values.items[value].origin;
         if (count != 1) return self.fail("supply incref of local {d} raised {d} units", .{ @backingInt(origin), count });
@@ -2947,16 +2963,15 @@ const Certifier = struct {
         if (state.conditionalConditionOf(container) != null) {
             return self.fail("supply incref of local {d} reached conditional local {d}", .{ @backingInt(origin), @backingInt(container_origin) });
         }
-        const existing = state.claimsOf(container);
-        if (existing.isEmpty()) {
-            try state.addBalance(container, 1);
-            try state.setClaims(container, try required.withoutAll(self.state_arena.allocator(), supplied));
+        const given_up = try required.withoutAll(self.state_arena.allocator(), supplied);
+        try state.addBalance(container, 1);
+        if (state.claimsOf(container).isEmpty()) {
+            try state.setClaims(container, given_up);
             return;
         }
-        if (state.repeatClaimsOf(container) != null or !existing.containsAll(supplied)) {
-            return self.fail("supply incref of local {d} refilled slots local {d}'s dismantling unit still holds", .{ @backingInt(origin), @backingInt(container_origin) });
+        if (!try self.claimRepeatedFields(state, container, required, given_up, null)) {
+            return self.fail("supply incref of local {d} raised local {d}, whose units already gave away more fields than they held", .{ @backingInt(origin), @backingInt(container_origin) });
         }
-        try state.setClaims(container, try existing.withoutAll(self.state_arena.allocator(), supplied));
     }
 
     /// Settles a claim set that spent one whole unit of `container` while it
@@ -2995,10 +3010,10 @@ const Certifier = struct {
         }
     }
 
-    /// Claims the fields `required` names within `range` of `container`,
-    /// some of which an earlier claim already took from one of its units:
-    /// each field is taken from the first unit that still holds it, so it
-    /// joins the first claim layer missing it (`RepeatClaims`). Declines,
+    /// Claims the fields `claim` of `container`, whose refcounted fields are
+    /// `required`, when earlier claims already took fields from one of its
+    /// units: each field is taken from the first unit that still holds it, so
+    /// it joins the first claim layer missing it (`RepeatClaims`). Declines,
     /// changing nothing, when some field would need more units than the
     /// container holds: every unit has already given it away.
     fn claimRepeatedFields(
@@ -3006,7 +3021,7 @@ const Certifier = struct {
         state: *State,
         container: ValueId,
         required: ClaimSet,
-        range: SlotRange,
+        claim: ClaimSet,
         mutations: ?*std.ArrayList(OwnershipMutation),
     ) Allocator.Error!bool {
         const balance = state.balanceOf(container);
@@ -3019,14 +3034,15 @@ const Certifier = struct {
         try layers.append(self.allocator, before_claims);
         var layer = before_repeat;
         while (layer) |repeat| : (layer = repeat.next) try layers.append(self.allocator, repeat.set);
-        var slot = range.first;
-        while (slot < range.first + range.count) : (slot += 1) {
-            if (!required.contains(slot)) continue;
-            var index: usize = 0;
-            while (index < layers.items.len and layers.items[index].contains(slot)) index += 1;
-            if (index == layers.items.len) try layers.append(self.allocator, .{});
-            layers.items[index] = try layers.items[index].withField(arena, slot);
+        // Each layer absorbs the fields it is missing and passes on the ones
+        // it already holds.
+        var unplaced = claim;
+        for (layers.items) |*held| {
+            const missing = try unplaced.withoutAll(arena, held.*);
+            held.* = try held.withAll(arena, missing);
+            unplaced = try unplaced.withoutAll(arena, missing);
         }
+        if (!unplaced.isEmpty()) try layers.append(self.allocator, unplaced);
         if (layers.items.len > @as(usize, @intCast(balance))) return false;
 
         var after_repeat: ?*const RepeatClaims = null;
@@ -3812,6 +3828,7 @@ const Certifier = struct {
             else
                 info.payload_projection,
             .payload_taken = payload_source != .none and info.payload_taken,
+            .payload_in_box = payload_source != .none and info.payload_in_box,
         });
         return .{ .provenance = provenance, .uncarried_live_lender = uncarried_live_lender };
     }
@@ -3841,6 +3858,7 @@ const Certifier = struct {
             .payload_source = candidate.payload_source,
             .payload_projection = candidate.payload_projection,
             .payload_taken = candidate.payload_taken,
+            .payload_in_box = candidate.payload_in_box,
         };
         interned.key_ptr.* = provenance.*;
         interned.value_ptr.* = provenance;
@@ -3876,6 +3894,7 @@ const Certifier = struct {
                 hasher.update(std.mem.asBytes(&provenance.payload_source));
                 hasher.update(std.mem.asBytes(&provenance.payload_projection));
                 hasher.update(std.mem.asBytes(&provenance.payload_taken));
+                hasher.update(std.mem.asBytes(&provenance.payload_in_box));
             }
             hasher.update(std.mem.asBytes(&entry.abi_live));
             hasher.update(std.mem.asBytes(&entry.immortal));
@@ -3992,6 +4011,7 @@ const Certifier = struct {
                 self.values.items[value].payload_source = container;
                 self.values.items[value].payload_projection = provenance.payload_projection;
                 self.values.items[value].payload_taken = provenance.payload_taken;
+                self.values.items[value].payload_in_box = provenance.payload_in_box;
             }
         }
 
@@ -4482,10 +4502,16 @@ const Certifier = struct {
         }
     }
 
+    /// Every erased call's closure and reuse source denote one allocation: both
+    /// resolve to the same root. The reuse source need not be that root, because
+    /// a committed reread (design.md "Field Takes From Dying Aggregates") is an
+    /// alias that holds a unit of its own; the ledger walk checks which local
+    /// has the unit a transfer moves.
     fn certifyErasedCallOwnerUses(self: *Certifier) CertifyError!void {
         for (self.erased_call_owner_checks.items) |check| {
-            const expected = self.erased_owners.reuseSource(self.store, self.layouts, check.closure);
-            if (check.reuse_source == expected) continue;
+            const closure_root = self.erased_owners.reuseSource(self.store, self.layouts, check.closure);
+            const source_root = self.erased_owners.reuseSource(self.store, self.layouts, check.reuse_source);
+            if (closure_root == source_root) continue;
             self.current_stmt = check.stmt;
             return self.fail(
                 "erased call closure local {d} and reuse source local {d} do not denote the same allocation",
@@ -6430,6 +6456,7 @@ const Certifier = struct {
             switch (stmt.*) {
                 .assign_ref => |assign| {
                     try self.validateResidualShellFields(&state, assign);
+                    try self.rejectHoleRead(assign.target, body_clone.refOpSource(assign.op));
                     switch (assign.op.kind) {
                         .local => {
                             if (assign.target != assign.op.source) {
@@ -6447,7 +6474,7 @@ const Certifier = struct {
                             try state.setVariantDiscriminant(assign.target, source_value);
                         },
                         .field => {
-                            try self.requireBoxReleaseStamp(assign.target, assign.op, self.store.stmtRowOrDefault(assign.extra));
+                            const in_box = try self.checkBoxReleaseStamp(assign.target, assign.op, self.store.stmtRowOrDefault(assign.extra));
                             try self.bindPayloadReadWithShell(
                                 &state,
                                 assign.target,
@@ -6455,6 +6482,7 @@ const Certifier = struct {
                                 arc_dismantle.encodeProjection(assign.op).?,
                                 self.store.stmtRowOrDefault(assign.extra).take_kind,
                                 null,
+                                in_box,
                                 self.store.getU32Span(self.store.stmtRowOrDefault(assign.extra).residual_shell_absent_fields),
                             );
                         },
@@ -6465,9 +6493,10 @@ const Certifier = struct {
                             arc_dismantle.encodeProjection(assign.op).?,
                             self.store.stmtRowOrDefault(assign.extra).take_kind,
                             assign.op.tag_discriminant,
+                            false,
                         ),
                         .tag_payload_struct => {
-                            try self.requireBoxReleaseStamp(assign.target, assign.op, self.store.stmtRowOrDefault(assign.extra));
+                            const in_box = try self.checkBoxReleaseStamp(assign.target, assign.op, self.store.stmtRowOrDefault(assign.extra));
                             try self.bindPayloadRead(
                                 &state,
                                 assign.target,
@@ -6475,6 +6504,7 @@ const Certifier = struct {
                                 arc_dismantle.encodeProjection(assign.op).?,
                                 self.store.stmtRowOrDefault(assign.extra).take_kind,
                                 assign.op.tag_discriminant,
+                                in_box,
                             );
                         },
                         inline .list_reinterpret, .nominal => try self.bindSameValue(&state, assign.target, assign.op.source),
@@ -6977,8 +7007,10 @@ const Certifier = struct {
     /// A take releases the slot it leaves exactly when that slot is boxable
     /// (a field its source's product shape marks, or a `payload_boxable` tag
     /// payload), and then moves the value into storage of the target's own:
-    /// the slot's box does not outlive the take.
-    fn requireBoxReleaseStamp(self: *Certifier, target: LIR.LocalId, op: LIR.RefOp, extra: LIR.RefExtra) CertifyError!void {
+    /// the slot's box does not outlive the take. A supply read of such a slot
+    /// would raise the value in the box and not the box, which is what the
+    /// slot holds. Returns whether the read leaves its value in such a slot.
+    fn checkBoxReleaseStamp(self: *Certifier, target: LIR.LocalId, op: LIR.RefOp, extra: LIR.RefExtra) CertifyError!bool {
         const boxable = switch (op.kind) {
             .field => self.store.getLocal(op.source).product != .none and
                 arc_dismantle.ProductFields.of(self.store, self.layouts, op.source).?.at(op.index).boxable,
@@ -6990,7 +7022,12 @@ const Certifier = struct {
             self.diag.context_proc = self.current_proc;
             return self.fail("read {d} of dynamic value {d} disagrees with its slot on releasing a recursion box", .{ op.index, @backingInt(op.source) });
         }
-        if (!extra.releases_recursion_box) return;
+        if (boxable and extra.take_kind == .supply) {
+            self.diag.context_local = op.source;
+            self.diag.context_proc = self.current_proc;
+            return self.fail("supply read of boxable slot {d} of dynamic value {d} raises no recursion box", .{ op.index, @backingInt(op.source) });
+        }
+        if (!extra.releases_recursion_box) return boxable;
         if (self.store.getLocal(target).dyn) |dyn| {
             if (dyn.storage == .view) {
                 self.diag.context_local = target;
@@ -6998,14 +7035,16 @@ const Certifier = struct {
                 return self.fail("take of boxable slot {d} of dynamic value {d} binds a view of the box it releases", .{ op.index, @backingInt(op.source) });
             }
         }
+        return false;
     }
 
-    fn bindPayloadRead(self: *Certifier, state: *State, target: LIR.LocalId, source: LIR.LocalId, projection: arc_dismantle.Projection, take_kind: LIR.TakeKind, tag_discriminant: ?u32) CertifyError!void {
-        return self.bindPayloadReadWithShell(state, target, source, projection, take_kind, tag_discriminant, self.store.getU32Span(LIR.U32Span.empty()));
+    fn bindPayloadRead(self: *Certifier, state: *State, target: LIR.LocalId, source: LIR.LocalId, projection: arc_dismantle.Projection, take_kind: LIR.TakeKind, tag_discriminant: ?u32, in_box: bool) CertifyError!void {
+        return self.bindPayloadReadWithShell(state, target, source, projection, take_kind, tag_discriminant, in_box, self.store.getU32Span(LIR.U32Span.empty()));
     }
 
-    /// `shell` names the target's ownership slots a struct or tag union view
-    /// no longer holds; see `validateResidualShellFields`.
+    /// `in_box` is `ValueInfo.payload_in_box`. `shell` names the target's
+    /// ownership slots a struct or tag union view no longer holds; see
+    /// `validateResidualShellFields`.
     fn bindPayloadReadWithShell(
         self: *Certifier,
         state: *State,
@@ -7014,6 +7053,7 @@ const Certifier = struct {
         projection: arc_dismantle.Projection,
         take_kind: LIR.TakeKind,
         tag_discriminant: ?u32,
+        in_box: bool,
         shell: anytype,
     ) CertifyError!void {
         if (!self.isRc(target) and self.isRc(source)) {
@@ -7100,6 +7140,7 @@ const Certifier = struct {
         info.payload_projection = projection;
         info.payload_taken = take_kind == .take;
         info.payload_supply = take_kind == .supply;
+        info.payload_in_box = in_box;
     }
 
     /// A default edge proves a variant when the explicit arms name every
@@ -7164,10 +7205,40 @@ const Certifier = struct {
     ) Allocator.Error!bool {
         const direct = callee orelse return false;
         if (index >= arc_sig.tracked_param_count or callee_sig.paramMode(index) != .borrowed) return false;
+        std.debug.assert(!self.paramHoldsHole(direct, index));
         if (!self.isRc(arg) or !self.isInlineAggregateRepresentation(arg)) return false;
         const slots = self.directReadSlots(direct, index, arg) orelse return false;
         const refcounted = try arc_read_slots.refcountedSlots(self.allocator, self.layouts, self.store.getLocal(arg).layout_idx);
         return slots & refcounted == 0;
+    }
+
+    /// Whether a direct callee's parameter `index` holds a demand hole. The
+    /// callee reads only the bytes it is passed there, never an allocation
+    /// they name (`rejectHoleRead` checks its body), so the argument needs to
+    /// be bound but not live (design.md "Specialization By Demand").
+    fn paramHoldsHole(self: *const Certifier, callee: LIR.LirProcSpecId, index: usize) bool {
+        const params = self.store.getLocalSpan(self.store.getProcSpecImmediate(callee).args);
+        if (index >= GuardedList.borrowLen(params)) return false;
+        return self.layouts.layoutHoldsHole(self.store.getLocal(GuardedList.at(params, index)).layout_idx);
+    }
+
+    /// The value of an argument whose bytes the callee reads and whose
+    /// allocations it never does.
+    fn requireBoundBytes(self: *Certifier, state: *const State, local: LIR.LocalId) CertifyError!ValueId {
+        if (!self.isRc(local)) return no_value;
+        const value = state.valueOf(local);
+        if (value == no_value) return self.fail("use of unbound demand hole argument {d}", .{@backingInt(local)});
+        return value;
+    }
+
+    /// The allocations a value holding a demand hole names may already be
+    /// released, so no counted value may be read out of one.
+    fn rejectHoleRead(self: *Certifier, target: LIR.LocalId, source: LIR.LocalId) CertifyError!void {
+        if (!self.isRc(target) or !self.layouts.layoutHoldsHole(self.store.getLocal(source).layout_idx)) return;
+        self.diag.context_local = source;
+        self.diag.context_proc = self.current_proc;
+        self.diag.context_stmt = self.current_stmt;
+        return self.fail("refcounted local {d} was read out of local {d}, which holds a demand hole", .{ @backingInt(target), @backingInt(source) });
     }
 
     /// The read-slot row of a direct callee's borrowed position `index`, in
@@ -7748,6 +7819,10 @@ const Certifier = struct {
         for (0..@min(GuardedList.borrowLen(arg_locals), arg_values_buffer.len)) |index| {
             if (callee_sig.paramMode(index) != .borrowed) continue;
             const arg = GuardedList.at(arg_locals, index);
+            if (callee) |direct| if (self.paramHoldsHole(direct, index)) {
+                arg_values_buffer[index] = try self.requireBoundBytes(state, arg);
+                continue;
+            };
             arg_values_buffer[index] = if (try self.lendsOnlyRepresentation(callee, callee_sig, index, arg))
                 try self.requireAggregateRepresentation(state, arg)
             else
@@ -8371,7 +8446,7 @@ const CertifyTest = struct {
         defer self.allocator.free(rc_local);
         for (0..self.store.localCount()) |index| {
             const lir_local = self.store.getLocal(@fromBackingInt(@intCast(@as(u32, @intCast(index)))));
-            rc_local[index] = self.layouts.layoutContainsRefcounted(self.layouts.getLayout(lir_local.layout_idx));
+            rc_local[index] = self.layouts.layoutIsCounted(lir_local.layout_idx);
         }
         return certifyUniqueArgs(self.allocator, &self.store, &self.layouts, rc_local, arc_sig.SigTable.all_owned, &self.diag);
     }
@@ -8989,6 +9064,63 @@ test "certify accepts erased call reuse from a transparent outer owner" {
     try f.certify();
 }
 
+/// Certify a procedure that calls its closure parameter through an alias and
+/// then calls the parameter itself, transferring a unit at each call. The
+/// alias holds a unit of its own only when `retained`.
+fn certifyAliasThenOwnerTransfers(f: *CertifyTest, retained: bool) CertifyError!void {
+    const erased_callable = try f.layouts.insertErasedCallable();
+    const owner = try f.local(erased_callable);
+    const alias = try f.local(erased_callable);
+    const first = try f.local(erased_callable);
+    const result = try f.local(erased_callable);
+    const arg_plan = try f.store.internErasedCallArgsPlan(&f.layouts, &.{});
+    var next = try f.ret(result);
+    next = try f.store.addCFStmt(.{ .assign_call_erased = .{
+        .target = result,
+        .data = try f.store.addStmtRow(LIR.ErasedCallData, .{
+            .closure = owner,
+            .args = LIR.LocalSpan.empty(),
+            .arg_plan = arg_plan,
+            .reuse_closure = true,
+            .reuse_source = .some(owner),
+        }),
+        .next = next,
+    } }, .test_fixture);
+    next = try f.decrefStmt(first, erased_callable, next);
+    next = try f.store.addCFStmt(.{ .assign_call_erased = .{
+        .target = first,
+        .data = try f.store.addStmtRow(LIR.ErasedCallData, .{
+            .closure = alias,
+            .args = LIR.LocalSpan.empty(),
+            .arg_plan = arg_plan,
+            .reuse_closure = true,
+            .reuse_source = .some(alias),
+        }),
+        .next = next,
+    } }, .test_fixture);
+    if (retained) next = try f.increfStmt(alias, erased_callable, next);
+    const body = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = alias,
+        .op = .local(owner),
+        .next = next,
+    } }, .test_fixture);
+    _ = try f.addProc(&.{owner}, body, erased_callable);
+    try f.certify();
+}
+
+test "certify accepts an erased call transferring an alias's own unit" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try certifyAliasThenOwnerTransfers(&f, true);
+}
+
+test "certify rejects an erased call transferring a unit its alias does not hold" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try testing.expectError(error.Certification, certifyAliasThenOwnerTransfers(&f, false));
+    try testing.expect(std.mem.find(u8, f.diag.message(), "do not denote the same allocation") == null);
+}
+
 test "erased owner resolution re-derives a reuse source that became an alias" {
     var f = try CertifyTest.init(testing.allocator);
     defer f.deinit();
@@ -9023,7 +9155,6 @@ test "erased owner resolution re-derives a reuse source that became an alias" {
         .next = closure_assign,
     } }, .test_fixture);
     const proc_id = try f.addProc(&.{owner}, body, erased_callable);
-    try testing.expectError(error.Certification, f.certify());
 
     var scratch = erased_owner.Scratch.init(f.allocator);
     defer scratch.deinit();
@@ -11624,11 +11755,7 @@ fn keptFieldSite(shape: KeptFieldShape) (CertifyError || error{ TestExpectedErro
 
     switch (shape) {
         .sound => try f.certify(),
-        .releases_given_up, .unstamped => try testing.expectError(error.Certification, f.certify()),
-        .supplied_twice => {
-            try testing.expectError(error.Certification, f.certify());
-            try testing.expect(std.mem.find(u8, f.diag.message(), "refilled") != null);
-        },
+        .releases_given_up, .supplied_twice, .unstamped => try testing.expectError(error.Certification, f.certify()),
     }
 }
 
@@ -11640,12 +11767,65 @@ test "certify rejects a whole-move site whose container also releases the field 
     try keptFieldSite(.releases_given_up);
 }
 
-test "certify rejects a field supplied twice to one dismantling unit" {
+test "certify rejects a field supplied twice and released once" {
     try keptFieldSite(.supplied_twice);
 }
 
 test "certify rejects a kept field raised through an ordinary read" {
     try keptFieldSite(.unstamped);
+}
+
+/// Two owners of one record each raise field 0, move their original unit into
+/// a holder of their own, and release field 0. `owned_units` is how many whole
+/// units the record starts with, and `releases` how often field 0 is released.
+fn twoKeptFieldSites(owned_units: u16, releases: usize) (CertifyError || error{ TestExpectedError, TestUnexpectedError })!void {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    const holder_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = f.pair_str },
+    });
+    const pair = try f.local(f.pair_str);
+    const returned = try f.local(holder_layout);
+
+    var body = try f.ret(returned);
+    for (0..releases) |_| {
+        const residual = try f.local(.str);
+        body = try f.decrefStmt(residual, .str, body);
+        body = try takeFieldStmt(&f, residual, pair, 0, body);
+    }
+    const dropped = try f.local(holder_layout);
+    body = try f.decrefStmt(dropped, holder_layout, body);
+    for ([_]LIR.LocalId{ returned, dropped }) |holder| {
+        const kept = try f.local(.str);
+        body = try f.store.addCFStmt(.{ .assign_struct = .{
+            .target = holder,
+            .fields = try f.store.addLocalSpan(&.{pair}),
+            .next = body,
+        } }, .test_fixture);
+        body = try f.increfStmt(kept, .str, body);
+        body = try supplyFieldStmt(&f, kept, pair, 0, body);
+    }
+    for (1..owned_units) |_| body = try f.increfStmt(pair, f.pair_str, body);
+    _ = try f.addProc(&.{pair}, body, holder_layout);
+
+    if (owned_units == 2 and releases == 2) {
+        try f.certify();
+    } else {
+        try testing.expectError(error.Certification, f.certify());
+    }
+}
+
+test "certify two owners of one record that each raise the same kept field" {
+    try twoKeptFieldSites(2, 2);
+}
+
+test "certify rejects two whole moves of a record that owns one unit" {
+    try twoKeptFieldSites(1, 2);
+}
+
+test "certify rejects a kept field two owners raise unless it is released exactly twice" {
+    try twoKeptFieldSites(2, 1);
+    try twoKeptFieldSites(2, 3);
 }
 
 test "certify complete projections spend exactly the retained units" {
@@ -13809,6 +13989,54 @@ test "certify dynamic product scalar reads preserve representation but not relea
     }
 }
 
+/// Reads the only refcounted slot of an owned dynamic parameter (a record's
+/// field, or a tag union's only payload) and releases the value read.
+fn certifySlotRelease(comptime slot: enum { field, payload }, boxable: bool, extra: LIR.RefExtra) CertifyError!void {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    const dynamic = try f.layouts.dynamicLayout();
+    const desc = try f.local(.opaque_ptr);
+    const container = try f.store.addLocal(.{
+        .layout_idx = dynamic,
+        .dyn = .{ .desc = desc, .storage = .param },
+        .product = if (slot == .payload) .none else try f.store.addStmtRow(LIR.ProductShape, .{
+            .layouts = try f.store.addU32Span(&.{@backingInt(dynamic)}),
+            .slots = try f.store.addU32Span(&.{ 0, 1 }),
+            .descriptors = try f.store.addLocalSpan(&.{desc}),
+            .boxable = try f.store.addU32Span(&.{@intFromBool(boxable)}),
+        }),
+    });
+    const value = try f.store.addLocal(.{ .layout_idx = dynamic, .dyn = .{ .desc = desc, .storage = .frame } });
+    const result = try f.local(.i64);
+    var read_extra = extra;
+    read_extra.payload_boxable = slot == .payload and boxable;
+    const release = try f.decrefStmt(value, dynamic, try f.assignI64(result, try f.ret(result)));
+    const read = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = value,
+        .op = if (slot == .field) .field(container, 0) else .tagPayloadStruct(container, 1, 1),
+        .extra = try f.store.addOptionalStmtRow(LIR.RefExtra, read_extra),
+        .next = release,
+    } }, .test_fixture);
+    _ = try f.addProc(&.{ desc, container }, read, .i64);
+    f.certify() catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        error.Certification => {
+            if (!boxable) std.debug.print("certification failed: {s}\n", .{f.diag.message()});
+            return err;
+        },
+    };
+}
+
+test "certify moves a boxable slot's unit only through the read that releases its recursion box" {
+    inline for (.{ .field, .payload }) |slot| {
+        try certifySlotRelease(slot, false, .{});
+        try certifySlotRelease(slot, true, .{ .take_kind = .take, .releases_recursion_box = true });
+        try testing.expectError(error.Certification, certifySlotRelease(slot, true, .{}));
+        try testing.expectError(error.Certification, certifySlotRelease(slot, true, .{ .take_kind = .take }));
+        try testing.expectError(error.Certification, certifySlotRelease(slot, true, .{ .take_kind = .supply }));
+    }
+}
+
 test "certify dynamic erased call retains the explicit ownership source across a join" {
     var f = try CertifyTest.init(testing.allocator);
     defer f.deinit();
@@ -13842,6 +14070,26 @@ test "certify dynamic erased call retains the explicit ownership source across a
     } }, .test_fixture);
     _ = try f.addProc(&.{owner}, body, callable);
     try f.certify();
+}
+
+test "certify rejects a refcounted read out of a value holding a demand hole" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+
+    const hole = try f.layouts.insertLayout(layout_mod.Layout.hole());
+    const shaped = try f.layouts.putStructFields(&.{
+        .{ .index = 0, .layout = try f.layouts.insertList(hole) },
+        .{ .index = 1, .layout = .str },
+    });
+    const param = try f.local(shaped);
+    const name = try f.local(.str);
+    const count = try f.local(.i64);
+    const one = try f.assignI64(count, try f.ret(count));
+    _ = try f.addProc(&.{param}, try fieldReadStmt(&f, name, param, 1, one), .i64);
+
+    const sigs = [_]arc_sig.RcSig{.{ .borrowed_params = 1 }};
+    try testing.expectError(error.Certification, f.certifyWith(.{ .sigs = &sigs }));
+    try testing.expect(std.mem.find(u8, f.diag.message(), "which holds a demand hole") != null);
 }
 
 /// Certifies `caller() { pair = {a, b}; x = take pair.0; release x;

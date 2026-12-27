@@ -97,7 +97,7 @@ test "issue 11311: forwarding with type applications rejects missing where-alias
     try test_env.assertHasTypeError("Missing Method");
 }
 
-test "concrete recursive dispatch records a shared method instance without copying requirements" {
+test "concrete recursive dispatch records the dispatch it repeats without copying requirements" {
     // The store stays open: the checker's own instantiation records keep the
     // numbers checking gave its variables, which sealing renumbers.
     var test_env = try TestEnv.initOpen("Test",
@@ -119,12 +119,12 @@ test "concrete recursive dispatch records a shared method instance without copyi
     for (env.scheme_uses.items()) |record| {
         if (record.slot_kind != @backingInt(Slot.recursive_dispatch_target)) continue;
         try std.testing.expectEqual(@as(u32, 0), record.pairs_len);
-        var found_ancestor_instance = false;
-        for (test_env.checker.dispatch_target_instantiations.items) |instance| {
-            if (@backingInt(instance.constraint_fn_var) == record.slot_data) continue;
-            if (@backingInt(instance.method_var) == record.scheme_root) found_ancestor_instance = true;
+        try std.testing.expect(record.scheme_root != record.slot_data);
+        var ancestor_records: usize = 0;
+        for (env.scheme_uses.items()) |ancestor| {
+            if (ancestor.slot_kind == @backingInt(Slot.dispatch_target) and ancestor.slot_data == record.scheme_root) ancestor_records += 1;
         }
-        try std.testing.expect(found_ancestor_instance);
+        try std.testing.expectEqual(@as(usize, 1), ancestor_records);
     }
 }
 
