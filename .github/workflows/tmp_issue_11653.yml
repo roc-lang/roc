@@ -4,7 +4,7 @@ on:
     paths: [.github/workflows/tmp_issue_11653.yml]
 name: Temporary Windows eval worker count timing
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.run_id }}
 permissions: {}
 jobs:
   windows-eval-threads:
@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        threads: [1, 2, 3, 4]
+        threads: [1, 4]
     permissions:
       contents: read
     steps:
