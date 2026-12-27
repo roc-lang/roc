@@ -624,6 +624,11 @@ pub const Token = struct {
                 @compileError("keyword token " ++ name ++ " has no spelling in Token.keywords or Token.header_keywords");
             }
         }
+        // `base` knows these words without depending on the tokenizer.
+        if (keywords.keys().len != base.Ident.reserved_words.len) @compileError("base.Ident.reserved_words differs from Token.keywords");
+        for (base.Ident.reserved_words) |word| {
+            if (!keywords.has(word)) @compileError("reserved word " ++ word ++ " is not in Token.keywords");
+        }
     }
 
     /// The numeric-literal suffixes the tokenizer accepts, derived at comptime
