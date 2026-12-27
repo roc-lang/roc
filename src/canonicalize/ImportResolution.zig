@@ -521,7 +521,7 @@ const Resolver = struct {
             .source_not_found => return self.failMissingModule(entry, .reported_at_import),
         };
 
-        const prefix = self.importPrefix(available);
+        const prefix = importPrefix(self.view(available.module_env), available.selected_type_decl);
 
         self.path_buf.clearRetainingCapacity();
         try self.path_buf.appendSlice(self.env.gpa, self.env.getIdent(entry.path()));
@@ -836,36 +836,13 @@ const Resolver = struct {
         }
     }
 
-    /// The declaration selected by the import, or a type module's main type.
-    fn importPrefix(self: *const Resolver, available: ResolvedImport.Available) Prefix {
-        const selected = if (available.selected_type_decl) |decl| self.view(available.module_env).declarationName(@backingInt(decl)) else null;
-        if (selected) |prefix| {
-            // A header that made a declaration nested inside another one public
-            // reaches that declaration and nothing else in its module. A header
-            // that made the module's own main type public reaches the module's
-            // exposed names as an ordinary import of it does.
-            return .{
-                .text = prefix,
-                .exclusive = !Ident.textEql(prefix, available.module_env.module_name),
-            };
-        }
-        if (available.module_env.module_kind != .type_module) return .{};
-        // A type module's main type carries the module's basename, which is the
-        // prefix its exposed declarations are named under.
-        return .{ .text = available.module_env.module_name };
-    }
-
     /// The declaration node an import's own name denotes: the declaration a
     /// package header makes public, or a type module's main type.
     fn importMainTypeNode(
         self: *Resolver,
         available: ResolvedImport.Available,
     ) std.mem.Allocator.Error!?u32 {
-        if (available.selected_type_decl) |decl| {
-            return @backingInt(decl);
-        }
-        const main_text = self.importPrefix(available).text orelse return null;
-        return try self.exposedTypeNode(self.view(available.module_env), .{}, main_text);
+        return importedTypeNode(self.env.gpa, &self.scratch, self.view(available.module_env), available.selected_type_decl, null);
     }
 
     /// Read an `import "path" as name` file and bind its contents, recording
@@ -1241,6 +1218,48 @@ const Resolver = struct {
 pub fn hostedTarget(gpa: std.mem.Allocator, scratch: *std.ArrayList(u8), env: *const ModuleEnv, path: []const u8) std.mem.Allocator.Error!?u32 {
     const target = try lookupExposed(gpa, scratch, .source(env), .{}, path) orelse return null;
     return target.valueDefNode();
+}
+
+/// The names reached through an import of `module` that selects
+/// `selected_type_decl`, or the whole module when that is null: below the
+/// selected declaration, or below a type module's main type.
+fn importPrefix(module: ModuleView, selected_type_decl: ?Statement.Idx) Prefix {
+    const selected = if (selected_type_decl) |decl| module.declarationName(@backingInt(decl)) else null;
+    if (selected) |prefix| {
+        // A header that made a declaration nested inside another one public
+        // reaches that declaration and nothing else in its module. A header
+        // that made the module's own main type public reaches the module's
+        // exposed names as an ordinary import of it does.
+        return .{
+            .text = prefix,
+            .exclusive = !Ident.textEql(prefix, module.env.module_name),
+        };
+    }
+    if (module.env.module_kind != .type_module) return .{};
+    // A type module's main type carries the module's basename, which is the
+    // prefix its exposed declarations are named under.
+    return .{ .text = module.env.module_name };
+}
+
+/// The type declaration a source name reaches through an import of `module`
+/// that selects `selected_type_decl`: the one the import's own name denotes
+/// when `path` is null, and otherwise the one a dotted `path` written after
+/// that name denotes in the module.
+pub fn importedTypeNode(
+    gpa: std.mem.Allocator,
+    scratch: *std.ArrayList(u8),
+    module: ModuleView,
+    selected_type_decl: ?Statement.Idx,
+    path: ?[]const u8,
+) std.mem.Allocator.Error!?u32 {
+    const prefix = importPrefix(module, selected_type_decl);
+    const target = if (path) |nested|
+        try lookupExposed(gpa, scratch, module, prefix, nested)
+    else if (selected_type_decl) |decl|
+        return @backingInt(decl)
+    else
+        try lookupExposed(gpa, scratch, module, .{}, prefix.text orelse return null);
+    return (target orelse return null).typeDeclNode();
 }
 
 fn lookupExposed(gpa: std.mem.Allocator, scratch: *std.ArrayList(u8), other: ModuleView, prefix: Prefix, path: []const u8) std.mem.Allocator.Error!?collections.ExposedItemTarget {

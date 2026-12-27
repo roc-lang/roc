@@ -819,10 +819,9 @@ spelled; a unit image reads the pool form back
 (`UnitImage.poolDigestOfName`), and the backend asserts at compile time that
 its prefix is `lir.Program`'s.
 
-Debug information shows a procedure by its source name and states its
-`roc__p{hash}` symbol as the linkage name ("Procedure Source Names"), so
-tools that read debug info show Roc names while the symbol stays the one
-cached code links under.
+Debug information shows a procedure by its source name alone ("Procedure
+Source Names"), while the `roc__p{hash}` symbol stays the one cached code links
+under. The symbol table is what connects a procedure's address to its symbol.
 
 A symbol's scope says whether its name means the same thing in every program,
 which decides whether code referring to it can be cached and linked into
@@ -916,15 +915,17 @@ top-level `expect`, a destructuring top-level definition, or a REPL expression
 has no enclosing name, and its name is the part after the dot alone. Every
 consumer reads these names; none derives one.
 
-Both native backends put the name in debug information as the subprogram's
-name, with the procedure's symbol as its linkage name; a procedure with no
-source name is shown by its symbol alone. The LLVM backend reads the name from
-the LIR store. The dev backend lifts a procedure's code into an excerpt that
-outlives the LIR it came from, so the excerpt carries the name beside the
-procedure's location (`CodeExcerpt.Excerpt.name`), through unit pieces and
-their cache encoding and through composition, to the DWARF subprogram entry
-(`Dwarf.ProcEntry`). The first placement of an identity supplies the name and
-location its code reports, as it supplies the code.
+Both native backends put the name in debug information as the subprogram's name
+(`DW_AT_name`); a procedure with no source name is named by its symbol. A
+subprogram never has a linkage name (`DW_AT_linkage_name`): tools that find one,
+GDB and `addr2line` among them, show it in place of the name, and a content hash
+demangles to nothing. The LLVM backend reads the name from the LIR store. The
+dev backend lifts a procedure's code into an excerpt that outlives the LIR it
+came from, so the excerpt carries the name beside the procedure's location
+(`CodeExcerpt.Excerpt.name`), through unit pieces and their cache encoding and
+through composition, to the DWARF subprogram entry (`Dwarf.ProcEntry`). The
+first placement of an identity supplies the name and location its code reports,
+as it supplies the code.
 
 A procedure's source location (`LirStore.procLoc`) is where its function is
 defined: the lambda it was written as, or, for a function that is not a source
@@ -15140,6 +15141,19 @@ defaults` in `type_checking_integration.zig` pins the accepted side, and
 `issue 10763 - a stored call result is monomorphic` pins that two wrong
 arguments of one call are each reported.
 
+A requirement a row variable holds about a record or tag union in a formal
+parameter that is not yet related to its argument waits until it is
+(`waiting_on_call_argument`). The callee's row variable can meet the caller's
+type through an earlier argument while that record is still the callee's own:
+in `forward = |a, b| both(a, b)` with `both : { id : Str, ..r }, { key : Str,
+..r } -> Bool where [r.is_eq : r, r -> Bool]`, `a` makes the row variable
+`forward`'s before `b` is related, and the requirement about `both`'s second
+record is decided once that record is `b`, against the requirement
+`forward`'s annotation states about `b` or the type a caller supplies for it,
+never against `both`'s own record. Pinned by
+`test/cli/methods_on_open_rows/TwoRowRecordsForwarded.roc` and
+`src/check/test/issue_14022_test.zig`.
+
 Once every argument has related, the dispatch requirements those relations
 determined settle before the call's result relates to anything around it, as
 a method call's own dispatch settles at the call. An instantiated callee's
@@ -17635,6 +17649,12 @@ standing for that record type. The binding holds one requirement, and
 publishes one evidence parameter, per method and per record type ending in
 the variable, and a body's method call is related to the one stated on the
 value it is called on.
+A body can make two of those record types one type, as `has = |items, item|
+items.contains(item)` does with `has : List({ id : U64, ..r }), { id : U64,
+..r } -> Bool where [r.is_eq : r, r -> Bool]`. Both statements are then about
+that type, so either answers a call on it, and a call one of them already
+answered keeps that one (`recordedWhereMethodSignature`). Pinned by
+`test/cli/methods_on_open_rows/TwoRowRecordsMadeOne.roc`.
 A requirement on `ρ` therefore never depends on which of those records the
 body called the method on.
 
@@ -17812,7 +17832,12 @@ encodes `r` with the encoder each caller supplies, a plain record's derived
 one or a nominal type's own. A derived `map`, `map!`, parser
 or encoder is not held: its derivation decides the row it is derived over
 exactly, closing what it reads (`closeTagRowsForDerivation`), so it is decided
-where it is; a requirement such a derivation leaves on a row variable, about
+where it is. A requirement a callee's scheme carries is not such a call:
+it is already one a row variable holds, and when that row variable becomes a
+row that still ends in a row variable (`{ name : Str, ..r2 }`), the new row
+variable holds it, whatever its method, so `forward = |r| encode(r)` passes
+`encode`'s encoder requirement on to each of its own callers. A requirement such a
+derivation leaves on a row variable, about
 the fields or tags the row stands for rather than the whole value, is
 published as a pathless `row_remainder` evidence parameter dispatching on the
 row variable itself. A literal's conversion
@@ -24823,12 +24848,34 @@ own cells unifies the cell with that other node, so the expansion's interface
 is specific to that type and is stored for no other request.
 
 A generalized local function's relations are applied in a child scope frame
-at its use. A use inside that frame is a recursive use, which an annotated
+at its use, over detached inputs, and summarized like a dependency's, in their
+own key domain. Its input is wider than a dependency's: the use, the scope's
+own substitution cells, and those of every enclosing frame, because a local's
+relations can also constrain the variables of the frames around it. The key's
+evidence is the whole evidence chain, whose innermost frame names the scope.
+Local functions that each use the one before them several times are therefore
+related once per function and distinct input, not once per path between them
+(the pins are the compile tests in `src/compile/test/issue_14365_test.zig`).
+
+A use's summary is taken from its component before the use relates back, and
+only when the use is the component's root: a use inside a larger recursive
+component has already related its enclosing variables to that component's. Nor
+is a use summarized whose evidence names live cells or a declaration context of
+the requesting graph, which the key does not record. Such an expansion still
+answers a later use of the very same cells and evidence in its graph, since its
+relations reach exactly those cells. A local expansion's variables stand for
+its request's, as an expansion's hole cells do, so a recursive dependency
+request made inside a local function is recognized through the detached cells
+and joins the unfinished expansion it names.
+
+A use inside the scope's own frame is a recursive use, which an annotated
 local may make at another instantiation of its own variables, so it relates
 to a fresh instantiation of the scope's root that shares only the enclosing
 frames' variables. The active frame already applies the scope's relations,
 and what they imply about enclosing variables is the same at every
-instantiation.
+instantiation. Local functions cannot be mutually recursive, so the only scopes
+a use finds active are its own and its lexical ancestors', which are active at
+every use of it: a summary never depends on which other scopes were active.
 
 A component is complete when its root expansion finishes, before the root
 relates back to its request: every other member has related back only to a
@@ -26390,9 +26437,11 @@ identity digest, its lookup, and its body all follow the shaped type, and two
 requests that agree on everything their body demands reuse one
 specialization. A request is not shaped when a slot is a checking error, when
 its function is also used as a value (a value's type is the program's), when
-its identity depends on its lexical context or a codec contract, or when the
-shaped signature would hold, anywhere in an argument or the result, a type
-Lambda Solved could change (`LayoutKey.solvingCanChange`): a function, a boxed
+its identity depends on its lexical context or a codec contract, when it has
+more parameters than ARC tracks modes for (`max_demand_shaped_params`, past which
+every position is owned, while a parameter holding a hole must be borrowed), or
+when the shaped signature would hold, anywhere in an argument or the result, a
+type Lambda Solved could change (`LayoutKey.solvingCanChange`): a function, a boxed
 erased callable included, or a tag row other than the backing of a builtin
 whose layout is fixed (`Bool`'s). Lambda Solved relates nothing across
 a shaped call, so no lambda set, and no erased callable's member set, ever
@@ -26421,35 +26470,56 @@ lifting preserves the mark.
 The hole is a type of its own in Monotype, Monotype's instantiation graph,
 Lambda Solved, and Lambda Mono, and a layout of its own (`LayoutTag.hole`):
 zero-sized, never refcounted, equal only to itself. Analysis places it only
-as a `List` item or `Box` payload in a parameter type, so a hole-holding value
-is always a list or box header, which every item type shares. A list or box of
-holes is an ordinary list or box layout, distinct from the zero-sized-item
-forms, and `builtinListAbi`/`builtinBoxAbi` report no item for it.
+behind a `List` or `Box` in a parameter type, so a hole-holding value is a list
+or box header, which every item type shares, or a struct with such a header in
+one of its fields. The list or box may hold the hole itself or an item that
+holds one in turn (`List(List(a))`, `List(Key(a))`, a recursive record's list of
+itself). A list or box of holes is an ordinary list or box layout, distinct from
+the zero-sized-item forms, and `builtinListAbi`/`builtinBoxAbi` report no item
+for it.
+
+`layout.Store.layoutHoldsHole` answers whether a layout reaches a hole at any
+depth. The store settles that fact when it finishes the layout, beside the
+layout's recursive-cycle fact (`Store.LayoutFacts`), so each query is one read;
+a recursive component's members hold a hole together.
 
 `layout.Store.acceptsAtHoles` is the one relation later stages use where a
 value meets a hole: a layout accepts another when they are equal, when the
 expected one is a list or box of holes and the actual one is a list or box,
-or when both are structs of one shape whose fields accept pairwise. Direct LIR lowers a shaped call's arguments at their own types, and
-its local assignments and representation boundaries accept a value at a
+when both are lists or both boxes whose items accept, or when both are structs
+of one shape whose fields accept pairwise. Direct LIR lowers a shaped call's
+arguments at their own types, and its local assignments and representation boundaries accept a value at a
 hole-holding layout; an inlined shaped body binds its parameters to the
 caller's locals directly. When a header-only operand is snapshotted inside
 that body, its temporary keeps the concrete binding's item layout. The
 snapshot can then own a reference if its source does not outlive it.
 
-No refcount plan exists for a value holding a hole. ARC borrows every such
-parameter, because the body never consumes it: the solver starts the position
-borrowed and nothing demands it, and a pinned signature (a code-keyed, root,
-hosted, or erased-callable procedure's, which is the one its types determine)
-borrows the position by its type. A tail loop over a shaped procedure makes
-such a parameter a join parameter that each loop jump rebinds. That join
-parameter carries no ownership unit, and rebinding it demands nothing of its
-value: a value holding a hole comes only from the procedure's parameters, so
-every value the loop rebinds it to is a borrow of a parameter that lives for
-the whole call. Two invariants pin this: requesting a
-refcount operation on such a value fails, and so does a procedure signature
-that owns such a parameter. The interpreter's refcount-effect conformance
-observer names such a value's own allocation, a list or box header, and
-nothing behind it.
+A value holding a hole is plain bytes to a shaped body. The demand analysis
+gives a variable `none` only when the body does nothing with the values that
+mention it but pass them whole to positions that demand `none` too, so the body
+reads at most a list's length, which is in the bytes it was passed, and never an
+allocation those bytes name. ARC therefore counts no such value
+(`layout.Store.layoutIsCounted`): it is outside the ARC domain, owns nothing,
+and lends nothing, in a parameter, a local alias, or a join parameter alike. No
+refcount plan exists for one, not even for a record's other fields.
+
+The units behind such an argument stay with the caller, so every signature,
+solved or pinned, borrows the position by its type. Because the callee reads no
+allocation, the caller may release the argument before the call as well as
+after it. A frame-replacing call depends on that: its caller has no frame left
+to release anything in afterwards, and its callee could not release a value
+whose items it cannot name, so the caller releases the argument and then passes
+its bytes (`TailCallLifetime.bytes_only_params`). A tail loop that rebinds such
+a parameter to a value it built does the same with a jump.
+
+The rule holds only while no pass makes a shaped body read more than its source
+did. Splitting a record parameter into one loop parameter per field would read
+the record's other fields, so `scalarize_joins` keeps a parameter that holds a
+hole whole. These invariants pin the rule: requesting a refcount operation on
+such a value fails, so does a procedure signature that owns such a parameter,
+and the ARC certifier rejects a body that reads a counted value out of one. The
+debug interpreter's value checks and refcount-effect conformance observer follow
+no pointer in such a value, whose allocations may be gone.
 
 A shaped specialization's procedure identity renders its holes as holes,
 and the specialization set stays a function of the source tree: the demand
@@ -28506,10 +28576,20 @@ environment reaches one of its own lambdas. Otherwise the scheme is every
 node of its function types (arguments, callable slots, results, and through
 the slots every member's captures and the images of the instantiations
 members name) that the group owns, that its environment does not reach, and
-that reaches a callable slot. Every callable-bearing lazy leaf the walk meets
-is expanded first, so a scheme holds no leaf: an image reproduces the ties a
-leaf's expansion would make, and finalization never gives an untouched
-scheme leaf a clone other leaves share. A delayed image (below) the group
+that reaches a callable slot. A callable-bearing lazy leaf the walk meets is
+expanded first when its expansion would tie it to another var: when it is in a
+clone context, or reads a binding of an argument scope it inherited. An image
+then reproduces those ties. Any other leaf stands for a fresh clone of its
+Monotype that nothing else references (Row Joins), so it stays a leaf and is a
+scheme node as it stands, and its image is a fresh leaf of the same Monotype,
+never a delayed image. A function type that repeats a type along many paths
+therefore costs its Monotype's graph, not its paths: the pin is the compile
+test "lambda-set solving a type that holds a shared type twice per level grows
+linearly" (`src/compile/test/issue_14365_test.zig`). Nothing expands a scheme
+leaf once the group finishes, so a reader without an instance reads it through
+a fresh leaf of its own, and finalization, which gives other untouched leaves
+one shared clone, stores the clone's content in the scheme node itself: scheme
+nodes are named by their vars, so no two are ever one class. A delayed image (below) the group
 never expanded is a scheme node as it stands: it stands for a scheme node of
 the group it instantiates, so it reaches a callable slot, and the walk does
 not expand it. Instead the walk visits every image made so far of every
@@ -35054,7 +35134,13 @@ LIR lowerer records each emitted `assign_ref` target's provenance from it, and
 the resolution in `lir/erased_owner.zig` follows it. A LIR transform that
 rewrites the definitions on such a chain, as join scalarization does when it
 turns field reads into aliases, re-resolves the reuse sources of the procedures
-it changes with that resolution. Both lowerings record the closure as every
+it changes with that resolution. ARC solves which local holds each unit from the
+resolved sources, so nothing re-resolves them afterwards: a committed reread
+(Field Takes From Dying Aggregates) becomes an alias that can hold a unit of its
+own, and a call through it still transfers that unit. Certification therefore
+requires the closure and the reuse source to resolve to one root, not the reuse
+source to be that root, and its ownership ledger checks that the reuse source
+holds the unit a transfer moves. Both lowerings record the closure as every
 erased call's reuse source, resolved to the allocation's root after lowering,
 and mark `result_reuse` when the call's result type holds exactly one
 erased-callable slot (`.boxy`: `types.Converter.erasedResultSlots`: a function
@@ -37747,6 +37833,13 @@ Preparation uses only parser state and releases it before compilation. It does
 not allocate a type store, run an extra checking pass, or retain dependency ASTs.
 Checking remains responsible for validating implementations and entrypoint types.
 
+A staged default app is compiled from generated sources: the user's file with
+its platform wiring, and the Echo platform. `check` and the interpreter's
+run-once path write no files of their own, so they serve those sources from
+memory (`CoreCtx.VirtualDir`) at paths below the user's file, and need no
+writable directory. Commands that link an executable write the sources into the
+scratch directory that already holds their link inputs.
+
 ## Isolated Effects
 
 A top-level `expect!` is a test whose body may perform effects. It is the only
@@ -38166,6 +38259,28 @@ signal context and no stack bounds, because a process without libc has no
 exact stack range to report: a fault within `stack_overflow_proximity` of the
 stack pointer is reported as a stack overflow, and every other `SIGSEGV` is
 reported as a segmentation fault together with its fault address.
+
+The Linux runtime names the Roc functions on the stack when a program an
+optimizing build produced crashes. It walks the stack with the executable's
+unwind tables (`src/default_platform/stack_walk.zig`; see "Unwind Tables"),
+so it visits every frame, and no generated function keeps a frame pointer for
+its sake. A signal can stop a function anywhere, so that walk starts from all
+of the interrupted registers. A caller's frame is looked up by its call, the
+byte before the return address: a call that never returns can be its
+function's last instruction, and then the return address is in the next
+function.
+
+Which function a frame belongs to comes from a record the LLVM backend
+attaches to each function it compiles from a procedure
+(`src/default_platform/proc_record.zig`), with the procedure's name and
+location. LLVM writes the record together with the function's final code range,
+and drops it when it drops the function. A record therefore keeps no function
+alive and hides none from the inliner. A frame outside every recorded range
+is not a source function's and is not printed: builtins, reference-counting
+helpers, the runtime itself, and procedures the compiler made with neither a
+name nor a location in the source have no records. A procedure compiled to a body
+and an adapter that unpacks its arguments has a record for each, which say
+which they are, so the two frames of one call print once.
 
 The macOS runtime (`c_runtime.zig`) handles `SIGSEGV` and `SIGBUS`, the
 signal Darwin raises for a fault in the guard region below a stack, on an
@@ -39427,7 +39542,9 @@ handling, which walks frame pointers (see "Compile-Time Constants").
 
 The native objects Roc's own build compiles for programs are built with
 LLVM and asynchronous unwind tables: the builtins object, the Boxy runtime
-object, the machine-code shim and the interpreter shim. Zig's self-hosted
+object, the machine-code shim, the interpreter shim, and the default
+platforms' runtime and compiler-rt objects. The Linux process entry point
+marks its return address undefined, which ends a walk of the stack. Zig's self-hosted
 backend omits `.eh_frame` from a stripped object, so those objects never use
 it. The interpreter's hosted-call trampoline is assembly, and states its
 frame with CFI directives, or SEH directives on Windows.
@@ -39730,8 +39847,8 @@ procedures it generates, the payloads they pack, and the erased procedures they
 register all agree with the program's values.
 
 Headerless default apps never hot reload. They compile through synthetic
-temporary source files that are discarded after each run, so there is nothing
-stable to reload; they always run once, even where the shared-memory shim is
+sources that are discarded after each run, so there is nothing stable to
+reload; they always run once, even where the shared-memory shim is
 available. Hot loading therefore applies only to apps with a real platform
 header. Windows uses explicit shared-memory handle inheritance for both the host
 shim child and the internal rebuild worker.
@@ -39761,6 +39878,27 @@ if the app handles it and keeps running. If the app dies from SIGINT, Roc
 finishes cleanup and terminates by SIGINT too, rather than reporting a crash
 or turning the signal into a normal exit code. This also applies to a
 hot-reloading host; until launch, Ctrl+C still interrupts compilation.
+
+SIGTERM, SIGHUP and SIGQUIT work the same way, and so does any of the four
+when it is sent to Roc's process ID alone. The app does not receive such a
+signal by itself, so Roc passes it on. Roc does not pass on a signal the
+terminal sent to the whole process group, because the app already has it.
+macOS does not say whether the terminal or another process sent a signal, so
+there Roc takes SIGINT and SIGQUIT to come from the terminal whenever Roc is in
+its terminal's foreground process group, and passes on everything else.
+SIGKILL cannot be handled, so it ends only Roc.
+
+## Signals And Child Processes
+
+Every process the `roc` command starts is registered in
+`src/cli/child_signals.zig` while it runs, so that none outlives a Roc that
+was asked to end by SIGINT, SIGTERM, SIGHUP or SIGQUIT. An app gets the
+signal, as described above. Any other child works for Roc alone (the `roc`
+processes of `--watch`, and the executables `roc test` runs), so Roc ends all
+of them and then terminates by the signal it received. The exception is an
+interrupt while the interactive REPL runs an effectful input: it ends the
+input, not the REPL. Roc handles these signals only while a child is
+registered, and leaves alone any that it inherited as ignored.
 
 ## Relationship To Cor LSS
 
