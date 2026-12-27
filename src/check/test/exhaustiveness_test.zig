@@ -2238,3 +2238,31 @@ test "non-exhaustive nominal - a default branch on a constructed value is not re
 
     try test_env.assertNoErrors();
 }
+
+test "a pattern naming some tags of a declared union matches a value of it" {
+    const source =
+        \\Test := [].{
+        \\    Mode : [Always, Off, Auto]
+        \\
+        \\    from_list : List(Mode) -> Str
+        \\    from_list = |list|
+        \\        match list.first() {
+        \\            Ok(Always) => "always"
+        \\            Ok(_) => "other"
+        \\            Err(_) => "none"
+        \\        }
+        \\
+        \\    from_pairs : List((Mode, U64)) -> Str
+        \\    from_pairs = |list|
+        \\        match list.first() {
+        \\            Ok((Always, 404)) => "always"
+        \\            Ok((Off, _)) => "off"
+        \\            Ok(_) => "other"
+        \\            Err(_) => "none"
+        \\        }
+        \\}
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+    try test_env.assertNoErrors();
+}
