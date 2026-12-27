@@ -34931,7 +34931,13 @@ LIR lowerer records each emitted `assign_ref` target's provenance from it, and
 the resolution in `lir/erased_owner.zig` follows it. A LIR transform that
 rewrites the definitions on such a chain, as join scalarization does when it
 turns field reads into aliases, re-resolves the reuse sources of the procedures
-it changes with that resolution. Both lowerings record the closure as every
+it changes with that resolution. ARC solves which local holds each unit from the
+resolved sources, so nothing re-resolves them afterwards: a committed reread
+(Field Takes From Dying Aggregates) becomes an alias that can hold a unit of its
+own, and a call through it still transfers that unit. Certification therefore
+requires the closure and the reuse source to resolve to one root, not the reuse
+source to be that root, and its ownership ledger checks that the reuse source
+holds the unit a transfer moves. Both lowerings record the closure as every
 erased call's reuse source, resolved to the allocation's root after lowering,
 and mark `result_reuse` when the call's result type holds exactly one
 erased-callable slot (`.boxy`: `types.Converter.erasedResultSlots`: a function
@@ -38055,6 +38061,28 @@ exact stack range to report: a fault within `stack_overflow_proximity` of the
 stack pointer is reported as a stack overflow, and every other `SIGSEGV` is
 reported as a segmentation fault together with its fault address.
 
+The Linux runtime names the Roc functions on the stack when a program an
+optimizing build produced crashes. It walks the stack with the executable's
+unwind tables (`src/default_platform/stack_walk.zig`; see "Unwind Tables"),
+so it visits every frame, and no generated function keeps a frame pointer for
+its sake. A signal can stop a function anywhere, so that walk starts from all
+of the interrupted registers. A caller's frame is looked up by its call, the
+byte before the return address: a call that never returns can be its
+function's last instruction, and then the return address is in the next
+function.
+
+Which function a frame belongs to comes from a record the LLVM backend
+attaches to each function it compiles from a procedure
+(`src/default_platform/proc_record.zig`), with the procedure's name and
+location. LLVM writes the record together with the function's final code range,
+and drops it when it drops the function. A record therefore keeps no function
+alive and hides none from the inliner. A frame outside every recorded range
+is not a source function's and is not printed: builtins, reference-counting
+helpers, the runtime itself, and procedures the compiler made with neither a
+name nor a location in the source have no records. A procedure compiled to a body
+and an adapter that unpacks its arguments has a record for each, which say
+which they are, so the two frames of one call print once.
+
 The macOS runtime (`c_runtime.zig`) handles `SIGSEGV` and `SIGBUS`, the
 signal Darwin raises for a fault in the guard region below a stack, on an
 alternate signal stack. It classifies both with `classifyFault` from the
@@ -39315,7 +39343,9 @@ handling, which walks frame pointers (see "Compile-Time Constants").
 
 The native objects Roc's own build compiles for programs are built with
 LLVM and asynchronous unwind tables: the builtins object, the Boxy runtime
-object, the machine-code shim and the interpreter shim. Zig's self-hosted
+object, the machine-code shim, the interpreter shim, and the default
+platforms' runtime and compiler-rt objects. The Linux process entry point
+marks its return address undefined, which ends a walk of the stack. Zig's self-hosted
 backend omits `.eh_frame` from a stripped object, so those objects never use
 it. The interpreter's hosted-call trampoline is assembly, and states its
 frame with CFI directives, or SEH directives on Windows.
