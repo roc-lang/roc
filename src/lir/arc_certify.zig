@@ -519,6 +519,8 @@ fn certifyUniqueArgs(
     defer dense_locals.deinit(allocator);
     var proc_stmts = std.ArrayList(LIR.CFStmtId).empty;
     defer proc_stmts.deinit(allocator);
+    var statement_walk = arc_solve.StatementWalk.init(allocator);
+    defer statement_walk.deinit();
     var order_scratch = try arc_solve.UseOrderScratch.init(allocator, store);
     defer order_scratch.deinit(allocator);
 
@@ -554,7 +556,7 @@ fn certifyUniqueArgs(
             try addLocal(allocator, rc_local, &local_to_dense, &dense_locals, GuardedList.at(frame_locals, index));
         }
 
-        try arc_solve.collectProcStatements(allocator, store, body, &proc_stmts);
+        try statement_walk.collect(store, body, &proc_stmts);
         var uniqueness = try arc_solve.computeProcUniqueness(
             allocator,
             store,
@@ -2061,6 +2063,10 @@ const Certifier = struct {
     lender_arena: base.SingleThreadArena,
     /// Persistent path-state nodes share this procedure-scoped lifetime.
     state_arena: base.SingleThreadArena,
+    /// Walks each procedure's statements.
+    statement_walk: arc_solve.StatementWalk,
+    /// The statements `collectProcLocals` has visited in its procedure.
+    visited_stmts: collections.DenseMap(LIR.CFStmtId, void),
     records: collections.DenseMap(LIR.JoinPointId, JoinRecord),
     memo: std.AutoHashMap(MemoEntry, void),
     /// Statements with more than one structural predecessor. Only these
@@ -2221,6 +2227,8 @@ const Certifier = struct {
             .maybe_uninitialized = maybe_uninitialized,
             .lender_arena = base.SingleThreadArena.init(allocator),
             .state_arena = base.SingleThreadArena.init(allocator),
+            .statement_walk = .init(allocator),
+            .visited_stmts = .init(allocator),
             .claim_arena = base.SingleThreadArena.init(allocator),
             .records = collections.DenseMap(LIR.JoinPointId, JoinRecord).init(allocator),
             .memo = std.AutoHashMap(MemoEntry, void).init(allocator),
@@ -2251,6 +2259,8 @@ const Certifier = struct {
         self.values.deinit(self.allocator);
         self.lender_arena.deinit();
         self.state_arena.deinit();
+        self.statement_walk.deinit();
+        self.visited_stmts.deinit();
         self.claim_layouts.deinit(self.allocator);
         self.dyn_operands.deinit(self.allocator);
         self.claim_arena.deinit();
@@ -4554,8 +4564,7 @@ const Certifier = struct {
         // to the region of its statement. Shared continuations can belong to
         // several regions; each one records the statement's references.
         const RegionStmt = struct { stmt: LIR.CFStmtId, region: u32 };
-        var visited = collections.DenseMap(LIR.CFStmtId, void).init(self.allocator);
-        defer visited.deinit();
+        self.visited_stmts.clearRetainingCapacity();
         var region_visits = std.AutoHashMapUnmanaged(u64, void).empty;
         defer region_visits.deinit(self.allocator);
         var stack = std.ArrayList(RegionStmt).empty;
@@ -4586,8 +4595,7 @@ const Certifier = struct {
             const region = entry.region;
             const region_visit = try region_visits.getOrPut(self.allocator, (@as(u64, @backingInt(current)) << 32) | region);
             if (region_visit.found_existing) continue;
-            const first_visit = !visited.contains(current);
-            if (first_visit) try visited.put(current, {});
+            const first_visit = !(try self.visited_stmts.getOrPut(current)).found_existing;
             self.collect_region = region;
 
             const current_stmt = self.store.getCFStmtImmediate(current);
@@ -5914,7 +5922,7 @@ const Certifier = struct {
         try self.collectProcLocals(proc, body);
         var proc_stmts = std.ArrayList(LIR.CFStmtId).empty;
         defer proc_stmts.deinit(self.allocator);
-        try arc_solve.collectProcStatements(self.allocator, self.store, body, &proc_stmts);
+        try self.statement_walk.collect(self.store, body, &proc_stmts);
         try self.certifyReadSlotRows(proc, proc_stmts.items);
         const published_outcomes = self.sigs.outcomesOf(self.current_sig);
         if (published_outcomes.len != 0) {

@@ -3958,30 +3958,45 @@ pub fn collectProcStatements(
     body: LIR.CFStmtId,
     stmts: *std.ArrayList(LIR.CFStmtId),
 ) SolveError!void {
-    stmts.clearRetainingCapacity();
-    try appendProcStatements(allocator, store, body, stmts);
+    var walk = StatementWalk.init(allocator);
+    defer walk.deinit();
+    try walk.collect(store, body, stmts);
 }
 
-/// `collectProcStatements` onto the end of `stmts`, keeping its rows.
-fn appendProcStatements(
+/// `collectProcStatements` for one procedure after another, keeping the
+/// walk's storage between them.
+pub const StatementWalk = struct {
     allocator: Allocator,
-    store: *const LirStore,
-    body: LIR.CFStmtId,
-    stmts: *std.ArrayList(LIR.CFStmtId),
-) SolveError!void {
-    var visited = collections.DenseMap(LIR.CFStmtId, void).init(allocator);
-    defer visited.deinit();
-    var stack = std.ArrayList(LIR.CFStmtId).empty;
-    defer stack.deinit(allocator);
-    try stack.append(allocator, body);
+    visited: collections.DenseMap(LIR.CFStmtId, void),
+    stack: std.ArrayList(LIR.CFStmtId) = .empty,
 
-    while (stack.pop()) |current| {
-        const entry = try visited.getOrPut(current);
-        if (entry.found_existing) continue;
-        try stmts.append(allocator, current);
-        try body_clone.appendSuccessorsInOrder(store, &stack, current, allocator, .{ .switch_edges = .arms_first });
+    pub fn init(allocator: Allocator) StatementWalk {
+        return .{ .allocator = allocator, .visited = .init(allocator) };
     }
-}
+
+    pub fn deinit(self: *StatementWalk) void {
+        self.visited.deinit();
+        self.stack.deinit(self.allocator);
+    }
+
+    pub fn collect(self: *StatementWalk, store: *const LirStore, body: LIR.CFStmtId, stmts: *std.ArrayList(LIR.CFStmtId)) SolveError!void {
+        stmts.clearRetainingCapacity();
+        try self.append(store, body, stmts);
+    }
+
+    /// `collect` onto the end of `stmts`, keeping its rows.
+    fn append(self: *StatementWalk, store: *const LirStore, body: LIR.CFStmtId, stmts: *std.ArrayList(LIR.CFStmtId)) SolveError!void {
+        self.visited.clearRetainingCapacity();
+        self.stack.clearRetainingCapacity();
+        try self.stack.append(self.allocator, body);
+        while (self.stack.pop()) |current| {
+            const entry = try self.visited.getOrPut(current);
+            if (entry.found_existing) continue;
+            try stmts.append(self.allocator, current);
+            try body_clone.appendSuccessorsInOrder(store, &self.stack, current, self.allocator, .{ .switch_edges = .arms_first });
+        }
+    }
+};
 
 fn collectAll(solver: *Solver) SolveError!void {
     @memset(solver.defs, .none);
@@ -7970,12 +7985,14 @@ fn settleUniquenessOracle(
     // The locals each proc returns, for the signature bits.
     var returns: ProcRows(LIR.LocalId) = .{};
     defer returns.deinit(allocator);
+    var walk = StatementWalk.init(allocator);
+    defer walk.deinit();
     for (0..proc_count) |proc_index| {
         try proc_stmts.open(allocator);
         try returns.open(allocator);
         const proc = store.getProcSpecImmediate(@fromBackingInt(@intCast(@as(u32, @intCast(proc_index)))));
         const body = proc.arcBody() orelse continue;
-        try appendProcStatements(allocator, store, body, &proc_stmts.items);
+        try walk.append(store, body, &proc_stmts.items);
         for (proc_stmts.openRows()) |stmt| {
             const node = store.getCFStmtImmediate(stmt);
             if (node.* == .ret) try returns.append(allocator, node.ret.value);
