@@ -1372,6 +1372,9 @@ test_ambiguity_candidate_visits: if (builtin.is_test) usize else void = if (buil
 /// Tests bound its growth with nesting depth. The walks debug builds repeat to
 /// check an answer are not counted.
 test_comparison_walk_visits: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
+/// Classes read to find what open literals and unvalidated codecs can still
+/// determine (`markUndetermined`).
+test_undetermined_visits: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
 /// Prefix covered by the module-final residual judgment. Generalization may
 /// judge entries out of order, so the first residual pass still scans the
 /// whole prefix; afterward committed target probes only append a suffix and
@@ -2438,6 +2441,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .ambiguity_candidates_def_start = .lexical,
     .test_ambiguity_candidate_visits = .scratch,
     .test_comparison_walk_visits = .scratch,
+    .test_undetermined_visits = .scratch,
     .ambiguity_candidates_residual_checked = .keyed,
     .pending_method_receivers = .keyed,
     .pending_method_receivers_taken = .keyed,
@@ -69449,6 +69453,7 @@ fn updateUndetermined(self: *Self, boundary: *OpenRowBoundary) Allocator.Error!v
 fn markUndetermined(self: *Self, undetermined: *OpenRowBoundary.Undetermined) Allocator.Error!void {
     const pending = &self.reachable_pending;
     while (pending.pop()) |var_| {
+        if (builtin.is_test) self.test_undetermined_visits += 1;
         const resolved = self.types.resolveVar(var_);
         if (try undetermined.vars.testAndInsert(resolved.var_)) continue;
         try self.appendReachableParts(resolved.desc.content, pending);

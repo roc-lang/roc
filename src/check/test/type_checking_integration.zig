@@ -17092,6 +17092,10 @@ test "issue 14379 - a literal a decided comparison's is_eq passes on takes its d
             "[R({s})] == [R(w.get().{s}(w.get()))] or [Foo(w)] == [Foo(w)]",
             "[Foo(w)] == [Foo(w)] or [R([S([T({s})])])] == [R([S([T(w.get().{s}(w.get()))])])]",
             "[Foo(v)] == [Foo(v)] or [R([S(w)])] == [R([S(w)])] or [R([S([T({s})])])] == [R([S([T(w.get().{s}(w.get()))])])]",
+            "[Foo(w)] == [Foo(w)] or {s} == w.get().{s}(w.get())",
+            // The other literal is still to be defaulted when a decision
+            // copies the `5`.
+            "[Foo(w)] == [Foo(w)] or [R({s})] == [R(w.get().{s}(w.get()))] or 2 == 3",
         }) |comparisons| {
             const declarations =
                 \\W(a) := [V(U64)].{
@@ -17112,6 +17116,43 @@ test "issue 14379 - a literal a decided comparison's is_eq passes on takes its d
             }
             {
                 var test_env = try TestEnv.init("Test", declarations ++ std.fmt.comptimePrint(comparisons, .{ "LT", "compare" }) ++ "\n}");
+                defer test_env.deinit();
+                try test_env.assertOneTypeError("Missing Method");
+            }
+        }
+    }
+}
+
+test "issue 14379 - a literal a derived codec's method passes on takes its default before a row it determines is decided" {
+    // Encoding `e` copies the `5`, which nothing outside the definition can
+    // give a type.
+    inline for (.{ "check = |_| ", "check = |_| (|_| ", "expect " }) |opening| {
+        inline for (.{
+            "Json.to_str({{ f: e }}) == \"\" or [R({s})] == [R(e.get().{s}(e.get()))]",
+            "[R({s})] == [R(e.get().{s}(e.get()))] or Json.to_str([{{ g: e }}]) == \"\"",
+        }) |comparisons| {
+            const declarations =
+                \\E(a) := [V(U64)].{
+                \\    of : {} -> E(a)
+                \\    of = |_| E.V(1)
+                \\    put : E(a), a -> Bool
+                \\    put = |_, _| True
+                \\    get : E(a) -> a
+                \\    get = |_| crash "no value"
+                \\    encoder_for = |_encoding| {
+                \\        |v, state| if v.put(5) { Ok(state) } else { Ok(state) }
+                \\    }
+                \\}
+                \\
+            ++ opening ++ "{\n    e = E.of({})\n    ";
+            const closing = "\n}" ++ if (std.mem.endsWith(u8, opening, "(|_| ")) ")({})" else "";
+            {
+                var test_env = try TestEnv.init("Test", declarations ++ std.fmt.comptimePrint(comparisons, .{ "Before", "order_relative_to" }) ++ closing);
+                defer test_env.deinit();
+                try test_env.assertNoErrors();
+            }
+            {
+                var test_env = try TestEnv.init("Test", declarations ++ std.fmt.comptimePrint(comparisons, .{ "LT", "compare" }) ++ closing);
                 defer test_env.deinit();
                 try test_env.assertOneTypeError("Missing Method");
             }
@@ -17287,6 +17328,28 @@ test "comparisons that wait on one nested record each walk to it once" {
     for ([_][3]usize{ by_depth, by_count }) |visits| {
         try testing.expect(visits[2] - visits[1] <= 3 * (visits[1] - visits[0]));
     }
+}
+
+/// The classes read to find what may still be determined while checking
+/// `count` definitions that each encode a record, hold a literal and compare a
+/// row.
+fn undeterminedVisits(count: usize) (std.mem.Allocator.Error || error{TestUnexpectedResult})!usize {
+    const gpa = testing.allocator;
+    var source: std.ArrayListUnmanaged(u8) = .empty;
+    defer source.deinit(gpa);
+    for (0..count) |index| {
+        try source.print(gpa, "f{d} = |x| {{\n    n = 3\n    Json.to_str({{ a{d}: [1.U8] }}) == \"\" and [A(1.U8)] == [A(x)] and n > 2\n}}\n", .{ index, index });
+    }
+    var test_env = TestEnv.init("Test", source.items) catch return error.TestUnexpectedResult;
+    defer test_env.deinit();
+    test_env.assertNoErrors() catch return error.TestUnexpectedResult;
+    return test_env.checker.test_undetermined_visits;
+}
+
+test "a definition reads only its own codecs to find what may still be determined" {
+    const few = try undeterminedVisits(8);
+    try testing.expect(few != 0);
+    try testing.expectEqual(4 * few, try undeterminedVisits(32));
 }
 
 test "comparing nested tags checks work linear in their depth" {

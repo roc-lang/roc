@@ -17659,10 +17659,25 @@ scope. Capturing an error-only dependency does not authorize
 closing an unfinished input row. Boundary work consumes only the boundary's
 explicitly owned candidates and reaches quiescence before generalization.
 
+Once a boundary has no other work left, it also validates each of its codecs
+whose undetermined inputs all belong to it and are out of every member's reach
+(`BoundaryCodecs.unreachable_inputs`). No use can determine such an input, so
+the codec would get no more information by waiting, and the methods it selects
+can: with an `encoder_for` that passes a literal on at its type parameter `a`,
+`Json.to_str({ f: e })` gives the literal, and so `a`, its default. A function's
+body is thereby checked as an `expect`'s is. Such a codec's open tag and record
+rows close as they do at the final codec boundary.
+
+Every validated contract, whichever boundary validated it, is snapshot once,
+when the module's types have settled (`freezeCodecDerivations`). A snapshot
+taken at validation would copy a literal the selected methods just copied
+before it has its default.
+
 A compiler-derived structural codec owns the exact set of tags it reads or
 constructs. An inferred tag row remains open while source expressions can add
 tags. Codec eligibility defers such a row, and only the final codec boundary,
-after source checking and literal defaulting, may close its flexible tail
+after source checking and literal defaulting, or the boundary owning a codec
+nothing can determine further (above), may close its flexible tail
 through ordinary unification when it is unconstrained or carries only `is_eq`
 and `to_hash` constraints, which the empty row satisfies. This applies recursively to payloads
 and container components. Bare flexible shapes and named rigid extensions never
@@ -18165,9 +18180,10 @@ the component directly (`w == w`) does, whichever is written first:
   the module finishes). A plain record's or tag union's methods are decided
   before literals default in both places for the same reason.
 - A row that an open literal's methods reach waits for that literal's default,
-  as in `300.to_i8_try() == Err(OutOfRange)`, and a row a derived codec's
+  as in `300.to_i8_try() == Err(OutOfRange)`, and so does one the methods of a
+  literal a decision copies reach. A row a derived codec's
   signature reaches waits until the codec is validated, which can add the
-  codec's errors to it.
+  codec's errors to it. A definition's boundary waits only for its own codecs.
 - A tuple access whose tuple a decision fixes is resolved, and a requirement
   whose receiver it fixes is checked, before the next row is decided or a
   literal takes its default.
@@ -19034,11 +19050,13 @@ validation can create further owned requirements, so capture follows each drain.
 Each exact codec relation transfers once. A codec or method selected while
 draining can state requirements on a literal its own body passes on, and copies
 that literal into the boundary's pool after the pool's literals took their
-defaults. The boundary gives those copies their defaults by the same rule, only
-over the pool entries added since, and drains again until a drain adds no
-literal (`defaultLiteralsAtGeneralizationBoundaryMultiRoot`). A literal copied
+defaults, and so can deciding an open row. The boundary then stops draining,
+gives those copies their defaults by the same rule, only over the pool entries
+added since, and drains again until a drain adds no literal
+(`defaultLiteralsAtGeneralizationBoundaryMultiRoot`). A literal copied
 while the defaults are being given joins the literals still to default at once,
-since it can determine one of them or an open row that waits for it.
+since it can determine one of them or an open row, which waits for it as for any
+other literal (`updateUndetermined`).
 After generalization, capture consumes
 the candidates rank adjustment decided. The boundary owner is otherwise
 quiescent, and no shape is revalidated just to freeze its final contract.
@@ -21193,10 +21211,11 @@ Other solved-graph mutations:
   already-generalized scheme resolves, every enclosing-scope variable it
   merged into a generalized class, and everything that class reaches,
   returns to the enclosing variable's rank. No content is written.
-- `codecInputsAreBoundaryLocal` / `quiesceSchemeRequirementsAtBoundary`—policy:
+- `codecInputsAreSettledAtBoundary` / `quiesceSchemeRequirementsAtBoundary`—policy:
   Derived Parser Tag-Row Closure (above). Exact owned codec relations with
-  settled local inputs move to boundary validation before generalization;
-  validation contributes only ordinary unification constraints. The selected
+  settled local inputs, or whose undetermined inputs no use can reach, move to
+  boundary validation before generalization, which closes the open rows of the
+  latter; validation contributes only ordinary unification constraints. The selected
   calls and live contract roots freeze at final type settlement without a
   second validation. Unsettled inputs retain complete scheme requirements.
 - `closeRecursiveDispatch`—policy: Pending Dispatch Requirements In
