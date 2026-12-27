@@ -1031,6 +1031,34 @@ test "issue 13452: download stops reading a body larger than max_expanded_bytes"
     }
 }
 
+test "unbundleStream rejects frames only a larger window or an older format can decode" {
+    const archive = try test_support.archive(testing.allocator, &.{.{ .name = "main.roc", .data = "app [main] {}\n" }});
+    defer testing.allocator.free(archive);
+    // The archive's frame: a 9-byte header, then its one block.
+    const block = archive[9..];
+
+    const Case = struct { header: []const u8, err: ?unbundle.UnbundleError };
+    const cases = [_]Case{
+        // Windows of 8 MiB and 16 MiB.
+        .{ .header = "\x28\xb5\x2f\xfd\x00\x68", .err = null },
+        .{ .header = "\x28\xb5\x2f\xfd\x00\x70", .err = error.InvalidTarHeader },
+        // The same 8 MiB frame in zstd 0.7's format.
+        .{ .header = "\x27\xb5\x2f\xfd\x00\x68", .err = error.InvalidTarHeader },
+    };
+    for (cases) |case| {
+        const frame = try std.mem.concat(testing.allocator, u8, &.{ case.header, block });
+        defer testing.allocator.free(frame);
+        const hash = test_support.hash(frame);
+        var reader = std.Io.Reader.fixed(frame);
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var writer = unbundle.DirExtractWriter.init(tmp.dir, testing.io, testing.allocator);
+        defer writer.deinit();
+        const result = unbundle.unbundleStream(testing.allocator, &reader, writer.extractWriter(), &hash, null, .{});
+        if (case.err) |err| try testing.expectError(err, result) else _ = try result;
+    }
+}
+
 /// The gzip encoding of `data`. The caller owns the returned bytes.
 fn gzipBytes(allocator: std.mem.Allocator, data: []const u8) (std.mem.Allocator.Error || std.Io.Writer.Error)![]u8 {
     const flate = std.compress.flate;
@@ -1046,9 +1074,11 @@ fn gzipBytes(allocator: std.mem.Allocator, data: []const u8) (std.mem.Allocator.
     return out.toOwnedSlice();
 }
 
-/// Serves one gzip-encoded response with `body` to the first connection.
-const GzipServer = struct {
+/// Serves one response with `body`, in its content encoding, to the first
+/// connection.
+const EncodedServer = struct {
     server: *std.Io.net.Server,
+    encoding: []const u8,
     body: []const u8,
 
     fn run(self: *@This()) void {
@@ -1063,8 +1093,8 @@ const GzipServer = struct {
         var write_buffer: [512]u8 = undefined;
         var writer = stream.writer(thread_io, &write_buffer);
         writer.interface.print(
-            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
-            .{self.body.len},
+            "HTTP/1.1 200 OK\r\nContent-Encoding: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+            .{ self.encoding, self.body.len },
         ) catch return;
         writer.interface.writeAll(self.body) catch return;
         writer.interface.flush() catch return;
@@ -1074,16 +1104,22 @@ const GzipServer = struct {
 /// Download `url_name` from a loopback server that answers with `body`
 /// gzip-encoded, extracting into `path` under `max_expanded_bytes`.
 fn downloadGzipped(path: []const u8, url_name: []const u8, body: []const u8, max_expanded_bytes: u64) download.DownloadError!u64 {
+    const encoded = gzipBytes(testing.allocator, body) catch return error.OutOfMemory;
+    defer testing.allocator.free(encoded);
+    return downloadEncoded(path, url_name, "gzip", encoded, max_expanded_bytes);
+}
+
+/// Download `url_name` from a loopback server that answers with `encoded` in
+/// `encoding`, extracting into `path` under `max_expanded_bytes`.
+fn downloadEncoded(path: []const u8, url_name: []const u8, encoding: []const u8, encoded: []const u8, max_expanded_bytes: u64) download.DownloadError!u64 {
     const io = testing.io;
     var allocator = testing.allocator;
-    const encoded = gzipBytes(allocator, body) catch return error.OutOfMemory;
-    defer allocator.free(encoded);
 
     const loopback = std.Io.net.IpAddress.parse("127.0.0.1", 0) catch unreachable; // a literal IPv4 address always parses
     var server = loopback.listen(io, .{ .reuse_address = true }) catch return error.HttpError;
     defer server.deinit(io);
-    var context = GzipServer{ .server = &server, .body = encoded };
-    const thread = std.Thread.spawn(.{}, GzipServer.run, .{&context}) catch return error.HttpError;
+    var context = EncodedServer{ .server = &server, .encoding = encoding, .body = encoded };
+    const thread = std.Thread.spawn(.{}, EncodedServer.run, .{&context}) catch return error.HttpError;
     defer thread.join();
 
     const url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/{s}.tar.zst", .{ server.socket.address.getPort(), url_name });
@@ -1101,6 +1137,24 @@ test "download decodes a gzip-encoded bundle within the size limit" {
     defer testing.allocator.free(bundle);
     var name_buffer: [44]u8 = undefined;
     _ = try downloadGzipped(path, test_support.hashName(bundle, &name_buffer), bundle, 64 * 1024);
+
+    const extracted = try tmp.dir.readFileAlloc(testing.io, "main.roc", testing.allocator, .unlimited);
+    defer testing.allocator.free(extracted);
+    try testing.expectEqualStrings("app [main] {}\n", extracted);
+}
+
+test "download decodes a zstd-encoded bundle within the size limit" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(path);
+
+    const bundle = try test_support.archive(testing.allocator, &.{.{ .name = "main.roc", .data = "app [main] {}\n" }});
+    defer testing.allocator.free(bundle);
+    const encoded = try test_support.zstdFrame(testing.allocator, bundle);
+    defer testing.allocator.free(encoded);
+    var name_buffer: [44]u8 = undefined;
+    _ = try downloadEncoded(path, test_support.hashName(bundle, &name_buffer), "zstd", encoded, 64 * 1024);
 
     const extracted = try tmp.dir.readFileAlloc(testing.io, "main.roc", testing.allocator, .unlimited);
     defer testing.allocator.free(extracted);
