@@ -448,6 +448,8 @@ const copied_diagnostic_shapes = [_]DiagnosticShape{
     .{ .cir = "default_not_allowed_on_local_type_decl", .tag = .diag_default_not_allowed_on_local_type_decl, .payload = null, .names = &.{} },
     .{ .cir = "module_header_deprecated", .tag = .diag_module_header_deprecated, .payload = null, .names = &.{} },
     .{ .cir = "var_across_function_boundary", .tag = .diag_var_across_function_boundary, .payload = null, .names = &.{} },
+    .{ .cir = "var_captured_by_function", .tag = .diag_var_captured_by_function, .payload = "diag_two_idents", .names = &.{ "ident", "constant" } },
+    .{ .cir = "var_captured_by_method", .tag = .diag_var_captured_by_method, .payload = "diag_single_ident", .names = &.{"ident"} },
     .{ .cir = "var_update_call_target_immutable", .tag = .diag_var_update_call_target_immutable, .payload = "diag_single_ident", .names = &.{"ident"} },
     .{ .cir = "var_update_call_target_field", .tag = .diag_var_update_call_target_field, .payload = null, .names = &.{} },
     .{ .cir = "var_update_call_target_not_binding", .tag = .diag_var_update_call_target_not_binding, .payload = null, .names = &.{} },
@@ -465,6 +467,7 @@ const copied_diagnostic_shapes = [_]DiagnosticShape{
     .{ .cir = "ident_not_in_scope", .tag = .diag_ident_not_in_scope, .payload = "diag_two_idents", .names = &.{ "ident", "suggestion" } },
     .{ .cir = "read_uninitialized_var", .tag = .diag_read_uninitialized_var, .payload = "diag_single_ident", .names = &.{"ident"} },
     .{ .cir = "self_referential_definition", .tag = .diag_self_referential_definition, .payload = "diag_single_ident", .names = &.{"ident"} },
+    .{ .cir = "recursive_value", .tag = .diag_recursive_value, .payload = "diag_two_idents", .names = &.{ "ident", "pattern" } },
     .{ .cir = "circular_value_definition", .tag = .diag_circular_value_definition, .payload = "diag_single_ident", .names = &.{"ident"} },
     .{ .cir = "local_reference_before_definition", .tag = .diag_local_reference_before_definition, .payload = "diag_single_ident", .names = &.{"ident"} },
     .{ .cir = "erroneous_value_use", .tag = .diag_erroneous_value_use, .payload = "diag_single_ident", .names = &.{"ident"} },
@@ -970,6 +973,49 @@ pub fn patternKind(store: *const NodeStore, pattern: CIR.Pattern.Idx) CIR.Patter
     return PatternNodes.kindAt(store, @fromBackingInt(@intCast(@backingInt(pattern)))) orelse .underscore;
 }
 
+/// The form of the tree a traversal reads: as checking left it, where a
+/// rejected node is a runtime error, or as written in source, reading through
+/// each runtime error to the node it replaced.
+pub const TreeForm = enum { checked, source };
+
+/// The kind of a statement in the tree's `form`.
+pub fn statementKindIn(store: *const NodeStore, comptime form: TreeForm, statement: CIR.Statement.Idx) CIR.Statement.Kind {
+    if (form == .checked) return store.statementKind(statement);
+    const tag = store.sourceNode(@fromBackingInt(@intCast(@backingInt(statement)))).tag;
+    return StatementNodes.kindOf(tag) orelse
+        base.invariant("unreachable, node is not a statement tag: {}", .{tag});
+}
+
+/// The kind of an expression in the tree's `form`.
+pub fn exprKindIn(store: *const NodeStore, comptime form: TreeForm, expr: CIR.Expr.Idx) CIR.Expr.Kind {
+    if (form == .checked) return store.exprKind(expr);
+    const tag = store.sourceNode(@fromBackingInt(@intCast(@backingInt(expr)))).tag;
+    return ExprNodes.kindOf(tag) orelse
+        base.invariant("unreachable, node is not an expression tag: {}", .{tag});
+}
+
+/// The fields of a statement whose kind in the tree's `form` is `kind`.
+pub inline fn statementFieldsIn(store: *const NodeStore, comptime form: TreeForm, statement: CIR.Statement.Idx, comptime kind: CIR.Statement.Kind) @FieldType(CIR.Statement, @tagName(kind)) {
+    return fieldsIn(StatementNodes, statementVariant, store, form, @fromBackingInt(@intCast(@backingInt(statement))), kind);
+}
+
+/// The fields of an expression whose kind in the tree's `form` is `kind`.
+pub inline fn exprFieldsIn(store: *const NodeStore, comptime form: TreeForm, expr: CIR.Expr.Idx, comptime kind: CIR.Expr.Kind) @FieldType(CIR.Expr, @tagName(kind)) {
+    return fieldsIn(ExprNodes, exprVariant, store, form, @fromBackingInt(@intCast(@backingInt(expr))), kind);
+}
+
+inline fn fieldsIn(comptime Family: type, comptime decodeVariant: anytype, store: *const NodeStore, comptime form: TreeForm, node_idx: Node.Idx, comptime kind: Family.Kind) @FieldType(Family.Union, @tagName(kind)) {
+    if (form == .checked) {
+        const view: NodeView(Family, decodeVariant, kind) = .{ .store = store, .node_idx = node_idx };
+        return view.decode();
+    }
+    const node = store.sourceNode(node_idx);
+    inline for (comptime Family.tagsOf(kind)) |tag| {
+        if (node.tag == @field(Node.Tag, @tagName(tag))) return decodeVariant(store, node_idx, tag, node.payload);
+    }
+    unreachable; // the caller read `kind` from this node, and `tagsOf` lists every tag of that kind
+}
+
 /// The kind of a type annotation, read from its node's tag alone.
 pub fn typeAnnoKind(store: *const NodeStore, type_anno: CIR.TypeAnno.Idx) CIR.TypeAnno.Kind {
     const node_idx: Node.Idx = @fromBackingInt(@intCast(@backingInt(type_anno)));
@@ -1040,6 +1086,7 @@ const DiagnosticNodeTag = enum {
     diag_ident_not_in_scope,
     diag_read_uninitialized_var,
     diag_self_referential_definition,
+    diag_recursive_value,
     diag_circular_value_definition,
     diag_local_reference_before_definition,
     diag_mutually_recursive_local_definitions,
@@ -1055,6 +1102,8 @@ const DiagnosticNodeTag = enum {
     diag_pattern_not_canonicalized,
     diag_if_expr_without_else,
     diag_var_across_function_boundary,
+    diag_var_captured_by_function,
+    diag_var_captured_by_method,
     diag_var_update_call_target_immutable,
     diag_var_update_call_target_field,
     diag_var_update_call_target_not_binding,
@@ -1630,7 +1679,7 @@ pub fn deinit(store: *NodeStore) void {
 /// when adding/removing variants from ModuleEnv unions. Update these when modifying the unions.
 ///
 /// Count of the diagnostic nodes in the ModuleEnv
-pub const MODULEENV_DIAGNOSTIC_NODE_COUNT = 101;
+pub const MODULEENV_DIAGNOSTIC_NODE_COUNT = 104;
 /// Count of the expression nodes in the ModuleEnv
 pub const MODULEENV_EXPR_NODE_COUNT = 59;
 /// Count of the statement nodes in the ModuleEnv
@@ -2960,6 +3009,17 @@ pub fn replaceTypeAnnoWithRuntimeError(
     store.nodes.set(node_idx, node);
 }
 
+/// The tag of an expression that constructs one without a payload.
+pub fn payloadFreeTag(store: *const NodeStore, expr_idx: CIR.Expr.Idx) ?base.Ident.Idx {
+    const kind = store.exprKind(expr_idx);
+    if (kind == .e_zero_argument_tag) return store.exprView(expr_idx).e_zero_argument_tag.get(.name);
+    if (kind == .e_tag) {
+        const tag = store.exprView(expr_idx).e_tag.decode();
+        if (tag.args.span.len == 0) return tag.name;
+    }
+    return null;
+}
+
 /// Replaces an existing expression with an explicit structural equality node.
 /// This is used when the checker has already decided that equality is structural
 /// rather than an attached method dispatch.
@@ -3380,6 +3440,15 @@ pub fn sourceNode(store: *const NodeStore, node_idx: Node.Idx) Node {
     if (node.tag != .malformed) return node;
     const source_node = node.getPayload().malformed.source_node.get() orelse return node;
     return store.replaced_source_nodes.get(@fromBackingInt(@intCast(source_node)));
+}
+
+/// Keep only the first `len` captures of closure expression `closure_idx`.
+pub fn shrinkClosureCaptures(store: *NodeStore, closure_idx: CIR.Expr.Idx, len: u32) void {
+    const node = store.nodes.get(@fromBackingInt(@intCast(@backingInt(closure_idx))));
+    std.debug.assert(node.tag == .expr_closure);
+    const closure = &store.closure_data.items()[node.getPayload().expr_closure.closure_data_idx];
+    std.debug.assert(len <= closure.captures_len);
+    closure.captures_len = len;
 }
 
 /// Updates the body of an e_lambda expression.
@@ -5950,6 +6019,7 @@ pub fn addDiagnosticUnregistered(store: *NodeStore, reason: CIR.Diagnostic) Allo
         .ident_not_in_scope,
         .read_uninitialized_var,
         .self_referential_definition,
+        .recursive_value,
         .circular_value_definition,
         .local_reference_before_definition,
         .mutually_recursive_local_definitions,
@@ -5977,6 +6047,8 @@ pub fn addDiagnosticUnregistered(store: *NodeStore, reason: CIR.Diagnostic) Allo
         .default_not_allowed_on_local_type_decl,
         .record_default_reference_cycle,
         .var_across_function_boundary,
+        .var_captured_by_function,
+        .var_captured_by_method,
         .var_update_call_target_immutable,
         .var_update_call_target_field,
         .var_update_call_target_not_binding,
@@ -6146,6 +6218,7 @@ pub fn getDiagnostic(store: *const NodeStore, diagnostic: CIR.Diagnostic.Idx) CI
         .diag_ident_not_in_scope,
         .diag_read_uninitialized_var,
         .diag_self_referential_definition,
+        .diag_recursive_value,
         .diag_circular_value_definition,
         .diag_local_reference_before_definition,
         .diag_mutually_recursive_local_definitions,
@@ -6161,6 +6234,8 @@ pub fn getDiagnostic(store: *const NodeStore, diagnostic: CIR.Diagnostic.Idx) CI
         .diag_pattern_not_canonicalized,
         .diag_if_expr_without_else,
         .diag_var_across_function_boundary,
+        .diag_var_captured_by_function,
+        .diag_var_captured_by_method,
         .diag_var_update_call_target_immutable,
         .diag_var_update_call_target_field,
         .diag_var_update_call_target_not_binding,

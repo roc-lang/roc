@@ -96,7 +96,7 @@ fn drainImports(
         });
     }
     try ImportResolution.resolveDeferredFileImports(env, .skip);
-    try ImportResolution.resolveDeferredImports(env, .{ .imports = .{ .explicit = imports.items } });
+    try ImportResolution.resolveDeferredImports(env, .{ .imports = .{ .explicit = imports.items }, .read = .source });
 }
 
 test "file imports reject absolute paths before recording dependencies" {
@@ -997,6 +997,7 @@ test "issue 13262: qualified type lookup rejects a private sibling alias" {
     var shape_can = try Can.initModule(ctx, &shape, shape_ast, builtins.canInitContext());
     defer shape_can.deinit();
     try shape_can.canonicalizeFile();
+    try shape.ensureContentIdentity(&.{});
     try testing.expect(shape.module_kind == .type_module);
     const shape_diags = try shape.getDiagnostics();
     defer allocator.free(shape_diags);
@@ -1021,7 +1022,7 @@ test "issue 13262: qualified type lookup rejects a private sibling alias" {
     var importer_can = try Can.initModule(ctx, &importer, importer_ast, builtins.canInitContext());
     defer importer_can.deinit();
     try importer_can.canonicalizeFile();
-    try ImportResolution.resolveDeferredImports(&importer, .{ .imports = .{ .explicit = &.{
+    try ImportResolution.resolveDeferredImports(&importer, .{ .read = .source, .imports = .{ .explicit = &.{
         .{ .import_name = "Shape", .resolution = .{ .available = .{ .module_env = &shape } } },
     } } });
 

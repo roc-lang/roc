@@ -547,6 +547,62 @@ test "where clause - discarded unpinned return type reports an undetermined type
     try std.testing.expect(hasRuntimeErrorExpr(&test_env));
 }
 
+// repro for https://github.com/roc-lang/roc/issues/14068
+// `drop_key(MyList.empty, ...)` is the use whose `item` is never determined.
+// The report and the runtime error belong to it alone: not to the argument
+// checked after `MyList.empty`, nor to a `_ = ...` right-hand side around it.
+const undetermined_key_prelude =
+    \\MyList(item) := [Nil, Cons(item)].{
+    \\  empty : MyList(item)
+    \\  empty = MyList.Nil
+    \\
+    \\  my_hash : MyList(item) -> U64 where [item.my_hash : item -> U64]
+    \\  my_hash = |m| match m {
+    \\    MyList.Nil => 0
+    \\    MyList.Cons(x) => x.my_hash()
+    \\  }
+    \\}
+    \\
+    \\drop_key : k, v -> v where [k.my_hash : k -> U64]
+    \\drop_key = |k, v| {
+    \\  _ = k.my_hash()
+    \\  v
+    \\}
+    \\
+    \\
+;
+
+test "where clause - undetermined nested requirement is reported at its call, not a sibling argument" {
+    var test_env = try TestEnv.init("Test", undetermined_key_prelude ++
+        \\main = drop_key(MyList.empty, (1.U8 + 2.U8))
+    );
+    defer test_env.deinit();
+
+    try test_env.assertOneTypeErrorHighlightsWithin("Missing Method", .{
+        .line = 18,
+        .start_column = 8,
+        .end_column = 45,
+    });
+    try expectOnlyRuntimeError(&test_env, "drop_key(MyList.empty, (1.U8 + 2.U8))");
+}
+
+test "where clause - undetermined requirement in a discarded value is reported at its call" {
+    var test_env = try TestEnv.init("Test", undetermined_key_prelude ++
+        \\main = |bad| {
+        \\  _ = if bad drop_key(MyList.empty, 1.U8) else 0.U8
+        \\  7.U8
+        \\}
+    );
+    defer test_env.deinit();
+
+    try test_env.assertOneTypeErrorHighlightsWithin("Missing Method", .{
+        .line = 19,
+        .start_column = 14,
+        .end_column = 42,
+    });
+    try expectOnlyRuntimeError(&test_env, "drop_key(MyList.empty, 1.U8)");
+}
+
 // repro for https://github.com/roc-lang/roc/issues/11427
 // `f0` passes an unconstrained rigid `a` to `f1`, whose annotation requires
 // `a.to_hash`. The violation belongs to the call `f1(a)` inside `f0`; `f1` and
@@ -665,6 +721,25 @@ test "where clause - inferred from method call without annotation" {
         "a -> b where [a.to_str : a -> b]",
     );
     try test_env_b.assertDefType("main", "Str");
+}
+
+/// Every expression checking replaced with a runtime error is `source`, and at
+/// least one is.
+fn expectOnlyRuntimeError(test_env: *const TestEnv, source: []const u8) error{ TestExpectedEqual, TestUnexpectedResult }!void {
+    const store = &test_env.checker.cir.store;
+    var found = false;
+    var raw_node_idx: u32 = 0;
+    while (raw_node_idx < store.nodes.len()) : (raw_node_idx += 1) {
+        const node = store.nodes.get(@fromBackingInt(@intCast(raw_node_idx)));
+        if (!std.mem.startsWith(u8, @tagName(node.tag), "expr_") and node.tag != .malformed) continue;
+
+        const expr_idx: CIR.Expr.Idx = @fromBackingInt(@intCast(raw_node_idx));
+        if (store.getExpr(expr_idx) != .e_runtime_error) continue;
+        const region = store.getExprRegion(expr_idx);
+        try std.testing.expectEqualStrings(source, test_env.checker.cir.common.source[region.start.offset..region.end.offset]);
+        found = true;
+    }
+    try std.testing.expect(found);
 }
 
 fn hasRuntimeErrorExpr(test_env: *const TestEnv) bool {
