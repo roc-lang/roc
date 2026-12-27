@@ -1886,8 +1886,8 @@ retired_literal_dispatch_plans: std.ArrayListUnmanaged(LiteralDispatchPlan) = .e
 /// variables its signatures reach. Only a class the default chose (a
 /// gathered literal or a materialized receiver, `DefaultDecision.chosen`)
 /// carries the `default_decided` descriptor flag, which is what the dispatch
-/// paths consult; this list is read only when a diagnostic about a
-/// default-decided class needs its pre-default type (`snapshotPreDefaultType`).
+/// paths consult; this list is read only when a diagnostic shows a
+/// default-decided class's pre-default type (`preDefaultViews`).
 default_decided_records: std.ArrayListUnmanaged(DefaultDecidedRecord) = .empty,
 /// Records (by recorded var) whose undetermined-type diagnostic was already
 /// reported: a defaulted type is reported once, however many of its
@@ -10160,7 +10160,8 @@ fn unifyEnv(self: *Self) unifier.Env {
         .unify_scratch = &self.unify_scratch,
         .occurs_scratch = &self.occurs_scratch,
         .context_variable_probe = .{ .ctx = self, .contextVariable = probeContextVariable },
-        .deferred_callables = .{ .ctx = self, .link = linkDeferredCallableHook, .link_all = linkAllDeferredCallablesHook },
+        .deferred_callables = .{ .ctx = self, .link = linkDeferredCallableHook },
+        .error_snapshots = .{ .ctx = self, .snapshot = snapshotVarForErrorHook },
     };
 }
 
@@ -11247,17 +11248,17 @@ test "settled walk finds a cycle through structure and none through a method req
     }
 }
 
-test "a default-decided class merged into a frozen class renders its pre-default type" {
-    // A recorded variable can merge into a frozen class a replay shares. The
-    // diagnostic's view of its pre-default type is of that whole class, and
-    // rendering it leaves the frozen class as it was.
+test "a class a default reached renders its pre-default type inside a frozen class" {
+    // A variable a default's method signatures reach can merge into a frozen
+    // class a replay shares. The diagnostic's view of its pre-default type is
+    // of that whole class, and rendering it leaves the frozen class as it was.
     const TestEnv = @import("test/TestEnv.zig");
     var test_env = try TestEnv.initExprOpen("FrozenPreDefault", "1.U64");
     defer test_env.deinit();
     const checker = &test_env.checker;
     const store = checker.types;
     const defaulted = try store.fresh();
-    try checker.recordDefaultDecidedVar(defaulted, .chosen);
+    try checker.recordDefaultDecidedVar(defaulted, .reached);
     try store.setVarContent(defaulted, .{ .structure = .empty_record });
 
     const ground = try store.freshFromContent(.{ .structure = .empty_record });
@@ -40072,6 +40073,10 @@ fn startStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *S
                 };
                 try self.registerPredeclaredSlots(decl_stmt.anno.?, scheme);
                 try self.predeclared_local_annotations.put(self.gpa, decl_stmt.pattern, decl_stmt.anno.?);
+                // An erroneous annotation declares no type, so a use of the name
+                // in the function's own body is erroneous too (design.md "Every
+                // Rejection Is Explicit Recovery").
+                if (self.cir.store.getAnnotation(decl_stmt.anno.?).erroneous) try self.markErroneousValuePattern(decl_stmt.pattern);
             }
 
             if (self.local_name_targets.get(decl_stmt.pattern)) |target| {
@@ -40345,7 +40350,11 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
                 body_analyses.destructuresLookup(self.cir, decl_stmt.pattern, decl_stmt.expr);
             if (!destructured_alias) try self.recordHoistBindingCandidate(decl_stmt.pattern, decl_stmt.expr, decl.expectation.hoist_position);
             if (self.erroneous_value_exprs.contains(decl_stmt.expr)) {
-                if (applied_annotation == null) try self.markErroneousValuePattern(decl_stmt.pattern);
+                // An erroneous annotation declares no type, so every use of
+                // the name is erroneous at the use (design.md "Every Rejection
+                // Is Explicit Recovery").
+                const declares_type = if (applied_annotation) |annotation_idx| !self.cir.store.getAnnotation(annotation_idx).erroneous else false;
+                if (!declares_type) try self.markErroneousValuePattern(decl_stmt.pattern);
                 // Destructuring an erroneous value binds nothing, so every
                 // name the pattern introduces is erroneous, annotated or not.
                 if (self.cir.store.patternKind(decl_stmt.pattern) != .assign) try self.markPatternBindingsErroneous(decl_stmt.pattern);
@@ -42662,6 +42671,8 @@ const IfCheckPhase = enum {
 
 const IfCheck = struct {
     branch_acc: ?Var = null,
+    /// How many of the branches checked so far fit the expected result.
+    fitting_branches: u32 = 0,
     branch_var: Var = undefined,
     num_branches: u32 = 0,
     last_if_branch: CIR.Expr.IfBranch.Idx = undefined,
@@ -42769,8 +42780,9 @@ fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child
                         .is_else = false,
                         .parent_if_expr = if_expr_idx,
                         .last_if_branch = first_branch_idx,
+                        .compared_with = .expected_type,
                     } };
-                    _ = try self.checkBranchBodyAgainstExpected(first_branch.body, expected_ret, state.branch_acc.?, branch_ctx, env, expected.branch_target, state.branch_lifts_start);
+                    _ = try self.checkBranchBodyAgainstExpected(first_branch.body, expected_ret, state.branch_acc.?, branch_ctx, env, expected.branch_target, state.branch_lifts_start, &state.fitting_branches);
                 }
                 state.branch_var = if (try self.operandIsErroneousValue(first_branch.body))
                     try self.fresh(env, frame.expr_region)
@@ -42808,8 +42820,9 @@ fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child
                         .is_else = false,
                         .parent_if_expr = if_expr_idx,
                         .last_if_branch = state.last_if_branch,
+                        .compared_with = .expected_type,
                     } };
-                    _ = try self.checkBranchBodyAgainstExpected(branch.body, expected_ret, state.branch_acc.?, branch_ctx, env, expected.branch_target, state.branch_lifts_start);
+                    _ = try self.checkBranchBodyAgainstExpected(branch.body, expected_ret, state.branch_acc.?, branch_ctx, env, expected.branch_target, state.branch_lifts_start, &state.fitting_branches);
                 } else if (!try self.operandIsErroneousValue(branch.body)) {
                     const body_var: Var = ModuleEnv.varFrom(branch.body);
                     const previous_relation = try self.enterRelation(.of(.branch, if_expr_idx, @intCast(state.branch_index)));
@@ -42819,6 +42832,7 @@ fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child
                         .is_else = false,
                         .parent_if_expr = if_expr_idx,
                         .last_if_branch = state.last_if_branch,
+                        .compared_with = .previous_branches,
                     } });
                     try self.leaveRelation(previous_relation);
                     if (!result.isAccepted()) {
@@ -42897,6 +42911,7 @@ fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child
                         .is_else = true,
                         .parent_if_expr = if_expr_idx,
                         .last_if_branch = state.last_if_branch,
+                        .compared_with = .expected_type,
                     } };
                     _ = try self.checkBranchBodyAgainstExpected(
                         if_.final_else,
@@ -42906,6 +42921,7 @@ fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child
                         env,
                         expected.branch_target,
                         state.branch_lifts_start,
+                        &state.fitting_branches,
                     );
                     const if_expr_var: Var = ModuleEnv.varFrom(if_expr_idx);
                     _ = try self.unify(if_expr_var, state.branch_acc.?, env);
@@ -42921,6 +42937,7 @@ fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child
                             .is_else = true,
                             .parent_if_expr = if_expr_idx,
                             .last_if_branch = state.last_if_branch,
+                            .compared_with = .previous_branches,
                         } });
                         try self.leaveRelation(previous_relation);
                     }
@@ -42939,6 +42956,8 @@ fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child
 const MatchCheck = struct {
     phase: enum { start, cond, guard, value } = .start,
     branch_acc: ?Var = null,
+    /// How many of the branches checked so far fit the expected result.
+    fitting_branches: u32 = 0,
     cond_always_crashes: bool = false,
     match_hoist_owner: usize = 0,
     had_type_error: bool = false,
@@ -43128,8 +43147,9 @@ fn resumeMatchCheck(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env,
                             .branch_index = 0,
                             .num_branches = @intCast(match.branches.span.len),
                             .match_expr = expr_idx,
+                            .compared_with = .expected_type,
                         } };
-                    if (try self.checkBranchBodyAgainstExpected(branch.value, expected_ret, state.branch_acc.?, branch_ctx, env, expected.branch_target, state.branch_lifts_start) == .rejected) state.branch_value_rejected = true;
+                    if (try self.checkBranchBodyAgainstExpected(branch.value, expected_ret, state.branch_acc.?, branch_ctx, env, expected.branch_target, state.branch_lifts_start, &state.fitting_branches) == .rejected) state.branch_value_rejected = true;
                 }
             } else {
                 // Check branch body against expected return type BEFORE
@@ -43142,14 +43162,16 @@ fn resumeMatchCheck(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env,
                         .branch_index = @intCast(branch_cur_index),
                         .num_branches = @intCast(match.branches.span.len),
                         .match_expr = expr_idx,
+                        .compared_with = .expected_type,
                     } };
-                    if (try self.checkBranchBodyAgainstExpected(branch.value, expected_ret, state.branch_acc.?, branch_ctx, env, expected.branch_target, state.branch_lifts_start) == .rejected) state.branch_value_rejected = true;
+                    if (try self.checkBranchBodyAgainstExpected(branch.value, expected_ret, state.branch_acc.?, branch_ctx, env, expected.branch_target, state.branch_lifts_start, &state.fitting_branches) == .rejected) state.branch_value_rejected = true;
                 } else if (!try self.operandIsErroneousValue(branch.value)) {
                     const previous_relation = try self.enterRelation(.of(.branch, expr_idx, @intCast(branch_cur_index)));
                     const branch_result = try self.unifyInContext(state.val_var, ModuleEnv.varFrom(branch.value), env, .{ .match_branch = .{
                         .branch_index = @intCast(branch_cur_index),
                         .num_branches = @intCast(match.branches.span.len),
                         .match_expr = expr_idx,
+                        .compared_with = .previous_branches,
                     } });
                     try self.leaveRelation(previous_relation);
 
@@ -52776,7 +52798,7 @@ fn emitBoundaryWarningAfterCommit(
     // main defaulted them (silently)—so flagging it is just noise.
     if (pending.kind != .numeral) return;
     if (!pending.leaks_into_signature) return;
-    const default_snapshot = try self.snapshotVarForError(snapshot_var);
+    const default_snapshot = try self.snapshotVarNamingDefaults(snapshot_var);
     _ = try self.problems.appendProblem(.{ .literal_defaulted = .{
         .literal_var = literal_root,
         .kind = pending.kind,
@@ -57407,6 +57429,37 @@ fn defaultDecidedRecordOfClass(self: *const Self, var_: Var) usize {
 /// solved type is written.
 fn snapshotPreDefaultType(self: *Self, var_: Var, stating_record: ?usize) Allocator.Error!snapshot_mod.SnapshotContentIdx {
     std.debug.assert(self.probe_depth == 0);
+    var views = try self.preDefaultViews(stating_record, .every_recorded);
+    defer views.deinit(self.gpa);
+    self.type_writer.omit_literal_conversion_constraints = true;
+    defer self.type_writer.omit_literal_conversion_constraints = false;
+    return try self.snapshots.snapshotVarForErrorWithFlexViews(self.types, &self.type_writer, var_, &views.by_root);
+}
+
+/// The undetermined variables that stand for default-decided classes in one
+/// snapshot, by root.
+const PreDefaultViews = struct {
+    by_root: SnapshotStore.FlexViews = .empty,
+    /// Owns the constraints `by_root` names.
+    groups: std.AutoArrayHashMapUnmanaged(Var, PreDefaultGroup) = .empty,
+
+    fn deinit(self: *PreDefaultViews, gpa: Allocator) void {
+        for (self.groups.values()) |*group| group.constraints.deinit(gpa);
+        self.groups.deinit(gpa);
+        self.by_root.deinit(gpa);
+    }
+};
+
+/// Which classes `preDefaultViews` covers: every class holding a recorded
+/// variable, or only the numbers whose type is the default itself.
+const PreDefaultClasses = enum { every_recorded, default_numbers };
+
+/// The pre-default content of each class in `classes`, from the records of
+/// the variables it holds.
+fn preDefaultViews(self: *Self, stating_record: ?usize, classes: PreDefaultClasses) Allocator.Error!PreDefaultViews {
+    var views: PreDefaultViews = .{};
+    errdefer views.deinit(self.gpa);
+    const groups = &views.groups;
 
     // A class can hold several recorded variables (a footprint variable that
     // a later round gathered again, or two recorded classes the default
@@ -57418,14 +57471,13 @@ fn snapshotPreDefaultType(self: *Self, var_: Var, stating_record: ?usize) Alloca
         self.types.resolveVar(self.default_decided_records.items[idx].var_).var_
     else
         null;
-    var groups: std.AutoArrayHashMapUnmanaged(Var, PreDefaultGroup) = .empty;
-    defer {
-        for (groups.values()) |*group| group.constraints.deinit(self.gpa);
-        groups.deinit(self.gpa);
-    }
     for (self.default_decided_records.items, 0..) |record, record_idx| {
         const resolved = self.types.resolveVar(record.var_);
         if (resolved.desc.content == .flex) continue;
+        switch (classes) {
+            .every_recorded => {},
+            .default_numbers => if (!self.isDefaultNumber(resolved.desc)) continue,
+        }
         if (stating_root) |root| if (resolved.isRootedAt(root) and stating_record.? != record_idx) continue;
         const entry = try groups.getOrPut(self.gpa, resolved.var_);
         const record_name: ?Ident.Idx = if (record.name.isNone()) null else record.name;
@@ -57439,20 +57491,23 @@ fn snapshotPreDefaultType(self: *Self, var_: Var, stating_record: ?usize) Alloca
         }
     }
 
-    var views: SnapshotStore.FlexViews = .empty;
-    defer views.deinit(self.gpa);
-    try views.ensureTotalCapacity(self.gpa, groups.count());
+    try views.by_root.ensureTotalCapacity(self.gpa, groups.count());
     var groups_iter = groups.iterator();
     while (groups_iter.next()) |entry| {
-        views.putAssumeCapacity(entry.key_ptr.*, .{
+        views.by_root.putAssumeCapacity(entry.key_ptr.*, .{
             .name = entry.value_ptr.name,
             .constraints = entry.value_ptr.constraints.items,
         });
     }
+    return views;
+}
 
-    self.type_writer.omit_literal_conversion_constraints = true;
-    defer self.type_writer.omit_literal_conversion_constraints = false;
-    return try self.snapshots.snapshotVarForErrorWithFlexViews(self.types, &self.type_writer, var_, &views);
+/// Whether `desc` is a class a defaulting decision chose whose type is the
+/// default number type.
+fn isDefaultNumber(self: *const Self, desc: types_mod.Descriptor) bool {
+    if (!desc.flags.default_decided) return false;
+    if (desc.content != .structure or desc.content.structure != .nominal_type) return false;
+    return self.builtinNumKindFromNominalType(desc.content.structure.nominal_type) == .dec;
 }
 
 /// Snapshot `var_` for a report made once the module's types are settled,
@@ -62910,14 +62965,32 @@ fn linkDeferredCallableHook(ctx: *anyopaque, placeholder: Var) Allocator.Error!v
     try self.linkUseCallables(.unifier, use_idx);
 }
 
-fn linkAllDeferredCallablesHook(ctx: *anyopaque) Allocator.Error!void {
+fn snapshotVarForErrorHook(ctx: *anyopaque, var_: Var) Allocator.Error!snapshot_mod.SnapshotContentIdx {
     const self: *Self = @ptrCast(@alignCast(ctx));
-    try self.linkAllDeferredUses();
+    return self.snapshotVarForError(var_);
 }
 
 /// Snapshot a type for an error report once every deferred requirement
-/// callable it can reach is linked.
+/// callable it can reach is linked. A number whose type only a default chose
+/// shows as the program wrote it, with its literal conversion among its
+/// requirements (design.md "Diagnostics About Defaulted Types"). Only a type
+/// that holds such a class reads the default-decided records.
 fn snapshotVarForError(self: *Self, var_: Var) Allocator.Error!snapshot_mod.SnapshotContentIdx {
+    const before = self.snapshots.mark();
+    const solved = try self.snapshotVarNamingDefaults(var_);
+    if (!self.snapshots.met_default_decided) return solved;
+    var views = try self.preDefaultViews(null, .default_numbers);
+    defer views.deinit(self.gpa);
+    if (views.by_root.count() == 0) return solved;
+    self.snapshots.truncateToMark(before);
+    return self.snapshots.snapshotVarForErrorWithFlexViews(self.types, &self.type_writer, var_, &views.by_root);
+}
+
+/// Snapshot a type as it was solved, for a report whose subject is the
+/// default type itself: the warning that a literal was defaulted, and a
+/// literal the type does not fit. A report about anything else that holds a
+/// defaulted number uses `snapshotVarForError`.
+fn snapshotVarNamingDefaults(self: *Self, var_: Var) Allocator.Error!snapshot_mod.SnapshotContentIdx {
     try self.linkAllDeferredUses();
     return self.snapshots.snapshotVarForError(self.types, &self.type_writer, var_);
 }
@@ -65487,10 +65560,7 @@ inline fn processDeferredDispatchEntryRelations(
             const region = self.deferredEntryRegion(deferred_constraint);
 
             // Whether a default chose this receiver's type, read once for the
-            // entry: a requirement of the entry that the default satisfies
-            // can merge the receiver's class into one shared with other uses
-            // of the same type, which carries no such flag, and the entry's
-            // remaining requirements are still requirements of the default.
+            // entry: satisfying one of its requirements never changes it.
             const receiver_default_decided = self.probe_depth == 0 and
                 self.types.varDefaultDecided(deferred_constraint.var_);
 
@@ -66149,18 +66219,41 @@ const EqHashDerivation = enum { equality, hash };
 /// structures recurse through their components, but a nominal component is a
 /// method boundary: it must explicitly declare the active method. A derived
 /// marker on that nominal is valid only when its backing shape also qualifies.
+///
+/// The result can be part of a declaration's backing template, written in that
+/// declaration's formals. A report passes `formal_args` to learn what each
+/// formal on the way there stands for.
 fn typeStructuralDeriveBlocker(
     self: *Self,
     derivation: EqHashDerivation,
     receiver: Var,
     flat_type: types_mod.FlatType,
+    formal_args: ?*snapshot_mod.Store.FormalArgs,
 ) std.mem.Allocator.Error!?Var {
     self.closed_walk_seen.beginTraversal();
     defer self.closed_walk_seen.endTraversal();
     var pending: std.ArrayList(Var) = .empty;
     defer pending.deinit(self.gpa);
-    if (!try self.pushStructuralDeriveComponents(&pending, flat_type, derivation)) return receiver;
-    return try self.drainStructuralDerive(&pending, derivation, &self.closed_walk_seen);
+    if (!try self.pushStructuralDeriveComponents(&pending, flat_type, derivation, formal_args)) return receiver;
+    return try self.drainStructuralDerive(&pending, derivation, &self.closed_walk_seen, formal_args);
+}
+
+/// Record the argument each formal of `nominal`'s declaration stands for in
+/// this application. A receiver that applies one declaration several times
+/// contains its backing with each application's arguments, so the first
+/// application's describe a part the receiver really has.
+fn recordFormalArgs(self: *Self, formal_args: *snapshot_mod.Store.FormalArgs, nominal: types_mod.NominalType) Allocator.Error!void {
+    const decl_idx = self.types.lookupNominalDecl(nominal) orelse return;
+    const formals = self.types.sliceVars(self.types.getNominalDecl(decl_idx).formals);
+    const args = self.types.sliceNominalArgs(nominal);
+    std.debug.assert(formals.len == args.len);
+    for (formals, args) |formal, arg| {
+        // A declaration in a function body has the function's own variables
+        // among its formals, and an application there passes them unchanged.
+        if (self.types.sameClass(formal, arg)) continue;
+        const entry = try formal_args.getOrPut(self.gpa, self.types.resolveVar(formal).var_);
+        if (!entry.found_existing) entry.value_ptr.* = arg;
+    }
 }
 
 /// Push a structure's components in order (last-first on the stack), or
@@ -66170,6 +66263,7 @@ fn pushStructuralDeriveComponents(
     pending: *std.ArrayList(Var),
     flat_type: types_mod.FlatType,
     derivation: EqHashDerivation,
+    formal_args: ?*snapshot_mod.Store.FormalArgs,
 ) std.mem.Allocator.Error!bool {
     const start = pending.items.len;
     switch (flat_type) {
@@ -66208,7 +66302,10 @@ fn pushStructuralDeriveComponents(
             if (self.methodUse(method_lookup) != .derived_method) return true;
             if (self.nominalIsBuiltinDecl(nominal, .box)) return false;
             try pending.appendSlice(self.gpa, self.types.sliceNominalArgs(nominal));
-            if (self.nominalDeclBackingTemplate(nominal)) |template| try pending.append(self.gpa, template);
+            if (self.nominalDeclBackingTemplate(nominal)) |template| {
+                if (formal_args) |recorded| try self.recordFormalArgs(recorded, nominal);
+                try pending.append(self.gpa, template);
+            }
         },
     }
     std.mem.reverse(Var, pending.items[start..]);
@@ -66222,13 +66319,14 @@ fn drainStructuralDerive(
     pending: *std.ArrayList(Var),
     derivation: EqHashDerivation,
     visited: *collections.EpochBitSet(Var, .unlisted),
+    formal_args: ?*snapshot_mod.Store.FormalArgs,
 ) std.mem.Allocator.Error!?Var {
     while (pending.pop()) |var_| {
         const resolved = self.types.resolveVar(var_);
         if (try visited.testAndInsert(resolved.var_)) continue;
 
         switch (resolved.desc.content) {
-            .structure => |flat_type| if (!try self.pushStructuralDeriveComponents(pending, flat_type, derivation)) return var_,
+            .structure => |flat_type| if (!try self.pushStructuralDeriveComponents(pending, flat_type, derivation, formal_args)) return var_,
             .flex, .rigid => {},
             .alias => |alias| try pending.append(self.gpa, self.types.getAliasBackingVar(alias)),
             .err, .field_presence => {},
@@ -66643,11 +66741,12 @@ fn varStructuralDeriveBlockerInternal(
     var_: Var,
     derivation: EqHashDerivation,
     visited: *collections.EpochBitSet(Var, .unlisted),
+    formal_args: ?*snapshot_mod.Store.FormalArgs,
 ) std.mem.Allocator.Error!?Var {
     var pending: std.ArrayList(Var) = .empty;
     defer pending.deinit(self.gpa);
     try pending.append(self.gpa, var_);
-    return try self.drainStructuralDerive(&pending, derivation, visited);
+    return try self.drainStructuralDerive(&pending, derivation, visited, formal_args);
 }
 
 fn nominalEqHashMethod(self: *Self, nominal_type: types_mod.NominalType, derivation: EqHashDerivation) ?StaticDispatchMethodBinding {
@@ -66675,16 +66774,18 @@ fn nominalStructuralDeriveBlocker(
     derivation: EqHashDerivation,
     receiver: Var,
     nominal_type: types_mod.NominalType,
+    formal_args: ?*snapshot_mod.Store.FormalArgs,
 ) std.mem.Allocator.Error!?Var {
     if (self.nominalIsBuiltinNumberType(nominal_type)) return null;
     if (self.nominalIsBuiltinDecl(nominal_type, .box)) return receiver;
     self.closed_walk_seen.beginTraversal();
     defer self.closed_walk_seen.endTraversal();
     for (self.types.sliceNominalArgs(nominal_type)) |arg_var| {
-        if (try self.varStructuralDeriveBlockerInternal(arg_var, derivation, &self.closed_walk_seen)) |blocker| return blocker;
+        if (try self.varStructuralDeriveBlockerInternal(arg_var, derivation, &self.closed_walk_seen, formal_args)) |blocker| return blocker;
     }
     const template = self.nominalDeclBackingTemplate(nominal_type) orelse return null;
-    return try self.varStructuralDeriveBlockerInternal(template, derivation, &self.closed_walk_seen);
+    if (formal_args) |recorded| try self.recordFormalArgs(recorded, nominal_type);
+    return try self.varStructuralDeriveBlockerInternal(template, derivation, &self.closed_walk_seen, formal_args);
 }
 
 /// Decompose a supported derived `is_eq`/`to_hash` comparison into
@@ -67128,15 +67229,20 @@ fn mkComponentRelation(
 
 /// The part of a type variable's type that keeps it from supporting is_eq or
 /// to_hash, or null when nothing does. See `typeStructuralDeriveBlocker`.
-fn varStructuralDeriveBlocker(self: *Self, derivation: EqHashDerivation, var_: Var) std.mem.Allocator.Error!?Var {
+fn varStructuralDeriveBlocker(
+    self: *Self,
+    derivation: EqHashDerivation,
+    var_: Var,
+    formal_args: ?*snapshot_mod.Store.FormalArgs,
+) std.mem.Allocator.Error!?Var {
     self.closed_walk_seen.beginTraversal();
     defer self.closed_walk_seen.endTraversal();
-    return try self.varStructuralDeriveBlockerInternal(var_, derivation, &self.closed_walk_seen);
+    return try self.varStructuralDeriveBlockerInternal(var_, derivation, &self.closed_walk_seen, formal_args);
 }
 
 /// Check if a type variable supports is_eq or to_hash.
 fn varSupportsStructuralDerive(self: *Self, derivation: EqHashDerivation, var_: Var) std.mem.Allocator.Error!bool {
-    return try self.varStructuralDeriveBlocker(derivation, var_) == null;
+    return try self.varStructuralDeriveBlocker(derivation, var_, null) == null;
 }
 
 fn varSupportsStringRenderedDictKey(self: *Self, var_: Var) std.mem.Allocator.Error!bool {
@@ -68335,6 +68441,30 @@ fn satisfyDerivedForShape(
     return .done;
 }
 
+/// The component that keeps a receiver of `shape` from deriving `derivation`,
+/// or null when nothing does. See `typeStructuralDeriveBlocker`.
+fn derivedEqHashBlocker(
+    self: *Self,
+    comptime derivation: EqHashDerivation,
+    shape: DerivedReceiverShape,
+    receiver: Var,
+    formal_args: ?*snapshot_mod.Store.FormalArgs,
+) Allocator.Error!?Var {
+    return switch (shape) {
+        .nominal_shape => |nominal| try self.nominalStructuralDeriveBlocker(derivation, receiver, nominal, formal_args),
+        .shape => try self.varStructuralDeriveBlocker(derivation, receiver, formal_args),
+        .flat => |flat| try self.typeStructuralDeriveBlocker(derivation, receiver, flat, formal_args),
+    };
+}
+
+/// The part of a receiver's type that keeps a derived method from being built.
+const DeriveBlockerPart = struct {
+    var_: Var,
+    /// What each formal in `var_` stands for, when `var_` is part of a
+    /// declaration's backing template.
+    formal_args: *const snapshot_mod.Store.FormalArgs,
+};
+
 fn satisfyDerivedEqHashForShape(
     self: *Self,
     comptime derivation: EqHashDerivation,
@@ -68349,33 +68479,32 @@ fn satisfyDerivedEqHashForShape(
         .shape => |var_| var_,
         .nominal_shape, .flat => deferred.var_,
     };
-    const blocker = switch (shape) {
-        .nominal_shape => |nominal| try self.nominalStructuralDeriveBlocker(derivation, receiver, nominal),
-        .shape => try self.varStructuralDeriveBlocker(derivation, receiver),
-        .flat => |flat| try self.typeStructuralDeriveBlocker(derivation, receiver, flat),
-    };
-    if (blocker) |blocking_var| {
+    if (try self.derivedEqHashBlocker(derivation, shape, receiver, null)) |blocking_var| {
+        var formal_args: snapshot_mod.Store.FormalArgs = .empty;
+        defer formal_args.deinit(self.gpa);
+        const reported = try self.derivedEqHashBlocker(derivation, shape, receiver, &formal_args);
+        std.debug.assert(reported == blocking_var);
         // Some part of the type cannot be compared or hashed (a function, or
         // a nominal without the method). The report names that part unless
         // it is the receiver itself.
-        const component: ?Var = if (self.types.sameClass(blocking_var, receiver))
+        const component: ?DeriveBlockerPart = if (self.types.sameClass(blocking_var, receiver))
             null
         else
-            blocking_var;
+            .{ .var_ = blocking_var, .formal_args = &formal_args };
         switch (derivation) {
             // The equality report already explains each function inside an
             // anonymous structure, so there it names only a nominal part.
             .equality => try self.reportEqualityError(deferred.var_, constraint, env, failure_expr, switch (shape) {
                 .nominal_shape => component,
-                .shape, .flat => if (component) |component_var|
-                    (if (self.types.resolveThroughAliases(component_var).desc.content.unwrapNominalType() != null) component_var else null)
+                .shape, .flat => if (component) |part|
+                    (if (self.types.resolveThroughAliases(part.var_).desc.content.unwrapNominalType() != null) part else null)
                 else
                     null,
             }),
             .hash => try self.reportConstraintError(
                 deferred.var_,
                 constraint,
-                if (component) |component_var| .{ .derive_blocked = component_var } else .{ .missing_method = .nominal },
+                if (component) |part| .{ .derive_blocked = part } else .{ .missing_method = .nominal },
                 env,
                 failure_expr,
             ),
@@ -69118,7 +69247,7 @@ fn appendInvalidBuiltinNumeralProblem(
     dispatcher_var: Var,
     num_literal: types_mod.NumeralInfo,
 ) Allocator.Error!void {
-    const expected_snapshot = try self.snapshotVarForError(dispatcher_var);
+    const expected_snapshot = try self.snapshotVarNamingDefaults(dispatcher_var);
     _ = try self.problems.appendProblem(.{ .invalid_numeric_literal = .{
         .literal_var = dispatcher_var,
         .expected_type = expected_snapshot,
@@ -69168,7 +69297,7 @@ fn reportUnmaterializableNumeralLiteral(
         return true;
     }
 
-    const expected_snapshot = try self.snapshotVarForError(dispatcher_var);
+    const expected_snapshot = try self.snapshotVarNamingDefaults(dispatcher_var);
     _ = try self.problems.appendProblem(.{ .invalid_numeric_literal = .{
         .literal_var = dispatcher_var,
         .expected_type = expected_snapshot,
@@ -76339,12 +76468,12 @@ fn probeBranchCompatible(self: *Self, body_var: Var, target: Var, scope: *const 
 /// Record a branch-vs-`mismatch_against` diagnostic (actual = the expression
 /// producing the branch body's value, region on it) and queue that expression
 /// for replacement with a runtime error, so only taking this branch crashes.
-/// `mismatch_against` is rendered as "the previous branch(es) result"—either
-/// the annotated return type or the branch accumulator, whichever the body
-/// failed against. No solved type changes: the rejected body is never folded
-/// into the accumulator, so the expected return type and every class the body
-/// shares with other code keep the types they were checked at, and Monotype
-/// lowers the runtime error at the enclosing expression's result type.
+/// `mismatch_against` is either the expected return type or the branch
+/// accumulator, whichever the body failed against, and `ctx` says which. No
+/// solved type changes: the rejected body is never folded into the
+/// accumulator, so the expected return type and every class the body shares
+/// with other code keep the types they were checked at, and Monotype lowers
+/// the runtime error at the enclosing expression's result type.
 fn reportBranchMismatchAndPoison(
     self: *Self,
     body_expr_idx: CIR.Expr.Idx,
@@ -76392,6 +76521,11 @@ const BranchBodyRelation = enum { related, rejected };
 ///      snapshots), leaving `body_var` and `acc` pristine, and the mismatch is
 ///      reported against `acc`.
 /// `expected_ret` stays untouched on every path.
+///
+/// `ctx` names the expected type as what the body is compared with, which also
+/// holds for a relation the body leaves for an enclosing scope
+/// (`DeferredResultRelation`). `fitting_branches` counts the branches that fit
+/// the expected type, so a step-(2) report names the ones it describes.
 fn checkBranchBodyAgainstExpected(
     self: *Self,
     body_expr_idx: CIR.Expr.Idx,
@@ -76401,6 +76535,7 @@ fn checkBranchBodyAgainstExpected(
     env: *Env,
     target: ResultTarget,
     branch_lifts_start: usize,
+    fitting_branches: *u32,
 ) std.mem.Allocator.Error!BranchBodyRelation {
     const body_var = ModuleEnv.varFrom(body_expr_idx);
 
@@ -76411,7 +76546,10 @@ fn checkBranchBodyAgainstExpected(
     // this accumulator design exists to avoid).
     const rb = self.types.resolveVar(body_var);
     const re = self.types.resolveVar(expected_ret);
-    if (rb.sameClassAs(re)) return .related;
+    if (rb.sameClassAs(re)) {
+        fitting_branches.* += 1;
+        return .related;
+    }
     if (rb.desc.content == .err or re.desc.content == .err) return .related;
     // An erroneous body already owns its report and does not join the result
     // (Every Rejection Is Explicit Recovery).
@@ -76462,6 +76600,7 @@ fn checkBranchBodyAgainstExpected(
             try self.probeYes(&probe);
             if (widening) |w| try self.recordResultWidening(w, acc, ctx);
             try self.claimRecordedProblems();
+            fitting_branches.* += 1;
             return .related;
         }
         try self.probeNo(&probe);
@@ -76472,9 +76611,27 @@ fn checkBranchBodyAgainstExpected(
     // already folded into `acc`; rollback has restored everything the failed unify
     // touched. (Distinct from a step-(1) failure only when the annotation is looser
     // than `acc`.)
-    try self.reportBranchMismatchAndPoison(body_expr_idx, acc, ctx);
+    try self.reportBranchMismatchAndPoison(body_expr_idx, acc, contextAgainstEarlierBranches(ctx, fitting_branches.*));
     try self.claimRecordedProblems();
     return .rejected;
+}
+
+/// `ctx`, a branch's context against the expected type, for a branch that the
+/// accumulator rejected after `fitting_branches` earlier branches fit the
+/// expected type.
+fn contextAgainstEarlierBranches(ctx: problem.Context, fitting_branches: u32) problem.Context {
+    var against = ctx;
+    if (against == .if_branch) against.if_branch.compared_with = earlierBranchComparison(ctx.if_branch.branch_index, fitting_branches);
+    if (against == .match_branch) against.match_branch.compared_with = earlierBranchComparison(ctx.match_branch.branch_index, fitting_branches);
+    return against;
+}
+
+/// Which earlier branches gave the accumulator its type, for the branch at
+/// `branch_index`. When none did, it is only a copy of the expected type.
+fn earlierBranchComparison(branch_index: u32, fitting_branches: u32) problem.Context.BranchComparison {
+    if (fitting_branches == 0) return .expected_type;
+    if (fitting_branches == branch_index) return .previous_branches;
+    return if (fitting_branches == 1) .previous_fitting_branch else .previous_fitting_branches;
 }
 
 /// The branch relation a branch's problem context names.
@@ -76614,7 +76771,7 @@ const ConstraintErrorKind = union(enum) {
     missing_method: problem.DispatcherDoesNotImplMethod.DispatcherType,
     /// The dispatcher's type derives the method, but this part of the type
     /// can never support it, so the derivation fails.
-    derive_blocked: Var,
+    derive_blocked: DeriveBlockerPart,
     not_nominal,
 };
 
@@ -76699,7 +76856,7 @@ fn reportConstraintErrorAt(
                         .not_nominal => unreachable, // this prong handles only missing_method and derive_blocked
                     },
                     .derive_blocker = switch (kind) {
-                        .derive_blocked => |component| try self.deriveBlockerForError(component),
+                        .derive_blocked => |part| try self.deriveBlockerForError(part),
                         .missing_method, .not_nominal => null,
                     },
                     .fn_var = constraint.fn_var,
@@ -76716,7 +76873,7 @@ fn reportConstraintErrorAt(
                         .none,
                     .local_type_escape = local_type_escape,
                     .annotated_row = if (self.reporting_annotated_row_value) |value| .{
-                        .value_snapshot = try self.snapshots.snapshotVarForError(self.types, &self.type_writer, value),
+                        .value_snapshot = try self.snapshotVarForError(value),
                         .row_name = self.annotatedRowName(dispatcher_var),
                         .kind = switch (self.types.resolveThroughAliases(value).desc.content) {
                             .structure => |flat| switch (flat) {
@@ -76800,11 +76957,14 @@ fn constraintOwnerRegion(self: *Self, owner_expr: ?CIR.Expr.Idx) ?Region {
 }
 
 /// The part of a type that keeps a derived `is_eq` or `to_hash` from being
-/// built, for a report.
-fn deriveBlockerForError(self: *Self, component: Var) Allocator.Error!problem.DeriveBlocker {
+/// built, for a report. A part of a declaration's backing is shown as the
+/// receiver has it, with the receiver's arguments for the declaration's formals.
+fn deriveBlockerForError(self: *Self, part: DeriveBlockerPart) Allocator.Error!problem.DeriveBlocker {
+    self.snapshots.formal_args = part.formal_args;
+    defer self.snapshots.formal_args = null;
     return .{
-        .snapshot = try self.snapshotVarForError(component),
-        .kind = switch (self.types.resolveThroughAliases(component).desc.content) {
+        .snapshot = try self.snapshotVarForError(part.var_),
+        .kind = switch (self.types.resolveThroughAliases(part.var_).desc.content) {
             .structure => |flat| switch (flat) {
                 .fn_pure, .fn_effectful, .fn_unbound => .function,
                 .nominal_type => .missing_method,
@@ -76823,7 +76983,7 @@ fn reportEqualityError(
     constraint: StaticDispatchConstraint,
     env: *Env,
     failure_expr: ?CIR.Expr.Idx,
-    derive_blocker: ?Var,
+    derive_blocker: ?DeriveBlockerPart,
 ) Allocator.Error!void {
     if (try self.constraintErrorAlreadyReported(dispatcher_var, constraint, env, failure_expr)) return;
 
@@ -76832,7 +76992,7 @@ fn reportEqualityError(
         .type_does_not_support_equality = .{
             .dispatcher_var = dispatcher_var,
             .dispatcher_snapshot = snapshot,
-            .derive_blocker = if (derive_blocker) |component| try self.deriveBlockerForError(component) else null,
+            .derive_blocker = if (derive_blocker) |part| try self.deriveBlockerForError(part) else null,
             .fn_var = constraint.fn_var,
             .fn_region = self.getRegionAt(constraint.fn_var),
             .origin = constraint.origin,
