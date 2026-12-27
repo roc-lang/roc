@@ -10146,8 +10146,7 @@ A closure's capture list, which canonicalization writes, names a binding only
 for a reference the closure's body keeps in its source form: a runtime error
 canonicalization writes in place of an expression reads no variable of the
 operands it drops. The walk therefore finds every value a method's closures
-list, and a method calling a rejected method no longer lists it, since
-checking removes captures of binders whose every use it retires.
+list.
 
 Every method is therefore promoted to a procedure, or is a local procedure
 whose only declaration context is type variables, or is rejected. No later

@@ -7547,8 +7547,8 @@ fn rejectCapturingMethods(self: *Self) Allocator.Error!void {
 
 /// Debug-only invariant check: every value of an enclosing function body that
 /// a closure of a method's right-hand side lists as a capture was reported.
-/// Post-check lowering reads those lists, and canonicalization adds a binding
-/// to one only for a lookup it keeps in the closure's body.
+/// Canonicalization adds a binding to that list only for a lookup it keeps in
+/// the closure's body.
 fn debugAssertMethodCapturesReported(
     self: *const Self,
     scope: *const LexicalScope,
