@@ -19304,9 +19304,8 @@ fn beginOpenRound(self: *Self, run: *DerivedNeedsRun, env: *Env, deferred_start:
     defer open.deinit(self.gpa);
     try self.collectTypeVariables(run.parameters.items, &open);
     const unchanged = open.items.len == run.open.items.len and for (run.open.items) |previous| {
-        const root = self.types.resolveVar(previous).var_;
         for (open.items) |candidate| {
-            if (candidate == root) break;
+            if (self.types.variableHasRoot(previous, candidate)) break;
         } else break false;
     } else true;
     if (run.derived and unchanged) return false;
@@ -19383,7 +19382,7 @@ fn settleOpenRound(self: *Self, run: *const DerivedNeedsRun, env: *Env, deferred
         }
         const queued = env.deferred_static_dispatch_constraints.items()[deferred_start..];
         const waits = queued.len == before.items.len and for (queued, before.items) |now, earlier| {
-            if (now.var_ != earlier.var_ or !std.meta.eql(now.constraints, earlier.constraints)) break false;
+            if (!types_mod.sameOccurrence(now.var_, earlier.var_) or !std.meta.eql(now.constraints, earlier.constraints)) break false;
         } else true;
         if (waits) return;
         before.clearRetainingCapacity();
