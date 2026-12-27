@@ -78821,7 +78821,7 @@ fn stringLiteralRegionOfConversion(self: *Self, constraint: StaticDispatchConstr
 
 /// A rejection found while deciding what literals wait for. It determines
 /// nothing a literal could take, so it is reported once they have their
-/// defaults, showing the types they end up with.
+/// defaults, showing the types those defaults determine.
 const PostponedRejection = struct {
     dispatcher_var: Var,
     constraint: StaticDispatchConstraint,

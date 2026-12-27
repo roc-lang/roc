@@ -17098,10 +17098,13 @@ test "issue 14379 - a rejected comparison shows the types its literals take" {
     }
 }
 
-test "issue 14379 - a method missing from a value in an expect shows the types its literals take" {
+test "issue 14379 - a method missing from a value in an expect shows what its literals' defaults determine" {
     inline for (.{
-        .{ "{ id: 1 }.foo()", "{ id: Dec }" },
-        .{ "R({ id: 1 }).foo()", "[R({ id: Dec })]" },
+        .{ "{ id: 1.to_str() }.foo()", "{ id: Str }" },
+        .{ "R({ id: 1.to_str() }).foo()", "[R({ id: Str })]" },
+        // A default itself is shown as the program wrote the literal.
+        .{ "{ id: 1 }.foo()", "{ id: a } where [a.from_numeral" },
+        .{ "R({ id: 1 }).foo()", "[R({ id: a })] where [a.from_numeral" },
     }) |case| {
         var test_env = try TestEnv.init("Test", "expect " ++ case[0]);
         defer test_env.deinit();

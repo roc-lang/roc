@@ -18213,7 +18213,7 @@ the component directly (`w == w`) does, whichever is written first:
 A decision made before literals default can find that a plain record or tag union
 lacks a method, or cannot be compared. That determines nothing a literal could
 take, so it is reported once they have their defaults, and the report shows the
-types they end up with (`reportPostponedRejections`).
+types those defaults determine (`reportPostponedRejections`).
 
 It can also make an infinite type or repeat a dispatch, which are judged in that
 order after every decision, and it is checked before the literal type parameters
