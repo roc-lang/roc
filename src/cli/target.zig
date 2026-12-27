@@ -19,3 +19,4 @@ pub const LinkItem = compile.targets_config.LinkItem;
 pub const OutputKind = compile.targets_config.OutputKind;
 pub const WasmTargetConfig = compile.targets_config.WasmTargetConfig;
 pub const TargetsConfigDiagnostic = compile.targets_config.TargetsConfigDiagnostic;
+pub const joinHeaderPaths = compile.targets_config.joinHeaderPaths;

@@ -971,6 +971,49 @@ pub fn patternKind(store: *const NodeStore, pattern: CIR.Pattern.Idx) CIR.Patter
     return PatternNodes.kindAt(store, @fromBackingInt(@intCast(@backingInt(pattern)))) orelse .underscore;
 }
 
+/// The form of the tree a traversal reads: as checking left it, where a
+/// rejected node is a runtime error, or as written in source, reading through
+/// each runtime error to the node it replaced.
+pub const TreeForm = enum { checked, source };
+
+/// The kind of a statement in the tree's `form`.
+pub fn statementKindIn(store: *const NodeStore, comptime form: TreeForm, statement: CIR.Statement.Idx) CIR.Statement.Kind {
+    if (form == .checked) return store.statementKind(statement);
+    const tag = store.sourceNode(@fromBackingInt(@intCast(@backingInt(statement)))).tag;
+    return StatementNodes.kindOf(tag) orelse
+        base.invariant("unreachable, node is not a statement tag: {}", .{tag});
+}
+
+/// The kind of an expression in the tree's `form`.
+pub fn exprKindIn(store: *const NodeStore, comptime form: TreeForm, expr: CIR.Expr.Idx) CIR.Expr.Kind {
+    if (form == .checked) return store.exprKind(expr);
+    const tag = store.sourceNode(@fromBackingInt(@intCast(@backingInt(expr)))).tag;
+    return ExprNodes.kindOf(tag) orelse
+        base.invariant("unreachable, node is not an expression tag: {}", .{tag});
+}
+
+/// The fields of a statement whose kind in the tree's `form` is `kind`.
+pub inline fn statementFieldsIn(store: *const NodeStore, comptime form: TreeForm, statement: CIR.Statement.Idx, comptime kind: CIR.Statement.Kind) @FieldType(CIR.Statement, @tagName(kind)) {
+    return fieldsIn(StatementNodes, statementVariant, store, form, @fromBackingInt(@intCast(@backingInt(statement))), kind);
+}
+
+/// The fields of an expression whose kind in the tree's `form` is `kind`.
+pub inline fn exprFieldsIn(store: *const NodeStore, comptime form: TreeForm, expr: CIR.Expr.Idx, comptime kind: CIR.Expr.Kind) @FieldType(CIR.Expr, @tagName(kind)) {
+    return fieldsIn(ExprNodes, exprVariant, store, form, @fromBackingInt(@intCast(@backingInt(expr))), kind);
+}
+
+inline fn fieldsIn(comptime Family: type, comptime decodeVariant: anytype, store: *const NodeStore, comptime form: TreeForm, node_idx: Node.Idx, comptime kind: Family.Kind) @FieldType(Family.Union, @tagName(kind)) {
+    if (form == .checked) {
+        const view: NodeView(Family, decodeVariant, kind) = .{ .store = store, .node_idx = node_idx };
+        return view.decode();
+    }
+    const node = store.sourceNode(node_idx);
+    inline for (comptime Family.tagsOf(kind)) |tag| {
+        if (node.tag == @field(Node.Tag, @tagName(tag))) return decodeVariant(store, node_idx, tag, node.payload);
+    }
+    unreachable; // the caller read `kind` from this node, and `tagsOf` lists every tag of that kind
+}
+
 /// The kind of a type annotation, read from its node's tag alone.
 pub fn typeAnnoKind(store: *const NodeStore, type_anno: CIR.TypeAnno.Idx) CIR.TypeAnno.Kind {
     const node_idx: Node.Idx = @fromBackingInt(@intCast(@backingInt(type_anno)));
@@ -3382,6 +3425,15 @@ pub fn sourceNode(store: *const NodeStore, node_idx: Node.Idx) Node {
     if (node.tag != .malformed) return node;
     const source_node = node.getPayload().malformed.source_node.get() orelse return node;
     return store.replaced_source_nodes.get(@fromBackingInt(@intCast(source_node)));
+}
+
+/// Keep only the first `len` captures of closure expression `closure_idx`.
+pub fn shrinkClosureCaptures(store: *NodeStore, closure_idx: CIR.Expr.Idx, len: u32) void {
+    const node = store.nodes.get(@fromBackingInt(@intCast(@backingInt(closure_idx))));
+    std.debug.assert(node.tag == .expr_closure);
+    const closure = &store.closure_data.items()[node.getPayload().expr_closure.closure_data_idx];
+    std.debug.assert(len <= closure.captures_len);
+    closure.captures_len = len;
 }
 
 /// Updates the body of an e_lambda expression.

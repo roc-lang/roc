@@ -41,6 +41,7 @@ pub const DispatcherDoesNotImplMethod = types.DispatcherDoesNotImplMethod;
 pub const CopiedRequirement = types.CopiedRequirement;
 pub const SharedMethodUses = types.SharedMethodUses;
 pub const TypeDoesNotSupportEquality = types.TypeDoesNotSupportEquality;
+pub const DeriveBlocker = types.DeriveBlocker;
 pub const TypeDoesNotSupportMap = types.TypeDoesNotSupportMap;
 pub const UndeterminedCodecType = types.UndeterminedCodecType;
 pub const UndeterminedType = types.UndeterminedType;

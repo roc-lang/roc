@@ -160,6 +160,7 @@ const CheckedLirRoots = lowering_policy.CheckedLirRoots;
 const checkedRuntimeLoweringConfig = lowering_policy.checkedRuntimeLoweringConfig;
 const postCheckInlineModeForOpt = lowering_policy.postCheckInlineModeForOpt;
 const specConstrCloneInliningForOpt = lowering_policy.specConstrCloneInliningForOpt;
+const specConstrCallPatternCopiesForOpt = lowering_policy.specConstrCallPatternCopiesForOpt;
 const inlineExpectModeForOpt = lowering_policy.inlineExpectModeForOpt;
 const default_app = @import("default_app.zig");
 const install_store = @import("install.zig");
@@ -2338,7 +2339,7 @@ const RunPlatformLink = struct {
             .target = link_spec.target,
             .items = items,
             .platform_dir = try arena.dupe(u8, std.fs.path.dirname(platform.root_file) orelse "."),
-            .files_dir = try arena.dupe(u8, platform.config.inputs_dir orelse "targets"),
+            .files_dir = try arena.dupe(u8, platform.config.inputsDir()),
             .bundle_hash = if (bundle_hash) |hash| try arena.dupe(u8, hash) else null,
         };
     }
@@ -2474,7 +2475,7 @@ fn interpreterExeLinkInputsIdentity(
     for (link_items) |item| {
         switch (item) {
             .file_path => |file_name| {
-                const full_path = try std.fs.path.join(ctx.arena, &.{ platform_dir, files_dir, target_name, file_name });
+                const full_path = try roc_target.joinHeaderPaths(ctx.arena, platform_dir, &.{ files_dir, target_name, file_name });
                 const content: LinkFileContent = if (bundle_hash) |hash|
                     .{ .bundle_hash = hash }
                 else
@@ -2696,11 +2697,7 @@ const RunShimHost = struct {
             switch (item) {
                 .file_path => |file_name| {
                     // Resolve path: platform_dir / files_dir / target_name / file_name
-                    const full_path = std.fs.path.join(ctx.arena, &.{
-                        platform_dir, files_dir, target_name, file_name,
-                    }) catch {
-                        return error.OutOfMemory;
-                    };
+                    const full_path = try roc_target.joinHeaderPaths(ctx.arena, platform_dir, &.{ files_dir, target_name, file_name });
                     std.log.debug("Adding link item: {s}", .{full_path});
                     object_files.append(full_path) catch {
                         return error.OutOfMemory;
@@ -2751,9 +2748,7 @@ const RunShimHost = struct {
         const empty_files: []const []const u8 = &.{};
 
         // Build full path to platform files directory for sysroot lookup
-        const platform_files_dir = std.fs.path.join(ctx.arena, &.{ platform_dir, files_dir }) catch {
-            return error.OutOfMemory;
-        };
+        const platform_files_dir = try roc_target.joinHeaderPaths(ctx.arena, platform_dir, &.{files_dir});
 
         // The interpreter executable's shim references the same hosted and
         // runtime symbols compiled output would; the host inputs must define
@@ -8085,7 +8080,7 @@ fn discoverAndAddBundleInputs(
     if (platform_root_file) |pf| {
         if (build_env.getPlatformTargetsConfig()) |tc| {
             const pf_dir = std.fs.path.dirname(pf) orelse ".";
-            if (platform_validation.validateAllTargetFilesExist(ctx.arena, ctx.io.std_io, tc, pf_dir)) |result| {
+            if (try platform_validation.validateAllTargetFilesExist(ctx.arena, ctx.io.std_io, tc, pf_dir)) |result| {
                 _ = platform_validation.renderValidationError(ctx.gpa, result, stderr, ctx.reportConfig(.stderr));
                 return switch (result) {
                     .missing_target_file => error.MissingTargetFile,
@@ -9300,7 +9295,7 @@ fn collectPlatformLinkInputs(
             .target = target_name,
         } });
     };
-    const files_dir = targets_config.inputs_dir orelse "targets";
+    const files_dir = targets_config.inputsDir();
     var platform_files_pre = try std.array_list.Managed([]const u8).initCapacity(ctx.arena, 8);
     var platform_files_post = try std.array_list.Managed([]const u8).initCapacity(ctx.arena, 8);
     var hit_app = false;
@@ -9308,7 +9303,7 @@ fn collectPlatformLinkInputs(
     for (link_spec.items) |item| {
         switch (item) {
             .file_path => |path| {
-                const full_path = try std.fs.path.join(ctx.arena, &.{ platform_dir, files_dir, target_name, path });
+                const full_path = try roc_target.joinHeaderPaths(ctx.arena, platform_dir, &.{ files_dir, target_name, path });
                 std.Io.Dir.cwd().access(ctx.io.std_io, full_path, .{}) catch {
                     renderValidationError(ctx, .{ .missing_target_file = .{
                         .target = target,
@@ -9331,7 +9326,7 @@ fn collectPlatformLinkInputs(
 
     return .{
         .target_name = target_name,
-        .platform_files_dir = try std.fs.path.join(ctx.arena, &.{ platform_dir, files_dir }),
+        .platform_files_dir = try roc_target.joinHeaderPaths(ctx.arena, platform_dir, &.{files_dir}),
         .platform_files_pre = platform_files_pre.items,
         .platform_files_post = platform_files_post.items,
         .wasm = link_spec.wasm,
@@ -11078,6 +11073,7 @@ fn buildBoxyLibraryObjects(
             .phase_started_ns = phase_started_ns,
             .ready_ns = detail_started_ns,
             .want_pieces = !want_images,
+            .want_image = want_images,
         };
     }
 
@@ -11464,6 +11460,7 @@ const BoxyUnitTask = struct {
     /// The unit's key, computed by its task (`keyAndBuild`).
     key: compile.boxy_object_cache.Key = undefined,
     want_pieces: bool,
+    want_image: bool,
     outcome: Outcome = .pending,
 
     const Outcome = union(enum) {
@@ -11531,6 +11528,7 @@ const BoxyUnitTask = struct {
             .cache_manager = self.cache_manager,
             .key = self.key,
             .want_pieces = self.want_pieces,
+            .want_image = self.want_image,
             .test_unit = self.policy.test_units,
             .wasm_stack_checks = self.policy.wasm_stack_checks,
             .key_ns = self.key_ns,
@@ -14829,6 +14827,8 @@ test "post-check optimization scope per opt level" {
     try std.testing.expectEqual(lir.CheckedPipeline.SpecConstrCloneInlining.all_calls, specConstrCloneInliningForOpt(.speed));
     try std.testing.expectEqual(lir.CheckedPipeline.SpecConstrCloneInlining.all_calls, specConstrCloneInliningForOpt(.size));
     try std.testing.expectEqual(lir.CheckedPipeline.SpecConstrCloneInlining.no_calls, specConstrCloneInliningForOpt(.dev));
+    try std.testing.expectEqual(lir.CheckedPipeline.SpecConstrCallPatternCopies.beside_original, specConstrCallPatternCopiesForOpt(.speed));
+    try std.testing.expectEqual(lir.CheckedPipeline.SpecConstrCallPatternCopies.replacing_original, specConstrCallPatternCopiesForOpt(.size));
 }
 
 test "only optimized builds emit thread-confined count updates" {
@@ -18766,10 +18766,11 @@ fn renderReplResults(
             if (result.failure_detail) |detail| {
                 try stderr.writeAll(detail);
                 if (detail.len != 0 and detail[detail.len - 1] != '\n') try stderr.writeByte('\n');
-            } else {
+            } else if (result.inline_expect) {
                 // An `expect` statement the input ran, whose condition was
                 // false. The expect that holds the input itself ends in
-                // `Bool.True`.
+                // `Bool.True`, and when it did not compile, the errors that
+                // were reported already say why.
                 const source = if (result.source_env) |env| env.getSourceAll() else repl.source;
                 try stderr.print("This expect failed:\n\n{s}\n", .{source[result.region.start.offset..result.region.end.offset]});
             }

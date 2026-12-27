@@ -63,6 +63,50 @@ pub fn componentAddr(desc: *const TypeDesc, slot: [*]u8) [*]u8 {
     return boxPayloadAddr(desc.child.?, @ptrCast(@alignCast(slot)));
 }
 
+/// The most bytes `copySmall` copies.
+const max_small_copy = 32;
+
+/// Copy `size` bytes, at most `max_small_copy`, with loads and stores alone.
+/// Every byte is loaded before any is stored. A word, by far the most common
+/// component, takes one comparison.
+inline fn copySmall(dst: [*]u8, src: [*]const u8, size: u32) void {
+    std.debug.assert(size <= max_small_copy);
+    if (size == 8) return copyEnds(u64, dst, src, 8);
+    if (size > 16) return copyEnds(u128, dst, src, size);
+    if (size > 8) return copyEnds(u64, dst, src, size);
+    if (size >= 4) return copyEnds(u32, dst, src, size);
+    if (size >= 2) return copyEnds(u16, dst, src, size);
+    if (size == 1) dst[0] = src[0];
+}
+
+/// Copy `len` bytes, between one and two `T`s, by their first and last `T`.
+inline fn copyEnds(comptime T: type, dst: [*]u8, src: [*]const u8, len: u32) void {
+    const last = len - @sizeOf(T);
+    const head = @as(*align(1) const T, @ptrCast(src)).*;
+    const tail = @as(*align(1) const T, @ptrCast(src + last)).*;
+    @as(*align(1) T, @ptrCast(dst)).* = head;
+    @as(*align(1) T, @ptrCast(dst + last)).* = tail;
+}
+
+/// The most bytes `clearSmall` clears.
+const max_small_clear = 16;
+
+/// Zero `len` bytes, at most `max_small_clear`, with stores alone.
+inline fn clearSmall(dst: [*]u8, len: u32) void {
+    std.debug.assert(len <= max_small_clear);
+    if (len == 0) return;
+    if (len >= 8) return clearEnds(u64, dst, len);
+    if (len >= 4) return clearEnds(u32, dst, len);
+    if (len >= 2) return clearEnds(u16, dst, len);
+    dst[0] = 0;
+}
+
+/// Zero `len` bytes, between one and two `T`s, by their first and last `T`.
+inline fn clearEnds(comptime T: type, dst: [*]u8, len: u32) void {
+    @as(*align(1) T, @ptrCast(dst)).* = 0;
+    @as(*align(1) T, @ptrCast(dst + len - @sizeOf(T))).* = 0;
+}
+
 /// Move the value at `src` into the component slot `desc` describes,
 /// boxing it when the slot is a recursive type's box.
 fn writeComponent(desc: *const TypeDesc, slot: [*]u8, src: [*]const u8, ops: *RocOps) void {
@@ -168,6 +212,32 @@ pub fn boxPayloadAddr(desc: *const TypeDesc, box: *const usize) [*]u8 {
 pub fn buildRecord(desc: *const TypeDesc, dst: [*]u8, fields: []const [*]const u8, ops: *RocOps) void {
     const record = recordOf(desc, ops);
     if (fields.len > record.count) invariant(ops, "a record built from more fields than its descriptor has");
+    if (!buildSmallRecord(record, dst, fields)) @call(.never_inline, buildAnyRecord, .{ record, dst, fields, ops });
+}
+
+/// `buildRecord` for a record without recursion boxes that is given all its
+/// fields, each of them small, without a call. Returns false for any other
+/// record, whose bytes are then unspecified. No field's value has moved or
+/// been boxed by then, so the caller builds it from the start.
+inline fn buildSmallRecord(record: *const TypeDesc, dst: [*]u8, fields: []const [*]const u8) bool {
+    if (fields.len != record.count) return false;
+    var initialized_size: u32 = 0;
+    for (record.fields()) |*field| {
+        const size = field.desc.size;
+        if (size > max_small_copy or field.desc.kind == .recursive_box) return false;
+        copySmall(dst + field.offset, fields[field.field_index], size);
+        initialized_size += size;
+    }
+    const gap = record.size - initialized_size;
+    if (gap == 0) return true;
+    // Structural order sorts fields by descending alignment, so its only
+    // unwritten bytes are the ones after the last field.
+    if (record.flags.declared_order or gap > max_small_clear) return false;
+    clearSmall(dst + initialized_size, gap);
+    return true;
+}
+
+fn buildAnyRecord(record: *const TypeDesc, dst: [*]u8, fields: []const [*]const u8, ops: *RocOps) void {
     var initialized_size: u32 = 0;
     for (fields, 0..) |src, index| {
         const field = record.fieldBySemanticIndex(@intCast(index));
@@ -241,6 +311,31 @@ pub fn buildTag(desc: *const TypeDesc, discriminant: u32, dst: [*]u8, payloads: 
     if (discriminant >= union_desc.count) invariant(ops, "a tag's discriminant is past its union's variants");
     const variant = &union_desc.variants()[discriminant];
     if (payloads.len != variant.payload_count) invariant(ops, "a tag built with a different number of arguments than its descriptor has");
+    if (!buildSmallTag(union_desc, variant, dst, payloads)) @call(.never_inline, buildAnyTag, .{ union_desc, variant, dst, payloads, ops });
+}
+
+/// `buildTag` for a variant with at most one payload, a small one outside a
+/// recursion box that leaves few bytes unused, without a call.
+/// Returns false, having written nothing, for any other tag.
+inline fn buildSmallTag(union_desc: *const TypeDesc, variant: *const Variant, dst: [*]u8, payloads: []const [*]const u8) bool {
+    if (payloads.len > 1) return false;
+    if (payloads.len == 1 and variant.payload.kind == .recursive_box) return false;
+    const payload_size = if (payloads.len == 1) variant.payload.size else 0;
+    const unused = union_desc.size - payload_size;
+    if (unused > max_small_clear or payload_size > max_small_copy) return false;
+    if (payloads.len == 1) {
+        copySmall(dst, payloads[0], payload_size);
+    }
+    clearSmall(dst + payload_size, unused);
+    if (union_desc.discriminant_size == 1) {
+        dst[union_desc.discriminant_offset] = @intCast(variant.discriminant);
+    } else {
+        @call(.never_inline, writeDiscriminant, .{ union_desc, dst, variant.discriminant });
+    }
+    return true;
+}
+
+fn buildAnyTag(union_desc: *const TypeDesc, variant: *const Variant, dst: [*]u8, payloads: []const [*]const u8, ops: *RocOps) void {
     if (payloads.len == 1) {
         // A single payload starts at zero and writeComponent initializes
         // its entire slot, including a recursive box's pointer. Preserve
