@@ -63,11 +63,13 @@ Blake3Ref :: {}.{
 		for r in (0.U64).until(7) {
 			$s = round($s, $m)
 			if r < 6 {
-				$m = permutation.map(|p| at($m, p))
+				m = $m
+				$m = permutation.map(|p| at(m, p))
 			}
 		}
-		low = (0.U64).until(8).fold([], |acc, i| acc.append(at($s, i).bitwise_xor(at($s, i + 8))))
-		high = (0.U64).until(8).fold([], |acc, i| acc.append(at($s, i + 8).bitwise_xor(at(cv, i))))
+		s = $s
+		low = (0.U64).until(8).fold([], |acc, i| acc.append(at(s, i).bitwise_xor(at(s, i + 8))))
+		high = (0.U64).until(8).fold([], |acc, i| acc.append(at(s, i + 8).bitwise_xor(at(cv, i))))
 		low.concat(high)
 	}
 
