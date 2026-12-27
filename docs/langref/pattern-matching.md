@@ -96,6 +96,8 @@ identity = |value|
 `_ignored`, does give the value a name, but tells the compiler (and anyone reading the code) that
 you don't plan to use it, so you don't get an [unused name](naming#unused-names) warning.
 
+Each name in a pattern has to be different, so `(a, a)` and `("${a}.txt", a)` are both errors.
+
 ### Literals
 
 Number and string literals match values that are equal to them:

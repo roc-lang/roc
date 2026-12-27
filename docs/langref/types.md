@@ -330,6 +330,34 @@ name's meaning shouldn't depend on which of two definitions happens to come firs
 change which function gets called, and a method meant to call a top-level function of the
 same name could end up calling itself forever.)
 
+The same goes for [nested types](#nested-nominal-types):
+
+```roc
+Color := [Red, Green, Blue]
+
+Traffic := [].{
+    Color := [Red, Yellow, Green] # Warning: Color shadows the Color above
+
+    stop : Color
+    stop = Red # This is a Traffic.Color
+}
+```
+
+Outside the block, `Color` still means the top-level type, and `Traffic.Color` means the
+nested one.
+
+A [type alias](#type-aliases) that only gives the outer type its own name again doesn't get
+this warning, because both names mean the same type. That's how a type can make another type
+available under its own name:
+
+```roc
+Color := [Red, Green, Blue]
+
+Palette := [].{
+    Color : Color # No warning: Palette.Color is the Color above
+}
+```
+
 Names inside the block shadow members too. Here, the argument `owner` shadows the
 `owner` method, so it gets a warning even though the method is written after it:
 
