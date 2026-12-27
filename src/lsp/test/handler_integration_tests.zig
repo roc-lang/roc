@@ -323,6 +323,7 @@ pub const specs = [_]integration_spec.Spec{
     .{ .name = "binding handlers resolve plain var reassignment occurrences", .run = bindingHandlersResolvePlainReassignments },
     .{ .name = "binding handlers resolve structural var reassignment occurrences", .run = bindingHandlersResolveStructuralReassignments },
     .{ .name = "rename handler refuses a name already visible in scope", .run = renameHandlerRefusesNameAlreadyInScope },
+    .{ .name = "rename handler rewrites a string pattern capture", .run = renameHandlerRewritesStringPatternCapture },
     .{ .name = "rename handler distinguishes record labels from bindings (issue 12518)", .run = renameHandlerDistinguishesRecordLabelsFromBindings },
     .{ .name = "rename handler refuses a name that changes what it means", .run = renameHandlerRefusesMeaningChangingName },
     .{ .name = "rename handler refuses a document that does not compile", .run = renameHandlerRefusesUncompilableDocument },
@@ -1217,6 +1218,51 @@ pub fn renameHandlerRefusesNameAlreadyInScope() integration_spec.SpecError!void 
     const edits = try workspaceEditsFor(try allowed.result(), fixture.uri);
     try std.testing.expect(edits == .array);
     try std.testing.expectEqual(@as(usize, 2), edits.array.items.len);
+}
+
+/// Verifies a rename rewrites only the name inside a string pattern's `${...}`.
+pub fn renameHandlerRewritesStringPatternCapture() integration_spec.SpecError!void {
+    const allocator = test_env.allocator;
+    var tmp = test_env.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.dir.realPathFileAlloc(test_env.io, ".", allocator);
+    defer allocator.free(tmp_path);
+    const fixture = try renameFixture(allocator, tmp_path, "rename_capture.roc");
+    defer allocator.free(fixture.path);
+    defer allocator.free(fixture.uri);
+    const platform_path = try platformPath(allocator);
+    defer allocator.free(platform_path);
+
+    const source = try std.fmt.allocPrint(allocator,
+        \\app [main] {{ pf: platform "{s}" }}
+        \\
+        \\user_id = |path| match path {{
+        \\    "users/${{id}}" => id
+        \\    _ => "none"
+        \\}}
+        \\
+        \\main = user_id("users/42")
+    , .{platform_path});
+    defer allocator.free(source);
+
+    const rename = try std.fmt.allocPrint(allocator,
+        \\{{"jsonrpc":"2.0","id":2,"method":"textDocument/rename","params":{{"textDocument":{{"uri":"{s}"}},"position":{{"line":3,"character":13}},"newName":"name"}}}}
+    , .{fixture.uri});
+    defer allocator.free(rename);
+
+    const responses = try runSessionResponses(allocator, tmp_path, fixture.uri, source, &.{rename});
+    defer {
+        for (responses) |body| allocator.free(body);
+        allocator.free(responses);
+    }
+
+    var response = try responseById(allocator, responses, 2);
+    defer response.deinit();
+    const edits = try workspaceEditsFor(try response.result(), fixture.uri);
+    try std.testing.expect(edits == .array);
+    try std.testing.expectEqual(@as(usize, 2), edits.array.items.len);
+    try std.testing.expect(try hasEdit(edits, 3, 13, 15, "name"));
+    try std.testing.expect(try hasEdit(edits, 3, 21, 23, "name"));
 }
 
 /// Record labels do not reserve local names; only the patterns they contain do.

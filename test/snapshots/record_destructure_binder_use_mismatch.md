@@ -1,6 +1,6 @@
 # META
 ~~~ini
-description=A destructured binder whose use demands another type rejects its binding statement
+description=A destructured binder whose use demands another type is reported at that use
 type=snippet
 ~~~
 # SOURCE
@@ -12,20 +12,24 @@ first_tag = |item| {
 }
 ~~~
 # EXPECTED
-TYPE MISMATCH - record_destructure_binder_use_mismatch.md:3:4:3:8
+TYPE MISMATCH - record_destructure_binder_use_mismatch.md:4:13:4:17
 # PROBLEMS
 ~~~clojure
 (reports
 	(report
 		(severity runtime_error)
 		(title "Type Mismatch")
-		(region (start 3 4) (end 3 8))
+		(region (start 4 13) (end 4 17))
 		(headline
-			(reflow "This expression is used in an unexpected way."))
+			(reflow "The")
+			(reflow " ")
+			(reflow "first")
+			(reflow " ")
+			(reflow "argument being passed to this function has the wrong type."))
 		(document
-			(source-region (file "record_destructure_binder_use_mismatch.md") (start 3 4) (end 3 8) (annotation error) (line-text "\t{ tags, .. } = item"))
+			(source-region (file "record_destructure_binder_use_mismatch.md") (start 4 13) (end 4 17) (annotation error) (line-text "\tStr.concat(tags, \"!\")"))
 			(line-break)
-			(reflow "It has the type:")
+			(reflow "This argument has the type:")
 			(line-break)
 			(line-break)
 			(annotation-start code-block)
@@ -34,13 +38,25 @@ TYPE MISMATCH - record_destructure_binder_use_mismatch.md:3:4:3:8
 			(annotation-end)
 			(line-break)
 			(line-break)
-			(reflow "But you are trying to use it as:")
+			(reflow "But the function needs the")
+			(reflow " ")
+			(reflow "first")
+			(reflow " ")
+			(reflow "argument to be:")
 			(line-break)
 			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "Str")
-			(annotation-end))))
+			(annotation-end)
+			(line-break)
+			(line-break)
+			(annotated emphasis "Hint:")
+			(reflow " ")
+			(reflow "To get a representation of this value for debugging, use")
+			(reflow " ")
+			(annotated code "Str.inspect")
+			(reflow "."))))
 ~~~
 # TOKENS
 ~~~zig
@@ -97,13 +113,18 @@ NO CHANGE
 			(args
 				(p-assign (ident "item")))
 			(e-block
-				(s-runtime-error (tag "erroneous_value_expr"))
-				(e-call (constraint-fn-var 239)
-					(e-lookup-external
-						(builtin))
-					(e-runtime-error (tag "erroneous_value_use"))
-					(e-string
-						(e-literal (string "!"))))))
+				(s-let
+					(p-record-destructure
+						(destructs
+							(record-destruct (label "tags") (ident "tags")
+								(required
+									(p-assign (ident "tags"))))
+							(record-destruct (label "#others") (ident "#others")
+								(rest-pattern
+									(p-underscore)))))
+					(e-lookup-local
+						(p-assign (ident "item"))))
+				(e-runtime-error (tag "erroneous_value_expr"))))
 		(annotation
 			(ty-fn (effectful false)
 				(ty-record
