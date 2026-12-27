@@ -272,12 +272,12 @@ test "a contained type that keeps a method from being derived names variables as
         \\
         \\x = |w| { a: Keep.{ x: 2 }, b: Box.box(3) } == w
     ;
-    try expectReportShows(keep, title, "    { a: Keep(item), b: Box(a) }\n");
+    try expectReportShows(keep, title, "    { a: Keep(item), b: Box(c) }\n");
     try expectReportShows(keep, title,
         \\which does not have a method named `is_eq`:
         \\
-        \\    Box(a)
-        \\      where [a.from_numeral : Numeral -> Try(a, [InvalidNumeral(Str)])]
+        \\    Box(c)
+        \\      where [c.from_numeral : Numeral -> Try(c, [InvalidNumeral(Str)])]
     );
 }
 
@@ -306,7 +306,7 @@ test "a contained type in a declaration's backing is shown with the receiver's a
     , equality, "which does not have a method named `is_eq`:\n\n    Box(Str)");
     try expectReportShows(wrap ++
         \\
-        \\f : Wrap(Str), h -> h
+        \\f : Wrap(Str), _ -> _
         \\f = |x, h| x.to_hash(h)
     , "Missing Method", "For this to work, `Box(Str)` would need to have a method named `to_hash`");
     // `Outer` passes its own parameter on, inside a list.
