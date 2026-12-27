@@ -96,30 +96,6 @@ fn roc_crashed(bytes: [*]const u8, len: usize) callconv(.c) void {
     std.process.exit(1);
 }
 
-export fn roc_probe_roundtrip_u8x16(arg0: abi.RocU8x16) callconv(.c) abi.RocU8x16 {
-    return arg0;
-}
-export fn roc_probe_roundtrip_i8x16(arg0: abi.RocI8x16) callconv(.c) abi.RocI8x16 {
-    return arg0;
-}
-export fn roc_probe_roundtrip_u16x8(arg0: abi.RocU16x8) callconv(.c) abi.RocU16x8 {
-    return arg0;
-}
-export fn roc_probe_roundtrip_i16x8(arg0: abi.RocI16x8) callconv(.c) abi.RocI16x8 {
-    return arg0;
-}
-export fn roc_probe_roundtrip_u32x4(arg0: abi.RocU32x4) callconv(.c) abi.RocU32x4 {
-    return arg0;
-}
-export fn roc_probe_roundtrip_i32x4(arg0: abi.RocI32x4) callconv(.c) abi.RocI32x4 {
-    return arg0;
-}
-export fn roc_probe_roundtrip_u64x2(arg0: abi.RocU64x2) callconv(.c) abi.RocU64x2 {
-    return arg0;
-}
-export fn roc_probe_roundtrip_i64x2(arg0: abi.RocI64x2) callconv(.c) abi.RocI64x2 {
-    return arg0;
-}
 export fn roc_probe_roundtrip_vector_record(arg0: abi.ProbeVectorRecord) callconv(.c) abi.ProbeVectorRecord {
     return arg0;
 }
@@ -137,27 +113,6 @@ export fn roc_probe_roundtrip_vector_tag(arg0: abi.ProbeVectorTag) callconv(.c) 
 }
 export fn roc_probe_roundtrip_vector_tuple(arg0: abi.ProbeRoundtrip_vector_tupleArgs) callconv(.c) abi.__AnonStruct_fbe9eaebfd8c38fd {
     return .{ ._1 = arg0._1, ._2 = arg0._2, ._0 = arg0._0 };
-}
-
-export fn roc_probe_exhaust_registers(
-    arg0: i64,
-    arg1: i64,
-    arg2: i64,
-    arg3: i64,
-    arg4: i64,
-    arg5: i64,
-    arg6: f64,
-    arg7: f64,
-    arg8: f64,
-    arg9: f64,
-    arg10: f64,
-    arg11: f64,
-    arg12: f64,
-    arg13: f64,
-    arg14: abi.RocU8x16,
-) callconv(.c) abi.RocU8x16 {
-    _ = .{ arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13 };
-    return arg14;
 }
 
 export fn roc_probe_spill_vector_hva(
@@ -181,22 +136,10 @@ fn sameBytes(lhs: anytype, rhs: @TypeOf(lhs)) bool {
 fn checkProvidedAbi() void {
     const bits: u128 = 0x0ffeedfccbbaa9988776655443322110;
     const u8x16: abi.RocU8x16 = @bitCast(bits);
-    const i8x16: abi.RocI8x16 = @bitCast(bits);
-    const u16x8: abi.RocU16x8 = @bitCast(bits);
     const i16x8: abi.RocI16x8 = @bitCast(bits);
     const u32x4: abi.RocU32x4 = @bitCast(bits);
     const i32x4: abi.RocI32x4 = @bitCast(bits);
-    const u64x2: abi.RocU64x2 = @bitCast(bits);
     const i64x2: abi.RocI64x2 = @bitCast(bits);
-
-    if (!sameBytes(abi.roc_provide_u8x16(u8x16), u8x16)) fail("provided U8x16 mismatch", .{});
-    if (!sameBytes(abi.roc_provide_i8x16(i8x16), i8x16)) fail("provided I8x16 mismatch", .{});
-    if (!sameBytes(abi.roc_provide_u16x8(u16x8), u16x8)) fail("provided U16x8 mismatch", .{});
-    if (!sameBytes(abi.roc_provide_i16x8(i16x8), i16x8)) fail("provided I16x8 mismatch", .{});
-    if (!sameBytes(abi.roc_provide_u32x4(u32x4), u32x4)) fail("provided U32x4 mismatch", .{});
-    if (!sameBytes(abi.roc_provide_i32x4(i32x4), i32x4)) fail("provided I32x4 mismatch", .{});
-    if (!sameBytes(abi.roc_provide_u64x2(u64x2), u64x2)) fail("provided U64x2 mismatch", .{});
-    if (!sameBytes(abi.roc_provide_i64x2(i64x2), i64x2)) fail("provided I64x2 mismatch", .{});
 
     const wrapper: abi.ProbeVectorWrapper = .{ .only = u8x16 };
     if (!sameBytes(abi.roc_provide_vector_wrapper(wrapper), wrapper)) fail("provided vector wrapper mismatch", .{});
@@ -226,9 +169,6 @@ fn checkProvidedAbi() void {
             fail("provided vector tag payload mismatch", .{});
         }
     }
-
-    const exhausted = abi.roc_provide_exhaust_registers(1, 2, 3, 4, 5, 6, 0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, u8x16);
-    if (!sameBytes(exhausted, u8x16)) fail("provided exhausted-register vector mismatch", .{});
 
     const nested_hva: abi.ProbeNestedVectorHva = .{ .wrapped = u8x16, .raw = u8x16 };
     const nested_hva_back = abi.roc_provide_spill_vector_hva(u8x16, u8x16, u8x16, u8x16, u8x16, u8x16, u8x16, nested_hva);

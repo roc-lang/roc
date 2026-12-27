@@ -585,10 +585,19 @@ const glue_runtime_platforms = [_]GlueRuntimePlatform{
         .app_file = "contract.roc",
         .module_files = &.{ "A.roc", "B.roc", "Catalog.roc", "CatalogHost.roc" },
     },
-    // Vectors, and the aggregates and argument lists that contain them.
+    // Vectors inside aggregates, which ZigGlue cannot declare with Zig 0.17.
     .{
         .name = "layout-probe",
         .dir_path = "test/glue/layout-probe",
+        .platform_file = "main.roc",
+        .app_file = "contract.roc",
+        .module_files = &.{"Probe.roc"},
+        .every_native_host = true,
+    },
+    // Vectors passed and returned by themselves, which ZigGlue can declare.
+    .{
+        .name = "vector-argument-probe",
+        .dir_path = "test/glue/vector-argument-probe",
         .platform_file = "main.roc",
         .app_file = "contract.roc",
         .module_files = &.{"Probe.roc"},
@@ -26656,6 +26665,7 @@ test "Zig vector aggregate exclusion is limited to the Zig layout-probe host" {
 
     try std.testing.expect(!zigGlueUnsupportedVectorAggregates(.c, "layout-probe"));
     try std.testing.expect(!zigGlueUnsupportedVectorAggregates(.rust, "layout-probe"));
+    try std.testing.expect(!zigGlueUnsupportedVectorAggregates(.zig, "vector-argument-probe"));
     try std.testing.expect(!zigGlueUnsupportedVectorAggregates(.zig, "scalar-layout-probe"));
     try std.testing.expect(!zigGlueUnsupportedVectorAggregates(.zig, "dec-alignment-probe"));
 }
