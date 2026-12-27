@@ -53507,14 +53507,16 @@ const BodyContext = struct {
     /// `constant` of `view`, read at `request_node`, when the constant is
     /// polymorphic (design.md "Polymorphic Constants"): the instance root
     /// the read's edge names, through the edges of the scopes it forwards
-    /// the instance to, or the one the read's closed type names, as a
-    /// literal's root is read (`restoredLiteralArgument`), each decided
-    /// variable of that type at its one instantiation. Null, and the
-    /// reader computes the constant at the read, exactly for a monomorphic
-    /// constant (which has no instances), for the instance root's own
-    /// evaluation, and for an instance only inspection reaches
-    /// (`openInspectionReads`). Any other read that finds no instance is a
-    /// compiler bug.
+    /// the instance to, or the one at the constant's type as the read
+    /// instantiates it (`constantInstanceNode`), as a literal's root is read
+    /// (`restoredLiteralArgument`), each decided variable of that type at its
+    /// one instantiation. A body specialized at a wider row than the one
+    /// checking named the instance at widens the instance's value to the
+    /// read's row. Null, and the reader computes the constant at the read,
+    /// exactly for a monomorphic constant (which has no instances), for the
+    /// instance root's own evaluation, and for an instance only inspection
+    /// reaches (`openInspectionReads`). Any other read that finds no instance
+    /// is a compiler bug.
     fn restoredConstantInstance(self: *BodyContext, view: ModuleView, constant: checked.ComptimeRootId, request_node: NodeId, edge: ?checked.LiteralEdge) Allocator.Error!?DraftExprId {
         const wrapper = view.entry_wrappers.lookupByRoot(constant) orelse return null;
         if (view.templates.constantInstanceRequirement(&view.templates.get(wrapper.template.template)) == null) return null;
@@ -53530,36 +53532,101 @@ const BodyContext = struct {
         // root, in this body's module, whatever the request's type is
         // resolved to yet.
         if (edge) |use_edge| if (try self.restoredEdgeConstantInstance(view, constant, request_node, use_edge)) |restored| return restored;
-        // The read's type is closed but for variables no specialization input
-        // reaches: each is decided (design.md "Decided Variables"), and the
-        // instance is the one at its one instantiation, which checking
-        // sealed the instance root's type at. The live cells take that
-        // instantiation before the instance is read at them.
-        if (try self.graph.typeIsSpecializationChoiceDefaultable(request_node)) {
-            const ty = try self.graph.specializationChoiceTypeViewForNode(request_node);
-            if (!try self.graph.typeIsResolved(request_node)) {
-                try relateRequestComponent(self.graph, request_node, try self.graph.importMonoIndependent(ty));
-            }
-            // Every root of the constant at this type holds one value, so
-            // the read takes the first whose value this program has: stored,
-            // or evaluated by this program. A root of a module whose
-            // evaluation comes after this program's (an app's root, read by
-            // the platform's evaluation) has neither.
-            var found_root = false;
-            for (self.builder.literalArgumentRootIndex().instanceRootsOf(.{ .module = view.key.bytes, .node = @backingInt(constant), .kind = .constant_instance })) |candidate| {
+        const roots = self.builder.literalArgumentRootIndex().instanceRootsOf(.{ .module = view.key.bytes, .node = @backingInt(constant), .kind = .constant_instance });
+        // Every root of the constant at one type holds one value, so each
+        // lookup takes the first whose value this program has: stored, or
+        // evaluated by this program. A root of a module whose evaluation
+        // comes after this program's (an app's root, read by the platform's
+        // evaluation) has neither, and names no instance this program reads.
+        //
+        // A read whose type is an instance's own names that instance: the
+        // substitution such a type gives the constant's scheme is the
+        // instance's. Any other read's type lifts the instance's, which the
+        // substitution then gives.
+        if (try self.readConstantInstanceAtNode(roots, request_node, request_node)) |restored| return restored;
+        const instance_node = try self.constantInstanceNode(view, wrapper.template, request_node);
+        if (try self.readConstantInstanceAtNode(roots, instance_node, request_node)) |restored| return restored;
+        // A body specialized at a row its request determines, which can be
+        // wider than the row checking instantiated its template at, reads at
+        // that row an instance checking named at the narrower one. The value
+        // keeps its own row and is widened into the body's, as a read of any
+        // value is (design.md "Closed Result Rows At Template Boundaries").
+        // The body's row takes no value from outside the body and carries no
+        // constraint that closing a row does not discharge, so every instance
+        // whose rows the read's include holds this value.
+        if (try self.bodyRowIsRequestDetermined() and try self.graph.typeIsSpecializationChoiceDefaultable(instance_node)) {
+            const ty = try self.graph.specializationChoiceTypeViewForNode(instance_node);
+            for (roots) |candidate| {
                 const root_view = &self.builder.moduleViews()[candidate.view];
-                const argument = root_view.compile_time_roots.root(candidate.root).literal_argument orelse Common.invariant("a constant instance index entry named a root that is no instance");
-                const root_ty = try self.literalArgumentRootMono(root_view, argument);
-                if (root_ty != ty and !try self.typeStore().typeEql(self.nameStore(), root_ty, ty)) continue;
-                found_root = true;
-                if (try self.readConstantInstanceRoot(root_view, candidate.root, request_node)) |restored| return restored;
+                const root_ty = try self.literalArgumentRootMono(root_view, constantInstanceArgument(root_view, candidate.root));
+                if (!try self.typeStore().typeMatches(self.nameStore(), root_ty, ty, .right_rows_include_left)) continue;
+                const value = (try self.readConstantInstanceRoot(root_view, candidate.root, try self.graph.importMonoIndependent(root_ty))) orelse continue;
+                try self.relateDecidedVariables(instance_node, ty);
+                return try self.addExprWithTypeCell(DraftTypeCell.fromGraphNode(request_node), .{ .row_widen = .{ .value = value } });
             }
-            if (found_root) Common.invariant("no instance root of a polymorphic constant at a read's type is evaluated before a program that reads it");
         }
         if (@import("builtin").mode == .debug and !self.builder.openInspectionReads(view, constant)) {
-            Common.invariantFmt("a read of polymorphic constant root {d} names no instance (edge {s})", .{ @backingInt(constant), if (edge) |use_edge| @tagName(use_edge) else "none" });
+            Common.invariantFmt("a read of polymorphic constant root {d} names no instance this program has a value of (edge {s})", .{ @backingInt(constant), if (edge) |use_edge| @tagName(use_edge) else "none" });
         }
         return null;
+    }
+
+    /// The value at `request_node` of the first of a constant's instance
+    /// roots `roots` whose type is `instance_node`'s and whose value this
+    /// program has, or null when none is. That type is closed but for
+    /// variables no specialization input reaches: each is decided (design.md
+    /// "Decided Variables"), and the instance is the one at its one
+    /// instantiation, which checking sealed the instance root's type at. The
+    /// live cells, which the request shares, take that instantiation before
+    /// the instance is read at them.
+    fn readConstantInstanceAtNode(self: *BodyContext, roots: []const LiteralArgumentRootIndex.Candidate, instance_node: NodeId, request_node: NodeId) Allocator.Error!?DraftExprId {
+        if (!try self.graph.typeIsSpecializationChoiceDefaultable(instance_node)) return null;
+        const ty = try self.graph.specializationChoiceTypeViewForNode(instance_node);
+        for (roots) |candidate| {
+            const root_view = &self.builder.moduleViews()[candidate.view];
+            const root_ty = try self.literalArgumentRootMono(root_view, constantInstanceArgument(root_view, candidate.root));
+            if (root_ty != ty and !try self.typeStore().typeEql(self.nameStore(), root_ty, ty)) continue;
+            try self.relateDecidedVariables(instance_node, ty);
+            if (try self.readConstantInstanceRoot(root_view, candidate.root, request_node)) |restored| return restored;
+        }
+        return null;
+    }
+
+    /// Give each decided variable of `node`'s type its one instantiation,
+    /// which `ty` holds it at (`specializationChoiceTypeViewForNode`).
+    fn relateDecidedVariables(self: *BodyContext, node: NodeId, ty: Type.TypeId) Allocator.Error!void {
+        if (try self.graph.typeIsResolved(node)) return;
+        try relateRequestComponent(self.graph, node, try self.graph.importMonoIndependent(ty));
+    }
+
+    /// Whether the template whose body this context lowers is specialized at
+    /// the result row its request holds rather than at the row its use
+    /// recorded (`Builder.requestDeterminedSubstitution`).
+    fn bodyRowIsRequestDetermined(self: *BodyContext) Allocator.Error!bool {
+        const view = self.builder.moduleForDigest(names.procTemplateModuleDigest(self.owner_template));
+        const template = view.templates.get(self.owner_template.template);
+        return switch (try self.builder.requestDeterminedResultRow(view, template.checked_fn_root)) {
+            .none => false,
+            .variable => true,
+        };
+    }
+
+    /// The type of the instance a read at `request_node` names, of the
+    /// polymorphic constant whose entry wrapper is `wrapper` of `view`: the
+    /// constant's own type at the substitution the request gives its scheme,
+    /// as checking typed the instance's root. The read's type differs from it
+    /// where the read lifts a record or tag union of the constant's type into
+    /// a named type (design.md "Uncommitted Record Tails"): the method
+    /// `|x| x.n` called on a named record is a function of that named type,
+    /// and its instance is a function of the bare record.
+    fn constantInstanceNode(self: *BodyContext, view: ModuleView, wrapper: names.ProcTemplate, request_node: NodeId) Allocator.Error!NodeId {
+        const template = view.templates.get(wrapper.template);
+        const schema = templateSchemaIn(view, &template);
+        const subst = try self.substitutionAtRequest(schema, try self.graphFunctionNode(&.{}, request_node));
+        var instance_ctx = try BodyContext.init(self.allocator, self.builder, view, wrapper, self.graph, self.draft);
+        defer instance_ctx.deinit();
+        try instance_ctx.seedSubstitution(schema, subst);
+        return (try self.graph.functionNodes(try instance_ctx.instNode(template.checked_fn_root))).ret;
     }
 
     /// The Monotype of the type of `literal_argument` root `argument` of
@@ -53572,6 +53639,11 @@ const BodyContext = struct {
     fn literalArgumentRootMono(self: *BodyContext, view: ModuleView, argument: checked.LiteralArgumentRoot) Allocator.Error!Type.TypeId {
         if (argument.sealed) return try self.lowerTypeFromView(view, argument.ty);
         return try self.closedCheckedMonoOf(view, argument.ty);
+    }
+
+    /// The literal argument an entry of the instance index names.
+    fn constantInstanceArgument(root_view: ModuleView, root_id: checked.ComptimeRootId) checked.LiteralArgumentRoot {
+        return root_view.compile_time_roots.root(root_id).literal_argument orelse Common.invariant("a constant instance index entry named a root that is no instance");
     }
 
     /// The value of instance root `root_id` of `root_view` at `request_node`:
