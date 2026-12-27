@@ -2729,7 +2729,7 @@ Checking must evaluate every checked top-level expression and every selected
 compile-time root that can be evaluated without effectful calls or runtime
 data. It must run `crash`, `dbg`, and `expect` during that evaluation and
 output their diagnostics during `roc check`, and every other command does the
-same (see "Demand-Driven Compile-Time Evaluation").
+same (see "Every Requested Root Is Evaluated").
 
 A function-typed top-level binding whose entire checked right-hand side is one
 resolved procedure lookup already has its complete checked callable identity.
@@ -2881,8 +2881,8 @@ after the readers it reads (`valueFormReaderOrder`); across modules it
 completes a module after its imports, whose roots finalization completes
 first in either order it runs modules in (a module's evaluation during
 checking starts once its imports are complete, and a program's finalization
-takes its modules in dependency order). A read records no root read
-(`CompileTimeRootReadTable`), as no `.boxy` evaluation of a root does: the
+takes its modules in dependency order). Like every evaluation's output, the
+writer's records no root reads ("Every Requested Root Is Evaluated"): the
 read root is complete whenever the reader is. The checked artifact still carries each such root's
 request, entry wrapper template, and const template: the root graph walks no
 wrapper of a completed root, but a module's object defines the wrapper of a
@@ -3254,7 +3254,7 @@ program's root module, taken from its checked runtime requests (`runtimeRequests
 package and the packages it reaches through filesystem paths), with every
 literal conversion those roots reach hoisted, at the host's width, with
 expects run (`compileTimeTarget`). Every compilation evaluates every requested
-root ("Demand-Driven Compile-Time Evaluation"). When an LSS runtime consumer
+root ("Every Requested Root Is Evaluated"). When an LSS runtime consumer
 continues that specialization (see "Runtime Programs Read Stored Values"), its
 Solved policy is that of the program being built; otherwise, as in `roc check`,
 it is a dev build's (`CheckedPipeline.dev_inline_mode`). Inlining and SpecConstr preserve meaning,
@@ -3529,7 +3529,7 @@ report object bytes written/reused/validated, host bytes copied, peak retained
 host bytes, and archive members and symbol tables visited. Ordinary successful
 builds produce no new diagnostic output.
 
-### Demand-Driven Compile-Time Evaluation
+### Every Requested Root Is Evaluated
 
 Every compilation evaluates every compile-time root it requests, whatever the
 command and whatever its strategy, and reports every failure. `roc build` is
@@ -3566,67 +3566,23 @@ a dependency, which can be annoying. That case is rare, and it is a real defect
 in the code it points at, while consistency between commands and strategies
 matters to every build of every program, so the policy favors consistency.
 
-A test program that names its own roots lowers its compile-time roots on
-demand, and every one of its compile-time roots is a validation root, so it
-too evaluates every root it requests. In such a program a root is demanded
-when code that runs regardless of compile-time demand reads it, or when the
-body of a demanded root reads it. The code that runs regardless is the
-program's runtime roots, its static-data requests (provided data exports), and
-every literal root the specialization registers. A validation root (a
-pattern's validation, a binding whose right-hand side always crashes, or any
-compile-time root of such a test program) is demanded outright: it exists to
-run its `crash` and `dbg` behavior once in every lowering mode. Test execution
-metadata is translated through the program's demanded compile-time prefix; its
-source order and result slots remain unchanged. A read is a slot read of a root this
-compilation evaluates or the restore of a value an earlier compilation stored;
-each demands the root. The set is computed over the specialized program itself,
-so it is a function of the checked program and the build's roots, never of what
-any cache holds.
+A test program that names its own roots evaluates the same roots: its
+compile-time requests lead its root list, as in every program, and its tests
+follow them. Nothing computes which roots a program reads, and a module's
+evaluation output records no root reads: whether a root is evaluated never
+depends on another root's value being read or restored. A recorded read could
+also name a module the storing module does not import, since a specialization
+that roots of several modules share reads a polymorphic constant's instance
+from whichever of them holds it ("Polymorphic Constants"), and a module's cache
+entry names only modules its own key covers ("Lowering scope"). `dbg` observations
+replay for every root, whether this compilation evaluated it or restored its
+value, so a build reports the same observations with or without a cache and
+whatever an earlier command evaluated.
 
 Monotype declares every requested compile-time root up front: it reserves the
-root's entry template, so a read anywhere, including in a parallel worker's
-body draft, binds the root's real function id from the declaration table. A
-declared root's queued body is parked instead of entering the specialization
-queue. Demand is reachability over committed definitions: a definition
-references the definitions its body names and reads the roots its body reads,
-whether through a slot or as an expression standing for the root's value,
-and a slot read's initializer is representation evidence, not a call, so the
-walk does not follow it. After each drain of the queue, the walk extends from
-the program's entries, and from the definitions of demanded roots whose
-bodies that drain lowered, over the definitions the drain committed; every
-parked root a reachable definition reads moves into the queue, and the next
-drain lowers it. A discovery request can expose a parked procedure declaration before a later
-round's evaluation request completes its body. Body commit explicitly
-invalidates any earlier demand summary for that declaration, and a declaration
-already reached joins the next demand round at its newly committed body. No
-caller graph is rescanned: unchanged summaries and reached edges remain valid.
-The rounds end when nothing reachable demands another root.
-A definition nothing reachable references demands nothing, though it was
-committed: an immediate claim, for one, lowers a callee's reserved body for a
-caller that keeps its own copy. The roots whose bodies lowered are exactly the
-demanded roots; that is an invariant. The program lists the demanded roots
-first, in request order, and every other root after them, so a
-consumer's root manifest names positions after the compile-time roots as
-before. A declared root nothing demanded keeps its reserved declaration with
-a body that crashes; nothing calls it, it is no root, and reachability drops
-it from every consumer. The reservation cannot be withdrawn, because worker
-drafts bound its function id before demand was known.
-
-An expression stands for a root's value without a slot read in two ways: it
-restores the value an earlier compilation stored, or, in a program that does
-not evaluate the root (one that is not finalizing it), it evaluates the root's body in place. Monotype records both on the
-expression, and an expression that later becomes a copy of another, as a
-deferred constant use does when its restored value resolves, takes the
-copied expression's records.
-
-Each root a compilation evaluates records the checked roots its body reads,
-directly or through the code it reaches, in the module's
-`CompileTimeRootReadTable`, and each stored constant names the root that
-stored it (`StoredConstTemplate.root`). A compilation that restores a stored
-value therefore demands everything the value's own evaluation demanded,
-exactly as if it had lowered the root's body. `dbg` observations replay for
-every root, whether this compilation evaluated it or restored its value, so a build reports the same observations with or without a
-cache and whatever an earlier command evaluated.
+root's entry template and queues its body, so a read anywhere, including in a
+parallel worker's body draft, binds the root's real function id from the
+declaration table.
 
 The evaluation output is the checked module's own data: compile-time
 evaluation writes it and nothing else does, and it is stored in the module's
@@ -3645,7 +3601,7 @@ in place"), every unevaluated root returns to `pending`, and the module
 joins finalization with the compilation's other modules. Finalization
 requests only the pending roots of the modules it finalizes, so the reopened
 module's evaluated roots are restored from its store like any other module's,
-and its demanded pending roots evaluate against the same checked module data
+and its pending roots evaluate against the same checked module data
 through the same declared root functions an uncached compilation uses.
 Afterwards every requested root still pending is `unevaluated` again, and the
 module is written to the checked module cache again only when this
@@ -3736,12 +3692,10 @@ source-location pointer selects an older module
 for transplantation, and no per-program literal bundle or root-validation
 certificate is persisted under a source placement.
 
-Restoration preserves every root's explicit state. A cached root that was never
-demanded remains unevaluated; a command that newly demands it evaluates it and
-may write the more complete entry under the same checked identity. Stored
-root reads still name exact checked modules and roots, and stored debug
-observations replay in the ordinary demand order. A cache hit must not suppress
-required diagnostics or evaluate roots that the command does not demand.
+Restoration preserves every root's explicit state. A command that requests a
+root its cache entry left unevaluated evaluates it and may write the more
+complete entry under the same checked identity. Stored debug observations
+replay in root order. A cache hit must not suppress required diagnostics.
 
 An expensive stable computation, such as parsing a database schema, belongs in
 a separate module with its input and parser dependencies. Application edits then
@@ -7141,8 +7095,8 @@ cache hit with a matching key and version is consumed as already-checked output;
 the compiler must not pay an extra pass to rediscover whether the cached output
 is complete for the checked module. Which requested compile-time roots an entry
 evaluated is explicit in it: each root it did not evaluate carries the
-`unevaluated` payload, and a compilation that demands such a root evaluates it
-against the cached checked module ("Demand-Driven Compile-Time Evaluation").
+`unevaluated` payload, and a compilation that requests such a root evaluates it
+against the cached checked module ("Every Requested Root Is Evaluated").
 
 ## Def Checking Order
 
@@ -8955,9 +8909,8 @@ sealed. It consists of exactly these parts:
   checking writes when it completes, so every later analysis reads them
   from the module, after a cache hit as well. An exhaustiveness check's
   index in its list is its checked site id.
-- The evaluation output: the constant store (`ConstStore`), compile-time root
-  payloads and compile-time root reads. Compile-time evaluation writes it and
-  nothing else does.
+- The evaluation output: the constant store (`ConstStore`) and compile-time
+  root payloads. Compile-time evaluation writes it and nothing else does.
 
 **Sealing.** Checking canonicalizes the solver store in place as its last
 write before sealing it (`types.Store.canonicalizeAndSeal`). Every class comes
@@ -33236,8 +33189,13 @@ itself. After ARC materialization, explicit `incref`, `decref`, conditional
 `decref`, and `free` bookkeeping may appear between the discriminant read and
 its switch. These statements cannot rebind the scalar discriminant relation,
 so certification preserves its explicit provenance across them while still
-validating their balance effects against the exact restitution receipt. Every
-other intervening statement kills the refinement provenance.
+validating their balance effects against the exact restitution receipt. The
+residual release of a container that dies at the call precedes the discriminant
+read: it reads the container's remaining fields, after a dispatch on the
+container's own discriminant when it is a tag union, whose arms rejoin at its
+continuation. None of these statements reads or writes the call result, so
+certification finds the refinement past them. Every other intervening statement
+kills the refinement provenance.
 
 When the proof holds, call transfer removes the argument unit exactly as for
 an ordinary owned call and targets the outcome-specialized variant. The
@@ -33288,10 +33246,10 @@ arm disagree on a position that needs a receipt. Such an arm has one ownership
 state but receives the unit on only some of its paths, so it could neither keep
 nor release it; the debug certifier rejects that call, and one whose returned
 units no switch refines. Dismantle analysis records a field-place receipt
-only under the same refinement, agreement and owned-position conditions, so a recorded
-field or root receipt always selects the span. Fixed-point revisits replace or
-clear the whole call-position receipt set before recording a new atomic
-decision.
+only under the same refinement, agreement and owned-position conditions, so a
+field receipt of an aggregate used after the refinement, and a root receipt,
+always selects the span. Fixed-point revisits replace or clear the whole
+call-position receipt set before recording a new atomic decision.
 
 Evaluating a call argument binds an owned pure same-value alias of the
 caller's local, so the argument and the local are distinct names for one
@@ -33337,19 +33295,23 @@ the container is solved again without that receipt. A round only declines more
 receipts, representatives or views, so this terminates. Dismantle analysis
 records `(call statement, argument position) -> (root,
 field identity, refinement switch)` as explicit producer data. The caller ARC
-solver consumes that record together with the exact call-entry state. When the
-aggregate resource is still present as a residual shell, a restituting edge
-refills exactly that field in the root residual mask. When the aggregate
-resource has already ended after its last take, the field-read binding is the
-unit's carrier instead, so the restituting edge restores that standalone
-binding for ordinary path-local release. A structurally ownership-complete
-field or tag-payload read transfers only the root unit; dismantle analysis must
-not record a partial-field receipt for the same call position. A field or
-payload whose take released a recursion box gets no receipt of either kind,
-because its slot is gone: where an outcome still uses the aggregate, the read
-retains instead. Thus absent root,
-empty residual shell, and spent field remain distinct without manufacturing an
-aggregate value after its lifetime.
+solver consumes that record together with the liveness of the aggregate at the
+refinement switch. When some path from the switch still uses the aggregate, its
+resource reaches the switch as a residual shell, and a restituting edge refills
+exactly that field in the root residual mask. When no path does, the aggregate
+ends at or before the switch, for example at the call itself when the call also
+borrows another of its fields. No edge can refill it, and nothing rereads the
+field, so the record supplies no receipt: the field-read binding is the unit's
+carrier, and the argument is an ordinary dying one. It does not select the span
+by itself; when another argument does, the restituting edge restores that
+standalone binding for ordinary path-local release. A structurally
+ownership-complete field or tag-payload read transfers only the root unit;
+dismantle analysis must not record a partial-field receipt for the same call
+position. A field or payload whose take released a recursion box gets no receipt
+of either kind, because its slot is gone: where an outcome still uses the
+aggregate, the read retains instead. Thus absent root, empty residual shell, and
+spent field remain distinct without manufacturing an aggregate value after its
+lifetime.
 
 Each result-refinement switch carries at most one active receipt per call
 argument position. The structured ownership fixed point replaces or clears
@@ -37034,8 +36996,8 @@ function of type and pointer width only, and a debug compiler asserts that
 the committed layout's digest is the image's.
 
 A compile-time evaluation publishes each completed root to the shared slots
-later roots of the same evaluation read (Demand-Driven Compile-Time
-Evaluation). A root stored as an image at the layout it was evaluated at (no
+later roots of the same evaluation read ("Compile-Time Evaluation Under
+`.lss`"). A root stored as an image at the layout it was evaluated at (no
 stored shape, `ConstRootPlan.stored`, and a 64-bit evaluation) is published
 as that image is read: its root bytes and one node holding the block
 (`NativeRootExport.slotFromImage`), so publishing walks no evaluator memory
@@ -41505,16 +41467,12 @@ exactly as in the input's linear lookup. Workers build the same index over their
 borrowed views. Default-owner resolution uses
 this index rather than scanning all modules for every named type.
 
-Compile-time root declaration is an immutable checked request ordinal, not an
-eager Monotype specialization. Demand-driven runs commit the entire declaration
-manifest before workers start, without lowering its initializer signatures. A read records its declared ordinal in its
-private draft; ordered coordinator commit prepares that root's real function and
-replaces the explicit intent before final Monotype emission. Validation demand
-prepares roots through the same operation. Unread, unvalidated declarations create
-no type graph, specialization, function, or crash stub. Prepared roots retain the
-existing parked-body protocol and demand order; allocation failure aborts the
-compilation. Worker-visible request ordinals never change during compilation.
-
+Compile-time root declaration is an immutable checked request ordinal. The
+coordinator commits the entire declaration manifest, with each root's function
+and queued body, before workers start. A read records its declared ordinal in
+its private draft; ordered coordinator commit replaces the explicit intent with
+that root's real function before final Monotype emission. Worker-visible request
+ordinals never change during compilation.
 
 Named types and in-memory interface summaries select the same
 current checked occurrence for a closed checked type key and nominal owner.
