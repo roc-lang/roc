@@ -70,31 +70,6 @@ fn patternIdent(pattern: CIR.Pattern) ?base.Ident.Idx {
     };
 }
 
-fn statementTypeHeader(statement: CIR.Statement) ?CIR.TypeHeader.Idx {
-    return switch (statement) {
-        inline .s_alias_decl, .s_nominal_decl, .s_where_alias_decl => |alias| alias.header,
-        .s_decl,
-        .s_var,
-        .s_var_uninitialized,
-        .s_reassign,
-        .s_crash,
-        .s_dbg,
-        .s_expr,
-        .s_expect,
-        .s_for,
-        .s_while,
-        .s_infinite_loop,
-        .s_breakable_loop,
-        .s_break,
-        .s_return,
-        .s_import,
-        .s_type_anno,
-        .s_type_var_alias,
-        .s_runtime_error,
-        => null,
-    };
-}
-
 fn completionKindForExpr(expr: CIR.Expr) u32 {
     const tag = std.meta.activeTag(expr);
     return if (tag == .e_closure or tag == .e_lambda or tag == .e_hosted_lambda)
@@ -311,10 +286,17 @@ pub const CompletionBuilder = struct {
             };
             if (label.len == 0) continue;
 
-            const kind: u32 = if (label.len > 0 and std.ascii.isUpper(label[0]))
-                @backingInt(CompletionItemKind.class)
-            else
-                @backingInt(CompletionItemKind.function);
+            // An uppercase member is a type nested in the module. Its kind
+            // comes from the declaration the type's own exposed entry targets;
+            // entries for anything nested deeper inside it are skipped.
+            const kind: u32 = if (std.ascii.isUpper(label[0])) kind: {
+                if (@intFromPtr(label.ptr) + label.len != @intFromPtr(name.ptr) + name.len) continue;
+                const type_node = exp_entry.target.typeDeclNode() orelse continue;
+                const type_stmt: CIR.Statement.Idx = @fromBackingInt(@intCast(type_node));
+                const type_decl = module_lookup.getTypeDecl(module_env.store.getSourceStatement(type_stmt)) orelse
+                    base.invariant("compiler invariant violated: an exposed type's target is not a type declaration", .{});
+                break :kind @backingInt(type_decl.kind.completionKind());
+            } else @backingInt(CompletionItemKind.function);
 
             var detail: ?[]const u8 = null;
             var documentation: ?[]const u8 = null;
@@ -367,6 +349,21 @@ pub const CompletionBuilder = struct {
     ) Allocator.Error!bool {
         var added_any = false;
 
+        // Types declared under the namespace.
+        const type_statements = module_env.store.sliceStatements(module_env.all_statements);
+        for (type_statements) |stmt_idx| {
+            const type_decl = module_lookup.getTypeDecl(module_env.store.getSourceStatement(stmt_idx)) orelse continue;
+            const full_name = module_env.getIdentText(module_env.store.getTypeHeader(type_decl.header).name);
+            const label = namespaceMemberLabel(full_name, namespace_chain) orelse continue;
+            // Only a type declared directly under the namespace; a deeper one
+            // is reached through the type it is nested in.
+            if (label.len == 0 or @intFromPtr(label.ptr) + label.len != @intFromPtr(full_name.ptr) + full_name.len) continue;
+
+            if (try self.addItem(.{ .label = label, .kind = @backingInt(type_decl.kind.completionKind()), .detail = null })) {
+                added_any = true;
+            }
+        }
+
         // Top-level defs.
         const defs_slice = module_env.store.sliceDefs(module_env.all_defs);
         for (defs_slice) |def_idx| {
@@ -374,14 +371,10 @@ pub const CompletionBuilder = struct {
             const ident_idx = module_lookup.extractIdentFromPattern(&module_env.store, def.pattern) orelse continue;
             const full_name = module_env.getIdentText(ident_idx);
             const label = namespaceMemberLabel(full_name, namespace_chain) orelse continue;
-            if (label.len == 0) continue;
+            // An uppercase label is a type, added from its declaration above.
+            if (label.len == 0 or std.ascii.isUpper(label[0])) continue;
 
-            const kind: u32 = if (std.ascii.isUpper(label[0]))
-                @backingInt(CompletionItemKind.class)
-            else
-                @backingInt(CompletionItemKind.field);
-
-            if (try self.addItem(.{ .label = label, .kind = kind, .detail = null })) {
+            if (try self.addItem(.{ .label = label, .kind = @backingInt(CompletionItemKind.field), .detail = null })) {
                 added_any = true;
             }
         }
@@ -395,14 +388,10 @@ pub const CompletionBuilder = struct {
             const ident_idx = module_lookup.extractIdentFromPattern(&module_env.store, pattern_idx) orelse continue;
             const full_name = module_env.getIdentText(ident_idx);
             const label = namespaceMemberLabel(full_name, namespace_chain) orelse continue;
-            if (label.len == 0) continue;
+            // An uppercase label is a type, added from its declaration above.
+            if (label.len == 0 or std.ascii.isUpper(label[0])) continue;
 
-            const kind: u32 = if (std.ascii.isUpper(label[0]))
-                @backingInt(CompletionItemKind.class)
-            else
-                @backingInt(CompletionItemKind.field);
-
-            if (try self.addItem(.{ .label = label, .kind = kind, .detail = null })) {
+            if (try self.addItem(.{ .label = label, .kind = @backingInt(CompletionItemKind.field), .detail = null })) {
                 added_any = true;
             }
         }
@@ -431,13 +420,13 @@ pub const CompletionBuilder = struct {
         }
     }
 
-    /// Add type names (aliases and nominals) from a ModuleEnv.
+    /// Add type names (aliases, nominals and where aliases) from a ModuleEnv.
     fn addTypeNamesFromModuleEnv(self: *CompletionBuilder, module_env: *ModuleEnv) Allocator.Error!void {
         const statements_slice = module_env.store.sliceStatements(module_env.all_statements);
         for (statements_slice) |stmt_idx| {
             const stmt = module_env.store.getSourceStatement(stmt_idx);
-            const header_idx = statementTypeHeader(stmt) orelse continue;
-            const header = module_env.store.getTypeHeader(header_idx);
+            const type_decl = module_lookup.getTypeDecl(stmt) orelse continue;
+            const header = module_env.store.getTypeHeader(type_decl.header);
             const name = module_env.getIdentText(header.name);
             if (name.len == 0) continue;
 
@@ -451,7 +440,7 @@ pub const CompletionBuilder = struct {
 
             _ = try self.addItem(.{
                 .label = name,
-                .kind = @backingInt(CompletionItemKind.class),
+                .kind = @backingInt(type_decl.kind.completionKind()),
                 .detail = null,
                 .documentation = documentation,
             });
