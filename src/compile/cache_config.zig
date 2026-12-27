@@ -473,7 +473,8 @@ pub const Constants = struct {
     /// imported type, and records where that type's import is written.
     /// 227: a read of a `var` from inside another function is a runtime error
     /// with its own diagnostic, so no closure captures a `var`.
-    pub const CACHE_VERSION = 227;
+    /// 228: a type header stores its full 32-bit argument position and count.
+    pub const CACHE_VERSION = 228;
 };
 
 /// Configuration for the Roc cache system.

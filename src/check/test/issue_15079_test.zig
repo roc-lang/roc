@@ -397,7 +397,8 @@ test "issue 15079: a conflicting label is reported next to one whose payload is 
     const source =
         \\T(r) := [A(Str), B(Str), ..r]
         \\
-        \\Al : T([A(Missing), B(U64)])
+        \\show : T([A(Missing), B(U64)]) -> Str
+        \\show = |_| ""
     ;
     var env = try TestEnv.init("Test", source);
     defer env.deinit();
