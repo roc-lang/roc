@@ -21269,8 +21269,6 @@ const DraftStructuralEqMethodCall = struct {
     planned: PlannedComparison,
 };
 
-const DispatchCrashReason = enum { unreachable_value, checked_error };
-
 /// How a derived comparison or hash compares or hashes one component whose
 /// type it does not expand.
 const PlannedComparison = union(enum) {
