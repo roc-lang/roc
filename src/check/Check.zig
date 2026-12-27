@@ -26190,9 +26190,10 @@ pub fn checkExprRepl(self: *Self, expr_idx: CIR.Expr.Idx) std.mem.Allocator.Erro
     try self.closeWeakValueImplicitOpenExts(&env);
     try self.closeTopLevelValueRows(&env);
     try self.commitUncommittedTails(&env);
-    try self.checkRelationsAtModuleEnd(&env, .later);
+    try self.decideOpenRowsAtModuleEnd(&env, .now);
     self.endNestedDispatchLog();
     self.debugAssertOpenRowsDecided();
+    try self.freezeCodecDerivations(&env);
 
     try self.finalizeExpectEffectSlots();
     // Expression checking suppresses root selection, but constant-condition
@@ -52306,7 +52307,7 @@ fn finalizeTypes(self: *Self, env: *Env, scope: FinalizeScope) std.mem.Allocator
     // The derived codecs and the lifted copies have widened every open row
     // they can, so the methods held on one no scheme quantified are decided
     // now, before the judgments that read what the module's comparisons state.
-    try self.decideOpenRowsAtModuleEnd(env, if (scope == .module) .now else .later);
+    try self.decideOpenRowsAtModuleEnd(env, .now);
     try self.resolvePendingTupleAccesses(env, true);
     try self.checkAllConstraints(env);
     try self.checkDefaultRestrictions();
@@ -52315,7 +52316,7 @@ fn finalizeTypes(self: *Self, env: *Env, scope: FinalizeScope) std.mem.Allocator
     }
     // Checking a default or a requirement a use instantiated can state more
     // relations.
-    try self.decideOpenRowsAtModuleEnd(env, if (scope == .module) .now else .later);
+    try self.decideOpenRowsAtModuleEnd(env, .now);
 
     // LAST, deliberately: every acceptance/rejection judgment above—
     // `judgeOptionalFieldAccesses` (which may pin a literal-minted kind to
@@ -52327,7 +52328,6 @@ fn finalizeTypes(self: *Self, env: *Env, scope: FinalizeScope) std.mem.Allocator
     // defaults follow the late annotation audit; their dispatch work must
     // settle before the module freezes its codec derivations.
     try self.defaultLiteralFieldKinds(env);
-    if (scope == .repl_expr) try self.freezeCodecDerivations(env);
     if (std.debug.runtime_safety) {
         for (self.uses_with_deferred_callables.items) |use_idx| {
             const use = self.use_instances.items[use_idx];

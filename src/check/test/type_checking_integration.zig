@@ -17126,7 +17126,7 @@ test "issue 14379 - a literal a decided comparison's is_eq passes on takes its d
 test "issue 14379 - a literal a derived codec's method passes on takes its default before a row it determines is decided" {
     // Encoding `e` copies the `5`, which nothing outside the definition can
     // give a type.
-    inline for (.{ "check = |_| ", "check = |_| (|_| ", "expect " }) |opening| {
+    inline for (.{ .{ "check = |_| ", "" }, .{ "check = |_| (|_| ", ")({})" }, .{ "expect ", "" } }) |around| {
         inline for (.{
             "Json.to_str({{ f: e }}) == \"\" or [R({s})] == [R(e.get().{s}(e.get()))]",
             "[R({s})] == [R(e.get().{s}(e.get()))] or Json.to_str([{{ g: e }}]) == \"\"",
@@ -17144,8 +17144,8 @@ test "issue 14379 - a literal a derived codec's method passes on takes its defau
                 \\    }
                 \\}
                 \\
-            ++ opening ++ "{\n    e = E.of({})\n    ";
-            const closing = "\n}" ++ if (std.mem.endsWith(u8, opening, "(|_| ")) ")({})" else "";
+            ++ around[0] ++ "{\n    e = E.of({})\n    ";
+            const closing = "\n}" ++ around[1];
             {
                 var test_env = try TestEnv.init("Test", declarations ++ std.fmt.comptimePrint(comparisons, .{ "Before", "order_relative_to" }) ++ closing);
                 defer test_env.deinit();
