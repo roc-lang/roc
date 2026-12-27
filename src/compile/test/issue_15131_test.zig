@@ -103,3 +103,43 @@ test "issue 15131: each use of an unannotated is_eq call runs its own method whe
 test "issue 15131: each use of an unannotated is_eq call runs its own method when not specialized" {
     try harness.runLoweredInspection(varied_uses_source, .{ .specialization_strategy = .boxy }, expectMainSucceeds);
 }
+
+/// A name taken out of a constant record is a use of its own: its open tag
+/// union is decided as the plain one, so `==` and `is_eq` on it run the
+/// derived comparison, at the top level and inside a function.
+const destructured_constant_source =
+    \\constant = { tag: Red, count: 1.U64 }
+    \\{ tag, count } = constant
+    \\
+    \\same_tag = || tag.is_eq(tag)
+    \\
+    \\same_local_tag = |_| {
+    \\    { tag: local, count: _ } = constant
+    \\    local.is_eq(local)
+    \\}
+    \\
+    \\main! = |args| {
+    \\    n = args.len()
+    \\    if tag != (if n == 0 { Red } else { Blue }) {
+    \\        Err(Exit(1))
+    \\    } else if tag == (if n == 0 { Blue } else { Red }) {
+    \\        Err(Exit(2))
+    \\    } else if same_tag() != (n == 0) {
+    \\        Err(Exit(3))
+    \\    } else if !same_local_tag(args) {
+    \\        Err(Exit(4))
+    \\    } else if n + count != 1 {
+    \\        Err(Exit(5))
+    \\    } else {
+    \\        Ok({})
+    \\    }
+    \\}
+;
+
+test "issue 15131: a name taken out of a constant record compares when specialized" {
+    try harness.runLoweredInspection(destructured_constant_source, .{ .specialization_strategy = .lss }, expectMainSucceeds);
+}
+
+test "issue 15131: a name taken out of a constant record compares when not specialized" {
+    try harness.runLoweredInspection(destructured_constant_source, .{ .specialization_strategy = .boxy }, expectMainSucceeds);
+}

@@ -50347,14 +50347,20 @@ fn judgeRecordDestructBinds(self: *Self, env: *Env) std.mem.Allocator.Error!void
     // stays pending for the scope that owns it (finalize as the monomorphic
     // backstop, where every remaining non-generalized var is at rank).
     // Whichever binding the owner makes relates the binder's type to the
-    // field's value at the owner's rank, so everything that type holds stays
+    // field's value at the owner's rank, so everything both types hold stays
     // at that rank and no boundary nested inside the owner quantifies it
-    // first.
+    // first. The value's type can be this use's own copy, which nothing else
+    // keeps at that rank: were a nested boundary to quantify its open row, no
+    // use could answer a method the binder is called with, and nothing would
+    // decide it against the plain type (design.md "Methods On Open Rows"). A
+    // scheme's own field value is generalized already, and stays so.
     for (self.pending_record_destructs.items) |pending| {
         // An alias forwards the projection rather than consuming it at
         // one type. Its own boundary generalizes the copied payload.
         if (pending.forwarded_to != null) continue;
-        try self.pinReachableVarsAtRank(pending.binder_var, self.types.resolveVar(pending.presence_var).desc.rank, env);
+        const owner_rank = self.types.resolveVar(pending.presence_var).desc.rank;
+        try self.pinReachableVarsAtRank(pending.binder_var, owner_rank, env);
+        try self.pinReachableVarsAtRank(pending.payload_var, owner_rank, env);
     }
 }
 

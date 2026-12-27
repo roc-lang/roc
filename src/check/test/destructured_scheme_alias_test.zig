@@ -389,3 +389,69 @@ test "destructured scheme alias: annotated nominal-wrapped record with required 
     defer env.deinit();
     try env.assertNoErrors();
 }
+
+// While a constant's field kind is undetermined, each use of the name relates
+// its own copy of the field's value only when the kind settles. The copy's open
+// row waits with it, so a method the use calls is decided against the plain
+// type, in every construct that takes the constant apart.
+
+test "destructured scheme alias: a method missing on a pending field's open row is reported" {
+    const sources = [_][]const u8{
+        \\r = { a: B, b: 0.U64 }
+        \\{ a, b } = r
+        \\v = (a.foo(), b)
+        ,
+        \\r = ({ a: B }, 0.U64)
+        \\({ a }, b) = r
+        \\v = (a.foo(), b)
+        ,
+        \\r = { a: B, b: 0.U64 }
+        \\v = || {
+        \\    { a, b: _ } = r
+        \\    a.foo()
+        \\}
+        ,
+        \\r = { a: B, b: 0.U64 }
+        \\v = |_| match r {
+        \\    { a, b: _ } => a.foo()
+        \\}
+        ,
+    };
+    for (sources) |source| {
+        var env = try TestEnv.init("Test", source);
+        defer env.deinit();
+        try env.assertHasTypeError("Missing Method");
+    }
+}
+
+test "destructured scheme alias: a pending field's derived is_eq returns Bool" {
+    var env = try TestEnv.init("Test",
+        \\r = { a: B, b: 0.U64 }
+        \\{ a, b } = r
+        \\v : (Str, U64)
+        \\v = (a.is_eq(a), b)
+    );
+    defer env.deinit();
+    try env.assertOneTypeError("Type Mismatch");
+}
+
+test "destructured scheme alias: a pending field with a function payload has no is_eq" {
+    var env = try TestEnv.init("Test",
+        \\r = { a: B(|n| n + 1.U64), b: 0.U64 }
+        \\{ a, b } = r
+        \\v = (a.is_eq(a), b)
+    );
+    defer env.deinit();
+    try env.assertHasTypeError("Type Does Not Support Equality");
+}
+
+test "destructured scheme alias: methods on a pending field's open row are decided per use" {
+    var env = try TestEnv.init("Test",
+        \\r = { a: B, b: 0.U64 }
+        \\{ a, b } = r
+        \\same = || a.is_eq(a)
+        \\v = (a == B, a == C, a.is_eq(a), same(), b)
+    );
+    defer env.deinit();
+    try env.assertDefType("v", "(Bool, Bool, Bool, Bool, U64)");
+}

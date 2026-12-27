@@ -19349,9 +19349,13 @@ The kind rules:
   field access does, whether the record's kind was declared
   (`Stream.next!`'s body) or is a literal's still-flex kind. An entry a
   boundary retains for an enclosing owner pins every class its binder's
-  type reaches at the owner's rank: whichever binding the owner makes
-  relates that type to the field's value there, so no boundary nested
-  inside the owner may quantify it first. The result relation of a value
+  type and its field value's type reach at the owner's rank: whichever
+  binding the owner makes relates the two there, so no boundary nested
+  inside the owner may quantify either first. A use of a scheme alias's
+  pending field holds its own copy of that value, whose open row would
+  otherwise be quantified before the binder's requirements reach it, and no
+  use nor plain decision (Methods On Open Rows) would ever answer them. The
+  scheme's own field value is generalized already and stays so. The result relation of a value
   whose type reaches such a binder then waits for that owner (Row
   Subsumption, "Deferred result relations"), so the owner's judgment,
   including a kind another statement of the owner makes optional, is what
