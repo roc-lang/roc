@@ -32279,7 +32279,14 @@ it. The rule is part of the borrow solve, not of dismantling: owning the
 parameter is a demand on it like any other, so the callers' arguments, and the
 merged borrows they pass, are solved with it. It applies to a refcounted product
 of at most 64 ownership slots or a tag union, in a procedure without a pinned
-signature that returns only tag unions it constructs. Components are counted
+signature whose outcome rows, solved with the parameter owned, leave it
+untouched on at least one outcome. Without such an outcome no caller could get
+the parameter back whole, and owning it would only put it under the rule that
+retains the components every outcome moves; a function that splits a record
+into its fields on every path keeps its borrowed base, and its owned variant
+takes the fields. The rows come from the solver that later commits them, and a
+parameter it once finds untouched on no outcome stays so, since demands only
+add consumptions. Components are counted
 through nested products and through the payload of a tag union, whose variant's
 components hold the union's one unit when they hold every unit of that payload.
 A parameter with a component nothing consumes keeps its solved mode, because

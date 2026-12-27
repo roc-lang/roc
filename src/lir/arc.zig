@@ -21055,6 +21055,51 @@ test "RC outcome restitution keeps a parameter a callee could take fields from i
     try testing.expectEqual(@as(usize, 0), f.countRc(record, .incref));
 }
 
+test "RC a base signature owns a record its fields leave only where some outcome leaves it untouched" {
+    // The first outcome rebuilds the record from both its lists. The second
+    // either leaves the record alone, so a caller can get it back, or takes a
+    // list too, so no outcome could hand it back.
+    for ([_]bool{ true, false }) |leaves_untouched| {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
+        const outcome_layout = try f.layouts.putTagUnion(&.{
+            if (leaves_untouched) try f.layouts.ensureZstLayout() else f.list_i64,
+            f.pair_list,
+        });
+        const record = try f.local(f.pair_list);
+        const choose_param = try f.local(.i64);
+        const first = try f.local(f.list_i64);
+        const second = try f.local(f.list_i64);
+        const rebuilt = try f.local(f.pair_list);
+        const other = try f.local(f.list_i64);
+        const result = try f.local(outcome_layout);
+        const rebuild_ret = try f.ret(result);
+        const rebuild_tag = try f.assignTag(result, 1, rebuilt, rebuild_ret);
+        const rebuild = try f.assignStruct(rebuilt, &.{ first, second }, rebuild_tag);
+        const read_second = try f.assignRefField(second, record, 1, rebuild);
+        const read_first = try f.assignRefField(first, record, 0, read_second);
+        const other_ret = try f.ret(result);
+        const other_body = if (leaves_untouched)
+            try f.assignTag(result, 0, null, other_ret)
+        else
+            try f.assignRefField(other, record, 1, try f.assignTag(result, 0, other, other_ret));
+        const body = try f.switchStmt(choose_param, read_first, other_body, null);
+        const proc = try f.addProc(&.{ record, choose_param }, body, outcome_layout);
+
+        const rc = try testing.allocator.alloc(bool, f.store.localCount());
+        defer testing.allocator.free(rc);
+        for (rc, 0..) |*is_rc, local_index| {
+            const local = f.store.getLocal(@fromBackingInt(@intCast(@as(u32, @intCast(local_index)))));
+            is_rc.* = f.layouts.layoutContainsRefcounted(f.layouts.getLayout(local.layout_idx));
+        }
+        var solution = try arc_solve.solve(testing.allocator, &f.store, &f.layouts, rc, &.{}, true);
+        defer solution.deinit();
+        const expected: arc_sig.Mode = if (leaves_untouched) .owned else .borrowed;
+        try testing.expectEqual(expected, solution.sigOf(proc).paramMode(0));
+        try testing.expectEqual(leaves_untouched, !solution.availableOutcomeSpanOf(proc).isEmpty());
+    }
+}
+
 test "ARC outcome capability rejects a stale discriminant after return-local rebind" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
