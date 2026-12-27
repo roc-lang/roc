@@ -1045,18 +1045,30 @@ pub fn finalizeProgram(
     runtime_target: ?lir.CheckedPipeline.TargetConfig,
     unfiltered_options: Options,
 ) FinalizeError!ProgramSession {
-    if (unfiltered_options.dev_progress == null) {
-        var progress = DevProgressReporter.init(unfiltered_options);
-        defer progress.deinit();
-        var session_options = unfiltered_options;
-        session_options.dev_progress = &progress;
-        return finalizeProgram(allocator, modules, lowering_modules, unfiltered_program_roots, runtime_roots, runtime_target, session_options);
-    }
+    if (unfiltered_options.dev_progress != null)
+        return finalizeReportedProgram(allocator, modules, lowering_modules, unfiltered_program_roots, runtime_roots, runtime_target, unfiltered_options);
+    var progress = DevProgressReporter.init(unfiltered_options);
+    defer progress.deinit();
+    var session_options = unfiltered_options;
+    session_options.dev_progress = &progress;
+    return finalizeReportedProgram(allocator, modules, lowering_modules, unfiltered_program_roots, runtime_roots, runtime_target, session_options);
+}
+
+/// `finalizeProgram` in a session whose progress reporter exists.
+fn finalizeReportedProgram(
+    allocator: Allocator,
+    modules: []const ProgramModule,
+    lowering_modules: lir.CheckedPipeline.CheckedModuleSet,
+    unfiltered_program_roots: lir.CheckedPipeline.RootRequestSet,
+    runtime_roots: lir.CheckedPipeline.RootRequestSet,
+    runtime_target: ?lir.CheckedPipeline.TargetConfig,
+    unfiltered_options: Options,
+) FinalizeError!ProgramSession {
     const total_started_ns = if (unfiltered_options.timing) |timing| timing.start() else 0;
     defer if (unfiltered_options.timing) |timing| timing.finish(total_started_ns, .total);
     if (unfiltered_program_roots.source_modules.len != 0 and unfiltered_program_roots.source_modules.len != unfiltered_program_roots.requests.len)
         finalizationInvariant("program roots omitted their checked owners");
-    if (unfiltered_options.strategy == .boxy) return finalizeProgramBoxy(allocator, modules, lowering_modules, unfiltered_program_roots, runtime_roots, runtime_target, unfiltered_options);
+    if (unfiltered_options.strategy == .boxy) return finalizeReportedProgramBoxy(allocator, modules, lowering_modules, unfiltered_program_roots, runtime_roots, runtime_target, unfiltered_options);
     // A literal argument root is the `.boxy` evaluator's: a Solved program
     // neither specializes nor discovers through it, and the `.boxy`
     // evaluator evaluates it here as under `.boxy` (design.md "Literal
@@ -2157,13 +2169,25 @@ fn finalizeProgramBoxy(
     runtime_target: ?lir.CheckedPipeline.TargetConfig,
     options: Options,
 ) FinalizeError!ProgramSession {
-    if (options.dev_progress == null) {
-        var progress = DevProgressReporter.init(options);
-        defer progress.deinit();
-        var session_options = options;
-        session_options.dev_progress = &progress;
-        return finalizeProgramBoxy(allocator, modules, lowering_modules, program_roots, runtime_roots, runtime_target, session_options);
-    }
+    if (options.dev_progress != null)
+        return finalizeReportedProgramBoxy(allocator, modules, lowering_modules, program_roots, runtime_roots, runtime_target, options);
+    var progress = DevProgressReporter.init(options);
+    defer progress.deinit();
+    var session_options = options;
+    session_options.dev_progress = &progress;
+    return finalizeReportedProgramBoxy(allocator, modules, lowering_modules, program_roots, runtime_roots, runtime_target, session_options);
+}
+
+/// `finalizeProgramBoxy` in a session whose progress reporter exists.
+fn finalizeReportedProgramBoxy(
+    allocator: Allocator,
+    modules: []const ProgramModule,
+    lowering_modules: lir.CheckedPipeline.CheckedModuleSet,
+    program_roots: lir.CheckedPipeline.RootRequestSet,
+    runtime_roots: lir.CheckedPipeline.RootRequestSet,
+    runtime_target: ?lir.CheckedPipeline.TargetConfig,
+    options: Options,
+) FinalizeError!ProgramSession {
     var debug_events = DebugEvents{ .allocator = allocator };
     defer debug_events.deinit();
     if (options.early_evaluation) |early| try debug_events.adopt(&early.debug_events);

@@ -196,9 +196,9 @@ pub fn run(
 ) Common.LowerError!Output {
     var owned = solved;
     defer owned.deinit();
-    var index = try ProgramIndex.build(allocator, &owned, options.test_plan_metadata);
+    const index = try ProgramIndex.build(allocator, &owned, options.test_plan_metadata);
     defer index.deinit();
-    return runBorrowed(allocator, target_usize, &owned, &index, options);
+    return runBorrowed(allocator, target_usize, &owned, index, options);
 }
 
 /// The initialization condition of one loop-carried payload cell.
@@ -238,14 +238,16 @@ pub const ProgramIndex = struct {
 
     /// Index `solved`, whose roots `test_plan_metadata` describes. The type
     /// store memoizes the digests read here, which is the only change made to
-    /// the program.
+    /// the program. `deinit` releases the index's own allocation too.
     pub fn build(
         allocator: std.mem.Allocator,
         solved: *Solved.Program,
         test_plan_metadata: []const Common.RootTestPlanMetadata,
-    ) Common.LowerError!ProgramIndex {
+    ) Common.LowerError!*ProgramIndex {
         const lifted = &solved.lifted;
         const fn_count = lifted.fnCount();
+        const self = try allocator.create(ProgramIndex);
+        errdefer allocator.destroy(self);
 
         const source_digests = try allocator.alloc(?proc_identity.Identity, fn_count);
         errdefer allocator.free(source_digests);
@@ -283,7 +285,7 @@ pub const ProgramIndex = struct {
 
         const module_tables = try LirProgram.ModuleTables.build(allocator, lifted.sourceFiles(), lifted.loweringModules());
 
-        return .{
+        self.* = .{
             .allocator = allocator,
             .module_tables = module_tables,
             .source_digests = source_digests,
@@ -294,18 +296,21 @@ pub const ProgramIndex = struct {
             .recursive_value_capture_ids = recursive_value_capture_ids,
             .test_plans = test_plans,
         };
+        return self;
     }
 
     pub fn deinit(self: *ProgramIndex) void {
+        const allocator = self.allocator;
         self.module_tables.release();
-        self.test_plans.deinit(self.allocator);
+        self.test_plans.deinit(allocator);
         self.recursive_value_capture_ids.deinit();
         self.recursive_value_locals.deinit();
         self.payload_conditions.deinit();
-        self.source_symbols.deinit(self.allocator);
-        self.allocator.free(self.layout_keyed_source_digests);
-        self.allocator.free(self.source_digests);
+        self.source_symbols.deinit(allocator);
+        allocator.free(self.layout_keyed_source_digests);
+        allocator.free(self.source_digests);
         self.* = undefined;
+        allocator.destroy(self);
     }
 
     fn collectPayloadConditions(
@@ -16179,9 +16184,9 @@ test "shared procedure scheduling preserves exact specialization demand" {
     defer solved.deinit();
 
     for ([_]bool{ false, true }) |owner_first| {
-        var program_index = try ProgramIndex.build(allocator, &solved, &.{});
+        const program_index = try ProgramIndex.build(allocator, &solved, &.{});
         defer program_index.deinit();
-        var lowerer = try Lowerer.init(allocator, .u64, &solved, &program_index, .{});
+        var lowerer = try Lowerer.init(allocator, .u64, &solved, program_index, .{});
         defer lowerer.deinit();
         const direct_ty = try lowerer.types.add(.{ .primitive = .u8 });
         const owner: Type.FnId = @fromBackingInt(@intCast(@as(u32, @intCast(lowerer.fn_entries.items.len))));
@@ -16284,9 +16289,9 @@ test "compact comptime root descriptors survive solved teardown and direct LIR l
     var solved = try @import("lambda_solved/solve.zig").run(allocator, lifted);
     defer solved.deinit();
     {
-        var program_index = try ProgramIndex.build(allocator, &solved, &.{});
+        const program_index = try ProgramIndex.build(allocator, &solved, &.{});
         defer program_index.deinit();
-        var lowerer = try Lowerer.init(allocator, .u64, &solved, &program_index, .{});
+        var lowerer = try Lowerer.init(allocator, .u64, &solved, program_index, .{});
         defer lowerer.deinit();
         const ty = try lowerer.types.add(.{ .primitive = .u8 });
         const target = try lowerer.result.store.addLocal(.{ .layout_idx = .u8 });
@@ -16348,9 +16353,9 @@ test "layout lowering accepts tag payload alias backed by primitive" {
     const alias_name = try solved.lifted.names.internTypeName("Alias");
     const wrap_name = try solved.lifted.names.internTagLabel("Wrap");
 
-    var program_index = try ProgramIndex.build(allocator, &solved, &.{});
+    const program_index = try ProgramIndex.build(allocator, &solved, &.{});
     defer program_index.deinit();
-    var lowerer = try Lowerer.init(allocator, .u64, &solved, &program_index, .{});
+    var lowerer = try Lowerer.init(allocator, .u64, &solved, program_index, .{});
     defer lowerer.deinit();
 
     const u32_ty = try lowerer.types.add(.{ .primitive = .u32 });
@@ -16406,9 +16411,9 @@ test "layout lowering sorts a padding-free nominal record structurally" {
     const first_name = try solved.lifted.names.internRecordFieldLabel("first");
     const second_name = try solved.lifted.names.internRecordFieldLabel("second");
 
-    var program_index = try ProgramIndex.build(allocator, &solved, &.{});
+    const program_index = try ProgramIndex.build(allocator, &solved, &.{});
     defer program_index.deinit();
-    var lowerer = try Lowerer.init(allocator, .u64, &solved, &program_index, .{});
+    var lowerer = try Lowerer.init(allocator, .u64, &solved, program_index, .{});
     defer lowerer.deinit();
 
     const f32_ty = try lowerer.types.add(.{ .primitive = .f32 });
@@ -16464,9 +16469,9 @@ test "layout lowering keeps opted-in nominal record declaration order" {
     const first_name = try solved.lifted.names.internRecordFieldLabel("first");
     const second_name = try solved.lifted.names.internRecordFieldLabel("second");
 
-    var program_index = try ProgramIndex.build(allocator, &solved, &.{});
+    const program_index = try ProgramIndex.build(allocator, &solved, &.{});
     defer program_index.deinit();
-    var lowerer = try Lowerer.init(allocator, .u64, &solved, &program_index, .{});
+    var lowerer = try Lowerer.init(allocator, .u64, &solved, program_index, .{});
     defer lowerer.deinit();
 
     const f32_ty = try lowerer.types.add(.{ .primitive = .f32 });
@@ -16533,9 +16538,9 @@ test "a record row keeps its structural layout when a padded nominal backs onto 
         },
     });
 
-    var program_index = try ProgramIndex.build(allocator, &solved, &.{});
+    const program_index = try ProgramIndex.build(allocator, &solved, &.{});
     defer program_index.deinit();
-    var lowerer = try Lowerer.init(allocator, .u64, &solved, &program_index, .{});
+    var lowerer = try Lowerer.init(allocator, .u64, &solved, program_index, .{});
     defer lowerer.deinit();
 
     // The row lowers first, so nothing about the nominal is known to it, and
@@ -16563,9 +16568,9 @@ test "sparse local layout nodes commit in type id order" {
     const probe_name = try solved.lifted.names.internTypeName("ProbeLocal");
     const value_name = try solved.lifted.names.internRecordFieldLabel("value");
 
-    var program_index = try ProgramIndex.build(allocator, &solved, &.{});
+    const program_index = try ProgramIndex.build(allocator, &solved, &.{});
     defer program_index.deinit();
-    var lowerer = try Lowerer.init(allocator, .u64, &solved, &program_index, .{});
+    var lowerer = try Lowerer.init(allocator, .u64, &solved, program_index, .{});
     defer lowerer.deinit();
 
     const value_ty = try lowerer.types.add(.{ .primitive = .u32 });
@@ -16635,9 +16640,9 @@ test "named layout index reuses only representation-equivalent instantiations" {
     const equivalent_name = try solved.lifted.names.internTypeName("Equivalent");
     const different_name = try solved.lifted.names.internTypeName("Different");
 
-    var program_index = try ProgramIndex.build(allocator, &solved, &.{});
+    const program_index = try ProgramIndex.build(allocator, &solved, &.{});
     defer program_index.deinit();
-    var lowerer = try Lowerer.init(allocator, .u64, &solved, &program_index, .{});
+    var lowerer = try Lowerer.init(allocator, .u64, &solved, program_index, .{});
     defer lowerer.deinit();
 
     const first_u8 = try lowerer.types.add(.{ .primitive = .u8 });
@@ -16703,9 +16708,9 @@ test "named layout index reuses structurally equivalent recursive types" {
     const equivalent_name = try solved.lifted.names.internTypeName("EquivalentRecursive");
     const next_name = try solved.lifted.names.internRecordFieldLabel("next");
 
-    var program_index = try ProgramIndex.build(allocator, &solved, &.{});
+    const program_index = try ProgramIndex.build(allocator, &solved, &.{});
     defer program_index.deinit();
-    var lowerer = try Lowerer.init(allocator, .u64, &solved, &program_index, .{});
+    var lowerer = try Lowerer.init(allocator, .u64, &solved, program_index, .{});
     defer lowerer.deinit();
 
     const first_ty = try lowerer.types.add(.zst);
@@ -16757,9 +16762,9 @@ test "named layout index applies backing metadata by named type policy" {
     const module_identity = try solved.lifted.names.internModuleIdentity(&(@as([32]u8, @splat(0xD4))));
     const type_name = try solved.lifted.names.internTypeName("MetadataPolicy");
 
-    var program_index = try ProgramIndex.build(allocator, &solved, &.{});
+    const program_index = try ProgramIndex.build(allocator, &solved, &.{});
     defer program_index.deinit();
-    var lowerer = try Lowerer.init(allocator, .u64, &solved, &program_index, .{});
+    var lowerer = try Lowerer.init(allocator, .u64, &solved, program_index, .{});
     defer lowerer.deinit();
 
     const backing_ty = try lowerer.types.add(.{ .primitive = .u8 });
@@ -16844,9 +16849,9 @@ test "value encoding preserves tag identities but excludes finite call targets" 
     defer solved.deinit();
     const a = try solved.lifted.names.internTagLabel("A");
     const b = try solved.lifted.names.internTagLabel("B");
-    var program_index = try ProgramIndex.build(allocator, &solved, &.{});
+    const program_index = try ProgramIndex.build(allocator, &solved, &.{});
     defer program_index.deinit();
-    var lowerer = try Lowerer.init(allocator, .u64, &solved, &program_index, .{});
+    var lowerer = try Lowerer.init(allocator, .u64, &solved, program_index, .{});
     defer lowerer.deinit();
     const lhs_members = try lowerer.types.addFnVariants(&.{.{
         .id = undefined,
@@ -16893,9 +16898,9 @@ test "an inlined header-only operand keeps its concrete element layout" {
     const formal = try solved.lifted.addLocal(symbols.fresh(), lifted_header);
     const read = try solved.lifted.addExpr(.{ .ty = lifted_header, .data = .{ .local = formal } });
     try solved.expr_tys.append(allocator, header);
-    var program_index = try ProgramIndex.build(allocator, &solved, &.{});
+    const program_index = try ProgramIndex.build(allocator, &solved, &.{});
     defer program_index.deinit();
-    var lowerer = try Lowerer.init(allocator, .u64, &solved, &program_index, .{});
+    var lowerer = try Lowerer.init(allocator, .u64, &solved, program_index, .{});
     defer lowerer.deinit();
     const concrete = try lowerer.types.add(.{ .list = try lowerer.types.add(.{ .primitive = .str }) });
     try lowerer.local_map.put(formal, try lowerer.addTemp(concrete));
@@ -16921,9 +16926,9 @@ test "a lexical parameter read converts from the argument's bound encoding" {
     var symbols: Common.SymbolGen = .{};
     const formal = try solved.lifted.addLocal(symbols.fresh(), lifted_declared);
     try solved.local_tys.append(allocator, declared);
-    var program_index = try ProgramIndex.build(allocator, &solved, &.{});
+    const program_index = try ProgramIndex.build(allocator, &solved, &.{});
     defer program_index.deinit();
-    var lowerer = try Lowerer.init(allocator, .u64, &solved, &program_index, .{});
+    var lowerer = try Lowerer.init(allocator, .u64, &solved, program_index, .{});
     defer lowerer.deinit();
     const requested = try lowerer.lowerType(.global(declared));
     const bound = try lowerer.types.add(.{ .tag_union = try lowerer.types.addTags(&.{
@@ -16947,9 +16952,9 @@ test "typed boundaries from empty rows are terminal even with matching layouts" 
     const allocator = std.testing.allocator;
     var solved = emptySolvedProgramForTest(allocator);
     defer solved.deinit();
-    var program_index = try ProgramIndex.build(allocator, &solved, &.{});
+    const program_index = try ProgramIndex.build(allocator, &solved, &.{});
     defer program_index.deinit();
-    var lowerer = try Lowerer.init(allocator, .u64, &solved, &program_index, .{});
+    var lowerer = try Lowerer.init(allocator, .u64, &solved, program_index, .{});
     defer lowerer.deinit();
     const empty = try lowerer.types.add(.{ .tag_union = .empty() });
     const u64_ty = try lowerer.types.add(.{ .primitive = .u64 });
@@ -16978,9 +16983,9 @@ test "layout lowering preserves recursive slots across cached children (issue 11
         const second = try solved.lifted.names.internRecordFieldLabel("second");
         const end = try solved.lifted.names.internTagLabel("End");
         const more = try solved.lifted.names.internTagLabel("More");
-        var program_index = try ProgramIndex.build(allocator, &solved, &.{});
+        const program_index = try ProgramIndex.build(allocator, &solved, &.{});
         defer program_index.deinit();
-        var lowerer = try Lowerer.init(allocator, .u64, &solved, &program_index, .{});
+        var lowerer = try Lowerer.init(allocator, .u64, &solved, program_index, .{});
         defer lowerer.deinit();
 
         const record = try lowerer.types.add(.zst);

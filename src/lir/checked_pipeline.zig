@@ -2098,7 +2098,7 @@ pub const PreparedSolved = struct {
     lifted_expr_count: usize,
     /// What every consumer reads about the whole program, built for the first
     /// one and borrowed by them all.
-    lowering_index: ?postcheck.SolvedLirLower.ProgramIndex = null,
+    lowering_index: ?*postcheck.SolvedLirLower.ProgramIndex = null,
 
     /// The evaluated roots this producer program records reads of. Whoever
     /// materializes completed values materializes these and no others.
@@ -2136,7 +2136,7 @@ pub const PreparedSolved = struct {
 
     /// Release the retained solved program and its owned continuation metadata.
     pub fn deinit(self: *PreparedSolved) void {
-        if (self.lowering_index) |*index| index.deinit();
+        if (self.lowering_index) |index| index.deinit();
         self.program.deinit();
         self.inline_plan.deinit();
         self.allocator.free(self.test_plan_metadata);
@@ -2245,10 +2245,9 @@ fn generateConsumerLir(prepared: *PreparedSolved, consumer: Consumer) LowerResou
     defer lir_gen_timing_scope.end();
     var local_parallel_metrics: SolvedLirParallelMetrics = .{};
     const parallel_metrics = solvedLirMetricsOutput(target, &local_parallel_metrics);
-    if (prepared.lowering_index == null) {
-        prepared.lowering_index = try postcheck.SolvedLirLower.ProgramIndex.build(allocator, &prepared.program, prepared.test_plan_metadata);
-    }
-    var lowered = try postcheck.SolvedLirLower.runBorrowed(allocator, target.target_usize, &prepared.program, &prepared.lowering_index.?, .{
+    const lowering_index = prepared.lowering_index orelse try postcheck.SolvedLirLower.ProgramIndex.build(allocator, &prepared.program, prepared.test_plan_metadata);
+    prepared.lowering_index = lowering_index;
+    var lowered = try postcheck.SolvedLirLower.runBorrowed(allocator, target.target_usize, &prepared.program, lowering_index, .{
         .root_manifest = consumer.roots,
         .site_code_keys = target.site_code_keys,
         .owned_proc_signatures = target.owned_proc_signatures,
