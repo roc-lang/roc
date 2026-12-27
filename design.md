@@ -3918,7 +3918,17 @@ several times is not a chain of wrappers: each call site of a wrapper
 duplicates at most a few expanded statements. A leaf emits no calls only when
 it contains no runtime-calling low-level operations, refcount helper calls,
 allocating list literals, erased or dynamic calls, or diagnostic calls, and
-every procedure it calls is always-inline and emits no calls itself; it is
+every procedure it calls is always-inline and emits no calls itself. A builtin
+that is pinned inline at every call (`BuiltinFn.inlinePin`) and whose common
+path neither calls nor loops is not a call to a leaf: the uniqueness probes,
+`list_replace_unsafe`, `list_set` of an item without refcounts, and
+`list_swap` of an item narrow enough to move in one step. It counts as the
+statements its inlined body adds. Its only call copies a shared list, off the
+common path, and LLVM's cost model charges that call at full price, so left
+to LLVM a helper that writes a few items would stay out of line in the loop
+that calls it. `list_set` of a refcounted item releases the item it
+overwrites, which is a call on every write. To a wrapper a pinned builtin is
+still the one operation wrapped. A leaf is
 loop-free only when neither it nor any always-inline callee contains a loop;
 and its size counts a copy of each such callee at each of its call sites, so
 the leaf budget bounds what every call site of a leaf duplicates. A helper is
@@ -3938,8 +3948,9 @@ A size build (`--opt=size`) selects nothing: every function the module
 defines, including the linked builtins and the private runtime, carries
 LLVM's `optsize` and `minsize` and no `inlinehint`, so LLVM's size cost model
 is the one measure of every inlining decision, exactly as it is for a C or
-Zig module built for minimum size. The pinned leaf builtins keep
-`alwaysinline` in every mode.
+Zig module built for minimum size. The builtins pinned in every
+build keep `alwaysinline`; those pinned only in speed builds, `list_set` and
+`list_swap`, leave the decision to the size cost model.
 
 A size build for a WebAssembly target with bulk memory (`wasm32`, not
 `wasm32v1`) also lowers every `llvm.memcpy`, `llvm.memmove` and
@@ -18112,7 +18123,9 @@ that type, so either answers a call on it, and a call one of them already
 answered keeps that one (`recordedWhereMethodSignature`). Pinned by
 `test/cli/methods_on_open_rows/TwoRowRecordsMadeOne.roc`.
 A requirement on `ρ` therefore never depends on which of those records the
-body called the method on.
+body called the method on. It is a requirement about the record wherever `ρ`
+occurs in the type, including where `ρ` is a type of its own (`f : T(r) ->
+Str` with `T(v) : { a : U64, ..v }`, or `f : r, { a : U64, ..r } -> Str`).
 
 A requirement is decided once, when the receiver's type is known, never
 twice and never field by field at the call site of the method:
@@ -18205,6 +18218,11 @@ types they end up with (`reportPostponedRejections`).
 It can also make an infinite type or repeat a dispatch, which are judged in that
 order after every decision, and it is checked before the literal type parameters
 nothing fixes are grounded.
+
+A plain tag union or record whose type contains itself is decided like any other.
+A method it lacks is a mistake of its own, since naming the type would not supply
+the method, so it is reported beside the infinite type, whether the value is used
+at the top level or inside a definition.
 
 Deciding a value nested `d` levels deep therefore decides `d` comparisons, each
 of which asks about everything inside it. What one level learns is kept for the

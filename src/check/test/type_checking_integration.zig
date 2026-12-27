@@ -16938,6 +16938,14 @@ const nested_comparisons = [_][]const u8{
     "R(1, S(2, w)) == R(1, S(2, w))",
 };
 
+/// Each call has a stack frame of its own, so a test that checks many programs
+/// needs no more stack than one that checks a single program.
+fn assertChecksClean(source: []const u8) TestEnv.TestEnvError!void {
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+    try test_env.assertNoErrors();
+}
+
 test "issue 14379 - a nested comparison fixes a type before anything inside it is decided" {
     const uses = [_][2][]const u8{
         .{ "[X, Y]", "W.payload(w) == X" },
@@ -16953,11 +16961,21 @@ test "issue 14379 - a nested comparison fixes a type before anything inside it i
     inline for (.{ "check = |_| {", "expect {" }) |header| {
         inline for (nested_comparisons) |equal| {
             inline for (uses) |use| {
-                var test_env = try TestEnv.init("Test", nestedComparisonFixesPayload(use[0], header, equal, use[1]));
-                defer test_env.deinit();
-                try test_env.assertNoErrors();
+                try assertChecksClean(nestedComparisonFixesPayload(use[0], header, equal, use[1]));
             }
         }
+    }
+}
+
+test "issue 14379 - a type that contains itself also reports the method it lacks, wherever it is used" {
+    inline for (.{
+        "g = f(S(A))",
+        "g = |_| {\n    _y = f(S(A))\n    1\n}",
+        "expect {\n    y = f(S(A))\n    y == y\n}",
+    }) |use| {
+        var test_env = try TestEnv.init("Test", "f = |n| {\n    _x = if n.foo() { S(n) } else { n }\n    n\n}\n\n" ++ use);
+        defer test_env.deinit();
+        try test_env.assertTypeErrorTitles(&.{ "Missing Method", "Anonymous Recursion", "Anonymous Recursion" });
     }
 }
 
