@@ -14,6 +14,14 @@ A := [A].{
 
 Inner(b) := [I(b)].{
 	foo = |Inner.I(x)| x.deep()
+	times = |i, n| if (n == 0.U8) 0 else i.foo().val() + i.times(n - 1)
+}
+
+# Every method here takes its types through `times`, which calls itself.
+Twice(a) := [Tw(a)].{
+	is_eq = |Twice.Tw(x), Twice.Tw(y)| x.times(2) == y.times(2)
+	to_hash = |Twice.Tw(x), hasher| hasher.write_u64(x.times(2))
+	encoder_for = |encoding| |Twice.Tw(x), state| U64.encoder_for(encoding)(x.times(2), state)
 }
 
 Same(a) := [E(a)].{
@@ -105,10 +113,12 @@ total = |v, n| if (n == 0.U8) 0 else match v.map(|i| i.foo().val()) {
 	Nothing => 0
 }
 
-total! = |v, n| if (n == 0.U8) 0 else match v.map!(|i| {
-	echo!("visit\n")
-	i.foo().val()
-}) {
+total! = |v, n| if (n == 0.U8) 0 else match v.map!(
+	|i| {
+		echo!("visit\n")
+		i.foo().val()
+	},
+) {
 	Some(k) => k + total!(v, n - 1)
 	Nothing => 0
 }
@@ -133,6 +143,8 @@ main! = |args| {
 	echo!("parser_for ${Str.inspect(parsed)}\n")
 	some : [Some(Inner(A)), Nothing]
 	some = Some(inner)
+	twice = Twice.Tw(inner)
+	echo!("through recursion ${Str.inspect({ twice, n } == { twice, n: args.len() })} ${Set.from_list([(twice, n), (twice, args.len())]).len().to_str()} ${Json.to_str({ twice, size: 1.U8 })} ${Str.inspect(some.map(|i| i.times(2)))} ${Str.inspect(some.map!(|i| i.times(2)))}\n")
 	echo!("map ${total(some, 2).to_str()}\n")
 	echo!("map! ${total!(some, 1).to_str()}\n")
 	Ok({})
