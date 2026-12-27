@@ -4430,11 +4430,7 @@ fn compileSnapshotReplInspectedModule(
             .module,
             source,
             &.{},
-            .{
-                .env = bm.builtin_module.env,
-                .indices = bm.builtin_indices,
-                .artifact = &bm.checked_artifact,
-            },
+            eval_mod.test_helpers.PrePublishedBuiltin.fromModules(bm),
             null,
         )
     else
@@ -4459,11 +4455,7 @@ fn compileSnapshotReplNamedRootModule(
     root_name: []const u8,
     config: *const Config,
 ) SnapshotError!eval_mod.test_helpers.CompiledProgram {
-    const pre_published_builtin: ?eval_mod.test_helpers.PrePublishedBuiltin = if (config.builtin_modules_ref) |bm| .{
-        .env = bm.builtin_module.env,
-        .indices = bm.builtin_indices,
-        .artifact = &bm.checked_artifact,
-    } else null;
+    const pre_published_builtin: ?eval_mod.test_helpers.PrePublishedBuiltin = if (config.builtin_modules_ref) |bm| eval_mod.test_helpers.PrePublishedBuiltin.fromModules(bm) else null;
     var resources = try eval_mod.test_helpers.parseAndCanonicalizeNamedRootModuleWithBuiltin(
         allocator,
         app_io,

@@ -1345,11 +1345,7 @@ fn sharedPrePublishedBuiltin(allocator: Allocator) SweepError!helpers.PrePublish
     if (shared_builtins == null) {
         shared_builtins = try eval.BuiltinModules.init(allocator, std.testing.io);
     }
-    return .{
-        .env = shared_builtins.?.builtin_module.env,
-        .indices = shared_builtins.?.builtin_indices,
-        .artifact = &shared_builtins.?.checked_artifact,
-    };
+    return helpers.PrePublishedBuiltin.fromModules(&shared_builtins.?);
 }
 
 /// Fail with rendered diagnostics when a case's source does not check.

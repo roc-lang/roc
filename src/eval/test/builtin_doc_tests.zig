@@ -98,11 +98,7 @@ var shared_builtins: ?*eval_mod.BuiltinModules = null;
 /// Borrow the shared Builtin as a `PrePublishedBuiltin`, or null before setup.
 fn prePublishedBuiltin() ?test_helpers.PrePublishedBuiltin {
     const bm = shared_builtins orelse return null;
-    return .{
-        .env = bm.builtin_module.env,
-        .indices = bm.builtin_indices,
-        .artifact = &bm.checked_artifact,
-    };
+    return test_helpers.PrePublishedBuiltin.fromModules(bm);
 }
 
 /// Absolute path to the checkout's Builtin.roc.

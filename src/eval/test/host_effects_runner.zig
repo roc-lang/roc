@@ -28,11 +28,7 @@ const helpers = eval.test_helpers;
 var baked_builtins: eval.BuiltinModules = undefined;
 
 fn bakedBuiltin() helpers.PrePublishedBuiltin {
-    return .{
-        .env = baked_builtins.builtin_module.env,
-        .indices = baked_builtins.builtin_indices,
-        .artifact = &baked_builtins.checked_artifact,
-    };
+    return helpers.PrePublishedBuiltin.fromModules(&baked_builtins);
 }
 const RuntimeHostEnv = eval.RuntimeHostEnv;
 const LoweredProgram = helpers.LoweredProgram;

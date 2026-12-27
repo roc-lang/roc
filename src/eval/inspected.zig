@@ -16,6 +16,7 @@ const roc_target = @import("roc_target");
 const reporting = @import("reporting");
 
 const builtin_static = can.BuiltinStatic;
+const BuiltinModules = @import("BuiltinModules.zig").BuiltinModules;
 const CompileTimeFinalization = @import("compile_time_finalization.zig");
 const Interpreter = @import("interpreter.zig").Interpreter;
 const RuntimeHostEnv = @import("runtime_host.zig");
@@ -271,6 +272,15 @@ pub const PrePublishedBuiltin = struct {
     env: *const ModuleEnv,
     indices: CIR.BuiltinIndices,
     artifact: *check.CheckedArtifact.CheckedModuleArtifact,
+
+    /// Borrow the compiler's baked Builtin, which must outlive every use.
+    pub fn fromModules(modules: *BuiltinModules) PrePublishedBuiltin {
+        return .{
+            .env = modules.builtin_module.env,
+            .indices = modules.builtin_indices,
+            .artifact = &modules.checked_artifact,
+        };
+    }
 };
 
 /// Fully parsed, canonicalized, and type-checked module ready for LIR lowering.

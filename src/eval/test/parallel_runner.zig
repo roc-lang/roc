@@ -90,11 +90,7 @@ const LoweredProgram = helpers.LoweredProgram;
 var baked_builtins: eval.BuiltinModules = undefined;
 
 fn bakedBuiltin() helpers.PrePublishedBuiltin {
-    return .{
-        .env = baked_builtins.builtin_module.env,
-        .indices = baked_builtins.builtin_indices,
-        .artifact = &baked_builtins.checked_artifact,
-    };
+    return helpers.PrePublishedBuiltin.fromModules(&baked_builtins);
 }
 
 const RunnerError = helpers.TestHelperError || std.mem.Allocator.Error || std.fmt.ParseIntError || std.process.SpawnError || std.process.Child.WaitError || std.Io.File.OpenError || std.Io.File.Reader.Error || std.Io.File.Writer.Error || std.Io.File.LockError || std.Io.Dir.RealPathFileAllocError || std.Io.Dir.WriteFileError || error{
@@ -2731,14 +2727,13 @@ pub fn main(init: std.process.Init) RunnerError!void {
     const max_children: usize = effectiveMaxChildren(cli, cpu_count, @max(parallel_count, 1));
     llvm_eval_slot_count = max_children;
 
-    // Worker modes: on Windows the harness pool spawned this process with
-    // `--worker-stream` (requests arrive on stdin, framed results leave on
-    // stdout). The worker
-    // re-applied the same filters above, so indices stay aligned with the
-    // parent's test list.
     baked_builtins = try eval.BuiltinModules.init(gpa, io);
     defer baked_builtins.deinit();
 
+    // Worker modes: on Windows the harness pool spawned this process with
+    // `--worker-stream` (requests arrive on stdin, framed results leave on
+    // stdout). The worker re-applied the same filters above, so indices stay
+    // aligned with the parent's test list.
     trace_worker.stamp("pre worker mode");
     if (Pool.runWorkerMode(io, cli, tests, effectiveHangTimeoutMs(cli))) {
         trace_worker.stamp("worker mode done");

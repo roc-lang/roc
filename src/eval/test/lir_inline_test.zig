@@ -134,11 +134,7 @@ fn sharedPrePublishedBuiltin() TestError!helpers.PrePublishedBuiltin {
         shared_test_builtins = try eval.BuiltinModules.init(std.heap.page_allocator, std.testing.io);
     }
 
-    return .{
-        .env = shared_test_builtins.?.builtin_module.env,
-        .indices = shared_test_builtins.?.builtin_indices,
-        .artifact = &shared_test_builtins.?.checked_artifact,
-    };
+    return helpers.PrePublishedBuiltin.fromModules(&shared_test_builtins.?);
 }
 
 fn lowerModule(
