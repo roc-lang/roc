@@ -4600,19 +4600,10 @@ pub const Store = struct {
         return DescStore.sameContent(self.descs.getRow(a), self.descs.getRow(b));
     }
 
-    /// `resolveVarWord`, compressing the storage path on the way.
-    pub fn resolveVarWordAndCompressPath(self: *Self, var_: Var) ResolvedVarWord {
-        return self.resolveVarWordAndCompressPathWith(.plain, var_);
-    }
-
-    /// `resolveVarWordAndCompressPath` for the unifier (see `WriteFamily`),
-    /// which compresses no path while a probe is open.
+    /// `resolveVarWord` for the unifier (see `WriteFamily`), compressing the
+    /// storage path on the way unless a probe is open.
     pub fn unifierResolveVarWord(self: *Self, var_: Var) ResolvedVarWord {
-        return self.resolveVarWordAndCompressPathWith(.unifier, var_);
-    }
-
-    fn resolveVarWordAndCompressPathWith(self: *Self, comptime family: WriteFamily, var_: Var) ResolvedVarWord {
-        const root = self.findStorageRootAndCompressPath(family, var_);
+        const root = self.findStorageRootAndCompressPath(.unifier, var_);
         return .{
             .var_ = root.meta.checked_var,
             .is_root = var_ == root.meta.checked_var,

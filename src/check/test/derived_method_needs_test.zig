@@ -194,6 +194,19 @@ test "a derived parser_for needs is_eq and to_hash of a set's items" {
     );
 }
 
+test "a derived parser_for needs is_eq and to_hash of what a set's records hold" {
+    try expectNeeds(
+        \\Test :: [].{
+        \\    Unique(a) :: { items : Set({ x : a }) }.{
+        \\        parser_for : _
+        \\    }
+        \\}
+    ,
+        \\Test.Unique.parser_for 4 format.parse_record_start format.parse_record_field format.parse_record_after_field format.skip_record_field format.rename_field format.missing_field format.parse_list_start format.parse_list_next format.parse_list_after_item method.parser_for method.is_eq method.to_hash: a, b, c, d, b, b, b, b, b, b, b, b, b, a, (b -> (c -> Try({ rest: c, value: a }, d))), a, (a, a -> Bool), a, (a, Hasher -> Hasher) -> {}
+        \\
+    );
+}
+
 test "a derived codec no caller can satisfy is unavailable" {
     try expectNeeds(
         \\Test :: [].{

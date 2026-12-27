@@ -9763,7 +9763,7 @@ fn finishUnify(self: *Self, result: unifier.Result, b: Var, env: *Env, owner: De
 
 /// `runUnify` for a relation whose operands an earlier relation has often
 /// merged already. Operands in one class are related: the unifier would
-/// compress both paths, as here, and find the pair related before writing
+/// resolve both, as here, and find the pair related before writing
 /// anything, leaving its scratch reset and nothing for the checker to adopt.
 /// Only a constructor-backing root relation can still reject such a pair.
 /// Looking for the shared class costs every other pair two more root lookups
@@ -9771,8 +9771,8 @@ fn finishUnify(self: *Self, result: unifier.Result, b: Var, env: *Env, owner: De
 fn runUnifyOftenRelated(self: *Self, a: Var, b: Var, env: *Env, opts: *const unifier.Options) Allocator.Error!unifier.Result {
     if (opts.root_relation == .ordinary and self.types.resolveDescIdx(a) == self.types.resolveDescIdx(b)) {
         if (opts.on_mismatch == .poison_to_err) self.types.assertNoProbeOpen();
-        _ = self.types.resolveVarWordAndCompressPath(a);
-        _ = self.types.resolveVarWordAndCompressPath(b);
+        _ = self.types.unifierResolveVarWord(a);
+        _ = self.types.unifierResolveVarWord(b);
         self.unify_scratch.reset();
         self.debugAssertArraysInSync();
         return .unified;
