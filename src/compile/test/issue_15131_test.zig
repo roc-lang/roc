@@ -88,6 +88,8 @@ const varied_uses_source =
     \\        Err(Exit(4))
     \\    } else if never.len() != 0 {
     \\        Err(Exit(5))
+    \\    } else if !same(if n == 0 { Red } else { Blue }, Red) {
+    \\        Err(Exit(6))
     \\    } else {
     \\        Ok({})
     \\    }
