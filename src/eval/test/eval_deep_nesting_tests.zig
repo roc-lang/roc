@@ -21,6 +21,14 @@ const stack_bytes = 4 * 1024 * 1024;
 /// per-level recursion cost.
 const shallow_stack_bytes = 2 * 1024 * 1024;
 
+/// Half of `depth` on half of its stack allows each level the same stack while
+/// doing about a quarter of the superlinear work.
+const superlinear_depth = depth / 2;
+const superlinear_depth_str = std.fmt.comptimePrint("{d}", .{superlinear_depth});
+comptime {
+    std.debug.assert(superlinear_depth * stack_bytes == depth * shallow_stack_bytes);
+}
+
 /// Each loop of a loop nest keeps a set of every enclosing loop's iteration
 /// state, so its ownership facts cost the square of its depth.
 const loop_depth = 300;
@@ -283,10 +291,10 @@ const cases = [_]TestCase{
         // Comparing the values would recurse once per level at runtime, which
         // is the program's own depth; the untaken branch still compiles the
         // equality of the deep type.
-        .source = "nested = " ++ repeat("Ok(", depth) ++ "1.U64" ++ repeat(")", depth) ++
+        .source = "nested = " ++ repeat("Ok(", superlinear_depth) ++ "1.U64" ++ repeat(")", superlinear_depth) ++
             "\ncompare = |n| if n == 0 { 1.U64 } else if nested == nested { 2.U64 } else { 3.U64 }\nmain = compare(0.U64)\n",
         .expected = .{ .inspect_str = "1" },
-        .stack_bytes = stack_bytes,
+        .stack_bytes = shallow_stack_bytes,
     },
     .{
         .name = "issue 11698: long call chain",
@@ -304,10 +312,10 @@ const cases = [_]TestCase{
         .source_kind = .module,
         // Each method's body dispatches on the next type's value, whose
         // method checking resolves on demand.
-        .source = numberedLines(depth, "T{d} := [V{d}(U64)].{{\n    step = |T{d}.V{d}(x)| T{d}.V{d}(x).step()\n}}\n", struct { usize, usize, usize, usize, usize, usize }, methodChainArgs) ++
-            "T" ++ depth_str ++ " := [V" ++ depth_str ++ "(U64)].{\n    step = |T" ++ depth_str ++ ".V" ++ depth_str ++ "(x)| x\n}\nrun = |n| if n == 0 { 1.U64 } else { T0.V0(n).step() }\nmain = run(0.U64)\n",
+        .source = numberedLines(superlinear_depth, "T{d} := [V{d}(U64)].{{\n    step = |T{d}.V{d}(x)| T{d}.V{d}(x).step()\n}}\n", struct { usize, usize, usize, usize, usize, usize }, methodChainArgs) ++
+            "T" ++ superlinear_depth_str ++ " := [V" ++ superlinear_depth_str ++ "(U64)].{\n    step = |T" ++ superlinear_depth_str ++ ".V" ++ superlinear_depth_str ++ "(x)| x\n}\nrun = |n| if n == 0 { 1.U64 } else { T0.V0(n).step() }\nmain = run(0.U64)\n",
         .expected = .{ .inspect_str = "1" },
-        .stack_bytes = stack_bytes,
+        .stack_bytes = shallow_stack_bytes,
     },
     .{
         .name = "issue 11698: nested for loops",
@@ -333,16 +341,16 @@ const cases = [_]TestCase{
     .{
         .name = "issue 11698: nested stateful ifs",
         .source_kind = .module,
-        .source = "count = |n| {\n    var $total = n\n" ++ repeat("if $total == 0 {\n", depth) ++ "$total = $total + 1\n" ++ repeat("} else {}\n", depth) ++ "    $total\n}\nmain = count(0.U64)\n",
+        .source = "count = |n| {\n    var $total = n\n" ++ repeat("if $total == 0 {\n", superlinear_depth) ++ "$total = $total + 1\n" ++ repeat("} else {}\n", superlinear_depth) ++ "    $total\n}\nmain = count(0.U64)\n",
         .expected = .{ .inspect_str = "1" },
-        .stack_bytes = stack_bytes,
+        .stack_bytes = shallow_stack_bytes,
     },
     .{
         .name = "issue 11698: nested stateful matches",
         .source_kind = .module,
-        .source = "count = |n| {\n    var $total = n\n" ++ repeat("match $total {\n0 => {\n", depth) ++ "$total = $total + 1\n" ++ repeat("}\n_ => {}\n}\n", depth) ++ "    $total\n}\nmain = count(0.U64)\n",
+        .source = "count = |n| {\n    var $total = n\n" ++ repeat("match $total {\n0 => {\n", superlinear_depth) ++ "$total = $total + 1\n" ++ repeat("}\n_ => {}\n}\n", superlinear_depth) ++ "    $total\n}\nmain = count(0.U64)\n",
         .expected = .{ .inspect_str = "1" },
-        .stack_bytes = stack_bytes,
+        .stack_bytes = shallow_stack_bytes,
     },
     .{
         .name = "issue 11698: nested divergent blocks",
@@ -417,23 +425,23 @@ const cases = [_]TestCase{
     .{
         .name = "issue 11698: lambdas nested as call arguments",
         .source_kind = .module,
-        .source = "apply = |f, x| f(x)\nmain = " ++ repeat("apply(|_| ", depth) ++ "1.U64" ++ repeat(", 0.U64)", depth) ++ "\n",
+        .source = "apply = |f, x| f(x)\nmain = " ++ repeat("apply(|_| ", superlinear_depth) ++ "1.U64" ++ repeat(", 0.U64)", superlinear_depth) ++ "\n",
         .expected = .{ .inspect_str = "1" },
-        .stack_bytes = stack_bytes,
+        .stack_bytes = shallow_stack_bytes,
     },
     .{
         .name = "issue 11698: closures nested as call arguments",
         .source_kind = .module,
-        .source = "apply = |f, x| f(x)\nmain = {\n    a = 1.U64\n    " ++ repeat("apply(|_| ", depth) ++ "a" ++ repeat(", 0.U64)", depth) ++ "\n}\n",
+        .source = "apply = |f, x| f(x)\nmain = {\n    a = 1.U64\n    " ++ repeat("apply(|_| ", superlinear_depth) ++ "a" ++ repeat(", 0.U64)", superlinear_depth) ++ "\n}\n",
         .expected = .{ .inspect_str = "1" },
-        .stack_bytes = stack_bytes,
+        .stack_bytes = shallow_stack_bytes,
     },
     .{
         .name = "issue 11698: lambdas nested as method arguments",
         .source_kind = .module,
-        .source = "main = " ++ repeat("[1.U64].map(|_| ", depth) ++ "1.U64" ++ repeat(").len()", depth) ++ "\n",
+        .source = "main = " ++ repeat("[1.U64].map(|_| ", superlinear_depth) ++ "1.U64" ++ repeat(").len()", superlinear_depth) ++ "\n",
         .expected = .{ .inspect_str = "1" },
-        .stack_bytes = stack_bytes,
+        .stack_bytes = shallow_stack_bytes,
     },
     .{
         .name = "issue 11698: custom parsers nesting derived record parsers",
