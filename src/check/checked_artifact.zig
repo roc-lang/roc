@@ -16717,7 +16717,6 @@ const EvidencePass = struct {
                     self.types.resolveVar(forwarded.dispatcher_var).var_,
                     self.types.resolveVar(forwarded.dispatcher_var).var_,
                     call.method,
-                    null,
                     forwarded.evidence_var,
                     chain,
                     .defer_resolution,
