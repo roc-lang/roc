@@ -2907,7 +2907,8 @@ const TypeScheme = struct {
     /// `late_settled_scheme_requirements`.
     requirements_copied: bool = false,
     /// Whether the scope that declares this scheme's binding has closed. Only
-    /// a method of a body-local type keeps its scheme afterwards: the type can
+    /// a method of a body-local type and an in-flight function it can refer to
+    /// keep their schemes afterwards (`schemeOutlivesScope`): the type can
     /// leave the scope that declares it, so a dispatch on it can still
     /// instantiate the method. Such a scheme serves instantiation alone and is
     /// itself no pending obligation. The requirements a closed scope publishes
@@ -8818,11 +8819,16 @@ fn moduleDeclaresLocalMethods(self: *Self) Allocator.Error!bool {
     return declares;
 }
 
-/// Whether `scheme` is the scheme of a method declared by a body-local type.
-fn schemeBindsLocalMethod(self: *Self, scheme: *const TypeScheme) Allocator.Error!bool {
+/// Whether `scheme` serves uses made after the scope of its binding closes: the
+/// scheme of a method declared by a body-local type, or of a local function
+/// such a method can refer to that waits for a boundary further out, which
+/// reads what the function requires to answer for the method.
+fn schemeOutlivesScope(self: *Self, scheme: *const TypeScheme) Allocator.Error!bool {
     if (!try self.moduleDeclaresLocalMethods()) return false;
     for (scheme.indexed_vars.items) |indexed_var| {
         if (self.local_method_vars.contains(indexed_var)) return true;
+        const function = self.scheme_owner_local_procedures.get(indexed_var) orelse continue;
+        if (self.in_flight_locals.contains(function)) return true;
     }
     return false;
 }
@@ -54792,7 +54798,9 @@ fn retireStructurallyPublishedTypeSchemeRequirements(
             // scope. A method of a type declared in the frame is still
             // reached without being named, by a dispatch on a value of that
             // type or by a codec derived through it, so its scheme stays for
-            // those uses to instantiate (`left_scope`). The capture group must
+            // those uses to instantiate (`left_scope`), as does that of a
+            // local function it refers to while a boundary further out is
+            // still to read it. The capture group must
             // match by identity: ranks are a shared depth counter, so a
             // sibling module-level group checked one rank deeper inside this
             // boundary (resolving a pending dispatch target) owns live
@@ -54808,7 +54816,7 @@ fn retireStructurallyPublishedTypeSchemeRequirements(
             // Evidence for the binding's body reads that variable as a
             // parameter of the binding's scheme, found through the
             // published requirement, and each use substitutes it.
-            const stays = try self.schemeBindsLocalMethod(scheme);
+            const stays = try self.schemeOutlivesScope(scheme);
             for (scheme.dispatch_requirements.items) |*requirement| {
                 if (self.staticDispatchConstraintIsInactive(requirement.constraint)) continue;
                 const reaches_unrooted_var = !requirement.deferred_generated_codec and

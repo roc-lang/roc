@@ -222,6 +222,36 @@ both = |m, w| {
 	if (m == 0) Json.to_str({ w: w }) else "${inner(1, 4.I64)} ${inner(0, 2.U8)}"
 }
 
+open_variable_group = |m, w| {
+	f = |n, v| {
+		T := [L].{
+			text = |_| f(0, 7)
+		}
+		if (n == 0) Json.to_str({ x: open_variable_group(0, 5).0, v: v }) else T.L.text()
+	}
+	if (m == 0) (w, "") else (w, f(1, 2.U8))
+}
+
+open_argument_group = |m, w| {
+	f = |n, v| {
+		T := [L].{
+			text = |_, a| f(0, a)
+		}
+		if (n == 0) Json.to_str({ x: open_argument_group(0, 5).0, v: v }) else T.L.text(v)
+	}
+	if (m == 0) (w, "") else (w, f(1, 2.I32))
+}
+
+open_derived_group = |m, w| {
+	f = |n, v| {
+		T := [L].{
+			to_inspect = |_| f(0, 7)
+		}
+		if (n == 0) Json.to_str({ x: open_derived_group(0, 5).0, v: v }) else Str.inspect({ t: T.L, n: 1.U8 })
+	}
+	if (m == 0) (w, "") else (w, f(1, 2.U8))
+}
+
 main! = |_| {
 	echo!("equality: ${equality_group({})}\n")
 	echo!("inspected_with_equality: ${inspected_with_equality_group({})}\n")
@@ -240,5 +270,8 @@ main! = |_| {
 	echo!("helper: ${helper_group({})}\n")
 	echo!("escaping: ${escaping_group({})}\n")
 	echo!("both: ${both_group({})}\n")
+	echo!("open_variable: ${open_variable_group(1, 4.I64).1}\n")
+	echo!("open_argument: ${open_argument_group(1, 4.I64).1}\n")
+	echo!("open_derived: ${open_derived_group(1, 4.I64).1}\n")
 	Ok({})
 }

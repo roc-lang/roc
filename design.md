@@ -8403,7 +8403,9 @@ them is an ordinary use. When the function also refers to something open around
 it, its references stay for that boundary to judge as well. A requirement that
 reaches a variable still open there, such as the codec of `{ x: outer(0), v: v }`
 in a recursive `outer`, stays on the function's scheme alone until that boundary,
-which quantifies the variable, answers for the encoder too.
+which quantifies the variable, answers for the encoder too. The function's
+scheme outlives the function's scope for that boundary to read
+(`Check.schemeOutlivesScope`).
 
 A local binding with a type of its own is a step of the propagation between the
 definitions, because each use of it instantiates it separately. In

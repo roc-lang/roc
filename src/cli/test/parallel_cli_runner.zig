@@ -13459,6 +13459,9 @@ const local_group_requirements_stdout =
     \\helper: {"v":9,"x":{}} {"v":4,"x":{}}
     \\escaping: { made: Ok({"v":7.0}) }
     \\both: { local: {"v":7.0} {"w":8.0}, n: 1 } {"v":2}
+    \\open_variable: {"v":7,"x":5}
+    \\open_argument: {"v":2,"x":5}
+    \\open_derived: { n: 1, t: {"v":7.0,"x":5.0} }
     \\
 ;
 
