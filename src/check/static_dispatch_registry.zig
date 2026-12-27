@@ -76,6 +76,10 @@ pub const ProcedureTemplateLookup = struct {
 pub const PromotedProcedureTemplateEntry = struct {
     pattern: CIR.Pattern.Idx,
     template: canonical.ProcedureTemplateRef,
+    /// The procedure's source name, `<enclosing>.<binder>` (design.md
+    /// "Procedure Source Names"), which checking records once it has found
+    /// the procedure declaring it.
+    source_name: collections.OptionalId(canonical.ExportNameId) = .none,
 };
 
 fn templateEntryOrder(e: ProcedureTemplateLookupEntry, key: CIR.Def.Idx) std.math.Order {
@@ -203,7 +207,23 @@ pub const ProcedureMethodTarget = struct {
     proc: canonical.ProcedureValueRef,
     template: canonical.ProcedureTemplateRef,
     runtime_target: ProcedureRuntimeTarget = .procedure,
+    /// The Builtin iterator producer this procedure is, which a `.boxy` `for`
+    /// loop runs as a counter or index loop instead of calling it.
+    iterator_producer: ?IteratorProducer = null,
 };
+
+/// A Builtin procedure that produces or adapts an `Iter` and whose steps a
+/// `.boxy` `for` loop reproduces itself (design.md "Iterator `for`").
+pub const IteratorProducer = can.BuiltinLowLevel.IteratorProducer;
+
+/// The iterator producer a Builtin definition is, if any.
+fn iteratorProducerForDef(module: TypedCIR.Module, def_idx: CIR.Def.Idx) ?IteratorProducer {
+    const env = module.moduleEnvConst();
+    if (!can.BuiltinLowLevel.isBuiltinModule(env)) return null;
+    const pattern = env.store.getPattern(env.store.getDef(def_idx).pattern);
+    if (pattern != .assign) return null;
+    return can.BuiltinLowLevel.iteratorProducerAnnotation(env, pattern.assign.ident);
+}
 
 fn procedureRuntimeTargetForDef(
     module: TypedCIR.Module,
@@ -240,8 +260,8 @@ pub fn intrinsicForProcedureDef(module: TypedCIR.Module, def_idx: CIR.Def.Idx) ?
 
 /// Public `LocalProcedureMethodTarget` declaration.
 pub const LocalProcedureMethodTarget = struct {
-    /// The checked module declaring the procedure, which every other id here
-    /// indexes. An importing module's evidence can select the procedure too.
+    /// The checked module that declares the procedure, whose store the other
+    /// fields index.
     module: canonical.CheckedModuleDigest,
     binder: CIR.Pattern.Idx,
     expr: CIR.Expr.Idx,
@@ -580,6 +600,7 @@ pub const MethodRegistry = struct {
                                 .proc = .{ .artifact = template.artifact, .proc_base = proc_base },
                                 .template = template,
                                 .runtime_target = procedureRuntimeTargetForDef(module, def_idx),
+                                .iterator_producer = iteratorProducerForDef(module, def_idx),
                             } };
                         },
                     }
@@ -1400,10 +1421,17 @@ pub const EvidenceParamRecord = struct {
     source: EvidenceParamSource = .scheme_callable,
     path: EvidencePath = .{},
     /// For a captured codec requirement (`.scheme_requirement`) that the
-    /// owning scheme's body hands on from an edge at its own scope rather
-    /// than dispatching it itself: that edge, and the evidence parameter of
+    /// owning scheme's body hands on from an edge rather than dispatching it
+    /// itself: that edge, the scope it is in, and the evidence parameter of
     /// the scheme the edge instantiates that this one fills there.
     forwarded: ForwardedRequirement = .{},
+
+    /// Whether this parameter and `other`, a parameter of a scheme nested in
+    /// this one's or enclosing it, state one requirement: the same method of
+    /// the same types.
+    pub fn statesRequirementOf(self: *const EvidenceParamRecord, other: *const EvidenceParamRecord) bool {
+        return self.method == other.method and self.dispatcher_ty == other.dispatcher_ty and self.callable_ty == other.callable_ty;
+    }
 };
 
 /// An edge inside a scheme's body that instantiates another scheme: a use of
@@ -1416,13 +1444,16 @@ pub const RequirementEdge = union(enum(u8)) {
 };
 
 /// Where a captured codec requirement of a scheme comes from when the
-/// scheme's body hands it on (`EvidenceParamRecord.forwarded`): the edge at
-/// the scheme's own scope whose evidence fills `callee_param` of the
-/// instantiated scheme with this requirement. A requirement the body
-/// dispatches itself has no edge.
+/// scheme's body hands it on (`EvidenceParamRecord.forwarded`): the edge
+/// whose evidence fills `callee_param` of the instantiated scheme with this
+/// requirement. A requirement the body dispatches itself has no edge.
 pub const ForwardedRequirement = struct {
     edge: RequirementEdge = .none,
     callee_param: u32 = 0,
+    /// The innermost generalized local whose body holds the edge, or `.none`
+    /// for an edge in the template's own body. It is the scheme's own scope,
+    /// or one its scope encloses.
+    scope: collections.OptionalId(DispatchScopeId) = .none,
 };
 
 /// Exact producer-authored source of an evidence parameter's dispatcher.
@@ -1569,9 +1600,9 @@ pub const StaticDispatchCallPlan = struct {
 
 comptime {
     std.debug.assert(@sizeOf(StaticDispatchCallPlan) == 88);
-    std.debug.assert(@sizeOf(StoredEvidenceNode) == 132);
-    std.debug.assert(@sizeOf(EvidenceParamRecord) == 56);
-    std.debug.assert(@sizeOf(MethodRegistryEntry) == 124);
+    std.debug.assert(@sizeOf(StoredEvidenceNode) == 136);
+    std.debug.assert(@sizeOf(EvidenceParamRecord) == 60);
+    std.debug.assert(@sizeOf(MethodRegistryEntry) == 128);
 }
 
 /// Public `StaticDispatchPlanId` declaration.
@@ -2834,7 +2865,11 @@ fn sourceCallableHasEqualityShape(
     const func = resolved.desc.content.unwrapFunc() orelse return false;
     const args = store.sliceVars(func.args);
     if (args.len != 2) return false;
-    if (store.resolveVar(args[0]).var_ != store.resolveVar(args[1]).var_) return false;
+    // The operands have one type, which their classes need not show: equal
+    // types can be separate classes (design.md "Class Comparisons").
+    const left_ty = try checkedTypeIdForVar(allocator, module, checked_types, args[0]);
+    const right_ty = try checkedTypeIdForVar(allocator, module, checked_types, args[1]);
+    if (!try checked_types.store.view().sameType(left_ty, right_ty)) return false;
     const ret_ty = try checkedTypeIdForVar(allocator, module, checked_types, func.ret);
     return checkedTypeIsBuiltinBool(checked_types, ret_ty);
 }

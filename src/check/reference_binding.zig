@@ -216,6 +216,8 @@ pub fn source(env: *ModuleEnv, mapper: anytype) @TypeOf(mapper.*).Error!void {
                 .diag_redundant_expose_main_type,
                 .diag_invalid_main_type_rename_in_exposing,
                 .diag_var_across_function_boundary,
+                .diag_var_captured_by_function,
+                .diag_var_captured_by_method,
                 .diag_var_update_call_target_immutable,
                 .diag_var_update_call_target_field,
                 .diag_var_update_call_target_not_binding,
@@ -322,4 +324,29 @@ pub fn source(env: *ModuleEnv, mapper: anytype) @TypeOf(mapper.*).Error!void {
         }
     }
     try env.types.rebindSourceReferences(mapper);
+    if (env.checking_dependency.interface) |interface| {
+        var interface_mapper = InterfaceMapper(@TypeOf(mapper)){ .mapper = mapper, .env = env, .interface = interface };
+        try interface.types.rebindSourceReferences(&interface_mapper);
+        for (interface.declarations.items()) |*declaration| {
+            const module = declaration.alias_module.get() orelse continue;
+            declaration.alias_node = try interface_mapper.node(module, declaration.alias_node);
+        }
+    }
+}
+
+/// Names an owner of the module's interface types by the module's own identity
+/// table, which `mapper` reads.
+fn InterfaceMapper(comptime Mapper: type) type {
+    return struct {
+        pub const Error = @typeInfo(Mapper).pointer.child.Error;
+        mapper: Mapper,
+        env: *const ModuleEnv,
+        interface: *const can.ModuleInterface,
+
+        pub fn node(self: *@This(), owner: base.ModuleIdentity.Idx, raw: u32) Error!u32 {
+            const identity = self.env.lookupModuleIdentity(self.interface.identityHash(owner)) orelse
+                base.invariant("interface types name only modules their own module names", .{});
+            return self.mapper.node(identity, raw);
+        }
+    };
 }

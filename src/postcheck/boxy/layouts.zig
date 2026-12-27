@@ -39,9 +39,6 @@ pub const Layouts = struct {
     component_targets: std.ArrayList([]const TypeId) = .empty,
     /// The type variables of each recursive member asked about.
     member_vars: collections.DenseMapUnmanaged(TypeId, []const TypeId) = .empty,
-    /// The size component of each closed type placed, `.none` for one on
-    /// no size cycle (`onSizeCycle`).
-    size_cycles: collections.DenseMapUnmanaged(TypeId, collections.OptionalU32) = .empty,
     /// Whether all inline paths end before a cycle or a substitution.
     bounded_inline: collections.DenseMapUnmanaged(TypeId, bool) = .empty,
 
@@ -66,13 +63,7 @@ pub const Layouts = struct {
     };
 
     /// Which edges a component placement follows.
-    const Edges = enum {
-        all,
-        size,
-        /// The `size` edges between closed types, whose components
-        /// `onSizeCycle` reads.
-        closed_size,
-    };
+    const Edges = enum { all, size };
 
     pub fn deinit(self: *Layouts) void {
         self.memo.deinit(self.allocator);
@@ -83,7 +74,6 @@ pub const Layouts = struct {
         var vars = self.member_vars.valueIterator();
         while (vars.next()) |slice| self.allocator.free(slice.*);
         self.member_vars.deinit(self.allocator);
-        self.size_cycles.deinit(self.allocator);
         self.bounded_inline.deinit(self.allocator);
     }
 
@@ -141,17 +131,6 @@ pub const Layouts = struct {
         if (try self.converter.representationClosed(ty)) return null;
         try self.placeComponents(ty, .size);
         return self.size_components.get(ty).?.get();
-    }
-
-    /// Whether the closed type `ty` stores itself inline, through its
-    /// components: the cycles a committed layout breaks with recursion boxes.
-    /// It does exactly when its component in the graph of the components
-    /// types store inline is cyclic, and one placement settles every type it
-    /// reaches.
-    pub fn onSizeCycle(self: *Layouts, ty: TypeId) Allocator.Error!bool {
-        if (self.size_cycles.get(ty)) |component| return component != .none;
-        try self.placeComponents(ty, .closed_size);
-        return self.size_cycles.get(ty).? != .none;
     }
 
     /// Whether the type's inline size is bounded independently of all
@@ -241,14 +220,11 @@ pub const Layouts = struct {
     }
 
     /// Tarjan's strongly connected components over the open types reachable
-    /// from `root` through inline edges (`edges`), with an explicit stack;
-    /// over the closed ones for `closed_size`, since a closed type reaches
-    /// only closed types.
+    /// from `root` through inline edges (`edges`), with an explicit stack.
     fn placeComponents(self: *Layouts, root: TypeId, comptime edges_followed: Edges) Allocator.Error!void {
         const placed = switch (edges_followed) {
             .all => &self.components,
             .size => &self.size_components,
-            .closed_size => &self.size_cycles,
         };
         const Frame = struct { ty: TypeId, edges: []InlineEdge, next: usize };
         var frames: std.ArrayList(Frame) = .empty;
@@ -279,7 +255,7 @@ pub const Layouts = struct {
                 try on_stack.put(self.allocator, ty, {});
                 edges.clearRetainingCapacity();
                 try self.inlineEdges(ty, &edges);
-                if (edges_followed != .all) {
+                if (edges_followed == .size) {
                     var kept: usize = 0;
                     for (edges.items) |edge| {
                         if (!edge.placesInline()) continue;
@@ -305,7 +281,7 @@ pub const Layouts = struct {
                     }
                     continue;
                 }
-                if (edges_followed != .closed_size and try self.converter.representationClosed(child)) continue;
+                if (try self.converter.representationClosed(child)) continue;
                 pending_root = child;
                 continue;
             }
@@ -329,7 +305,7 @@ pub const Layouts = struct {
             };
             const component: collections.OptionalU32 = if (!cyclic) .none else switch (edges_followed) {
                 .all => .some(@intCast(self.component_targets.items.len)),
-                .size, .closed_size => .some(counter),
+                .size => .some(counter),
             };
             for (members) |member| {
                 _ = on_stack.remove(member);
