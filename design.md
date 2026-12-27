@@ -32280,7 +32280,13 @@ parameter is a demand on it like any other, so the callers' arguments, and the
 merged borrows they pass, are solved with it. It applies to a refcounted product
 of at most 64 ownership slots or a tag union, in a procedure without a pinned
 signature whose outcome rows, solved with the parameter owned, leave it
-untouched on at least one outcome. Without such an outcome no caller could get
+untouched on at least one outcome, and whose callers can use the argument
+again. A caller can when it reads the argument's value after the call, when the
+argument is a parameter of its own, which its caller may read, and when it is in
+another module, which the solve does not see. Where every caller is done with
+the value, a record built for the call for instance, the borrowed base stands
+and the call selects the owned variant, which takes the fields on every path
+because it hands nothing back. Without an untouched outcome no caller could get
 the parameter back whole, and owning it would only put it under the rule that
 retains the components every outcome moves; a function that splits a record
 into its fields on every path keeps its borrowed base, and its owned variant

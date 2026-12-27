@@ -4575,6 +4575,8 @@ fn retainedReadParams(solver: *const Solver, binding: *const BindingResult) Allo
 const HandedBackParams = struct {
     containers: std.ArrayList(Container) = .empty,
     reads: std.ArrayList(Read) = .empty,
+    /// Built for the first parameter the consumed components allow.
+    arguments: ?ReusedArguments = null,
 
     /// A parameter, or the payload of one variant of a tag union read out of
     /// one, whose ownership slots its components hold.
@@ -4593,9 +4595,11 @@ const HandedBackParams = struct {
         required: u64,
         /// The slots whose units demanded components hold, as last settled.
         consumed: u64 = 0,
-        /// Whether the parameter's procedure was found to leave it untouched
-        /// on no outcome. Demands only add consumptions, so it never will.
-        never_untouched: bool = false,
+        /// Whether the parameter was found to gain nothing from being handed
+        /// back: no caller can use its argument again, or the procedure leaves
+        /// it untouched on no outcome. Demands only add consumptions, so
+        /// neither ever changes.
+        never_handed_back: bool = false,
     };
 
     const Read = struct {
@@ -4623,6 +4627,7 @@ const HandedBackParams = struct {
     fn deinit(self: *HandedBackParams, allocator: Allocator) void {
         self.containers.deinit(allocator);
         self.reads.deinit(allocator);
+        if (self.arguments) |*arguments| arguments.deinit(allocator);
     }
 
     /// Every borrowed parameter that is a product of at most 64 slots or a
@@ -4744,9 +4749,88 @@ const HandedBackParams = struct {
     }
 };
 
+/// Whether the callers of a procedure can use an argument again after the call.
+const ReusedArguments = struct {
+    /// The direct calls of each procedure, as indices of `direct_calls`.
+    calls: EdgeRows,
+    /// The bindings that borrow through each local alone.
+    borrowers: EdgeRows,
+    /// The ordered uses of the caller last asked about.
+    order: ?UseOrder = null,
+    order_proc: u32 = 0,
+    place: std.ArrayList(u32) = .empty,
+
+    fn init(solver: *const Solver) Allocator.Error!ReusedArguments {
+        const allocator = solver.allocator;
+        const callees = try allocator.alloc(u32, solver.direct_calls.items.len);
+        defer allocator.free(callees);
+        for (solver.direct_calls.items, callees) |call, *callee| callee.* = @backingInt(call.callee);
+        var calls = try EdgeRows.build(allocator, solver.store.procSpecCount(), callees);
+        errdefer calls.deinit(allocator);
+        // A binding that borrows through no single local takes the row past
+        // the last local.
+        const lenders = try allocator.alloc(u32, solver.defs.len);
+        defer allocator.free(lenders);
+        for (solver.defs, lenders) |def, *lender| lender.* = switch (def) {
+            .borrow_capable => |source| source,
+            .none, .multi, .fresh, .immortal, .borrow_many => @intCast(solver.defs.len),
+        };
+        return .{ .calls = calls, .borrowers = try EdgeRows.build(allocator, solver.defs.len + 1, lenders) };
+    }
+
+    fn deinit(self: *ReusedArguments, allocator: Allocator) void {
+        if (self.order) |*order| order.deinit();
+        self.calls.deinit(allocator);
+        self.borrowers.deinit(allocator);
+        self.place.deinit(allocator);
+    }
+
+    /// Whether some caller of `proc_index` can use the value it passes at
+    /// `position` after the call: a caller reads that value again, passes
+    /// along a parameter of its own, whose caller may read it, or is in
+    /// another module.
+    fn at(self: *ReusedArguments, solver: *const Solver, proc_index: u32, position: usize) SolveError!bool {
+        const spec = solver.store.getProcSpecImmediate(@fromBackingInt(proc_index));
+        if (spec.exported or spec.module_worker) return true;
+        for (self.calls.row(proc_index)) |call_index| {
+            const call = solver.direct_calls.items[call_index];
+            const arg = solver.domain.indexOf(GuardedList.at(solver.store.getLocalSpan(call.args), position)) orelse continue;
+            if (try self.readAfter(solver, call, arg)) return true;
+        }
+        return false;
+    }
+
+    fn readAfter(self: *ReusedArguments, solver: *const Solver, call: DirectCallFact, arg: u32) SolveError!bool {
+        const allocator = solver.allocator;
+        var root = arg;
+        while (true) {
+            if (solver.param_proc[root] != .none) return true;
+            root = switch (solver.defs[root]) {
+                .borrow_capable => |source| source,
+                .borrow_many => return true,
+                .none, .multi, .fresh, .immortal => break,
+            };
+        }
+        if (self.order == null or self.order_proc != call.caller) {
+            if (self.order) |*order| order.deinit();
+            self.order = null;
+            self.order = try UseOrder.initFromStore(allocator, solver.store, @as(LIR.LirProcSpecId, @fromBackingInt(call.caller)));
+            self.order_proc = call.caller;
+        }
+        self.place.clearRetainingCapacity();
+        try self.place.append(allocator, root);
+        while (self.place.pop()) |member| {
+            const local: LIR.LocalId = @fromBackingInt(@intCast(solver.domain.localAt(member)));
+            if (try self.order.?.usesAfter(@backingInt(call.stmt), local)) return true;
+            try self.place.appendSlice(allocator, self.borrowers.row(member));
+        }
+        return false;
+    }
+};
+
 /// Demands each borrowed parameter whose demanded components hold every unit
 /// of it, in a procedure that would hand it back on some outcome that leaves
-/// it untouched. The base procedure would retain each component where it
+/// it untouched, to a caller that can use it again. The base procedure would retain each component where it
 /// consumes it, so owning the parameter costs a caller that keeps its
 /// argument nothing on those outcomes, and lets a caller that needs it again
 /// only on the others move its unit in and get it back (design.md "Mode
@@ -4766,13 +4850,19 @@ fn demandHandedBackParams(solver: *Solver, params: *HandedBackParams, outcomes: 
         switch (container.source) {
             .payload => |payload| containers[payload.container].consumed |= payload.slots,
             .param => |index| {
-                if (container.never_untouched or solver.demand[index] or !paramIsBorrowed(solver, index)) continue;
+                if (container.never_handed_back or solver.demand[index] or !paramIsBorrowed(solver, index)) continue;
                 const proc_index = solver.param_proc[index].get().?;
                 if (solver.sigs[proc_index].ret_mode == .borrowed) continue;
-                const bit = arc_sig.paramBit(solver.param_position.get(index)).?;
+                const position = solver.param_position.get(index);
+                if (params.arguments == null) params.arguments = try ReusedArguments.init(solver);
+                if (!try params.arguments.?.at(solver, proc_index, position)) {
+                    container.never_handed_back = true;
+                    continue;
+                }
+                const bit = arc_sig.paramBit(position).?;
                 const untouched = try outcomes.solveProc(.{ .solver = solver }, @fromBackingInt(proc_index), solver.proc_stmts.of(proc_index), bit) orelse 0;
                 if ((untouched & bit) == 0) {
-                    container.never_untouched = true;
+                    container.never_handed_back = true;
                     continue;
                 }
                 solver.demand[index] = true;

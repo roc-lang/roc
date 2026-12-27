@@ -21055,15 +21055,21 @@ test "RC outcome restitution keeps a parameter a callee could take fields from i
     try testing.expectEqual(@as(usize, 0), f.countRc(record, .incref));
 }
 
-test "RC a base signature owns a record its fields leave only where some outcome leaves it untouched" {
+test "RC a base signature owns a record its fields leave only where a caller can get it back and use it" {
     // The first outcome rebuilds the record from both its lists. The second
     // either leaves the record alone, so a caller can get it back, or takes a
-    // list too, so no outcome could hand it back.
-    for ([_]bool{ true, false }) |leaves_untouched| {
+    // list too, so no outcome could hand it back. The caller builds the record
+    // for the call, and may read it afterwards.
+    const Case = struct { leaves_untouched: bool, reads_again: bool };
+    for ([_]Case{
+        .{ .leaves_untouched = true, .reads_again = true },
+        .{ .leaves_untouched = false, .reads_again = true },
+        .{ .leaves_untouched = true, .reads_again = false },
+    }) |case| {
         var f = try ArcTest.init(testing.allocator);
         defer f.deinit();
         const outcome_layout = try f.layouts.putTagUnion(&.{
-            if (leaves_untouched) try f.layouts.ensureZstLayout() else f.list_i64,
+            if (case.leaves_untouched) try f.layouts.ensureZstLayout() else f.list_i64,
             f.pair_list,
         });
         const record = try f.local(f.pair_list);
@@ -21079,12 +21085,39 @@ test "RC a base signature owns a record its fields leave only where some outcome
         const read_second = try f.assignRefField(second, record, 1, rebuild);
         const read_first = try f.assignRefField(first, record, 0, read_second);
         const other_ret = try f.ret(result);
-        const other_body = if (leaves_untouched)
+        const other_body = if (case.leaves_untouched)
             try f.assignTag(result, 0, null, other_ret)
         else
             try f.assignRefField(other, record, 1, try f.assignTag(result, 0, other, other_ret));
         const body = try f.switchStmt(choose_param, read_first, other_body, null);
         const proc = try f.addProc(&.{ record, choose_param }, body, outcome_layout);
+
+        const item = try f.local(.i64);
+        const left = try f.local(f.list_i64);
+        const right = try f.local(f.list_i64);
+        const built = try f.local(f.pair_list);
+        const out = try f.local(outcome_layout);
+        const kept = try f.local(f.list_i64);
+        const kept_len = try f.local(.u64);
+        const out_ret = try f.ret(out);
+        const after = if (case.reads_again)
+            try f.assignRefField(kept, built, 0, try f.store.addCFStmt(.{ .assign_low_level = .{
+                .target = kept_len,
+                .op = .list_len,
+                .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_len.rcEffect()),
+                .args = try f.span(&.{kept}),
+                .next = out_ret,
+            } }, .test_fixture))
+        else
+            out_ret;
+        const call = try f.store.addCFStmt(.{ .assign_call = .{
+            .proc = proc,
+            .target = out,
+            .args = try f.span(&.{ built, item }),
+            .next = after,
+        } }, .test_fixture);
+        const build = try f.assignList(left, &.{item}, try f.assignList(right, &.{item}, try f.assignStruct(built, &.{ left, right }, call)));
+        _ = try f.addProc(&.{}, try f.assignI64(item, 7, build), outcome_layout);
 
         const rc = try testing.allocator.alloc(bool, f.store.localCount());
         defer testing.allocator.free(rc);
@@ -21094,9 +21127,9 @@ test "RC a base signature owns a record its fields leave only where some outcome
         }
         var solution = try arc_solve.solve(testing.allocator, &f.store, &f.layouts, rc, &.{}, true);
         defer solution.deinit();
-        const expected: arc_sig.Mode = if (leaves_untouched) .owned else .borrowed;
-        try testing.expectEqual(expected, solution.sigOf(proc).paramMode(0));
-        try testing.expectEqual(leaves_untouched, !solution.availableOutcomeSpanOf(proc).isEmpty());
+        const handed_back = case.leaves_untouched and case.reads_again;
+        try testing.expectEqual(@as(arc_sig.Mode, if (handed_back) .owned else .borrowed), solution.sigOf(proc).paramMode(0));
+        try testing.expectEqual(handed_back, !solution.availableOutcomeSpanOf(proc).isEmpty());
     }
 }
 
