@@ -37,6 +37,7 @@ pub const BodyClone = @import("body_clone.zig");
 /// Exact procedure-local stack lifetimes, shared by the native and LLVM
 /// backends.
 pub const StackPlan = @import("StackPlan.zig");
+pub const DynMetadata = @import("DynMetadata.zig");
 pub const LocalWrites = @import("LocalWrites.zig");
 /// Struct-typed join parameters split into per-field parameters before ARC.
 pub const PruneJoinParams = @import("prune_join_params.zig");
@@ -55,6 +56,8 @@ pub const TagReachability = @import("tag_reachability.zig");
 pub const ScopedGvn = @import("scoped_gvn.zig");
 /// Exact bottom-up `PureTotal` procedure summary before ARC.
 pub const PureTotal = @import("pure_total.zig");
+/// Whole-program summary of the procedures that can reach the host.
+pub const HostReach = @import("host_reach.zig");
 /// Exact single-arm `PureTotal` sinking before ARC.
 pub const SinkPure = @import("sink_pure.zig");
 /// Demand-driven proc compaction before ARC and backend emission.
@@ -194,6 +197,7 @@ test "lir tests" {
     std.testing.refAllDecls(DivisionByConstant);
     std.testing.refAllDecls(BodyClone);
     std.testing.refAllDecls(StackPlan);
+    std.testing.refAllDecls(DynMetadata);
     std.testing.refAllDecls(PruneJoinParams);
     std.testing.refAllDecls(ScalarizeJoins);
     std.testing.refAllDecls(ComptimeValueGuards);
@@ -201,6 +205,7 @@ test "lir tests" {
     std.testing.refAllDecls(TagReachability);
     std.testing.refAllDecls(ScopedGvn);
     std.testing.refAllDecls(PureTotal);
+    std.testing.refAllDecls(HostReach);
     std.testing.refAllDecls(SinkPure);
     std.testing.refAllDecls(CheckedArithmetic);
     std.testing.refAllDecls(OverflowFusion);

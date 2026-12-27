@@ -390,7 +390,11 @@ pub fn record(observation: Observation) void {
             }
         }
 
-        if (released and (effect.consume_args & bit) == 0) {
+        // Two arguments can be the same value; the consumed one's release
+        // accounts for one unit of the allocation both name.
+        if (released and (effect.consume_args & bit) == 0 and
+            outer.count - (after orelse 0) > consumedUnits(observation, effect, positions, outer.rc_addr))
+        {
             addFinding(.{
                 .op = observation.op,
                 .rule = .argument_released_without_consume,
@@ -464,6 +468,19 @@ fn checkResultLinks(observation: Observation, effect: RcEffect, positions: usize
             .arg = position,
         });
     }
+}
+
+/// How many units of `rc_addr` the row lets the op release: one for each
+/// consumed argument naming it.
+fn consumedUnits(observation: Observation, effect: RcEffect, positions: usize, rc_addr: usize) isize {
+    var units: isize = 0;
+    for (observation.args[0..positions], 0..) |arg, position| {
+        if (position >= 64) break;
+        if ((effect.consume_args & (@as(u64, 1) << @intCast(position))) == 0) continue;
+        const outer = arg.outer orelse continue;
+        if (outer.rc_addr == rc_addr) units += 1;
+    }
+    return units;
 }
 
 fn aliasOfLinkedArg(observation: Observation, linked: u64, positions: usize, rc_addr: usize) bool {
@@ -618,6 +635,29 @@ test "releasing an argument the row does not consume is a finding" {
 
     try std.testing.expectEqual(@as(usize, 1), findings().len);
     try std.testing.expectEqual(Rule.argument_released_without_consume, findings()[0].rule);
+}
+
+test "a consumed argument's release accounts for one unit of the same value passed twice" {
+    if (!enabled) return;
+
+    // Argument 0 is consumed and argument 1 is the same string, borrowed.
+    var observation = Observation{ .op = .str_concat, .arg_count = 2 };
+    const passed_twice: ArgObservation = .{ .outer = .{ .rc_addr = 0x3800, .count = 3 }, .count_after = 2 };
+    observation.args[0] = passed_twice;
+    observation.args[1] = passed_twice;
+
+    begin();
+    defer end();
+    record(observation);
+    try std.testing.expectEqual(@as(usize, 0), findings().len);
+
+    // A second release is one the row does not name.
+    observation.args[0].count_after = 1;
+    observation.args[1].count_after = 1;
+    record(observation);
+    try std.testing.expectEqual(@as(usize, 1), findings().len);
+    try std.testing.expectEqual(Rule.argument_released_without_consume, findings()[0].rule);
+    try std.testing.expectEqual(@as(?usize, 1), findings()[0].arg);
 }
 
 test "static data is not observable" {
