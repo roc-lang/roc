@@ -1040,8 +1040,9 @@ const BindingFact = union(enum) {
     /// operand's ownership, so a demand on it is a demand on the operand.
     aggregate_unit: OwnershipFlow,
     /// An aggregate of several refcounted operands, or a record described at
-    /// run time, built by the statement. It owns one unit of each operand, unless it is the capture record of a
-    /// callable that borrows its captures.
+    /// run time, built by the statement. It owns one unit of each operand,
+    /// unless it is the capture record of a callable that borrows its
+    /// captures.
     aggregate: LIR.CFStmtId,
     /// A packing of `capture` into the callable `target`, by `stmt`. A
     /// callable that borrows its captures borrows the record; any other owns
@@ -4196,8 +4197,8 @@ fn builtRecord(solver: *const Solver, stmt_id: LIR.CFStmtId) struct { target: LI
 }
 
 /// The binding of an aggregate that is neither immortal nor a single unit: a
-/// value owning a unit of each refcounted operand, or, for the capture record of a callable that can
-/// borrow its captures, a borrow of them all.
+/// value owning a unit of each refcounted operand, or, for the capture record
+/// of a callable that can borrow its captures, a borrow of them all.
 fn noteAggregate(solver: *Solver, stmt_id: LIR.CFStmtId) SolveError!void {
     const built = builtRecord(solver, stmt_id);
     const target = built.target;
