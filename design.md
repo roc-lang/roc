@@ -2479,7 +2479,8 @@ transitive closure of invalidity over those recorded dependency edges. This
 finalization is linear in the number of declarations plus recorded references,
 handles forward and mutually recursive declarations independent of source order,
 and first runs before nominal-recursion validation. Nominal-recursion errors add
-invalid declarations to the same worklist, which is then propagated incrementally
+invalid declarations to the same worklist, and so do nominal applications whose
+opened backing is no type (Row Union Normalization); it is then propagated incrementally
 before value checking without rebuilding the dependency graph. Every invalid
 type declaration has its declaration root and backing template poisoned to the
 error type, and invalid nominal declarations are also marked invalid in the
@@ -17040,9 +17041,14 @@ mutually recursive member's error row copied before its group settled.
 The checked module's type readers and this walk enumerate the recorded roots
 through the same `output_type_roots` functions, so a root added to the
 checker's recorded outputs is normalized without a second list to keep in step.
-The walk then visits the module's type declarations and `requires` types, which
-are published whether or not a value has them. Generating them validated the
-rows they write, so only the nominal applications they hold are checked.
+The walk then visits the module's `requires` types, which are published whether
+or not a value has them. Generating them validated the rows they write, so only
+the nominal applications they hold are checked. A type declaration publishes
+the applications it writes too. Those are opened before any value is checked
+(`Check.validateDeclaredApplications`), each in a copy whose type variables are
+rigid, and one that conflicts makes its declaration invalid (Type Declaration
+Template Validity), so it is reported once, at the declaration, however many
+values use it.
 
 The settled walk owns isolated scratch shared across all its output roots and
 released when the walk ends. Its module-sized visited set must not enlarge the

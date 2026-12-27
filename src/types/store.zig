@@ -3225,7 +3225,7 @@ pub const Store = struct {
             std.debug.assert(!self.probe_open);
             self.debugAssertFrozenUnchanged(class.meta.checked_var);
             // Every frozen class that merged into this one left its anchor.
-            while (self.anchorIn(class.desc_idx)) |anchor| std.debug.assert(self.frozen_anchors.remove(anchor));
+            while (self.frozenAnchorIn(var_)) |anchor| std.debug.assert(self.frozen_anchors.remove(anchor));
             var word = self.descs.getWord(class.desc_idx);
             word.setFlag(.frozen, false);
             try self.setDescWordUnguarded(.plain, class.desc_idx, word);
@@ -3233,11 +3233,11 @@ pub const Store = struct {
         try self.setVarContent(var_, .err);
     }
 
-    /// An anchor in the frozen class `desc_idx` holds, or null when none is.
-    fn anchorIn(self: *const Self, desc_idx: DescStore.Idx) ?Var {
+    /// A frozen anchor in the class of `var_`, or null when it has none.
+    fn frozenAnchorIn(self: *const Self, var_: Var) ?Var {
         var anchors = self.frozen_anchors.constIterator();
         while (anchors.next()) |entry| {
-            if (self.findStorageRoot(entry.key_ptr.*).desc_idx == desc_idx) return entry.key_ptr.*;
+            if (self.sameClass(entry.key_ptr.*, var_)) return entry.key_ptr.*;
         }
         return null;
     }

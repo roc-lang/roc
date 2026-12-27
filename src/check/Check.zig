@@ -11131,23 +11131,15 @@ fn validateSettledValueRows(self: *Self, env: *Env, walk: *SettledWalk) std.mem.
     // the earliest source node whose type reaches it.
     for (seeds.items) |seed| try self.walkSettledRoot(seed, walk, &semantic_row_roots);
 
-    // The module publishes its declarations' types too, whether or not a value
+    // A platform publishes the types it requires too, whether or not a value
     // has one. Their rows are as written, which generating them validated, so
-    // only the applications in them are left to open.
-    var declared_rows: collections.DenseMapUnmanaged(Var, Var) = .empty;
-    defer declared_rows.deinit(self.gpa);
-    for (self.type_decl_statements.items) |statement_idx| {
-        const statement_var = ModuleEnv.varFrom(statement_idx);
-        try self.walkSettledRoot(switch (self.types.resolveVar(statement_var).desc.content) {
-            .structure => |flat_type| switch (flat_type) {
-                .nominal_type => |nominal| self.types.getNominalDecl(self.types.lookupNominalDecl(nominal) orelse continue).backing,
-                .tuple, .fn_pure, .fn_effectful, .fn_unbound, .record, .tag_union, .empty_record, .empty_tag_union => statement_var,
-            },
-            .alias, .flex, .rigid, .field_presence, .err => statement_var,
-        }, walk, &declared_rows);
-    }
+    // only the applications in them are left to open. A type declaration's
+    // applications were opened before any value was checked
+    // (`validateDeclaredApplications`).
+    var required_rows: collections.DenseMapUnmanaged(Var, Var) = .empty;
+    defer required_rows.deinit(self.gpa);
     for (self.cir.requires_types.items()) |required_type| {
-        try self.walkSettledRoot(ModuleEnv.varFrom(required_type.type_anno), walk, &declared_rows);
+        try self.walkSettledRoot(ModuleEnv.varFrom(required_type.type_anno), walk, &required_rows);
     }
 
     var row_roots: std.ArrayListUnmanaged(Var) = .empty;
@@ -13443,12 +13435,40 @@ fn poisonInvalidTypeDeclarations(self: *Self, poisoned: []bool) std.mem.Allocato
 
         try self.types.setVarContent(ModuleEnv.varFrom(decl_idx), .err);
         if (backing_var) |var_| try self.types.setVarContent(var_, .err);
+        self.forgetPolarizedInstances(ModuleEnv.varFrom(decl_idx));
+    }
+}
+
+/// Drop what references to `declaration` made before it was found invalid, so
+/// each later reference reads the poisoned declaration.
+fn forgetPolarizedInstances(self: *Self, declaration: Var) void {
+    for (std.enums.values(PolarityVarBehavior)) |polarity_behavior| {
+        for (std.enums.values(Polarity)) |polarity| {
+            for (std.enums.values(Instantiator.AdapterReach)) |reach| {
+                for ([_]bool{ false, true }) |host_fixed| {
+                    const key: PolarizedInstanceKey = .{
+                        .declaration = declaration,
+                        .polarity_behavior = polarity_behavior,
+                        .polarity = polarity,
+                        .reach = reach,
+                        .host_fixed = host_fixed,
+                    };
+                    _ = self.ground_polarized_instances.remove(key);
+                    _ = self.polarized_marker_choices.remove(key);
+                    if (self.polarized_instance_subtrees.fetchRemove(key)) |removed| {
+                        var subtrees = removed.value;
+                        subtrees.deinit(self.gpa);
+                    }
+                }
+            }
+        }
     }
 }
 
 /// Close declaration-template invalidity over local declaration references,
-/// validate nominal recursion, and poison every transitively invalid declaration.
-fn finalizeTypeDeclarationValidity(self: *Self) std.mem.Allocator.Error!void {
+/// validate nominal recursion and the nominal applications declarations write,
+/// and poison every transitively invalid declaration.
+fn finalizeTypeDeclarationValidity(self: *Self, env: *Env) std.mem.Allocator.Error!void {
     const trace = tracy.trace(@src());
     defer trace.end();
     defer self.type_decl_validity_final = true;
@@ -13499,6 +13519,109 @@ fn finalizeTypeDeclarationValidity(self: *Self) std.mem.Allocator.Error!void {
 
     self.propagateTypeDeclarationInvalidity(dependent_offsets, dependents, propagated, &worklist);
     try self.poisonInvalidTypeDeclarations(poisoned);
+
+    // Opening an application needs every backing it reaches to be final and
+    // finite, so this comes last.
+    if (!try self.validateDeclaredApplications(env)) return;
+    self.propagateTypeDeclarationInvalidity(dependent_offsets, dependents, propagated, &worklist);
+    try self.poisonInvalidTypeDeclarations(poisoned);
+}
+
+/// Open each nominal application that a local type declaration writes, as the
+/// settled walk opens the ones values have (`validateSettledNominalBackings`).
+/// One that builds a row that is invalid, or whose repeated label conflicts,
+/// is no type, whatever arguments the declaration gets. It is reported at the
+/// declaration, which is marked invalid, so its uses are suppressed instead of
+/// reporting it again. Returns whether any declaration was.
+///
+/// An alias's declaration is copied into those that name it, so a declaration
+/// is opened after every one it depends on, and not at all when one of those is
+/// invalid. Each application is opened in a copy whose type variables are
+/// rigid, since relating a row's occurrences must neither choose a formal nor
+/// write to the template.
+fn validateDeclaredApplications(self: *Self, env: *Env) Allocator.Error!bool {
+    const trace = tracy.trace(@src());
+    defer trace.end();
+
+    var walk = try SettledWalk.init(self.gpa, self.types);
+    defer walk.deinit(self.gpa);
+    var rows: collections.DenseMapUnmanaged(Var, Var) = .empty;
+    defer rows.deinit(self.gpa);
+    var extended_labels: ExtendedLabels = .{};
+    defer extended_labels.deinit(self.gpa);
+
+    // The applications whose opening could be invalid, by the declaration
+    // that writes them. Most modules have none.
+    const Suspect = struct { decl: u32, application: Var };
+    var suspects: std.ArrayListUnmanaged(Suspect) = .empty;
+    defer suspects.deinit(self.gpa);
+    for (self.type_decl_statements.items, self.type_decl_invalid.items, 0..) |statement_idx, invalid, dense_idx| {
+        if (invalid) continue;
+        const root = if (self.cir.store.statementKind(statement_idx) == .s_nominal_decl)
+            ModuleEnv.varFrom(self.cir.store.statementView(statement_idx).s_nominal_decl.get(.anno))
+        else
+            ModuleEnv.varFrom(statement_idx);
+        walk.nominal_applications.clearRetainingCapacity();
+        try self.walkSettledRoot(root, &walk, &rows);
+        for (walk.nominal_applications.items) |reached| {
+            const nominal = self.types.resolveVar(reached.application).desc.content.structure.nominal_type;
+            if (!try self.openingCanBuildInvalidRow(nominal, &extended_labels)) continue;
+            try suspects.append(self.gpa, .{ .decl = @intCast(dense_idx), .application = reached.application });
+        }
+    }
+    if (suspects.items.len == 0) return false;
+
+    const Dependencies = std.ArrayListUnmanaged(u32);
+    const dependencies = try self.gpa.alloc(Dependencies, self.type_decl_statements.items.len);
+    @memset(dependencies, .empty);
+    defer {
+        for (dependencies) |*list| list.deinit(self.gpa);
+        self.gpa.free(dependencies);
+    }
+    for (self.type_decl_dependencies.items) |edge| try dependencies[edge.dependent].append(self.gpa, edge.dependency);
+
+    var entered = try std.DynamicBitSetUnmanaged.initEmpty(self.gpa, dependencies.len);
+    defer entered.deinit(self.gpa);
+    const Step = struct { decl: u32, leave: bool };
+    var steps: std.ArrayListUnmanaged(Step) = .empty;
+    defer steps.deinit(self.gpa);
+    var invalid_rows: std.ArrayListUnmanaged(Var) = .empty;
+    defer invalid_rows.deinit(self.gpa);
+    var found = false;
+    for (suspects.items) |first| {
+        try steps.append(self.gpa, .{ .decl = first.decl, .leave = false });
+        while (steps.pop()) |step| {
+            if (!step.leave) {
+                if (entered.isSet(step.decl)) continue;
+                entered.set(step.decl);
+                try steps.append(self.gpa, .{ .decl = step.decl, .leave = true });
+                for (dependencies[step.decl].items) |dependency| try steps.append(self.gpa, .{ .decl = dependency, .leave = false });
+                continue;
+            }
+            if (self.type_decl_invalid.items[step.decl]) continue;
+            const depends_on_invalid = for (dependencies[step.decl].items) |dependency| {
+                if (self.type_decl_invalid.items[dependency]) break true;
+            } else false;
+            if (depends_on_invalid) {
+                self.type_decl_invalid.items[step.decl] = true;
+                continue;
+            }
+            const statement_var = ModuleEnv.varFrom(self.type_decl_statements.items[step.decl]);
+            for (suspects.items) |suspect| {
+                if (suspect.decl != step.decl) continue;
+                var instantiator = self.baseInstantiator(env.rank(), .fresh_rigid);
+                instantiator.polarity_var_behavior = .close;
+                const copy = try self.instantiateVarHelp(suspect.application, &instantiator, env, .use_last_var, false, .none);
+                try self.validateSettledNominalBackings(env, &.{.{ .application = copy, .origin = statement_var }}, &invalid_rows);
+                if (invalid_rows.items.len == 0) continue;
+                invalid_rows.clearRetainingCapacity();
+                self.type_decl_invalid.items[step.decl] = true;
+                found = true;
+                break;
+            }
+        }
+    }
+    return found;
 }
 
 /// Validate every local nominal type declaration's backing recursion, after
@@ -18340,7 +18463,7 @@ pub fn checkInterface(self: *Self) std.mem.Allocator.Error!bool {
 
     // With every declaration generated, validate nominal declaration
     // recursion before any value checking consumes the declarations.
-    try self.finalizeTypeDeclarationValidity();
+    try self.finalizeTypeDeclarationValidity(env);
 
     // Where aliases and standalone annotations are annotations, not type
     // declarations: no type declaration can reference them, and every type
@@ -25471,7 +25594,7 @@ pub fn checkExprRepl(self: *Self, expr_idx: CIR.Expr.Idx) std.mem.Allocator.Erro
     }
 
     // Validate nominal declaration recursion before checking values.
-    try self.finalizeTypeDeclarationValidity();
+    try self.finalizeTypeDeclarationValidity(&env);
 
     // Set the rank to be outermost
     try env.var_pool.pushRank();

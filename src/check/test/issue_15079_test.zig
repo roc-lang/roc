@@ -193,9 +193,9 @@ test "issue 15079: a conflicting application is reported once wherever the modul
         \\}
         },
         .{ .title = "Conflicting Tag", .source =
-        \\Al : T([A(U64), B(Str)])
-        \\
         \\Pair : (Al, Al)
+        \\
+        \\Al : T([A(U64), B(Str)])
         \\
         \\count : Pair, Al -> U64
         \\count = |_, _| 1
@@ -226,6 +226,31 @@ test "issue 15079: a conflicting application is reported once wherever the modul
         \\
         \\N(r) := [Held(T([A(U64), ..r]))]
         },
+        // A declaration holds for every argument it can get.
+        .{ .title = "Conflicting Tag", .source =
+        \\T(a, r) := [A(a), ..r]
+        \\
+        \\Al(b, c) : T(b, [A(c)])
+        },
+        // Declarations that name each other.
+        .{ .title = "Conflicting Tag", .source =
+        \\T(r) := [A(Str), ..r]
+        \\
+        \\Left := [Right(Right), LeftEnd]
+        \\
+        \\Right := [Left(Left), Held(T([A(U64)]))]
+        },
+        // Nested in another application.
+        .{ .title = "Conflicting Tag", .source =
+        \\T(r) := [A(Str), ..r]
+        \\
+        \\W(a) := [Wrap(T(a))]
+        \\
+        \\show : W([A(U64), B(Str)]) -> Str
+        \\show = |w| match w {
+        \\    Wrap(_) => "w"
+        \\}
+        },
     };
     for (cases) |case| {
         var env = try TestEnv.init("Test", case.source);
@@ -251,6 +276,19 @@ test "issue 15079: every use of an alias for a type with a repeated tag checks" 
         \\T(r) := [A(Str), ..r]
         \\
         \\shown = both((A("x"), B("y")))
+        \\
+        \\G(a, r) := [A(a), ..r]
+        \\
+        \\Same(b) : G(b, [A(b), C])
+        \\
+        \\Held(b) := [Hold(Same(b)), Empty]
+        \\
+        \\held : Held(Str) -> Str
+        \\held = |h| match h {
+        \\    Hold(A(s)) => s
+        \\    Hold(C) => "c"
+        \\    Empty => ""
+        \\}
     ;
     var env = try TestEnv.init("Test", source);
     defer env.deinit();
