@@ -1262,19 +1262,21 @@ fn evaluateBoxyValidationRoots(
     for (modules, artifacts) |entry, *artifact| artifact.* = entry.module;
     var graph = try checked_root_graph.build(allocator, artifacts, pending.items);
     defer graph.deinit(allocator);
-    const chosen = try allocator.alloc(bool, pending.items.len);
-    defer allocator.free(chosen);
+    // Each row of the graph the chosen roots read, those roots included.
+    const chosen_rows = try allocator.alloc(bool, graph.starts.len - 1);
+    defer allocator.free(chosen_rows);
+    @memset(chosen_rows, false);
+    const chosen = chosen_rows[0..pending.items.len];
     var work = std.ArrayList(u32).empty;
     defer work.deinit(allocator);
     for (pending.items, chosen, 0..) |root, *flag, ordinal| {
         flag.* = artifacts[root.module].compile_time_roots.root(root.root).isBoxyEvaluated();
         if (flag.*) try work.append(allocator, @intCast(ordinal));
     }
-    while (work.pop()) |ordinal| for (graph.deps[ordinal]) |read| {
-        const dep = read.producer;
-        if (chosen[dep]) continue;
-        chosen[dep] = true;
-        try work.append(allocator, dep);
+    while (work.pop()) |node| for (graph.row(node)) |read| {
+        if (chosen_rows[read.node]) continue;
+        chosen_rows[read.node] = true;
+        try work.append(allocator, read.node);
     };
     var selected = std.ArrayList(checked_root_graph.Root).empty;
     defer selected.deinit(allocator);
@@ -2189,13 +2191,6 @@ fn boxyLinkedCompileTimeTarget(source: BoxyObjectSource, options: Options) lir.C
     return target;
 }
 
-/// The scheduler of a graph whose producers are all distinct.
-const IdentityScheduler = struct {
-    fn canonical(_: IdentityScheduler, ordinal: usize) usize {
-        return ordinal;
-    }
-};
-
 /// Complete the modules' pending compile-time roots with the `.boxy`
 /// compile-time evaluator (design.md "Compile-Time Evaluation Strategy"):
 /// each module's roots are lowered as one `.boxy` program whose roots read
@@ -2584,7 +2579,7 @@ fn evaluateRootsBoxy(
             const compile_time_root = artifact.compile_time_roots.root(root.root);
             var label = try devRootLabel(allocator, artifact, compile_time_root);
             defer label.deinit(allocator);
-            std.debug.print("boxy-work: pending root {d} {s} {s} #{d}: {s} (deps {any})\n", .{ ordinal, artifact.moduleEnvConst().module_name, @tagName(compile_time_root.kind), @backingInt(root.root), label.snippet, graph.deps[ordinal] });
+            std.debug.print("boxy-work: pending root {d} {s} {s} #{d}: {s} (deps {any})\n", .{ ordinal, artifact.moduleEnvConst().module_name, @tagName(compile_time_root.kind), @backingInt(root.root), label.snippet, graph.row(ordinal) });
         }
     }
     // A literal argument root and an interpolation conversion root are the
@@ -3032,6 +3027,13 @@ const ModuleEvaluations = struct {
         const read = try allocator.alloc(bool, count);
         defer allocator.free(read);
         @memset(read, false);
+        // The last evaluation, counted from one, whose roots read each
+        // shared row.
+        const shared_visits = try allocator.alloc(u32, graph.starts.len - 1 - roots.len);
+        defer allocator.free(shared_visits);
+        @memset(shared_visits, 0);
+        var rows = std.ArrayList(u32).empty;
+        defer rows.deinit(allocator);
         // The roots grouped by evaluation, ascending within each: those of
         // evaluation `e` are `by_evaluation[starts[e]..starts[e + 1]]`.
         const starts = try allocator.alloc(u32, count + 1);
@@ -3057,12 +3059,20 @@ const ModuleEvaluations = struct {
                 try members.append(allocator, ordinal);
                 // Every module waits for its immediate producers, which
                 // themselves wait for theirs before they can complete.
-                for (graph.deps[ordinal]) |edge| {
-                    const other: u32 = @backingInt(of_module.get(roots[edge.producer].module).?);
+                try rows.append(allocator, ordinal);
+                while (rows.pop()) |row| for (graph.row(row)) |edge| {
+                    if (edge.node >= roots.len) {
+                        const visit = &shared_visits[edge.node - roots.len];
+                        if (visit.* == position + 1) continue;
+                        visit.* = position + 1;
+                        try rows.append(allocator, edge.node);
+                        continue;
+                    }
+                    const other: u32 = @backingInt(of_module.get(roots[edge.node].module).?);
                     if (other == position or read[other]) continue;
                     read[other] = true;
                     try reads.append(allocator, other);
-                }
+                };
             }
             const owned = try allocator.dupe(u32, members.items);
             errdefer allocator.free(owned);
@@ -3165,7 +3175,8 @@ test "module root dependencies release partial evaluations in request order on O
             var roots: [2]checked_root_graph.Root = undefined;
             roots[0].module = 1;
             roots[1].module = 0;
-            const graph: checked_root_graph.Graph = .{ .deps = &.{ &.{.{ .producer = 1 }}, &.{} } };
+            // Root 0 reads root 1 through a shared row.
+            const graph: checked_root_graph.Graph = .{ .root_count = 2, .starts = &.{ 0, 1, 1, 2 }, .reads = &.{ .{ .node = 2 }, .{ .node = 1 } } };
             var evaluations = try ModuleEvaluations.init(allocator, &modules, &roots, &graph);
             defer evaluations.deinit();
         }
@@ -3509,8 +3520,8 @@ const ProgramBuild = struct {
         const pending = self.pending;
         {
             var reads = try PendingReads.init(allocator, self.graph, pending);
-            defer reads.deinit();
-            self.groups = try ProducerGroups.build(allocator, IdentityScheduler{}, reads.rows);
+            defer reads.deinit(allocator);
+            self.groups = try ProducerGroups.build(allocator, &reads);
         }
 
         const requests = try allocator.alloc(checked.RootRequest, pending.len);
@@ -3534,54 +3545,87 @@ const ProgramBuild = struct {
     }
 };
 
-/// The reads of each of a list of roots within the list: each row holds
-/// positions in the list.
+/// The reads of the roots one program evaluates, for `ProducerGroups`: its
+/// producers are those roots, by position in the list. A read of any other
+/// root orders nothing, but one that also reaches that root's own template
+/// has the reads of its row.
 const PendingReads = struct {
-    arena: std.heap.ArenaAllocator,
-    rows: []const []const u32,
+    graph: *const checked_root_graph.Graph,
+    /// Distinct positions in the graph's roots.
+    pending: []const u32,
+    /// Each pending root's position in `pending`.
+    positions: std.AutoHashMapUnmanaged(u32, u32),
 
-    /// The reads of `pending`, distinct positions in the graph's roots.
+    const Read = checked_root_graph.Read;
+
     fn init(allocator: Allocator, graph: *const checked_root_graph.Graph, pending: []const u32) Allocator.Error!PendingReads {
-        var arena = std.heap.ArenaAllocator.init(allocator);
-        errdefer arena.deinit();
         var positions = std.AutoHashMapUnmanaged(u32, u32).empty;
-        defer positions.deinit(allocator);
+        errdefer positions.deinit(allocator);
         try positions.ensureTotalCapacity(allocator, @intCast(pending.len));
         for (pending, 0..) |member, position| positions.putAssumeCapacity(member, @intCast(position));
-        const rows = try arena.allocator().alloc([]const u32, pending.len);
-        var projection: checked_root_graph.Projection = .{};
-        defer projection.deinit(allocator);
-        var row = std.ArrayList(u32).empty;
-        defer row.deinit(allocator);
-        for (pending, rows) |member, *out| {
-            row.clearRetainingCapacity();
-            projection.start(graph, member);
-            while (projection.next()) |read| {
-                if (positions.get(read.producer)) |position| {
-                    try row.append(allocator, position);
-                } else try projection.omit(allocator, graph, read);
-            }
-            // Distinct omitted wrappers can reach the same local producer.
-            // A row needing no expansion was already sorted and unique.
-            if (projection.expanded.count() != 0) {
-                std.sort.pdq(u32, row.items, {}, std.sort.asc(u32));
-                var unique: usize = 0;
-                for (row.items) |read| {
-                    if (unique != 0 and row.items[unique - 1] == read) continue;
-                    row.items[unique] = read;
-                    unique += 1;
-                }
-                row.shrinkRetainingCapacity(unique);
-            }
-            out.* = try arena.allocator().dupe(u32, row.items);
-        }
-        return .{ .arena = arena, .rows = rows };
+        return .{ .graph = graph, .pending = pending, .positions = positions };
     }
 
-    fn deinit(self: *PendingReads) void {
-        self.arena.deinit();
+    fn deinit(self: *PendingReads, allocator: Allocator) void {
+        self.positions.deinit(allocator);
+    }
+
+    fn producerCount(self: *const PendingReads) usize {
+        return self.pending.len;
+    }
+
+    fn canonical(_: *const PendingReads, producer: usize) usize {
+        return producer;
+    }
+
+    fn producerRow(self: *const PendingReads, producer: usize) []const Read {
+        return self.graph.row(self.pending[producer]);
+    }
+
+    fn sharedRow(self: *const PendingReads, node: u32) []const Read {
+        return self.graph.row(node);
+    }
+
+    fn target(self: *const PendingReads, read: Read) ProducerGroups.Target {
+        if (read.node >= self.graph.root_count) return .{ .shared = read.node };
+        if (self.positions.get(read.node)) |position| return .{ .producer = position };
+        return if (read.through_wrapper) .{ .shared = read.node } else .none;
     }
 };
+
+/// The reads of a Solved program's producers, for `ProducerGroups`.
+fn SolvedReads(comptime Scheduler: type) type {
+    return struct {
+        graph: *const lir.CheckedPipeline.ComptimeRootGraph.Graph,
+        /// Names the producer standing for each group producing one value.
+        scheduler: *const Scheduler,
+
+        const Self = @This();
+        const Read = lir.CheckedPipeline.ComptimeRootGraph.Node;
+
+        fn producerCount(self: *const Self) usize {
+            return self.graph.producer_count;
+        }
+
+        fn canonical(self: *const Self, producer: usize) usize {
+            return self.scheduler.canonical(producer);
+        }
+
+        fn producerRow(self: *const Self, producer: usize) []const Read {
+            return self.graph.row(producer);
+        }
+
+        fn sharedRow(self: *const Self, node: u32) []const Read {
+            return self.graph.row(node);
+        }
+
+        fn target(self: *const Self, read: Read) ProducerGroups.Target {
+            const node = @backingInt(read);
+            if (node >= self.graph.producer_count) return .{ .shared = node };
+            return .{ .producer = @intCast(self.canonical(node)) };
+        }
+    };
+}
 
 /// Mark every compile-time value slot of a `.boxy` program failed with the
 /// failure a read of a value not yet evaluated reports: a root reading
@@ -3945,7 +3989,8 @@ fn evaluateStaged(
     var evaluation: Evaluation(ProgramPtr) = undefined;
     try evaluation.init(allocator, modules, published, lifted.loweringModules(), producers, options);
     defer evaluation.deinit();
-    var groups = try ProducerGroups.build(allocator, &evaluation, graph.deps);
+    const reads: SolvedReads(Evaluation(ProgramPtr)) = .{ .graph = &graph, .scheduler = &evaluation };
+    var groups = try ProducerGroups.build(allocator, &reads);
     defer groups.deinit(allocator);
 
     // The roots whose completed values the program reads, so each one's
@@ -4519,7 +4564,8 @@ fn Evaluation(comptime ProgramPtr: type) type {
 }
 
 /// Producers grouped into strongly connected groups of the dependency graph,
-/// with each group's level.
+/// with each group's level: the first after the levels of everything it
+/// reads, directly or through shared rows.
 const ProducerGroups = struct {
     const Group = struct {
         start: u32,
@@ -4529,8 +4575,7 @@ const ProducerGroups = struct {
         cyclic: bool,
     };
 
-    /// The groups, by level; within a level, each after every group before it
-    /// in the graph walk.
+    /// The groups, by level, then by their first member.
     groups: std.ArrayList(Group) = .empty,
     member_list: std.ArrayList(usize) = .empty,
     /// Where each level's groups start in `groups`, then their count.
@@ -4551,119 +4596,155 @@ const ProducerGroups = struct {
         allocator.free(self.level_starts);
     }
 
-    /// Order the groups the graph walk emitted by level.
-    fn orderByLevel(self: *ProducerGroups, allocator: Allocator) Allocator.Error!void {
+    /// Order the groups the graph walk emitted.
+    fn order(self: *ProducerGroups, allocator: Allocator) Allocator.Error!void {
+        std.sort.pdq(Group, self.groups.items, self.member_list.items, struct {
+            fn lessThan(members: []const usize, a: Group, b: Group) bool {
+                if (a.level != b.level) return a.level < b.level;
+                return members[a.start] < members[b.start];
+            }
+        }.lessThan);
         const starts = try allocator.alloc(u32, self.level_count + 1);
         self.level_starts = starts;
         @memset(starts, 0);
         for (self.groups.items) |group| starts[group.level + 1] += 1;
         for (1..starts.len) |level| starts[level] += starts[level - 1];
-        const next = try allocator.dupe(u32, starts[0..self.level_count]);
-        defer allocator.free(next);
-        const walked = try allocator.dupe(Group, self.groups.items);
-        defer allocator.free(walked);
-        for (walked) |group| {
-            self.groups.items[next[group.level]] = group;
-            next[group.level] += 1;
-        }
     }
 
-    /// Tarjan's algorithm over canonical producers, whose walk emits each
-    /// group after every group it reads.
-    fn build(allocator: Allocator, scheduler: anytype, deps_of: []const []const u32) Allocator.Error!ProducerGroups {
-        const count = deps_of.len;
+    /// What a read of the graph reads: a producer's value, a shared row's
+    /// reads, or nothing these producers wait for.
+    const Target = union(enum) { producer: u32, shared: u32, none };
+
+    /// A node of the graph walk: a producer, or a shared row once reached.
+    const Visit = struct {
+        /// Issued from one, so zero marks an unvisited node.
+        index: u32 = 0,
+        low: u32 = 0,
+        /// The first level after everything the node was found to read. Once
+        /// its group is complete, the first level a reader of it can have.
+        level: u32 = 0,
+        on_stack: bool = false,
+        reads_itself: bool = false,
+    };
+
+    /// Tarjan's algorithm over the canonical producers of `graph` and the
+    /// shared rows they reach. A shared row takes no level of its own: its
+    /// readers read what it reads. A cycle through shared rows alone holds
+    /// no producer and is no group.
+    fn build(allocator: Allocator, graph: anytype) Allocator.Error!ProducerGroups {
+        const count = graph.producerCount();
         var result = ProducerGroups{};
         errdefer result.deinit(allocator);
-        // Visit indices are issued from one, so zero marks an unvisited node.
-        const unvisited: u32 = 0;
-        const index = try allocator.alloc(u32, count);
-        defer allocator.free(index);
-        @memset(index, unvisited);
-        const low = try allocator.alloc(u32, count);
-        defer allocator.free(low);
-        // A group reads only its own members and earlier groups, so every
-        // read finds a group already assigned.
-        var group_of = try collections.WriteFirstSlice(u32).init(allocator, count);
-        defer group_of.deinit(allocator);
-        const on_stack = try allocator.alloc(bool, count);
-        defer allocator.free(on_stack);
-        @memset(on_stack, false);
-        var stack = std.ArrayList(usize).empty;
+        // The producers, then the shared rows in the order reached.
+        var visits = std.ArrayList(Visit).empty;
+        defer visits.deinit(allocator);
+        try visits.appendNTimes(allocator, .{}, count);
+        var shared_rows = std.ArrayList(u32).empty;
+        defer shared_rows.deinit(allocator);
+        var shared_visits = std.AutoHashMapUnmanaged(u32, u32).empty;
+        defer shared_visits.deinit(allocator);
+        var stack = std.ArrayList(u32).empty;
         defer stack.deinit(allocator);
-        const Frame = struct { node: usize, next: usize };
+        const Frame = struct { node: u32, row: []const @typeInfo(@TypeOf(graph)).pointer.child.Read };
         var frames = std.ArrayList(Frame).empty;
         defer frames.deinit(allocator);
         var next_index: u32 = 1;
         for (0..count) |start| {
-            if (scheduler.canonical(start) != start) continue;
-            if (index[start] != unvisited) continue;
-            index[start] = next_index;
-            low[start] = next_index;
-            next_index += 1;
-            try stack.append(allocator, start);
-            on_stack[start] = true;
-            try frames.append(allocator, .{ .node = start, .next = 0 });
-            while (frames.items.len != 0) {
+            if (graph.canonical(start) != start) continue;
+            if (visits.items[start].index != 0) continue;
+            var entered: ?u32 = @intCast(start);
+            while (true) {
+                if (entered) |node| {
+                    entered = null;
+                    const visit = &visits.items[node];
+                    visit.index = next_index;
+                    visit.low = next_index;
+                    visit.on_stack = true;
+                    next_index += 1;
+                    try stack.append(allocator, node);
+                    const row = if (node < count) graph.producerRow(node) else graph.sharedRow(shared_rows.items[node - count]);
+                    try frames.append(allocator, .{ .node = node, .row = row });
+                }
+                if (frames.items.len == 0) break;
                 const frame = &frames.items[frames.items.len - 1];
                 const node = frame.node;
-                const deps = deps_of[node];
-                if (frame.next < deps.len) {
-                    const dep = scheduler.canonical(deps[frame.next]);
-                    frame.next += 1;
-                    if (index[dep] == unvisited) {
-                        index[dep] = next_index;
-                        low[dep] = next_index;
-                        next_index += 1;
-                        try stack.append(allocator, dep);
-                        on_stack[dep] = true;
-                        try frames.append(allocator, .{ .node = dep, .next = 0 });
-                    } else if (on_stack[dep]) {
-                        low[node] = @min(low[node], index[dep]);
+                if (frame.row.len != 0) {
+                    const read = frame.row[0];
+                    frame.row = frame.row[1..];
+                    const dep: u32 = switch (graph.target(read)) {
+                        .producer => |producer| producer,
+                        .shared => |shared_row| dep: {
+                            const entry = try shared_visits.getOrPut(allocator, shared_row);
+                            if (!entry.found_existing) {
+                                entry.value_ptr.* = @intCast(visits.items.len);
+                                try shared_rows.append(allocator, shared_row);
+                                try visits.append(allocator, .{});
+                            }
+                            break :dep entry.value_ptr.*;
+                        },
+                        .none => continue,
+                    };
+                    const visit = &visits.items[node];
+                    const read_visit = &visits.items[dep];
+                    if (read_visit.index == 0) {
+                        entered = dep;
+                    } else if (read_visit.on_stack) {
+                        visit.low = @min(visit.low, read_visit.index);
+                        if (dep == node) visit.reads_itself = true;
+                    } else {
+                        visit.level = @max(visit.level, read_visit.level);
                     }
                     continue;
                 }
                 _ = frames.pop();
-                if (frames.items.len != 0) {
-                    const parent = frames.items[frames.items.len - 1].node;
-                    low[parent] = @min(low[parent], low[node]);
+                if (visits.items[node].low == visits.items[node].index) try result.addGroup(allocator, visits.items, &stack, node, count);
+                if (frames.items.len == 0) continue;
+                const parent = &visits.items[frames.items[frames.items.len - 1].node];
+                const child = &visits.items[node];
+                if (child.on_stack) {
+                    parent.low = @min(parent.low, child.low);
+                } else {
+                    parent.level = @max(parent.level, child.level);
                 }
-                if (low[node] != index[node]) continue;
-                const group_id: u32 = @intCast(result.groups.items.len);
-                const member_start: u32 = @intCast(result.member_list.items.len);
-                var level: u32 = 0;
-                var reads_itself = false;
-                while (true) {
-                    const member = stack.pop().?;
-                    on_stack[member] = false;
-                    group_of.set(member, group_id);
-                    try result.member_list.append(allocator, member);
-                    if (member == node) break;
-                }
-                const members = result.member_list.items[member_start..];
-                // Members in ascending order keep each batch in request order.
-                std.sort.pdq(usize, members, {}, std.sort.asc(usize));
-                for (members) |member| {
-                    for (deps_of[member]) |raw_dep| {
-                        const dep = scheduler.canonical(raw_dep);
-                        const dep_group = group_of.get(dep);
-                        if (dep_group == group_id) {
-                            reads_itself = true;
-                        } else {
-                            level = @max(level, result.groups.items[dep_group].level + 1);
-                        }
-                    }
-                }
-                try result.groups.append(allocator, .{
-                    .start = member_start,
-                    .len = @intCast(members.len),
-                    .level = level,
-                    .cyclic = reads_itself,
-                });
-                result.level_count = @max(result.level_count, level + 1);
             }
         }
-        try result.orderByLevel(allocator);
+        try result.order(allocator);
         return result;
+    }
+
+    /// Take the strongly connected nodes from `first` on off `stack`, and
+    /// add the group of the producers among them, if any.
+    fn addGroup(self: *ProducerGroups, allocator: Allocator, visits: []Visit, stack: *std.ArrayList(u32), first: u32, producer_count: usize) Allocator.Error!void {
+        var bottom = stack.items.len;
+        var level: u32 = 0;
+        var reads_itself = false;
+        const member_start = self.member_list.items.len;
+        while (true) {
+            bottom -= 1;
+            const node = stack.items[bottom];
+            level = @max(level, visits[node].level);
+            if (visits[node].reads_itself) reads_itself = true;
+            if (node < producer_count) try self.member_list.append(allocator, node);
+            if (node == first) break;
+        }
+        const nodes = stack.items[bottom..];
+        const members = self.member_list.items[member_start..];
+        for (nodes) |node| {
+            visits[node].on_stack = false;
+            visits[node].level = if (members.len == 0) level else level + 1;
+        }
+        const cyclic = nodes.len > 1 or reads_itself;
+        stack.shrinkRetainingCapacity(bottom);
+        if (members.len == 0) return;
+        // Members in ascending order keep each batch in request order.
+        std.sort.pdq(usize, members, {}, std.sort.asc(usize));
+        try self.groups.append(allocator, .{
+            .start = @intCast(member_start),
+            .len = @intCast(members.len),
+            .level = level,
+            .cyclic = cyclic,
+        });
+        self.level_count = @max(self.level_count, level + 1);
     }
 };
 
@@ -8805,13 +8886,11 @@ fn evaluationRootVisits(count: usize) (FinalizeError || error{TestExpectedEqual}
     defer allocator.free(modules); // init uses only their positions
     const roots = try allocator.alloc(checked_root_graph.Root, count);
     defer allocator.free(roots);
-    const deps = try allocator.alloc([]const checked_root_graph.Read, count);
-    defer allocator.free(deps);
-    for (roots, deps, 0..) |*root, *dep, index| {
-        root.module = @intCast(count - 1 - index);
-        dep.* = &.{};
-    }
-    const graph: checked_root_graph.Graph = .{ .deps = deps };
+    for (roots, 0..) |*root, index| root.module = @intCast(count - 1 - index);
+    const starts = try allocator.alloc(u32, count + 1);
+    defer allocator.free(starts);
+    @memset(starts, 0);
+    const graph: checked_root_graph.Graph = .{ .root_count = count, .starts = starts, .reads = &.{} };
     test_evaluation_root_visits = 0;
     var evaluations = try ModuleEvaluations.init(allocator, modules, roots, &graph);
     defer evaluations.deinit();

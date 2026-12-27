@@ -13,9 +13,13 @@
 //! on. A reference inside a function value the evaluation never calls is
 //! still walked, so the graph over-approximates what any one evaluation
 //! reads, as the Solved program's graph does.
+//!
+//! What a template reads is one row of the graph, however many roots reach
+//! it, so the graph is as large as the checked code it is computed from.
 
 const std = @import("std");
 const base = @import("base");
+const collections = @import("collections");
 const check = @import("check");
 const lir = @import("lir");
 
@@ -32,14 +36,26 @@ pub const Root = struct {
     request: checked.RootRequest,
 };
 
-/// For each root, its producer frontier in ascending request order.
+/// What each root's evaluation reads. The first `root_count` rows are the
+/// roots'; the rest are shared: what one template reads, or what every
+/// instance of a polymorphic constant is. A root's reads are the roots
+/// reached from its row through shared rows.
 pub const Graph = struct {
-    deps: []const []const Read,
+    root_count: usize,
+    /// Where each row starts in `reads`, then their count.
+    starts: []const u32,
+    /// Each row's reads, in ascending order.
+    reads: []const Read,
 
     pub fn deinit(self: *Graph, allocator: Allocator) void {
-        for (self.deps) |deps| allocator.free(deps);
-        allocator.free(self.deps);
+        allocator.free(self.starts);
+        allocator.free(self.reads);
         self.* = undefined;
+    }
+
+    /// The reads of row `node`.
+    pub fn row(self: *const Graph, node: usize) []const Read {
+        return self.reads[self.starts[node]..self.starts[node + 1]];
     }
 };
 
@@ -49,61 +65,37 @@ const RootKey = struct { module: [32]u8, root: checked.ComptimeRootId };
 /// holds instance roots of it.
 const InstanceKey = struct { module: [32]u8, constant_module: [32]u8, constant: checked.ComptimeRootId };
 
-/// A dependency on a producer's value. `through_wrapper` means that the
-/// reference also reaches the producer's own template: the graph shares
-/// that row instead of copying the template's reads into its reader.
+/// A root whose value a row reads, or a shared row whose reads it has too.
+/// `through_wrapper` means that the reference to a root also reaches the
+/// root's own template: the reader has the reads of the root's row too, as
+/// well as its value.
 pub const Read = struct {
-    producer: u32,
+    node: u32,
     through_wrapper: bool = false,
 
     fn lessThan(_: void, a: Read, b: Read) bool {
-        return a.producer < b.producer;
-    }
-};
-
-/// Project reads onto a subset of the producers. Accept a read of a member
-/// of the subset (its own row orders its prerequisites), or `omit` it. Only
-/// an omitted wrapper needs traversal, so the full graph and ordinary
-/// slot reads use no scratch storage. A projection may stop at the first
-/// member (readiness), or consume all of them (scheduling).
-pub const Projection = struct {
-    current: []const Read = &.{},
-    origin: u32 = 0,
-    pending: std.ArrayList([]const Read) = .empty,
-    expanded: std.AutoHashMapUnmanaged(u32, void) = .empty,
-
-    pub fn deinit(self: *Projection, allocator: Allocator) void {
-        self.pending.deinit(allocator);
-        self.expanded.deinit(allocator);
-    }
-
-    pub fn start(self: *Projection, graph: *const Graph, origin: u32) void {
-        self.current = graph.deps[origin];
-        self.origin = origin;
-        self.pending.clearRetainingCapacity();
-        if (self.expanded.count() != 0) self.expanded.clearRetainingCapacity();
-    }
-
-    pub fn next(self: *Projection) ?Read {
-        while (true) {
-            while (self.current.len != 0) {
-                const read = self.current[0];
-                self.current = self.current[1..];
-                if (read.producer != self.origin) return read;
-            }
-            self.current = self.pending.pop() orelse return null;
-        }
-    }
-
-    pub fn omit(self: *Projection, allocator: Allocator, graph: *const Graph, read: Read) Allocator.Error!void {
-        if (!read.through_wrapper or graph.deps[read.producer].len == 0) return;
-        if ((try self.expanded.getOrPut(allocator, read.producer)).found_existing) return;
-        try self.pending.append(allocator, graph.deps[read.producer]);
+        return a.node < b.node;
     }
 };
 
 /// A template of one listed module.
 pub const TemplateKey = struct { module: u32, template: canonical.CheckedProcedureTemplateId };
+
+/// The node of a shared row, once met.
+const SharedNode = enum(u32) { _ };
+const SharedNodeColumn = collections.OptionalIndexColumn(SharedNode);
+
+/// A row several roots or templates read.
+const Shared = union(enum) {
+    /// What the template's body reads (`Walker.walkTemplate`).
+    template: TemplateKey,
+    /// What the dispatch targets the template's body passes along read
+    /// (`Walker.walkTemplateEvidence`).
+    evidence: TemplateKey,
+    /// Every instance root one module holds of one polymorphic constant: a
+    /// position in `Walker.instances`.
+    instances: u32,
+};
 
 /// Where a walk of the templates starts: a checked template, or a listed
 /// module's top-level procedure binding.
@@ -120,16 +112,20 @@ pub const Start = union(enum) {
 pub fn reachTemplates(allocator: Allocator, modules: []const *const checked.CheckedModuleArtifact, starts: []const Start) Allocator.Error![]TemplateKey {
     var walker = try Walker.init(allocator, modules, &.{});
     defer walker.deinit();
-    walker.visit += 1;
+    var out = std.ArrayList(TemplateKey).empty;
+    errdefer out.deinit(allocator);
     for (starts) |start| switch (start) {
         .template => |ref| try walker.pushTemplate(ref),
         .binding => |binding| try walker.topLevelBinding(binding.module, binding.binding),
     };
-    while (walker.pending.pop()) |next| try walker.walkTemplate(next);
-    var out = std.ArrayList(TemplateKey).empty;
-    errdefer out.deinit(allocator);
-    for (walker.visited, 0..) |stamps, module| for (stamps, 0..) |stamp, index| {
-        if (stamp == walker.visit) try out.append(allocator, .{ .module = @intCast(module), .template = @fromBackingInt(@as(u32, @intCast(index))) });
+    while (walker.pending.pop()) |next| switch (next) {
+        .template => |key| {
+            if (walker.nodeOf(next) != null) continue;
+            try walker.setNode(next, @fromBackingInt(@as(u32, @intCast(out.items.len))));
+            try out.append(allocator, key);
+            try walker.walkTemplate(key);
+        },
+        .evidence, .instances => base.invariant("a walk of the templates starting from templates reached a constant's instance root", .{}),
     };
     return try out.toOwnedSlice(allocator);
 }
@@ -145,31 +141,37 @@ pub fn build(allocator: Allocator, modules: []const *const checked.CheckedModule
 }
 
 fn buildGraph(allocator: Allocator, walker: *Walker, roots: []const Root) Allocator.Error!Graph {
-    const deps = try allocator.alloc([]const Read, roots.len);
-    errdefer allocator.free(deps);
-    var built: usize = 0;
-    errdefer {
-        for (deps[0..built]) |list| allocator.free(list);
+    var starts = std.ArrayList(u32).empty;
+    defer starts.deinit(allocator);
+    var reads = std.ArrayList(Read).empty;
+    defer reads.deinit(allocator);
+    // The shared rows, in node order. A row can name rows not yet met,
+    // which follow it.
+    var shared = std.ArrayList(Shared).empty;
+    defer shared.deinit(allocator);
+    for (roots) |root| {
+        try starts.append(allocator, @intCast(reads.items.len));
+        try walker.walkRoot(root);
+        try walker.takeRow(roots.len, &shared, &reads);
     }
-    for (roots, deps, 0..) |root, *out, ordinal| {
-        out.* = try walker.dependencies(root, @intCast(ordinal));
-        built += 1;
+    var next: usize = 0;
+    while (next < shared.items.len) : (next += 1) {
+        try starts.append(allocator, @intCast(reads.items.len));
+        switch (shared.items[next]) {
+            .template => |key| try walker.walkTemplate(key),
+            .evidence => |key| try walker.walkTemplateEvidence(key),
+            .instances => |position| for (walker.instances.items[position].items) |ordinal| try walker.reads.append(allocator, .{ .node = ordinal }),
+        }
+        try walker.takeRow(roots.len, &shared, &reads);
     }
-    return .{ .deps = deps };
+    try starts.append(allocator, @intCast(reads.items.len));
+    const owned_starts = try starts.toOwnedSlice(allocator);
+    errdefer allocator.free(owned_starts);
+    return .{ .root_count = roots.len, .starts = owned_starts, .reads = try reads.toOwnedSlice(allocator) };
 }
 
-/// Direct references decoded once per reached template during this graph build.
-/// Ranges share two append-only arrays; no transitive dependency sets are cached.
-const DirectDependencies = struct {
-    templates_start: u32,
-    templates_len: u32,
-    reads_start: u32,
-    reads_len: u32,
-};
-
-/// Walks the checked templates compile-time roots reach and records the
-/// roots each evaluation reads, summarizing each template's direct
-/// references once (`DirectDependencies`).
+/// Lists what one row of the graph reads: the roots (`reads`), and the
+/// shared rows (`pending`).
 pub const Walker = struct {
     allocator: Allocator,
     modules: []const checked.ImportedModuleView,
@@ -177,27 +179,27 @@ pub const Walker = struct {
     /// The first listed module of each checked identity.
     by_key: std.AutoHashMapUnmanaged([32]u8, u32),
     root_ordinals: std.AutoHashMapUnmanaged(RootKey, u32),
-    /// The ordinals of the listed instance roots each module holds of each
-    /// polymorphic constant.
-    instance_ordinals: std.AutoHashMapUnmanaged(InstanceKey, std.ArrayList(u32)),
-    /// Per module, the walk that last reached each of its templates.
-    visited: [][]u32,
-    /// Per module, the summary that last reached each of its evidence nodes.
+    /// The position in `instances` of the listed instance roots each module
+    /// holds of each polymorphic constant.
+    instance_positions: std.AutoHashMapUnmanaged(InstanceKey, u32),
+    /// Each group of instance roots one module holds of one polymorphic
+    /// constant, ascending.
+    instances: std.ArrayList(std.ArrayList(u32)),
+    /// The node of each row of `instances`.
+    instance_nodes: SharedNodeColumn,
+    /// Per module, the node of each of its templates' rows.
+    template_nodes: []SharedNodeColumn,
+    /// The node of each template's evidence row.
+    evidence_nodes: std.AutoHashMapUnmanaged(TemplateKey, SharedNode) = .empty,
+    /// Per module, the row that last reached each of its evidence nodes.
     visited_nodes: [][]u32,
-    /// Per module, the summary that last reached each of its generated codec
+    /// Per module, the row that last reached each of its generated codec
     /// derivations.
     visited_derivations: [][]u32,
-    visit: u32 = 0,
-    /// Evidence stamps belong to one summary, not to a root: two templates
-    /// can share evidence, and each summary must include all its references.
+    /// Evidence stamps belong to one row: two templates can share evidence,
+    /// and each row must include all its references.
     evidence_visit: u32 = 0,
-    summaries: std.AutoHashMapUnmanaged(TemplateKey, DirectDependencies) = .empty,
-    /// Each template's dispatch targets alone (`walkTemplateEvidence`),
-    /// decoded once into the same arrays as `summaries`.
-    evidence_summaries: std.AutoHashMapUnmanaged(TemplateKey, DirectDependencies) = .empty,
-    summary_templates: std.ArrayList(TemplateKey) = .empty,
-    summary_reads: std.ArrayList(Read) = .empty,
-    pending: std.ArrayList(TemplateKey) = .empty,
+    pending: std.ArrayList(Shared) = .empty,
     reads: std.ArrayList(Read) = .empty,
     /// The evidence nodes of one module still to walk (`drainNodes`).
     nodes: std.ArrayList(static_dispatch.EvidenceNodeId) = .empty,
@@ -225,8 +227,10 @@ pub const Walker = struct {
         }
         var root_ordinals = std.AutoHashMapUnmanaged(RootKey, u32).empty;
         errdefer root_ordinals.deinit(allocator);
-        var instance_ordinals = std.AutoHashMapUnmanaged(InstanceKey, std.ArrayList(u32)).empty;
-        errdefer deinitInstanceOrdinals(allocator, &instance_ordinals);
+        var instance_positions = std.AutoHashMapUnmanaged(InstanceKey, u32).empty;
+        errdefer instance_positions.deinit(allocator);
+        var instances = std.ArrayList(std.ArrayList(u32)).empty;
+        errdefer deinitInstances(allocator, &instances);
         for (roots, 0..) |root, ordinal| {
             const module_key = modules[root.module].key.digest().bytes;
             const entry = try root_ordinals.getOrPut(allocator, .{ .module = module_key, .root = root.root });
@@ -235,16 +239,23 @@ pub const Walker = struct {
             entry.value_ptr.* = @intCast(ordinal);
             const argument = modules[root.module].compile_time_roots.root(root.root).literal_argument orelse continue;
             if (argument.site.kind != .constant_instance) continue;
-            const instances = try instance_ordinals.getOrPut(allocator, .{ .module = module_key, .constant_module = argument.site.module.bytes, .constant = argument.site.constantRoot() });
-            if (!instances.found_existing) instances.value_ptr.* = .empty;
-            try instances.value_ptr.append(allocator, @intCast(ordinal));
-        }
-        const visited = try walkStamps(allocator, modules, struct {
-            fn count(module: *const checked.ImportedModuleView) usize {
-                return module.checked_procedure_templates.templates.items().len;
+            try instances.ensureUnusedCapacity(allocator, 1);
+            const position = try instance_positions.getOrPut(allocator, .{ .module = module_key, .constant_module = argument.site.module.bytes, .constant = argument.site.constantRoot() });
+            if (!position.found_existing) {
+                position.value_ptr.* = @intCast(instances.items.len);
+                instances.appendAssumeCapacity(.empty);
             }
-        }.count);
-        errdefer freeStamps(allocator, visited);
+            try instances.items[position.value_ptr.*].append(allocator, @intCast(ordinal));
+        }
+        var instance_nodes = try SharedNodeColumn.initFilled(allocator, instances.items.len);
+        errdefer instance_nodes.deinit(allocator);
+        const template_nodes = try allocator.alloc(SharedNodeColumn, modules.len);
+        var template_columns: usize = 0;
+        errdefer freeColumns(allocator, template_nodes, template_columns);
+        for (modules, template_nodes) |*module, *nodes| {
+            nodes.* = try SharedNodeColumn.initFilled(allocator, module.checked_procedure_templates.templates.items().len);
+            template_columns += 1;
+        }
         const visited_nodes = try walkStamps(allocator, modules, struct {
             fn count(module: *const checked.ImportedModuleView) usize {
                 return module.static_dispatch_plans.evidence_nodes.items().len;
@@ -257,13 +268,17 @@ pub const Walker = struct {
             }
         }.count);
         errdefer freeStamps(allocator, visited_derivations);
-        return .{ .allocator = allocator, .modules = modules, .by_key = by_key, .root_ordinals = root_ordinals, .instance_ordinals = instance_ordinals, .visited = visited, .visited_nodes = visited_nodes, .visited_derivations = visited_derivations };
+        return .{ .allocator = allocator, .modules = modules, .by_key = by_key, .root_ordinals = root_ordinals, .instance_positions = instance_positions, .instances = instances, .instance_nodes = instance_nodes, .template_nodes = template_nodes, .visited_nodes = visited_nodes, .visited_derivations = visited_derivations };
     }
 
-    fn deinitInstanceOrdinals(allocator: Allocator, instance_ordinals: *std.AutoHashMapUnmanaged(InstanceKey, std.ArrayList(u32))) void {
-        var it = instance_ordinals.valueIterator();
-        while (it.next()) |ordinals| ordinals.deinit(allocator);
-        instance_ordinals.deinit(allocator);
+    fn deinitInstances(allocator: Allocator, instances: *std.ArrayList(std.ArrayList(u32))) void {
+        for (instances.items) |*roots| roots.deinit(allocator);
+        instances.deinit(allocator);
+    }
+
+    fn freeColumns(allocator: Allocator, columns: []SharedNodeColumn, count: usize) void {
+        for (columns[0..count]) |*column| column.deinit(allocator);
+        allocator.free(columns);
     }
 
     /// Per module, a zeroed walk stamp per item `count` counts.
@@ -290,27 +305,23 @@ pub const Walker = struct {
     /// Frees what the walker owns.
     pub fn deinit(self: *Walker) void {
         if (self.owns_module_views) self.allocator.free(self.modules);
-        freeStamps(self.allocator, self.visited);
+        freeColumns(self.allocator, self.template_nodes, self.template_nodes.len);
+        self.instance_nodes.deinit(self.allocator);
         freeStamps(self.allocator, self.visited_nodes);
         freeStamps(self.allocator, self.visited_derivations);
-        self.summaries.deinit(self.allocator);
-        self.evidence_summaries.deinit(self.allocator);
-        self.summary_templates.deinit(self.allocator);
-        self.summary_reads.deinit(self.allocator);
+        self.evidence_nodes.deinit(self.allocator);
         self.nodes.deinit(self.allocator);
         self.derivations.deinit(self.allocator);
         self.root_ordinals.deinit(self.allocator);
-        deinitInstanceOrdinals(self.allocator, &self.instance_ordinals);
+        self.instance_positions.deinit(self.allocator);
+        deinitInstances(self.allocator, &self.instances);
         self.by_key.deinit(self.allocator);
         self.pending.deinit(self.allocator);
         self.reads.deinit(self.allocator);
     }
 
-    /// The producer frontier of `root`'s wrapper and literal edge, without itself.
-    pub fn dependencies(self: *Walker, root: Root, ordinal: u32) Allocator.Error![]const Read {
-        self.visit += 1;
-        self.reads.clearRetainingCapacity();
-        self.pending.clearRetainingCapacity();
+    /// List what `root`'s wrapper and literal edge read.
+    fn walkRoot(self: *Walker, root: Root) Allocator.Error!void {
         const wrapper = root.request.procedure_template orelse
             base.invariant("compile-time finalization invariant violated: a compile-time root has no checked wrapper template", .{});
         try self.pushTemplate(wrapper);
@@ -318,19 +329,53 @@ pub const Walker = struct {
             .numeral, .quote, .interpolation => try self.walkLiteralEdge(root.module, argument.edge),
             .constant_instance => try self.walkConstantInstance(root.module, argument),
         };
-        while (self.pending.pop()) |next| try self.walkTemplate(next);
-        std.sort.pdq(Read, self.reads.items, {}, Read.lessThan);
-        var count: usize = 0;
-        for (self.reads.items) |read| {
-            if (read.producer == ordinal) continue;
-            if (count != 0 and self.reads.items[count - 1].producer == read.producer) {
-                if (read.through_wrapper) self.reads.items[count - 1].through_wrapper = true;
-            } else {
-                self.reads.items[count] = read;
-                count += 1;
-            }
+    }
+
+    /// Append the row the last walk listed to `out`, each read once, in
+    /// ascending order, and clear it. Shared rows are nodes from
+    /// `root_count`; one met for the first time takes the next, and joins
+    /// `shared`.
+    fn takeRow(self: *Walker, root_count: usize, shared: *std.ArrayList(Shared), out: *std.ArrayList(Read)) Allocator.Error!void {
+        for (self.pending.items) |row| {
+            const node = self.nodeOf(row) orelse node: {
+                const node: SharedNode = @fromBackingInt(@as(u32, @intCast(root_count + shared.items.len)));
+                try shared.append(self.allocator, row);
+                try self.setNode(row, node);
+                break :node node;
+            };
+            try self.reads.append(self.allocator, .{ .node = @backingInt(node) });
         }
-        return try self.allocator.dupe(Read, self.reads.items[0..count]);
+        std.sort.pdq(Read, self.reads.items, {}, Read.lessThan);
+        const start = out.items.len;
+        for (self.reads.items) |read| {
+            if (out.items.len != start and out.items[out.items.len - 1].node == read.node) {
+                if (read.through_wrapper) out.items[out.items.len - 1].through_wrapper = true;
+            } else try out.append(self.allocator, read);
+        }
+        self.pending.clearRetainingCapacity();
+        self.reads.clearRetainingCapacity();
+    }
+
+    /// The node `row` was given when it was first met.
+    fn nodeOf(self: *const Walker, row: Shared) ?SharedNode {
+        return switch (row) {
+            .template => |key| self.templateNodes(key).get(@backingInt(key.template)),
+            .evidence => |key| self.evidence_nodes.get(key),
+            .instances => |position| self.instance_nodes.get(position),
+        };
+    }
+
+    fn setNode(self: *Walker, row: Shared, node: SharedNode) Allocator.Error!void {
+        switch (row) {
+            .template => |key| self.templateNodes(key).set(@backingInt(key.template), node),
+            .evidence => |key| try self.evidence_nodes.put(self.allocator, key, node),
+            .instances => |position| self.instance_nodes.set(position, node),
+        }
+    }
+
+    fn templateNodes(self: *const Walker, key: TemplateKey) *SharedNodeColumn {
+        if (@backingInt(key.template) >= self.modules[key.module].checked_procedure_templates.templates.items().len) base.invariant("compile-time finalization invariant violated: a compile-time dependency named an unknown procedure template", .{});
+        return &self.template_nodes[key.module];
     }
 
     /// The first listed module with checked identity `key`, if listed.
@@ -372,7 +417,7 @@ pub const Walker = struct {
     fn walkConstantInstance(self: *Walker, module: u32, argument: checked.LiteralArgumentRoot) Allocator.Error!void {
         const site_module = self.moduleOf(argument.site.module) orelse return;
         const wrapper = self.rootWrapper(site_module, argument.site.constantRoot()) orelse return;
-        try self.pending.append(self.allocator, wrapper);
+        try self.pending.append(self.allocator, .{ .template = wrapper });
         const callee = self.edgeCallee(module, argument.edge);
         const own_frame = if (callee) |key| key.module == wrapper.module and key.template == wrapper.template else false;
         if (own_frame) switch (argument.edge) {
@@ -384,14 +429,14 @@ pub const Walker = struct {
                 return;
             },
             .canonical, .requirement, .literal, .omission => {},
-        } else if (callee) |key| try self.walkTemplateEvidence(key);
+        } else if (callee) |key| try self.pending.append(self.allocator, .{ .evidence = key });
         const module_key = self.modules[module].key.digest().bytes;
         const templates = self.modules[wrapper.module].checked_procedure_templates;
         for (templates.templateLiteralRequirements(&templates.templates.items()[@backingInt(wrapper.template)])) |requirement| {
             if (requirement.site.kind != .constant_instance) continue;
             if (requirement.site.module.eql(argument.site.module) and requirement.site.node == argument.site.node) continue;
-            const instances = self.instance_ordinals.get(.{ .module = module_key, .constant_module = requirement.site.module.bytes, .constant = requirement.site.constantRoot() }) orelse continue;
-            for (instances.items) |ordinal| try self.reads.append(self.allocator, .{ .producer = ordinal });
+            const instances = self.instance_positions.get(.{ .module = module_key, .constant_module = requirement.site.module.bytes, .constant = requirement.site.constantRoot() }) orelse continue;
+            try self.pending.append(self.allocator, .{ .instances = instances });
         }
     }
 
@@ -400,13 +445,6 @@ pub const Walker = struct {
     /// reads: what a frame of the template passes to the schemes its edges
     /// enter, as `walkTemplate` walks them.
     fn walkTemplateEvidence(self: *Walker, key: TemplateKey) Allocator.Error!void {
-        if (self.evidence_summaries.get(key)) |summary| {
-            try self.pending.appendSlice(self.allocator, self.summary_templates.items[summary.templates_start..][0..summary.templates_len]);
-            try self.reads.appendSlice(self.allocator, self.summary_reads.items[summary.reads_start..][0..summary.reads_len]);
-            return;
-        }
-        const templates_start = self.pending.items.len;
-        const reads_start = self.reads.items.len;
         self.evidence_visit += 1;
         const module = self.modules[key.module];
         const template = module.checked_procedure_templates.get(key.template);
@@ -429,15 +467,6 @@ pub const Walker = struct {
             }
             try self.drainNodes(key.module);
         }
-        const summary: DirectDependencies = .{
-            .templates_start = @intCast(self.summary_templates.items.len),
-            .templates_len = @intCast(self.pending.items.len - templates_start),
-            .reads_start = @intCast(self.summary_reads.items.len),
-            .reads_len = @intCast(self.reads.items.len - reads_start),
-        };
-        try self.summary_templates.appendSlice(self.allocator, self.pending.items[templates_start..]);
-        try self.summary_reads.appendSlice(self.allocator, self.reads.items[reads_start..]);
-        try self.evidence_summaries.put(self.allocator, key, summary);
     }
 
     /// The template of a listed module that `ref` names.
@@ -523,24 +552,11 @@ pub const Walker = struct {
 
     fn pushTemplate(self: *Walker, ref: canonical.ProcedureTemplateRef) Allocator.Error!void {
         const module = self.moduleOf(ref.artifact) orelse return;
-        try self.pending.append(self.allocator, .{ .module = module, .template = ref.template });
+        try self.pending.append(self.allocator, .{ .template = .{ .module = module, .template = ref.template } });
     }
 
-    /// Decode a template's direct references once, then replay that summary
-    /// for each root reaching it. Per-root stamps still terminate cycles.
+    /// List what template `key`'s body reads.
     fn walkTemplate(self: *Walker, key: TemplateKey) Allocator.Error!void {
-        const stamps = self.visited[key.module];
-        const index = @backingInt(key.template);
-        if (index >= stamps.len) base.invariant("compile-time finalization invariant violated: a compile-time dependency named an unknown procedure template", .{});
-        if (stamps[index] == self.visit) return;
-        stamps[index] = self.visit;
-        if (self.summaries.get(key)) |summary| {
-            try self.pending.appendSlice(self.allocator, self.summary_templates.items[summary.templates_start..][0..summary.templates_len]);
-            try self.reads.appendSlice(self.allocator, self.summary_reads.items[summary.reads_start..][0..summary.reads_len]);
-            return;
-        }
-        const templates_start = self.pending.items.len;
-        const reads_start = self.reads.items.len;
         self.evidence_visit += 1;
         const module = self.modules[key.module];
         const template = module.checked_procedure_templates.get(key.template);
@@ -572,15 +588,6 @@ pub const Walker = struct {
         // The literal argument roots the template's edges read (design.md
         // "Literal Arguments").
         for (module.checked_procedure_templates.templateLiteralArgumentDemand(&template)) |root| try self.readRoot(key.module, root);
-        const summary: DirectDependencies = .{
-            .templates_start = @intCast(self.summary_templates.items.len),
-            .templates_len = @intCast(self.pending.items.len - templates_start),
-            .reads_start = @intCast(self.summary_reads.items.len),
-            .reads_len = @intCast(self.reads.items.len - reads_start),
-        };
-        try self.summary_templates.appendSlice(self.allocator, self.pending.items[templates_start..]);
-        try self.summary_reads.appendSlice(self.allocator, self.reads.items[reads_start..]);
-        try self.summaries.put(self.allocator, key, summary);
     }
 
     /// Walk the evidence nodes queued for `module` (`nodes`) and the
@@ -706,7 +713,7 @@ pub const Walker = struct {
                 // reaches, including when restoring a value holding a function.
                 const root = artifact.checked_const_bodies.get(eval.body).root;
                 if (self.producer(module, root)) |ordinal| {
-                    try self.reads.append(self.allocator, .{ .producer = ordinal, .through_wrapper = true });
+                    try self.reads.append(self.allocator, .{ .node = ordinal, .through_wrapper = true });
                 } else try self.pushTemplate(eval.entry_template);
             },
             .stored_const => |stored| try self.readRoot(module, stored.root),
@@ -756,7 +763,7 @@ pub const Walker = struct {
 
     /// Record a read of the root's value alone (not its initializer).
     fn readRoot(self: *Walker, module: u32, root: checked.ComptimeRootId) Allocator.Error!void {
-        if (self.producer(module, root)) |ordinal| try self.reads.append(self.allocator, .{ .producer = ordinal });
+        if (self.producer(module, root)) |ordinal| try self.reads.append(self.allocator, .{ .node = ordinal });
     }
 
     fn producer(self: *const Walker, module: u32, root: checked.ComptimeRootId) ?u32 {
