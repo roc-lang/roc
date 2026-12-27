@@ -4765,11 +4765,18 @@ Existing read and declaration nodes retain their own occurrence data. Any toolin
 indexes over these explicit occurrences belong to the tooling snapshot and are not
 built or serialized by ordinary compilation.
 
-The `$` prefix is a naming convention enforced only as a declaration-site
-warning. Canonicalization reports a mutable binder whose name lacks `$`, or an
-immutable binder whose name starts with `$`, when it identifies the source
-construct as a declaration. Identifier references do not report this warning,
-and neither parsing nor identifier interning treats `$` as a mutability marker.
+The `$` prefix (or `_$`, for an intentionally unused `var`) is a naming
+convention. For binders it is enforced only as a declaration-site warning.
+Canonicalization reports a mutable binder whose name lacks `$`, or an immutable
+binder whose name starts with `$` or `_$`, when it identifies the source
+construct as a declaration. Identifier references do not report this warning.
+Record field labels and package shorthands may never be spelled with `$` or
+`_$`; the parser reports `record_field_name_cannot_be_var` for such a label and
+parses on as if it were spelled normally, so each one gives exactly one error.
+A method or module member name after `.` is never declared with `var` either,
+so the parser reports `dot_name_cannot_be_var` for one spelled that way and
+parses on the same way.
+Neither parsing nor identifier interning treats `$` as a mutability marker.
 Lowering reads a binder's reassignability directly from its CIR pattern tag.
 
 A `var` belongs to the function that declares it. Canonicalization rejects any
@@ -32525,10 +32532,10 @@ arm disagree on a position that needs a receipt. Such an arm has one ownership
 state but receives the unit on only some of its paths, so it could neither keep
 nor release it; the debug certifier rejects that call, and one whose returned
 units no switch refines. Dismantle analysis records a field-place receipt
-only under the same refinement, agreement and owned-position conditions, so a recorded
-field or root receipt always selects the span. Fixed-point revisits replace or
-clear the whole call-position receipt set before recording a new atomic
-decision.
+only under the same refinement, agreement and owned-position conditions, so a
+field receipt of an aggregate used after the refinement, and a root receipt,
+always selects the span. Fixed-point revisits replace or clear the whole
+call-position receipt set before recording a new atomic decision.
 
 Evaluating a call argument binds an owned pure same-value alias of the
 caller's local, so the argument and the local are distinct names for one
@@ -32574,16 +32581,20 @@ the container is solved again without that receipt. A round only declines more
 receipts, representatives or views, so this terminates. Dismantle analysis
 records `(call statement, argument position) -> (root,
 field identity, refinement switch)` as explicit producer data. The caller ARC
-solver consumes that record together with the exact call-entry state. When the
-aggregate resource is still present as a residual shell, a restituting edge
-refills exactly that field in the root residual mask. When the aggregate
-resource has already ended after its last take, the field-read binding is the
-unit's carrier instead, so the restituting edge restores that standalone
-binding for ordinary path-local release. A structurally ownership-complete
-field or tag-payload read transfers only the root unit; dismantle analysis must
-not record a partial-field receipt for the same call position. Thus absent root,
-empty residual shell, and spent field remain distinct without manufacturing an
-aggregate value after its lifetime.
+solver consumes that record together with the liveness of the aggregate at the
+refinement switch. When some path from the switch still uses the aggregate, its
+resource reaches the switch as a residual shell, and a restituting edge refills
+exactly that field in the root residual mask. When no path does, the aggregate
+ends at or before the switch, for example at the call itself when the call also
+borrows another of its fields. No edge can refill it, and nothing rereads the
+field, so the record supplies no receipt: the field-read binding is the unit's
+carrier, and the argument is an ordinary dying one. It does not select the span
+by itself; when another argument does, the restituting edge restores that
+standalone binding for ordinary path-local release. A structurally
+ownership-complete field or tag-payload read transfers only the root unit;
+dismantle analysis must not record a partial-field receipt for the same call
+position. Thus absent root, empty residual shell, and spent field remain
+distinct without manufacturing an aggregate value after its lifetime.
 
 Each result-refinement switch carries at most one active receipt per call
 argument position. The structured ownership fixed point replaces or clears
