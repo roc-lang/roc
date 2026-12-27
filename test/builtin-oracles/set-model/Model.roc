@@ -375,7 +375,8 @@ Model :: {}.{
 				_ => 1
 			}
 			work = before_model.len() + extra_work
-			observed = measure!("operation", || apply($set, other, op, make, raw))
+			before_set = $set
+			observed = measure!("operation", || apply(before_set, other, op, make, raw))
 			no_change = match op {
 				Insert(k) => contains(before_model, k)
 				Remove(k) => !contains(before_model, k)

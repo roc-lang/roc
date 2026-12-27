@@ -4,7 +4,14 @@
 //! consume these facts; they must not parse number token text again.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
+
+/// Test-only count of the work spent converting decimal digits to base-256
+/// digits, so tests can measure how that work scales: one step per limb
+/// update in a direct chunk-by-chunk conversion, plus one step per operand
+/// limb handed to big-integer multiplication.
+threadlocal var test_decimal_conversion_steps: u64 = 0;
 
 /// Maximum number of bytes a materialized `Num.Numeral` digit list can carry.
 /// The checked IR stores these list lengths in `u16` fields.
@@ -1107,88 +1114,204 @@ fn withoutUnderscores(allocator: std.mem.Allocator, text: []const u8) std.mem.Al
 /// Append the base-256 digits of `digits` in `radix`, most significant first,
 /// and return how many were appended.
 fn intDigitsToBase256(scratch: std.mem.Allocator, out: DigitOut, digits: []const u8, radix: u8) (Allocator.Error || error{InvalidNumeral})!usize {
+    if (radix == 10) {
+        if (std.mem.findScalar(u8, digits, digit_separator) == null) {
+            return decimalDigitsToBase256(scratch, out, digits);
+        }
+        const cleaned = try withoutUnderscores(scratch, digits);
+        defer scratch.free(cleaned);
+        return decimalDigitsToBase256(scratch, out, trimLeadingZeros(cleaned));
+    }
+
+    // Binary, octal and hexadecimal digits each carry a whole number of bits,
+    // so they pack into bytes directly, least significant digit first.
+    const bits_per_digit: u4 = switch (radix) {
+        2 => 1,
+        8 => 3,
+        16 => 4,
+        else => unreachable, // radixAndPrefixLen yields only 2, 8, 10, or 16
+    };
+
     var bytes_le = std.ArrayList(u8).empty;
     defer bytes_le.deinit(scratch);
 
-    for (digits) |byte| {
+    var pending: u16 = 0;
+    var pending_bits: u5 = 0;
+    var index = digits.len;
+    while (index > 0) {
+        index -= 1;
+        const byte = digits[index];
         if (byte == digit_separator) continue;
         const digit = digitValue(byte) orelse return error.InvalidNumeral;
         if (digit >= radix) return error.InvalidNumeral;
-        try appendRadixDigit(&bytes_le, scratch, radix, digit);
+        pending |= @as(u16, digit) << @intCast(pending_bits);
+        pending_bits += bits_per_digit;
+        if (pending_bits >= 8) {
+            try bytes_le.append(scratch, @truncate(pending));
+            pending >>= 8;
+            pending_bits -= 8;
+        }
     }
+    if (pending_bits > 0) try bytes_le.append(scratch, @truncate(pending));
 
     return appendBytesBe(out, bytes_le.items);
 }
 
 /// Append the base-256 digits of the decimal `digits`, most significant
 /// first, and return how many were appended.
+///
+/// Splits the digits in two at a power of ten, converts each half, and joins
+/// them as `high * 10^k + low`, so the conversion costs a logarithmic number
+/// of rounds of Karatsuba multiplication rather than time quadratic in the
+/// digit count.
 fn decimalDigitsToBase256(scratch: std.mem.Allocator, out: DigitOut, digits: []const u8) (Allocator.Error || error{InvalidNumeral})!usize {
     if (digits.len == 0) return 0;
+    for (digits) |byte| {
+        if (byte < '0' or byte > '9') return error.InvalidNumeral;
+    }
 
-    var limbs_le = std.ArrayList(u32).empty;
-    defer limbs_le.deinit(scratch);
+    if (digits.len <= decimal_leaf_digit_count) {
+        var limbs: [decimal_leaf_limb_capacity]BigLimb = undefined;
+        return appendLimbsBe(out, limbs[0..decimalLeafLimbs(&limbs, digits)]);
+    }
+
+    var powers = DecimalSplitPowers{ .allocator = scratch };
+    defer powers.deinit();
+
+    var value = try BigInt.init(scratch);
+    defer value.deinit();
+    try decimalDigitsValue(&value, digits, &powers);
+
+    return appendLimbsBe(out, value.limbs[0..value.len()]);
+}
+
+const BigInt = std.math.big.int.Managed;
+const BigLimb = std.math.big.Limb;
+
+/// Digit runs at most this long convert directly, one limb-sized chunk at a
+/// time; longer runs split in two.
+const decimal_leaf_digit_count = 32 * decimal_chunk_digit_count;
+
+/// The largest count of decimal digits whose value always fits in one limb.
+const decimal_chunk_digit_count: usize = std.math.log10_int(@as(BigLimb, std.math.maxInt(BigLimb)));
+
+const decimal_chunk_bases = blk: {
+    var bases: [decimal_chunk_digit_count + 1]BigLimb = undefined;
+    bases[0] = 1;
+    for (1..bases.len) |index| bases[index] = bases[index - 1] * 10;
+    break :blk bases;
+};
+
+/// `powers.items[i]` is `10^(decimal_leaf_digit_count * 2^i)`, the split
+/// points of `decimalDigitsValue`, computed as they are first needed.
+const DecimalSplitPowers = struct {
+    allocator: std.mem.Allocator,
+    items: std.ArrayList(BigInt) = .empty,
+
+    fn deinit(self: *DecimalSplitPowers) void {
+        for (self.items.items) |*power| power.deinit();
+        self.items.deinit(self.allocator);
+    }
+
+    fn get(self: *DecimalSplitPowers, index: usize) Allocator.Error!*const BigInt {
+        while (self.items.items.len <= index) {
+            try self.items.ensureUnusedCapacity(self.allocator, 1);
+            var next = try BigInt.init(self.allocator);
+            errdefer next.deinit();
+            if (self.items.items.len == 0) {
+                var ten = try BigInt.initSet(self.allocator, 10);
+                defer ten.deinit();
+                try next.pow(&ten, decimal_leaf_digit_count);
+            } else {
+                const previous = &self.items.items[self.items.items.len - 1];
+                if (builtin.is_test) test_decimal_conversion_steps += 2 * previous.len();
+                try next.mul(previous, previous);
+            }
+            self.items.appendAssumeCapacity(next);
+        }
+        return &self.items.items[index];
+    }
+};
+
+fn decimalDigitsValue(result: *BigInt, digits: []const u8, powers: *DecimalSplitPowers) Allocator.Error!void {
+    if (digits.len <= decimal_leaf_digit_count) return decimalLeafValue(result, digits);
+
+    // Split off the longest low run of `decimal_leaf_digit_count * 2^i`
+    // digits that leaves a nonempty high run.
+    var power_index: usize = 0;
+    var low_len: usize = decimal_leaf_digit_count;
+    while (low_len * 2 < digits.len) {
+        low_len *= 2;
+        power_index += 1;
+    }
+
+    const split = digits.len - low_len;
+    var low = try BigInt.init(result.allocator);
+    defer low.deinit();
+    try decimalDigitsValue(&low, digits[split..], powers);
+
+    var high = try BigInt.init(result.allocator);
+    defer high.deinit();
+    try decimalDigitsValue(&high, digits[0..split], powers);
+
+    const power = try powers.get(power_index);
+    if (builtin.is_test) test_decimal_conversion_steps += high.len() + power.len();
+    try result.mul(&high, power);
+    try result.add(result, &low);
+}
+
+fn decimalLeafValue(result: *BigInt, digits: []const u8) Allocator.Error!void {
+    try result.ensureCapacity(decimal_leaf_limb_capacity);
+    const len = decimalLeafLimbs(result.limbs[0..decimal_leaf_limb_capacity], digits);
+    if (len == 0) {
+        try result.set(0);
+    } else {
+        result.setMetadata(true, len);
+    }
+}
+
+/// The most limbs a run of `decimal_leaf_digit_count` digits needs.
+const decimal_leaf_limb_capacity = decimal_leaf_digit_count / decimal_chunk_digit_count + 1;
+
+/// Write the value of at most `decimal_leaf_digit_count` decimal `digits` to
+/// `limbs`, least significant first, one limb-sized chunk of digits at a time,
+/// and return how many limbs it takes.
+fn decimalLeafLimbs(limbs: *[decimal_leaf_limb_capacity]BigLimb, digits: []const u8) usize {
+    std.debug.assert(digits.len <= decimal_leaf_digit_count);
+    var len: usize = 0;
 
     var index: usize = 0;
-    var chunk_len: usize = ((digits.len - 1) % decimal_chunk_digit_count) + 1;
+    var chunk_len: usize = ((digits.len -% 1) % decimal_chunk_digit_count) + 1;
     while (index < digits.len) {
-        const chunk_digits = digits[index..][0..chunk_len];
-        const chunk_value = try decimalChunkValue(chunk_digits);
-        try appendDecimalChunk(&limbs_le, scratch, decimal_chunk_bases[chunk_len], chunk_value);
+        var carry: BigLimb = 0;
+        for (digits[index..][0..chunk_len]) |byte| carry = carry * 10 + (byte - '0');
+        const base = decimal_chunk_bases[chunk_len];
+        for (limbs[0..len]) |*limb| {
+            if (builtin.is_test) test_decimal_conversion_steps += 1;
+            const product = @as(std.math.big.DoubleLimb, limb.*) * base + carry;
+            limb.* = @truncate(product);
+            carry = @truncate(product >> @bitSizeOf(BigLimb));
+        }
+        if (carry != 0) {
+            limbs[len] = carry;
+            len += 1;
+        }
         index += chunk_len;
         chunk_len = decimal_chunk_digit_count;
     }
-
-    return appendLimbsBe(out, limbs_le.items);
-}
-
-const decimal_chunk_digit_count = 9;
-const decimal_chunk_bases = [_]u32{
-    1,
-    10,
-    100,
-    1_000,
-    10_000,
-    100_000,
-    1_000_000,
-    10_000_000,
-    100_000_000,
-    1_000_000_000,
-};
-
-fn decimalChunkValue(digits: []const u8) error{InvalidNumeral}!u32 {
-    std.debug.assert(digits.len > 0 and digits.len <= decimal_chunk_digit_count);
-
-    var value: u32 = 0;
-    for (digits) |byte| {
-        if (byte < '0' or byte > '9') return error.InvalidNumeral;
-        value = value * 10 + (byte - '0');
-    }
-    return value;
-}
-
-fn appendDecimalChunk(limbs_le: *std.ArrayList(u32), allocator: std.mem.Allocator, base: u32, chunk: u32) std.mem.Allocator.Error!void {
-    var carry: u64 = chunk;
-    for (limbs_le.items) |*limb| {
-        const product = @as(u64, limb.*) * @as(u64, base) + carry;
-        limb.* = @truncate(product);
-        carry = product >> 32;
-    }
-    while (carry != 0) {
-        try limbs_le.append(allocator, @truncate(carry));
-        carry >>= 32;
-    }
+    return len;
 }
 
 /// Append the bytes of the little-endian `limbs_le` most significant first,
 /// without leading zero bytes, and return how many were appended.
-fn appendLimbsBe(out: DigitOut, limbs_le: []const u32) Allocator.Error!usize {
+fn appendLimbsBe(out: DigitOut, limbs_le: []const BigLimb) Allocator.Error!usize {
     const byteAt = struct {
-        fn f(limbs: []const u32, index: usize) u8 {
-            const shift: u5 = @intCast((index % @sizeOf(u32)) * 8);
-            return @truncate(limbs[index / @sizeOf(u32)] >> shift);
+        fn f(limbs: []const BigLimb, index: usize) u8 {
+            const shift: std.math.Log2Int(BigLimb) = @intCast((index % @sizeOf(BigLimb)) * 8);
+            return @truncate(limbs[index / @sizeOf(BigLimb)] >> shift);
         }
     }.f;
-    var len = limbs_le.len * @sizeOf(u32);
+    var len = limbs_le.len * @sizeOf(BigLimb);
     while (len > 0 and byteAt(limbs_le, len - 1) == 0) len -= 1;
     try out.list.ensureUnusedCapacity(out.allocator, len);
     var index = len;
@@ -1197,19 +1320,6 @@ fn appendLimbsBe(out: DigitOut, limbs_le: []const u32) Allocator.Error!usize {
         out.list.appendAssumeCapacity(byteAt(limbs_le, index));
     }
     return len;
-}
-
-fn appendRadixDigit(bytes_le: *std.ArrayList(u8), allocator: std.mem.Allocator, radix: u8, digit: u8) std.mem.Allocator.Error!void {
-    var carry: u16 = digit;
-    for (bytes_le.items) |*byte| {
-        const next = @as(u16, byte.*) * radix + carry;
-        byte.* = @truncate(next);
-        carry = next >> 8;
-    }
-    while (carry != 0) {
-        try bytes_le.append(allocator, @truncate(carry));
-        carry >>= 8;
-    }
 }
 
 /// Append `bytes_le` most significant first, without leading zero bytes, and
@@ -1426,4 +1536,103 @@ test "parse enormous positive scientific exponent without expanding zeros" {
     try std.testing.expectEqual(@as(u64, 0), literal.after_decimal_digit_count);
     try std.testing.expectEqual(@as(usize, 0), literal.before.len);
     try std.testing.expectEqual(@as(usize, 0), literal.after.len);
+}
+
+fn expectBase256MatchesBigInt(text: []const u8, prefix_len: usize, radix: u8) (Allocator.Error || error{ InvalidBase, InvalidCharacter, TestUnexpectedResult, TestExpectedEqual })!void {
+    var literal = try parse(std.testing.allocator, text, .int);
+    defer literal.deinit(std.testing.allocator);
+    try std.testing.expect(literal.is_materialized);
+
+    var expected = try BigInt.init(std.testing.allocator);
+    defer expected.deinit();
+    try expected.setString(radix, text[prefix_len..]);
+    const expected_len = (expected.bitCountAbs() + 7) / 8;
+    const expected_bytes = try std.testing.allocator.alloc(u8, expected_len);
+    defer std.testing.allocator.free(expected_bytes);
+    if (expected_len > 0) expected.toConst().writeTwosComplement(expected_bytes, .big);
+
+    try std.testing.expectEqualSlices(u8, expected_bytes, literal.before);
+}
+
+test "long integer literals convert to the same base-256 digits in every radix" {
+    var prng = std.Random.DefaultPrng.init(0x13808);
+    const random = prng.random();
+    const lengths = [_]usize{
+        1,                                2,                                decimal_chunk_digit_count,
+        decimal_chunk_digit_count + 1,    decimal_leaf_digit_count - 1,     decimal_leaf_digit_count,
+        decimal_leaf_digit_count + 1,     2 * decimal_leaf_digit_count,     2 * decimal_leaf_digit_count + 1,
+        5 * decimal_leaf_digit_count + 7, 9 * decimal_leaf_digit_count + 3, 20_000,
+    };
+    const radixes = [_]struct { radix: u8, prefix: []const u8 }{
+        .{ .radix = 10, .prefix = "" },
+        .{ .radix = 16, .prefix = "0x" },
+        .{ .radix = 8, .prefix = "0o" },
+        .{ .radix = 2, .prefix = "0b" },
+    };
+
+    var text = std.ArrayList(u8).empty;
+    defer text.deinit(std.testing.allocator);
+    for (radixes) |radix| {
+        for (lengths) |len| {
+            for ([_]bool{ false, true }) |zero_heavy| {
+                text.clearRetainingCapacity();
+                try text.appendSlice(std.testing.allocator, radix.prefix);
+                for (0..len) |index| {
+                    const digit = if (index == 0)
+                        random.intRangeLessThan(u8, 1, radix.radix)
+                    else if (zero_heavy and random.boolean())
+                        0
+                    else
+                        random.uintLessThan(u8, radix.radix);
+                    try text.append(std.testing.allocator, "0123456789abcdef"[digit]);
+                }
+                try expectBase256MatchesBigInt(text.items, radix.prefix.len, radix.radix);
+            }
+        }
+    }
+}
+
+test "integer literals with leading zeros and separators convert exactly" {
+    try expectBase256MatchesBigInt("000123", 0, 10);
+    try expectBase256MatchesBigInt("0", 0, 10);
+    try expectBase256MatchesBigInt("0x0000", 2, 16);
+
+    var literal = try parse(std.testing.allocator, "1_000_000_000_000_000_000_000", .int);
+    defer literal.deinit(std.testing.allocator);
+    try std.testing.expectEqualSlices(u8, &.{ 0x36, 0x35, 0xc9, 0xad, 0xc5, 0xde, 0xa0, 0x00, 0x00 }, literal.before);
+}
+
+test "a large exponent converts to the exact power of ten" {
+    var literal = try parse(std.testing.allocator, "1E20000", .frac);
+    defer literal.deinit(std.testing.allocator);
+
+    var ten = try BigInt.initSet(std.testing.allocator, 10);
+    defer ten.deinit();
+    var expected = try BigInt.init(std.testing.allocator);
+    defer expected.deinit();
+    try expected.pow(&ten, 20_000);
+    const expected_bytes = try std.testing.allocator.alloc(u8, (expected.bitCountAbs() + 7) / 8);
+    defer std.testing.allocator.free(expected_bytes);
+    expected.toConst().writeTwosComplement(expected_bytes, .big);
+
+    try std.testing.expectEqualSlices(u8, expected_bytes, literal.before);
+}
+
+fn decimalConversionStepsFor(text: []const u8) Allocator.Error!u64 {
+    test_decimal_conversion_steps = 0;
+    var literal = try parse(std.testing.allocator, text, .frac);
+    defer literal.deinit(std.testing.allocator);
+    return test_decimal_conversion_steps;
+}
+
+test "parsing a float literal with a large exponent does work linear in the exponent" {
+    // Repro for https://github.com/roc-lang/roc/issues/13808
+    // Doubling the exponent of `1E<n>` must at most about double the work of
+    // converting the literal's digits. Quadratic conversion quadruples it.
+    const small = try decimalConversionStepsFor("1E35000");
+    const medium = try decimalConversionStepsFor("1E70000");
+    const large = try decimalConversionStepsFor("1E140000");
+
+    try std.testing.expect(medium * 2 <= small * 5);
+    try std.testing.expect(large * 2 <= medium * 5);
 }
