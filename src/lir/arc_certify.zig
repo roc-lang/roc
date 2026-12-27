@@ -7888,7 +7888,7 @@ const Certifier = struct {
     }
 
     fn applyLowLevel(self: *Certifier, state: *State, assign: anytype) CertifyError!void {
-        if (assign.op.deadLenderArg() != null or assign.op == .erased_capture_load) {
+        if (assign.op.deadLenderArg() != null) {
             return self.fail("post-ARC LIR retained a consuming {s} instead of explicit RC statements", .{@tagName(assign.op)});
         }
         const arg_locals = self.store.getLocalSpan(assign.args);
