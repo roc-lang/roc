@@ -2357,12 +2357,14 @@ pub const Builder = struct {
     }
 
     /// Whether `inputs` are this worker's own table inputs, each read from
-    /// where the worker received it, in the order it received them.
+    /// where the worker received it, in the order it received them. A recipe
+    /// reserved and not yet set is still being built here, so the worker did
+    /// not receive it.
     fn isOwnInputs(self: *const Builder, inputs: []const Word) bool {
         if (inputs.len != self.layout.inputCount()) return false;
         for (inputs, 0..) |word, index| switch (word) {
             .static => return false,
-            .recipe => |id| switch (self.recipes.get(self.recipes.resolve(id))) {
+            .recipe => |id| switch (self.recipes.peek(id) orelse return false) {
                 .input => |input| if (input != index) return false,
                 .inherited, .scope_table, .desc, .args_desc, .callable, .table, .tag_index, .field_index, .update_plan, .rest_desc, .adapt_plan, .names_block => return false,
             },

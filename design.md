@@ -27624,7 +27624,16 @@ requirement that a generated equality or hash answers relates to that method's
 type: equality compares two operands of one type to a `Bool`, and a hash
 returns the hasher it is given (`relateGeneratedMethod`). The work is bounded
 by the instances, not by the paths between them, and it ends as soon as the
-requested callable is determined. When nothing determines more, a literal that
+requested callable is determined. An argument or result that is a variable of
+the scheme and the receiver of none of its requirements enters the relation as
+an unconstrained variable, whatever type the caller has there, so calls that
+differ only in such types share one relation, and what it determines unifies
+with the caller's type afterwards. That loses nothing unless a requirement's
+receiver is still open and reached from that variable, since only a receiver
+selects a method: a relation that comes to rest waiting for such a receiver is
+discarded before any literal takes its default, and the scheme's relations take
+the caller's type there from then on (`RequirementVariables.opaque_positions`).
+When nothing determines more, a literal that
 an instance's callable does not name takes checking's default, after those of
 the instances it reads (`instance_order.zig`); so does a literal of the
 requested scheme that neither its callable nor an enclosing scheme names

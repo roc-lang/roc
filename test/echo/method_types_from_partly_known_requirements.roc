@@ -51,6 +51,8 @@ Stop := [T].{
 A := [A].{
 	deep : A -> Stop
 	deep = |_| Stop.T
+	stops : A -> [Some(Stop), Nothing]
+	stops = |_| Some(Stop.T)
 }
 
 Wrap(a) := [W(a)].{
@@ -78,6 +80,19 @@ nested_in_scope = |x, n| in_scope(x, n) + Wrap.W(Again.G(x)).ping(n)
 
 equal_in_scope = |x, n| Pair.P(x).ping(n)
 
+Holder(b) := [I(b)].{
+	stops = |Holder.I(x)| x.stops()
+	is_eq : Holder(b), Holder(b) -> Bool
+	is_eq = |_, _| True
+}
+
+Held(a) := [H(a)].{
+	is_eq = |Held.H(x), _| match x.stops() {
+		Some(s) => s.val() == 7
+		Nothing => False
+	}
+}
+
 Literal := [I].{
 	id = |_, x| x
 	text = |t| t.id(5).to_str()
@@ -102,6 +117,8 @@ main! = |args| {
 	echo!("scope ${in_scope(A.A, n).to_str()}\n")
 	echo!("nested scope ${nested_in_scope(A.A, n).to_str()}\n")
 	echo!("scope equality ${equal_in_scope(Key.K(3), n).to_str()}\n")
+	held = Held.H(Holder.I(A.A))
+	echo!("generated equality ${Str.inspect({ held, n } == { held, n })}\n")
 	echo!("literal ${Literal.I.other(n).to_str()}\n")
 	echo!("own literal ${Literal.I.own(n).to_str()}\n")
 	echo!("literal order ${Literal.I.order(n).to_str()}\n")
