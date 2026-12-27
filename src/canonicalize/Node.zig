@@ -1370,8 +1370,8 @@ pub const Payload = extern union {
     pub const TypeHeader = extern struct {
         name: u32,
         relative_name: u32,
-        packed_args: u32,
-        _reserved: [4]u8 = .{ 0, 0, 0, 0 },
+        args_start: u32,
+        args_len: u32,
     };
 
     pub const TyRecordField = extern struct {

@@ -1633,6 +1633,24 @@ test "NodeStore round trip - TypeAnno" {
     }
 }
 
+test "NodeStore round trip - TypeHeader" {
+    const gpa = testing.allocator;
+    var store = try NodeStore.init(gpa);
+    defer store.deinit();
+
+    // A module's span data has no 16-bit limit, so neither has a header's
+    // position in it.
+    for ([_]base.DataSpan{ base.DataSpan.empty(), .{ .start = 7, .len = 2 }, .{ .start = 65536, .len = 1 }, rand_span() }) |args| {
+        const header = CIR.TypeHeader{
+            .name = rand_ident_idx(),
+            .relative_name = rand_ident_idx(),
+            .args = .{ .span = args },
+        };
+        const idx = try store.addTypeHeader(header, base.Region.zero());
+        try testing.expectEqualDeep(header, store.getTypeHeader(idx));
+    }
+}
+
 test "NodeStore round trip - annotation record field optionality" {
     const gpa = testing.allocator;
 

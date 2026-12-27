@@ -3759,15 +3759,10 @@ pub fn getTypeHeader(store: *const NodeStore, typeHeader: CIR.TypeHeader.Idx) CI
     std.debug.assert(node.tag == .type_header);
 
     const p = payload.type_header;
-    // Unpack args from packed format (start in upper 16 bits, len in lower 16 bits)
-    const packed_args = p.packed_args;
-    const args_start: u32 = packed_args >> 16;
-    const args_len: u32 = packed_args & 0xFFFF;
-
     return CIR.TypeHeader{
         .name = @bitCast(p.name),
         .relative_name = @bitCast(p.relative_name),
-        .args = .{ .span = .{ .start = args_start, .len = args_len } },
+        .args = .{ .span = .{ .start = p.args_start, .len = p.args_len } },
     };
 }
 
@@ -4752,18 +4747,12 @@ pub fn addTypeAnno(store: *NodeStore, typeAnno: CIR.TypeAnno, region: base.Regio
 /// IMPORTANT: You should not use this function directly! Instead, use it's
 /// corresponding function in `ModuleEnv`.
 pub fn addTypeHeader(store: *NodeStore, typeHeader: CIR.TypeHeader, region: base.Region) Allocator.Error!CIR.TypeHeader.Idx {
-    std.debug.assert(typeHeader.args.span.len <= std.math.maxInt(u16));
-    std.debug.assert(typeHeader.args.span.len == 0 or typeHeader.args.span.start <= std.math.maxInt(u16));
-    const packed_args: u32 = if (typeHeader.args.span.len == 0)
-        0
-    else
-        (@as(u32, @intCast(typeHeader.args.span.start)) << 16) | @as(u32, @intCast(typeHeader.args.span.len));
-
     var node = Node.init(.type_header);
     node.setPayload(.{ .type_header = .{
         .name = @bitCast(typeHeader.name),
         .relative_name = @bitCast(typeHeader.relative_name),
-        .packed_args = packed_args,
+        .args_start = typeHeader.args.span.start,
+        .args_len = typeHeader.args.span.len,
     } });
 
     const nid = try store.nodes.append(store.gpa, node);

@@ -295,3 +295,22 @@ test "issue 15079: every use of an alias for a type with a repeated tag checks" 
 
     try env.assertNoErrors();
 }
+
+test "issue 15079: a reference to an invalid alias does not read an earlier instance of it" {
+    // The nominal declaration instantiates the alias before it is found
+    // invalid, and the where alias refers to it at the same kind of position
+    // afterwards.
+    const source =
+        \\e.Encodes : where [e.encode : (U8, Mixed) -> U8]
+        \\
+        \\Mixed : (missing, List(U8), T([A(U64)]))
+        \\
+        \\Holder := [Holds(Mixed)]
+        \\
+        \\T(r) := [A(Str), ..r]
+    ;
+    var env = try TestEnv.init("Test", source);
+    defer env.deinit();
+
+    try env.assertOneCanError("Undeclared Type Variable");
+}
