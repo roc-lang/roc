@@ -75,6 +75,9 @@ pub const InsertOptions = struct {
     /// Select consuming Box.unbox when its lender is dead. Compiled backends
     /// enable this; the value-model interpreter keeps an explicit borrow.
     consume_dead_boxes: bool = true,
+    /// Own each parameter its procedure consumes something from
+    /// (`arc_solve.Options.own_consumed_params`).
+    own_consumed_params: bool = false,
     /// Borrowed for this invocation; null executes the same bounded waves inline.
     post_check_executor: ?*const TaskExecutor.Executor = null,
     /// Reset once on entry, then records accepted work and successful commits.
@@ -640,9 +643,12 @@ pub fn insert(store: *LirStore, layouts: *const layout_mod.Store, options: Inser
         layouts,
         local_contains_refcounted,
         options.roots,
-        options.consume_dead_boxes,
-        options.thread_confined_rc,
-        uniqueness_options,
+        .{
+            .consume_dead_boxes = options.consume_dead_boxes,
+            .thread_confined_rc = options.thread_confined_rc,
+            .own_consumed_params = options.own_consumed_params,
+            .uniqueness = uniqueness_options,
+        },
     );
     defer solution.deinit();
     inserter.solution = &solution;
@@ -10005,6 +10011,57 @@ fn expectForwardedWrapperOwnsItsOperand(depth: usize, nested: bool) (Allocator.E
     // to `take`, so the wrapper owns the list's unit and nothing retains it.
     try testing.expectEqual(@as(u64, 0), f.store.getProcSpecImmediate(wrap_and_forward).rc_borrowed_params);
     try testing.expectEqual(@as(usize, 0), f.countRc(argument, .incref) + f.countRc(wrapped, .incref) + f.countRc(items, .incref) + f.countRc(fresh, .incref));
+}
+
+test "RC owned consumed parameters: a procedure owns what it consumes from and borrows what it reads" {
+    for ([_]bool{ false, true }) |own_consumed_params| {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
+        const pair_layout = try f.layouts.putStructFields(&.{
+            .{ .index = 0, .layout = f.list_i64 },
+            .{ .index = 1, .layout = f.list_i64 },
+        });
+        // change(pair): field = pair.0; changed = mutate(field); ret changed
+        const changing = try f.local(pair_layout);
+        const field = try f.local(f.list_i64);
+        const changed = try f.local(f.list_i64);
+        const change = try f.addProc(&.{changing}, try f.assignRefField(field, changing, 0, try f.assignLowLevel(
+            changed,
+            &.{field},
+            LIR.LowLevel.RcEffect.runtimeUniqueness(1),
+            try f.ret(changed),
+        )), f.list_i64);
+        // measure(pair): other = pair.1; len = read(other); ret len
+        const measuring = try f.local(pair_layout);
+        const other = try f.local(f.list_i64);
+        const len = try f.local(.i64);
+        const measure = try f.addProc(&.{measuring}, try f.assignRefField(other, measuring, 1, try f.assignLowLevel(
+            len,
+            &.{other},
+            LIR.LowLevel.RcEffect.none(),
+            try f.ret(len),
+        )), .i64);
+        // choose(cond, pair): result = pair.0, or a new list; ret result
+        const cond = try f.local(.i64);
+        const choosing = try f.local(pair_layout);
+        const result = try f.local(f.list_i64);
+        const ret = try f.ret(result);
+        const read_part = try f.assignRefField(result, choosing, 0, ret);
+        const make_new = try f.assignList(result, &.{}, ret);
+        const choose = try f.addProc(&.{ cond, choosing }, try f.store.addCFStmt(.{ .switch_stmt = .{
+            .cond = cond,
+            .branches = try f.store.addCFSwitchBranches(&[_]LIR.CFSwitchBranch{.{ .value = 1, .body = read_part }}),
+            .default_branch = make_new,
+            .default_is_cold = false,
+            .continuation = null,
+        } }, .test_fixture), f.list_i64);
+
+        _ = try insert(&f.store, &f.layouts, .{ .own_consumed_params = own_consumed_params });
+
+        try testing.expectEqual(@as(u64, if (own_consumed_params) 0 else 1), f.store.getProcSpecImmediate(change).rc_borrowed_params);
+        try testing.expectEqual(@as(u64, 1), f.store.getProcSpecImmediate(measure).rc_borrowed_params);
+        try testing.expectEqual(own_consumed_params, f.store.getProcSpecImmediate(choose).rc_borrowed_params & 2 == 0);
+    }
 }
 
 test "RC forwarded wrapper borrows a part of its container only when that part is read after the wrapper" {
@@ -26633,7 +26690,7 @@ test "an outcome's refining switch is found past the RC statements placed before
             },
         };
         const found = try arc_solve.findOutcomeRefinement(testing.allocator, &f.store, &f.layouts, result, next, .{ .start = 0, .len = 2 }, .skipped);
-        try testing.expectEqual(if (placed == .read_field) null else @as(?LIR.CFStmtId, refine), found);
+        try testing.expectEqual(@as(?LIR.CFStmtId, refine), found);
         // Before RC insertion each of these is the program's own statement.
         try testing.expectEqual(null, try arc_solve.findOutcomeRefinement(testing.allocator, &f.store, &f.layouts, result, next, .{ .start = 0, .len = 2 }, .absent));
     }

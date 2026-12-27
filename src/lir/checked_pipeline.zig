@@ -282,6 +282,13 @@ pub const TargetConfig = struct {
     host_boundary_digests: bool = false,
     /// Give site-named procedures stable code identities across consumers.
     site_code_keys: bool = false,
+    /// Have ARC own every procedure parameter whose unit, or the unit of a
+    /// value read out of it, the procedure consumes, and borrow the ones it
+    /// only reads. Specialized dev builds and compile-time evaluation set it:
+    /// they emit no optional ownership variants, so a caller done with its
+    /// argument could otherwise not hand it over. Optimized consumers leave it
+    /// off and choose per call.
+    own_consumed_params: bool = false,
     /// Thread slack counters through loop-carried append-only lists so the
     /// per-element ownership and capacity checks amortize. Always on outside
     /// tests; shape-comparison tests turn it off because promotion
@@ -1578,6 +1585,7 @@ pub const LirPolicy = struct {
     list_in_place_map: bool,
     host_boundary_digests: bool,
     site_code_keys: bool,
+    own_consumed_params: bool,
     promote_loop_appends: base.TestSwitch(true),
     prune_proc_params: base.TestSwitch(true),
     fuse_tag_cases: bool,
@@ -2487,6 +2495,7 @@ fn finishLoweredOutput(
         .specialize = target.specialize_arc_modes,
         .prove_uniqueness = target.prove_uniqueness,
         .consume_dead_boxes = target.consume_dead_boxes,
+        .own_consumed_params = target.own_consumed_params,
         .thread_confined_rc = target.thread_confined_rc,
         .post_check_executor = if (target.post_check_executor) |*executor| executor else null,
         .metrics_out = arc_metrics,

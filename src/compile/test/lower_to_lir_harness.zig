@@ -1292,6 +1292,7 @@ fn loweringTarget(opts: LirLoweringOptions) lir.CheckedPipeline.TargetConfig {
         .specialize_arc_modes = opts.optimized_lir,
         .prune_proc_params = .{ .value = opts.prune_proc_params },
         .site_code_keys = opts.dev_lir,
+        .own_consumed_params = opts.dev_lir and opts.specialization_strategy == .lss,
         .zero_dict_seed = opts.dev_lir,
         .reuse_boxes = !opts.dev_lir,
         .reads_branch_expectations = !opts.dev_lir,

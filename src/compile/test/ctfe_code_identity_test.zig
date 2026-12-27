@@ -385,6 +385,7 @@ test "every procedure compile-time evaluation shares with a dev build is the bui
             .list_in_place_map = false,
             .zero_dict_seed = true,
             .site_code_keys = true,
+            .own_consumed_params = true,
             .tag_reachability = false,
             .prove_ranges = false,
             .reuse_boxes = false,

@@ -14925,6 +14925,7 @@ test "native test generic procedures use the ordinary native dev representation 
     try std.testing.expectEqual(build.target.erased_capture_prefix, tests.target.erased_capture_prefix);
     try std.testing.expectEqual(build.target.target_usize, tests.target.target_usize);
     try std.testing.expectEqual(build.target.inline_expects, tests.target.inline_expects);
+    try std.testing.expect(build.target.own_consumed_params);
 }
 
 fn lowerCheckedSourceToLir(
