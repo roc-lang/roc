@@ -78,7 +78,7 @@ NO CHANGE
 				(p-assign (ident "n")))
 			(e-block
 				(s-expect-effectful
-					(e-dispatch-call (method "is_gt") (constraint-fn-var 223)
+					(e-dispatch-call (method "is_gt") (constraint-fn-var 213)
 						(receiver
 							(e-lookup-local
 								(p-assign (ident "n"))))

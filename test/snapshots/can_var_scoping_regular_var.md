@@ -233,7 +233,7 @@ NO CHANGE
 					(e-num (value "0")))
 				(s-reassign
 					(p-var-assign (ident "count_"))
-					(e-dispatch-call (method "plus") (constraint-fn-var 248)
+					(e-dispatch-call (method "plus") (constraint-fn-var 238)
 						(receiver
 							(e-lookup-local
 								(p-var-assign (ident "count_"))))
@@ -241,7 +241,7 @@ NO CHANGE
 							(e-num (value "1")))))
 				(s-reassign
 					(p-var-assign (ident "total_"))
-					(e-dispatch-call (method "plus") (constraint-fn-var 249)
+					(e-dispatch-call (method "plus") (constraint-fn-var 239)
 						(receiver
 							(e-lookup-local
 								(p-var-assign (ident "total_"))))
