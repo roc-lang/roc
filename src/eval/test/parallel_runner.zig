@@ -2840,7 +2840,7 @@ pub fn main(init: std.process.Init) RunnerError!void {
                 passed += 1;
                 if (cli.verbose) {
                     std.debug.print("  PASS  {s}  ({d:.1}ms)", .{ tc.name, ms });
-                    writeTimingBreakdown(t);
+                    writeTimingBreakdown(t, r.duration_ns);
                 }
             },
             .fail => {
