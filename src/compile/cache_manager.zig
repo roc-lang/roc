@@ -17,6 +17,7 @@ const Allocator = std.mem.Allocator;
 const CoreCtx = ctx_mod.CoreCtx;
 const CacheStats = @import("cache_config.zig").CacheStats;
 const CacheConfig = @import("cache_config.zig").CacheConfig;
+const CacheDirError = @import("cache_config.zig").CacheDirError;
 const artifacts = @import("artifact_store.zig");
 
 /// Public `CacheManager` declaration.
@@ -164,7 +165,7 @@ pub const CacheManager = struct {
         };
     }
 
-    pub fn openStore(self: *const Self, allocator: Allocator) (Allocator.Error || error{NoHomeDirectory})!artifacts.Store {
+    pub fn openStore(self: *const Self, allocator: Allocator) (Allocator.Error || CacheDirError)!artifacts.Store {
         const root = try self.config.getEffectiveCacheDir(allocator);
         defer allocator.free(root);
         return .{ .allocator = allocator, .io = self.roc_ctx.std_io, .root = try std.fs.path.join(allocator, &.{ root, artifacts.format_directory }) };

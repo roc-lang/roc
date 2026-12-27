@@ -9,6 +9,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const CoreCtx = @import("ctx").CoreCtx;
+const cache_config = @import("compile").config;
 const unbundle = @import("unbundle");
 const line_record = @import("base").line_record;
 const Allocator = std.mem.Allocator;
@@ -160,30 +161,31 @@ pub const Manifest = struct {
 
 const manifest_magic = "roc-install-manifest ";
 
+/// The environment variable holding the XDG base directory for user data.
+pub const xdg_data_home_env_var = "XDG_DATA_HOME";
+
+/// Where installed tools live, as the environment names it.
+pub const InstallRoot = union(enum) {
+    dir: []u8,
+    /// `XDG_DATA_HOME` holds this relative path, which would make installs
+    /// appear and disappear with the working directory.
+    relative_xdg_data_home: []u8,
+};
+
 /// Resolve the install root directory: `ROC_INSTALL_DIR` if set, otherwise a
 /// platform-appropriate persistent user data directory (deliberately not a
 /// cache location, so cache cleanup can never touch installed tools).
-pub fn installRootDir(roc_ctx: CoreCtx, allocator: Allocator) (Allocator.Error || error{NoHomeDirectory})![]u8 {
-    // Empty env values are treated as unset (per the XDG spec, and because a
-    // cwd-relative install root would make installs appear and disappear
-    // with the working directory).
-    if (roc_ctx.getEnvVar("ROC_INSTALL_DIR", allocator)) |dir| {
-        if (dir.len != 0) return dir;
-        allocator.free(dir);
-    } else |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.EnvironmentVariableMissing => {},
-    }
+pub fn installRoot(roc_ctx: CoreCtx, allocator: Allocator) (Allocator.Error || error{NoHomeDirectory})!InstallRoot {
+    if (try cache_config.nonEmptyEnvVar(roc_ctx, allocator, "ROC_INSTALL_DIR")) |dir| return .{ .dir = dir };
 
     if (builtin.target.os.tag != .windows) {
-        if (roc_ctx.getEnvVar("XDG_DATA_HOME", allocator)) |xdg_data| {
-            defer allocator.free(xdg_data);
-            if (xdg_data.len != 0) {
-                return std.fs.path.join(allocator, &.{ xdg_data, "roc" });
-            }
-        } else |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.EnvironmentVariableMissing => {},
+        switch (try cache_config.XdgBaseDir.read(roc_ctx, allocator, xdg_data_home_env_var)) {
+            .unset => {},
+            .absolute => |xdg_data| {
+                defer allocator.free(xdg_data);
+                return .{ .dir = try std.fs.path.join(allocator, &.{ xdg_data, "roc" }) };
+            },
+            .relative => |xdg_data| return .{ .relative_xdg_data_home = xdg_data },
         }
     }
 
@@ -191,18 +193,14 @@ pub fn installRootDir(roc_ctx: CoreCtx, allocator: Allocator) (Allocator.Error |
         .windows => "APPDATA",
         .macos, .other => "HOME",
     };
-    const home_dir = roc_ctx.getEnvVar(home_env, allocator) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.EnvironmentVariableMissing => return error.NoHomeDirectory,
-    };
+    const home_dir = (try cache_config.nonEmptyEnvVar(roc_ctx, allocator, home_env)) orelse return error.NoHomeDirectory;
     defer allocator.free(home_dir);
-    if (home_dir.len == 0) return error.NoHomeDirectory;
 
-    return switch (classifyInstallOs(builtin.target.os.tag)) {
+    return .{ .dir = try switch (classifyInstallOs(builtin.target.os.tag)) {
         .windows => std.fs.path.join(allocator, &.{ home_dir, "Roc" }),
         .macos => std.fs.path.join(allocator, &.{ home_dir, "Library", "Application Support", "roc" }),
         .other => std.fs.path.join(allocator, &.{ home_dir, ".local", "share", "roc" }),
-    };
+    } };
 }
 
 /// The compiler-version namespace directory under the install root.

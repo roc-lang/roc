@@ -18,6 +18,8 @@ const linker = @import("linker.zig");
 const lir = @import("lir");
 const unbundle = @import("unbundle");
 const cli_args = @import("cli_args.zig");
+const compile = @import("compile");
+const install_store = @import("install.zig");
 
 /// A symbol a wasm image needs that nothing it may resolve to defines.
 pub const WasmMissingSymbol = struct {
@@ -108,6 +110,7 @@ pub const ReportedError =
         ProcessExitCodeFailed,
         ProcessWaitFailed,
         ReadFailed,
+        RelativeXdgCacheHome,
         ResolutionFailed,
         RuntimeError,
         TempDirCreation,
@@ -181,6 +184,12 @@ pub const CliProblem = union(enum) {
     /// Cache directory unavailable
     cache_dir_unavailable: struct {
         reason: []const u8,
+    },
+
+    /// An XDG base directory variable holds a relative path
+    relative_xdg_dir: struct {
+        location: XdgLocation,
+        value: []const u8,
     },
 
     // Platform Problems
@@ -533,6 +542,7 @@ pub const CliProblem = union(enum) {
             .directory_not_found,
             .temp_dir_failed,
             .cache_dir_unavailable,
+            .relative_xdg_dir,
             .platform_source_not_found,
             .missing_platform_module,
             .missing_type_in_module,
@@ -576,6 +586,7 @@ pub const CliProblem = union(enum) {
             .directory_not_found => |info| try createDirectoryNotFoundReport(allocator, info),
             .temp_dir_failed => |info| try createTempDirFailedReport(allocator, info),
             .cache_dir_unavailable => |info| try createCacheDirUnavailableReport(allocator, info),
+            .relative_xdg_dir => |info| try createRelativeXdgDirReport(allocator, info.location, info.value),
             .no_platform_found => |info| try createNoPlatformFoundReport(allocator, info),
             .isolated_effects_unsupported => |info| try createIsolatedEffectsUnsupportedReport(allocator, info),
             .repl_effects_unsupported => |info| try createReplEffectsUnsupportedReport(allocator, info),
@@ -624,6 +635,20 @@ pub const CliProblem = union(enum) {
             .expected_platform_string => |info| try createExpectedPlatformStringReport(allocator, info),
             .module_init_failed => |info| try createModuleInitFailedReport(allocator, info),
             .no_exports_found => |info| try createNoExportsFoundReport(allocator, info),
+        };
+    }
+};
+
+/// What Roc keeps under an XDG base directory.
+pub const XdgLocation = enum {
+    cache,
+    install,
+
+    /// The environment variable that names the base directory.
+    pub fn envVar(self: XdgLocation) []const u8 {
+        return switch (self) {
+            .cache => compile.config.xdg_cache_home_env_var,
+            .install => install_store.xdg_data_home_env_var,
         };
     }
 };
@@ -945,6 +970,7 @@ fn createFileWriteFailedReport(allocator: Allocator, info: anytype) Allocator.Er
         error.NoDevice,
         error.NoHashInUrl,
         error.NoHomeDirectory,
+        error.RelativeXdgCacheHome,
         error.NoPlatformSource,
         error.NoSpaceLeft,
         error.NotAnAppHeader,
@@ -1046,6 +1072,21 @@ fn createCacheDirUnavailableReport(allocator: Allocator, info: anytype) Allocato
 
     try report.document.addText("Reason: ");
     try report.document.addText(info.reason);
+
+    return report;
+}
+
+fn createRelativeXdgDirReport(allocator: Allocator, location: XdgLocation, value: []const u8) Allocator.Error!Report {
+    const title, const advice = switch (location) {
+        .cache => .{ "Relative Cache Path", "Either set it to an absolute path, or unset it to use the default cache directory." },
+        .install => .{ "Relative Install Path", "Either set it to an absolute path, or unset it to use the default install directory." },
+    };
+    const before = try std.fmt.allocPrint(allocator, "{s} must be an absolute path, but it is set to ", .{location.envVar()});
+    defer allocator.free(before);
+    var report = try Report.initWithPath(allocator, title, before, value, ".", .runtime_error, .build);
+    errdefer report.deinit();
+
+    try report.document.addText(advice);
 
     return report;
 }
@@ -1547,6 +1588,7 @@ fn createDownloadFailedReport(allocator: Allocator, info: anytype) Allocator.Err
         error.NoDevice,
         error.NoHashInUrl,
         error.NoHomeDirectory,
+        error.RelativeXdgCacheHome,
         error.NoPlatformSource,
         error.NoSpaceLeft,
         error.NotAnAppHeader,
@@ -2016,4 +2058,18 @@ test "unexpected_argument names the command and points at its help" {
     defer std.testing.allocator.free(bare);
     try std.testing.expect(std.mem.find(u8, bare, "roc received an unexpected argument: `x`") != null);
     try std.testing.expect(std.mem.find(u8, bare, "Run `roc --help`") != null);
+}
+
+test "relative_xdg_dir names the variable, its value and what it must be" {
+    const allocator = std.testing.allocator;
+
+    const cache = try renderPlainForTest(.{ .relative_xdg_dir = .{ .location = .cache, .value = "relcache" } });
+    defer allocator.free(cache);
+    try std.testing.expect(std.mem.find(u8, cache, "relative cache path") != null);
+    try std.testing.expect(std.mem.find(u8, cache, "XDG_CACHE_HOME must be an absolute path, but it is set to relcache.") != null);
+
+    const install = try renderPlainForTest(.{ .relative_xdg_dir = .{ .location = .install, .value = "reldata" } });
+    defer allocator.free(install);
+    try std.testing.expect(std.mem.find(u8, install, "relative install path") != null);
+    try std.testing.expect(std.mem.find(u8, install, "XDG_DATA_HOME must be an absolute path, but it is set to reldata.") != null);
 }

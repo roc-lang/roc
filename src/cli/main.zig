@@ -1064,7 +1064,7 @@ fn createExecutableSharedMemory(io: std.Io, page_size: usize) error{ CreateFileM
 
 /// Create an invocation-owned scratch directory.
 /// Returns the path to the directory (allocated from arena, no need to free).
-pub fn createUniqueTempDir(ctx: *CliCtx) (Allocator.Error || std.Io.Dir.CreateDirPathError || std.Io.Dir.CreateDirError || error{ FailedToCreateUniqueTempDir, NoHomeDirectory })![]const u8 {
+pub fn createUniqueTempDir(ctx: *CliCtx) (Allocator.Error || std.Io.Dir.CreateDirPathError || std.Io.Dir.CreateDirError || error{FailedToCreateUniqueTempDir} || compile.config.CacheDirError)![]const u8 {
     const config = CacheConfig{ .roc_ctx = ctx.coreCtx() };
     const root = try config.getEffectiveCacheDir(ctx.arena);
     var scratch = compile.artifacts.Scratch.create(ctx.gpa, ctx.io.std_io, root) catch |err| switch (err) {
@@ -1310,6 +1310,11 @@ fn mainArgs(gpa: Allocator, arena: Allocator, args: []const []const u8, std_io: 
     ctx.initIo(); // Must be called after ctx is at its final stack location
     defer ctx.deinit(); // deinit flushes I/O
 
+    if (commandUsesCache(parsed_args)) requireAbsoluteXdgCacheHome(&ctx) catch |err| {
+        try ctx.renderProblemsTo(ctx.io.stderr());
+        return err;
+    };
+
     (switch (parsed_args) {
         .run => |run_args| run_blk: {
             if (std.mem.eql(u8, run_args.path, "main.roc")) {
@@ -1401,6 +1406,26 @@ fn mainArgs(gpa: Allocator, arena: Allocator, args: []const []const u8, std_io: 
         if (ctx.hasErrors()) {
             return error.CliError;
         }
+    }
+}
+
+/// Whether a command resolves a cache location: the build cache and its
+/// scratch directory, or the package cache.
+fn commandUsesCache(args: cli_args.CliArgs) bool {
+    return switch (args) {
+        // An installed tool is a prebuilt executable that needs no cache.
+        .run => |run_args| install_store.classifySourceRef(run_args.path) != .shorthand,
+        .check, .build, .test_cmd, .repl, .glue, .docs, .deps, .loc, .bump, .install, .experimental_lsp => true,
+        .fmt, .bundle, .unbundle, .version, .help, .licenses, .problem => false,
+    };
+}
+
+/// Report a relative `XDG_CACHE_HOME` before a command starts any work, so the
+/// command never runs without the cache its environment meant to name.
+fn requireAbsoluteXdgCacheHome(ctx: *CliCtx) (CliError || Allocator.Error)!void {
+    switch (try compile.config.XdgBaseDir.read(ctx.coreCtx(), ctx.arena, compile.config.xdg_cache_home_env_var)) {
+        .unset, .absolute => {},
+        .relative => |value| return ctx.fail(.{ .relative_xdg_dir = .{ .location = .cache, .value = value } }),
     }
 }
 
@@ -2227,16 +2252,26 @@ const ResolvedInstalledEntry = struct {
     url: []const u8,
 };
 
-/// Resolve a shorthand to its published install entry, validating the
-/// manifest and the presence of the built artifact. Missing or corrupt state
-/// is an explicit error—never a fallback to a cache entry or a redownload.
-fn resolveInstalledEntry(ctx: *CliCtx, name: []const u8) (CliError || Allocator.Error)!ResolvedInstalledEntry {
-    const root = install_store.installRootDir(ctx.coreCtx(), ctx.arena) catch |err| switch (err) {
+/// The directory installed tools live under, reporting an environment that
+/// names no usable one.
+fn resolveInstallRoot(ctx: *CliCtx) (CliError || Allocator.Error)![]const u8 {
+    const root = install_store.installRoot(ctx.coreCtx(), ctx.arena) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.NoHomeDirectory => return ctx.fail(.{ .install_dir_unavailable = .{
             .reason = "No home directory could be determined",
         } }),
     };
+    return switch (root) {
+        .dir => |dir| dir,
+        .relative_xdg_data_home => |value| ctx.fail(.{ .relative_xdg_dir = .{ .location = .install, .value = value } }),
+    };
+}
+
+/// Resolve a shorthand to its published install entry, validating the
+/// manifest and the presence of the built artifact. Missing or corrupt state
+/// is an explicit error—never a fallback to a cache entry or a redownload.
+fn resolveInstalledEntry(ctx: *CliCtx, name: []const u8) (CliError || Allocator.Error)!ResolvedInstalledEntry {
+    const root = try resolveInstallRoot(ctx);
     const version_dir = try install_store.versionDir(ctx.arena, root);
     const entry = try install_store.entryPaths(ctx.arena, version_dir, name);
 
@@ -7727,12 +7762,7 @@ fn rocInstall(ctx: *CliCtx, args: cli_args.InstallArgs) CliMainError!void {
     }
     const parsed_url = try validateBundleUrl(ctx, args.url);
 
-    const root = install_store.installRootDir(ctx.coreCtx(), ctx.arena) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.NoHomeDirectory => return ctx.fail(.{ .install_dir_unavailable = .{
-            .reason = "No home directory could be determined",
-        } }),
-    };
+    const root = try resolveInstallRoot(ctx);
     const version_dir = try install_store.versionDir(ctx.arena, root);
     const entry = try install_store.entryPaths(ctx.arena, version_dir, args.shorthand);
 
@@ -15799,7 +15829,7 @@ fn runCheckedArtifactTests(
     max_workers: ?usize,
     source_modules: *const CliTestSourceModuleMap,
     outcome_store: ?*CacheManager,
-) (Allocator.Error || lir.CheckedPipeline.HostedBindingError || error{NoHomeDirectory})!CliTestRunSummary {
+) (Allocator.Error || lir.CheckedPipeline.HostedBindingError || compile.config.CacheDirError)!CliTestRunSummary {
     const module = planned.module;
     var lowered_module = try lowerPlannedTestModule(ctx, shared, 0, planned, plan_entries);
     defer lowered_module.deinit(ctx.gpa);
@@ -16350,7 +16380,7 @@ fn runCompiledTestPlan(
     source_modules: *const CliTestSourceModuleMap,
     native_options: ?eval.Inspected.DevTestOptions,
     outcome_store: ?*CacheManager,
-) (ReportRenderError || lir.CheckedPipeline.HostedBindingError || error{NoHomeDirectory})!void {
+) (ReportRenderError || lir.CheckedPipeline.HostedBindingError || compile.config.CacheDirError)!void {
     const mode = cliTestExecutionMode(opt);
     switch (mode) {
         .llvm_size, .llvm_speed, .dev => {},
@@ -16942,7 +16972,7 @@ fn runUnitImageTestPlan(
     total: *CliTestRunSummary,
     source_modules: *const CliTestSourceModuleMap,
     outcome_store: ?*CacheManager,
-) (ReportRenderError || error{NoHomeDirectory})!void {
+) (ReportRenderError || compile.config.CacheDirError)!void {
     const mode = cliTestExecutionMode(opt);
     std.debug.assert(mode == .dev);
     const summaries = try ctx.gpa.alloc(CliTestRunSummary, test_plan.modules.len);
@@ -17070,7 +17100,7 @@ const WatchChildOutputError = std.Io.File.MultiReader.UnendingError || std.Io.Ti
 const WatchCommandError = error{UnsupportedWatchMode} || WatchInputsPathError || WatchSpawnChildError || WatchCollectPathsError || WatchRefreshError || WatchReadInputsError || WatchChangeError || WatchChildOutputError || CliOutputWriteError;
 const ReportRenderError = Allocator.Error || CliOutputWriteError;
 const CheckFileWithBuildEnvPreservedError = compile.build.InitError || compile.build.BuildError || compile.build.CompileDiscoveredError || compile.build.BuildWithMainError || Allocator.Error || std.Io.Dir.RealPathFileAllocError || error{ ExpectedAppHeader, InvalidPackageName, NativeCompilationFailed };
-const RocTestError = lir.CheckedPipeline.HostedBindingError || WatchCommandError || compile.build.InitError || compile.build.BuildError || compile.build.CompileDiscoveredError || compile.build.BuildWithMainError || WatchWriteInputsError || ReportRenderError || std.Io.Dir.RealPathFileAllocError || SourceRefResolveError || error{ CompilationFailed, TestsFailed, NoHomeDirectory };
+const RocTestError = lir.CheckedPipeline.HostedBindingError || WatchCommandError || compile.build.InitError || compile.build.BuildError || compile.build.CompileDiscoveredError || compile.build.BuildWithMainError || WatchWriteInputsError || ReportRenderError || std.Io.Dir.RealPathFileAllocError || SourceRefResolveError || compile.config.CacheDirError || error{ CompilationFailed, TestsFailed };
 const RocCheckError = WatchCommandError || CheckFileWithBuildEnvPreservedError || WatchWriteInputsError || ReportRenderError || CliError || std.Io.Dir.CreateDirPathError || std.Io.Dir.WriteFileError || SourceRefResolveError || error{CheckFailed};
 
 const WatchEventSignal = struct {
@@ -18538,6 +18568,7 @@ fn runTestPipeline(ctx: *CliCtx, args: cli_args.TestArgs, diagram_pass: ?*const 
             error.NetworkNotFound,
             error.NoDevice,
             error.NoHomeDirectory,
+            error.RelativeXdgCacheHome,
             error.NoSpaceLeft,
             error.NotDir,
             error.PathAlreadyExists,
@@ -23729,7 +23760,7 @@ fn rocLoc(ctx: *CliCtx, args: cli_args.LocArgs) CliMainError!void {
     };
     const package_cache = compile.build.packagesCacheDir(fs, ctx.arena) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.NoCacheDir => null,
+        error.NoCacheDir, error.RelativeXdgCacheHome => null,
     };
     var fetcher: compile.package_resolution.CtxFetcher = .{ .fs = fs, .gpa = ctx.gpa, .cache_packages_dir = package_cache };
     var resolver = compile.package_resolution.Resolver.init(ctx.gpa, fetcher.fetcher(), resolutionConfigFromLimits(args.resolve_limits));
@@ -23751,6 +23782,7 @@ fn rocLoc(ctx: *CliCtx, args: cli_args.LocArgs) CliMainError!void {
     };
     defer resolved.deinit();
     var manager = CacheManager.init(ctx.gpa, .{ .enabled = !args.no_cache, .roc_ctx = fs }, fs);
+    defer manager.deinit();
     var graph = compile.source_graph.Graph.init(ctx.gpa, fs, &manager, &resolved);
     defer graph.deinit();
     graph.run() catch |err| {

@@ -69,6 +69,7 @@ const watch_inputs = @import("watch_inputs.zig");
 const post_check_executor = base.post_check_task_executor;
 const CacheManager = cache_manager_mod.CacheManager;
 const CacheConfig = @import("cache_config.zig").CacheConfig;
+const CacheDirError = @import("cache_config.zig").CacheDirError;
 const CacheStats = @import("cache_config.zig").CacheStats;
 const app_header_mod = @import("app_header.zig");
 const roc_target = @import("roc_target");
@@ -1206,15 +1207,15 @@ const CacheEntryDirs = struct {
         errdefer dirs.deinit(allocator);
         dirs.checked = manager.config.getCheckedArtifactCacheDir(allocator) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.NoHomeDirectory => null,
+            error.NoHomeDirectory, error.RelativeXdgCacheHome => null,
         };
         dirs.canonicalized = manager.config.getCanonicalizedModuleCacheDir(allocator) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.NoHomeDirectory => null,
+            error.NoHomeDirectory, error.RelativeXdgCacheHome => null,
         };
         dirs.platform_pairing = manager.config.getPlatformPairingCacheDir(allocator) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.NoHomeDirectory => null,
+            error.NoHomeDirectory, error.RelativeXdgCacheHome => null,
         };
         return dirs;
     }
@@ -12013,7 +12014,7 @@ const lifted_const_lib_source =
 
 /// Read bytes using the checked-entry storage key recorded by the producer,
 /// not the artifact's semantic identity.
-fn readCheckedModuleCacheEntry(allocator: Allocator, cache_dir: []const u8, key: [32]u8) (CorruptCheckedModuleCacheError || error{NoHomeDirectory})!?[]u8 {
+fn readCheckedModuleCacheEntry(allocator: Allocator, cache_dir: []const u8, key: [32]u8) (CorruptCheckedModuleCacheError || CacheDirError)!?[]u8 {
     const io = std.testing.io;
     const config = CacheConfig{ .cache_dir = cache_dir };
     const entries_dir = try config.getCheckedArtifactCacheDir(allocator);
