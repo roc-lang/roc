@@ -18915,6 +18915,8 @@ pub fn finishChecking(self: *Self) std.mem.Allocator.Error!void {
     try self.reportNonExhaustiveLambdaParams(env);
     try self.reportNonExhaustiveForPatterns(env);
 
+    // `finalizeTopLevelDemandDependencies` reads which comparisons and hashes
+    // are derived from their components.
     try self.publishStructuralComponents();
     try self.rejectCapturingMethods();
     try self.markErroneousTopLevelExtractions();
@@ -18968,11 +18970,12 @@ pub fn finishChecking(self: *Self) std.mem.Allocator.Error!void {
 
 /// Publish the interface before any body that cannot decide it is checked.
 ///
-/// An annotated definition whose type has no variables is its declared scheme.
-/// Every other definition is checked here (`closeInterfaceGroups`): a body can
-/// add relations to its scheme's variables that each use must satisfy
-/// (`BindingSchemeCodecRequirement`), and decides which `where` methods a use
-/// needs (`markWhereClauseBodyRequired`).
+/// An annotated definition whose type has no variables is its declared scheme,
+/// unless its recursive group can give it requirements that type does not show
+/// (`groupSharesRequirements`). Every other definition is checked here
+/// (`closeInterfaceGroups`): a body can add relations to its scheme's
+/// variables that each use must satisfy (`BindingSchemeCodecRequirement`), and
+/// decides which `where` methods a use needs (`markWhereClauseBodyRequired`).
 fn publishInterfaceEarly(self: *Self, env: *Env) std.mem.Allocator.Error!bool {
     switch (self.cir.module_kind) {
         .type_module, .package, .hosted, .module => {},
@@ -19015,10 +19018,29 @@ fn publishInterfaceEarly(self: *Self, env: *Env) std.mem.Allocator.Error!bool {
 }
 
 fn noteInterfaceGroup(self: *Self, def_idx: CIR.Def.Idx, needed: *std.DynamicBitSetUnmanaged) std.mem.Allocator.Error!void {
+    const group_index = self.defGroupIndex(def_idx) orelse return;
     if (self.predeclaredSchemeVar(def_idx)) |scheme_var| {
-        if (try self.varIsGround(scheme_var)) return;
+        if (!self.groupSharesRequirements(self.check_order.?.sccs[group_index]) and try self.varIsGround(scheme_var)) return;
     }
-    if (self.defGroupIndex(def_idx)) |group_index| needed.set(group_index);
+    needed.set(group_index);
+}
+
+/// Whether checking a group can give one of its definitions a requirement on
+/// types the definition's own type does not mention (design.md "Requirements
+/// Of A Recursive Group"). Such a requirement comes from a variable a
+/// reference shares with its target, and only a target without a predeclared
+/// scheme shares any.
+///
+/// References that go through a dispatch are in no group of the check order. A
+/// recursion that shares variables through one selects a method without a
+/// predeclared scheme, whose own group the interface needs with everything
+/// that group names.
+fn groupSharesRequirements(self: *const Self, scc: DependencyGraph.SCC) bool {
+    if (scc.defs.len < 2) return false;
+    for (scc.defs) |def_idx| {
+        if (self.predeclaredSchemeVar(def_idx) == null) return true;
+    }
+    return false;
 }
 
 /// Add every group that has to be checked before the last of `needed` is.

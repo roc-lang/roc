@@ -6875,9 +6875,28 @@ publishes early, because no module checked at the same time imports it.
 The first part checks the body of every published definition whose declared type
 has a variable, since a body can add relations its scheme's uses must satisfy
 and decides which `where` methods they need, and of every published definition
-without a declared type. A definition that is neither declared nor generalized has
-one type which all its uses refine, so what a use finds depends on the uses
-checked before it. The first part therefore also checks every earlier group that
+without a declared type. It also checks the body of a published definition whose
+declared type has no variable when the definition is in a recursive group with
+one that has no predeclared scheme (`Check.groupSharesRequirements`): the two
+share variables the declared type does not mention, and the group can require
+something of them that each use must supply (Requirements Of A Recursive Group).
+In
+
+```roc
+show = |n, v| if n == 0 Json.to_str({ v: v }) else count(n - 1)
+
+count : U64 -> Str
+count = |n| show(n, 41)
+```
+
+an importer that calls `count` supplies the codec of `{ v : Dec }`, so the
+module publishes in its third part. A recursion that goes through a dispatch is
+in no such group, but the method it selects has no predeclared scheme, so the
+first part checks that method's group and everything it names.
+
+A definition that is neither declared nor generalized has one type which all its
+uses refine, so what a use finds depends on the uses checked before it. The
+first part therefore also checks every earlier group that
 reaches such a definition (`Check.closeInterfaceGroups`), which keeps the
 relative order of all groups that can affect one another. What an early group
 reports is held until the second part reaches that group. Checking a module
@@ -12061,7 +12080,12 @@ evidence, and no later stage selects its method again.
   recorded component becomes the structural operation later stages decompose
   (`Check.finalizeDerivedComparisonExprs`), as does an equality with a tag
   that has no payload, which compares discriminants alone. One with components
-  stays a dispatch, whose plan carries their evidence.
+  stays a dispatch, whose plan carries their evidence. This is decided before
+  the strict-demand relation is built (`Check.publishStructuralComponents`): a
+  derived comparison or hash selects no method of its own, so the relation reads
+  which dispatches are derived ones and gives each the demand of its components'
+  dispatches. In `limit = if { f: a } == { f: b } 1 else 2`, a comparison of
+  `f`'s type that reads `limit` makes `limit` a circular value definition.
 - **Components.** Checking gives each component of a derived comparison a
   relation of its own and records it (`ModuleEnv.StructuralComponent`): the
   derived relation, the component's relation, and the method both are of. The

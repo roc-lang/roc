@@ -13111,6 +13111,7 @@ const recursive_group_import_stdout =
     \\{"a":7.0,"b":"x"}
     \\{"a":7,"b":"x"}
     \\{"a":2,"b":"z"}
+    \\{"v":41.0} {"v":41.0}
     \\
 ;
 

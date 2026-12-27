@@ -107,3 +107,37 @@ test "a comparison stays a dispatch while a component's method can need evidence
         \\
     , forms.items);
 }
+
+/// Check `definitions`, whose `limit` compares values holding a `Foo`, whose
+/// comparison reads `limit`.
+fn expectCircularLimit(comptime definitions: []const u8) TestEnv.TestEnvError!void {
+    var test_env = try TestEnv.init("Test",
+        \\Foo := [F(U64)].{
+        \\    is_eq : Foo, Foo -> Bool
+        \\    is_eq = |_, _| limit == 1.U64
+        \\}
+        \\
+    ++ definitions);
+    defer test_env.deinit();
+
+    try test_env.assertOneTypeError("Circular Value Definition");
+}
+
+test "a constant is circular when it compares records whose field's comparison reads it" {
+    try expectCircularLimit("limit = if { f: Foo.F(1) } == { f: Foo.F(2) } 1 else 2");
+}
+
+test "a constant is circular when it calls is_eq on tuples whose item's comparison reads it" {
+    try expectCircularLimit("limit = if (Foo.F(1), 1.U8).is_eq((Foo.F(2), 1)) 1 else 2");
+}
+
+test "a constant is circular when a generic function it calls compares values whose comparison reads it" {
+    try expectCircularLimit(
+        \\same = |a, b| { x: a } == { x: b }
+        \\limit = if same(Foo.F(1), Foo.F(2)) 1 else 2
+    );
+}
+
+test "a constant is circular when it compares tags whose payload's comparison reads it" {
+    try expectCircularLimit("limit = if Ok({}) == Err(Foo.F(1)) 1 else 2");
+}
