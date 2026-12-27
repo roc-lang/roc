@@ -2673,11 +2673,8 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
                     try report.document.addUnqualifiedSymbol(ident_with_underscore);
                 },
                 .shorthand_record_field => {
-                    // A shorthand field's binder is immutable, so its
-                    // underscore name drops any `$` the field label has.
                     try report.document.addReflowingText("If this field's value is intentionally unused, write the field as ");
-                    const binder_name = std.mem.trimStart(u8, owned_ident, "$");
-                    const field_with_underscore = try std.fmt.allocPrint(allocator, "{s}: _{s}", .{ owned_ident, binder_name });
+                    const field_with_underscore = try std.fmt.allocPrint(allocator, "{s}: _{s}", .{ owned_ident, owned_ident });
                     defer allocator.free(field_with_underscore);
                     try report.document.addInlineCode(field_with_underscore);
                 },
@@ -3126,7 +3123,11 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
                     try report.headline.addInlineCode("$");
                     try report.headline.addReflowingText(".");
 
-                    const suggested = try std.fmt.allocPrint(allocator, "${s}", .{ident_name});
+                    // An intentionally unused `var` keeps its leading `_` before the `$`.
+                    const suggested = if (std.mem.startsWith(u8, ident_name, "_"))
+                        try std.fmt.allocPrint(allocator, "_${s}", .{ident_name[1..]})
+                    else
+                        try std.fmt.allocPrint(allocator, "${s}", .{ident_name});
                     defer allocator.free(suggested);
                     const owned_suggested = try report.addOwnedString(suggested);
                     try report.document.addReflowingText("Rename this binding and all of its uses to ");
@@ -3144,7 +3145,12 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
                     try report.headline.addKeyword("var");
                     try report.headline.addReflowingText(".");
 
-                    const suggested = if (ident_name.len > 0) ident_name[1..] else ident_name;
+                    // Drop the `$`, keeping the leading `_` of an intentionally unused name.
+                    const suggested = if (std.mem.startsWith(u8, ident_name, "_$"))
+                        try std.fmt.allocPrint(allocator, "_{s}", .{ident_name[2..]})
+                    else
+                        try allocator.dupe(u8, ident_name[1..]);
+                    defer allocator.free(suggested);
                     const owned_suggested = try report.addOwnedString(suggested);
                     try report.document.addReflowingText("Either rename this binding and all of its uses to ");
                     try report.document.addUnqualifiedSymbol(owned_suggested);
@@ -3226,6 +3232,35 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             try report.document.addReflowingText("Variables declared with ");
             try report.document.addKeyword("var");
             try report.document.addReflowingText(" can only be reassigned within the same function scope.");
+
+            break :blk report;
+        },
+        inline .var_captured_by_function, .var_captured_by_method => |data, tag| blk: {
+            const region_info = self.calcRegionInfo(data.region);
+
+            var report = try Report.init(allocator, "Closing Over A Var", "", .runtime_error, .source);
+            const ident_name = try report.addOwnedString(self.getIdent(data.ident));
+            try report.headline.addReflowingText("This function can't use ");
+            try report.headline.addUnqualifiedSymbol(ident_name);
+            try report.headline.addReflowingText(", because it is a ");
+            try report.headline.addKeyword("var");
+            try report.headline.addReflowingText(" declared outside the function.");
+
+            try self.addOwnedSourceRegionTo(&report, region_info, .error_highlight, filename);
+            try report.document.addLineBreak();
+            if (tag == .var_captured_by_method) {
+                try report.document.addReflowingText("Methods can't capture values from the function body around them. Pass ");
+                try report.document.addUnqualifiedSymbol(ident_name);
+                try report.document.addReflowingText(" to the method as an argument instead.");
+                break :blk report;
+            }
+            try report.document.addReflowingText("Functions can't close over a ");
+            try report.document.addKeyword("var");
+            try report.document.addReflowingText(", because it might be reassigned after the function is defined. Instead, you can assign its value to a constant outside the function, and use that constant inside the function:");
+            try report.document.addLineBreaks(2);
+            const example = try std.fmt.allocPrint(allocator, "{s} = {s}", .{ self.getIdent(data.constant), ident_name });
+            defer allocator.free(example);
+            try report.document.addCodeBlock(try report.addOwnedString(example));
 
             break :blk report;
         },
