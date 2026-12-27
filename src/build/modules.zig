@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const stack_budget = @import("../base/stack_budget.zig");
 const Build = std.Build;
 const Module = Build.Module;
 const Step = Build.Step;
@@ -855,6 +856,13 @@ pub const RocModules = struct {
             // the test compile has its own root module, so it needs the file too.
             if (module_type == .eval) {
                 test_step.root_module.addAssemblyFile(b.path("src/eval/host_trampoline.S"));
+            }
+
+            // These modules' tests run Roc programs in the LIR interpreter, whose
+            // Debug call-depth guard assumes the Roc stack budget. On a smaller
+            // stack, a program within the guard's depth can fault instead.
+            if (module_type == .compile or module_type == .eval) {
+                test_step.stack_size = stack_budget.roc_stack_size;
             }
 
             if (module_type == .watch) linkWatchPlatformLibs(test_step, target);
