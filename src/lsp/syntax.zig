@@ -2499,8 +2499,13 @@ pub const SyntaxChecker = struct {
         new_text: []u8,
     };
 
-    /// Build the edit that writes `rendered` as `binding`'s annotation, or
-    /// null when the binding cannot take one.
+    /// Build the edit that writes `binding`'s inferred type as its
+    /// annotation, or null when the binding cannot take one.
+    ///
+    /// The annotation is not the text a hint shows. It must leave the program
+    /// meaning what it means without it, so it names each type as the source
+    /// can at that place and leaves the rest to inference with `_`. A type
+    /// that would be nothing but `_` is worth no edit.
     ///
     /// The annotation is a line of its own above the binding, so the binding
     /// has to open its line. Anything else in front of it - a block written on
@@ -2511,9 +2516,10 @@ pub const SyntaxChecker = struct {
     /// parameter list.
     fn annotationInsertion(
         self: *SyntaxChecker,
+        build: *DocumentBuild,
         module_env: *ModuleEnv,
         binding: cir_queries.UnannotatedBinding,
-        rendered: []const u8,
+        type_writer: *types.TypeWriter,
         eol: []const u8,
     ) Allocator.Error!?AnnotationEdit {
         const line_starts = module_env.getLineStartsAll();
@@ -2530,6 +2536,13 @@ pub const SyntaxChecker = struct {
         // under it is the name to write the annotation for.
         const name = module_env.common.source[binding.region.start.offset..binding.region.end.offset];
 
+        const type_names = try build.handle.typeNames(module_env, build.absolute_path);
+        var place = type_names.at(binding.region.start.offset);
+        const annotation = type_writer.writeAnnotation(ModuleEnv.varFrom(binding.pattern), place.annotationSource()) catch |err| switch (err) {
+            // The writer writes only to memory.
+            error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+        } orelse return null;
+
         return AnnotationEdit{
             .range = .{
                 .start_line = binding.range.start_line,
@@ -2537,7 +2550,7 @@ pub const SyntaxChecker = struct {
                 .end_line = binding.range.start_line,
                 .end_col = 0,
             },
-            .new_text = try std.fmt.allocPrint(self.allocator, "{s}{s} : {s}{s}", .{ indent, name, rendered, eol }),
+            .new_text = try std.fmt.allocPrint(self.allocator, "{s}{s} : {s}{s}", .{ indent, name, annotation, eol }),
         };
     }
 
@@ -2601,6 +2614,8 @@ pub const SyntaxChecker = struct {
 
         var type_writer = try module_env.initTypeWriter();
         defer type_writer.deinit();
+        var annotation_writer = try module_env.initTypeWriter();
+        defer annotation_writer.deinit();
 
         for (bindings.items) |binding| {
             type_writer.reset();
@@ -2612,13 +2627,13 @@ pub const SyntaxChecker = struct {
             const rendered = type_writer.get();
             if (rendered.len == 0) continue;
 
-            // The label is cut to keep the line readable; the edit writes the
-            // type in full, because a cut one would not compile. Only a
+            // The label shows the reader the type, cut to keep the line
+            // readable; the edit writes an annotation that compiles. Only a
             // binding a definition or a statement declares can carry the edit:
             // an annotation written above anything else lands where it does
             // not belong, in a lambda's parameter list most of all.
             const edit = if (binding.is_declaration)
-                try self.annotationInsertion(module_env, binding, rendered, eol)
+                try self.annotationInsertion(&build, module_env, binding, &annotation_writer, eol)
             else
                 null;
             errdefer if (edit) |unused| self.allocator.free(unused.new_text);
@@ -2719,7 +2734,7 @@ pub const SyntaxChecker = struct {
         }
 
         const eol = documentLineEnding(module_env, override_text);
-        try self.appendAnnotationActions(module_env, start_offset, end_offset, eol, &actions);
+        try self.appendAnnotationActions(&build, module_env, start_offset, end_offset, eol, &actions);
         try self.appendExpectTestActions(module_env, start_offset, end_offset, eol, &actions);
 
         return CodeActionsResult{
@@ -2741,6 +2756,7 @@ pub const SyntaxChecker = struct {
     /// so still produces one action.
     fn appendAnnotationActions(
         self: *SyntaxChecker,
+        build: *DocumentBuild,
         module_env: *ModuleEnv,
         start_offset: u32,
         end_offset: u32,
@@ -2764,16 +2780,7 @@ pub const SyntaxChecker = struct {
             // above what that line declares.
             if (!target.is_declaration) continue;
 
-            type_writer.reset();
-            type_writer.write(ModuleEnv.varFrom(target.pattern), .one_line) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => continue,
-            };
-
-            const rendered = type_writer.get();
-            if (rendered.len == 0) continue;
-
-            const edit = try self.annotationInsertion(module_env, target, rendered, eol) orelse continue;
+            const edit = try self.annotationInsertion(build, module_env, target, &type_writer, eol) orelse continue;
             errdefer self.allocator.free(edit.new_text);
 
             const name = module_env.common.source[target.region.start.offset..target.region.end.offset];
@@ -3291,10 +3298,8 @@ pub const SyntaxChecker = struct {
             null;
         defer if (normalized) |copy| self.allocator.free(copy);
         const source: []const u8 = normalized orelse text;
-        const context = completion_context.detectCompletionContext(source, line, character);
-
-        // Compute cursor offset for scope-based completions
         const cursor_offset = completion_context.computeOffset(source, line, character);
+        const context = try completion_context.detectCompletionContext(self.allocator, source, cursor_offset);
 
         // Collect completions based on context. The items and their strings
         // live in one arena that the result owns.
@@ -3327,7 +3332,7 @@ pub const SyntaxChecker = struct {
                 // A name can be both a module and a nominal type, whose tags
                 // are members too.
                 if (module_env_opt) |module_env| {
-                    _ = try builder.addTagCompletionsForNominalType(module_env, module_name, null);
+                    try builder.addTagCompletionsForNominalType(module_env, module_name, .declaring_module);
                 }
             },
             .after_namespace_dot => |path| {
@@ -3340,17 +3345,20 @@ pub const SyntaxChecker = struct {
                 self.logDebug(.completion, "completion: after_value_dot at offset {d}", .{value_dot.dot_offset});
                 if (module_env_opt) |module_env| {
                     if (cir_queries.findAccessReceiverTypeVar(module_env, value_dot.dot_offset)) |receiver_var| {
-                        // At `value.` nothing yet says whether a field, a
-                        // tuple item or a method follows, so each kind the
-                        // receiver's type has is offered.
-                        try builder.addFieldsFromTypeVar(module_env, receiver_var);
-                        try builder.addTupleIndexCompletions(module_env, receiver_var);
-                        try builder.addMethodsFromTypeVar(module_env, receiver_var);
+                        if (value_dot.optional) {
+                            try builder.addFieldsFromTypeVar(module_env, receiver_var, .dot_question);
+                        } else {
+                            // At `value.` nothing yet says whether a field, a
+                            // tuple item or a method follows, so each kind the
+                            // receiver's type has is offered.
+                            try builder.addFieldsFromTypeVar(module_env, receiver_var, .dot);
+                            try builder.addTupleIndexCompletions(module_env, receiver_var);
+                            try builder.addMethodsFromTypeVar(module_env, receiver_var);
+                        }
                     }
                 }
             },
-            .after_colon => {
-                // Type annotation context - add type names
+            .type_name => {
                 if (module_env_opt) |module_env| {
                     try builder.addTypeCompletions(module_env);
                     try builder.addModuleNameCompletions(module_env);
@@ -3358,10 +3366,15 @@ pub const SyntaxChecker = struct {
                 try builder.addTypeCompletionsFromEnv(env);
                 try builder.addModuleNameCompletionsFromEnv(env);
             },
-            .expression => {
+            .tag_declaration => {
+                // A union may declare any tag, so offer the ones the module
+                // already uses.
+                if (module_env_opt) |module_env| try builder.addAmbientTagCompletions(module_env);
+            },
+            .expression => |expression| {
                 // General expression context - add local definitions + module names + structural tags + nominal types
                 if (module_env_opt) |module_env| {
-                    try builder.addLocalCompletions(module_env, cursor_offset);
+                    try builder.addLocalCompletions(module_env, expression.scope_offset);
                     try builder.addModuleNameCompletions(module_env);
                     try builder.addAmbientTagCompletions(module_env);
                     try builder.addTypeCompletions(module_env);

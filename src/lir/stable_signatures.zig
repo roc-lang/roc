@@ -31,7 +31,7 @@ fn isSplittable(store: *const LirStore, layouts: *const layout_mod.Store, proc: 
     if (!proc.stable_signature or proc.body.get() == null or proc.abi != .roc or proc.hosted.get() != null) return false;
     const args = store.getLocalSpan(proc.args);
     for (0..args.len) |index| {
-        if (layouts.layoutContainsRefcounted(layouts.getLayout(store.getLocal(GuardedList.at(args, index)).layout_idx))) return true;
+        if (layouts.layoutIsCounted(store.getLocal(GuardedList.at(args, index)).layout_idx)) return true;
     }
     return false;
 }
@@ -150,15 +150,21 @@ test "code with a code key calls its own version of a stable procedure" {
     try std.testing.expectEqual(@as(usize, 7), program.store.procSpecCount());
 }
 
-test "a stable procedure whose arguments hold nothing refcounted keeps one version" {
+test "a stable procedure whose arguments hold nothing ARC counts keeps one version" {
     var program = try TestProgram.init();
     defer program.deinit();
     const stable = try program.proc(.u64, null, true);
     program.store.getProcSpecPtr(stable).stable_signature = true;
     const keyed = try program.proc(.u64, stable, true);
+    // A value holding a demand hole is plain bytes to the procedure.
+    const holes = try program.layouts.insertList(try program.layouts.insertLayout(layout_mod.Layout.hole()));
+    const shaped = try program.proc(holes, null, true);
+    program.store.getProcSpecPtr(shaped).stable_signature = true;
+    const shaped_caller = try program.proc(.str, shaped, true);
 
     try run(std.testing.allocator, &program.store, &program.layouts);
 
     try std.testing.expectEqual(stable, program.calleeOf(keyed));
-    try std.testing.expectEqual(@as(usize, 2), program.store.procSpecCount());
+    try std.testing.expectEqual(shaped, program.calleeOf(shaped_caller));
+    try std.testing.expectEqual(@as(usize, 4), program.store.procSpecCount());
 }
