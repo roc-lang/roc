@@ -545,6 +545,35 @@ test "issue 11801: a type error in one whole-use replay leaves the uses sharing 
     try env.assertDefTypeOptions("fourth", "List(I64)", .{ .allow_type_errors = true });
 }
 
+test "issue 11801: whole-use replay never shares a row that may lift into a nominal type" {
+    // `names`'s use takes the rest of `Port`'s declared fields as the row its
+    // field access leaves open. That row is no type `names` returns or takes,
+    // and it may still lift, so no use is a replay source.
+    const source =
+        \\Port := { name : Str, kind : U8, bound : U32 }
+        \\
+        \\names = |ports| ports.map(|p| p.name)
+        \\
+        \\web : Port
+        \\web = { name: "a", kind: 1, bound: 2 }
+        \\
+        \\first = names([web])
+        \\
+        \\second = names([web])
+        \\
+        \\third = names([web])
+        \\
+        \\fourth = names([web])
+    ;
+    var env = try TestEnv.init("Test", source);
+    defer env.deinit();
+    try env.assertNoErrors();
+    try std.testing.expectEqual(@as(usize, 0), useStateCount(&env, .replayed));
+    for ([_][]const u8{ "first", "second", "third", "fourth" }) |name| {
+        try env.assertDefType(name, "List(Str)");
+    }
+}
+
 test "issue 11801: whole-use replay replays uses of an imported scheme" {
     const library =
         \\Lib := [L].{

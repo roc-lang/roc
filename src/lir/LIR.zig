@@ -364,6 +364,10 @@ pub const RcReason = enum(u8) {
     /// signature (`RcSig` param mode owned) demands ownership of an argument
     /// that stays live after the call.
     owned_param_demand,
+    /// `ArcPlanStep.pre_retain` of a whole-move site (`wholeMoveRetain`): the
+    /// fields an aggregate keeps across the call, struct, or binding its
+    /// original unit moves into, raised through supply reads.
+    moved_aggregate_kept_fields,
     /// `ArcPlanStep.pre_retain` of the closure of a deferred erased call that
     /// does not transfer it: the pending call's own reference.
     closure_call_capture,
@@ -403,9 +407,6 @@ pub const RcReason = enum(u8) {
     /// `ArcPlanStep.pre_release_extra` (`releaseTailCallerFrame`): owned state
     /// of a frame that a tail call replaces.
     tail_call_frame,
-    /// `ArcPlanStep.pre_release_extra` (`wholeMoveResidual`): the fields of a
-    /// retained aggregate that nothing reads after the call it is moved into.
-    moved_aggregate_dead_fields,
     /// The allocation a consuming dead-lender read takes its result out of:
     /// the box of a consuming unbox, the reuse argument of a consuming
     /// capture load.
@@ -869,6 +870,16 @@ pub const TakeKind = enum(u8) {
     /// Field take: the read consumes the dying container's stored unit for
     /// this field, and this emission pays no retain.
     take,
+    /// Field supply: the read borrows the field like an ordinary read, and
+    /// the `incref` of its result that ARC emits next gives the container one
+    /// more unit of that field rather than giving the result a unit of its
+    /// own. ARC raises the fields a container keeps across a whole-move site
+    /// this way, so the container holds one further unit missing exactly the
+    /// fields it gives up (design.md "Field Takes From Dying Aggregates"). A
+    /// supply read of a struct field, when only some of that struct's fields
+    /// are raised, is the source of the supply reads of those fields, and is
+    /// not retained itself.
+    supply,
 };
 
 /// Reference-producing operation lowered by `assign_ref`. Which fields carry
@@ -1032,6 +1043,19 @@ pub const BodyChunkSpan = extern struct {
 pub const RcAtomicity = enum(u1) {
     atomic,
     single_thread,
+};
+
+/// Where the join parameter an `initialize_join_param` write defines gets its
+/// ownership unit.
+pub const JoinParamUnit = enum(u8) {
+    /// The value's own unit moves into the parameter. A value read out of a
+    /// container leaves that container.
+    moved,
+    /// The retain ARC emits after the write supplies it. The value keeps its
+    /// own unit, and a container it was read out of stays whole.
+    retained,
+    /// The parameter has none: it borrows the value.
+    borrowed,
 };
 
 /// Why a `set_local` writes its target.
@@ -1808,10 +1832,8 @@ pub const CFStmt = union(enum) {
         target: LocalId,
         value: LocalId,
         mode: SetLocalWriteMode,
-        /// Set by ARC on an `initialize_join_param` write into a borrowed
-        /// join parameter: the parameter borrows the value and the write
-        /// transfers no unit.
-        borrowed: bool = false,
+        /// Set by ARC on an `initialize_join_param` write.
+        param_unit: JoinParamUnit = .moved,
         next: CFStmtId,
     },
     debug: struct {
@@ -2192,10 +2214,23 @@ pub const LirProcSpec = struct {
     /// object-cache entry carries them, and a body-less `external` proc gets
     /// them back, so callers of a cached proc compile as they would against
     /// its body.
-    rc_read_only_params: u64 = 0,
+    rc_read_only_params: u16 = 0,
+    /// The owned parameter positions whose unit may reach a runtime
+    /// uniqueness check in the body (`arc_sig.RcSig.checked_params`). A
+    /// caller holding a borrow of such an argument across the call detaches
+    /// the borrow so the argument arrives unshared; an object-cache entry
+    /// carries the mask so callers of a cached proc detach as they would
+    /// against its body.
+    rc_checked_params: u16 = 0,
     rc_ret_unique: bool = false,
     rc_ret_unique_fields: u64 = 0,
     rc_ret_conditions: U32Span = U32Span.empty(),
+    /// The refcounted ownership slots of borrowed struct parameters that the
+    /// body never reads, which a caller may have given away before the call
+    /// (design.md "Borrowed Read Slots"): for each such position, the
+    /// position, the slot count, then the slots. Positions this procedure's
+    /// `rc_borrowed_params` names owned ignore their group.
+    rc_param_unread_slots: U32Span = U32Span.empty(),
     /// The outcome table of the outcome-restitution variant this procedure's
     /// object publishes (design.md "Outcome-Conditioned Argument
     /// Restitution", emission units), as one discriminant word and one

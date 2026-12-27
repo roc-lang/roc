@@ -36,7 +36,7 @@ INVALID NOMINAL TAG - nominal_tag_simple.md:7:10:7:22
 			(annotation-end)
 			(line-break)
 			(line-break)
-			(text "But the nominal type needs it to one of:")
+			(text "But the nominal type needs it to be one of:")
 			(line-break)
 			(line-break)
 			(annotation-start code-block)

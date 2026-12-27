@@ -127,13 +127,14 @@ every kind of completion the system can produce, grouped by context.
 2. `builder.addModuleMemberCompletions(env, resolved_name, module_env_opt)`—
    walks all `exposed_items` from the target module's `ModuleEnv`. For builtin
    type names (recognised via `isBuiltinType`), it uses the special
-   `builtin_module.env`. Items are classified as `function` (lowercase) or
-   `class` (uppercase).
+   `builtin_module.env`. Lowercase items are `function`; an uppercase item is
+   a type nested in the module and gets the kind of its declaration (see
+   "Type declaration kinds" below).
 3. `builder.addTagCompletionsForNominalType(module_env, name, null)`—if the
    name is also a nominal type in the current module, adds its tag constructors
    (e.g., `Color.Red`, `Color.Green`).
 
-**CompletionItemKind:** `function`, `class`, `enum_member`
+**CompletionItemKind:** `function`, `struct`, `interface`, `enum_member`
 
 ### 2. Value-Dot Completions—`after_value_dot`
 
@@ -169,9 +170,11 @@ does not merge their lookup or resolution.
 **Trigger:** `MyType.Sub.`
 
 `addNamespaceMemberCompletions(module_env, path)` adds the members declared
-under that path of nested type names.
+under that path of nested type names. Types nested directly under the path
+come from their declarations, so a type with no members of its own is
+offered too.
 
-**CompletionItemKind:** `function`, `class`, `enum_member`
+**CompletionItemKind:** `field`, `struct`, `interface`
 
 ### 4. Type Annotation Completions—`after_colon`
 
@@ -179,7 +182,8 @@ under that path of nested type names.
 
 **What happens:**
 1. `addTypeCompletions(module_env)`—iterates `all_statements` for
-   `s_alias_decl` and `s_nominal_decl`, adding each type name.
+   type declarations (`s_alias_decl`, `s_nominal_decl`, `s_where_alias_decl`),
+   adding each type name.
 2. `addModuleNameCompletions(module_env)`—iterates `all_statements` for
    `s_import` and adds imported module names/aliases.
 3. `addTypeCompletionsFromEnv(env)`—same as (1) but across all modules
@@ -193,7 +197,7 @@ imported module names, all loaded module names, and all 21 builtin types
 (`Str`, `List`, `Bool`, `U8`–`U128`, `I8`–`I128`, `F32`, `F64`, `Dec`, `Num`,
 `Dict`, `Set`, `Box`, `Try`).
 
-**CompletionItemKind:** `class` (types), `module` (module names)
+**CompletionItemKind:** `struct` and `interface` (types), `module` (module names)
 
 ### 5. Expression Completions—`expression`
 
@@ -208,10 +212,10 @@ position.
 2. `addModuleNameCompletions(module_env)`—imported module names.
 3. `addAmbientTagCompletions(module_env)`—structural tags from the type
    store (e.g. `Ok`, `Err` if they appear in the module).
-4. `addTypeCompletions(module_env)`—alias and nominal type names.
+4. `addTypeCompletions(module_env)`—alias, nominal and where alias type names.
 5. `addModuleNameCompletionsFromEnv(env)`—all module names + builtins.
 
-**CompletionItemKind:** `variable`, `function`, `module`, `enum_member`, `class`
+**CompletionItemKind:** `variable`, `function`, `module`, `enum_member`, `struct`, `interface`
 
 ### 6. Tag Completions (nominal)
 
@@ -259,9 +263,18 @@ Matches the LSP spec (subset actually used by the builder):
 | `function` | 3 | Top-level functions, closures/lambdas |
 | `field` | 5 | Record fields |
 | `variable` | 6 | Local bindings, non-function top-level defs |
-| `class` | 7 | Type names (aliases, nominals), uppercase module members |
+| `interface` | 8 | Where aliases |
 | `module` | 9 | Module names (imported and builtin) |
 | `enum_member` | 20 | Tag constructors (nominal and structural) |
+| `struct` | 22 | Type aliases, nominal types and opaque nominal types |
+
+### Type declaration kinds
+
+`module_lookup.getTypeDecl` gives the kind of type a statement declares, and
+both completion and document symbols report a type's kind from it, so the two
+always agree: a type alias, nominal type or opaque nominal type is a `Struct`,
+and a where alias is an `Interface`. Roc has no classes, so nothing is
+reported as a `Class`.
 
 ### CompletionBuilder
 
