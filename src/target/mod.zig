@@ -169,6 +169,43 @@ fn classifyAbi(abi: std.Target.Abi) AbiClass {
     };
 }
 
+/// What a machine needs in order to run the compiler itself, as opposed to the
+/// programs it builds. `zig build` compiles `roc` for this floor, `roc` checks
+/// the CPU part of it at startup (`host_cpu.canRunCompiler`), and
+/// `ci/check_supported_systems.zig` holds docs/supported-systems.md to it.
+pub const compiler_host = struct {
+    /// The oldest macOS a released roc runs on. This is Zig's default minimum
+    /// and the oldest macOS the nightly tests releases on. Roc-built programs
+    /// have their own, lower minimum (`macos_deployment`).
+    pub const macos_min: std.SemanticVersion = .{ .major = 15, .minor = 0, .patch = 0 };
+
+    /// The CPU features the compiler is built to use beyond the architecture
+    /// baseline.
+    ///
+    /// Type digests are cryptographic SHA-256 (see
+    /// `src/base/TypeDigestHasher.zig` for why). aarch64 computes them in
+    /// hardware with no software rounds, so an aarch64 CPU without the `sha2`
+    /// crypto extension is not a supported host for the compiler. All Apple
+    /// Silicon, Graviton, Ampere and Raspberry Pi 5 CPUs have it; the
+    /// Cortex-A53/A72 in Raspberry Pi 4 and earlier do not.
+    ///
+    /// x86_64 needs nothing extra. Its SHA extension is missing from Intel's
+    /// 2015-2020 Skylake through Comet Lake cores, which are every Intel Mac
+    /// and still a common Linux and Windows machine, so the binary stays at the
+    /// architecture baseline and the rounds are chosen for the CPU it runs on:
+    /// at runtime by CPUID on every x86_64 target except macOS (see
+    /// `dispatches_at_runtime` in src/base/sha256.zig), and always the portable
+    /// rounds on x86_64 macOS (see `uses_software_rounds` there).
+    pub fn requiredCpuFeatures(arch: std.Target.Cpu.Arch) std.Target.Cpu.Feature.Set {
+        var required = std.Target.Cpu.Feature.Set.empty;
+        switch (classifyCpuArch(arch)) {
+            .aarch64 => required.addFeature(@backingInt(std.Target.aarch64.Feature.sha2)),
+            .x86_64, .aarch64_be, .arm, .wasm32, .other => {},
+        }
+        return required;
+    }
+};
+
 /// Roc's minimum supported macOS deployment target.
 ///
 /// Keep this in one place because LLVM triples, Mach-O linker metadata, Mach-O

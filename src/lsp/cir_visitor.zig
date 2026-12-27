@@ -553,6 +553,10 @@ pub fn CirVisitor(comptime Context: type) type {
                         const field = store.getAnnoRecordField(f_idx);
                         self.walkTypeAnno(store, field.ty);
                         if (self.stopped) return;
+                        if (field.default_value) |default_value| {
+                            self.walkExpr(store, default_value);
+                            if (self.stopped) return;
+                        }
                     }
                     if (r.ext) |ext| {
                         self.walkTypeAnno(store, ext);

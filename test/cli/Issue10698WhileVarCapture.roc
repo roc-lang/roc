@@ -8,7 +8,8 @@ Issue10698WhileVarCapture :: [].{
 				Err(_) => 0
 				Ok(item) => item
 			}
-			leading = positive_raw(value) ? |_| InvalidBlock({ block: $index })
+			index = $index
+			leading = positive_raw(value) ? |_| InvalidBlock({ block: index })
 			$total = $total + leading
 			$index = $index + 1
 		}

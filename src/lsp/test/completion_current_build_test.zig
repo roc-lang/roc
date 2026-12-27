@@ -5,6 +5,9 @@
 //! being completed is itself unfinished, and most of the documents carry an
 //! unrelated type error as well. The receiver's type comes from the checked
 //! data of that same build.
+//!
+//! The `issue` specs check which kinds of names are offered where: values in
+//! scope for an expression, types for a type, and tags and members after a dot.
 
 const std = @import("std");
 const lsp = @import("lsp");
@@ -24,6 +27,19 @@ pub const specs = [_]integration_spec.Spec{
     .{ .name = "completion in an erroneous build: unfinished access inside a call", .run = unfinishedAccessInsideCall },
     .{ .name = "completion in an erroneous build: erroneous receiver offers nothing", .run = erroneousReceiverOffersNothing },
     .{ .name = "completion in an erroneous build: receiver types follow the current text", .run = receiverTypesFollowCurrentText },
+    .{ .name = "issue 14412: a parameter at the end of a function body", .run = parameterAtEndOfBody },
+    .{ .name = "issue 14412: a parameter at the end of a lambda argument", .run = parameterAtEndOfLambdaArgument },
+    .{ .name = "issue 14412: a match binding at the end of its branch", .run = bindingAtEndOfBranch },
+    .{ .name = "issue 14412: a match binding after an operator at the end of its branch", .run = bindingAfterOperatorAtEndOfBranch },
+    .{ .name = "issue 14413: the value of a record field is an expression", .run = recordFieldValue },
+    .{ .name = "issue 14413: the record after `..` is an expression", .run = recordUpdateBase },
+    .{ .name = "issue 14413: an optional access offers the receiver's fields", .run = optionalFieldAccess },
+    .{ .name = "issue 14413: every name in an annotation is a type", .run = namesInAnnotation },
+    .{ .name = "a name is offered before any of it is typed", .run = namesBeforeTyping },
+    .{ .name = "a match binding is offered in its branch's guard", .run = bindingInGuard },
+    .{ .name = "a tag union type is offered the module's tags", .run = tagsInUnionType },
+    .{ .name = "an opaque builtin type offers no tags", .run = opaqueBuiltinTags },
+    .{ .name = "issue 14414: `Bool.` and `Try.` offer their tags", .run = builtinTags },
 };
 
 const greeting_source =
@@ -164,7 +180,7 @@ fn expectLabels(labels: []const []u8, wanted: []const []const u8) integration_sp
 fn expectNoLabels(labels: []const []u8, unwanted: []const []const u8) integration_spec.SpecError!void {
     for (unwanted) |label| {
         if (!hasLabel(labels, label)) continue;
-        std.debug.print("\ncompletion offered `{s}`, which the receiver does not have\n", .{label});
+        std.debug.print("\ncompletion offered `{s}`, which does not belong there\n", .{label});
         return error.TestUnexpectedResult;
     }
 }
@@ -393,4 +409,125 @@ fn receiverTypesFollowCurrentText() integration_spec.SpecError!void {
     defer freeLabelList(labels);
     try expectLabels(labels, &.{"after"});
     try expectNoLabels(labels, &.{"before"});
+}
+
+/// Expect completion right after `needle`, in an app whose body is `body`, to
+/// offer every label in `wanted` and none in `unwanted`.
+fn expectCompletion(
+    comptime body: []const u8,
+    needle: []const u8,
+    wanted: []const []const u8,
+    unwanted: []const []const u8,
+) integration_spec.SpecError!void {
+    var fixture: Fixture = undefined;
+    try fixture.init(&.{});
+    defer fixture.deinit();
+
+    _ = try fixture.edit("app [f] {{ pf: platform \"{s}\" }}\n\n" ++ body ++ "\n");
+    const labels = try fixture.labelsAfter(needle);
+    defer freeLabelList(labels);
+    try expectLabels(labels, wanted);
+    try expectNoLabels(labels, unwanted);
+}
+
+// https://github.com/roc-lang/roc/issues/14412
+
+fn parameterAtEndOfBody() integration_spec.SpecError!void {
+    try expectCompletion("f = |name| n", "|name| n", &.{"name"}, &.{});
+}
+
+fn parameterAtEndOfLambdaArgument() integration_spec.SpecError!void {
+    try expectCompletion("f = |list| list.map(|item| i)", "|item| i", &.{ "item", "list" }, &.{});
+}
+
+fn bindingAtEndOfBranch() integration_spec.SpecError!void {
+    try expectCompletion(
+        \\f = |result| match result {{
+        \\    Ok(value) => v
+        \\    Err(_) => 0
+        \\}}
+    , "=> v", &.{"value"}, &.{});
+}
+
+fn bindingAfterOperatorAtEndOfBranch() integration_spec.SpecError!void {
+    try expectCompletion(
+        \\f = |result| match result {{
+        \\    Ok(value) => value + v
+        \\    Err(_) => 0
+        \\}}
+    , "+ v", &.{"value"}, &.{});
+}
+
+// https://github.com/roc-lang/roc/issues/14413
+
+fn recordFieldValue() integration_spec.SpecError!void {
+    try expectCompletion("f = |name| {{ title: n }}", "title: n", &.{"name"}, &.{});
+}
+
+fn recordUpdateBase() integration_spec.SpecError!void {
+    try expectCompletion("f = |point| {{ ..p, x: 1 }}", "..p", &.{"point"}, &.{});
+}
+
+fn optionalFieldAccess() integration_spec.SpecError!void {
+    try expectCompletion(
+        \\f : {{ title : Str, size ?: U64 }} -> U64
+        \\f = |p| p.?s ?? 1
+    , "p.?s", &.{"size"}, &.{ "f", "Str" });
+}
+
+fn namesInAnnotation() integration_spec.SpecError!void {
+    const cases = .{
+        .{ "{{ title : S }} -> Str", "title : S" },
+        .{ "Str -> S", "-> S" },
+        .{ "List(S) -> Str", "List(S" },
+        .{ "Str, S -> Str", "Str, S" },
+    };
+    inline for (cases) |case| {
+        try expectCompletion(
+            "size = 1\n\nf : " ++ case[0] ++ "\nf = |name| name",
+            case[1],
+            &.{"Str"},
+            &.{ "size", "f", "Ok" },
+        );
+    }
+}
+
+// https://github.com/roc-lang/roc/issues/14414
+
+fn builtinTags() integration_spec.SpecError!void {
+    try expectCompletion("f = Bool.", "Bool.", &.{ "not", "True", "False" }, &.{});
+    try expectCompletion("f = Try.", "Try.", &.{ "map_ok", "Ok", "Err" }, &.{});
+}
+
+fn opaqueBuiltinTags() integration_spec.SpecError!void {
+    try expectCompletion("f = Str.", "Str.", &.{"concat"}, &.{"ProvidedByCompiler"});
+}
+
+// Positions next to the ones above
+
+fn namesBeforeTyping() integration_spec.SpecError!void {
+    try expectCompletion("f = |name| ", "|name| ", &.{"name"}, &.{});
+    try expectCompletion("f = |name| {{ title: }}", "title:", &.{"name"}, &.{});
+    try expectCompletion(
+        \\f = |result| match result {{
+        \\    Ok(value) => value + 
+        \\    Err(_) => 0
+        \\}}
+    , "value + ", &.{"value"}, &.{});
+}
+
+fn bindingInGuard() integration_spec.SpecError!void {
+    try expectCompletion(
+        \\f = |result| match result {{
+        \\    Ok(value) if v => value
+        \\    _ => 0
+        \\}}
+    , "if v", &.{"value"}, &.{});
+}
+
+fn tagsInUnionType() integration_spec.SpecError!void {
+    try expectCompletion(
+        \\f : Str -> [Missing, T]
+        \\f = |name| if name == "" Missing else TooLong
+    , "Missing, T", &.{"TooLong"}, &.{ "f", "Str" });
 }
