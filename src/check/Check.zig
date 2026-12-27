@@ -3466,6 +3466,8 @@ const DerivationLink = struct {
     /// `dispatchSiteOfFn` goes straight to it, so finding the site of a
     /// dispatch does not climb through every one it derives from.
     site: Var,
+    /// The top of the chain (`dispatchDerivationRoot`).
+    root: Var,
     /// How many edges lay above the callable, counting this one.
     depth: u32,
 };
@@ -7302,13 +7304,14 @@ fn derivationLink(self: *const Self, fn_var: Var) ?DerivationLink {
 /// The link for a new derivation edge from a callable that `use` owns, if any
 /// does, to `parent`.
 fn linkToParent(self: *const Self, parent: Var, use: ?u32) DerivationLink {
-    const above = self.derivationLink(parent) orelse return .{ .parent = parent, .site = parent, .depth = 1 };
+    const root = self.dispatchDerivationRoot(parent);
+    const above = self.derivationLink(parent) orelse return .{ .parent = parent, .site = parent, .root = root, .depth = 1 };
     // A callable the same use owns has the same site as its child.
     const parent_use = self.use_instance_by_fn_var.get(parent);
     const owned = self.own_dispatch_exprs.contains(parent) or
         self.loop_dispatch_iterables.contains(parent) or
         (parent_use != null and parent_use != use);
-    return .{ .parent = parent, .site = if (owned) parent else above.site, .depth = above.depth + 1 };
+    return .{ .parent = parent, .site = if (owned) parent else above.site, .root = root, .depth = above.depth + 1 };
 }
 
 /// Log every class changed from here to the end of the definition once a
@@ -7336,11 +7339,17 @@ fn endNestedDispatchLog(self: *Self) void {
 /// The dispatch at the start of this constraint callable's derivation lineage:
 /// the one the program or an instantiated requirement states.
 fn dispatchDerivationRoot(self: *const Self, fn_var: Var) Var {
-    var root = fn_var;
+    var current = fn_var;
     var guard = types_mod.debug.IterationGuard.init("dispatchDerivationRoot");
-    while (self.dispatchDerivationParent(root)) |parent| {
+    const root = while (true) {
         guard.tick();
-        root = parent;
+        if (self.derivationLink(current)) |link| break link.root;
+        current = self.dispatchDerivationParent(current) orelse break current;
+    };
+    if (builtin.mode == .debug) {
+        var climbed = fn_var;
+        while (self.dispatchDerivationParent(climbed)) |parent| climbed = parent;
+        std.debug.assert(climbed == root);
     }
     return root;
 }
@@ -15878,6 +15887,7 @@ fn typesIdentical(self: *Self, comptime identity: TypeIdentity, left: Var, right
         const l = self.types.resolveVar(pair.left);
         const r = self.types.resolveVar(pair.right);
         if ((try seen.getOrPut(self.gpa, .{ .left = l.var_, .right = r.var_ })).found_existing) continue;
+        if (builtin.is_test and identity == .structure) self.test_comparison_walk_visits += 1;
         switch (identity) {
             .ground_copy => {
                 if (l.desc.flags.copied() != r.desc.flags.copied()) return false;
@@ -67533,6 +67543,10 @@ fn dispatchingApplication(self: *Self, var_: Var, derivation: EqHashDerivation) 
 /// of `nominal`, or null.
 fn findDerivedApplication(self: *Self, nominal: types_mod.NominalType, derivation: EqHashDerivation, fn_var: Var) Allocator.Error!?Var {
     const owner: collections.OptionalId(Var) = .of(self.active_scheme_root);
+    // Identical types measure the same, and a measure is kept for every type
+    // inside one, so nested applications are told apart without walking down
+    // each pair of them.
+    var measures_current = false;
     var index: ?u32 = self.last_derived_application.get(self.dispatchDerivationRoot(fn_var));
     next: while (index) |i| {
         const earlier = self.derived_applications.items[i];
@@ -67546,11 +67560,36 @@ fn findDerivedApplication(self: *Self, nominal: types_mod.NominalType, derivatio
         for (0..args.count) |offset| {
             const arg = self.types.getVarAt(args, @intCast(offset));
             const earlier_arg = self.types.getVarAt(earlier_args, @intCast(offset));
+            if (self.types.resolveVar(arg).sameClassAs(self.types.resolveVar(earlier_arg))) continue;
+            if (!measures_current) {
+                try self.refreshDispatchReceiverSizes();
+                measures_current = true;
+            }
+            if (!try self.measuresMatch(arg, earlier_arg)) {
+                if (builtin.mode == .debug) {
+                    const counted = self.test_comparison_walk_visits;
+                    defer self.test_comparison_walk_visits = counted;
+                    std.debug.assert(!try self.typesIdentical(.structure, arg, earlier_arg));
+                }
+                continue :next;
+            }
             if (!try self.typesIdentical(.structure, arg, earlier_arg)) continue :next;
         }
         return earlier.fn_var;
     }
     return null;
+}
+
+/// Whether nothing `dispatchReceiverSize` measures tells the two types apart.
+fn measuresMatch(self: *Self, left: Var, right: Var) Allocator.Error!bool {
+    const left_measure = switch (try self.dispatchReceiverSize(left)) {
+        .acyclic => |measure| measure,
+        .cyclic => return true,
+    };
+    return switch (try self.dispatchReceiverSize(right)) {
+        .acyclic => |measure| std.meta.eql(left_measure, measure),
+        .cyclic => true,
+    };
 }
 
 fn recordDerivedApplication(self: *Self, nominal: types_mod.NominalType, derivation: EqHashDerivation, fn_var: Var) Allocator.Error!void {

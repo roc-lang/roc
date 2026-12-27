@@ -17305,6 +17305,26 @@ test "comparing nested tags of lists checks work linear in their depth" {
     try NestedComparisonWork.expectLinear(.{ .opening = "([", .closing = "])" });
 }
 
+test "comparing nested applications of a derived nominal checks work linear in their depth" {
+    inline for (.{ .{ "(N.V(", "))" }, .{ "(M.R({ f: ", " }))" } }) |level| {
+        inline for (.{ true, false }) |tagged| {
+            try NestedComparisonWork.expectLinear(.{
+                .declarations =
+                \\N(a) := [V(a)].{
+                \\    is_eq : _
+                \\}
+                \\M(a) := [R({ f : a })].{
+                \\    is_eq : _
+                \\}
+                ,
+                .opening = level[0],
+                .closing = level[1],
+                .tagged = tagged,
+            });
+        }
+    }
+}
+
 test "comparing nested tags of a type parameter checks work linear in their depth" {
     try NestedComparisonWork.expectLinear(.{ .opening = "(x, ", .closing = ")" });
 }
