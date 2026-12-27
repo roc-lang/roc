@@ -1274,6 +1274,9 @@ local_pattern_candidate_depths: collections.DenseMapUnmanaged(CIR.Pattern.Idx, u
 /// candidate is promoted only when each of these is a top-level binding or a
 /// promoted candidate itself.
 local_procedure_outer_refs: std.ArrayListUnmanaged(LocalProcedureOuterRef) = .empty,
+/// Each lookup of a local function in its own body that shares the function's
+/// type (the binding-group recursion rule).
+recursive_local_lookups: std.ArrayListUnmanaged(RecursiveLocalLookup) = .empty,
 /// Local function bindings promoted to procedures after solving, in
 /// declaration order. Publication consumes this slice.
 promoted_local_procedures: std.ArrayListUnmanaged(hoist_roots.PromotedLocalProcedure) = .empty,
@@ -2370,6 +2373,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .module_type_decls = .keyed,
     .local_pattern_candidate_depths = .keyed,
     .local_procedure_outer_refs = .settled,
+    .recursive_local_lookups = .settled,
     .promoted_local_procedures = .keyed,
     .promoted_local_procedure_patterns = .keyed,
     .contextual_dispatch_fn_vars = .keyed,
@@ -4321,9 +4325,18 @@ const HoistDeferredRoot = union(enum) {
     pattern_validation: HoistDeferredPatternValidation,
 };
 
+const RecursiveLocalLookup = struct {
+    function: CIR.Pattern.Idx,
+    expr: CIR.Expr.Idx,
+};
+
 const LocalProcedureOuterRef = struct {
     candidate: CIR.Pattern.Idx,
     referenced: CIR.Pattern.Idx,
+    /// `referenced` is a function around `candidate` whose type was still
+    /// being inferred, so the reference shares that type's variables instead
+    /// of instantiating them.
+    shares_type: bool = false,
 };
 
 /// A binding whose annotation introduced `rigid`, a context variable of the
@@ -5863,8 +5876,13 @@ fn noteLocalLookupForLocalProcedures(self: *Self, pattern: CIR.Pattern.Idx) Allo
     if (self.patternIsTopLevel(pattern)) return;
     const depth = self.local_pattern_candidate_depths.get(pattern) orelse 0;
     if (depth >= stack.len) return;
+    const in_own_body = stack[depth] == pattern and !self.predeclared_local_annotations.contains(pattern);
     for (stack[depth..]) |candidate| {
-        try self.local_procedure_outer_refs.append(self.gpa, .{ .candidate = candidate, .referenced = pattern });
+        try self.local_procedure_outer_refs.append(self.gpa, .{
+            .candidate = candidate,
+            .referenced = pattern,
+            .shares_type = in_own_body and candidate != pattern,
+        });
     }
 }
 
@@ -5968,6 +5986,7 @@ fn finalizePromotedLocalProcedures(self: *Self) Allocator.Error!void {
     try self.appendLocalProcedureDispatchRefs(&dispatch_refs);
 
     try self.finalizeLocalTypeContexts();
+    try self.markCandidatesNeedingEnclosingRequirements(&.{ self.local_procedure_outer_refs.items, dispatch_refs.items });
 
     var candidates = self.local_procedure_candidates.constIterator();
     while (candidates.next()) |entry| {
@@ -6022,19 +6041,128 @@ fn isRejectedLocalMethod(self: *Self, pattern: CIR.Pattern.Idx) Allocator.Error!
 fn appendLocalProcedureDispatchRefs(self: *Self, dispatch_refs: *std.ArrayListUnmanaged(LocalProcedureOuterRef)) Allocator.Error!void {
     for (self.dispatch_target_instantiations.items) |instantiation| {
         const pattern = (try self.localProcedureTargetPattern(instantiation.target_env, instantiation.target_binding)) orelse continue;
-        var frames: ?CandidateFrames = null;
-        var current: ?Var = instantiation.constraint_fn_var;
-        while (current) |fn_var| {
-            if (self.dispatch_candidate_frames.get(fn_var)) |recorded| frames = recorded;
-            current = self.dispatchDerivationParent(fn_var);
-        }
-        const site = frames orelse continue;
-        const depth = self.local_pattern_candidate_depths.get(pattern) orelse 0;
-        if (depth >= site.len) continue;
-        for (self.dispatch_candidate_frame_patterns.items[site.start + depth .. site.start + site.len]) |candidate| {
-            try dispatch_refs.append(self.gpa, .{ .candidate = candidate, .referenced = pattern });
+        const outer_candidates = self.dispatchCandidatesInside(instantiation.constraint_fn_var, pattern);
+        if (outer_candidates.len == 0) continue;
+        const in_own_body = try self.dispatchSharesLocalType(outer_candidates, pattern);
+        for (outer_candidates) |candidate| {
+            try dispatch_refs.append(self.gpa, .{
+                .candidate = candidate,
+                .referenced = pattern,
+                .shares_type = in_own_body and candidate != pattern,
+            });
         }
     }
+}
+
+/// The candidates enclosing the outermost site of a dispatch's lineage that
+/// are inside the scope `pattern` is bound in, outermost first.
+fn dispatchCandidatesInside(self: *const Self, constraint_fn_var: Var, pattern: CIR.Pattern.Idx) []const CIR.Pattern.Idx {
+    var frames: ?CandidateFrames = null;
+    var current: ?Var = constraint_fn_var;
+    while (current) |fn_var| {
+        if (self.dispatch_candidate_frames.get(fn_var)) |recorded| frames = recorded;
+        current = self.dispatchDerivationParent(fn_var);
+    }
+    const site = frames orelse return &.{};
+    const depth = self.local_pattern_candidate_depths.get(pattern) orelse 0;
+    if (depth >= site.len) return &.{};
+    return self.dispatch_candidate_frame_patterns.items[site.start + depth .. site.start + site.len];
+}
+
+/// Whether a dispatch that selects the local function `pattern` is in the
+/// function's own body and shares its type. A predeclared scheme is
+/// instantiated there instead.
+fn dispatchSharesLocalType(self: *Self, outer_candidates: []const CIR.Pattern.Idx, pattern: CIR.Pattern.Idx) Allocator.Error!bool {
+    if (outer_candidates.len == 0 or outer_candidates[0] != pattern) return false;
+    const decl = (try self.localDeclForPattern(pattern)).?; // a dispatch selects only a declared method
+    const annotation = self.cir.store.statementFieldsIn(.source, decl, .s_decl).anno orelse return true;
+    return !self.predeclared_slots.contains(annotation);
+}
+
+/// Mark contextual each candidate that refers to a function around it whose
+/// scheme requires something the candidate's own type does not state. In
+///
+/// ```roc
+/// label = |n| {
+///     is_big = |m| m > 1.U64 and label(m - 1) == "small"
+///     if is_big(n) "big" else "small"
+/// }
+/// ```
+///
+/// `is_big : U64 -> Bool` compares text of the type each use of `label`
+/// chooses, which only `label`'s scheme states (design.md "Requirements Of A
+/// Recursive Group").
+fn markCandidatesNeedingEnclosingRequirements(self: *Self, ref_lists: []const []const LocalProcedureOuterRef) Allocator.Error!void {
+    var decided: std.AutoHashMapUnmanaged(LocalProcedureOuterRef, void) = .empty;
+    defer decided.deinit(self.gpa);
+    var required: std.ArrayListUnmanaged(Var) = .empty;
+    defer required.deinit(self.gpa);
+    var function: ?CIR.Pattern.Idx = null;
+    var has_explicit = false;
+    for (ref_lists) |refs| for (refs) |outer| {
+        if (!outer.shares_type) continue;
+        const candidate = self.local_procedure_candidates.getPtr(outer.candidate) orelse continue;
+        if (candidate.contextual) continue;
+        if ((try decided.getOrPut(self.gpa, outer)).found_existing) continue;
+        if (function != outer.referenced) {
+            function = outer.referenced;
+            required.clearRetainingCapacity();
+            const function_var = ModuleEnv.varFrom(outer.referenced);
+            has_explicit = self.schemeHasPublishedRequirement(function_var);
+            try self.appendConstrainedVars(function_var, &required);
+        }
+        if (has_explicit) {
+            candidate.contextual = true;
+            continue;
+        }
+        if (required.items.len == 0) continue;
+        var interface = self.reach_marks.acquire();
+        defer self.reach_marks.release(&interface);
+        try self.collectReachableVars(ModuleEnv.varFrom(outer.candidate), &interface);
+        for (required.items) |var_| {
+            if (interface.contains(var_)) continue;
+            candidate.contextual = true;
+            break;
+        }
+    };
+}
+
+/// Append the undetermined variables with constraints that `var_` reaches.
+fn appendConstrainedVars(self: *Self, var_: Var, out: *std.ArrayListUnmanaged(Var)) Allocator.Error!void {
+    var reached = self.reach_sets.acquire();
+    defer self.reach_sets.release(&reached);
+    try self.collectReachableVars(var_, &reached);
+    var iter = reached.constKeyIterator();
+    while (iter.next()) |reached_var| {
+        const resolved = self.types.resolveVar(reached_var);
+        const constraints = switch (resolved.desc.content) {
+            .flex => |flex| flex.constraints,
+            .rigid => |rigid| rigid.constraints,
+            .alias, .structure, .field_presence, .err => continue,
+        };
+        if (constraints.len() != 0) try out.append(self.gpa, resolved.var_);
+    }
+}
+
+/// Whether the scheme rooted at `root_var` holds a relation of its own that
+/// each use supplies, such as a structural codec's.
+fn schemeHasPublishedRequirement(self: *Self, root_var: Var) bool {
+    const scheme_idx = self.typeSchemeIndexForRoot(root_var) orelse return false;
+    for (self.type_schemes.items[scheme_idx].dispatch_requirements.items) |requirement| {
+        if (requirement.isPublishedWithScheme()) return true;
+    }
+    return false;
+}
+
+/// Whether each use of the scheme rooted at `root_var` supplies something its
+/// definition requires. A reference that shares the scheme's type passes that
+/// on, so nothing that evaluates the reference is closed.
+fn schemeTakesRequirements(self: *Self, root_var: Var) Allocator.Error!bool {
+    if (self.schemeHasPublishedRequirement(root_var)) return true;
+    var constrained: std.ArrayListUnmanaged(Var) = .empty;
+    defer constrained.deinit(self.gpa);
+    try self.appendConstrainedVars(root_var, &constrained);
+    return constrained.items.len != 0;
 }
 
 /// The local type context depth of a type with no variable but platform
@@ -7131,8 +7259,24 @@ fn finalizeContextualDispatches(self: *Self) Allocator.Error!void {
     self.contextual_dispatch_exprs.clearRetainingCapacity();
     for (self.dispatch_target_instantiations.items) |instantiation| {
         const pattern = (try self.localProcedureTargetPattern(instantiation.target_env, instantiation.target_binding)) orelse continue;
-        if (self.promoted_local_procedure_patterns.contains(pattern)) continue;
+        if (self.promoted_local_procedure_patterns.contains(pattern)) {
+            const outer_candidates = self.dispatchCandidatesInside(instantiation.constraint_fn_var, pattern);
+            if (!try self.dispatchSharesLocalType(outer_candidates, pattern)) continue;
+            if (!try self.schemeTakesRequirements(ModuleEnv.varFrom(pattern))) continue;
+        }
         try self.markContextualDispatch(instantiation.constraint_fn_var);
+    }
+    {
+        // The lookups of one function are mostly adjacent.
+        var function: ?CIR.Pattern.Idx = null;
+        var takes_requirements = false;
+        for (self.recursive_local_lookups.items) |lookup| {
+            if (function != lookup.function) {
+                function = lookup.function;
+                takes_requirements = try self.schemeTakesRequirements(ModuleEnv.varFrom(lookup.function));
+            }
+            if (takes_requirements) try self.contextual_dispatch_exprs.put(self.gpa, lookup.expr, {});
+        }
     }
     for (self.cir.binding_scheme_codec_requirements.items()) |requirement| {
         try self.markContextualDispatch(self.types.getStaticDispatchConstraintAt(requirement.constraint_index).fn_var);
@@ -38456,6 +38600,8 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                     @backingInt(expr_idx),
                     pat_var,
                 );
+                try self.recursive_local_lookups.append(self.gpa, .{ .function = lookup.pattern_idx, .expr = expr_idx });
+                try self.noteHoistInFlightLookupDependency(expr_idx);
                 break :blk;
             }
 
@@ -54556,6 +54702,12 @@ fn recordInFlightLookup(
         .expr = .some(expr_idx),
         .use = .{ .value = expr_idx },
     });
+    try self.noteHoistInFlightLookupDependency(expr_idx);
+}
+
+/// An expression is closed only if no lookup in it takes a requirement from
+/// the scheme around it, which is known once every scheme is.
+fn noteHoistInFlightLookupDependency(self: *Self, expr_idx: CIR.Expr.Idx) Allocator.Error!void {
     if (self.hoist_frames.items.len == 0 or !self.hoist_frames.items[self.hoist_frames.items.len - 1].eligible()) return;
     const proof: HoistPromotionDependencyId = @fromBackingInt(@intCast(self.hoist_promotion_dependencies.items.len));
     try self.hoist_promotion_dependencies.append(self.gpa, .{ .proof = .{ .in_flight_lookup = expr_idx } });
@@ -54837,7 +54989,18 @@ fn shareInFlightRequirements(self: *Self, group_defs: []const CIR.Def.Idx, env: 
         };
         if (reference.user.get() != target or reference.binding != .none or self.predeclaredSchemeVar(target) != null) break;
         if (!self.scheme_owner_defs.contains(reference.owner.get() orelse break)) break;
-    } else return;
+    } else {
+        var function: ?CIR.Def.Idx = null;
+        var takes_requirements = false;
+        for (references) |reference| {
+            if (function != reference.target.def) {
+                function = reference.target.def;
+                takes_requirements = try self.schemeTakesRequirements(ModuleEnv.varFrom(self.cir.store.getDef(reference.target.def).expr));
+            }
+            if (takes_requirements) try self.scheme_supplied_references.append(self.gpa, reference.use);
+        }
+        return;
+    }
 
     var sharing: RequirementSharing = .{ .references = references };
     defer sharing.deinit(self.gpa);
