@@ -18589,6 +18589,8 @@ pub fn checkBodies(self: *Self, skip_numeric_defaults: bool) std.mem.Allocator.E
         try self.validateSettledValueRows(env, &settled_walk);
         try self.rejectSettledInfiniteTypes(settled_walk.cycles.items, null, env);
     }
+    // A state that repeats because its type is infinite was rejected as that.
+    try self.settleDispatchRepeats(env);
     try self.recheckNominalConstructorBackings(env);
     try self.rejectEscapingLocalTypes();
     try self.rejectPolymorphicRecursion();
@@ -18632,6 +18634,7 @@ pub fn finishChecking(self: *Self) std.mem.Allocator.Error!void {
     try self.closeTopLevelValueRows(env);
     try self.commitUncommittedTails(env);
     try self.checkRelationsAtModuleEnd(env, .now);
+    self.endNestedDispatchLog();
     self.debugAssertOpenRowsDecided();
     try self.groundUnquantifiedLiteralParameters(env);
     try self.freezeBoundaryCodecDerivations(env);
@@ -25606,6 +25609,7 @@ pub fn checkExprRepl(self: *Self, expr_idx: CIR.Expr.Idx) std.mem.Allocator.Erro
         try self.validateSettledValueRows(&env, &settled_walk);
         try self.rejectSettledInfiniteTypes(settled_walk.cycles.items, expr_idx, &env);
     }
+    try self.settleDispatchRepeats(&env);
     try self.recheckNominalConstructorBackings(&env);
     try self.rejectPolymorphicRecursion();
     try self.identifyReplacedTemplates(&env);
@@ -25615,6 +25619,7 @@ pub fn checkExprRepl(self: *Self, expr_idx: CIR.Expr.Idx) std.mem.Allocator.Erro
     try self.closeTopLevelValueRows(&env);
     try self.commitUncommittedTails(&env);
     try self.checkRelationsAtModuleEnd(&env, .later);
+    self.endNestedDispatchLog();
     self.debugAssertOpenRowsDecided();
 
     try self.finalizeExpectEffectSlots();
@@ -49607,9 +49612,11 @@ fn unifyIfRelates(self: *Self, site: SpeculationSite, a: Var, b: Var, env: *Env,
 /// preserve let-polymorphism; entries appended mid-finalize by instantiation
 /// are intentionally outside the snapshot.
 fn finalizeLiteralDefaults(self: *Self, env: *Env) std.mem.Allocator.Error!void {
+    var open_rows: OpenRowBoundary = .atModuleEnd(self, .later);
+    defer open_rows.close(self);
     try self.runLiteralDefaultingRounds(env, .{ .finalize = .{
         .literal_count = self.open_literal_vars.items.len,
-    } });
+    } }, &open_rows);
 }
 
 /// What `finalizeTypes` is finalizing: the whole module, or a single REPL
@@ -51360,6 +51367,10 @@ fn finalizeTypes(self: *Self, env: *Env, scope: FinalizeScope) std.mem.Allocator
         .repl_expr => true,
     };
     if (run_defaults) {
+        // Before literals take their defaults, so a decision can still give
+        // them their types, as at a definition's boundary.
+        try self.liftPendingWidenedSources(env, self.first_pending_widened_lift, .boundary_open);
+        try self.decidePlainMethodsAtBoundary(env);
         try self.finalizeLiteralDefaults(env);
 
         // Committing a default can spawn deferred static-dispatch
@@ -51397,11 +51408,6 @@ fn finalizeTypes(self: *Self, env: *Env, scope: FinalizeScope) std.mem.Allocator
             try self.checkAllConstraints(env);
         }
     }
-    // Nothing can widen an open row any more, so the methods held on one no
-    // scheme quantified, an inspect instance's included, are decided before
-    // every judgment below that reads what the module's comparisons state,
-    // such as a tuple access.
-    try self.decideOpenRowsAtModuleEnd(env, .later);
 
     switch (scope) {
         .module => {
@@ -51418,17 +51424,19 @@ fn finalizeTypes(self: *Self, env: *Env, scope: FinalizeScope) std.mem.Allocator
     try self.finalizeGeneratedCodecConstraintsToQuiescence(env, if (scope == .module) .all else .none);
     try self.liftPendingWidenedSources(env, self.first_pending_widened_lift, .finalize);
     try self.settleUnwidenedResults();
+    // The derived codecs and the lifted copies have widened every open row
+    // they can, so the methods held on one no scheme quantified are decided
+    // now, before the judgments that read what the module's comparisons state.
+    try self.decideOpenRowsAtModuleEnd(env, if (scope == .module) .now else .later);
     try self.resolvePendingTupleAccesses(env, true);
     try self.checkAllConstraints(env);
     try self.checkDefaultRestrictions();
     if (scope == .module) {
         try self.checkInstantiatedStaticDispatchConstraints(env, true, .settled);
     }
-    // Validating a derived codec, resolving a tuple access or checking a
-    // default can state more relations. Once they are checked no dispatch is
-    // left to resolve, so a state that still repeats is judged.
+    // Checking a default or a requirement a use instantiated can state more
+    // relations.
     try self.decideOpenRowsAtModuleEnd(env, if (scope == .module) .now else .later);
-    try self.settleDispatchRepeats(env);
 
     // LAST, deliberately: every acceptance/rejection judgment above—
     // `judgeOptionalFieldAccesses` (which may pin a literal-minted kind to
@@ -51749,7 +51757,12 @@ const LiteralDefaultUniverse = union(enum) {
 /// The per-round cascade terminates by `checkStaticDispatchConstraints`' own
 /// consume-or-re-defer contract (see `anyDeferredDispatchReceiverResolved`)
 /// and its semantic dispatch-cycle detection.
-fn runLiteralDefaultingRounds(self: *Self, env: *Env, universe: LiteralDefaultUniverse) std.mem.Allocator.Error!void {
+fn runLiteralDefaultingRounds(
+    self: *Self,
+    env: *Env,
+    universe: LiteralDefaultUniverse,
+    open_rows: *OpenRowBoundary,
+) std.mem.Allocator.Error!void {
     // Round zero: semantic judgments immediately before this boundary can
     // ground a deferred receiver without adding an ordinary constraint. Let
     // every such relation propagate through its callable signature before we
@@ -51806,6 +51819,17 @@ fn runLiteralDefaultingRounds(self: *Self, env: *Env, universe: LiteralDefaultUn
             },
         }
         if (self.literal_defaulting_open_roots.items.len == 0) return;
+        // --- 1a. Relate the known tuple accesses, and decide the open rows ---
+        // no gathered literal can determine. Either can determine a gathered
+        // literal.
+        if (try self.relateKnownTupleAccesses(open_rows, env)) {
+            try self.checkInstantiatedStaticDispatchConstraints(env, false, .ordinary);
+            try self.quiesceConstraints(env, false);
+            // An element can relate a literal to the definition's type.
+            if (open_rows.scope == .definition) try self.collectBoundaryReachableVars(open_rows.scope.definition);
+            continue;
+        }
+        if (try self.decideRowsBeforeLiterals(open_rows, self.literal_defaulting_open_roots.items, env)) continue;
         try self.recordInterpolationPartNumerals();
 
         // --- 1b. Default quote literals before numerals. ---
@@ -54688,6 +54712,8 @@ fn defaultLiteralsAtGeneralizationBoundaryMultiRoot(
     // their types; relations this boundary's own work queues are decided at
     // its end (`quiesceSchemeRequirementsAtBoundary`).
     try self.decidePlainMethodsAtBoundary(env);
+    var open_rows: OpenRowBoundary = .atDefinition(self, roots);
+    defer open_rows.close(self);
 
     // The candidate universe is the var pool entry this generalize call will
     // promote. (The global open-literal worklist is NOT usable here: a sub-def
@@ -54705,7 +54731,7 @@ fn defaultLiteralsAtGeneralizationBoundaryMultiRoot(
         // them and attribute what they instantiate to its own definition.
         try self.checkInstantiatedStaticDispatchConstraints(env, false, .ordinary);
         try self.quiesceConstraints(env, false);
-        try self.quiesceSchemeRequirementsAtBoundary(roots, env, &boundary_codecs);
+        try self.quiesceSchemeRequirementsAtBoundary(roots, env, &boundary_codecs, &open_rows);
         return;
     }
 
@@ -54730,8 +54756,8 @@ fn defaultLiteralsAtGeneralizationBoundaryMultiRoot(
     try self.runLiteralDefaultingRounds(env, .{ .boundary = .{
         .rank = rank,
         .pool_len = pool_vars.len,
-    } });
-    try self.quiesceSchemeRequirementsAtBoundary(roots, env, &boundary_codecs);
+    } }, &open_rows);
+    try self.quiesceSchemeRequirementsAtBoundary(roots, env, &boundary_codecs, &open_rows);
 }
 
 /// The boundary defaulting pass's shared epilogue: drive the grounded
@@ -54748,9 +54774,8 @@ fn quiesceSchemeRequirementsAtBoundary(
     roots: []const BoundaryRoot,
     env: *Env,
     boundary_codecs: *std.ArrayList(FinalCodecDispatchConstraint),
+    open_rows: *OpenRowBoundary,
 ) std.mem.Allocator.Error!void {
-    var open_rows: OpenRowBoundary = .{ .roots = roots, .outer_looked_at = self.open_row_holders_looked_at };
-    defer open_rows.close(self);
     while (true) {
         if (boundary_codecs.items.len != 0) {
             const previous = self.constraining_boundary_codecs;
@@ -54767,7 +54792,7 @@ fn quiesceSchemeRequirementsAtBoundary(
         }
         while (true) {
             try self.decidePlainMethodsAtBoundary(env);
-            if (try self.decideUnreachedOpenRowsAtBoundary(&open_rows, env)) continue;
+            if (try self.decideNextOpenRows(open_rows, env)) continue;
             if (!try self.checkGroundedSchemeRequirementsAtBoundary(env)) break;
             if (!self.plain_decisions_waiting and !self.openRowsUnlookedAt()) break;
         }
@@ -65763,26 +65788,12 @@ fn rowHoldsRequirement(self: *Self, row: Var, fn_var: Var) bool {
 /// once the module has solved: nothing can widen it any more, so its value
 /// is the plain record or tag union its fields or tags make (design.md
 /// "Methods On Open Rows"). Checking a decided requirement can hold another
-/// on a row inside the value, which appends that row to the list.
+/// on a row inside the value, which is decided in turn.
 fn decideOpenRowsAtModuleEnd(self: *Self, env: *Env, codecs: ModuleEndCodecs) Allocator.Error!void {
-    // What comparing nested values proves about their types stays proven from
-    // one round to the next (`ProvenClasses`).
-    _ = self.types.beginClassLog();
-    defer {
-        self.types.endClassLog();
-        self.endNestedDispatchLog();
-    }
-    var next: usize = 0;
-    while (true) {
-        try self.checkRelationsAtModuleEnd(env, codecs);
-        var decided = false;
-        while (next < self.open_row_holders.items.len) : (next += 1) {
-            const resolved = self.types.resolveVar(self.open_row_holders.items[next]);
-            if (resolved.desc.rank == .generalized) continue;
-            if (try self.decideOpenRowAsPlain(resolved.var_, env)) decided = true;
-        }
-        if (!decided) return;
-    }
+    var open_rows: OpenRowBoundary = .atModuleEnd(self, codecs);
+    defer open_rows.close(self);
+    try self.checkRelationsAtModuleEnd(env, codecs);
+    while (try self.decideNextOpenRows(&open_rows, env)) {}
 }
 
 /// Every open row no scheme quantified was decided before the module's value
@@ -65803,8 +65814,9 @@ fn debugAssertOpenRowsDecided(self: *Self) void {
 /// derived codecs they park, or leaves that to a later step.
 const ModuleEndCodecs = enum { now, later };
 
-/// Check the relations the module's last defaults queued, and the use and
-/// codec work those create, without rescanning every stored scheme.
+/// Check the relations the module's last defaults and decisions queued, and
+/// the use and codec work those create, without rescanning every stored
+/// scheme.
 fn checkRelationsAtModuleEnd(self: *Self, env: *Env, codecs: ModuleEndCodecs) Allocator.Error!void {
     if (!try self.anyDeferredDispatchReceiverResolved(env)) return;
     try self.checkStaticDispatchConstraints(env, true);
@@ -65812,19 +65824,37 @@ fn checkRelationsAtModuleEnd(self: *Self, env: *Env, codecs: ModuleEndCodecs) Al
     if (codecs == .now) try self.finalizeGeneratedCodecConstraintsToQuiescence(env, .instantiated);
 }
 
-/// The rows one generalization boundary decides (design.md "Methods On Open
-/// Rows"). A row can be supplied by a use when one of the boundary's bindings
-/// reaches it, or by the enclosing scope when it escaped through a capture.
-/// Both are read off the types once, when the boundary first has a row to
-/// decide. Checking a decision changes few classes, so from then on both are
-/// brought up to date from the classes the type store logs as changed, and
-/// only rows held since the last look are looked at. Deciding nested rows one
-/// inside the other therefore costs what each step changes.
+/// The open rows one generalization boundary, or the module's end, decides
+/// (design.md "Methods On Open Rows").
+///
+/// At a definition's boundary a row can be supplied by a use when one of the
+/// boundary's bindings reaches it, or by the enclosing scope when it escaped
+/// through a capture. Both are read off the types once, when the boundary
+/// first has a row to decide. Checking a decision changes few classes, so from
+/// then on both are brought up to date from the classes the type store logs as
+/// changed, and only rows held since the last look are looked at. Deciding
+/// nested rows one inside the other therefore costs what each step changes. At
+/// the module's end every row no scheme quantified is decided.
 const OpenRowBoundary = struct {
-    roots: []const BoundaryRoot,
+    scope: union(enum) {
+        definition: []const BoundaryRoot,
+        module_end: ModuleEndCodecs,
+    },
     /// `open_row_holders_looked_at` as the enclosing boundary left it.
     outer_looked_at: usize,
     reading: ?Reading = null,
+    /// Whether this boundary opened a class log.
+    logs: bool = false,
+    /// Rows to decide that `order` has not placed yet.
+    unplaced: std.ArrayListUnmanaged(Var) = .empty,
+    /// Rows to decide, the outermost first.
+    placed: PlacedRows = .initContext({}),
+    order: OpenRowOrder = .{},
+    /// While literals are still to be defaulted, what they and the derived
+    /// codecs still to be validated can determine.
+    undetermined: ?Undetermined = null,
+    /// The rows `undetermined` holds.
+    held_back: std.ArrayListUnmanaged(Var) = .empty,
 
     const Reading = struct {
         /// What the boundary's bindings reach.
@@ -65839,28 +65869,258 @@ const OpenRowBoundary = struct {
         detachments: u64,
     };
     const ReachMarks = collections.EpochBitSetPool(Var, .unlisted).Set;
+    const PlacedRow = struct {
+        row: Var,
+        height: u32,
+
+        fn outermostFirst(_: void, a: PlacedRow, b: PlacedRow) std.math.Order {
+            return std.math.order(b.height, a.height);
+        }
+    };
+    const PlacedRows = std.PriorityQueue(PlacedRow, void, PlacedRow.outermostFirst);
+    const Undetermined = struct {
+        vars: ReachMarks,
+        relations: UndecidedRelations,
+        log: types_mod.store.ClassLogReader = .{},
+    };
+
+    fn atDefinition(check: *const Self, roots: []const BoundaryRoot) OpenRowBoundary {
+        return .{ .scope = .{ .definition = roots }, .outer_looked_at = check.open_row_holders_looked_at };
+    }
+
+    fn atModuleEnd(check: *Self, codecs: ModuleEndCodecs) OpenRowBoundary {
+        // Every row still held is the module's to decide.
+        check.open_row_holders_looked_at = 0;
+        return .{ .scope = .{ .module_end = codecs }, .outer_looked_at = 0 };
+    }
 
     fn close(self: *OpenRowBoundary, check: *Self) void {
+        self.endHoldingBack(check);
         if (self.reading) |*reading| {
             check.reach_marks.release(&reading.reached);
             check.reach_marks.release(&reading.escapes_seen);
             reading.requirements_read.deinit(check.gpa);
-            check.types.endClassLog();
         }
+        self.unplaced.deinit(check.gpa);
+        self.placed.deinit(check.gpa);
+        self.order.deinit(check.gpa);
+        self.held_back.deinit(check.gpa);
+        if (self.logs) check.types.endClassLog();
+        if (self.scope == .module_end) check.endNestedDispatchLog();
         check.open_row_holders_looked_at = self.outer_looked_at;
     }
+
+    fn logClasses(self: *OpenRowBoundary, check: *Self) void {
+        if (self.logs) return;
+        _ = check.types.beginClassLog();
+        self.logs = true;
+    }
+
+    /// Whether a row waits to be decided, held back or not.
+    fn rowsWait(self: *const OpenRowBoundary, check: *const Self) bool {
+        return self.unplaced.items.len != 0 or self.placed.count() != 0 or
+            self.held_back.items.len != 0 or check.openRowsUnlookedAt();
+    }
+
+    fn endHoldingBack(self: *OpenRowBoundary, check: *Self) void {
+        const undetermined = if (self.undetermined) |*undetermined| undetermined else return;
+        check.reach_marks.release(&undetermined.vars);
+        undetermined.relations.deinit(check.gpa);
+        self.undetermined = null;
+    }
 };
+
+/// The order open rows are decided in. Deciding a row checks a relation on the
+/// value it ends, which can determine any type that value reaches, so a row is
+/// decided only once no other row to decide reaches it.
+///
+/// A class's height counts how many classes deep the types it reaches go, so a
+/// class that reaches another is higher, unless each reaches the other. The
+/// rows of the greatest height are therefore reached by no other row, and are
+/// decided together. A row reaches what the value it ends reaches, and has
+/// that value's height. The heights stand while the classes the type store
+/// logs as changed still sit above their parts.
+const OpenRowOrder = struct {
+    /// Every class a row to decide reaches.
+    places: std.AutoHashMapUnmanaged(Var, Place) = .empty,
+    components: u32 = 0,
+    log: types_mod.store.ClassLogReader = .{},
+    /// The instantiation dispatchers `UndecidedRelations` has read.
+    dispatchers_read: usize = 0,
+
+    const Place = struct {
+        /// The classes that each reach the others share one.
+        component: u32,
+        height: u32,
+    };
+
+    fn deinit(self: *OpenRowOrder, gpa: Allocator) void {
+        self.places.deinit(gpa);
+    }
+};
+
+/// Relations a still undecided variable's descriptor does not list: a tuple
+/// access on it determines the access's result, and a use's copy of a scheme
+/// requirement on it determines what the copy's callable reaches.
+const UndecidedRelations = struct {
+    first: std.AutoHashMapUnmanaged(Var, u32) = .empty,
+    links: std.ArrayListUnmanaged(Link) = .empty,
+
+    const Link = struct { determined: Var, next: collections.OptionalU32 };
+
+    fn deinit(self: *UndecidedRelations, gpa: Allocator) void {
+        self.first.deinit(gpa);
+        self.links.deinit(gpa);
+    }
+
+    fn add(self: *UndecidedRelations, gpa: Allocator, undecided: Var, determined: Var) Allocator.Error!void {
+        const index: u32 = @intCast(self.links.items.len);
+        const slot = try self.first.getOrPut(gpa, undecided);
+        try self.links.append(gpa, .{
+            .determined = determined,
+            .next = if (slot.found_existing) .some(slot.value_ptr.*) else .none,
+        });
+        slot.value_ptr.* = index;
+    }
+
+    fn appendDetermined(self: *const UndecidedRelations, gpa: Allocator, undecided: Var, out: *std.ArrayListUnmanaged(Var)) Allocator.Error!void {
+        var next: collections.OptionalU32 = if (self.first.get(undecided)) |index| .some(index) else .none;
+        while (next.get()) |index| {
+            const link = self.links.items[index];
+            try out.append(gpa, link.determined);
+            next = link.next;
+        }
+    }
+};
+
+fn undecidedRelations(self: *Self) Allocator.Error!UndecidedRelations {
+    var relations: UndecidedRelations = .{};
+    errdefer relations.deinit(self.gpa);
+    for (self.pending_tuple_accesses.items) |access| {
+        const tuple = self.types.resolveThroughAliases(access.tuple_var);
+        if (tuple.desc.content == .flex) try relations.add(self.gpa, tuple.var_, access.result_var);
+    }
+    for (self.pending_scheme_requirement_dispatchers.items) |dispatcher_idx| {
+        const dispatcher = self.instantiation_dispatchers.items[dispatcher_idx];
+        if (dispatcher.deferred_enqueued) continue;
+        const receiver = self.types.resolveVar(dispatcher.dispatcher_var);
+        if (receiver.desc.content != .flex) continue;
+        for (self.types.sliceStaticDispatchConstraints(dispatcher.constraints)) |constraint| {
+            if (constraint.origin == .from_literal) continue;
+            try relations.add(self.gpa, receiver.var_, constraint.fn_var);
+        }
+    }
+    return relations;
+}
 
 /// Whether a row holds a requirement no boundary has looked at yet.
 fn openRowsUnlookedAt(self: *const Self) bool {
     return self.open_row_holders.items.len != self.open_row_holders_looked_at;
 }
 
-/// Decide the rows held since this boundary last looked that nothing can
-/// supply, and check what the decisions state. Returns whether it decided
-/// any.
-fn decideUnreachedOpenRowsAtBoundary(self: *Self, boundary: *OpenRowBoundary, env: *Env) Allocator.Error!bool {
-    if (!self.openRowsUnlookedAt() or !env.var_pool.generalizesInnermostScope()) return false;
+/// Decide the outermost rows that nothing undecided can still change, and
+/// check what the decisions state. Returns whether it decided any.
+fn decideNextOpenRows(self: *Self, boundary: *OpenRowBoundary, env: *Env) Allocator.Error!bool {
+    // An access's result can end in a row that waits.
+    if (boundary.rowsWait(self)) _ = try self.relateKnownTupleAccesses(boundary, env);
+    try self.takeHeldRows(boundary, env);
+    while (boundary.unplaced.items.len + boundary.placed.count() != 0) {
+        if (boundary.reading != null) try self.updateOpenRowBoundary(boundary, env);
+        if (boundary.undetermined != null) try self.updateUndetermined(boundary);
+        var decided = false;
+        if (boundary.unplaced.items.len + boundary.placed.count() == 1) {
+            const row = boundary.unplaced.pop() orelse boundary.placed.pop().?.row;
+            decided = try self.decideWaitingRow(boundary, row, env);
+        } else {
+            try self.placeOpenRows(boundary);
+            const height = boundary.placed.peek().?.height;
+            while (boundary.placed.peek()) |next| {
+                if (next.height != height) break;
+                _ = boundary.placed.pop();
+                if (try self.decideWaitingRow(boundary, next.row, env)) decided = true;
+            }
+        }
+        if (!decided) continue;
+        try self.checkDecidedRows(boundary, env);
+        return true;
+    }
+    return false;
+}
+
+/// Relate the result of each tuple access whose tuple is known by now to the
+/// element it reads. Returns whether any was.
+fn relateKnownTupleAccesses(self: *Self, boundary: *const OpenRowBoundary, env: *Env) Allocator.Error!bool {
+    const pending = self.pending_tuple_accesses.items.len;
+    if (pending == 0) return false;
+    switch (boundary.scope) {
+        .definition => try self.judgeTupleAccessesAtBoundary(env),
+        .module_end => try self.resolvePendingTupleAccesses(env, false),
+    }
+    if (self.pending_tuple_accesses.items.len == pending) return false;
+    try self.checkAllConstraints(env);
+    return true;
+}
+
+/// Decide `row` unless something can still supply or determine it.
+fn decideWaitingRow(self: *Self, boundary: *OpenRowBoundary, row: Var, env: *Env) Allocator.Error!bool {
+    const resolved = self.types.resolveVarWord(row);
+    if (!self.holdsOpenRowRequirement(resolved)) return false;
+    if (boundary.reading) |*reading| {
+        if (resolved.word.rank != env.rank() or reading.reached.contains(resolved.var_)) return false;
+    }
+    if (boundary.undetermined) |*undetermined| {
+        if (undetermined.vars.contains(resolved.var_)) {
+            try boundary.held_back.append(self.gpa, resolved.var_);
+            return false;
+        }
+    }
+    return self.decideOpenRowAsPlain(resolved.var_, env);
+}
+
+/// Whether a class is a flex row no scheme quantified that holds a requirement
+/// about the value it ends.
+fn holdsOpenRowRequirement(self: *const Self, resolved: anytype) bool {
+    if (resolved.word.kind != .flex or resolved.word.rank == .generalized) return false;
+    for (self.types.sliceStaticDispatchConstraints(self.types.flexAt(resolved.desc_idx).constraints)) |constraint| {
+        if (constraint.receiver == .open_row_value) return true;
+    }
+    return false;
+}
+
+/// Check what this boundary's decisions stated. When another row or a literal
+/// still waits, everything they determine is checked too, since that can
+/// change what waits.
+fn checkDecidedRows(self: *Self, boundary: *OpenRowBoundary, env: *Env) Allocator.Error!void {
+    switch (boundary.scope) {
+        .definition => {
+            try self.checkStaticDispatchConstraints(env, false);
+            try self.checkAllConstraints(env);
+        },
+        .module_end => |codecs| try self.checkRelationsAtModuleEnd(env, codecs),
+    }
+    if (boundary.undetermined == null and !boundary.rowsWait(self)) return;
+    if (boundary.scope == .definition) try self.decidePlainMethodsAtBoundary(env);
+    _ = try self.checkGroundedSchemeRequirementsAtBoundary(env);
+}
+
+/// Take in the rows held since this boundary last looked that nothing can
+/// supply.
+fn takeHeldRows(self: *Self, boundary: *OpenRowBoundary, env: *Env) Allocator.Error!void {
+    if (!self.openRowsUnlookedAt()) return;
+    switch (boundary.scope) {
+        .definition => {},
+        .module_end => {
+            boundary.logClasses(self);
+            const start = self.open_row_holders_looked_at;
+            for (self.open_row_holders.items[start..]) |holder| {
+                const resolved = self.types.resolveVarWord(holder);
+                if (self.holdsOpenRowRequirement(resolved)) try boundary.unplaced.append(self.gpa, resolved.var_);
+            }
+            self.open_row_holders_looked_at = self.open_row_holders.items.len;
+            return;
+        },
+    }
+    if (!env.var_pool.generalizesInnermostScope()) return;
     std.debug.assert(self.probe_depth == 0 and !self.commit_probe_active);
     const rank = env.rank();
 
@@ -65870,17 +66130,13 @@ fn decideUnreachedOpenRowsAtBoundary(self: *Self, boundary: *OpenRowBoundary, en
     var owned = false;
     for (self.open_row_holders.items[start..]) |holder| {
         const resolved = self.types.resolveVarWord(holder);
-        if (resolved.word.kind != .flex or resolved.word.rank == .generalized) continue;
-        const flex = self.types.flexAt(resolved.desc_idx);
-        for (self.types.sliceStaticDispatchConstraints(flex.constraints)) |constraint| {
-            if (constraint.receiver == .open_row_value) break;
-        } else continue;
+        if (!self.holdsOpenRowRequirement(resolved)) continue;
         self.open_row_holders.items[write] = resolved.var_;
         write += 1;
         if (resolved.word.rank == rank) owned = true;
     }
     self.open_row_holders.shrinkRetainingCapacity(write);
-    if (!owned) return false;
+    if (!owned) return;
 
     var candidates = collections.DenseMap(Var, void).init(self.gpa);
     defer candidates.deinit();
@@ -65899,33 +66155,290 @@ fn decideUnreachedOpenRowsAtBoundary(self: *Self, boundary: *OpenRowBoundary, en
         // Numeric ranks alone do not identify a pool. Another definition can
         // be suspended at the same rank; decide only members of this boundary.
         // A row held after this look was held while checking this boundary's
-        // decisions, so it is one of them.
+        // own relations, so it is one of them.
         try self.keepPoolMembers(&candidates, env);
     }
     self.debugAssertOpenRowCandidates(boundary, &candidates, start, env);
     self.open_row_holders_looked_at = write;
-
-    var decided = false;
     var rows = candidates.constKeyIterator();
-    while (rows.next()) |row| {
-        if (try self.decideOpenRowAsPlain(row, env)) decided = true;
+    while (rows.next()) |row| try boundary.unplaced.append(self.gpa, row);
+}
+
+/// Decide every row that no open literal among `literals` and no derived codec
+/// still to be validated can determine, before any of them takes its default:
+/// a decision can still give a literal its type. A row one of them can
+/// determine, such as the result of a method on a number, waits for it.
+/// Returns whether it decided any.
+fn decideRowsBeforeLiterals(self: *Self, boundary: *OpenRowBoundary, literals: []const Var, env: *Env) Allocator.Error!bool {
+    if (!boundary.rowsWait(self)) return false;
+    try boundary.unplaced.appendSlice(self.gpa, boundary.held_back.items);
+    boundary.held_back.clearRetainingCapacity();
+    try self.takeHeldRows(boundary, env);
+    if (boundary.unplaced.items.len + boundary.placed.count() == 0) return false;
+
+    try self.readUndetermined(boundary, literals);
+    defer boundary.endHoldingBack(self);
+    var decided = false;
+    while (try self.decideNextOpenRows(boundary, env)) decided = true;
+    try boundary.unplaced.appendSlice(self.gpa, boundary.held_back.items);
+    boundary.held_back.clearRetainingCapacity();
+    if (!decided) return false;
+
+    try self.checkInstantiatedStaticDispatchConstraints(env, false, .ordinary);
+    try self.quiesceConstraints(env, false);
+    // A decision can relate a literal to the definition's type.
+    if (boundary.scope == .definition) try self.collectBoundaryReachableVars(boundary.scope.definition);
+    return true;
+}
+
+/// Read what the open `literals`, once defaulted, and the derived codecs still
+/// to be validated can determine.
+fn readUndetermined(self: *Self, boundary: *OpenRowBoundary, literals: []const Var) Allocator.Error!void {
+    const relations = try self.undecidedRelations();
+    boundary.undetermined = .{ .vars = self.reach_marks.acquire(), .relations = relations };
+    const undetermined = &boundary.undetermined.?;
+    undetermined.log.catchUp(self.types);
+    const pending = &self.reachable_pending;
+    pending.clearRetainingCapacity();
+    for (literals) |literal| {
+        const flex = self.types.resolveVar(literal).desc.content.flex;
+        for (self.types.sliceStaticDispatchConstraints(flex.constraints)) |constraint| {
+            if (constraint.origin != .from_literal) try pending.append(self.gpa, constraint.fn_var);
+        }
+        try undetermined.relations.appendDetermined(self.gpa, self.types.resolveVar(literal).var_, pending);
     }
-    if (decided) {
-        try self.checkStaticDispatchConstraints(env, false);
-        try self.checkAllConstraints(env);
+    for (self.final_codec_dispatch_constraints.items) |codec| try pending.append(self.gpa, codec.constraint.fn_var);
+    try self.markUndetermined(undetermined);
+}
+
+/// Bring what is undetermined up to date with every class changed since.
+fn updateUndetermined(self: *Self, boundary: *OpenRowBoundary) Allocator.Error!void {
+    const undetermined = &boundary.undetermined.?;
+    const pending = &self.reachable_pending;
+    pending.clearRetainingCapacity();
+    while (true) switch (undetermined.log.next(self.types)) {
+        .current => break,
+        // An occurrence left its class, and what it left stays marked.
+        .stale => {},
+        .changed => |changed| {
+            if (!undetermined.vars.contains(changed)) continue;
+            const resolved = self.types.resolveVar(changed);
+            if (undetermined.vars.contains(resolved.var_)) undetermined.vars.remove(resolved.var_);
+            try pending.append(self.gpa, resolved.var_);
+            try undetermined.relations.appendDetermined(self.gpa, changed, pending);
+        },
+    };
+    try self.markUndetermined(undetermined);
+}
+
+/// Mark everything `reachable_pending` reaches as undetermined.
+fn markUndetermined(self: *Self, undetermined: *OpenRowBoundary.Undetermined) Allocator.Error!void {
+    const pending = &self.reachable_pending;
+    while (pending.pop()) |var_| {
+        const resolved = self.types.resolveVar(var_);
+        if (try undetermined.vars.testAndInsert(resolved.var_)) continue;
+        try self.appendReachableParts(resolved.desc.content, pending);
+        try undetermined.relations.appendDetermined(self.gpa, resolved.var_, pending);
     }
-    return decided;
+}
+
+/// Place every row waiting to be decided (`OpenRowOrder`).
+fn placeOpenRows(self: *Self, boundary: *OpenRowBoundary) Allocator.Error!void {
+    const order = &boundary.order;
+    const stands = try self.openRowOrderStands(order) and for (boundary.unplaced.items) |row| {
+        if (!order.places.contains(self.types.resolveVar(row).var_)) break false;
+    } else true;
+    if (!stands) {
+        while (boundary.placed.pop()) |placed| try boundary.unplaced.append(self.gpa, placed.row);
+        try self.readOpenRowOrder(order, boundary.unplaced.items);
+    }
+    while (boundary.unplaced.pop()) |row| {
+        const place = order.places.get(self.types.resolveVar(row).var_).?;
+        try boundary.placed.push(self.gpa, .{ .row = row, .height = place.height });
+    }
+    if (builtin.mode == .debug and stands) try self.assertOpenRowOrder(boundary);
+}
+
+/// Whether every class placed still sits above its parts, placing the classes
+/// it gained when they keep it so.
+fn openRowOrderStands(self: *Self, order: *OpenRowOrder) Allocator.Error!bool {
+    if (order.places.count() == 0) return false;
+    while (true) switch (order.log.next(self.types)) {
+        .current => break,
+        .stale => return false,
+        .changed => |changed| {
+            const resolved = self.types.resolveVar(changed);
+            const before = order.places.get(changed);
+            const known = try order.places.getOrPut(self.gpa, resolved.var_);
+            if (!known.found_existing) known.value_ptr.* = before orelse {
+                _ = order.places.remove(resolved.var_);
+                continue;
+            };
+            const place = known.value_ptr.*;
+            if (before) |former| if (!std.meta.eql(former, place)) return false;
+            if (!try self.partsStandBelow(order, resolved, place)) return false;
+        },
+    };
+    for (self.instantiation_dispatchers.items[order.dispatchers_read..]) |dispatcher| {
+        if (dispatcher.source != .scheme_requirement or dispatcher.deferred_enqueued) continue;
+        const receiver = self.types.resolveVar(dispatcher.dispatcher_var);
+        if (receiver.desc.content == .flex and order.places.contains(receiver.var_)) return false;
+    }
+    order.dispatchers_read = self.instantiation_dispatchers.items.len;
+    return true;
+}
+
+fn partsStandBelow(self: *Self, order: *OpenRowOrder, class: types_mod.ResolvedVarDesc, place: OpenRowOrder.Place) Allocator.Error!bool {
+    if (self.openRowOf(class.var_)) |row| {
+        const row_place = order.places.get(row) orelse return false;
+        if (row_place.component != place.component) return false;
+    }
+    const pending = &self.reachable_pending;
+    pending.clearRetainingCapacity();
+    try self.appendReachableParts(class.desc.content, pending);
+    while (pending.pop()) |part| {
+        const resolved = self.types.resolveVar(part);
+        if (order.places.get(resolved.var_)) |below| {
+            if (below.component != place.component and below.height >= place.height) return false;
+            continue;
+        }
+        switch (resolved.desc.content) {
+            // A function holds no row itself, so it can share its holder's
+            // place.
+            .structure => |flat| switch (flat) {
+                .fn_pure, .fn_effectful, .fn_unbound => {
+                    try order.places.put(self.gpa, resolved.var_, place);
+                    try self.appendReachableParts(resolved.desc.content, pending);
+                    continue;
+                },
+                .record, .tag_union, .tuple, .nominal_type, .empty_record, .empty_tag_union => {},
+            },
+            .flex, .rigid, .alias, .field_presence, .err => {},
+        }
+        const others = pending.items.len;
+        try self.appendReachableParts(resolved.desc.content, pending);
+        if (pending.items.len != others or place.height == 0) return false;
+        try order.places.put(self.gpa, resolved.var_, .{ .component = order.components, .height = 0 });
+        order.components += 1;
+    }
+    return true;
+}
+
+/// The classes a set of rows reaches, and which reach which.
+const OpenRowGraph = struct {
+    classes: std.ArrayListUnmanaged(Var) = .empty,
+    index: std.AutoHashMapUnmanaged(Var, u32) = .empty,
+    parts: std.ArrayListUnmanaged(std.ArrayListUnmanaged(u32)) = .empty,
+
+    fn add(self: *OpenRowGraph, scratch: Allocator, class: Var) Allocator.Error!u32 {
+        const slot = try self.index.getOrPut(scratch, class);
+        if (!slot.found_existing) {
+            slot.value_ptr.* = @intCast(self.classes.items.len);
+            try self.classes.append(scratch, class);
+            try self.parts.append(scratch, .empty);
+        }
+        return slot.value_ptr.*;
+    }
+};
+
+/// Read the graph of everything `rows` reach into `scratch`. An open row
+/// reaches each record and tag union it ends: deciding the row decides it.
+fn readOpenRowGraph(self: *Self, scratch: Allocator, rows: []const Var) Allocator.Error!OpenRowGraph {
+    var relations = try self.undecidedRelations();
+    defer relations.deinit(self.gpa);
+    var graph: OpenRowGraph = .{};
+    for (rows) |row| _ = try graph.add(scratch, self.types.resolveVar(row).var_);
+    const pending = &self.reachable_pending;
+    var read: u32 = 0;
+    while (read < graph.classes.items.len) : (read += 1) {
+        const class = self.types.resolveVar(graph.classes.items[read]);
+        pending.clearRetainingCapacity();
+        try self.appendReachableParts(class.desc.content, pending);
+        try relations.appendDetermined(self.gpa, class.var_, pending);
+        for (pending.items) |part| {
+            const index = try graph.add(scratch, self.types.resolveVar(part).var_);
+            try graph.parts.items[read].append(scratch, index);
+        }
+        if (self.openRowOf(class.var_)) |row| {
+            const index = try graph.add(scratch, row);
+            try graph.parts.items[index].append(scratch, read);
+        }
+    }
+    return graph;
+}
+
+/// Place every class `rows` reach.
+fn readOpenRowOrder(self: *Self, order: *OpenRowOrder, rows: []const Var) Allocator.Error!void {
+    const scratch = self.table_scratch.allocator();
+    const position = self.table_scratch.mark();
+    defer self.table_scratch.resetTo(position);
+    const graph = try self.readOpenRowGraph(scratch, rows);
+    const count = graph.classes.items.len;
+    const component_of = try scratch.alloc(u32, count);
+    try self.stronglyConnectedComponents(graph.parts.items, component_of);
+
+    // A component is numbered after every other component it reaches, so
+    // taking the components in order finds each one's parts measured.
+    var components: u32 = 0;
+    for (component_of) |component| components = @max(components, component + 1);
+    const starts = try scratch.alloc(u32, components + 1);
+    @memset(starts, 0);
+    for (component_of) |component| starts[component + 1] += 1;
+    for (0..components) |component| starts[component + 1] += starts[component];
+    const members = try scratch.alloc(u32, count);
+    const filled = try scratch.dupe(u32, starts);
+    for (component_of, 0..) |component, class| {
+        members[filled[component]] = @intCast(class);
+        filled[component] += 1;
+    }
+    const heights = try scratch.alloc(u32, components);
+    for (heights, 0..) |*height, component| {
+        // Above the zero a class gained later gets, so that a variable fixed
+        // to a type without type arguments keeps its place.
+        height.* = 1;
+        for (members[starts[component]..starts[component + 1]]) |class| {
+            for (graph.parts.items[class].items) |part| {
+                if (component_of[part] != component) height.* = @max(height.*, heights[component_of[part]] + 1);
+            }
+        }
+    }
+
+    order.places.clearRetainingCapacity();
+    try order.places.ensureTotalCapacity(self.gpa, @intCast(count));
+    for (graph.classes.items, component_of) |class, component| {
+        order.places.putAssumeCapacity(class, .{ .component = component, .height = heights[component] });
+    }
+    order.components = components;
+    order.dispatchers_read = self.instantiation_dispatchers.items.len;
+    order.log.catchUp(self.types);
+}
+
+/// Every class the waiting rows reach sits above its parts.
+fn assertOpenRowOrder(self: *Self, boundary: *OpenRowBoundary) Allocator.Error!void {
+    const scratch = self.table_scratch.allocator();
+    const position = self.table_scratch.mark();
+    defer self.table_scratch.resetTo(position);
+    var rows: std.ArrayListUnmanaged(Var) = .empty;
+    for (boundary.placed.items) |placed| try rows.append(scratch, placed.row);
+    const graph = try self.readOpenRowGraph(scratch, rows.items);
+    for (graph.classes.items, graph.parts.items) |class, parts| {
+        const place = boundary.order.places.get(class).?;
+        for (parts.items) |part| {
+            const below = boundary.order.places.get(graph.classes.items[part]).?;
+            std.debug.assert(below.component == place.component or below.height < place.height);
+        }
+    }
 }
 
 /// Read what this boundary's bindings reach and what escaped to an enclosing
 /// scope, and log every class changed from here on.
 fn readOpenRowBoundary(self: *Self, boundary: *OpenRowBoundary, env: *Env) Allocator.Error!void {
-    const log_position = self.types.beginClassLog();
+    boundary.logClasses(self);
     boundary.reading = .{
         .reached = self.reach_marks.acquire(),
         .escapes_seen = self.reach_marks.acquire(),
         .first_new = undefined, // `rereadOpenRowBoundary` sets it
-        .log_position = log_position,
+        .log_position = undefined, // `rereadOpenRowBoundary` sets it
         .detachments = undefined, // `rereadOpenRowBoundary` sets it
     };
     try self.rereadOpenRowBoundary(boundary, env);
@@ -65936,7 +66449,7 @@ fn rereadOpenRowBoundary(self: *Self, boundary: *OpenRowBoundary, env: *Env) All
     reading.reached.clearRetainingCapacity();
     reading.escapes_seen.clearRetainingCapacity();
     reading.requirements_read.clearRetainingCapacity();
-    for (boundary.roots) |root| try self.collectReachableVars(root.interface, &reading.reached);
+    for (boundary.scope.definition) |root| try self.collectReachableVars(root.interface, &reading.reached);
     try self.generalizer.adjustEscapes(&env.var_pool);
     reading.first_new = @fromBackingInt(@intCast(self.types.len()));
     reading.log_position = self.types.class_log.items.len;
@@ -65997,7 +66510,7 @@ fn assertOpenRowCandidates(
     const rank = env.rank();
     var reached = self.reach_marks.acquire();
     defer self.reach_marks.release(&reached);
-    for (boundary.roots) |root| try self.collectReachableVars(root.interface, &reached);
+    for (boundary.scope.definition) |root| try self.collectReachableVars(root.interface, &reached);
     const pool = env.var_pool.getVarsForRank(rank);
     const owned = try self.gpa.alloc(bool, pool.len);
     defer self.gpa.free(owned);

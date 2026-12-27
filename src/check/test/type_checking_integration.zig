@@ -16599,6 +16599,117 @@ test "issue 14379 - an expect accesses a tuple whose type a nested comparison fi
     try test_env.assertNoErrors();
 }
 
+/// A comparison `equal` and a use of `W.payload(w)` in one body: `W`'s custom
+/// `is_eq`, called on a `w` the comparison nests, is all that says the payload
+/// is a `payload_type`.
+fn nestedComparisonFixesPayload(comptime payload_type: []const u8, comptime header: []const u8, comptime equal: []const u8, comptime use: []const u8) []const u8 {
+    return "W(a) := [V(U64)].{\n" ++
+        "    is_eq : W(" ++ payload_type ++ "), W(" ++ payload_type ++ ") -> Bool\n" ++
+        "    is_eq = |_, _| True\n\n" ++
+        "    payload : W(a) -> a\n" ++
+        "    payload = |_| crash \"no payload\"\n" ++
+        "}\n\n" ++
+        "same = |l, r| l == r\n\n" ++
+        header ++ "\n" ++
+        "    w = W.V(1)\n" ++
+        "    equal = " ++ equal ++ "\n" ++
+        "    used = " ++ use ++ "\n" ++
+        "    equal and used\n" ++
+        "}";
+}
+
+const nested_comparisons = [_][]const u8{
+    "R(Ok(w)) == R(Ok(w))",
+    "same(R(Ok(w)), R(Ok(w)))",
+    "[R(w)] == [R(w)]",
+    "{ a: w } == { a: w }",
+    "{ a: R([w]) } == { a: R([w]) }",
+    "R([A], [R2([B], w)]) == R([A], [R2([B], w)])",
+    "R(1, S(2, w)) == R(1, S(2, w))",
+};
+
+test "issue 14379 - a nested comparison fixes a type before anything inside it is decided" {
+    const uses = [_][2][]const u8{
+        .{ "[X, Y]", "W.payload(w) == X" },
+        .{ "[X, Y]", "[W.payload(w)] == [X]" },
+        .{ "U8", "W.payload(w) == 5" },
+        .{ "U8", "N(W.payload(w)) == N(5)" },
+        .{ "[N(U8), M]", "W.payload(w) == N(5)" },
+        .{ "{ x : U8, y : Str }", "W.payload(w).x == 5" },
+        .{ "([X, Y], U8)", "W.payload(w).0 == X" },
+        .{ "([X, Y], U8)", "W.payload(w).1 == 5" },
+        .{ "Try(Str, [NotFound, Other])", "W.payload(w) == Err(NotFound)" },
+    };
+    inline for (.{ "check = |_| {", "expect {" }) |header| {
+        inline for (nested_comparisons) |equal| {
+            inline for (uses) |use| {
+                var test_env = try TestEnv.init("Test", nestedComparisonFixesPayload(use[0], header, equal, use[1]));
+                defer test_env.deinit();
+                try test_env.assertNoErrors();
+            }
+        }
+    }
+}
+
+test "issue 14379 - a literal a nested comparison types must fit that type" {
+    inline for (.{ "check = |_| {", "expect {" }) |header| {
+        inline for (nested_comparisons) |equal| {
+            var test_env = try TestEnv.init("Test", nestedComparisonFixesPayload("U8", header, equal, "W.payload(w) == 300"));
+            defer test_env.deinit();
+            try test_env.assertOneTypeError("Invalid Number");
+        }
+    }
+}
+
+test "issue 14379 - a comparison on a literal's result waits for the literal's type" {
+    inline for (.{ "check = |_| {", "expect {" }) |header| {
+        inline for (.{
+            "300.to_i8_try() == Err(OutOfRange)",
+            "same(300.to_i8_try(), Err(OutOfRange))",
+            "R(300.to_i8_try()) == R(Err(OutOfRange))",
+            "300.to_i8_try().map_err(|e| R(e)) == Err(R(OutOfRange))",
+            "R(W.payload(w).to_i8_try()) == R(Err(OutOfRange))",
+        }) |use| {
+            var test_env = try TestEnv.init("Test", nestedComparisonFixesPayload("U8", header, "R(Ok(w)) == R(Ok(w))", use));
+            defer test_env.deinit();
+            try test_env.assertNoErrors();
+        }
+    }
+}
+
+test "issue 14379 - comparisons nested side by side are decided from the outside in" {
+    inline for (.{ "check = |_| {", "expect {" }) |header| {
+        // `v`'s type is known only once the comparison of `w` is decided, and
+        // the comparison of `v` is then all that types `v`'s own payload.
+        inline for (.{
+            "{ v = W.payload(w)\n R([v]) == R([v]) and V.payload(v) == X }",
+            "{ v = W.payload(w)\n V.payload(v) == X and R([v]) == R([v]) }",
+        }) |use| {
+            const source = "V(a) := [E(U64)].{\n" ++
+                "    is_eq : V([X, Y]), V([X, Y]) -> Bool\n" ++
+                "    is_eq = |_, _| True\n\n" ++
+                "    payload : V(a) -> a\n" ++
+                "    payload = |_| crash \"no payload\"\n" ++
+                "}\n\n" ++
+                "W(a) := [W2(U64)].{\n" ++
+                "    is_eq : W(V(b)), W(V(b)) -> Bool\n" ++
+                "    is_eq = |_, _| True\n\n" ++
+                "    payload : W(a) -> a\n" ++
+                "    payload = |_| crash \"no payload\"\n" ++
+                "}\n\n" ++
+                header ++ "\n" ++
+                "    w = W.W2(1)\n" ++
+                "    equal = R(Ok(w)) == R(Ok(w))\n" ++
+                "    used = " ++ use ++ "\n" ++
+                "    equal and used\n" ++
+                "}";
+            var test_env = try TestEnv.init("Test", source);
+            defer test_env.deinit();
+            try test_env.assertNoErrors();
+        }
+    }
+}
+
 test "issue 14379 - an operator on lists nested in tags rejects a function at any depth" {
     inline for (.{ "T([{s}])", "T([U([{s}])])", "T([U([V([{s}])])])" }) |shape| {
         const value = std.fmt.comptimePrint(shape, .{"|x| x + 1"});

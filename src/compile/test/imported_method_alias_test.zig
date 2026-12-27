@@ -5,5 +5,5 @@ const expectAppPathLowersToLir = @import("lower_to_lir_harness.zig").expectAppPa
 test "composing imported method alias chains frees every substitution it builds" {
     // The harness checks and lowers under `std.testing.allocator`, which fails
     // the test on a leak.
-    try expectAppPathLowersToLir("test/echo/issue_12739_imported_method_chains.roc");
+    try expectAppPathLowersToLir("test/fx/imported_method_chains/app.roc");
 }

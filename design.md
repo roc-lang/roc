@@ -16483,8 +16483,8 @@ first point that owns it (`Check.judgePostponedExhaustiveness`):
   `f = |s| { Ok(n) = s.get() ... }`, and a payload variable the requirement
   reaches is not free.
 - The module's final pass, once literal defaulting and every method choice
-  the module makes are done and before plain-type method decisions, judges
-  every site that remains.
+  the module makes are done and before the plain-type method decisions that
+  follow defaulting, judges every site that remains.
 
 The callers of the lambdas around a postponed site still choose what those
 lambdas' signatures reach after they have been checked, so the free-payload
@@ -17627,10 +17627,53 @@ decided in the same place in turn, until none is left: in
 the `[Ok(..)]` row, whose decision calls the `is_eq` of `w`'s type. All of these
 are checked before the boundary generalizes, and, when the module finishes,
 before the judgments that read what the module's comparisons state
-(`finalizeTypes`). A component's method can be the only thing that fixes a type
-parameter, so it can decide a tuple access, repeat a dispatch, or make an
-infinite type, and it is checked before the literal type parameters nothing
-fixes are grounded.
+(`finalizeTypes`).
+
+A component's method can be the only thing that fixes a type parameter:
+
+```roc
+W(a) := [V(U64)].{
+    is_eq : W([X, Y]), W([X, Y]) -> Bool
+    is_eq = |_, _| Bool.True
+
+    payload : W(a) -> a
+}
+
+expect {
+    w = W.V(1)
+    R(Ok(w)) == R(Ok(w)) and W.payload(w) == X
+}
+```
+
+Only `W`'s `is_eq` says that the payload is an `[X, Y]`, so the `[X, ..]` row of
+the second comparison has to wait for the first. Whatever a decision can
+determine is therefore decided after it, and whatever can determine a row is
+decided before it, so a nested comparison types a program exactly as comparing
+the component directly (`w == w`) does, whichever is written first:
+
+- A row waits for every other row waiting to be decided that reaches it. What a
+  row reaches is what the record or tag union it ends reaches, through the
+  requirements of the type variables in it, the uses' copies of scheme
+  requirements on them, and the tuple accesses on them. Rows that reach each
+  other are decided together. `OpenRowOrder` gives each class a height, one
+  more than the greatest height of the other classes it reaches, so the highest
+  rows are the ones no other reaches.
+- A literal a row reaches takes its default only after the row is decided, so
+  in `R(Ok(w)) == R(Ok(w)) and W.payload(w) == 5` the `5` is whatever number
+  `is_eq` says (`decideRowsBeforeLiterals`, at a definition's boundary and when
+  the module finishes). A plain record's or tag union's methods are decided
+  before literals default in both places for the same reason.
+- A row that an open literal's methods reach waits for that literal's default,
+  as in `300.to_i8_try() == Err(OutOfRange)`, and a row a derived codec's
+  signature reaches waits until the codec is validated, which can add the
+  codec's errors to it.
+- A tuple access whose tuple a decision fixes is resolved, and a requirement
+  whose receiver it fixes is checked, before the next row is decided or a
+  literal takes its default.
+
+It can also make an infinite type or repeat a dispatch, which are judged in that
+order after every decision, and it is checked before the literal type parameters
+nothing fixes are grounded.
 
 Deciding a value nested `d` levels deep therefore decides `d` comparisons, each
 of which asks about everything inside it. What one level learns is kept for the
@@ -17655,6 +17698,10 @@ used:
   that denotes the same type leaves everything built on it standing, and one
   that does not is forgotten along with the classes described from it, and no
   others (`Engine.confirm`);
+- the heights that order the rows (`OpenRowOrder`): they stand while each
+  changed class still sits above its parts, and are read again when one does
+  not, as when a decision fixes a type variable to a type with rows inside it.
+  While a single row waits, no order is read;
 - how large the receivers those rules compare are (`dispatchReceiverSize`). A
   row counts the tail it ends in as one part whether it is open or closed, so
   closing a row changes no measure;
@@ -18232,7 +18279,8 @@ which operand first identifies the named type. A repeated state that still needs
 type inference when inference finishes, or needs evidence not determined by its
 callable, remains a recursive-dispatch error. Inference finishes only when no
 dispatch is left to resolve, after the module's open rows are decided and its
-derived codecs validated, either of which can start a cycle. Then
+derived codecs validated, either of which can start a cycle, and once the
+infinite types are rejected, whose methods repeat because the type does. Then
 `settleDispatchRepeats` rejects each repeat still waiting and each closed state
 with a variable neither concrete nor quantified. A quantified variable needs no more inference, since each
 instantiation supplies it, so a method that never returns closes with its result
