@@ -2578,7 +2578,7 @@ const Certifier = struct {
     /// bytes last only as long as a unit holds it.
     fn collectInlineViews(self: *Certifier, proc_stmts: []const LIR.CFStmtId) Allocator.Error!void {
         self.inline_views.clearRetainingCapacity();
-        var reads = std.AutoArrayHashMapUnmanaged(LIR.LocalId, ?LIR.LocalId).empty;
+        var reads: collections.DenseMapUnmanaged(LIR.LocalId, ?LIR.LocalId) = .empty;
         defer reads.deinit(self.allocator);
         for (proc_stmts) |stmt_id| {
             const stmt = self.store.getCFStmt(stmt_id);
@@ -2591,8 +2591,9 @@ const Certifier = struct {
         }
         while (true) {
             const known = self.inline_views.count();
-            for (reads.keys(), reads.values()) |view, source| {
-                if (self.isInlineProductRepresentation(source orelse continue)) try self.inline_views.put(self.allocator, view, {});
+            var views = reads.constIterator();
+            while (views.next()) |view| {
+                if (self.isInlineProductRepresentation(view.value_ptr.* orelse continue)) try self.inline_views.put(self.allocator, view.key_ptr.*, {});
             }
             if (self.inline_views.count() == known) return;
         }
