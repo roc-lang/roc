@@ -538,7 +538,6 @@ pub const key_engine_tags = type_key_engine.Tags{
     .cycle = @backingInt(KeyTag.cycle),
     .child_key = @backingInt(KeyTag.child_key),
     .child_key_mapped = @backingInt(KeyTag.child_key_mapped),
-    .child_key_run = @backingInt(KeyTag.child_key_run),
 };
 
 /// Keys source types through the shared engine. Without `retain`, every
@@ -1139,14 +1138,9 @@ pub const KeyTag = enum(u8) {
     child_key,
     named,
     padding,
-    /// A reference to a child's key plus the identity variables it shares
-    /// with what the enclosing encoding already defined (see
-    /// `type_key_engine`).
+    /// A reference to a child's key plus where the enclosing encoding defined
+    /// or defines the identity variables in it (see `type_key_engine`).
     child_key_mapped,
-    /// A reference to a child's key plus the one distance back to every
-    /// identity variable in it, all of which the enclosing encoding already
-    /// defined in the child's order.
-    child_key_run,
 };
 
 /// Append a key node's one-byte tag.
@@ -2374,16 +2368,13 @@ const KeyEncodingReader = struct {
             .child_key => try self.skip(32),
             .child_key_mapped => {
                 try self.skip(32);
-                if (try self.varint() == 0) return error.TestUnexpectedResult;
+                const nvars = try self.varint();
+                if (nvars == 0) return error.TestUnexpectedResult;
+                _ = try self.varint();
                 for (0..try self.varint()) |_| {
+                    if (try self.varint() >= nvars) return error.TestUnexpectedResult;
                     _ = try self.varint();
-                    if (try self.varint() == 0) return error.TestUnexpectedResult;
                 }
-            },
-            .child_key_run => {
-                try self.skip(32);
-                if (try self.varint() == 0) return error.TestUnexpectedResult;
-                if (try self.varint() == 0) return error.TestUnexpectedResult;
             },
             .cycle, .identity_var_ref => if (try self.varint() == 0) return error.TestUnexpectedResult,
             .identity_var_anchor, .err_var, .opaque_root => _ = try self.varint(),
@@ -2446,7 +2437,6 @@ const KeyEncodingReader = struct {
                             .canonical_type_scheme,
                             .child_key,
                             .child_key_mapped,
-                            .child_key_run,
                             .named,
                             .padding,
                             => return error.TestUnexpectedResult,
@@ -2530,7 +2520,7 @@ test "key encodings decode back into their tag sequence" {
         try reader.node();
         try std.testing.expectEqual(bytes.len, reader.pos);
     }
-    for ([_]KeyTag{ .tuple, .nominal, .flex, .child_key, .child_key_mapped, .child_key_run, .fn_pure, .record, .identity_var_ref, .tag_union, .alias }) |expected| {
+    for ([_]KeyTag{ .tuple, .nominal, .flex, .child_key, .child_key_mapped, .fn_pure, .record, .identity_var_ref, .tag_union, .alias }) |expected| {
         const found = for (reader.tags.items) |seen| {
             if (seen == expected) break true;
         } else false;

@@ -9316,14 +9316,6 @@ const CheckedTypeKeyDigester = struct {
         return keyInfoOf(try self.engine.summarize(&self.adapter, CheckedTypeKeyAdapter.nodeOf(source)));
     }
 
-    fn appendIdentityRoots(self: *CheckedTypeKeyDigester, source: CheckedTypeId, out: *std.ArrayListUnmanaged(CheckedTypeId)) Allocator.Error!void {
-        // A failed request can leave partial classes behind.
-        errdefer self.engine.reset();
-        const identities = try self.engine.identities(&self.adapter, CheckedTypeKeyAdapter.nodeOf(source));
-        try out.ensureUnusedCapacity(self.adapter.allocator, identities.len);
-        for (identities) |identity| out.appendAssumeCapacity(CheckedTypeKeyAdapter.idOf(identity.key));
-    }
-
     fn keyInfoOf(summary: type_key_engine.Summary) canonical_type_keys.TypeKeyInfo {
         return .{
             .key = .{ .bytes = summary.key },
@@ -9340,6 +9332,9 @@ pub const CheckedTypeKeys = struct {
     store: *const CheckedTypeStore,
     digester: CheckedTypeKeyDigester,
 
+    /// The variables an encoding has defined so far.
+    pub const WalkState = CheckedKeyEngine.WalkState;
+
     pub fn init(allocator: Allocator, names: *const canonical.CanonicalNameStore, store: *const CheckedTypeStore) CheckedTypeKeys {
         return .{ .store = store, .digester = CheckedTypeKeyDigester.init(allocator, names, &store.view()) };
     }
@@ -9353,11 +9348,13 @@ pub const CheckedTypeKeys = struct {
         return (try self.digester.keyInfo(ty)).key;
     }
 
-    /// Append the identity variables `ty` reaches to `out`, in the order its
-    /// key encodes them. `out` is allocated with the keys' allocator.
-    pub fn appendIdentityRoots(self: *CheckedTypeKeys, ty: CheckedTypeId, out: *std.ArrayListUnmanaged(CheckedTypeId)) Allocator.Error!void {
+    /// The encoding of a reference to `ty` from an encoding that has defined
+    /// the variables in `state` (`type_key_engine.Engine.reference`).
+    pub fn reference(self: *CheckedTypeKeys, state: *WalkState, ty: CheckedTypeId) Allocator.Error![]const u8 {
+        // A failed request can leave partial classes behind.
+        errdefer self.digester.engine.reset();
         self.digester.adapter.view = self.store.view();
-        try self.digester.appendIdentityRoots(ty, out);
+        return try self.digester.engine.reference(&self.digester.adapter, state, CheckedTypeKeyAdapter.nodeOf(ty));
     }
 };
 
@@ -44886,7 +44883,7 @@ fn testRowTail(
     return tail;
 }
 
-test "the variables of each type in a nested chain are read off its key" {
+test "a part of a type already encoded costs the variables defined elsewhere" {
     const allocator = std.testing.allocator;
 
     var names = canonical.CanonicalNameStore.init(allocator);
@@ -44897,48 +44894,36 @@ test "the variables of each type in a nested chain are read off its key" {
 
     try attachTestSynthesizedKeys(allocator, &store, &names);
 
-    // `compared` has a method whose type names it and `other`.
-    const other = try testRowTail(allocator, &store, .{ .flex = .{} });
-    const compared = try store.reserveSyntheticTypeRoot(allocator);
-    const method = try store.reserveSyntheticTypeRoot(allocator);
-    try store.fillSyntheticTypeRoot(allocator, method, .{ .function = .{
-        .kind = .pure,
-        .args = try allocator.dupe(CheckedTypeId, &.{ compared, other }),
-        .ret = compared,
-    } });
-    try testFillSyntheticVariableRoot(allocator, &store, compared, .{ .flex = .{
-        .constraints = try allocator.dupe(CheckedStaticDispatchConstraint, &.{.{
-            .fn_name = try names.internMethodName("is_eq"),
-            .fn_ty = method,
-            .origin = .method_call,
-        }}),
-    } });
-
-    const levels = 256;
-    var chain: [levels]CheckedTypeId = undefined;
+    // Each level holds `shared` and a variable of its own beside the level
+    // inside it.
+    const shared = try testRowTail(allocator, &store, .{ .flex = .{} });
+    var chain: [512]CheckedTypeId = undefined;
     var inner = try testRowTail(allocator, &store, .{ .flex = .{} });
     for (&chain) |*level| {
-        inner = try store.appendSyntheticFunctionRoot(allocator, .pure, &.{ compared, inner }, other);
+        const own = try testRowTail(allocator, &store, .{ .flex = .{} });
+        inner = try store.appendSyntheticFunctionRoot(allocator, .pure, &.{ shared, inner }, own);
         level.* = inner;
     }
 
     var keys = CheckedTypeKeys.init(allocator, &names, &store);
     defer keys.deinit();
-    var orderer = CheckedIdentityOrderer.init(allocator, &names, &store);
-    defer orderer.deinit();
-    var variables: std.ArrayListUnmanaged(CheckedTypeId) = .empty;
-    defer variables.deinit(allocator);
-
-    // Keying the whole chain keys every level of it, so each level's
-    // variables then cost only themselves.
-    _ = try keys.key(chain[levels - 1]);
-    const work = keys.digester.engine.work;
-    for (chain) |level| {
-        variables.clearRetainingCapacity();
-        try keys.appendIdentityRoots(level, &variables);
-        try std.testing.expectEqualSlices(CheckedTypeId, try orderer.identityRoots(level), variables.items);
+    var steps: [2]u64 = undefined;
+    for (&steps, [_]usize{ 63, 511 }) |*most, level| {
+        most.* = 0;
+        _ = try keys.key(chain[level]);
+        for (1..level) |index| {
+            var state: CheckedTypeKeys.WalkState = .{};
+            _ = try keys.reference(&state, chain[index]);
+            const work = keys.digester.engine.work;
+            const len = (try keys.reference(&state, chain[index - 1])).len;
+            most.* = @max(most.*, keys.digester.engine.work - work);
+            // The level inside has every variable where the level around it
+            // does, except `shared`, which each defines first.
+            try std.testing.expect(len < 64);
+        }
     }
-    try std.testing.expectEqual(3 * levels, keys.digester.engine.work - work);
+    // Eight times the variables make the maps three levels deeper.
+    try std.testing.expect(steps[1] < 4 * steps[0]);
 }
 
 test "direct dispatch classification treats a decided variable as closed" {

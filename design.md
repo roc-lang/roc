@@ -9333,11 +9333,13 @@ walked, so every nested subtree whose encoding writes neither is encoded as a
 hashes that root's own encoding, and error-sensitive dispatch-state keys,
 which name each erroneous root, compose only error-free subtrees. A subtree
 with identity variables is referred to by its key and where the enclosing walk
-already defined those variables: child index and distance for each one, or a
-single distance when all of them lie at the same one, as a repeated reference
-to one subtree has it (`child_key_run`). A function over two values of one type
-is therefore keyed at a cost that does not depend on how many variables the type
-holds. A
+defined those variables (`child_key_mapped`): one distance, that of the
+subtree's last variable, and then the child index and distance of each variable
+that has another. The walk finds those by comparing the subtree's variable map
+with its own, which share the nodes they have in common, so the cost is that of
+the variables which differ. A second reference to one subtree, as a function over
+two values of one type has, or a reference to a part of an earlier one, is
+therefore keyed at a cost that does not depend on how many variables it holds. A
 synthesized function type over composable children is keyed exactly as a
 source function node with those children, so the two share one key. This is
 part of the key's definition, not a cache.
@@ -12538,11 +12540,11 @@ encoded contract's strongly connected component of nested-contract references
 encodes as its own digest, so digests are computed one component at a time,
 each after every component it reaches, and a chain of nested contracts encodes
 each contract once rather than once per contract above it. Each type encodes as its type
-key followed by the joint first-visit numbers of its variables in key order, so
-cross-root sharing is part of the digest. That order is read off what the key
-writer keeps for the type (`Engine.identities`), so each contract of a chain,
-whose types hold those of the contracts below it, costs its types' variables and
-not their structure. Methods encode by name. A procedure
+key followed by where its variables were defined, as a key refers to a subtree
+after the types before it (`Engine.reference`), so cross-root sharing is part of
+the digest. A contract's component types are parts of its own type, so each
+contract of a chain costs the same however many variables the contracts below it
+hold. Methods encode by name. A procedure
 target encodes by its owning checked module's refs, a local procedure target by
 its lexical site within its declaring checked module together with the recording
 checked module, whose uses build its function value, and a structural target by

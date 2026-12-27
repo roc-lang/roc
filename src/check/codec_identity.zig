@@ -96,9 +96,10 @@ const unassigned: u32 = 0;
 /// references encode as back-references. A nested contract outside the
 /// contract's own strongly connected component encodes as its own digest,
 /// computed first, so a chain of nested contracts is encoded once per
-/// contract rather than once per contract above it. A type encodes as its
-/// canonical key plus the joint first-visit numbers of its variables in key
-/// order, so variables shared between roots stay shared. Methods encode by
+/// contract rather than once per contract above it. A type encodes as the key
+/// writer encodes a reference to it after the types before it, its key plus
+/// where its variables were defined, so variables shared between roots stay
+/// shared. Methods encode by
 /// name and targets by their owning artifacts; no module-local id is written.
 const ContentDigester = struct {
     allocator: Allocator,
@@ -118,12 +119,8 @@ const ContentDigester = struct {
     root_component: u32 = unassigned,
     codec_ordinals: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     evidence_ordinals: std.AutoHashMapUnmanaged(u32, u32) = .empty,
-    variable_ordinals: collections.DenseMapUnmanaged(TypeId, u32) = .empty,
-    /// Each root's variables in key order, as a span of `identity_order_pool`.
-    /// Checked types are immutable here, so the order is computed once per
-    /// root for every contract.
-    identity_orders: collections.DenseMapUnmanaged(TypeId, Span) = .empty,
-    identity_order_pool: std.ArrayList(TypeId) = .empty,
+    /// The variables of the types written so far.
+    variables: checked.CheckedTypeKeys.WalkState = .{},
     tasks: std.ArrayList(Task) = .empty,
     children: std.ArrayList(Task) = .empty,
     /// The contracts each visited contract names, as ranges of `nested`.
@@ -143,9 +140,6 @@ const ContentDigester = struct {
         self.keys.deinit();
         self.codec_ordinals.deinit(self.allocator);
         self.evidence_ordinals.deinit(self.allocator);
-        self.variable_ordinals.deinit(self.allocator);
-        self.identity_orders.deinit(self.allocator);
-        self.identity_order_pool.deinit(self.allocator);
         self.tasks.deinit(self.allocator);
         self.children.deinit(self.allocator);
         self.nested.deinit(self.allocator);
@@ -255,10 +249,10 @@ const ContentDigester = struct {
 
     fn digest(self: *ContentDigester, root: u32) Allocator.Error!dispatch.GeneratedCodecContentDigest {
         self.hasher = TypeDigestHasher.init();
-        self.hasher.update("roc.generated_codec.content.v2");
+        self.hasher.update("roc.generated_codec.content.v3");
         self.codec_ordinals.clearRetainingCapacity();
         self.evidence_ordinals.clearRetainingCapacity();
-        self.variable_ordinals.clearRetainingCapacity();
+        self.variables = .{};
         self.tasks.clearRetainingCapacity();
         try self.tasks.append(self.allocator, .{ .codec = root });
         while (self.tasks.pop()) |task| {
@@ -431,31 +425,12 @@ const ContentDigester = struct {
     }
 
     fn writeType(self: *ContentDigester, ty: TypeId) Allocator.Error!void {
-        self.hasher.update(&(try self.keys.key(ty)).bytes);
-        const order = try self.identityOrder(ty);
-        for (order) |variable| {
-            const entry = try self.variable_ordinals.getOrPut(self.allocator, variable);
-            if (!entry.found_existing) entry.value_ptr.* = @intCast(self.variable_ordinals.count() - 1);
-            self.writeU32(entry.value_ptr.*);
-        }
+        self.hasher.update(try self.keys.reference(&self.variables, ty));
     }
 
     fn writeOptionalType(self: *ContentDigester, ty: ?TypeId) Allocator.Error!void {
         self.writeU8(@intFromBool(ty != null));
         if (ty) |present| try self.writeType(present);
-    }
-
-    fn identityOrder(self: *ContentDigester, ty: TypeId) Allocator.Error![]const TypeId {
-        const entry = try self.identity_orders.getOrPut(self.allocator, ty);
-        if (!entry.found_existing) {
-            errdefer _ = self.identity_orders.remove(ty);
-            const start = std.math.cast(u32, self.identity_order_pool.items.len) orelse return error.OutOfMemory;
-            try self.keys.appendIdentityRoots(ty, &self.identity_order_pool);
-            const len = std.math.cast(u32, self.identity_order_pool.items.len - start) orelse return error.OutOfMemory;
-            entry.value_ptr.* = .{ .start = start, .len = len };
-        }
-        const span = entry.value_ptr.*;
-        return self.identity_order_pool.items[span.start..][0..span.len];
     }
 
     fn writeText(self: *ContentDigester, text: []const u8) void {
