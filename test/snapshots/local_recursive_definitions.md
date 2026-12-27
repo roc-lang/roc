@@ -169,7 +169,7 @@ run = |x| {
 			(e-block
 				(s-let
 					(p-assign (ident "count"))
-					(e-call (constraint-fn-var 271)
+					(e-call (constraint-fn-var 261)
 						(e-lookup-local
 							(p-assign (ident "same")))
 						(e-lambda
@@ -200,7 +200,7 @@ run = |x| {
 									(e-runtime-error (tag "erroneous_value_expr")))))))
 				(e-tuple
 					(elems
-						(e-call (constraint-fn-var 280)
+						(e-call (constraint-fn-var 270)
 							(e-lookup-local
 								(p-assign (ident "count")))
 							(e-lookup-local
