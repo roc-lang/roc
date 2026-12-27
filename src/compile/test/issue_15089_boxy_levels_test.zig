@@ -7,8 +7,9 @@
 //! must cost the same however many links come before it. The cost is counted in
 //! the build's allocations: how many it makes, which work done piece by piece
 //! raises, and how many of them could hold something about everything beside
-//! the chain, which a table made anew for each link raises. A table the links
-//! share is reallocated as it grows, but only a few times in all.
+//! the chain, which a table made anew for each link raises. A list the links
+//! share is reallocated as it grows, which is not counted once it is that
+//! large.
 
 const std = @import("std");
 const roc_target = @import("roc_target");
@@ -22,7 +23,8 @@ const TestError = compile_build.InitError || compile_build.BuildRootError ||
 /// What a build allocates.
 const Cost = struct {
     requests: i64 = 0,
-    /// The requests of at least `CountingAllocator.large` bytes.
+    /// The requests of at least `CountingAllocator.large` bytes, but not
+    /// those growing a list already that large.
     large_requests: i64 = 0,
 
     fn minus(self: Cost, other: Cost) Cost {
@@ -31,21 +33,31 @@ const Cost = struct {
 };
 
 /// Counts what the build allocates. Every growth is a fresh request, so the
-/// counts do not depend on whether the child allocator could grow in place.
+/// counts do not depend on whether the child allocator could grow in place. A
+/// list asks to be remapped, is refused, and then requests its new memory.
 const CountingAllocator = struct {
     child: std.mem.Allocator,
     large: usize,
     cost: Cost = .{},
+    /// Whether the next request grows a list that is already large.
+    growing_large: bool = false,
 
     fn allocator(self: *CountingAllocator) std.mem.Allocator {
-        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = std.mem.Allocator.noResize, .remap = std.mem.Allocator.noRemap, .free = free } };
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = std.mem.Allocator.noResize, .remap = remap, .free = free } };
     }
 
     fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
         const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
         self.cost.requests += 1;
-        if (len >= self.large) self.cost.large_requests += 1;
+        if (len >= self.large and !self.growing_large) self.cost.large_requests += 1;
+        self.growing_large = false;
         return self.child.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        self.growing_large = memory.len >= self.large;
+        return null;
     }
 
     fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
@@ -156,15 +168,17 @@ fn buildCost(shape: Links, links: usize, beside: Beside, large: usize) TestError
 /// Require a chain's links to cost the same beside the `count` things
 /// `beside` holds as beside nothing. A link that did one thing for each of
 /// them, or made one table of them, would add at least one request for each
-/// link, and a table holding a word for each is large.
+/// link, and a table holding a word for each is large. Most of what the
+/// links share is large by the first links counted, so growing it is not
+/// mistaken for either.
 fn expectLinksIndependentOf(beside: Beside, count: usize) TestError!void {
-    const short_chain = 2;
-    const long_chain = 322;
+    const short_chain = 320;
+    const long_chain = 640;
     const large = count * @sizeOf(u32);
     const links = (try buildCost(.held, long_chain, .{}, large)).minus(try buildCost(.held, short_chain, .{}, large));
     const links_beside = (try buildCost(.held, long_chain, beside, large)).minus(try buildCost(.held, short_chain, beside, large));
     const added = links_beside.minus(links);
-    const allowed = (long_chain - short_chain) / 2;
+    const allowed = (long_chain - short_chain) / 4;
     if (added.requests > allowed or added.large_requests > allowed) {
         std.debug.print("{d} links cost {any} beside nothing and {any} beside {any}: at most {d} more allowed\n", .{
             long_chain - short_chain, links, links_beside, beside, allowed,
