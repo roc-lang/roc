@@ -115,6 +115,19 @@ test "a recursive use that changes the type of a method its target shares is a t
     try test_env.assertOneTypeError("Type Mismatch");
 }
 
+test "an annotated definition can encode its parameter beside a shared type for uses at several types" {
+    var test_env = try TestEnv.init("Test",
+        \\both = |m, w| if m == 0 (w, "") else (w, "${encode(0, 2.U8)} ${encode(0, 7.I32)} ${encode(0, "s")}")
+        \\encode : U8, a -> Str where [a.Json.Encodable([])]
+        \\encode = |n, v| if n == 0 Json.to_str({ x: both(0, 5).0, v: v }) else encode(0, 7.I32)
+        \\main = both(1, 4.I64)
+    );
+    defer test_env.deinit();
+
+    try test_env.assertNoErrors();
+    try test_env.assertDefType("main", "(I64, Str)");
+}
+
 test "a method that takes turns with a function can compare a number they share" {
     var test_env = try TestEnv.init("Test",
         \\Hop := [Hop].{

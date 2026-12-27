@@ -18617,13 +18617,18 @@ remaining requirements after earlier relations were checked, including failures.
 Instantiation copies the root type and every pending requirement under one
 substitution. The receiver follows ordinary rank behavior: an enclosing weak
 value stays shared, while a receiver quantified by an enclosing scheme is
-copied. A generated-codec requirement force-copies its receiver's monomorphic
-structural spine as well: the spine can contain a generalized descendant shared
-with the scheme root, and reusing the spine would leave the requirement attached
-to the definition's old descendant instead of the use's substitution. The
-callable root is copied even though its outer receiver keeps that root below
-generalized rank; everything below the callable root follows ordinary rank
-behavior, so its generalized argument and result variables are fresh per use.
+copied. The callable root is copied even though its outer receiver keeps that
+root below generalized rank; everything below the callable root follows ordinary
+rank behavior, so its generalized argument and result variables are fresh per
+use. A generated-codec requirement's receiver is structure, which the callable
+names again, and both can hold a variable the use replaces below monomorphic
+nodes: a generalized variable shared with the scheme root, or, when a use of an
+annotated member is replayed before its recursive group generalizes, a variable
+of the member's annotation. Such a requirement is therefore copied as one
+relation (`Instantiator.instantiateRelation`): every node of its receiver or its
+callable that reaches a replaced variable is copied, whatever its rank, and every
+other monomorphic node stays shared, so the copy's receiver and callable always
+name the same types.
 Derived-shape validation is the one exception: it instantiates
 a method's scheme only to narrow the root copy against an expected callable
 shape, it is not a value use, and no definition boundary owns the validation

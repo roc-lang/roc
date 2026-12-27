@@ -274,6 +274,46 @@ test "instantiate type scheme copies a monomorphic structural spine" {
     try std.testing.expectEqual(inner_args[0], inner_fn.ret);
 }
 
+test "instantiate relation substitutes monomorphic receiver and callable alike" {
+    const gpa = std.testing.allocator;
+    var env = try TestEnv.init(gpa);
+    defer env.deinit();
+
+    const replaced = try env.types.freshFromContentWithRank(try env.mkRigidVar("a"), .outermost);
+    const shared = try env.types.freshFromContentWithRank(.{ .flex = Flex.init() }, .outermost);
+    const receiver = try env.types.freshFromContentWithRank(try env.mkTuple(&.{ replaced, shared }), .outermost);
+    const callable_arg = try env.types.freshFromContentWithRank(try env.mkTuple(&.{ replaced, shared }), .outermost);
+    const unrelated = try env.types.freshFromContentWithRank(try env.mkTuple(&.{ shared, shared }), .outermost);
+    const inner = try env.types.freshFromContentWithRank(try env.mkFuncPure(&.{callable_arg}, unrelated), .outermost);
+    const callable = try env.types.freshFromContentWithRank(try env.mkFuncPure(&.{shared}, inner), .outermost);
+
+    const replacement = try env.types.freshFromContentWithRank(.{ .flex = Flex.init() }, .outermost);
+    try env.var_map.put(replaced, replacement);
+    var instantiator = Instantiator{
+        .store = &env.types,
+        .idents = &env.idents,
+        .var_map = &env.var_map,
+        .rigid_behavior = .fresh_flex,
+        .current_rank = .outermost,
+    };
+    const copy = try instantiator.instantiateRelation(receiver, .{
+        .fn_name = try env.idents.insert(gpa, Ident.for_text("encoder_for")),
+        .fn_var = callable,
+        .origin = .method_call,
+    }, true);
+
+    const receiver_elems = env.types.sliceVars(env.types.resolveVar(copy.receiver_var).desc.content.structure.tuple.elems);
+    try std.testing.expectEqual(replacement, receiver_elems[0]);
+    try std.testing.expectEqual(shared, receiver_elems[1]);
+
+    const outer_fn = env.types.resolveVar(copy.constraint.fn_var).desc.content.structure.fn_pure;
+    const inner_fn = env.types.resolveVar(outer_fn.ret).desc.content.structure.fn_pure;
+    const arg_elems = env.types.sliceVars(env.types.resolveVar(env.types.sliceVars(inner_fn.args)[0]).desc.content.structure.tuple.elems);
+    try std.testing.expectEqual(replacement, arg_elems[0]);
+    try std.testing.expectEqual(shared, arg_elems[1]);
+    try std.testing.expectEqual(unrelated, inner_fn.ret);
+}
+
 test "instantiate - tuple with multiple vars" {
     const gpa = std.testing.allocator;
     var env = try TestEnv.init(gpa);

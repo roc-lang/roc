@@ -124,6 +124,21 @@ Tree := [Tree(U64)].{
 
 encode_tree = |n, v| if (n == 0) Json.to_str({ v: v }) else Json.to_str({ inner: Tree.Tree(n - 1) })
 
+# An annotated member used at several other types, in a record whose own type it shares.
+several = |m, w| if (m == 0) (w, "") else (w, "${encode_several(0, 2.U8)} ${encode_several(2, 7.I32)} ${encode_several(0, "s")}")
+
+encode_several : U8, a -> Str where [a.Json.Encodable([])]
+encode_several = |n, v| if (n == 0) Json.to_str({ x: several(0, 5).0, v: { inner: v } }) else encode_several(n - 1, [n])
+
+# The same with two relations, one of them in a generic local function.
+several_tuple = |m, w| if (m == 0) (w, "") else (w, "${encode_several_tuple(7.I32)} ${encode_several_tuple("s")}")
+
+encode_several_tuple : a -> Str where [a.Json.Encodable([])]
+encode_several_tuple = |v| {
+	local = |z| Json.to_str((several_tuple(0, 5).0, v, z))
+	"${local(1.U8)} ${local("z")} ${Json.to_str([(v, several_tuple(0, 5).0)])}"
+}
+
 # A generic name for an annotated member, and a generic local function around one,
 # each used at two types that share a third.
 encode_named : a, U64 -> Str where [a.Json.Encodable([])]
@@ -244,6 +259,9 @@ main! = |_| {
 	echo!("${method_relay(1.U64)}\n")
 	echo!("${encode_tree(0, 3.U8)}\n")
 	echo!("${encode_tree(1, 3.U8)}\n")
+	echo!("${several(1, 4.I64).1}\n")
+	echo!("${encode_several(0, 3.U8)} ${encode_several(1, "t")}\n")
+	echo!("${several_tuple(1, 4.I64).1}\n")
 	echo!("${encode_named(3.U8, 0)} ${encode_named(3.U8, 1)} ${encode_named(3.U8, 2)}\n")
 	echo!("${encode_named_both(3.U8, 4.U8, 1)}\n")
 	echo!("${encode_inner(3.U8, 0)} ${encode_inner(3.U8, 1)} ${encode_inner(3.U8, 2)}\n")
