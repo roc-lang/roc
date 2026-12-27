@@ -2033,7 +2033,10 @@ checker recovery. The recovery rules:
   is retired the same way, and a statement binding such a pattern binds
   nothing. A type variable reaches the signatures its requirements state,
   because lowering instantiates them with it. A declaration without a body
-  (annotation-only or hosted) has no code to retire and stays as it is. The
+  (annotation-only, derived or hosted), at top level or in a function body, has
+  no code to retire and stays as it is. A call that names a derived method and
+  is retired for an erroneous argument evaluates its arguments only, because
+  the method's name is no value. The
   sweep reports nothing: every error it meets has a report. It runs only for a
   module whose type store has held an error, so a module without errors does no
   work for it.
@@ -4769,13 +4772,24 @@ construct as a declaration. Identifier references do not report this warning,
 and neither parsing nor identifier interning treats `$` as a mutability marker.
 Lowering reads a binder's reassignability directly from its CIR pattern tag.
 
-Canonicalization reports a read of a `var` that some path to it has not
+A `var` belongs to the function that declares it. Canonicalization rejects any
+use of a `var` from inside another function, however deeply nested: a read
+reports `var_captured_by_function` and becomes a runtime error, and a write
+reports `var_across_function_boundary`. So no closure's capture list ever names
+a `var`, every captured binder keeps the value it holds where the closure is
+declared, and no later stage decides which of a `var`'s values a closure sees.
+An `expect` is not a function, so an `expect` inside a function can read that
+function's `var`s ("Control Flow and Var Writes Inside `expect`" says which it
+can write). The report suggests a name for a constant to hold the value: the
+`var`'s name without its `$`, with `current_` before it as often as it takes to
+get a name that is neither taken nor reserved. A read from a method of a type
+declared inside the `var`'s function reports `var_captured_by_method` instead,
+which says to pass the value as an argument, because a method can't capture a
+constant either ("Methods Never Capture").
+
+Canonicalization also reports a read of a `var` that some path to it has not
 assigned, and replaces that read with a runtime error
-(`DefiniteInitAnalyzer`). A closure reads the variables it captures when it is
-created, so creating one that captures an unassigned `var` is such a read,
-whichever lookups its body reaches: every lookup of the `var` in the closure's
-body, unreachable ones included, is reported and replaced, and the `var` leaves
-the capture list of the closure and of every closure nested in it.
+(`DefiniteInitAnalyzer`).
 
 Canonicalization also outputs two exact module-global value-definition lists.
 The selected-name list contains one definition for each source-visible value
@@ -9941,10 +9955,8 @@ declaration is a local function by the parser's declaration form: its body is
 a lambda, with grouping parentheses transparent, so `f = (|x| x)` is one. This
 is the same classification the checked local-procedure role makes from the
 declaration's canonical lambda or closure. A candidate whose lambda checking
-discarded is never promoted. The strict value cycle and effectful `expect`
-rejections need the settled module, so they run after promotion and root
-pruning; when either discards an expression, both sets are decided again from
-the surviving tree, before any stage consumes them. A promoted
+discarded is never promoted, so promotion and root pruning are decided after
+the last rejection that can discard one. A promoted
 local procedure outputs a `promoted_proc` checked statement in place of its
 binding, its own procedure template (`ProcBaseKind.promoted_local`), and its
 pattern's scheme; references resolve to `promoted_top_level_proc`, so it
@@ -10273,7 +10285,12 @@ test/snapshots/local_annotation_undeclared_type.md.
 A local procedure candidate is not proof of compile-time availability before
 that greatest fixpoint settles. Conditional diagnostics retain any pending
 promotion dependency from the expression summary and emit only after the same
-promotion result used by root pruning is final. Recursive self references and
+promotion result used by root pruning is final. That result and root pruning
+are each decided once, after the last step that can replace rejected code with
+a runtime error: retired operands, rejected literals, value cycles, and
+effectful `expect` bodies are all settled first. A root or promoted procedure
+inside replaced code would name a body no checked body reaches, so nothing is
+replaced once they are decided. Recursive self references and
 references to an enclosing in-flight local function record the same dependencies
 before their type-checking paths return. Immutable binding summaries,
 including destructured bindings, preserve these dependencies at later lookups.
@@ -37728,11 +37745,14 @@ input by writing it as one ("`roc repl` Sessions").
 
 `expect!` is the effectful kind of the expect statement in the parse AST and
 in CIR; the kind is explicit data from the tokenizer onward and is never
-inferred from the body. Canonicalization accepts it only at the top level of a module and
-reports "Effectful Expect Not At Top Level" anywhere else. Checking gives its
-body the same `Bool` requirement and the same `?` treatment as a top-level
-`expect`, but in an effectful context, and records it as a root of kind
-`test_expect_effectful`.
+inferred from the body. Canonicalization accepts it only at the top level of a
+module and reports "Effectful Expect Not At Top Level" anywhere else. One inside
+a body keeps its effectful kind, so checking replaces a condition that runs
+effects with a runtime error, as it does in a plain `expect`, but does not
+report "Effectful Expect": its place is the only mistake. Checking gives the
+body of a top-level `expect!` the same `Bool` requirement and the same `?`
+treatment as a top-level `expect`, but in an effectful context, and records it
+as a root of kind `test_expect_effectful`.
 
 Publication records the positions of a module's `expect!` requests in
 `RootRequestTable.effectful_expect_orders` as it collects the module's other
