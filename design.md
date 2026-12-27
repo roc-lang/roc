@@ -27353,22 +27353,6 @@ repeat method lookup or run the compiler-generated requirement fixpoint.
 Independent callables without the checked reuse proof still derive evidence
 against their own callable relation.
 
-A target selected at a callable decides more than its own signature relates.
-A method that only forwards a call leaves the call's result open in its
-signature, and the targets of its requirements, or theirs in turn, state it.
-The checker selected all of them. Where checked evidence is only a recipe over
-a callable (an edge closed on a repeated state, an omitted payload, or an
-independent callable), Monotype therefore selects completely as well
-(`BodyContext.TargetSelection`) while a variable of the scheme being
-specialized is still open: it relates the callable to the target's signature
-and to every requirement whose receiver is known, at every depth. Each distinct
-request, a target with the callable asking for it and its open cells, is solved
-once for all the paths that lead to it, requests that lead back to each other
-are solved together to a fixed point, and each use relates to its own copy of
-the solution. Solutions are interface summaries, so an equal request later in
-the program replays one. A specialization never seals a type variable as unused
-while a method it selects still states that variable's type.
-
 Requirement forwarding carries the method ID's owning checked name store.
 Raw method IDs are comparable only within the same store; cross-module
 lookups translate the exact method name through the evidence frame's existing
