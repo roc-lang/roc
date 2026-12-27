@@ -1619,6 +1619,12 @@ pub const DeferredRefKind = enum(u8) {
     /// `item_name` is the public name the entry makes, `module_name` its
     /// qualifier, and `path` the nested type it names.
     header_exposure,
+    /// An alias declaration whose name shadows a type bound by an import and
+    /// whose annotation, reached through an import too, may name that same
+    /// type. `node_idx` is the annotation, whose own entry precedes this one,
+    /// `item_name` the alias's name, and the path the shadowed type. The alias
+    /// shadows it unless both resolve to one declaration.
+    shadowed_type,
 };
 
 /// The diagnostic a deferred import reference produces when resolution cannot
@@ -1705,6 +1711,9 @@ pub const DeferredImportRef = extern struct {
     /// For `exposed_item`, the exposed item this entry checks; the drain
     /// records the declaration it resolves to on that item.
     exposed_item: u32 = 0,
+    /// For `shadowed_type`, where the shadowed type's import is written.
+    shadowed_region_start: u32 = 0,
+    shadowed_region_end: u32 = 0,
 
     /// Bit flags recording source-local facts the drain needs.
     pub const Flags = struct {
@@ -3217,6 +3226,35 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             try report.document.addReflowingText("Variables declared with ");
             try report.document.addKeyword("var");
             try report.document.addReflowingText(" can only be reassigned within the same function scope.");
+
+            break :blk report;
+        },
+        inline .var_captured_by_function, .var_captured_by_method => |data, tag| blk: {
+            const region_info = self.calcRegionInfo(data.region);
+
+            var report = try Report.init(allocator, "Closing Over A Var", "", .runtime_error, .source);
+            const ident_name = try report.addOwnedString(self.getIdent(data.ident));
+            try report.headline.addReflowingText("This function can't use ");
+            try report.headline.addUnqualifiedSymbol(ident_name);
+            try report.headline.addReflowingText(", because it is a ");
+            try report.headline.addKeyword("var");
+            try report.headline.addReflowingText(" declared outside the function.");
+
+            try self.addOwnedSourceRegionTo(&report, region_info, .error_highlight, filename);
+            try report.document.addLineBreak();
+            if (tag == .var_captured_by_method) {
+                try report.document.addReflowingText("Methods can't capture values from the function body around them. Pass ");
+                try report.document.addUnqualifiedSymbol(ident_name);
+                try report.document.addReflowingText(" to the method as an argument instead.");
+                break :blk report;
+            }
+            try report.document.addReflowingText("Functions can't close over a ");
+            try report.document.addKeyword("var");
+            try report.document.addReflowingText(", because it might be reassigned after the function is defined. Instead, you can assign its value to a constant outside the function, and use that constant inside the function:");
+            try report.document.addLineBreaks(2);
+            const example = try std.fmt.allocPrint(allocator, "{s} = {s}", .{ self.getIdent(data.constant), ident_name });
+            defer allocator.free(example);
+            try report.document.addCodeBlock(try report.addOwnedString(example));
 
             break :blk report;
         },

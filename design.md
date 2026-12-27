@@ -2033,7 +2033,10 @@ checker recovery. The recovery rules:
   is retired the same way, and a statement binding such a pattern binds
   nothing. A type variable reaches the signatures its requirements state,
   because lowering instantiates them with it. A declaration without a body
-  (annotation-only or hosted) has no code to retire and stays as it is. The
+  (annotation-only, derived or hosted), at top level or in a function body, has
+  no code to retire and stays as it is. A call that names a derived method and
+  is retired for an erroneous argument evaluates its arguments only, because
+  the method's name is no value. The
   sweep reports nothing: every error it meets has a report. It runs only for a
   module whose type store has held an error, so a module without errors does no
   work for it.
@@ -4722,6 +4725,29 @@ including forward placeholders. Completing a placeholder fills its body without
 changing that kind. Scope aliases retain the same statement identity and need
 no scan or rebinding when its body becomes available.
 
+The parser's declaration index identifies a type declaration. A forward
+reference records the placeholder it prepares under the declaration's AST
+statement, registration fills exactly that placeholder, and two declarations
+are the same type only when they share a type path. A spelling never identifies
+a declaration, because unrelated types may share one: `I`, `B.I`, and `T.B.I`
+are three types.
+
+Scopes bind plain type names only. A plain name means the innermost visible
+declaration of that name, including one canonicalization has not reached yet, so
+a binding from an enclosing scope yields to an unreached declaration of an inner
+associated block. A nested type binds its plain name in its owner's block. The
+direct nested types of the module's main type also bind theirs at the top level,
+except where the module declares a top-level type of that name. A qualified name
+resolves its first segment as a plain name and follows the type path from there;
+it is never looked up as text. Which references precede a declaration therefore
+never changes which declaration a name means.
+
+The top-level binding of a main type's nested name is made when canonicalization
+reaches the nested type or first resolves a reference to it, so before that the
+plain name denotes nothing at the top level. The nested type is still declared
+inside the main type's block: a declaration outside that block does not shadow
+it.
+
 Source binding mutability comes only from an explicit `var` construct. CIR
 represents a mutable binder as `Pattern.var_assign` and an immutable binder as
 `Pattern.assign`; scope insertion, reassignment validation, checking, checked
@@ -4746,13 +4772,24 @@ construct as a declaration. Identifier references do not report this warning,
 and neither parsing nor identifier interning treats `$` as a mutability marker.
 Lowering reads a binder's reassignability directly from its CIR pattern tag.
 
-Canonicalization reports a read of a `var` that some path to it has not
+A `var` belongs to the function that declares it. Canonicalization rejects any
+use of a `var` from inside another function, however deeply nested: a read
+reports `var_captured_by_function` and becomes a runtime error, and a write
+reports `var_across_function_boundary`. So no closure's capture list ever names
+a `var`, every captured binder keeps the value it holds where the closure is
+declared, and no later stage decides which of a `var`'s values a closure sees.
+An `expect` is not a function, so an `expect` inside a function can read that
+function's `var`s ("Control Flow and Var Writes Inside `expect`" says which it
+can write). The report suggests a name for a constant to hold the value: the
+`var`'s name without its `$`, with `current_` before it as often as it takes to
+get a name that is neither taken nor reserved. A read from a method of a type
+declared inside the `var`'s function reports `var_captured_by_method` instead,
+which says to pass the value as an argument, because a method can't capture a
+constant either ("Methods Never Capture").
+
+Canonicalization also reports a read of a `var` that some path to it has not
 assigned, and replaces that read with a runtime error
-(`DefiniteInitAnalyzer`). A closure reads the variables it captures when it is
-created, so creating one that captures an unassigned `var` is such a read,
-whichever lookups its body reaches: every lookup of the `var` in the closure's
-body, unreachable ones included, is reported and replaced, and the `var` leaves
-the capture list of the closure and of every closure nested in it.
+(`DefiniteInitAnalyzer`).
 
 Canonicalization also outputs two exact module-global value-definition lists.
 The selected-name list contains one definition for each source-visible value
@@ -4858,7 +4895,6 @@ const TypeBindingInput = union(enum) {
 
 const TypeBindingDecision = union(enum) {
     inserted,
-    inserted_shadowing_parent: Scope.TypeBinding,
     replaced_current_external: Scope.ExternalTypeBinding,
     idempotent_current,
     rejected_current_conflict: Scope.TypeBinding,
@@ -4873,12 +4909,22 @@ does not inspect source regions from `ModuleEnv`, and does not update import
 display mappings. `Can` maps the returned decision to diagnostics and performs
 the import-mapping side effects that are specific to external imports.
 
-Parent-scope shadowing must be computed by the same type-binding API. The
-function receives the scope slice and target index directly; it does not use an
-untyped callback or a callback without context. The parent walk chooses the
-nearest parent binding and returns that binding to the caller. This preserves
-regions for both local statements and external imports without reconstructing
-them at each call site.
+That API decides only what a binding does to its own scope. What a type
+declaration shadows in the enclosing scopes is decided in one place in `Can`,
+`shadowedType`, for types declared in associated blocks and in functions alike.
+A scope binds a name only once canonicalization reaches the declaration or a
+reference to it, so the scopes alone cannot answer: `shadowedType` takes the
+nearest of the enclosing bindings and the enclosing whole-scope declarations,
+which makes the answer independent of which declaration is written first. The
+declaration reports it once, when it is registered, with the shadowed
+declaration's or import's own region.
+
+An alias whose annotation resolves to the very type its name shadows, with its
+own parameters passed on unchanged, reports nothing: both names mean the same
+type, so the outer one is not hidden. This compares the declarations the two
+resolve to, not their spelling. When both are reached through imports, only the
+drain knows those declarations (with `import Color`, `Color` and `Color.Color`
+may be one type), so the deferred import worklist carries the question.
 
 The current-scope collision matrix is:
 
@@ -6216,6 +6262,9 @@ worklist is the complete record of what canonicalization deferred:
   ordinary external-definition identity in the module the mapping names;
 - the `map2` a record builder dispatches through when the builder's type comes
   from an import;
+- whether an alias for an imported type shadows the imported type of its own
+  name or only repeats it (the entry names the alias's annotation and the
+  shadowed type, and the drain reports the shadowing when they differ);
 - literal type suffixes, whose imported targets use the same qualified-name
   resolution as type annotations and retain the defining module identity when
   an exposed alias leads into another module. The suffix table records the
@@ -6259,8 +6308,8 @@ accessing node into the method call or field access.
 Diagnostics that only the imported module can settle—type or value not exposed,
 nested type not found under an exposed type, a use of a rejected or unresolvable
 import—are produced when the reference is drained. Source-local import
-diagnostics (module not imported, duplicate import, unused import, shadowing)
-stay in canonicalization.
+diagnostics (module not imported, duplicate import, unused import, and all
+other shadowing) stay in canonicalization.
 
 ### Resolution
 
@@ -37906,6 +37955,13 @@ Roc or interpreter wrapper exports the platform's declared entrypoint, which
 receives process arguments from that runtime and returns the exit status.
 The explicit synthetic-platform flag selects these link inputs; builds using
 an application-declared platform consume that platform's own inputs.
+
+`echo!` is designed to minimize overhead. It deliberately does not handle a
+write that fails because stdout is broken, closed, full or non-blocking:
+output can be lost, and nothing promises that the program reports the loss or
+that its exit status shows it. An application that needs reliable output uses a
+platform that provides it.
+
 The interpreter archive imports only its runtime dependencies. On Linux it
 uses direct OS operations without libc, so compiler-only libraries cannot
 introduce libc requirements into the freestanding default-platform program.
