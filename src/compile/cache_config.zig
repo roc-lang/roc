@@ -471,9 +471,11 @@ pub const Constants = struct {
     /// have no implementation, separately from its definitions.
     /// 226: a deferred import reference can ask whether an alias shadows an
     /// imported type, and records where that type's import is written.
-    /// 227: each module records what each derived method it publishes needs
+    /// 227: a read of a `var` from inside another function is a runtime error
+    /// with its own diagnostic, so no closure captures a `var`.
+    /// 228: each module records what each derived method it publishes needs
     /// from its type's parameters.
-    pub const CACHE_VERSION = 227;
+    pub const CACHE_VERSION = 228;
 };
 
 /// Configuration for the Roc cache system.
