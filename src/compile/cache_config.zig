@@ -471,6 +471,8 @@ pub const Constants = struct {
     /// have no implementation, separately from its definitions.
     /// 226: a deferred import reference can ask whether an alias shadows an
     /// imported type, and records where that type's import is written.
+    /// 227: each module records what each derived method it publishes needs
+    /// from its type's parameters.
     pub const CACHE_VERSION = 227;
 };
 
