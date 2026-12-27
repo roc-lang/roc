@@ -1150,6 +1150,37 @@ fn renderDiagnostics(ctx: *CliCtx, build_env: *BuildEnv) Allocator.Error!void {
     if (diag.errors > 0) {} else {}
 }
 
+/// What `roc` prints on a CPU that `host_cpu.canRunCompiler` rejects. The
+/// target it names is one whose programs run on that CPU and system.
+fn unsupportedCpuMessage(comptime os: roc_target.OsClass) []const u8 {
+    const program_target: RocTarget = if (os == .windows) .arm64v1win else .arm64v1musl;
+    return "Error: This CPU can't run the Roc compiler.\n" ++
+        "\n" ++
+        "On arm64, the compiler needs the CPU's SHA-256 instructions, and this CPU\n" ++
+        "doesn't have them. The Raspberry Pi 4 and earlier are common examples.\n" ++
+        "\n" ++
+        "Programs built with Roc can still run on this machine. Build them on another\n" ++
+        "computer with --target=" ++ @tagName(program_target) ++ ".\n" ++
+        "\n" ++
+        "See https://github.com/roc-lang/roc/blob/main/docs/supported-systems.md\n";
+}
+
+test "the unsupported CPU message names a target that runs on the machine showing it" {
+    try std.testing.expectEqualStrings(
+        \\Error: This CPU can't run the Roc compiler.
+        \\
+        \\On arm64, the compiler needs the CPU's SHA-256 instructions, and this CPU
+        \\doesn't have them. The Raspberry Pi 4 and earlier are common examples.
+        \\
+        \\Programs built with Roc can still run on this machine. Build them on another
+        \\computer with --target=arm64v1musl.
+        \\
+        \\See https://github.com/roc-lang/roc/blob/main/docs/supported-systems.md
+        \\
+    , comptime unsupportedCpuMessage(.linux));
+    try std.testing.expect(std.mem.find(u8, comptime unsupportedCpuMessage(.windows), "with --target=arm64v1win.\n") != null);
+}
+
 /// The CLI entrypoint for the Roc compiler.
 pub fn main(init: std.process.Init) Allocator.Error!void {
     // Initialize the debug IO with a real allocator so std.Options.debug_io
@@ -1166,6 +1197,14 @@ pub fn main(init: std.process.Init) Allocator.Error!void {
     // Installation depends on the OS granting an alternate signal stack; when it
     // does not, the process keeps the default crash behavior, as worker threads do.
     _ = base.stack_overflow.installForCurrentThread();
+
+    // Every command stops here on a CPU the compiler can't run on, including
+    // the ones that would not reach a missing instruction, so that the first
+    // `roc` command someone tries is the one that tells them.
+    if (!roc_target.host_cpu.canRunCompiler()) {
+        std.debug.print("{s}", .{comptime unsupportedCpuMessage(roc_target.classifyOs(builtin.os.tag))});
+        std.process.exit(1);
+    }
 
     var gpa_tracy: tracy.TracyAllocator(null) = undefined;
     var gpa, const is_safe = gpa: {
@@ -9833,19 +9872,11 @@ const LlvmObjectPaths = struct {
 fn staticDataLinkRootSymbols(
     ctx: *CliCtx,
     static_data_exports: []const backend.StaticDataExport,
-    root_default_platform_backtrace: bool,
 ) Allocator.Error![]const []const u8 {
-    var symbols = try std.array_list.Managed([]const u8).initCapacity(
-        ctx.arena,
-        static_data_exports.len + @as(usize, if (root_default_platform_backtrace) 2 else 0),
-    );
+    var symbols = try std.array_list.Managed([]const u8).initCapacity(ctx.arena, static_data_exports.len);
     for (static_data_exports) |data_export| {
         if (!data_export.is_global) continue;
         try symbols.append(data_export.symbol_name);
-    }
-    if (root_default_platform_backtrace) {
-        try symbols.append(shim_symbols.roc_default_backtrace_table);
-        try symbols.append(shim_symbols.roc_default_backtrace_count);
     }
     return symbols.items;
 }
@@ -11800,11 +11831,7 @@ fn rocBuildLlvm(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResult
                 args.synthetic_default_platform,
             );
 
-            const static_data_roots = try staticDataLinkRootSymbols(
-                ctx,
-                static_data_exports,
-                enable_default_platform_runtime and args.debug,
-            );
+            const static_data_roots = try staticDataLinkRootSymbols(ctx, static_data_exports);
             const target_format = linker.TargetFormat.detectFromOs(target_os);
             // The app references hosted functions weakly (see declareHostSymbol),
             // and a weak reference alone never extracts an archive member. Worse,

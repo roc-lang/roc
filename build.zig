@@ -479,19 +479,15 @@ fn withRocMacosDeploymentTarget(b: *std.Build, target: ResolvedTarget) ResolvedT
     return b.resolveTargetQuery(roc_target.macos_deployment.query(target.result.cpu.arch));
 }
 
-/// The oldest macOS a released roc runs on. This is Zig's default minimum and
-/// the oldest macOS the nightly tests releases on. Roc-built programs have their own, lower
-/// minimum (`macos_deployment` in src/target/mod.zig).
-const release_macos_min: std.SemanticVersion = .{ .major = 15, .minor = 0, .patch = 0 };
-
 /// Returns the target query for release builds on the current host.
 ///
 /// `-Dtarget` and `-Dcpu` select the release target, so a packager can trade
 /// portability for speed. With neither flag, the defaults are:
 /// - Linux: Uses musl for fully static binaries
-/// - macOS: Targets `release_macos_min` and links no file from the host SDK
-/// - x86_64 and aarch64: Uses the baseline CPU, so a single released binary
-///   runs on every CPU of that architecture
+/// - macOS: Targets `compiler_host.macos_min` and links no file from the host SDK
+/// - x86_64 and aarch64: Uses the baseline CPU plus
+///   `compiler_host.requiredCpuFeatures`, so a single released binary runs on
+///   every CPU docs/supported-systems.md lists for that architecture
 ///
 /// What that floor costs the parts of this binary which aren't declared as
 /// dependencies in build.zig.zon:
@@ -532,7 +528,7 @@ fn getReleaseTargetQuery(b: *std.Build, target: ResolvedTarget) std.Target.Query
     // version instead.
     if (builtin.target.os.tag == .macos) {
         query.os_tag = .macos;
-        query.os_version_min = .{ .semver = release_macos_min };
+        query.os_version_min = .{ .semver = roc_target.compiler_host.macos_min };
         query.abi = .none;
     }
 
@@ -548,7 +544,8 @@ fn getReleaseTargetQuery(b: *std.Build, target: ResolvedTarget) std.Target.Query
             // x86_64_v3 requires AVX2 and BMI2, which excludes Intel's Celeron
             // and Pentium Silver lines along with everything pre-Haswell.
             query.cpu_model = .baseline;
-            // Baseline aarch64 is armv8.0-a, which every aarch64 device supports.
+            // Baseline aarch64 is armv8.0-a, which every aarch64 device
+            // supports; `addSha256Floor` adds the one extension roc requires.
             // Building natively on an armv9 CI runner emitted SVE (plus LSE and
             // RCPC) instructions, which crashed with SIGILL on older phones and
             // Raspberry Pis. On macOS, baseline is apple_m1, i.e. all Apple Silicon.
@@ -652,31 +649,15 @@ fn hostToolTarget(b: *std.Build, optimize: OptimizeMode) ResolvedTarget {
     return withSha256Floor(b, b.resolveTargetQuery(query), optimize);
 }
 
-/// Raise an aarch64 compiler target's CPU floor to include the SHA-256
-/// instructions. Type digests are cryptographic SHA-256 (see
-/// `src/base/TypeDigestHasher.zig` for why) and aarch64 computes them in
-/// hardware with no software rounds, so an aarch64 CPU without these
-/// instructions is not a supported host for the compiler. This is the only
-/// feature added above the architecture baseline: the `sha2` crypto extension,
-/// present on all Apple Silicon, Graviton, Ampere and Raspberry Pi 5, absent on
-/// the Cortex-A53/A72 in Raspberry Pi 4 and earlier. A `-Dcpu` that omits the
-/// feature fails to compile `Sha256` rather than silently getting a
-/// slower binary.
-///
-/// x86_64 gets no floor here. Its SHA extension is missing from Intel's
-/// 2015-2020 Skylake through Comet Lake cores, which are every Intel Mac and
-/// still a common Linux and Windows machine, so the binary stays at the
-/// architecture baseline and the rounds are chosen for the CPU it runs on: at
-/// runtime by CPUID on every x86_64 target except macOS (see
-/// `dispatches_at_runtime` in src/base/sha256.zig), and always the
-/// portable rounds on x86_64 macOS (see `uses_software_rounds` there). x86_64
-/// Debug builds carry the extension as a floor, in `withSha256Floor`.
+/// Raise a compiler target's CPU floor to include the instructions the compiler
+/// needs beyond the architecture baseline: SHA-256 on aarch64, and nothing on
+/// other architectures (see `compiler_host.requiredCpuFeatures` in
+/// src/target/mod.zig for why). A `-Dcpu` that omits the feature fails to
+/// compile `Sha256` rather than silently getting a slower binary. x86_64 Debug
+/// builds carry their SHA extension as a floor, in `withSha256Floor`.
 fn addSha256Floor(query: *std.Target.Query) void {
     const arch = query.cpu_arch orelse builtin.target.cpu.arch;
-    switch (roc_target.classifyCpuArch(arch)) {
-        .aarch64 => query.cpu_features_add.addFeature(@backingInt(std.Target.aarch64.Feature.sha2)),
-        .x86_64, .aarch64_be, .arm, .wasm32, .other => {},
-    }
+    query.cpu_features_add.addFeatureSet(roc_target.compiler_host.requiredCpuFeatures(arch));
 }
 
 const TestsSummaryStep = struct {
@@ -2347,6 +2328,7 @@ pub fn build(b: *std.Build) void {
     const run_check_zig_format_step = b.step("run-check-zig-format", "Check formatting of all zig code");
     const run_check_zig_lints_step = b.step("run-check-zig-lints", "Run Zig lints");
     const run_check_source_bidi_step = b.step("run-check-source-bidi", "Reject bidirectional controls in tracked source and paths");
+    const run_check_supported_systems_step = b.step("run-check-supported-systems", "Check that docs/supported-systems.md states the requirements the compiler is built with");
     const run_check_tidy_step = b.step("run-check-tidy", "Run code tidiness checks");
     const run_check_git_lints_step = b.step("run-check-git-lints", "Run Git-backed code checks");
     const run_check_test_asset_coverage_step = b.step("run-check-test-asset-coverage", "Check that every app .roc file in spec-driven test asset dirs has a spec entry");
@@ -2443,7 +2425,7 @@ pub fn build(b: *std.Build) void {
         // which it records in the roc executable as run-path entries.
         if (builtin.target.os.tag == .macos) {
             default_target_query.os_tag = .macos;
-            default_target_query.os_version_min = .{ .semver = release_macos_min };
+            default_target_query.os_version_min = .{ .semver = roc_target.compiler_host.macos_min };
             default_target_query.abi = .none;
         }
 
@@ -2959,6 +2941,22 @@ pub fn build(b: *std.Build) void {
     run_check_source_bidi_step.dependOn(&b.addRunArtifact(source_bidi_tests).step);
     run_check_source_bidi_step.dependOn(&run_source_bidi.step);
 
+    const supported_systems_root = b.createModule(.{
+        .root_source_file = b.path("ci/check_supported_systems.zig"),
+        .target = hostToolTarget(b, .debug),
+        .optimize = .debug,
+    });
+    supported_systems_root.addImport("roc_target", roc_modules.roc_target);
+    const supported_systems_exe = b.addExecutable(.{ .name = "check-supported-systems", .root_module = supported_systems_root });
+    const install_supported_systems = b.addInstallArtifact(supported_systems_exe, .{});
+    build_check_tools_step.dependOn(&install_supported_systems.step);
+    const run_supported_systems = b.addRunArtifact(supported_systems_exe);
+    run_supported_systems.step.dependOn(&install_supported_systems.step);
+    const supported_systems_tests = b.addTest(.{ .name = "supported-systems-tests", .root_module = supported_systems_root });
+    build_check_tools_step.dependOn(&supported_systems_tests.step);
+    run_check_supported_systems_step.dependOn(&b.addRunArtifact(supported_systems_tests).step);
+    run_check_supported_systems_step.dependOn(&run_supported_systems.step);
+
     const minici_exe = b.addExecutable(.{
         .name = "minici",
         .root_module = b.createModule(.{
@@ -3094,6 +3092,7 @@ pub fn build(b: *std.Build) void {
     llvm_codegen_module.addImport("build_options", roc_modules.build_options);
     llvm_codegen_module.addImport("roc_target", roc_modules.roc_target);
     llvm_codegen_module.addImport("vendor_llvm_ir", roc_modules.vendor_llvm_ir);
+    llvm_codegen_module.addImport("proc_record", roc_modules.proc_record);
     llvm_codegen_module.addImport("boxy_runtime", roc_modules.boxy_runtime);
 
     // On macOS the linked roc executable exports every global symbol of its
@@ -4732,34 +4731,18 @@ pub fn build(b: *std.Build) void {
         });
         configureBackend(heap_test, target);
         if (target.result.os.tag == .linux) {
-            const heap_runtime_obj = b.addObject(.{
-                .name = "roc_default_linux_runtime_heap_test",
-                .root_module = b.createModule(.{
-                    .root_source_file = b.path("src/default_platform/linux_runtime.zig"),
-                    .target = target,
-                    .optimize = .fast,
-                    .strip = program_object_strip,
-                    .omit_frame_pointer = false,
-                    .pic = true,
-                    .single_threaded = true,
-                }),
-            });
-            heap_runtime_obj.root_module.addImport("roc_str_view", roc_modules.roc_str_view);
-            heap_runtime_obj.root_module.addImport("roc_args", roc_modules.roc_args);
-            heap_runtime_obj.root_module.addImport("raw_pages", roc_modules.raw_pages);
-            heap_runtime_obj.root_module.addImport("memory_fault", roc_modules.memory_fault);
-            heap_runtime_obj.root_module.addImport("shim_symbols", roc_modules.shim_symbols);
-            heap_runtime_obj.root_module.addImport("static_pie", b.createModule(.{
-                .root_source_file = b.path("src/builtins/static_pie.zig"),
-            }));
-            const heap_runtime_options = b.addOptions();
-            heap_runtime_options.addOption(bool, "include_process_entrypoint", false);
-            heap_runtime_obj.root_module.addOptions("default_platform_options", heap_runtime_options);
-            heap_runtime_obj.root_module.stack_check = false;
-            heap_runtime_obj.root_module.link_libc = false;
-            heap_runtime_obj.bundle_compiler_rt = false;
-            configureBackend(heap_runtime_obj, target);
-            heap_test.root_module.addObject(heap_runtime_obj);
+            // `roc` links the runtime with LLD, whose unwind table layout and weak
+            // symbols the runtime depends on.
+            heap_test.use_llvm = true;
+            heap_test.use_lld = true;
+            heap_test.root_module.addObject(addDefaultPlatformObject(
+                b,
+                roc_modules,
+                "roc_default_linux_runtime_heap_test",
+                b.path("src/default_platform/linux_runtime.zig"),
+                target,
+                false,
+            ));
         }
         test_suites.register(.{
             .step_suffix = "default-platform-heap",
@@ -5088,6 +5071,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "build_options", .module = roc_modules.build_options },
                 .{ .name = "roc_target", .module = roc_modules.roc_target },
                 .{ .name = "vendor_llvm_ir", .module = roc_modules.vendor_llvm_ir },
+                .{ .name = "proc_record", .module = roc_modules.proc_record },
                 .{ .name = "boxy_runtime", .module = roc_modules.boxy_runtime },
             },
         }),
@@ -6466,6 +6450,7 @@ const CompilerRtOptions = struct {
     optimize: OptimizeMode,
     strip: ?bool,
     omit_frame_pointer: ?bool = null,
+    unwind_tables: ?std.builtin.UnwindTables = null,
     single_threaded: ?bool = null,
 };
 
@@ -6478,12 +6463,59 @@ fn compilerRtModule(b: *std.Build, options: CompilerRtOptions) *std.Build.Module
         .optimize = options.optimize,
         .strip = options.strip,
         .omit_frame_pointer = options.omit_frame_pointer,
+        .unwind_tables = options.unwind_tables,
         .single_threaded = options.single_threaded,
         .pic = true,
         // As in Zig's own compiler-rt build. Without it, LLVM turns the loop in
         // `memcpy` into a call to `memcpy`, which overflows the stack on large copies.
         .no_builtin = true,
     });
+}
+
+/// A default platform's runtime object for `target`, with or without the
+/// process entry point.
+fn addDefaultPlatformObject(
+    b: *std.Build,
+    roc_modules: modules.RocModules,
+    name: []const u8,
+    root_source: std.Build.LazyPath,
+    target: ResolvedTarget,
+    include_process_entrypoint: bool,
+) *Step.Compile {
+    const obj = b.addObject(.{
+        .name = name,
+        .root_module = b.createModule(.{
+            .root_source_file = root_source,
+            .target = target,
+            .optimize = .fast,
+            .strip = program_object_strip,
+            .omit_frame_pointer = false,
+            .unwind_tables = programObjectUnwindTables(target),
+            .pic = true,
+            .single_threaded = true,
+            .stack_check = false,
+            .link_libc = false,
+        }),
+    });
+    const root = obj.root_module;
+    root.addImport("roc_str_view", roc_modules.roc_str_view);
+    root.addImport("roc_args", roc_modules.roc_args);
+    root.addImport("raw_pages", roc_modules.raw_pages);
+    root.addImport("memory_fault", roc_modules.memory_fault);
+    root.addImport("shim_symbols", roc_modules.shim_symbols);
+    root.addImport("proc_record", roc_modules.proc_record);
+    root.addImport("eh_frame", roc_modules.eh_frame);
+    root.addImport("static_pie", b.createModule(.{
+        .root_source_file = b.path("src/builtins/static_pie.zig"),
+    }));
+    const options = b.addOptions();
+    options.addOption(bool, "include_process_entrypoint", include_process_entrypoint);
+    root.addOptions("default_platform_options", options);
+    obj.bundle_compiler_rt = false;
+    obj.link_function_sections = true;
+    obj.link_data_sections = true;
+    configureProgramObject(obj, target);
+    return obj;
 }
 
 /// The builtins object the evaluator merges into the wasm modules it compiles
@@ -7715,35 +7747,7 @@ fn addMainExe(
             else
                 b.path("src/default_platform/c_runtime.zig");
 
-            const default_platform_runtime_obj = b.addObject(.{
-                .name = b.fmt("roc_default_runtime_{s}", .{cross_target.name}),
-                .root_module = b.createModule(.{
-                    .root_source_file = default_platform_root_source,
-                    .target = cross_resolved_target,
-                    .optimize = .fast,
-                    .strip = program_object_strip,
-                    .omit_frame_pointer = false,
-                    .pic = true,
-                    .single_threaded = true,
-                }),
-            });
-            default_platform_runtime_obj.root_module.addImport("roc_str_view", roc_modules.roc_str_view);
-            default_platform_runtime_obj.root_module.addImport("roc_args", roc_modules.roc_args);
-            default_platform_runtime_obj.root_module.addImport("raw_pages", roc_modules.raw_pages);
-            default_platform_runtime_obj.root_module.addImport("memory_fault", roc_modules.memory_fault);
-            default_platform_runtime_obj.root_module.addImport("shim_symbols", roc_modules.shim_symbols);
-            default_platform_runtime_obj.root_module.addImport("static_pie", b.createModule(.{
-                .root_source_file = b.path("src/builtins/static_pie.zig"),
-            }));
-            const default_platform_runtime_options = b.addOptions();
-            default_platform_runtime_options.addOption(bool, "include_process_entrypoint", false);
-            default_platform_runtime_obj.root_module.addOptions("default_platform_options", default_platform_runtime_options);
-            default_platform_runtime_obj.root_module.stack_check = false;
-            default_platform_runtime_obj.root_module.link_libc = false;
-            default_platform_runtime_obj.bundle_compiler_rt = false;
-            default_platform_runtime_obj.link_function_sections = true;
-            default_platform_runtime_obj.link_data_sections = true;
-            configureBackend(default_platform_runtime_obj, cross_resolved_target);
+            const default_platform_runtime_obj = addDefaultPlatformObject(b, roc_modules, b.fmt("roc_default_runtime_{s}", .{cross_target.name}), default_platform_root_source, cross_resolved_target, false);
 
             const copy_default_platform_runtime = embedded_assets;
             const default_runtime_ext = if (cross_target.query.os_tag == .windows) "roc_default_runtime.obj" else "roc_default_runtime.o";
@@ -7776,12 +7780,13 @@ fn addMainExe(
                         .optimize = .fast,
                         .strip = true,
                         .omit_frame_pointer = false,
+                        .unwind_tables = programObjectUnwindTables(cross_resolved_target),
                     }),
                 });
                 default_platform_compiler_rt_obj.bundle_compiler_rt = false;
                 default_platform_compiler_rt_obj.link_function_sections = true;
                 default_platform_compiler_rt_obj.link_data_sections = true;
-                configureBackend(default_platform_compiler_rt_obj, cross_resolved_target);
+                configureProgramObject(default_platform_compiler_rt_obj, cross_resolved_target);
 
                 const copy_default_platform_compiler_rt = embedded_assets;
                 _ = copy_default_platform_compiler_rt.addCopyFile(
@@ -7810,35 +7815,7 @@ fn addMainExe(
                 }
             }
 
-            const default_platform_executable_obj = b.addObject(.{
-                .name = b.fmt("roc_default_platform_{s}", .{cross_target.name}),
-                .root_module = b.createModule(.{
-                    .root_source_file = default_platform_root_source,
-                    .target = cross_resolved_target,
-                    .optimize = .fast,
-                    .strip = program_object_strip,
-                    .omit_frame_pointer = false,
-                    .pic = true,
-                    .single_threaded = true,
-                }),
-            });
-            default_platform_executable_obj.root_module.addImport("roc_str_view", roc_modules.roc_str_view);
-            default_platform_executable_obj.root_module.addImport("roc_args", roc_modules.roc_args);
-            default_platform_executable_obj.root_module.addImport("raw_pages", roc_modules.raw_pages);
-            default_platform_executable_obj.root_module.addImport("memory_fault", roc_modules.memory_fault);
-            default_platform_executable_obj.root_module.addImport("shim_symbols", roc_modules.shim_symbols);
-            default_platform_executable_obj.root_module.addImport("static_pie", b.createModule(.{
-                .root_source_file = b.path("src/builtins/static_pie.zig"),
-            }));
-            const default_platform_executable_options = b.addOptions();
-            default_platform_executable_options.addOption(bool, "include_process_entrypoint", true);
-            default_platform_executable_obj.root_module.addOptions("default_platform_options", default_platform_executable_options);
-            default_platform_executable_obj.root_module.stack_check = false;
-            default_platform_executable_obj.root_module.link_libc = false;
-            default_platform_executable_obj.bundle_compiler_rt = false;
-            default_platform_executable_obj.link_function_sections = true;
-            default_platform_executable_obj.link_data_sections = true;
-            configureBackend(default_platform_executable_obj, cross_resolved_target);
+            const default_platform_executable_obj = addDefaultPlatformObject(b, roc_modules, b.fmt("roc_default_platform_{s}", .{cross_target.name}), default_platform_root_source, cross_resolved_target, true);
 
             const copy_default_platform_executable = embedded_assets;
             embedded_digests.addArg(b.fmt("default_platform_{s}", .{cross_target.name}));
