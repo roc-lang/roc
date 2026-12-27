@@ -145,24 +145,47 @@ sum = |numbers| {
 }
 ```
 
-A variable can only be reassigned by the function that declared it. A nested function
-(such as a lambda defined inside the function) can read the variable, but it cannot
-reassign it:
+A variable can only be used by the function that declared it. A nested function
+(such as a lambda defined inside the function) can't reassign the variable, and it can't
+[close over](functions#closures) the variable to read it either:
 
 ```roc
-count_items = |items| {
-    var $count = 0
+total_price = |prices, coupons| {
+    var $discount = 0
 
-    add_one = || {
-        $count = $count + 1 # Error: can't reassign $count from a nested function
+    for coupon in coupons {
+        $discount = $discount + coupon
     }
 
-    …
+    prices.map(|price| price - $discount) # Error: can't use $discount in a nested function
 }
 ```
 
-When a nested function reads a variable, it sees the value the variable had
-when the nested function was defined, not whatever value the variable may have later.
+Instead, you can assign the variable's value to a constant, and use the constant in the
+nested function:
+
+```roc
+total_price = |prices, coupons| {
+    var $discount = 0
+
+    for coupon in coupons {
+        $discount = $discount + coupon
+    }
+
+    discount = $discount
+
+    prices.map(|price| price - discount) # OK
+}
+```
+
+This is because a nested function might be called after the variable has been reassigned.
+If it could use `$discount` directly, then to know which value it would see, you'd have to
+know whether Roc's functions see the value a variable had when the function was defined, or
+the value it has when the function is called. (Different languages answer that differently.)
+With the constant, there's only one value it could be.
+
+An [`expect`](statements#expect) isn't a function, so one inside a function can read that
+function's variables.
 
 Note that a variable is not a "box" that holds a value, like a mutable reference would be in some
 other languages. It's just a name, and reassigning it changes which value the name refers to.
