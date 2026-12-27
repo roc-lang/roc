@@ -10299,14 +10299,22 @@ use a finished evidence vector and substitution in which each of the
 procedure's variables is the enclosing scheme's own
 (`emitSharedInstanceSiteEvidence`), as it does for a local procedure's.
 
-A method can be reached from outside the function that declares its type, by a
-dispatch on a value of the type that left it. No instance of the function
-exists there to take a variable from, so a method reachable that way, and every
-local function it refers to, is not contextual for lacking one: a method whose
-type a top-level definition's type holds, or one that a dispatch outside the
-enclosing local function selects. The variable is then one that no use of the
-method determines, as it is in a top-level function of a recursive group whose
-own type does not reach a variable the group shares.
+A method can be reached from outside the function that declares its type, where
+no instance of the function exists to take a variable from: by a dispatch on a
+value of the type that left it, or by one that waits for a type only the
+function's callers know. So a method that shares a type variable with an
+enclosing top-level definition is not contextual for lacking it, and neither is
+any local function such a method refers to. The boundary of the definition's
+group decides what each of them needs of the variable, wherever the method is
+selected (Requirements Of A Recursive Group).
+
+A local function's boundary makes no such decision. When the variable is a local
+function's, the exception is for a method that code outside that function can
+reach, and every local function it refers to: a method whose type a top-level
+definition's type holds, or one that a dispatch outside the function selects.
+The variable is then one that no use of the method determines, as it is in a
+top-level function of a recursive group whose own type does not reach a variable
+the group shares.
 
 The captures canonicalization lists are not the proof of promotion: they omit
 local functions, globally resolvable patterns, declarations with no
