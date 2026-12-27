@@ -10348,15 +10348,21 @@ fn emitRequestStore(self: *Self, request: u32, comptime field: []const u8, vt: V
     try self.emitStoreOp(vt, (comptime wasm32FieldOffset(BoxyListOpRequest, field)) + extra_offset);
 }
 
-/// An erased worker's dynamic capture record loaded into its frame storage,
-/// borrowed or taken (`roc_desc_capture_load`); the only low-level operation
-/// with a dynamic target and no element descriptor.
+/// The load of an erased worker's dynamic capture record, the only low-level
+/// operation with a dynamic target and no element descriptor: a `view` is the
+/// capture's bytes, and a record in frame storage is borrowed or taken into it
+/// (`roc_desc_capture_load`).
 fn generateDynCaptureLoad(self: *Self, assign: anytype) Allocator.Error!void {
     if (assign.op != .erased_capture_load_borrowed and assign.op != .erased_capture_take) {
         wasmInvariantFmt("WASM/codegen invariant violated: {s} has a dynamic target", .{@tagName(assign.op)});
     }
     const take = assign.op == .erased_capture_take;
     const args = self.store.getLocalSpan(assign.args);
+    if (self.localDyn(assign.target).?.storage == .view) {
+        if (take) wasmInvariantFmt("WASM/codegen invariant violated: a view took a capture record", .{});
+        try self.emitProcLocal(GuardedList.at(args, 0));
+        return self.bindComponentAddress(assign.target);
+    }
     const t = try self.dynTarget(assign.target);
     try self.emitTargetAddress(t);
     try self.emitProcLocal(GuardedList.at(args, 0));
