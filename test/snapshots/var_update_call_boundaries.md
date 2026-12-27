@@ -191,7 +191,7 @@ NO CHANGE
 									(e-typed-int (value "1") (type "U64")))))
 						(s-reassign (form "var-update-statement")
 							(p-var-assign (ident "$inner"))
-							(e-dispatch-call (method "append") (constraint-fn-var 258)
+							(e-dispatch-call (method "append") (constraint-fn-var 256)
 								(receiver
 									(e-lookup-local
 										(p-var-assign (ident "$inner"))))

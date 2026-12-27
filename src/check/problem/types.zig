@@ -146,6 +146,8 @@ pub const Problem = union(enum) {
     default_constrains_type_parameter: DefaultConstrainsTypeParameter,
     recursive_default_value: RecursiveDefaultValue,
     circular_value_definition: CircularValueDefinition,
+    invalid_recursion: InvalidRecursion,
+    recursive_value: RecursiveValue,
     literal_defaulted: LiteralDefaulted,
     non_exhaustive_match: NonExhaustiveMatch,
     non_exhaustive_destructure: NonExhaustiveDestructure,
@@ -715,6 +717,39 @@ pub const CircularValueDefinition = struct {
     region: base.Region,
 };
 
+/// A local definition whose value is a function refers to itself from a
+/// function inside it, but is not itself a lambda.
+pub const InvalidRecursion = struct {
+    ident: Ident.Idx,
+    /// The first reference to `ident` inside its definition.
+    region: base.Region,
+    /// Whether that reference is called.
+    called: bool,
+    /// How a lambda around the definition can pass its arguments on to it.
+    /// Null when that would change what the program does, because evaluating
+    /// the definition performs effects or returns from the enclosing function,
+    /// and when the definition binds more than `ident`.
+    wrapping: ?Wrapping,
+
+    pub const Wrapping = struct {
+        /// The name as the definition writes it.
+        name: base.Region,
+        /// The definition's right-hand side.
+        definition: base.Region,
+        arity: u32,
+        /// Whether the definition needs parentheses to be called.
+        parenthesize: bool,
+    };
+};
+
+/// A function inside a local value's definition refers to that value, which
+/// is not a function.
+pub const RecursiveValue = struct {
+    ident: Ident.Idx,
+    /// The first reference to `ident` inside its definition.
+    region: base.Region,
+};
+
 /// Tuple access on a value whose resolved type proves the access is invalid.
 pub const InvalidTupleAccess = struct {
     region: base.Region,
@@ -876,6 +911,9 @@ pub const TypeMismatch = struct {
     /// wrote, which never widens (design.md "Row Joins"); the report says
     /// how to write the value again, tag by tag, instead.
     host_fixed_row: bool = false,
+    /// The value whose host function `host_fixed_origin`, or a `?` context's
+    /// `hosted_origin`, names, until the end of checking traces it.
+    host_origin_value: ?CIR.Expr.Idx = null,
     /// The hosted function the actual value's row is forwarded from, when the
     /// forwarding path is unchanged. Diagnostic-only provenance.
     host_fixed_origin: ?Ident.Idx = null,
