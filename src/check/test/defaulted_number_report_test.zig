@@ -329,6 +329,32 @@ test "a contained type in a declaration's backing is shown with the receiver's a
     , equality, "which does not have a method named `is_eq`:\n\n    Box(U8)");
 }
 
+test "a contained type is shown with the receiver's arguments when the report waits for literals" {
+    // A method of an open tag union is decided before the literals inside it
+    // take their defaults, and what that rejects is reported after they do.
+    const wrap =
+        \\Wrap(a) := { d: a, b: Box(a) }.{
+        \\    is_eq : _
+        \\    to_hash : _
+        \\}
+        \\
+    ;
+    try expectReportShows(wrap ++
+        \\
+        \\f = || {
+        \\    x = Ok(Wrap.{ d: "a", b: Box.box("b") })
+        \\    x == x
+        \\}
+    , "Type Does Not Support Equality", "which does not have a method named `is_eq`:\n\n    Box(Str)");
+    try expectReportShows(wrap ++
+        \\
+        \\f = |h| {
+        \\    x = Ok(Wrap.{ d: "a", b: Box.box("b") })
+        \\    x.to_hash(h)
+        \\}
+    , "Missing Method", "For this to work, `Box(Str)` would need to have a method named `to_hash`");
+}
+
 test "the contained type's explanation is its own paragraph after the parts and their hint" {
     try expectReportShows(
         \\x = |w| { a: Box.box(3), f: |y| y } == w

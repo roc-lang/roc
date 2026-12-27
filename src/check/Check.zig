@@ -5857,6 +5857,7 @@ pub fn deinit(self: *Self) void {
     for (self.selected_hoisted_roots.items) |*root| {
         hoist_roots.deinitSelectedRoot(self.gpa, root);
     }
+    for (self.postponed_rejections.items) |*rejection| rejection.formal_args.deinit(self.gpa);
     var subtree_entries = self.polarized_instance_subtrees.valueIterator();
     while (subtree_entries.next()) |entries| entries.deinit(self.gpa);
     for (self.try_row_fixpoints.items) |*fixpoint| fixpoint.deinit(self.gpa);
@@ -78778,11 +78779,15 @@ const PostponedRejection = struct {
     report: Report,
     owner_expr: ?CIR.Expr.Idx,
     context: Context = undefined, // `postponeRejection` sets it
+    /// What the formals in `blockerPart` stand for. The walk that found the
+    /// part holds them only until it returns, so this is the rejection's own
+    /// copy, which `postponeRejection` makes.
+    formal_args: snapshot_mod.Store.FormalArgs = .empty,
 
     const Report = union(enum) {
         constraint: struct { kind: ConstraintErrorKind, explicit_error_expr: ?CIR.Expr.Idx },
         /// The part that keeps the equality from being derived.
-        equality: ?Var,
+        equality: ?DeriveBlockerPart,
         map,
     };
     /// What a report reads from the relation being resolved.
@@ -78791,6 +78796,18 @@ const PostponedRejection = struct {
         scheme_root: @FieldType(Self, "active_scheme_root"),
         annotated_row_value: ?Var,
     };
+
+    /// The part of the receiver's type the report names, if it names one.
+    fn blockerPart(self: *PostponedRejection) ?*DeriveBlockerPart {
+        return switch (self.report) {
+            .constraint => |*report| switch (report.kind) {
+                .derive_blocked => |*part| part,
+                .missing_method, .not_nominal => null,
+            },
+            .equality => |*blocker| if (blocker.*) |*part| part else null,
+            .map => null,
+        };
+    }
 };
 
 /// Keep `rejection` for `reportPostponedRejections` when rejections wait.
@@ -78803,6 +78820,8 @@ fn postponeRejection(self: *Self, rejection: PostponedRejection) Allocator.Error
         .scheme_root = self.active_scheme_root,
         .annotated_row_value = self.reporting_annotated_row_value,
     };
+    if (postponed.blockerPart()) |part| postponed.formal_args = try part.formal_args.clone(self.gpa);
+    errdefer postponed.formal_args.deinit(self.gpa);
     try self.postponed_rejections.append(self.gpa, postponed);
     return true;
 }
@@ -78814,7 +78833,8 @@ fn reportPostponedRejections(self: *Self, env: *Env) Allocator.Error!void {
     defer self.active_scheme_root = scheme_root;
     const annotated_row_value = self.reporting_annotated_row_value;
     defer self.reporting_annotated_row_value = annotated_row_value;
-    for (self.postponed_rejections.items) |rejection| {
+    for (self.postponed_rejections.items) |*rejection| {
+        if (rejection.blockerPart()) |part| part.formal_args = &rejection.formal_args;
         const relation = try self.enterRelation(rejection.context.relation_owner);
         self.active_scheme_root = rejection.context.scheme_root;
         self.reporting_annotated_row_value = rejection.context.annotated_row_value;
@@ -78832,6 +78852,7 @@ fn reportPostponedRejections(self: *Self, env: *Env) Allocator.Error!void {
         }
         try self.leaveRelation(relation);
     }
+    for (self.postponed_rejections.items) |*rejection| rejection.formal_args.deinit(self.gpa);
     self.postponed_rejections.clearRetainingCapacity();
     try self.checkAllConstraints(env);
 }
