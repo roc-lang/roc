@@ -48,13 +48,14 @@ const ValueSources = struct {
     const Source = struct { local: lir.LIR.LocalId, field: ?u32 };
     const Call = struct { proc: lir.LIR.LirProcSpecId, args: lir.LIR.LocalSpan };
     const Param = struct { proc: lir.LIR.LirProcSpecId, position: usize };
+    const Returned = struct { position: usize, dynamic: bool };
 
     reads: collections.DenseMap(lir.LIR.LocalId, Source),
     records: collections.DenseMap(lir.LIR.LocalId, lir.LIR.LocalSpan),
     calls: collections.DenseMap(lir.LIR.LocalId, Call),
     params: collections.DenseMap(lir.LIR.LocalId, Param),
-    /// The position of the parameter each procedure returns as it was given.
-    returned: collections.DenseMap(lir.LIR.LirProcSpecId, usize),
+    /// The parameter each procedure returns as it was given.
+    returned: collections.DenseMap(lir.LIR.LirProcSpecId, Returned),
 
     fn init(allocator: std.mem.Allocator) ValueSources {
         return .{ .reads = .init(allocator), .records = .init(allocator), .calls = .init(allocator), .params = .init(allocator), .returned = .init(allocator) };
@@ -79,19 +80,26 @@ const ValueSources = struct {
         var name = value;
         while (self.sourceOf(store, name)) |renamed| name = renamed;
         const param = self.params.get(name) orelse return;
-        try self.returned.put(param.proc, param.position);
+        try self.returned.put(param.proc, .{ .position = param.position, .dynamic = store.localDyn(name) != null });
     }
 
     /// The parameter a procedure returned as it was given to define `local`.
+    /// A procedure that knows the parameter only by its descriptor has none: it
+    /// retains the list for each method it calls on it, which releases it.
     fn returnedParam(self: *const ValueSources, store: *const lir.LirStore, local: lir.LIR.LocalId) ?lir.LIR.LocalId {
         const call = self.calls.get(local) orelse return null;
-        const position = self.returned.get(call.proc) orelse return null;
-        return GuardedList.at(store.getLocalSpan(store.getProcSpec(call.proc).args), position);
+        const returned = self.returned.get(call.proc) orelse return null;
+        if (returned.dynamic) return null;
+        return GuardedList.at(store.getLocalSpan(store.getProcSpec(call.proc).args), returned.position);
     }
 
-    fn note(self: *ValueSources, stmt: lir.LIR.CFStmt) std.mem.Allocator.Error!void {
+    fn note(self: *ValueSources, store: *const lir.LirStore, stmt: lir.LIR.CFStmt) std.mem.Allocator.Error!void {
         if (stmt == .assign_struct) try self.records.put(stmt.assign_struct.target, stmt.assign_struct.fields);
         if (stmt == .assign_call) try self.calls.put(stmt.assign_call.target, .{ .proc = stmt.assign_call.proc, .args = stmt.assign_call.args });
+        if (stmt == .dyn) {
+            const op = store.stmtRow(stmt.dyn.data);
+            if (op == .copy) try self.reads.put(stmt.dyn.target.?, .{ .local = op.copy.src, .field = null });
+        }
         if (stmt != .assign_ref) return;
         const op = stmt.assign_ref.op;
         const field: ?u32 = switch (op.kind) {
@@ -107,7 +115,8 @@ const ValueSources = struct {
     /// or null when it names its own value.
     fn sourceOf(self: *const ValueSources, store: *const lir.LirStore, local: lir.LIR.LocalId) ?lir.LIR.LocalId {
         if (self.calls.get(local)) |call| {
-            return GuardedList.at(store.getLocalSpan(call.args), self.returned.get(call.proc) orelse return null);
+            const returned = self.returned.get(call.proc) orelse return null;
+            return GuardedList.at(store.getLocalSpan(call.args), returned.position);
         }
         const read = self.reads.get(local) orelse return null;
         const field = read.field orelse return read.local;
@@ -147,7 +156,7 @@ fn listSetRetains(store: *const lir.LirStore) harness.LowerToLirHarnessError!usi
     while (pending.pop()) |id| {
         if ((try seen.getOrPut(id)).found_existing) continue;
         const stmt = store.getCFStmt(id);
-        try sources.note(stmt);
+        try sources.note(store, stmt);
         if (stmt == .incref) try increfs.append(allocator, stmt.incref.value);
         if (stmt == .ret) try returns.append(allocator, stmt.ret.value);
         if (stmt == .assign_low_level and stmt.assign_low_level.op == .list_set) {

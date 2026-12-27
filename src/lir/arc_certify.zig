@@ -14662,6 +14662,7 @@ fn certifyInlineViewCall(f: *CertifyTest, container: LIR.DynStorage) CertifyErro
         .target = count,
         .proc = helper,
         .args = try f.store.addLocalSpan(&.{ desc, view }),
+        .extra = try f.store.addOptionalStmtRow(LIR.CallExtra, .{ .param_slots = try f.store.addU32Span(&.{ 1, 2, 0, 1 }) }),
         .next = try f.ret(count),
     } }, .test_fixture);
     const take_x = try takeFieldStmt(f, x, view, 0, try f.decrefStmt(x, .str, call));
