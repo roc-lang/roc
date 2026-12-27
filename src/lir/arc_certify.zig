@@ -2097,6 +2097,9 @@ const Certifier = struct {
     local_dense: std.ArrayList(collections.OptionalU32) = .empty,
     /// Reference-counted store local id per dense position.
     proc_locals: std.ArrayList(LIR.LocalId) = .empty,
+    /// The dynamic products of the proc being certified that are views into
+    /// bytes the proc's own locals hold; see `collectInlineViews`.
+    inline_views: std.AutoHashMapUnmanaged(LIR.LocalId, void) = .empty,
     /// Join bodies of the proc being certified, for jump-following scans.
     join_bodies: collections.DenseMap(LIR.JoinPointId, LIR.CFStmtId),
     /// Forward topological component per join in the final-LIR control graph.
@@ -2277,6 +2280,7 @@ const Certifier = struct {
         self.provenance_relevant_work.deinit(self.allocator);
         self.local_dense.deinit(self.allocator);
         self.proc_locals.deinit(self.allocator);
+        self.inline_views.deinit(self.allocator);
         self.join_bodies.deinit();
         self.clearReadsBeforeRebindCache();
         self.join_components.deinit();
@@ -2563,7 +2567,41 @@ const Certifier = struct {
     fn isInlineProductRepresentation(self: *const Certifier, local: LIR.LocalId) bool {
         const value = self.store.getLocal(local);
         return self.layouts.getLayout(value.layout_idx).tag == .struct_ or
-            (value.product != .none and value.dyn.?.storage != .view);
+            (value.product != .none and (value.dyn.?.storage != .view or self.inline_views.contains(local)));
+    }
+
+    /// Collects the dynamic products that are views into bytes the proc's own
+    /// locals hold: each is defined once, by the read of a field its
+    /// container stores in place, and the container is an inline product too.
+    /// Those bytes stay readable after every unit they name has left, as the
+    /// container's own do. Any other view may point into an allocation, whose
+    /// bytes last only as long as a unit holds it.
+    fn collectInlineViews(self: *Certifier, proc_stmts: []const LIR.CFStmtId) Allocator.Error!void {
+        self.inline_views.clearRetainingCapacity();
+        var reads = std.AutoArrayHashMapUnmanaged(LIR.LocalId, ?LIR.LocalId).empty;
+        defer reads.deinit(self.allocator);
+        for (proc_stmts) |stmt_id| {
+            const stmt = self.store.getCFStmt(stmt_id);
+            const target = body_clone.definedTarget(stmt) orelse continue;
+            const view = self.store.getLocal(target);
+            if (view.product == .none or view.dyn.?.storage != .view) continue;
+            const entry = try reads.getOrPut(self.allocator, target);
+            entry.value_ptr.* = if (entry.found_existing or stmt != .assign_ref or stmt.assign_ref.op.kind != .field or
+                self.readsBoxableField(stmt.assign_ref.op)) null else stmt.assign_ref.op.source;
+        }
+        while (true) {
+            const known = self.inline_views.count();
+            for (reads.keys(), reads.values()) |view, source| {
+                if (self.isInlineProductRepresentation(source orelse continue)) try self.inline_views.put(self.allocator, view, {});
+            }
+            if (self.inline_views.count() == known) return;
+        }
+    }
+
+    /// Whether a field read's slot can hold its value in a recursion box.
+    fn readsBoxableField(self: *const Certifier, op: LIR.RefOp) bool {
+        return self.store.getLocal(op.source).product != .none and
+            arc_dismantle.ProductFields.of(self.store, self.layouts, op.source).?.at(op.index).boxable;
     }
 
     /// Whether a value of this layout can be a representation shell: a struct,
@@ -6004,6 +6042,7 @@ const Certifier = struct {
         var proc_stmts = std.ArrayList(LIR.CFStmtId).empty;
         defer proc_stmts.deinit(self.allocator);
         try arc_solve.collectProcStatements(self.allocator, self.store, body, &proc_stmts);
+        try self.collectInlineViews(proc_stmts.items);
         try self.certifyReadSlotRows(proc, proc_stmts.items);
         const published_outcomes = self.sigs.outcomesOf(self.current_sig);
         if (published_outcomes.len != 0) {
@@ -7116,8 +7155,7 @@ const Certifier = struct {
     /// slot holds. Returns whether the read leaves its value in such a slot.
     fn checkBoxReleaseStamp(self: *Certifier, target: LIR.LocalId, op: LIR.RefOp, extra: LIR.RefExtra) CertifyError!bool {
         const boxable = switch (op.kind) {
-            .field => self.store.getLocal(op.source).product != .none and
-                arc_dismantle.ProductFields.of(self.store, self.layouts, op.source).?.at(op.index).boxable,
+            .field => self.readsBoxableField(op),
             .tag_payload_struct => extra.payload_boxable,
             .local, .discriminant, .tag_payload, .list_reinterpret, .nominal => false,
         };
@@ -14594,6 +14632,69 @@ test "certify flags an owned parameter's release of a slot its row says it never
     var f = try CertifyTest.init(testing.allocator);
     defer f.deinit();
     try testing.expectError(error.Certification, certifyOwnedReadSlotCall(&f, .before_call, true));
+}
+
+/// Certifies `caller(whole) { view = whole.0; x = take view.0; release x;
+/// helper(view) }`, where `whole` is an owned dynamic record whose one
+/// refcounted slot is the `x` in its nested record, and `helper` owns that
+/// record's slots and reads none of them. `container` says where the record
+/// is: in the frame, or in an allocation some other value holds.
+fn certifyInlineViewCall(f: *CertifyTest, container: LIR.DynStorage) CertifyError!void {
+    const dynamic = try f.layouts.dynamicLayout();
+    const desc = try f.local(.opaque_ptr);
+    const shape = try f.store.addStmtRow(LIR.ProductShape, .{
+        .layouts = try f.store.addU32Span(&.{ @backingInt(layout_mod.Idx.str), @backingInt(layout_mod.Idx.i64) }),
+        .slots = try f.store.addU32Span(&.{ 0, 1, 2 }),
+        .descriptors = try f.store.addLocalSpan(&.{ desc, desc }),
+    });
+    const param = try f.store.addLocal(.{ .layout_idx = dynamic, .dyn = .{ .desc = desc, .storage = .param }, .product = shape });
+    const helper_count = try f.local(.i64);
+    const helper = try f.addProc(&.{ desc, param }, try fieldReadStmt(f, helper_count, param, 1, try f.ret(helper_count)), .i64);
+
+    const whole = try f.store.addLocal(.{
+        .layout_idx = dynamic,
+        .dyn = .{ .desc = desc, .storage = container },
+        .product = try f.store.addStmtRow(LIR.ProductShape, .{
+            .layouts = try f.store.addU32Span(&.{ @backingInt(dynamic), @backingInt(layout_mod.Idx.i64) }),
+            .slots = try f.store.addU32Span(&.{ 0, 2, 3 }),
+            .descriptors = try f.store.addLocalSpan(&.{ desc, desc }),
+        }),
+    });
+    const view = try f.store.addLocal(.{ .layout_idx = dynamic, .dyn = .{ .desc = desc, .storage = .view }, .product = shape });
+    const x = try f.local(.str);
+    const count = try f.local(.i64);
+    const call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = count,
+        .proc = helper,
+        .args = try f.store.addLocalSpan(&.{ desc, view }),
+        .next = try f.ret(count),
+    } }, .test_fixture);
+    const take_x = try takeFieldStmt(f, x, view, 0, try f.decrefStmt(x, .str, call));
+    _ = try f.addProc(&.{ desc, whole }, try fieldReadStmt(f, view, whole, 0, take_x), .i64);
+
+    const sigs: [2]arc_sig.RcSig = .{ .{}, .{} };
+    const rows = [_]arc_sig.ParamReadSlots{.{ .position = 1, .slots = 0 }};
+    var spans: [2]arc_sig.ReadSlotSpan = .{ .empty, .empty };
+    spans[@backingInt(helper)] = .{ .start = 0, .len = 1 };
+    return certifyStore(f.allocator, &f.store, &f.layouts, .{
+        .sigs = &sigs,
+        .read_slots = &rows,
+        .read_slot_spans = &spans,
+    }, &.{}, &f.diag);
+}
+
+test "certify passes a view of the frame's own bytes once every slot it names has left" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    errdefer std.debug.print("{s}\n", .{f.diag.message()});
+    try certifyInlineViewCall(&f, .param);
+}
+
+test "certify flags a view into an allocation once every slot it names has left" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try testing.expectError(error.Certification, certifyInlineViewCall(&f, .view));
+    try testing.expect(std.mem.find(u8, f.diag.message(), "dead refcounted local") != null);
 }
 
 /// pair = {a, b}; x = pair.0 (take); release x; y = pair.1 (take); release y;

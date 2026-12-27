@@ -26487,6 +26487,45 @@ test "ARC descriptor-backed outcome refines through a descriptor discriminant re
     }
 }
 
+test "an outcome's refining switch is found past the RC statements placed before it" {
+    const Placed = enum { release, taken_field, read_field, counted_field };
+    for ([_]Placed{ .release, .taken_field, .read_field, .counted_field }) |placed| {
+        var d = try DynFixture.init();
+        defer d.deinit();
+        const f = &d.f;
+        const desc = try d.desc();
+        const result = try d.value(desc, .frame);
+        const disc = try f.local(.u32);
+        const record = try d.value(desc, .param);
+        f.store.getLocalPtr(record).product = try f.store.addStmtRow(LIR.ProductShape, .{
+            .layouts = try f.store.addU32Span(&.{ @backingInt(layout_mod.Idx.str), @backingInt(layout_mod.Idx.str) }),
+            .slots = try f.store.addU32Span(&.{ 0, 1, 2 }),
+            .descriptors = try f.store.addLocalSpan(&.{ desc, desc }),
+        });
+        const field = try f.local(.str);
+        const ret = try f.ret(result);
+        const refine = try f.switchStmt(disc, ret, ret, null);
+        const read = try d.op(disc, .{ .tag_discriminant = .{ .base = result, .desc = desc } }, refine);
+        const next = switch (placed) {
+            .counted_field => try d.op(null, .{ .count_field = .{ .base = record, .field = 0, .change = .release } }, read),
+            .release, .taken_field, .read_field => next: {
+                const release = try f.store.addCFStmt(.{ .decref = .{ .value = field, .rc = try f.store.addRcHelperRef(LIR.RcHelper.fromConcrete(.{ .op = .decref, .layout_idx = .str })), .next = read } }, .test_fixture);
+                if (placed == .release) break :next release;
+                break :next try f.store.addCFStmt(.{ .assign_ref = .{
+                    .target = field,
+                    .op = .field(record, 0),
+                    .extra = try f.store.addOptionalStmtRow(LIR.RefExtra, .{ .take_kind = if (placed == .taken_field) .take else .none }),
+                    .next = release,
+                } }, .test_fixture);
+            },
+        };
+        const found = try arc_solve.findOutcomeRefinement(testing.allocator, &f.store, &f.layouts, result, next, .{ .start = 0, .len = 2 }, .skipped);
+        try testing.expectEqual(if (placed == .read_field) null else @as(?LIR.CFStmtId, refine), found);
+        // Before RC insertion each of these is the program's own statement.
+        try testing.expectEqual(null, try arc_solve.findOutcomeRefinement(testing.allocator, &f.store, &f.layouts, result, next, .{ .start = 0, .len = 2 }, .absent));
+    }
+}
+
 test "ARC dynamic product takes independently stored fields and preserves aliases" {
     for ([_]bool{ false, true }) |keep_record| {
         var d = try DynFixture.init();

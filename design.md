@@ -34724,11 +34724,15 @@ container that the callee's row (or every slot, without a row) names, and an
 owned position consumes exactly the units of the slots its row names: a
 caller that also gives up or forgets the others is unbalanced. A row at a
 position whose slots the call does not record is rejected, since neither
-side could say which units move. A borrowed
+side could say which units move. A
 position whose row names none of an inline aggregate argument's refcounted
 slots reads only the argument's inline bytes, like a scalar field read, so it
 needs the argument's representation rather than a live unit: the container
-may have given every stored unit away. The
+may have given every stored unit away. A dynamic view is such an aggregate
+when its one definition reads a field stored in place in a record whose bytes
+the procedure itself holds, as a captured value is a view into the capture
+record its procedure took into its frame. A view into an allocation needs a
+live unit, since the bytes go with the allocation. The
 debug interpreter validates a parameter's value without the slots
 its procedure never reads (`LirProcSpec.rc_param_unread_slots`), which may
 hold stale bytes of a field its caller gave away; ARC names the same slots

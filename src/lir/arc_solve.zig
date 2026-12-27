@@ -1935,7 +1935,11 @@ const OutcomeBitAccum = struct {
 /// Whether RC statements may lie between a call and the switch that refines
 /// its outcome. Insertion and field dismantling read the program before ARC
 /// places any; certification reads it after, where RC bookkeeping may sit
-/// anywhere on the way and changes nothing about which switch refines.
+/// anywhere on the way and changes nothing about which switch refines. The
+/// bookkeeping is the RC statements, the stamped reads whose units they count
+/// (`LIR.TakeKind`), and the counts of a field in its slot
+/// (`DynOp.count_field`): a caller releases the slots its callee never reads
+/// field by field after the call.
 pub const RefinementRcStatements = enum { absent, skipped };
 
 /// The switch that refines a direct call's outcome, when the result-control
@@ -1980,7 +1984,11 @@ pub fn findOutcomeRefinement(
                     discriminant = assign.target;
                     cursor = assign.next;
                 },
-                .field, .tag_payload, .tag_payload_struct, .list_reinterpret, .nominal => return null,
+                .field, .tag_payload, .tag_payload_struct => {
+                    if (rc_statements == .absent or store.stmtRowOrDefault(assign.extra).take_kind == .none) return null;
+                    cursor = assign.next;
+                },
+                .list_reinterpret, .nominal => return null,
             },
             .dyn => |dyn_stmt| switch (store.stmtRow(dyn_stmt.data)) {
                 // A result known by its descriptor reads its discriminant
@@ -1997,7 +2005,6 @@ pub fn findOutcomeRefinement(
                 .table_entry,
                 .copy,
                 .field_addr,
-                .count_field,
                 .list_item_addr,
                 .box_payload_addr,
                 .tag_payload_addr,
@@ -2016,6 +2023,10 @@ pub fn findOutcomeRefinement(
                 .view,
                 .adapt,
                 => return null,
+                .count_field => switch (rc_statements) {
+                    .absent => return null,
+                    .skipped => cursor = dyn_stmt.next,
+                },
             },
             .join => |join| {
                 // A statement `match` over the result declares its merge join
