@@ -63875,8 +63875,9 @@ fn typeStructuralDeriveBlocker(
 }
 
 /// Record the argument each formal of `nominal`'s declaration stands for in
-/// this application. The first application a walk meets keeps its arguments:
-/// the walk enters a declaration's template once, from there.
+/// this application. A receiver that applies one declaration several times
+/// contains its backing with each application's arguments, so the first
+/// application's describe a part the receiver really has.
 fn recordFormalArgs(self: *Self, formal_args: *snapshot_mod.Store.FormalArgs, nominal: types_mod.NominalType) Allocator.Error!void {
     const decl_idx = self.types.lookupNominalDecl(nominal) orelse return;
     const formals = self.types.sliceVars(self.types.getNominalDecl(decl_idx).formals);
