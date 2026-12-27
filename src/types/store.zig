@@ -170,9 +170,10 @@ inline fn openUncommittedTail(word: Desc.Word) bool {
 
 /// Watched classes. Changing one's kind, committing one that is an uncommitted
 /// row tail, or relinking one of its slots advances the generation for every
-/// consumer; a rank or any other flag write does not. A boundary quantifying a
-/// watched uncommitted tail is counted apart (`tails_quantified`), so it ends
-/// no read of a class's kind.
+/// consumer; a rank or any other flag write does not. Merging one into a class
+/// that reads the same moves the watch there (`keepThroughMerge`). A boundary
+/// quantifying a watched uncommitted tail is counted apart (`tails_quantified`),
+/// so it ends no read of a class's kind.
 const ClassWatch = struct {
     watched: std.DynamicBitSetUnmanaged = .{},
     watched_list: std.ArrayListUnmanaged(u32) = .empty,
@@ -193,6 +194,9 @@ const ClassWatch = struct {
     /// Whether a merge has anything to note: a class log or rank notes are
     /// open.
     merges_noted: bool = false,
+    /// Whether the writes under way only link two classes into one that reads
+    /// as each watched one did (`keepThroughMerge`).
+    keeping_reads: bool = false,
 
     fn updateLimit(self: *ClassWatch) void {
         self.merges_noted = self.logs_open != 0 or self.noted_before != 0;
@@ -207,7 +211,34 @@ const ClassWatch = struct {
     }
 
     fn noteWrite(self: *ClassWatch, desc_idx: DescStore.Idx) void {
-        if (self.isWatched(desc_idx)) self.advance();
+        if (self.isWatched(desc_idx) and !self.keeping_reads) self.advance();
+    }
+
+    /// Before class `a` merges into class `b`'s descriptor as `merged`: when
+    /// that reads the same as each of the two that is watched, watch the merged
+    /// class instead and return true. The caller resets `keeping_reads` once
+    /// the two are linked. Relating the parts of the two classes is part of the
+    /// unification that merges them, and one that fails ends every read
+    /// (`Store.endWatchedReads`), so what a watched class led to, the merged
+    /// class leads to as well.
+    fn keepThroughMerge(self: *ClassWatch, gpa: Allocator, a: DescStore.Idx, a_word: Desc.Word, b: DescStore.Idx, b_word: Desc.Word, merged: Desc.Word) Allocator.Error!bool {
+        const a_watched = self.isWatched(a);
+        const b_watched = self.isWatched(b);
+        if (!a_watched and !b_watched) return false;
+        if ((a_watched and !readsSame(a_word, merged)) or (b_watched and !readsSame(b_word, merged))) return false;
+        try self.watch(gpa, b);
+        self.keeping_reads = true;
+        return true;
+    }
+
+    /// Whether every read of a watched class with word `old` holds of one with
+    /// word `new`. An uncommitted tail undecided at one rank is undecided at
+    /// any lower one.
+    fn readsSame(old: Desc.Word, new: Desc.Word) bool {
+        return old.kind == new.kind and
+            old.uncommittedTail() == new.uncommittedTail() and
+            (old.rank == .generalized) == (new.rank == .generalized) and
+            (!old.uncommittedTail() or @backingInt(new.rank) <= @backingInt(old.rank));
     }
 
     fn noteQuantifiedTail(self: *ClassWatch, desc_idx: DescStore.Idx) void {
@@ -2368,12 +2399,19 @@ pub const Store = struct {
     }
 
     /// Watch a class's kind and, for an uncommitted row tail, that it is not
-    /// committed. A change of either, an occurrence leaving the class, or
-    /// rollback invalidates every such read made under the previous
-    /// generation. A read that also needs an uncommitted tail to be
-    /// unquantified compares `watchedTailsQuantified` too.
+    /// committed. A change of either, an occurrence leaving the class for one
+    /// that reads differently, a failed unification, or rollback invalidates
+    /// every such read made under the previous generation. A read that also
+    /// needs an uncommitted tail to be unquantified compares
+    /// `watchedTailsQuantified` too.
     pub fn watchClass(self: *Self, class: DescStore.Idx) Allocator.Error!void {
         try self.class_watch.watch(self.gpa, class);
+    }
+
+    /// End every read of a watched class: a unification that failed can have
+    /// merged two classes without relating their parts.
+    pub fn endWatchedReads(self: *Self) void {
+        self.class_watch.invalidateAll();
     }
 
     /// The generation under which reads of the watched classes are still valid.
@@ -5342,6 +5380,10 @@ pub const Store = struct {
 
         // The unifier computes merged content for b's descriptor destination.
         // Keep that destination even when balancing retains a's storage root.
+        const keeping_reads = try self.class_watch.keepThroughMerge(self.gpa, a_data.desc_idx, a_word, b_data.desc_idx, b_word, merged_row.word);
+        defer if (keeping_reads) {
+            self.class_watch.keeping_reads = false;
+        };
         try self.setDescRow(family, b_data.desc_idx, merged_row);
         self.relinking_compared_classes = true;
         defer self.relinking_compared_classes = false;
@@ -7318,6 +7360,66 @@ test "a recycled descriptor is neither settled nor watched" {
     try std.testing.expect(!store.isSettled(reissued));
     const index: u32 = @backingInt(settled_desc);
     try std.testing.expect(!(index < store.class_watch.watched.bit_length and store.class_watch.watched.isSet(index)));
+}
+
+test "a watched class merged into one that reads the same stays watched" {
+    const gpa = std.testing.allocator;
+    const record: Content = .{ .structure = .empty_record };
+    const tags: Content = .{ .structure = .empty_tag_union };
+    const unbound: Content = .{ .flex = types.Flex.init() };
+    const Case = struct { watched: Content, other: Content, merged: Content, kept: bool };
+    for ([_]Case{
+        .{ .watched = record, .other = record, .merged = record, .kept = true },
+        .{ .watched = unbound, .other = unbound, .merged = unbound, .kept = true },
+        // The unwatched class may change.
+        .{ .watched = tags, .other = unbound, .merged = tags, .kept = true },
+        .{ .watched = unbound, .other = tags, .merged = tags, .kept = false },
+        .{ .watched = record, .other = tags, .merged = .err, .kept = false },
+    }) |case| {
+        for ([_]bool{ false, true }) |watched_last| {
+            var store = try Store.init(gpa);
+            defer store.deinit();
+            const watched = try store.freshFromContentWithRank(case.watched, Rank.outermost);
+            const other = try store.freshFromContentWithRank(case.other, Rank.outermost);
+            try store.watchClass(store.resolveVar(watched).desc_idx);
+            const before = store.watchedClassGeneration();
+            const a, const b = if (watched_last) .{ other, watched } else .{ watched, other };
+            try store.union_(a, b, .{ .content = case.merged, .rank = Rank.outermost });
+            try std.testing.expectEqual(case.kept, store.watchedClassGeneration() == before);
+            if (!case.kept) continue;
+            // The merged class is watched in its place.
+            const after = store.watchedClassGeneration();
+            try store.setVarContent(other, .err);
+            try std.testing.expect(store.watchedClassGeneration() != after);
+        }
+    }
+}
+
+test "committing a watched tail through a merge and a failed unification each end watched reads" {
+    const gpa = std.testing.allocator;
+    var store = try Store.init(gpa);
+    defer store.deinit();
+    const tags: Content = .{ .structure = .empty_tag_union };
+    const tail = try store.freshFromContentWithRank(tags, Rank.outermost);
+    try store.markUncommittedTagTail(tail);
+    try store.watchClass(store.resolveVar(tail).desc_idx);
+    const watched = store.watchedClassGeneration();
+
+    // Meeting another uncommitted tail leaves it one.
+    const other_tail = try store.freshFromContentWithRank(tags, Rank.outermost);
+    try store.markUncommittedTagTail(other_tail);
+    try store.union_(tail, other_tail, .{ .content = tags, .rank = Rank.outermost });
+    try std.testing.expectEqual(watched, store.watchedClassGeneration());
+
+    const committed = try store.freshFromContentWithRank(tags, Rank.outermost);
+    try store.union_(tail, committed, .{ .content = tags, .rank = Rank.outermost });
+    try std.testing.expect(!store.resolveVar(tail).desc.flags.uncommitted_tag_tail);
+    try std.testing.expect(store.watchedClassGeneration() != watched);
+
+    try store.watchClass(store.resolveVar(tail).desc_idx);
+    const again = store.watchedClassGeneration();
+    store.endWatchedReads();
+    try std.testing.expect(store.watchedClassGeneration() != again);
 }
 
 test "a class a default chose keeps that mark when it meets a frozen class" {

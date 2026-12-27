@@ -438,6 +438,12 @@ pub const MethodRegistryEntry = struct {
     /// The evidence of inspection's use of this override at
     /// `inspect_override`, published with the module's dispatch evidence.
     inspect_evidence: collections.OptionalId(EvidenceNodeId) = .none,
+    /// The literals inspection's use leaves open in the owner's type
+    /// arguments, a range of `CheckedProcedureTemplateTable.literal_requirements_pool`
+    /// (design.md "Literal Arguments"): each inspected type gives the use one
+    /// literal argument per entry. Empty where the owner takes no type
+    /// argument.
+    inspect_literal_requirements: artifact_serialize.Span = .{},
 };
 
 /// The `to_inspect` method generic inspection calls for an owner, the checked
@@ -447,6 +453,9 @@ pub const InspectOverride = struct {
     target: MethodTarget,
     callable_ty: CheckedTypeId,
     evidence: EvidenceNodeId,
+    literal_requirements: artifact_serialize.Span,
+    /// The override's position in `MethodRegistry.entries`.
+    entry: u32,
 };
 
 /// Public `MethodRegistry` declaration.
@@ -488,14 +497,22 @@ pub const MethodRegistry = struct {
     pub fn inspectOverride(self: *const MethodRegistry, key: MethodKey) ?InspectOverride {
         var normalized = key;
         collections.CompactWriter.zeroValuePadding(MethodKey, @ptrCast(&normalized));
-        const found = artifact_serialize.binarySearchByKey(MethodRegistryEntry, MethodKey, self.entries.items(), normalized, methodEntryOrder) orelse return null;
+        const index = artifact_serialize.binarySearchIndexByKey(MethodRegistryEntry, MethodKey, self.entries.items(), normalized, methodEntryOrder) orelse return null;
+        return self.inspectOverrideAt(@intCast(index));
+    }
+
+    /// The inspect override entry `index` holds, or null when it holds none.
+    pub fn inspectOverrideAt(self: *const MethodRegistry, index: u32) ?InspectOverride {
+        const found = self.entries.items()[index];
         const callable_ty = found.inspect_override.get() orelse return null;
         return .{
-            .target = self.entryTarget(found.*) orelse
+            .target = self.entryTarget(found) orelse
                 base.invariant("checked static dispatch registry invariant violated: rejected declaration was recorded as an inspect override", .{}),
             .callable_ty = callable_ty,
             .evidence = found.inspect_evidence.get() orelse
                 base.invariant("checked static dispatch registry invariant violated: inspect override had no published use evidence", .{}),
+            .literal_requirements = found.inspect_literal_requirements,
+            .entry = index,
         };
     }
 
@@ -1264,12 +1281,19 @@ pub const EvidenceNested = union(enum(u8)) {
     /// Checking recorded the target scheme instantiation, so publication
     /// resolved every nested obligation explicitly.
     resolved: artifact_serialize.Span,
-    /// Target selection occurred after checking settled the dispatcher, or
-    /// checking explicitly closed a concrete recursive dispatch. The edge
-    /// derives the target's declared evidence params from their
+    /// Target selection occurred after checking settled the dispatcher. The
+    /// edge derives the target's declared evidence params from their
     /// checker-recorded paths over its concrete callable, and from the
     /// callables of the requirement targets it selects.
     from_callable,
+    /// Checking closed a recursive dispatch: this edge restates the
+    /// obligation of the node named here, whose evidence reaches this edge,
+    /// so its evidence is that node's, which holds more than its type
+    /// determines: sealing makes any other recursive edge `from_callable`.
+    /// Checking also proved the target's evidence params derive from this
+    /// edge's callable as `from_callable`'s do, for a consumer that selects
+    /// methods by type.
+    recursive: EvidenceNodeId,
     /// The edge instantiated the scheme of the exact procedure alias the
     /// target was reached through (`EvidenceTargetInstantiation.alias`), and
     /// publication resolved every obligation of that alias's scheme, in its
@@ -1292,6 +1316,10 @@ pub const EvidenceNode = struct {
     /// this edge, in the target scheme's `scheme_vars` order. Empty for a
     /// monomorphic target.
     subst: artifact_serialize.Span = .{},
+    /// Whether the dispatcher's type alone selects this target and all of its
+    /// evidence, so a consumer that knows only the type reaches the same
+    /// answer. Set when publication seals the evidence graph.
+    determined_by_type: bool = false,
 };
 
 /// An `EvidenceNode` as a published plan table stores it: its target's alias
@@ -1303,6 +1331,7 @@ pub const StoredEvidenceNode = struct {
     instantiation: EvidenceTargetInstantiation,
     nested: EvidenceNested = .{ .resolved = .{} },
     subst: artifact_serialize.Span = .{},
+    determined_by_type: bool = false,
 
     /// Store `node`, appending its target's alias, if it has one, to `aliases`.
     pub fn store(allocator: Allocator, aliases: *std.ArrayList(MethodAlias), node: EvidenceNode) Allocator.Error!StoredEvidenceNode {
@@ -1313,6 +1342,7 @@ pub const StoredEvidenceNode = struct {
             .instantiation = node.instantiation,
             .nested = node.nested,
             .subst = node.subst,
+            .determined_by_type = node.determined_by_type,
         };
     }
 
@@ -1325,6 +1355,7 @@ pub const StoredEvidenceNode = struct {
             .instantiation = self.instantiation,
             .nested = self.nested,
             .subst = self.subst,
+            .determined_by_type = self.determined_by_type,
         };
     }
 };
@@ -1586,7 +1617,9 @@ pub const StaticDispatchCallPlan = struct {
     args: artifact_serialize.Span = .{},
     result_mode: StaticDispatchResultMode,
     /// Exact generated-codec contract selected for a structural parser or
-    /// encoder call. Absent for every other resolution kind.
+    /// encoder call, or the contract of a derived comparison or hash whose
+    /// type does not determine its component methods. Absent for every other
+    /// resolution.
     generated_codec_derivation: collections.OptionalId(GeneratedCodecDerivationId) = .none,
     /// Assigned by `resolveTotalDispatchPlans` during CheckedModule construction; the default is
     /// a construction placeholder the pass overwrites for every plan.
@@ -1600,18 +1633,44 @@ pub const StaticDispatchCallPlan = struct {
 
 comptime {
     std.debug.assert(@sizeOf(StaticDispatchCallPlan) == 88);
-    std.debug.assert(@sizeOf(StoredEvidenceNode) == 136);
+    std.debug.assert(@sizeOf(StoredEvidenceNode) == 140);
     std.debug.assert(@sizeOf(EvidenceParamRecord) == 60);
-    std.debug.assert(@sizeOf(MethodRegistryEntry) == 128);
+    std.debug.assert(@sizeOf(MethodRegistryEntry) == 136);
 }
 
 /// Public `StaticDispatchPlanId` declaration.
 pub const StaticDispatchPlanId = enum(u32) { _ };
 
-/// Kind of compiler-generated codec whose internal calls checking validated.
+/// Kind of compiler-generated method whose internal calls checking validated:
+/// a codec, or a derived `is_eq` or `to_hash` (design.md "Derived Comparison
+/// Evidence").
 pub const GeneratedCodecDerivationKind = enum(u8) {
     parser,
     encoder,
+    equality,
+    hash,
+
+    /// The derivation kind of a structural method, or null when lowering
+    /// derives the method without a checked contract.
+    pub fn ofStructural(kind: StructuralKind) ?GeneratedCodecDerivationKind {
+        return switch (kind) {
+            .parser => .parser,
+            .encoder => .encoder,
+            .equality => .equality,
+            .hash => .hash,
+            .map, .map_effectful => null,
+        };
+    }
+
+    /// Whether the kind derives a comparison or hash. Its contract is present
+    /// only where the compared type does not determine the methods its
+    /// components use; a codec's always is.
+    pub fn isComparison(kind: GeneratedCodecDerivationKind) bool {
+        return switch (kind) {
+            .equality, .hash => true,
+            .parser, .encoder => false,
+        };
+    }
 };
 
 /// Stable index of a checked generated-codec derivation contract.
@@ -1650,7 +1709,8 @@ pub const DictKeyRoute = enum(u32) {
     codec_with_key_start = 3,
 };
 
-/// One exact method edge inside a compiler-generated parser or encoder.
+/// One exact method edge inside a compiler-generated parser or encoder, or
+/// one component of a derived comparison or hash.
 pub const GeneratedCodecCall = struct {
     method: canonical.MethodNameId,
     /// Dense producer role among distinct subject obligations for `method`.
@@ -1668,7 +1728,10 @@ comptime {
     if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(GeneratedCodecCall) == 32);
 }
 
-/// Exact checked contract for one compiler-generated codec instantiation.
+/// Exact checked contract for one compiler-generated codec instantiation, or
+/// one derived comparison or hash. A comparison's or hash's calls are the
+/// component methods its type alone does not determine; its callable stands in
+/// each callable role and its operand type in each shape role.
 pub const GeneratedCodecDerivation = struct {
     /// Producer-proven equivalence class of the complete codec proof graph.
     /// Source/frozen roles remain specific to this contract for replay.
@@ -2141,9 +2204,9 @@ pub const StaticDispatchPlanTable = struct {
                         .result_mode = .{ .equality = .{
                             .structural_allowed = true,
                             .negated = eq.negated,
-                            .discriminant = if (zeroPayloadTagIdent(module, eq.rhs)) |tag_ident|
+                            .discriminant = if (module.moduleEnvConst().store.payloadFreeTag(eq.rhs)) |tag_ident|
                                 .{ .value_operand = 0, .tag = try names.internTagIdent(idents, tag_ident) }
-                            else if (zeroPayloadTagIdent(module, eq.lhs)) |tag_ident|
+                            else if (module.moduleEnvConst().store.payloadFreeTag(eq.lhs)) |tag_ident|
                                 .{ .value_operand = 1, .tag = try names.internTagIdent(idents, tag_ident) }
                             else
                                 null,
@@ -2515,12 +2578,22 @@ pub const StaticDispatchPlanTable = struct {
         return self.evidence_nodes.items()[@backingInt(id)].resolve(self.method_aliases.items());
     }
 
+    /// The node that holds the evidence of `id`: itself, or for a recursive
+    /// dispatch the node it repeats.
+    pub fn evidenceSource(self: *const StaticDispatchPlanTable, id: EvidenceNodeId) EvidenceNodeId {
+        var source = id;
+        while (true) switch (self.evidence_nodes.items()[@backingInt(source)].nested) {
+            .recursive => |repeated| source = repeated,
+            .resolved, .from_callable, .through_alias => return source,
+        };
+    }
+
     /// The evidence node's nested evidence, in the target scheme's canonical
     /// evidence-param order.
     pub fn nestedEvidence(self: *const StaticDispatchPlanTable, node: EvidenceNode) []const CheckedEvidence {
         const span = switch (node.nested) {
             .resolved => |resolved| resolved,
-            .from_callable => {
+            .from_callable, .recursive => {
                 base.invariant("callable-derived target evidence has no resolved checked-evidence span", .{});
             },
             .through_alias => {
@@ -2535,7 +2608,7 @@ pub const StaticDispatchPlanTable = struct {
     pub fn aliasScopeEvidence(self: *const StaticDispatchPlanTable, node: EvidenceNode) []const CheckedEvidence {
         const span = switch (node.nested) {
             .through_alias => |through_alias| through_alias,
-            .resolved, .from_callable => {
+            .resolved, .from_callable, .recursive => {
                 base.invariant("target evidence was read as an alias scope's evidence", .{});
             },
         };
@@ -3081,13 +3154,6 @@ fn pushExprOperands(
     if (first) |expr| pool.appendAssumeCapacity(.{ .checked_expr = reachedOperand(bodies, expr) });
     for (rest) |expr| pool.appendAssumeCapacity(.{ .checked_expr = reachedOperand(bodies, expr) });
     return .{ .start = start, .len = len };
-}
-
-fn zeroPayloadTagIdent(module: TypedCIR.Module, expr_idx: CIR.Expr.Idx) ?Ident.Idx {
-    const data = module.expr(expr_idx).data;
-    if (data == .e_zero_argument_tag) return data.e_zero_argument_tag.name;
-    if (data == .e_tag and data.e_tag.args.span.len == 0) return data.e_tag.name;
-    return null;
 }
 
 fn reachedOperand(bodies: anytype, expr: CIR.Expr.Idx) CIR.Expr.Idx {

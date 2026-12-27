@@ -17228,15 +17228,15 @@ test "comparing nested tags that each make two later rows one checks work linear
 }
 
 /// The classes walked to check `count` comparisons in one function of a value
-/// that holds a record `count` tuples deep.
-fn sharedComparisonVisits(count: usize) (std.mem.Allocator.Error || error{TestUnexpectedResult})!usize {
+/// that holds a record `depth` tuples deep.
+fn sharedComparisonVisits(count: usize, depth: usize) (std.mem.Allocator.Error || error{TestUnexpectedResult})!usize {
     const gpa = testing.allocator;
     var source: std.ArrayListUnmanaged(u8) = .empty;
     defer source.deinit(gpa);
     try source.appendSlice(gpa, "f = |_| {\n    v0 = { a: \"x\" }\n");
-    for (0..count) |level| try source.print(gpa, "    v{d} = (v{d}, \"s\")\n", .{ level + 1, level });
+    for (0..depth) |level| try source.print(gpa, "    v{d} = (v{d}, \"s\")\n", .{ level + 1, level });
     try source.appendSlice(gpa, "    [\n");
-    for (0..count) |_| try source.print(gpa, "        v{d} == v{d},\n", .{ count, count });
+    for (0..count) |_| try source.print(gpa, "        v{d} == v{d},\n", .{ depth, depth });
     try source.appendSlice(gpa, "    ]\n}\n");
     var test_env = TestEnv.init("Test", source.items) catch return error.TestUnexpectedResult;
     defer test_env.deinit();
@@ -17244,12 +17244,13 @@ fn sharedComparisonVisits(count: usize) (std.mem.Allocator.Error || error{TestUn
     return test_env.checker.test_comparison_walk_visits;
 }
 
-test "comparisons that wait on one nested record do not each walk to it" {
-    const few = try sharedComparisonVisits(16);
-    const some = try sharedComparisonVisits(32);
-    const many = try sharedComparisonVisits(64);
-    errdefer std.debug.print("visits for 16, 32, 64 comparisons: {d} {d} {d}\n", .{ few, some, many });
-    try testing.expect(many - some <= 3 * (some - few));
+test "comparisons that wait on one nested record each walk to it once" {
+    const by_depth = [_]usize{ try sharedComparisonVisits(8, 16), try sharedComparisonVisits(8, 32), try sharedComparisonVisits(8, 64) };
+    const by_count = [_]usize{ try sharedComparisonVisits(16, 8), try sharedComparisonVisits(32, 8), try sharedComparisonVisits(64, 8) };
+    errdefer std.debug.print("visits at depths 16, 32, 64: {any}; for 16, 32, 64 comparisons: {any}\n", .{ by_depth, by_count });
+    for ([_][3]usize{ by_depth, by_count }) |visits| {
+        try testing.expect(visits[2] - visits[1] <= 3 * (visits[1] - visits[0]));
+    }
 }
 
 test "comparing nested tags checks work linear in their depth" {

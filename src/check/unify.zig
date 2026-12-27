@@ -1080,8 +1080,12 @@ const Unifier = struct {
                     stack.shrinkRetainingCapacity(top);
                     self.scratch.frame_refused_tag_tails = .{};
                     self.processFrame(tag, payload) catch |err| switch (err) {
-                        error.ErroneousType => return error.ErroneousType,
+                        error.ErroneousType => {
+                            self.types_store.endWatchedReads();
+                            return error.ErroneousType;
+                        },
                         error.TypeMismatch => {
+                            self.types_store.endWatchedReads();
                             // The first failed pair is the leaf: a child mismatch a
                             // handler flags is raised again by its parent's frame,
                             // which relates no pair of its own.
