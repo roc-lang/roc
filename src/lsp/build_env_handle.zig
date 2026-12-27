@@ -10,6 +10,7 @@ const compile = @import("compile");
 const can = @import("can");
 const scope_map = @import("scope_map.zig");
 const source_symbols = @import("source_symbols.zig");
+const TypeNames = @import("type_names.zig").TypeNames;
 
 const Allocator = std.mem.Allocator;
 const BuildEnv = compile.BuildEnv;
@@ -32,6 +33,8 @@ pub const BuildEnvHandle = struct {
     scope_maps: std.ArrayList(ScopeMapEntry) = .empty,
     /// Refactoring indexes are LSP-only and allocated on the first query.
     symbol_indexes: std.ArrayList(source_symbols.Index) = .empty,
+    /// How this env's documents name types, built on first request.
+    type_names: std.ArrayList(*TypeNames) = .empty,
 
     const ScopeMapEntry = struct {
         module_env: *const ModuleEnv,
@@ -106,6 +109,18 @@ pub const BuildEnvHandle = struct {
         return &self.symbol_indexes.items[self.symbol_indexes.items.len - 1];
     }
 
+    /// How the document at `document_path`, checked as `module_env`, names
+    /// types. The result stays valid until the handle is freed.
+    pub fn typeNames(self: *BuildEnvHandle, module_env: *ModuleEnv, document_path: []const u8) Allocator.Error!*TypeNames {
+        for (self.type_names.items) |names| {
+            if (names.env == module_env) return names;
+        }
+        try self.type_names.ensureUnusedCapacity(self.allocator, 1);
+        const names = try TypeNames.create(self.allocator, self.envPtr(), module_env, document_path);
+        self.type_names.appendAssumeCapacity(names);
+        return names;
+    }
+
     /// Retain the handle for an additional owner.
     pub fn retain(self: *BuildEnvHandle, owner: []const u8) void {
         self.ref_count += 1;
@@ -138,6 +153,8 @@ pub const BuildEnvHandle = struct {
             self.scope_maps.deinit(self.allocator);
             for (self.symbol_indexes.items) |*index| index.deinit();
             self.symbol_indexes.deinit(self.allocator);
+            for (self.type_names.items) |names| names.destroy(self.allocator);
+            self.type_names.deinit(self.allocator);
             self.env.deinit();
             self.allocator.free(self.cwd);
             self.allocator.destroy(self);
