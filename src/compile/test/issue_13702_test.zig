@@ -42,14 +42,54 @@ fn isListSetWorker(store: *const lir.LirStore, proc: lir.LIR.LirProcSpecId) bool
     return std.mem.eql(u8, name, "Builtin.List.set") or std.mem.startsWith(u8, name, "Builtin.List.set@");
 }
 
-/// How many reachable `incref`s retain a local that is passed as
-/// `List.set`'s list argument.
+/// Where each local that names another value of its procedure got it: the
+/// local it renames, or the field of a record it reads.
+const ValueSources = struct {
+    const Source = struct { local: lir.LIR.LocalId, field: ?u32 };
+
+    reads: collections.DenseMap(lir.LIR.LocalId, Source),
+    records: collections.DenseMap(lir.LIR.LocalId, lir.LIR.LocalSpan),
+
+    fn note(self: *ValueSources, stmt: lir.LIR.CFStmt) std.mem.Allocator.Error!void {
+        if (stmt == .assign_struct) try self.records.put(stmt.assign_struct.target, stmt.assign_struct.fields);
+        if (stmt != .assign_ref) return;
+        const op = stmt.assign_ref.op;
+        const field: ?u32 = switch (op.kind) {
+            .local, .nominal, .list_reinterpret => null,
+            .field => op.index,
+            .discriminant, .tag_payload, .tag_payload_struct => return,
+        };
+        try self.reads.put(stmt.assign_ref.target, .{ .local = op.source, .field = field });
+    }
+
+    /// The local `local` renames, through any record it was stored in and
+    /// read back out of, or null when it names its own value.
+    fn sourceOf(self: *const ValueSources, store: *const lir.LirStore, local: lir.LIR.LocalId) ?lir.LIR.LocalId {
+        const read = self.reads.get(local) orelse return null;
+        const field = read.field orelse return read.local;
+        var record = read.local;
+        while (self.records.get(record) == null) {
+            const outer = self.reads.get(record) orelse return null;
+            if (outer.field != null) return null;
+            record = outer.local;
+        }
+        return GuardedList.at(store.getLocalSpan(self.records.get(record).?), field);
+    }
+};
+
+/// How many reachable `incref`s retain the list passed to `List.set`, under
+/// any local that names it.
 fn listSetRetains(store: *const lir.LirStore) harness.LowerToLirHarnessError!usize {
     const allocator = std.testing.allocator;
     var set_lists = collections.DenseMap(lir.LIR.LocalId, void).init(allocator);
     defer set_lists.deinit();
+    var set_args: std.ArrayList(lir.LIR.LocalId) = .empty;
+    defer set_args.deinit(allocator);
     var increfs: std.ArrayList(lir.LIR.LocalId) = .empty;
     defer increfs.deinit(allocator);
+    var sources: ValueSources = .{ .reads = .init(allocator), .records = .init(allocator) };
+    defer sources.reads.deinit();
+    defer sources.records.deinit();
 
     var pending: std.ArrayList(lir.LIR.CFStmtId) = .empty;
     defer pending.deinit(allocator);
@@ -61,21 +101,28 @@ fn listSetRetains(store: *const lir.LirStore) harness.LowerToLirHarnessError!usi
     while (pending.pop()) |id| {
         if ((try seen.getOrPut(id)).found_existing) continue;
         const stmt = store.getCFStmt(id);
+        try sources.note(stmt);
         if (stmt == .incref) try increfs.append(allocator, stmt.incref.value);
         if (stmt == .assign_low_level and stmt.assign_low_level.op == .list_set) {
-            _ = try set_lists.getOrPut(GuardedList.at(store.getLocalSpan(stmt.assign_low_level.args), 0));
+            try set_args.append(allocator, GuardedList.at(store.getLocalSpan(stmt.assign_low_level.args), 0));
         }
         if (stmt == .assign_call and isListSetWorker(store, stmt.assign_call.proc)) {
-            _ = try set_lists.getOrPut(GuardedList.at(store.getLocalSpan(stmt.assign_call.args), 0));
+            try set_args.append(allocator, GuardedList.at(store.getLocalSpan(stmt.assign_call.args), 0));
         }
         try lir.BodyClone.appendSuccessors(store, &pending, id, allocator);
+    }
+    try std.testing.expect(set_args.items.len > 0);
+    for (set_args.items) |arg| {
+        var name: ?lir.LIR.LocalId = arg;
+        while (name) |local| : (name = sources.sourceOf(store, local)) {
+            if ((try set_lists.getOrPut(local)).found_existing) break;
+        }
     }
 
     var retained: usize = 0;
     for (increfs.items) |value| {
         if (set_lists.get(value) != null) retained += 1;
     }
-    try std.testing.expect(set_lists.count() > 0);
     return retained;
 }
 

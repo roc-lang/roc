@@ -4510,28 +4510,50 @@ const HandedBackParams = struct {
                         // paths that read it.
                         try result.reads.append(allocator, .{ .component = target, .container = source.container, .slots = source.slots });
                         const required = try containerSlots(solver, assign.target) orelse continue;
-                        const payload: @FieldType(@FieldType(Container, "source"), "payload") = .{
-                            .container = source.container,
-                            .slots = source.slots,
-                            .variant = assign.op.variant_index,
-                        };
-                        const container = for (result.containers.items[first_container..], first_container..) |existing, index| {
-                            if (existing.source == .payload and std.meta.eql(existing.source.payload, payload)) break index;
-                        } else new: {
-                            try result.containers.append(allocator, .{ .source = .{ .payload = payload }, .required = required });
-                            break :new result.containers.items.len - 1;
-                        };
-                        try places.put(assign.target, .at(solver, assign.target, @intCast(container), required, 0));
+                        const container = try result.payloadContainer(allocator, first_container, source, assign.op.variant_index, required);
+                        try places.put(assign.target, .at(solver, assign.target, container, required, 0));
                     },
                     .tag_payload => {
-                        if (!arc_dismantle.projectionOwnsAllRc(store, layouts, assign.op.source, assign.target, arc_dismantle.encodeProjection(assign.op).?)) continue;
-                        try result.reads.append(allocator, .{ .component = target, .container = source.container, .slots = source.slots });
+                        if (arc_dismantle.projectionOwnsAllRc(store, layouts, assign.op.source, assign.target, arc_dismantle.encodeProjection(assign.op).?)) {
+                            try result.reads.append(allocator, .{ .component = target, .container = source.container, .slots = source.slots });
+                            continue;
+                        }
+                        const union_layout = layouts.getLayout(store.getLocal(assign.op.source).layout_idx);
+                        if (union_layout.tag != .tag_union) continue;
+                        const payload_idx = layouts.getTagUnionInfo(union_layout).variants.get(assign.op.variant_index).payload_layout;
+                        if (layouts.getLayout(payload_idx).tag != .struct_ or layouts.ownershipSlotCount(payload_idx) > 64) continue;
+                        var payload_slots = std.ArrayList(layout_mod.Store.RcSlot).empty;
+                        defer payload_slots.deinit(allocator);
+                        try layouts.appendRcSlots(allocator, payload_idx, 0, &payload_slots);
+                        var required: u64 = 0;
+                        for (payload_slots.items) |slot| required |= @as(u64, 1) << @intCast(slot.slot);
+                        const container = try result.payloadContainer(allocator, first_container, source, assign.op.variant_index, required);
+                        const first: u6 = @intCast(layouts.ownershipSlotBase(payload_idx, assign.op.index));
+                        const slots = arc_read_slots.allSlots(layouts.ownershipSlotCount(store.getLocal(assign.target).layout_idx)) << first;
+                        try places.put(assign.target, .at(solver, assign.target, container, slots, first));
+                        try result.reads.append(allocator, .{ .component = target, .container = container, .slots = slots });
                     },
                     .discriminant, .list_reinterpret => {},
                 }
             }
         }
         return result;
+    }
+
+    /// The container for the payload of `variant` in the union at `place`,
+    /// which every read of that payload in the procedure shares. The
+    /// procedure's containers start at `first_container`.
+    fn payloadContainer(self: *HandedBackParams, allocator: Allocator, first_container: usize, place: Place, variant: u32, required: u64) Allocator.Error!u32 {
+        for (self.containers.items[first_container..], first_container..) |existing, index| {
+            if (existing.source != .payload) continue;
+            const payload = existing.source.payload;
+            if (payload.container == place.container and payload.slots == place.slots and payload.variant == variant) return @intCast(index);
+        }
+        try self.containers.append(allocator, .{
+            .source = .{ .payload = .{ .container = place.container, .slots = place.slots, .variant = variant } },
+            .required = required,
+        });
+        return @intCast(self.containers.items.len - 1);
     }
 
     /// The slots of a container that hold refcounted units: a product's, or
