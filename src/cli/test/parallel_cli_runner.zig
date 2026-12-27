@@ -744,6 +744,7 @@ const CustomCase = enum {
     default_platform_float_libcalls_x64netbsd,
     default_platform_build_x64openbsd,
     default_platform_float_libcalls_x64openbsd,
+    default_platform_large_copy,
     default_platform_build_wasm32,
     default_platform_wasm32_archive_reproducible,
     native_build_thread_count_reproducible,
@@ -1296,6 +1297,7 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .glue_spec_with_errors,
         .glue_c_tests,
         .glue_type_name_plan_tests,
+        .default_platform_large_copy,
         .glue_rust_tests,
         .roc_test_skips_url_dependency_expects,
         .issue_12592_inference_reuse_current_tests,
@@ -5374,6 +5376,7 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform x64netbsd links float library calls on every backend", .body = .{ .custom = .default_platform_float_libcalls_x64netbsd } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform x64openbsd succeeds", .body = .{ .custom = .default_platform_build_x64openbsd } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform x64openbsd links float library calls on every backend", .body = .{ .custom = .default_platform_float_libcalls_x64openbsd } },
+    .{ .id = 0, .suite = .subcommands, .name = "a built default platform program moves a list larger than the stack", .body = .{ .custom = .default_platform_large_copy } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform wasm32 archive succeeds", .body = .{ .custom = .default_platform_build_wasm32 } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform wasm32 archive output is reproducible", .body = .{ .custom = .default_platform_wasm32_archive_reproducible } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build native dev output is identical across thread counts and repeated builds", .timeout_ms = 600_000, .body = .{ .custom = .native_build_thread_count_reproducible } },
@@ -8839,6 +8842,7 @@ fn runCustomCase(
         .default_platform_float_libcalls_x64netbsd => customDefaultPlatformFloatLibcallsBuild(io, allocator, &env, &timer, timeout_ms, .x64netbsd),
         .default_platform_build_x64openbsd => customDefaultPlatformBuild(io, allocator, &env, &timer, timeout_ms, .x64openbsd),
         .default_platform_float_libcalls_x64openbsd => customDefaultPlatformFloatLibcallsBuild(io, allocator, &env, &timer, timeout_ms, .x64openbsd),
+        .default_platform_large_copy => customDefaultPlatformLargeCopy(io, allocator, &env, &timer, timeout_ms),
         .default_platform_build_wasm32 => customDefaultPlatformBuild(io, allocator, &env, &timer, timeout_ms, .wasm32),
         .default_platform_wasm32_archive_reproducible => customDefaultPlatformWasm32ArchiveReproducible(io, allocator, &env, &timer, timeout_ms),
         .issue_12798_cache_determinism => customIssue12798CacheDeterminism(io, allocator, &env, &timer, timeout_ms),
@@ -20109,6 +20113,44 @@ fn customLlvmObjectsLeaveOnlyRocSymbols(
                 .stderr_exact = "",
             })) |failure| return failure;
         }
+    }
+    return null;
+}
+
+/// A default platform program built for this host copies a list far larger than
+/// its stack. `roc build` is needed because only a standalone executable copies
+/// with the memory routines and stack that a user's program has.
+fn customDefaultPlatformLargeCopy(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+) ?TestResult {
+    for ([_][]const u8{ "--opt=dev", "--opt=speed" }) |opt_arg| {
+        const output_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, opt_arg["--opt=".len..] }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate output path: {}", .{err});
+        const out_arg = outputArg(allocator, output_path) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate output arg: {}", .{err});
+        if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
+            .args = &.{ "build", opt_arg, "--no-cache", out_arg },
+            .roc_file = "test/cli/default_platform_large_copy.roc",
+            .contains = &.{.{ .stream = .stdout, .text = "successfully building" }},
+        })) |failure| return failure;
+
+        const executable_path = runnableOutputPath(io, allocator, output_path) catch |err|
+            return customInfraFailure(allocator, timer, "failed to find built executable: {}", .{err});
+        // Zig's build runner raises the stack limit that its children inherit, so
+        // the program gets the usual limit, which is smaller than the list.
+        const run_argv: []const []const u8 = if (builtin.os.tag == .windows)
+            &.{executable_path}
+        else
+            &.{ "/bin/sh", "-c", "ulimit -s 8192; exec \"$1\"", "large-copy-runner", executable_path };
+        if (runRawAndCheck(io, allocator, env, timer, timeout_ms, run_argv, env.dirs.work_dir, .{
+            .args = &.{},
+            .stdout_exact = "25165825 0 1",
+            .stderr_exact = "",
+        })) |failure| return failure;
     }
     return null;
 }
