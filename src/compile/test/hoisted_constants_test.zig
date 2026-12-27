@@ -3191,3 +3191,102 @@ test "issue 11376: packed products stay compact in both lowering strategies" {
         }
     }
 }
+
+test "issue 13609: a valueless top-level value's local functions take the value's name" {
+    const gpa = std.testing.allocator;
+
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    try writeEchoPlatform(tmp_dir.dir);
+    // `x` and `y` always crash, so each is evaluated by both a constant's root
+    // and a hoisted root over the same expression, and both roots' scans
+    // reach the local functions declared there. `f` captures nothing and is
+    // promoted to a procedure of its own; `g` captures `k` and stays a nested
+    // procedure. Each keeps the name the constant's scan gives it, which
+    // begins with the constant's; the hoisted root alone has no name to give.
+    // The values are evaluated at compile time, so the names are read from
+    // the checked module.
+    try tmp_dir.dir.writeFile(std.testing.io, .{
+        .sub_path = "main.roc",
+        .data =
+        \\app [main!] { pf: platform "./.roc_echo_platform/main.roc" }
+        \\
+        \\import pf.Echo
+        \\
+        \\x = {
+        \\    f = |n| n + 1
+        \\    if f(1) > 0 { crash "a" } else { crash "b" }
+        \\}
+        \\
+        \\y = {
+        \\    k = 3
+        \\    g = |n| n + k
+        \\    if g(1) > 0 { crash "c" } else { crash "d" }
+        \\}
+        \\
+        \\main! = |_args| {
+        \\    Echo.line!("hi")
+        \\    Ok({})
+        \\}
+        ,
+    });
+    const app_path = try tmp_dir.dir.realPathFileAlloc(std.testing.io, "main.roc", gpa);
+    defer gpa.free(app_path);
+
+    var arena_impl = collections.SingleThreadArena.init(gpa);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+
+    const builtin_modules = try sharedBuiltinModules();
+
+    var coord = try Coordinator.init(
+        gpa,
+        .single_threaded,
+        1,
+        roc_target.RocTarget.detectNative(),
+        builtin_modules,
+        compiler_identity.compiler_compatibility_id,
+        null,
+        CoreCtx.default(gpa, arena, std.testing.io),
+        .lss,
+    );
+    defer coord.deinit();
+    coord.enable_hosted_transform = true;
+
+    try coord.start();
+    try coord.discoverAppFromPath(arena, .{ .entry_path = app_path });
+    try coord.coordinatorLoop();
+    try coord.finishCheckedProgram(.none);
+
+    const artifact = coord.appRootCheckedArtifact();
+    var hoisted_roots: usize = 0;
+    var def_roots: usize = 0;
+    for (artifact.compile_time_roots.roots.items()) |root| {
+        if (root.source == .hoisted) hoisted_roots += 1;
+        if (root.source == .def) def_roots += 1;
+    }
+    try std.testing.expect(hoisted_roots >= 2);
+    try std.testing.expect(def_roots >= 2);
+
+    var names: std.ArrayList(u8) = .empty;
+    defer names.deinit(gpa);
+    var promoted_named = false;
+    for (artifact.checked_procedure_templates.promoted.items()) |entry| {
+        const name = artifact.canonical_names.exportNameText(entry.source_name.get().?);
+        try names.print(gpa, "  promoted {s}\n", .{name});
+        if (std.mem.eql(u8, name, "x.f")) promoted_named = true;
+    }
+    var site_named = false;
+    var site_unprefixed = false;
+    for (artifact.nested_proc_sites.sites.items()) |site| {
+        const name = artifact.canonical_names.exportNameText(site.source_name.get().?);
+        try names.print(gpa, "  site {s}\n", .{name});
+        if (std.mem.eql(u8, name, "y.g")) site_named = true;
+        if (std.mem.eql(u8, name, "g")) site_unprefixed = true;
+    }
+    if (!promoted_named or !site_named or site_unprefixed) std.debug.print("expected `x.f` and `y.g` only; names:\n{s}", .{names.items});
+    try std.testing.expect(promoted_named);
+    try std.testing.expect(site_named);
+    try std.testing.expect(!site_unprefixed);
+}

@@ -309,6 +309,8 @@ pub const TypeNames = struct {
         const imports = self.imports.get(owner) orelse return null;
         const header = typeHeader(owner, decl.statement) orelse return null;
         const relative = owner.getIdentText(header.relative_name);
+        // The build this reads has finished, so nothing is still checking.
+        const module: can.ModuleView = .source(owner);
         const arena = self.arena.allocator();
         var scratch: std.ArrayList(u8) = .empty;
 
@@ -323,7 +325,7 @@ pub const TypeNames = struct {
 
             const alias = self.importAlias(import.decl) orelse continue;
             if (!self.denotesImport(alias, import.decl, offset)) continue;
-            if (try ImportResolution.importedTypeNode(arena, &scratch, import.target, null) == decl.statement) return alias;
+            if (try ImportResolution.importedTypeNode(arena, &scratch, module, import.target.selected_type_decl, null) == decl.statement) return alias;
             // The declaration an import selects already carries part of the
             // path, so what is written after the alias is the least of the
             // path that still reaches the type.
@@ -331,7 +333,7 @@ pub const TypeNames = struct {
             while (start > 0) {
                 start = if (std.mem.findScalarLast(u8, relative[0 .. start - 1], '.')) |dot| dot + 1 else 0;
                 const path = relative[start..];
-                if (try ImportResolution.importedTypeNode(arena, &scratch, import.target, path) == decl.statement) {
+                if (try ImportResolution.importedTypeNode(arena, &scratch, module, import.target.selected_type_decl, path) == decl.statement) {
                     return try std.mem.join(arena, ".", &.{ alias, path });
                 }
             }

@@ -1290,6 +1290,8 @@ pub const BuildEnv = struct {
         if (comptime trace_build) {
             std.debug.print("[BUILD] Creating coordinator packages from {} BuildEnv packages:\n", .{self.packages.count()});
         }
+        var test_owned_packages = try self.collectTestOwnedPackages(self.gpa);
+        defer test_owned_packages.deinit(self.gpa);
         var pkg_it = self.packages.iterator();
         while (pkg_it.next()) |entry| {
             const pkg = entry.value_ptr.*;
@@ -1311,6 +1313,7 @@ pub const BuildEnv = struct {
                 try coord.ensurePackageWithUrl(entry.key_ptr.*, pkg.root_dir, url.view())
             else
                 try coord.ensurePackage(entry.key_ptr.*, pkg.root_dir);
+            coord_pkg.module_role = if (test_owned_packages.contains(entry.key_ptr.*)) .user else .dependency;
             try coord_pkg.setRootFile(self.gpa, pkg.root_file);
             for (pkg.public_surface.modules.items) |public_module| {
                 try coord_pkg.addPublicModule(
