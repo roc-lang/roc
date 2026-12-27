@@ -2228,6 +2228,10 @@ const wasm_static_lib_carts = [_]WasmStaticLibCart{
     .{ .app = "issue_12785_big_record_match_static_lib_app.roc", .options = &.{"--opt=dev"}, .output = "issue_12785_big_record_match_static_lib_app.wasm", .run_args = &.{ "--expected", "1.0 4.0 9.0 21" } },
     .{ .app = "issue_12785_big_record_match_static_lib_app.roc", .options = &.{ "--opt=dev", "--specialize=no" }, .output = "issue_12785_big_record_match_boxy_static_lib_app.wasm", .run_args = &.{ "--expected", "1.0 4.0 9.0 21" } },
     .{ .app = "issue_12785_big_record_match_static_lib_app.roc", .options = &.{"--opt=dev"}, .output = "issue_12785_big_record_match_v1_static_lib_app.wasm", .target = "wasm32v1", .run_args = &.{ "--expected", "1.0 4.0 9.0 21" } },
+    // A large copy does not recurse, with bulk copies and with WebAssembly
+    // 1.0's `memcpy`.
+    .{ .app = "large_copy_static_lib_app.roc", .options = &.{"--opt=dev"}, .output = "large_copy_static_lib_app.wasm", .run_args = &.{ "--expected", "8388608" } },
+    .{ .app = "large_copy_static_lib_app.roc", .options = &.{"--opt=dev"}, .output = "large_copy_v1_static_lib_app.wasm", .target = "wasm32v1", .run_args = &.{ "--expected", "8388608" } },
     // UTF-8 and UTF-16 decoding report the same errors and lossy output with
     // the wasm32 builtins' simd128 kernels as with wasm32v1's scalar ones.
     .{ .app = "utf_errors_at_every_position_static_lib_app.roc", .options = &.{"--opt=dev"}, .output = "utf_errors_at_every_position_static_lib_app.wasm", .run_args = &.{ "--expected", "ok" } },
@@ -4622,7 +4626,7 @@ pub fn build(b: *std.Build) void {
     build_test_zig_step.dependOn(&install_stack_overflow_test_helper.step);
 
     // Create and add module tests
-    const module_tests_result = roc_modules.createModuleTests(b, target, optimize, zstd, test_filters);
+    const module_tests_result = roc_modules.createModuleTests(b, target, optimize, zstd, test_filters, stack_budget.roc_stack_size);
     const tests_summary = TestsSummaryStep.create(b, test_filters, module_tests_result.forced_passes);
     if (builtin.os.tag == .windows) {
         // Zig 0.16's Windows test runner IPC can time out while many Roc test
@@ -4757,6 +4761,42 @@ pub fn build(b: *std.Build) void {
     const run_heap_safety_differential = b.addSystemCommand(&.{ "bash", "ci/run_heap_safety_differential.sh" });
     run_heap_safety_differential.addFileArg(fixture_roc);
     run_test_heap_safety_differential_step.dependOn(&run_heap_safety_differential.step);
+
+    // The Linux default platform object built for the host with the shipped
+    // object's settings, linked into a test that calls its allocation functions
+    // in forked children. The runtime builds only for Linux, so elsewhere the
+    // test is built without the object and skips.
+    {
+        const heap_test = b.addTest(.{
+            .name = "default_platform_heap_test",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("test/default-platform-heap/linux_heap_test.zig"),
+                .target = target,
+                .optimize = .debug,
+            }),
+        });
+        configureBackend(heap_test, target);
+        if (target.result.os.tag == .linux) {
+            // `roc` links the runtime with LLD, whose unwind table layout and weak
+            // symbols the runtime depends on.
+            heap_test.use_llvm = true;
+            heap_test.use_lld = true;
+            heap_test.root_module.addObject(addDefaultPlatformObject(
+                b,
+                roc_modules,
+                "roc_default_linux_runtime_heap_test",
+                b.path("src/default_platform/linux_runtime.zig"),
+                target,
+                false,
+                false,
+            ));
+        }
+        test_suites.register(.{
+            .step_suffix = "default-platform-heap",
+            .description = "Check that the Linux default platform allocates when the program break cannot grow",
+            .compile = heap_test,
+        });
+    }
 
     if (main_exe_result.machine_code_shim_archive_check) |machine_code_shim_archive_check| {
         run_check_machine_code_shim_archive_step.dependOn(machine_code_shim_archive_check);
@@ -6452,6 +6492,34 @@ fn configureProgramObject(step: *Step.Compile, target: ResolvedTarget) void {
     if (!target.result.cpu.arch.isWasm()) step.use_llvm = true;
 }
 
+/// How an object made from Zig's compiler-rt is compiled.
+const CompilerRtOptions = struct {
+    target: ResolvedTarget,
+    optimize: OptimizeMode,
+    strip: ?bool,
+    omit_frame_pointer: ?bool = null,
+    unwind_tables: ?std.builtin.UnwindTables = null,
+    single_threaded: ?bool = null,
+};
+
+/// Zig's compiler-rt as a position-independent root module. Every object that
+/// carries compiler-rt's C memory routines is built from this module.
+fn compilerRtModule(b: *std.Build, options: CompilerRtOptions) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = std.Build.LazyPath.zig_lib.path(b, "compiler_rt.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+        .strip = options.strip,
+        .omit_frame_pointer = options.omit_frame_pointer,
+        .unwind_tables = options.unwind_tables,
+        .single_threaded = options.single_threaded,
+        .pic = true,
+        // As in Zig's own compiler-rt build. Without it, LLVM turns the loop in
+        // `memcpy` into a call to `memcpy`, which overflows the stack on large copies.
+        .no_builtin = true,
+    });
+}
+
 /// A default platform's runtime object for `target`, with or without the
 /// process entry point. `audit_allocator` selects the auditing allocator in
 /// `c_runtime.zig`, which only the macOS runtime has. Every such object `roc`
@@ -6516,13 +6584,11 @@ fn addEvalWasmRuntimeModules(
 
     const compiler_rt_obj = b.addObject(.{
         .name = b.fmt("compiler_rt_{s}_eval", .{name}),
-        .root_module = b.createModule(.{
-            .root_source_file = std.Build.LazyPath.zig_lib.path(b, "compiler_rt.zig"),
+        .root_module = compilerRtModule(b, .{
             .target = target,
             .optimize = optimize,
             .strip = program_object_strip,
             .omit_frame_pointer = program_object_omit_frame_pointer,
-            .pic = true,
         }),
     });
     compiler_rt_obj.bundle_compiler_rt = false;
@@ -6819,16 +6885,11 @@ fn addUtf8KernelBitcode(b: *std.Build, comptime kernel_name: []const u8, query: 
 fn addLlvmPrivateRuntimeBitcode(b: *std.Build, runtime_target: roc_target.RocTarget) std.Build.LazyPath {
     const lowest_cpu_target = runtime_target.baselineCpuTarget() orelse runtime_target;
     const resolved = b.resolveTargetQuery(lowest_cpu_target.llvmTargetQuery());
-    const compiler_rt_module = b.createModule(.{
-        .root_source_file = std.Build.LazyPath.zig_lib.path(b, "compiler_rt.zig"),
+    const compiler_rt_module = compilerRtModule(b, .{
         .target = resolved,
         .optimize = .fast,
         .strip = true,
-        .pic = true,
         .single_threaded = true,
-        // As in Zig's own compiler-rt build. Without it, LLVM turns the loop in
-        // `memcpy` into a call to `memcpy`, which overflows the stack on large copies.
-        .no_builtin = true,
     });
     const obj = b.addObject(.{
         .name = b.fmt("roc_llvm_private_runtime_{s}", .{@tagName(runtime_target)}),
@@ -7626,13 +7687,11 @@ fn addMainExe(
         const cross_wasm32_compiler_rt_obj: ?*Step.Compile = if (cross_is_wasm) blk: {
             const compiler_rt_obj = b.addObject(.{
                 .name = b.fmt("compiler_rt_{s}", .{cross_target.name}),
-                .root_module = b.createModule(.{
-                    .root_source_file = std.Build.LazyPath.zig_lib.path(b, "compiler_rt.zig"),
+                .root_module = compilerRtModule(b, .{
                     .target = cross_resolved_target,
                     .optimize = optimize,
                     .strip = program_object_strip,
                     .omit_frame_pointer = program_object_omit_frame_pointer,
-                    .pic = true,
                 }),
             });
             compiler_rt_obj.bundle_compiler_rt = false;
@@ -7770,14 +7829,12 @@ fn addMainExe(
             if (default_platform_os == .linux or default_platform_os == .freebsd or default_platform_os == .netbsd or default_platform_os == .openbsd) {
                 const default_platform_compiler_rt_obj = b.addObject(.{
                     .name = b.fmt("roc_default_compiler_rt_{s}", .{cross_target.name}),
-                    .root_module = b.createModule(.{
-                        .root_source_file = std.Build.LazyPath.zig_lib.path(b, "compiler_rt.zig"),
+                    .root_module = compilerRtModule(b, .{
                         .target = cross_resolved_target,
                         .optimize = .fast,
                         .strip = true,
                         .omit_frame_pointer = false,
                         .unwind_tables = programObjectUnwindTables(cross_resolved_target),
-                        .pic = true,
                     }),
                 });
                 default_platform_compiler_rt_obj.bundle_compiler_rt = false;
