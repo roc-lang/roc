@@ -280,6 +280,74 @@ test "a waiting match that covers its settled type reports nothing" {
     try testing.expectEqual(0, test_env.checker.problems.pending_static_exhaustiveness.items.len);
 }
 
+/// Check `source` as module `A`, which cannot publish early because its
+/// definition `name` requires more than its declared type says, and then a
+/// module that uses the definition.
+fn expectRequirementPublished(source: []const u8, name: []const u8) TestEnv.TestEnvError!void {
+    var imported = try TestEnv.init("A", source);
+    defer imported.deinit();
+    try imported.assertNoErrors();
+    try testing.expect(!imported.published_early);
+    const node = imported.methodTypeNode(name) orelse return error.TestUnexpectedResult;
+    try testing.expect(imported.module_env.bindingSchemeCodecRequirementsForNode(node).len != 0);
+
+    const use = try std.fmt.allocPrint(testing.allocator, "import A\n\nuses = (A.{s}(1), A.{s}(2))", .{ name, name });
+    defer testing.allocator.free(use);
+    var importer = try TestEnv.initWithImport("B", use, "A", &imported);
+    defer importer.deinit();
+    try importer.assertNoErrors();
+}
+
+test "a declared type that hides what a recursive group requires is published when checking ends" {
+    try expectRequirementPublished(
+        \\A := [].{
+        \\    show = |n, v| if n == 0.U64 Json.to_str({ v: v }) else A.count(n - 1)
+        \\
+        \\    count : U64 -> Str
+        \\    count = |n| A.show(n, 41)
+        \\}
+    , "count");
+}
+
+test "a declared type that hides what a private definition of its group requires is published when checking ends" {
+    try expectRequirementPublished(
+        \\A := [].{
+        \\    count : U64 -> Str
+        \\    count = |n| show(n, 41)
+        \\}
+        \\
+        \\show = |n, v| if n == 0.U64 Json.to_str({ v: v }) else A.count(n - 1)
+    , "count");
+}
+
+test "a requirement a recursion through a dispatch hides is published when checking ends" {
+    // `show` names nothing that leads back to it.
+    try expectRequirementPublished(
+        \\A := [].{
+        \\    Turn := [T].{
+        \\        turn = |_t, n| A.count(n)
+        \\    }
+        \\
+        \\    count : U64 -> Str
+        \\    count = |n| show(n, 41)
+        \\}
+        \\
+        \\show = |n, v| if n == 0.U64 Json.to_str({ v: v }) else A.Turn.T.turn(n - 1)
+    , "count");
+}
+
+test "a recursive group whose definitions are all declared publishes before its bodies are checked" {
+    try expectPublishedEarly(true, "A",
+        \\A := [].{
+        \\    even : U64 -> Bool
+        \\    even = |n| if n == 0 True else A.odd(n - 1)
+        \\
+        \\    odd : U64 -> Bool
+        \\    odd = |n| if n == 0 False else A.even(n - 1)
+        \\}
+    );
+}
+
 test "a module whose function body declares a type with a derived method is usable by its importers" {
     for ([_][]const u8{
         \\A := [].{

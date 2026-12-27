@@ -71,6 +71,9 @@ parse_user = |json| Json.parse(json)
 parse_user("{\"name\": \"Sam\"}") # Ok({ name: "Sam", nickname: <missing>, email: Err(Missing) })
 ```
 
+Use one or the other: a field can't be both optional and a `Try` of `[Missing]` when it's parsed or encoded,
+because leaving it out would have two different meanings.
+
 Fields which are neither optional, defaulted, nor a `Try` of `[Missing]` are required.
 If they're absent, JSON returns `InvalidJson` with a message naming the missing field.
 
