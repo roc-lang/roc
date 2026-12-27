@@ -662,3 +662,42 @@ test "issue 15079: a body can use a required method's result whose type repeats 
         try env.assertNoErrors();
     }
 }
+
+test "issue 15079: a conflict in an imported declaration's application is reported at the annotation" {
+    // `Wrap` has no row its argument extends; the one it holds does.
+    const imported =
+        \\Shapes := [].{
+        \\    Shape(r) := [Circle(Str), Square, ..r]
+        \\    Wrap(r) := { inner : Shape(r) }
+        \\    Alias(r) : Wrap(r)
+        \\}
+    ;
+    var shapes = try TestEnv.init("Shapes", imported);
+    defer shapes.deinit();
+    try shapes.assertNoErrors();
+
+    const types = [_][]const u8{ "Shape", "Wrap", "Alias" };
+    inline for (types) |name| {
+        var conflicting = try TestEnv.initWithImport("Test",
+            \\import Shapes
+            \\
+            \\f : Shapes.
+        ++ name ++
+            \\([Circle(U64), Tri]) -> U64
+            \\f = |_| 1
+        , "Shapes", &shapes);
+        defer conflicting.deinit();
+        try conflicting.assertOneTypeError("Conflicting Tag");
+
+        var agreeing = try TestEnv.initWithImport("Test",
+            \\import Shapes
+            \\
+            \\f : Shapes.
+        ++ name ++
+            \\([Circle(Str), Tri]) -> U64
+            \\f = |_| 1
+        , "Shapes", &shapes);
+        defer agreeing.deinit();
+        try agreeing.assertNoErrors();
+    }
+}

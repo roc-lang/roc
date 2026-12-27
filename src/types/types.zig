@@ -1525,7 +1525,13 @@ pub const NominalDecl = struct {
         /// "Non-Exhaustive Nominal Tag Unions"). Types, unification and
         /// layouts never read it.
         non_exhaustive: bool = false,
-        _unused: u13 = 0,
+        /// A row in the declaration's backing ends at a type variable, so an
+        /// argument of an application can put labels after the row's own
+        /// (design.md "Row Union Normalization"). Says nothing about the
+        /// backings of other declarations this one names. Set when the
+        /// declaring module finishes validating its declarations.
+        extends_rows: bool = false,
+        _unused: u12 = 0,
     };
 
     /// How many of the declaration's formals it declares itself, before its

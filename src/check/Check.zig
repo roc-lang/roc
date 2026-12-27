@@ -311,9 +311,12 @@ conflicting_applications: collections.DenseMapUnmanaged(Var, void) = .empty,
 /// Each use of a value copies its type, so each copy of one application builds
 /// the row again.
 reported_opening_conflicts: std.AutoHashMapUnmanaged(OpeningConflict, void) = .empty,
-/// Which nominal declarations open to a row that an argument extends, for the
-/// applications annotations write (`rejectConflictingAnnotation`).
-annotation_row_extensions: AnnotationRowExtensions = .{},
+/// Whether any nominal declaration this module knows has a row an argument
+/// extends (`someDeclarationExtendsRows`).
+extending_declarations: ExtendingDeclarations = .{},
+/// The labels of each declaration that annotations have applied so far
+/// (`rejectConflictingAnnotation`).
+annotation_extended_labels: ExtendedLabels = .{},
 /// Storage of the most recently finished
 /// `deduplicateGeneralizedDispatchRequirements`, kept like
 /// `row_union_scratch`; null until the first one finishes.
@@ -2157,7 +2160,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .reported_row_conflict_parts = .keyed,
     .conflicting_applications = .keyed,
     .reported_opening_conflicts = .keyed,
-    .annotation_row_extensions = .keyed,
+    .extending_declarations = .keyed,
+    .annotation_extended_labels = .keyed,
     .dispatch_dedup_scratch = .scratch,
     .use_positions_scratch = .scratch,
     .hoist_transaction_pool = .scratch,
@@ -11554,6 +11558,7 @@ fn publishedTypesAreFinal(context: *anyopaque, published: []const Var) Allocator
         if (known.value_ptr.* != row.kind) return false;
     }
 
+    if (!self.someDeclarationExtendsRows()) return true;
     var extended_labels: ExtendedLabels = .{};
     defer extended_labels.deinit(self.gpa);
     for (walk.nominal_applications.items) |reached| {
@@ -11789,7 +11794,7 @@ fn validateSettledNominalBackings(
     applications: []const SettledNominalApplication,
     invalid_rows: *std.ArrayListUnmanaged(Var),
 ) std.mem.Allocator.Error!void {
-    if (applications.len == 0) return;
+    if (applications.len == 0 or !self.someDeclarationExtendsRows()) return;
 
     const Pending = struct {
         application: Var,
@@ -12048,7 +12053,7 @@ const ExtendedLabels = struct {
     /// a type variable.
     const Range = struct { start: u32, len: u32, tag_rows: bool, record_rows: bool };
 
-    fn deinit(self: *ExtendedLabels, gpa: Allocator) void {
+    pub fn deinit(self: *ExtendedLabels, gpa: Allocator) void {
         self.ranges.deinit(gpa);
         self.labels.deinit(gpa);
     }
@@ -12058,42 +12063,47 @@ const ExtendedLabels = struct {
     }
 };
 
-/// The labels of every declaration annotations have applied so far, and
-/// whether any declaration in the module's table has a row an argument extends.
-const AnnotationRowExtensions = struct {
-    labels: ExtendedLabels = .{},
-    /// How many entries of the declaration table have been looked at.
-    decls_seen: u32 = 0,
+/// How much of the nominal declaration table `someDeclarationExtendsRows` has
+/// read, and what it found.
+const ExtendingDeclarations = struct {
+    read: u32 = 0,
     any: bool = false,
 
-    pub fn deinit(self: *AnnotationRowExtensions, gpa: Allocator) void {
-        self.labels.deinit(gpa);
-    }
+    pub fn deinit(_: *ExtendingDeclarations, _: Allocator) void {}
 };
 
 /// Whether any nominal declaration this module knows has a row in its backing
-/// that an argument extends. Each declaration is looked at once, when an
-/// annotation first follows it, and none after one is found. A declaration a
-/// backing names has an entry of its own, so only the backing itself is walked.
-fn someDeclarationExtendsRows(self: *Self) Allocator.Error!bool {
-    // A declaration's backing is final before any annotation is generated.
-    std.debug.assert(self.type_decl_validity_final);
-    const extensions = &self.annotation_row_extensions;
+/// that an argument extends. Without one, no application opens to a row that
+/// is invalid or repeats a label.
+fn someDeclarationExtendsRows(self: *Self) bool {
+    const known = &self.extending_declarations;
     const count: u32 = @intCast(self.types.nominalDeclCount());
-    if (extensions.any or extensions.decls_seen == count) return extensions.any;
-
-    self.closed_walk_seen.beginTraversal();
-    defer self.closed_walk_seen.endTraversal();
-    while (!extensions.any and extensions.decls_seen < count) : (extensions.decls_seen += 1) {
-        const decl = self.types.getNominalDecl(@fromBackingInt(extensions.decls_seen));
-        if (decl.isValid()) extensions.any = try self.backingHasExtendedRow(decl.backing);
+    while (!known.any and known.read < count) : (known.read += 1) {
+        known.any = self.types.getNominalDecl(@fromBackingInt(known.read)).flags.extends_rows;
     }
-    return extensions.any;
+    return known.any;
 }
 
-/// Whether a row `backing` reaches ends at a type variable. The caller owns the
-/// `closed_walk_seen` traversal, which several backings may share.
+/// Record which of this module's nominal declarations have a row an argument
+/// extends (`NominalDecl.Flags.extends_rows`). Runs once every backing is
+/// final, before anything asks.
+fn markDeclarationsExtendingRows(self: *Self) Allocator.Error!void {
+    std.debug.assert(self.extending_declarations.read == 0);
+    for (self.type_decl_statements.items, self.type_decl_invalid.items) |statement_idx, invalid| {
+        if (invalid or self.cir.store.statementKind(statement_idx) != .s_nominal_decl) continue;
+        const decl_idx = self.types.lookupNominalDeclByKey(self.cir.selfModuleIdentity(), @backingInt(statement_idx)) orelse
+            base.invariant("type checker invariant violated: a valid nominal declaration was not registered", .{});
+        const decl = self.types.getNominalDecl(decl_idx);
+        // Only a declared or context argument can end a row at a type variable.
+        if (decl.formals.count == 0) continue;
+        if (try self.backingHasExtendedRow(decl.backing)) self.types.markNominalDeclExtendsRows(decl_idx);
+    }
+}
+
+/// Whether a row `backing` reaches ends at a type variable.
 fn backingHasExtendedRow(self: *Self, backing: Var) Allocator.Error!bool {
+    self.closed_walk_seen.beginTraversal();
+    defer self.closed_walk_seen.endTraversal();
     const stack = &self.type_visit_stack;
     const stack_base = stack.items.len;
     defer stack.items.len = stack_base;
@@ -12167,7 +12177,9 @@ fn rejectConflictingAnnotation(self: *Self, anno: Var, env: *Env) Allocator.Erro
 /// opened in a copy whose type variables are rigid, so the annotation keeps the
 /// type it states.
 fn annotationConflicts(self: *Self, anno: Var, env: *Env) Allocator.Error!bool {
-    if (!try self.someDeclarationExtendsRows()) return false;
+    // A declaration's backing is final before any annotation is generated.
+    std.debug.assert(self.type_decl_validity_final);
+    if (!self.someDeclarationExtendsRows()) return false;
 
     var applications: std.ArrayListUnmanaged(SettledNominalApplication) = .empty;
     defer applications.deinit(self.gpa);
@@ -12184,6 +12196,8 @@ fn annotationConflicts(self: *Self, anno: Var, env: *Env) Allocator.Error!bool {
 /// Append each nominal application `root` reaches whose opening could build a
 /// row that is invalid or repeats a label. A method requirement that a type
 /// variable states is walked as a root of its own, the origin of what it holds.
+/// An alias without arguments holds only what its declaration writes, which was
+/// validated there (`validateDeclaredApplications`).
 fn collectSuspectApplications(self: *Self, root: Var, applications: *std.ArrayListUnmanaged(SettledNominalApplication)) Allocator.Error!void {
     self.closed_walk_seen.beginTraversal();
     defer self.closed_walk_seen.endTraversal();
@@ -12208,15 +12222,17 @@ fn collectSuspectApplications(self: *Self, root: Var, applications: *std.ArrayLi
                 },
                 .field_presence, .err => {},
                 .alias => |alias| {
+                    const args = self.types.sliceAliasArgs(alias);
+                    if (args.len == 0) continue;
                     try stack.append(self.gpa, self.types.getAliasBackingVar(alias));
-                    try stack.appendSlice(self.gpa, self.types.sliceAliasArgs(alias));
+                    try stack.appendSlice(self.gpa, args);
                 },
                 .structure => |flat_type| switch (flat_type) {
                     .tuple => |tuple| try stack.appendSlice(self.gpa, self.types.sliceVars(tuple.elems)),
                     .nominal_type => |nominal| {
                         const args = self.types.sliceNominalArgs(nominal);
                         if (args.len == 0) continue;
-                        if (try self.openingCanBuildInvalidRow(nominal, &self.annotation_row_extensions.labels)) {
+                        if (try self.openingCanBuildInvalidRow(nominal, &self.annotation_extended_labels)) {
                             try applications.append(self.gpa, .{ .application = resolved.var_, .origin = origin });
                         }
                         try stack.appendSlice(self.gpa, args);
@@ -14237,6 +14253,7 @@ fn finalizeTypeDeclarationValidity(self: *Self, env: *Env) std.mem.Allocator.Err
 
     // Opening an application needs every backing it reaches to be final and
     // finite, so this comes last.
+    try self.markDeclarationsExtendingRows();
     if (!try self.validateDeclaredApplications(env)) return;
     self.propagateTypeDeclarationInvalidity(dependent_offsets, dependents, propagated, &worklist);
     try self.poisonInvalidTypeDeclarations(poisoned);
@@ -14257,6 +14274,7 @@ fn finalizeTypeDeclarationValidity(self: *Self, env: *Env) std.mem.Allocator.Err
 /// (design.md "Body-Local Type Context"), which are the same type at every use
 /// of the declaration but not a type the declaration can choose.
 fn validateDeclaredApplications(self: *Self, env: *Env) Allocator.Error!bool {
+    if (!self.someDeclarationExtendsRows()) return false;
     const trace = tracy.trace(@src());
     defer trace.end();
 

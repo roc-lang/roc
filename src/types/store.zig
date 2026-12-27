@@ -4475,6 +4475,16 @@ pub const Store = struct {
         self.nominal_decls.set(idx, decl);
     }
 
+    /// Record that a row in a nominal declaration's backing ends at a type
+    /// variable (`NominalDecl.Flags.extends_rows`).
+    pub fn markNominalDeclExtendsRows(self: *Self, idx: NominalDecl.Idx) void {
+        self.debugAssertUnsealed();
+        std.debug.assert(!self.probe_open);
+        var decl = self.nominal_decls.get(idx).*;
+        decl.flags.extends_rows = true;
+        self.nominal_decls.set(idx, decl);
+    }
+
     /// The number of registered nominal declarations.
     pub fn nominalDeclCount(self: *const Self) u64 {
         return self.nominal_decls.len();

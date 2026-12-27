@@ -477,7 +477,9 @@ pub const Constants = struct {
     /// `is_eq`s and `to_hash`es whose evidence a type alone may not determine.
     /// 229: a rejected reference to a local value from a function inside its own
     /// definition has a diagnostic of its own.
-    /// 230: a type header stores its full 32-bit argument position and count.
+    /// 230: a type header stores its full 32-bit argument position and count, and
+    /// a nominal declaration records whether a row of its backing ends at a type
+    /// variable.
     pub const CACHE_VERSION = 230;
 };
 

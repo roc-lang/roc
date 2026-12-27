@@ -17521,8 +17521,10 @@ variables state, are opened the same way as soon as its type is generated
 it: one that conflicts is reported at the annotation, which becomes an erroneous
 annotation and so declares no type (Every Rejection Is Explicit Recovery). A
 where alias's requirements are opened when it is declared, and one that
-conflicts makes the alias erroneous. Only a module that knows a declaration with
-a row an argument extends looks at its annotations. An occurrence that holds an
+conflicts makes the alias erroneous. A declaration records whether a row in its
+backing ends at a type variable (`NominalDecl.Flags.extends_rows`), computed by
+the module that declares it and copied with it. A module that knows no such
+declaration looks at none of its applications. An occurrence that holds an
 already reported error cannot relate to another one either. That makes the row
 an error too, with no report of its own.
 
