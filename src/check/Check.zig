@@ -63147,7 +63147,7 @@ fn collectDispatchUnknowns(self: *Self, callable: Var, out: *std.ArrayListUnmana
     var len: usize = 0;
     for (out.items) |var_| {
         const resolved = self.types.resolveVar(var_);
-        if (resolved.var_ == own or !self.isUndecidedClass(resolved)) continue;
+        if (resolved.isRootedAt(own) or !self.isUndecidedClass(resolved)) continue;
         out.items[len] = var_;
         len += 1;
     }
@@ -63893,7 +63893,7 @@ fn heldDispatchStateChanged(self: *Self, held: DeferredConstraintCheck) Allocato
     // still the same plain variables has not.
     for (self.held_dispatch_unknowns.items[state.unknowns_start..][0..answer.unknowns_len]) |unknown| {
         const resolved = self.types.resolveVar(unknown);
-        if (resolved.var_ != unknown or resolved.desc.content != .flex or resolved.desc.flags.flexOnly()) break;
+        if (!resolved.isRootedAt(unknown) or resolved.desc.content != .flex or resolved.desc.flags.flexOnly()) break;
     } else if (state.effect_is_open == self.callableEffectIsOpen(constraint.fn_var)) return false;
     const shape = try self.encodeDispatchShapeOf(state.receiver_var, constraint, state.binding, .same) orelse return true;
     return std.hash.Wyhash.hash(shape, std.mem.asBytes(&answer.root)) != state.shape_hash;

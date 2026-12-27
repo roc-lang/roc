@@ -18295,7 +18295,7 @@ Two such unknowns are made the same in either of two cases:
   either of them to the published type or to anything the boundary does not
   decide (`unknownsMatch`). What is required beneath a held edge counts, and is
   the same for two edges with the same answer. Whatever decides one then decides
-  the other alike. The element type of a list that is always empty, which
+  the other alike. The item type of a list that is always empty, which
   nothing requires anything of, is the simplest case.
 - The boundary generalizes a variable both states share, and a requirement on it
   that both have mentions them. A type has one method of each name, so

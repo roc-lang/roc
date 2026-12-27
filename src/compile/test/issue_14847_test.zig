@@ -19,7 +19,7 @@ const LayeredProgram = struct {
     /// Whether the use of the first layer was right.
     use: []const u8,
 
-    fn allocatedBytes(self: LayeredProgram, strategy: base.SpecializationStrategy, depth: usize) !usize {
+    fn allocatedBytes(self: LayeredProgram, strategy: base.SpecializationStrategy, depth: usize) (harness.LowerToLirHarnessError || std.Io.Writer.Error)!usize {
         var source = std.Io.Writer.Allocating.init(std.testing.allocator);
         defer source.deinit();
         const w = &source.writer;

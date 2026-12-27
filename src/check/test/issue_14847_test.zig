@@ -491,7 +491,7 @@ const LayeredProgram = struct {
     use: []const u8,
 
     /// The method targets checking selects with `depth` layers.
-    fn selections(self: LayeredProgram, depth: usize) !usize {
+    fn selections(self: LayeredProgram, depth: usize) TestEnv.TestEnvError!usize {
         var source = std.Io.Writer.Allocating.init(std.testing.allocator);
         defer source.deinit();
         const w = &source.writer;
