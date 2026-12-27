@@ -93,6 +93,59 @@ test "call effect dependencies - an unresolved method call stays a dependency" {
     try std.testing.expectEqual(@as(usize, 1), try effectDepCount(&env, "call_go"));
 }
 
+// Repro for https://github.com/roc-lang/roc/issues/14365: each level calls the
+// one before it three times, and every one of those calls depends on `rec`. A
+// formula that kept every call's copy would triple per level, so a few levels
+// tell, and more would exhaust memory instead of failing.
+test "issue 14365: call effect dependencies - a function reached by many calls is one dependency" {
+    const gpa = std.testing.allocator;
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(gpa);
+    try source.appendSlice(gpa,
+        \\rec = |value, flag| {
+        \\    f0 = |x| {
+        \\        _again = if flag value else rec(value, flag)
+        \\        x
+        \\    }
+        \\
+    );
+    const levels = 8;
+    for (1..levels + 1) |level| {
+        try source.print(gpa,
+            \\    f{[level]d} = |x| {{
+            \\        _text = f{[below]d}("a")
+            \\        _flag = f{[below]d}(flag)
+            \\        f{[below]d}(x)
+            \\    }}
+            \\
+        , .{ .level = level, .below = level - 1 });
+    }
+    try source.print(gpa,
+        \\    f{d}(value)
+        \\}}
+    , .{levels});
+    var env = try TestEnv.init("Test", source.items);
+    defer env.deinit();
+    try env.assertNoErrors();
+
+    var functions: usize = 0;
+    for (0..env.module_env.types.len()) |index| {
+        const func = env.module_env.types.resolveVar(@fromBackingInt(@intCast(index))).desc.content.unwrapFunc() orelse continue;
+        functions += 1;
+        try std.testing.expect(func.effect_deps.len() <= 1);
+    }
+    try std.testing.expect(functions > levels);
+}
+
+test "call effect dependencies - repeated calls of a callback are one dependency" {
+    var env = try TestEnv.init("Test",
+        \\twice = |f, x| f(f(x))
+    );
+    defer env.deinit();
+    try env.assertNoErrors();
+    try std.testing.expectEqual(@as(usize, 1), try effectDepCount(&env, "twice"));
+}
+
 test "call effect dependencies - a dependency repeated by two calls is one dependency" {
     // Each function calls the one before it twice, so a formula that kept
     // both calls' copies would double at every level.

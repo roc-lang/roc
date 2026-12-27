@@ -57,6 +57,26 @@ open_error = |x| {
 	go({})
 }
 
+# Functions that call each other share what each requires of `x`. Neither of
+# these reads the relation's codec.
+ping = |n, x| {
+	_go = |_| Lib.encode_wrapped(x)
+	if n == 0 0.U64 else pong(n - 1, x)
+}
+
+pong = |n, x| ping(n, x) + 1
+
+# `tick` reads it, so `tock` supplies it as well.
+tick = |n, x| {
+	go = |_| Lib.encode_wrapped(x)
+	if n == 0 go({}) else tock(n - 1, x)
+}
+
+tock = |n, x| {
+	_dead = |_| Lib.encode_wrapped(x)
+	tick(n, x)
+}
+
 expect Lib.called(5.U64) == Ok("5")
 expect Lib.called(-7.I8) == Ok("-7")
 expect Lib.uncalled(5.U64) == 1
@@ -64,6 +84,10 @@ expect nested(5.U64) == Ok("5")
 expect both(7.I32) == Ok(("7", "7"))
 expect open_error(5.U64) == Ok(4)
 expect open_error("text") == Ok(4)
+expect ping(2.U64, 5.U64) == 2
+expect pong(2.U64, 5.U64) == 3
+expect tick(3.U64, 5.U64) == Ok("5")
+expect tock(3.U64, -7.I8) == Ok("-7")
 
 main! = |_args| {
 	echo!(Str.inspect(nested(5.U64)))
