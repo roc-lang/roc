@@ -783,7 +783,7 @@ const ParamSolver = struct {
         if (!single_defs and try self.reachesItself(proc, pack)) return null;
 
         const counted = if (packing.capture) |capture|
-            packing.dynamic or self.layouts.layoutContainsRefcounted(self.layouts.getLayout(store.localLayout(capture)))
+            packing.dynamic or self.layouts.layoutIsCounted(store.localLayout(capture))
         else
             false;
         const lambda = packingProc(store, pack);

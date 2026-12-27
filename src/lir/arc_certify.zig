@@ -4501,10 +4501,16 @@ const Certifier = struct {
         }
     }
 
+    /// Every erased call's closure and reuse source denote one allocation: both
+    /// resolve to the same root. The reuse source need not be that root, because
+    /// a committed reread (design.md "Field Takes From Dying Aggregates") is an
+    /// alias that holds a unit of its own; the ledger walk checks which local
+    /// has the unit a transfer moves.
     fn certifyErasedCallOwnerUses(self: *Certifier) CertifyError!void {
         for (self.erased_call_owner_checks.items) |check| {
-            const expected = self.erased_owners.reuseSource(self.store, self.layouts, check.closure);
-            if (check.reuse_source == expected) continue;
+            const closure_root = self.erased_owners.reuseSource(self.store, self.layouts, check.closure);
+            const source_root = self.erased_owners.reuseSource(self.store, self.layouts, check.reuse_source);
+            if (closure_root == source_root) continue;
             self.current_stmt = check.stmt;
             return self.fail(
                 "erased call closure local {d} and reuse source local {d} do not denote the same allocation",
@@ -6449,6 +6455,7 @@ const Certifier = struct {
             switch (stmt.*) {
                 .assign_ref => |assign| {
                     try self.validateResidualShellFields(&state, assign);
+                    try self.rejectHoleRead(assign.target, body_clone.refOpSource(assign.op));
                     switch (assign.op.kind) {
                         .local => {
                             if (assign.target != assign.op.source) {
@@ -7202,10 +7209,40 @@ const Certifier = struct {
     ) Allocator.Error!bool {
         const direct = callee orelse return false;
         if (index >= arc_sig.tracked_param_count or callee_sig.paramMode(index) != .borrowed) return false;
+        std.debug.assert(!self.paramHoldsHole(direct, index));
         if (!self.isRc(arg) or !self.isInlineAggregateRepresentation(arg)) return false;
         const slots = self.directReadSlots(direct, index, arg) orelse return false;
         const refcounted = try arc_read_slots.refcountedSlots(self.allocator, self.layouts, self.store.getLocal(arg).layout_idx);
         return slots & refcounted == 0;
+    }
+
+    /// Whether a direct callee's parameter `index` holds a demand hole. The
+    /// callee reads only the bytes it is passed there, never an allocation
+    /// they name (`rejectHoleRead` checks its body), so the argument needs to
+    /// be bound but not live (design.md "Specialization By Demand").
+    fn paramHoldsHole(self: *const Certifier, callee: LIR.LirProcSpecId, index: usize) bool {
+        const params = self.store.getLocalSpan(self.store.getProcSpecImmediate(callee).args);
+        if (index >= GuardedList.borrowLen(params)) return false;
+        return self.layouts.layoutHoldsHole(self.store.getLocal(GuardedList.at(params, index)).layout_idx);
+    }
+
+    /// The value of an argument whose bytes the callee reads and whose
+    /// allocations it never does.
+    fn requireBoundBytes(self: *Certifier, state: *const State, local: LIR.LocalId) CertifyError!ValueId {
+        if (!self.isRc(local)) return no_value;
+        const value = state.valueOf(local);
+        if (value == no_value) return self.fail("use of unbound demand hole argument {d}", .{@backingInt(local)});
+        return value;
+    }
+
+    /// The allocations a value holding a demand hole names may already be
+    /// released, so no counted value may be read out of one.
+    fn rejectHoleRead(self: *Certifier, target: LIR.LocalId, source: LIR.LocalId) CertifyError!void {
+        if (!self.isRc(target) or !self.layouts.layoutHoldsHole(self.store.getLocal(source).layout_idx)) return;
+        self.diag.context_local = source;
+        self.diag.context_proc = self.current_proc;
+        self.diag.context_stmt = self.current_stmt;
+        return self.fail("refcounted local {d} was read out of local {d}, which holds a demand hole", .{ @backingInt(target), @backingInt(source) });
     }
 
     /// The read-slot row of a direct callee's borrowed position `index`, in
@@ -7801,6 +7838,10 @@ const Certifier = struct {
         for (0..@min(GuardedList.borrowLen(arg_locals), arg_values_buffer.len)) |index| {
             if (callee_sig.paramMode(index) != .borrowed) continue;
             const arg = GuardedList.at(arg_locals, index);
+            if (callee) |direct| if (self.paramHoldsHole(direct, index)) {
+                arg_values_buffer[index] = try self.requireBoundBytes(state, arg);
+                continue;
+            };
             arg_values_buffer[index] = if (try self.lendsOnlyRepresentation(callee, callee_sig, index, arg))
                 try self.requireAggregateRepresentation(state, arg)
             else
@@ -8446,7 +8487,7 @@ const CertifyTest = struct {
         defer self.allocator.free(rc_local);
         for (0..self.store.localCount()) |index| {
             const lir_local = self.store.getLocal(@fromBackingInt(@intCast(@as(u32, @intCast(index)))));
-            rc_local[index] = self.layouts.layoutContainsRefcounted(self.layouts.getLayout(lir_local.layout_idx));
+            rc_local[index] = self.layouts.layoutIsCounted(lir_local.layout_idx);
         }
         return certifyUniqueArgs(self.allocator, &self.store, &self.layouts, rc_local, arc_sig.SigTable.all_owned, &self.diag);
     }
@@ -9064,6 +9105,63 @@ test "certify accepts erased call reuse from a transparent outer owner" {
     try f.certify();
 }
 
+/// Certify a procedure that calls its closure parameter through an alias and
+/// then calls the parameter itself, transferring a unit at each call. The
+/// alias holds a unit of its own only when `retained`.
+fn certifyAliasThenOwnerTransfers(f: *CertifyTest, retained: bool) CertifyError!void {
+    const erased_callable = try f.layouts.insertErasedCallable();
+    const owner = try f.local(erased_callable);
+    const alias = try f.local(erased_callable);
+    const first = try f.local(erased_callable);
+    const result = try f.local(erased_callable);
+    const arg_plan = try f.store.internErasedCallArgsPlan(&f.layouts, &.{});
+    var next = try f.ret(result);
+    next = try f.store.addCFStmt(.{ .assign_call_erased = .{
+        .target = result,
+        .data = try f.store.addStmtRow(LIR.ErasedCallData, .{
+            .closure = owner,
+            .args = LIR.LocalSpan.empty(),
+            .arg_plan = arg_plan,
+            .reuse_closure = true,
+            .reuse_source = .some(owner),
+        }),
+        .next = next,
+    } }, .test_fixture);
+    next = try f.decrefStmt(first, erased_callable, next);
+    next = try f.store.addCFStmt(.{ .assign_call_erased = .{
+        .target = first,
+        .data = try f.store.addStmtRow(LIR.ErasedCallData, .{
+            .closure = alias,
+            .args = LIR.LocalSpan.empty(),
+            .arg_plan = arg_plan,
+            .reuse_closure = true,
+            .reuse_source = .some(alias),
+        }),
+        .next = next,
+    } }, .test_fixture);
+    if (retained) next = try f.increfStmt(alias, erased_callable, next);
+    const body = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = alias,
+        .op = .local(owner),
+        .next = next,
+    } }, .test_fixture);
+    _ = try f.addProc(&.{owner}, body, erased_callable);
+    try f.certify();
+}
+
+test "certify accepts an erased call transferring an alias's own unit" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try certifyAliasThenOwnerTransfers(&f, true);
+}
+
+test "certify rejects an erased call transferring a unit its alias does not hold" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try testing.expectError(error.Certification, certifyAliasThenOwnerTransfers(&f, false));
+    try testing.expect(std.mem.find(u8, f.diag.message(), "do not denote the same allocation") == null);
+}
+
 test "erased owner resolution re-derives a reuse source that became an alias" {
     var f = try CertifyTest.init(testing.allocator);
     defer f.deinit();
@@ -9098,7 +9196,6 @@ test "erased owner resolution re-derives a reuse source that became an alias" {
         .next = closure_assign,
     } }, .test_fixture);
     const proc_id = try f.addProc(&.{owner}, body, erased_callable);
-    try testing.expectError(error.Certification, f.certify());
 
     var scratch = erased_owner.Scratch.init(f.allocator);
     defer scratch.deinit();
@@ -13917,6 +14014,26 @@ test "certify dynamic erased call retains the explicit ownership source across a
     } }, .test_fixture);
     _ = try f.addProc(&.{owner}, body, callable);
     try f.certify();
+}
+
+test "certify rejects a refcounted read out of a value holding a demand hole" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+
+    const hole = try f.layouts.insertLayout(layout_mod.Layout.hole());
+    const shaped = try f.layouts.putStructFields(&.{
+        .{ .index = 0, .layout = try f.layouts.insertList(hole) },
+        .{ .index = 1, .layout = .str },
+    });
+    const param = try f.local(shaped);
+    const name = try f.local(.str);
+    const count = try f.local(.i64);
+    const one = try f.assignI64(count, try f.ret(count));
+    _ = try f.addProc(&.{param}, try fieldReadStmt(&f, name, param, 1, one), .i64);
+
+    const sigs = [_]arc_sig.RcSig{.{ .borrowed_params = 1 }};
+    try testing.expectError(error.Certification, f.certifyWith(.{ .sigs = &sigs }));
+    try testing.expect(std.mem.find(u8, f.diag.message(), "which holds a demand hole") != null);
 }
 
 /// Certifies `caller() { pair = {a, b}; x = take pair.0; release x;

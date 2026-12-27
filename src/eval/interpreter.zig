@@ -1653,6 +1653,9 @@ pub const Interpreter = struct {
         // make every assignment O(structure size).
         if (path_len >= max_debug_value_depth) return;
         if (visited.items.len >= max_debug_value_visits) return;
+        // The caller may already have released what a value holding a demand
+        // hole names (design.md "Specialization By Demand").
+        if (self.layout_store.layoutHoldsHole(layout_idx)) return;
 
         const layout_val = self.layout_store.getLayout(layout_idx);
         switch (layout_val.tag) {
@@ -2190,7 +2193,7 @@ pub const Interpreter = struct {
                 }
             }
 
-            if (builtin.mode == .debug and arg_layout != param_layout) {
+            if (builtin.mode == .debug and arg_layout != param_layout and !try self.layout_store.acceptsAtHoles(self.allocator, arg_layout, param_layout)) {
                 const actual_layout_val = self.layout_store.getLayout(arg_layout);
                 const expected_layout_val = self.layout_store.getLayout(param_layout);
                 if (actual_layout_val.tag == .struct_ or expected_layout_val.tag == .struct_ or
@@ -4776,7 +4779,9 @@ pub const Interpreter = struct {
         val: Value,
         layout_idx: layout_mod.Idx,
     ) ?rc_conformance.Allocation {
-        if (self.layout_store.layoutHoldsHole(layout_idx)) return self.conformanceHoleAllocation(val, layout_idx);
+        // The caller may already have released what a value holding a demand
+        // hole names (design.md "Specialization By Demand").
+        if (self.layout_store.layoutHoldsHole(layout_idx)) return null;
         return switch (self.conformanceRcPlan(layout_idx)) {
             .str_decref => blk: {
                 const rs = valueToRocStr(val);
@@ -4807,25 +4812,6 @@ pub const Interpreter = struct {
         return self.layout_store.rcHelperPlan(.{ .op = .decref, .layout_idx = layout_idx });
     }
 
-    /// The allocation a value holding a demand hole owns. Such a value is a
-    /// list or box header whose items no code reads (design.md
-    /// "Specialization By Demand"): it has no refcount plan, it owns exactly
-    /// its own allocation, and the observer cannot name anything behind it.
-    fn conformanceHoleAllocation(
-        self: *LirInterpreter,
-        val: Value,
-        layout_idx: layout_mod.Idx,
-    ) ?rc_conformance.Allocation {
-        return switch (self.layout_store.getLayout(layout_idx).tag) {
-            .list => rc_conformance.allocationAt(valueToRocList(val).getAllocationDataPtr(&self.roc_ops)),
-            .box => rc_conformance.allocationAt(val.read(?[*]u8)),
-            .hole, .scalar, .box_of_zst, .list_of_zst, .struct_, .closure, .erased_callable, .zst, .tag_union, .ptr, .dynamic => self.invariantFailed(
-                "LIR/interpreter invariant violated: a value holding a demand hole had layout {d} ({s}), not a list or box",
-                .{ @backingInt(layout_idx), @tagName(self.layout_store.getLayout(layout_idx).tag) },
-            ),
-        };
-    }
-
     /// Collect every refcounted allocation reachable from a value.
     fn conformanceCollectAllocations(
         self: *LirInterpreter,
@@ -4833,10 +4819,7 @@ pub const Interpreter = struct {
         layout_idx: layout_mod.Idx,
         sink: *rc_conformance.AllocationSet,
     ) void {
-        if (self.layout_store.layoutHoldsHole(layout_idx)) {
-            if (self.conformanceHoleAllocation(val, layout_idx)) |found| sink.add(found.rc_addr);
-            return;
-        }
+        if (self.layout_store.layoutHoldsHole(layout_idx)) return;
         self.conformanceCollectPlan(self.conformanceRcPlan(layout_idx), val, sink, 0);
     }
 

@@ -25,6 +25,7 @@ const LowLevelBuiltins = Base.LowLevelBuiltins;
 const numeric_conversion = Base.numeric_conversion;
 const builtins = @import("builtins");
 const shim_symbols = builtins.shim_symbols;
+const proc_record = @import("proc_record");
 const layout = @import("layout");
 const lir = @import("lir");
 const GuardedList = lir.LirStore.GuardedList;
@@ -540,9 +541,6 @@ pub const MonoLlvmCodeGen = struct {
     /// Build-only default-platform Linux executables link a small runtime
     /// object that owns process startup diagnostics and signal handling.
     enable_default_platform_runtime: bool = false,
-    /// Synthetic default-platform apps lower the default echo host call to
-    /// direct platform writes instead of calling an external host function.
-    enable_default_platform_hosted_calls: bool = false,
     /// Synthetic default-platform apps preserve source proc names and local
     /// debug locations for crash and stack-overflow diagnostics.
     enable_default_platform_diagnostics: bool = false,
@@ -1241,10 +1239,6 @@ pub const MonoLlvmCodeGen = struct {
 
         try self.emitPluginStamp();
 
-        if (self.enable_default_platform_runtime) {
-            try self.emitDefaultPlatformBacktraceTable();
-        }
-
         if (!builder.strip) {
             const empty_tuple = builder.metadataTuple(&.{}) catch return error.OutOfMemory;
             builder.resolveDebugForwardReference(self.debug_enums_fwd_ref.unwrap().?, empty_tuple);
@@ -1338,75 +1332,54 @@ pub const MonoLlvmCodeGen = struct {
         builder.finishModuleAsm(&aw) catch return error.OutOfMemory;
     }
 
-    fn emitDefaultPlatformBacktraceTable(self: *MonoLlvmCodeGen) Error!void {
+    /// Attach the record (`proc_record`) that names `func`, one of
+    /// `proc_id`'s functions, in the Linux default platform's backtraces. A
+    /// procedure the compiler made, with neither a name nor a location in the
+    /// source, gets none: its frame would tell the reader nothing.
+    fn attachProcRecord(self: *MonoLlvmCodeGen, func: LlvmBuilder.Function.Index, proc_id: LirProcSpecId, role: proc_record.Role) Error!void {
+        if (!self.enable_default_platform_runtime or self.target.os.tag != .linux) return;
         const builder = self.builder orelse return error.CompilationFailed;
-        const ptr_ty = builder.ptrType(.default) catch return error.OutOfMemory;
-        const usize_ty = self.ptrSizedIntType();
-        const entry_ty = builder.structType(.normal, &.{ usize_ty, usize_ty, ptr_ty, usize_ty, ptr_ty, usize_ty, .i32, .i32 }) catch return error.OutOfMemory;
+        const loc = self.store.procLoc(proc_id);
+        const file = if (loc.file.get()) |file_index| (if (file_index >= self.store.sourceFileCount())
+            ""
+        else
+            self.store.sourceFileName(file_index)) else "";
+        const source_name = self.store.procDebugName(proc_id);
+        if (source_name == null and file.len == 0) return;
+        var symbol_name: [lir.ProcIdentity.symbol_name_len]u8 = undefined;
+        const name = source_name orelse
+            self.store.getProcSpec(proc_id).identity.writeSymbolName(&symbol_name);
 
-        var entries = std.ArrayList(LlvmBuilder.Constant).empty;
-        defer entries.deinit(self.allocator);
-        try entries.ensureTotalCapacity(self.allocator, @max(self.proc_registry.count(), 1));
-
-        var proc_iter = self.proc_registry.iterator();
-        while (proc_iter.next()) |entry| {
-            const proc_id: LirProcSpecId = @fromBackingInt(@intCast(entry.key_ptr.*));
-            const proc = self.store.getProcSpec(proc_id);
-            const loc = self.store.procLoc(proc_id);
-            var allocated_name: ?[]u8 = null;
-            defer if (allocated_name) |name| self.allocator.free(name);
-            const name = self.store.procDebugName(proc_id) orelse blk: {
-                const symbol_name = try proc.identity.symbolName(self.allocator);
-                allocated_name = symbol_name;
-                break :blk symbol_name;
-            };
-            const file = if (loc.file.get()) |file_index| (if (file_index >= self.store.sourceFileCount())
-                ""
-            else
-                self.store.sourceFileName(file_index)) else "";
-
-            const name_ptr = (try self.staticBytes(name)).toConst().?;
-            const file_ptr = (try self.staticBytes(file)).toConst().?;
-            const start_addr = builder.castConst(.ptrtoint, entry.value_ptr.*.toConst(builder), usize_ty) catch return error.OutOfMemory;
-
-            entries.appendAssumeCapacity(builder.structConst(entry_ty, &.{
-                start_addr,
-                builder.intConst(usize_ty, 0) catch return error.OutOfMemory,
-                name_ptr,
-                builder.intConst(usize_ty, name.len) catch return error.OutOfMemory,
-                file_ptr,
-                builder.intConst(usize_ty, file.len) catch return error.OutOfMemory,
-                builder.intConst(.i32, loc.line) catch return error.OutOfMemory,
-                builder.intConst(.i32, loc.column) catch return error.OutOfMemory,
-            }) catch return error.OutOfMemory);
+        const fields: proc_record.Fields = .{
+            .proc = @backingInt(proc_id),
+            .role = role,
+            .line = loc.line,
+            .column = loc.column,
+            .name_len = @intCast(name.len),
+            .file_len = @intCast(file.len),
+        };
+        const field_names = @typeInfo(proc_record.Fields).@"struct".field_names;
+        var data: [field_names.len + 2]LlvmBuilder.Metadata = undefined;
+        var data_len: usize = 0;
+        inline for (field_names) |field_name| {
+            const field = @field(fields, field_name);
+            const value: u32 = if (@TypeOf(field) == proc_record.Role) @backingInt(field) else field;
+            const constant = builder.intConst(.i32, value) catch return error.OutOfMemory;
+            data[data_len] = builder.metadataConstant(constant) catch return error.OutOfMemory;
+            data_len += 1;
         }
-
-        if (entries.items.len == 0) {
-            entries.appendAssumeCapacity(builder.structConst(entry_ty, &.{
-                builder.intConst(usize_ty, 0) catch return error.OutOfMemory,
-                builder.intConst(usize_ty, 0) catch return error.OutOfMemory,
-                builder.nullConst(ptr_ty) catch return error.OutOfMemory,
-                builder.intConst(usize_ty, 0) catch return error.OutOfMemory,
-                builder.nullConst(ptr_ty) catch return error.OutOfMemory,
-                builder.intConst(usize_ty, 0) catch return error.OutOfMemory,
-                builder.intConst(.i32, 0) catch return error.OutOfMemory,
-                builder.intConst(.i32, 0) catch return error.OutOfMemory,
-            }) catch return error.OutOfMemory);
+        for ([_][]const u8{ name, file }) |text| {
+            if (text.len == 0) continue;
+            const string = builder.string(text) catch return error.OutOfMemory;
+            const constant = builder.stringConst(string) catch return error.OutOfMemory;
+            data[data_len] = builder.metadataConstant(constant) catch return error.OutOfMemory;
+            data_len += 1;
         }
-
-        const table_ty = builder.arrayType(entries.items.len, entry_ty) catch return error.OutOfMemory;
-        const table_data = builder.addVariable(builder.strtabString("roc_default_backtrace_table_data") catch return error.OutOfMemory, table_ty, .default) catch return error.OutOfMemory;
-        table_data.ptrConst(builder).global.setLinkage(.internal, builder);
-        table_data.setMutability(.constant, builder);
-        table_data.setInitializer(builder.arrayConst(table_ty, entries.items) catch return error.OutOfMemory, builder) catch return error.OutOfMemory;
-
-        const table_var = builder.addVariable(builder.strtabString(shim_symbols.roc_default_backtrace_table) catch return error.OutOfMemory, ptr_ty, .default) catch return error.OutOfMemory;
-        table_var.setMutability(.constant, builder);
-        table_var.setInitializer(table_data.toConst(builder), builder) catch return error.OutOfMemory;
-
-        const count_var = builder.addVariable(builder.strtabString(shim_symbols.roc_default_backtrace_count) catch return error.OutOfMemory, usize_ty, .default) catch return error.OutOfMemory;
-        count_var.setMutability(.constant, builder);
-        count_var.setInitializer(builder.intConst(usize_ty, self.proc_registry.count()) catch return error.OutOfMemory, builder) catch return error.OutOfMemory;
+        const section = builder.metadataString(proc_record.section_name) catch return error.OutOfMemory;
+        func.setPcSections(builder.metadataTuple(&.{
+            section.toMetadata(),
+            builder.metadataTuple(data[0..data_len]) catch return error.OutOfMemory,
+        }) catch return error.OutOfMemory, builder);
     }
 
     /// DIFile metadata for one source file table entry (interned by the
@@ -1429,7 +1402,6 @@ pub const MonoLlvmCodeGen = struct {
     fn beginGeneratedFunctionDebugInfo(
         self: *MonoLlvmCodeGen,
         name: LlvmBuilder.Metadata.String,
-        linkage_name: LlvmBuilder.Metadata.String,
         loc: SourceLoc,
     ) Error!void {
         const builder, const wip = try self.builderAndWip();
@@ -1440,7 +1412,7 @@ pub const MonoLlvmCodeGen = struct {
         const subprogram = builder.debugSubprogram(
             try self.debugFileFor(builder, loc.file),
             name,
-            linkage_name,
+            null,
             line,
             line,
             builder.debugSubroutineType(null) catch return error.OutOfMemory,
@@ -1466,9 +1438,13 @@ pub const MonoLlvmCodeGen = struct {
         const builder = self.builder orelse return error.CompilationFailed;
         if (builder.strip) return;
         const name = builder.metadataString(symbol_name) catch return error.OutOfMemory;
-        try self.beginGeneratedFunctionDebugInfo(name, name, self.store.procLoc(entry_proc));
+        try self.beginGeneratedFunctionDebugInfo(name, self.store.procLoc(entry_proc));
     }
 
+    /// The name debug info gives a procedure's subprogram: its source name,
+    /// or its symbol when it has none. A subprogram has no linkage name,
+    /// because debuggers show one in place of the name (design.md "Procedure
+    /// Source Names").
     fn procDebugName(
         self: *MonoLlvmCodeGen,
         builder: *LlvmBuilder,
@@ -1478,15 +1454,6 @@ pub const MonoLlvmCodeGen = struct {
         if (self.store.procDebugName(proc_id)) |name| {
             return builder.metadataString(name) catch return error.OutOfMemory;
         }
-        return try self.procSymbolDebugName(builder, proc_id, proc);
-    }
-
-    fn procSymbolDebugName(
-        self: *MonoLlvmCodeGen,
-        builder: *LlvmBuilder,
-        proc_id: LirProcSpecId,
-        proc: LirProcSpec,
-    ) Error!LlvmBuilder.Metadata.String {
         return switch (self.proc_symbol_mode) {
             .local_index => builder.metadataStringFmt("roc_proc_{d}", .{@backingInt(proc_id)}) catch return error.OutOfMemory,
             .lir_symbol => builder.metadataStringFmt("{s}{s}", .{ lir.ProcIdentity.symbol_name_prefix, &proc.identity.symbolHex() }) catch return error.OutOfMemory,
@@ -2068,19 +2035,11 @@ pub const MonoLlvmCodeGen = struct {
             try attrs_wip.addParamAttr(ret_param_index + 1, .readonly, builder);
             try attrs_wip.addParamAttr(ret_param_index + 1, .nocapture, builder);
         }
-        if (self.enable_default_platform_runtime or self.enable_default_platform_diagnostics) {
-            if (self.enable_default_platform_runtime) {
-                try attrs_wip.addFnAttr(.{ .string = .{
-                    .kind = builder.string("frame-pointer") catch return error.OutOfMemory,
-                    .value = builder.string("all") catch return error.OutOfMemory,
-                } }, builder);
-            }
-            if (self.enable_default_platform_diagnostics) {
-                try attrs_wip.addFnAttr(.{ .string = .{
-                    .kind = builder.string("disable-tail-calls") catch return error.OutOfMemory,
-                    .value = builder.string("true") catch return error.OutOfMemory,
-                } }, builder);
-            }
+        if (self.enable_default_platform_diagnostics) {
+            try attrs_wip.addFnAttr(.{ .string = .{
+                .kind = builder.string("disable-tail-calls") catch return error.OutOfMemory,
+                .value = builder.string("true") catch return error.OutOfMemory,
+            } }, builder);
         }
         func.setAttributes(attrs_wip.finish(builder) catch return error.OutOfMemory, builder);
         try self.proc_registry.put(@backingInt(proc_id), func);
@@ -2424,7 +2383,7 @@ pub const MonoLlvmCodeGen = struct {
         self.wip = &wip;
         if (!builder.strip) {
             const name = builder.metadataString(driver.function.name(builder).slice(builder).?) catch return error.OutOfMemory;
-            try self.beginGeneratedFunctionDebugInfo(name, name, .none);
+            try self.beginGeneratedFunctionDebugInfo(name, .none);
         }
         const ptr_ty = try self.ptrType();
         const pending_ptr = self.tail_pending_ptr.?;
@@ -2717,12 +2676,6 @@ pub const MonoLlvmCodeGen = struct {
         func.setCallConv(self.fastCallConv(proc), builder);
         try self.addGeneratedFunctionAttrs(&attrs_wip);
         try self.addInliningAttrs(&attrs_wip, proc_id);
-        if (self.enable_default_platform_runtime) {
-            try attrs_wip.addFnAttr(.{ .string = .{
-                .kind = builder.string("frame-pointer") catch return error.OutOfMemory,
-                .value = builder.string("all") catch return error.OutOfMemory,
-            } }, builder);
-        }
         if (self.enable_default_platform_diagnostics) {
             try attrs_wip.addFnAttr(.{ .string = .{
                 .kind = builder.string("disable-tail-calls") catch return error.OutOfMemory,
@@ -2800,6 +2753,7 @@ pub const MonoLlvmCodeGen = struct {
         const builder = self.builder orelse return error.CompilationFailed;
         const packed_fn = self.proc_registry.get(@backingInt(proc_id)) orelse return error.CompilationFailed;
         const fast = self.fast_registry.get(@backingInt(proc_id)) orelse return error.CompilationFailed;
+        try self.attachProcRecord(packed_fn, proc_id, .adapter);
 
         const outer_wip = self.wip;
         defer self.wip = outer_wip;
@@ -2808,7 +2762,6 @@ pub const MonoLlvmCodeGen = struct {
         self.wip = &wip;
         if (!builder.strip) try self.beginGeneratedFunctionDebugInfo(
             try self.procDebugName(builder, proc_id, proc),
-            try self.procSymbolDebugName(builder, proc_id, proc),
             self.store.procLoc(proc_id),
         );
         const entry = wip.block(0, "entry") catch return error.OutOfMemory;
@@ -2958,6 +2911,7 @@ pub const MonoLlvmCodeGen = struct {
         const fast_func: ?LlvmBuilder.Function.Index = if (fastAbiEligible(proc)) self.fast_registry.get(@backingInt(proc_id)) else null;
         const func = fast_func orelse self.proc_registry.get(@backingInt(proc_id)) orelse return error.CompilationFailed;
         const fast_sig: ?*const FastSignature = if (fast_func != null) self.fastSignatureOf(proc_id) else null;
+        try self.attachProcRecord(func, proc_id, .body);
 
         const outer_wip = self.wip;
         const outer_rc_scratch = self.rc_arg_scratch;
@@ -3018,16 +2972,11 @@ pub const MonoLlvmCodeGen = struct {
         if (!builder.strip) {
             const proc_loc = self.store.procLoc(proc_id);
             const file = try self.debugFileFor(builder, proc_loc.file);
-            // The debug name is the procedure's source name and the linkage
-            // name is its symbol, so a debugger shows the Roc function and
-            // still finds the code. A compiler-generated procedure has only
-            // its symbol.
             const name_str = try self.procDebugName(builder, proc_id, proc);
-            const linkage_name_str = try self.procSymbolDebugName(builder, proc_id, proc);
             const subprogram = builder.debugSubprogram(
                 file,
                 name_str,
-                linkage_name_str,
+                null,
                 proc_loc.line,
                 proc_loc.line,
                 builder.debugSubroutineType(null) catch return error.OutOfMemory,
@@ -5211,18 +5160,15 @@ pub const MonoLlvmCodeGen = struct {
 
         const builder = self.builder orelse return error.CompilationFailed;
         const scope = self.store.inlineScope(id);
-        const linkage_name = linkage: {
-            var symbol_name: [lir.ProcIdentity.symbol_name_len]u8 = undefined;
-            break :linkage builder.metadataString(scope.source_identity.writeSymbolName(&symbol_name)) catch return error.OutOfMemory;
-        };
-        const name = if (scope.source_name.isNone())
-            linkage_name
+        var symbol_name: [lir.ProcIdentity.symbol_name_len]u8 = undefined;
+        const name = builder.metadataString(if (scope.source_name.isNone())
+            scope.source_identity.writeSymbolName(&symbol_name)
         else
-            builder.metadataString(self.store.getString(scope.source_name)) catch return error.OutOfMemory;
+            self.store.getString(scope.source_name)) catch return error.OutOfMemory;
         const subprogram = builder.debugSubprogram(
             try self.debugFileFor(builder, scope.source_loc.file),
             name,
-            linkage_name,
+            null,
             scope.source_loc.line,
             scope.source_loc.line,
             builder.debugSubroutineType(null) catch return error.OutOfMemory,
@@ -15943,131 +15889,6 @@ pub const MonoLlvmCodeGen = struct {
         return self.abiTarget() == .x86_64_sysv;
     }
 
-    fn emitDefaultPlatformHostedCall(
-        self: *MonoLlvmCodeGen,
-        hosted: lir.LIR.HostedProc,
-        arg_ptrs: []const LlvmBuilder.Value,
-        arg_layouts: []const layout.Idx,
-        ret_layout: layout.Idx,
-    ) Error!bool {
-        if (!self.enable_default_platform_hosted_calls) return false;
-        if (!std.mem.eql(u8, self.store.getString(hosted.symbol), shim_symbols.roc_default_echo_line)) return false;
-
-        switch (self.target.os.tag) {
-            .linux, .freebsd, .netbsd => {},
-            // Without a system call ABI to inline (OpenBSD only lets libc make
-            // system calls), the line goes through the `roc_default_echo_line`
-            // the default platform's runtime exports.
-            .macos, .windows, .openbsd => return false,
-            .freestanding, .wiiu, .@"switch", .gba, .psx, .tios, .ashetos, .other, .contiki, .fuchsia, .hermit, .managarm, .haiku, .hurd, .illumos, .plan9, .rtems, .serenity, .dragonfly, .driverkit, .ios, .maccatalyst, .tvos, .visionos, .watchos, .uefi, .@"3ds", .ps3, .ps4, .ps5, .psp, .vita, .emscripten, .wasi, .amdhsa, .amdpal, .cuda, .mesa3d, .nvcl, .opencl, .opengl, .vulkan => return error.CompilationFailed,
-        }
-        if (arg_ptrs.len != 1 or arg_layouts.len != 1 or arg_layouts[0] != .str or ret_layout != .zst) {
-            return error.CompilationFailed;
-        }
-
-        try self.emitDefaultPlatformWrite(arg_ptrs[0]);
-
-        return true;
-    }
-
-    fn emitDefaultPlatformWrite(self: *MonoLlvmCodeGen, str_ptr: LlvmBuilder.Value) Error!void {
-        const builder, const wip = try self.builderAndWip();
-        const usize_ty = self.ptrSizedIntType();
-
-        const raw_len = try self.loadUsize(try self.offsetPtr(str_ptr, self.rocStrLenOffset()));
-        const is_small = try self.emitRocStrLenIsSmall(raw_len);
-        const small_block = wip.block(0, "echo_small_str") catch return error.OutOfMemory;
-        const heap_block = wip.block(0, "echo_heap_str") catch return error.OutOfMemory;
-        const after = wip.block(0, "echo_after") catch return error.OutOfMemory;
-        _ = wip.brCond(is_small, small_block, heap_block, .then_likely) catch return error.OutOfMemory;
-
-        wip.cursor = .{ .block = small_block };
-        const last_byte = wip.load(.normal, .i8, try self.offsetPtr(str_ptr, self.rocStrFlagByteOffset()), LlvmBuilder.Alignment.fromByteUnits(1), "") catch return error.OutOfMemory;
-        const small_len_byte = wip.bin(.@"and", last_byte, builder.intValue(.i8, RocStr.small_str_len_mask) catch return error.OutOfMemory, "") catch return error.OutOfMemory;
-        const small_len = try self.coerceScalar(small_len_byte, usize_ty, false);
-        try self.emitDefaultPlatformWriteStdout(str_ptr, small_len);
-        _ = wip.br(after) catch return error.OutOfMemory;
-
-        wip.cursor = .{ .block = heap_block };
-        const big_ptr = try self.loadPointer(str_ptr);
-        try self.emitDefaultPlatformWriteStdout(big_ptr, raw_len);
-        _ = wip.br(after) catch return error.OutOfMemory;
-
-        wip.cursor = .{ .block = after };
-    }
-
-    fn emitDefaultPlatformWriteStdout(self: *MonoLlvmCodeGen, ptr: LlvmBuilder.Value, len: LlvmBuilder.Value) Error!void {
-        switch (self.target.os.tag) {
-            .linux => try self.emitLinuxWriteStdout(ptr, len),
-            .freebsd, .netbsd => try self.emitX86_64WriteStdout(ptr, len, 4),
-            .macos, .windows, .openbsd => unreachable, // emitDefaultPlatformHostedCall leaves these to the hosted call
-            .freestanding, .wiiu, .@"switch", .gba, .psx, .tios, .ashetos, .other, .contiki, .fuchsia, .hermit, .managarm, .haiku, .hurd, .illumos, .plan9, .rtems, .serenity, .dragonfly, .driverkit, .ios, .maccatalyst, .tvos, .visionos, .watchos, .uefi, .@"3ds", .ps3, .ps4, .ps5, .psp, .vita, .emscripten, .wasi, .amdhsa, .amdpal, .cuda, .mesa3d, .nvcl, .opencl, .opengl, .vulkan => return error.CompilationFailed,
-        }
-    }
-
-    fn emitLinuxWriteStdout(self: *MonoLlvmCodeGen, ptr: LlvmBuilder.Value, len: LlvmBuilder.Value) Error!void {
-        if (self.target.cpu.arch == .x86_64) {
-            try self.emitX86_64WriteStdout(ptr, len, 1);
-        } else if (self.target.cpu.arch == .aarch64) {
-            try self.emitAarch64LinuxWriteStdout(ptr, len);
-        } else {
-            return error.CompilationFailed;
-        }
-    }
-
-    /// Write to stdout with the x86-64 `syscall` instruction; `write_syscall`
-    /// is the target OS's `write` syscall number.
-    ///
-    /// The constraints cover what any of the kernels changes across the
-    /// instruction. Linux changes only `%rcx` and `%r11`. FreeBSD also zeroes
-    /// `%r8`-`%r10`, NetBSD returns a second value in `%rdx`, and both set
-    /// the carry flag on failure. `%rdx` also carries the length, so it is an
-    /// output as well as an input.
-    fn emitX86_64WriteStdout(self: *MonoLlvmCodeGen, ptr: LlvmBuilder.Value, len: LlvmBuilder.Value, write_syscall: u64) Error!void {
-        if (self.target.cpu.arch != .x86_64) return error.CompilationFailed;
-
-        const builder, const wip = try self.builderAndWip();
-        const usize_ty = self.ptrSizedIntType();
-        const ret_ty = builder.structType(.normal, &.{ .i64, .i64 }) catch return error.OutOfMemory;
-        const fn_ty = builder.fnType(ret_ty, &.{ .i64, .i64, try self.ptrType(), usize_ty }, .normal) catch return error.OutOfMemory;
-
-        _ = wip.callAsm(
-            .none,
-            fn_ty,
-            .{ .sideeffect = true },
-            builder.string("syscall") catch return error.OutOfMemory,
-            builder.string("={rax},={rdx},{rax},{rdi},{rsi},{rdx},~{rcx},~{r8},~{r9},~{r10},~{r11},~{dirflag},~{fpsr},~{flags},~{memory}") catch return error.OutOfMemory,
-            &.{
-                builder.intValue(.i64, write_syscall) catch return error.OutOfMemory,
-                builder.intValue(.i64, 1) catch return error.OutOfMemory,
-                ptr,
-                len,
-            },
-            "",
-        ) catch return error.OutOfMemory;
-    }
-
-    fn emitAarch64LinuxWriteStdout(self: *MonoLlvmCodeGen, ptr: LlvmBuilder.Value, len: LlvmBuilder.Value) Error!void {
-        const builder, const wip = try self.builderAndWip();
-        const usize_ty = self.ptrSizedIntType();
-        const fn_ty = builder.fnType(usize_ty, &.{ usize_ty, usize_ty, try self.ptrType(), usize_ty }, .normal) catch return error.OutOfMemory;
-
-        _ = wip.callAsm(
-            .none,
-            fn_ty,
-            .{ .sideeffect = true },
-            builder.string("svc #0") catch return error.OutOfMemory,
-            builder.string("={x0},{x8},{x0},{x1},{x2},~{memory}") catch return error.OutOfMemory,
-            &.{
-                builder.intValue(usize_ty, 64) catch return error.OutOfMemory,
-                builder.intValue(usize_ty, 1) catch return error.OutOfMemory,
-                ptr,
-                len,
-            },
-            "",
-        ) catch return error.OutOfMemory;
-    }
-
     /// Emit a hosted-function call using the platform C ABI: small arguments and the return
     /// travel in registers per `abi.lower`, with `*RocOps` threaded only when the signature
     /// touches Roc-managed memory. `arg_ptrs` point at each argument's value bytes; the result
@@ -16080,10 +15901,6 @@ pub const MonoLlvmCodeGen = struct {
         ret_ptr: LlvmBuilder.Value,
         ret_layout: layout.Idx,
     ) Error!void {
-        if (try self.emitDefaultPlatformHostedCall(hosted, arg_ptrs, arg_layouts, ret_layout)) {
-            return;
-        }
-
         const builder, const wip = try self.builderAndWip();
         const ptr_ty = try self.ptrType();
 
@@ -17146,17 +16963,13 @@ test "issue 12943: debug info names a procedure by its source name on every plat
     defer ir.deinit();
     try builder.print(&ir.writer);
 
-    var named_symbol: [lir.ProcIdentity.symbol_name_len]u8 = undefined;
-    _ = store.getProcSpec(named).identity.writeSymbolName(&named_symbol);
     var generated_symbol: [lir.ProcIdentity.symbol_name_len]u8 = undefined;
     _ = store.getProcSpec(generated).identity.writeSymbolName(&generated_symbol);
+    try std.testing.expect(std.mem.find(u8, ir.written(), "!DISubprogram(name: \"App.answer\"") != null);
+    // A procedure with no source name is shown by its symbol.
     var expected: std.Io.Writer.Allocating = .init(allocator);
     defer expected.deinit();
-    try expected.writer.print("name: \"App.answer\", linkageName: \"{s}\"", .{named_symbol});
-    try std.testing.expect(std.mem.find(u8, ir.written(), expected.written()) != null);
-    // A procedure with no source name is shown by its symbol.
-    expected.clearRetainingCapacity();
-    try expected.writer.print("name: \"{s}\", linkageName: \"{s}\"", .{ generated_symbol, generated_symbol });
+    try expected.writer.print("!DISubprogram(name: \"{s}\"", .{generated_symbol});
     try std.testing.expect(std.mem.find(u8, ir.written(), expected.written()) != null);
 }
 
@@ -17366,6 +17179,78 @@ fn printedMetadataDef(ir: []const u8, id: []const u8) ?[]const u8 {
     const needle = std.fmt.bufPrint(&needle_buf, "\n{s} = ", .{id}) catch return null;
     const def = ir[(std.mem.find(u8, ir, needle) orelse return null) + 1 ..];
     return def[0 .. std.mem.findScalar(u8, def, '\n') orelse def.len];
+}
+
+// repro for https://github.com/roc-lang/roc/issues/14423
+//
+// GDB and addr2line show a subprogram's linkage name in place of its source
+// name, so a procedure with a source name is described by that name alone,
+// whether it is a function of its own or inlined into another.
+test "issue 14423: a subprogram with a source name has no linkage name" {
+    const gpa = std.testing.allocator;
+    var store = lir.LirStore.init(gpa);
+    defer store.deinit();
+    var layouts = try layout.Store.init(gpa, .u64);
+    defer layouts.deinit();
+    try store.setSourceFiles(&.{.{ .name = "main", .qualified_name = "main", .module_identity = @splat(0) }});
+    const inlined_scope = try store.addInlineScope(.{
+        .source_identity = lir.LIR.ProcIdentity.forTest(2),
+        .copies_site_code = false,
+        .source_name = try store.insertString("inlined"),
+        .source_loc = .{ .file = .some(0), .line = 20, .column = 1 },
+        .call_site = .{ .file = .some(0), .line = 9, .column = 5 },
+        .parent = .none,
+    });
+    const arg = try store.addLocal(.{ .layout_idx = .i64 });
+    const sum = try store.addLocal(.{ .layout_idx = .i64 });
+    const ret = try store.addCFStmt(.{ .ret = .{ .value = sum } }, .test_fixture);
+    const body = try store.addLowLevelStmt(sum, .num_int_add_wrap, &.{ arg, arg }, ret, .{
+        .loc = .{ .file = .some(0), .line = 21, .column = 2 },
+        .region = Base.Region.zero(),
+        .inline_scope = inlined_scope,
+        .kind = .source,
+    });
+    const proc = try store.addProcSpec(.{
+        .name = .fromRaw(1),
+        .identity = lir.LIR.ProcIdentity.forTest(1),
+        .args = try store.addLocalSpan(&.{arg}),
+        .frame_locals = try store.addLocalSpan(&.{sum}),
+        .body = .some(body),
+        .ret_layout = .i64,
+    }, .{ .file = .some(0), .line = 8, .column = 1 });
+    try store.setProcDebugName(proc, "outer");
+
+    const target = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .x86_64, .os_tag = .linux });
+    var codegen = MonoLlvmCodeGen.initForLinkedObject(gpa, &store, target);
+    defer codegen.deinit();
+    codegen.layout_store = &layouts;
+    codegen.emit_debug_info = true;
+    var ir: std.Io.Writer.Allocating = .init(gpa);
+    defer ir.deinit();
+    try codegen.printEntrypointModule("issue_14423", &.{.{
+        .symbol_name = "roc_main",
+        .proc = proc,
+        .arg_layouts = &.{.i64},
+        .ret_layout = .i64,
+    }}, &ir.writer);
+
+    for ([_][]const u8{ "outer", "inlined" }) |name| {
+        var key_buf: [32]u8 = undefined;
+        const key = try std.fmt.bufPrint(&key_buf, "name: \"{s}\"", .{name});
+        var found: usize = 0;
+        var lines = std.mem.splitScalar(u8, ir.written(), '\n');
+        while (lines.next()) |line| {
+            if (std.mem.find(u8, line, "!DISubprogram(") == null) continue;
+            if (std.mem.find(u8, line, key) == null) continue;
+            found += 1;
+            // LLVM emits no DW_AT_linkage_name for an empty linkage name.
+            const linkage_key = "linkageName: \"";
+            const at = std.mem.find(u8, line, linkage_key) orelse continue;
+            const value = line[at + linkage_key.len ..];
+            try std.testing.expectEqualStrings("", value[0 .. std.mem.findScalar(u8, value, '"') orelse value.len]);
+        }
+        try std.testing.expect(found > 0);
+    }
 }
 
 test "issue 13125: generated functions that call procs have debug subprograms" {
