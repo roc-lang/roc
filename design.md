@@ -14520,6 +14520,15 @@ without it, because a where clause there separates the type from the rest of its
 line. Both forms name one type's variables the same way, so a sentence and a code
 block that show the same type agree.
 
+Text about part of a type the report also shows names variables as the whole type
+does: a variable the two share has one name, and a variable only the part has
+gets a name the whole type does not use. This covers the list of parts that keep
+a type from supporting equality, the contained type that keeps a method from
+being derived, and the row variable a mismatch refused. A contained type found in
+a nominal declaration's backing is shown with the receiver's arguments in place of
+the declaration's formal parameters, because the formals are no part of the
+receiver's type.
+
 Constraint collection visits each receiver once per rendering and deduplicates
 exact callable identities before formatting. Equal displayed signatures are
 deduplicated without rescanning the accumulated list. These are presentation

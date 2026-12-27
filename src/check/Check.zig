@@ -63855,18 +63855,40 @@ const EqHashDerivation = enum { equality, hash };
 /// structures recurse through their components, but a nominal component is a
 /// method boundary: it must explicitly declare the active method. A derived
 /// marker on that nominal is valid only when its backing shape also qualifies.
+///
+/// The result can be part of a declaration's backing template, written in that
+/// declaration's formals. A report passes `formal_args` to learn what each
+/// formal on the way there stands for.
 fn typeStructuralDeriveBlocker(
     self: *Self,
     derivation: EqHashDerivation,
     receiver: Var,
     flat_type: types_mod.FlatType,
+    formal_args: ?*snapshot_mod.Store.FormalArgs,
 ) std.mem.Allocator.Error!?Var {
     self.closed_walk_seen.beginTraversal();
     defer self.closed_walk_seen.endTraversal();
     var pending: std.ArrayList(Var) = .empty;
     defer pending.deinit(self.gpa);
-    if (!try self.pushStructuralDeriveComponents(&pending, flat_type, derivation)) return receiver;
-    return try self.drainStructuralDerive(&pending, derivation, &self.closed_walk_seen);
+    if (!try self.pushStructuralDeriveComponents(&pending, flat_type, derivation, formal_args)) return receiver;
+    return try self.drainStructuralDerive(&pending, derivation, &self.closed_walk_seen, formal_args);
+}
+
+/// Record the argument each formal of `nominal`'s declaration stands for in
+/// this application. The first application a walk meets keeps its arguments:
+/// the walk enters a declaration's template once, from there.
+fn recordFormalArgs(self: *Self, formal_args: *snapshot_mod.Store.FormalArgs, nominal: types_mod.NominalType) Allocator.Error!void {
+    const decl_idx = self.types.lookupNominalDecl(nominal) orelse return;
+    const formals = self.types.sliceVars(self.types.getNominalDecl(decl_idx).formals);
+    const args = self.types.sliceNominalArgs(nominal);
+    std.debug.assert(formals.len == args.len);
+    for (formals, args) |formal, arg| {
+        // A declaration in a function body has the function's own variables
+        // among its formals, and an application there passes them unchanged.
+        if (self.types.sameClass(formal, arg)) continue;
+        const entry = try formal_args.getOrPut(self.gpa, self.types.resolveVar(formal).var_);
+        if (!entry.found_existing) entry.value_ptr.* = arg;
+    }
 }
 
 /// Push a structure's components in order (last-first on the stack), or
@@ -63876,6 +63898,7 @@ fn pushStructuralDeriveComponents(
     pending: *std.ArrayList(Var),
     flat_type: types_mod.FlatType,
     derivation: EqHashDerivation,
+    formal_args: ?*snapshot_mod.Store.FormalArgs,
 ) std.mem.Allocator.Error!bool {
     const start = pending.items.len;
     switch (flat_type) {
@@ -63914,7 +63937,10 @@ fn pushStructuralDeriveComponents(
             if (self.methodUse(method_lookup) != .derived_method) return true;
             if (self.nominalIsBuiltinDecl(nominal, .box)) return false;
             try pending.appendSlice(self.gpa, self.types.sliceNominalArgs(nominal));
-            if (self.nominalDeclBackingTemplate(nominal)) |template| try pending.append(self.gpa, template);
+            if (self.nominalDeclBackingTemplate(nominal)) |template| {
+                if (formal_args) |recorded| try self.recordFormalArgs(recorded, nominal);
+                try pending.append(self.gpa, template);
+            }
         },
     }
     std.mem.reverse(Var, pending.items[start..]);
@@ -63928,13 +63954,14 @@ fn drainStructuralDerive(
     pending: *std.ArrayList(Var),
     derivation: EqHashDerivation,
     visited: *collections.EpochBitSet(Var, .unlisted),
+    formal_args: ?*snapshot_mod.Store.FormalArgs,
 ) std.mem.Allocator.Error!?Var {
     while (pending.pop()) |var_| {
         const resolved = self.types.resolveVar(var_);
         if (try visited.testAndInsert(resolved.var_)) continue;
 
         switch (resolved.desc.content) {
-            .structure => |flat_type| if (!try self.pushStructuralDeriveComponents(pending, flat_type, derivation)) return var_,
+            .structure => |flat_type| if (!try self.pushStructuralDeriveComponents(pending, flat_type, derivation, formal_args)) return var_,
             .flex, .rigid => {},
             .alias => |alias| try pending.append(self.gpa, self.types.getAliasBackingVar(alias)),
             .err, .field_presence => {},
@@ -64349,11 +64376,12 @@ fn varStructuralDeriveBlockerInternal(
     var_: Var,
     derivation: EqHashDerivation,
     visited: *collections.EpochBitSet(Var, .unlisted),
+    formal_args: ?*snapshot_mod.Store.FormalArgs,
 ) std.mem.Allocator.Error!?Var {
     var pending: std.ArrayList(Var) = .empty;
     defer pending.deinit(self.gpa);
     try pending.append(self.gpa, var_);
-    return try self.drainStructuralDerive(&pending, derivation, visited);
+    return try self.drainStructuralDerive(&pending, derivation, visited, formal_args);
 }
 
 fn nominalEqHashMethod(self: *Self, nominal_type: types_mod.NominalType, derivation: EqHashDerivation) ?StaticDispatchMethodBinding {
@@ -64381,16 +64409,18 @@ fn nominalStructuralDeriveBlocker(
     derivation: EqHashDerivation,
     receiver: Var,
     nominal_type: types_mod.NominalType,
+    formal_args: ?*snapshot_mod.Store.FormalArgs,
 ) std.mem.Allocator.Error!?Var {
     if (self.nominalIsBuiltinNumberType(nominal_type)) return null;
     if (self.nominalIsBuiltinDecl(nominal_type, .box)) return receiver;
     self.closed_walk_seen.beginTraversal();
     defer self.closed_walk_seen.endTraversal();
     for (self.types.sliceNominalArgs(nominal_type)) |arg_var| {
-        if (try self.varStructuralDeriveBlockerInternal(arg_var, derivation, &self.closed_walk_seen)) |blocker| return blocker;
+        if (try self.varStructuralDeriveBlockerInternal(arg_var, derivation, &self.closed_walk_seen, formal_args)) |blocker| return blocker;
     }
     const template = self.nominalDeclBackingTemplate(nominal_type) orelse return null;
-    return try self.varStructuralDeriveBlockerInternal(template, derivation, &self.closed_walk_seen);
+    if (formal_args) |recorded| try self.recordFormalArgs(recorded, nominal_type);
+    return try self.varStructuralDeriveBlockerInternal(template, derivation, &self.closed_walk_seen, formal_args);
 }
 
 /// Decompose a supported derived `is_eq`/`to_hash` comparison into
@@ -64617,15 +64647,20 @@ fn mkDerivedComponentConstraint(
 
 /// The part of a type variable's type that keeps it from supporting is_eq or
 /// to_hash, or null when nothing does. See `typeStructuralDeriveBlocker`.
-fn varStructuralDeriveBlocker(self: *Self, derivation: EqHashDerivation, var_: Var) std.mem.Allocator.Error!?Var {
+fn varStructuralDeriveBlocker(
+    self: *Self,
+    derivation: EqHashDerivation,
+    var_: Var,
+    formal_args: ?*snapshot_mod.Store.FormalArgs,
+) std.mem.Allocator.Error!?Var {
     self.closed_walk_seen.beginTraversal();
     defer self.closed_walk_seen.endTraversal();
-    return try self.varStructuralDeriveBlockerInternal(var_, derivation, &self.closed_walk_seen);
+    return try self.varStructuralDeriveBlockerInternal(var_, derivation, &self.closed_walk_seen, formal_args);
 }
 
 /// Check if a type variable supports is_eq or to_hash.
 fn varSupportsStructuralDerive(self: *Self, derivation: EqHashDerivation, var_: Var) std.mem.Allocator.Error!bool {
-    return try self.varStructuralDeriveBlocker(derivation, var_) == null;
+    return try self.varStructuralDeriveBlocker(derivation, var_, null) == null;
 }
 
 fn varSupportsStringRenderedDictKey(self: *Self, var_: Var) std.mem.Allocator.Error!bool {
@@ -65763,6 +65798,30 @@ fn satisfyDerivedForShape(
     return .done;
 }
 
+/// The component that keeps a receiver of `shape` from deriving `derivation`,
+/// or null when nothing does. See `typeStructuralDeriveBlocker`.
+fn derivedEqHashBlocker(
+    self: *Self,
+    comptime derivation: EqHashDerivation,
+    shape: DerivedReceiverShape,
+    receiver: Var,
+    formal_args: ?*snapshot_mod.Store.FormalArgs,
+) Allocator.Error!?Var {
+    return switch (shape) {
+        .nominal_shape => |nominal| try self.nominalStructuralDeriveBlocker(derivation, receiver, nominal, formal_args),
+        .shape => try self.varStructuralDeriveBlocker(derivation, receiver, formal_args),
+        .flat => |flat| try self.typeStructuralDeriveBlocker(derivation, receiver, flat, formal_args),
+    };
+}
+
+/// The part of a receiver's type that keeps a derived method from being built.
+const DeriveBlockerPart = struct {
+    var_: Var,
+    /// What each formal in `var_` stands for, when `var_` is part of a
+    /// declaration's backing template.
+    formal_args: *const snapshot_mod.Store.FormalArgs,
+};
+
 fn satisfyDerivedEqHashForShape(
     self: *Self,
     comptime derivation: EqHashDerivation,
@@ -65777,33 +65836,32 @@ fn satisfyDerivedEqHashForShape(
         .shape => |var_| var_,
         .nominal_shape, .flat => deferred.var_,
     };
-    const blocker = switch (shape) {
-        .nominal_shape => |nominal| try self.nominalStructuralDeriveBlocker(derivation, receiver, nominal),
-        .shape => try self.varStructuralDeriveBlocker(derivation, receiver),
-        .flat => |flat| try self.typeStructuralDeriveBlocker(derivation, receiver, flat),
-    };
-    if (blocker) |blocking_var| {
+    if (try self.derivedEqHashBlocker(derivation, shape, receiver, null)) |blocking_var| {
+        var formal_args: snapshot_mod.Store.FormalArgs = .empty;
+        defer formal_args.deinit(self.gpa);
+        const reported = try self.derivedEqHashBlocker(derivation, shape, receiver, &formal_args);
+        std.debug.assert(reported == blocking_var);
         // Some part of the type cannot be compared or hashed (a function, or
         // a nominal without the method). The report names that part unless
         // it is the receiver itself.
-        const component: ?Var = if (self.types.sameClass(blocking_var, receiver))
+        const component: ?DeriveBlockerPart = if (self.types.sameClass(blocking_var, receiver))
             null
         else
-            blocking_var;
+            .{ .var_ = blocking_var, .formal_args = &formal_args };
         switch (derivation) {
             // The equality report already explains each function inside an
             // anonymous structure, so there it names only a nominal part.
             .equality => try self.reportEqualityError(deferred.var_, constraint, env, failure_expr, switch (shape) {
                 .nominal_shape => component,
-                .shape, .flat => if (component) |component_var|
-                    (if (self.types.resolveThroughAliases(component_var).desc.content.unwrapNominalType() != null) component_var else null)
+                .shape, .flat => if (component) |part|
+                    (if (self.types.resolveThroughAliases(part.var_).desc.content.unwrapNominalType() != null) part else null)
                 else
                     null,
             }),
             .hash => try self.reportConstraintError(
                 deferred.var_,
                 constraint,
-                if (component) |component_var| .{ .derive_blocked = component_var } else .{ .missing_method = .nominal },
+                if (component) |part| .{ .derive_blocked = part } else .{ .missing_method = .nominal },
                 env,
                 failure_expr,
             ),
@@ -73945,7 +74003,7 @@ const ConstraintErrorKind = union(enum) {
     missing_method: problem.DispatcherDoesNotImplMethod.DispatcherType,
     /// The dispatcher's type derives the method, but this part of the type
     /// can never support it, so the derivation fails.
-    derive_blocked: Var,
+    derive_blocked: DeriveBlockerPart,
     not_nominal,
 };
 
@@ -74030,7 +74088,7 @@ fn reportConstraintErrorAt(
                         .not_nominal => unreachable, // this prong handles only missing_method and derive_blocked
                     },
                     .derive_blocker = switch (kind) {
-                        .derive_blocked => |component| try self.deriveBlockerForError(component),
+                        .derive_blocked => |part| try self.deriveBlockerForError(part),
                         .missing_method, .not_nominal => null,
                     },
                     .fn_var = constraint.fn_var,
@@ -74131,11 +74189,14 @@ fn constraintOwnerRegion(self: *Self, owner_expr: ?CIR.Expr.Idx) ?Region {
 }
 
 /// The part of a type that keeps a derived `is_eq` or `to_hash` from being
-/// built, for a report.
-fn deriveBlockerForError(self: *Self, component: Var) Allocator.Error!problem.DeriveBlocker {
+/// built, for a report. A part of a declaration's backing is shown as the
+/// receiver has it, with the receiver's arguments for the declaration's formals.
+fn deriveBlockerForError(self: *Self, part: DeriveBlockerPart) Allocator.Error!problem.DeriveBlocker {
+    self.snapshots.formal_args = part.formal_args;
+    defer self.snapshots.formal_args = null;
     return .{
-        .snapshot = try self.snapshotVarForError(component),
-        .kind = switch (self.types.resolveThroughAliases(component).desc.content) {
+        .snapshot = try self.snapshotVarForError(part.var_),
+        .kind = switch (self.types.resolveThroughAliases(part.var_).desc.content) {
             .structure => |flat| switch (flat) {
                 .fn_pure, .fn_effectful, .fn_unbound => .function,
                 .nominal_type => .missing_method,
@@ -74154,7 +74215,7 @@ fn reportEqualityError(
     constraint: StaticDispatchConstraint,
     env: *Env,
     failure_expr: ?CIR.Expr.Idx,
-    derive_blocker: ?Var,
+    derive_blocker: ?DeriveBlockerPart,
 ) Allocator.Error!void {
     if (try self.constraintErrorAlreadyReported(dispatcher_var, constraint, env, failure_expr)) return;
 
@@ -74163,7 +74224,7 @@ fn reportEqualityError(
         .type_does_not_support_equality = .{
             .dispatcher_var = dispatcher_var,
             .dispatcher_snapshot = snapshot,
-            .derive_blocker = if (derive_blocker) |component| try self.deriveBlockerForError(component) else null,
+            .derive_blocker = if (derive_blocker) |part| try self.deriveBlockerForError(part) else null,
             .fn_var = constraint.fn_var,
             .fn_region = self.getRegionAt(constraint.fn_var),
             .origin = constraint.origin,

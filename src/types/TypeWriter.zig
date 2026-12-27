@@ -484,6 +484,17 @@ fn popSeen(self: *TypeWriter) void {
 
 const Format = enum { one_line, wrap };
 
+/// Whether a rendering ends with its where clause.
+pub const WhereClause = enum { shown, omitted };
+
+/// A name that text the reader already has gave to a variable.
+pub const TakenName = struct {
+    /// The variable, or null when the type being written does not hold it.
+    var_: ?Var,
+    /// Text outside this writer's own buffers.
+    name: []const u8,
+};
+
 /// Writes the current var into the the writers buffer and returns a bytes slice
 pub fn writeGet(self: *TypeWriter, var_: Var, format: Format) error{ OutOfMemory, WriteFailed }![]const u8 {
     try self.write(var_, format);
@@ -519,6 +530,11 @@ pub fn writeIntoAtPolarity(self: *TypeWriter, into: *std.array_list.Managed(u8),
     self.reset();
     self.polarity = polarity;
 
+    try self.writeRoot(into, var_, format, .shown);
+}
+
+/// Appends `var_` to `into`, naming its variables after those already named.
+fn writeRoot(self: *TypeWriter, into: *std.array_list.Managed(u8), var_: Var, format: Format, where_clause: WhereClause) error{ OutOfMemory, WriteFailed }!void {
     var aw = collections_mod.managedWriter(into);
 
     const into_start = into.items.len;
@@ -526,11 +542,43 @@ pub fn writeIntoAtPolarity(self: *TypeWriter, into: *std.array_list.Managed(u8),
     collections_mod.managedWriterFinish(&aw, into);
     const into_end = into.items.len;
 
-    if (self.hasWhereClause()) {
-        aw = collections_mod.managedWriter(into);
-        try self.writeWhereClause(&aw.writer, var_, into_end - into_start, format);
-        collections_mod.managedWriterFinish(&aw, into);
+    switch (where_clause) {
+        .omitted => {},
+        .shown => if (self.hasWhereClause()) {
+            aw = collections_mod.managedWriter(into);
+            try self.writeWhereClause(&aw.writer, var_, into_end - into_start, format);
+            collections_mod.managedWriterFinish(&aw, into);
+        },
     }
+}
+
+/// Writes a type to the buffer for a reader who already has the text that
+/// `taken` names variables in. A variable written there keeps its name here,
+/// and no other variable is given one of those names.
+pub fn writeWithTakenNames(
+    self: *TypeWriter,
+    var_: Var,
+    where_clause: WhereClause,
+    polarity: types_mod.Polarity,
+    taken: []const TakenName,
+) error{ OutOfMemory, WriteFailed }!void {
+    self.reset();
+    self.polarity = polarity;
+    for (taken) |entry| {
+        const start = self.flex_var_names.items.len;
+        try self.flex_var_names.appendSlice(entry.name);
+        const range: FlexVarNameRange = .{ .start = start, .end = self.flex_var_names.items.len };
+        try self.used_names.putContext(self.gpa, range, {}, .{ .bytes = self.flex_var_names.items });
+        if (entry.var_) |named| try self.flex_var_names_map.put(self.types.resolveVar(named).var_, range);
+    }
+    try self.writeRoot(&self.buf, var_, .wrap, where_clause);
+}
+
+/// The name the latest rendering gave a variable, or null when it wrote none.
+/// Valid until the next rendering.
+pub fn writtenName(self: *const TypeWriter, var_: Var) ?[]const u8 {
+    const range = self.flex_var_names_map.get(self.types.resolveVar(var_).var_) orelse return null;
+    return self.flex_var_names.items[range.start..range.end];
 }
 
 /// Renders the type a definition was inferred to have as an annotation for
@@ -718,11 +766,7 @@ pub fn writeMethodType(self: *TypeWriter, method_var: Var, receiver: Var) error{
 pub fn writeWithoutConstraints(self: *TypeWriter, var_: Var, polarity: types_mod.Polarity) error{ OutOfMemory, WriteFailed }!void {
     self.reset();
     self.polarity = polarity;
-
-    var aw = collections_mod.managedWriter(&self.buf);
-    try self.writeVar(&aw.writer, var_, var_);
-    collections_mod.managedWriterFinish(&aw, &self.buf);
-    // Don't write where clause - constraints will be collected and written at the top level
+    try self.writeRoot(&self.buf, var_, .wrap, .omitted);
 }
 
 /// Writes the where clause containing static dispatch constraints to the buffer.

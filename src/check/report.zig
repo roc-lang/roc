@@ -690,7 +690,7 @@ pub const ReportBuilder = struct {
             try report.document.addCodeBlock(expected_type_str);
         }
 
-        if (self.row_kind_refusal) |refusal| try self.appendRowKindRefusal(&report, refusal);
+        if (self.row_kind_refusal) |refusal| try self.appendRowKindRefusal(&report, refusal, &.{ expected_snapshot, actual_snapshot });
 
         // Print static hints
         for (hints, 0..) |hint, i| {
@@ -3167,10 +3167,9 @@ pub const ReportBuilder = struct {
         try self.addConstraintFailureHighlight(&report, data.owner_region, data.fn_region);
 
         if (data.derive_blocker) |blocker| {
-            try self.addDeriveBlockerExplanation(&report, data.dispatcher_snapshot, data.method_name, blocker);
+            const blocker_str = try self.addDeriveBlockerExplanation(&report, data.dispatcher_snapshot, data.method_name, blocker, .not_shown);
             switch (blocker.kind) {
                 .missing_method => {
-                    const blocker_str = try report.addOwnedString(try self.getFormattedStringWithoutWhere(blocker.snapshot));
                     try report.document.addLineBreaks(2);
                     try D.renderSlice(&.{
                         D.bytes("Hint:").withAnnotation(.emphasized),
@@ -3275,14 +3274,17 @@ pub const ReportBuilder = struct {
 
     /// Explain that the type `outer_snapshot` derives `method_name` from the
     /// types it contains, and show the contained type that keeps the
-    /// derivation from being built. Ends after the code block showing it.
+    /// derivation from being built. Ends after the code block showing it, and
+    /// returns that type's text for a sentence. `outer_code_block` says whether
+    /// the report has already shown `outer_snapshot`.
     fn addDeriveBlockerExplanation(
         self: *Self,
         report: *Report,
         outer_snapshot: SnapshotContentIdx,
         method_name: Ident.Idx,
         blocker: DeriveBlocker,
-    ) Allocator.Error!void {
+        outer_code_block: enum { shown, not_shown },
+    ) Allocator.Error![]const u8 {
         const outer_is_nominal = switch (self.snapshots.?.getContentUnwrapAlias(outer_snapshot)) {
             .structure => |flat| flat == .nominal_type,
             .flex, .rigid, .alias, .recursive, .err => false,
@@ -3311,9 +3313,21 @@ pub const ReportBuilder = struct {
                 D.bytes(if (method_name.eql(self.can_ir.idents.is_eq)) "compared for equality:" else "hashed:"),
             }), self, report),
         }
-        const blocker_str = try report.addOwnedString(try self.getFormattedString(blocker.snapshot));
         try report.document.addLineBreaks(2);
-        try report.document.addCodeBlock(blocker_str);
+        // The contained type uses the outer type's names for their shared
+        // variables when the reader has seen the outer type.
+        const outer_is_named = outer_is_nominal or switch (outer_code_block) {
+            .shown => true,
+            .not_shown => false,
+        };
+        if (!outer_is_named) {
+            try report.document.addCodeBlock(try report.addOwnedString(try self.getFormattedString(blocker.snapshot)));
+            return report.addOwnedString(try self.getFormattedStringWithoutWhere(blocker.snapshot));
+        }
+        var names = try self.variableNames(outer_snapshot);
+        defer names.deinit(self.gpa);
+        try report.document.addCodeBlock(try self.addPartString(report, blocker.snapshot, &names, .shown));
+        return self.addPartString(report, blocker.snapshot, &names, .omitted);
     }
 
     /// Build a report for a static dispatch whose receiver's type is a type
@@ -3953,18 +3967,21 @@ pub const ReportBuilder = struct {
         try report.document.addCodeBlock(snapshot_str);
         try report.document.addLineBreaks(2);
 
+        var names = try self.variableNames(data.dispatcher_snapshot);
+        defer names.deinit(self.gpa);
+
         // Get the content and explain which parts don't support equality
         const content = self.snapshots.?.getContentUnwrapAlias(data.dispatcher_snapshot);
         if (content == .structure) {
             switch (content.structure) {
                 .record => |record| {
-                    try self.explainRecordEqualityFailure(&report, record);
+                    try self.explainRecordEqualityFailure(&report, record, &names);
                 },
                 .tuple => |tuple| {
-                    try self.explainTupleEqualityFailure(&report, tuple);
+                    try self.explainTupleEqualityFailure(&report, tuple, &names);
                 },
                 .tag_union => |tag_union| {
-                    try self.explainTagUnionEqualityFailure(&report, tag_union);
+                    try self.explainTagUnionEqualityFailure(&report, tag_union, &names);
                 },
                 .fn_pure, .fn_effectful, .fn_unbound => {
                     try D.renderSlice(&.{
@@ -3981,7 +3998,7 @@ pub const ReportBuilder = struct {
         }
 
         if (data.derive_blocker) |blocker| {
-            try self.addDeriveBlockerExplanation(&report, data.dispatcher_snapshot, self.can_ir.idents.is_eq, blocker);
+            _ = try self.addDeriveBlockerExplanation(&report, data.dispatcher_snapshot, self.can_ir.idents.is_eq, blocker, .shown);
         }
 
         return report;
@@ -4669,13 +4686,23 @@ pub const ReportBuilder = struct {
 
     /// Explain that a row variable can only be a row of its kind, after a
     /// mismatch it refused. When the relation already settled the variable to a type of its kind,
-    /// the types shown say everything, and nothing is added.
-    fn appendRowKindRefusal(self: *Self, report: *Report, refusal: problem_mod.RowKindRefusal) Allocator.Error!void {
+    /// the types shown say everything, and nothing is added. The variable has
+    /// the name it has in the first of the `shown` types that holds it.
+    fn appendRowKindRefusal(
+        self: *Self,
+        report: *Report,
+        refusal: problem_mod.RowKindRefusal,
+        shown: []const SnapshotContentIdx,
+    ) Allocator.Error!void {
         switch (self.snapshots.?.getContent(refusal.variable)) {
             .flex, .rigid => {},
             .alias, .structure, .recursive, .err => return,
         }
-        const variable = try report.addOwnedString(try self.getFormattedStringWithoutWhere(refusal.variable));
+        const variable = for (shown) |whole| {
+            var names = try self.variableNames(whole);
+            defer names.deinit(self.gpa);
+            if (self.snapshots.?.isNamedBy(refusal.variable, &names)) break try self.addPartString(report, refusal.variable, &names, .omitted);
+        } else try report.addOwnedString(try self.getFormattedStringWithoutWhere(refusal.variable));
         try report.document.addLineBreaks(2);
         try D.renderSlice(&.{
             D.bytes(variable).withAnnotation(.inline_code),
@@ -5275,8 +5302,10 @@ pub const ReportBuilder = struct {
         self: *Self,
         report: *Report,
         record: snapshot.SnapshotRecord,
+        type_names: *const snapshot.Store.VariableNames,
     ) Allocator.Error!void {
         const Fields = struct {
+            type_names: *const snapshot.Store.VariableNames,
             names: []const Ident.Idx,
             contents: []const snapshot.SnapshotContentIdx,
             len: usize,
@@ -5288,7 +5317,7 @@ pub const ReportBuilder = struct {
             fn explain(fields: @This(), builder: *Self, rep: *Report, index: usize) Allocator.Error!void {
                 const field_name = builder.can_ir.getIdentText(fields.names[index]);
 
-                const field_type_str = try rep.addOwnedString(try builder.getFormattedStringWithoutWhere(fields.contents[index]));
+                const field_type_str = try builder.addPartString(rep, fields.contents[index], fields.type_names, .omitted);
 
                 try rep.document.addText("    ");
                 try rep.document.addAnnotated(field_name, .emphasized);
@@ -5303,7 +5332,7 @@ pub const ReportBuilder = struct {
         const fields = self.snapshots.?.sliceRecordFields(record.fields);
         try self.explainEqualityFailure(
             report,
-            Fields{ .names = fields.items(.name), .contents = fields.items(.content), .len = fields.len },
+            Fields{ .type_names = type_names, .names = fields.items(.name), .contents = fields.items(.content), .len = fields.len },
             "This record does not support equality because these fields have types that don't support ",
             " Anonymous records only have an ",
             " method if all of their fields have ",
@@ -5315,8 +5344,10 @@ pub const ReportBuilder = struct {
         self: *Self,
         report: *Report,
         tuple: snapshot.SnapshotTuple,
+        type_names: *const snapshot.Store.VariableNames,
     ) Allocator.Error!void {
         const Elems = struct {
+            type_names: *const snapshot.Store.VariableNames,
             contents: []const snapshot.SnapshotContentIdx,
             len: usize,
 
@@ -5325,7 +5356,7 @@ pub const ReportBuilder = struct {
             }
 
             fn explain(elems: @This(), builder: *Self, rep: *Report, index: usize) Allocator.Error!void {
-                const elem_type_str = try rep.addOwnedString(try builder.getFormattedStringWithoutWhere(elems.contents[index]));
+                const elem_type_str = try builder.addPartString(rep, elems.contents[index], elems.type_names, .omitted);
 
                 try rep.document.addText("    element ");
                 try builder.addAnnotatedFmt(rep, "{d}", .{index}, .emphasized);
@@ -5340,7 +5371,7 @@ pub const ReportBuilder = struct {
         const elems = self.snapshots.?.sliceVars(tuple.elems);
         try self.explainEqualityFailure(
             report,
-            Elems{ .contents = elems, .len = elems.len },
+            Elems{ .type_names = type_names, .contents = elems, .len = elems.len },
             "This tuple does not support equality because these elements have types that don't support ",
             " Tuples only have an ",
             " method if all of their elements have ",
@@ -5352,8 +5383,10 @@ pub const ReportBuilder = struct {
         self: *Self,
         report: *Report,
         tag_union: snapshot.SnapshotTagUnion,
+        type_names: *const snapshot.Store.VariableNames,
     ) Allocator.Error!void {
         const Tags = struct {
+            type_names: *const snapshot.Store.VariableNames,
             names: []const Ident.Idx,
             args: []const @FieldType(snapshot.SnapshotTag, "args"),
             len: usize,
@@ -5379,7 +5412,7 @@ pub const ReportBuilder = struct {
                         if (!first) try rep.document.addText(", ");
                         first = false;
 
-                        const arg_type_str = try rep.addOwnedString(try builder.getFormattedStringWithoutWhere(arg_content_idx));
+                        const arg_type_str = try builder.addPartString(rep, arg_content_idx, tags.type_names, .omitted);
                         try rep.document.addAnnotated(arg_type_str, .type_variable);
                     }
                     try rep.document.addText(")");
@@ -5397,7 +5430,7 @@ pub const ReportBuilder = struct {
         const tags = self.snapshots.?.sliceTags(tag_union.tags);
         try self.explainEqualityFailure(
             report,
-            Tags{ .names = tags.items(.name), .args = tags.items(.args), .len = tags.len },
+            Tags{ .type_names = type_names, .names = tags.items(.name), .args = tags.items(.args), .len = tags.len },
             "This tag union does not support equality because these tags have payload types that don't support ",
             " Tag unions only have an ",
             " method if all of their payload types have ",
@@ -7739,6 +7772,24 @@ pub const ReportBuilder = struct {
     /// The type's text for a sentence or a list item, which has no where clause.
     fn getFormattedStringWithoutWhere(self: *const Self, idx: SnapshotContentIdx) Allocator.Error![]const u8 {
         return @constCast(self.snapshots.?).formatTypeWithoutWhere(idx);
+    }
+
+    /// The names `whole`'s text gives its variables, for text about its parts.
+    fn variableNames(self: *const Self, whole: SnapshotContentIdx) Allocator.Error!snapshot.Store.VariableNames {
+        return @constCast(self.snapshots.?).variableNames(whole);
+    }
+
+    /// The text of a part of the type `names` came from, owned by `report`.
+    fn addPartString(
+        self: *const Self,
+        report: *Report,
+        idx: SnapshotContentIdx,
+        names: *const snapshot.Store.VariableNames,
+        where_clause: types_mod.TypeWriter.WhereClause,
+    ) Allocator.Error![]const u8 {
+        const text = try @constCast(self.snapshots.?).formatPart(idx, names, where_clause);
+        defer self.gpa.free(text);
+        return report.addOwnedString(text);
     }
 
     /// Returns the operator symbol for a given method ident, or null if not an operator method.

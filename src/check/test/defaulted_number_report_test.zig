@@ -229,6 +229,121 @@ test "the parts that keep a type from supporting equality are listed without the
     try expectReportShows(tag_union, title, "    **Foo** (_{ g: a -> a, n: b }_, _U8_)\n");
 }
 
+test "the parts that keep a type from supporting equality name variables as the full type does" {
+    const title = "Type Does Not Support Equality";
+    const tag_union =
+        \\x = Ok("hello")
+        \\y = Validate(|n| n > 0)
+        \\z = Transform(|s| s)
+        \\w = Err("error")
+        \\result = if True { x } else if True { y } else if True { z } else { w }
+        \\expect result == result
+    ;
+    try expectReportShows(tag_union, title, "    [Err(Str), Ok(Str), Transform(a -> a), Validate(b -> Bool)]\n");
+    try expectReportShows(tag_union, title, "    **Transform** (_a -> a_)\n");
+    try expectReportShows(tag_union, title, "    **Validate** (_b -> Bool_)\n");
+    const record =
+        \\x = |w| { m: 2, t: (|y| y, 7) } == w
+    ;
+    try expectReportShows(record, title, "    { m: a, t: ((b -> b), c) }\n");
+    try expectReportShows(record, title, "    **t**: _((b -> b), c)_\n");
+    const tuple =
+        \\x = |w| (2, { f: |y| y, n: 7 }) == w
+    ;
+    try expectReportShows(tuple, title, "    (a, { f: b -> b, n: c })\n");
+    try expectReportShows(tuple, title, "    element **1**: _{ f: b -> b, n: c }_\n");
+}
+
+test "a variable written once in the full type is marked the same way in the parts that keep it from supporting equality" {
+    const source =
+        \\f : (a -> a), b, c -> Bool
+        \\f = |g, y, z| { g: g, h: |_| y, y: y, z: z } == { g: g, h: |_| y, y: y, z: z }
+    ;
+    try expectReportShows(source, "Type Does Not Support Equality", "    { g: a -> a, h: _arg -> b, y: b, z: c }\n");
+    try expectReportShows(source, "Type Does Not Support Equality", "    **h**: __arg -> b_\n");
+}
+
+test "a contained type that keeps a method from being derived names variables as the full type does" {
+    const title = "Type Does Not Support Equality";
+    const keep =
+        \\Keep(item) := { x: item }.{
+        \\    is_eq : _
+        \\}
+        \\
+        \\x = |w| { a: Keep.{ x: 2 }, b: Box.box(3) } == w
+    ;
+    try expectReportShows(keep, title, "    { a: Keep(item), b: Box(a) }\n");
+    try expectReportShows(keep, title,
+        \\which does not have a method named `is_eq`:
+        \\
+        \\    Box(a)
+        \\      where [a.from_numeral : Numeral -> Try(a, [InvalidNumeral(Str)])]
+    );
+}
+
+test "a contained type in a declaration's backing is shown with the receiver's arguments" {
+    const equality = "Type Does Not Support Equality";
+    const wrap =
+        \\Wrap(a) := { d: a, b: Box(a) }.{
+        \\    is_eq : _
+        \\    to_hash : _
+        \\}
+        \\
+    ;
+    try expectReportShows(wrap ++
+        \\
+        \\f : Wrap(k), Wrap(k) -> Bool where [k.is_eq : k, k -> Bool]
+        \\f = |x, y| x == y
+    , equality,
+        \\which does not have a method named `is_eq`:
+        \\
+        \\    Box(k) where [k.is_eq : k, k -> Bool]
+    );
+    try expectReportShows(wrap ++
+        \\
+        \\f : Wrap(Str), Wrap(Str) -> Bool
+        \\f = |x, y| x == y
+    , equality, "which does not have a method named `is_eq`:\n\n    Box(Str)");
+    try expectReportShows(wrap ++
+        \\
+        \\f : Wrap(Str), h -> h
+        \\f = |x, h| x.to_hash(h)
+    , "Missing Method", "For this to work, `Box(Str)` would need to have a method named `to_hash`");
+    // `Outer` passes its own parameter on, inside a list.
+    try expectReportShows(wrap ++
+        \\
+        \\Outer(b) := { w: Wrap(List(b)) }.{
+        \\    is_eq : _
+        \\}
+        \\
+        \\f : Outer(U8), Outer(U8) -> Bool
+        \\f = |x, y| x == y
+    , equality, "which does not have a method named `is_eq`:\n\n    Box(List(U8))");
+    // The declaration refers to itself with other arguments.
+    try expectReportShows(
+        \\Nest(a) := [End(Box(a)), More(Nest(List(a)))].{
+        \\    is_eq : _
+        \\}
+        \\
+        \\f : Nest(U8), Nest(U8) -> Bool
+        \\f = |x, y| x == y
+    , equality, "which does not have a method named `is_eq`:\n\n    Box(U8)");
+}
+
+test "a row variable's note names it as the types above it do" {
+    try expectReportShows(
+        \\g : [A, ..v], { p : v, q : v } -> U8
+        \\g = |_, _| 0
+        \\
+        \\h = |c| g(A, { p: c, q: 5 })
+    , "Type Mismatch", "    { p: v, q: v }\n\n`v` stands for the rest of a tag union's tags,");
+    try expectReportShows(
+        \\l = 2
+        \\
+        \\f = |{ p, ..r }| (p, l.abs().plus(r))
+    , "Type Mismatch", "    Dec, _arg -> _ret\n\n`_arg` stands for the rest of a record's fields,");
+}
+
 test "a loop pattern report does not name the default type of the list's items" {
     try expectReportShows(
         \\x = {
