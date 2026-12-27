@@ -7635,7 +7635,7 @@ fn saturatingAddMs(a: ProgressMillis, b: ProgressMillis) ProgressMillis {
 }
 
 fn progressDurationMs(ns: u64) ProgressMillis {
-    const ms = std.math.divCeil(u64, ns, std.time.ns_per_ms) catch unreachable;
+    const ms = std.math.divCeil(u64, ns, std.time.ns_per_ms) catch unreachable; // the divisor is a nonzero constant and unsigned division cannot overflow
     return @intCast(@min(ms, std.math.maxInt(ProgressMillis)));
 }
 
@@ -8974,15 +8974,17 @@ test "producers group by what they read through shared rows, whichever roots are
                 if (previous) |first| try std.testing.expect(first < members[0]);
                 previous = members[0];
                 try std.testing.expectEqual(needs[members[0]][members[0]], group.cyclic);
+                var is_member: [16]bool = @splat(false);
                 for (members) |member| {
                     try std.testing.expectEqual(none, level_of[member]);
                     level_of[member] = level;
+                    is_member[member] = true;
                 }
                 // The group is every root its first member reads that reads
                 // it back.
                 for (0..count) |other| {
                     const together = other == members[0] or (needs[members[0]][other] and needs[other][members[0]]);
-                    try std.testing.expectEqual(together, std.mem.findScalar(usize, members, other) != null);
+                    try std.testing.expectEqual(together, is_member[other]);
                 }
             }
             try std.testing.expect(previous != null);

@@ -81,7 +81,7 @@ const Reach = enum(u2) {
 };
 
 /// What one function's body does that matters to scheduling.
-const Fact = union(enum) {
+const Action = union(enum) {
     /// It calls this function directly.
     calls: u32,
     /// It creates this function as a value.
@@ -90,25 +90,25 @@ const Fact = union(enum) {
     reads: u32,
 };
 
-/// The facts of every function some producer's evaluation reaches.
-const Facts = struct {
-    /// Where a function's facts are in `items`; empty for a function not
+/// The actions of every function some producer's evaluation reaches.
+const Actions = struct {
+    /// Where a function's actions are in `items`; empty for a function not
     /// reached.
     spans: []Span,
-    items: std.ArrayList(Fact) = .empty,
+    items: std.ArrayList(Action) = .empty,
     /// Whether running the function calls a function value, in its own body
     /// or in a function it calls directly.
     calls_values: []bool,
 
     const Span = struct { start: u32 = 0, len: u32 = 0 };
 
-    fn deinit(self: *Facts, allocator: Allocator) void {
+    fn deinit(self: *Actions, allocator: Allocator) void {
         allocator.free(self.spans);
         self.items.deinit(allocator);
         allocator.free(self.calls_values);
     }
 
-    fn of(self: *const Facts, fn_index: usize) []const Fact {
+    fn of(self: *const Actions, fn_index: usize) []const Action {
         const span = self.spans[fn_index];
         return self.items.items[span.start..][0..span.len];
     }
@@ -131,14 +131,14 @@ const ProducerKey = struct {
 /// evaluation can read is always one of `producers`; several producers may
 /// name one value, and a read names the first of them.
 pub fn build(allocator: Allocator, program: *const Lifted.Program, producers: []const Producer) Allocator.Error!Graph {
-    var facts = try collectFacts(allocator, program, producers);
-    defer facts.deinit(allocator);
+    var actions = try collectActions(allocator, program, producers);
+    defer actions.deinit(allocator);
 
     // The node of each function's row for each `Reach`, once something
     // reads it, and the row each shared node is for, in node order.
     const Shared = struct { fn_index: u32, reach: Reach };
     const reach_count = @typeInfo(Reach).@"enum".field_names.len;
-    var shared_nodes = try NodeColumn.initFilled(allocator, facts.spans.len * reach_count);
+    var shared_nodes = try NodeColumn.initFilled(allocator, actions.spans.len * reach_count);
     defer shared_nodes.deinit(allocator);
     var shared = std.ArrayList(Shared).empty;
     defer shared.deinit(allocator);
@@ -180,27 +180,27 @@ pub fn build(allocator: Allocator, program: *const Lifted.Program, producers: []
     for (producers) |producer| {
         const fn_index: u32 = @backingInt(producer.fn_id);
         try starts.append(allocator, @intCast(reads.items.len));
-        try rows.addShared(fn_index, if (facts.calls_values[fn_index]) .runs_and_calls_values else .runs);
+        try rows.addShared(fn_index, if (actions.calls_values[fn_index]) .runs_and_calls_values else .runs);
     }
     // A row can name shared nodes not yet met, whose rows follow it.
     var next: usize = 0;
     while (next < shared.items.len) : (next += 1) {
         const row = shared.items[next];
         try starts.append(allocator, @intCast(reads.items.len));
-        for (facts.of(row.fn_index)) |fact| switch (row.reach) {
-            .runs => switch (fact) {
+        for (actions.of(row.fn_index)) |action| switch (row.reach) {
+            .runs => switch (action) {
                 .calls => |callee| try rows.addShared(callee, .runs),
                 .creates => {},
                 .reads => |producer| try rows.addProducer(producer),
             },
-            .runs_and_calls_values => switch (fact) {
+            .runs_and_calls_values => switch (action) {
                 .calls, .creates => |function| try rows.addShared(function, .runs_and_calls_values),
                 .reads => |producer| {
                     try rows.addProducer(producer);
                     try rows.addShared(@backingInt(producers[producer].fn_id), .holds);
                 },
             },
-            .holds => switch (fact) {
+            .holds => switch (action) {
                 .calls => |callee| try rows.addShared(callee, .holds),
                 .creates => |function| try rows.addShared(function, .runs_and_calls_values),
                 .reads => |producer| try rows.addShared(@backingInt(producers[producer].fn_id), .holds),
@@ -216,7 +216,7 @@ pub fn build(allocator: Allocator, program: *const Lifted.Program, producers: []
 
 /// Scan every function the evaluations of `producers` reach, by a call or as
 /// a value.
-fn collectFacts(allocator: Allocator, program: *const Lifted.Program, producers: []const Producer) Allocator.Error!Facts {
+fn collectActions(allocator: Allocator, program: *const Lifted.Program, producers: []const Producer) Allocator.Error!Actions {
     var producer_of = std.AutoHashMap(ProducerKey, u32).init(allocator);
     defer producer_of.deinit();
     for (producers, 0..) |producer, index| {
@@ -225,13 +225,13 @@ fn collectFacts(allocator: Allocator, program: *const Lifted.Program, producers:
     }
 
     const fn_count = program.fnCount();
-    const spans = try allocator.alloc(Facts.Span, fn_count);
+    const spans = try allocator.alloc(Actions.Span, fn_count);
     errdefer allocator.free(spans);
     @memset(spans, .{});
     const calls_values = try allocator.alloc(bool, fn_count);
     errdefer allocator.free(calls_values);
     @memset(calls_values, false);
-    var items = std.ArrayList(Fact).empty;
+    var items = std.ArrayList(Action).empty;
     errdefer items.deinit(allocator);
 
     const queued = try allocator.alloc(bool, fn_count);
@@ -244,7 +244,7 @@ fn collectFacts(allocator: Allocator, program: *const Lifted.Program, producers:
         allocator: Allocator,
         program: *const Lifted.Program,
         producer_of: *const std.AutoHashMap(ProducerKey, u32),
-        items: *std.ArrayList(Fact),
+        items: *std.ArrayList(Action),
         calls_value: *bool,
         queued: []bool,
         pending: *std.ArrayList(u32),
@@ -308,21 +308,21 @@ fn collectFacts(allocator: Allocator, program: *const Lifted.Program, producers:
         spans[fn_index] = .{ .start = start, .len = @as(u32, @intCast(items.items.len)) - start };
     }
 
-    var facts: Facts = .{ .spans = spans, .items = items, .calls_values = calls_values };
-    try closeValueCalls(allocator, &facts);
-    return facts;
+    var actions: Actions = .{ .spans = spans, .items = items, .calls_values = calls_values };
+    try closeValueCalls(allocator, &actions);
+    return actions;
 }
 
 /// Mark every function that directly calls one marked in `calls_values`.
-fn closeValueCalls(allocator: Allocator, facts: *Facts) Allocator.Error!void {
+fn closeValueCalls(allocator: Allocator, actions: *Actions) Allocator.Error!void {
     // Each function's callers: those of function `f` are
     // `callers[starts[f]..starts[f + 1]]`.
-    const fn_count = facts.spans.len;
+    const fn_count = actions.spans.len;
     const starts = try allocator.alloc(u32, fn_count + 1);
     defer allocator.free(starts);
     @memset(starts, 0);
     var call_count: usize = 0;
-    for (facts.items.items) |fact| switch (fact) {
+    for (actions.items.items) |action| switch (action) {
         .calls => |callee| {
             starts[callee + 1] += 1;
             call_count += 1;
@@ -334,7 +334,7 @@ fn closeValueCalls(allocator: Allocator, facts: *Facts) Allocator.Error!void {
     defer allocator.free(callers);
     const next = try allocator.dupe(u32, starts[0..fn_count]);
     defer allocator.free(next);
-    for (0..fn_count) |caller| for (facts.of(caller)) |fact| switch (fact) {
+    for (0..fn_count) |caller| for (actions.of(caller)) |action| switch (action) {
         .calls => |callee| {
             callers[next[callee]] = @intCast(caller);
             next[callee] += 1;
@@ -343,11 +343,11 @@ fn closeValueCalls(allocator: Allocator, facts: *Facts) Allocator.Error!void {
     };
     var pending = std.ArrayList(u32).empty;
     defer pending.deinit(allocator);
-    for (facts.calls_values, 0..) |calls_values, index| if (calls_values) try pending.append(allocator, @intCast(index));
+    for (actions.calls_values, 0..) |calls_values, index| if (calls_values) try pending.append(allocator, @intCast(index));
     while (pending.pop()) |callee| {
         for (callers[starts[callee]..starts[callee + 1]]) |caller| {
-            if (facts.calls_values[caller]) continue;
-            facts.calls_values[caller] = true;
+            if (actions.calls_values[caller]) continue;
+            actions.calls_values[caller] = true;
             try pending.append(allocator, caller);
         }
     }

@@ -24323,12 +24323,12 @@ through its own root procedure, never through another object's wrapper.
 A root whose value holds functions is read like any other, from its
 compile-time value slot, so all of an evaluation's roots run in one program
 and a chain of such constants compiles each function once, however many links
-hold it. Publishing the value freezes its callables with the rest of it
+hold it. Completing the root freezes its callables with the rest of it
 (`NativeRootExport`): a frozen callable keeps the code and the immutable words
 its record holds (its type table and its record's descriptor), and its
 captured values are frozen after it. The frozen value is read only inside the
 evaluation, so it names a callable that is already immutable data, such as one
-read from another root's slot, where it is, and publishing a link costs what
+read from another root's slot, where it is, and completing a link costs what
 that link adds. Storing works from the slot for the same reason: the evaluation
 remembers the node it stored each immutable callable as
 (`ConstStoreWriter.StoredFunctions`), so a constant holding a function an
