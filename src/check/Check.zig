@@ -296,8 +296,8 @@ where_alias_substitutions: RigidSubstitutions = .empty,
 /// which then finds it empty and allocates its own.
 row_union_scratch: RowUnionScratch = .{},
 /// The inner row part of every conflict between occurrences of a repeated
-/// label that has been reported, so a conflict that several rows opened from
-/// one application meet is reported once.
+/// label that has been reported, so a conflict that several openings of one
+/// application meet is reported once.
 reported_row_conflict_parts: collections.DenseMapUnmanaged(Var, void) = .empty,
 /// Every nominal application whose backing, opened with its arguments, is
 /// known to hold a row whose repeated label conflicts. Such an application is
@@ -11206,7 +11206,7 @@ fn validateSettledValueRows(self: *Self, env: *Env, walk: *SettledWalk) std.mem.
     // therefore every diagnostic, is independent of traversal order.
     for (repeating_rows.items) |row_root| {
         if (try self.normalizeRowUnion(row_root, env)) |conflict| {
-            try self.reportRowUnionConflictOnce(row_root, conflict, semantic_row_roots.get(row_root), env);
+            try self.reportRowConflict(row_root, conflict, semantic_row_roots.get(row_root), env);
             try invalid_rows.append(self.gpa, row_root);
         }
     }
@@ -12068,22 +12068,32 @@ fn reportOpeningConflict(self: *Self, nominal: types_mod.NominalType, row: Var, 
         .argument = self.getRegionAt(conflict.inner.part_var),
     });
     if (reported.found_existing) return;
-    try self.reportRowUnionConflictOnce(row, conflict, value, env);
+    try self.reportOpenedRowConflict(row, conflict, value, env);
 }
 
-/// Report `conflict` unless another row holding the same inner occurrence
-/// already reported it, as a row opened from the same application does.
-fn reportRowUnionConflictOnce(self: *Self, row: Var, conflict: RowLabelConflict, value: ?Var, env: *Env) Allocator.Error!void {
-    const reported = try self.reported_row_conflict_parts.getOrPut(self.gpa, self.types.resolveVar(conflict.inner.part_var).var_);
-    if (reported.found_existing) return;
+/// Report `conflict` in `row` and note that its inner occurrence's part is
+/// reported, so no opening of a nominal application reports it again.
+fn reportRowConflict(self: *Self, row: Var, conflict: RowLabelConflict, value: ?Var, env: *Env) Allocator.Error!void {
+    try self.reported_row_conflict_parts.put(self.gpa, self.types.resolveVar(conflict.inner.part_var).var_, {});
     try self.reportRowUnionConflict(row, conflict, value, env);
+}
+
+/// Report `conflict` in `row`, which an opening built, unless its inner
+/// occurrence is already part of a reported conflict, as it is when another
+/// opening of the same application was reported.
+fn reportOpenedRowConflict(self: *Self, row: Var, conflict: RowLabelConflict, value: ?Var, env: *Env) Allocator.Error!void {
+    if (self.reported_row_conflict_parts.contains(self.types.resolveVar(conflict.inner.part_var).var_)) return;
+    try self.reportRowConflict(row, conflict, value, env);
 }
 
 /// Normalize `row` during inference. Conflicting occurrences are reported at
 /// `value`, when known, and the row becomes `err`.
 fn normalizeRowUnionOrReport(self: *Self, row: Var, value: ?Var, env: *Env) Allocator.Error!void {
     if (try self.normalizeRowUnion(row, env)) |conflict| {
-        try self.reportRowUnionConflictOnce(row, conflict, value, env);
+        if (self.types.resolveVar(row).desc.flags.nominal_backing_structure)
+            try self.reportOpenedRowConflict(row, conflict, value, env)
+        else
+            try self.reportRowConflict(row, conflict, value, env);
         try self.types.setVarContent(row, .err);
     }
 }
