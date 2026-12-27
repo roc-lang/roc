@@ -1280,12 +1280,31 @@ fn hostOnlySkipFor(spec: CliCase, host_only: bool) ?[]const u8 {
         else
             null,
         .custom => |custom| switch (customCaseTargetRequirement(custom)) {
-            .host_only => null,
+            .host_only => interpreterBuildSkip(custom, spec.backend),
             .target => |target| if (target.matchesHostOsAndArch()) null else reason,
             .cross_targets => reason,
         },
         .snapshot_program => null,
     };
+}
+
+/// Cases that run `roc build` on a platform with no glibc host.
+const no_glibc_host_build_cases = [_]CustomCase{
+    .build_warning,
+    .issue_12859_build_then_test_boxy,
+    .issue_12859_build_then_test_lss,
+};
+
+/// The interpreter backend builds only for `roc`'s own target, and a
+/// host-only `roc` is a glibc executable on glibc Linux.
+fn interpreterBuildSkip(custom: CustomCase, backend: ?OptMode) ?[]const u8 {
+    if (backend != .interpreter) return null;
+    const native = RocTarget.detectNative();
+    if (native != .x64glibc and native != .arm64glibc) return null;
+    for (no_glibc_host_build_cases) |case| {
+        if (case == custom) return "the interpreter builds only for glibc here, and this case's platform has no glibc host (-Dhost-only build)";
+    }
+    return null;
 }
 
 fn hostOnlySkip(spec: CliCase) ?[]const u8 {
@@ -2060,6 +2079,7 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "issue 14023: List.set fallback rereads a record whose only refcounted field it took, after a closure call (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/arc_complete_field_set_after_erased_call.roc", .stdout_exact = "[2, 2] [1, 2]" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 14023: List.set fallback rereads a record whose only refcounted field it took, after a closure call (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/arc_complete_field_set_after_erased_call.roc", .stdout_exact = "[2, 2] [1, 2]" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 14023: List.set fallback rereads a record whose only refcounted field it took, after a closure call (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed" }, .roc_file = "test/echo/arc_complete_field_set_after_erased_call.roc", .stdout_exact = "[2, 2] [1, 2]" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14459: a generic queue that calls itself with its lists swapped keeps them alive (dev, --specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=no" }, .roc_file = "test/echo/issue_14459_generic_queue.roc", .stdout_exact = "[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12810: keep_if over a match on a Try with several Ok constructors (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter" }, .roc_file = "test/echo/arc_keep_if_try_match.roc", .stdout_exact = "1" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12810: keep_if over a match on a Try with several Ok constructors (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/arc_keep_if_try_match.roc", .stdout_exact = "1" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12810: keep_if over a match on a Try with several Ok constructors (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/arc_keep_if_try_match.roc", .stdout_exact = "1" } } },
