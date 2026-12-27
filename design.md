@@ -6128,8 +6128,14 @@ so no use says what the declaration itself needs. The checker therefore
 derives each compiler-derived method of a top-level type once more, when the
 module is settled, at the type's own parameters
 (`Check.recordDerivedMethodNeeds`), and records what that derivation required
-in `ModuleEnv.derived_method_needs`. App modules record nothing, since nothing
-depends on an app's types, and neither does Builtin.
+in `ModuleEnv.derived_method_needs`.
+
+Only `roc bump` reads the needs, so a module records them only when the command
+asks (`ModuleEnv.derived_needs_recording`), and `roc bump` asks for the modules
+of the package it compares (`BuildEnv.record_derived_needs`). The choice is
+part of the module's canonicalized and checked cache keys, so a module checked
+both ways has two entries. Every other command records nothing and does none
+of this work.
 
 The derivation is the one a use runs, in the same functions. What differs is
 that the variables a caller chooses are open (`DerivedNeedsRun`): the type's

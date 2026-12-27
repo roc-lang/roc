@@ -11,7 +11,7 @@ const testing = std.testing;
 /// names, and the type holding the parameters and then every type the needs
 /// name.
 fn expectNeeds(source: []const u8, expected: []const u8) TestEnv.TestEnvError!void {
-    var env = try TestEnv.init("Test", source);
+    var env = try TestEnv.initRecordingDerivedNeeds("Test", source);
     defer env.deinit();
     try env.assertNoErrors();
     const module_env = env.module_env;
@@ -260,4 +260,17 @@ test "a method derived in a function body records no needs" {
         \\    }
         \\}
     , "");
+}
+
+test "a module that is not asked for its derived methods' needs records none" {
+    var env = try TestEnv.init("Test",
+        \\Test :: [].{
+        \\    Tagged(a) :: { extra : a }.{
+        \\        is_eq : _
+        \\    }
+        \\}
+    );
+    defer env.deinit();
+    try env.assertNoErrors();
+    try testing.expectEqual(0, env.module_env.derived_method_needs.items().len);
 }

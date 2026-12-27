@@ -389,23 +389,24 @@ fn hashByteSlice(hasher: anytype, bytes: []const u8) void {
 }
 
 /// Everything a module's canonicalization reads, as one hash: its source text,
-/// the state of each data file it imports, and which of its `expect`s it
-/// diagrams. The source text and each present data
+/// the state of each data file it imports, which of its `expect`s it
+/// diagrams, and whether it records what its derived methods need. The source text and each present data
 /// file enter through the digest taken where their bytes were read
 /// (`ModuleEnv.source_digest`, `FileDependency.content_hash`), so this never
 /// touches file bytes. A module with no file imports that diagrams only its
-/// `expect!`s is named by its source digest alone.
+/// `expect!`s and records no needs is named by its source digest alone.
 fn hashModuleSourceInputs(module_env: *const ModuleEnv) [32]u8 {
     const deps = module_env.file_dependencies.items();
     const staged = module_env.staged_source_map;
-    if (deps.len == 0 and staged == null and module_env.expect_diagrams == .effectful) {
+    if (deps.len == 0 and staged == null and module_env.expect_diagrams == .effectful and module_env.derived_needs_recording == .unrecorded) {
         return module_env.source_digest.bytes;
     }
 
     var hasher = base.Sha256.init(.{});
-    hashByteSlice(&hasher, "roc-module-source-inputs-v5");
+    hashByteSlice(&hasher, "roc-module-source-inputs-v6");
     hasher.update(&module_env.source_digest.bytes);
     hasher.update(&.{@backingInt(module_env.expect_diagrams)});
+    hasher.update(&.{@backingInt(module_env.derived_needs_recording)});
     // A staged copy's lowered code names the user's lines, not the copy's.
     if (staged) |map| {
         hasher.update(&.{1});

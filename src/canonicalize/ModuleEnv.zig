@@ -114,6 +114,15 @@ pub const ExpectDiagrams = enum(u8) {
     every,
 };
 
+/// Whether checking records what a module's compiler-derived methods need of
+/// their callers (design.md "Derived Method Needs").
+pub const DerivedNeedsRecording = enum(u8) {
+    /// Nothing that reads the module asks.
+    unrecorded,
+    /// In `derived_method_needs`.
+    recorded,
+};
+
 /// Well-known identifiers that are interned once and reused throughout compilation.
 /// These are needed for type checking, operator desugaring, and layout generation.
 /// This is an extern struct so it can be embedded in serialized ModuleEnv.
@@ -1332,6 +1341,8 @@ module_kind: ModuleKind,
 module_role: ModuleRole,
 /// Which top-level `expect`s record their intermediate values.
 expect_diagrams: ExpectDiagrams,
+/// Whether checking fills `derived_method_needs`.
+derived_needs_recording: DerivedNeedsRecording,
 /// All the definitions in the module (populated by canonicalization)
 all_defs: CIR.Def.Span,
 /// Module-global value definitions: top-level values, associated items, and
@@ -1877,6 +1888,7 @@ pub fn initCIRFields(self: *Self, module_name: []const u8) Allocator.Error!void 
     self.module_kind = .module; // Placeholder - set to actual kind during header canonicalization
     self.module_role = .user;
     self.expect_diagrams = .effectful;
+    self.derived_needs_recording = .unrecorded;
     self.all_defs = .{ .span = .{ .start = 0, .len = 0 } };
     self.global_value_defs = .{ .span = .{ .start = 0, .len = 0 } };
     self.top_level_value_defs = .{ .span = .{ .start = 0, .len = 0 } };
@@ -1932,6 +1944,7 @@ pub fn initWithSourceDigest(
         .module_kind = .module, // Placeholder - set to actual kind during header canonicalization
         .module_role = .user,
         .expect_diagrams = .effectful,
+        .derived_needs_recording = .unrecorded,
         .all_defs = .{ .span = .{ .start = 0, .len = 0 } },
         .global_value_defs = .{ .span = .{ .start = 0, .len = 0 } },
         .top_level_value_defs = .{ .span = .{ .start = 0, .len = 0 } },
@@ -4697,6 +4710,7 @@ pub const Serialized = extern struct {
     module_kind: ModuleKind.Serialized,
     module_role: ModuleRole,
     expect_diagrams: ExpectDiagrams,
+    derived_needs_recording: DerivedNeedsRecording,
     all_defs: CIR.Def.Span,
     global_value_defs: CIR.Def.Span,
     top_level_value_defs: CIR.Def.Span,
@@ -4827,6 +4841,7 @@ pub const Serialized = extern struct {
         self.module_kind = ModuleKind.Serialized.encode(env.module_kind);
         self.module_role = env.module_role;
         self.expect_diagrams = env.expect_diagrams;
+        self.derived_needs_recording = env.derived_needs_recording;
         self.all_defs = env.all_defs;
         self.global_value_defs = env.global_value_defs;
         self.top_level_value_defs = env.top_level_value_defs;
@@ -4977,6 +4992,7 @@ pub const Serialized = extern struct {
             .module_kind = self.module_kind.decode(),
             .module_role = self.module_role,
             .expect_diagrams = self.expect_diagrams,
+            .derived_needs_recording = self.derived_needs_recording,
             .all_defs = self.all_defs,
             .global_value_defs = self.global_value_defs,
             .top_level_value_defs = self.top_level_value_defs,
@@ -5718,7 +5734,7 @@ pub fn recordDerivedMethodNeeds(
 }
 
 /// What the compiler-derived method `def_idx` needs, or null when it derives
-/// for a type declared in a function body.
+/// for a type declared in a function body or the module records no needs.
 pub fn derivedMethodNeeds(self: *const Self, def_idx: CIR.Def.Idx) ?DerivedMethodNeeds {
     for (self.derived_method_needs.items()) |needs| {
         if (needs.def() == def_idx) return needs;

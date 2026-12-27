@@ -22716,6 +22716,7 @@ fn checkFileWithBuildEnvPreserved(
     resolution_config: compile.package_resolution.Config,
     source_dir_override: ?[]const u8,
     track_watch_inputs: bool,
+    record_derived_needs: bool,
     synthetic_default_app: ?SyntheticDefaultAppMapping,
     reporter: ?*progress.Reporter,
 ) CheckFileWithBuildEnvPreservedError!CheckResultWithBuildEnv {
@@ -22738,6 +22739,7 @@ fn checkFileWithBuildEnvPreserved(
     });
 
     errdefer build_env.deinit();
+    build_env.setRecordDerivedNeeds(record_derived_needs);
     applySyntheticDefaultAppMapping(&build_env, synthetic_default_app);
 
     buildForCheckWithOptionalMain(ctx, &build_env, filepath, main_filepath, reporter) catch |err| {
@@ -22997,6 +22999,7 @@ fn rocCheckDefaultAppPreserved(
         resolutionConfigFromLimits(args.resolve_limits),
         original_source_dir,
         track_watch_inputs,
+        false,
         SyntheticDefaultAppMapping.fromStaged(args.path, staged),
         reporter,
     );
@@ -23092,6 +23095,7 @@ fn rocCheck(ctx: *CliCtx, args_in: cli_args.CheckArgs, arg0: []const u8) RocChec
             resolutionConfigFromLimits(args.resolve_limits),
             null,
             true,
+            false,
             null,
             &reporter,
         ) catch |err| {
@@ -23461,6 +23465,7 @@ fn bumpCheckSide(
         resolutionConfigFromLimits(args.resolve_limits),
         null,
         false,
+        true,
         null,
         null,
     ) catch |err| {
@@ -24061,6 +24066,7 @@ fn rocDocs(ctx: *CliCtx, args_in: cli_args.DocsArgs) CliMainError!void {
         null, // max_threads: use default (single-threaded for now)
         resolutionConfigFromLimits(args.resolve_limits),
         null,
+        false,
         false,
         null,
         null,
