@@ -20,6 +20,11 @@
 //!   each definition, every function value held below it. Each gathered value
 //!   takes a set entry, so counting the bytes the analysis requests counts
 //!   those entries.
+//! - N value definitions that each call function values they read out of the
+//!   last of N values, each of which holds a function value of its own and
+//!   everything the two before it hold, must share what they gather. So must
+//!   N value definitions that each call the first of a chain of N functions,
+//!   each reading a value of its own.
 
 const std = @import("std");
 const can = @import("can");
@@ -181,7 +186,7 @@ test "issue 13520: function values propagate through a value chain in linear wor
         defer gpa.free(source);
         count.* = (try measure(source)).allocator_calls;
     }
-    // Each step doubles the chain, so linear work grows by about the same
+    // Each step doubles the program, so linear work grows by about the same
     // amount each step; the second increase may be at most twice the first.
     const first_increase = calls[1] - calls[0];
     const second_increase = calls[2] - calls[1];
@@ -194,21 +199,70 @@ test "issue 13520: function values propagate through a value chain in linear wor
     }
 }
 
+/// `n` values that only store function values, each holding its own and what
+/// the two before it hold, and `n` values that each call a function value read
+/// out of the last one.
+fn sharedHoldersSource(gpa: std.mem.Allocator, n: usize) (std.Io.Writer.Error || std.mem.Allocator.Error)![]u8 {
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    const w = &out.writer;
+    try w.writeAll("pred = |_| True\n");
+    for (0..n) |i| try w.print("c{d} = {d}.U64\nf{d} = |x| x + c{d}\n", .{ i, i, i, i });
+    for (0..n) |i| {
+        if (i < 2) {
+            try w.print("h{d} = {{ own: f{d}, near: f{d}, far: f{d} }}\n", .{ i, i, i, i });
+        } else {
+            try w.print("h{d} = {{ own: f{d}, near: h{d}.own, far: h{d}.far }}\n", .{ i, i, i - 1, i - 2 });
+        }
+    }
+    for (0..n) |i| try w.print("v{d} = (if pred(0.U64) h{d}.near else h{d}.far)(0.U64)\n", .{ i, n - 1, n - 1 });
+    return out.toOwnedSlice();
+}
+
+/// `f0 = |x| f1(x) + c0`, ..., and `n` values that each call `f0`.
+fn sharedCallChainSource(gpa: std.mem.Allocator, n: usize) (std.Io.Writer.Error || std.mem.Allocator.Error)![]u8 {
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    const w = &out.writer;
+    for (0..n) |i| {
+        try w.print("c{d} = {d}.U64\n", .{ i, i });
+        if (i + 1 == n) {
+            try w.print("f{d} = |x| x + c{d}\n", .{ i, i });
+        } else {
+            try w.print("f{d} = |x| f{d}(x) + c{d}\n", .{ i, i + 1, i });
+        }
+    }
+    for (0..n) |i| try w.print("v{d} = f0({d}.U64)\n", .{ i, i });
+    return out.toOwnedSlice();
+}
+
 test "issue 15089: a chain of values that invoke function values takes linear work" {
+    try expectLinearBytes(invokingChainSource);
+}
+
+test "issue 15089: values that invoke what the same values hold share the work" {
+    try expectLinearBytes(sharedHoldersSource);
+}
+
+test "issue 15089: values that call the same functions share the work" {
+    try expectLinearBytes(sharedCallChainSource);
+}
+
+fn expectLinearBytes(sourceOf: *const fn (std.mem.Allocator, usize) (std.Io.Writer.Error || std.mem.Allocator.Error)![]u8) (TestEnv.TestEnvError || std.Io.Writer.Error || error{TestExpectedLinearGrowth})!void {
     const gpa = std.testing.allocator;
     var bytes: [3]usize = undefined;
     for ([_]usize{ 100, 200, 400 }, &bytes) |n, *count| {
-        const source = try invokingChainSource(gpa, n);
+        const source = try sourceOf(gpa, n);
         defer gpa.free(source);
         count.* = (try measure(source)).allocated_bytes;
     }
-    // Each step doubles the chain, so linear work doubles the increase and
+    // Each step doubles the program, so linear work doubles the increase and
     // quadratic work quadruples it.
     const first_increase = bytes[1] - bytes[0];
     const second_increase = bytes[2] - bytes[1];
     if (second_increase > 3 * first_increase) {
         std.debug.print(
-            "bytes allocated for chains of 100, 200, 400 values: {d}, {d}, {d}\n",
+            "bytes allocated for 100, 200, 400 values: {d}, {d}, {d}\n",
             .{ bytes[0], bytes[1], bytes[2] },
         );
         return error.TestExpectedLinearGrowth;

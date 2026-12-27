@@ -1368,7 +1368,7 @@ diagnostics: CIR.Diagnostic.Span,
 /// Uses an efficient data structure, and provides helpers for storing and retrieving nodes.
 store: NodeStore,
 
-/// Exact strict-demand edges between top-level definitions, which checking
+/// The strict-demand relation among top-level definitions, which checking
 /// produces once it has resolved dispatch; serialization preserves them for
 /// checked-artifact publication. It is not a transient traversal aid.
 top_level_demand_dependencies: DependencyGraph.Dependency.SafeList,
@@ -1999,7 +1999,7 @@ pub fn deinit(self: *Self) void {
     self.loaded_entry = null;
 }
 
-/// Replace the module's exact strict-demand relation with freshly produced
+/// Replace the module's strict-demand relation with freshly produced
 /// canonical dependency data. Ownership of `dependencies` transfers here.
 pub fn setTopLevelDemandDependencies(
     self: *Self,
@@ -2161,28 +2161,15 @@ pub fn providedLowLevelForDef(self: *const Self, def_idx: CIR.Def.Idx) ?base.Low
     return null;
 }
 
-/// Return the current producer-authored exact strict-demand relation.
+/// Return the current producer-authored strict-demand relation.
 pub fn topLevelDemandDependencies(self: *const Self) []const DependencyGraph.Dependency {
     std.debug.assert(self.top_level_demand_dependencies_ready);
     return self.top_level_demand_dependencies.items();
 }
 
-/// Whether a compiler stage has produced the exact strict-demand relation.
+/// Whether a compiler stage has produced the strict-demand relation.
 pub fn topLevelDemandDependenciesReady(self: *const Self) bool {
     return self.top_level_demand_dependencies_ready;
-}
-
-/// Whether the current exact strict-demand relation contains one edge.
-pub fn hasTopLevelDemandDependency(
-    self: *const Self,
-    dependent: CIR.Def.Idx,
-    dependency: CIR.Def.Idx,
-) bool {
-    return DependencyGraph.hasDependency(
-        self.topLevelDemandDependencies(),
-        dependent,
-        dependency,
-    );
 }
 
 /// Whether every recorded file import has been read, which is what makes this

@@ -36,6 +36,7 @@ const Ident = base.Ident;
 const ModuleEnv = can.ModuleEnv;
 const CIR = can.CIR;
 const TopLevelDemandDependency = can.DependencyGraph.Dependency;
+const DemandNode = can.DependencyGraph.DemandNode;
 const Var = types.Var;
 const CompactWriter = collections.CompactWriter;
 const output_type_roots = @import("output_type_roots.zig");
@@ -1793,7 +1794,8 @@ fn collectCompileTimeRootRequests(
 /// top-level definition owns, and the callees' value nodes. A request whose
 /// root a top-level definition owns reaches its code through value nodes,
 /// and depends on other definitions' roots exactly as the module's strict
-/// demand relation says ("Function Values In Strict Demand"). Every other
+/// demand relation says ("Function Values In Strict Demand"), whose shared
+/// nodes are the graph's last nodes. Every other
 /// request reaches its code through full nodes. A request requires pairing
 /// when its code reaches a platform requirement's declaration, or a request
 /// that requires pairing, through full nodes.
@@ -1918,7 +1920,8 @@ const CompileTimeRequestScheduler = struct {
 
         try self.markPairing(node_count);
 
-        var order_graph = try self.buildGraph(node_count, .order);
+        const shared_count = TopLevelDemandDependency.sharedCount(self.top_level_demand_dependencies);
+        var order_graph = try self.buildGraph(node_count + shared_count, .order);
         defer order_graph.deinit(self.allocator);
         var components = try StronglyConnected.compute(self.allocator, &order_graph);
         defer components.deinit(self.allocator);
@@ -2254,6 +2257,7 @@ const CompileTimeRequestScheduler = struct {
     fn buildGraph(self: *const CompileTimeRequestScheduler, node_count: u32, kind: GraphKind) Allocator.Error!Graph {
         const request_count: u32 = @intCast(self.entries.len);
         const slots = self.template_slots;
+        const first_shared = request_count + 2 * @as(u32, @intCast(self.slot_templates.items.len));
 
         var def_requests = std.ArrayList(DefRequest).empty;
         defer def_requests.deinit(self.allocator);
@@ -2281,15 +2285,15 @@ const CompileTimeRequestScheduler = struct {
                     for (self.factRequests(facts)) |request| {
                         if (self.requestDef(request) == null) try targets.append(self.allocator, request);
                     }
-                    for (demandedDefs(self.top_level_demand_dependencies, dependent)) |dependency| {
-                        for (requestsOfDef(def_requests.items, @backingInt(dependency.dependency))) |owned| {
-                            try targets.append(self.allocator, owned.request);
-                        }
-                    }
+                    try self.appendDemanded(&targets, def_requests.items, first_shared, .ofDef(dependent));
                 } else {
                     for (self.factTemplates(facts)) |template| try targets.append(self.allocator, fullNode(request_count, template, slots));
                     try targets.appendSlice(self.allocator, self.factRequests(facts));
                 }
+                continue;
+            }
+            if (node >= first_shared) {
+                try self.appendDemanded(&targets, def_requests.items, first_shared, .{ .index = @intCast(node - first_shared), .kind = .shared });
                 continue;
             }
             const slot = (node - request_count) / 2;
@@ -2310,17 +2314,21 @@ const CompileTimeRequestScheduler = struct {
         return .{ .starts = starts, .targets = try targets.toOwnedSlice(self.allocator) };
     }
 
-    /// The strict demand edges whose dependent is `dependent`.
-    fn demandedDefs(dependencies: []const TopLevelDemandDependency, dependent: CIR.Def.Idx) []const TopLevelDemandDependency {
-        const raw = @backingInt(dependent);
-        const first = std.sort.lowerBound(TopLevelDemandDependency, dependencies, raw, struct {
-            fn order(target: @TypeOf(raw), item: TopLevelDemandDependency) std.math.Order {
-                return std.math.order(target, @backingInt(item.dependent));
+    /// Append the nodes `dependent` directly demands: a definition's
+    /// requests, or a shared node of the relation.
+    fn appendDemanded(
+        self: *const CompileTimeRequestScheduler,
+        targets: *std.ArrayList(u32),
+        def_requests: []const DefRequest,
+        first_shared: u32,
+        dependent: DemandNode,
+    ) Allocator.Error!void {
+        for (TopLevelDemandDependency.of(self.top_level_demand_dependencies, dependent)) |edge| {
+            switch (edge.dependency.kind) {
+                .def => for (requestsOfDef(def_requests, edge.dependency.index)) |owned| try targets.append(self.allocator, owned.request),
+                .shared => try targets.append(self.allocator, first_shared + edge.dependency.index),
             }
-        }.order);
-        var end = first;
-        while (end < dependencies.len and @backingInt(dependencies[end].dependent) == raw) end += 1;
-        return dependencies[first..end];
+        }
     }
 
     fn requestsOfDef(def_requests: []const DefRequest, def: u32) []const DefRequest {

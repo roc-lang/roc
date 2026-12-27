@@ -66932,8 +66932,8 @@ test "literal dispatch finalization rejects a strict value cycle through from_nu
         cycle_defs[problem_index] = matching_def.?;
     }
     try std.testing.expect(cycle_defs[0] != cycle_defs[1]);
-    try std.testing.expect(test_env.module_env.hasTopLevelDemandDependency(cycle_defs[0], cycle_defs[1]));
-    try std.testing.expect(test_env.module_env.hasTopLevelDemandDependency(cycle_defs[1], cycle_defs[0]));
+    try expectDemands(test_env.module_env, cycle_defs[0], cycle_defs[1]);
+    try expectDemands(test_env.module_env, cycle_defs[1], cycle_defs[0]);
 }
 
 test "top-level destructure bound through its own name reads its own unfinished binding" {
@@ -67358,7 +67358,7 @@ test "literal pattern strict demands flow through a called function summary" {
 test "construction omitting a defaulted field demands the default's references" {
     // `cfg` omits the defaulted field `n`, whose default references `base`,
     // declared after `cfg`. Materializing `cfg` materializes the default, so
-    // the top-level demand graph carries the explicit edge cfg -> base
+    // the top-level demand graph leads from cfg to base
     // (design.md "Defaulted Fields": omission edges are explicit, not
     // recovered later).
     const TestEnv = @import("test/TestEnv.zig");
@@ -67386,7 +67386,28 @@ test "construction omitting a defaulted field demands the default's references" 
         if (pattern.ident.eql(cfg_ident)) cfg_def = def_idx;
         if (pattern.ident.eql(base_ident)) base_def = def_idx;
     }
-    try std.testing.expect(DependencyGraph.hasDependency(env.topLevelDemandDependencies(), cfg_def.?, base_def.?));
+    try expectDemands(env, cfg_def.?, base_def.?);
+}
+
+/// Expect the module's strict-demand relation to lead from `dependent` to
+/// `dependency`, directly or through its shared nodes.
+fn expectDemands(env: *const ModuleEnv, dependent: CIR.Def.Idx, dependency: CIR.Def.Idx) (Allocator.Error || error{TestUnexpectedResult})!void {
+    const gpa = std.testing.allocator;
+    const relation = env.topLevelDemandDependencies();
+    var reached = std.AutoHashMap(DependencyGraph.DemandNode, void).init(gpa);
+    defer reached.deinit();
+    var pending = std.ArrayList(DependencyGraph.DemandNode).empty;
+    defer pending.deinit(gpa);
+    try pending.append(gpa, .ofDef(dependent));
+    while (pending.pop()) |node| {
+        for (DependencyGraph.Dependency.of(relation, node)) |edge| {
+            if (edge.dependency == DependencyGraph.DemandNode.ofDef(dependency)) return;
+            if (edge.dependency.kind == .def) continue;
+            if ((try reached.getOrPut(edge.dependency)).found_existing) continue;
+            try pending.append(gpa, edge.dependency);
+        }
+    }
+    return error.TestUnexpectedResult;
 }
 
 fn expectCircularValues(comptime source: []const u8, count: usize) @import("test/TestEnv.zig").TestEnvError!void {

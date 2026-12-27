@@ -9821,7 +9821,7 @@ temporary dependency edges while sorting, but it discards those edges before
 checking finishes. The checked module stores only the roots, the sorted
 request stream, stored `ConstStore` payloads, and sparse lookup indexes.
 
-The exact strict-demand edges between top-level definitions are computed once,
+The strict-demand relation among top-level definitions is computed once,
 at the checked boundary, because literal conversions and method dispatches
 have no targets until static dispatch resolves. Checking supplies every
 selected dispatch target (literal conversions, method calls, operators,
@@ -9866,11 +9866,16 @@ an unnamed function value only stores the function values it builds, so a
 constant may hold a closure that reads that constant
 (`handlers = [Box.box(|k| List.len(handlers) + k)]`).
 
-A value that calls unnamed function values and reads another value that also
-does carries no edge of its own to the bodies of what that value holds: the
-edge to the value it reads already reaches them, so the relation has the same
-cycles and the same order, and a chain of such values has edges in proportion
-to its length.
+Demands that several definitions have in common are shared nodes of the
+relation, each linked once to what it demands directly: what calling a
+function runs, what the function values a call references run once something
+invokes them, and what the function values a value holds run. A definition
+demands every definition it reaches, directly or through shared nodes, so the
+relation is proportional to the demands the source writes, however many
+definitions reach the same functions or read the same values. A value that
+itself invokes function values it does not name needs no shared node for what
+it holds: the edge to the value already reaches those bodies. A shared node
+that reaches no definition is left out.
 
 Whether calling a top-level definition can invoke a function value it does not
 name is durable checked data (`ModuleEnv.invoking_defs`): a function whose

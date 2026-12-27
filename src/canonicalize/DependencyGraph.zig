@@ -22,25 +22,31 @@ const Var = types.Var;
 
 /// Represents a directed graph of dependencies between top-level definitions.
 /// Edges point from dependent to dependency (A -> B means A depends on B).
+/// Beside its definitions a graph can hold shared nodes, each standing for
+/// dependencies that several nodes have in common: a definition depends on
+/// whatever definitions it reaches through shared nodes.
 pub const DependencyGraph = struct {
-    /// All defs in the graph
-    nodes: []const CIR.Def.Idx,
-    /// Each def's first position in `nodes`.
+    /// The graph's definitions, which are its first nodes.
+    defs: []const CIR.Def.Idx,
+    /// Each def's first position in `defs`.
     positions: collections.DenseMap(CIR.Def.Idx, u32),
+    /// How many shared nodes follow the definitions.
+    shared_count: u32,
     /// Edges in the order they were added, until `finish` groups them.
-    added: std.ArrayList(AddedEdge),
-    /// After `finish`, the dependencies of `nodes[i]` are
-    /// `dependencies[dependency_starts[i]..dependency_starts[i + 1]]`, in the
-    /// order they were added.
-    dependency_starts: []u32,
-    dependencies: []CIR.Def.Idx,
+    added: std.ArrayList(Edge),
+    /// After `finish`, the dependencies of node `n` are
+    /// `edge_targets[edge_starts[n]..edge_starts[n + 1]]`, in the order they
+    /// were added.
+    edge_starts: []u32,
+    edge_targets: []Node,
 
     allocator: std.mem.Allocator,
 
-    const AddedEdge = struct {
-        from_position: u32,
-        to: CIR.Def.Idx,
-    };
+    /// A definition by its position in `defs`, or a shared node by its
+    /// ordinal past them.
+    pub const Node = enum(u32) { _ };
+
+    const Edge = struct { from: Node, to: Node };
 
     pub fn init(allocator: std.mem.Allocator, defs: []const CIR.Def.Idx) std.mem.Allocator.Error!DependencyGraph {
         var positions = collections.DenseMap(CIR.Def.Idx, u32).init(allocator);
@@ -50,11 +56,12 @@ pub const DependencyGraph = struct {
             if (!gop.found_existing) gop.value_ptr.* = std.math.cast(u32, position) orelse return error.OutOfMemory;
         }
         return DependencyGraph{
-            .nodes = defs,
+            .defs = defs,
             .positions = positions,
+            .shared_count = 0,
             .added = .empty,
-            .dependency_starts = &.{},
-            .dependencies = &.{},
+            .edge_starts = &.{},
+            .edge_targets = &.{},
             .allocator = allocator,
         };
     }
@@ -62,50 +69,132 @@ pub const DependencyGraph = struct {
     pub fn deinit(self: *DependencyGraph) void {
         self.positions.deinit();
         self.added.deinit(self.allocator);
-        self.allocator.free(self.dependency_starts);
-        self.allocator.free(self.dependencies);
+        self.allocator.free(self.edge_starts);
+        self.allocator.free(self.edge_targets);
     }
 
-    /// Add an edge: from_def depends on to_def
-    pub fn addEdge(self: *DependencyGraph, from_def: CIR.Def.Idx, to_def: CIR.Def.Idx) std.mem.Allocator.Error!void {
-        const from_position = self.positions.get(from_def) orelse
-            base.invariant("dependency graph edge from a def outside the graph", .{});
-        try self.added.append(self.allocator, .{ .from_position = from_position, .to = to_def });
+    pub fn nodeOf(self: *const DependencyGraph, def_idx: CIR.Def.Idx) Node {
+        return @fromBackingInt(self.positions.get(def_idx) orelse
+            base.invariant("dependency graph edge named a def outside the graph", .{}));
+    }
+
+    fn nodeCount(self: *const DependencyGraph) usize {
+        return self.defs.len + self.shared_count;
+    }
+
+    fn addShared(self: *DependencyGraph) std.mem.Allocator.Error!Node {
+        const node = std.math.cast(u32, self.nodeCount()) orelse return error.OutOfMemory;
+        self.shared_count += 1;
+        return @fromBackingInt(node);
+    }
+
+    /// Add an edge: `from` depends on `to`
+    pub fn addEdge(self: *DependencyGraph, from: Node, to: Node) std.mem.Allocator.Error!void {
+        try self.added.append(self.allocator, .{ .from = from, .to = to });
+    }
+
+    /// Remove every shared node that reaches no definition, and number the
+    /// rest in the order they were added. Call this before `finish`.
+    fn dropEmptyShared(self: *DependencyGraph) std.mem.Allocator.Error!void {
+        if (self.shared_count == 0) return;
+        const def_count = self.defs.len;
+        // The nodes depending on each shared node, in compressed rows.
+        const starts = try self.allocator.alloc(u32, self.shared_count + 1);
+        defer self.allocator.free(starts);
+        @memset(starts, 0);
+        for (self.added.items) |edge| {
+            if (@backingInt(edge.to) >= def_count) starts[@backingInt(edge.to) - def_count] += 1;
+        }
+        var end: u32 = 0;
+        for (starts) |*start| {
+            end += start.*;
+            start.* = end;
+        }
+        const dependents = try self.allocator.alloc(Node, end);
+        defer self.allocator.free(dependents);
+        const reaches_def = try self.allocator.alloc(bool, self.shared_count);
+        defer self.allocator.free(reaches_def);
+        @memset(reaches_def, false);
+        var pending = std.ArrayList(u32).empty;
+        defer pending.deinit(self.allocator);
+        for (self.added.items) |edge| {
+            if (@backingInt(edge.to) >= def_count) {
+                const row = &starts[@backingInt(edge.to) - def_count];
+                row.* -= 1;
+                dependents[row.*] = edge.from;
+            } else {
+                try markReaching(self, edge.from, reaches_def, &pending);
+            }
+        }
+        while (pending.pop()) |shared| {
+            for (dependents[starts[shared]..starts[shared + 1]]) |dependent| {
+                try markReaching(self, dependent, reaches_def, &pending);
+            }
+        }
+
+        const kept = try self.allocator.alloc(u32, self.shared_count);
+        defer self.allocator.free(kept);
+        self.shared_count = 0;
+        for (kept, reaches_def) |*ordinal, reaches| {
+            ordinal.* = self.shared_count;
+            if (reaches) self.shared_count += 1;
+        }
+        var kept_edges: usize = 0;
+        for (self.added.items) |edge| {
+            var renumbered = edge;
+            for ([_]*Node{ &renumbered.from, &renumbered.to }) |node| {
+                if (@backingInt(node.*) < def_count) continue;
+                const shared = @backingInt(node.*) - def_count;
+                if (!reaches_def[shared]) break;
+                node.* = @fromBackingInt(@as(u32, @intCast(def_count + kept[shared])));
+            } else {
+                self.added.items[kept_edges] = renumbered;
+                kept_edges += 1;
+            }
+        }
+        self.added.shrinkRetainingCapacity(kept_edges);
+    }
+
+    fn markReaching(self: *const DependencyGraph, node: Node, reaches_def: []bool, pending: *std.ArrayList(u32)) std.mem.Allocator.Error!void {
+        if (@backingInt(node) < self.defs.len) return;
+        const shared: u32 = @intCast(@backingInt(node) - self.defs.len);
+        if (reaches_def[shared]) return;
+        reaches_def[shared] = true;
+        try pending.append(self.allocator, shared);
     }
 
     /// Group the added edges by dependent. Dependencies are read only after this.
     pub fn finish(self: *DependencyGraph) std.mem.Allocator.Error!void {
-        const starts = try self.allocator.alloc(u32, self.nodes.len + 1);
+        const starts = try self.allocator.alloc(u32, self.nodeCount() + 1);
         errdefer self.allocator.free(starts);
-        const dependencies = try self.allocator.alloc(CIR.Def.Idx, self.added.items.len);
-        errdefer self.allocator.free(dependencies);
+        const targets = try self.allocator.alloc(Node, self.added.items.len);
+        errdefer self.allocator.free(targets);
         if (std.math.cast(u32, self.added.items.len) == null) return error.OutOfMemory;
 
         @memset(starts, 0);
-        for (self.added.items) |edge| starts[edge.from_position + 1] += 1;
-        for (1..starts.len) |position| starts[position] += starts[position - 1];
+        for (self.added.items) |edge| starts[@backingInt(edge.from) + 1] += 1;
+        for (1..starts.len) |node| starts[node] += starts[node - 1];
         for (self.added.items) |edge| {
-            dependencies[starts[edge.from_position]] = edge.to;
-            starts[edge.from_position] += 1;
+            const start = &starts[@backingInt(edge.from)];
+            targets[start.*] = edge.to;
+            start.* += 1;
         }
         // Each start advanced to the next node's; shift them back.
-        var position = self.nodes.len;
-        while (position > 0) : (position -= 1) starts[position] = starts[position - 1];
+        var node = self.nodeCount();
+        while (node > 0) : (node -= 1) starts[node] = starts[node - 1];
         starts[0] = 0;
 
-        self.allocator.free(self.dependency_starts);
-        self.allocator.free(self.dependencies);
-        self.dependency_starts = starts;
-        self.dependencies = dependencies;
+        self.allocator.free(self.edge_starts);
+        self.allocator.free(self.edge_targets);
+        self.edge_starts = starts;
+        self.edge_targets = targets;
         self.added.clearAndFree(self.allocator);
     }
 
-    /// Get dependencies of a def
-    pub fn getDependencies(self: *const DependencyGraph, def: CIR.Def.Idx) []const CIR.Def.Idx {
+    /// The direct dependencies of a node
+    fn dependenciesOf(self: *const DependencyGraph, node: Node) []const Node {
         std.debug.assert(self.added.items.len == 0);
-        const position = self.positions.get(def) orelse return &.{};
-        if (self.dependency_starts.len == 0) return &.{};
-        return self.dependencies[self.dependency_starts[position]..self.dependency_starts[position + 1]];
+        return self.edge_targets[self.edge_starts[@backingInt(node)]..self.edge_starts[@backingInt(node) + 1]];
     }
 };
 
@@ -121,13 +210,58 @@ pub const SCC = struct {
     pub const Idx = enum(u32) { _ };
 };
 
-/// One exact edge from the dependency analysis that produced an evaluation
-/// order. Edges point from dependent to dependency.
+/// A node of the strict-demand relation: a top-level definition, or a shared
+/// node standing for demands that several nodes have in common.
+pub const DemandNode = packed struct(u32) {
+    /// The definition's index, or the shared node's ordinal.
+    index: u31,
+    kind: Kind,
+
+    pub const Kind = enum(u1) { def, shared };
+
+    pub fn ofDef(def_idx: CIR.Def.Idx) DemandNode {
+        return .{ .index = @intCast(@backingInt(def_idx)), .kind = .def };
+    }
+
+    /// Definitions come before shared nodes, each in index order.
+    pub fn order(a: DemandNode, b: DemandNode) std.math.Order {
+        return std.math.order(@as(u32, @bitCast(a)), @as(u32, @bitCast(b)));
+    }
+};
+
+/// One edge of the strict-demand relation, from dependent to dependency. A
+/// definition demands every definition it reaches, directly or through
+/// shared nodes.
 pub const Dependency = struct {
-    dependent: CIR.Def.Idx,
-    dependency: CIR.Def.Idx,
+    dependent: DemandNode,
+    dependency: DemandNode,
 
     pub const SafeList = collections.SafeList(@This());
+
+    /// The edges of `dependencies`, a relation from `collectDependencies`,
+    /// whose dependent is `node`.
+    pub fn of(dependencies: []const Dependency, node: DemandNode) []const Dependency {
+        const first = std.sort.lowerBound(Dependency, dependencies, node, struct {
+            fn order(target: DemandNode, item: Dependency) std.math.Order {
+                return target.order(item.dependent);
+            }
+        }.order);
+        var end = first;
+        while (end < dependencies.len and dependencies[end].dependent == node) end += 1;
+        return dependencies[first..end];
+    }
+
+    /// How many shared nodes `dependencies`, a relation from
+    /// `collectDependencies`, has. Each has a dependency, so the last one is
+    /// the dependent of the last edge.
+    pub fn sharedCount(dependencies: []const Dependency) u32 {
+        if (dependencies.len == 0) return 0;
+        const last = dependencies[dependencies.len - 1].dependent;
+        return switch (last.kind) {
+            .def => 0,
+            .shared => @as(u32, last.index) + 1,
+        };
+    }
 };
 
 /// One dispatch whose method target checking selected, available to
@@ -239,30 +373,32 @@ pub const CheckOrder = struct {
     }
 };
 
-/// Collect the graph's exact edges in deterministic order for downstream
-/// consumers that need the strict top-level demand relation.
+/// Collect the graph's edges in deterministic order for downstream consumers
+/// that need the strict top-level demand relation.
 pub fn collectDependencies(
     graph: *const DependencyGraph,
     allocator: std.mem.Allocator,
 ) std.mem.Allocator.Error!Dependency.SafeList {
-    var dependencies = try Dependency.SafeList.initCapacity(allocator, graph.nodes.len);
+    var dependencies = try Dependency.SafeList.initCapacity(allocator, graph.edge_targets.len);
     errdefer dependencies.deinit(allocator);
 
-    for (graph.nodes) |dependent| {
-        for (graph.getDependencies(dependent)) |dependency| {
+    for (0..graph.nodeCount()) |raw_node| {
+        const node: DependencyGraph.Node = @fromBackingInt(@as(u32, @intCast(raw_node)));
+        for (graph.dependenciesOf(node)) |dependency| {
             _ = try dependencies.append(allocator, .{
-                .dependent = dependent,
-                .dependency = dependency,
+                .dependent = demandNode(graph, node),
+                .dependency = demandNode(graph, dependency),
             });
         }
     }
 
     const DependencySort = struct {
         fn lessThan(_: void, a: Dependency, b: Dependency) bool {
-            const a_dependent = @backingInt(a.dependent);
-            const b_dependent = @backingInt(b.dependent);
-            if (a_dependent != b_dependent) return a_dependent < b_dependent;
-            return @backingInt(a.dependency) < @backingInt(b.dependency);
+            return switch (a.dependent.order(b.dependent)) {
+                .lt => true,
+                .gt => false,
+                .eq => a.dependency.order(b.dependency) == .lt,
+            };
         }
     };
     std.mem.sort(Dependency, dependencies.items(), {}, DependencySort.lessThan);
@@ -281,32 +417,10 @@ pub fn collectDependencies(
     return dependencies;
 }
 
-/// Whether a sorted exact dependency set contains one edge.
-pub fn hasDependency(
-    dependencies: []const Dependency,
-    dependent: CIR.Def.Idx,
-    dependency: CIR.Def.Idx,
-) bool {
-    const dependent_raw = @backingInt(dependent);
-    const dependency_raw = @backingInt(dependency);
-    var low: usize = 0;
-    var high: usize = dependencies.len;
-    while (low < high) {
-        const mid = low + (high - low) / 2;
-        const candidate = dependencies[mid];
-        const candidate_dependent = @backingInt(candidate.dependent);
-        const candidate_dependency = @backingInt(candidate.dependency);
-        if (candidate_dependent < dependent_raw or
-            (candidate_dependent == dependent_raw and candidate_dependency < dependency_raw))
-        {
-            low = mid + 1;
-        } else {
-            high = mid;
-        }
-    }
-    if (low == dependencies.len) return false;
-    const candidate = dependencies[low];
-    return candidate.dependent == dependent and candidate.dependency == dependency;
+fn demandNode(graph: *const DependencyGraph, node: DependencyGraph.Node) DemandNode {
+    const position = @backingInt(node);
+    if (position < graph.defs.len) return .ofDef(graph.defs[position]);
+    return .{ .index = @intCast(position - graph.defs.len), .kind = .shared };
 }
 
 const DemandSummary = struct {
@@ -314,8 +428,7 @@ const DemandSummary = struct {
     /// Lambdas whose summarized graph deps this demand also has. A callee's
     /// deps are reached through its summary rather than copied into every
     /// caller's, so a call chain's summaries stay the size of each body's
-    /// direct demands; `DemandAnalyzer.expandDeps` collects the transitive set
-    /// once per def that needs its edges.
+    /// direct demands; `DemandLinker` gives each such lambda one graph node.
     deps_from: std.AutoHashMapUnmanaged(CIR.Expr.Idx, void) = .{},
     called_patterns: std.AutoHashMapUnmanaged(CIR.Pattern.Idx, void) = .{},
     /// Dispatch callable vars whose target remains polymorphic in this
@@ -780,86 +893,6 @@ const DemandAnalyzer = struct {
         const def = self.cir.store.getDef(def_idx);
         try self.walkDemand(def.expr, out, &local_callables);
         try self.walkPatternDemand(def.pattern, out, &local_callables);
-    }
-
-    /// Every graph dep a def's demand reaches: its own, and each summarized
-    /// lambda's reached through `deps_from`, visiting each lambda once. Once
-    /// checking has run, the function values the demand reaches join it too
-    /// when it can invoke a function value it does not name. A call through
-    /// a binder that no call site's argument resolved is such an invocation.
-    fn expandDeps(self: *DemandAnalyzer, demand: *DemandSummary) std.mem.Allocator.Error!void {
-        var expansion = Expansion.init(self.allocator);
-        defer expansion.deinit(self.allocator);
-        try self.startExpansion(demand, &expansion);
-        try self.drainExpansion(demand, &expansion, null);
-    }
-
-    /// The lambdas one demand's expansion has visited and has yet to visit.
-    /// Kept across calls, it lets function values that join the demand
-    /// later be expanded without revisiting what was already expanded.
-    const Expansion = struct {
-        visited: collections.DenseMap(CIR.Expr.Idx, void),
-        pending: std.ArrayList(CIR.Expr.Idx) = .empty,
-
-        fn init(allocator: std.mem.Allocator) Expansion {
-            return .{ .visited = .init(allocator) };
-        }
-
-        fn deinit(expansion: *Expansion, allocator: std.mem.Allocator) void {
-            expansion.visited.deinit();
-            expansion.pending.deinit(allocator);
-        }
-    };
-
-    /// Queue a demand's own roots: the lambdas it reaches through
-    /// `deps_from`, and the function values it holds when it invokes.
-    fn startExpansion(self: *DemandAnalyzer, demand: *DemandSummary, expansion: *Expansion) std.mem.Allocator.Error!void {
-        var roots = demand.deps_from.keyIterator();
-        while (roots.next()) |lambda_idx| try expansion.pending.append(self.allocator, lambda_idx.*);
-        if (self.foreign != null and demand.called_patterns.count() != 0) demand.invokes = true;
-        if (demand.invokes) try self.queueFnValues(demand, expansion);
-    }
-
-    /// Expand every queued lambda into `demand`, queueing each function
-    /// value that joins it while it invokes. `new_deps`, when given, records
-    /// each graph dep newly added.
-    fn drainExpansion(
-        self: *DemandAnalyzer,
-        demand: *DemandSummary,
-        expansion: *Expansion,
-        new_deps: ?*std.ArrayList(CIR.Def.Idx),
-    ) std.mem.Allocator.Error!void {
-        while (expansion.pending.pop()) |lambda_idx| {
-            if ((try expansion.visited.getOrPut(lambda_idx)).found_existing) continue;
-            const summary = self.summaries.getPtr(lambda_idx) orelse continue;
-            var deps = summary.deps.keyIterator();
-            while (deps.next()) |def_idx| {
-                if (!try demand.addDep(self.allocator, def_idx.*)) continue;
-                if (new_deps) |added| try added.append(self.allocator, def_idx.*);
-            }
-            var callees = summary.deps_from.keyIterator();
-            while (callees.next()) |callee| try expansion.pending.append(self.allocator, callee.*);
-            if (self.foreign == null) continue;
-            var values = summary.fn_values.keyIterator();
-            while (values.next()) |value| {
-                if (!try demand.addFnValue(self.allocator, value.*)) continue;
-                if (demand.invokes) try expansion.pending.append(self.allocator, value.*);
-            }
-            if (summary.invokes and !demand.invokes) {
-                demand.invokes = true;
-                try self.queueFnValues(demand, expansion);
-            }
-        }
-    }
-
-    /// Queue every function value `demand` holds that `expansion` has not
-    /// visited.
-    fn queueFnValues(self: *DemandAnalyzer, demand: *const DemandSummary, expansion: *Expansion) std.mem.Allocator.Error!void {
-        var values = demand.fn_values.keyIterator();
-        while (values.next()) |value| {
-            if (expansion.visited.contains(value.*)) continue;
-            try expansion.pending.append(self.allocator, value.*);
-        }
     }
 
     fn addGraphDep(self: *DemandAnalyzer, out: *DemandSummary, def_idx: CIR.Def.Idx) std.mem.Allocator.Error!void {
@@ -2052,131 +2085,163 @@ pub fn buildUncheckedGroupDependencyGraph(
     try analyzer.computeSummaries();
     analyzer.walked_value_lambdas.clearRetainingCapacity();
 
-    for (group_defs) |def_idx| {
-        var deps = DemandSummary{};
-        defer deps.deinit(allocator);
-
-        try analyzer.collectDefDependencies(def_idx, &deps);
-        try analyzer.expandDeps(&deps);
-
-        var dep_iter = deps.deps.keyIterator();
-        while (dep_iter.next()) |dep_def_idx| {
-            try graph.addEdge(def_idx, dep_def_idx.*);
-        }
-    }
-
+    var linker = try DemandLinker.init(&analyzer, &graph);
+    defer linker.deinit();
+    try linker.link(null);
     try graph.finish();
     return graph;
 }
 
-/// A value definition whose demand can invoke a function value it does not
-/// name, with the expansion of its demand kept to continue.
-const Invoker = struct {
-    index: u32,
-    expansion: DemandAnalyzer.Expansion,
-};
+/// Adds the edges of every definition's demand to a graph. What several
+/// demands can have in common gets a shared node, linked once to what it
+/// demands directly, so the graph is proportional to the demands the source
+/// writes and no definition's demand is walked again for another.
+const DemandLinker = struct {
+    analyzer: *DemandAnalyzer,
+    graph: *DependencyGraph,
+    /// Each definition's own demand, by position in the graph.
+    demands: []DemandSummary,
+    /// For each definition, whether reading it hands over the function values
+    /// it holds without demanding their bodies: a value whose evaluation
+    /// cannot invoke a function value it does not name.
+    hands_over: []bool,
+    /// The bodies calling a lambda runs, through every call it makes.
+    called: collections.DenseMap(CIR.Expr.Idx, DependencyGraph.Node),
+    /// The bodies of the function values calling a lambda references, and of
+    /// those held by the values it reads, once something invokes them.
+    referenced: collections.DenseMap(CIR.Expr.Idx, DependencyGraph.Node),
+    /// The bodies of the function values reading a definition hands over, by
+    /// the definition's position.
+    held: collections.DenseMap(DependencyGraph.Node, DependencyGraph.Node),
+    /// Shared nodes with no edges yet.
+    pending: std.ArrayList(Pending),
 
-/// `read_by` for a definition no invoker has read yet.
-const no_reader = std.math.maxInt(u32);
+    const Pending = struct { node: DependencyGraph.Node, demand: Demand };
 
-/// Where the function values that reading a definition hands over are found,
-/// for the reads an invoking value gathers through: those of values that do
-/// not themselves invoke. Long runs of such values that hold nothing, or that
-/// only pass along what one other value holds, take one step to read.
-const HeldFunctionValues = struct {
-    /// For each definition by position: `nothing`; itself, when it holds a
-    /// function value or reads several values that hand some over; or the one
-    /// value it reads that does.
-    sources: []u32,
+    const Demand = union(enum) {
+        called: CIR.Expr.Idx,
+        referenced: CIR.Expr.Idx,
+        held: DependencyGraph.Node,
+    };
 
-    const nothing = std.math.maxInt(u32);
+    fn init(analyzer: *DemandAnalyzer, graph: *DependencyGraph) std.mem.Allocator.Error!DemandLinker {
+        const allocator = analyzer.allocator;
+        const demands = try allocator.alloc(DemandSummary, graph.defs.len);
+        errdefer allocator.free(demands);
+        const hands_over = try allocator.alloc(bool, graph.defs.len);
+        for (demands) |*demand| demand.* = .{};
+        @memset(hands_over, false);
+        return .{
+            .analyzer = analyzer,
+            .graph = graph,
+            .demands = demands,
+            .hands_over = hands_over,
+            .called = .init(allocator),
+            .referenced = .init(allocator),
+            .held = .init(allocator),
+            .pending = .empty,
+        };
+    }
 
-    fn init(
-        allocator: std.mem.Allocator,
-        demands: []const DemandSummary,
-        is_value: []const bool,
-        position: *const std.AutoHashMapUnmanaged(CIR.Def.Idx, u32),
-    ) std.mem.Allocator.Error!HeldFunctionValues {
-        const sources = try allocator.alloc(u32, demands.len);
-        errdefer allocator.free(sources);
-        @memset(sources, nothing);
-        const self = HeldFunctionValues{ .sources = sources };
+    fn deinit(self: *DemandLinker) void {
+        const allocator = self.analyzer.allocator;
+        for (self.demands) |*demand| demand.deinit(allocator);
+        allocator.free(self.demands);
+        allocator.free(self.hands_over);
+        self.called.deinit();
+        self.referenced.deinit();
+        self.held.deinit();
+        self.pending.deinit(allocator);
+    }
 
-        var pending = std.ArrayList(u32).empty;
-        defer pending.deinit(allocator);
-        for (demands, is_value, 0..) |*demand, value, index| {
-            if (!value or demand.invokes or demand.fn_values.count() == 0) continue;
-            sources[index] = @intCast(index);
-            try pending.append(allocator, @intCast(index));
-        }
-        if (pending.items.len == 0) return self;
+    /// Link every definition's demand. With `invoking_defs`, function values
+    /// demand their bodies wherever their holder can invoke a function value
+    /// it does not name, and the definitions whose calls can do so are
+    /// appended to it.
+    fn link(self: *DemandLinker, invoking_defs: ?*std.ArrayList(CIR.Def.Idx)) std.mem.Allocator.Error!void {
+        const analyzer = self.analyzer;
+        for (self.graph.defs, self.demands) |def_idx, *demand| try analyzer.collectDefDependencies(def_idx, demand);
+        var invoking = try analyzer.invokingLambdas();
+        defer invoking.deinit(analyzer.allocator);
 
-        // The values reading each value, both gathered through:
-        // `readers[reader_starts[i]..reader_starts[i + 1]]` read value `i`.
-        const reader_starts = try allocator.alloc(u32, demands.len + 1);
-        defer allocator.free(reader_starts);
-        @memset(reader_starts, 0);
-        var reads = std.ArrayList(Read).empty;
-        defer reads.deinit(allocator);
-        for (demands, is_value, 0..) |*demand, value, index| {
-            if (!value or demand.invokes) continue;
-            var deps = demand.deps.keyIterator();
-            while (deps.next()) |dep| {
-                const read = position.get(dep.*).?;
-                if (!is_value[read] or demands[read].invokes) continue;
-                try reads.append(allocator, .{ .reader = @intCast(index), .read = read });
-                reader_starts[read] += 1;
-            }
-        }
-        const readers = try allocator.alloc(u32, reads.items.len);
-        defer allocator.free(readers);
-        var end: u32 = 0;
-        for (reader_starts) |*start| {
-            end += start.*;
-            start.* = end;
-        }
-        for (reads.items) |read| {
-            reader_starts[read.read] -= 1;
-            readers[reader_starts[read.read]] = read.reader;
-        }
-
-        // Walk from the values holding function values to all that read them.
-        // A value reached once passes along what that one read hands over; one
-        // reached again reads several, and is a source of its own.
-        while (pending.pop()) |read| {
-            for (readers[reader_starts[read]..reader_starts[read + 1]]) |reader| {
-                if (sources[reader] == nothing) {
-                    sources[reader] = read;
-                    try pending.append(allocator, reader);
-                } else {
-                    sources[reader] = reader;
+        if (invoking_defs) |defs| {
+            for (self.graph.defs, self.demands, self.hands_over) |def_idx, *demand, *hands_over| {
+                // A call through a binder that no call site's argument
+                // resolved invokes a function value the demand does not name.
+                if (demand.called_patterns.count() != 0) demand.invokes = true;
+                var callees = demand.deps_from.keyIterator();
+                while (callees.next()) |callee| {
+                    if (demand.invokes) break;
+                    demand.invokes = invoking.contains(callee.*);
                 }
+                hands_over.* = !demand.invokes and analyzer.lambdaFromDef(def_idx) == null;
+                if (analyzer.defInvokes(def_idx, &invoking)) try defs.append(analyzer.allocator, def_idx);
             }
         }
-        return self;
-    }
 
-    fn deinit(self: *HeldFunctionValues, allocator: std.mem.Allocator) void {
-        allocator.free(self.sources);
-    }
-
-    /// The first value at or below definition `index` to gather from, or null
-    /// when reading the definition hands over no function value to gather.
-    /// Every definition passed on the way then steps past half the rest. The
-    /// steps end, because each value steps to the one the walk in `init` first
-    /// reached it from.
-    fn nearest(self: *HeldFunctionValues, index: u32) ?u32 {
-        var current = index;
-        if (self.sources[current] == nothing) return null;
-        while (self.sources[current] != current) {
-            const next = self.sources[current];
-            self.sources[current] = self.sources[next];
-            current = next;
+        for (self.graph.defs, self.demands) |def_idx, *demand| {
+            const node = self.graph.nodeOf(def_idx);
+            try self.linkCalled(node, demand);
+            if (invoking_defs != null and demand.invokes) try self.linkReferenced(node, demand);
         }
-        return current;
+        while (self.pending.pop()) |pending| switch (pending.demand) {
+            .called => |lambda| try self.linkCalled(pending.node, analyzer.summaries.getPtr(lambda).?),
+            .referenced => |lambda| try self.linkReferenced(pending.node, analyzer.summaries.getPtr(lambda).?),
+            .held => |def| try self.linkReferenced(pending.node, &self.demands[@backingInt(def)]),
+        };
+        try self.graph.dropEmptyShared();
     }
 
-    const Read = struct { reader: u32, read: u32 };
+    /// The definitions `demand` names, and those the lambdas it calls demand.
+    fn linkCalled(self: *DemandLinker, node: DependencyGraph.Node, demand: *const DemandSummary) std.mem.Allocator.Error!void {
+        var deps = demand.deps.keyIterator();
+        while (deps.next()) |dep| try self.graph.addEdge(node, self.graph.nodeOf(dep.*));
+        var callees = demand.deps_from.keyIterator();
+        while (callees.next()) |callee| try self.linkLambda(node, .called, callee.*);
+    }
+
+    /// The bodies of the function values `demand` references, itself or
+    /// through the lambdas it calls, and of those the values it reads hold. A
+    /// value that itself invokes hands over nothing here: the edge to it
+    /// reaches the bodies of all it holds.
+    fn linkReferenced(self: *DemandLinker, node: DependencyGraph.Node, demand: *const DemandSummary) std.mem.Allocator.Error!void {
+        var values = demand.fn_values.keyIterator();
+        while (values.next()) |value| {
+            try self.linkLambda(node, .called, value.*);
+            try self.linkLambda(node, .referenced, value.*);
+        }
+        var callees = demand.deps_from.keyIterator();
+        while (callees.next()) |callee| try self.linkLambda(node, .referenced, callee.*);
+        var deps = demand.deps.keyIterator();
+        while (deps.next()) |dep| {
+            const read = self.graph.nodeOf(dep.*);
+            if (!self.hands_over[@backingInt(read)]) continue;
+            const shared = try self.held.getOrPut(read);
+            if (!shared.found_existing) shared.value_ptr.* = try self.newShared(.{ .held = read });
+            try self.graph.addEdge(node, shared.value_ptr.*);
+        }
+    }
+
+    const LambdaDemand = enum { called, referenced };
+
+    fn linkLambda(self: *DemandLinker, node: DependencyGraph.Node, demand: LambdaDemand, lambda: CIR.Expr.Idx) std.mem.Allocator.Error!void {
+        if (!self.analyzer.summaries.contains(lambda)) return;
+        const shared = try switch (demand) {
+            .called => self.called.getOrPut(lambda),
+            .referenced => self.referenced.getOrPut(lambda),
+        };
+        if (!shared.found_existing) shared.value_ptr.* = try self.newShared(switch (demand) {
+            .called => .{ .called = lambda },
+            .referenced => .{ .referenced = lambda },
+        });
+        try self.graph.addEdge(node, shared.value_ptr.*);
+    }
+
+    fn newShared(self: *DemandLinker, demand: Demand) std.mem.Allocator.Error!DependencyGraph.Node {
+        const node = try self.graph.addShared();
+        try self.pending.append(self.analyzer.allocator, .{ .node = node, .demand = demand });
+        return node;
+    }
 };
 
 /// Build the strict-demand graph after checking. This is the same demand
@@ -2206,84 +2271,9 @@ pub fn buildCheckedDependencyGraph(
     try analyzer.computeSummaries();
     analyzer.walked_value_lambdas.clearRetainingCapacity();
 
-    const demands = try allocator.alloc(DemandSummary, defs_slice.len);
-    for (demands) |*demand| demand.* = .{};
-    defer {
-        for (demands) |*demand| demand.deinit(allocator);
-        allocator.free(demands);
-    }
-    var position = std.AutoHashMapUnmanaged(CIR.Def.Idx, u32).empty;
-    defer position.deinit(allocator);
-    try position.ensureTotalCapacity(allocator, @intCast(defs_slice.len));
-    for (defs_slice, 0..) |def_idx, index| position.putAssumeCapacity(def_idx, @intCast(index));
-    const is_value = try allocator.alloc(bool, defs_slice.len);
-    defer allocator.free(is_value);
-    var invokers = std.ArrayList(Invoker).empty;
-    defer {
-        for (invokers.items) |*invoker| invoker.expansion.deinit(allocator);
-        invokers.deinit(allocator);
-    }
-    for (defs_slice, demands, is_value, 0..) |def_idx, *demand, *value, index| {
-        try analyzer.collectDefDependencies(def_idx, demand);
-        value.* = analyzer.lambdaFromDef(def_idx) == null;
-        var expansion = DemandAnalyzer.Expansion.init(allocator);
-        var kept = false;
-        defer if (!kept) expansion.deinit(allocator);
-        try analyzer.startExpansion(demand, &expansion);
-        try analyzer.drainExpansion(demand, &expansion, null);
-        if (value.* and demand.invokes) {
-            try invokers.append(allocator, .{ .index = @intCast(index), .expansion = expansion });
-            kept = true;
-        }
-    }
-
-    // A value read by another value hands it every function value it holds,
-    // and a value that can invoke a function value it does not name reaches
-    // the bodies of all it holds. Only those bodies' demands become edges,
-    // so only a value that invokes gathers what it holds: everything held by
-    // the values it reads, directly or through other values, and by the
-    // bodies it then reaches. It gathers nothing through a value that itself
-    // invokes, whose own edges already reach everything that value holds.
-    var held = try HeldFunctionValues.init(allocator, demands, is_value, &position);
-    defer held.deinit(allocator);
-    const read_by = try allocator.alloc(u32, defs_slice.len);
-    defer allocator.free(read_by);
-    @memset(read_by, no_reader);
-    var pending_reads = std.ArrayList(u32).empty;
-    defer pending_reads.deinit(allocator);
-    var new_deps = std.ArrayList(CIR.Def.Idx).empty;
-    defer new_deps.deinit(allocator);
-    for (invokers.items) |*invoker| {
-        const demand = &demands[invoker.index];
-        var dep_iter = demand.deps.keyIterator();
-        while (dep_iter.next()) |dep| try pending_reads.append(allocator, position.get(dep.*).?);
-        while (pending_reads.items.len != 0) {
-            while (pending_reads.pop()) |dep| {
-                const read = held.nearest(dep) orelse continue;
-                if (read_by[read] == invoker.index) continue;
-                read_by[read] = invoker.index;
-                var values = demands[read].fn_values.keyIterator();
-                while (values.next()) |fn_value| {
-                    if (try demand.addFnValue(allocator, fn_value.*)) try invoker.expansion.pending.append(allocator, fn_value.*);
-                }
-                var read_deps = demands[read].deps.keyIterator();
-                while (read_deps.next()) |read_dep| try pending_reads.append(allocator, position.get(read_dep.*).?);
-            }
-            new_deps.clearRetainingCapacity();
-            try analyzer.drainExpansion(demand, &invoker.expansion, &new_deps);
-            for (new_deps.items) |dep| try pending_reads.append(allocator, position.get(dep).?);
-        }
-    }
-
-    var invoking = try analyzer.invokingLambdas();
-    defer invoking.deinit(allocator);
-    for (defs_slice, demands) |def_idx, *demand| {
-        var dep_iter = demand.deps.keyIterator();
-        while (dep_iter.next()) |dep_def_idx| {
-            try graph.addEdge(def_idx, dep_def_idx.*);
-        }
-        if (analyzer.defInvokes(def_idx, &invoking)) try invoking_defs.append(allocator, def_idx);
-    }
+    var linker = try DemandLinker.init(&analyzer, &graph);
+    defer linker.deinit();
+    try linker.link(&invoking_defs);
     std.mem.sort(CIR.Def.Idx, invoking_defs.items, {}, struct {
         fn lessThan(_: void, a: CIR.Def.Idx, b: CIR.Def.Idx) bool {
             return @backingInt(a) < @backingInt(b);
@@ -2299,12 +2289,14 @@ pub fn computeSCCs(
     graph: *const DependencyGraph,
     allocator: std.mem.Allocator,
 ) std.mem.Allocator.Error!EvaluationOrder {
-    var state = TarjanState.init(allocator);
+    var state = try TarjanState.init(allocator, graph.nodeCount());
     defer state.deinit();
 
-    // Run DFS from each unvisited node
-    for (graph.nodes) |node| {
-        if (!state.visited.contains(node)) {
+    // Run DFS from each unvisited node. A def listed twice is one node.
+    for (0..graph.nodeCount()) |raw_node| {
+        const node: DependencyGraph.Node = @fromBackingInt(@as(u32, @intCast(raw_node)));
+        if (raw_node < graph.defs.len and graph.nodeOf(graph.defs[raw_node]) != node) continue;
+        if (state.indices[raw_node] == TarjanState.unvisited) {
             try state.strongConnect(graph, node);
         }
     }
@@ -2668,7 +2660,7 @@ pub fn computeCheckOrder(
         try collectNameReferences(cir, &pattern_to_def, associated_targets, def.expr, &refs, &scratch_stack, &scratch_seen_defaults, allocator);
         var ref_iter = refs.keyIterator();
         while (ref_iter.next()) |ref_def_idx| {
-            try graph.addEdge(def_idx, ref_def_idx.*);
+            try graph.addEdge(graph.nodeOf(def_idx), graph.nodeOf(ref_def_idx.*));
         }
     }
     try graph.finish();
@@ -2710,8 +2702,8 @@ pub fn computeCheckOrder(
     defer seen_edges.deinit(allocator);
     for (tarjan_order.sccs, 0..) |scc, group_index| {
         for (scc.defs) |def_idx| {
-            for (graph.getDependencies(def_idx)) |dep_def_idx| {
-                const dep_group = def_to_group.get(dep_def_idx).?;
+            for (graph.dependenciesOf(graph.nodeOf(def_idx))) |dependency| {
+                const dep_group = def_to_group.get(defs_slice[@backingInt(dependency)]).?;
                 if (dep_group == group_index) continue;
                 // Group depends on dep_group: dep_group must be emitted first.
                 const edge_key = (@as(u64, dep_group) << 32) | @as(u64, @intCast(group_index));
@@ -2831,92 +2823,86 @@ const TarjanState = struct {
     /// Current DFS index
     index: u32,
 
-    /// Map from node to its DFS index
-    indices: collections.DenseMap(CIR.Def.Idx, u32),
+    /// Each node's DFS index, or `unvisited`
+    indices: []u32,
 
-    /// Map from node to its lowlink value
-    lowlinks: collections.DenseMap(CIR.Def.Idx, u32),
-
-    /// Set of visited nodes
-    visited: collections.DenseMap(CIR.Def.Idx, void),
+    /// Each node's lowlink value
+    lowlinks: []u32,
 
     /// Stack for Tarjan's algorithm
-    stack: std.ArrayList(CIR.Def.Idx),
+    stack: std.ArrayList(DependencyGraph.Node),
 
-    /// Set of nodes currently on stack
-    on_stack: collections.DenseMap(CIR.Def.Idx, void),
+    /// Whether each node is currently on the stack
+    on_stack: []bool,
 
     /// Resulting SCCs (in reverse topological order during construction)
     sccs: std.ArrayList(SCC),
 
     allocator: std.mem.Allocator,
 
-    fn init(allocator: std.mem.Allocator) TarjanState {
+    const unvisited = std.math.maxInt(u32);
+
+    fn init(allocator: std.mem.Allocator, node_count: usize) std.mem.Allocator.Error!TarjanState {
+        const indices = try allocator.alloc(u32, node_count);
+        errdefer allocator.free(indices);
+        const lowlinks = try allocator.alloc(u32, node_count);
+        errdefer allocator.free(lowlinks);
+        const on_stack = try allocator.alloc(bool, node_count);
+        @memset(indices, unvisited);
+        @memset(on_stack, false);
         return .{
             .index = 0,
-            .indices = .init(allocator),
-            .lowlinks = .init(allocator),
-            .visited = .init(allocator),
+            .indices = indices,
+            .lowlinks = lowlinks,
             .stack = .empty,
-            .on_stack = .init(allocator),
+            .on_stack = on_stack,
             .sccs = .empty,
             .allocator = allocator,
         };
     }
 
     fn deinit(self: *TarjanState) void {
-        self.indices.deinit();
-        self.lowlinks.deinit();
-        self.visited.deinit();
+        self.allocator.free(self.indices);
+        self.allocator.free(self.lowlinks);
+        self.allocator.free(self.on_stack);
         self.stack.deinit(self.allocator);
-        self.on_stack.deinit();
-        // Note: sccs ownership transferred to EvaluationOrder, don't free here
+        for (self.sccs.items) |scc| self.allocator.free(scc.defs);
         self.sccs.deinit(self.allocator);
     }
 
-    fn beginNode(self: *TarjanState, v: CIR.Def.Idx) std.mem.Allocator.Error!void {
-        try self.indices.put(v, self.index);
-        try self.lowlinks.put(v, self.index);
-        try self.visited.put(v, {});
+    fn beginNode(self: *TarjanState, v: DependencyGraph.Node) std.mem.Allocator.Error!void {
+        self.indices[@backingInt(v)] = self.index;
+        self.lowlinks[@backingInt(v)] = self.index;
         self.index += 1;
 
         try self.stack.append(self.allocator, v);
-        try self.on_stack.put(v, {});
+        self.on_stack[@backingInt(v)] = true;
     }
 
     fn finishNode(
         self: *TarjanState,
         graph: *const DependencyGraph,
-        v: CIR.Def.Idx,
+        v: DependencyGraph.Node,
     ) std.mem.Allocator.Error!void {
-        const v_lowlink = self.lowlinks.get(v).?;
-        const v_index = self.indices.get(v).?;
-        if (v_lowlink != v_index) return;
+        if (self.lowlinks[@backingInt(v)] != self.indices[@backingInt(v)]) return;
 
         var scc_defs: std.ArrayList(CIR.Def.Idx) = .empty;
+        errdefer scc_defs.deinit(self.allocator);
 
+        // An SCC is recursive when it has several nodes, shared ones
+        // included, or its one node depends on itself.
+        const is_recursive = self.stack.items[self.stack.items.len - 1] != v or
+            std.mem.findScalar(DependencyGraph.Node, graph.dependenciesOf(v), v) != null;
         while (true) {
             const w = self.stack.pop() orelse unreachable; // Stack should not be empty
-            std.debug.assert(self.on_stack.remove(w));
-            try scc_defs.append(self.allocator, w);
-
-            if (@backingInt(w) == @backingInt(v)) break;
+            self.on_stack[@backingInt(w)] = false;
+            if (@backingInt(w) < graph.defs.len) try scc_defs.append(self.allocator, graph.defs[@backingInt(w)]);
+            if (w == v) break;
         }
+        if (scc_defs.items.len == 0) return;
 
-        // Check if this SCC is recursive
-        const is_recursive = scc_defs.items.len > 1 or blk: {
-            // Check for self-loop
-            if (scc_defs.items.len == 1) {
-                const node = scc_defs.items[0];
-                const deps = graph.getDependencies(node);
-                for (deps) |dep| {
-                    if (@backingInt(dep) == @backingInt(node)) break :blk true;
-                }
-            }
-            break :blk false;
-        };
-
-        try self.sccs.append(self.allocator, .{
+        try self.sccs.ensureUnusedCapacity(self.allocator, 1);
+        self.sccs.appendAssumeCapacity(.{
             .defs = try scc_defs.toOwnedSlice(self.allocator),
             .is_recursive = is_recursive,
         });
@@ -2925,10 +2911,10 @@ const TarjanState = struct {
     fn strongConnect(
         self: *TarjanState,
         graph: *const DependencyGraph,
-        v: CIR.Def.Idx,
+        v: DependencyGraph.Node,
     ) std.mem.Allocator.Error!void {
         const DfsFrame = struct {
-            node: CIR.Def.Idx,
+            node: DependencyGraph.Node,
             next_dependency: usize,
         };
 
@@ -2946,22 +2932,21 @@ const TarjanState = struct {
 
         while (dfs_stack.items.len > 0) {
             const top = &dfs_stack.items[dfs_stack.items.len - 1];
-            const dependencies = graph.getDependencies(top.node);
+            const lowlink = &self.lowlinks[@backingInt(top.node)];
+            const dependencies = graph.dependenciesOf(top.node);
 
             if (top.next_dependency < dependencies.len) {
                 const w = dependencies[top.next_dependency];
                 top.next_dependency += 1;
 
-                if (!self.visited.contains(w)) {
+                if (self.indices[@backingInt(w)] == unvisited) {
                     try self.beginNode(w);
                     try dfs_stack.append(stack_allocator, .{
                         .node = w,
                         .next_dependency = 0,
                     });
-                } else if (self.on_stack.contains(w)) {
-                    const v_lowlink = self.lowlinks.get(top.node).?;
-                    const w_index = self.indices.get(w).?;
-                    try self.lowlinks.put(top.node, @min(v_lowlink, w_index));
+                } else if (self.on_stack[@backingInt(w)]) {
+                    lowlink.* = @min(lowlink.*, self.indices[@backingInt(w)]);
                 }
                 continue;
             }
@@ -2971,10 +2956,8 @@ const TarjanState = struct {
             _ = dfs_stack.pop() orelse unreachable; // the loop condition guarantees `top` is still on the stack
 
             if (dfs_stack.items.len > 0) {
-                const parent = dfs_stack.items[dfs_stack.items.len - 1].node;
-                const parent_lowlink = self.lowlinks.get(parent).?;
-                const finished_lowlink = self.lowlinks.get(finished).?;
-                try self.lowlinks.put(parent, @min(parent_lowlink, finished_lowlink));
+                const parent = &self.lowlinks[@backingInt(dfs_stack.items[dfs_stack.items.len - 1].node)];
+                parent.* = @min(parent.*, self.lowlinks[@backingInt(finished)]);
             }
         }
     }
