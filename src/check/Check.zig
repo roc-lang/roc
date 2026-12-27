@@ -67494,6 +67494,29 @@ test "function values handed over by a value that itself invokes complete a cycl
     , 2);
 }
 
+test "a value sharing a function with a cyclic value is not itself cyclic" {
+    try expectCircularValues(
+        \\add_base : U64 -> U64
+        \\add_base = |x| x + base
+        \\
+        \\base : U64
+        \\base = add_base(1)
+        \\
+        \\other : U64
+        \\other = add_base(2)
+    , 1);
+    try expectCircularValues(
+        \\fs : List(U64 -> U64)
+        \\fs = [|k| k + total]
+        \\
+        \\total : U64
+        \\total = fs.map(|f| f(1)).len()
+        \\
+        \\other : U64
+        \\other = fs.map(|f| f(2)).len()
+    , 1);
+}
+
 test "a dispatched method demands its body" {
     try expectCircularValues(
         \\Foo := [A].{
