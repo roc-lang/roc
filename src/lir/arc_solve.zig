@@ -3032,25 +3032,35 @@ fn anchorCapable(solver: *const Solver, index: u32) bool {
 /// join parameter `param`: its binding statement is neither that join nor
 /// inside the join's body or remainder. A procedure parameter is bound
 /// before every statement.
-fn anchorBoundOutsideJoin(solver: *const Solver, anchor: u32, param: u32) bool {
+fn anchorBoundOutsideJoin(solver: *const Solver, anchor: u32, param: u32) Allocator.Error!bool {
     const join = solver.def_stmt[param].get() orelse solveInvariant("ARC join parameter had no binding join");
     const bound = solver.def_stmt[anchor].get() orelse return true;
-    return !stmtInsideJoin(solver, bound, join);
+    return !try stmtInsideJoin(solver, bound, join);
 }
 
 /// Whether some path reaches `stmt` as `join` itself or inside its body or
-/// remainder.
-fn stmtInsideJoin(solver: *const Solver, stmt: u32, join: u32) bool {
-    if (stmt == join) return true;
-    if (solver.enclosing_join[stmt].get()) |enclosing| {
-        if (stmtInsideJoin(solver, enclosing, join)) return true;
+/// remainder. Joins nest as deeply as the source does, so this follows them
+/// in a loop, and it follows the joins around a shared statement once however
+/// many paths lead to it.
+fn stmtInsideJoin(solver: *const Solver, stmt: u32, join: u32) Allocator.Error!bool {
+    const allocator = solver.allocator;
+    var pending: std.ArrayList(u32) = .empty;
+    defer pending.deinit(allocator);
+    var followed: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer followed.deinit(allocator);
+    var start = stmt;
+    while (true) {
+        var current: OptionalU32 = .some(start);
+        while (current.get()) |inside| : (current = solver.enclosing_join[inside]) {
+            if (inside == join) return true;
+            const extra = solver.extra_enclosing_joins.get(inside) orelse continue;
+            if ((try followed.getOrPut(allocator, inside)).found_existing) break;
+            for (extra.items) |context| {
+                if (context.get()) |enclosing| try pending.append(allocator, enclosing);
+            }
+        }
+        start = pending.pop() orelse return false;
     }
-    const extra = solver.extra_enclosing_joins.get(stmt) orelse return false;
-    for (extra.items) |context| {
-        const enclosing = context.get() orelse continue;
-        if (stmtInsideJoin(solver, enclosing, join)) return true;
-    }
-    return false;
 }
 
 /// The walk that records the innermost join around each reachable statement
@@ -3448,7 +3458,7 @@ fn solveBindingRegion(
             if (!solver.join_param.isSet(param) or !borrowed.isSet(param)) continue;
             var single: [1]u32 = undefined;
             for (sets.members(anchors.by_slot[param_slot], &single)) |anchor| {
-                if (paramIsBorrowed(solver, anchor) or anchorBoundOutsideJoin(solver, anchor, param)) continue;
+                if (paramIsBorrowed(solver, anchor) or try anchorBoundOutsideJoin(solver, anchor, param)) continue;
                 borrowed.unset(param);
                 owned_any = true;
                 break;
@@ -11023,4 +11033,50 @@ test "uniqueness never treats a completed static list as a fresh allocation" {
     try std.testing.expect(!solution.isUniqueUnder(read, std.math.maxInt(arc_sig.ParamMask)));
     try std.testing.expect(!solution.isUniqueUnder(alias, std.math.maxInt(arc_sig.ParamMask)));
     try std.testing.expect(!solution.sigOf(root).ret_unique);
+}
+
+test "issue 11653: finding the joins around a statement uses the same stack at any depth" {
+    const allocator = std.testing.allocator;
+    const depth = 1_000_000;
+    var solver: Solver = undefined;
+    solver.allocator = allocator;
+    solver.extra_enclosing_joins = .empty;
+    solver.enclosing_join = try allocator.alloc(OptionalU32, depth + 1);
+    defer allocator.free(solver.enclosing_join);
+    solver.enclosing_join[0] = .none;
+    for (solver.enclosing_join[1..], 0..) |*enclosing, outer| enclosing.* = .some(@intCast(outer));
+
+    try std.testing.expect(try stmtInsideJoin(&solver, depth, 0));
+    try std.testing.expect(!try stmtInsideJoin(&solver, depth - 1, depth));
+}
+
+test "issue 11653: joins around shared statements are followed once" {
+    // Each level is a shared statement inside two joins, both inside the
+    // level before it, so the number of paths doubles at every level.
+    const allocator = std.testing.allocator;
+    const levels = 64;
+    var solver: Solver = undefined;
+    solver.allocator = allocator;
+    solver.extra_enclosing_joins = .empty;
+    defer {
+        var extra_joins = solver.extra_enclosing_joins.valueIterator();
+        while (extra_joins.next()) |extra| extra.deinit(allocator);
+        solver.extra_enclosing_joins.deinit(allocator);
+    }
+    const unrelated = 3 * levels + 1;
+    solver.enclosing_join = try allocator.alloc(OptionalU32, unrelated + 1);
+    defer allocator.free(solver.enclosing_join);
+    @memset(solver.enclosing_join, .none);
+    for (0..levels) |level| {
+        const outer: u32 = @intCast(3 * level);
+        solver.enclosing_join[outer + 1] = .some(outer);
+        solver.enclosing_join[outer + 2] = .some(outer);
+        solver.enclosing_join[outer + 3] = .some(outer + 1);
+        const entry = try solver.extra_enclosing_joins.getOrPutValue(allocator, outer + 3, .empty);
+        try entry.value_ptr.append(allocator, .some(outer + 2));
+    }
+
+    // The first level's second join is on none of the first paths.
+    try std.testing.expect(try stmtInsideJoin(&solver, 3 * levels, 2));
+    try std.testing.expect(!try stmtInsideJoin(&solver, 3 * levels, unrelated));
 }
