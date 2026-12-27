@@ -49302,12 +49302,7 @@ fn poisonErroneousValueUses(self: *Self) Allocator.Error!void {
         const pattern_var = ModuleEnv.varFrom(entry.pattern_idx);
         const binds_nothing = self.erroneous_value_patterns.contains(entry.pattern_idx) or
             self.types.resolveVar(pattern_var).desc.content == .err;
-        if (self.cir.store.exprKind(entry.expr_idx) == .e_runtime_error) {
-            // A use retired for its own occurrence no longer reads the
-            // binder, whose other uses are retired here.
-            if (binds_nothing) try self.retired_use_binders.put(self.gpa, entry.pattern_idx, {});
-            continue;
-        }
+        if (self.cir.store.exprKind(entry.expr_idx) == .e_runtime_error) continue;
         if (!binds_nothing) {
             if (occurrences_may_be_poisoned) try self.retireErroneousLookupOccurrence(entry.expr_idx);
             continue;
