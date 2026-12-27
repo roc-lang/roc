@@ -5,7 +5,6 @@
 //! (design.md "Compile-Time Evaluation Strategy").
 
 const std = @import("std");
-const collections = @import("collections");
 const base = @import("base");
 const check = @import("check");
 const can = @import("can");

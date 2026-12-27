@@ -3921,8 +3921,10 @@ const FunctionRoots = struct {
             break :blk &self.stuck;
         };
         std.debug.assert(source.items.len != 0);
-        self.running.clearRetainingCapacity();
-        std.mem.swap(std.ArrayList(u32), source, &self.running);
+        const finished = self.running;
+        self.running = source.*;
+        source.* = finished;
+        source.clearRetainingCapacity();
         self.stage.clearRetainingCapacity();
         for (self.running.items) |index| try self.addGroup(allocator, index);
         std.sort.pdq(u32, self.stage.items, {}, std.sort.asc(u32));
@@ -3953,7 +3955,9 @@ const FunctionRoots = struct {
             var kept: u32 = 0;
             for (members[0..state.incomplete]) |*member| {
                 if (completion.isDone(self.members[member.*])) continue;
-                std.mem.swap(usize, &members[kept], member);
+                const incomplete = member.*;
+                member.* = members[kept];
+                members[kept] = incomplete;
                 kept += 1;
             }
             const completed = state.incomplete - kept;
