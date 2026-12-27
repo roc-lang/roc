@@ -66822,8 +66822,8 @@ fn keepOutermostOfComponents(self: *Self, scratch: Allocator, boundary: *OpenRow
         var count: u32 = 0;
         for (component_of) |now| count = @max(count, now + 1);
         if (count == 1) continue;
-        // Whether a row outside each present component reaches it, and whether
-        // it holds a row itself.
+        // For each component the classes form now, whether a row outside it
+        // reaches it and whether it holds a row.
         const below_row = try scratch.alloc(bool, count);
         @memset(below_row, false);
         const holds_row = try scratch.alloc(bool, count);
@@ -67031,8 +67031,8 @@ const MovedComponents = struct {
 
 /// Move everything the moved components reach beneath them. What one reaches
 /// lay deeper than it did, so taking them by the depths they had moves each
-/// once. Returns false when one would have to move again: a new cycle runs
-/// through components placed before.
+/// once. Returns false when one would have to move again, as when a new cycle
+/// runs through components placed before.
 fn moveBeneath(self: *Self, scratch: Allocator, order: *OpenRowOrder, moved: *MovedComponents) Allocator.Error!bool {
     const pending = &self.reachable_pending;
     var classes: std.ArrayListUnmanaged(Var) = .empty;

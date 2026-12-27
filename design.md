@@ -17777,7 +17777,8 @@ used:
   type with rows inside it, and the depths start out far enough apart to leave
   it room. When a decision makes one class of two placed ones, or relates a class
   to one that lay above it, what then lies too high moves beneath it. The order
-  is read again only when a new cycle runs through components placed before.
+  is read again only when a component would have to move twice for one decision,
+  as when a new cycle runs through components placed before.
   Rows of one component are decided together only when they still reach each
   other. While a single row waits, no order is read;
 - how large the receivers those rules compare are (`dispatchReceiverSize`). A
