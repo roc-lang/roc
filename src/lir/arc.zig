@@ -25478,8 +25478,45 @@ test "ARC takes a boxable dynamic product field with a box release and releases 
     };
     // The record no longer holds the field that moved out, so a release of
     // that field, which also leaves the other one held, is rejected.
-    d.f.store.getCFStmtPtr(release.?).dyn.data = try d.f.store.addStmtRow(LIR.DynOp, .{ .release_field = .{ .base = param, .field = 0 } });
+    const spent_field = try d.f.store.addStmtRow(LIR.DynOp, .{ .release_field = .{ .base = param, .field = 0 } });
+    d.f.store.getCFStmtPtr(release.?).dyn.data = spent_field;
     try testing.expectError(error.Certification, arc_certify.certifyStore(testing.allocator, &d.f.store, &d.f.layouts, .{ .sigs = &sigs }, &.{proc}, &diag));
+}
+
+test "ARC certifies an in-place field release against the read-slot row of the released field" {
+    for ([_]u64{ 0b01, 0b10 }) |row_slots| {
+        var d = try DynFixture.init();
+        defer d.deinit();
+        const record_desc = try d.desc();
+        const field_desc = try d.desc();
+        const param = try d.value(record_desc, .param);
+        const count = try d.f.local(.i64);
+        const product = try d.f.store.addStmtRow(LIR.ProductShape, .{
+            .layouts = try d.f.store.addU32Span(&.{ @backingInt(d.dynamic), @backingInt(d.dynamic) }),
+            .slots = try d.f.store.addU32Span(&.{ 0, 1, 2 }),
+            .descriptors = try d.f.span(&.{ field_desc, field_desc }),
+            .boxable = try d.f.store.addU32Span(&.{ 1, 1 }),
+        });
+        d.f.store.getLocalPtr(param).product = product;
+        const release = try d.op(null, .{ .release_field = .{ .base = param, .field = 0 } }, try d.f.ret(count));
+        const body = try d.f.assignI64(count, 1, release);
+        const proc = try d.proc(&.{ record_desc, field_desc, param }, body, .i64, null);
+        // The body owns a record that arrives with only the slots its row
+        // names, and releases the first field.
+        const sigs = [_]arc_sig.RcSig{.{}};
+        const rows = [_]arc_sig.ParamReadSlots{.{ .position = 2, .slots = row_slots }};
+        const spans = [_]arc_sig.ReadSlotSpan{.{ .start = 0, .len = 1 }};
+        var diag: arc_certify.Diagnostic = .{};
+        const certified = arc_certify.certifyStore(testing.allocator, &d.f.store, &d.f.layouts, .{ .sigs = &sigs, .read_slots = &rows, .read_slot_spans = &spans }, &.{proc}, &diag);
+        if (row_slots == 0b01) {
+            certified catch |err| {
+                std.debug.print("in-place field release certification failed: {any}\n", .{diag});
+                return err;
+            };
+        } else {
+            try testing.expectError(error.Certification, certified);
+        }
+    }
 }
 
 test "ARC erased argument products take fields and preserve prefix and scalar reads" {

@@ -32103,6 +32103,28 @@ and moving one that dies. A position that lends a borrowed return, or holds a
 demand hole, keeps its borrowed mode, and a pinned signature is never
 changed.
 
+A borrowed position of a procedure that can hand it back is owned by the base
+signature when the components the body consumes out of it hold every unit of
+it, even though they do so only on some returning paths. `push`, whose
+`Ok({ items: queue.items.append(x), used })` consumes the record's only list and
+whose `Err(Full)` leaves the record alone, owns `queue`. On a consuming path the
+borrowed base would retain each component where the owned body takes it, so the
+two conventions cost a caller that keeps its argument the same retains. On an
+untouched path the owned body hands the parameter back
+(Outcome-Conditioned Argument Restitution), so `push(q, x) ?? q` moves `q` in
+and gets it back instead of retaining it, and the update happens in place.
+Restitution names only owned positions, so the borrowed base would never offer
+it. The rule is part of the borrow solve, not of dismantling: owning the
+parameter is a demand on it like any other, so the callers' arguments, and the
+merged borrows they pass, are solved with it. It applies to a refcounted product
+of at most 64 ownership slots or a tag union, in a procedure without a pinned
+signature that returns only tag unions it constructs. Components are counted
+through nested products and through the payload of a tag union, whose variant's
+components hold the union's one unit when they hold every unit of that payload.
+A parameter with a component nothing consumes keeps its solved mode, because
+owning it would take a unit from a caller that uses that component itself
+(Borrowed Read Slots).
+
 A borrowed position that a same-SCC tail call reaches with an argument that
 does not outlive frame replacement in its caller's base emission is owned by
 the base signature too. That tail call selects the mandatory owned variant
@@ -33888,7 +33910,8 @@ that reads fewer than all of its refcounted slots, in its signature table
 (`SigTable.read_slot_spans`); a position without a row reads every slot.
 Ownership variants share their source's body, and with it its rows, whether
 they own the position or borrow it. A parameter solved owned from the start is
-moved, stored or returned whole somewhere, so it has no row; outcome
+moved, stored or returned whole somewhere, or has every unit consumed through
+its components (Mode Specialization), so it has no row; outcome
 restitution names only such parameters, and the two never meet. Pinned
 procedures (roots, hosted, erased-callable, and stable-signature procedures)
 publish none, since a caller compiled against one body could otherwise be

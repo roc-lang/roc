@@ -206,15 +206,15 @@ test "issue 13702: a helper receiving a returned record whole and reading only t
 
 test "issue 13702: a helper that reads the list keeps the retain before List.set" {
     try expectRetained(
-        source("(x |> pad |> pad |> pad |> pad |> pad) + s.bytes.len() + 0"),
+        source("(x |> pad |> pad |> pad |> pad |> pad) + (s.bytes.get(0) ?? 0).to_u64() + 0"),
     );
 }
 
 test "issue 13702: a helper that lends the record to one reading the list keeps the retain" {
     try expectRetained(
-        comptime source("(x |> pad |> pad |> pad |> pad |> pad) + count(s) + 0") ++
+        comptime source("(x |> pad |> pad |> pad |> pad |> pad) + first(s) + 0") ++
             \\
-            \\count = |s| (s.bytes.len() |> pad |> pad |> pad |> pad |> pad) + 0
+            \\first = |s| ((s.bytes.get(0) ?? 0).to_u64() |> pad |> pad |> pad |> pad |> pad) + 0
             \\
         ,
     );

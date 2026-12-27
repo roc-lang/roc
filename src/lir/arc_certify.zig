@@ -7444,6 +7444,15 @@ const Certifier = struct {
                         }
                         break :blk read;
                     },
+                    .dyn => |dyn| blk: {
+                        // Releasing one field in its slot reads that field.
+                        const op = self.store.stmtRow(dyn.data);
+                        if (op == .release_field and aliases.contains(@backingInt(op.release_field.base))) {
+                            const base_local = op.release_field.base;
+                            break :blk arc_read_slots.fieldSlots(self.store, self.layouts, base_local, op.release_field.field, base_local);
+                        }
+                        break :blk AliasMention.readBy(self.store, stmt, &aliases, &list_reads);
+                    },
                     .init_uninitialized,
                     .assign_literal,
                     .assign_call_erased,
@@ -7457,7 +7466,6 @@ const Certifier = struct {
                     .debug,
                     .expect,
                     .expect_err,
-                    .dyn,
                     .runtime_error,
                     .comptime_exhaustiveness_failed,
                     .incref,
@@ -7472,11 +7480,7 @@ const Certifier = struct {
                     .jump,
                     .ret,
                     .crash,
-                    => blk: {
-                        var probe = AliasMention{ .aliases = &aliases, .list_reads = &list_reads };
-                        body_clone.forEachStmtRead(self.store, stmt, &probe, AliasMention.note);
-                        break :blk probe.read;
-                    },
+                    => AliasMention.readBy(self.store, stmt, &aliases, &list_reads),
                 };
                 if (read & refcounted & ~row.slots != 0) {
                     return self.fail("parameter position {d} reads refcounted slots its read-slot row omits", .{row.position});
@@ -7505,6 +7509,17 @@ const Certifier = struct {
         aliases: *const std.AutoHashMapUnmanaged(u32, void),
         list_reads: *const std.AutoHashMapUnmanaged(u32, u64),
         read: u64 = 0,
+
+        fn readBy(
+            store: *const LirStore,
+            stmt: LIR.CFStmt,
+            aliases: *const std.AutoHashMapUnmanaged(u32, void),
+            list_reads: *const std.AutoHashMapUnmanaged(u32, u64),
+        ) u64 {
+            var mention = AliasMention{ .aliases = aliases, .list_reads = list_reads };
+            body_clone.forEachStmtRead(store, stmt, &mention, note);
+            return mention.read;
+        }
 
         fn note(self: *AliasMention, local: LIR.LocalId) void {
             if (self.aliases.contains(@backingInt(local))) self.read = ~@as(u64, 0);

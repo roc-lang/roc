@@ -256,11 +256,8 @@ const DefCollector = struct {
 
 /// Whether `stmt` only retains or releases, in whole or one field at a time.
 fn isRcStmt(store: *const LirStore, stmt: LIR.CFStmt) bool {
-    return switch (stmt) {
-        .incref, .decref, .free => true,
-        .dyn => |dyn| store.stmtRow(dyn.data) == .release_field,
-        else => false,
-    };
+    if (stmt == .dyn) return store.stmtRow(stmt.dyn.data) == .release_field;
+    return stmt == .incref or stmt == .decref or stmt == .free;
 }
 
 /// The capture field `stmt` reads out of `container`, if it reads one by

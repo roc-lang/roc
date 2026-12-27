@@ -1495,15 +1495,20 @@ pub fn solveWithOptions(
     // Merged borrows that a consumer would have to retain are demanded. A
     // demand can flip a parameter to owned, which can leave a borrowed
     // return without its lender; such a return becomes owned, its callers'
-    // results become fresh, and the demands settle again.
+    // results become fresh, and the demands settle again. A parameter whose
+    // consumed components hold every unit of it is demanded where its
+    // procedure can hand it back on another outcome.
     {
         var merged_borrows = try mergedBorrowTargets(&solver);
         defer merged_borrows.deinit(allocator);
         const call_of_target = try callOfTarget(&solver);
         defer allocator.free(call_of_target);
+        var handed_back = try HandedBackParams.collect(&solver);
+        defer handed_back.deinit(allocator);
         while (true) {
             changed.clearRetainingCapacity();
             try demandConsumedMergedBorrows(&solver, &binding, &merged_borrows, call_of_target, &changed);
+            try demandHandedBackParams(&solver, &handed_back, &changed);
             if (changed.items.len == 0) break;
             try propagateDemands(&solver, &param_graph, &changed);
             try updateBindings(&solver, &binding_updates, &binding, changed.items);
@@ -4371,6 +4376,209 @@ fn retainedReadParams(solver: *const Solver, binding: *const BindingResult) Allo
         }
     }
     return result;
+}
+
+/// The borrowed parameters a procedure may consume the components of on some
+/// outcomes and hand back untouched on others (design.md "Mode
+/// Specialization"), with the components it reads out of each.
+const HandedBackParams = struct {
+    containers: std.ArrayList(Container) = .empty,
+    reads: std.ArrayList(Read) = .empty,
+
+    /// A parameter, or the payload of one variant of a tag union read out of
+    /// one, whose ownership slots its components hold.
+    const Container = struct {
+        source: union(enum) {
+            /// The parameter's dense index.
+            param: u32,
+            payload: struct {
+                /// The union's container and the slots of it the union holds.
+                container: u32,
+                slots: u64,
+                variant: u32,
+            },
+        },
+        /// The slots that hold refcounted units; a tag union has one slot.
+        required: u64,
+        /// The slots whose units demanded components hold, as last settled.
+        consumed: u64 = 0,
+    };
+
+    const Read = struct {
+        /// The dense index of the component's local.
+        component: u32,
+        container: u32,
+        /// The container's slots the component holds.
+        slots: u64,
+    };
+
+    /// Which slots of which container a local holds.
+    const Place = struct {
+        container: u32,
+        slots: u64,
+        /// The container slot the first of the local's own slots is, for a
+        /// product of at most 64 slots.
+        product_first: ?u6,
+
+        fn at(solver: *const Solver, local: LIR.LocalId, container: u32, slots: u64, first: u6) Place {
+            const is_product = arc_read_slots.trackedSlotCount(solver.store, solver.layouts, local) != null;
+            return .{ .container = container, .slots = slots, .product_first = if (is_product) first else null };
+        }
+    };
+
+    fn deinit(self: *HandedBackParams, allocator: Allocator) void {
+        self.containers.deinit(allocator);
+        self.reads.deinit(allocator);
+    }
+
+    /// Every borrowed parameter that is a product of at most 64 slots or a
+    /// tag union, of a procedure with an inferred signature that returns only
+    /// tag unions it constructs, and the components read out of it.
+    fn collect(solver: *const Solver) SolveError!HandedBackParams {
+        const allocator = solver.allocator;
+        const store = solver.store;
+        const layouts = solver.layouts;
+        var result: HandedBackParams = .{};
+        errdefer result.deinit(allocator);
+        var places = collections.DenseMap(LIR.LocalId, Place).init(allocator);
+        defer places.deinit();
+        var constructed = collections.DenseMap(LIR.LocalId, void).init(allocator);
+        defer constructed.deinit();
+        for (0..store.procSpecCount()) |proc_index| {
+            if (solver.pinned.isSet(proc_index)) continue;
+            const proc = store.getProcSpecImmediate(@fromBackingInt(@intCast(@as(u32, @intCast(proc_index)))));
+            if (proc.arcBody() == null) continue;
+            if (proc.dyn_result == .none) {
+                const ret_layout = layouts.getLayout(proc.ret_layout);
+                if (ret_layout.tag != .tag_union or layouts.getTagUnionInfo(ret_layout).variants.len < 2) continue;
+            }
+            const returns = solver.proc_returns.of(proc_index);
+            if (returns.len == 0) continue;
+
+            places.clearRetainingCapacity();
+            const first_container = result.containers.items.len;
+            const params = store.getLocalSpan(proc.args);
+            for (0..@min(GuardedList.borrowLen(params), arc_sig.tracked_param_count)) |position| {
+                const param = GuardedList.at(params, position);
+                const index = solver.domain.indexOf(param) orelse continue;
+                if (!paramIsBorrowed(solver, index)) continue;
+                if (layouts.layoutHoldsHole(store.getLocal(param).layout_idx)) continue;
+                const required = try containerSlots(solver, param) orelse continue;
+                try places.put(param, .at(solver, param, @intCast(result.containers.items.len), required, 0));
+                try result.containers.append(allocator, .{ .source = .{ .param = index }, .required = required });
+            }
+            if (result.containers.items.len == first_container) continue;
+
+            const proc_stmts = solver.proc_stmts.of(proc_index);
+            constructed.clearRetainingCapacity();
+            for (proc_stmts) |stmt_id| {
+                const stmt = store.getCFStmtImmediate(stmt_id);
+                if (body_clone.constructedDiscriminant(store, stmt.*) == null) continue;
+                try constructed.put(if (stmt.* == .assign_tag) stmt.assign_tag.target else stmt.dyn.target.?, {});
+            }
+            const constructs_every_return = for (returns) |value| {
+                if (!constructed.contains(@fromBackingInt(value))) break false;
+            } else true;
+            if (!constructs_every_return) {
+                result.containers.shrinkRetainingCapacity(first_container);
+                continue;
+            }
+
+            // The inventory lists the one definition of a local before the
+            // statements that definition dominates.
+            for (proc_stmts) |stmt_id| {
+                const stmt = store.getCFStmtImmediate(stmt_id);
+                if (stmt.* != .assign_ref) continue;
+                const assign = stmt.assign_ref;
+                const source = places.get(assign.op.source) orelse continue;
+                const target = solver.domain.indexOf(assign.target) orelse continue;
+                if (solver.defs[target] == .multi or solver.join_param.isSet(target)) continue;
+                switch (assign.op.kind) {
+                    .local, .nominal => {
+                        if (arc_read_slots.sameSlots(store, assign.target, assign.op.source)) try places.put(assign.target, source);
+                    },
+                    .field => {
+                        const first = source.product_first orelse continue;
+                        const fields = arc_dismantle.ProductFields.of(store, layouts, assign.op.source).?;
+                        const slots = arc_read_slots.fieldSlots(store, layouts, assign.op.source, assign.op.index, assign.target) << first;
+                        if (slots == 0) continue;
+                        try places.put(assign.target, .at(solver, assign.target, source.container, slots, @intCast(first + fields.slotBase(assign.op.index))));
+                        try result.reads.append(allocator, .{ .component = target, .container = source.container, .slots = slots });
+                    },
+                    .tag_payload_struct => {
+                        // The payload holds every unit of the union on the
+                        // paths that read it.
+                        try result.reads.append(allocator, .{ .component = target, .container = source.container, .slots = source.slots });
+                        const required = try containerSlots(solver, assign.target) orelse continue;
+                        const payload: @FieldType(@FieldType(Container, "source"), "payload") = .{
+                            .container = source.container,
+                            .slots = source.slots,
+                            .variant = assign.op.variant_index,
+                        };
+                        const container = for (result.containers.items[first_container..], first_container..) |existing, index| {
+                            if (existing.source == .payload and std.meta.eql(existing.source.payload, payload)) break index;
+                        } else new: {
+                            try result.containers.append(allocator, .{ .source = .{ .payload = payload }, .required = required });
+                            break :new result.containers.items.len - 1;
+                        };
+                        try places.put(assign.target, .at(solver, assign.target, @intCast(container), required, 0));
+                    },
+                    .tag_payload => {
+                        if (!arc_dismantle.projectionOwnsAllRc(store, layouts, assign.op.source, assign.target, arc_dismantle.encodeProjection(assign.op).?)) continue;
+                        try result.reads.append(allocator, .{ .component = target, .container = source.container, .slots = source.slots });
+                    },
+                    .discriminant, .list_reinterpret => {},
+                }
+            }
+        }
+        return result;
+    }
+
+    /// The slots of a container that hold refcounted units: a product's, or
+    /// the one slot of a tag union. Null for any other value.
+    fn containerSlots(solver: *const Solver, local: LIR.LocalId) Allocator.Error!?u64 {
+        if (arc_read_slots.trackedSlotCount(solver.store, solver.layouts, local) != null) {
+            return try arc_read_slots.refcountedSlots(solver.allocator, solver.store, solver.layouts, local);
+        }
+        const value = solver.store.getLocal(local);
+        if (value.product != .none) return null;
+        return switch (solver.layouts.getLayout(value.layout_idx).tag) {
+            .tag_union, .dynamic => 1,
+            else => null,
+        };
+    }
+};
+
+/// Demands each borrowed parameter whose demanded components hold every unit
+/// of it, in a procedure that could hand it back on the outcomes that leave
+/// it untouched. The base procedure would retain each component where it
+/// consumes it, so owning the parameter costs a caller that keeps its
+/// argument nothing on those outcomes, and lets a caller that needs it again
+/// only on the others move its unit in and get it back (design.md "Mode
+/// Specialization"). Appends each newly demanded parameter to `demanded`.
+fn demandHandedBackParams(solver: *Solver, params: *HandedBackParams, demanded: *std.ArrayList(u32)) SolveError!void {
+    const containers = params.containers.items;
+    for (containers) |*container| container.consumed = 0;
+    for (params.reads.items) |read| {
+        if (solver.demand[read.component]) containers[read.container].consumed |= read.slots;
+    }
+    // A payload's container follows the container of its union.
+    var next = containers.len;
+    while (next > 0) {
+        next -= 1;
+        const container = containers[next];
+        if (container.consumed & container.required != container.required) continue;
+        switch (container.source) {
+            .payload => |payload| containers[payload.container].consumed |= payload.slots,
+            .param => |index| {
+                if (solver.demand[index] or !paramIsBorrowed(solver, index)) continue;
+                const sig = solver.sigs[solver.param_proc[index].get().?];
+                if (sig.ret_mode == .borrowed) continue;
+                solver.demand[index] = true;
+                try demanded.append(solver.allocator, index);
+            },
+        }
+    }
 }
 
 /// The direct call that defines each ARC local, by dense index: the call a
