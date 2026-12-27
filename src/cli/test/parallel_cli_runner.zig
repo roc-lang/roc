@@ -22964,16 +22964,17 @@ fn compileGlueRuntimeZigHost(
     // and has no stack-protector support. COFF rejects a second strong
     // definition of the same symbol, so the host object must not bundle its own
     // compiler-rt there, and it must not reference `__security_cookie`.
-    const compiler_rt_flag = if (target.kind == .windows) "-fno-compiler-rt" else "-fcompiler-rt";
-    const stack_protector_flag = if (target.kind == .windows) "-fno-stack-protector" else "-fstack-protector";
-    if (runRawAndCheck(io, allocator, env, timer, timeout_ms, &.{
+    const runtime_flags: []const []const u8 = if (target.kind == .windows)
+        &.{ "-fno-compiler-rt", "-fno-stack-protector" }
+    else
+        &.{"-fcompiler-rt"};
+    const build_args = std.mem.concat(allocator, []const u8, &.{ &.{
         "zig",
         "build-obj",
         "-target",
         target.zig_target,
         "-fPIC",
-        compiler_rt_flag,
-        stack_protector_flag,
+    }, runtime_flags, &.{
         "-lc",
         "--dep",
         "shim_symbols",
@@ -22986,7 +22987,9 @@ fn compileGlueRuntimeZigHost(
         allocator_module_arg,
         io_module_arg,
         emit_flag,
-    }, project_root_path, .{ .args = &.{} })) |failure| return failure;
+    } }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate glue host build arguments: {}", .{err});
+    if (runRawAndCheck(io, allocator, env, timer, timeout_ms, build_args, project_root_path, .{ .args = &.{} })) |failure| return failure;
 
     if (runRawAndCheck(io, allocator, env, timer, timeout_ms, &.{
         "zig",
