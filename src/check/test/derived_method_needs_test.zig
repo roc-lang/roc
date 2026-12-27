@@ -83,7 +83,7 @@ test "a derived encoder_for needs what a stored type's own encoder_for needs" {
         \\    }
         \\}
     ,
-        \\Test.Outer.encoder_for 4 method.weird method.encode_str: a, b, c, d, a, (a -> Str), b, (Str, c -> Try(c, d)) -> {}
+        \\Test.Outer.encoder_for 4 method.weird method.encode_str: b, encoding, state, err, b, (b -> Str), encoding, (Str, state -> Try(state, err)) -> {}
         \\
     );
 }
@@ -202,7 +202,7 @@ test "a derived parser_for needs is_eq and to_hash of what a set's records hold"
         \\    }
         \\}
     ,
-        \\Test.Unique.parser_for 4 format.parse_record_start format.parse_record_field format.parse_record_after_field format.skip_record_field format.rename_field format.missing_field format.parse_list_start format.parse_list_next format.parse_list_after_item method.parser_for method.is_eq method.to_hash: a, b, c, d, b, b, b, b, b, b, b, b, b, a, (b -> (c -> Try({ rest: c, value: a }, d))), a, (a, a -> Bool), a, (a, Hasher -> Hasher) -> {}
+        \\Test.Unique.parser_for 4 format.parse_record_start format.parse_record_field format.parse_record_after_field format.skip_record_field format.rename_field format.missing_field format.parse_list_start format.parse_list_next format.parse_list_after_item method.is_eq method.parser_for method.to_hash: a, b, c, d, b, b, b, b, b, b, b, b, b, a, (a, a -> Bool), a, (b -> (c -> Try({ rest: c, value: a }, d))), a, (a, Hasher -> Hasher) -> {}
         \\
     );
 }
