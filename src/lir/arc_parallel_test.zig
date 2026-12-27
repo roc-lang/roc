@@ -251,18 +251,18 @@ const FixturePhase = struct {
     allocates: bool = true,
 };
 
-/// Topology tables, dismantle facts, source, uniqueness, planning, emission.
+/// Dismantle facts, source, topology tables, uniqueness, planning, emission.
 /// The pinned scalar-return fixture has exactly one uniqueness wave, asserted
 /// by the successful test above, and its eight statements fit one fact range.
 /// Its return-only bodies define nothing and have no successor edges, so of
 /// the topology tables only the reads allocate, and the dismantle fact range
 /// allocates nothing; their sweeps run against fixtures with statements.
 const fixture_phases = [_]FixturePhase{
-    .{ .session = 0, .fail_task = 0, .earlier = 0, .window = topology_tasks },
-    .{ .session = 0, .fail_task = 1, .earlier = 0, .window = topology_tasks, .allocates = false },
-    .{ .session = 0, .fail_task = 2, .earlier = 0, .window = topology_tasks, .allocates = false },
-    .{ .session = 1, .fail_task = 0, .earlier = topology_tasks, .allocates = false },
-    .{ .session = 2, .fail_task = 2, .earlier = topology_tasks + 1 },
+    .{ .session = 0, .fail_task = 0, .earlier = 0, .allocates = false },
+    .{ .session = 1, .fail_task = 2, .earlier = 1 },
+    .{ .session = 2, .fail_task = 0, .earlier = 9, .window = topology_tasks },
+    .{ .session = 2, .fail_task = 1, .earlier = 9, .window = topology_tasks, .allocates = false },
+    .{ .session = 2, .fail_task = 2, .earlier = 9, .window = topology_tasks, .allocates = false },
     .{ .session = 3, .fail_task = 2, .earlier = topology_tasks + 9 },
     .{ .session = 4, .fail_task = 2, .earlier = topology_tasks + 17 },
     .{ .session = 5, .fail_task = 2, .earlier = topology_tasks + 25 },
@@ -287,7 +287,7 @@ test "ARC executor submit failures drain accepted callbacks in each phase" {
     }
 }
 
-test "ARC executor sweeps retained allocations through topology uniqueness source planning and emission bodies" {
+test "ARC executor sweeps retained allocations through source topology uniqueness planning and emission bodies" {
     for (fixture_phases) |phase| {
         if (!phase.allocates) continue;
         var fail_index: usize = 0;
@@ -327,7 +327,7 @@ test "ARC executor later wave failure drains without rolling back earlier commit
     var candidate = try Fixture.init(40);
     defer candidate.deinit();
     const before = candidate.store.cfStmtCount();
-    // The topology tables, one dismantle fact range, two source batches, one
+    // One dismantle fact range, two source batches, the topology tables, one
     // uniqueness wave, then planning, emission and the shard fill for the
     // first 32 bodies, followed by planning and emission for the final eight.
     var runner: ReverseExecutor = .{ .fail_session = 9, .fail_submit = true };
