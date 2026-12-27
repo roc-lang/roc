@@ -1937,8 +1937,9 @@ test "a dynamic closure passed only to a keeping parameter is built in the frame
         const closure = try p.f.store.addDynStmt(p.callable, .{ .closure = .{ .proc = p.worker, .capture = record } }, call, .test_fixture);
         _ = try p.f.proc(&.{ desc, record }, closure);
         // Only the descriptor says whether the captures hold
-        // reference-counted data, so the callable counts its references.
-        const expected: PackFixture.Placed = .{ .placement = if (capture_storage == .frame) .counted_frame else .heap, .holders = 0 };
+        // reference-counted data, so a callable that owned them would count
+        // its references.
+        const expected: PackFixture.Placed = if (capture_storage == .frame) .{ .placement = .counted_frame, .holders = 1 } else .{ .placement = .heap, .holders = 0 };
         try testing.expectEqual(expected, try p.placed(closure));
     }
 }

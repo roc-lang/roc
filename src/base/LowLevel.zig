@@ -1581,7 +1581,7 @@ pub const LowLevel = enum(u16) {
     }
 
     /// The argument position of the allocation a dead-lender read takes its
-    /// result out of: `box_unbox`'s box and `erased_capture_load`'s owner.
+    /// result out of: `box_unbox`'s box.
     /// Such an operation is solved as consuming that allocation, so its
     /// result has an ownership place of its own. Emission selects the
     /// borrowing variant while the allocation stays live, and otherwise
@@ -1589,7 +1589,6 @@ pub const LowLevel = enum(u16) {
     /// the result, and a release of the allocation.
     pub fn deadLenderArg(self: LowLevel) ?u32 {
         if (self == .box_unbox) return 0;
-        if (self == .erased_capture_load) return 1;
         return null;
     }
 
@@ -1601,29 +1600,26 @@ pub const LowLevel = enum(u16) {
         // place in the solved graph. Emission may still select the borrowing
         // variant when the lender survives, but an owned variant must not
         // leave the result's unit keyed to the consumed allocation.
-        if (!self.arcOwnedResultConsumesLender()) return declared;
-        return self.arcBorrowedResultVariant().?.rcEffect();
+        if (self.deadLenderArg() != null) return declared;
+        const borrowed = self.arcBorrowedResultVariant() orelse return declared;
+        return borrowed.rcEffect();
     }
 
     /// Ownership signature ARC solves for a dead-lender read when it may not
     /// consume the lender (`consume_dead_boxes` off), so emission always
-    /// selects the borrowing variant. `Box.unbox`'s payload borrows its box.
-    /// An erased frame's capture record is always an owned container
-    /// (design.md "Constraints Per Statement Form"): it takes its own unit
-    /// and leaves the reuse argument unconsumed, so a repack of that
-    /// allocation as the frame's result is not held back by reads of the
-    /// captures that follow it.
+    /// selects the borrowing variant: `Box.unbox`'s payload borrows its box.
     pub fn arcLiveLenderRcEffect(self: LowLevel) RcEffect {
-        if (self == .erased_capture_load) return .retainsResult();
         return self.arcBorrowedResultVariant().?.rcEffect();
     }
 
     /// Whether ARC solves this operation through its borrowed-result variant
     /// and materializes the ordinary operation, which consumes the lender
     /// argument, exactly when the result is owned. An ownership demand on such
-    /// a result is therefore a demand on its lender's unit.
+    /// a result is therefore a demand on its lender's unit. An owned
+    /// `erased_capture_load` becomes `erased_capture_take`, which leaves its
+    /// owner argument's unit where it is.
     pub fn arcOwnedResultConsumesLender(self: LowLevel) bool {
-        if (self.deadLenderArg() != null) return false;
+        if (self.deadLenderArg() != null or self == .erased_capture_load) return false;
         return self.arcBorrowedResultVariant() != null;
     }
 

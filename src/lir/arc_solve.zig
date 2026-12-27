@@ -1050,6 +1050,12 @@ const BindingFact = union(enum) {
     packing: struct { target: LIR.LocalId, capture: ?LIR.LocalId, stmt: LIR.CFStmtId },
     /// The owner an erased call takes a unit of when it can.
     call_owner: LIR.LocalId,
+    /// An erased procedure's load of its captures into `record`, out of the
+    /// callable whose unit `owner` holds when the caller transferred it. The
+    /// record borrows its owner unless the body consumes the record or a
+    /// value read out of it, or hands the owner's allocation on, which would
+    /// end the borrow.
+    capture_load: struct { record: LIR.LocalId, owner: LIR.LocalId },
     /// A procedure takes its captures out of the callable `source` when it
     /// owns `target`, the record it loads them into.
     capture_take: OwnershipFlow,
@@ -4130,7 +4136,7 @@ fn collectAll(solver: *Solver) SolveError!void {
                 try solver.lendable.wants.append(solver.allocator, .{ .callable = callable, .local = index, .param = .none });
             } else solver.demand[index] = true;
         },
-        .consuming_result, .complete_projection, .aggregate_unit, .capture_take => {},
+        .consuming_result, .complete_projection, .aggregate_unit, .capture_load, .capture_take => {},
     };
     // Group the join definitions by parameter.
     const local_count = solver.defs.len;
@@ -4298,6 +4304,7 @@ fn bindingOwnershipFlow(solver: *const Solver, fact: BindingFact) ?OwnershipFlow
         else
             null,
         .consuming_result, .complete_projection, .aggregate_unit, .join_write, .capture_take => |edge| edge,
+        .capture_load => |load| .{ .target = load.owner, .source = load.record },
         .fresh, .multi, .borrow, .demand, .immortal, .call_result, .aggregate, .packing, .call_owner => null,
     };
 }
@@ -4310,7 +4317,7 @@ const MultiDefWrite = struct { target: u32, source: u32 };
 fn multiDefWrite(solver: *const Solver, fact: BindingFact) ?MultiDefWrite {
     const edge = switch (fact) {
         .alias, .join_write => |edge| edge,
-        .fresh, .multi, .borrow, .demand, .consuming_result, .complete_projection, .immortal, .aggregate_unit, .aggregate, .packing, .call_owner, .capture_take, .call_result => return null,
+        .fresh, .multi, .borrow, .demand, .consuming_result, .complete_projection, .immortal, .aggregate_unit, .aggregate, .packing, .call_owner, .capture_load, .capture_take, .call_result => return null,
     };
     const target = solver.domain.indexOf(edge.target) orelse return null;
     if (solver.defs[target] != .multi) return null;
@@ -4508,8 +4515,8 @@ fn isLentCallable(solver: *const Solver, index: u32) bool {
     return !solver.demand[callable];
 }
 
-/// The single-unit aggregates, immortal values and join parameters: the
-/// bindings that borrow only because borrowing is optional for them, and
+/// The single-unit aggregates, an erased procedure's captures, immortal
+/// values and join parameters: the bindings that borrow only because borrowing is optional for them, and
 /// that own their value at no extra cost when it is consumed. An immortal
 /// value's unit is one no runtime count observes, so owning it from its
 /// definition lets a consumer move it instead of retaining it.
@@ -4519,6 +4526,7 @@ fn mergedBorrowTargets(solver: *const Solver) SolveError!std.bit_set.DynamicBitS
     for (solver.binding_facts.items) |fact| {
         const local = switch (fact) {
             .aggregate_unit => |unit| unit.target,
+            .capture_load => |load| load.record,
             .immortal => |local| local,
             .fresh, .multi, .borrow, .alias, .join_write, .demand, .consuming_result, .complete_projection, .call_result, .aggregate, .packing, .call_owner, .capture_take => continue,
         };
@@ -5594,7 +5602,7 @@ fn liftSharedStmtFacts(solver: *Solver, proc_index: u32, current: LIR.CFStmtId) 
         .assign_low_level => |assign| {
             const rc_effect = inferenceRcEffect(solver, assign.op, store.stmtRow(assign.rc_effect));
             const args = store.getLocalSpan(assign.args);
-            if (assign.op.arcBorrowedResultVariant() != null and assign.op.deadLenderArg() == null) {
+            if (assign.op.arcOwnedResultConsumesLender()) {
                 const consumed = store.stmtRow(assign.rc_effect).consume_args;
                 for (0..@min(GuardedList.borrowLen(args), 64)) |position| {
                     if ((consumed & (@as(u64, 1) << @as(u6, @intCast(position)))) == 0) continue;
@@ -5630,6 +5638,9 @@ fn liftSharedStmtFacts(solver: *Solver, proc_index: u32, current: LIR.CFStmtId) 
                 }
             }
             if (assign.op == .erased_capture_load) {
+                if (solver.domain.indexOf(assign.target) != null) {
+                    try solver.binding_facts.append(allocator, .{ .capture_load = .{ .record = assign.target, .owner = GuardedList.at(args, 1) } });
+                }
                 try liftVisibilitySeed(solver, assign.target);
             } else {
                 for (0..@min(GuardedList.borrowLen(args), 64)) |address| {

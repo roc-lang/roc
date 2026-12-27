@@ -22551,10 +22551,10 @@ across every use of the callable: the packing retains nothing, nothing is
 released with the callable, and nothing counts the callable itself. Three
 things give a callable its own units:
 
-- the packed body takes its captures: it loads its record into a local the
-  solve owns (`erased_capture_load`), as a body that returns a captured value
-  or updates one in place does. An owned callable hands such a body captures
-  nothing else holds, so the update stays in place;
+- the packed body takes its captures (`erased_capture_take`), as a body that
+  returns a captured value, updates one in place or calls one does. An owned
+  callable hands such a body captures nothing else holds, so the update stays
+  in place;
 - the callable is captured by a callable that owns its captures;
 - the borrow has no single place to come from. A callable held by a variable,
   passed to a call that ends its frame's units (a tail call within one
@@ -31078,24 +31078,30 @@ generates constraints per statement:
   interpreter's value model explicitly selects the borrowing variant because
   it does not model transfer of an outer allocation independently from erased
   recursive payload ownership.
-  `erased_capture_load` is the same dead-lender read
-  (`LowLevel.deadLenderArg`). An erased procedure reads its capture record
-  from the capture pointer once, at entry, and names its reuse argument as
-  the load's owner: the allocation holding the capture bytes whenever the
-  caller transferred it. When a worker needs ownership of a refcounted
-  record, ARC's `erased_capture_take` acquires the captures independently
-  of the allocation's lifetime. A dynamic capture record is read twice
+  An erased procedure reads its capture record from the capture pointer
+  once, at entry (`erased_capture_load`), and names its reuse argument as the
+  load's owner: the allocation holding the capture bytes whenever the caller
+  transferred it, and null when the caller keeps the callable for the whole
+  call. The record borrows that owner (`erased_capture_load_borrowed`), so a
+  body that only reads its captures counts none of them, and releases a
+  transferred callable after its last read of one. The record is owned
+  instead when the body consumes it or a value read out of it (it returns a
+  capture, updates one in place, calls a captured callable, or passes one to
+  an owned parameter), as for any borrow a consumer would have to retain, and
+  when the body repacks its own allocation, which ends the borrow. ARC then
+  selects `erased_capture_take`, which acquires the captures independently of
+  the allocation's lifetime. A dynamic capture record is read twice
   (`dynamicCaptures`). Its leading words (its descriptor, its capacity, and
   the table words its captures' descriptors compose from) own nothing and
   size the frame region, so the entry chain first loads them as a closed
   record of words, which ARC borrows. Once the frame region is placed, the
   whole record is loaded the same way as a closed one, into a `frame`
   dynamic local whose product shape names its leading words and its
-  captures, so the worker's reads of its captures are field reads of an
-  owned record, which ARC turns into takes when the record dies there. Its
-  dynamic layout may hold refcounted data, so ARC selects the take for it
-  as for a refcounted closed layout, and the runtime's
-  `roc_desc_capture_load` retains it through its descriptor, which does
+  captures, so the worker's reads of its captures are field reads of the
+  record, which ARC turns into takes when an owned record dies there. Its
+  dynamic layout may hold refcounted data, so ARC borrows or takes it as it
+  does a refcounted closed layout, and a take the runtime's
+  `roc_desc_capture_load` makes retains it through its descriptor, which does
   nothing for a record holding none. A take must otherwise be the only
   read of the capture pointer, since on the unique path the record's bytes
   no longer own the values they encode; the certifier admits the borrowed
@@ -31106,7 +31112,6 @@ generates constraints per statement:
   released even when the chosen return variant holds no callable. A null,
   shared, static or frame owner cannot surrender children: the record's
   layout retain acquires a separate unit without altering the original.
-  Borrowing loads remain appropriate where the record needs no unit.
 - `join` / `jump`: each join parameter's resources get modes and lifetime
   relations like an intra-proc signature. Every definition of a join
   parameter on a path to a `jump` (an `initialize_join_param` `set_local`, or

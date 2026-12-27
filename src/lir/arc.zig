@@ -3989,18 +3989,19 @@ const Inserter = struct {
                     const step = try self.nextArcPlanStep(segment.plan_index, segment.cursor);
                     const borrowed_variant = assign.op.arcBorrowedResultVariant();
                     var use_borrowed = borrowed_variant != null and self.isBindingBorrowed(assign.target);
-                    // Child ownership need not wait for the final use of the
-                    // hidden owner. The worker reads its capture record once;
-                    // the remaining owner can only be dropped or repacked.
-                    const take_capture = assign.op == .erased_capture_load and self.localContainsRefcounted(assign.target) and
-                        !self.isBindingBorrowed(assign.target) and self.store.getProcSpecImmediate(self.current_source_proc).erased_capture_arg != .none;
-                    if (!take_capture) if (assign.op.deadLenderArg()) |lender_position| {
+                    // An owned capture record takes its captures out of the
+                    // callable at once and leaves its owner's unit alone: the
+                    // allocation that remains can only be dropped or repacked.
+                    // A record that owns nothing copies the captures' bytes.
+                    const take_capture = assign.op == .erased_capture_load and self.localContainsRefcounted(assign.target) and !use_borrowed;
+                    if (assign.op == .erased_capture_load) use_borrowed = !take_capture;
+                    if (assign.op.deadLenderArg()) |lender_position| {
                         const args = self.store.getLocalSpan(assign.args);
                         const lender = GuardedList.at(args, lender_position);
                         use_borrowed = !self.options.consume_dead_boxes or
                             !self.ownsUnit(&segment.owned, lender) or
                             try self.groupUsedInPathExcept(assign.next, lender, assign.target);
-                    };
+                    }
                     const selected_op = if (take_capture) LIR.LowLevel.erased_capture_take else if (use_borrowed) borrowed_variant.? else assign.op;
                     const selected_effect = if (borrowed_variant != null) selected_op.rcEffect() else self.store.stmtRow(assign.rc_effect);
                     const transfer = try self.transferForLowLevel(
@@ -27725,9 +27726,25 @@ const FrameCallableTest = struct {
         } }, .test_fixture);
     }
 
+    /// Make `proc`, whose arguments are `explicit` and then its capture
+    /// pointer and reuse input, the worker of an erased callable.
+    fn erasedWorker(self: *FrameCallableTest, proc: LIR.LirProcSpecId, explicit: []const layout_mod.Idx, capture_ptr: LIR.LocalId, callable: LIR.LocalId) Allocator.Error!void {
+        const plan = try self.f.store.internErasedCallArgsPlan(&self.f.layouts, explicit);
+        const spec = self.f.store.getProcSpecPtr(proc);
+        spec.abi = .erased_callable;
+        spec.erased_capture_arg = .some(capture_ptr);
+        spec.erased_reuse_arg = .some(callable);
+        spec.erased_call_args = .some(plan);
+    }
+
     /// `|| ...` over a capture record of layout `capture_layout` whose first
     /// field is a string.
     fn lambda(self: *FrameCallableTest, capture_layout: layout_mod.Idx, body: Body) Allocator.Error!LIR.LirProcSpecId {
+        return self.lambdaTaking(&.{}, capture_layout, body);
+    }
+
+    /// `|explicit...| ...`, likewise.
+    fn lambdaTaking(self: *FrameCallableTest, explicit: []const layout_mod.Idx, capture_layout: layout_mod.Idx, body: Body) Allocator.Error!LIR.LirProcSpecId {
         const f = &self.f;
         const capture_ptr = try f.local(.opaque_ptr);
         const callable = try f.local(self.erased);
@@ -27746,11 +27763,12 @@ const FrameCallableTest = struct {
             .args = try f.span(&.{ capture_ptr, callable }),
             .next = read,
         } }, .test_fixture);
-        const proc = try f.addProc(&.{ capture_ptr, callable }, load, if (body == .reads) .u64 else .str);
-        const spec = f.store.getProcSpecPtr(proc);
-        spec.abi = .erased_callable;
-        spec.erased_capture_arg = .some(capture_ptr);
-        spec.erased_reuse_arg = .some(callable);
+        var args: [4]LIR.LocalId = undefined;
+        for (explicit, 0..) |layout_idx, index| args[index] = try f.local(layout_idx);
+        args[explicit.len] = capture_ptr;
+        args[explicit.len + 1] = callable;
+        const proc = try f.addProc(args[0 .. explicit.len + 2], load, if (body == .reads) .u64 else .str);
+        try self.erasedWorker(proc, explicit, capture_ptr, callable);
         return proc;
     }
 
@@ -27926,7 +27944,9 @@ test "ARC frame callables: a callable borrows a value captured twice, and two re
         const proc = try t.f.addProc(&.{}, make, t.f.pair_str);
         try t.run(&.{proc});
         try t.expectPlacement(proc, g, .frame);
-        try testing.expectEqual(@as(usize, 0), t.f.countAllRc());
+        // The packed body releases its own callable when a caller transferred
+        // it; nothing else is counted.
+        try testing.expectEqual(@as(usize, 1), t.f.countAllRc());
     }
 }
 
@@ -27939,12 +27959,7 @@ test "ARC frame callables: a callable whose captures hold no reference-counted d
     const callable = try t.f.local(t.erased);
     const answer = try t.f.local(.u64);
     const constant = try t.f.addProc(&.{ capture_ptr, callable }, try t.f.ret(answer), .u64);
-    {
-        const spec = t.f.store.getProcSpecPtr(constant);
-        spec.abi = .erased_callable;
-        spec.erased_capture_arg = .some(capture_ptr);
-        spec.erased_reuse_arg = .some(callable);
-    }
+    try t.erasedWorker(constant, &.{}, capture_ptr, callable);
     const word = try t.f.local(.u64);
     const record = try t.f.local(words);
     const g = try t.f.local(t.erased);
@@ -28044,8 +28059,10 @@ test "ARC frame callables: every use that could keep a callable past its frame b
     }
 }
 
-test "ARC frame callables: a callable captured by a callable that borrows is borrowed too" {
-    // f(s) = { g = || bytes(s); h = || { g(); 0 }; apply(h); 0 }
+test "ARC frame callables: a callable that calls its captured callable owns it" {
+    // f() = { s = fresh; g = || bytes(s); h = || { g(); 0 }; apply(h); 0 }
+    // `h` hands `g` its captures unshared, so that a `g` that updated one
+    // would update it in place.
     var t = try FrameCallableTest.init();
     defer t.deinit();
     const reads = try t.lambda(t.capture, .reads);
@@ -28065,12 +28082,7 @@ test "ARC frame callables: a callable captured by a callable that borrows is bor
         .next = try t.f.assignRefField(field, loaded, 0, call_field),
     } }, .test_fixture);
     const outer_proc = try t.f.addProc(&.{ capture_ptr, callable }, load, .i64);
-    {
-        const spec = t.f.store.getProcSpecPtr(outer_proc);
-        spec.abi = .erased_callable;
-        spec.erased_capture_arg = .some(capture_ptr);
-        spec.erased_reuse_arg = .some(callable);
-    }
+    try t.erasedWorker(outer_proc, &.{}, capture_ptr, callable);
     const apply = try t.caller(.i64);
     const s = try t.f.local(.str);
     const record = try t.f.local(t.capture);
@@ -28083,11 +28095,11 @@ test "ARC frame callables: a callable captured by a callable that borrows is bor
     const body = try t.f.assignStruct(record, &.{s}, try t.pack(g, reads, record, null, outer));
     const proc = try t.f.addProc(&.{}, try t.f.assignFreshStr(s, body), .i64);
     try t.run(&.{proc});
-    try t.expectPlacement(proc, h, .frame);
-    try t.expectPlacement(proc, g, .frame);
+    try t.expectPlacement(proc, h, .counted_frame);
+    try t.expectPlacement(proc, g, .counted_frame);
     try t.f.expectRc(g, 0, 0, 0);
     try t.f.expectRc(h, 0, 0, 0);
-    try t.f.expectRc(s, 0, 1, 0);
+    try t.f.expectRc(s, 0, 0, 0);
 }
 
 test "ARC frame callables: a value passed beside a callable that borrows it keeps the callable's unit" {
@@ -28117,13 +28129,7 @@ test "ARC frame callables: a value passed to the callable that borrows it keeps 
     // f() = { s = fresh; g = |x| ...; g(s); 0 }, where g captures s.
     var t = try FrameCallableTest.init();
     defer t.deinit();
-    const reads = try t.lambda(t.capture, .reads);
-    const arg = try t.f.local(.str);
-    {
-        const spec = t.f.store.getProcSpecPtr(reads);
-        const args = t.f.store.getLocalSpan(spec.args);
-        spec.args = try t.f.span(&.{ arg, GuardedList.at(args, 0), GuardedList.at(args, 1) });
-    }
+    const reads = try t.lambdaTaking(&.{.str}, t.capture, .reads);
     const s = try t.f.local(.str);
     const record = try t.f.local(t.capture);
     const g = try t.f.local(t.erased);
@@ -28155,6 +28161,60 @@ test "ARC frame callables: a recursive call that ends the frame's units takes a 
     try t.run(&.{proc});
     try t.expectPlacement(proc, g, .counted_frame);
     try t.f.expectRc(s, 0, 0, 0);
+}
+
+test "ARC erased captures: a body that only reads its captures counts nothing" {
+    // || bytes(s), and || s
+    for (std.enums.values(FrameCallableTest.Body)) |body| {
+        var t = try FrameCallableTest.init();
+        defer t.deinit();
+        const proc = try t.lambda(t.capture, body);
+        try t.run(&.{proc});
+        var walk = try body_clone.ReachableStmts.initWithAllocator(&t.f.store, t.f.store.getProcSpec(proc).body.get().?, testing.allocator);
+        defer walk.deinit();
+        var loads: usize = 0;
+        while (try walk.next()) |stmt_id| {
+            const stmt = t.f.store.getCFStmt(stmt_id);
+            if (stmt != .assign_low_level or stmt.assign_low_level.op == .str_count_utf8_bytes) continue;
+            loads += 1;
+            try testing.expectEqual(if (body == .reads) LIR.LowLevel.erased_capture_load_borrowed else LIR.LowLevel.erased_capture_take, stmt.assign_low_level.op);
+        }
+        try testing.expectEqual(@as(usize, 1), loads);
+        // The one count released is the callable's own, when a caller
+        // transferred it.
+        try testing.expectEqual(@as(usize, 1), t.f.countAllRc());
+    }
+}
+
+test "ARC erased captures: a body that repacks its own allocation takes its captures" {
+    // || { h = || bytes(t) in this callable's allocation; bytes(s); h }, where
+    // this callable captures s and t is a parameter: s is still read once the
+    // allocation holding it is repacked.
+    var t = try FrameCallableTest.init();
+    defer t.deinit();
+    const reads = try t.lambda(t.capture, .reads);
+    const text = try t.f.local(.str);
+    const capture_ptr = try t.f.local(.opaque_ptr);
+    const callable = try t.f.local(t.erased);
+    const loaded = try t.f.local(t.capture);
+    const s = try t.f.local(.str);
+    const record = try t.f.local(t.capture);
+    const h = try t.f.local(t.erased);
+    const count = try t.f.local(.u64);
+    const use = try t.byteCount(count, s, try t.f.ret(h));
+    const build = try t.f.assignStruct(record, &.{text}, try t.pack(h, reads, record, callable, use));
+    const load = try t.f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = loaded,
+        .op = .erased_capture_load,
+        .rc_effect = try t.f.store.addRcEffect(LIR.LowLevel.erased_capture_load.rcEffect()),
+        .args = try t.f.span(&.{ capture_ptr, callable }),
+        .next = try t.f.assignRefField(s, loaded, 0, build),
+    } }, .test_fixture);
+    const proc = try t.f.addProc(&.{ text, capture_ptr, callable }, load, t.erased);
+    try t.erasedWorker(proc, &.{.str}, capture_ptr, callable);
+    try t.run(&.{proc});
+    try testing.expectEqual(FrameCallableTest.Packed{ .placement = .heap, .reuse = true }, try t.packing(proc, h));
+    try testing.expectEqual(@as(usize, 0), t.f.countRc(callable, .incref));
 }
 
 test "ARC frame callables: a frame callable repacks no allocation" {
@@ -28204,7 +28264,7 @@ test "ARC frame callables: a dynamic closure gets frame storage sized by its cap
             if (has_body) {
                 spec.erased_capture_arg = .some(capture_ptr);
                 spec.erased_reuse_arg = .some(callable);
-            }
+            } else spec.external = true;
         }
         const desc = try d.desc();
         const s = try d.f.local(.str);
