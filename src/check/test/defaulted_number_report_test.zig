@@ -331,7 +331,7 @@ test "a contained type in a declaration's backing is shown with the receiver's a
 
 test "the contained type's explanation is its own paragraph after the parts and their hint" {
     try expectReportShows(
-        \\x = |w| { a: |y| y, b: Box.box(3) } == w
+        \\x = |w| { a: Box.box(3), f: |y| y } == w
     , "Type Does Not Support Equality", " methods.\n\nThis type gets its `is_eq` method");
 }
 
