@@ -1086,6 +1086,10 @@ const ValueInfo = struct {
     /// The read was stamped a take: the value claims its stored unit from
     /// `payload_source` and is never a view of the container's slots.
     payload_taken: bool = false,
+    /// The slot read can be a recursion box and the read was not stamped a
+    /// take: the value is in the box, so no later consumption of it moves
+    /// the slot's unit, which only a take that releases the box does.
+    payload_in_box: bool = false,
     /// The read was stamped a supply (`LIR.TakeKind.supply`): an incref of
     /// the value gives the container it was read from, through any chain of
     /// supply reads, one more unit of the slots it reaches.
@@ -1543,6 +1547,7 @@ const SummaryProvenance = struct {
     payload_source: OptionalU32 = .none,
     payload_projection: arc_dismantle.Projection = .none,
     payload_taken: bool = false,
+    payload_in_box: bool = false,
 };
 
 fn summaryProvenanceEql(a: ?*const SummaryProvenance, b: ?*const SummaryProvenance) bool {
@@ -1552,7 +1557,8 @@ fn summaryProvenanceEql(a: ?*const SummaryProvenance, b: ?*const SummaryProvenan
         std.mem.eql(u32, a.?.holder_reprs, b.?.holder_reprs) and
         a.?.payload_source == b.?.payload_source and
         a.?.payload_projection.eql(b.?.payload_projection) and
-        a.?.payload_taken == b.?.payload_taken;
+        a.?.payload_taken == b.?.payload_taken and
+        a.?.payload_in_box == b.?.payload_in_box;
 }
 
 /// Whether two proofs can join to one: they are the same proof, or they differ
@@ -1566,7 +1572,8 @@ fn summaryProofsJoinable(a: ?*const SummaryProvenance, b: ?*const SummaryProvena
         std.mem.eql(u32, a.?.holder_reprs, b.?.holder_reprs) and
         a.?.payload_source == b.?.payload_source and
         a.?.payload_projection.eql(b.?.payload_projection) and
-        a.?.payload_taken == b.?.payload_taken;
+        a.?.payload_taken == b.?.payload_taken and
+        a.?.payload_in_box == b.?.payload_in_box;
 }
 
 const SummaryProvenanceContext = struct {
@@ -1581,6 +1588,7 @@ const SummaryProvenanceContext = struct {
         hasher.update(std.mem.asBytes(&provenance.payload_source));
         hasher.update(std.mem.asBytes(&provenance.payload_projection));
         hasher.update(std.mem.asBytes(&provenance.payload_taken));
+        hasher.update(std.mem.asBytes(&provenance.payload_in_box));
         return hasher.final();
     }
 
@@ -1589,7 +1597,8 @@ const SummaryProvenanceContext = struct {
             std.mem.eql(u32, a.holder_reprs, b.holder_reprs) and
             a.payload_source == b.payload_source and
             a.payload_projection.eql(b.payload_projection) and
-            a.payload_taken == b.payload_taken;
+            a.payload_taken == b.payload_taken and
+            a.payload_in_box == b.payload_in_box;
     }
 };
 
@@ -2771,6 +2780,9 @@ const Certifier = struct {
             if (info.payload_source == no_value) break :walk false;
             const container = info.payload_source;
             if (info.payload_projection.isNone()) break :walk false;
+            // Consuming a value still in its slot's recursion box would leave
+            // the box behind.
+            if (mode == .consume and info.payload_in_box) break :walk false;
             const container_origin = self.values.items[container].origin;
             const container_layout_idx = self.store.getLocal(container_origin).layout_idx;
             const container_layout = self.layouts.getLayout(container_layout_idx);
@@ -3812,6 +3824,7 @@ const Certifier = struct {
             else
                 info.payload_projection,
             .payload_taken = payload_source != .none and info.payload_taken,
+            .payload_in_box = payload_source != .none and info.payload_in_box,
         });
         return .{ .provenance = provenance, .uncarried_live_lender = uncarried_live_lender };
     }
@@ -3841,6 +3854,7 @@ const Certifier = struct {
             .payload_source = candidate.payload_source,
             .payload_projection = candidate.payload_projection,
             .payload_taken = candidate.payload_taken,
+            .payload_in_box = candidate.payload_in_box,
         };
         interned.key_ptr.* = provenance.*;
         interned.value_ptr.* = provenance;
@@ -3876,6 +3890,7 @@ const Certifier = struct {
                 hasher.update(std.mem.asBytes(&provenance.payload_source));
                 hasher.update(std.mem.asBytes(&provenance.payload_projection));
                 hasher.update(std.mem.asBytes(&provenance.payload_taken));
+                hasher.update(std.mem.asBytes(&provenance.payload_in_box));
             }
             hasher.update(std.mem.asBytes(&entry.abi_live));
             hasher.update(std.mem.asBytes(&entry.immortal));
@@ -3992,6 +4007,7 @@ const Certifier = struct {
                 self.values.items[value].payload_source = container;
                 self.values.items[value].payload_projection = provenance.payload_projection;
                 self.values.items[value].payload_taken = provenance.payload_taken;
+                self.values.items[value].payload_in_box = provenance.payload_in_box;
             }
         }
 
@@ -6436,6 +6452,7 @@ const Certifier = struct {
             switch (stmt.*) {
                 .assign_ref => |assign| {
                     try self.validateResidualShellFields(&state, assign);
+                    try self.rejectHoleRead(assign.target, body_clone.refOpSource(assign.op));
                     switch (assign.op.kind) {
                         .local => {
                             if (assign.target != assign.op.source) {
@@ -6453,7 +6470,7 @@ const Certifier = struct {
                             try state.setVariantDiscriminant(assign.target, source_value);
                         },
                         .field => {
-                            try self.requireBoxReleaseStamp(assign.target, assign.op, self.store.stmtRowOrDefault(assign.extra));
+                            const in_box = try self.checkBoxReleaseStamp(assign.target, assign.op, self.store.stmtRowOrDefault(assign.extra));
                             try self.bindPayloadReadWithShell(
                                 &state,
                                 assign.target,
@@ -6461,6 +6478,7 @@ const Certifier = struct {
                                 arc_dismantle.encodeProjection(assign.op).?,
                                 self.store.stmtRowOrDefault(assign.extra).take_kind,
                                 null,
+                                in_box,
                                 self.store.getU32Span(self.store.stmtRowOrDefault(assign.extra).residual_shell_absent_fields),
                             );
                         },
@@ -6471,9 +6489,10 @@ const Certifier = struct {
                             arc_dismantle.encodeProjection(assign.op).?,
                             self.store.stmtRowOrDefault(assign.extra).take_kind,
                             assign.op.tag_discriminant,
+                            false,
                         ),
                         .tag_payload_struct => {
-                            try self.requireBoxReleaseStamp(assign.target, assign.op, self.store.stmtRowOrDefault(assign.extra));
+                            const in_box = try self.checkBoxReleaseStamp(assign.target, assign.op, self.store.stmtRowOrDefault(assign.extra));
                             try self.bindPayloadRead(
                                 &state,
                                 assign.target,
@@ -6481,6 +6500,7 @@ const Certifier = struct {
                                 arc_dismantle.encodeProjection(assign.op).?,
                                 self.store.stmtRowOrDefault(assign.extra).take_kind,
                                 assign.op.tag_discriminant,
+                                in_box,
                             );
                         },
                         inline .list_reinterpret, .nominal => try self.bindSameValue(&state, assign.target, assign.op.source),
@@ -6983,8 +7003,10 @@ const Certifier = struct {
     /// A take releases the slot it leaves exactly when that slot is boxable
     /// (a field its source's product shape marks, or a `payload_boxable` tag
     /// payload), and then moves the value into storage of the target's own:
-    /// the slot's box does not outlive the take.
-    fn requireBoxReleaseStamp(self: *Certifier, target: LIR.LocalId, op: LIR.RefOp, extra: LIR.RefExtra) CertifyError!void {
+    /// the slot's box does not outlive the take. A supply read of such a slot
+    /// would raise the value in the box and not the box, which is what the
+    /// slot holds. Returns whether the read leaves its value in such a slot.
+    fn checkBoxReleaseStamp(self: *Certifier, target: LIR.LocalId, op: LIR.RefOp, extra: LIR.RefExtra) CertifyError!bool {
         const boxable = switch (op.kind) {
             .field => self.store.getLocal(op.source).product != .none and
                 arc_dismantle.ProductFields.of(self.store, self.layouts, op.source).?.at(op.index).boxable,
@@ -6996,7 +7018,12 @@ const Certifier = struct {
             self.diag.context_proc = self.current_proc;
             return self.fail("read {d} of dynamic value {d} disagrees with its slot on releasing a recursion box", .{ op.index, @backingInt(op.source) });
         }
-        if (!extra.releases_recursion_box) return;
+        if (boxable and extra.take_kind == .supply) {
+            self.diag.context_local = op.source;
+            self.diag.context_proc = self.current_proc;
+            return self.fail("supply read of boxable slot {d} of dynamic value {d} raises no recursion box", .{ op.index, @backingInt(op.source) });
+        }
+        if (!extra.releases_recursion_box) return boxable;
         if (self.store.getLocal(target).dyn) |dyn| {
             if (dyn.storage == .view) {
                 self.diag.context_local = target;
@@ -7004,14 +7031,16 @@ const Certifier = struct {
                 return self.fail("take of boxable slot {d} of dynamic value {d} binds a view of the box it releases", .{ op.index, @backingInt(op.source) });
             }
         }
+        return false;
     }
 
-    fn bindPayloadRead(self: *Certifier, state: *State, target: LIR.LocalId, source: LIR.LocalId, projection: arc_dismantle.Projection, take_kind: LIR.TakeKind, tag_discriminant: ?u32) CertifyError!void {
-        return self.bindPayloadReadWithShell(state, target, source, projection, take_kind, tag_discriminant, self.store.getU32Span(LIR.U32Span.empty()));
+    fn bindPayloadRead(self: *Certifier, state: *State, target: LIR.LocalId, source: LIR.LocalId, projection: arc_dismantle.Projection, take_kind: LIR.TakeKind, tag_discriminant: ?u32, in_box: bool) CertifyError!void {
+        return self.bindPayloadReadWithShell(state, target, source, projection, take_kind, tag_discriminant, in_box, self.store.getU32Span(LIR.U32Span.empty()));
     }
 
-    /// `shell` names the target's ownership slots a struct or tag union view
-    /// no longer holds; see `validateResidualShellFields`.
+    /// `in_box` is `ValueInfo.payload_in_box`. `shell` names the target's
+    /// ownership slots a struct or tag union view no longer holds; see
+    /// `validateResidualShellFields`.
     fn bindPayloadReadWithShell(
         self: *Certifier,
         state: *State,
@@ -7020,6 +7049,7 @@ const Certifier = struct {
         projection: arc_dismantle.Projection,
         take_kind: LIR.TakeKind,
         tag_discriminant: ?u32,
+        in_box: bool,
         shell: anytype,
     ) CertifyError!void {
         if (!self.isRc(target) and self.isRc(source)) {
@@ -7106,6 +7136,7 @@ const Certifier = struct {
         info.payload_projection = projection;
         info.payload_taken = take_kind == .take;
         info.payload_supply = take_kind == .supply;
+        info.payload_in_box = in_box;
     }
 
     /// A default edge proves a variant when the explicit arms name every
@@ -7170,10 +7201,40 @@ const Certifier = struct {
     ) Allocator.Error!bool {
         const direct = callee orelse return false;
         if (index >= arc_sig.tracked_param_count or callee_sig.paramMode(index) != .borrowed) return false;
+        std.debug.assert(!self.paramHoldsHole(direct, index));
         if (!self.isRc(arg) or !self.isInlineAggregateRepresentation(arg)) return false;
         const slots = self.directReadSlots(direct, index, arg) orelse return false;
         const refcounted = try arc_read_slots.refcountedSlots(self.allocator, self.layouts, self.store.getLocal(arg).layout_idx);
         return slots & refcounted == 0;
+    }
+
+    /// Whether a direct callee's parameter `index` holds a demand hole. The
+    /// callee reads only the bytes it is passed there, never an allocation
+    /// they name (`rejectHoleRead` checks its body), so the argument needs to
+    /// be bound but not live (design.md "Specialization By Demand").
+    fn paramHoldsHole(self: *const Certifier, callee: LIR.LirProcSpecId, index: usize) bool {
+        const params = self.store.getLocalSpan(self.store.getProcSpecImmediate(callee).args);
+        if (index >= GuardedList.borrowLen(params)) return false;
+        return self.layouts.layoutHoldsHole(self.store.getLocal(GuardedList.at(params, index)).layout_idx);
+    }
+
+    /// The value of an argument whose bytes the callee reads and whose
+    /// allocations it never does.
+    fn requireBoundBytes(self: *Certifier, state: *const State, local: LIR.LocalId) CertifyError!ValueId {
+        if (!self.isRc(local)) return no_value;
+        const value = state.valueOf(local);
+        if (value == no_value) return self.fail("use of unbound demand hole argument {d}", .{@backingInt(local)});
+        return value;
+    }
+
+    /// The allocations a value holding a demand hole names may already be
+    /// released, so no counted value may be read out of one.
+    fn rejectHoleRead(self: *Certifier, target: LIR.LocalId, source: LIR.LocalId) CertifyError!void {
+        if (!self.isRc(target) or !self.layouts.layoutHoldsHole(self.store.getLocal(source).layout_idx)) return;
+        self.diag.context_local = source;
+        self.diag.context_proc = self.current_proc;
+        self.diag.context_stmt = self.current_stmt;
+        return self.fail("refcounted local {d} was read out of local {d}, which holds a demand hole", .{ @backingInt(target), @backingInt(source) });
     }
 
     /// The read-slot row of a direct callee's borrowed position `index`, in
@@ -7754,6 +7815,10 @@ const Certifier = struct {
         for (0..@min(GuardedList.borrowLen(arg_locals), arg_values_buffer.len)) |index| {
             if (callee_sig.paramMode(index) != .borrowed) continue;
             const arg = GuardedList.at(arg_locals, index);
+            if (callee) |direct| if (self.paramHoldsHole(direct, index)) {
+                arg_values_buffer[index] = try self.requireBoundBytes(state, arg);
+                continue;
+            };
             arg_values_buffer[index] = if (try self.lendsOnlyRepresentation(callee, callee_sig, index, arg))
                 try self.requireAggregateRepresentation(state, arg)
             else
@@ -8377,7 +8442,7 @@ const CertifyTest = struct {
         defer self.allocator.free(rc_local);
         for (0..self.store.localCount()) |index| {
             const lir_local = self.store.getLocal(@fromBackingInt(@intCast(@as(u32, @intCast(index)))));
-            rc_local[index] = self.layouts.layoutContainsRefcounted(self.layouts.getLayout(lir_local.layout_idx));
+            rc_local[index] = self.layouts.layoutIsCounted(lir_local.layout_idx);
         }
         return certifyUniqueArgs(self.allocator, &self.store, &self.layouts, rc_local, arc_sig.SigTable.all_owned, &self.diag);
     }
@@ -13871,6 +13936,54 @@ test "certify dynamic product scalar reads preserve representation but not relea
     }
 }
 
+/// Reads the only refcounted slot of an owned dynamic parameter (a record's
+/// field, or a tag union's only payload) and releases the value read.
+fn certifySlotRelease(comptime slot: enum { field, payload }, boxable: bool, extra: LIR.RefExtra) CertifyError!void {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    const dynamic = try f.layouts.dynamicLayout();
+    const desc = try f.local(.opaque_ptr);
+    const container = try f.store.addLocal(.{
+        .layout_idx = dynamic,
+        .dyn = .{ .desc = desc, .storage = .param },
+        .product = if (slot == .payload) .none else try f.store.addStmtRow(LIR.ProductShape, .{
+            .layouts = try f.store.addU32Span(&.{@backingInt(dynamic)}),
+            .slots = try f.store.addU32Span(&.{ 0, 1 }),
+            .descriptors = try f.store.addLocalSpan(&.{desc}),
+            .boxable = try f.store.addU32Span(&.{@intFromBool(boxable)}),
+        }),
+    });
+    const value = try f.store.addLocal(.{ .layout_idx = dynamic, .dyn = .{ .desc = desc, .storage = .frame } });
+    const result = try f.local(.i64);
+    var read_extra = extra;
+    read_extra.payload_boxable = slot == .payload and boxable;
+    const release = try f.decrefStmt(value, dynamic, try f.assignI64(result, try f.ret(result)));
+    const read = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = value,
+        .op = if (slot == .field) .field(container, 0) else .tagPayloadStruct(container, 1, 1),
+        .extra = try f.store.addOptionalStmtRow(LIR.RefExtra, read_extra),
+        .next = release,
+    } }, .test_fixture);
+    _ = try f.addProc(&.{ desc, container }, read, .i64);
+    f.certify() catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        error.Certification => {
+            if (!boxable) std.debug.print("certification failed: {s}\n", .{f.diag.message()});
+            return err;
+        },
+    };
+}
+
+test "certify moves a boxable slot's unit only through the read that releases its recursion box" {
+    inline for (.{ .field, .payload }) |slot| {
+        try certifySlotRelease(slot, false, .{});
+        try certifySlotRelease(slot, true, .{ .take_kind = .take, .releases_recursion_box = true });
+        try testing.expectError(error.Certification, certifySlotRelease(slot, true, .{}));
+        try testing.expectError(error.Certification, certifySlotRelease(slot, true, .{ .take_kind = .take }));
+        try testing.expectError(error.Certification, certifySlotRelease(slot, true, .{ .take_kind = .supply }));
+    }
+}
+
 test "certify dynamic erased call retains the explicit ownership source across a join" {
     var f = try CertifyTest.init(testing.allocator);
     defer f.deinit();
@@ -13904,6 +14017,26 @@ test "certify dynamic erased call retains the explicit ownership source across a
     } }, .test_fixture);
     _ = try f.addProc(&.{owner}, body, callable);
     try f.certify();
+}
+
+test "certify rejects a refcounted read out of a value holding a demand hole" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+
+    const hole = try f.layouts.insertLayout(layout_mod.Layout.hole());
+    const shaped = try f.layouts.putStructFields(&.{
+        .{ .index = 0, .layout = try f.layouts.insertList(hole) },
+        .{ .index = 1, .layout = .str },
+    });
+    const param = try f.local(shaped);
+    const name = try f.local(.str);
+    const count = try f.local(.i64);
+    const one = try f.assignI64(count, try f.ret(count));
+    _ = try f.addProc(&.{param}, try fieldReadStmt(&f, name, param, 1, one), .i64);
+
+    const sigs = [_]arc_sig.RcSig{.{ .borrowed_params = 1 }};
+    try testing.expectError(error.Certification, f.certifyWith(.{ .sigs = &sigs }));
+    try testing.expect(std.mem.find(u8, f.diag.message(), "which holds a demand hole") != null);
 }
 
 /// Certifies `caller() { pair = {a, b}; x = take pair.0; release x;
