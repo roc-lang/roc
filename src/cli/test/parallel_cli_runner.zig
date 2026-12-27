@@ -22718,13 +22718,17 @@ fn compileGlueRuntimeZigHost(
         return customInfraFailure(allocator, timer, "failed to allocate glue host allocator argument: {}", .{err});
     const io_module_arg = std.fmt.allocPrint(allocator, "-Mshim_io={s}/src/shim_io.zig", .{project_root_path}) catch |err|
         return customInfraFailure(allocator, timer, "failed to allocate glue host IO argument: {}", .{err});
+    // A Windows platform declares msvc_runtime.lib, which supplies compiler-rt.
+    // COFF rejects a second strong definition of the same symbol, so the host
+    // object must not bundle its own copy there.
+    const compiler_rt_flag = if (target.kind == .windows) "-fno-compiler-rt" else "-fcompiler-rt";
     if (runRawAndCheck(io, allocator, env, timer, timeout_ms, &.{
         "zig",
         "build-obj",
         "-target",
         target.zig_target,
         "-fPIC",
-        "-fcompiler-rt",
+        compiler_rt_flag,
         "-lc",
         "--dep",
         "shim_symbols",
