@@ -609,7 +609,9 @@ fn rejectedWorkOf(shape: Rejected, count: usize) TestEnv.TestEnvError!Work {
     try shape.write(&source.writer, count);
     var env = try TestEnv.init("Test", source.written());
     defer env.deinit();
-    try std.testing.expectEqual(count, env.checker.problems.problems.items.len);
+    // A string's missing methods are one problem that names each of them.
+    const problems = if (shape == .shared_string) 1 else count;
+    try std.testing.expectEqual(problems, env.checker.problems.problems.items.len);
     return workIn(&env.checker);
 }
 

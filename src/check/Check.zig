@@ -21669,6 +21669,8 @@ fn askAmbiguityPins(self: *Self, first_literal: usize, first_lambda: usize) Allo
     if (builtin.mode == .debug) {
         const visits = self.test_reachable_visits;
         defer self.test_reachable_visits = visits;
+        const kinds = self.literal_kinds.test_work;
+        defer self.literal_kinds.test_work = kinds;
         try self.debugWalkPins(first_literal, first_lambda);
     }
 }
