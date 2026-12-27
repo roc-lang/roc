@@ -23,10 +23,9 @@ Encoding.HttpHeader.parse_u64 - one-line delegate to HttpHeaderEncoding.parse_u6
 Encoding.HttpHeader.parser_for heHttpHeader
 Encoding.HttpHeader.take_header_value heHttpHeader
 Encoding.HttpHeader.underscores_to_dashes heHttpHeader
-Encoding.Json.append_json_quoted_string heJsonDoc,heJsonScalars,jsonToStr
-Encoding.Json.append_json_string_byte heJsonDoc,heJsonScalars,jsonToStr
+Encoding.Json.append_json_escape heJsonDoc,heJsonScalars,jsonToStr
+Encoding.Json.append_json_string heJsonDoc,heJsonScalars,jsonToStr
 Encoding.Json.append_json_string_bytes heJsonDoc,heJsonScalars,jsonToStr
-Encoding.Json.append_json_unicode_escape heJsonDoc,heJsonScalars,jsonToStr
 Encoding.Json.consume_empty_json_object heJsonDoc
 Encoding.Json.dec_from_json_exponent_parts jsonToDec,jsonNumberPrefix
 Encoding.Json.dec_from_json_number jsonToDec,jsonNumberPrefix
