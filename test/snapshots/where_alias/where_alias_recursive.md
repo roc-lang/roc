@@ -12,7 +12,6 @@ describe = |value| value.to_str()
 ~~~
 # EXPECTED
 RECURSIVE WHERE ALIAS - where_alias_recursive.md:1:21:1:29
-MISSING METHOD - where_alias_recursive.md:4:26:4:32
 # PROBLEMS
 ~~~clojure
 (reports
@@ -29,40 +28,7 @@ MISSING METHOD - where_alias_recursive.md:4:26:4:32
 		(document
 			(source-region (file "where_alias_recursive.md") (start 1 21) (end 1 29) (annotation error) (line-text "a.Looping : where [a.Looping, a.to_str : a -> Str]"))
 			(line-break)
-			(reflow "A where alias is expanded where it is used, so it cannot reach itself, directly or through other where aliases.")))
-	(report
-		(severity runtime_error)
-		(title "Missing Method")
-		(region (start 4 26) (end 4 32))
-		(headline
-			(reflow "This")
-			(reflow " ")
-			(annotated code "to_str")
-			(reflow " ")
-			(reflow "method is being called on a value whose type doesn't have that method."))
-		(document
-			(source-region (file "where_alias_recursive.md") (start 4 26) (end 4 32) (annotation error) (line-text "describe = |value| value.to_str()"))
-			(line-break)
-			(reflow "The value's type, which does not have a method named ")
-			(annotated code "to_str")
-			(reflow ",")
-			(reflow " ")
-			(reflow "is:")
-			(line-break)
-			(line-break)
-			(annotation-start code-block)
-			(indent 1)
-			(text "a")
-			(annotation-end)
-			(line-break)
-			(line-break)
-			(annotated emphasis "Hint:")
-			(reflow " ")
-			(reflow "Did you forget to specify")
-			(reflow " ")
-			(annotated code "to_str")
-			(reflow " ")
-			(reflow "in the type annotation?"))))
+			(reflow "A where alias is expanded where it is used, so it cannot reach itself, directly or through other where aliases."))))
 ~~~
 # TOKENS
 ~~~zig
@@ -113,12 +79,7 @@ NO CHANGE
 (can-ir
 	(d-let
 		(p-assign (ident "describe"))
-		(e-lambda
-			(args
-				(p-assign (ident "value")))
-			(e-runtime-error (tag "erroneous_value_expr")
-				(e-lookup-local
-					(p-assign (ident "value")))))
+		(e-runtime-error (tag "erroneous_value_expr"))
 		(annotation
 			(ty-fn (effectful false)
 				(ty-rigid-var (name "a"))
@@ -143,10 +104,10 @@ NO CHANGE
 ~~~clojure
 (inferred-types
 	(defs
-		(patt (type "a -> Str")))
+		(patt (type "Error -> Str")))
 	(type_decls
 		(where-alias (type "Error")
 			(ty-header (name "Looping"))))
 	(expressions
-		(expr (type "a -> Str"))))
+		(expr (type "Error -> Str"))))
 ~~~
