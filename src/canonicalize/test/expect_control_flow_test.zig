@@ -25,6 +25,7 @@ const Outcome = struct {
     break_outside_loop: usize = 0,
     var_reassigned_in_expect: usize = 0,
     var_across_function_boundary: usize = 0,
+    var_captured_by_function: usize = 0,
     var_in_binder_pattern: usize = 0,
     expect_err_nodes: usize = 0,
 };
@@ -66,6 +67,8 @@ fn canonicalizeModule(source: []const u8) ExpectTestError!Outcome {
             outcome.var_reassigned_in_expect += 1;
         } else if (diag == .var_across_function_boundary) {
             outcome.var_across_function_boundary += 1;
+        } else if (diag == .var_captured_by_function) {
+            outcome.var_captured_by_function += 1;
         } else if (diag == .var_in_binder_pattern) {
             outcome.var_in_binder_pattern += 1;
         } else if (diag == .break_outside_loop) {
@@ -442,7 +445,7 @@ test "lambda inside an expect reports the function boundary, not the expect" {
         \\    $count
         \\}
     );
-    try testing.expectEqual(Outcome{ .var_across_function_boundary = 1 }, outcome);
+    try testing.expectEqual(Outcome{ .var_across_function_boundary = 1, .var_captured_by_function = 1 }, outcome);
 }
 
 test "lambda inside an expect can reassign its own var" {
