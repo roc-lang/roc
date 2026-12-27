@@ -271,7 +271,7 @@ pub fn remapOperands(store: *LirStore, op: DynOp, context: anytype, comptime map
             .desc = try Remap.one(context, payload.desc),
             .payload_index = payload.payload_index,
         } },
-        .record => |record| .{ .record = .{ .desc = try Remap.one(context, record.desc), .fields = try Remap.span(store, context, record.fields) } },
+        .record => |record| .{ .record = .{ .desc = try Remap.one(context, record.desc), .fields = try Remap.span(store, context, record.fields), .borrowed = record.borrowed } },
         .slot_alloc => |slot| .{ .slot_alloc = .{ .desc = try Remap.one(context, slot.desc) } },
         .slot_store => |slot| .{ .slot_store = .{ .slot = try Remap.one(context, slot.slot), .value = try Remap.one(context, slot.value), .desc = try Remap.one(context, slot.desc) } },
         .record_update => |update| .{ .record_update = .{
@@ -296,7 +296,7 @@ pub fn remapOperands(store: *LirStore, op: DynOp, context: anytype, comptime map
             .deferred = call.deferred,
             .drive = call.drive,
         } },
-        .closure => |closure| .{ .closure = .{ .proc = closure.proc, .capture = try Remap.one(context, closure.capture), .reuse = try Remap.opt(context, closure.reuse), .reuse_unique = closure.reuse_unique, .frame = try Remap.opt(context, closure.frame) } },
+        .closure => |closure| .{ .closure = .{ .proc = closure.proc, .capture = try Remap.one(context, closure.capture), .reuse = try Remap.opt(context, closure.reuse), .reuse_unique = closure.reuse_unique, .frame = try Remap.opt(context, closure.frame), .borrows = closure.borrows } },
         .view => |view| .{ .view = .{ .address = try Remap.one(context, view.address), .owner = try Remap.opt(context, view.owner) } },
         .adapt => |adapt| .{ .adapt = .{ .src = try Remap.one(context, adapt.src), .plan = try Remap.one(context, adapt.plan) } },
     };

@@ -1496,15 +1496,15 @@ pub const ErasedCallData = struct {
     drive: PendingDrive = .none,
 };
 
-/// Where a packing builds its callable (design.md "Frame Callables"). ARC
-/// leaves every packing on the heap; `lir/frame_callables.zig` then moves the
-/// ones whose callable never outlives the frame building it.
+/// Where a packing builds its callable (design.md "Frame Callables"). Every
+/// packing is `heap` until ARC emission places it.
 pub const PackPlacement = enum(u8) {
     /// A fresh allocation, or the repacked `reuse`.
     heap,
     /// Storage the procedure reserves for the statement, with
     /// `utils.REFCOUNT_FRAME` as its reference count, so retains and releases
-    /// of the callable do nothing. Its captures hold no counted reference.
+    /// of the callable do nothing. Its captures are borrowed from values that
+    /// outlive every use of it, or hold no reference-counted data.
     frame,
     /// The same storage, holding one counted reference to the callable
     /// (`utils.REFCOUNT_SLOT_UNIQUE`): retains, releases and transfers act as
@@ -1608,8 +1608,10 @@ pub const DynOp = union(enum) {
     /// ownership-complete projection (design.md "Resources Over Layouts").
     tag_payload_addr: struct { base: LocalId, desc: LocalId, payload_index: u32 },
     /// Build the record or tuple `desc` describes from `fields`, given in
-    /// semantic index order.
-    record: struct { desc: LocalId, fields: LocalSpan },
+    /// semantic index order. `borrowed` is set by ARC emission on the capture
+    /// record of a frame callable that borrows its captures: the record holds
+    /// no unit, and the fields keep their own.
+    record: struct { desc: LocalId, fields: LocalSpan, borrowed: bool = false },
     /// Build the record `desc` describes from the record `base`, which
     /// `base_desc` describes, by the update plan `plan` (an `opaque_ptr`
     /// local; `boxy_runtime.desc.update_value_flag`): each field the plan
@@ -1688,15 +1690,15 @@ pub const DynOp = union(enum) {
     /// callable is a fresh allocation and `reuse` is released. Its runtime
     /// value may be null, which transfers nothing.
     ///
-    /// Set after ARC on a closure whose callable never outlives its frame
+    /// Set by ARC emission on a closure whose callable never outlives its frame
     /// (design.md "Frame Callables"): `frame` is a `frame_callable` local,
     /// the callable is built in its storage, and the runtime reads from the
     /// record's descriptor which reference count it starts with:
     /// `PackPlacement.counted_frame`'s when the record holds
-    /// reference-counted data, and `PackPlacement.frame`'s otherwise. Every
-    /// retain, release and transfer ARC placed for the callable stays. Such a
-    /// closure has no `reuse`.
-    closure: struct { proc: LirProcSpecId, capture: LocalId, reuse: ?LocalId = null, reuse_unique: bool = false, frame: ?LocalId = null },
+    /// reference-counted data, and `PackPlacement.frame`'s otherwise. With
+    /// `borrows`, the callable borrows its captures and always starts with
+    /// `PackPlacement.frame`'s. Such a closure has no `reuse`.
+    closure: struct { proc: LirProcSpecId, capture: LocalId, reuse: ?LocalId = null, reuse_unique: bool = false, frame: ?LocalId = null, borrows: bool = false },
     /// A `for` loop's step slot (design.md "Loop Step Slots"): the target, an
     /// owned `erased_callable` local, is an empty erased callable in storage
     /// of the statement's own, which the backend reserves in the frame with
@@ -1804,9 +1806,10 @@ pub const CFStmt = union(enum) {
         /// One per field in checked field order; none when the target's
         /// layout is zero-sized, which stores no field.
         fields: LocalSpan,
-        /// Set by ARC when the aggregate is a borrow of its single
-        /// refcounted operand: it holds no unit, and the operand keeps its
-        /// own.
+        /// Set by ARC when the aggregate is a borrow of its refcounted
+        /// operands: it holds no unit, and each operand keeps its own. More
+        /// than one operand is borrowed only by the capture record of a frame
+        /// callable that borrows its captures.
         borrowed: bool = false,
         next: CFStmtId,
     },
@@ -2248,8 +2251,8 @@ pub const LirProcSpec = struct {
     rc_outcomes: U32Span = U32Span.empty(),
     /// Bit `i` set: parameter `i` is a function value this procedure never
     /// lets outlive its call (design.md "Frame Callables"), so a caller may
-    /// pass it a callable built in the caller's own frame. Solved after ARC
-    /// for a procedure with a body (`FrameCallables.run`); a
+    /// pass it a callable built in the caller's own frame. ARC's solve finds
+    /// it for a procedure with a body (`FrameCallables.solve`); a
     /// body-less `external` proc gets the mask its object published.
     nonescaping_fn_params: u64 = 0,
 

@@ -220,11 +220,11 @@ const ProcUses = struct {
         return self.reads.of(local);
     }
 
-    /// Whether one `assign_struct` defines the static capture record `record`
-    /// and one statement, its packing, reads it.
+    /// Whether one statement builds the capture record `record` out of its
+    /// fields and one statement, its packing, reads it.
     fn solelyCaptured(self: *const ProcUses, store: *const LirStore, record: LocalId) bool {
         const defs = self.defs.of(record);
-        return defs.len == 1 and self.reads.of(record).len == 1 and store.getCFStmtImmediate(defs[0]).* == .assign_struct;
+        return defs.len == 1 and self.reads.of(record).len == 1 and builtRecord(store, store.getCFStmt(defs[0])) != null;
     }
 };
 
@@ -788,7 +788,7 @@ const ParamSolver = struct {
             false;
         const lambda = packingProc(store, pack);
         var callables = std.ArrayList(LocalId).empty;
-        if (callable_single_defs and outlives_units and !packing.dynamic and
+        if (callable_single_defs and outlives_units and
             store.getProcSpecImmediate(lambda).body != .none)
         {
             for (self.group.items) |member| if (member.callable) try callables.append(arena, member.local);
@@ -1008,8 +1008,8 @@ pub const Site = struct {
     pack: CFStmtId,
     target: LocalId,
     capture: ?LocalId,
-    /// Whether the capture is a struct one statement builds and only this
-    /// packing reads.
+    /// Whether the capture is a record one statement builds out of its fields
+    /// and only this packing reads.
     sole_capture: bool,
     /// The procedure the packing builds a callable of.
     lambda: ProcId,
@@ -1231,7 +1231,7 @@ const Packing = struct {
             .capture = op.closure.capture,
             .reuse = op.closure.reuse,
             .dynamic = true,
-            .placement = if (op.closure.frame != null) .counted_frame else .heap,
+            .placement = if (op.closure.frame == null) .heap else if (op.closure.borrows) .frame else .counted_frame,
         };
     }
 };

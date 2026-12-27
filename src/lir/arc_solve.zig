@@ -1039,8 +1039,8 @@ const BindingFact = union(enum) {
     /// An aggregate with exactly one refcounted operand holds exactly that
     /// operand's ownership, so a demand on it is a demand on the operand.
     aggregate_unit: OwnershipFlow,
-    /// An aggregate of several refcounted operands, built by the statement.
-    /// It owns one unit of each, unless it is the capture record of a
+    /// An aggregate of several refcounted operands, or a record described at
+    /// run time, built by the statement. It owns one unit of each operand, unless it is the capture record of a
     /// callable that borrows its captures.
     aggregate: LIR.CFStmtId,
     /// A packing of `capture` into the callable `target`, by `stmt`. A
@@ -1173,7 +1173,7 @@ const LendableCallables = struct {
     holders: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     /// The packing statements that build one.
     packs: std.AutoHashMapUnmanaged(LIR.CFStmtId, void) = .empty,
-    /// The capture records with several refcounted operands.
+    /// The capture records whose binding an `aggregate` fact decides.
     records: std.AutoHashMapUnmanaged(u32, void) = .empty,
     /// The uses that take a unit of a callable that has one, by callable:
     /// demanding the callable demands each of these locals.
@@ -4184,14 +4184,24 @@ fn collectAll(solver: *Solver) SolveError!void {
     std.mem.sort(LendableCallables.Want, solver.lendable.wants.items, {}, LendableCallables.Want.lessThan);
 }
 
-/// The binding of an aggregate with several refcounted operands: a value
-/// owning a unit of each, or, for the capture record of a callable that can
+/// The record that `stmt_id`, which a `BindingFact.aggregate` names, builds.
+fn builtRecord(solver: *const Solver, stmt_id: LIR.CFStmtId) struct { target: LIR.LocalId, fields: LIR.LocalSpan } {
+    const stmt = solver.store.getCFStmtImmediate(stmt_id);
+    if (stmt.* == .assign_struct) return .{ .target = stmt.assign_struct.target, .fields = stmt.assign_struct.fields };
+    if (stmt.* == .dyn) {
+        const op = solver.store.stmtRow(stmt.dyn.data);
+        if (op == .record) return .{ .target = stmt.dyn.target.?, .fields = op.record.fields };
+    }
+    solveInvariant("ARC aggregate fact named a statement that builds no record");
+}
+
+/// The binding of an aggregate that is neither immortal nor a single unit: a
+/// value owning a unit of each refcounted operand, or, for the capture record of a callable that can
 /// borrow its captures, a borrow of them all.
 fn noteAggregate(solver: *Solver, stmt_id: LIR.CFStmtId) SolveError!void {
-    const stmt = solver.store.getCFStmtImmediate(stmt_id);
-    if (stmt.* != .assign_struct) solveInvariant("ARC aggregate fact named a statement that builds no struct");
-    const target = stmt.assign_struct.target;
-    const operands = solver.store.getLocalSpan(stmt.assign_struct.fields);
+    const built = builtRecord(solver, stmt_id);
+    const target = built.target;
+    const operands = solver.store.getLocalSpan(built.fields);
     const lent = if (solver.lendable.records.count() == 0) false else if (solver.domain.indexOf(target)) |index| solver.lendable.records.contains(index) else false;
     if (!lent) {
         if (!try noteJoinDef(solver, target, .fresh, .none)) noteDef(solver, target, .fresh);
@@ -4205,7 +4215,7 @@ fn noteAggregate(solver: *Solver, stmt_id: LIR.CFStmtId) SolveError!void {
         try solver.many_sources.append(solver.allocator, operand);
     }
     const len: u32 = @intCast(solver.many_sources.items.len - start);
-    noteDef(solver, target, if (len == 1) .{ .borrow_capable = solver.many_sources.items[start] } else .{ .borrow_many = .{ .start = start, .len = len } });
+    noteDef(solver, target, if (len == 0) .immortal else if (len == 1) .{ .borrow_capable = solver.many_sources.items[start] } else .{ .borrow_many = .{ .start = start, .len = len } });
 }
 
 /// Records the frame callables that can borrow their captures, and the
@@ -4255,11 +4265,11 @@ fn collectLendableCallables(solver: *Solver, sites: []const FrameCallables.Site)
     for (0..fact_count) |index| {
         const fact = solver.binding_facts.items[index];
         if (fact != .aggregate) continue;
-        const build = solver.store.getCFStmtImmediate(fact.aggregate);
-        if (build.* != .assign_struct or !records.contains(build.assign_struct.target)) continue;
-        const record = build.assign_struct.target;
+        const build = builtRecord(solver, fact.aggregate);
+        const record = build.target;
+        if (!records.contains(record)) continue;
         try solver.lendable.records.put(allocator, solver.domain.indexOf(record).?, {});
-        const fields = solver.store.getLocalSpan(build.assign_struct.fields);
+        const fields = solver.store.getLocalSpan(build.fields);
         for (0..GuardedList.borrowLen(fields)) |position| {
             const field = GuardedList.at(fields, position);
             if (solver.domain.indexOf(field) == null) continue;
@@ -5844,6 +5854,13 @@ fn liftDynStmtFacts(solver: *Solver, current: LIR.CFStmtId, target: ?LIR.LocalId
         fn consumed(self: *const @This(), value: LIR.LocalId) SolveError!void {
             if (self.solver.domain.indexOf(value) == null) return;
             try self.solver.binding_facts.append(self.solver.allocator, .{ .demand = value });
+            try self.stored(value);
+        }
+
+        /// A value the result holds, whose unit the statement's own fact
+        /// decides.
+        fn stored(self: *const @This(), value: LIR.LocalId) SolveError!void {
+            if (self.solver.domain.indexOf(value) == null) return;
             try liftVisibilityLink(self.solver, self.target, value);
             try self.solver.unique_facts.append(self.solver.allocator, .{ .destroy = value });
         }
@@ -5886,9 +5903,19 @@ fn liftDynStmtFacts(solver: *Solver, current: LIR.CFStmtId, target: ?LIR.LocalId
         },
         .construct => {
             const defined = target orelse solveInvariant("ARC dyn construction had no target");
-            try solver.binding_facts.append(allocator, .{ .fresh = defined });
             const lift: Lift = .{ .solver = solver, .target = defined };
-            try DynOps.Operands.of(op).each(solver.store, &lift, Lift.consumed);
+            if (op == .record) {
+                try solver.binding_facts.append(allocator, .{ .aggregate = current });
+                const fields = solver.store.getLocalSpan(op.record.fields);
+                for (0..GuardedList.borrowLen(fields)) |index| try lift.stored(GuardedList.at(fields, index));
+            } else if (op == .closure) {
+                try solver.binding_facts.append(allocator, .{ .packing = .{ .target = defined, .capture = op.closure.capture, .stmt = current } });
+                try lift.stored(op.closure.capture);
+                if (op.closure.reuse) |reuse| try lift.consumed(reuse);
+            } else {
+                try solver.binding_facts.append(allocator, .{ .fresh = defined });
+                try DynOps.Operands.of(op).each(solver.store, &lift, Lift.consumed);
+            }
         },
         .borrow_operands => {
             const defined = target orelse solveInvariant("ARC dyn operand read had no target");

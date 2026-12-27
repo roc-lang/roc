@@ -2182,7 +2182,7 @@ const Certifier = struct {
     dyn_operands: std.ArrayList(LIR.LocalId) = .empty,
     /// Scratch for one aggregate's refcounted operand values.
     aggregate_lenders: std.ArrayList(ValueId) = .empty,
-    /// The locals bound to a frame callable that borrows its captures.
+    /// The locals bound to a frame callable nothing counts.
     lent_callables: collections.DenseMapUnmanaged(LIR.LocalId, void) = .empty,
     claim_arena: base.SingleThreadArena,
     /// Proc and statement being certified; written by `certifyProc` and
@@ -2533,12 +2533,12 @@ const Certifier = struct {
         }
     }
 
-    /// Whether `value` is a frame callable that borrows its captures: its
-    /// packing counts no reference to it, and nothing has given it one.
+    /// Whether `value` is a frame callable nothing counts: it borrows its
+    /// captures, or they hold no reference-counted data.
     fn isLentCallable(self: *const Certifier, state: *const State, value: ValueId) bool {
         if (value == no_value or self.lent_callables.count() == 0) return false;
         const info = &self.values.items[value];
-        return state.balanceOf(value) == 0 and self.lent_callables.contains(info.origin);
+        return (info.immortal or state.balanceOf(value) == 0) and self.lent_callables.contains(info.origin);
     }
 
     fn requireLive(self: *Certifier, state: *const State, local: LIR.LocalId) CertifyError!ValueId {
@@ -6527,7 +6527,7 @@ const Certifier = struct {
                     const assign = self.store.stmtRow(assign_stmt.data);
                     const closure_value = try self.requireLive(&state, assign.closure);
                     if (assign.deferred and self.isLentCallable(&state, closure_value)) {
-                        return self.fail("deferred call of callable {d}, which borrows its captures from this frame", .{@backingInt(assign.closure)});
+                        return self.fail("deferred call of callable {d}, which is built in this frame", .{@backingInt(assign.closure)});
                     }
                     const owner = LIR.erasedCallOwner(assign);
                     // Only a pending borrow owns a separate retain. Its
@@ -6561,10 +6561,10 @@ const Certifier = struct {
                         // Nothing counts this callable. It lives while its
                         // captures do, or always when they hold no
                         // reference-counted data.
+                        try self.lent_callables.put(self.allocator, assign_stmt.target, {});
                         if (capture_value == no_value) {
                             _ = try self.bindImmortal(&state, assign_stmt.target, 1);
                         } else {
-                            try self.lent_callables.put(self.allocator, assign_stmt.target, {});
                             _ = try self.bindFresh(&state, assign_stmt.target, 0, &.{capture_value});
                         }
                     } else if (self.isRc(assign_stmt.target)) {
@@ -8074,6 +8074,11 @@ const Certifier = struct {
         const ownership = DynOps.ownership(op);
         if (target == null and op != .frame_alloc) return self.fail("dyn {s} has no target", .{@tagName(op)});
         if (target != null and op == .frame_alloc) return self.fail("dyn frame_alloc has a target", .{});
+        // The storage a frame closure is built in holds no value before it.
+        if (op == .closure and op.closure.frame != null) {
+            if (op.closure.reuse != null) return self.fail("frame callable {d} repacks an allocation", .{@backingInt(target.?)});
+            self.dyn_operands.shrinkRetainingCapacity(1);
+        }
         for (self.dyn_operands.items) |operand| _ = try self.requireLive(state, operand);
         switch (ownership) {
             .none => {
@@ -8115,6 +8120,21 @@ const Certifier = struct {
                     const original = op.record_update.base;
                     if (self.isRc(original)) try self.consumeUnit(state, state.valueOf(original), original);
                     try self.applyAggregate(state, target.?, self.dyn_operands.items[1..]);
+                } else if (op == .record and op.record.borrowed) {
+                    // The capture record of a callable that borrows it lives
+                    // while its fields do, or always when none is counted.
+                    self.aggregate_lenders.clearRetainingCapacity();
+                    for (self.dyn_operands.items) |operand| {
+                        if (self.isRc(operand)) try self.aggregate_lenders.append(self.allocator, state.valueOf(operand));
+                    }
+                    if (self.aggregate_lenders.items.len == 0)
+                        _ = try self.bindImmortal(state, target.?, 0)
+                    else
+                        _ = try self.bindFresh(state, target.?, 0, self.aggregate_lenders.items);
+                } else if (op == .closure and op.closure.borrows) {
+                    if (op.closure.frame == null) return self.fail("heap callable {d} borrows its captures", .{@backingInt(target.?)});
+                    try self.lent_callables.put(self.allocator, target.?, {});
+                    _ = try self.bindFresh(state, target.?, 0, &.{state.valueOf(op.closure.capture)});
                 } else try self.applyAggregate(state, target.?, self.dyn_operands.items);
             },
             .borrow_operands => {
@@ -8136,6 +8156,7 @@ const Certifier = struct {
                     if (self.isRc(owner)) try self.consumeUnit(state, owner_value, owner);
                 } else if (call.deferred) {
                     const closure_value = try self.requireLive(state, call.closure);
+                    if (self.isLentCallable(state, closure_value)) return self.fail("deferred call of callable {d}, which is built in this frame", .{@backingInt(call.closure)});
                     if (self.isRc(call.closure)) try self.consumeUnit(state, closure_value, call.closure);
                 } else {
                     _ = try self.requireLive(state, owner);
@@ -8143,6 +8164,10 @@ const Certifier = struct {
                 if (call.args) |args| {
                     if (self.isRc(args)) try self.consumeUnit(state, state.valueOf(args), args);
                 }
+                // The argument record's unit is gone while the callee reads
+                // the captures.
+                const called = state.valueOf(call.closure);
+                if (self.isLentCallable(state, called)) try self.requireValueLive(state, called, call.closure);
                 const defined = target.?;
                 if (self.isRc(defined)) _ = try self.bindFresh(state, defined, 1, &.{});
             },

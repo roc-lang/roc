@@ -22490,24 +22490,26 @@ A capturing function value that is only called, retained, released, captured
 by callables that die with it, and passed to callee parameters that never let
 it outlive their call needs no heap allocation: it is built in the frame of
 the procedure that packs it.
-The decision is made after ARC, over ARC-complete LIR, where every transfer,
-deferred erased call and frame-replacing call is explicit
-(`lir/frame_callables.zig`); like `immortal_locals`, it changes no ownership
-decision, so the certifier has already checked the placement it rewrites.
+The decision is one step of ARC's solve (`lir/frame_callables.zig`), over the
+statements the solve's own lift recorded: it is made before any ownership, so
+that a frame callable's captures can be borrowed (below), and ARC's emission
+writes each packing's placement with the rest of the procedure. Which erased
+calls will be deferred and which direct calls will end the frame's units or
+replace the frame is read from the control flow after the call by the same
+functions emission uses.
 
 The fact is a per-parameter mask, `LirProcSpec.nonescaping_fn_params`: bit
 `i` says parameter `i` is a function value the procedure only calls, never
 by a deferred call, retains, releases, aliases (including into a join
 parameter or variable), passes to such parameters of its direct
 callees, and stores as one field of a capture record (below). It is a function of the procedure's own body and its callees'
-masks, solved as a greatest fixpoint over one store (`FrameCallables.run`): every
+masks, solved as a greatest fixpoint over one store (`FrameCallables.solve`): every
 candidate bit starts set and is cleared by any other use (a return, a store
 into an aggregate or capture, an argument to an erased call, a repack, a
-low-level operation, a conditional release, or a call of the parameter that
-ARC deferred, since a deferred call runs after the frame that built the
-callable may be gone and the constant-stack guarantee of tail chains
-(Deferred Erased Calls) is not traded away). The erased ABI's reuse input
-is never a candidate.
+low-level operation, or a call of the parameter that ARC will defer, since a
+deferred call runs after the frame that built the callable may be gone and the
+constant-stack guarantee of tail chains (Deferred Erased Calls) is not traded
+away). The erased ABI's reuse input is never a candidate.
 
 A value stored as field `i` of a record does not escape when one statement
 defines the record and every other use of it is a retain, a release, or
@@ -22533,45 +22535,73 @@ The packings are placed by the same walk that solved the masks. A packing is
 built in the frame (`PackedErasedFnData.placement`) when every local the
 callable flows into, by an `assign_ref` copy, a `set_local`, or a capture
 whose callable is followed the same way, only retains or releases it, calls
-it by a call ARC did not defer, or passes it to a direct call that does not
+it by a call ARC will not defer, or passes it to a direct call that does not
 replace the frame at a position whose callee mask is set. The storage belongs
 to the statement, so a callable must also be dead before the statement runs
 again. When each followed local has one definition that holds by itself:
 every read is dominated by a definition the packing dominates. Otherwise a
 variable may still hold the callable, and the packing is built in the frame
-only when control cannot reach it again. A packing that would have repacked
-an allocation releases that allocation instead.
+only when control cannot reach it again. A frame packing repacks nothing: a reuse
+allocation it is offered is released where any other unread value is.
 
-A frame callable whose capture record may hold reference-counted data is
-counted (`counted_frame`). Its refcount word is
+**Borrowed captures.** A frame callable borrows its captures unless
+something needs it to own them. Its capture record is then a borrowed
+aggregate, the captured values are the record's lenders, and each stays live
+across every use of the callable: the packing retains nothing, nothing is
+released with the callable, and nothing counts the callable itself. Three
+things give a callable its own units:
+
+- the packed body takes its captures: it loads its record into a local the
+  solve owns (`erased_capture_load`), as a body that returns a captured value
+  or updates one in place does. An owned callable hands such a body captures
+  nothing else holds, so the update stays in place;
+- the callable is captured by a callable that owns its captures;
+- the borrow has no single place to come from. A callable held by a variable,
+  passed to a call that ends its frame's units (a tail call within one
+  call-graph component), or packed from a procedure another object defines owns
+  its captures.
+
+The demand flows as any other: from the loaded record to the callable, from
+the callable to its record, and from the record to each captured value. A
+callable that is owned demands its unit at each use that takes one (the owner
+of an erased call, an owned parameter); a borrowed one demands nothing there.
+It is read at an owned position as at a borrowed one, and whatever retains and
+releases the callee has for its parameter act on a word that ignores them. The
+call keeps the callable's lenders live past itself, so a captured value passed
+beside the callable, or to it, is retained when the callee takes it.
+
+**Runtime word.** A callable that borrows its captures, and one whose capture
+record holds no reference-counted data, is uncounted (`frame`): its refcount
+word is `utils.REFCOUNT_FRAME`, which every retain and release leaves alone. A
+callable that owns captures holding reference-counted data is counted
+(`counted_frame`). Its refcount word is
 `utils.REFCOUNT_SLOT_UNIQUE`, the word of a loop step slot holding one
-reference ("Loop Step Slots"), and every retain, release and transfer ARC
-placed for the callable stands. Its count therefore moves exactly as a heap
-callable's does: its last release runs the capture's drop callback and frees
+reference ("Loop Step Slots"), and ARC retains, releases and transfers it as a
+heap callable: its last release runs the capture's drop callback and frees
 nothing, and a callee handed it unshared through the erased ABI's reuse
 channel takes the captures (`erased_capture_take`) and updates them in place.
 The word a slot keeps its capacity in is zero, so no packing repacks frame
 storage: a repack handed the callable has a capture of the same layout, which
-holds reference-counted data and so is never empty. A callable whose capture
-record holds no reference-counted data is uncounted (`frame`): its refcount
-word is `utils.REFCOUNT_FRAME`, which every retain and release leaves alone,
-and when the locals that hold it hold nothing else, their retains and
-releases, and `reuse_closure` and `result_reuse` on their calls, are dropped.
-A Debug compiler re-checks every frame packing afterwards (`verifyFrames`).
+holds reference-counted data and so is never empty.
+
+The certifier checks every placement ("Debug Borrow Certifier"), and a Debug compiler
+also solves the emitted bodies again and checks that no frame callable can
+outlive its frame (`FrameCallables.verify`).
 Under a hot-reload capture prefix a frame callable carries the hot-reload
 header with no code reference: it never outlives the frame that built it,
 whose code image the hot-reload entry holds.
 
 A `DynOp.closure` whose capture record is a dynamic record qualifies only
 when the record is a `frame` dynamic local, whose descriptor is known when
-the frame region is placed. The rewrite gives it a fresh `frame_callable`
+the frame region is placed. ARC gives it a fresh `frame_callable`
 dynamic local (`DynStorage.frame_callable`) with the record's descriptor as
 its `frame` operand: `frame_alloc` places that storage in the dynamic frame
 region beside the `frame` locals, sized by the descriptor, and the runtime's
-`roc_desc_closure_frame` builds the callable there. Whether the record holds
-reference-counted data is known only at run time, from the descriptor's
-`contains_refcounted` flag, so the runtime writes the counted or the uncounted
-word by that flag, and everything ARC placed for the callable stands. Thus a
+`roc_desc_closure_frame` builds the callable there. A callable that borrows its
+captures says so (`borrows`) and is uncounted. For one that owns them, whether
+the record holds reference-counted data is known only at run time, from the
+descriptor's `contains_refcounted` flag: the runtime writes the counted or the
+uncounted word by that flag. Thus a
 polymorphic `|xs, x| xs.update(0, |inner| inner.append(x)) ?? xs` allocates no
 closure whatever `x` is, and a polymorphic
 `|xs, ys, y| xs.update(0, |_| ys.append(y)) ?? xs` handed an unshared `ys`
@@ -30885,10 +30915,9 @@ generates constraints per statement:
   resource is a newly created reference count, so its binding mode is owned.
   Operand occurrences that are stored into the new allocation must be owned
   at that occurrence (storage constraint). Inference treats every packing
-  so, including one later rewritten into a frame callable: that rewrite runs
-  after ARC and the certifier, keeps a counted callable's ownership as it is,
-  and drops only its repack and the retains, releases and transfers of a
-  callable whose captures hold no reference-counted data (Frame Callables).
+  so, except one whose callable is built in the frame and borrows its
+  captures: that callable, and the record of any number of operands built for
+  it alone, are borrows of what they hold (Frame Callables).
 - an image literal (`assign_literal` of a `str_literal`, `static_data` or
   `bytes_literal`) and an `assign_struct` or `assign_tag` with no refcounted
   operand: an immortal value (see Borrows Beyond One Lender).
@@ -33818,14 +33847,16 @@ against the borrow typing rules:
 - every call site satisfies the callee variant's signature, and every pinned
   signature holds
 
-Frame callables (Frame Callables) are rewritten after certification, so the
-certifier checks the heap placement they replace. A Debug compiler then
-re-checks every frame packing on its own (`FrameCallables.verifyFrames`):
-every call of the callable is made now, every direct call it is passed to
-keeps its frame and names a parameter its callee's mask keeps, a callable
-whose captures may hold reference-counted data is counted, and an uncounted
-one is not retained, released or transferred by a local that holds nothing
-else. A Debug
+An uncounted frame callable (Frame Callables) holds no unit: its value borrows
+its capture record, so every use of it, at an owned position too, needs every
+captured value live, an erased call checks that after the call's arguments
+have given up their units, and a deferred call of it is a finding. A frame
+packing never names a reuse allocation. A counted frame callable is certified
+as the heap callable it stands for. A Debug compiler then checks separately
+that no frame callable can outlive its frame, by solving the emitted bodies
+(`FrameCallables.verify`): every call of the callable is made now, and every
+direct call it is passed to keeps its frame and names a parameter its callee's
+mask keeps. A Debug
 interpreter retires a frame callable when its activation ends, so a frame
 callable that outlived its call fails at its next retain, release or call.
 

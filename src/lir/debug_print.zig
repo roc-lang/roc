@@ -467,6 +467,7 @@ const Printer = struct {
                 try writer.print(" p{d}", .{@backingInt(closure.proc)});
                 if (closure.reuse != null and closure.reuse_unique) try writer.writeAll(" reuse_unique");
                 if (closure.frame) |frame| try writer.print(" frame=l{d}", .{@backingInt(frame)});
+                if (closure.borrows) try writer.writeAll(" borrows");
             },
             .call_erased => |call| {
                 if (call.reuse_closure) try writer.writeAll(" owned");

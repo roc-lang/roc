@@ -20131,6 +20131,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     try builder.addMemArg(frame_ptr, fn_slot);
                     try self.addBytesArg(&builder, c.capture);
                     try builder.addMemArg(frame_ptr, try self.localSlot(frame));
+                    try builder.addImmArg(@intFromBool(c.borrows));
                     if (self.hotReloadEnabled()) {
                         const drop_slot = self.codegen.allocStackSlot(8);
                         const copy_slot = self.codegen.allocStackSlot(8);

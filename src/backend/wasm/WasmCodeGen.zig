@@ -10225,6 +10225,7 @@ fn generateDyn(self: *Self, target_or_null: ?ProcLocalId, op: LIR.DynOp) Allocat
             try self.emitProcTableIndex(c.proc);
             try self.emitBytesAddress(c.capture);
             try self.emitBindingGet(try self.procLocalBinding(frame));
+            try self.emitI32Const(@intFromBool(c.borrows));
             // No hot-reload header or drop on wasm.
             try self.emitI32Const(0);
             try self.emitI32Const(0);

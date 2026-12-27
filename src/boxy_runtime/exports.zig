@@ -281,18 +281,20 @@ pub fn roc_desc_closure_reuse(
 /// record holds reference-counted data, the callable takes over its
 /// references and counts its own as a heap callable does, except that its
 /// last release frees nothing; otherwise retains and releases of it do
-/// nothing. With a hot-reload drop, the capture is preceded by the hot-reload
+/// nothing. With `borrows`, the record holds no references of its own, so the
+/// callable is never counted. With a hot-reload drop, the capture is preceded by the hot-reload
 /// header, with no code reference: the callable never outlives the frame
 /// that built it, whose code image the hot-reload entry holds.
 pub fn roc_desc_closure_frame(
     callable_fn: builtins.erased_callable.CallableFnPtr,
     record: [*]const u8,
     data: [*]u8,
+    borrows: u8,
     hot_reload_drop: ?builtins.erased_callable.OnDropFn,
     hot_reload_copy: ?builtins.rc_callback_abi.RcIncrefFn,
 ) callconv(.c) [*]u8 {
     const record_desc = captureRecordDesc(record);
-    if (record_desc.flags.contains_refcounted)
+    if (record_desc.flags.contains_refcounted and borrows == 0)
         builtins.erased_callable.initCountedFrame(data)
     else
         builtins.erased_callable.initUncountedFrame(data);

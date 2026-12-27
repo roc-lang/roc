@@ -3535,6 +3535,16 @@ const Inserter = struct {
                     .construct => {
                         const operands = try self.dynOperands(op);
                         const transferred = step.transfer_positions.of(u32, &self.arc_plans.positions);
+                        const borrows = step.operand_units.borrow_operands;
+                        if (op == .record and borrows) {
+                            var record = op;
+                            record.record.borrowed = true;
+                            break :blk try self.store.addCFStmt(.{ .dyn = .{
+                                .target = dyn_stmt.target,
+                                .data = try self.store.addStmtRow(LIR.DynOp, record),
+                                .next = next,
+                            } }, origin);
+                        }
                         if (op == .record_update) {
                             // The helper releases the base before it returns.
                             // That release may also be the last reference to a
@@ -3551,11 +3561,12 @@ const Inserter = struct {
                                 .dyn = .{ .desc = capture_dyn.desc, .storage = .frame_callable },
                             });
                             try self.dismantle_temps.append(self.lane_allocator, storage);
-                            if (std.mem.findScalar(u32, transferred, 0) == null) next = try self.retainLocalIfRc(op.closure.capture, .{ .stmt = at, .reason = .stored_in_aggregate }, next);
+                            if (!borrows and std.mem.findScalar(u32, transferred, 0) == null) next = try self.retainLocalIfRc(op.closure.capture, .{ .stmt = at, .reason = .stored_in_aggregate }, next);
                             var placed = op;
                             placed.closure.reuse = null;
                             placed.closure.reuse_unique = false;
                             placed.closure.frame = storage;
+                            placed.closure.borrows = borrows;
                             break :blk try self.store.addCFStmt(.{ .dyn = .{
                                 .target = dyn_stmt.target,
                                 .data = try self.store.addStmtRow(LIR.DynOp, placed),
@@ -6226,16 +6237,23 @@ const Inserter = struct {
                             !self.solution.anchorsIntersect(op.closure.capture, reuse);
                     }
                 }
-                self.transfer_position_scratch.clearRetainingCapacity();
-                // A frame callable repacks nothing, so a reuse allocation it
-                // names, the operand after its capture record, dies like any
-                // unread value.
-                const stored = if (in_frame) operands[0..1] else operands;
-                try self.localsTransferPositions(stored, next, target, owned, self.transfer_position_scratch);
-                const release_old_target = try self.takeRebindTarget(owned, target);
-                try self.placeUnit(owned, target);
-                step.pre_release = if (release_old_target) self.releaseDecision(target) else null;
-                try step.transfer_positions.append(u32, self.solve_allocator, &self.arc_plans.positions, self.transfer_position_scratch.items);
+                // Only a frame callable that borrows its captures, or the
+                // record built for it alone, is a borrowed construction.
+                if (self.localContainsRefcounted(target) and self.isBindingBorrowed(target)) {
+                    step.operand_units.borrow_operands = true;
+                    step.pre_release = if (try self.takeRebindTarget(owned, target)) self.releaseDecision(target) else null;
+                } else {
+                    self.transfer_position_scratch.clearRetainingCapacity();
+                    // A frame callable repacks nothing, so a reuse allocation it
+                    // names, the operand after its capture record, dies like any
+                    // unread value.
+                    const stored = if (in_frame) operands[0..1] else operands;
+                    try self.localsTransferPositions(stored, next, target, owned, self.transfer_position_scratch);
+                    const release_old_target = try self.takeRebindTarget(owned, target);
+                    try self.placeUnit(owned, target);
+                    step.pre_release = if (release_old_target) self.releaseDecision(target) else null;
+                    try step.transfer_positions.append(u32, self.solve_allocator, &self.arc_plans.positions, self.transfer_position_scratch.items);
+                }
             },
             .call_erased => {
                 const call = op.call_erased;

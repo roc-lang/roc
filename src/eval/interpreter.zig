@@ -9025,9 +9025,10 @@ pub const Interpreter = struct {
                 const record = try self.localBytes(frame, c.capture);
                 const record_desc: *const boxy.TypeDesc = @ptrFromInt(@as(*const usize, @ptrCast(@alignCast(record))).*);
                 const data = try self.localBytes(frame, storage);
-                // The descriptor says whether the callable's references
-                // need counting (design.md "Frame Callables").
-                if (record_desc.flags.contains_refcounted)
+                // The descriptor says whether the references of a callable
+                // that owns its captures need counting (design.md "Frame
+                // Callables").
+                if (record_desc.flags.contains_refcounted and !c.borrows)
                     builtins.erased_callable.initCountedFrame(data)
                 else
                     builtins.erased_callable.initUncountedFrame(data);
