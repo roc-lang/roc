@@ -285,18 +285,6 @@ pub const Options = struct {
     inline_expects: InlineExpectMode = .run,
     /// Produce immutable selected-root reads for a shared evaluation/runtime session.
     comptime_value_reads: bool = false,
-    /// With `comptime_value_reads`, lower a compile-time root's body only
-    /// once the program demands the root, and make program roots only of
-    /// the compile-time roots the program demands (design.md "Demand-Driven
-    /// Compile-Time Evaluation").
-    demand_driven_comptime_roots: bool = false,
-    /// With `comptime_value_reads`, make every declared compile-time root a
-    /// validation root, which the program demands outright.
-    validate_every_comptime_root: bool = false,
-    /// With `comptime_value_reads`, receives the compile-time roots the
-    /// program demands and the checked roots each of its compile-time roots
-    /// reads.
-    comptime_demand_out: ?*ComptimeDemand = null,
     /// Turn each specialized custom literal's conversion into a literal root
     /// whose completed value the specialization reads. The consumer that
     /// asks for this evaluates every literal root the program registers.
@@ -316,558 +304,12 @@ pub const Options = struct {
     demand_counters_out: ?*DemandCounters = null,
 };
 
-/// What a shared program demands of compile-time evaluation (design.md
-/// "Demand-Driven Compile-Time Evaluation").
-pub const ComptimeDemand = struct {
-    allocator: Allocator,
-    /// The checked roots each of the program's compile-time roots reads,
-    /// directly or through the code it reaches: one range of `reads` per
-    /// program root, for the program's first `root_reads.len` roots.
-    root_reads: []Common.Span(EntryRoot) = &.{},
-    reads: []EntryRoot = &.{},
-    /// Every root whose stored value the program demands: each root it
-    /// restores from a checked module's store, and every root such a root
-    /// reads, transitively.
-    stored: []EntryRoot = &.{},
-    /// How many compile-time roots the program declared; `root_reads.len`
-    /// of them became program roots.
-    declared_root_count: usize = 0,
-
-    pub fn rootReads(self: *const ComptimeDemand, index: usize) []const EntryRoot {
-        const span = self.root_reads[index];
-        return self.reads[span.start..][0..span.len];
-    }
-
-    pub fn deinit(self: *ComptimeDemand) void {
-        self.allocator.free(self.root_reads);
-        self.allocator.free(self.reads);
-        self.allocator.free(self.stored);
-        self.* = .{ .allocator = self.allocator };
-    }
-};
-
-/// What a lowered program demands of compile-time evaluation, computed over
-/// its committed definitions (`Builder.advanceComptimeDemand` and
-/// `Builder.orderComptimeRoots`).
-///
-/// A definition references the definitions its body names, and reads the
-/// checked roots its body reads through a slot or by restoring a stored
-/// value. A slot read's initializer is the read's representation evidence,
-/// not a call, so the walk does not follow it. Demand is reachability: a root
-/// is demanded when a definition reachable from the program's entries, or
-/// from a demanded root's definition, reads it. A committed definition
-/// nothing reachable references, such as a callee body an immediate claim
-/// lowered for a caller that kept its own copy, demands nothing.
-///
-/// The state persists across lowering drains. A discovery request may expose
-/// a parked declaration before an evaluation request completes its body.
-/// Explicit body-commit events invalidate that declaration's summary and
-/// revisit it if it was already reachable.
-const ComptimeDemandState = struct {
-    const Range = struct { start: u32, len: u32 };
-    /// `local` is set when the body evaluates a root in place: code that
-    /// computes the root's value whenever it runs, which another program
-    /// cannot link while it evaluates the root itself.
-    /// `literal` is set when the body reads a literal root's value, which
-    /// its reads do not name since the root's body is the reading body's code.
-    const Summary = struct { refs: Range, reads: Range, local: bool, literal: bool };
-    const RootBytes = struct { module: [32]u8, root: u32 };
-    const Visit = union(enum) { expr: Ast.ExprId, stmt: Ast.StmtId };
-    /// Items number definitions first and nested definitions after them, in
-    /// two disjoint ranges of one id space.
-    const nested_bit: u32 = 1 << 31;
-
-    /// Previously reached declarations whose final bodies were committed
-    /// after an earlier demand round inspected their parked declarations.
-    changed_reached: std.ArrayList(u32) = .empty,
-    def_summaries: std.ArrayList(?Summary) = .empty,
-    nested_summaries: std.ArrayList(?Summary) = .empty,
-    summary_refs: std.ArrayList(u32) = .empty,
-    summary_reads: std.ArrayList(u32) = .empty,
-    /// Definition item per function id.
-    fn_items: std.ArrayList(?u32) = .empty,
-    indexed_defs: usize = 0,
-    indexed_nested_defs: usize = 0,
-    /// Every root the walk met, interned.
-    roots: std.ArrayList(EntryRoot) = .empty,
-    root_ids: std.AutoHashMapUnmanaged(RootBytes, u32) = .empty,
-    /// Per interned root: met by a reachable read already.
-    root_handled: std.ArrayList(bool) = .empty,
-    /// Root values restored or evaluated in place, by expression, and
-    /// whether the expression evaluates its root in place.
-    value_reads: collections.DenseMapUnmanaged(Ast.ExprId, Range) = .empty,
-    value_read_roots: std.ArrayList(u32) = .empty,
-    value_read_evaluated: std.ArrayList(bool) = .empty,
-    ingested_value_reads: usize = 0,
-    expr_marks: std.ArrayList(u32) = .empty,
-    def_marks: std.ArrayList(u32) = .empty,
-    nested_marks: std.ArrayList(u32) = .empty,
-    root_marks: std.ArrayList(u32) = .empty,
-    generation: u32 = 0,
-    visits: std.ArrayList(Visit) = .empty,
-    summary_local: bool = false,
-    summary_literal: bool = false,
-    closure_local: bool = false,
-    items: std.ArrayList(u32) = .empty,
-    closure: std.ArrayList(u32) = .empty,
-    /// Items reachable from the entries and the demanded roots' definitions.
-    def_reached: std.ArrayList(bool) = .empty,
-    nested_reached: std.ArrayList(bool) = .empty,
-    /// Entries already walked: program roots that are not compile-time
-    /// roots, static-data request definitions, and literal roots.
-    walked_deferred_roots: usize = 0,
-    walked_layout_requests: usize = 0,
-    walked_literal_roots: usize = 0,
-    walked_validation_roots: usize = 0,
-    /// Declared root per interned root id, and the declared roots demanded.
-    declared_by_root: std.AutoHashMapUnmanaged(u32, std.ArrayList(u32)) = .empty,
-    indexed_declared_roots: usize = 0,
-    demanded: std.ArrayList(bool) = .empty,
-    /// Demanded declared roots whose bodies entered the queue since the last
-    /// drain; the walk enters their definitions once that drain lowers them.
-    awaiting_bodies: std.ArrayList(u32) = .empty,
-    /// Roots whose stored values the program demands.
-    stored_demanded: std.ArrayList(u32) = .empty,
-
-    fn deinit(self: *ComptimeDemandState, allocator: Allocator) void {
-        self.changed_reached.deinit(allocator);
-        self.def_summaries.deinit(allocator);
-        self.nested_summaries.deinit(allocator);
-        self.summary_refs.deinit(allocator);
-        self.summary_reads.deinit(allocator);
-        self.fn_items.deinit(allocator);
-        self.roots.deinit(allocator);
-        self.root_ids.deinit(allocator);
-        self.root_handled.deinit(allocator);
-        self.value_reads.deinit(allocator);
-        self.value_read_roots.deinit(allocator);
-        self.value_read_evaluated.deinit(allocator);
-        self.expr_marks.deinit(allocator);
-        self.def_marks.deinit(allocator);
-        self.nested_marks.deinit(allocator);
-        self.root_marks.deinit(allocator);
-        self.visits.deinit(allocator);
-        self.items.deinit(allocator);
-        self.closure.deinit(allocator);
-        self.def_reached.deinit(allocator);
-        self.nested_reached.deinit(allocator);
-        var lists = self.declared_by_root.valueIterator();
-        while (lists.next()) |list| list.deinit(allocator);
-        self.declared_by_root.deinit(allocator);
-        self.demanded.deinit(allocator);
-        self.awaiting_bodies.deinit(allocator);
-        self.stored_demanded.deinit(allocator);
-    }
-
-    fn defItem(def: Ast.DefId) u32 {
-        return @backingInt(def);
-    }
-
-    fn intern(self: *ComptimeDemandState, allocator: Allocator, root: EntryRoot) Allocator.Error!u32 {
-        const entry = try self.root_ids.getOrPut(allocator, .{ .module = root.module.bytes, .root = @backingInt(root.root) });
-        if (!entry.found_existing) {
-            entry.value_ptr.* = @intCast(self.roots.items.len);
-            try self.roots.append(allocator, root);
-            try self.root_marks.append(allocator, 0);
-            try self.root_handled.append(allocator, false);
-        }
-        return entry.value_ptr.*;
-    }
-
-    fn nextGeneration(self: *ComptimeDemandState) u32 {
-        self.generation += 1;
-        return self.generation;
-    }
-
-    /// Bring the indexes up to the program as it stands: every function's
-    /// definition, every committed restore of a stored value, and every
-    /// declared root.
-    fn index(self: *ComptimeDemandState, allocator: Allocator, builder: *Builder, view: Ast.ProgramView) Allocator.Error!void {
-        if (self.fn_items.items.len < view.fns.len) try self.fn_items.appendNTimes(allocator, null, view.fns.len - self.fn_items.items.len);
-        while (self.indexed_defs < view.defs.len) : (self.indexed_defs += 1) {
-            if (view.defs[self.indexed_defs].fn_id.get()) |fn_id| self.fn_items.items[@backingInt(fn_id)] = @intCast(self.indexed_defs);
-        }
-        while (self.indexed_nested_defs < view.nested_defs.len) : (self.indexed_nested_defs += 1) {
-            self.fn_items.items[@backingInt(view.nested_defs[self.indexed_nested_defs].fn_id)] = @as(u32, @intCast(self.indexed_nested_defs)) | nested_bit;
-        }
-        try growTo(allocator, &self.def_summaries, view.defs.len, null);
-        try growTo(allocator, &self.nested_summaries, view.nested_defs.len, null);
-        try growTo(allocator, &self.def_marks, view.defs.len, 0);
-        try growTo(allocator, &self.nested_marks, view.nested_defs.len, 0);
-        try growTo(allocator, &self.def_reached, view.defs.len, false);
-        try growTo(allocator, &self.nested_reached, view.nested_defs.len, false);
-        try growTo(allocator, &self.expr_marks, view.exprs.len, 0);
-
-        // An expression's reads keep one contiguous range: a later one moves
-        // the range to the end of the pool.
-        const reads = builder.root_value_reads.items;
-        while (self.ingested_value_reads < reads.len) : (self.ingested_value_reads += 1) {
-            const read = reads[self.ingested_value_reads];
-            const root = try self.intern(allocator, read.root);
-            const entry = try self.value_reads.getOrPut(allocator, read.expr);
-            const start = self.value_read_roots.items.len;
-            if (entry.found_existing) {
-                const previous = entry.value_ptr.*;
-                for (previous.start..previous.start + previous.len) |index_value| {
-                    try self.value_read_roots.append(allocator, self.value_read_roots.items[index_value]);
-                    try self.value_read_evaluated.append(allocator, self.value_read_evaluated.items[index_value]);
-                }
-            }
-            try self.value_read_roots.append(allocator, root);
-            try self.value_read_evaluated.append(allocator, read.evaluated);
-            entry.value_ptr.* = .{ .start = @intCast(start), .len = @intCast(self.value_read_roots.items.len - start) };
-        }
-
-        while (self.indexed_declared_roots < builder.declared_roots.items.len) : (self.indexed_declared_roots += 1) {
-            const root = builder.declared_roots.items[self.indexed_declared_roots];
-            const id = try self.intern(allocator, .{ .module = root.source_module, .root = root.request.compile_time_root.get().? });
-            const entry = try self.declared_by_root.getOrPut(allocator, id);
-            if (!entry.found_existing) entry.value_ptr.* = .empty;
-            try entry.value_ptr.append(allocator, @intCast(self.indexed_declared_roots));
-            try self.demanded.append(allocator, false);
-        }
-    }
-
-    fn growTo(allocator: Allocator, list: anytype, len: usize, value: anytype) Allocator.Error!void {
-        if (list.items.len < len) try list.appendNTimes(allocator, value, len - list.items.len);
-    }
-
-    /// A body commit is the producer event invalidating an earlier
-    /// summary of a parked declaration. Unreached bodies need no traversal;
-    /// reached ones join the next round at the changed definition itself.
-    fn bodyCommitted(self: *ComptimeDemandState, allocator: Allocator, fn_id: Ast.FnId) Allocator.Error!void {
-        const raw = @backingInt(fn_id);
-        if (raw >= self.fn_items.items.len) return;
-        const item = self.fn_items.items[raw] orelse return;
-        self.summarySlot(item).* = null;
-        const reached = self.itemReached(item);
-        if (!reached.*) return;
-        try self.changed_reached.append(allocator, item);
-        reached.* = false;
-    }
-
-    fn summarySlot(self: *ComptimeDemandState, item: u32) *?Summary {
-        return if (item & nested_bit != 0) &self.nested_summaries.items[item & ~nested_bit] else &self.def_summaries.items[item];
-    }
-
-    fn itemMark(self: *ComptimeDemandState, item: u32) *u32 {
-        return if (item & nested_bit != 0) &self.nested_marks.items[item & ~nested_bit] else &self.def_marks.items[item];
-    }
-
-    fn itemReached(self: *ComptimeDemandState, item: u32) *bool {
-        return if (item & nested_bit != 0) &self.nested_reached.items[item & ~nested_bit] else &self.def_reached.items[item];
-    }
-
-    /// The definitions `item`'s body names and the roots it reads.
-    fn summary(self: *ComptimeDemandState, allocator: Allocator, view: Ast.ProgramView, item: u32) Allocator.Error!Summary {
-        const slot = self.summarySlot(item);
-        if (slot.*) |known| return known;
-        const body: ?Ast.ExprId = if (item & nested_bit != 0) view.nested_defs[item & ~nested_bit].body else switch (view.defs[item].body) {
-            .roc => |expr| expr,
-            .hosted => null,
-        };
-        const generation = self.nextGeneration();
-        const refs_start = self.summary_refs.items.len;
-        const reads_start = self.summary_reads.items.len;
-        self.summary_local = false;
-        self.summary_literal = false;
-        self.visits.clearRetainingCapacity();
-        if (body) |expr| try self.visits.append(allocator, .{ .expr = expr });
-        while (self.visits.pop()) |visit| switch (visit) {
-            .stmt => |stmt| try self.visitStmt(allocator, view, stmt),
-            .expr => |expr| {
-                const raw = @backingInt(expr);
-                if (self.expr_marks.items[raw] == generation) continue;
-                self.expr_marks.items[raw] = generation;
-                if (self.value_reads.get(expr)) |range| {
-                    try self.summary_reads.appendSlice(allocator, self.value_read_roots.items[range.start..][0..range.len]);
-                    for (self.value_read_evaluated.items[range.start..][0..range.len]) |evaluated| {
-                        if (evaluated) self.summary_local = true;
-                    }
-                }
-                try self.visitExpr(allocator, view, view.exprs[raw].data);
-            },
-        };
-        const result: Summary = .{
-            .refs = .{ .start = @intCast(refs_start), .len = @intCast(self.summary_refs.items.len - refs_start) },
-            .reads = .{ .start = @intCast(reads_start), .len = @intCast(self.summary_reads.items.len - reads_start) },
-            .local = self.summary_local,
-            .literal = self.summary_literal,
-        };
-        self.summarySlot(item).* = result;
-        return result;
-    }
-
-    fn pushExpr(self: *ComptimeDemandState, allocator: Allocator, expr: Ast.ExprId) Allocator.Error!void {
-        try self.visits.append(allocator, .{ .expr = expr });
-    }
-
-    fn pushExprs(self: *ComptimeDemandState, allocator: Allocator, view: Ast.ProgramView, span: Ast.Span(Ast.ExprId)) Allocator.Error!void {
-        for (view.expr_ids[span.start..][0..span.len]) |expr| try self.pushExpr(allocator, expr);
-    }
-
-    fn pushStmts(self: *ComptimeDemandState, allocator: Allocator, view: Ast.ProgramView, span: Ast.Span(Ast.StmtId)) Allocator.Error!void {
-        for (view.stmt_ids[span.start..][0..span.len]) |stmt| try self.visits.append(allocator, .{ .stmt = stmt });
-    }
-
-    fn refFn(self: *ComptimeDemandState, allocator: Allocator, fn_id: Ast.FnId) Allocator.Error!void {
-        const item = self.fn_items.items[@backingInt(fn_id)] orelse return;
-        try self.summary_refs.append(allocator, item);
-    }
-
-    fn visitStmt(self: *ComptimeDemandState, allocator: Allocator, view: Ast.ProgramView, stmt: Ast.StmtId) Allocator.Error!void {
-        switch (view.stmts[@backingInt(stmt)]) {
-            .uninitialized, .crash, .checked_error => {},
-            .let_ => |let_| try self.pushExpr(allocator, let_.value),
-            .expr, .expect, .dbg => |expr| try self.pushExpr(allocator, expr),
-            .return_ => |ret| try self.pushExpr(allocator, ret.value),
-        }
-    }
-
-    fn visitExpr(self: *ComptimeDemandState, allocator: Allocator, view: Ast.ProgramView, data: Ast.ExprData) Allocator.Error!void {
-        switch (data) {
-            .local,
-            .unit,
-            .@"unreachable",
-            .int_lit,
-            .frac_f32_lit,
-            .frac_f64_lit,
-            .dec_lit,
-            .str_lit,
-            .bytes_lit,
-            .uninitialized,
-            .uninitialized_payload,
-            .crash,
-            .checked_error,
-            .comptime_exhaustiveness_failed,
-            => {},
-            .static_data_candidate => |candidate| if (candidate.value.subexpression()) |sub| try self.pushExpr(allocator, sub),
-            .comptime_value => |read| {
-                const root = view.comptime_value_roots[@backingInt(read.root)];
-                switch (root.root) {
-                    .checked => |id| try self.summary_reads.append(allocator, try self.intern(allocator, .{ .module = root.module, .root = id })),
-                    // A literal root's definition runs wherever its read is
-                    // lowered, so its body is this body's code.
-                    .literal => |id| {
-                        self.summary_literal = true;
-                        try self.summary_refs.append(allocator, defItem(view.literal_roots[@backingInt(id)].def));
-                    },
-                }
-            },
-            .typed_boundary => |boundary| try self.pushExpr(allocator, boundary.value),
-            .row_widen => |widen| try self.pushExpr(allocator, widen.value),
-            .list, .tuple => |items| try self.pushExprs(allocator, view, items),
-            .record => |fields| for (view.field_exprs[fields.start..][0..fields.len]) |field| try self.pushExpr(allocator, field.value),
-            .record_update => |update| {
-                try self.pushExpr(allocator, update.base);
-                for (view.field_exprs[update.fields.start..][0..update.fields.len]) |field| try self.pushExpr(allocator, field.value);
-            },
-            .tag => |tag| try self.pushExprs(allocator, view, tag.payloads),
-            .nominal, .dbg, .expect => |expr| try self.pushExpr(allocator, expr),
-            .let_ => |let_| {
-                try self.pushExpr(allocator, let_.value);
-                try self.pushExpr(allocator, let_.rest);
-            },
-            .lambda => |lambda| {
-                try self.refFn(allocator, lambda.fn_id);
-                try self.pushExpr(allocator, lambda.body);
-            },
-            .def_ref => |def| try self.summary_refs.append(allocator, defItem(def)),
-            .fn_def => |value| {
-                try self.refFn(allocator, value.fn_id);
-                for (view.fn_def_captures[value.captures.start..][0..value.captures.len]) |capture| try self.pushExpr(allocator, capture.value);
-            },
-            .fn_ref => Common.invariant("Monotype demand walk reached a lifted function reference before lifting"),
-            .call_value => |call| {
-                try self.pushExpr(allocator, call.callee);
-                try self.pushExprs(allocator, view, call.args);
-            },
-            .call_proc => |call| {
-                switch (call.callee) {
-                    .func => |slot| switch (slot) {
-                        .local => |fn_id| try self.refFn(allocator, fn_id),
-                    },
-                    .lifted => Common.invariant("Monotype demand walk reached a lifted call before lifting"),
-                }
-                try self.pushExprs(allocator, view, call.args);
-                for (view.capture_operands[call.captures.start..][0..call.captures.len]) |operand| try self.pushExpr(allocator, operand.value);
-            },
-            .low_level => |call| try self.pushExprs(allocator, view, call.args),
-            .field_access => |access| try self.pushExpr(allocator, access.receiver),
-            .tuple_access => |access| try self.pushExpr(allocator, access.tuple),
-            .structural_eq => |eq| {
-                try self.pushExpr(allocator, eq.lhs);
-                try self.pushExpr(allocator, eq.rhs);
-            },
-            .structural_hash => |hash| {
-                try self.pushExpr(allocator, hash.value);
-                try self.pushExpr(allocator, hash.hasher);
-            },
-            .match_ => |match| {
-                try self.pushExpr(allocator, match.scrutinee);
-                for (view.branches[match.branches.start..][0..match.branches.len]) |branch| {
-                    try self.pushStmts(allocator, view, branch.bindings);
-                    if (branch.guard.get()) |guard| try self.pushExpr(allocator, guard);
-                    try self.pushExpr(allocator, branch.body);
-                }
-            },
-            .if_ => |if_| {
-                for (view.if_branches[if_.branches.start..][0..if_.branches.len]) |branch| {
-                    try self.pushExpr(allocator, branch.cond);
-                    try self.pushExpr(allocator, branch.body);
-                }
-                try self.pushExpr(allocator, if_.final_else);
-            },
-            .if_initialized_payload => |switch_| {
-                try self.pushExpr(allocator, switch_.cond);
-                try self.pushExpr(allocator, switch_.initialized);
-                try self.pushExpr(allocator, switch_.uninitialized);
-            },
-            .try_sequence => |sequence| {
-                try self.pushExpr(allocator, sequence.try_expr);
-                try self.pushExpr(allocator, sequence.ok_body);
-            },
-            .try_record_sequence => |sequence| {
-                try self.pushExpr(allocator, sequence.try_expr);
-                try self.pushExpr(allocator, sequence.ok_body);
-            },
-            .block => |block| {
-                try self.pushStmts(allocator, view, block.statements);
-                try self.pushExpr(allocator, block.final_expr);
-            },
-            .loop_ => |loop| {
-                try self.pushExprs(allocator, view, loop.initial_values);
-                try self.pushExpr(allocator, loop.body);
-            },
-            .break_ => |value| if (value) |expr| try self.pushExpr(allocator, expr),
-            .continue_ => |continue_| try self.pushExprs(allocator, view, continue_.values),
-            .join_point => |join| {
-                try self.pushExpr(allocator, join.body);
-                try self.pushExpr(allocator, join.remainder);
-            },
-            .jump => |jump| {
-                try self.pushExprs(allocator, view, jump.args);
-                try self.pushExprs(allocator, view, jump.loop_values);
-            },
-            .return_ => |ret| try self.pushExpr(allocator, ret.value),
-            .expect_err => |err| try self.pushExpr(allocator, err.msg),
-            .literal_rejected => |rejected| try self.pushExpr(allocator, rejected.msg),
-        }
-    }
-
-    /// The roots read by the code reachable from `start`, each once, in
-    /// first-met order, and in `closure_local` whether any of that code
-    /// evaluates a root in place. Valid until the next closure.
-    fn rootReads(self: *ComptimeDemandState, allocator: Allocator, view: Ast.ProgramView, start: u32) Allocator.Error![]const u32 {
-        const generation = self.nextGeneration();
-        self.closure.clearRetainingCapacity();
-        self.closure_local = false;
-        self.items.clearRetainingCapacity();
-        self.itemMark(start).* = generation;
-        try self.items.append(allocator, start);
-        var cursor: usize = 0;
-        while (cursor < self.items.items.len) : (cursor += 1) {
-            const item_summary = try self.summary(allocator, view, self.items.items[cursor]);
-            if (item_summary.local) self.closure_local = true;
-            for (self.summary_reads.items[item_summary.reads.start..][0..item_summary.reads.len]) |root| {
-                if (self.root_marks.items[root] == generation) continue;
-                self.root_marks.items[root] = generation;
-                try self.closure.append(allocator, root);
-            }
-            for (self.summary_refs.items[item_summary.refs.start..][0..item_summary.refs.len]) |ref| {
-                const mark = self.itemMark(ref);
-                if (mark.* == generation) continue;
-                mark.* = generation;
-                try self.items.append(allocator, ref);
-            }
-        }
-        return self.closure.items;
-    }
-
-    /// Extend the reached code from `starts` and handle every root it reads:
-    /// a declared root is demanded, and its definition is entered once its
-    /// body is lowered; any other root's value was stored by an earlier
-    /// compilation, which recorded the roots that value's body read, and
-    /// those are handled in turn. Returns the declared roots newly demanded.
-    fn reach(
-        self: *ComptimeDemandState,
-        allocator: Allocator,
-        builder: *Builder,
-        view: Ast.ProgramView,
-        starts: []const u32,
-        newly_demanded: *std.ArrayList(u32),
-    ) Allocator.Error!void {
-        var frontier = std.ArrayList(u32).empty;
-        defer frontier.deinit(allocator);
-        for (starts) |item| {
-            const reached = self.itemReached(item);
-            if (reached.*) continue;
-            reached.* = true;
-            try frontier.append(allocator, item);
-        }
-        var roots = std.ArrayList(u32).empty;
-        defer roots.deinit(allocator);
-        while (frontier.pop()) |item| {
-            const item_summary = try self.summary(allocator, view, item);
-            try roots.appendSlice(allocator, self.summary_reads.items[item_summary.reads.start..][0..item_summary.reads.len]);
-            for (self.summary_refs.items[item_summary.refs.start..][0..item_summary.refs.len]) |ref| {
-                const reached = self.itemReached(ref);
-                if (reached.*) continue;
-                reached.* = true;
-                try frontier.append(allocator, ref);
-            }
-            while (roots.pop()) |root| {
-                if (self.root_handled.items[root]) continue;
-                self.root_handled.items[root] = true;
-                if (self.declared_by_root.get(root)) |indices| {
-                    for (indices.items) |declared| {
-                        if (self.demanded.items[declared]) continue;
-                        self.demanded.items[declared] = true;
-                        try newly_demanded.append(allocator, declared);
-                    }
-                    continue;
-                }
-                try self.stored_demanded.append(allocator, root);
-                const stored = self.roots.items[root];
-                for (builder.moduleForId(stored.module).compile_time_root_reads.readsOf(stored.root)) |ref| {
-                    const read_view = builder.moduleForKeyBytes(ref.module) orelse
-                        Common.invariant("stored compile-time root read a module outside the lowering input");
-                    try roots.append(allocator, try self.intern(allocator, .{ .module = read_view.key, .root = ref.root }));
-                }
-            }
-        }
-    }
-
-    fn storedRoots(self: *const ComptimeDemandState, allocator: Allocator) Allocator.Error![]EntryRoot {
-        const result = try allocator.alloc(EntryRoot, self.stored_demanded.items.len);
-        for (self.stored_demanded.items, result) |root, *slot| slot.* = self.roots.items[root];
-        return result;
-    }
-};
-
 /// A compile-time root declared before any body lowers: its entry template
-/// is reserved, so every read binds the root's real function id. With
-/// `Options.demand_driven_comptime_roots` its body waits until the program
-/// demands the root.
+/// is reserved, so every read binds the root's real function id.
 const DeclaredRoot = struct {
     request: checked.RootRequest,
     source_module: checked.ModuleId,
-    def: ?Ast.DefId = null,
     fn_id: ?Ast.FnId = null,
-    /// A validation root (`hoisted_validation`): it produces no value for a
-    /// read to reach and runs for its effects, so the program demands it
-    /// outright.
-    validation: bool,
-};
-
-/// A committed expression that stands for a compile-time root's value
-/// without reading it through a slot: it restores the value an earlier
-/// compilation stored, or, in a program that does not evaluate the root,
-/// evaluates the root's body in place.
-const RootValueRead = struct {
-    expr: Ast.ExprId,
-    root: EntryRoot,
-    evaluated: bool,
 };
 
 /// Aggregate execution measurements for executor-backed Monotype work.
@@ -1363,7 +805,6 @@ pub fn run(
         try builder.drainPendingSpecJobs();
         try builder.completeParkedSpecJobsAsStubs();
         // Every body is lowered, so the program's demand is known.
-        try builder.orderComptimeRoots();
     }
     if (options.demand_counters_out) |out| out.* = builder.demand_counters;
 
@@ -1487,7 +928,6 @@ const ModuleViewData = struct {
     const_templates: *const checked.ConstTemplateTable,
     const_store: *const checked.ConstStore,
     interface_capabilities: *const checked.ModuleInterfaceCapabilities,
-    compile_time_root_reads: *const checked.CompileTimeRootReadTable,
     /// This module's dense id among the lowering input's modules, seeded
     /// once with the program's module tables.
     lowering_module: ?Common.LoweringModuleId = null,
@@ -7295,26 +6735,8 @@ const Builder = struct {
     replay_interface_summaries: base.TestSwitch(true),
     declared_comptime_roots: DeclaredComptimeRoots,
     borrowed_comptime_roots: ?*const DeclaredComptimeRoots = null,
-    demand_driven_comptime_roots: bool,
-    validate_every_comptime_root: bool,
-    comptime_demand_out: ?*ComptimeDemand,
     /// Every declared compile-time root, in request order.
     declared_roots: std.ArrayList(DeclaredRoot) = .empty,
-    /// Reserved compile-time root bodies the program has not demanded yet,
-    /// by the root's reserved function. Coordinator-only.
-    parked_root_jobs: collections.DenseMapUnmanaged(Ast.FnId, PendingSpecJob) = .empty,
-    /// Set while a lazily declared root's entry template is reserved: its
-    /// queued body is parked in `parked_root_job` instead of the queue.
-    parking_root_job: bool = false,
-    parked_root_job: ?PendingSpecJob = null,
-    /// With demand-driven roots, every other root waits here, so the program
-    /// lists its compile-time roots first: runtime consumers name their
-    /// roots by position after the compile-time ones.
-    deferred_roots: std.ArrayList(Ast.Root) = .empty,
-    /// Committed root values restored or evaluated in place. Coordinator-only.
-    root_value_reads: std.ArrayList(RootValueRead) = .empty,
-    /// What the committed program demands of compile-time evaluation so far.
-    comptime_demand: ComptimeDemandState = .{},
     post_check_executor: ?base.post_check_task_executor.Executor,
     timing: ?*Timing,
     /// Marks callbacks that must leave coordinator-owned stores unchanged.
@@ -7597,9 +7019,6 @@ const Builder = struct {
             .literal_roots = options.literal_roots,
             .replay_interface_summaries = options.replay_interface_summaries,
             .declared_comptime_roots = DeclaredComptimeRoots.init(allocator),
-            .demand_driven_comptime_roots = options.demand_driven_comptime_roots,
-            .validate_every_comptime_root = options.validate_every_comptime_root,
-            .comptime_demand_out = options.comptime_demand_out,
             .post_check_executor = options.post_check_executor,
             .timing = options.timing,
             .resolution_profile = .{ .std_io = if (options.timing) |timing| timing.std_io else null },
@@ -7856,10 +7275,6 @@ const Builder = struct {
         self.lowering_module_ids.deinit();
         self.declared_comptime_roots.deinit();
         self.declared_roots.deinit(self.allocator);
-        self.parked_root_jobs.deinit(self.allocator);
-        self.deferred_roots.deinit(self.allocator);
-        self.root_value_reads.deinit(self.allocator);
-        self.comptime_demand.deinit(self.allocator);
         self.literal_argument_roots.deinit(self.allocator);
         self.module_index.deinit();
         self.module_identity_index.deinit(self.allocator);
@@ -8758,87 +8173,7 @@ const Builder = struct {
         else
             Common.invariant("root request reached Monotype without a checked procedure template or procedure source");
         try self.appendRuntimeSchemaRequestsForDef(def);
-        try self.addProgramRoot(.{ .def = def, .request = request, .owner = self.loweringModuleId(source_module) });
-    }
-
-    /// Roots enter the program in request order, except that with
-    /// demand-driven compile-time roots the demanded compile-time roots come
-    /// first, once demand is known (`orderComptimeRoots`).
-    fn addProgramRoot(self: *Builder, root: Ast.Root) Allocator.Error!void {
-        if (self.demand_driven_comptime_roots) return self.deferred_roots.append(self.allocator, root);
-        try self.program.addRoot(root);
-    }
-
-    /// What the lowered program demands of compile-time evaluation, and the
-    /// program's roots in their final order: the compile-time roots it
-    /// demands, in request order, and then every other root. A declared root
-    /// which was never read or validated has no function. A root whose signature
-    /// was prepared but whose body nothing demanded retains its parked crash
-    /// body; it is not a root, and reachability drops it from every consumer.
-    fn orderComptimeRoots(self: *Builder) Allocator.Error!void {
-        if (!self.comptime_value_reads) return;
-        const state = &self.comptime_demand;
-        const view = self.program.view();
-        try state.index(self.allocator, self, view);
-        var output: ComptimeDemand = .{ .allocator = self.allocator };
-        errdefer output.deinit();
-        var root_reads = std.ArrayList(Common.Span(EntryRoot)).empty;
-        defer root_reads.deinit(self.allocator);
-        var reads = std.ArrayList(EntryRoot).empty;
-        defer reads.deinit(self.allocator);
-        for (self.declared_roots.items, 0..) |root, index| {
-            if (self.demand_driven_comptime_roots) {
-                // Only demand lowers a declared root's body, so the roots
-                // whose bodies lowered are exactly the demanded ones.
-                const parked = if (root.fn_id) |id| self.parked_root_jobs.contains(id) else true;
-                if (!state.demanded.items[index]) {
-                    if (!parked) Common.invariant("compile-time root body was lowered without demand");
-                    continue;
-                }
-                if (parked) Common.invariant("demanded compile-time root body was never lowered");
-            }
-            const start = reads.items.len;
-            for (try state.rootReads(self.allocator, view, ComptimeDemandState.defItem(root.def.?))) |read| try reads.append(self.allocator, state.roots.items[read]);
-            try root_reads.append(self.allocator, .{ .start = @intCast(start), .len = @intCast(reads.items.len - start) });
-            if (self.demand_driven_comptime_roots) {
-                try self.appendRuntimeSchemaRequestsForDef(root.def.?);
-                try self.program.addRoot(.{ .def = root.def.?, .request = root.request, .owner = self.loweringModuleId(root.source_module) });
-            }
-        }
-        if (self.demand_driven_comptime_roots) {
-            for (self.deferred_roots.items) |root| try self.program.addRoot(root);
-            self.deferred_roots.clearRetainingCapacity();
-            for (self.declared_roots.items) |root| {
-                const id = root.fn_id orelse continue;
-                const parked = self.parked_root_jobs.fetchRemove(id) orelse continue;
-                try self.finishUndemandedRoot(parked.value);
-            }
-            if (self.parked_root_jobs.count() != 0) Common.invariant("parked compile-time root body belonged to no declared root");
-        }
-        output.root_reads = try root_reads.toOwnedSlice(self.allocator);
-        output.reads = try reads.toOwnedSlice(self.allocator);
-        output.stored = try state.storedRoots(self.allocator);
-        output.declared_root_count = self.declared_roots.items.len;
-        if (self.comptime_demand_out) |out| out.* = output else output.deinit();
-    }
-
-    fn finishUndemandedRoot(self: *Builder, job: PendingSpecJob) Allocator.Error!void {
-        const fn_data = functionShape(&self.program.types, job.fn_ty, "compile-time root entry template type was not a function");
-        const args = try self.typedLocalsForArgs(self.program.types.span(fn_data.args));
-        const body = try self.program.addExpr(.{
-            .ty = fn_data.ret,
-            .data = .{ .crash = try self.program.addStringLiteral("compile-time root was not demanded") },
-        });
-        self.program.setDef(job.reservation.def, .{
-            .symbol = job.reservation.symbol,
-            .fn_id = .some(job.reservation.fn_id),
-            .decl_loc = self.program.exprLoc(body),
-            .args = args,
-            .body = .{ .roc = body },
-            .ret = fn_data.ret,
-        });
-        self.spec_store.markLowering(job.spec);
-        try self.markTemplateReady(job.reservation.fn_id, job.fn_ty);
+        try self.program.addRoot(.{ .def = def, .request = request, .owner = self.loweringModuleId(source_module) });
     }
 
     /// Procedure-use runs are the only isolated roots without an ordered
@@ -8869,89 +8204,54 @@ const Builder = struct {
             try solved_requests.append(self.allocator, request);
             if (unfiltered_source_modules.len != 0) try solved_source_modules.append(self.allocator, unfiltered_source_modules[i]);
         }
-        const all_requests: []const checked.RootRequest = solved_requests.items;
-        const all_source_modules: []const checked.ModuleId = solved_source_modules.items;
-        var demanded_later_requests = std.ArrayList(checked.RootRequest).empty;
-        defer demanded_later_requests.deinit(self.allocator);
-        var demanded_later_sources = std.ArrayList(checked.ModuleId).empty;
-        defer demanded_later_sources.deinit(self.allocator);
-        var demanded_later_fn_tys = std.ArrayList(OptionalTypeId).empty;
-        defer demanded_later_fn_tys.deinit(self.allocator);
-        var requests = all_requests;
-        var source_modules = all_source_modules;
-        var selected_discovery_start = discovery_start;
+        const requests: []const checked.RootRequest = solved_requests.items;
+        const source_modules: []const checked.ModuleId = solved_source_modules.items;
         // A template root's function type is a function of its checked type
         // alone. Compile-time roots reach `lowerTemplate` twice, so each
         // request lowers its type once, and on the lanes when there are any.
-        const fn_tys = try self.allocator.alloc(OptionalTypeId, all_requests.len);
+        const fn_tys = try self.allocator.alloc(OptionalTypeId, requests.len);
         defer self.allocator.free(fn_tys);
         @memset(fn_tys, .none);
         if (self.post_check_executor) |executor| {
-            if (executor.worker_count > 1) try self.lowerTemplateRootTypes(executor, all_requests, all_source_modules, fn_tys);
+            if (executor.worker_count > 1) try self.lowerTemplateRootTypes(executor, requests, source_modules, fn_tys);
         }
-        // The function types of `requests`, position for position.
-        var root_fn_tys: []OptionalTypeId = fn_tys;
         if (self.comptime_value_reads) {
-            for (all_requests, 0..) |request, i| {
+            for (requests, 0..) |request, i| {
                 if (request.abi != .compile_time) continue;
                 const root_id = request.compile_time_root.get() orelse
                     Common.invariant("shared compile-time request lacked its checked root identity");
-                const source_module = self.rootSourceModule(all_source_modules, i);
-                const source_view = self.moduleForId(source_module);
+                const source_module = self.rootSourceModule(source_modules, i);
                 const key = EntryRoot{ .module = source_module, .root = root_id };
                 const ordinal: u32 = @intCast(self.declared_roots.items.len);
                 try self.declared_comptime_roots.put(key, ordinal);
                 try self.declared_roots.append(self.allocator, .{
                     .request = request,
                     .source_module = source_module,
-                    .validation = self.validate_every_comptime_root or
-                        source_view.compile_time_roots.root(root_id).kind == .hoisted_validation,
                 });
-                if (!self.demand_driven_comptime_roots) _ = try self.prepareDeclaredRoot(ordinal, &fn_tys[i]);
-            }
-            if (self.demand_driven_comptime_roots) {
-                // Declared compile-time roots become program roots once
-                // demand is known (`orderComptimeRoots`); everything else
-                // lowers now. The discovery boundary is a position in the
-                // original request list, so translate it through the same
-                // filtering as the requests. An application can have both
-                // runtime entrypoints and discovery-only test roots.
-                if (discovery_start != null) selected_discovery_start = 0;
-                for (all_requests, 0..) |request, i| {
-                    if (request.abi == .compile_time) continue;
-                    if (discovery_start) |start| if (i < start) {
-                        selected_discovery_start.? += 1;
-                    };
-                    try demanded_later_requests.append(self.allocator, request);
-                    try demanded_later_sources.append(self.allocator, self.rootSourceModule(all_source_modules, i));
-                    try demanded_later_fn_tys.append(self.allocator, fn_tys[i]);
-                }
-                requests = demanded_later_requests.items;
-                source_modules = demanded_later_sources.items;
-                root_fn_tys = demanded_later_fn_tys.items;
+                _ = try self.prepareDeclaredRoot(ordinal, &fn_tys[i]);
             }
         }
         defer self.root_demand = .evaluation;
         const executor = self.post_check_executor orelse {
-            for (requests, 0..) |request, i| try self.lowerRootWithDemand(request, self.rootSourceModule(source_modules, i), rootDemand(selected_discovery_start, i), &root_fn_tys[i]);
+            for (requests, 0..) |request, i| try self.lowerRootWithDemand(request, self.rootSourceModule(source_modules, i), rootDemand(discovery_start, i), &fn_tys[i]);
             return;
         };
         if (executor.worker_count <= 1) {
-            for (requests, 0..) |request, i| try self.lowerRootWithDemand(request, self.rootSourceModule(source_modules, i), rootDemand(selected_discovery_start, i), &root_fn_tys[i]);
+            for (requests, 0..) |request, i| try self.lowerRootWithDemand(request, self.rootSourceModule(source_modules, i), rootDemand(discovery_start, i), &fn_tys[i]);
             return;
         }
         var index: usize = 0;
         while (index < requests.len) {
             if (requests[index].procedure_use == null) {
-                try self.lowerRootWithDemand(requests[index], self.rootSourceModule(source_modules, index), rootDemand(selected_discovery_start, index), &root_fn_tys[index]);
+                try self.lowerRootWithDemand(requests[index], self.rootSourceModule(source_modules, index), rootDemand(discovery_start, index), &fn_tys[index]);
                 index += 1;
                 continue;
             }
             const start = index;
-            const demand = rootDemand(selected_discovery_start, index);
+            const demand = rootDemand(discovery_start, index);
             while (index < requests.len and
                 requests[index].procedure_use != null and
-                rootDemand(selected_discovery_start, index) == demand and
+                rootDemand(discovery_start, index) == demand and
                 index - start < executor.worker_count) : (index += 1)
             {}
             self.root_demand = demand;
@@ -8975,7 +8275,7 @@ const Builder = struct {
     /// instead, and a binding root through its binding.
     fn rootLowersTemplate(self: *const Builder, request: checked.RootRequest) bool {
         if (request.procedure_template == null) return false;
-        if (self.comptime_value_reads and request.abi == .compile_time) return !self.demand_driven_comptime_roots;
+        if (self.comptime_value_reads and request.abi == .compile_time) return true;
         return request.procedure_binding == null and request.procedure_use == null;
     }
 
@@ -9316,7 +8616,7 @@ const Builder = struct {
         for (contexts) |*context| {
             const def = try self.commitCompletedProcedureRootShard(&context.shard.?);
             try self.appendRuntimeSchemaRequestsForDef(def);
-            try self.addProgramRoot(.{ .def = def, .request = context.request, .owner = self.loweringModuleId(context.source_module) });
+            try self.program.addRoot(.{ .def = def, .request = context.request, .owner = self.loweringModuleId(context.source_module) });
             if (self.timing) |timing| timing.parallel.root_tasks_committed +%= 1;
             context.shard.?.deinit();
             context.shard = null;
@@ -9886,7 +9186,6 @@ const Builder = struct {
             try ctx.restoredRootImageAtType(view, const_node.id, image, request.checked_type, ret_ty)
         else
             try ctx.restoreConstValue(view, type_view, const_node.id, ret_ty, request.const_locator, false);
-        if (self.comptime_value_reads) try body_draft.recordRestoredRootRead(restored, view.key, root);
         try body_draft.addScopeRoot(restored);
         const draft_end = draft.end(self);
         const sealed = try self.sealActiveBodyDraft(graph, &body_draft, draft, draft_end, null, &.{}, null, null, null);
@@ -10503,9 +9802,6 @@ const Builder = struct {
                     return existing.def;
                 },
                 .reserved => {
-                    // Another request for a parked root body needs that
-                    // body, whether or not anything demands the root.
-                    if (!self.parking_root_job) try self.unparkRootJob(hit.fn_id);
                     switch (body_scheduling) {
                         // A queued request reuses the reserved id; the body
                         // is already owned by the queue, or parked.
@@ -10520,7 +9816,6 @@ const Builder = struct {
                             const job = self.pendingSpecJobFor(hit.fn_id) orelse
                                 try self.claimParkedSpecJob(hit.fn_id) orelse
                                 Common.invariant("reserved Monotype specialization had no queued body to claim");
-                            if (self.parking_root_job) Common.invariant("compile-time root declaration claimed an immediate body");
                             self.spec_store.markLowering(job.spec);
                             try self.completeTemplateReservation(
                                 job.reservation,
@@ -10658,13 +9953,6 @@ const Builder = struct {
                     .demand = demand,
                 };
                 resolution_profile.enter(.discovery_dispatch);
-                if (self.parking_root_job) {
-                    // A demand-driven root's body waits until the program
-                    // demands the root; its dispatch index is assigned when
-                    // it enters the queue.
-                    self.parked_root_job = job;
-                    return reservation.def;
-                }
                 if (demand == .discovery) {
                     // A hosted procedure and an object-cache entry have no
                     // body to lower, so there is nothing to leave unlowered.
@@ -10997,8 +10285,8 @@ const Builder = struct {
         self.next_spec_dispatch_index += 1;
     }
 
-    /// Prepare the signature and reserve a body only for an explicitly read
-    /// or validated root. Request ordinals stay immutable across worker epochs.
+    /// Prepare a declared root's signature and queue its body. Request ordinals
+    /// stay immutable across worker epochs.
     fn prepareDeclaredRoot(self: *Builder, ordinal: u32, fn_ty: *OptionalTypeId) Allocator.Error!Ast.FnId {
         if (self.borrowed_comptime_roots != null) Common.invariant("worker attempted to reserve a declared root");
         const root = self.declared_roots.items[ordinal];
@@ -11006,19 +10294,9 @@ const Builder = struct {
         const source_view = self.moduleForId(root.source_module);
         const template = root.request.procedure_template orelse
             Common.invariant("shared compile-time root lacked its checked entry template");
-        const saved_parking = self.parking_root_job;
-        const saved_job = self.parked_root_job;
-        defer {
-            self.parking_root_job = saved_parking;
-            self.parked_root_job = saved_job;
-        }
-        self.parking_root_job = self.demand_driven_comptime_roots;
-        self.parked_root_job = null;
         const def = try self.lowerTemplate(template, source_view, root.request.checked_type, root.request.root_evidence, fn_ty);
         const fn_id = self.defFnId(def);
-        self.declared_roots.items[ordinal].def = def;
         self.declared_roots.items[ordinal].fn_id = fn_id;
-        if (self.parked_root_job) |job| try self.parked_root_jobs.put(self.allocator, fn_id, job);
         return fn_id;
     }
 
@@ -11032,75 +10310,6 @@ const Builder = struct {
             const id = try self.prepareDeclaredRoot(data.call_proc.callee.declared_root, &fn_ty);
             draft.exprs.items[index].data.call_proc.callee = .{ .func = .{ .local = .{ .final = id } } };
         }
-    }
-
-    /// Move a parked compile-time root body into the specialization queue,
-    /// under the next dispatch index.
-    fn unparkRootJob(self: *Builder, fn_id: Ast.FnId) Allocator.Error!void {
-        const parked = self.parked_root_jobs.fetchRemove(fn_id) orelse return;
-        try self.enqueueSpecJob(parked.value);
-        self.countCoordinatorBodyDiagnostic("spec_jobs_enqueued");
-        self.recordPendingSpecJobPeak();
-    }
-
-    /// After a drain, extend the program's demand over the bodies that drain
-    /// committed (`ComptimeDemandState`), and move the body of every newly
-    /// demanded root into the queue. Reports whether the queue needs another
-    /// drain.
-    fn advanceComptimeDemand(self: *Builder) Allocator.Error!bool {
-        if (!self.demand_driven_comptime_roots) return false;
-        const state = &self.comptime_demand;
-        var view = self.program.view();
-        try state.index(self.allocator, self, view);
-        var starts = std.ArrayList(u32).empty;
-        defer starts.deinit(self.allocator);
-        try starts.appendSlice(self.allocator, state.changed_reached.items);
-        state.changed_reached.clearRetainingCapacity();
-        while (state.walked_deferred_roots < self.deferred_roots.items.len) : (state.walked_deferred_roots += 1) {
-            try starts.append(self.allocator, ComptimeDemandState.defItem(self.deferred_roots.items[state.walked_deferred_roots].def));
-        }
-        while (state.walked_layout_requests < view.layout_requests.len) : (state.walked_layout_requests += 1) {
-            if (view.layout_requests[state.walked_layout_requests].def.get()) |def| try starts.append(self.allocator, ComptimeDemandState.defItem(def));
-        }
-        // Evaluation runs every literal root the program registers.
-        while (state.walked_literal_roots < view.literal_roots.len) : (state.walked_literal_roots += 1) {
-            try starts.append(self.allocator, ComptimeDemandState.defItem(view.literal_roots[state.walked_literal_roots].def));
-        }
-        // The drain that just finished lowered every body that was queued.
-        for (state.awaiting_bodies.items) |declared| try starts.append(self.allocator, ComptimeDemandState.defItem(self.declared_roots.items[declared].def.?));
-        state.awaiting_bodies.clearRetainingCapacity();
-        var newly_demanded = std.ArrayList(u32).empty;
-        defer newly_demanded.deinit(self.allocator);
-        // A validation root has no value for a read to reach; it runs for its
-        // effects, so the program demands it outright.
-        while (state.walked_validation_roots < self.declared_roots.items.len) : (state.walked_validation_roots += 1) {
-            const declared: u32 = @intCast(state.walked_validation_roots);
-            if (!self.declared_roots.items[declared].validation or state.demanded.items[declared]) continue;
-            state.demanded.items[declared] = true;
-            try newly_demanded.append(self.allocator, declared);
-        }
-        while (starts.items.len != 0 or newly_demanded.items.len != 0) {
-            if (starts.items.len != 0) {
-                try state.reach(self.allocator, self, view, starts.items, &newly_demanded);
-                starts.clearRetainingCapacity();
-            }
-            defer newly_demanded.clearRetainingCapacity();
-            for (newly_demanded.items) |declared| {
-                var fn_ty: OptionalTypeId = .none;
-                const fn_id = try self.prepareDeclaredRoot(declared, &fn_ty);
-                view = self.program.view();
-                try state.index(self.allocator, self, view);
-                const root = self.declared_roots.items[declared];
-                if (self.parked_root_jobs.contains(fn_id)) {
-                    try self.unparkRootJob(fn_id);
-                    try state.awaiting_bodies.append(self.allocator, declared);
-                } else {
-                    // Another root sharing its reserved body already lowered it.
-                    try starts.append(self.allocator, ComptimeDemandState.defItem(root.def.?));
-                }
-            }
-        }
-        return state.awaiting_bodies.items.len != 0;
     }
 
     fn traceLink(comptime how: []const u8, body_draft: *const BodyDraftStore, demand: Demand, callee: Ast.FnId) void {
@@ -11387,16 +10596,7 @@ const Builder = struct {
     /// Execute queued specialization bodies in dispatch order until the wave
     /// drains. Bodies executed here may enqueue further requests; those join
     /// the same FIFO and are reached by this same loop, in enqueue order.
-    /// Drain the queue, then lower the bodies of the demand-driven roots the
-    /// reachable drained bodies read, until nothing demands another root.
     fn drainPendingSpecJobs(self: *Builder) Allocator.Error!void {
-        while (true) {
-            try self.drainPendingSpecJobsOnce();
-            if (!try self.advanceComptimeDemand()) return;
-        }
-    }
-
-    fn drainPendingSpecJobsOnce(self: *Builder) Allocator.Error!void {
         const executor = self.post_check_executor orelse return self.drainPendingSpecJobsSerial();
         if (executor.worker_count <= 1) return self.drainPendingSpecJobsSerial();
         if (self.pending_spec_jobs.len == 0) {
@@ -13312,7 +12512,6 @@ const Builder = struct {
         const entry = self.lowered_templates.get(fn_id) orelse
             Common.invariant("lowered procedure template definition disappeared before completion");
         try self.spec_store.markReady(entry.spec, fn_ty, self.specializationTypeDigest(fn_ty));
-        try self.comptime_demand.bodyCommitted(self.allocator, fn_id);
     }
 
     fn typedLocalsForArgs(self: *Builder, arg_tys: anytype) Allocator.Error!Ast.Span(Ast.TypedLocal) {
@@ -16289,9 +15488,6 @@ const Builder = struct {
             try body_draft.noteFilledReservation(reservation, restored);
             body_draft.expr_locs.items[reservation_index] = body_draft.expr_locs.items[restored_index];
             body_draft.expr_regions.items[reservation_index] = body_draft.expr_regions.items[restored_index];
-            // The reservation now stands for the restored value, so it reads
-            // the roots the restore read.
-            try body_draft.copyRootValueReads(restored, reservation);
             states[reservation_index] = .resolved;
         }
     }
@@ -16560,7 +15756,6 @@ const Builder = struct {
             lowered_expr.ty = .{ .sealed = callable.ret };
             body_draft.exprs.items[@backingInt(boundary.expr)] = lowered_expr;
             try body_draft.noteFilledReservation(boundary.expr, lowered);
-            try body_draft.copyRootValueReads(lowered, boundary.expr);
             body_draft.expr_impossibility_proofs.set(@backingInt(boundary.expr), body_draft.expr_impossibility_proofs.get(@backingInt(lowered)));
         }
         for (body_draft.deferred_structural_serializations.items) |boundary| {
@@ -16633,7 +15828,6 @@ const Builder = struct {
             lowered_expr.ty = .{ .sealed = reserved_ty };
             body_draft.exprs.items[@backingInt(boundary.expr)] = lowered_expr;
             try body_draft.noteFilledReservation(boundary.expr, lowered);
-            try body_draft.copyRootValueReads(lowered, boundary.expr);
             body_draft.expr_impossibility_proofs.set(@backingInt(boundary.expr), body_draft.expr_impossibility_proofs.get(@backingInt(lowered)));
         }
         for (body_draft.deferred_stored_codec_restores.items) |boundary| {
@@ -16694,7 +15888,6 @@ const Builder = struct {
             lowered_expr.ty = .{ .sealed = reserved_ty };
             body_draft.exprs.items[@backingInt(boundary.expr)] = lowered_expr;
             try body_draft.noteFilledReservation(boundary.expr, lowered);
-            try body_draft.copyRootValueReads(lowered, boundary.expr);
             body_draft.expr_impossibility_proofs.set(@backingInt(boundary.expr), body_draft.expr_impossibility_proofs.get(@backingInt(lowered)));
         }
         for (body_draft.deferred_callsite_intrinsics.items) |boundary| {
@@ -16753,7 +15946,6 @@ const Builder = struct {
             lowered_expr.ty = .{ .sealed = ret_ty };
             body_draft.exprs.items[@backingInt(boundary.expr)] = lowered_expr;
             try body_draft.noteFilledReservation(boundary.expr, lowered);
-            try body_draft.copyRootValueReads(lowered, boundary.expr);
         }
         for (body_draft.deferred_inspects.items) |boundary| {
             if (body_draft.exprs.items[@backingInt(boundary.expr)].data == .pending_deferred) {
@@ -16878,7 +16070,6 @@ const Builder = struct {
         lowered_expr.ty = .{ .sealed = ret_ty };
         body_draft.exprs.items[@backingInt(boundary.expr)] = lowered_expr;
         try body_draft.noteFilledReservation(boundary.expr, lowered);
-        try body_draft.copyRootValueReads(lowered, boundary.expr);
     }
 
     fn resolveDeferredTemplateSpecValueAtType(
@@ -17784,7 +16975,6 @@ const Builder = struct {
             commit_map.emit_nested_defs,
         );
         self.final_body_output_allowance.addDelta(output_before, FinalBodyOutputCounts.fromProgram(self.program));
-        try self.commitDraftRootValueReads(body_draft, body_ids);
         const sealed_extra = if (extra_ty) |ty| blk: {
             break :blk try committed_types.sealType(ty);
         } else null;
@@ -17868,7 +17058,6 @@ const Builder = struct {
             );
         }
         self.final_body_output_allowance.addDelta(output_before, FinalBodyOutputCounts.fromProgram(self.program));
-        try self.commitDraftRootValueReads(body_draft, body_ids);
         try self.markDraftNestedReady(body_draft, body_ids);
         try self.finalizeDraftTemplateSpecs(body_draft, body_ids);
         verifyDraftTemplateSpecsResolved(body_draft);
@@ -17893,14 +17082,6 @@ const Builder = struct {
             .root_fn = null,
             .core_maps = retained_core_maps,
         };
-    }
-
-    /// Keep the root-value reads whose expressions the commit retained.
-    fn commitDraftRootValueReads(self: *Builder, body_draft: *const BodyDraftStore, ids: FinalIdOffsets) Allocator.Error!void {
-        for (body_draft.root_value_reads.items) |read| {
-            if (!ids.retained(.exprs, @backingInt(read.expr))) continue;
-            try self.root_value_reads.append(self.allocator, .{ .expr = ids.expr(read.expr), .root = read.root, .evaluated = read.evaluated });
-        }
     }
 
     fn markDraftNestedReady(
@@ -21373,12 +20554,6 @@ comptime {
     std.debug.assert(@sizeOf(DraftSpecReuse) == 8);
 }
 
-const DraftRootValueRead = struct {
-    expr: DraftExprId,
-    root: EntryRoot,
-    evaluated: bool,
-};
-
 const DraftRoot = struct {
     def: DraftDefId,
     request: checked.RootRequest,
@@ -21718,9 +20893,6 @@ const BodyDraftStore = struct {
     /// Keep exact descriptors append-only until ordered commit; abandoned
     /// speculative expressions cannot invalidate ids held by surviving ones.
     comptime_value_roots: std.ArrayList(Common.ComptimeValueRoot),
-    /// Root values this draft restores or evaluates in place, committed with
-    /// the expressions that survive (`Builder.root_value_reads`).
-    root_value_reads: std.ArrayList(DraftRootValueRead),
     /// The statements that run before an expression, in the statement list
     /// enclosing it: what its strict operands contributed there (design.md
     /// "Operand Sequencing"). Each expression that uses it, and the scope it
@@ -21907,7 +21079,6 @@ const BodyDraftStore = struct {
             .static_data_requests = .empty,
             .static_data_request_ids = std.AutoHashMap(DraftStaticDataRequestAddress, DraftStaticDataId).init(allocator),
             .comptime_value_roots = .empty,
-            .root_value_reads = .empty,
             .literal_roots = .empty,
             .parse_result_ok_types = std.AutoHashMap(GeneratedParseResultOkTypeAddress, Type.TypeId).init(allocator),
             .generated_try_types = std.AutoHashMap(GeneratedTryTypeAddress, Type.TypeId).init(allocator),
@@ -22069,7 +21240,6 @@ const BodyDraftStore = struct {
         self.static_data_request_ids.deinit();
         self.static_data_requests.deinit(self.allocator);
         self.comptime_value_roots.deinit(self.allocator);
-        self.root_value_reads.deinit(self.allocator);
         self.literal_roots.deinit(self.allocator);
         self.stmt_regions.deinit(self.allocator);
         self.stmt_locs.deinit(self.allocator);
@@ -22248,25 +21418,6 @@ const BodyDraftStore = struct {
         const read = try self.addComptimeValueRoot(.{ .module = module, .root = .{ .literal = position }, .const_locator = null });
         try self.literal_roots.append(self.allocator, .{ .def = def, .module = module, .site = site, .read = read });
         return read;
-    }
-
-    fn recordRestoredRootRead(self: *BodyDraftStore, expr: DraftExprId, module: checked.ModuleId, root: checked.ComptimeRootId) Allocator.Error!void {
-        try self.root_value_reads.append(self.allocator, .{ .expr = expr, .root = .{ .module = module, .root = root }, .evaluated = false });
-    }
-
-    fn recordEvaluatedRootRead(self: *BodyDraftStore, expr: DraftExprId, module: checked.ModuleId, root: checked.ComptimeRootId) Allocator.Error!void {
-        try self.root_value_reads.append(self.allocator, .{ .expr = expr, .root = .{ .module = module, .root = root }, .evaluated = true });
-    }
-
-    /// `target` became a copy of `source`'s expression.
-    fn copyRootValueReads(self: *BodyDraftStore, source: DraftExprId, target: DraftExprId) Allocator.Error!void {
-        const count = self.root_value_reads.items.len;
-        for (0..count) |index| {
-            var read = self.root_value_reads.items[index];
-            if (read.expr != source) continue;
-            read.expr = target;
-            try self.root_value_reads.append(self.allocator, read);
-        }
     }
 
     fn addComptimeValueRoot(self: *BodyDraftStore, root: Common.ComptimeValueRoot) Allocator.Error!DraftComptimeValueRootId {
@@ -27678,7 +26829,6 @@ const BodyContext = struct {
             self.draft.expr_regions.items[index],
         );
         self.draft.expr_impossibility_proofs.set(@backingInt(placed), self.draft.expr_impossibility_proofs.get(index));
-        try self.draft.copyRootValueReads(led, placed);
         return placed;
     }
 
@@ -28566,7 +27716,6 @@ const BodyContext = struct {
         const sequenced = (try self.sequenceExprData(source.ty, source.data)) orelse return;
         self.draft.exprs.items[index] = self.draft.exprs.items[@backingInt(sequenced)];
         self.draft.expr_impossibility_proofs.set(index, self.draft.expr_impossibility_proofs.get(@backingInt(sequenced)));
-        try self.draft.copyRootValueReads(sequenced, expr);
         const added = self.draft.takeLeading(sequenced) orelse return;
         // The statements this expression already carried came from the same
         // operands at their first sequencing, so they stay ahead.
@@ -28609,7 +27758,6 @@ const BodyContext = struct {
             const value_index = @backingInt(value);
             self.draft.exprs.items[index] = self.draft.exprs.items[value_index];
             self.draft.expr_impossibility_proofs.set(index, self.draft.expr_impossibility_proofs.get(value_index));
-            try self.draft.copyRootValueReads(value, body);
             return;
         }
         const block: DraftExprData = .{ .block = .{
@@ -43627,7 +42775,6 @@ const BodyContext = struct {
                     entry.const_ref,
                     entry.checked_type,
                 );
-                try self.draft.recordRestoredRootRead(restored, self.view.key, stored.root);
                 break :blk restored;
             },
             .eval_template => |eval| blk: {
@@ -43664,7 +42811,6 @@ const BodyContext = struct {
                     entry.const_ref,
                     entry.checked_type,
                 );
-                try self.draft.recordRestoredRootRead(restored, self.view.key, stored.root);
                 break :blk restored;
             },
             .eval_template => |eval| blk: {
@@ -44437,7 +43583,6 @@ const BodyContext = struct {
             },
             .discarded, .expect, .runtime => Common.invariant("callable eval binding root output a non-callable payload"),
         };
-        try self.draft.recordRestoredRootRead(restored, view.key, template.root);
         return restored;
     }
 
@@ -44523,7 +43668,6 @@ const BodyContext = struct {
         const local = try self.reserveCallableEvalBinding(view, root_id, request_fn_node);
         const lowered = try self.lowerComptimeRootExprAtCell(body_expr, request_cell);
         const evaluated = try self.finishCallableEvalBinding(view, root_id, request_cell, local, lowered);
-        try self.draft.recordEvaluatedRootRead(evaluated, view.key, root_id);
         return evaluated;
     }
 
@@ -52095,7 +51239,6 @@ const BodyContext = struct {
         try self.draft.noteFilledReservation(reservation, source);
         self.draft.expr_locs.items[reservation_index] = self.draft.expr_locs.items[source_index];
         self.draft.expr_regions.items[reservation_index] = self.draft.expr_regions.items[source_index];
-        try self.draft.copyRootValueReads(source, reservation);
         self.draft.expr_impossibility_proofs.set(reservation_index, self.draft.expr_impossibility_proofs.get(source_index));
     }
 
@@ -53126,7 +52269,6 @@ const BodyContext = struct {
                     const_use.const_ref,
                     requested_ty,
                 );
-                try self.draft.recordRestoredRootRead(restored, store_view.key, stored.root);
                 if (has_active_const_binding) break :blk try self.finishActiveConstBinding(active_const_scope.active, restored);
                 break :blk restored;
             },
@@ -53183,7 +52325,6 @@ const BodyContext = struct {
                     const_use.const_ref,
                     requested_ty,
                 );
-                try self.draft.recordRestoredRootRead(restored, store_view.key, stored.root);
                 if (has_active_const_binding) break :blk try self.finishActiveConstBinding(active_const_scope.active, restored);
                 break :blk restored;
             },
@@ -53308,14 +52449,16 @@ const BodyContext = struct {
     /// `constant` of `view`, read at `request_node`, when the constant is
     /// polymorphic (design.md "Polymorphic Constants"): the instance root
     /// the read's edge names, through the edges of the scopes it forwards
-    /// the instance to, or the one the read's closed type names, as a
-    /// literal's root is read (`restoredLiteralArgument`), each decided
-    /// variable of that type at its one instantiation. Null, and the
-    /// reader computes the constant at the read, exactly for a monomorphic
-    /// constant (which has no instances), for the instance root's own
-    /// evaluation, and for an instance only inspection reaches
-    /// (`openInspectionReads`). Any other read that finds no instance is a
-    /// compiler bug.
+    /// the instance to, or the one at the constant's type as the read
+    /// instantiates it (`constantInstanceNode`), as a literal's root is read
+    /// (`restoredLiteralArgument`), each decided variable of that type at its
+    /// one instantiation. A body specialized at a wider row than the one
+    /// checking named the instance at widens the instance's value to the
+    /// read's row. Null, and the reader computes the constant at the read,
+    /// exactly for a monomorphic constant (which has no instances), for the
+    /// instance root's own evaluation, and for an instance only inspection
+    /// reaches (`openInspectionReads`). Any other read that finds no instance
+    /// is a compiler bug.
     fn restoredConstantInstance(self: *BodyContext, view: ModuleView, constant: checked.ComptimeRootId, request_node: NodeId, edge: ?checked.LiteralEdge) Allocator.Error!?DraftExprId {
         const wrapper = view.entry_wrappers.lookupByRoot(constant) orelse return null;
         if (view.templates.constantInstanceRequirement(&view.templates.get(wrapper.template.template)) == null) return null;
@@ -53331,36 +52474,101 @@ const BodyContext = struct {
         // root, in this body's module, whatever the request's type is
         // resolved to yet.
         if (edge) |use_edge| if (try self.restoredEdgeConstantInstance(view, constant, request_node, use_edge)) |restored| return restored;
-        // The read's type is closed but for variables no specialization input
-        // reaches: each is decided (design.md "Decided Variables"), and the
-        // instance is the one at its one instantiation, which checking
-        // sealed the instance root's type at. The live cells take that
-        // instantiation before the instance is read at them.
-        if (try self.graph.typeIsSpecializationChoiceDefaultable(request_node)) {
-            const ty = try self.graph.specializationChoiceTypeViewForNode(request_node);
-            if (!try self.graph.typeIsResolved(request_node)) {
-                try relateRequestComponent(self.graph, request_node, try self.graph.importMonoIndependent(ty));
-            }
-            // Every root of the constant at this type holds one value, so
-            // the read takes the first whose value this program has: stored,
-            // or evaluated by this program. A root of a module whose
-            // evaluation comes after this program's (an app's root, read by
-            // the platform's evaluation) has neither.
-            var found_root = false;
-            for (self.builder.literalArgumentRootIndex().instanceRootsOf(.{ .module = view.key.bytes, .node = @backingInt(constant), .kind = .constant_instance })) |candidate| {
+        const roots = self.builder.literalArgumentRootIndex().instanceRootsOf(.{ .module = view.key.bytes, .node = @backingInt(constant), .kind = .constant_instance });
+        // Every root of the constant at one type holds one value, so each
+        // lookup takes the first whose value this program has: stored, or
+        // evaluated by this program. A root of a module whose evaluation
+        // comes after this program's (an app's root, read by the platform's
+        // evaluation) has neither, and names no instance this program reads.
+        //
+        // A read whose type is an instance's own names that instance: the
+        // substitution such a type gives the constant's scheme is the
+        // instance's. Any other read's type lifts the instance's, which the
+        // substitution then gives.
+        if (try self.readConstantInstanceAtNode(roots, request_node, request_node)) |restored| return restored;
+        const instance_node = try self.constantInstanceNode(view, wrapper.template, request_node);
+        if (try self.readConstantInstanceAtNode(roots, instance_node, request_node)) |restored| return restored;
+        // A body specialized at a row its request determines, which can be
+        // wider than the row checking instantiated its template at, reads at
+        // that row an instance checking named at the narrower one. The value
+        // keeps its own row and is widened into the body's, as a read of any
+        // value is (design.md "Closed Result Rows At Template Boundaries").
+        // The body's row takes no value from outside the body and carries no
+        // constraint that closing a row does not discharge, so every instance
+        // whose rows the read's include holds this value.
+        if (try self.bodyRowIsRequestDetermined() and try self.graph.typeIsSpecializationChoiceDefaultable(instance_node)) {
+            const ty = try self.graph.specializationChoiceTypeViewForNode(instance_node);
+            for (roots) |candidate| {
                 const root_view = &self.builder.moduleViews()[candidate.view];
-                const argument = root_view.compile_time_roots.root(candidate.root).literal_argument orelse Common.invariant("a constant instance index entry named a root that is no instance");
-                const root_ty = try self.literalArgumentRootMono(root_view, argument);
-                if (root_ty != ty and !try self.typeStore().typeEql(self.nameStore(), root_ty, ty)) continue;
-                found_root = true;
-                if (try self.readConstantInstanceRoot(root_view, candidate.root, request_node)) |restored| return restored;
+                const root_ty = try self.literalArgumentRootMono(root_view, constantInstanceArgument(root_view, candidate.root));
+                if (!try self.typeStore().typeMatches(self.nameStore(), root_ty, ty, .right_rows_include_left)) continue;
+                const value = (try self.readConstantInstanceRoot(root_view, candidate.root, try self.graph.importMonoIndependent(root_ty))) orelse continue;
+                try self.relateDecidedVariables(instance_node, ty);
+                return try self.addExprWithTypeCell(DraftTypeCell.fromGraphNode(request_node), .{ .row_widen = .{ .value = value } });
             }
-            if (found_root) Common.invariant("no instance root of a polymorphic constant at a read's type is evaluated before a program that reads it");
         }
         if (@import("builtin").mode == .debug and !self.builder.openInspectionReads(view, constant)) {
-            Common.invariantFmt("a read of polymorphic constant root {d} names no instance (edge {s})", .{ @backingInt(constant), if (edge) |use_edge| @tagName(use_edge) else "none" });
+            Common.invariantFmt("a read of polymorphic constant root {d} names no instance this program has a value of (edge {s})", .{ @backingInt(constant), if (edge) |use_edge| @tagName(use_edge) else "none" });
         }
         return null;
+    }
+
+    /// The value at `request_node` of the first of a constant's instance
+    /// roots `roots` whose type is `instance_node`'s and whose value this
+    /// program has, or null when none is. That type is closed but for
+    /// variables no specialization input reaches: each is decided (design.md
+    /// "Decided Variables"), and the instance is the one at its one
+    /// instantiation, which checking sealed the instance root's type at. The
+    /// live cells, which the request shares, take that instantiation before
+    /// the instance is read at them.
+    fn readConstantInstanceAtNode(self: *BodyContext, roots: []const LiteralArgumentRootIndex.Candidate, instance_node: NodeId, request_node: NodeId) Allocator.Error!?DraftExprId {
+        if (!try self.graph.typeIsSpecializationChoiceDefaultable(instance_node)) return null;
+        const ty = try self.graph.specializationChoiceTypeViewForNode(instance_node);
+        for (roots) |candidate| {
+            const root_view = &self.builder.moduleViews()[candidate.view];
+            const root_ty = try self.literalArgumentRootMono(root_view, constantInstanceArgument(root_view, candidate.root));
+            if (root_ty != ty and !try self.typeStore().typeEql(self.nameStore(), root_ty, ty)) continue;
+            try self.relateDecidedVariables(instance_node, ty);
+            if (try self.readConstantInstanceRoot(root_view, candidate.root, request_node)) |restored| return restored;
+        }
+        return null;
+    }
+
+    /// Give each decided variable of `node`'s type its one instantiation,
+    /// which `ty` holds it at (`specializationChoiceTypeViewForNode`).
+    fn relateDecidedVariables(self: *BodyContext, node: NodeId, ty: Type.TypeId) Allocator.Error!void {
+        if (try self.graph.typeIsResolved(node)) return;
+        try relateRequestComponent(self.graph, node, try self.graph.importMonoIndependent(ty));
+    }
+
+    /// Whether the template whose body this context lowers is specialized at
+    /// the result row its request holds rather than at the row its use
+    /// recorded (`Builder.requestDeterminedSubstitution`).
+    fn bodyRowIsRequestDetermined(self: *BodyContext) Allocator.Error!bool {
+        const view = self.builder.moduleForDigest(names.procTemplateModuleDigest(self.owner_template));
+        const template = view.templates.get(self.owner_template.template);
+        return switch (try self.builder.requestDeterminedResultRow(view, template.checked_fn_root)) {
+            .none => false,
+            .variable => true,
+        };
+    }
+
+    /// The type of the instance a read at `request_node` names, of the
+    /// polymorphic constant whose entry wrapper is `wrapper` of `view`: the
+    /// constant's own type at the substitution the request gives its scheme,
+    /// as checking typed the instance's root. The read's type differs from it
+    /// where the read lifts a record or tag union of the constant's type into
+    /// a named type (design.md "Uncommitted Record Tails"): the method
+    /// `|x| x.n` called on a named record is a function of that named type,
+    /// and its instance is a function of the bare record.
+    fn constantInstanceNode(self: *BodyContext, view: ModuleView, wrapper: names.ProcTemplate, request_node: NodeId) Allocator.Error!NodeId {
+        const template = view.templates.get(wrapper.template);
+        const schema = templateSchemaIn(view, &template);
+        const subst = try self.substitutionAtRequest(schema, try self.graphFunctionNode(&.{}, request_node));
+        var instance_ctx = try BodyContext.init(self.allocator, self.builder, view, wrapper, self.graph, self.draft);
+        defer instance_ctx.deinit();
+        try instance_ctx.seedSubstitution(schema, subst);
+        return (try self.graph.functionNodes(try instance_ctx.instNode(template.checked_fn_root))).ret;
     }
 
     /// The Monotype of the type of `literal_argument` root `argument` of
@@ -53373,6 +52581,11 @@ const BodyContext = struct {
     fn literalArgumentRootMono(self: *BodyContext, view: ModuleView, argument: checked.LiteralArgumentRoot) Allocator.Error!Type.TypeId {
         if (argument.sealed) return try self.lowerTypeFromView(view, argument.ty);
         return try self.closedCheckedMonoOf(view, argument.ty);
+    }
+
+    /// The literal argument an entry of the instance index names.
+    fn constantInstanceArgument(root_view: ModuleView, root_id: checked.ComptimeRootId) checked.LiteralArgumentRoot {
+        return root_view.compile_time_roots.root(root_id).literal_argument orelse Common.invariant("a constant instance index entry named a root that is no instance");
     }
 
     /// The value of instance root `root_id` of `root_view` at `request_node`:
@@ -53399,7 +52612,6 @@ const BodyContext = struct {
             },
             .discarded, .expect, .runtime => return null,
         };
-        try self.draft.recordRestoredRootRead(restored, root_view.key, root_id);
         return restored;
     }
 
@@ -53552,7 +52764,6 @@ const BodyContext = struct {
             rootBodyExpr(store_view, store_view.compile_time_roots.root(body.root)),
             DraftTypeCell.fromGraphNode(request_node),
         );
-        try self.draft.recordEvaluatedRootRead(evaluated, store_view.key, body.root);
         if (has_active_const_binding) return try body_ctx.finishActiveConstBinding(active_const_scope.active, evaluated);
         return evaluated;
     }
@@ -57703,7 +56914,6 @@ const BodyContext = struct {
                 ) }),
                 .image, .pending, .list, .box, .tuple, .record, .tag, .nominal, .fn_value, .boxy_fn, .checked_error => try self.restoreConstNodeAtNode(view, view, node, value_node),
             };
-            try self.draft.recordRestoredRootRead(restored, view.key, candidate.root);
             return restored;
         }
         return null;
@@ -58053,7 +57263,6 @@ const BodyContext = struct {
                     try self.restoredRootImage(self.view, node, image, root.checked_type, request_node)
                 else
                     try self.restoreConstNodeAtNode(self.view, self.view, node, request_node);
-                try self.draft.recordRestoredRootRead(restored, self.view.key, root_id);
                 return restored;
             },
             // No compilation evaluated an unevaluated root yet; a program
@@ -58076,7 +57285,6 @@ const BodyContext = struct {
         };
         if (site.kind != expected_kind) Common.invariant("literal conversion root kind differed from its literal");
         const value = try self.unwrapLiteralConversionAtNode(try_value, try_node, request_node, site);
-        try self.draft.recordEvaluatedRootRead(value, self.view.key, root_id);
         // A conversion root no evaluation requested (its type holds a
         // callable, so the checker left it specialization-owned) is still
         // hoisted, as a literal root of this program.
@@ -77171,7 +76379,6 @@ fn moduleViewData(view: *const checked.ImportedModuleView) ModuleViewData {
         .const_templates = view.const_templates,
         .const_store = view.const_store,
         .interface_capabilities = view.interface_capabilities,
-        .compile_time_root_reads = view.compile_time_root_reads,
     };
 }
 
