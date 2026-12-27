@@ -3243,6 +3243,10 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "echo platform: a method called through a requirement gets a literal conversion only its body needs (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/method_through_requirement.roc", .exit = .success, .stdout_exact = method_through_requirement_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a method called through a requirement gets a literal conversion only its body needs (speed, specialize=yes)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/method_through_requirement.roc", .exit = .success, .stdout_exact = method_through_requirement_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a method called through a requirement gets a literal conversion only its body needs (speed, specialize=no)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/method_through_requirement.roc", .exit = .success, .stdout_exact = method_through_requirement_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: methods of a local type state what the recursive local function around it needs (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/local_group_requirements.roc", .exit = .success, .stdout_exact = local_group_requirements_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: methods of a local type state what the recursive local function around it needs (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/local_group_requirements.roc", .exit = .success, .stdout_exact = local_group_requirements_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: methods of a local type state what the recursive local function around it needs (speed, specialize=yes)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/local_group_requirements.roc", .exit = .success, .stdout_exact = local_group_requirements_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: methods of a local type state what the recursive local function around it needs (speed, specialize=no)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/local_group_requirements.roc", .exit = .success, .stdout_exact = local_group_requirements_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a rejected polymorphic value annotation runs until the binding is reached (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--no-cache" }, .roc_file = "test/echo/value_annotation_not_polymorphic.roc", .exit = .{ .code = 1 }, .stdout_exact = "1 1\nreaching empty\n", .contains = &.{ .{ .stream = .stderr, .text = "value is not polymorphic" }, .{ .stream = .stderr, .text = "3 errors and 0 warnings" }, .{ .stream = .stderr, .text = "Roc application crashed" } }, .not_contains = &.{ .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a rejected polymorphic value annotation runs until the binding is reached (dev backend)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache" }, .roc_file = "test/echo/value_annotation_not_polymorphic.roc", .exit = .{ .code = 1 }, .stdout_exact = "1 1\nreaching empty\n", .contains = &.{ .{ .stream = .stderr, .text = "value is not polymorphic" }, .{ .stream = .stderr, .text = "3 errors and 0 warnings" }, .{ .stream = .stderr, .text = "Roc application crashed" } }, .not_contains = &.{ .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a rejected polymorphic value annotation runs until the binding is reached (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/value_annotation_not_polymorphic.roc", .exit = .{ .code = 1 }, .stdout_exact = "1 1\nreaching empty\n", .contains = &.{ .{ .stream = .stderr, .text = "value is not polymorphic" }, .{ .stream = .stderr, .text = "3 errors and 0 warnings" }, .{ .stream = .stderr, .text = "Roc application crashed" } }, .not_contains = &.{ .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "panic" } } } } },
@@ -13433,6 +13437,28 @@ const comparison_needs_from_group_stdout =
     \\differs True True
     \\differs
     \\1
+    \\
+;
+
+/// `test/echo/local_group_requirements.roc`'s output.
+const local_group_requirements_stdout =
+    \\equality: differs
+    \\inspected_with_equality: other { local: seven, n: 1 }
+    \\inspected: {"v":3} [{"v":7.0}] {"v":3}
+    \\paired: {"v":3} {"o":"[\"{\\\"v\\\":7.0}\"]"} {"v":3}
+    \\parsing: p {"v":7.0} {"v":3}
+    \\settled: {"v":3} {"inner":"{\"v\":7.0}"} {"v":3}
+    \\through: {"v":3} {"l":"{\"v\":7.0}"} {"v":3}
+    \\lists: [3, 3]
+    \\literals: (["a"], [2], [3])
+    \\codec: "7"
+    \\through_names: { local: {"v":9.0}, n: 1 } {"v":3} {"v":4}
+    \\nested_types: { local: <{"v":9.0}>, n: 1 } {"v":4}
+    \\nested_functions: { local: {"v":7.0} {"w":8.0}, n: 1 } {"v":2} {"w":5}
+    \\annotated: {"v":3,"w":7.0} { local: {"v":"seven","w":7.0}, n: 1 }
+    \\helper: {"v":9,"x":{}} {"v":4,"x":{}}
+    \\escaping: { made: Ok({"v":7.0}) }
+    \\both: { local: {"v":7.0} {"w":8.0}, n: 1 } {"v":2}
     \\
 ;
 
