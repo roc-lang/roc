@@ -74,6 +74,13 @@ Steps(a) := [X(List(Steps(U8)), Coded(a)), E].{
 	is_eq : _
 }
 
+# A record compared and returned, whose field each caller can make optional
+kept = |k, j| {
+	x = { b: Coded.L(k), c: { d: [Coded.L(j)] } }
+	y = { b: Coded.L(k), c: { d: [Coded.L(k)] } }
+	(x == x, x == y, Set.from_list([x, y, x]).len(), x)
+}
+
 option : a -> [Some(Coded(a)), None]
 option = |a| Some(Coded.L(a))
 
@@ -131,6 +138,12 @@ main! = |_| {
 	tries : Str -> { a : Dict(Try(Coded(Str), Coded(U8)), Try(Coded(Str), Str)) }
 	tries = |k| { a: Dict.empty().insert(Ok(Coded.L(k)), Ok(Coded.L(k))).insert(Err(Coded.L(1)), Err(k)) }
 	line!("nested tries", [tries("k") == tries("k"), tries("k") == tries("j"), Set.from_list([tries("k"), tries("k"), tries("j")]).len() == 2])
+
+	(same, different, distinct, plain) = kept(1.U8, 2)
+	line!("kept", [same, different, distinct == 2, plain == plain, plain == kept(1, 3).3])
+	optional : (Bool, Bool, U64, { b ?: Coded(Str), c : { d : List(Coded(Str)) } })
+	optional = kept("a", "a")
+	line!("kept optional", [optional.0, optional.1, optional.2 == 1, optional.3 == optional.3])
 
 	turn = |s| Turn.X(Coded.L(s), Turn.X(Coded.L(1), Turn.End))
 	line!("changing", [turn("a") == turn("a"), turn("a") == turn("b")])

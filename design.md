@@ -12143,6 +12143,12 @@ runtime walkers compare and hash what it holds (`Program.walkersDefine`), so
 the walk goes on to the evidence nested in the component's, and the types it
 holds take the overrides that evidence gives them.
 
+A record's field of undetermined kind (Field Kinds) is stored as its kind
+variable's binding, whose descriptor the caller composed without the body's
+evidence. A body that compares such a record gives its overrides to the types
+within that field as well (`reachedOverrides`): whichever kind a use chooses,
+the binding holds a value of the field's type.
+
 A descriptor also holds methods no dispatch in its scope can perform:
 `Set.len` composes the descriptor of `Set(item)`, whose `is_eq` compares
 items, with no evidence for comparing one. Where a type alone supplies such a

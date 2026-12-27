@@ -2276,27 +2276,50 @@ pub const Builder = struct {
     /// composition of `root` reaches that a static descriptor does not hold:
     /// those only this body builds (`overrideWords`), and those `given`
     /// names. Returns whether it reached one of `given`.
+    ///
+    /// A field of undetermined kind is stored as its kind variable's binding,
+    /// whose descriptor the caller composed. That binding holds the field's
+    /// type at every instantiation, so `given` applies within the type, and
+    /// the caller's descriptor carries every other override of it.
     fn reachedOverrides(self: *Builder, root: TypeId, given: []const Tables.ScopedOverride, scoped: *std.ArrayList(Tables.ScopedOverride)) Allocator.Error!bool {
+        const store = &self.program.store;
         var reached = false;
         var seen: collections.DenseMapUnmanaged(TypeId, void) = .empty;
         defer seen.deinit(self.allocator);
         var pending: std.ArrayList(TypeId) = .empty;
         defer pending.deinit(self.allocator);
+        // The types of the fields of undetermined kind, read after every type
+        // this body composes.
+        var bound_fields: std.ArrayList(TypeId) = .empty;
+        defer bound_fields.deinit(self.allocator);
         try pending.append(self.allocator, root);
-        while (pending.pop()) |ty| {
+        var composed_here = true;
+        while (true) {
+            const ty = pending.pop() orelse bound: {
+                composed_here = false;
+                break :bound bound_fields.pop() orelse break;
+            };
             if ((try seen.getOrPut(self.allocator, ty)).found_existing) continue;
             // A component with a static descriptor holds its own overrides,
             // so only those given matter inside it.
-            const static_component = ty != root and try self.closed(ty) and !try self.program.composedInBody(ty);
-            if (static_component and given.len == 0) continue;
-            if (self.program.store.get(ty) == .nominal) {
-                var methods: [3]?Word = if (static_component) .{ null, null, null } else try self.overrideWords(ty) orelse .{ null, null, null };
-                for (given) |override| {
-                    if (override.nominal != ty) continue;
-                    reached = true;
-                    for (&methods, override.methods) |*method, word| method.* = word orelse method.*;
-                }
-                if (methods[0] != null or methods[1] != null or methods[2] != null) try scoped.append(self.allocator, .{ .nominal = ty, .methods = methods });
+            const own_overrides = composed_here and (ty == root or !try self.closed(ty) or try self.program.composedInBody(ty));
+            if (!own_overrides and given.len == 0) continue;
+            switch (store.get(ty)) {
+                .nominal => {
+                    var methods: [3]?Word = if (own_overrides) try self.overrideWords(ty) orelse .{ null, null, null } else .{ null, null, null };
+                    for (given) |override| {
+                        if (override.nominal != ty) continue;
+                        reached = true;
+                        for (&methods, override.methods) |*method, word| method.* = word orelse method.*;
+                    }
+                    if (methods[0] != null or methods[1] != null or methods[2] != null) try scoped.append(self.allocator, .{ .nominal = ty, .methods = methods });
+                },
+                .record => |record| if (given.len != 0) {
+                    for (store.fieldSpan(record.fields)) |field| {
+                        if (field.kind == .variable_slot) try bound_fields.append(self.allocator, field.ty);
+                    }
+                },
+                .primitive, .empty_record, .tuple, .tag_union, .list, .box, .function, .variable => {},
             }
             try self.program.appendDescriptorComponents(ty, &pending, self.allocator);
         }

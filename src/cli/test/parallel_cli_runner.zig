@@ -13394,6 +13394,8 @@ const derived_component_evidence_stdout =
     \\nested sets: True False True
     \\nested keys: True False True
     \\nested tries: True False True
+    \\kept: True False True True False
+    \\kept optional: True True True True
     \\changing: True False
     \\constant: True False
     \\no payload: False True True True False
