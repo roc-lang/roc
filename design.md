@@ -22856,7 +22856,8 @@ methods it carries, and a `to_inspect` among them can read a polymorphic
 constant at the type's own arguments (Polymorphic Constants). The thunk of a
 value whose type is open there is generic over the worker's scheme: it is one
 worker for every such composition, and captures a type table of the
-descriptors the scheme's variables take, as any other generic entry does.
+descriptors the scheme's variables and row nodes (Methods On Open Rows) take,
+as any other generic entry does.
 
 The types such an instantiation's scheme takes (`Program.instantiateTarget`)
 are first those its callable type relates, then those its own requirements
