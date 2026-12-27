@@ -2667,7 +2667,7 @@ fn getDefaultedTypeStringWithSeen(
     if (is_top_level) {
         try type_writer.write(type_var, .one_line);
     } else {
-        try type_writer.writeWithoutConstraints(type_var);
+        try type_writer.writeWithoutConstraints(type_var, .pos);
     }
 
     // Copy the result since type_writer will be deinitialized
