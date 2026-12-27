@@ -326,7 +326,9 @@ const RootOrdinal = enum(u32) { _ };
 const RootOrdinalColumn = collections.OptionalIndexColumn(RootOrdinal);
 /// A position in one lowered program's root or literal plans.
 const ProgramPlanIndex = enum(u32) { _ };
-const ProgramPlanColumn = collections.OptionalIndexColumn(ProgramPlanIndex);
+/// The plans one lowered program has, by the position of the producer each is
+/// for. It holds the producers of one level, not the whole finalization's.
+const ProgramPlans = collections.DenseMap(u32, ProgramPlanIndex);
 const SlotSymbolColumn = collections.OptionalIndexColumn(static_data_exports.StaticDataSymbolId);
 const OptionalStaticData = collections.OptionalId(lir.LIR.StaticDataId);
 /// A position in a module's pending roots.
@@ -3434,8 +3436,7 @@ const ModuleEvaluation = struct {
         for (0..groups.level_count) |level| {
             try options.checkCancelRequest();
             batch.clearRetainingCapacity();
-            for (groups.groups.items) |group| {
-                if (group.level != level) continue;
+            for (groups.atLevel(level)) |group| {
                 for (groups.membersOf(group)) |local| try batch.append(allocator, @intCast(local));
             }
             std.sort.pdq(u32, batch.items, {}, std.sort.asc(u32));
@@ -3612,7 +3613,7 @@ const ProgramBuild = struct {
         const lowered = &self.lowered.?;
         if (lowered.lir_result.const_roots.items.len != pending.len) finalizationInvariant("the Boxy evaluator's lowering published a different count of compile-time roots than it was asked for");
         if (self.build_options.compile_time_program_observer) |observer| try observer.observe(observer.context, &lowered.lir_result);
-        self.owners = try ModuleOwners.init(allocator, lowered.lir_result.lowering_modules.items, self.modules);
+        self.owners = try ModuleOwners.init(allocator, lowered.lir_result.loweringModules(), self.modules);
         self.owners.?.unfinalized = self.build_options.unfinalized_reports;
         self.program = try initEvaluationProgram(ProgramPtr, allocator, self.lowering_modules, lowered, self.build_options);
         try markRootSlotsUnfilled(self.program.?.ptr(), lowered);
@@ -4098,8 +4099,8 @@ fn evaluateStaged(
     var stage_producers = std.ArrayList(usize).empty;
     defer stage_producers.deinit(allocator);
     // Where each failed producer failed. A later stage reading a failed
-    // value reports the failure there, so every stage's program starts with
-    // the origins the stages before it published.
+    // value reports the failure there, so each stage's program takes the
+    // origins the stages before it published and adds its own while it runs.
     var failure_origins = std.AutoHashMapUnmanaged(StaticSlotEnvironment.ProducerOriginKey, lir.LIR.ComptimeFailureOrigin).empty;
     defer failure_origins.deinit(allocator);
     for (0..groups.level_count) |level| {
@@ -4108,10 +4109,7 @@ fn evaluateStaged(
         stage_literals.clearRetainingCapacity();
         completed_values.clearRetainingCapacity();
         stage_producers.clearRetainingCapacity();
-        for (groups.groups.items) |group| {
-            if (group.level != level) continue;
-            try stage_producers.appendSlice(allocator, groups.membersOf(group));
-        }
+        for (groups.atLevel(level)) |group| try stage_producers.appendSlice(allocator, groups.membersOf(group));
         std.sort.pdq(usize, stage_producers.items, {}, std.sort.asc(usize));
         completed.level = @intCast(level);
         for (stage_producers.items) |ordinal| {
@@ -4147,12 +4145,12 @@ fn evaluateStaged(
         defer program_storage.deinit();
         const program = program_storage.ptr();
         const slots = if (ProgramPtr == *DevProgram) &program.slots else program.slotEnvironment();
-        var inherited = failure_origins.iterator();
-        while (inherited.next()) |entry| try slots.producer_origins.put(slots.allocator, entry.key_ptr.*, entry.value_ptr.*);
+        slots.producer_origins = failure_origins;
+        failure_origins = .empty;
         try evaluation.enterStage(stage, program, stage_roots.items);
         try evaluation.evaluateLevel(&groups, level);
-        var stage_origins = slots.producer_origins.iterator();
-        while (stage_origins.next()) |entry| try failure_origins.put(allocator, entry.key_ptr.*, entry.value_ptr.*);
+        failure_origins = slots.producer_origins;
+        slots.producer_origins = .empty;
         // The stage's image holds the values it read and the ones it
         // completed.
         const frozen = try program.freezeCompleted();
@@ -4234,8 +4232,8 @@ fn Evaluation(comptime ProgramPtr: type) type {
         lowered: *lir.CheckedPipeline.LoweredProgram = undefined,
         program: ProgramPtr = undefined,
         /// The current program's plan of each producer it evaluates.
-        root_plans: ProgramPlanColumn,
-        literal_plans: ProgramPlanColumn,
+        root_plans: ProgramPlans,
+        literal_plans: ProgramPlans,
 
         fn init(
             self: *Self,
@@ -4310,11 +4308,7 @@ fn Evaluation(comptime ProgramPtr: type) type {
             var literal_failures = try LiteralRootFailures.init(allocator, producers.literals.len);
             errdefer literal_failures.deinit(allocator);
             const literal_programs = try allocator.alloc(?*lir.CheckedPipeline.LoweredProgram, producers.literals.len);
-            errdefer allocator.free(literal_programs);
             @memset(literal_programs, null);
-            var root_plans = try ProgramPlanColumn.initFilled(allocator, producers.roots.len);
-            errdefer root_plans.deinit(allocator);
-            const literal_plans = try ProgramPlanColumn.initFilled(allocator, producers.literals.len);
             self.* = .{
                 .allocator = allocator,
                 .modules = modules,
@@ -4327,8 +4321,8 @@ fn Evaluation(comptime ProgramPtr: type) type {
                 .literal_done = literal_done,
                 .literal_failures = literal_failures,
                 .literal_programs = literal_programs,
-                .root_plans = root_plans,
-                .literal_plans = literal_plans,
+                .root_plans = ProgramPlans.init(allocator),
+                .literal_plans = ProgramPlans.init(allocator),
             };
             self.owners.literal_failures = &self.literal_failures;
         }
@@ -4343,8 +4337,8 @@ fn Evaluation(comptime ProgramPtr: type) type {
             self.allocator.free(self.literal_done);
             self.literal_failures.deinit(self.allocator);
             self.allocator.free(self.literal_programs);
-            self.root_plans.deinit(self.allocator);
-            self.literal_plans.deinit(self.allocator);
+            self.root_plans.deinit();
+            self.literal_plans.deinit();
             self.owners.deinit(self.allocator);
         }
 
@@ -4354,23 +4348,25 @@ fn Evaluation(comptime ProgramPtr: type) type {
         fn enterStage(self: *Self, lowered: *lir.CheckedPipeline.LoweredProgram, program: ProgramPtr, root_ordinals: []const u32) FinalizeError!void {
             self.lowered = lowered;
             self.program = program;
-            self.root_plans.clearAll();
-            self.literal_plans.clearAll();
+            self.root_plans.clearRetainingCapacity();
+            self.literal_plans.clearRetainingCapacity();
             const const_roots = lowered.lir_result.const_roots.items;
             if (const_roots.len != root_ordinals.len) finalizationInvariant("lowered program published a different count of compile-time roots than it was asked for");
             for (const_roots, root_ordinals, 0..) |plan, ordinal, index| {
                 const producer = self.producers.roots[ordinal];
                 if (plan.owner != producer.owner or !std.meta.eql(plan.request, producer.request))
                     finalizationInvariant("lowered program changed a compile-time root's plan");
-                self.root_plans.set(ordinal, @fromBackingInt(@as(u32, @intCast(index))));
+                try self.root_plans.put(ordinal, @fromBackingInt(@as(u32, @intCast(index))));
             }
             for (lowered.lir_result.literal_roots.items, 0..) |plan, index| {
                 const raw = @backingInt(plan.id);
-                if (raw >= self.literal_plans.len() or self.literal_plans.isPresent(raw))
+                const entry = try self.literal_plans.getOrPut(raw);
+                if (raw >= self.producers.literals.len or entry.found_existing)
                     finalizationInvariant("lowered program published a literal root outside its producers");
-                self.literal_plans.set(raw, @fromBackingInt(@as(u32, @intCast(index))));
+                entry.value_ptr.* = @fromBackingInt(@as(u32, @intCast(index)));
                 self.literal_programs[raw] = lowered;
             }
+            if (builtin.mode != .debug) return;
             // Every compile-time value slot is some producer's.
             for (lowered.lir_result.static_data_values.items) |slot| {
                 const root = slot.compile_time_root orelse continue;
@@ -4408,12 +4404,12 @@ fn Evaluation(comptime ProgramPtr: type) type {
         }
 
         fn rootPlan(self: *const Self, ordinal: usize) LirProgram.ConstRootPlan {
-            const index = self.root_plans.get(ordinal) orelse finalizationInvariant("a compile-time root ran in a program that does not lower it");
+            const index = self.root_plans.get(@intCast(ordinal)) orelse finalizationInvariant("a compile-time root ran in a program that does not lower it");
             return self.lowered.lir_result.const_roots.items[@backingInt(index)];
         }
 
         fn literalPlan(self: *const Self, index: usize) LirProgram.LiteralRootPlan {
-            const plan = self.literal_plans.get(index) orelse finalizationInvariant("a literal root ran in a program that does not lower it");
+            const plan = self.literal_plans.get(@intCast(index)) orelse finalizationInvariant("a literal root ran in a program that does not lower it");
             return self.lowered.lir_result.literal_roots.items[@backingInt(plan)];
         }
 
@@ -4422,13 +4418,13 @@ fn Evaluation(comptime ProgramPtr: type) type {
         fn evaluateLevel(self: *Self, groups: *const ProducerGroups, level: usize) FinalizeError!void {
             var batch = std.ArrayList(usize).empty;
             defer batch.deinit(self.allocator);
-            for (groups.groups.items) |group| {
-                if (group.level != level or group.cyclic) continue;
+            for (groups.atLevel(level)) |group| {
+                if (group.cyclic) continue;
                 try batch.appendSlice(self.allocator, groups.membersOf(group));
             }
             try self.evaluateBatch(batch.items);
-            for (groups.groups.items) |group| {
-                if (group.level != level or !group.cyclic) continue;
+            for (groups.atLevel(level)) |group| {
+                if (!group.cyclic) continue;
                 try self.evaluateCycle(groups.membersOf(group));
             }
         }
@@ -4649,9 +4645,18 @@ const ProducerGroups = struct {
         cyclic: bool,
     };
 
+    /// The groups, by level; within a level, each after every group before it
+    /// in the graph walk.
     groups: std.ArrayList(Group) = .empty,
     member_list: std.ArrayList(usize) = .empty,
+    /// Where each level's groups start in `groups`, then their count.
+    level_starts: []u32 = &.{},
     level_count: usize = 0,
+
+    fn atLevel(self: *const ProducerGroups, level: usize) []const Group {
+        return self.groups.items[self.level_starts[level]..self.level_starts[level + 1]];
+    }
+
     fn membersOf(self: *const ProducerGroups, group: Group) []const usize {
         return self.member_list.items[group.start..][0..group.len];
     }
@@ -4659,10 +4664,28 @@ const ProducerGroups = struct {
     fn deinit(self: *ProducerGroups, allocator: Allocator) void {
         self.groups.deinit(allocator);
         self.member_list.deinit(allocator);
+        allocator.free(self.level_starts);
     }
 
-    /// Tarjan's algorithm over canonical producers; groups come out after
-    /// every group they read.
+    /// Order the groups the graph walk emitted by level.
+    fn orderByLevel(self: *ProducerGroups, allocator: Allocator) Allocator.Error!void {
+        const starts = try allocator.alloc(u32, self.level_count + 1);
+        self.level_starts = starts;
+        @memset(starts, 0);
+        for (self.groups.items) |group| starts[group.level + 1] += 1;
+        for (1..starts.len) |level| starts[level] += starts[level - 1];
+        const next = try allocator.dupe(u32, starts[0..self.level_count]);
+        defer allocator.free(next);
+        const walked = try allocator.dupe(Group, self.groups.items);
+        defer allocator.free(walked);
+        for (walked) |group| {
+            self.groups.items[next[group.level]] = group;
+            next[group.level] += 1;
+        }
+    }
+
+    /// Tarjan's algorithm over canonical producers, whose walk emits each
+    /// group after every group it reads.
     fn build(allocator: Allocator, scheduler: anytype, deps_of: []const []const u32) Allocator.Error!ProducerGroups {
         const count = deps_of.len;
         var result = ProducerGroups{};
@@ -4755,6 +4778,7 @@ const ProducerGroups = struct {
                 result.level_count = @max(result.level_count, level + 1);
             }
         }
+        try result.orderByLevel(allocator);
         return result;
     }
 };
@@ -5558,7 +5582,7 @@ fn testLiteralRootFailureOwnership(allocator: Allocator) (Allocator.Error || err
 }
 
 const GuardProducerSlot = struct {
-    module: checked.ModuleId,
+    module: lir.LIR.LoweringModuleId,
     root: lir.LIR.ComptimeProducer,
 };
 
@@ -5574,12 +5598,11 @@ fn moduleKeyBytesEqual(a: [32]u8, b: [32]u8) bool {
     return base.byte_encoding.digestsEql(&a, &b);
 }
 
-/// The checked module a program lowered whose artifact key is `key`.
-fn loweredModuleOfKey(lir_result: *const lir.Program.Result, key: [32]u8) checked.ModuleId {
-    for (lir_result.lowering_modules.items) |module| {
-        if (moduleKeyBytesEqual(module.bytes, key)) return module;
-    }
-    finalizationInvariant("a failure named a module its program does not lower");
+/// The lowering id of the checked module a program lowered whose artifact key
+/// is `key`.
+fn loweredModuleOfKey(lir_result: *const lir.Program.Result, key: [32]u8) lir.LIR.LoweringModuleId {
+    return lir_result.loweringModuleId(.{ .bytes = key }) orelse
+        finalizationInvariant("a failure named a module its program does not lower");
 }
 
 /// Whether a checked root's failure was reported by that root. A guarded
@@ -5587,14 +5610,12 @@ fn loweredModuleOfKey(lir_result: *const lir.Program.Result, key: [32]u8) checke
 /// runtime, so a root that reads its failed value reports the crash itself.
 fn checkedProducerReportedFailure(
     owners: *const ModuleOwners,
-    module: checked.ModuleId,
+    module: lir.LIR.LoweringModuleId,
     root_id: checked.ComptimeRootId,
 ) bool {
-    for (owners.modules) |owner| {
-        if (!artifactMatches(module, owner.module.key)) continue;
-        return !owner.module.compile_time_roots.root(root_id).guarded;
-    }
-    finalizationInvariant("value guard producer belonged to a module this finalization does not complete");
+    const owner = owners.get(module) orelse
+        finalizationInvariant("value guard producer belonged to a module this finalization does not complete");
+    return !owner.module.compile_time_roots.root(root_id).guarded;
 }
 
 /// What a checked root's failure reports in its own module.
@@ -5651,7 +5672,7 @@ fn reportEmbeddedFailure(
         // naming the literal as the origin: the root's result holds the
         // failure, so the report stays with that result, which a later
         // compilation restores without converting the literal again.
-        if (!artifactMatches(loweredModuleOfKey(lir_result, failed_at.meaning.?.literal_rejection.module), module.key)) {
+        if (!moduleKeyBytesEqual(failed_at.meaning.?.literal_rejection.module, module.key.digest().bytes)) {
             return try reportForeignLiteralRejection(maybe_problem_store, module, root_source.body, owners, site, message);
         }
         if (!owners.report_sites) return .reported_elsewhere;
@@ -6460,66 +6481,50 @@ const InterpreterProgram = struct {
 /// Session-local reverse links from declared producers to all their slots.
 /// Module and root ids are the existing lowering identities, including every
 /// representation of a checked root. No source identities are reconstructed.
+/// Only producers with a slot in the program have a head, so the links cost
+/// what the program declares, not what the finalization evaluates.
 const PublicationSlots = struct {
-    checked_heads: []std.ArrayList(OptionalStaticData),
-    literal_heads: []OptionalStaticData,
+    checked_heads: std.AutoHashMapUnmanaged(CheckedProducer, lir.LIR.StaticDataId) = .empty,
+    literal_heads: std.AutoHashMapUnmanaged(lir.LIR.LiteralRootId, lir.LIR.StaticDataId) = .empty,
     next: collections.OptionalIndexColumn(lir.LIR.StaticDataId),
 
+    const CheckedProducer = struct {
+        owner: lir.LIR.LoweringModuleId,
+        root: checked.ComptimeRootId,
+    };
+
     fn init(allocator: Allocator, result: *const LirProgram.Result) Allocator.Error!PublicationSlots {
-        const checked_heads = try allocator.alloc(std.ArrayList(OptionalStaticData), result.lowering_modules.items.len);
-        @memset(checked_heads, .empty);
-        errdefer {
-            for (checked_heads) |*heads| heads.deinit(allocator);
-            allocator.free(checked_heads);
-        }
-        var literal_heads = std.ArrayList(OptionalStaticData).empty;
-        errdefer literal_heads.deinit(allocator);
-        var next = try collections.OptionalIndexColumn(lir.LIR.StaticDataId).initFilled(allocator, result.static_data_values.items.len);
-        errdefer next.deinit(allocator);
-        var last_key: ?checked.ModuleId = null;
-        var last_owner: lir.LIR.LoweringModuleId = undefined;
+        var self = PublicationSlots{
+            .next = try collections.OptionalIndexColumn(lir.LIR.StaticDataId).initFilled(allocator, result.static_data_values.items.len),
+        };
+        errdefer self.deinit(allocator);
         for (result.static_data_values.items, 0..) |entry, index| {
             const root = entry.compile_time_root orelse continue;
-            const head = switch (root.root) {
-                .literal => |id| blk: {
-                    const raw = @backingInt(id);
-                    if (raw >= literal_heads.items.len) try literal_heads.appendNTimes(allocator, .none, raw + 1 - literal_heads.items.len);
-                    break :blk &literal_heads.items[raw];
-                },
+            const slot: lir.LIR.StaticDataId = @fromBackingInt(@intCast(index));
+            const previous: ?lir.LIR.StaticDataId = switch (root.root) {
+                .literal => |id| if (try self.literal_heads.fetchPut(allocator, id, slot)) |head| head.value else null,
                 .checked => |id| blk: {
-                    const reuse = if (last_key) |key| key.eql(root.module) else false;
-                    if (!reuse) {
-                        last_owner = result.loweringModuleId(root.module) orelse
-                            finalizationInvariant("compile-time slot has no declared module");
-                        last_key = root.module;
-                    }
-                    const heads = &checked_heads[@backingInt(last_owner)];
-                    const raw = @backingInt(id);
-                    if (raw >= heads.items.len) try heads.appendNTimes(allocator, .none, raw + 1 - heads.items.len);
-                    break :blk &heads.items[raw];
+                    const owner = result.loweringModuleId(root.module) orelse
+                        finalizationInvariant("compile-time slot has no declared module");
+                    const head = try self.checked_heads.fetchPut(allocator, .{ .owner = owner, .root = id }, slot);
+                    break :blk if (head) |prior| prior.value else null;
                 },
             };
-            if (head.get()) |previous| next.set(index, previous);
-            head.* = .some(@fromBackingInt(@intCast(index)));
+            if (previous) |head| self.next.set(index, head);
         }
-        return .{ .checked_heads = checked_heads, .literal_heads = try literal_heads.toOwnedSlice(allocator), .next = next };
+        return self;
     }
 
     fn first(self: *const PublicationSlots, owner: lir.LIR.LoweringModuleId, producer: lir.LIR.ComptimeProducer) ?lir.LIR.StaticDataId {
         return switch (producer) {
-            .literal => |id| if (@backingInt(id) < self.literal_heads.len) self.literal_heads[@backingInt(id)].get() else null,
-            .checked => |id| blk: {
-                const heads = self.checked_heads[@backingInt(owner)].items;
-                const raw = @backingInt(id);
-                break :blk if (raw < heads.len) heads[raw].get() else null;
-            },
+            .literal => |id| self.literal_heads.get(id),
+            .checked => |id| self.checked_heads.get(.{ .owner = owner, .root = id }),
         };
     }
 
     fn deinit(self: *PublicationSlots, allocator: Allocator) void {
-        for (self.checked_heads) |*heads| heads.deinit(allocator);
-        allocator.free(self.checked_heads);
-        allocator.free(self.literal_heads);
+        self.checked_heads.deinit(allocator);
+        self.literal_heads.deinit(allocator);
         self.next.deinit(allocator);
     }
 };
@@ -6534,12 +6539,10 @@ fn testPublicationSlots(allocator: Allocator) (Allocator.Error || error{TestExpe
     defer result.deinit();
     var keys = [_]checked.ModuleId{ .{}, .{} };
     keys[1].bytes[0] = 1;
-    try result.setLoweringModules(&keys);
+    try result.appendLoweringModules(&keys);
     const first_module = result.loweringModuleId(keys[0]).?;
     const second_module = result.loweringModuleId(keys[1]).?;
-    const literal_id: lir.LIR.LiteralRootId = @fromBackingInt(@intCast(result.literal_roots.items.len));
-    // Only the literal table's length is used to allocate its dense index.
-    try result.literal_roots.append(allocator, undefined);
+    const literal_id: lir.LIR.LiteralRootId = @fromBackingInt(@intCast(0));
     const producers = [_]lir.LIR.ComptimeProducer{
         .{ .checked = @fromBackingInt(@intCast(7)) },
         .{ .checked = @fromBackingInt(@intCast(7)) },
@@ -6762,7 +6765,7 @@ const StaticSlotEnvironment = struct {
     }
 
     fn publishFailureOrigin(self: *StaticSlotEnvironment, module: lir.LIR.LoweringModuleId, producer: lir.LIR.ComptimeProducer, origin: lir.LIR.ComptimeFailureOrigin, lir_result: *const lir.Program.Result) Allocator.Error!void {
-        try self.producer_origins.put(self.allocator, .{ .module = lir_result.lowering_modules.items[@backingInt(module)].bytes, .producer = producer }, origin);
+        try self.producer_origins.put(self.allocator, .{ .module = lir_result.loweringModules()[@backingInt(module)].bytes, .producer = producer }, origin);
     }
 
     /// `failed_at`, located where its producer failed when it is a read of a
@@ -7915,7 +7918,7 @@ pub fn failedAtCheckedError(meaning: ?lir.LIR.FailureMeaning) bool {
 fn failedLiteralRejection(lir_result: *const lir.Program.Result, meaning: ?lir.LIR.FailureMeaning) ?lir.LIR.LiteralRejectionSite {
     return switch (meaning orelse return null) {
         .literal_rejection => |literal| .{
-            .owner = lir_result.loweringModuleId(loweredModuleOfKey(lir_result, literal.module)).?,
+            .owner = loweredModuleOfKey(lir_result, literal.module),
             .node = literal.node,
             .kind = literal.kind,
         },
@@ -8150,7 +8153,7 @@ fn appendCompileTimeExhaustivenessProblem(
     const checked_site = failure.checked_site orelse {
         finalizationInvariant("empirical exhaustiveness failure had no checked site id");
     };
-    const site_owner = lir_result.loweringModuleId(loweredModuleOfKey(lir_result, failure.module)).?;
+    const site_owner = loweredModuleOfKey(lir_result, failure.module);
     var alias: ?u32 = owners.position(site_owner) orelse
         finalizationInvariant("empirical exhaustiveness failure named a checked module this finalization does not complete");
     discardUnreachedRootComptimeSites(owners, lir_result, root_proc, site_owner, checked_site);
@@ -8770,7 +8773,7 @@ test "module owners resolve a lowered program's module ids to their finalized mo
     keys[0].bytes[0] = 1;
     keys[1].bytes[0] = 2;
     keys[2].bytes[0] = 3;
-    try program.setLoweringModules(&keys);
+    try program.appendLoweringModules(&keys);
 
     // Finalization completes a subset of the lowering's modules, in an order
     // of its own. Only `key` is read, so the rest of each artifact stays out
@@ -8785,7 +8788,7 @@ test "module owners resolve a lowered program's module ids to their finalized mo
         .{ .module = &artifacts[2], .problem_store = null },
     };
 
-    var owners = try ModuleOwners.init(allocator, program.lowering_modules.items, &modules);
+    var owners = try ModuleOwners.init(allocator, program.loweringModules(), &modules);
     defer owners.deinit(allocator);
     try std.testing.expectEqual(@as(?u32, 1), owners.position(.first));
     try std.testing.expectEqual(@as(?u32, null), owners.position(@fromBackingInt(@intCast(1))));
@@ -9228,7 +9231,7 @@ fn testInterpreterSlot(failure_message: ?[]const u8) (FinalizeError || Interpret
     defer lowered.deinit();
     const result = &lowered.lir_result;
     const module_key: checked.ModuleId = .{};
-    try result.setLoweringModules(&.{module_key});
+    try result.appendLoweringModules(&.{module_key});
     const module_id = result.loweringModuleId(module_key).?;
     var checked_roots = std.ArrayList(checked.CompileTimeRoot).empty;
     defer checked_roots.deinit(allocator);

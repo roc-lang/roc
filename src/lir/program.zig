@@ -515,6 +515,84 @@ pub const BoxyScopeTemplate = struct {
     template: u32,
 };
 
+/// The source files and checked modules of one producer program, which every
+/// program lowered from it names by the same dense ids. The tables are
+/// counted by the programs reading them, so lowering a program from a
+/// producer that already has them costs nothing per module, and a program
+/// can outlive its producer.
+pub const ModuleTables = struct {
+    allocator: Allocator,
+    holders: std.atomic.Value(u32) = .init(1),
+    source_files: LirStore.SourceFileTable = .{},
+    /// Checked modules of the lowering, addressed by `LIR.LoweringModuleId`.
+    lowering_modules: std.ArrayList(checked.ModuleId) = .empty,
+    /// What failure meanings name each lowering module by
+    /// (`LirStore.lowering_module_identities`).
+    failure_identities: std.ArrayList([32]u8) = .empty,
+    ids_by_key: std.AutoHashMapUnmanaged([32]u8, LIR.LoweringModuleId) = .empty,
+    ids_by_failure_identity: std.AutoHashMapUnmanaged([32]u8, LIR.LoweringModuleId) = .empty,
+
+    fn create(allocator: Allocator) Allocator.Error!*ModuleTables {
+        const self = try allocator.create(ModuleTables);
+        self.* = .{ .allocator = allocator };
+        return self;
+    }
+
+    /// The tables of a program whose failure meanings name each module by its
+    /// checked key, held by the caller.
+    pub fn build(
+        allocator: Allocator,
+        files: []const base.SourceFileEntry,
+        modules: []const checked.ModuleId,
+    ) Allocator.Error!*ModuleTables {
+        const self = try create(allocator);
+        errdefer self.release();
+        self.source_files = try LirStore.SourceFileTable.build(allocator, files);
+        try self.reserve(modules.len);
+        for (modules) |module| _ = try self.append(module, module.bytes);
+        return self;
+    }
+
+    fn reserve(self: *ModuleTables, count: usize) Allocator.Error!void {
+        try self.lowering_modules.ensureUnusedCapacity(self.allocator, count);
+        try self.failure_identities.ensureUnusedCapacity(self.allocator, count);
+        try self.ids_by_key.ensureUnusedCapacity(self.allocator, @intCast(count));
+        try self.ids_by_failure_identity.ensureUnusedCapacity(self.allocator, @intCast(count));
+    }
+
+    fn append(self: *ModuleTables, module: checked.ModuleId, identity: [32]u8) Allocator.Error!LIR.LoweringModuleId {
+        if (self.holders.load(.monotonic) != 1) base.invariant("a lowering module was added to tables other programs read", .{});
+        try self.reserve(1);
+        const id: LIR.LoweringModuleId = @fromBackingInt(@intCast(self.lowering_modules.items.len));
+        const keyed = self.ids_by_key.getOrPutAssumeCapacity(module.bytes);
+        if (keyed.found_existing) base.invariant("two lowering modules share a checked key", .{});
+        keyed.value_ptr.* = id;
+        const named = self.ids_by_failure_identity.getOrPutAssumeCapacity(identity);
+        if (named.found_existing) base.invariant("two lowering modules share the identity failure meanings name them by", .{});
+        named.value_ptr.* = id;
+        self.lowering_modules.appendAssumeCapacity(module);
+        self.failure_identities.appendAssumeCapacity(identity);
+        return id;
+    }
+
+    fn retain(self: *ModuleTables) *ModuleTables {
+        _ = self.holders.fetchAdd(1, .monotonic);
+        return self;
+    }
+
+    /// Give up one holder's use of the tables, freeing them with the last.
+    pub fn release(self: *ModuleTables) void {
+        if (self.holders.fetchSub(1, .acq_rel) != 1) return;
+        const allocator = self.allocator;
+        self.source_files.deinit(allocator);
+        self.lowering_modules.deinit(allocator);
+        self.failure_identities.deinit(allocator);
+        self.ids_by_key.deinit(allocator);
+        self.ids_by_failure_identity.deinit(allocator);
+        allocator.destroy(self);
+    }
+};
+
 /// Everything one lowering produced: the procedure store, its layouts, the
 /// root and specialization tables, and the static data the program carries.
 pub const Result = struct {
@@ -557,20 +635,19 @@ pub const Result = struct {
     static_data_values: std.ArrayList(StaticDataValue) = .empty,
     comptime_value_guards: std.ArrayList(ComptimeValueGuard) = .empty,
     comptime_sites: std.ArrayList(LIR.ComptimeSite) = .empty,
-    /// Checked modules of the lowering this program came from, addressed by
-    /// `LIR.LoweringModuleId`. Rows that retain a module-local checked id
-    /// name their owner through this table; nothing resolves an owner from
-    /// row order or from the procedure a row ended up in.
-    lowering_modules: std.ArrayList(checked.ModuleId) = .empty,
-    /// Each lowering module by the identity this program's failure meanings
-    /// name it by (`LirStore.lowering_module_identities`), so a consumer
-    /// reads a meaning in checked keys by one lookup per module it names.
-    modules_by_failure_identity: std.AutoHashMapUnmanaged([32]u8, LIR.LoweringModuleId) = .empty,
+    /// The checked modules this program's `LIR.LoweringModuleId`s name. Rows
+    /// that retain a module-local checked id name their owner through this
+    /// table; nothing resolves an owner from row order or from the procedure
+    /// a row ended up in.
+    module_tables: *ModuleTables,
     expect_sites: std.ArrayList(LIR.ExpectSite) = .empty,
     expect_site_ids: std.AutoHashMapUnmanaged(ExpectSiteKey, LIR.ExpectSiteId) = .empty,
 
     pub fn init(allocator: Allocator, target_usize: @import("base").target.TargetUsize) Allocator.Error!Result {
+        const module_tables = try ModuleTables.create(allocator);
+        errdefer module_tables.release();
         return .{
+            .module_tables = module_tables,
             .store = LirStore.init(allocator),
             .layouts = try layout.Store.init(allocator, target_usize),
             .const_types = const_store.ConstTypeStore.init(allocator),
@@ -581,8 +658,6 @@ pub const Result = struct {
     pub fn deinit(self: *Result) void {
         const allocator = self.store.allocator;
         self.comptime_sites.deinit(allocator);
-        self.lowering_modules.deinit(allocator);
-        self.modules_by_failure_identity.deinit(allocator);
         self.expect_site_ids.deinit(allocator);
         self.expect_sites.deinit(allocator);
         for (self.static_data_values.items) |value| if (value.parts) |parts| allocator.free(parts.children);
@@ -612,6 +687,7 @@ pub const Result = struct {
         self.boxy_scope_templates.deinit(allocator);
         self.layouts.deinit();
         self.store.deinit();
+        self.module_tables.release();
     }
 
     pub fn addComptimeSite(
@@ -633,13 +709,25 @@ pub const Result = struct {
         return id;
     }
 
-    /// Publish a program's checked module table. The producer writes it
-    /// once, before any consumer resolves an owner out of it. A program's
-    /// failure meanings name each module by its checked key.
-    pub fn setLoweringModules(self: *Result, modules: []const checked.ModuleId) Allocator.Error!void {
-        self.lowering_modules.clearRetainingCapacity();
-        self.modules_by_failure_identity.clearRetainingCapacity();
-        self.store.lowering_module_identities.clearRetainingCapacity();
+    /// Read the source files and checked modules of the producer program
+    /// `tables` describes.
+    pub fn shareModuleTables(self: *Result, tables: *ModuleTables) void {
+        std.debug.assert(self.loweringModules().len == 0);
+        self.module_tables.release();
+        self.module_tables = tables.retain();
+        self.store.borrowSourceFiles(&tables.source_files);
+        self.store.lowering_module_identities = .fromBorrowedSlice(tables.failure_identities.items);
+    }
+
+    /// The checked modules of the lowering this program came from, by
+    /// `LIR.LoweringModuleId`.
+    pub fn loweringModules(self: *const Result) []const checked.ModuleId {
+        return self.module_tables.lowering_modules.items;
+    }
+
+    /// Give each of `modules` the next dense lowering id. The program's
+    /// failure meanings name each by its checked key.
+    pub fn appendLoweringModules(self: *Result, modules: []const checked.ModuleId) Allocator.Error!void {
         for (modules) |module| _ = try self.appendLoweringModule(module, module.bytes);
     }
 
@@ -648,13 +736,8 @@ pub const Result = struct {
     /// (`LirStore.lowering_module_identities`): its checked key in a
     /// program, its link name in a module unit.
     pub fn appendLoweringModule(self: *Result, module: checked.ModuleId, identity: [32]u8) Allocator.Error!LIR.LoweringModuleId {
-        const id: LIR.LoweringModuleId = @fromBackingInt(@intCast(self.lowering_modules.items.len));
-        try self.lowering_modules.ensureUnusedCapacity(self.store.allocator, 1);
-        const named = try self.modules_by_failure_identity.getOrPut(self.store.allocator, identity);
-        if (named.found_existing) base.invariant("two lowering modules share the identity failure meanings name them by", .{});
-        named.value_ptr.* = id;
-        try self.store.lowering_module_identities.append(self.store.allocator, identity);
-        self.lowering_modules.appendAssumeCapacity(module);
+        const id = try self.module_tables.append(module, identity);
+        self.store.lowering_module_identities = .fromBorrowedSlice(self.module_tables.failure_identities.items);
         return id;
     }
 
@@ -673,17 +756,14 @@ pub const Result = struct {
     }
 
     fn checkedKeyOfFailureIdentity(self: *const Result, identity: [32]u8) [32]u8 {
-        const id = self.modules_by_failure_identity.get(identity) orelse base.invariant("a failure meaning names a module its program does not lower", .{});
-        return self.lowering_modules.items[@backingInt(id)].bytes;
+        const id = self.module_tables.ids_by_failure_identity.get(identity) orelse base.invariant("a failure meaning names a module its program does not lower", .{});
+        return self.loweringModules()[@backingInt(id)].bytes;
     }
 
     /// The dense id this program gave a checked module, when the module was
     /// part of its lowering input.
     pub fn loweringModuleId(self: *const Result, key: checked.ModuleId) ?LIR.LoweringModuleId {
-        for (self.lowering_modules.items, 0..) |candidate, index| {
-            if (std.mem.eql(u8, &candidate.bytes, &key.bytes)) return @fromBackingInt(@intCast(@as(u32, @intCast(index))));
-        }
-        return null;
+        return self.module_tables.ids_by_key.get(key.bytes);
     }
 
     /// Intern one source `expect` so generated code can use a dense counter.
@@ -775,11 +855,11 @@ test "lowering module table resolves checked module provenance both ways" {
     keys[0].bytes[0] = 7;
     keys[1].bytes[0] = 8;
     keys[2].bytes[0] = 9;
-    try result.setLoweringModules(&keys);
+    try result.appendLoweringModules(&keys);
 
     for (keys, 0..) |key, index| {
         const id: LIR.LoweringModuleId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
-        try std.testing.expectEqualSlices(u8, &key.bytes, &result.lowering_modules.items[@backingInt(id)].bytes);
+        try std.testing.expectEqualSlices(u8, &key.bytes, &result.loweringModules()[@backingInt(id)].bytes);
         try std.testing.expectEqual(id, result.loweringModuleId(key).?);
     }
 
@@ -793,7 +873,33 @@ test "lowering module table resolves checked module provenance both ways" {
     const stored = result.comptime_sites.items[@backingInt(site)];
     try std.testing.expectEqual(owner, stored.owner);
     try std.testing.expectEqual(@as(?LIR.CheckedExhaustivenessSiteId, @fromBackingInt(@intCast(41))), stored.checked_site.get());
-    try std.testing.expectEqualSlices(u8, &keys[2].bytes, &result.lowering_modules.items[@backingInt(stored.owner)].bytes);
+    try std.testing.expectEqualSlices(u8, &keys[2].bytes, &result.loweringModules()[@backingInt(stored.owner)].bytes);
+}
+
+test "programs lowered from one producer read one set of module tables" {
+    const allocator = std.testing.allocator;
+    const keys = [_]checked.ModuleId{ .{ .bytes = @splat(1) }, .{ .bytes = @splat(2) } };
+    const tables = try ModuleTables.build(allocator, &.{
+        .{ .name = "Cfg", .qualified_name = "app.Cfg", .module_identity = @splat(3) },
+        .{ .name = "Utils", .qualified_name = "pf.Utils", .module_identity = @splat(4) },
+    }, &keys);
+
+    var first = try Result.init(allocator, .u64);
+    first.shareModuleTables(tables);
+    var second = try Result.init(allocator, .u64);
+    defer second.deinit();
+    second.shareModuleTables(tables);
+    tables.release();
+    try std.testing.expectEqual(first.loweringModules().ptr, second.loweringModules().ptr);
+
+    // A program keeps the tables after the producer and its siblings go.
+    first.deinit();
+    try std.testing.expectEqual(@as(u32, 2), second.store.sourceFileCount());
+    try std.testing.expectEqualStrings("Utils", second.store.sourceFileName(1));
+    try std.testing.expectEqualStrings("pf.Utils", second.store.sourceFileQualifiedName(1));
+    try std.testing.expectEqual(@as([32]u8, @splat(4)), second.store.sourceFileModuleIdentity(1));
+    const id = second.loweringModuleId(keys[1]).?;
+    try std.testing.expectEqual(keys[1].bytes, second.store.loweringModuleIdentity(id));
 }
 
 test "program declarations are referenced" {

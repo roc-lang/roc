@@ -3294,6 +3294,16 @@ evaluation filled, whose frozen bytes are the value's definition there, or as
 the construction it completed to. No consumer lowers code only another
 consumer runs.
 
+A consumer costs what it lowers. Everything lowering reads about the whole
+Solved program, such as the digests that name its functions, is indexed once
+(`SolvedLirLower.ProgramIndex`), by the first consumer, and borrowed by every
+one; the source-file and checked-module tables a lowered program carries are
+shared and counted (`Program.ModuleTables`), since a consumer's program can
+outlive the producer. Everything a consumer keeps for itself is keyed by what
+it reaches: no consumer allocates, clears, or walks a table sized by the
+producer program, so a chain of N compile-time values, one level each, costs
+N small consumers rather than N times the program.
+
 For a separate runtime consumer continuing the evaluation's Solved program,
 completed values are transcoded while that
 consumer still owns its complete, uncompacted LIR representation tables. The

@@ -103,7 +103,7 @@ const Pass = struct {
             errdefer own.deinit(self.allocator);
             for (self.result.const_roots.items) |root| {
                 const id = root.request.compile_time_root.get() orelse continue;
-                try own.put(self.allocator, ownValue(self.result.lowering_modules.items[@backingInt(root.owner)], .{ .checked = id }), {});
+                try own.put(self.allocator, ownValue(self.result.loweringModules()[@backingInt(root.owner)], .{ .checked = id }), {});
             }
             for (self.result.literal_roots.items) |root| try own.put(self.allocator, ownValue(root.module, .{ .literal = root.id }), {});
             self.own_values = own;

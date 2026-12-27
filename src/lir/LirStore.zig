@@ -1128,8 +1128,8 @@ source_file_qualified_ends: GuardedList.List(u32, "LirStore.source_file_qualifie
 /// module?") must use these, never names.
 source_file_identities: GuardedList.List([32]u8, "LirStore.source_file_identities"),
 /// The identity code generation names each `LoweringModuleId` by in failure
-/// meanings (`failureMeaning`), written only through `Program.Result`'s
-/// lowering-module table: the checked artifact key in a program, and in a
+/// meanings (`failureMeaning`), borrowed from the `Program.ModuleTables` of
+/// the `Program.Result` holding this store: the checked artifact key in a program, and in a
 /// module unit the module's link name, which the unit's object key covers, so
 /// an object reused across compilations names no module by an identity that
 /// changed without changing its key (design.md "Per-Module Output").
@@ -1399,17 +1399,70 @@ fn setProcDebugNameIndex(self: *Self, id: LirProcSpecId, string: base.StringLite
     self.proc_debug_names.set(@backingInt(id), string);
 }
 
-/// Copies the source file table from a lowering stage's program.
+/// The flattened form of a program's source files that a store's
+/// `source_file_*` lists hold.
+pub const SourceFileTable = struct {
+    bytes: std.ArrayList(u8) = .empty,
+    ends: std.ArrayList(u32) = .empty,
+    qualified_bytes: std.ArrayList(u8) = .empty,
+    qualified_ends: std.ArrayList(u32) = .empty,
+    identities: std.ArrayList([32]u8) = .empty,
+
+    pub fn build(allocator: Allocator, files: []const base.SourceFileEntry) Allocator.Error!SourceFileTable {
+        var name_bytes: usize = 0;
+        var qualified_name_bytes: usize = 0;
+        for (files) |file| {
+            name_bytes += file.name.len;
+            qualified_name_bytes += file.qualified_name.len;
+        }
+        var table: SourceFileTable = .{};
+        errdefer table.deinit(allocator);
+        try table.bytes.ensureTotalCapacityPrecise(allocator, name_bytes);
+        try table.ends.ensureTotalCapacityPrecise(allocator, files.len);
+        try table.qualified_bytes.ensureTotalCapacityPrecise(allocator, qualified_name_bytes);
+        try table.qualified_ends.ensureTotalCapacityPrecise(allocator, files.len);
+        try table.identities.ensureTotalCapacityPrecise(allocator, files.len);
+        for (files) |file| {
+            table.bytes.appendSliceAssumeCapacity(file.name);
+            table.ends.appendAssumeCapacity(@intCast(table.bytes.items.len));
+            table.qualified_bytes.appendSliceAssumeCapacity(file.qualified_name);
+            table.qualified_ends.appendAssumeCapacity(@intCast(table.qualified_bytes.items.len));
+            table.identities.appendAssumeCapacity(file.module_identity);
+        }
+        return table;
+    }
+
+    pub fn deinit(self: *SourceFileTable, allocator: Allocator) void {
+        self.bytes.deinit(allocator);
+        self.ends.deinit(allocator);
+        self.qualified_bytes.deinit(allocator);
+        self.qualified_ends.deinit(allocator);
+        self.identities.deinit(allocator);
+        self.* = undefined;
+    }
+};
+
+/// Gives this store its own source file table over `files`.
 pub fn setSourceFiles(self: *Self, files: []const base.SourceFileEntry) Allocator.Error!void {
     std.debug.assert(self.source_file_ends.len() == 0);
     std.debug.assert(self.source_file_qualified_ends.len() == 0);
-    for (files) |file| {
-        try self.source_file_bytes.appendSlice(self.allocator, file.name);
-        try self.source_file_ends.append(self.allocator, @intCast(self.source_file_bytes.len()));
-        try self.source_file_qualified_bytes.appendSlice(self.allocator, file.qualified_name);
-        try self.source_file_qualified_ends.append(self.allocator, @intCast(self.source_file_qualified_bytes.len()));
-        try self.source_file_identities.append(self.allocator, file.module_identity);
-    }
+    const table = try SourceFileTable.build(self.allocator, files);
+    self.source_file_bytes = .fromArrayList(table.bytes);
+    self.source_file_ends = .fromArrayList(table.ends);
+    self.source_file_qualified_bytes = .fromArrayList(table.qualified_bytes);
+    self.source_file_qualified_ends = .fromArrayList(table.qualified_ends);
+    self.source_file_identities = .fromArrayList(table.identities);
+}
+
+/// Reads the source files of `table`, which outlives this store.
+pub fn borrowSourceFiles(self: *Self, table: *const SourceFileTable) void {
+    std.debug.assert(self.source_file_ends.len() == 0);
+    std.debug.assert(self.source_file_qualified_ends.len() == 0);
+    self.source_file_bytes = .fromBorrowedSlice(table.bytes.items);
+    self.source_file_ends = .fromBorrowedSlice(table.ends.items);
+    self.source_file_qualified_bytes = .fromBorrowedSlice(table.qualified_bytes.items);
+    self.source_file_qualified_ends = .fromBorrowedSlice(table.qualified_ends.items);
+    self.source_file_identities = .fromBorrowedSlice(table.identities.items);
 }
 
 /// Number of entries in the source file table.

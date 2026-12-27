@@ -196,47 +196,234 @@ pub fn run(
 ) Common.LowerError!Output {
     var owned = solved;
     defer owned.deinit();
-    return runBorrowed(allocator, target_usize, &owned, options);
+    var index = try ProgramIndex.build(allocator, &owned, options.test_plan_metadata);
+    defer index.deinit();
+    return runBorrowed(allocator, target_usize, &owned, &index, options);
 }
+
+/// The initialization condition of one loop-carried payload cell.
+const PayloadCondition = struct {
+    condition: Lifted.LocalId,
+    mask: u64,
+};
+
+/// The facts lowering reads about a whole solved program, derived from it
+/// once. Every consumer of the program borrows the same index, so what a
+/// consumer does on its own is proportional to the code it lowers: a chain of
+/// compile-time constants lowers one consumer per constant, and none of them
+/// may visit every function or expression of the program.
+pub const ProgramIndex = struct {
+    allocator: std.mem.Allocator,
+    /// `Lifted.Program.fnSourceDigest` of every lifted function; see
+    /// `proc_identity.Renderer`.
+    source_digests: []const ?proc_identity.Identity,
+    /// `Lifted.Program.fnLayoutKeyedSourceDigest` of every lifted function;
+    /// see `Lowerer.layoutKeyedIdentity`.
+    layout_keyed_source_digests: []const ?proc_identity.Identity,
+    /// Lifted functions by their stage-stable symbols.
+    source_symbols: std.AutoHashMapUnmanaged(Common.Symbol, Lifted.FnId),
+    /// Producer-authored initialization condition for every loop-carried
+    /// payload cell, read from the loop initializers, so an enclosing shared
+    /// continuation can preserve the exact condition even when its definition
+    /// precedes the loop in expression order.
+    payload_conditions: collections.DenseMap(Lifted.LocalId, PayloadCondition),
+    recursive_value_locals: collections.DenseMap(Lifted.LocalId, void),
+    recursive_value_capture_ids: collections.DenseMap(check.CheckedModule.CaptureId, void),
+    /// The command-level test plan of every producer root that has one, by
+    /// its position in the root plan.
+    test_plans: std.AutoHashMapUnmanaged(u32, Common.RootTestPlanMetadata),
+    /// The source files and checked modules every program lowered from this
+    /// one names.
+    module_tables: *LirProgram.ModuleTables,
+
+    /// Index `solved`, whose roots `test_plan_metadata` describes. The type
+    /// store memoizes the digests read here, which is the only change made to
+    /// the program.
+    pub fn build(
+        allocator: std.mem.Allocator,
+        solved: *Solved.Program,
+        test_plan_metadata: []const Common.RootTestPlanMetadata,
+    ) Common.LowerError!ProgramIndex {
+        const lifted = &solved.lifted;
+        const fn_count = lifted.fnCount();
+
+        const source_digests = try allocator.alloc(?proc_identity.Identity, fn_count);
+        errdefer allocator.free(source_digests);
+        const layout_keyed_source_digests = try allocator.alloc(?proc_identity.Identity, fn_count);
+        errdefer allocator.free(layout_keyed_source_digests);
+        var source_symbols: std.AutoHashMapUnmanaged(Common.Symbol, Lifted.FnId) = .empty;
+        errdefer source_symbols.deinit(allocator);
+        try source_symbols.ensureTotalCapacity(allocator, @intCast(fn_count));
+        for (source_digests, layout_keyed_source_digests, 0..) |*digest, *layout_keyed, index| {
+            const fn_id: Lifted.FnId = @fromBackingInt(@as(u32, @intCast(index)));
+            digest.* = try lifted.fnSourceDigest(fn_id);
+            layout_keyed.* = lifted.fnLayoutKeyedSourceDigest(fn_id);
+            const entry = source_symbols.getOrPutAssumeCapacity(lifted.getFn(fn_id).symbol);
+            if (entry.found_existing) Common.invariant("two lifted functions had the same symbol");
+            entry.value_ptr.* = fn_id;
+        }
+
+        var payload_conditions = try collectPayloadConditions(allocator, lifted);
+        errdefer payload_conditions.deinit();
+
+        var recursive_value_locals = collections.DenseMap(Lifted.LocalId, void).init(allocator);
+        errdefer recursive_value_locals.deinit();
+        var recursive_value_capture_ids = collections.DenseMap(check.CheckedModule.CaptureId, void).init(allocator);
+        errdefer recursive_value_capture_ids.deinit();
+        try collectRecursiveValueLocals(lifted, &recursive_value_locals, &recursive_value_capture_ids);
+
+        var test_plans: std.AutoHashMapUnmanaged(u32, Common.RootTestPlanMetadata) = .empty;
+        errdefer test_plans.deinit(allocator);
+        try test_plans.ensureTotalCapacity(allocator, @intCast(test_plan_metadata.len));
+        for (test_plan_metadata) |metadata| {
+            const entry = test_plans.getOrPutAssumeCapacity(metadata.request_index);
+            if (entry.found_existing) Common.invariant("two test plans described one producer root");
+            entry.value_ptr.* = metadata;
+        }
+
+        const module_tables = try LirProgram.ModuleTables.build(allocator, lifted.sourceFiles(), lifted.loweringModules());
+
+        return .{
+            .allocator = allocator,
+            .module_tables = module_tables,
+            .source_digests = source_digests,
+            .layout_keyed_source_digests = layout_keyed_source_digests,
+            .source_symbols = source_symbols,
+            .payload_conditions = payload_conditions,
+            .recursive_value_locals = recursive_value_locals,
+            .recursive_value_capture_ids = recursive_value_capture_ids,
+            .test_plans = test_plans,
+        };
+    }
+
+    pub fn deinit(self: *ProgramIndex) void {
+        self.module_tables.release();
+        self.test_plans.deinit(self.allocator);
+        self.recursive_value_capture_ids.deinit();
+        self.recursive_value_locals.deinit();
+        self.payload_conditions.deinit();
+        self.source_symbols.deinit(self.allocator);
+        self.allocator.free(self.layout_keyed_source_digests);
+        self.allocator.free(self.source_digests);
+        self.* = undefined;
+    }
+
+    fn collectPayloadConditions(
+        allocator: std.mem.Allocator,
+        lifted: *const Lifted.Program,
+    ) std.mem.Allocator.Error!collections.DenseMap(Lifted.LocalId, PayloadCondition) {
+        var payload_conditions = collections.DenseMap(Lifted.LocalId, PayloadCondition).init(allocator);
+        errdefer payload_conditions.deinit();
+        for (0..lifted.exprCount()) |raw_expr| {
+            const expr_id: Lifted.ExprId = @fromBackingInt(@intCast(@as(u32, @intCast(raw_expr))));
+            const expr = lifted.getExpr(expr_id);
+            if (expr.data != .loop_) continue;
+            const loop = expr.data.loop_;
+            const params = lifted.typedLocalSpan(loop.params);
+            const initial_values = lifted.exprSpan(loop.initial_values);
+            if (params.len != initial_values.len) Common.invariant("loop parameter count differed from initializer count while indexing payload conditions");
+            for (0..params.len) |index| {
+                const initial = lifted.getExpr(GuardedList.at(initial_values, index));
+                if (initial.data != .uninitialized_payload) continue;
+                const param = GuardedList.at(params, index);
+                const condition = initial.data.uninitialized_payload;
+                if (builtin.mode == .debug) {
+                    const sibling = for (0..params.len) |other| {
+                        if (GuardedList.at(params, other).local == condition.condition) break true;
+                    } else false;
+                    if (!sibling) Common.invariant("uninitialized_payload condition was not a parameter of its own loop");
+                }
+                const slot = try payload_conditions.getOrPut(param.local);
+                if (slot.found_existing and (slot.value_ptr.condition != condition.condition or slot.value_ptr.mask != condition.mask)) {
+                    Common.invariant("one loop payload local had conflicting initialization conditions");
+                }
+                slot.value_ptr.* = .{ .condition = condition.condition, .mask = condition.mask };
+            }
+        }
+        return payload_conditions;
+    }
+
+    fn collectRecursiveValueLocals(
+        lifted: *const Lifted.Program,
+        locals: *collections.DenseMap(Lifted.LocalId, void),
+        capture_ids: *collections.DenseMap(check.CheckedModule.CaptureId, void),
+    ) std.mem.Allocator.Error!void {
+        for (lifted.stmtsView()) |stmt| {
+            if (stmt == .let_ and stmt.let_.recursive) {
+                try collectRecursiveValueLocal(lifted, stmt.let_.pat, locals, capture_ids);
+            }
+        }
+    }
+
+    fn collectRecursiveValueLocal(
+        lifted: *const Lifted.Program,
+        pat_id: Lifted.PatId,
+        locals: *collections.DenseMap(Lifted.LocalId, void),
+        capture_ids: *collections.DenseMap(check.CheckedModule.CaptureId, void),
+    ) std.mem.Allocator.Error!void {
+        switch (lifted.getPat(pat_id).data) {
+            .bind => |local| try collectRecursiveValueBind(lifted, local, locals, capture_ids),
+            .tuple => |items| {
+                const item_pats = lifted.patSpan(items);
+                for (0..item_pats.len) |index| {
+                    const item = lifted.getPat(GuardedList.at(item_pats, index));
+                    if (item.data != .bind) Common.invariant("recursive Monotype let tuple must bind each item to one local directly");
+                    try collectRecursiveValueBind(lifted, item.data.bind, locals, capture_ids);
+                }
+            },
+            .wildcard, .as, .record, .list, .tag, .nominal, .int_lit, .dec_lit, .frac_f32_lit, .frac_f64_lit, .str_lit, .str_pattern => Common.invariant("recursive Monotype let statement must bind one local or a tuple of locals directly"),
+        }
+    }
+
+    fn collectRecursiveValueBind(
+        lifted: *const Lifted.Program,
+        local: Lifted.LocalId,
+        locals: *collections.DenseMap(Lifted.LocalId, void),
+        capture_ids: *collections.DenseMap(check.CheckedModule.CaptureId, void),
+    ) std.mem.Allocator.Error!void {
+        try locals.put(local, {});
+        if (lifted.getLocal(local).identity.captureId()) |capture_id| try capture_ids.put(capture_id, {});
+    }
+
+    /// Whether a consumer lowering `manifest`'s share of the program runs a
+    /// test: whether a root it lowers has a test plan. Only a consumer that
+    /// runs tests observes expects. One that shares a test program's producer
+    /// for other roots, as compile-time evaluation does, runs them as
+    /// ordinary expects.
+    fn consumerRunsTests(self: *const ProgramIndex, manifest: ?RootManifest) bool {
+        if (self.test_plans.count() == 0) return false;
+        const selected = (manifest orelse return true).roots orelse return true;
+        for (selected) |position| {
+            if (self.test_plans.contains(position)) return true;
+        }
+        return false;
+    }
+};
 
 /// Lower one consumer's share of a borrowed solved program.
 ///
 /// The solved program is the producer's identity domain: no consumer changes
 /// a decision recorded in it, so several consumers lower from one program
 /// without copying it and without re-running any producer stage. The caller
-/// owns it and must keep it alive for the whole call. The borrow is mutable
-/// only because the producer's type store memoizes the digests read here.
+/// owns it and `index`, built from it, and must keep both alive for the whole
+/// call.
 pub fn runBorrowed(
     allocator: std.mem.Allocator,
     target_usize: base.target.TargetUsize,
-    solved: *Solved.Program,
+    solved: *const Solved.Program,
+    index: *const ProgramIndex,
     options: Options,
 ) Common.LowerError!Output {
     if (options.parallel_metrics) |metrics| metrics.* = .{};
 
-    const source_digests = try allocator.alloc(?proc_identity.Identity, solved.lifted.fnCount());
-    defer allocator.free(source_digests);
-    const layout_keyed_source_digests = try allocator.alloc(?proc_identity.Identity, solved.lifted.fnCount());
-    defer allocator.free(layout_keyed_source_digests);
-    for (source_digests, layout_keyed_source_digests, 0..) |*digest, *layout_keyed, index| {
-        const fn_id: Lifted.FnId = @fromBackingInt(@as(u32, @intCast(index)));
-        digest.* = try solved.lifted.fnSourceDigest(fn_id);
-        layout_keyed.* = solved.lifted.fnLayoutKeyedSourceDigest(fn_id);
-    }
-
-    var lowerer = try Lowerer.init(allocator, target_usize, solved, options);
+    var lowerer = try Lowerer.init(allocator, target_usize, solved, index, options);
     errdefer lowerer.deinit();
     var lambda_set_export: IrExport.LambdaSetExport = .{};
     defer lambda_set_export.deinit();
     if (IrExport.LambdaSetExport.enabled()) lowerer.lambda_set_export = &lambda_set_export;
-    lowerer.source_digests = source_digests;
-    lowerer.layout_keyed_source_digests = layout_keyed_source_digests;
 
-    try lowerer.result.store.setSourceFiles(solved.lifted.sourceFiles());
-    try lowerer.result.setLoweringModules(solved.lifted.loweringModules());
+    lowerer.result.shareModuleTables(index.module_tables);
     try lowerer.prepareExpectSites();
-    try lowerer.indexSourceFns();
-    try lowerer.lowerInlineScopes();
     try lowerer.lower();
     try lowerer.bindRoots();
     try lowerer.lowerReachableFns();
@@ -259,27 +446,6 @@ fn verifyNoCaptureFreePacks(store: *const LirStore) void {
             Common.invariant("a capture-free erased callable was packed at runtime instead of read from static data");
         }
     }
-}
-
-/// Whether this consumer runs a test: whether a root it lowers carries
-/// test-plan metadata. Only a consumer that runs tests observes expects. One
-/// that shares a test program's producer for other roots, as compile-time
-/// evaluation does, runs them as ordinary expects.
-fn consumerRunsTests(
-    allocator: std.mem.Allocator,
-    produced_root_count: usize,
-    options: Options,
-) std.mem.Allocator.Error!bool {
-    if (options.test_plan_metadata.len == 0) return false;
-    const manifest = options.root_manifest orelse return true;
-    const selected = manifest.roots orelse return true;
-    var tested = try std.DynamicBitSetUnmanaged.initEmpty(allocator, produced_root_count);
-    defer tested.deinit(allocator);
-    for (options.test_plan_metadata) |metadata| tested.set(metadata.request_index);
-    for (selected) |position| {
-        if (tested.isSet(position)) return true;
-    }
-    return false;
 }
 
 const CaptureAbi = enum {
@@ -308,11 +474,6 @@ const CaptureSpanId = struct {
     }
 };
 
-/// A capture span not computed yet, or the span: all zeros is absent.
-const OptionalCaptureSpanId = collections.OptionalStruct(CaptureSpanId, "start");
-
-/// Marks a compile-time site column slot whose LIR site is not added yet.
-const ComptimeSiteMap = collections.OptionalIndexColumn(LIR.ComptimeSiteId);
 const FieldUpdateColumn = collections.OptionalIndexColumn(Lifted.ExprId);
 
 /// A capture span identifies its captures structurally (source, start and
@@ -864,12 +1025,8 @@ const Lowerer = struct {
     allocator: std.mem.Allocator,
     solved: *const Solved.Program,
     solved_types: SolvedType.Store.View,
-    /// Checked source digest per lifted function, borrowed for the whole
-    /// lowering; see `proc_identity.Renderer`.
-    source_digests: []const ?proc_identity.Identity = &.{},
-    /// `Lifted.Program.fnLayoutKeyedSourceDigest` per lifted function,
-    /// borrowed for the whole lowering; see `layoutKeyedIdentity`.
-    layout_keyed_source_digests: []const ?proc_identity.Identity = &.{},
+    /// What every consumer of `solved` reads about the whole program.
+    index: *const ProgramIndex,
     post_check_executor: ?base.post_check_task_executor.Executor,
     types: Type.Store,
     result: LirProgram.Result,
@@ -895,6 +1052,9 @@ const Lowerer = struct {
     fn_reachable: std.ArrayList(bool),
     fn_reach_queue: std.ArrayList(Type.FnId),
     inline_plan: SolvedInline.Plan,
+    /// The LIR scope of each lifted inline scope that code lowered under no
+    /// enclosing scope names. Body preparation adds every one a worker reads.
+    inline_scopes: collections.DenseMap(Lifted.InlineScopeId, LIR.InlineScopeId),
     inline_scope_rebases: InlineScopeRebases,
     inline_expects: InlineExpectMode,
     observe_expects: bool,
@@ -915,8 +1075,6 @@ const Lowerer = struct {
     /// Match sites whose `list_map_can_reuse` branch `matchStep` resolved statically,
     /// recorded (Debug only) so the Lambda Mono verifier replays them.
     folded_map_matches: std.ArrayList(Lifted.FoldedMatch),
-    /// Source functions indexed by their stage-stable symbols.
-    source_symbols: std.AutoHashMap(Common.Symbol, Lifted.FnId),
     /// Type digests shared by every procedure identity rendering; see
     /// `proc_identity.Memo`.
     identity_memo: proc_identity.Memo,
@@ -925,13 +1083,10 @@ const Lowerer = struct {
     /// function type that carries the same span.
     capture_types: std.AutoHashMap(CaptureSpanKey, Type.TypeId),
     captures: collections.DenseMap(Lifted.LocalId, CaptureBinding),
-    recursive_value_locals: collections.DenseMap(Lifted.LocalId, void),
-    recursive_value_capture_ids: collections.DenseMap(check.CheckedModule.CaptureId, void),
     recursive_slot_types: collections.DenseMap(Type.TypeId, Type.TypeId),
     own_captures: std.ArrayList(SolvedType.Capture),
-    /// Each lifted function's own capture span, absent until computed. Read
-    /// before written, so it starts cleared to absent (zero).
-    own_capture_spans: []OptionalCaptureSpanId,
+    /// The own capture span of each lifted function whose span was needed.
+    own_capture_spans: collections.DenseMap(Lifted.FnId, CaptureSpanId),
     roots: std.ArrayList(RootEntry),
     literal_roots: std.ArrayList(LiteralRootEntry),
     layout_requests: std.ArrayList(LayoutRequest),
@@ -972,22 +1127,16 @@ const Lowerer = struct {
     /// accesses walks each link once. A body worker keeps its own.
     expr_context_tys: ExprContextTys,
     packed_literals: std.AutoHashMap(PackedLiteralKey, LIR.ListLiteral),
-    root_requests: Common.RootRequests,
     symbols: Common.SymbolGen,
     local_map: collections.DenseMap(Lifted.LocalId, LIR.LocalId),
     typed_local_map: TypedLocalMap,
-    /// Producer-authored initialization condition for every loop-carried
-    /// payload cell. This dense index is built once from loop initializers so
-    /// enclosing shared continuations can preserve the exact condition even
-    /// when their definition precedes the loop in expression order.
-    payload_conditions: collections.DenseMap(Lifted.LocalId, PayloadCondition),
     /// Dense lexical index for sparse loop updates. Local ids are globally
     /// unique, so entering and leaving a loop installs and clears its exact
     /// parameters without scanning enclosing parameter spans per jump.
     active_loop_params: collections.DenseMap(Lifted.LocalId, ActiveLoopParam),
     local_types: collections.DenseMap(LIR.LocalId, Type.TypeId),
-    /// Each lifted compile-time site's LIR site, once it is lowered.
-    comptime_site_map: ComptimeSiteMap,
+    /// The LIR site of each lifted compile-time site lowered so far.
+    comptime_site_map: collections.DenseMap(Lifted.ComptimeSiteId, LIR.ComptimeSiteId),
     next_join_point: u32 = 0,
     loop_stack: std.ArrayList(LoopContext),
     join_stack: std.ArrayList(JoinContext),
@@ -1255,11 +1404,6 @@ const Lowerer = struct {
         after_loop: LIR.CFStmtId,
     };
 
-    const PayloadCondition = struct {
-        condition: Lifted.LocalId,
-        mask: u64,
-    };
-
     const JoinContext = struct {
         source_id: Lifted.JoinPointId,
         join_id: LIR.JoinPointId,
@@ -1308,51 +1452,9 @@ const Lowerer = struct {
         allocator: std.mem.Allocator,
         target_usize: base.target.TargetUsize,
         solved: *const Solved.Program,
+        index: *const ProgramIndex,
         options: Options,
     ) Common.LowerError!Lowerer {
-        // Cached code names a site-named procedure by its code key.
-        var payload_conditions = collections.DenseMap(Lifted.LocalId, PayloadCondition).init(allocator);
-        errdefer payload_conditions.deinit();
-        for (0..solved.lifted.exprCount()) |raw_expr| {
-            const expr_id: Lifted.ExprId = @fromBackingInt(@intCast(@as(u32, @intCast(raw_expr))));
-            const expr = solved.lifted.getExpr(expr_id);
-            if (expr.data != .loop_) continue;
-            const loop = expr.data.loop_;
-            const params = solved.lifted.typedLocalSpan(loop.params);
-            const initial_values = solved.lifted.exprSpan(loop.initial_values);
-            if (params.len != initial_values.len) Common.invariant("loop parameter count differed from initializer count while indexing payload conditions");
-            for (0..params.len) |index| {
-                const initial = solved.lifted.getExpr(GuardedList.at(initial_values, index));
-                if (initial.data != .uninitialized_payload) continue;
-                const param = GuardedList.at(params, index);
-                const condition = initial.data.uninitialized_payload;
-                if (builtin.mode == .debug) {
-                    const sibling = for (0..params.len) |other| {
-                        if (GuardedList.at(params, other).local == condition.condition) break true;
-                    } else false;
-                    if (!sibling) Common.invariant("uninitialized_payload condition was not a parameter of its own loop");
-                }
-                const slot = try payload_conditions.getOrPut(param.local);
-                if (slot.found_existing and (slot.value_ptr.condition != condition.condition or slot.value_ptr.mask != condition.mask)) {
-                    Common.invariant("one loop payload local had conflicting initialization conditions");
-                }
-                slot.value_ptr.* = .{ .condition = condition.condition, .mask = condition.mask };
-            }
-        }
-
-        var comptime_site_map = try ComptimeSiteMap.initFilled(allocator, solved.lifted.comptimeSiteCount());
-        errdefer comptime_site_map.deinit(allocator);
-
-        const own_capture_spans = try allocator.alloc(OptionalCaptureSpanId, solved.lifted.fnCount());
-        errdefer allocator.free(own_capture_spans);
-        @memset(own_capture_spans, OptionalCaptureSpanId.none);
-
-        var recursive_value_locals = collections.DenseMap(Lifted.LocalId, void).init(allocator);
-        errdefer recursive_value_locals.deinit();
-        var recursive_value_capture_ids = collections.DenseMap(check.CheckedModule.CaptureId, void).init(allocator);
-        errdefer recursive_value_capture_ids.deinit();
-        try Lowerer.collectRecursiveValueLocals(&solved.lifted, &recursive_value_locals, &recursive_value_capture_ids);
-
         const workspace_count = if (options.post_check_executor) |executor| executor.lane_count else 0;
         const worker_workspaces = try allocator.alloc(?FnBodyWorkspace, workspace_count);
         errdefer allocator.free(worker_workspaces);
@@ -1362,6 +1464,7 @@ const Lowerer = struct {
             .allocator = allocator,
             .solved = solved,
             .solved_types = solved.types.view(),
+            .index = index,
             .post_check_executor = options.post_check_executor,
             .types = Type.Store.init(allocator),
             .result = try LirProgram.Result.init(allocator, target_usize),
@@ -1375,9 +1478,10 @@ const Lowerer = struct {
             .fn_reachable = .empty,
             .fn_reach_queue = .empty,
             .inline_plan = options.inline_plan,
+            .inline_scopes = collections.DenseMap(Lifted.InlineScopeId, LIR.InlineScopeId).init(allocator),
             .inline_scope_rebases = InlineScopeRebases.init(allocator),
             .inline_expects = options.inline_expects,
-            .observe_expects = try consumerRunsTests(allocator, solved.lifted.rootsView().len, options),
+            .observe_expects = index.consumerRunsTests(options.root_manifest),
             .list_in_place_map = options.list_in_place_map,
             .dict_seed_mode = options.dict_seed_mode,
             .completed_scalar_values = options.completed_scalar_values,
@@ -1391,17 +1495,13 @@ const Lowerer = struct {
             .initializer_queue_index = 0,
             .layout_request_const_plans = options.layout_request_const_plans,
             .parallel_metrics = options.parallel_metrics,
-            .root_requests = .{ .test_plan_metadata = options.test_plan_metadata },
             .folded_map_matches = .empty,
-            .source_symbols = std.AutoHashMap(Common.Symbol, Lifted.FnId).init(allocator),
             .identity_memo = proc_identity.Memo.init(allocator),
             .capture_types = std.AutoHashMap(CaptureSpanKey, Type.TypeId).init(allocator),
             .captures = collections.DenseMap(Lifted.LocalId, CaptureBinding).init(allocator),
-            .recursive_value_locals = recursive_value_locals,
-            .recursive_value_capture_ids = recursive_value_capture_ids,
             .recursive_slot_types = collections.DenseMap(Type.TypeId, Type.TypeId).init(allocator),
             .own_captures = .empty,
-            .own_capture_spans = own_capture_spans,
+            .own_capture_spans = collections.DenseMap(Lifted.FnId, CaptureSpanId).init(allocator),
             .roots = .empty,
             .literal_roots = .empty,
             .layout_requests = .empty,
@@ -1428,10 +1528,9 @@ const Lowerer = struct {
             .symbols = .{ .next = solved.lifted.next_symbol },
             .local_map = collections.DenseMap(Lifted.LocalId, LIR.LocalId).init(allocator),
             .typed_local_map = TypedLocalMap.init(allocator),
-            .payload_conditions = payload_conditions,
             .active_loop_params = collections.DenseMap(Lifted.LocalId, ActiveLoopParam).init(allocator),
             .local_types = collections.DenseMap(LIR.LocalId, Type.TypeId).init(allocator),
-            .comptime_site_map = comptime_site_map,
+            .comptime_site_map = collections.DenseMap(Lifted.ComptimeSiteId, LIR.ComptimeSiteId).init(allocator),
             .loop_stack = .empty,
             .join_stack = .empty,
             .value_consumers = .empty,
@@ -1529,6 +1628,7 @@ const Lowerer = struct {
         self.prepared_worker_fns.deinit();
         self.worker_discovered_fns.deinit(self.allocator);
         self.inline_scope_rebases.deinit();
+        self.inline_scopes.deinit();
         self.folded_map_matches.deinit(self.allocator);
         self.return_forwarding_locals.deinit();
         self.erased_demands.deinit();
@@ -1545,9 +1645,8 @@ const Lowerer = struct {
         self.value_consumers.deinit(self.allocator);
         self.join_stack.deinit(self.allocator);
         self.loop_stack.deinit(self.allocator);
-        self.comptime_site_map.deinit(self.allocator);
+        self.comptime_site_map.deinit();
         self.typed_local_map.deinit();
-        self.payload_conditions.deinit();
         self.active_loop_params.deinit();
         self.local_types.deinit();
         self.local_map.deinit();
@@ -1575,14 +1674,11 @@ const Lowerer = struct {
         self.layout_requests.deinit(self.allocator);
         self.roots.deinit(self.allocator);
         self.literal_roots.deinit(self.allocator);
-        self.allocator.free(self.own_capture_spans);
+        self.own_capture_spans.deinit();
         self.own_captures.deinit(self.allocator);
         self.recursive_slot_types.deinit();
-        self.recursive_value_capture_ids.deinit();
-        self.recursive_value_locals.deinit();
         self.captures.deinit();
         self.capture_types.deinit();
-        self.source_symbols.deinit();
         self.identity_memo.deinit();
         self.fn_reach_queue.deinit(self.allocator);
         self.fn_reachable.deinit(self.allocator);
@@ -1623,9 +1719,8 @@ const Lowerer = struct {
         }
         // Without code keys no procedure is stable.
         if (!self.site_code_keys) return;
-        const stable_sources = try self.allocator.alloc(bool, self.solved.lifted.fnCount());
-        defer self.allocator.free(stable_sources);
-        @memset(stable_sources, false);
+        var stable_sources = collections.DenseMap(Lifted.FnId, void).init(self.allocator);
+        defer stable_sources.deinit();
         var app_callees = std.ArrayList(Lifted.FnId).empty;
         defer app_callees.deinit(self.allocator);
         var members = std.ArrayList(Type.FnId).empty;
@@ -1636,17 +1731,17 @@ const Lowerer = struct {
             if (self.result.store.getProcSpecImmediate(proc).code_key != null) continue;
             app_callees.clearRetainingCapacity();
             try self.solved.lifted.appCalleesReachedBy(self.fn_specs.items[index].source, &app_callees, self.allocator);
-            for (app_callees.items) |callee| stable_sources[@backingInt(callee)] = true;
+            for (app_callees.items) |callee| try stable_sources.put(callee, {});
             members.clearRetainingCapacity();
             const arg_tys = self.types.span(entry.args);
             for (0..arg_tys.len) |arg_index| try self.collectCallableMembers(GuardedList.at(arg_tys, arg_index), &members);
             if (entry.capture_arg_ty.get()) |capture_arg_ty| try self.collectCallableMembers(capture_arg_ty, &members);
             try self.collectCallableMembers(entry.ret, &members);
-            for (members.items) |member| stable_sources[@backingInt(self.fn_specs.items[@backingInt(member)].source)] = true;
+            for (members.items) |member| try stable_sources.put(self.fn_specs.items[@backingInt(member)].source, {});
         }
         for (self.fn_entries.items, 0..) |entry, index| {
             const proc = entry.proc.get() orelse continue;
-            if (!stable_sources[@backingInt(self.fn_specs.items[index].source)]) continue;
+            if (!stable_sources.contains(self.fn_specs.items[index].source)) continue;
             const spec = self.result.store.getProcSpecPtr(proc);
             if (spec.code_key != null) spec.stable_signature = true;
         }
@@ -1692,13 +1787,10 @@ const Lowerer = struct {
         self.result = undefined;
         self.runtime_schemas = RuntimeSchemaStore.init(self.allocator);
         self.local_map = collections.DenseMap(Lifted.LocalId, LIR.LocalId).init(self.allocator);
-        self.payload_conditions = collections.DenseMap(Lifted.LocalId, PayloadCondition).init(self.allocator);
         self.active_loop_params = collections.DenseMap(Lifted.LocalId, ActiveLoopParam).init(self.allocator);
-        self.own_capture_spans = &.{};
+        self.own_capture_spans = collections.DenseMap(Lifted.FnId, CaptureSpanId).init(self.allocator);
         self.own_captures = .empty;
         self.recursive_slot_types = collections.DenseMap(Type.TypeId, Type.TypeId).init(self.allocator);
-        self.recursive_value_capture_ids = collections.DenseMap(check.CheckedModule.CaptureId, void).init(self.allocator);
-        self.recursive_value_locals = collections.DenseMap(Lifted.LocalId, void).init(self.allocator);
         self.typed_local_map = TypedLocalMap.init(self.allocator);
         self.local_types = collections.DenseMap(LIR.LocalId, Type.TypeId).init(self.allocator);
         self.static_initializer_queue = .empty;
@@ -1711,7 +1803,7 @@ const Lowerer = struct {
         self.comptime_read_shares_root = .empty;
         self.comptime_representations = .empty;
         self.comptime_root_slots = std.AutoHashMap(ComptimeRootKey, ComptimeRootSlot).init(self.allocator);
-        self.comptime_site_map = .{};
+        self.comptime_site_map = collections.DenseMap(Lifted.ComptimeSiteId, LIR.ComptimeSiteId).init(self.allocator);
         self.loop_stack = .empty;
         self.join_stack = .empty;
         self.value_consumers = .empty;
@@ -1836,30 +1928,13 @@ const Lowerer = struct {
         }
     }
 
-    fn lowerInlineScopes(self: *Lowerer) Common.LowerError!void {
-        const lifted = self.solved.lifted.view();
-        try self.result.store.inline_scopes.ensureTotalCapacity(self.allocator, lifted.inline_scopes.len);
-        for (lifted.inline_scopes, 0..) |scope, index| {
-            const expected: LIR.InlineScopeId = .fromRow(@intCast(index));
-            const actual = try self.result.store.addInlineScope(.{
-                .source_identity = self.inlineSourceIdentity(scope.source_symbol),
-                .copies_site_code = self.inlineSourceIsSite(scope.source_symbol),
-                .source_name = try self.lowerInlineScopeSourceName(scope.source_symbol),
-                .source_loc = scope.source_loc,
-                .call_site = scope.call_site,
-                .parent = lirInlineScopeId(scope.parent),
-            });
-            if (actual != expected) Common.invariant("LIR inline-scope identities diverged from lifted inline-scope identities");
-        }
-    }
-
     /// Identity of the lifted function an inline scope stands for: its
     /// checked source digest, which names the function the same way in every
     /// program.
     fn inlineSourceIdentity(self: *const Lowerer, source_symbol: Common.Symbol) LIR.ProcIdentity {
         var hasher = base.TypeDigestHasher.init();
         hasher.update("roc.proc.inline-source.v1");
-        const source = self.source_digests[@backingInt(self.sourceFnForSymbol(source_symbol))] orelse
+        const source = self.index.source_digests[@backingInt(self.sourceFnForSymbol(source_symbol))] orelse
             Common.invariant("an inline scope named a lifted function without a checked source identity");
         hasher.update(&source);
         return .{ .bytes = hasher.finalResult() };
@@ -1880,23 +1955,28 @@ const Lowerer = struct {
         return try self.result.store.insertString(self.solved.lifted.names.exportNameText(name));
     }
 
+    /// The LIR scope of `source`, for code lowered inside the enclosing
+    /// scope `outer`.
     fn liftedInlineScopeUnder(
         self: *Lowerer,
         source: Lifted.InlineScopeId,
         outer: LIR.InlineScopeId,
     ) Common.LowerError!LIR.InlineScopeId {
         if (source == Lifted.InlineScopeId.none) return outer;
-        if (outer == LIR.InlineScopeId.none) return lirInlineScopeId(source);
+        if (outer == LIR.InlineScopeId.none and self.worker_callback) {
+            return self.inline_scopes.get(source) orelse
+                self.missingWorkerPreparation("Solved-LIR worker referenced an unprepared inline scope");
+        }
 
-        // Walk up to the nearest ancestor already rebased under `outer`, or to
-        // the root, then rebase the chain back down, root first.
+        // Walk up to the nearest ancestor already lowered under `outer`, or to
+        // the root, then lower the chain back down, root first.
         var chain: std.ArrayList(Lifted.InlineScopeId) = .empty;
         defer chain.deinit(self.allocator);
-        var rebased = outer;
+        var lowered = outer;
         var current = source;
         while (current != Lifted.InlineScopeId.none) {
-            if (self.inline_scope_rebases.get(.{ .source = current, .outer = outer })) |existing| {
-                rebased = existing;
+            if (self.loweredInlineScope(current, outer)) |existing| {
+                lowered = existing;
                 break;
             }
             try chain.append(self.allocator, current);
@@ -1904,17 +1984,30 @@ const Lowerer = struct {
         }
         while (chain.pop()) |scope_id| {
             const source_scope = self.solved.lifted.inlineScope(scope_id);
-            rebased = try self.result.store.addInlineScope(.{
+            lowered = try self.result.store.addInlineScope(.{
                 .source_identity = self.inlineSourceIdentity(source_scope.source_symbol),
                 .copies_site_code = self.inlineSourceIsSite(source_scope.source_symbol),
                 .source_name = try self.lowerInlineScopeSourceName(source_scope.source_symbol),
                 .source_loc = source_scope.source_loc,
                 .call_site = source_scope.call_site,
-                .parent = rebased,
+                .parent = lowered,
             });
-            try self.inline_scope_rebases.put(.{ .source = scope_id, .outer = outer }, rebased);
+            if (outer == LIR.InlineScopeId.none) {
+                try self.inline_scopes.put(scope_id, lowered);
+            } else {
+                try self.inline_scope_rebases.put(.{ .source = scope_id, .outer = outer }, lowered);
+            }
         }
-        return rebased;
+        return lowered;
+    }
+
+    fn loweredInlineScope(
+        self: *const Lowerer,
+        source: Lifted.InlineScopeId,
+        outer: LIR.InlineScopeId,
+    ) ?LIR.InlineScopeId {
+        if (outer == LIR.InlineScopeId.none) return self.inline_scopes.get(source);
+        return self.inline_scope_rebases.get(.{ .source = source, .outer = outer });
     }
 
     fn addKnownCallInlineScope(
@@ -1973,58 +2066,6 @@ const Lowerer = struct {
             .mode = .source,
             .owner = parent.owner,
         };
-    }
-
-    fn indexSourceFns(self: *Lowerer) Common.LowerError!void {
-        for (0..self.solved.lifted.fnCount()) |index| {
-            const fn_id: Lifted.FnId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
-            const fn_ = self.solved.lifted.getFn(fn_id);
-            const result = try self.source_symbols.getOrPut(fn_.symbol);
-            if (result.found_existing) Common.invariant("two lifted functions had the same symbol");
-            result.value_ptr.* = fn_id;
-        }
-    }
-
-    fn collectRecursiveValueLocals(
-        lifted: *const Lifted.Program,
-        locals: *collections.DenseMap(Lifted.LocalId, void),
-        capture_ids: *collections.DenseMap(check.CheckedModule.CaptureId, void),
-    ) std.mem.Allocator.Error!void {
-        for (lifted.stmtsView()) |stmt| {
-            if (stmt == .let_ and stmt.let_.recursive) {
-                try Lowerer.collectRecursiveValueLocal(lifted, stmt.let_.pat, locals, capture_ids);
-            }
-        }
-    }
-
-    fn collectRecursiveValueLocal(
-        lifted: *const Lifted.Program,
-        pat_id: Lifted.PatId,
-        locals: *collections.DenseMap(Lifted.LocalId, void),
-        capture_ids: *collections.DenseMap(check.CheckedModule.CaptureId, void),
-    ) std.mem.Allocator.Error!void {
-        switch (lifted.getPat(pat_id).data) {
-            .bind => |local| try collectRecursiveValueBind(lifted, local, locals, capture_ids),
-            .tuple => |items| {
-                const item_pats = lifted.patSpan(items);
-                for (0..item_pats.len) |index| {
-                    const item = lifted.getPat(GuardedList.at(item_pats, index));
-                    if (item.data != .bind) Common.invariant("recursive Monotype let tuple must bind each item to one local directly");
-                    try collectRecursiveValueBind(lifted, item.data.bind, locals, capture_ids);
-                }
-            },
-            .wildcard, .as, .record, .list, .tag, .nominal, .int_lit, .dec_lit, .frac_f32_lit, .frac_f64_lit, .str_lit, .str_pattern => Common.invariant("recursive Monotype let statement must bind one local or a tuple of locals directly"),
-        }
-    }
-
-    fn collectRecursiveValueBind(
-        lifted: *const Lifted.Program,
-        local: Lifted.LocalId,
-        locals: *collections.DenseMap(Lifted.LocalId, void),
-        capture_ids: *collections.DenseMap(check.CheckedModule.CaptureId, void),
-    ) std.mem.Allocator.Error!void {
-        try locals.put(local, {});
-        if (lifted.getLocal(local).identity.captureId()) |capture_id| try capture_ids.put(capture_id, {});
     }
 
     fn initFnBodyWorker(
@@ -2514,6 +2555,7 @@ const Lowerer = struct {
                     },
                     .statement => |id| {
                         if (try self.seen(.statement, id, work_entry.env)) continue;
+                        _ = try l.liftedInlineScopeUnder(l.solved.lifted.stmtInlineScope(id), .none);
                         const stmt = l.solved.lifted.getStmt(id);
                         switch (stmt) {
                             .uninitialized => |pattern| try self.add(.{ .pattern = pattern }),
@@ -2531,7 +2573,7 @@ const Lowerer = struct {
                         if (try self.seen(.local, id, work_entry.env)) continue;
                         const ty = try l.lowerLocalTy(id);
                         try self.add(.{ .ty = ty });
-                        if (l.recursive_value_locals.contains(id)) {
+                        if (l.index.recursive_value_locals.contains(id)) {
                             try self.add(.{ .ty = try l.boxedRecursiveSlotTypeOfType(ty) });
                             // Binding the local also names its slot at the
                             // runtime backing; see `rememberRecursiveSlotLocalForType`.
@@ -2569,6 +2611,7 @@ const Lowerer = struct {
 
         fn prepareExpr(self: *WorkerPreparation, id: Lifted.ExprId) Common.LowerError!void {
             const l = self.lowerer;
+            _ = try l.liftedInlineScopeUnder(l.solved.lifted.exprInlineScope(id), .none);
             const ty = try l.lowerExprTy(id);
             try self.add(.{ .ty = ty });
             try self.add(.{ .ty = try l.lowerExprContextTy(id) });
@@ -3349,7 +3392,7 @@ const Lowerer = struct {
     }
 
     fn sourceFnForSymbol(self: *const Lowerer, symbol: Common.Symbol) Lifted.FnId {
-        return self.source_symbols.get(symbol) orelse
+        return self.index.source_symbols.get(symbol) orelse
             Common.invariant("direct Lambda Mono callable member referenced a missing lifted function symbol");
     }
 
@@ -3369,15 +3412,13 @@ const Lowerer = struct {
 
     /// `fn_id`'s own capture slots, read in the global environment.
     fn ownCaptureSpan(self: *Lowerer, fn_id: Lifted.FnId) std.mem.Allocator.Error!CaptureSpanId {
-        const raw_fn = @backingInt(fn_id);
-        if (raw_fn >= self.own_capture_spans.len) Common.invariant("own capture span requested for a missing lifted function");
-        if (self.own_capture_spans[raw_fn].get()) |existing| return existing;
+        if (self.own_capture_spans.get(fn_id)) |existing| return existing;
 
         const fn_ = self.solved.lifted.getFn(fn_id);
         const capture_locals = self.solved.lifted.typedLocalSpan(fn_.captures);
         if (capture_locals.len == 0) {
             const empty = CaptureSpanId.fromOwn(0, 0, .global);
-            self.own_capture_spans[raw_fn] = .some(empty);
+            try self.own_capture_spans.put(fn_id, empty);
             return empty;
         }
 
@@ -3400,7 +3441,7 @@ const Lowerer = struct {
         }
 
         const span = CaptureSpanId.fromOwn(start, @intCast(capture_locals.len), .global);
-        self.own_capture_spans[raw_fn] = .some(span);
+        try self.own_capture_spans.put(fn_id, span);
         return span;
     }
 
@@ -3610,12 +3651,12 @@ const Lowerer = struct {
     }
 
     fn captureUsesRecursiveSlotStorage(self: *Lowerer, capture: SolvedType.Capture) bool {
-        if (self.recursive_value_locals.contains(capture.local)) return true;
+        if (self.index.recursive_value_locals.contains(capture.local)) return true;
         if (capture.capture_id.get()) |capture_id| {
-            if (self.recursive_value_capture_ids.contains(capture_id)) return true;
+            if (self.index.recursive_value_capture_ids.contains(capture_id)) return true;
         }
         if (capture.checked_capture_id.get()) |capture_id| {
-            if (self.recursive_value_capture_ids.contains(capture_id)) return true;
+            if (self.index.recursive_value_capture_ids.contains(capture_id)) return true;
         }
         return false;
     }
@@ -4321,8 +4362,7 @@ const Lowerer = struct {
     }
 
     fn lowerComptimeSite(self: *Lowerer, site: Lifted.ComptimeSiteId) Common.LowerError!LIR.ComptimeSiteId {
-        const index = @backingInt(site);
-        if (self.comptime_site_map.get(index)) |existing| return existing;
+        if (self.comptime_site_map.get(site)) |existing| return existing;
         if (self.worker_callback) {
             self.missingWorkerPreparation("Solved-LIR worker referenced an unprepared compile-time site");
         }
@@ -4332,7 +4372,7 @@ const Lowerer = struct {
             .match => .match,
             .destructure => .destructure,
         }, source.owner, source.region, source.checked_site.get(), proc);
-        self.comptime_site_map.set(index, lowered);
+        try self.comptime_site_map.put(site, lowered);
         return lowered;
     }
 
@@ -4397,7 +4437,14 @@ const Lowerer = struct {
             const proc = try self.markReachableFn(root.fn_id);
             try self.result.root_procs.append(self.allocator, proc);
             var metadata = RootMetadata.fromCheckedRoot(root.request);
-            metadata.test_plan = Common.testPlanMetadataForRoot(self.root_requests, root.request.order, root.request_index);
+            if (self.index.test_plans.get(root.request_index)) |plan| {
+                std.debug.assert(plan.root_order == root.request.order);
+                metadata.test_plan = .{
+                    .result_index = plan.result_index,
+                    .module_index = plan.module_index,
+                    .root_index = plan.root_index,
+                };
+            }
             if (self.host_boundary_digests and root.request.abi == .platform) {
                 metadata.host_boundary_digest = try self.hostBoundaryDigest(entry);
             }
@@ -5793,7 +5840,7 @@ const Lowerer = struct {
     /// (`layoutKeyedIdentity`); every other procedure by its solved types.
     fn procIdentity(self: *Lowerer, spec: FnSpec, entry: FnEntry) Common.LowerError!LIR.ProcIdentity {
         if (spec.abi == .finite and self.captureSpan(spec.captures).len == 0 and !spec.return_reuse.enabled()) {
-            if (self.layout_keyed_source_digests[@backingInt(spec.source)]) |source_digest| {
+            if (self.index.layout_keyed_source_digests[@backingInt(spec.source)]) |source_digest| {
                 return try self.layoutKeyedIdentity(source_digest, entry.args, entry.ret);
             }
         }
@@ -5833,7 +5880,7 @@ const Lowerer = struct {
             .allocator = self.allocator,
             .program = self.solved,
             .names = &self.solved.lifted.names,
-            .source_digests = self.source_digests,
+            .source_digests = self.index.source_digests,
             .memo = &self.identity_memo,
         };
         const return_reuse: []const u8 = switch (spec.return_reuse) {
@@ -10148,7 +10195,7 @@ const Lowerer = struct {
                     if (!has_lexical_binding and try self.captureBindingForLocal(retained_local.local) != null) continue;
                     const lir_local = try self.localFor(retained_local.local);
                     try retained_locals.append(self.allocator, lir_local);
-                    if (self.payload_conditions.get(retained_local.local)) |payload| {
+                    if (self.index.payload_conditions.get(retained_local.local)) |payload| {
                         try maybe_uninitialized_retained.append(self.allocator, lir_local);
                         try maybe_uninitialized_conditions.append(self.allocator, try self.localFor(payload.condition));
                         try maybe_uninitialized_condition_masks.append(self.allocator, payload.mask);
@@ -13226,7 +13273,7 @@ const Lowerer = struct {
         // Recursive values have an explicit slot representation selected before
         // ordinary value lowering. A backwards-built lookup must reserve that
         // slot now so the recursive let later initializes the same local.
-        if (self.recursive_value_locals.contains(local)) {
+        if (self.index.recursive_value_locals.contains(local)) {
             const binding = try self.bindRecursiveLocalForTyped(local, ty);
             if (binding.forward_local != null) {
                 Common.invariant("new recursive local slot unexpectedly required a forward local");
@@ -16011,11 +16058,6 @@ fn lirSymbol(symbol: Common.Symbol) LIR.Symbol {
     return LIR.Symbol.fromRaw(@intCast(@backingInt(symbol)));
 }
 
-fn lirInlineScopeId(scope: Lifted.InlineScopeId) LIR.InlineScopeId {
-    const row = scope.get() orelse return LIR.InlineScopeId.none;
-    return .fromRow(@backingInt(row));
-}
-
 fn constFnTemplateForFn(self: *Lowerer, fn_id: Type.FnId) std.mem.Allocator.Error!LirProgram.FnTemplate {
     const template = self.fnTemplateForFn(fn_id);
     const spec = self.fn_entries.items[@backingInt(fn_id)].spec;
@@ -16137,7 +16179,9 @@ test "shared procedure scheduling preserves exact specialization demand" {
     defer solved.deinit();
 
     for ([_]bool{ false, true }) |owner_first| {
-        var lowerer = try Lowerer.init(allocator, .u64, &solved, .{});
+        var program_index = try ProgramIndex.build(allocator, &solved, &.{});
+        defer program_index.deinit();
+        var lowerer = try Lowerer.init(allocator, .u64, &solved, &program_index, .{});
         defer lowerer.deinit();
         const direct_ty = try lowerer.types.add(.{ .primitive = .u8 });
         const owner: Type.FnId = @fromBackingInt(@intCast(@as(u32, @intCast(lowerer.fn_entries.items.len))));
@@ -16240,7 +16284,9 @@ test "compact comptime root descriptors survive solved teardown and direct LIR l
     var solved = try @import("lambda_solved/solve.zig").run(allocator, lifted);
     defer solved.deinit();
     {
-        var lowerer = try Lowerer.init(allocator, .u64, &solved, .{});
+        var program_index = try ProgramIndex.build(allocator, &solved, &.{});
+        defer program_index.deinit();
+        var lowerer = try Lowerer.init(allocator, .u64, &solved, &program_index, .{});
         defer lowerer.deinit();
         const ty = try lowerer.types.add(.{ .primitive = .u8 });
         const target = try lowerer.result.store.addLocal(.{ .layout_idx = .u8 });
@@ -16302,7 +16348,9 @@ test "layout lowering accepts tag payload alias backed by primitive" {
     const alias_name = try solved.lifted.names.internTypeName("Alias");
     const wrap_name = try solved.lifted.names.internTagLabel("Wrap");
 
-    var lowerer = try Lowerer.init(allocator, .u64, &solved, .{});
+    var program_index = try ProgramIndex.build(allocator, &solved, &.{});
+    defer program_index.deinit();
+    var lowerer = try Lowerer.init(allocator, .u64, &solved, &program_index, .{});
     defer lowerer.deinit();
 
     const u32_ty = try lowerer.types.add(.{ .primitive = .u32 });
@@ -16358,7 +16406,9 @@ test "layout lowering sorts a padding-free nominal record structurally" {
     const first_name = try solved.lifted.names.internRecordFieldLabel("first");
     const second_name = try solved.lifted.names.internRecordFieldLabel("second");
 
-    var lowerer = try Lowerer.init(allocator, .u64, &solved, .{});
+    var program_index = try ProgramIndex.build(allocator, &solved, &.{});
+    defer program_index.deinit();
+    var lowerer = try Lowerer.init(allocator, .u64, &solved, &program_index, .{});
     defer lowerer.deinit();
 
     const f32_ty = try lowerer.types.add(.{ .primitive = .f32 });
@@ -16414,7 +16464,9 @@ test "layout lowering keeps opted-in nominal record declaration order" {
     const first_name = try solved.lifted.names.internRecordFieldLabel("first");
     const second_name = try solved.lifted.names.internRecordFieldLabel("second");
 
-    var lowerer = try Lowerer.init(allocator, .u64, &solved, .{});
+    var program_index = try ProgramIndex.build(allocator, &solved, &.{});
+    defer program_index.deinit();
+    var lowerer = try Lowerer.init(allocator, .u64, &solved, &program_index, .{});
     defer lowerer.deinit();
 
     const f32_ty = try lowerer.types.add(.{ .primitive = .f32 });
@@ -16481,7 +16533,9 @@ test "a record row keeps its structural layout when a padded nominal backs onto 
         },
     });
 
-    var lowerer = try Lowerer.init(allocator, .u64, &solved, .{});
+    var program_index = try ProgramIndex.build(allocator, &solved, &.{});
+    defer program_index.deinit();
+    var lowerer = try Lowerer.init(allocator, .u64, &solved, &program_index, .{});
     defer lowerer.deinit();
 
     // The row lowers first, so nothing about the nominal is known to it, and
@@ -16509,7 +16563,9 @@ test "sparse local layout nodes commit in type id order" {
     const probe_name = try solved.lifted.names.internTypeName("ProbeLocal");
     const value_name = try solved.lifted.names.internRecordFieldLabel("value");
 
-    var lowerer = try Lowerer.init(allocator, .u64, &solved, .{});
+    var program_index = try ProgramIndex.build(allocator, &solved, &.{});
+    defer program_index.deinit();
+    var lowerer = try Lowerer.init(allocator, .u64, &solved, &program_index, .{});
     defer lowerer.deinit();
 
     const value_ty = try lowerer.types.add(.{ .primitive = .u32 });
@@ -16579,7 +16635,9 @@ test "named layout index reuses only representation-equivalent instantiations" {
     const equivalent_name = try solved.lifted.names.internTypeName("Equivalent");
     const different_name = try solved.lifted.names.internTypeName("Different");
 
-    var lowerer = try Lowerer.init(allocator, .u64, &solved, .{});
+    var program_index = try ProgramIndex.build(allocator, &solved, &.{});
+    defer program_index.deinit();
+    var lowerer = try Lowerer.init(allocator, .u64, &solved, &program_index, .{});
     defer lowerer.deinit();
 
     const first_u8 = try lowerer.types.add(.{ .primitive = .u8 });
@@ -16645,7 +16703,9 @@ test "named layout index reuses structurally equivalent recursive types" {
     const equivalent_name = try solved.lifted.names.internTypeName("EquivalentRecursive");
     const next_name = try solved.lifted.names.internRecordFieldLabel("next");
 
-    var lowerer = try Lowerer.init(allocator, .u64, &solved, .{});
+    var program_index = try ProgramIndex.build(allocator, &solved, &.{});
+    defer program_index.deinit();
+    var lowerer = try Lowerer.init(allocator, .u64, &solved, &program_index, .{});
     defer lowerer.deinit();
 
     const first_ty = try lowerer.types.add(.zst);
@@ -16697,7 +16757,9 @@ test "named layout index applies backing metadata by named type policy" {
     const module_identity = try solved.lifted.names.internModuleIdentity(&(@as([32]u8, @splat(0xD4))));
     const type_name = try solved.lifted.names.internTypeName("MetadataPolicy");
 
-    var lowerer = try Lowerer.init(allocator, .u64, &solved, .{});
+    var program_index = try ProgramIndex.build(allocator, &solved, &.{});
+    defer program_index.deinit();
+    var lowerer = try Lowerer.init(allocator, .u64, &solved, &program_index, .{});
     defer lowerer.deinit();
 
     const backing_ty = try lowerer.types.add(.{ .primitive = .u8 });
@@ -16782,7 +16844,9 @@ test "value encoding preserves tag identities but excludes finite call targets" 
     defer solved.deinit();
     const a = try solved.lifted.names.internTagLabel("A");
     const b = try solved.lifted.names.internTagLabel("B");
-    var lowerer = try Lowerer.init(allocator, .u64, &solved, .{});
+    var program_index = try ProgramIndex.build(allocator, &solved, &.{});
+    defer program_index.deinit();
+    var lowerer = try Lowerer.init(allocator, .u64, &solved, &program_index, .{});
     defer lowerer.deinit();
     const lhs_members = try lowerer.types.addFnVariants(&.{.{
         .id = undefined,
@@ -16829,7 +16893,9 @@ test "an inlined header-only operand keeps its concrete element layout" {
     const formal = try solved.lifted.addLocal(symbols.fresh(), lifted_header);
     const read = try solved.lifted.addExpr(.{ .ty = lifted_header, .data = .{ .local = formal } });
     try solved.expr_tys.append(allocator, header);
-    var lowerer = try Lowerer.init(allocator, .u64, &solved, .{});
+    var program_index = try ProgramIndex.build(allocator, &solved, &.{});
+    defer program_index.deinit();
+    var lowerer = try Lowerer.init(allocator, .u64, &solved, &program_index, .{});
     defer lowerer.deinit();
     const concrete = try lowerer.types.add(.{ .list = try lowerer.types.add(.{ .primitive = .str }) });
     try lowerer.local_map.put(formal, try lowerer.addTemp(concrete));
@@ -16855,7 +16921,9 @@ test "a lexical parameter read converts from the argument's bound encoding" {
     var symbols: Common.SymbolGen = .{};
     const formal = try solved.lifted.addLocal(symbols.fresh(), lifted_declared);
     try solved.local_tys.append(allocator, declared);
-    var lowerer = try Lowerer.init(allocator, .u64, &solved, .{});
+    var program_index = try ProgramIndex.build(allocator, &solved, &.{});
+    defer program_index.deinit();
+    var lowerer = try Lowerer.init(allocator, .u64, &solved, &program_index, .{});
     defer lowerer.deinit();
     const requested = try lowerer.lowerType(.global(declared));
     const bound = try lowerer.types.add(.{ .tag_union = try lowerer.types.addTags(&.{
@@ -16879,7 +16947,9 @@ test "typed boundaries from empty rows are terminal even with matching layouts" 
     const allocator = std.testing.allocator;
     var solved = emptySolvedProgramForTest(allocator);
     defer solved.deinit();
-    var lowerer = try Lowerer.init(allocator, .u64, &solved, .{});
+    var program_index = try ProgramIndex.build(allocator, &solved, &.{});
+    defer program_index.deinit();
+    var lowerer = try Lowerer.init(allocator, .u64, &solved, &program_index, .{});
     defer lowerer.deinit();
     const empty = try lowerer.types.add(.{ .tag_union = .empty() });
     const u64_ty = try lowerer.types.add(.{ .primitive = .u64 });
@@ -16908,7 +16978,9 @@ test "layout lowering preserves recursive slots across cached children (issue 11
         const second = try solved.lifted.names.internRecordFieldLabel("second");
         const end = try solved.lifted.names.internTagLabel("End");
         const more = try solved.lifted.names.internTagLabel("More");
-        var lowerer = try Lowerer.init(allocator, .u64, &solved, .{});
+        var program_index = try ProgramIndex.build(allocator, &solved, &.{});
+        defer program_index.deinit();
+        var lowerer = try Lowerer.init(allocator, .u64, &solved, &program_index, .{});
         defer lowerer.deinit();
 
         const record = try lowerer.types.add(.zst);
