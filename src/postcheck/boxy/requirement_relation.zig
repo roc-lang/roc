@@ -349,7 +349,7 @@ const Relation = struct {
                 if (try self.scopeInterface(dispatcher, module, method)) |interface| try self.unify(requirement.callable, interface);
                 return .done;
             },
-            .crash, .derived => return .done,
+            .crash, .evidence_only => return .done,
         };
         const formal = try program.entryFormal(entry);
         const worker = program.worker(target).*;
