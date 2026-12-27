@@ -938,26 +938,6 @@ fn devDiagnosticsSkip(custom: CustomCase) ?[]const u8 {
     return null;
 }
 
-/// Each case listed here runs `roc build` on a platform whose only Linux hosts
-/// are musl ones. An interpreter build targets just the compiler's own native
-/// target, so a glibc `roc` cannot do one for these platforms. This runner is
-/// built for the same target as the `roc` under test, so its own ABI says
-/// which kind that is.
-const musl_host_build_cases = [_]CustomCase{
-    .build_warning,
-    .issue_12859_build_then_test_boxy,
-    .issue_12859_build_then_test_lss,
-};
-
-fn interpreterBuildSkip(custom: CustomCase, backend: ?OptMode) ?[]const u8 {
-    if (comptime !(builtin.os.tag == .linux and builtin.abi.isGnu())) return null;
-    if (backend != .interpreter) return null;
-    for (musl_host_build_cases) |case| {
-        if (case == custom) return "interpreter builds for this platform require a musl roc";
-    }
-    return null;
-}
-
 const CustomTargetRequirement = union(enum) {
     host_only,
     target: RocTarget,
@@ -1300,12 +1280,31 @@ fn hostOnlySkipFor(spec: CliCase, host_only: bool) ?[]const u8 {
         else
             null,
         .custom => |custom| switch (customCaseTargetRequirement(custom)) {
-            .host_only => null,
+            .host_only => interpreterBuildSkip(custom, spec.backend),
             .target => |target| if (target.matchesHostOsAndArch()) null else reason,
             .cross_targets => reason,
         },
         .snapshot_program => null,
     };
+}
+
+/// Cases that run `roc build` on a platform with no glibc host.
+const no_glibc_host_build_cases = [_]CustomCase{
+    .build_warning,
+    .issue_12859_build_then_test_boxy,
+    .issue_12859_build_then_test_lss,
+};
+
+/// The interpreter backend builds only for `roc`'s own target, and a
+/// host-only `roc` is a glibc executable on glibc Linux.
+fn interpreterBuildSkip(custom: CustomCase, backend: ?OptMode) ?[]const u8 {
+    if (backend != .interpreter) return null;
+    const native = RocTarget.detectNative();
+    if (native != .x64glibc and native != .arm64glibc) return null;
+    for (no_glibc_host_build_cases) |case| {
+        if (case == custom) return "the interpreter builds only for glibc here, and this case's platform has no glibc host (-Dhost-only build)";
+    }
+    return null;
 }
 
 fn hostOnlySkip(spec: CliCase) ?[]const u8 {
@@ -2080,6 +2079,7 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "issue 14023: List.set fallback rereads a record whose only refcounted field it took, after a closure call (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/arc_complete_field_set_after_erased_call.roc", .stdout_exact = "[2, 2] [1, 2]" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 14023: List.set fallback rereads a record whose only refcounted field it took, after a closure call (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/arc_complete_field_set_after_erased_call.roc", .stdout_exact = "[2, 2] [1, 2]" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 14023: List.set fallback rereads a record whose only refcounted field it took, after a closure call (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed" }, .roc_file = "test/echo/arc_complete_field_set_after_erased_call.roc", .stdout_exact = "[2, 2] [1, 2]" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14459: a generic queue that calls itself with its lists swapped keeps them alive (dev, --specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=no" }, .roc_file = "test/echo/issue_14459_generic_queue.roc", .stdout_exact = "[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12810: keep_if over a match on a Try with several Ok constructors (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter" }, .roc_file = "test/echo/arc_keep_if_try_match.roc", .stdout_exact = "1" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12810: keep_if over a match on a Try with several Ok constructors (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/arc_keep_if_try_match.roc", .stdout_exact = "1" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12810: keep_if over a match on a Try with several Ok constructors (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/arc_keep_if_try_match.roc", .stdout_exact = "1" } } },
@@ -3025,8 +3025,8 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "issue 11740: Boxy carries literal evidence through generated codec callbacks (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--specialize=no" }, .roc_file = "test/echo/issue_11740_generated_callbacks.roc", .stdout_exact = "{\"items\":[\"no\"]}{\"items\":[\"no\"]}", .occurrences = &.{.{ .stream = .stderr, .text = "[dbg] \"low\"", .count = 2 }} } } },
     .{ .id = 0, .suite = .echo, .name = "issue 11740: Boxy converts a custom quoted literal in generic code at compile time (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--specialize=no" }, .roc_file = "test/echo/issue_11740.roc", .stdout_exact = "2", .occurrences = &.{.{ .stream = .stderr, .text = "[dbg] \"low\"", .count = 1 }} } } },
     .{ .id = 0, .suite = .echo, .name = "issue 11740: Boxy converts a custom quoted literal in generic code at compile time (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--specialize=no" }, .roc_file = "test/echo/issue_11740.roc", .stdout_exact = "2", .occurrences = &.{.{ .stream = .stderr, .text = "[dbg] \"low\"", .count = 1 }} } } },
-    .{ .id = 0, .suite = .echo, .name = "issue 11992: Boxy recursive values captured through functions (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--specialize=no" }, .roc_file = "test/echo/issue_11992_boxy_recursive_values.roc", .stdout_exact = "abababababab,oo,5.0,tt,gg,7,xxx2,done,big,h" } } },
-    .{ .id = 0, .suite = .echo, .name = "issue 11992: Boxy recursive values captured through functions (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--specialize=no" }, .roc_file = "test/echo/issue_11992_boxy_recursive_values.roc", .stdout_exact = "abababababab,oo,5.0,tt,gg,7,xxx2,done,big,h" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 11992: Boxy top-level value referring to itself through a function (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--specialize=no" }, .roc_file = "test/echo/issue_11992_boxy_top_level_recursive_value.roc", .stdout_exact = "tt,xxx2,done,big,h" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 11992: Boxy top-level value referring to itself through a function (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--specialize=no" }, .roc_file = "test/echo/issue_11992_boxy_top_level_recursive_value.roc", .stdout_exact = "tt,xxx2,done,big,h" } } },
     .{ .id = 0, .suite = .echo, .name = "open tag rows compared, hashed, and inspected in generic code (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--specialize=no" }, .roc_file = "test/echo/boxy_open_union_methods.roc", .stdout_exact = "True,False,True,False,True,True,True,False,True,False,2.0,3,4,3,nope;Yes(2.0);Pair(weird, \"x\");,10.0" } } },
     .{ .id = 0, .suite = .echo, .name = "open tag rows compared, hashed, and inspected in generic code (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--specialize=no" }, .roc_file = "test/echo/boxy_open_union_methods.roc", .stdout_exact = "True,False,True,False,True,True,True,False,True,False,2.0,3,4,3,nope;Yes(2.0);Pair(weird, \"x\");,10.0" } } },
     .{ .id = 0, .suite = .echo, .name = "open tag rows compared, hashed, and inspected in generic code (interpreter, specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--specialize=yes" }, .roc_file = "test/echo/boxy_open_union_methods.roc", .stdout_exact = "True,False,True,False,True,True,True,False,True,False,2.0,3,4,3,nope;Yes(2.0);Pair(weird, \"x\");,10.0" } } },
@@ -7824,11 +7824,11 @@ fn caseTimeoutMs(spec: CliCase, fallback_timeout_ms: u64) u64 {
 }
 
 fn runSingleTest(io: std.Io, allocator: Allocator, spec: CliCase, timeout_ms: u64) TestResult {
-    const custom_skip = switch (spec.body) {
-        .custom => |custom| devDiagnosticsSkip(custom) orelse interpreterBuildSkip(custom, spec.backend),
+    const dev_diagnostics_skip = switch (spec.body) {
+        .custom => |custom| devDiagnosticsSkip(custom),
         .platform, .command, .glue_runtime, .snapshot_program => null,
     };
-    if (skipReason(spec.skip) orelse custom_skip orelse hostOnlySkip(spec)) |reason| {
+    if (skipReason(spec.skip) orelse dev_diagnostics_skip orelse hostOnlySkip(spec)) |reason| {
         var timer = harness.Timer.start() catch return .{ .status = .skip, .phase = .setup, .message = reason };
         return .{ .status = .skip, .phase = .setup, .duration_ns = timer.read(), .message = reason };
     }
