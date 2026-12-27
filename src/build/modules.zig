@@ -563,6 +563,8 @@ const extra_modules = [_]ExtraModule{
     .{ .name = "embedded_lld", .root = "src/build/embedded_lld.zig" },
     .{ .name = "roc_str_view", .root = "src/default_platform/roc_str_view.zig" },
     .{ .name = "shim_symbols", .root = "src/builtins/shim_symbols.zig" },
+    .{ .name = "proc_record", .root = "src/default_platform/proc_record.zig" },
+    .{ .name = "eh_frame", .root = "src/backend/dev/object/eh_frame.zig" },
     .{ .name = "raw_pages", .root = "src/raw_pages.zig" },
     .{ .name = "memory_fault", .root = "src/base/memory_fault.zig" },
     .{ .name = "stale_borrow_allocator", .root = "src/stale_borrow_allocator.zig" },
@@ -666,6 +668,15 @@ pub const RocModules = struct {
     // the `base` module; the compiler's own crash handler reaches the same file
     // through `base.memory_fault`, so both report a stack overflow by one rule.
     memory_fault: *Module,
+
+    // The records that name Roc functions in the default platform's Linux
+    // backtraces, which the LLVM backend writes and the runtime reads.
+    proc_record: *Module,
+
+    // The `.eh_frame` reader (`src/backend/dev/object/eh_frame.zig`) as a
+    // standalone module for the default-platform Linux runtime, which walks
+    // the stack with it and is compiled without the `backend` module.
+    eh_frame: *Module,
 
     // The Debug-build allocator wrapper that makes stale borrows fail
     // (`src/stale_borrow_allocator.zig`), shared by `base` and Roc's unit test
