@@ -6,6 +6,7 @@ const std = @import("std");
 const base = @import("base");
 const can = @import("can");
 const parse = @import("parse");
+const reporting = @import("reporting");
 const collections = @import("collections");
 const queries = @import("cir_queries.zig");
 const position = @import("position.zig");
@@ -54,6 +55,43 @@ pub const Occurrence = struct {
     }
 };
 
+/// An error checking reported in a document: what kind it is and where.
+pub const ErrorSite = struct {
+    /// The report's title, which outlives the report: titles are literals.
+    title: []const u8,
+    /// Null for an error that is about the document as a whole.
+    region: ?base.RegionInfo,
+    /// Whether `region` is in the document, not in the source of another
+    /// module the error highlights, such as its platform's.
+    in_document: bool,
+
+    /// Append the errors among the `reports` about the document at `path`.
+    pub fn appendFromReports(allocator: Allocator, sites: *std.ArrayList(ErrorSite), path: []const u8, reports: []const reporting.Report) Allocator.Error!void {
+        for (reports) |*report| {
+            if (!report.severity.isError()) continue;
+            const location = report.getLocation() orelse {
+                try sites.append(allocator, .{ .title = report.title, .region = null, .in_document = false });
+                continue;
+            };
+            try sites.append(allocator, .{
+                .title = report.title,
+                .region = location.region,
+                .in_document = if (location.filename) |filename| std.mem.eql(u8, filename, path) else false,
+            });
+        }
+    }
+};
+
+/// What an edited document means compared with the original.
+pub const Preservation = enum {
+    preserved,
+    /// The renamed binding and another one of the new name are confused: a use
+    /// of either is now a use of the other.
+    captured,
+    /// Some other binding is different, or there is a new diagnostic or error.
+    changed,
+};
+
 /// An immutable checked document's source-level binding occurrences.
 pub const Index = struct {
     allocator: Allocator,
@@ -61,6 +99,9 @@ pub const Index = struct {
     bindings: collections.DenseMapUnmanaged(CIR.Pattern.Idx, Binding) = .empty,
     occurrences: std.ArrayList(Occurrence) = .empty,
     unresolved_methods: std.ArrayList([]const u8) = .empty,
+    /// The `to_inspect` methods inspection renders their types with. It finds
+    /// them by name for any value of the type, wherever the value is inspected.
+    inspect_overrides: collections.DenseMapUnmanaged(CIR.Pattern.Idx, void) = .empty,
     /// The definitions an app provides to its platform, which finds them by name.
     required_by_platform: collections.DenseMapUnmanaged(CIR.Pattern.Idx, void) = .empty,
 
@@ -68,6 +109,7 @@ pub const Index = struct {
         self.bindings.deinit(self.allocator);
         self.occurrences.deinit(self.allocator);
         self.unresolved_methods.deinit(self.allocator);
+        self.inspect_overrides.deinit(self.allocator);
         self.required_by_platform.deinit(self.allocator);
     }
 
@@ -142,6 +184,10 @@ pub const Index = struct {
             }
         }
 
+        for (env.inspect_override_instances.items()) |instance| {
+            try result.inspect_overrides.put(allocator, env.store.getDef(instance.def()).pattern, {});
+        }
+
         std.mem.sort(Occurrence, result.occurrences.items, {}, Occurrence.lessThan);
         var len: usize = 0;
         for (result.occurrences.items) |item| {
@@ -165,6 +211,7 @@ pub const Index = struct {
     pub fn complete(self: *const Index, pattern: CIR.Pattern.Idx) bool {
         const binding = self.bindings.get(pattern) orelse return false;
         if (!binding.associated) return true;
+        if (self.inspect_overrides.contains(pattern)) return false;
         for (self.unresolved_methods.items) |name| {
             if (std.mem.eql(u8, name, binding.name)) return false;
         }
@@ -205,40 +252,160 @@ pub const Index = struct {
         return result;
     }
 
+    /// What the edit renaming `pattern` did to the document's meaning, given
+    /// the `candidate` index of the edited document.
+    ///
     /// A successful check is not enough: a captured read can still type-check.
     /// Compare every recorded local occurrence, including unedited ones, by its
     /// declaration's source identity across the edit's exact offset mapping.
-    pub fn preservesBindings(self: *const Index, candidate: *const Index, edit_: *const Edit) bool {
-        if (self.occurrences.items.len != candidate.occurrences.items.len) return false;
+    pub fn preservation(
+        self: *const Index,
+        candidate: *const Index,
+        edit_: *const Edit,
+        pattern: CIR.Pattern.Idx,
+        renamed: CIR.Pattern.Idx,
+    ) Preservation {
+        if (!self.sameUses(candidate, edit_, pattern, renamed)) return .captured;
+        if (self.occurrences.items.len != candidate.occurrences.items.len) return .changed;
         for (self.occurrences.items, candidate.occurrences.items) |before, after| {
-            if (before.declaration != after.declaration or !std.meta.eql(edit_.mapRegion(before.region), after.region)) return false;
+            if (before.declaration != after.declaration or !std.meta.eql(edit_.mapRegion(before.region), after.region)) return .changed;
             const old_binding = self.env.store.getPatternRegion(before.pattern);
             const new_binding = candidate.env.store.getPatternRegion(after.pattern);
-            if (!std.meta.eql(edit_.mapRegion(old_binding), new_binding)) return false;
+            if (!std.meta.eql(edit_.mapRegion(old_binding), new_binding)) return .changed;
         }
         // Canonicalization reports duplicate declarations and shadowing even
-        // when no read was captured. Existing diagnostics remain permissible.
-        const old_diags = self.env.store.sliceDiagnostics(self.env.diagnostics);
-        const new_diags = candidate.env.store.sliceDiagnostics(candidate.env.diagnostics);
-        if (old_diags.len != new_diags.len) return false;
-        for (old_diags, new_diags) |before, after| {
-            if (std.meta.activeTag(self.env.store.getDiagnostic(before)) != std.meta.activeTag(candidate.env.store.getDiagnostic(after))) return false;
-            const before_region = self.env.store.getRegionAt(ModuleEnv.nodeIdxFrom(before));
-            const after_region = candidate.env.store.getRegionAt(ModuleEnv.nodeIdxFrom(after));
-            if (!std.meta.eql(edit_.mapRegion(before_region), after_region)) return false;
-        }
+        // when no read was captured. Existing diagnostics remain permissible,
+        // and may go away: renaming a binding is how a shadowing one is fixed.
+        if (self.addsDiagnostics(candidate, edit_)) return .changed;
         // Checking also records erroneous source nodes independently of
         // canonicalization diagnostics. An edit must not introduce a rejected
         // dispatch or a type error while leaving the lexical reads unchanged.
         const old_errors = self.env.erroneous_nodes.items();
-        const new_errors = candidate.env.erroneous_nodes.items();
-        if (old_errors.len != new_errors.len) return false;
-        for (old_errors, new_errors) |before, after| {
-            const before_region = self.env.store.getRegionAt(@fromBackingInt(before.node_idx));
+        var next: usize = 0;
+        for (candidate.env.erroneous_nodes.items()) |after| {
             const after_region = candidate.env.store.getRegionAt(@fromBackingInt(after.node_idx));
-            if (!std.meta.eql(edit_.mapRegion(before_region), after_region)) return false;
+            while (true) : (next += 1) {
+                if (next == old_errors.len) return .changed;
+                const before_region = self.env.store.getRegionAt(@fromBackingInt(old_errors[next].node_idx));
+                if (std.meta.eql(edit_.mapRegion(before_region), after_region)) break;
+            }
+            next += 1;
+        }
+        return .preserved;
+    }
+
+    /// Whether `renamed` is used in `candidate` exactly where `pattern` was.
+    fn sameUses(self: *const Index, candidate: *const Index, edit_: *const Edit, pattern: CIR.Pattern.Idx, renamed: CIR.Pattern.Idx) bool {
+        var next: usize = 0;
+        for (self.occurrences.items) |before| {
+            if (before.pattern != pattern) continue;
+            while (next < candidate.occurrences.items.len and candidate.occurrences.items[next].pattern != renamed) next += 1;
+            if (next == candidate.occurrences.items.len) return false;
+            if (!std.meta.eql(edit_.mapRegion(before.region), candidate.occurrences.items[next].region)) return false;
+            next += 1;
+        }
+        for (candidate.occurrences.items[next..]) |after| {
+            if (after.pattern == renamed) return false;
         }
         return true;
+    }
+
+    /// Whether `candidate` has a canonicalization diagnostic this document does
+    /// not. Both list theirs in the same order. The warning that a name's `$`
+    /// does not match how it is declared is about the spelling the author
+    /// chose, so gaining it changes nothing.
+    fn addsDiagnostics(self: *const Index, candidate: *const Index, edit_: *const Edit) bool {
+        var old: DiagnosticSites = .{ .env = self.env };
+        var new: DiagnosticSites = .{ .env = candidate.env };
+        while (new.next()) |after| {
+            while (true) {
+                const before = old.next() orelse return true;
+                if (before.tag == after.tag and std.meta.eql(edit_.mapRegion(before.region), after.region)) break;
+            }
+        }
+        return false;
+    }
+
+    const DiagnosticSites = struct {
+        env: *ModuleEnv,
+        index: usize = 0,
+
+        const Site = struct { tag: std.meta.Tag(CIR.Diagnostic), region: Region };
+
+        fn next(self: *DiagnosticSites) ?Site {
+            const diagnostics = self.env.store.sliceDiagnostics(self.env.diagnostics);
+            while (self.index < diagnostics.len) {
+                const idx = diagnostics[self.index];
+                self.index += 1;
+                const tag = std.meta.activeTag(self.env.store.getDiagnostic(idx));
+                if (tag == .binding_name_does_not_match_mutability) continue;
+                return .{ .tag = tag, .region = self.env.store.getRegionAt(ModuleEnv.nodeIdxFrom(idx)) };
+            }
+            return null;
+        }
+    };
+
+    /// Whether the edited document has an error the original did not. Checking
+    /// finds some errors, such as a missing method, that no source node records.
+    pub fn addsErrors(self: *const Index, candidate: *const Index, edit_: *const Edit, before: []const ErrorSite, after: []const ErrorSite) Allocator.Error!bool {
+        const old = try sortedErrors(self.allocator, self.env.common.source, before, edit_);
+        defer self.allocator.free(old);
+        const new = try sortedErrors(self.allocator, candidate.env.common.source, after, null);
+        defer self.allocator.free(new);
+        var next: usize = 0;
+        for (new) |err| {
+            while (next < old.len and LocatedError.order(old[next], err) == .lt) next += 1;
+            if (next == old.len or LocatedError.order(old[next], err) != .eq) return true;
+            next += 1;
+        }
+        return false;
+    }
+
+    const LocatedError = struct {
+        in_document: bool,
+        /// Byte offsets in the document, or a line and a column elsewhere.
+        start: [2]u32,
+        end: [2]u32,
+        title: []const u8,
+
+        fn order(a: LocatedError, b: LocatedError) std.math.Order {
+            return std.math.order(@intFromBool(a.in_document), @intFromBool(b.in_document))
+                .differ() orelse std.mem.order(u32, &a.start, &b.start)
+                .differ() orelse std.mem.order(u32, &a.end, &b.end)
+                .differ() orelse std.mem.order(u8, a.title, b.title);
+        }
+
+        fn lessThan(_: void, a: LocatedError, b: LocatedError) bool {
+            return order(a, b) == .lt;
+        }
+    };
+
+    /// `errors` in a fixed order, those in the document moved to where `edit_`
+    /// puts them.
+    fn sortedErrors(allocator: Allocator, source: []const u8, errors: []const ErrorSite, edit_: ?*const Edit) Allocator.Error![]LocatedError {
+        var line_starts = try base.RegionInfo.findLineStarts(allocator, source);
+        defer line_starts.deinit(allocator);
+        const lines = line_starts.items();
+        const result = try allocator.alloc(LocatedError, errors.len);
+        for (errors, result) |err, *located| {
+            located.* = .{ .in_document = err.in_document, .start = .{ 0, 0 }, .end = .{ 0, 0 }, .title = err.title };
+            const info = err.region orelse continue;
+            if (!err.in_document) {
+                located.start = .{ info.start_line_idx, info.start_col_idx };
+                located.end = .{ info.end_line_idx, info.end_col_idx };
+                continue;
+            }
+            // Report positions count lines and columns from 1.
+            var region = Region.from_raw_offsets(
+                lines[info.start_line_idx - 1] + info.start_col_idx - 1,
+                lines[info.end_line_idx - 1] + info.end_col_idx - 1,
+            );
+            if (edit_) |change| region = change.mapRegion(region);
+            located.start = .{ 0, region.start.offset };
+            located.end = .{ 0, region.end.offset };
+        }
+        std.mem.sort(LocatedError, result, {}, LocatedError.lessThan);
+        return result;
     }
 };
 
@@ -518,7 +685,6 @@ const Walk = struct {
             .e_type_dispatch_call => |call| try self.methodCall(call.method_name, call.method_name_region, null),
             .e_method_eq, .e_structural_eq => try self.index.unresolved_methods.append(self.index.allocator, env.getIdent(env.idents.is_eq)),
             .e_structural_hash => try self.index.unresolved_methods.append(self.index.allocator, env.getIdent(env.idents.to_hash)),
-            .e_dbg => try self.index.unresolved_methods.append(self.index.allocator, env.getIdent(env.idents.to_inspect)),
             .e_interpolation => try self.index.unresolved_methods.append(self.index.allocator, env.getIdent(env.idents.from_interpolation)),
             .e_num,
             .e_frac_f32,
@@ -557,6 +723,7 @@ const Walk = struct {
             .e_tuple_access,
             .e_runtime_error,
             .e_crash,
+            .e_dbg,
             .e_expect_err,
             .e_expect,
             .e_ellipsis,
