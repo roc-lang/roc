@@ -541,8 +541,6 @@ pub fn classifyUse(view: *const View, stmt_id: CFStmtId, local: LocalId) Use {
             .tag,
             .list,
             .box,
-            .slot_alloc,
-            .slot_store,
             .eq,
             .hash,
             .inspect,
