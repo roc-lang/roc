@@ -113,7 +113,9 @@ pub const Operand = union(enum) {
 /// The override callables a descriptor holds for the nominal type `nominal`
 /// (a type over the worker's variables), in `Methods` order, where no
 /// static descriptor can hold them: a method declared in a function body,
-/// or one whose requirements the worker's own dictionaries discharge.
+/// one whose requirements the worker's own dictionaries discharge, or one
+/// whose evidence only checking's record gives (design.md "Derived Comparison
+/// Evidence"). A null method is the one the type itself selects, if any.
 pub const ScopedOverride = struct { nominal: TypeId, methods: [3]?Operand };
 
 /// How many descriptors, dictionaries and literal arguments a scope holds.
@@ -961,21 +963,25 @@ pub const Evaluation = struct {
 };
 
 /// Add `entry` to the scope entries `entries`, which hold each nominal type
-/// once: an entry for a nominal type already there gives it the same
-/// overrides. Two scopes can build one override as distinct static
+/// once: an entry for a nominal type already there fills the methods that one
+/// leaves out. Two scopes can build one override as distinct static
 /// callables, as they can describe one type by distinct descriptors
 /// (design.md "Names Blocks"), so overrides agree when each method
-/// enters the same procedure, and the entry already there is kept. They
+/// enters the same procedure, and the method already there is kept. They
 /// also agree where one is a crash dictionary: nothing calls that method at
 /// this type, and a body that composed the type over its own variables may
 /// not have been able to tell (design.md "Type Descriptors").
 fn mergeEntry(allocator: Allocator, program: *const lower.Program, entries: *std.ArrayList(StaticDescs.ScopedMethods), entry: StaticDescs.ScopedMethods) Allocator.Error!void {
-    for (entries.items) |existing| {
+    for (entries.items) |*existing| {
         if (existing.nominal != entry.nominal) continue;
-        if (std.debug.runtime_safety) for (existing.methods, entry.methods) |a, b| {
-            if ((a == null) != (b == null)) invariant("two override scopes give one nominal type different overrides");
-            if (a) |word_| if (!overridesAgree(program, word_, b.?)) invariant("two override scopes give one nominal type different overrides");
-        };
+        for (&existing.methods, entry.methods) |*known, given| {
+            const word_ = given orelse continue;
+            if (known.*) |known_word| {
+                if (std.debug.runtime_safety and !overridesAgree(program, known_word, word_)) invariant("two override scopes give one nominal type different overrides");
+            } else {
+                known.* = word_;
+            }
+        }
         return;
     }
     try entries.append(allocator, entry);

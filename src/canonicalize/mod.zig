@@ -133,6 +133,8 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_13553_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13600_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13478_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_14733_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_14862_test.zig"));
     std.testing.refAllDecls(@import("test/roc_version_test.zig"));
     std.testing.refAllDecls(@import("test/import_validation_test.zig"));
     std.testing.refAllDecls(@import("test/int_test.zig"));
@@ -149,6 +151,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/expect_capture_test.zig"));
     std.testing.refAllDecls(@import("test/local_let_scoping_test.zig"));
     std.testing.refAllDecls(@import("test/uninitialized_var_test.zig"));
+    std.testing.refAllDecls(@import("test/var_capture_test.zig"));
     std.testing.refAllDecls(@import("test/while_loop_test.zig"));
     std.testing.refAllDecls(@import("test/where_clause_ownership_test.zig"));
     std.testing.refAllDecls(@import("test/type_shadowing_test.zig"));
