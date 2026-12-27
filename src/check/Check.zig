@@ -19079,9 +19079,9 @@ const FoundDerivedNeeds = struct {
 
 /// Publish what each compiler-derived method of a top-level type needs from
 /// its callers, in a module that records it (design.md "Derived Method
-/// Needs"). Every type is settled, so
-/// each derivation runs in a probe that is always discarded; the types it
-/// found are kept in a store of their own until the last probe has ended.
+/// Needs"). Every type is settled, so each derivation runs in a probe that is
+/// always discarded; the types it found are kept in a store of their own until
+/// the last probe has ended.
 fn recordDerivedMethodNeeds(self: *Self, env: *Env) Allocator.Error!void {
     switch (self.cir.derived_needs_recording) {
         .unrecorded => return,

@@ -390,10 +390,10 @@ fn hashByteSlice(hasher: anytype, bytes: []const u8) void {
 
 /// Everything a module's canonicalization reads, as one hash: its source text,
 /// the state of each data file it imports, which of its `expect`s it
-/// diagrams, and whether it records what its derived methods need. The source text and each present data
-/// file enter through the digest taken where their bytes were read
-/// (`ModuleEnv.source_digest`, `FileDependency.content_hash`), so this never
-/// touches file bytes. A module with no file imports that diagrams only its
+/// diagrams, and whether it records what its derived methods need. The source
+/// text and each present data file enter through the digest taken where their
+/// bytes were read (`ModuleEnv.source_digest`, `FileDependency.content_hash`),
+/// so this never touches file bytes. A module with no file imports that diagrams only its
 /// `expect!`s and records no needs is named by its source digest alone.
 fn hashModuleSourceInputs(module_env: *const ModuleEnv) [32]u8 {
     const deps = module_env.file_dependencies.items();
