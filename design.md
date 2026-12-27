@@ -22295,6 +22295,9 @@ instances, each a scheme with what was known of its variables when a
 requirement reached it, solved once however many requirements reach it; an
 instance that determines more relates its readers again, so a recursion among
 methods is an instance that reads itself (`Program.RequirementRelation`). A
+requirement that a generated equality or hash answers relates at that method's
+interface (`T, T -> Bool`, `T, Hasher -> Hasher`), as an override does, so in
+`|p, h| p.up.to_hash(p.across.to_hash(h))` the inner call returns a `Hasher`. A
 numeric variable nothing determines then takes its default, as checking
 defaults it, the scheme's own before those of the methods it reaches, and the
 requirements determine what follows from it
@@ -27533,17 +27536,20 @@ open, its own requirements therefore determine the same way
 (`TargetRequirementRelation`). That relation is over instances, each a target
 and the callable a requirement reached it at, solved once however many
 requirements reach it; an instance that determines more relates its readers
-again, and a recursion among methods is an instance that reads itself. The
-work is bounded by the instances, not by the paths between them, and it ends
-as soon as the requested callable is determined. A target whose callable is
-still open after its relation relates again once another requirement's target
-has determined more of the substitution. A receiver still open after the fixpoint forwards to the
-enclosing frame's requirement on the cell it shares with an enclosing quantified
-variable, derives on a detached literal-default cell, or resolves structurally
-or vacuously for an ownerless shape. Because target relations and literal
-defaults are deterministic, the substitution is a function of the request
-interface; the specialization identity of a checked callable and its request
-type therefore already names the substitution.
+again, and a recursion among methods is an instance that reads itself. A
+requirement that a generated equality or hash answers relates to that method's
+type: equality compares two operands of one type to a `Bool`, and a hash
+returns the hasher it is given (`relateGeneratedMethod`). The work is bounded
+by the instances, not by the paths between them, and it ends as soon as the
+requested callable is determined. A target whose callable is still open after
+its relation relates again once another requirement's target has determined
+more of the substitution. A receiver still open after the fixpoint forwards to
+the enclosing frame's requirement on the cell it shares with an enclosing
+quantified variable, derives on a detached literal-default cell, or resolves
+structurally or vacuously for an ownerless shape. Because target relations and
+literal defaults are deterministic, the substitution is a function of the
+request interface; the specialization identity of a checked callable and its
+request type therefore already names the substitution.
 
 Each checked evidence param also carries the label-addressed PATH from its
 scheme's callable to the dispatcher's first occurrence (argument positions,

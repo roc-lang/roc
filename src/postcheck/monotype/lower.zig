@@ -58603,12 +58603,12 @@ const BodyContext = struct {
                     }
                     _ = try self.relateTargetToConstraint(target, &ctx.?, param);
                 },
-                .structural => |structural| if (structural.checked) |checked_structural| {
+                .structural => |structural| {
                     if (ctx == null) {
                         ctx = try BodyContext.init(self.allocator, self.builder, view, owner, self.graph, self.draft);
                         try ctx.?.seedSubstitution(schema, subst);
                     }
-                    try self.relateStructuralEvidenceToConstraint(checked_structural, &ctx.?, param);
+                    try self.relateStructuralEvidence(structural, &ctx.?, param);
                 },
                 .from_callable, .from_scheme, .unreachable_value, .checked_error => {},
             }
@@ -60065,19 +60065,10 @@ const BodyContext = struct {
                         derived[k] = true;
                         progress = true;
                         switch (forwarded) {
-                            .structural => |structural| if (structural.checked) |checked_structural| {
-                                if (scheme_ctx == null) {
-                                    scheme_ctx = try BodyContext.init(
-                                        self.allocator,
-                                        self.builder,
-                                        schema.view,
-                                        self.owner_template,
-                                        self.graph,
-                                        self.draft,
-                                    );
-                                    try scheme_ctx.?.seedSubstitution(schema, subst);
-                                }
-                                try self.relateStructuralEvidenceToConstraint(checked_structural, &scheme_ctx.?, param);
+                            .structural => |structural| {
+                                const ctx = try self.constraintContext(&scheme_ctx, schema, subst);
+                                try self.relateStructuralEvidence(structural, ctx, param);
+                                relations += 1;
                             },
                             .target, .from_callable, .from_scheme, .unreachable_value, .checked_error => {},
                         }
@@ -60085,27 +60076,22 @@ const BodyContext = struct {
                     },
                     .target => {},
                 };
-                if ((try self.methodOwnerFromNode(node)) == null) continue;
+                if ((try self.methodOwnerFromNode(node)) == null and !try self.generatedMethodAnswers(param.structural.get(), node)) continue;
                 out[k] = try self.synthesizeComponentEvidenceAtNodeForPurpose(schema.view, param.method, param.structural.get(), node, purpose);
                 derived[k] = true;
                 progress = true;
                 switch (out[k]) {
                     .target => |target| {
-                        if (scheme_ctx == null) {
-                            scheme_ctx = try BodyContext.init(
-                                self.allocator,
-                                self.builder,
-                                schema.view,
-                                self.owner_template,
-                                self.graph,
-                                self.draft,
-                            );
-                            try scheme_ctx.?.seedSubstitution(schema, subst);
-                        }
+                        const ctx = try self.constraintContext(&scheme_ctx, schema, subst);
                         relations += 1;
-                        if (try self.relateTargetToConstraint(target, &scheme_ctx.?, param) == .open) related_at[k] = relations;
+                        if (try self.relateTargetToConstraint(target, ctx, param) == .open) related_at[k] = relations;
                     },
-                    .structural, .from_callable, .from_scheme, .unreachable_value, .checked_error => {},
+                    .structural => |structural| {
+                        const ctx = try self.constraintContext(&scheme_ctx, schema, subst);
+                        relations += 1;
+                        try self.relateStructuralEvidence(structural, ctx, param);
+                    },
+                    .from_callable, .from_scheme, .unreachable_value, .checked_error => {},
                 }
             }
         }
@@ -60115,6 +60101,64 @@ const BodyContext = struct {
             out[k] = try self.deriveOpenRequirement(schema.view, param, subst[param.slot.get().?].node, purpose);
         }
         return out;
+    }
+
+    /// The context that instantiates `schema`'s constraint callables over
+    /// `subst`, which the first relation creates in `ctx`.
+    fn constraintContext(self: *BodyContext, ctx: *?BodyContext, schema: SchemeRequirements, subst: SpecSubstitution) Allocator.Error!*BodyContext {
+        if (ctx.* == null) {
+            ctx.* = try BodyContext.init(self.allocator, self.builder, schema.view, self.owner_template, self.graph, self.draft);
+            try ctx.*.?.seedSubstitution(schema, subst);
+        }
+        return &ctx.*.?;
+    }
+
+    /// Whether a requirement on `node`, a type with no method owner, selects
+    /// the equality or hash the compiler generates for its shape.
+    fn generatedMethodAnswers(self: *BodyContext, structural: ?static_dispatch.StructuralKind, node: NodeId) Allocator.Error!bool {
+        switch (structural orelse return false) {
+            .equality, .hash => {},
+            // Checking records a generated codec's or map's plan at the
+            // dispatch it serves.
+            .parser, .encoder, .map, .map_effectful => return false,
+        }
+        var current = node;
+        while (true) switch (try self.graph.content(current)) {
+            .redirect, .leaf => unreachable, // graph.content reads a class root and expands its leaf, so it never returns redirect or leaf content
+            .named => |named| current = (named.backing.get() orelse return false).node,
+            .tuple, .tag_union, .record, .empty_tag_union, .empty_record => return true,
+            .unresolved, .primitive, .list, .box, .func, .erased, .zst, .hole => return false,
+        };
+    }
+
+    /// Relate a structural entry to the requirement it satisfies: through the
+    /// callable checking recorded with it, or, where the entry was selected
+    /// from the receiver's type, through the generated method's own type.
+    fn relateStructuralEvidence(
+        self: *BodyContext,
+        structural: SpecStructuralEvidence,
+        scheme_ctx: *BodyContext,
+        param: static_dispatch.EvidenceParamRecord,
+    ) Allocator.Error!void {
+        if (structural.checked) |checked_structural| return try self.relateStructuralEvidenceToConstraint(checked_structural, scheme_ctx, param);
+        try self.relateGeneratedMethod(structural.derivation.kind(), try scheme_ctx.instNode(param.callable_ty));
+    }
+
+    /// Relate the type of the method the compiler generates for `kind` to
+    /// `callable`, a requirement's callable that selects it: equality is
+    /// `T, T -> Bool` and hashing is `T, Hasher -> Hasher`.
+    fn relateGeneratedMethod(self: *BodyContext, kind: static_dispatch.StructuralKind, callable: NodeId) Allocator.Error!void {
+        switch (kind) {
+            .equality, .hash => {},
+            // A generated codec or map relates through the callable checking
+            // recorded with its plan (`relateStructuralEvidenceToConstraint`).
+            .parser, .encoder, .map, .map_effectful => return,
+        }
+        const fn_nodes = try self.graph.functionNodes(callable);
+        if (fn_nodes.args.len != 2) Common.invariant("a generated equality or hash requirement did not take two operands");
+        if (kind == .hash) return try self.graph.unify(fn_nodes.args[1], fn_nodes.ret);
+        try self.graph.unify(fn_nodes.args[0], fn_nodes.args[1]);
+        try self.graph.unify(try self.graph.importMonoIndependent(try self.primitiveType(.bool)), fn_nodes.ret);
     }
 
     /// Checked edges supply every target contract before receiver-based
@@ -60559,17 +60603,11 @@ const BodyContext = struct {
                 }
                 const slot = param.slot.get() orelse Common.invariant("a requirement on a quantified variable names no slot");
                 const receiver = try instance.ctx.instNode(instance.schema.scheme_vars[slot]);
-                const owner = (try self.body.methodOwnerFromNode(receiver)) orelse continue;
-                const found = try self.body.builder.lookupMethodTarget(self.body.nameStore(), owner, instance.schema.view, param.method) orelse continue;
-                const lookup = switch (found) {
-                    .rejected => continue,
-                    .target => |lookup| lookup,
-                };
-                if (lookup.target.kind == .structural) continue;
-                if (try self.relateMethod(id, lookup, try instance.ctx.instNode(param.callable_ty))) changed = true;
+                const answer = (try self.answerOf(instance.schema.view, param, receiver)) orelse continue;
+                if (try self.relateAnswer(id, answer, try instance.ctx.instNode(param.callable_ty))) changed = true;
                 const callables = instance.schema.view.templates.evidence_param_callables.items()[param.callable_contracts.start..][0..param.callable_contracts.len];
                 for (callables) |callable| {
-                    if (try self.relateMethod(id, lookup, try instance.ctx.instNode(callable))) changed = true;
+                    if (try self.relateAnswer(id, answer, try instance.ctx.instNode(callable))) changed = true;
                 }
             }
             if (!changed) return;
@@ -60581,6 +60619,47 @@ const BodyContext = struct {
             updated.determined = determined;
             updated.determined_identity = try determined.identityInto(graph, self.scratch.allocator());
             for (updated.readers.items) |reader| try self.enqueue(reader);
+        }
+
+        /// What answers a requirement: a method a type declares, or one the
+        /// compiler generates.
+        const Answer = union(enum) { method: MethodLookup, generated: static_dispatch.StructuralKind };
+
+        /// What answers the requirement `param` on `receiver`, or null while
+        /// the receiver is open and where checking rejected the method.
+        fn answerOf(self: *TargetRequirementRelation, view: ModuleView, param: static_dispatch.EvidenceParamRecord, receiver: NodeId) Allocator.Error!?Answer {
+            const structural = param.structural.get();
+            const owner = (try self.body.methodOwnerFromNode(receiver)) orelse
+                return if (try self.body.generatedMethodAnswers(structural, receiver)) .{ .generated = structural.? } else null;
+            const found = try self.body.builder.lookupMethodTarget(self.body.nameStore(), owner, view, param.method) orelse
+                return if (structural) |kind| .{ .generated = kind } else null;
+            return switch (found) {
+                .rejected => null,
+                .target => |lookup| switch (lookup.target.kind) {
+                    .structural => |kind| .{ .generated = kind },
+                    .procedure, .local_proc, .callable_binding => .{ .method = lookup },
+                },
+            };
+        }
+
+        fn relateAnswer(self: *TargetRequirementRelation, reader: InstanceId, answer: Answer, callable: NodeId) Allocator.Error!bool {
+            return switch (answer) {
+                .method => |lookup| try self.relateMethod(reader, lookup, callable),
+                .generated => |kind| try self.relateGenerated(kind, callable),
+            };
+        }
+
+        /// Relate the method the compiler generates for `kind` to `callable`,
+        /// a requirement's callable. Returns whether that determined more of
+        /// the callable.
+        fn relateGenerated(self: *TargetRequirementRelation, kind: static_dispatch.StructuralKind, callable: NodeId) Allocator.Error!bool {
+            const graph = self.body.graph;
+            const arena = self.scratch.allocator();
+            const input = try InterfaceConstraints.captureRequest(graph, arena, &.{callable});
+            if (input.open_nodes.len == 0) return false;
+            const request = try input.identityInto(graph, arena);
+            try self.body.relateGeneratedMethod(kind, callable);
+            return !try (try InterfaceConstraints.captureRequest(graph, arena, &.{callable})).identityEql(graph, request);
         }
 
         /// Relate the method `lookup` to `callable`, a requirement's callable
@@ -60596,7 +60675,7 @@ const BodyContext = struct {
                 .procedure => |procedure| procedure.template,
                 .local_proc => |local| body.localMethodOwnerTemplate(lookup, local),
                 .callable_binding => |binding| callableBindingOwnerTemplate(lookup.view, binding.template),
-                .structural => unreachable, // relateRequirements relates no structural method
+                .structural => unreachable, // answerOf answers with a generated method's kind
             };
             const address: InterfaceReplayAddress = .{
                 .kind = if (body.methodTargetSchema(lookup).params.len != 0)

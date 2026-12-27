@@ -4321,29 +4321,19 @@ pub const Program = struct {
                 // A requirement that names no undetermined variable
                 // determines none.
                 if (!try program.mentionsPlaceholder(callable)) continue;
-                const method_target, const method_entry = switch (try program.resolveRequirement(.{ .module = scheme.module, .method = param.method, .structural = param.structural.get(), .dispatcher = dispatcher, .callable = callable })) {
-                    .target => |method_target| .{ method_target, method_target },
+                const method_ty = switch (try program.resolveRequirement(.{ .module = scheme.module, .method = param.method, .structural = param.structural.get(), .dispatcher = dispatcher, .callable = callable })) {
+                    .target => |method_target| try self.methodTypeAt(id, method_target, method_target, callable, &changed),
                     // The wrapper's value is the method (`DictionaryWalk.visit`).
-                    .callable_eval => |eval| .{ eval.wrapper, eval.entry },
-                    .structural, .crash, .scope_variable, .derived => continue,
+                    .callable_eval => |eval| try self.methodTypeAt(id, eval.wrapper, eval.entry, callable, &changed),
+                    // A generated method's type is the one its derivation
+                    // implements. A scope variable's descriptor holds
+                    // whichever method its type has.
+                    .structural => |structural| if (program.store.get(dispatcher) == .variable)
+                        continue
+                    else
+                        try program.overrideInterface(@backingInt(structural.method), dispatcher),
+                    .crash, .scope_variable, .derived => continue,
                 };
-                // The method's own type at the requirement's callable: its
-                // variables the callable determines take those types, those
-                // its own requirements determine take what they do, and the
-                // rest stay placeholders.
-                const method_worker = program.worker(method_target).*;
-                const method_formal = try program.entryFormal(method_entry);
-                var agreements: std.ArrayList([2]TypeId) = .empty;
-                const method_related = try program.relateVariablesAgreeing(self.allocator(), &.{.{ method_formal, callable }}, method_worker.scheme_vars.len, null, &.{}, null, &agreements);
-                // A method variable the callable names at two positions is
-                // one type, so a placeholder at one of them is the type the
-                // other holds there: `List.map` at the callable
-                // `(List(Bool), (Bool -> e)) -> List(U8)` fixes `e` to `U8`.
-                if (try program.relatePlaceholders(agreements.items, related)) changed = true;
-                if (method_worker.dictionary_params.len != 0) try self.relateMethodRequirements(id, method_target, method_related);
-                const method_bound = try self.allocator().alloc(TypeId, method_related.len);
-                for (method_related, method_bound, 0..) |ty, *slot, index| slot.* = ty.get() orelse try program.store.variable(placeholder_base + @as(u32, @intCast(related.len + index)));
-                const method_ty = try program.substitute(self.allocator(), method_formal, method_bound);
                 const back = try program.relateVariablesPartial(self.allocator(), &.{.{ try program.converter().convert(scheme.module, param.callable_ty, own_env), method_ty }}, related.len);
                 for (related, back) |*slot, determined| {
                     if (slot.* != .none) continue;
@@ -4354,6 +4344,30 @@ pub const Program = struct {
                 }
             }
             if (changed) try self.enqueueChanged(id);
+        }
+
+        /// The type of the method `method_entry` enters, whose worker is
+        /// `method_target`, at `callable`, a requirement's callable in the
+        /// scheme of `reader`: its variables the callable determines take
+        /// those types, those its own requirements determine take what they
+        /// do, and the rest stay placeholders. Sets `changed` where the
+        /// callable itself determines a variable of `reader`.
+        fn methodTypeAt(self: *RequirementRelation, reader: InstanceId, method_target: WorkerId, method_entry: WorkerId, callable: TypeId, changed: *bool) Allocator.Error!TypeId {
+            const program = self.program;
+            const related = self.instances.items[reader].related;
+            const method_worker = program.worker(method_target).*;
+            const method_formal = try program.entryFormal(method_entry);
+            var agreements: std.ArrayList([2]TypeId) = .empty;
+            const method_related = try program.relateVariablesAgreeing(self.allocator(), &.{.{ method_formal, callable }}, method_worker.scheme_vars.len, null, &.{}, null, &agreements);
+            // A method variable the callable names at two positions is one
+            // type, so a placeholder at one of them is the type the other
+            // holds there: `List.map` at the callable
+            // `(List(Bool), (Bool -> e)) -> List(U8)` fixes `e` to `U8`.
+            if (try program.relatePlaceholders(agreements.items, related)) changed.* = true;
+            if (method_worker.dictionary_params.len != 0) try self.relateMethodRequirements(reader, method_target, method_related);
+            const method_bound = try self.allocator().alloc(TypeId, method_related.len);
+            for (method_related, method_bound, 0..) |ty, *slot, index| slot.* = ty.get() orelse try program.store.variable(placeholder_base + @as(u32, @intCast(related.len + index)));
+            return try program.substitute(self.allocator(), method_formal, method_bound);
         }
 
         /// Fill the variables of `method_target` that `method_related` (its
