@@ -6417,8 +6417,12 @@ const SharedVariableSearch = struct {
         return true;
     }
 
-    /// Mark the candidates found contextual, except those that code outside
-    /// the function each depends on can reach.
+    /// Mark the candidates found contextual, except the methods that hold their
+    /// variable themselves, and what those methods refer to. When the variable
+    /// is a top-level definition's, every method does: the boundary of the
+    /// definition's group decides what each one needs of the variable
+    /// (`collectLocalTypeParts`). When it is a local function's, the methods
+    /// that code outside that function can reach do.
     fn markContextual(search: *SharedVariableSearch, dispatch_refs: []const LocalProcedureOuterRef) Allocator.Error!void {
         const checker = search.checker;
         const gpa = checker.gpa;
@@ -6429,17 +6433,28 @@ const SharedVariableSearch = struct {
         var exposed: std.AutoArrayHashMapUnmanaged(CIR.Pattern.Idx, void) = .empty;
         defer exposed.deinit(gpa);
         const has_methods = try checker.moduleDeclaresLocalMethods();
-        if (has_methods) try search.appendExposedMethods(&exposed);
+        if (has_methods) for (search.dependents.keys()) |owner| switch (owner) {
+            .top_level => {},
+            .candidate => {
+                try search.appendExposedMethods(&exposed);
+                break;
+            },
+        };
 
         var reached: std.AutoArrayHashMapUnmanaged(CIR.Pattern.Idx, void) = .empty;
         defer reached.deinit(gpa);
         for (search.dependents.keys(), search.dependents.values()) |owner, candidates| {
             reached.clearRetainingCapacity();
             if (has_methods) {
-                for (exposed.keys()) |method| try reached.put(gpa, method, {});
                 switch (owner) {
-                    .top_level => {},
-                    .candidate => |pattern| try search.appendMethodsDispatchedOutside(pattern, &reached),
+                    .top_level => for (checker.cir.method_defs.entries.items()) |entry| {
+                        const method = (try checker.localProcedureTargetPattern(checker.cir, entry.value)) orelse continue;
+                        try reached.put(gpa, method, {});
+                    },
+                    .candidate => |pattern| {
+                        for (exposed.keys()) |method| try reached.put(gpa, method, {});
+                        try search.appendMethodsDispatchedOutside(pattern, &reached);
+                    },
                 }
                 try search.closeOverReferences(dispatch_refs, &reached);
             }
