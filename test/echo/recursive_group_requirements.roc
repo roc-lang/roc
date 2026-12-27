@@ -139,6 +139,25 @@ encode_several_tuple = |v| {
 	"${local(1.U8)} ${local("z")} ${Json.to_str([(v, several_tuple(0, 5).0)])}"
 }
 
+# The definition reaches its other type through a local function, and through a local type's method.
+several_local = |m, w| if (m == 0) (w, "") else (w, encode_several_local(1, 2.U8))
+
+encode_several_local : U8, a -> Str where [a.Json.Encodable([])]
+encode_several_local = |n, v| {
+	again = |k| encode_several_local(k, 7.I32)
+	if (n == 0) Json.to_str({ x: several_local(0, 5).0, v: v }) else again(0)
+}
+
+several_method = |m, w| if (m == 0) (w, "") else (w, encode_several_method(1, 2.U8))
+
+encode_several_method : U8, a -> Str where [a.Json.Encodable([])]
+encode_several_method = |n, v| {
+	Local := [Local].{
+		again = |_local| encode_several_method(0, 7.I32)
+	}
+	if (n == 0) Json.to_str({ x: several_method(0, 5).0, v: v }) else Local.Local.again()
+}
+
 # A generic name for an annotated member, and a generic local function around one,
 # each used at two types that share a third.
 encode_named : a, U64 -> Str where [a.Json.Encodable([])]
@@ -262,6 +281,8 @@ main! = |_| {
 	echo!("${several(1, 4.I64).1}\n")
 	echo!("${encode_several(0, 3.U8)} ${encode_several(1, "t")}\n")
 	echo!("${several_tuple(1, 4.I64).1}\n")
+	echo!("${several_local(1, 4.I64).1} ${encode_several_local(0, "s")}\n")
+	echo!("${several_method(1, 4.I64).1} ${encode_several_method(0, "s")}\n")
 	echo!("${encode_named(3.U8, 0)} ${encode_named(3.U8, 1)} ${encode_named(3.U8, 2)}\n")
 	echo!("${encode_named_both(3.U8, 4.U8, 1)}\n")
 	echo!("${encode_inner(3.U8, 0)} ${encode_inner(3.U8, 1)} ${encode_inner(3.U8, 2)}\n")

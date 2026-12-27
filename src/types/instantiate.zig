@@ -1384,7 +1384,7 @@ pub const Instantiator = struct {
         if (entry.found_existing) return;
         if (self.var_map.count() > 0) {
             if (self.var_map.get(resolved.var_)) |copy| {
-                entry.value_ptr.* = copy != resolved.var_;
+                entry.value_ptr.* = !self.store.classHasRoot(copy, resolved.var_);
                 self.monomorphic_reach = true;
                 return;
             }
