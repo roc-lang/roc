@@ -17012,6 +17012,52 @@ test "issue 14379 - comparisons nested side by side are decided from the outside
     }
 }
 
+test "issue 14379 - rows that no longer reach each other are not decided together" {
+    // Until `R(w) == R(w)` fixes `k` to a `K`, `y` and `z` reach each other
+    // through `k.foo`. After that only `z` reaches `y`, and the `is_eq` of the
+    // `V` in it says what else `y` can be.
+    const comparisons = [_][]const u8{ "    _ = y == y\n", "    _ = z == B(k)\n", "    _ = R(w) == R(w)\n" };
+    inline for (.{ .{ 0, 1, 2 }, .{ 0, 2, 1 }, .{ 1, 0, 2 }, .{ 1, 2, 0 }, .{ 2, 0, 1 }, .{ 2, 1, 0 } }) |order| {
+        inline for (.{ "check = |_| {\n", "expect {\n" }) |opening| {
+            const source = try std.mem.concat(testing.allocator, u8, &.{
+                \\K := [K(U64)].{
+                \\    is_eq : K, K -> Bool
+                \\    is_eq = |_, _| True
+                \\
+                \\    foo : K, c -> [B(K), D(V(c))]
+                \\    foo = |_, _| D(V.V(1))
+                \\}
+                \\
+                \\V(c) := [V(U64)].{
+                \\    is_eq : V([A(K), E]), V([A(K), E]) -> Bool
+                \\    is_eq = |_, _| True
+                \\}
+                \\
+                \\W(a) := [W(U64)].{
+                \\    is_eq : W(K), W(K) -> Bool
+                \\    is_eq = |_, _| True
+                \\
+                \\    payload : W(a) -> a
+                \\    payload = |_| crash "no payload"
+                \\}
+                \\
+                \\
+                ,
+                opening,
+                "    w = W.W(1)\n    k = W.payload(w)\n    y = A(k)\n    z = k.foo(y)\n",
+                comparisons[order[0]],
+                comparisons[order[1]],
+                comparisons[order[2]],
+                "    True\n}\n",
+            });
+            defer testing.allocator.free(source);
+            var test_env = try TestEnv.init("Test", source);
+            defer test_env.deinit();
+            try test_env.assertNoErrors();
+        }
+    }
+}
+
 test "issue 14379 - a rejected comparison shows the types its literals take" {
     inline for (.{ "check = |_| {", "expect {" }) |header| {
         inline for (.{
@@ -17158,6 +17204,27 @@ test "comparing nested tags that each fix a type a later value has checks work l
             .closing = ")",
         });
     }
+}
+
+test "comparing nested tags that each make two later rows one checks work linear in their depth" {
+    try NestedComparisonWork.expectLinear(.{
+        .declarations =
+        \\W(a, b) := [V(U64)].{
+        \\    is_eq : W(a, a), W(a, a) -> Bool
+        \\    is_eq = |_, _| True
+        \\
+        \\    first : W(a, b) -> a
+        \\    first = |_| crash "no payload"
+        \\
+        \\    second : W(a, b) -> b
+        \\    second = |_| crash "no payload"
+        \\}
+        ,
+        .before = "    w# = W.V(#)\n",
+        .after = "    _ = W.first(w#) == X\n    _ = W.second(w#) == Y\n",
+        .opening = "(w#, ",
+        .closing = ")",
+    });
 }
 
 test "comparing nested tags checks work linear in their depth" {

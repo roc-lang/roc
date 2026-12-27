@@ -63258,6 +63258,8 @@ fn assertParkedEntriesWait(self: *Self, env: *const Env, parked: usize) Allocato
 /// Debug-only: `entry` waits for its receiver to resolve or for a plain
 /// decision.
 fn assertEntryWaits(self: *Self, entry: DeferredConstraintCheck) Allocator.Error!void {
+    const counted = self.test_comparison_walk_visits;
+    defer self.test_comparison_walk_visits = counted;
     const receiver = self.types.resolveThroughAliases(entry.var_);
     const waits = receiver.desc.content == .flex or
         (self.annotatedOpenRowOf(entry.var_) == null and try self.waitsForPlainDecision(entry.constraints, receiver.var_));
@@ -66083,6 +66085,8 @@ const OpenRowBoundary = struct {
     /// Rows to decide, the outermost first.
     placed: PlacedRows = .initContext({}),
     order: OpenRowOrder = .{},
+    /// The rows being decided together.
+    outermost: std.ArrayListUnmanaged(Var) = .empty,
     /// While literals are still to be defaulted, what they and the derived
     /// codecs still to be validated can determine.
     undetermined: ?Undetermined = null,
@@ -66104,7 +66108,8 @@ const OpenRowBoundary = struct {
     const ReachMarks = collections.EpochBitSetPool(Var, .unlisted).Set;
     const PlacedRow = struct {
         row: Var,
-        depth: u32,
+        /// The depth it had when it was put here.
+        depth: i64,
 
         fn outermostFirst(_: void, a: PlacedRow, b: PlacedRow) std.math.Order {
             return std.math.order(a.depth, b.depth);
@@ -66137,6 +66142,7 @@ const OpenRowBoundary = struct {
         self.unplaced.deinit(check.gpa);
         self.placed.deinit(check.gpa);
         self.order.deinit(check.gpa);
+        self.outermost.deinit(check.gpa);
         self.held_back.deinit(check.gpa);
         if (self.logs) check.types.endClassLog();
         if (self.scope == .module_end) check.endNestedDispatchLog();
@@ -66167,54 +66173,110 @@ const OpenRowBoundary = struct {
 /// value it ends, which can determine any type that value reaches, so a row is
 /// decided only once no other row to decide reaches it.
 ///
-/// A class lies deeper than every other class that reaches it, unless each
-/// reaches the other. The rows of the least depth are therefore reached by no
-/// other row, and are decided together. A row reaches what the value it ends
-/// reaches, and lies as deep as that value. Counting from the outside in leaves
-/// room beneath every class: what a decision adds to one is placed below it, and
-/// nothing placed before moves, except a class that reaches nothing.
+/// Classes that each reach the others form a component, and a component lies
+/// deeper than every other one that reaches it. The rows of the least depth are
+/// therefore reached by no other row, and are decided together. A row reaches
+/// what the value it ends reaches, and lies as deep as that value. Depths start
+/// out `room` apart, so what a decision adds beneath one component fits above
+/// the next.
 const OpenRowOrder = struct {
-    /// Every class a row to decide reaches.
-    places: std.AutoHashMapUnmanaged(Var, Place) = .empty,
-    /// How many classes were placed in each component.
-    members: std.ArrayListUnmanaged(u32) = .empty,
+    /// The component of every class a row to decide reaches.
+    places: std.AutoHashMapUnmanaged(Var, u32) = .empty,
+    components: std.ArrayListUnmanaged(Component) = .empty,
+    members: std.ArrayListUnmanaged(Member) = .empty,
+    /// No component's depth is less.
+    outermost: i64 = 0,
     relations: UndecidedRelations = .{},
     log: types_mod.store.ClassLogReader = .{},
     /// The instantiation dispatchers `relations` has taken in.
     dispatchers_read: usize = 0,
 
-    const Place = struct {
-        /// The classes that each reach the others share one.
-        component: u32,
-        depth: u32,
+    const room: i64 = 1 << 32;
+
+    const Component = struct {
+        depth: i64,
+        /// Its classes as they were placed. One that has since become part of a
+        /// class placed elsewhere is no longer in it.
+        first: collections.OptionalU32 = .none,
+        last: u32 = undefined, // set with `first`
+        size: u32 = 0,
     };
+    const Member = struct { class: Var, next: collections.OptionalU32 };
 
     fn deinit(self: *OpenRowOrder, gpa: Allocator) void {
         self.places.deinit(gpa);
+        self.components.deinit(gpa);
         self.members.deinit(gpa);
         self.relations.deinit(gpa);
     }
 
-    /// Place a class that `class` is now part of, when `class` was placed
-    /// itself. A class alone in its component moves down to the other's place
-    /// when that is deeper: nothing else has to move with it. Returns whether
-    /// the merge leaves the other places standing.
-    fn follow(self: *OpenRowOrder, gpa: Allocator, class: Var, root: Var) Allocator.Error!bool {
-        if (class == root) return true;
-        const former = self.places.get(class) orelse return true;
+    fn clear(self: *OpenRowOrder) void {
+        self.places.clearRetainingCapacity();
+        self.components.clearRetainingCapacity();
+        self.members.clearRetainingCapacity();
+        self.outermost = 0;
+    }
+
+    fn depthOf(self: *const OpenRowOrder, class: Var) i64 {
+        return self.components.items[self.places.get(class).?].depth;
+    }
+
+    fn place(self: *OpenRowOrder, gpa: Allocator, class: Var, component: u32) Allocator.Error!void {
+        try self.places.putNoClobber(gpa, class, component);
+        const index: u32 = @intCast(self.members.items.len);
+        try self.members.append(gpa, .{ .class = class, .next = .none });
+        const into = &self.components.items[component];
+        if (into.first == .none) into.first = .some(index) else self.members.items[into.last].next = .some(index);
+        into.last = index;
+        into.size += 1;
+    }
+
+    /// Make the classes of `component` classes of `into`.
+    fn absorb(self: *OpenRowOrder, check: *const Self, into: u32, component: u32) void {
+        var next = self.components.items[component].first;
+        const first = next.get() orelse return;
+        while (next.get()) |index| {
+            const member = self.members.items[index];
+            next = member.next;
+            const slot = self.places.getPtr(check.types.resolveVarWord(member.class).var_) orelse continue;
+            if (slot.* == component) slot.* = into;
+        }
+        const from = self.components.items[component];
+        const target = &self.components.items[into];
+        if (target.first == .none) target.first = .some(first) else self.members.items[target.last].next = .some(first);
+        target.last = from.last;
+        target.size += from.size;
+        self.components.items[component].first = .none;
+        self.components.items[component].size = 0;
+    }
+
+    /// The classes of `component` as they are now.
+    fn appendClasses(self: *const OpenRowOrder, check: *const Self, scratch: Allocator, component: u32, out: *std.ArrayListUnmanaged(Var)) Allocator.Error!void {
+        var next = self.components.items[component].first;
+        while (next.get()) |index| {
+            const member = self.members.items[index];
+            next = member.next;
+            const class = check.types.resolveVarWord(member.class).var_;
+            if (self.places.get(class) == component) try out.append(scratch, class);
+        }
+    }
+
+    /// Place the class `class` is now part of, when `class` was placed itself.
+    /// It joins the deeper of two components. Returns the other one, when its
+    /// remaining classes may have to move with it.
+    fn follow(self: *OpenRowOrder, gpa: Allocator, class: Var, root: Var) Allocator.Error!?u32 {
+        if (class == root) return null;
+        const former = (self.places.fetchRemove(class) orelse return null).value;
         const slot = try self.places.getOrPut(gpa, root);
         if (!slot.found_existing) {
             slot.value_ptr.* = former;
-            return true;
+            return null;
         }
         const other = slot.value_ptr.*;
-        if (former.component == other.component) return true;
-        if (former.depth <= other.depth and self.members.items[former.component] == 1) return true;
-        if (other.depth <= former.depth and self.members.items[other.component] == 1) {
-            slot.value_ptr.* = former;
-            return true;
-        }
-        return false;
+        if (former == other) return null;
+        const left = if (self.components.items[former].depth <= self.components.items[other].depth) former else other;
+        slot.value_ptr.* = if (left == former) other else former;
+        return if (self.components.items[left].size == 1) null else left;
     }
 };
 
@@ -66309,12 +66371,9 @@ fn decideNextOpenRows(self: *Self, boundary: *OpenRowBoundary, env: *Env) Alloca
             const row = boundary.unplaced.pop() orelse boundary.placed.pop().?.row;
             decided = try self.decideWaitingRow(boundary, row, env);
         } else {
-            try self.placeOpenRows(boundary);
-            const depth = boundary.placed.peek().?.depth;
-            while (boundary.placed.peek()) |next| {
-                if (next.depth != depth) break;
-                _ = boundary.placed.pop();
-                if (try self.decideWaitingRow(boundary, next.row, env)) decided = true;
+            try self.takeOutermostRows(boundary);
+            for (boundary.outermost.items) |row| {
+                if (try self.decideWaitingRow(boundary, row, env)) decided = true;
             }
         }
         if (!decided) continue;
@@ -66522,33 +66581,143 @@ fn markUndetermined(self: *Self, undetermined: *OpenRowBoundary.Undetermined) Al
     }
 }
 
-/// Place every row waiting to be decided (`OpenRowOrder`).
-fn placeOpenRows(self: *Self, boundary: *OpenRowBoundary) Allocator.Error!void {
+/// Take the waiting rows that no other waiting row reaches (`OpenRowOrder`).
+fn takeOutermostRows(self: *Self, boundary: *OpenRowBoundary) Allocator.Error!void {
     const order = &boundary.order;
-    const stands = try self.openRowOrderStands(order) and for (boundary.unplaced.items) |row| {
-        if (!order.places.contains(self.types.resolveVar(row).var_)) break false;
-    } else true;
-    if (!stands) {
-        while (boundary.placed.pop()) |placed| try boundary.unplaced.append(self.gpa, placed.row);
-        try self.readOpenRowOrder(order, boundary.unplaced.items);
-    }
-    while (boundary.unplaced.pop()) |row| {
-        const place = order.places.get(self.types.resolveVar(row).var_).?;
-        try boundary.placed.push(self.gpa, .{ .row = row, .depth = place.depth });
-    }
-    if (builtin.mode == .debug and stands) try self.assertOpenRowOrder(boundary);
-}
-
-/// Bring the places up to date with every class changed since they were read.
-/// Returns whether they could be, or have to be read again.
-fn openRowOrderStands(self: *Self, order: *OpenRowOrder) Allocator.Error!bool {
-    if (order.places.count() == 0) return false;
     const scratch = self.table_scratch.allocator();
     const position = self.table_scratch.mark();
     defer self.table_scratch.resetTo(position);
 
-    // First what each change leaves in one class, so that placing parts reads
-    // the types as they are now.
+    if (!try self.updateOpenRowOrder(scratch, order, boundary.unplaced.items)) {
+        while (boundary.placed.pop()) |placed| try boundary.unplaced.append(self.gpa, placed.row);
+        order.clear();
+        order.relations.deinit(self.gpa);
+        order.relations = .{};
+        order.relations = try self.undecidedRelations();
+        order.dispatchers_read = self.instantiation_dispatchers.items.len;
+        order.log.catchUp(self.types);
+        const placed = try self.placeInOpenRowOrder(scratch, order, &.{}, boundary.unplaced.items);
+        std.debug.assert(placed);
+    }
+    while (boundary.unplaced.pop()) |row| {
+        const depth = order.depthOf(self.types.resolveVarWord(row).var_);
+        try boundary.placed.push(self.gpa, .{ .row = row, .depth = depth });
+    }
+    if (builtin.mode == .debug) try self.assertOpenRowOrder(boundary);
+
+    boundary.outermost.clearRetainingCapacity();
+    var least: ?i64 = null;
+    while (boundary.placed.peek()) |next| {
+        // A component only ever moves deeper.
+        const depth = order.depthOf(self.types.resolveVarWord(next.row).var_);
+        if (depth != next.depth) {
+            _ = boundary.placed.pop();
+            try boundary.placed.push(self.gpa, .{ .row = next.row, .depth = depth });
+            continue;
+        }
+        if (least) |taken| if (depth != taken) break;
+        least = depth;
+        _ = boundary.placed.pop();
+        try boundary.outermost.append(self.gpa, next.row);
+    }
+    if (boundary.outermost.items.len > 1) try self.keepOutermostOfComponents(scratch, boundary, least.?);
+}
+
+/// A decision can leave some classes of a component no longer reaching others.
+/// Leave each taken row that another one of its component still reaches, without
+/// reaching it back, for later.
+fn keepOutermostOfComponents(self: *Self, scratch: Allocator, boundary: *OpenRowBoundary, depth: i64) Allocator.Error!void {
+    const order = &boundary.order;
+    var first_row: std.AutoHashMapUnmanaged(u32, Var) = .empty;
+    var shared: std.AutoArrayHashMapUnmanaged(u32, void) = .empty;
+    for (boundary.outermost.items) |waiting| {
+        const row = self.types.resolveVarWord(waiting).var_;
+        const component = order.places.get(row).?;
+        const slot = try first_row.getOrPut(scratch, component);
+        if (!slot.found_existing) {
+            slot.value_ptr.* = row;
+        } else if (slot.value_ptr.* != row) {
+            try shared.put(scratch, component, {});
+        }
+    }
+    if (shared.count() == 0) return;
+
+    var rows: std.AutoHashMapUnmanaged(Var, void) = .empty;
+    for (boundary.outermost.items) |waiting| try rows.put(scratch, self.types.resolveVarWord(waiting).var_, {});
+    var reached: std.AutoHashMapUnmanaged(Var, void) = .empty;
+    const pending = &self.reachable_pending;
+    for (shared.keys()) |component| {
+        // A path between two of its classes never leaves the component.
+        var classes: std.ArrayListUnmanaged(Var) = .empty;
+        try order.appendClasses(self, scratch, component, &classes);
+        var index: std.AutoHashMapUnmanaged(Var, u32) = .empty;
+        for (classes.items, 0..) |class, at| try index.put(scratch, class, @intCast(at));
+        const parts = try scratch.alloc(std.ArrayListUnmanaged(u32), classes.items.len);
+        @memset(parts, .empty);
+        for (classes.items, 0..) |class, at| {
+            if (builtin.is_test) self.test_comparison_walk_visits += 1;
+            // Two of the placed classes can have become one.
+            if (index.get(class).? != at) continue;
+            pending.clearRetainingCapacity();
+            try self.appendOpenRowParts(order, class, pending);
+            for (pending.items) |part| {
+                if (index.get(self.types.resolveVarWord(part).var_)) |below| try parts[at].append(scratch, below);
+            }
+            if (self.openRowOf(class)) |row| if (index.get(row)) |above| try parts[above].append(scratch, @intCast(at));
+        }
+        const component_of = try scratch.alloc(u32, classes.items.len);
+        try self.stronglyConnectedComponents(parts, component_of);
+        var count: u32 = 0;
+        for (component_of) |now| count = @max(count, now + 1);
+        if (count == 1) continue;
+        // Whether a row outside each present component reaches it, and whether
+        // it holds a row itself.
+        const below_row = try scratch.alloc(bool, count);
+        @memset(below_row, false);
+        const holds_row = try scratch.alloc(bool, count);
+        @memset(holds_row, false);
+        const members = try scratch.alloc(std.ArrayListUnmanaged(u32), count);
+        @memset(members, .empty);
+        for (component_of, classes.items, 0..) |now, class, at| {
+            try members[now].append(scratch, @intCast(at));
+            if (rows.contains(class)) holds_row[now] = true;
+        }
+        // A component is numbered after every other component it reaches.
+        var now = count;
+        while (now != 0) {
+            now -= 1;
+            for (members[now].items) |at| {
+                if (below_row[now]) try reached.put(scratch, classes.items[at], {});
+                if (!below_row[now] and !holds_row[now]) continue;
+                for (parts[at].items) |below| {
+                    if (component_of[below] != now) below_row[component_of[below]] = true;
+                }
+            }
+        }
+    }
+    var kept: usize = 0;
+    for (boundary.outermost.items) |waiting| {
+        if (reached.contains(self.types.resolveVarWord(waiting).var_)) {
+            try boundary.placed.push(self.gpa, .{ .row = waiting, .depth = depth });
+        } else {
+            boundary.outermost.items[kept] = waiting;
+            kept += 1;
+        }
+    }
+    boundary.outermost.shrinkRetainingCapacity(kept);
+}
+
+/// What a placed class reaches directly, its undecided relations included.
+fn appendOpenRowParts(self: *Self, order: *const OpenRowOrder, class: Var, pending: *std.ArrayList(Var)) Allocator.Error!void {
+    const content = self.types.resolveVar(class).desc.content;
+    try self.appendReachableParts(content, pending);
+    if (content == .flex) try order.relations.appendDetermined(self.gpa, class, pending);
+}
+
+/// Bring the order up to date with every class changed since it was read, and
+/// place `rows`. Returns whether it could be, or has to be read again.
+fn updateOpenRowOrder(self: *Self, scratch: Allocator, order: *OpenRowOrder, rows: []const Var) Allocator.Error!bool {
+    if (order.places.count() == 0) return false;
     var changed: std.ArrayListUnmanaged(Var) = .empty;
     while (true) switch (order.log.next(self.types)) {
         .current => break,
@@ -66556,7 +66725,7 @@ fn openRowOrderStands(self: *Self, order: *OpenRowOrder) Allocator.Error!bool {
         .changed => |class| {
             const root = self.types.resolveVarWord(class).var_;
             try order.relations.follow(self.gpa, class, root);
-            if (!try order.follow(self.gpa, class, root)) return false;
+            if (try order.follow(self.gpa, class, root)) |left| try order.appendClasses(self, scratch, left, &changed);
             try changed.append(scratch, root);
         },
     };
@@ -66568,189 +66737,175 @@ fn openRowOrderStands(self: *Self, order: *OpenRowOrder) Allocator.Error!bool {
         try changed.append(scratch, receiver.var_);
     }
     order.dispatchers_read = self.instantiation_dispatchers.items.len;
-
-    var last: ?Var = null;
-    for (changed.items) |class| {
-        // A change is often logged several times in a row.
-        if (class == last) continue;
-        last = class;
-        const place = order.places.get(class) orelse continue;
-        if (!try self.placeParts(order, class, place)) return false;
-    }
-    return true;
+    return self.placeInOpenRowOrder(scratch, order, changed.items, rows);
 }
 
-/// Place what the placed `class` has come to reach. Returns whether it all
-/// lies beneath `class` without moving a class that reaches others.
-fn placeParts(self: *Self, order: *OpenRowOrder, class: Var, place: OpenRowOrder.Place) Allocator.Error!bool {
-    const scratch = self.table_scratch.allocator();
-    const position = self.table_scratch.mark();
-    defer self.table_scratch.resetTo(position);
-    const resolved = self.types.resolveVar(class);
-    const row = self.openRowOf(class);
-    if (row) |ends| if (order.places.get(ends)) |ends_place| {
-        if (ends_place.component != place.component) return false;
-    };
-    const pending = &self.reachable_pending;
-    pending.clearRetainingCapacity();
-    try self.appendReachableParts(resolved.desc.content, pending);
-    if (resolved.desc.content == .flex) try order.relations.appendDetermined(self.gpa, class, pending);
-    var graph: OpenRowGraph = .{};
-    _ = try graph.add(scratch, class);
-    // The settling of a part already placed reads parts of its own.
-    const parts = try scratch.dupe(Var, pending.items);
-    for (parts) |part| {
-        if (builtin.is_test) self.test_comparison_walk_visits += 1;
-        const below = self.types.resolveVarWord(part).var_;
-        if (order.places.get(below)) |below_place| {
-            if (below_place.component == place.component) continue;
-            if (!try self.lowerOpenRowPlace(order, below, below_place, place.depth + 1)) return false;
-            continue;
-        }
-        const index = try graph.add(scratch, below);
-        try graph.parts.items[0].append(scratch, index);
-    }
-    if (graph.classes.items.len == 1) return true;
-    if (row) |ends| if (graph.index.get(ends)) |index| try graph.parts.items[index].append(scratch, 0);
-    try self.readOpenRowGraph(scratch, &graph, order, place.component);
-    return self.placeOpenRowGraph(scratch, order, &graph);
-}
-
-/// Have a placed class lie at `depth` or deeper. One that reaches nothing can
-/// be moved there by itself. Returns whether it lies there.
-fn lowerOpenRowPlace(self: *Self, order: *OpenRowOrder, class: Var, place: OpenRowOrder.Place, depth: u32) Allocator.Error!bool {
-    if (place.depth >= depth) return true;
-    if (order.members.items[place.component] != 1) return false;
-    const content = self.types.resolveVar(class).desc.content;
-    const pending = &self.reachable_pending;
-    pending.clearRetainingCapacity();
-    try self.appendReachableParts(content, pending);
-    if (content == .flex) try order.relations.appendDetermined(self.gpa, class, pending);
-    if (pending.items.len != 0) return false;
-    order.places.getPtr(class).?.depth = depth;
-    return true;
-}
-
-/// The classes a set of rows reaches, and which reach which.
+/// Components placed before, classes not placed yet, and which reach which.
 const OpenRowGraph = struct {
-    classes: std.ArrayListUnmanaged(Var) = .empty,
-    index: std.AutoHashMapUnmanaged(Var, u32) = .empty,
+    nodes: std.ArrayListUnmanaged(Node) = .empty,
     parts: std.ArrayListUnmanaged(std.ArrayListUnmanaged(u32)) = .empty,
+    of_component: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    of_class: std.AutoHashMapUnmanaged(Var, u32) = .empty,
+    /// The classes whose parts belong in the graph, each with its node.
+    reads: std.ArrayListUnmanaged(Read) = .empty,
 
-    fn add(self: *OpenRowGraph, scratch: Allocator, class: Var) Allocator.Error!u32 {
-        const slot = try self.index.getOrPut(scratch, class);
-        if (!slot.found_existing) {
-            slot.value_ptr.* = @intCast(self.classes.items.len);
-            try self.classes.append(scratch, class);
-            try self.parts.append(scratch, .empty);
+    const Node = union(enum) { component: u32, class: Var };
+    const Read = struct { class: Var, node: u32 };
+
+    fn nodeOf(self: *OpenRowGraph, scratch: Allocator, order: *const OpenRowOrder, class: Var) Allocator.Error!u32 {
+        const next: u32 = @intCast(self.nodes.items.len);
+        if (order.places.get(class)) |component| {
+            const slot = try self.of_component.getOrPut(scratch, component);
+            if (slot.found_existing) return slot.value_ptr.*;
+            slot.value_ptr.* = next;
+            try self.nodes.append(scratch, .{ .component = component });
+        } else {
+            const slot = try self.of_class.getOrPut(scratch, class);
+            if (slot.found_existing) return slot.value_ptr.*;
+            slot.value_ptr.* = next;
+            try self.nodes.append(scratch, .{ .class = class });
+            try self.reads.append(scratch, .{ .class = class, .node = next });
         }
-        return slot.value_ptr.*;
+        try self.parts.append(scratch, .empty);
+        return next;
     }
 };
 
-/// Read what the classes in `graph` reach into it, as far as `order` has not
-/// placed it. An open row reaches each record and tag union it ends: deciding
-/// the row decides it. A graph that starts from the parts of a placed class
-/// has that class first, and `component` is the class's: every class of it
-/// reaches the first.
-fn readOpenRowGraph(self: *Self, scratch: Allocator, graph: *OpenRowGraph, order: *const OpenRowOrder, component: ?u32) Allocator.Error!void {
+/// Place `rows`, and what they and the placed classes among `changed` reach.
+/// An open row reaches each record and tag union it ends: deciding the row
+/// decides it. Returns false when what is placed already has to be read again.
+fn placeInOpenRowOrder(self: *Self, scratch: Allocator, order: *OpenRowOrder, changed: []const Var, rows: []const Var) Allocator.Error!bool {
+    const unread = order.components.items.len == 0;
+    const step: i64 = if (unread) OpenRowOrder.room else 1;
     const pending = &self.reachable_pending;
-    var read: u32 = if (component == null) 0 else 1;
-    while (read < graph.classes.items.len) : (read += 1) {
-        if (builtin.is_test) self.test_comparison_walk_visits += 1;
-        const class = self.types.resolveVar(graph.classes.items[read]);
-        if (order.places.get(class.var_)) |place| {
-            if (place.component == component) try graph.parts.items[read].append(scratch, 0);
-            continue;
-        }
+    var graph: OpenRowGraph = .{};
+    var seen: std.AutoHashMapUnmanaged(Var, void) = .empty;
+    for (changed) |class| {
+        if (!order.places.contains(class)) continue;
+        if ((try seen.getOrPut(scratch, class)).found_existing) continue;
+        try graph.reads.append(scratch, .{ .class = class, .node = try graph.nodeOf(scratch, order, class) });
+    }
+    for (rows) |row| _ = try graph.nodeOf(scratch, order, self.types.resolveVarWord(row).var_);
+    var read: usize = 0;
+    while (read < graph.reads.items.len) : (read += 1) {
+        const class, const node = .{ graph.reads.items[read].class, graph.reads.items[read].node };
         pending.clearRetainingCapacity();
-        try self.appendReachableParts(class.desc.content, pending);
-        if (class.desc.content == .flex) try order.relations.appendDetermined(self.gpa, class.var_, pending);
+        try self.appendOpenRowParts(order, class, pending);
+        if (builtin.is_test) self.test_comparison_walk_visits += 1 + pending.items.len;
         for (pending.items) |part| {
-            const index = try graph.add(scratch, self.types.resolveVar(part).var_);
-            try graph.parts.items[read].append(scratch, index);
+            const below = try graph.nodeOf(scratch, order, self.types.resolveVarWord(part).var_);
+            if (below != node) try graph.parts.items[node].append(scratch, below);
         }
-        if (self.openRowOf(class.var_)) |row| {
-            const index = try graph.add(scratch, row);
-            try graph.parts.items[index].append(scratch, read);
+        if (self.openRowOf(class)) |row| {
+            const above = try graph.nodeOf(scratch, order, row);
+            if (above != node) try graph.parts.items[above].append(scratch, node);
         }
     }
-}
 
-/// Place every class `rows` reach.
-fn readOpenRowOrder(self: *Self, order: *OpenRowOrder, rows: []const Var) Allocator.Error!void {
-    const scratch = self.table_scratch.allocator();
-    const position = self.table_scratch.mark();
-    defer self.table_scratch.resetTo(position);
-    order.places.clearRetainingCapacity();
-    order.members.clearRetainingCapacity();
-    order.relations.deinit(self.gpa);
-    order.relations = .{};
-    order.relations = try self.undecidedRelations();
-    var graph: OpenRowGraph = .{};
-    for (rows) |row| _ = try graph.add(scratch, self.types.resolveVarWord(row).var_);
-    try self.readOpenRowGraph(scratch, &graph, order, null);
-    const placed = try self.placeOpenRowGraph(scratch, order, &graph);
-    std.debug.assert(placed);
-    order.dispatchers_read = self.instantiation_dispatchers.items.len;
-    order.log.catchUp(self.types);
-}
-
-/// Place every class of `graph` that `order` has not placed, each beneath the
-/// ones that reach it. Returns whether the classes already placed could stay,
-/// or move by themselves (`lowerOpenRowPlace`).
-fn placeOpenRowGraph(self: *Self, scratch: Allocator, order: *OpenRowOrder, graph: *const OpenRowGraph) Allocator.Error!bool {
-    const count = graph.classes.items.len;
+    const count = graph.nodes.items.len;
     const component_of = try scratch.alloc(u32, count);
     try self.stronglyConnectedComponents(graph.parts.items, component_of);
     var components: u32 = 0;
     for (component_of) |component| components = @max(components, component + 1);
-    const starts = try scratch.alloc(u32, components + 1);
-    @memset(starts, 0);
-    for (component_of) |component| starts[component + 1] += 1;
-    for (0..components) |component| starts[component + 1] += starts[component];
-    const members = try scratch.alloc(u32, count);
-    const filled = try scratch.dupe(u32, starts);
-    // A component one of whose classes is placed is part of that class's.
-    const placed_in = try scratch.alloc(?OpenRowOrder.Place, components);
-    @memset(placed_in, null);
-    for (component_of, graph.classes.items, 0..) |component, class, index| {
-        members[filled[component]] = @intCast(index);
-        filled[component] += 1;
-        const place = order.places.get(class) orelse continue;
-        if (placed_in[component]) |other| if (other.component != place.component) return false;
-        placed_in[component] = place;
-    }
+    const members = try scratch.alloc(std.ArrayListUnmanaged(u32), components);
+    @memset(members, .empty);
+    for (component_of, 0..) |component, node| try members[component].append(scratch, @intCast(node));
 
     // A component is numbered after every other component it reaches, so
-    // taking the components from the last finds everything that reaches one
-    // placed before it.
-    const depths = try scratch.alloc(u32, components);
-    @memset(depths, 0);
-    var component = components;
-    while (component != 0) {
-        component -= 1;
-        const classes = members[starts[component]..starts[component + 1]];
-        const place: OpenRowOrder.Place = placed_in[component] orelse place: {
-            const unused: u32 = @intCast(order.members.items.len);
-            try order.members.append(self.gpa, 0);
-            break :place .{ .component = unused, .depth = depths[component] };
+    // taking them from the last finds everything that reaches one before it.
+    const least = try scratch.alloc(?i64, components);
+    @memset(least, null);
+    // Nothing placed before reaches what only `rows` lead to, so that goes
+    // above all of it.
+    const above_all = if (unread) 0 else order.outermost - OpenRowOrder.room;
+    var moved: MovedComponents = .{};
+    var next = components;
+    while (next != 0) {
+        next -= 1;
+        const nodes = members[next].items;
+        var into: ?u32 = null;
+        var depth = least[next];
+        for (nodes) |node| switch (graph.nodes.items[node]) {
+            .class => {},
+            .component => |component| {
+                const placed = order.components.items[component];
+                depth = @max(depth orelse placed.depth, placed.depth);
+                if (into == null or order.components.items[into.?].size < placed.size) into = component;
+            },
         };
-        if (placed_in[component] != null and place.depth < depths[component]) {
-            if (classes.len != 1) return false;
-            if (!try self.lowerOpenRowPlace(order, graph.classes.items[classes[0]], place, depths[component])) return false;
-            // It reaches nothing.
-            continue;
+        const component = into orelse new: {
+            if (depth == null) order.outermost = above_all;
+            try order.components.append(self.gpa, .{ .depth = depth orelse above_all });
+            break :new @as(u32, @intCast(order.components.items.len - 1));
+        };
+        const lies = depth orelse above_all;
+        for (nodes) |node| switch (graph.nodes.items[node]) {
+            .class => |class| try order.place(self.gpa, class, component),
+            .component => |placed| {
+                const former = order.components.items[placed].depth;
+                if (placed != component) order.absorb(self, component, placed);
+                if (former < lies) try moved.add(scratch, component, former);
+            },
+        };
+        order.components.items[component].depth = lies;
+        for (nodes) |node| for (graph.parts.items[node].items) |part| {
+            const below = component_of[part];
+            if (below != next) least[below] = @max(least[below] orelse lies + step, lies + step);
+        };
+    }
+    return self.moveBeneath(scratch, order, &moved);
+}
+
+/// Components that moved deeper, by the depth they had.
+const MovedComponents = struct {
+    waiting: std.PriorityQueue(Moved, void, Moved.outermostFirst) = .initContext({}),
+    /// Whether each has been taken from `waiting`.
+    taken: std.AutoHashMapUnmanaged(u32, bool) = .empty,
+
+    const Moved = struct {
+        component: u32,
+        former: i64,
+
+        fn outermostFirst(_: void, a: Moved, b: Moved) std.math.Order {
+            return std.math.order(a.former, b.former);
         }
-        for (classes) |class| {
-            const slot = try order.places.getOrPut(self.gpa, graph.classes.items[class]);
-            if (!slot.found_existing) {
-                slot.value_ptr.* = place;
-                order.members.items[place.component] += 1;
-            }
-            for (graph.parts.items[class].items) |part| {
-                const below = component_of[part];
-                if (below != component) depths[below] = @max(depths[below], place.depth + 1);
+    };
+
+    fn add(self: *MovedComponents, scratch: Allocator, component: u32, former: i64) Allocator.Error!void {
+        try self.taken.put(scratch, component, false);
+        try self.waiting.push(scratch, .{ .component = component, .former = former });
+    }
+};
+
+/// Move everything the moved components reach beneath them. What one reaches
+/// lay deeper than it did, so taking them by the depths they had moves each
+/// once. Returns false when one would have to move again: a new cycle runs
+/// through components placed before.
+fn moveBeneath(self: *Self, scratch: Allocator, order: *OpenRowOrder, moved: *MovedComponents) Allocator.Error!bool {
+    const pending = &self.reachable_pending;
+    var classes: std.ArrayListUnmanaged(Var) = .empty;
+    while (moved.waiting.pop()) |next| {
+        const taken = moved.taken.getPtr(next.component).?;
+        if (taken.*) continue;
+        taken.* = true;
+        const beneath = order.components.items[next.component].depth + 1;
+        classes.clearRetainingCapacity();
+        try order.appendClasses(self, scratch, next.component, &classes);
+        for (classes.items) |class| {
+            pending.clearRetainingCapacity();
+            try self.appendOpenRowParts(order, class, pending);
+            if (builtin.is_test) self.test_comparison_walk_visits += 1 + pending.items.len;
+            for (pending.items) |part| {
+                const component = order.places.get(self.types.resolveVarWord(part).var_).?;
+                if (component == next.component) continue;
+                const below = &order.components.items[component];
+                if (below.depth >= beneath) continue;
+                if (moved.taken.get(component)) |already| {
+                    if (already) return false;
+                } else {
+                    try moved.add(scratch, component, below.depth);
+                }
+                below.depth = beneath;
             }
         }
     }
@@ -66759,25 +66914,34 @@ fn placeOpenRowGraph(self: *Self, scratch: Allocator, order: *OpenRowOrder, grap
 
 /// Every class the waiting rows reach lies beneath the ones that reach it.
 fn assertOpenRowOrder(self: *Self, boundary: *OpenRowBoundary) Allocator.Error!void {
-    const counted = self.test_comparison_walk_visits;
-    defer self.test_comparison_walk_visits = counted;
+    const order = &boundary.order;
     const scratch = self.table_scratch.allocator();
     const position = self.table_scratch.mark();
     defer self.table_scratch.resetTo(position);
     var unread: OpenRowOrder = .{ .relations = try self.undecidedRelations() };
     defer unread.deinit(self.gpa);
-    var graph: OpenRowGraph = .{};
+    var seen: std.AutoArrayHashMapUnmanaged(Var, void) = .empty;
     for (boundary.placed.items) |placed| {
         const row = self.types.resolveVarWord(placed.row).var_;
-        std.debug.assert(boundary.order.places.get(row).?.depth == placed.depth);
-        _ = try graph.add(scratch, row);
+        std.debug.assert(placed.depth <= order.depthOf(row));
+        try seen.put(scratch, row, {});
     }
-    try self.readOpenRowGraph(scratch, &graph, &unread, null);
-    for (graph.classes.items, graph.parts.items) |class, parts| {
-        const place = boundary.order.places.get(class).?;
-        for (parts.items) |part| {
-            const below = boundary.order.places.get(graph.classes.items[part]).?;
-            std.debug.assert(below.component == place.component or below.depth > place.depth);
+    const pending = &self.reachable_pending;
+    var read: usize = 0;
+    while (read < seen.count()) : (read += 1) {
+        const class = seen.keys()[read];
+        const component = order.places.get(class).?;
+        const depth = order.components.items[component].depth;
+        pending.clearRetainingCapacity();
+        try self.appendOpenRowParts(&unread, class, pending);
+        for (pending.items) |part| {
+            const below = self.types.resolveVarWord(part).var_;
+            std.debug.assert(order.places.get(below).? == component or order.depthOf(below) > depth);
+            try seen.put(scratch, below, {});
+        }
+        if (self.openRowOf(class)) |row| {
+            std.debug.assert(order.places.get(row).? == component or order.depthOf(row) < depth);
+            try seen.put(scratch, row, {});
         }
     }
 }
