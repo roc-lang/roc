@@ -9411,6 +9411,22 @@ fn canonicalizedRuntimeErrorExpr(self: *Self, diagnostic: Diagnostic) std.mem.Al
     };
 }
 
+/// What replaces a reference to `pattern_idx` that would make a block-local
+/// value hold a reference to itself, or null for any other reference.
+fn rejectedRecursiveValue(
+    self: *Self,
+    ident: Ident.Idx,
+    pattern_idx: Pattern.Idx,
+    region: Region,
+) std.mem.Allocator.Error!?CanonicalizedExpr {
+    if (!self.isEnclosingUnfinishedLocal(pattern_idx)) return null;
+    return try self.canonicalizedRuntimeErrorExpr(Diagnostic{ .recursive_value = .{
+        .ident = ident,
+        .pattern = pattern_idx,
+        .region = region,
+    } });
+}
+
 fn canonicalizedLocalLookup(
     self: *Self,
     ident: Ident.Idx,
@@ -9418,13 +9434,7 @@ fn canonicalizedLocalLookup(
     region: Region,
 ) std.mem.Allocator.Error!CanonicalizedExpr {
     try self.used_patterns.put(pattern_idx, {});
-    if (self.isEnclosingUnfinishedLocal(pattern_idx)) {
-        return try self.canonicalizedRuntimeErrorExpr(Diagnostic{ .recursive_value = .{
-            .ident = ident,
-            .pattern = pattern_idx,
-            .region = region,
-        } });
-    }
+    if (try self.rejectedRecursiveValue(ident, pattern_idx, region)) |rejected| return rejected;
 
     const expr_idx = try self.env.addExpr(CIR.Expr{ .e_lookup_local = .{
         .pattern_idx = pattern_idx,
@@ -9451,6 +9461,7 @@ fn canonicalizedAssociatedLookup(
         } });
     }
     try self.used_patterns.put(pattern_idx, {});
+    if (try self.rejectedRecursiveValue(ident, pattern_idx, region)) |rejected| return rejected;
     return self.canonicalizedAssociatedForwardLookup(owner_path, pattern_idx, region);
 }
 
