@@ -1424,6 +1424,9 @@ test_same_method_visits: if (builtin.is_test) usize else void = if (builtin.is_t
 /// How many relations of the deferred dispatch queue were recorded to answer
 /// whether one of them is queued.
 test_queued_relation_visits: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
+/// How many bindings asking whether an expression binds what it reads has
+/// looked at.
+test_dependency_binding_visits: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
 /// How many requirements were read to find interpolations to relate.
 test_interpolation_visits: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
 /// How many pending requirement copies draining them has looked at.
@@ -2430,6 +2433,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .test_reachable_visits = .scratch,
     .test_deduplication_visits = .scratch,
     .test_queued_relation_visits = .scratch,
+    .test_dependency_binding_visits = .scratch,
     .test_interpolation_visits = .scratch,
     .test_same_method_visits = .scratch,
     .test_pending_requirement_visits = .scratch,
@@ -4752,7 +4756,7 @@ const HoistSelectionTransaction = struct {
                 if (self.checker.patternIsTopLevel(lookup.pattern_idx)) return;
                 if (self.checker.hoist_selected_bindings.contains(lookup.pattern_idx)) return;
                 if (self.staged_bindings.contains(lookup.pattern_idx)) return;
-                if (context.contains(lookup.pattern_idx)) return;
+                if (try context.contains(self.checker, lookup.pattern_idx)) return;
                 try run.items.append(self.checker.gpa, .{ .binding_root = lookup.pattern_idx });
             },
             .e_lookup_external,
@@ -20442,18 +20446,28 @@ const HoistedCallableState = enum {
 
 const HoistedDependencyContext = struct {
     bindings: std.ArrayListUnmanaged(HoistedDependencyBinding) = .empty,
+    /// The positions in `bindings` of the leading `positioned` ones. An entry
+    /// whose position no longer holds its pattern is stale. Only a list too
+    /// long to read through is given positions.
+    positions: collections.DenseMapUnmanaged(CIR.Pattern.Idx, u32) = .{},
+    positioned: usize = 0,
     callable_stability: std.AutoHashMapUnmanaged(HoistedCallableKey, HoistedCallableState) = .{},
     /// Stability of promoted local procedures, keyed by their lambda.
     local_procedure_stability: collections.DenseMapUnmanaged(CIR.Expr.Idx, HoistedCallableState) = .{},
 
+    const max_read_through = 16;
+
     fn deinit(self: *@This(), allocator: Allocator) void {
         self.bindings.deinit(allocator);
+        self.positions.deinit(allocator);
         self.callable_stability.deinit(allocator);
         self.local_procedure_stability.deinit(allocator);
     }
 
     fn clearRetainingCapacity(self: *@This()) void {
         self.bindings.clearRetainingCapacity();
+        self.positions.clearRetainingCapacity();
+        self.positioned = 0;
         self.callable_stability.clearRetainingCapacity();
         self.local_procedure_stability.clearRetainingCapacity();
     }
@@ -20464,13 +20478,31 @@ const HoistedDependencyContext = struct {
 
     fn pop(self: *@This(), start: usize) void {
         self.bindings.shrinkRetainingCapacity(start);
+        self.positioned = @min(self.positioned, start);
     }
 
-    fn contains(self: *const @This(), pattern: CIR.Pattern.Idx) bool {
-        for (self.bindings.items) |binding| {
-            if (binding.pattern == pattern) return true;
+    fn contains(self: *@This(), checker: *Self, pattern: CIR.Pattern.Idx) Allocator.Error!bool {
+        const bindings = self.bindings.items;
+        if (bindings.len <= max_read_through) {
+            for (bindings) |binding| {
+                if (builtin.is_test) checker.test_dependency_binding_visits += 1;
+                if (binding.pattern == pattern) return true;
+            }
+            return false;
         }
-        return false;
+        while (self.positioned < bindings.len) : (self.positioned += 1) {
+            if (builtin.is_test) checker.test_dependency_binding_visits += 1;
+            const bound = bindings[self.positioned].pattern;
+            const entry = try self.positions.getOrPut(checker.gpa, bound);
+            // The earliest binding of a pattern outlives its later ones.
+            if (entry.found_existing and self.isAt(bound, entry.value_ptr.*)) continue;
+            entry.value_ptr.* = @intCast(self.positioned);
+        }
+        return self.isAt(pattern, self.positions.get(pattern) orelse return false);
+    }
+
+    fn isAt(self: *const @This(), pattern: CIR.Pattern.Idx, position: u32) bool {
+        return position < self.positioned and self.bindings.items[position].pattern == pattern;
     }
 
     fn append(
@@ -20631,12 +20663,12 @@ const HoistedKeptStep = union(enum) {
 fn hoistedRootBindingIsKept(
     self: *Self,
     pattern: CIR.Pattern.Idx,
-    context: *const HoistedDependencyContext,
+    context: *HoistedDependencyContext,
     keep_oracle: *const HoistedRootKeepOracle,
 ) Allocator.Error!bool {
     if (self.patternIsTopLevel(pattern) or
         self.promoted_local_procedure_patterns.contains(pattern) or
-        context.contains(pattern)) return true;
+        try context.contains(self, pattern)) return true;
     const kept = keep_oracle.selectedPatternIsKept(pattern) orelse return false;
     if (kept) if (keep_oracle.reads) |reads| try reads.append(self.gpa, keep_oracle.pattern_roots.get(pattern).?);
     return kept;

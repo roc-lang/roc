@@ -459,6 +459,8 @@ const Rejected = enum {
     number_parts,
     /// `for` loops over a number.
     loops,
+    /// Missing methods called in `main!`, whose results are used in it.
+    used_results,
 
     fn write(self: Rejected, w: *std.Io.Writer, count: usize) std.Io.Writer.Error!void {
         switch (self) {
@@ -468,6 +470,7 @@ const Rejected = enum {
             .called_functions, .called_nested_functions, .nested_functions, .one_function => try w.writeAll("f = |str, i| {\n"),
             .derived_calls => try w.writeAll("A := [A(U64)].{\n    go : A, a -> U64 where [a.nope : a -> U64]\n    go = |_, x| x.nope()\n}\n\n"),
             .mutable_functions, .number_parts => try w.writeAll("f = |_| {\n"),
+            .used_results => try w.writeAll("main! = |_| {\n"),
             .calls, .outer_strings, .numbers, .interpolations, .wrong_arguments, .records, .large_numbers, .tuple_items, .loops => {},
         }
         for (0..count) |i| switch (self) {
@@ -487,12 +490,14 @@ const Rejected = enum {
             .large_numbers => try w.print("f{d} : U8\nf{d} = 300\n\n", .{ i, i }),
             .tuple_items => try w.print("f{d} = |t| t.0\n\n", .{i}),
             .number_parts => try w.print("    _r{d} = \"a${{1}}b\"\n", .{i}),
+            .used_results => try w.print("    x{d} = \"a\".nope{d}()\n    _y{d} = x{d}.more()\n", .{ i, i, i, i }),
             .loops => try w.print("f{d} = |_| {{\n    for _ in 1.U64 {{}}\n    0.U64\n}}\n\n", .{i}),
             .mutable_functions => try w.print("    var $g{d} = |x| [x]\n    _a{d} = $g{d}(1)\n    _b{d} = $g{d}(\"a\")\n", .{ i, i, i, i, i }),
         };
         switch (self) {
             .called_functions, .called_nested_functions, .nested_functions, .one_function => try w.writeAll("    (str, i)\n}\n"),
             .mutable_functions, .number_parts => try w.writeAll("    0.U64\n}\n"),
+            .used_results => try w.writeAll("    Ok({})\n}\n"),
             .calls, .shared_string, .outer_strings, .numbers, .interpolations, .wrong_arguments, .uses, .annotated_uses, .derived_calls, .records, .large_numbers, .tuple_items, .loops => {},
         }
     }
@@ -521,6 +526,7 @@ const Work = struct {
     snapshots: usize,
     tuple_accesses: usize,
     predeclared_uses: usize,
+    dependency_bindings: usize,
 };
 
 /// The work of checking `count` matches or functions.
@@ -654,6 +660,7 @@ fn workIn(checker: *const Check) Work {
         .snapshots = checker.snapshots.test_capture_steps,
         .tuple_accesses = checker.test_tuple_access_visits,
         .predeclared_uses = checker.test_predeclared_use_visits,
+        .dependency_bindings = checker.test_dependency_binding_visits,
     };
 }
 
