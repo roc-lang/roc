@@ -3,16 +3,14 @@
 //! Needs").
 
 const std = @import("std");
-const can = @import("can");
 const TestEnv = @import("TestEnv.zig");
 
-const ModuleEnv = can.ModuleEnv;
 const testing = std.testing;
 
 /// Each recorded entry as its method's name, its needs' kinds and method
 /// names, and the type holding the parameters and then every type the needs
 /// name.
-fn expectNeeds(source: []const u8, expected: []const u8) anyerror!void {
+fn expectNeeds(source: []const u8, expected: []const u8) TestEnv.TestEnvError!void {
     var env = try TestEnv.init("Test", source);
     defer env.deinit();
     try env.assertNoErrors();
@@ -49,7 +47,10 @@ test "a derived is_eq needs nothing of a parameter its type does not store" {
         \\        is_eq : _
         \\    }
         \\}
-    , "");
+    ,
+        \\Test.Tagged.is_eq 1: _a -> {}
+        \\
+    );
 }
 
 test "a derived is_eq needs is_eq of a parameter its type stores" {
@@ -59,7 +60,10 @@ test "a derived is_eq needs is_eq of a parameter its type stores" {
         \\        is_eq : _
         \\    }
         \\}
-    , "");
+    ,
+        \\Test.Tagged.is_eq 1 method.is_eq: a, a, (a, a -> Bool) -> {}
+        \\
+    );
 }
 
 test "a derived is_eq needs what a stored type's own is_eq needs" {
@@ -74,7 +78,10 @@ test "a derived is_eq needs what a stored type's own is_eq needs" {
         \\        is_eq : _
         \\    }
         \\}
-    , "");
+    ,
+        \\Test.Outer.is_eq 1 method.weird: a, a, (a -> Str) -> {}
+        \\
+    );
 }
 
 test "a derived to_hash needs to_hash of a parameter its type stores" {
@@ -84,7 +91,10 @@ test "a derived to_hash needs to_hash of a parameter its type stores" {
         \\        to_hash : _
         \\    }
         \\}
-    , "");
+    ,
+        \\Test.Tagged.to_hash 1 method.to_hash: a, a, (a, Hasher -> Hasher) -> {}
+        \\
+    );
 }
 
 test "a derived encoder_for needs the codec of a parameter its type stores" {
@@ -94,7 +104,10 @@ test "a derived encoder_for needs the codec of a parameter its type stores" {
         \\        encoder_for : _
         \\    }
         \\}
-    , "");
+    ,
+        \\Test.Tagged.encoder_for 4 format.encode_record format.rename_field format.encode_str method.encoder_for: a, b, c, d, b, b, b, a, (b -> (a, c -> Try(c, d))) -> {}
+        \\
+    );
 }
 
 test "a derived encoder_for needs only format methods when its type stores no parameter" {
@@ -104,7 +117,10 @@ test "a derived encoder_for needs only format methods when its type stores no pa
         \\        encoder_for : _
         \\    }
         \\}
-    , "");
+    ,
+        \\Test.Tagged.encoder_for 4 format.encode_record format.rename_field format.encode_str: _a, b, _arg, _arg2, b, b, b -> {}
+        \\
+    );
 }
 
 test "a derived encoder_for needs the key codec of a dict's keys" {
@@ -114,7 +130,10 @@ test "a derived encoder_for needs the key codec of a dict's keys" {
         \\        encoder_for : _
         \\    }
         \\}
-    , "");
+    ,
+        \\Test.Counts.encoder_for 4 format.encode_record format.rename_field format.encode_dict dict_key.encoder_for format.encode_u64: k, a, b, c, a, a, a, k, (a -> (k, b -> Try(b, c))), a -> {}
+        \\
+    );
 }
 
 test "a derived encoder_for that stores a custom codec for one format fixes the format" {
@@ -130,11 +149,14 @@ test "a derived encoder_for that stores a custom codec for one format fixes the 
         \\        encoder_for = |_| |_, state| Ok(state)
         \\    }
         \\
-        \\    Message(a) :: { first : a, loud : Loud }.{
+        \\    Message(a) :: Box(Loud).{
         \\        encoder_for : _
         \\    }
         \\}
-    , "");
+    ,
+        \\Test.Message.encoder_for 4: _a, Test.Shout, List(U8), [] -> {}
+        \\
+    );
 }
 
 test "a derived codec needs the codec of an open row its type stores" {
@@ -148,7 +170,11 @@ test "a derived codec needs the codec of an open row its type stores" {
         \\        parser_for : _
         \\    }
         \\}
-    , "");
+    ,
+        \\Test.Tags.encoder_for 4 format.encode_tag method.encoder_for: others, a, b, c, a, others, (a -> (others, b -> Try(b, c))) -> {}
+        \\Test.Fields.parser_for 4 format.parse_record_start format.parse_record_field format.parse_record_after_field format.skip_record_field format.rename_field format.missing_field format.parse_str method.parser_for: others, a, b, c, a, a, a, a, a, a, a, others, (a -> (b -> Try({ rest: b, value: others }, c))) -> {}
+        \\
+    );
 }
 
 test "a derived parser_for needs is_eq and to_hash of a set's items" {
@@ -158,17 +184,38 @@ test "a derived parser_for needs is_eq and to_hash of a set's items" {
         \\        parser_for : _
         \\    }
         \\}
-    , "");
+    ,
+        \\Test.Unique.parser_for 4 format.parse_record_start format.parse_record_field format.parse_record_after_field format.skip_record_field format.rename_field format.missing_field format.parse_list_start format.parse_list_next format.parse_list_after_item method.is_eq method.to_hash method.parser_for: a, b, c, d, b, b, b, b, b, b, b, b, b, a, (a, a -> Bool), a, (a, Hasher -> Hasher), a, (b -> (c -> Try({ rest: c, value: a }, d))) -> {}
+        \\
+    );
 }
 
 test "a derived codec no caller can satisfy is unavailable" {
     try expectNeeds(
         \\Test :: [].{
+        \\    Shout :: [Shout].{
+        \\        encode_str : Str, List(U8) -> Try(List(U8), [])
+        \\        encode_str = |_, state| Ok(state)
+        \\    }
+        \\
+        \\    Loud :: { text : Str }.{
+        \\        encoder_for : Shout -> (Loud, List(U8) -> Try(List(U8), []))
+        \\        encoder_for = |_| |_, state| Ok(state)
+        \\    }
+        \\
+        \\    Pair :: { text : Str, loud : Loud }.{
+        \\        encoder_for : _
+        \\    }
+        \\
         \\    Job :: { name : Str, run : Str -> Str }.{
         \\        encoder_for : _
         \\    }
         \\}
-    , "");
+    ,
+        \\Test.Pair.encoder_for: unavailable
+        \\Test.Job.encoder_for: unavailable
+        \\
+    );
 }
 
 test "a derived map records the payloads it chooses among" {
@@ -178,7 +225,10 @@ test "a derived map records the payloads it chooses among" {
         \\        map : _
         \\    }
         \\}
-    , "");
+    ,
+        \\Test.Slot.map 1 payload payload: a, a, Str -> {}
+        \\
+    );
 }
 
 test "a method derived in a function body records no needs" {

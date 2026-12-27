@@ -18803,6 +18803,7 @@ fn deriveComparisonOpen(
             .fn_var = try self.freshFromContent(try self.types.mkFuncUnbound(&.{ owner_var, argument }, ret), env, region),
             .origin = .{ .where_clause = .{} },
         };
+        try self.recordDispatchRelationOwner(constraint.fn_var);
         const receiver: DeferredConstraintCheck = .{
             .var_ = owner_var,
             .constraints = try self.types.appendStaticDispatchConstraints(&.{constraint}),
@@ -18836,6 +18837,7 @@ fn deriveCodecOpen(
             .fn_var = try self.freshDerivedCodecCallable(direction, owner_var, roles, env, region),
             .origin = .{ .where_clause = .{} },
         };
+        try self.recordDispatchRelationOwner(constraint.fn_var);
         try self.satisfyImplicitCodecConstraint(direction, owner_var, constraint, env, region, null);
         try self.settleOpenRound(run, env, deferred_start);
     }
@@ -18851,7 +18853,7 @@ fn beginOpenRound(self: *Self, run: *DerivedNeedsRun, env: *Env, deferred_start:
     defer open.deinit(self.gpa);
     try self.collectTypeVariables(run.parameters.items, &open);
     const unchanged = open.items.len == run.open.items.len and for (run.open.items) |previous| {
-        if (std.mem.indexOfScalar(Var, open.items, self.types.resolveVar(previous).var_) == null) break false;
+        if (std.mem.findScalar(Var, open.items, self.types.resolveVar(previous).var_) == null) break false;
     } else true;
     if (run.derived and unchanged) return false;
     run.derived = true;
@@ -72962,6 +72964,7 @@ fn requireOpenVariableCodec(
     // Every occurrence of the variable within one derivation is one call.
     if (self.hasSubjectGeneratedCodecCall(var_, method, inputs.walk)) return .ok;
     const callable = try self.freshDerivedCodecCallable(direction, var_, inputs.roles(), inputs.env, inputs.region);
+    try self.recordDispatchRelationOwner(callable);
     const constraints = try self.types.appendStaticDispatchConstraints(&.{.{
         .fn_name = method,
         .fn_var = callable,
