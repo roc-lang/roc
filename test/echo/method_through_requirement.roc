@@ -10,13 +10,21 @@ run = |t, y| t.h(y)
 run_twice = |t, y| run(t, y)
 
 # The literal in `h` is at the type of `k`, which `h` neither takes nor returns
-f = |x, k| if k == 0 { [x] } else { run(T.T, x) }
+f = |x, k| if k == 0 {
+	[x]
+} else {
+	run(T.T, x)
+}
 
 g = |x, k| {
 	Local := [Local].{
 		h = |_, y| g(y, 0)
 	}
-	if k == 0 { [x] } else { run_twice(Local.Local, x) }
+	if k == 0 {
+		[x]
+	} else {
+		run_twice(Local.Local, x)
+	}
 }
 
 main! = |_args| {
