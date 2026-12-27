@@ -44,7 +44,7 @@ test "a nested record destructure missing a field rejects its binding statement"
     try std.testing.expectEqual(@as(usize, 0), liveRecordDestructureStatements(&test_env));
 }
 
-test "a destructured binder whose use demands another type rejects its binding statement" {
+test "a destructured binder whose use demands another type is reported at that use" {
     const source =
         \\first_tag : { name : Str, tags : List(Str) } -> Str
         \\first_tag = |item| {
@@ -61,12 +61,14 @@ test "a destructured binder whose use demands another type rejects its binding s
     var test_env = try TestEnv.init("Test", source);
     defer test_env.deinit();
 
+    // The binder is bound to its field where the destructure meets `item`, so
+    // the mismatch is the call's argument, and both destructures stay live.
     try test_env.assertOneTypeError("Type Mismatch");
-    // Only `first_tag`'s destructure is rejected; `name_of`'s stays live.
-    try std.testing.expectEqual(@as(usize, 1), liveRecordDestructureStatements(&test_env));
+    try std.testing.expectEqual(@as(usize, 2), liveRecordDestructureStatements(&test_env));
     try std.testing.expect(try lambdaBody(&test_env, "name_of") == .e_block);
-    // The rejected relation poisoned neither the destructured field nor the
-    // binder's uses, so the annotation keeps its type.
+    try std.testing.expect(try lambdaBody(&test_env, "first_tag") == .e_block);
+    // The mismatch poisoned neither the destructured field nor the binder, so
+    // the annotation keeps its type.
     try test_env.assertDefTypeOptions("first_tag", "{ name: Str, tags: List(Str) } -> Str", .{ .allow_type_errors = true });
 }
 

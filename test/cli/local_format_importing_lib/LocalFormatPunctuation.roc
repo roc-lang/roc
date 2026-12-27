@@ -1,0 +1,4 @@
+LocalFormatPunctuation :: [].{
+	bang : Str
+	bang = "!"
+}
