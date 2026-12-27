@@ -444,11 +444,6 @@ scratch_default_param_vars: base.Scratch(DefaultParamVar),
 scratch_tags: base.Scratch(types_mod.Tag),
 /// scratch record fields used to build up intermediate lists, used for various things
 scratch_record_fields: base.Scratch(types_mod.RecordField),
-/// scratch record-field value-type vars, copied out of the record-fields store
-/// so a graph walk can iterate them while its loop body reallocates that store
-/// (see `dupeRecordFieldTypeVars`). Used as a stack: each copy pushes a batch and
-/// its caller releases it with `clearFrom`, so nested/recursive copies compose.
-scratch_record_field_vars: base.Scratch(Var),
 /// scratch static dispatch constraints used to build up intermediate lists, used for various things
 scratch_static_dispatch_constraints: base.Scratch(ScratchStaticDispatchConstraint),
 /// scratch deferred static dispatch constraints
@@ -1007,6 +1002,10 @@ widened_results: std.ArrayListUnmanaged(WidenedResult) = .empty,
 /// Judged at each generalization boundary against the boundary's rank
 /// (`dischargeDeferredResultRelations`).
 deferred_result_relations: std.ArrayListUnmanaged(DeferredResultRelation) = .empty,
+/// For each open expression frame whose annotation has a `_` hole, the classes
+/// of the annotation's written positions, as they were before the frame's body
+/// was checked (`collectDeclaredPositions`).
+declared_position_vars: std.ArrayListUnmanaged(Var) = .empty,
 /// The annotation whose definition's body check is about to generate it; its
 /// implicitly opened rows are bounded for the rest of that body check
 /// (`beginBoundedAnnotationRows`).
@@ -1787,6 +1786,10 @@ deciding_plain_rank: ?Rank = null,
 /// Whether a method call on a plain record or tag union is waiting for its
 /// definition's boundary (`deciding_plain_rank`).
 plain_decisions_waiting: bool = false,
+/// The formal parameters of the calls in progress that are not yet related
+/// to their arguments, each call's in reverse order, so the next one to
+/// relate is on top (`heldRelationAwaitsCallArgument`).
+unrelated_call_formals: std.ArrayListUnmanaged(Var) = .empty,
 /// The walk `waitsForPlainDecision` runs over a compared value's data.
 plain_wait_pending: std.ArrayListUnmanaged(PlainWaitStep) = .empty,
 /// The classes the walk visited, in order. When it found an undecided tail,
@@ -2102,6 +2105,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .widened_use_rows = .settled,
     .widened_results = .settled,
     .deferred_result_relations = .boundary,
+    .declared_position_vars = .lexical,
     .literal_field_kind_watermark = .keyed,
     .instantiated_field_kinds = .settled,
     .instantiated_field_kind_watermark = .keyed,
@@ -2129,7 +2133,6 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .scratch_default_param_vars = .scratch,
     .scratch_tags = .scratch,
     .scratch_record_fields = .scratch,
-    .scratch_record_field_vars = .scratch,
     .scratch_static_dispatch_constraints = .scratch,
     .scratch_deferred_static_dispatch_constraints = .scratch,
     .final_codec_dispatch_constraints = .settled,
@@ -2486,6 +2489,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .reporting_annotated_row_value = .lexical,
     .deciding_plain_rank = .lexical,
     .plain_decisions_waiting = .settled,
+    .unrelated_call_formals = .frame_stack,
     .plain_wait_pending = .scratch,
     .plain_wait_visited = .scratch,
     .plain_wait_seen = .scratch,
@@ -5436,7 +5440,6 @@ fn initAssumePrepared(
         .scratch_vars = try base.Scratch(types_mod.Var).init(gpa),
         .scratch_tags = try base.Scratch(types_mod.Tag).init(gpa),
         .scratch_record_fields = try base.Scratch(types_mod.RecordField).init(gpa),
-        .scratch_record_field_vars = try base.Scratch(types_mod.Var).init(gpa),
         .scratch_static_dispatch_constraints = try base.Scratch(ScratchStaticDispatchConstraint).init(gpa),
         .scratch_deferred_static_dispatch_constraints = try base.Scratch(DeferredConstraintCheck).init(gpa),
         .scratch_default_param_vars = try base.Scratch(DefaultParamVar).init(gpa),
@@ -14497,6 +14500,13 @@ fn markWhereClauseBodyRequired(self: *Self, rigid: types_mod.Rigid, use: StaticD
     }
 }
 
+/// The where-method signature the body dispatch with the raw callable
+/// `constraint_fn_var` was matched to, once it has been.
+fn recordedWhereMethodSignature(self: *Self, constraint_fn_var: Var) ?Var {
+    const record_idx = self.where_method_use_record_by_fn_var.get(constraint_fn_var) orelse return null;
+    return @fromBackingInt(@intCast(self.cir.scheme_uses.items()[record_idx].scheme_root));
+}
+
 /// Return the already-minted copy for a body dispatch revisited by the
 /// constraint fixpoint. One raw body callable denotes one body-dispatch use, so a
 /// revisit must reuse its recorded copy rather than append a second edge.
@@ -19734,29 +19744,6 @@ const HoistedConstWalk = enum { value_graph, decl_template };
 /// instead has an exact callable payload, so its signature may itself contain
 /// function types in argument and result positions.
 const HoistedRootTypePurpose = enum { data_constant, callable_binding };
-
-/// Copy a record's field value-type variables onto `scratch_record_field_vars`
-/// and return the start mark of the pushed batch. The batch is
-/// `[mark, scratch_record_field_vars.top())`; the caller reads it *by index* and
-/// releases it with `scratch_record_field_vars.clearFrom(mark)` (typically via
-/// `defer`). The presence axis is never runtime data, so it is not collected
-/// here (one value-type var per field, in field order).
-///
-/// The copy exists because a caller's loop body may reallocate the record-fields
-/// store—a borrowed column view into `self.types` would then dangle—so the
-/// vars must be read out first. Every caller here also *recurses back into this
-/// function* from inside that loop, pushing a nested batch on top of the parent's.
-/// Because the scratch is index-addressed and each nested batch is released before
-/// the parent resumes, stacked use composes. The caller must therefore iterate by
-/// index rather than hold a `[]Var` view: a nested push that grows the backing
-/// buffer relocates it, which would invalidate a borrowed slice but not an index.
-fn dupeRecordFieldTypeVars(self: *Self, presences: []const types_mod.RecordField.Presence) Allocator.Error!u32 {
-    const mark = self.scratch_record_field_vars.top();
-    for (presences) |presence| {
-        try self.scratch_record_field_vars.append(presence.typeVar());
-    }
-    return mark;
-}
 
 fn varIsConcreteHoistedConstTypeInternal(
     self: *Self,
@@ -29743,7 +29730,8 @@ fn reachedVarEscapesResultRelation(self: *const Self, resolved: types_mod.Resolv
 /// result's position and the definition's scheme then quantifies like the
 /// rest of its annotation. The pending relation of `escaped` to that position
 /// is recorded for the scope that owns `escaped` (`DeferredResultRelation`);
-/// the caller fills in the result it was related to.
+/// the caller fills in the result it was related to and the widened result it
+/// belongs to.
 fn deferredResultPlaceholder(self: *Self, escaped: Var, use_expr: CIR.Expr.Idx, env: *Env, region: Region) std.mem.Allocator.Error!Var {
     const placeholder = try self.fresh(env, region);
     try self.deferred_result_relations.append(self.gpa, .{
@@ -29752,6 +29740,7 @@ fn deferredResultPlaceholder(self: *Self, escaped: Var, use_expr: CIR.Expr.Idx, 
         .expected = undefined,
         .value_expr = use_expr,
         .ctx = undefined,
+        .widened_result = undefined,
     });
     return placeholder;
 }
@@ -29936,10 +29925,6 @@ const ResultWidening = struct {
     /// The copy's placeholders in `deferred_result_relations`.
     deferred_start: u32,
     deferred_end: u32,
-
-    fn defers(self: ResultWidening) bool {
-        return self.deferred_end != self.deferred_start;
-    }
 };
 
 /// The widening copy for the value `expr_idx` produces, or null when its type
@@ -30156,15 +30141,17 @@ fn resolvedNominalOrNull(self: *const Self, var_: Var) ?types_mod.NominalType {
 /// now holds the result position that variable must relate to, and its
 /// deferred relation is completed with the result it was related to.
 fn recordResultWidening(self: *Self, widening: ResultWidening, expected: Var, ctx: problem.Context) std.mem.Allocator.Error!void {
+    const result_index: u32 = @intCast(self.widened_results.items.len);
     try self.widened_results.append(self.gpa, .{
         .expr_idx = widening.expr_idx,
         .rows_start = widening.rows_start,
         .rows_end = widening.rows_end,
-        .deferred = widening.defers(),
+        .deferred_count = widening.deferred_end - widening.deferred_start,
     });
     for (self.deferred_result_relations.items[widening.deferred_start..widening.deferred_end]) |*deferred| {
         deferred.expected = expected;
         deferred.ctx = ctx;
+        deferred.widened_result = result_index;
     }
     try self.cir.recordRowCoercedResult(ModuleEnv.nodeIdxFrom(widening.expr_idx), widening.wide_var);
 }
@@ -30187,10 +30174,11 @@ const WidenedResult = struct {
     expr_idx: CIR.Expr.Idx,
     rows_start: u32,
     rows_end: u32,
-    /// The copy stood a placeholder in for a variable of an enclosing scope:
-    /// the value's type is that scope's data, never the result's own class,
-    /// so the coercion between them always stands.
-    deferred: bool,
+    /// How many of the copy's placeholders stand at positions the annotation
+    /// declares, for variables of an enclosing scope: the value's type is
+    /// that scope's data, never the result's own class, so the coercion
+    /// between them always stands when there are any.
+    deferred_count: u32,
 };
 
 /// A result whose re-opened rows settled closed with exactly the value's own
@@ -30200,7 +30188,7 @@ const WidenedResult = struct {
 /// record stays.
 fn settleUnwidenedResults(self: *Self) std.mem.Allocator.Error!void {
     for (self.widened_results.items) |result| {
-        if (result.deferred) continue;
+        if (result.deferred_count != 0) continue;
         const rows = self.widened_use_rows.items[result.rows_start..result.rows_end];
         const unchanged = for (rows) |pair| {
             if (!self.varIsEmptyTagUnion(self.tagRowTail(pair.use_row))) break false;
@@ -36500,6 +36488,11 @@ const ExprCheckFrame = struct {
     /// For a polymorphic constant's frame, how many instantiated dispatchers
     /// were recorded before its right-hand side was checked.
     instantiation_dispatchers_start: usize,
+    /// How many result relations waited for an enclosing scope before this
+    /// frame's expression was checked.
+    deferred_result_relations_start: usize,
+    /// Where this frame's entries of `declared_position_vars` start.
+    declared_position_vars_start: usize,
     rank_pushed: bool,
     /// The hoist frame this frame opened for `expr_idx` is still open.
     hoist_frame_open: bool,
@@ -36521,6 +36514,7 @@ const ExprCheckFrame = struct {
         checker.instantiation_is_immediate_callee = self.previous_instantiation_is_immediate_callee;
         checker.instantiation_source_expr = self.previous_instantiation_source;
         checker.checking_binding_rhs_pattern = null;
+        checker.declared_position_vars.shrinkRetainingCapacity(self.declared_position_vars_start);
         self.active = false;
     }
 
@@ -36551,6 +36545,16 @@ const ExprCheckFrame = struct {
                 .annotation = self.annotation,
                 .binding_pattern = self.binding_pattern,
             });
+            if (self.annotation) |annotation_idx| {
+                if (annotation_result.isEstablished()) {
+                    try checker.relateInferredResultPositions(
+                        annotation_idx,
+                        self.deferred_result_relations_start,
+                        self.declared_position_vars_start,
+                        env,
+                    );
+                }
+            }
             // An annotation-only or hosted declaration has no body, whatever
             // its annotation says, so it has no executable value to retire:
             // every reference to one with an erroneous annotation is already
@@ -36679,6 +36683,7 @@ const ExprCheckFrame = struct {
             }, env);
             const roots = [_]BoundaryRoot{.{ .owner = self.expr_var_raw, .interface = self.expr_var, .annotation = .of(self.annotation) }};
             _ = try checker.relateBoundaryPredeclaredUses(&roots, env);
+            try checker.finalizeFunctionEffectsAtBoundary(&roots);
             try self.generalize(checker, env);
             checker.publishBoundaryPredeclaredSchemes(&roots);
         }
@@ -36744,7 +36749,7 @@ fn beginExprCheckFrame(
     // Each field is written in place, and the expected type is copied
     // straight from `expected`: a struct literal assigned to `frame.*` would
     // copy the expected type through a temporary.
-    comptime std.debug.assert(std.meta.fieldNames(ExprCheckFrame).len == 23);
+    comptime std.debug.assert(std.meta.fieldNames(ExprCheckFrame).len == 25);
     frame.expr_idx = expr_idx;
     frame.expr = expr;
     frame.expr_region = expr_region;
@@ -36764,6 +36769,8 @@ fn beginExprCheckFrame(
     frame.should_generalize = false;
     frame.generalizes_constant = false;
     frame.instantiation_dispatchers_start = self.instantiation_dispatchers.items.len;
+    frame.deferred_result_relations_start = self.deferred_result_relations.items.len;
+    frame.declared_position_vars_start = self.declared_position_vars.items.len;
     frame.rank_pushed = false;
     frame.hoist_frame_open = false;
     frame.annotation = null;
@@ -36866,6 +36873,7 @@ fn beginExprCheckFrame(
             .backup_shared = anno_backup.shared,
             .context = .type_annotation,
         };
+        try self.collectDeclaredPositions(annotation_idx);
         frame.nested_expected = expected.withMaterializedAnnotation(.{
             .var_ = anno_var,
             .context = .type_annotation,
@@ -37303,12 +37311,12 @@ fn abortExprTask(self: *Self, task: *ExprTask, env: *Env) void {
         .expect => |state| self.abortExpectCheck(state),
         .if_ => |state| self.abortIfCheck(state),
         .method_call => |state| self.abortMethodCallCheck(state),
+        .call => |state| self.abortCallCheck(state),
         .str,
         .list,
         .tuple_access,
         .record_update,
         .nominal,
-        .call,
         .binop,
         .unary_minus,
         .field_access,
@@ -39657,7 +39665,12 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
             else
                 try self.unify(decl_pattern_var, decl_expr_var, env);
 
-            if (decl_pattern_result.isProblem() or self.types.resolveVar(decl_expr_var).desc.content == .err) {
+            // A declaration with no body evaluates nothing, so an erroneous
+            // annotation leaves nothing to retire: each reference to it is
+            // erroneous at the reference.
+            if (!exprStandsForNoBody(self.cir.store.exprKind(decl_stmt.expr)) and
+                (decl_pattern_result.isProblem() or self.types.resolveVar(decl_expr_var).desc.content == .err))
+            {
                 try self.markErroneousValueExpr(decl_stmt.expr);
                 try self.rejectStatement(stmt_idx, .some(decl_stmt.expr));
             }
@@ -39704,6 +39717,7 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
                     .binding = .some(decl_pattern_var),
                     .definition = .some(.{ .expr = decl_stmt.expr, .pattern = .some(decl_stmt.pattern) }),
                 }, env);
+                try self.finalizeFunctionEffectsAtBoundary(&.{.{ .owner = decl_pattern_var, .interface = decl_pattern_var }});
                 try self.judgePendingAccessesAtBoundary(env);
                 self.unify_scratch.clearPersistentOpenings();
                 try self.linkDeferredUsesFrom(env.rank());
@@ -40710,7 +40724,34 @@ const CallCheck = struct {
     /// began. Relating an argument to an instantiated callee's parameter
     /// queues each dispatch requirement whose receiver it determines.
     deferred_at_start: u64 = 0,
+    /// Where the call's formals begin in `unrelated_call_formals`, while its
+    /// arguments are being checked and related.
+    formals_top: ?usize = null,
 };
+
+/// Record `formals`, a call's formal parameters, as not yet related to their
+/// arguments (`heldRelationAwaitsCallArgument`); returns where they begin.
+fn pushUnrelatedCallFormals(self: *Self, formals: []const Var) Allocator.Error!usize {
+    const top = self.unrelated_call_formals.items.len;
+    try self.unrelated_call_formals.ensureUnusedCapacity(self.gpa, formals.len);
+    var index = formals.len;
+    while (index > 0) {
+        index -= 1;
+        self.unrelated_call_formals.appendAssumeCapacity(formals[index]);
+    }
+    return top;
+}
+
+/// The next formal of the call whose formals begin at `top` has been
+/// related to its argument.
+fn relatedCallFormal(self: *Self, top: usize) void {
+    std.debug.assert(self.unrelated_call_formals.items.len > top);
+    _ = self.unrelated_call_formals.pop();
+}
+
+fn abortCallCheck(self: *Self, state: CallCheck) void {
+    if (state.formals_top) |top| self.unrelated_call_formals.shrinkRetainingCapacity(top);
+}
 
 /// The diagnostic context of the relation between a call's argument and its
 /// formal slot.
@@ -40873,6 +40914,7 @@ fn resumeCallCheck(self: *Self, task: *ExprTask, state: *CallCheck, env: *Env, c
             if (state.shape_result.isEstablished() and call_arg_expr_idxs.len != 0) {
                 try self.seedCallResultFromContext(&frame.nested_expected, state.shape_func.ret, env);
             }
+            state.formals_top = try self.pushUnrelatedCallFormals(self.types.sliceVars(state.shape_func.args));
             state.phase = .args;
         },
         .args => {
@@ -40883,6 +40925,7 @@ fn resumeCallCheck(self: *Self, task: *ExprTask, state: *CallCheck, env: *Env, c
             // Order"). A rejected relation ends the fold; an erroneous
             // operand never relates.
             const checked_arg_idx = call_arg_expr_idxs[state.arg_index];
+            var settle_requirements = false;
             if (state.shape_result.isEstablished() and !state.arg_relation_failed and
                 !try self.callLikeOperandsContainErroneousValue(call_arg_expr_idxs[0 .. state.arg_index + 1]))
             {
@@ -40905,16 +40948,18 @@ fn resumeCallCheck(self: *Self, task: *ExprTask, state: *CallCheck, env: *Env, c
                             .region = expr_region,
                         }, env);
                     }
-                } else if (state.arg_index + 1 < call_arg_expr_idxs.len and
-                    env.deferred_static_dispatch_constraints.len() > state.deferred_at_start)
-                {
-                    // A dispatch requirement whose receiver this argument
-                    // fixed settles before the next argument is checked, so
-                    // that argument's formal slot already holds the types the
-                    // method gave it (design.md "Call Arguments Relate In
-                    // Order").
-                    try self.checkStaticDispatchConstraints(env, false);
+                } else {
+                    settle_requirements = state.arg_index + 1 < call_arg_expr_idxs.len and
+                        env.deferred_static_dispatch_constraints.len() > state.deferred_at_start;
                 }
+            }
+            self.relatedCallFormal(state.formals_top.?);
+            if (settle_requirements) {
+                // A dispatch requirement whose receiver this argument fixed
+                // settles before the next argument is checked, so that
+                // argument's formal slot already holds the types the method
+                // gave it (design.md "Call Arguments Relate In Order").
+                try self.checkStaticDispatchConstraints(env, false);
             }
             state.arg_index += 1;
         },
@@ -40945,6 +40990,10 @@ fn resumeCallCheck(self: *Self, task: *ExprTask, state: *CallCheck, env: *Env, c
         return .child;
     }
 
+    if (state.formals_top) |top| {
+        std.debug.assert(self.unrelated_call_formals.items.len == top);
+        state.formals_top = null;
+    }
     const func_var = state.func_var;
     const func_name = state.func_name;
     const arg_relation_failed = state.arg_relation_failed;
@@ -41352,6 +41401,9 @@ const MethodCallCheck = struct {
     result_var: Var = undefined,
     eager_constraint_fn_var: ?Var = null,
     index: u32 = 0,
+    /// Where the resolved method's parameters begin in
+    /// `unrelated_call_formals`, until the arguments are related to them.
+    formals_top: ?usize = null,
 };
 
 fn resumeMethodCallCheck(self: *Self, task: *ExprTask, state: *MethodCallCheck, env: *Env, child_done: bool, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
@@ -41423,6 +41475,7 @@ fn resumeMethodCallCheck(self: *Self, task: *ExprTask, state: *MethodCallCheck, 
                 for (arg_expr_idxs) |arg_expr_idx| {
                     try self.scratch_vars.append(try self.fresh(env, self.cir.store.getExprRegion(arg_expr_idx)));
                 }
+                state.formals_top = try self.pushUnrelatedCallFormals(self.scratch_vars.sliceFromStart(arg_vars_top));
                 // The resolved method's result joins the call's own type only
                 // once every argument is accepted, as a plain call's does: a
                 // rejected call is retired to an erroneous value, which must
@@ -41494,6 +41547,10 @@ fn resumeMethodCallCheck(self: *Self, task: *ExprTask, state: *MethodCallCheck, 
         // A method the drain could not find has already retired this call
         // to a runtime error; that node must stay.
         if (self.cir.store.exprKind(expr_idx) == .e_runtime_error) did_err = true;
+        defer if (state.formals_top) |top| {
+            self.unrelated_call_formals.shrinkRetainingCapacity(top);
+            state.formals_top = null;
+        };
         if (!did_err) {
             for (arg_expr_idxs, 0..) |arg_expr_idx, i| {
                 // As for a direct call's arguments, a rejected argument
@@ -41567,6 +41624,7 @@ fn resumeMethodCallCheck(self: *Self, task: *ExprTask, state: *MethodCallCheck, 
 }
 
 fn abortMethodCallCheck(self: *Self, state: MethodCallCheck) void {
+    if (state.formals_top) |top| self.unrelated_call_formals.shrinkRetainingCapacity(top);
     if (state.arg_vars_top) |top| self.scratch_vars.clearFrom(top);
 }
 
@@ -52022,6 +52080,10 @@ fn typeSchemeHasRequirement(
 const GeneralizedSchemeRequirementKey = struct {
     receiver_root: Var,
     fn_name: Ident.Idx,
+    /// For a requirement a row variable holds, the record or tag union it is
+    /// about: each one ending in the row variable has its own (design.md
+    /// "Methods On Open Rows").
+    open_row_value: ?Var,
     origin_tag: std.meta.Tag(StaticDispatchConstraint.Origin),
     origin_flag: bool,
     callable_shape: [32]u8,
@@ -52029,6 +52091,8 @@ const GeneralizedSchemeRequirementKey = struct {
 
 const GeneralizedAttachedConstraintKey = struct {
     fn_name: Ident.Idx,
+    /// As in `GeneralizedSchemeRequirementKey`.
+    open_row_value: ?Var,
     origin_tag: std.meta.Tag(StaticDispatchConstraint.Origin),
     origin_flag: bool,
     callable_shape: [32]u8,
@@ -52255,6 +52319,7 @@ fn deduplicateGeneralizedDispatchRequirements(
             if (constraint.origin == .from_literal) continue;
             const key = GeneralizedAttachedConstraintKey{
                 .fn_name = constraint.fn_name,
+                .open_row_value = self.openRowValueRoot(constraint),
                 .origin_tag = std.meta.activeTag(constraint.origin),
                 .origin_flag = dispatchConstraintOriginFlag(constraint.origin),
                 .callable_shape = try self.generalizedCallableShape(anchors, callable_shapes, constraint.fn_var, value, env),
@@ -52287,6 +52352,7 @@ fn deduplicateGeneralizedDispatchRequirements(
                 if (retained.origin == .from_literal) continue;
                 if (!retained.fn_name.eql(constraint.fn_name)) continue;
                 if (!self.types.callableHasRoot(retained.fn_var, fn_root)) continue;
+                if (self.openRowValueRoot(retained.*) != self.openRowValueRoot(constraint)) continue;
                 // A dot call and a where-clause requirement are both uses of
                 // the one method; operators and literal conversions keep one
                 // relation per semantic origin.
@@ -52345,6 +52411,7 @@ fn deduplicateGeneralizedDispatchRequirements(
         const key = GeneralizedSchemeRequirementKey{
             .receiver_root = self.types.resolveVar(requirement.receiver_var).var_,
             .fn_name = requirement.constraint.fn_name,
+            .open_row_value = self.openRowValueRoot(requirement.constraint),
             .origin_tag = std.meta.activeTag(requirement.constraint.origin),
             .origin_flag = dispatchConstraintOriginFlag(requirement.constraint.origin),
             .callable_shape = try self.generalizedCallableShape(anchors, callable_shapes, requirement.constraint.fn_var, value, env),
@@ -52538,6 +52605,28 @@ const SameMethodRequirement = struct {
     use_expr: ?CIR.Expr.Idx,
 };
 
+/// What makes two requirements a receiver holds one requirement: the
+/// method, and for a requirement a row variable holds, the record or tag
+/// union it is about. Each record or tag union ending in one row variable
+/// has its own method of each name (design.md "Methods On Open Rows").
+const SameMethodKey = struct {
+    fn_name: Ident.Idx,
+    open_row_value: ?Var,
+};
+
+fn sameMethodKey(self: *Self, constraint: StaticDispatchConstraint) SameMethodKey {
+    return .{
+        .fn_name = constraint.fn_name,
+        .open_row_value = self.openRowValueRoot(constraint),
+    };
+}
+
+/// The root of the record or tag union a requirement a row variable holds is
+/// about; null for any other requirement.
+fn openRowValueRoot(self: *Self, constraint: StaticDispatchConstraint) ?Var {
+    return self.types.resolveVar(constraint.openRowValue() orelse return null).var_;
+}
+
 /// A detached requirement on a receiver at the boundary's rank.
 const SameMethodCopy = struct {
     receiver_var: Var,
@@ -52564,8 +52653,10 @@ const NestedTemplateLink = struct {
 
 /// A type has one method of each name, so a type about to be generalized
 /// holds one requirement of each method: relate every type in this boundary's
-/// pool that holds two. Requirements stay separate while the definition is
-/// checked, so each is discharged against the type its receiver resolves to;
+/// pool that holds two. A row variable holds one requirement of each method
+/// per record or tag union ending in it (`SameMethodKey`). Requirements stay
+/// separate while the definition is checked, so each is discharged against
+/// the type its receiver resolves to;
 /// only a receiver that is still a type variable here becomes one requirement.
 /// The relation runs before literal defaulting, and a receiver that
 /// defaulting decides is skipped (`boundaryDefaultsReceiver`): it is not
@@ -52586,8 +52677,8 @@ fn relateSameMethodRequirementsAtBoundary(self: *Self, roots: []const BoundaryRo
     defer snapshot.deinit(self.gpa);
     var copies: std.ArrayListUnmanaged(SameMethodCopy) = .empty;
     defer copies.deinit(self.gpa);
-    var retained_by_name = std.AutoHashMap(Ident.Idx, SameMethodRequirement).init(self.gpa);
-    defer retained_by_name.deinit();
+    var retained_by_method = std.AutoHashMap(SameMethodKey, SameMethodRequirement).init(self.gpa);
+    defer retained_by_method.deinit();
     var visited = std.AutoHashMap(Var, void).init(self.gpa);
     defer visited.deinit();
 
@@ -52625,13 +52716,13 @@ fn relateSameMethodRequirementsAtBoundary(self: *Self, roots: []const BoundaryRo
                 try snapshot.append(self.gpa, copy.requirement);
             }
             if (snapshot.items.len <= 1) continue;
-            retained_by_name.clearRetainingCapacity();
+            retained_by_method.clearRetainingCapacity();
             for (snapshot.items) |requirement| {
                 const constraint = requirement.constraint;
                 // A number or string literal's conversions are already one
                 // relation: they have one callable type per literal kind.
                 if (isFixedLiteralConversion(constraint.origin)) continue;
-                const entry = try retained_by_name.getOrPut(constraint.fn_name);
+                const entry = try retained_by_method.getOrPut(self.sameMethodKey(constraint));
                 if (!entry.found_existing) {
                     entry.value_ptr.* = requirement;
                     continue;
@@ -53946,6 +54037,9 @@ fn captureSchemeDispatchRequirements(
             const codec_phase = self.parkedCodecPhase(candidate.constraint.fn_var);
             if (codec_phase == .boundary) continue;
             const final_codec = codec_phase == .final;
+            // This boundary rejected the relation and reported it
+            // (`reportDerivedCodecOpenRecord`), so no use owes it anything.
+            if (final_codec and self.staticDispatchConstraintIsInactive(candidate.constraint)) continue;
             const unresolved_codec = !final_codec and
                 try self.schemeCandidateIsUnresolvedGeneratedCodec(candidate);
             const scheme_codec = candidate.deferred_generated_codec or final_codec or unresolved_codec;
@@ -54169,26 +54263,19 @@ fn settleBoundaryLocalDerivedCodecRecords(
             for (roots) |root| try self.collectReachableVars(root.interface, &interface_vars);
             interface_collected = true;
         }
-        const local_start = exts.items.len;
-        const reaches_interface = for (shape_exts.items) |ext| {
-            const resolved_ext = self.types.resolveVar(ext);
-            if (resolved_ext.desc.rank != rank) continue;
-            // An uncommitted tail's record has known fields: a codec over it
-            // commits it like any boundary-local row (design.md "Uncommitted
-            // Record Tails").
-            if (interface_vars.contains(ext) and !resolved_ext.desc.flags.uncommitted_record_tail) break true;
-            try exts.append(self.gpa, ext);
-        } else false;
-        if (reaches_interface) {
-            exts.shrinkRetainingCapacity(local_start);
-            try open_in_interface.append(self.gpa, .{ .deferred = deferred, .constraint = codec_constraint });
+        if (!try self.appendBoundaryLocalExts(shape_exts.items, &interface_vars, rank, &exts)) {
+            try open_in_interface.append(self.gpa, .{
+                .receiver_var = deferred.var_,
+                .constraint = codec_constraint,
+                .failure_expr = self.constraintFailureExpr(deferred, codec_constraint),
+            });
         }
         try self.appendBoundaryLocalKinds(shape_kinds.items, &interface_vars, rank, &kinds);
     }
 
     // A final codec relation the boundary's own definitions created waits on
     // the owner's candidate chain rather than in the deferred queue. Its
-    // record kinds settle the same way, so capture can see its inputs settled.
+    // records settle the same way, so capture can see its inputs settled.
     for (roots) |root| {
         const owner_chain = self.scheme_requirement_candidate_chains_by_owner.get(root.owner) orelse continue;
         var next_candidate: collections.OptionalU32 = .some(owner_chain.first);
@@ -54196,19 +54283,28 @@ fn settleBoundaryLocalDerivedCodecRecords(
             const candidate = self.scheme_requirement_candidates.items[candidate_idx];
             next_candidate = candidate.next_of_owner;
             if (self.parkedCodecPhase(candidate.constraint.fn_var) != .final) continue;
+            const codec_receiver = schemeCandidateCodecReceiver(candidate);
+            shape_exts.clearRetainingCapacity();
             shape_kinds.clearRetainingCapacity();
-            try self.collectDerivedCodecOpenRecordParts(schemeCandidateCodecReceiver(candidate), null, &shape_kinds);
-            if (shape_kinds.items.len == 0) continue;
+            try self.collectDerivedCodecOpenRecordParts(codec_receiver, &shape_exts, &shape_kinds);
+            if (shape_exts.items.len == 0 and shape_kinds.items.len == 0) continue;
             if (!interface_collected) {
                 for (roots) |interface_root| try self.collectReachableVars(interface_root.interface, &interface_vars);
                 interface_collected = true;
+            }
+            if (!try self.appendBoundaryLocalExts(shape_exts.items, &interface_vars, rank, &exts)) {
+                try open_in_interface.append(self.gpa, .{
+                    .receiver_var = codec_receiver,
+                    .constraint = candidate.constraint,
+                    .failure_expr = self.finalCodecFailureExpr(candidate.constraint),
+                });
             }
             try self.appendBoundaryLocalKinds(shape_kinds.items, &interface_vars, rank, &kinds);
         }
     }
 
     for (open_in_interface.items) |open| {
-        try self.reportDerivedCodecOpenRecord(open.deferred, open.constraint, env);
+        try self.reportDerivedCodecOpenRecord(open, env);
     }
     if (exts.items.len == 0 and kinds.items.len == 0) return;
 
@@ -54231,6 +54327,41 @@ fn settleBoundaryLocalDerivedCodecRecords(
     }
     try self.checkStaticDispatchConstraints(env, false);
     try self.checkAllConstraints(env);
+}
+
+/// Append each open record extension of one codec's shape that a boundary at
+/// `rank` owns and closes. False when the boundary's interface reaches an
+/// extension a use can still add fields to, in which case none are appended.
+fn appendBoundaryLocalExts(
+    self: *Self,
+    candidates: []const Var,
+    interface_vars: *const collections.EpochBitSet(Var, .unlisted),
+    rank: Rank,
+    out: *std.ArrayList(Var),
+) Allocator.Error!bool {
+    const local_start = out.items.len;
+    for (candidates) |ext| {
+        const resolved_ext = self.types.resolveVar(ext);
+        if (resolved_ext.desc.rank != rank) continue;
+        // An uncommitted tail's record has known fields: a codec over it
+        // commits it like any boundary-local row (design.md "Uncommitted
+        // Record Tails").
+        if (interface_vars.contains(ext) and !resolved_ext.desc.flags.uncommitted_record_tail) {
+            out.shrinkRetainingCapacity(local_start);
+            return false;
+        }
+        try out.append(self.gpa, ext);
+    }
+    return true;
+}
+
+/// The failure expression a codec relation parked for finalization resolves
+/// under.
+fn finalCodecFailureExpr(self: *const Self, constraint: StaticDispatchConstraint) ?CIR.Expr.Idx {
+    const parked = self.final_codec_dispatch_constraint_fns.get(constraint.fn_var) orelse
+        base.invariant("a codec relation in its final phase was not parked for finalization", .{});
+    const raw = self.final_codec_dispatch_constraints.items[parked.index].failure_expr.get() orelse return null;
+    return @fromBackingInt(@intCast(raw));
 }
 
 /// Append each of `candidates` that a boundary at `rank` owns and whose
@@ -54264,8 +54395,9 @@ fn dispatchInstantiationExpr(self: *Self, constraint: StaticDispatchConstraint) 
 }
 
 const OpenRecordCodec = struct {
-    deferred: DeferredConstraintCheck,
+    receiver_var: Var,
     constraint: StaticDispatchConstraint,
+    failure_expr: ?CIR.Expr.Idx,
 };
 
 /// Reject a derived codec whose value shape holds a record row that a
@@ -54274,25 +54406,24 @@ const OpenRecordCodec = struct {
 /// closing the row would narrow the definition's own type.
 fn reportDerivedCodecOpenRecord(
     self: *Self,
-    deferred: DeferredConstraintCheck,
-    constraint: StaticDispatchConstraint,
+    open: OpenRecordCodec,
     env: *Env,
 ) Allocator.Error!void {
-    const failure_expr = self.constraintFailureExpr(deferred, constraint);
+    const constraint = open.constraint;
     // The codec call is where the program requested the derivation, and where
     // destructuring or annotating fixes it.
     const region = self.derivedCodecDiagnosticRegion(
         constraint,
-        self.dispatchInstantiationExpr(constraint) orelse failure_expr,
-        self.deferredEntryRegion(deferred),
+        self.dispatchInstantiationExpr(constraint) orelse open.failure_expr,
+        self.getRegionAt(open.receiver_var),
     );
-    const snapshot = try self.snapshotVarForError(deferred.var_);
+    const snapshot = try self.snapshotVarForError(open.receiver_var);
     _ = try self.problems.appendProblem(.{ .derived_codec_open_record = .{
         .region = region,
         .direction = if (constraint.fn_name.eql(self.cir.idents.parser_for)) .parse else .encode,
         .record_snapshot = snapshot,
     } });
-    try self.poisonConstraintFailure(deferred.var_, constraint, env, failure_expr);
+    try self.poisonConstraintFailure(open.receiver_var, constraint, env, open.failure_expr);
     try self.markStaticDispatchRejected(constraint);
 }
 
@@ -54753,6 +54884,7 @@ fn anyDeferredDispatchReceiverResolved(self: *Self, env: *Env) Allocator.Error!b
         if (deferred.waiting_on_target_def or deferred.waiting_on_repeated_state) continue;
         if (self.plainWaitUnchanged(deferred)) continue;
         if (deferred.waiting_on_plain_decision and try self.waitsForPlainDecision(deferred.constraints, deferred.var_)) continue;
+        if (deferred.waiting_on_call_argument and try self.heldRelationsAwaitCallArgument(deferred.constraints)) continue;
         if (try self.deferredConstraintWaitsOnDerivedCodec(.parse, deferred)) continue;
         if (try self.deferredConstraintWaitsOnDerivedCodec(.encode, deferred)) continue;
         return true;
@@ -55910,7 +56042,131 @@ const DeferredResultRelation = struct {
     /// The value expression; a rejection reports at and retires it.
     value_expr: CIR.Expr.Idx,
     ctx: problem.Context,
+    /// The entry of `widened_results` whose copy holds the placeholder.
+    widened_result: u32,
+    /// The annotation that declares the result, once its definition's body is
+    /// related to it (`relateInferredResultPositions`).
+    annotation: ?CIR.Annotation.Idx = null,
+    /// The rank the annotation's `_` holes inside the result position are held
+    /// at, or the outermost rank when the position holds none.
+    holes_rank: Rank = .outermost,
 };
+
+/// Decide the `_` holes the result relations of one annotated definition
+/// reach, once its body is related to `annotation_idx` (design.md "Row
+/// Subsumption", "Deferred result relations"). The definition's own relations
+/// are the ones recorded from `start` on that no nested definition's
+/// annotation declares.
+///
+/// A hole declares nothing: its type is whatever the body gives it. A
+/// variable standing at a hole, or inside what the body made of one, is
+/// therefore related at once, exactly as an unannotated result relates it. A
+/// variable standing at a position the annotation wrote waits for its owner,
+/// also when the body gave a hole that same position's type, as `T(p, p)` does
+/// at `[T(AB, _)]`: the hole then has the declared type, and is quantified
+/// with it. A hole inside a position that waits is held at the variable's rank
+/// until then, so the definition's scheme shares it with the relation that
+/// will determine it instead of quantifying it.
+fn relateInferredResultPositions(
+    self: *Self,
+    annotation_idx: CIR.Annotation.Idx,
+    start: usize,
+    declared_start: usize,
+    env: *Env,
+) std.mem.Allocator.Error!void {
+    if (self.deferred_result_relations.items.len == start) return;
+    for (self.deferred_result_relations.items[start..]) |*pending| {
+        if (pending.annotation == null) pending.annotation = annotation_idx;
+    }
+    if (!self.cir.store.getAnnotation(annotation_idx).contains_underscore) return;
+
+    var holes: std.ArrayListUnmanaged(Var) = .empty;
+    defer holes.deinit(self.gpa);
+    try self.collectUnderscoreAnnoVars(annotation_idx, &holes);
+
+    var declared = self.reach_sets.acquire();
+    defer self.reach_sets.release(&declared);
+    var inferred = self.reach_sets.acquire();
+    defer self.reach_sets.release(&inferred);
+    // Relating a variable can merge the classes under two positions, so both
+    // sets are collected again after a pass that related any.
+    while (true) {
+        declared.clearRetainingCapacity();
+        for (self.declared_position_vars.items[declared_start..]) |position| {
+            try declared.insert(self.types.resolveVar(position).var_);
+        }
+        inferred.clearRetainingCapacity();
+        for (holes.items) |hole| try self.collectTypeStructureVars(hole, &inferred);
+        var related_any = false;
+        var retained = start;
+        for (start..self.deferred_result_relations.items.len) |index| {
+            const pending = self.deferred_result_relations.items[index];
+            const position = self.types.resolveVar(pending.placeholder).var_;
+            if (pending.annotation != annotation_idx or declared.contains(position) or !inferred.contains(position)) {
+                self.deferred_result_relations.items[retained] = pending;
+                retained += 1;
+                continue;
+            }
+            try self.relateDeferredResult(pending, .inferred, env);
+            self.widened_results.items[pending.widened_result].deferred_count -= 1;
+            try self.collectTypeStructureVars(pending.placeholder, &inferred);
+            related_any = true;
+        }
+        self.deferred_result_relations.shrinkRetainingCapacity(retained);
+        if (!related_any) break;
+    }
+
+    for (self.deferred_result_relations.items[start..]) |*pending| {
+        if (pending.annotation != annotation_idx) continue;
+        inferred.clearRetainingCapacity();
+        try self.collectTypeStructureVars(pending.placeholder, &inferred);
+        for (holes.items) |hole| {
+            const hole_class = self.types.resolveVar(hole).var_;
+            if (declared.contains(hole_class) or !inferred.contains(hole_class)) continue;
+            const owner_rank = self.types.resolveVar(pending.escaped).desc.rank;
+            try self.pinReachableVarsAtRank(hole, owner_rank, env);
+            pending.holes_rank = owner_rank;
+        }
+    }
+}
+
+/// Record the classes of every position `annotation_idx` writes, leaving out
+/// its `_` holes, before the body is checked against it. The body's relation
+/// can give a hole the type of a written position, and from then on the two
+/// are one class.
+fn collectDeclaredPositions(self: *Self, annotation_idx: CIR.Annotation.Idx) std.mem.Allocator.Error!void {
+    if (!self.cir.store.getAnnotation(annotation_idx).contains_underscore) return;
+    var holes: std.ArrayListUnmanaged(Var) = .empty;
+    defer holes.deinit(self.gpa);
+    try self.collectUnderscoreAnnoVars(annotation_idx, &holes);
+
+    var reached = self.reach_sets.acquire();
+    defer self.reach_sets.release(&reached);
+    // A hole already in the set is not walked into.
+    for (holes.items) |hole| try reached.insert(self.types.resolveVar(hole).var_);
+    const holes_len = reached.keys.items.len;
+    try self.collectTypeStructureVars(ModuleEnv.varFrom(annotation_idx), &reached);
+    try self.declared_position_vars.appendSlice(self.gpa, reached.keys.items[holes_len..]);
+}
+
+/// Keep the `_` holes inside a waiting relation's result position with the
+/// scope that owns the relation's variable, whose rank is `owner_rank`: an
+/// enclosing scope can turn out to own the variable after the holes were
+/// first held.
+fn holdResultHolesAtRank(self: *Self, pending: *DeferredResultRelation, owner_rank: Rank, env: *Env) std.mem.Allocator.Error!void {
+    if (@backingInt(pending.holes_rank) <= @backingInt(owner_rank)) return;
+    var holes: std.ArrayListUnmanaged(Var) = .empty;
+    defer holes.deinit(self.gpa);
+    try self.collectUnderscoreAnnoVars(pending.annotation.?, &holes);
+    var reached = self.reach_sets.acquire();
+    defer self.reach_sets.release(&reached);
+    try self.collectTypeStructureVars(pending.placeholder, &reached);
+    for (holes.items) |hole| {
+        if (!reached.contains(self.types.resolveVar(hole).var_)) continue;
+        try self.pinReachableVarsAtRank(hole, owner_rank, env);
+    }
+    pending.holes_rank = owner_rank;
+}
 
 /// Discharge every deferred result relation whose escaped variable this
 /// boundary owns: a variable at the boundary's rank is about to generalize
@@ -55926,17 +56182,25 @@ fn dischargeDeferredResultRelations(self: *Self, env: *Env) std.mem.Allocator.Er
     // A discharge can append relations of its own for variables of enclosing
     // ranks, which this loop then retains.
     while (index < self.deferred_result_relations.items.len) : (index += 1) {
-        const pending = self.deferred_result_relations.items[index];
+        var pending = self.deferred_result_relations.items[index];
         const resolved = self.types.resolveVar(pending.escaped);
+        // Several results can wait for one variable. A variable already
+        // rejected against one of them has its report, and no value of its
+        // type can deliver another.
+        if (resolved.desc.content == .err) {
+            try self.markErroneousValueExpr(self.resultValueExpr(pending.value_expr));
+            continue;
+        }
         if (resolved.desc.rank == .generalized) {
             base.invariant("a deferred result relation's variable generalized before the boundary owning it discharged the relation", .{});
         }
         if (@backingInt(resolved.desc.rank) < @backingInt(env.rank())) {
+            try self.holdResultHolesAtRank(&pending, resolved.desc.rank, env);
             self.deferred_result_relations.items[retained] = pending;
             retained += 1;
             continue;
         }
-        try self.dischargeDeferredResultRelation(pending, env);
+        try self.relateDeferredResult(pending, .declared, env);
     }
     self.deferred_result_relations.shrinkRetainingCapacity(retained);
     try self.liftPendingWidenedSources(env, self.first_pending_widened_lift, .boundary_open);
@@ -55956,8 +56220,14 @@ fn dischargeDeferredResultRelations(self: *Self, env: *Env) std.mem.Allocator.Er
 /// for every such variable, and a variable of the enclosing scope binding to
 /// one would make the body deliver it for one type only, which is reported
 /// as the body not fitting the annotation. A placeholder that never
-/// generalized (its definition did not) is the position itself.
-fn dischargeDeferredResultRelation(self: *Self, pending: DeferredResultRelation, env: *Env) std.mem.Allocator.Error!void {
+/// generalized (its definition did not) is the position itself, and so is a
+/// `_` hole inside the position, which the scheme shares.
+///
+/// An `.inferred` position is one the annotation left to the body. The
+/// relation determines it, so a variable an enclosing scope owns relates at
+/// once, and a rejection is a disagreement between the body's own results: it
+/// retires the value it reports and leaves both types as they were.
+fn relateDeferredResult(self: *Self, pending: DeferredResultRelation, position: enum { declared, inferred }, env: *Env) std.mem.Allocator.Error!void {
     const region = self.cir.store.getExprRegion(pending.value_expr);
     var instantiator = self.baseInstantiator(env.rank(), .fresh_rigid);
     instantiator.close_bounded_row_exts = true;
@@ -55978,7 +56248,7 @@ fn dischargeDeferredResultRelation(self: *Self, pending: DeferredResultRelation,
     const deferred_len = self.deferred_result_relations.items.len;
     var probe = self.beginProbe(.deferred_result, env);
     std.debug.assert(!self.result_relation_defers);
-    self.result_relation_defers = true;
+    self.result_relation_defers = position == .declared;
     const copy = try self.widenedClosedRowsCopy(pending.escaped, pending.value_expr, env, region, null);
     self.result_relation_defers = false;
     const related = copy orelse pending.escaped;
@@ -55988,6 +56258,15 @@ fn dischargeDeferredResultRelation(self: *Self, pending: DeferredResultRelation,
     if (accepted) accepted = !(try self.varReachesAny(pending.escaped, self.scratch_vars.sliceFromStart(rigids_start)));
     if (accepted) {
         try self.probeYes(&probe);
+        // The variable's own type can hold variables of scopes further out,
+        // whose relations wait as this one did.
+        for (self.deferred_result_relations.items[deferred_len..]) |*nested| {
+            nested.expected = pending.expected;
+            nested.ctx = pending.ctx;
+            nested.widened_result = pending.widened_result;
+            nested.annotation = pending.annotation;
+            nested.holes_rank = pending.holes_rank;
+        }
         return;
     }
     try self.probeNo(&probe);
@@ -56003,7 +56282,7 @@ fn dischargeDeferredResultRelation(self: *Self, pending: DeferredResultRelation,
     const result_expr = self.resultValueExpr(pending.value_expr);
     try self.recordRolledBackTypeMismatch(ModuleEnv.varFrom(result_expr), expected, pending.ctx);
     self.types.assertNoProbeOpen();
-    try self.types.poisonOnMismatch(target, pending.escaped);
+    if (position == .declared) try self.types.poisonOnMismatch(target, pending.escaped);
     try self.markErroneousValueExpr(result_expr);
 }
 
@@ -62122,6 +62401,8 @@ fn checkFinalGeneratedCodecConstraints(self: *Self, env: *Env) Allocator.Error!v
 
     for (self.final_codec_dispatch_constraints.items) |pending| {
         if (self.settled_static_dispatch_constraint_fns.contains(pending.constraint.fn_var)) continue;
+        // A boundary that rejected the relation reported it there.
+        if (self.staticDispatchConstraintIsInactive(pending.constraint)) continue;
         const relation = if (self.schemeDefersGeneratedCodecConstraint(pending.constraint.fn_var))
             try self.finalCodecRelationInstance(pending, env)
         else
@@ -62770,6 +63051,7 @@ inline fn processDeferredDispatchEntryRelations(
     deferred_constraint.retained = .none;
     deferred_constraint.waiting_on_repeated_state = false;
     deferred_constraint.waiting_on_plain_decision = false;
+    deferred_constraint.waiting_on_call_argument = false;
     // A receiver's relation can be queued once by the unification that
     // grounded it and again through its instantiation dispatcher; when
     // both attribute a failure to the same use, the entry that reaches
@@ -62912,7 +63194,12 @@ inline fn processDeferredDispatchEntryRelations(
                 }
                 // Then, lookup the inferred constraint in the actual list of rigid constraints
                 const matched_rigid_var = if (annotated_row_value) |value|
-                    self.annotatedRowRequirementFor(rigid_constraints_range, constraint.fn_name, value)
+                    // The body can make two records the annotation states the
+                    // method on one type, and both statements are then about
+                    // `value`. A relation visited again keeps the one that
+                    // answered it.
+                    self.recordedWhereMethodSignature(constraint.fn_var) orelse
+                        self.annotatedRowRequirementFor(rigid_constraints_range, constraint.fn_name, value)
                 else
                     self.ident_to_var_map.get(constraint.fn_name);
                 if (matched_rigid_var) |rigid_var| {
@@ -64759,8 +65046,19 @@ fn closeTagRowsForDerivationHelp(
     }
 }
 
+/// Whether a record field's type may be the `Try(ok, [Missing])` form, whose
+/// `Err(Missing)` stands for the field being left out. An optional field's
+/// kind already says that, so its type is an ordinary value's, where the form
+/// has no meaning (design.md "Structural Serialization Methods").
+fn codecFieldMayUseMissingTry(self: *Self, presence: types_mod.RecordField.Presence) bool {
+    return switch (self.dispatchFieldKind(presence)) {
+        .optional => false,
+        .required, .defaulted, .variable, .poisoned => true,
+    };
+}
+
 /// One position a derived parser must be able to read. `field` is a record
-/// field, which additionally admits the `Try` field encodings.
+/// field whose type may be the `Try(ok, [Missing])` form.
 const DerivedParseQuery = union(enum) {
     shape: Var,
     field: Var,
@@ -64895,7 +65193,8 @@ fn expandDerivedParseQuery(
                 const fields_slice = self.types.getRecordFieldsSlice(record.fields);
                 try pending.append(self.gpa, .{ .record_ext = record.ext });
                 for (fields_slice.items(.presence)) |presence| {
-                    try pending.append(self.gpa, .{ .field = presence.typeVar() });
+                    const field_var = presence.typeVar();
+                    try pending.append(self.gpa, if (self.codecFieldMayUseMissingTry(presence)) .{ .field = field_var } else .{ .shape = field_var });
                 }
                 return .supported;
             },
@@ -65070,6 +65369,13 @@ fn redispatchOpenRowValueRelations(self: *Self, env: *Env, entry: DeferredConstr
     var constraints = self.types.static_dispatch_constraints.iterRange(entry.constraints);
     while (constraints.next()) |constraint| {
         const at_value = constraint.onItsValue();
+        if (try self.heldRelationAwaitsCallArgument(constraint)) {
+            var waiting = entry;
+            waiting.constraints = if (entry.constraints.len() == 1) entry.constraints else try self.types.appendStaticDispatchConstraints(&.{constraint});
+            waiting.waiting_on_call_argument = true;
+            try self.scratch_deferred_static_dispatch_constraints.append(waiting);
+            continue;
+        }
         var redirected = entry;
         // An erroneous signature was reported where it failed. Any other
         // callable is linked (`linkEntryUses`), so one that is not a function
@@ -65080,8 +65386,50 @@ fn redispatchOpenRowValueRelations(self: *Self, env: *Env, entry: DeferredConstr
         if (self.open_row_failure_exprs.get(at_value.fn_var)) |failure_expr| redirected.failure_expr = failure_expr;
         redirected.constraints = try self.types.appendStaticDispatchConstraints(&.{at_value});
         redirected.region = self.queuedReceiverRegion(redirected.var_);
+        // A value whose row still ends in a flex row variable is still some
+        // type a caller supplies: that row holds the requirement, whatever
+        // its method, as the row it came from did. Only a body's own call of
+        // a derived method decides an open row where it is
+        // (`relationsCallMethodsOn`).
+        if (self.openRowOf(redirected.var_)) |row| {
+            if (self.types.resolveVar(row).desc.content == .flex) {
+                try self.holdOnOpenRow(env, redirected, row);
+                continue;
+            }
+        }
         _ = try env.deferred_static_dispatch_constraints.append(self.gpa, redirected);
     }
+}
+
+/// Whether the requirement `constraint`, which a row variable holds, is about
+/// a record or tag union in a formal parameter that a call in progress has
+/// not yet related to its argument. A call relates its arguments in order, so
+/// the row variable of a callee's instantiated requirement can meet its
+/// type through an earlier argument while the record the requirement is
+/// about is still the callee's own: the requirement waits until that
+/// parameter is related, as every requirement a call's arguments determine
+/// settles once they have all related (design.md "Call Arguments Relate In
+/// Order", "Methods On Open Rows").
+fn heldRelationAwaitsCallArgument(self: *Self, constraint: StaticDispatchConstraint) Allocator.Error!bool {
+    if (self.unrelated_call_formals.items.len == 0) return false;
+    const value = self.openRowValueReceiver(constraint) orelse return false;
+    const value_root = self.types.resolveVar(value).var_;
+    var reached = self.reach_marks.acquire();
+    defer self.reach_marks.release(&reached);
+    for (self.unrelated_call_formals.items) |formal| {
+        try self.collectReachableVars(formal, &reached);
+        if (reached.contains(value_root)) return true;
+    }
+    return false;
+}
+
+/// Whether any requirement of a relation that waited for a call's argument
+/// (`waiting_on_call_argument`) still waits.
+fn heldRelationsAwaitCallArgument(self: *Self, range: StaticDispatchConstraint.SafeList.Range) Allocator.Error!bool {
+    for (self.types.sliceStaticDispatchConstraints(range)) |constraint| {
+        if (try self.heldRelationAwaitsCallArgument(constraint)) return true;
+    }
+    return false;
 }
 
 /// The final extension of a record's or tag union's row, followed through
@@ -65885,7 +66233,8 @@ fn combineDerivedSupport(a: DerivedSupport, b: DerivedSupport) DerivedSupport {
 }
 
 /// One position a derived encoder must be able to write. `record_field`
-/// additionally admits a missing-field `Try`, which writes its ok payload.
+/// additionally admits a missing-field `Try`, which writes its ok payload
+/// (`codecFieldMayUseMissingTry`).
 const DerivedEncodeQuery = union(enum) {
     shape: Var,
     record_field: Var,
@@ -66004,7 +66353,8 @@ fn expandDerivedEncodeQuery(
             .record => |record| {
                 try pending.append(self.gpa, .{ .record_ext = record.ext });
                 for (self.types.getRecordFieldsSlice(record.fields).items(.presence)) |presence| {
-                    try pending.append(self.gpa, .{ .record_field = presence.typeVar() });
+                    const field_var = presence.typeVar();
+                    try pending.append(self.gpa, if (self.codecFieldMayUseMissingTry(presence)) .{ .record_field = field_var } else .{ .shape = field_var });
                 }
                 return .supported;
             },
@@ -71611,9 +71961,6 @@ fn DerivedCodecFrame(comptime Task: type) type {
         vars: std.ArrayListUnmanaged(Var) = .empty,
         /// The union whose payloads are being validated.
         tags: types_mod.TagUnion = undefined,
-        /// An encoded record's field vars, as a range of
-        /// `scratch_record_field_vars`.
-        scratch_top: ?u32 = null,
         nominal: NominalCodecFrame = undefined,
     };
 }
@@ -71716,10 +72063,6 @@ fn releaseDerivedCodecFrame(self: *Self, comptime Task: type, inputs: DerivedCod
         },
         .var_, .record, .tuple, .tag_union, .tag_ext, .nominal, .method, .implicit => {},
     };
-    if (frame.scratch_top) |top| {
-        self.scratch_record_field_vars.clearFrom(top);
-        frame.scratch_top = null;
-    }
     if (frame.stage == .backing) self.leaveDerivedCodecBacking(inputs, &frame.nominal);
 }
 
@@ -71851,9 +72194,12 @@ fn stepDerivedParse(
             }
             if (derivedCodecFailed(input)) |failed| return .{ .done = failed };
             if (frame.index == frame.presences.items.len) return .{ .done = .ok };
-            const field_var = frame.presences.items[frame.index].typeVar();
+            const presence = frame.presences.items[frame.index];
             frame.index += 1;
-            return .{ .child = .{ .var_ = .{ .var_ = field_var, .context = .record_field } } };
+            return .{ .child = .{ .var_ = .{
+                .var_ = presence.typeVar(),
+                .context = if (self.codecFieldMayUseMissingTry(presence)) .record_field else .shape,
+            } } };
         },
         .tuple => |task| {
             switch (frame.stage) {
@@ -72007,15 +72353,15 @@ fn validateDerivedParseRecordFields(
     const failure_expr = inputs.failure_expr;
     var collected = std.ArrayList(types_mod.RecordField.Presence).empty;
     defer collected.deinit(self.gpa);
-    if (derivedCodecFailed(try self.collectDerivedRecordFields(record_var, &collected))) |result| return result;
+    if (derivedCodecFailed(try self.collectDerivedRecordFields(record_var, &collected, env))) |result| return result;
     try field_presences.appendSlice(self.gpa, collected.items);
     if (field_presences.items.len > 0) {
         if (derivedCodecFailed(try self.validateRenameFieldMethod(encoding_var, constraint, env, region, failure_expr, walk))) |result| return result;
     }
 
     for (field_presences.items) |presence| {
-        const field_var = presence.typeVar();
-        if (derivedCodecFailed(try self.pinWildcardOptionalParseField(field_var, env, region))) |result| return result;
+        if (!self.codecFieldMayUseMissingTry(presence)) continue;
+        if (derivedCodecFailed(try self.pinWildcardOptionalParseField(presence.typeVar(), env, region))) |result| return result;
     }
     return null;
 }
@@ -72283,7 +72629,7 @@ fn validateDerivedCodecVariable(
     // A private instance of a parked relation validates a copy of the
     // definition's variable; the call forwards to the definition's own one,
     // whose where clause the enclosing evidence chain answers for.
-    const source = self.codecInstanceSource(var_);
+    const source = self.codecInstanceTemplateVar(var_) orelse var_;
     self.markWhereClauseBodyRequired(self.types.resolveVar(source).desc.content.rigid, use);
     try self.recordGeneratedCodecCall(method, source, expected_fn, expected_fn, var_);
     return .ok;
@@ -72296,26 +72642,28 @@ fn validateDerivedCodecVariable(
 /// event can still determine it, the obligation on it belongs to whatever
 /// type it becomes: a variable a definition's scheme quantifies is
 /// substituted by each use, which validates its own copy of the relation.
-/// At the final codec boundary a variable no scheme quantifies is never
-/// determined again, and the generated parser reads that part of the shape
+/// At the final codec boundary any other variable is never determined again
+/// (one a definition generalizes without its codec relation becoming part of
+/// its scheme included), and the generated parser reads that part of the shape
 /// whenever its input names it, so the parser has a part that never resolved
 /// to a concrete type and cannot be derived.
 fn derivedParseBackingVariable(self: *Self, var_: Var) DerivedParseValidation {
     if (!self.checking_final_codec_dispatch_constraints) return .ok;
-    if (self.types.resolveVar(self.codecInstanceSource(var_)).desc.rank == .generalized) return .ok;
-    return .undetermined;
+    return if (self.codecInstanceTemplateVar(var_) != null) .ok else .undetermined;
 }
 
 /// The template variable a private codec instance's copy `var_` stands for
-/// (`finalCodecRelationInstance`), or `var_` outside such an instance.
-fn codecInstanceSource(self: *Self, var_: Var) Var {
-    const frame = self.active_codec_derivation_frame orelse return var_;
+/// (`finalCodecRelationInstance`), or null when `var_` is not such a copy.
+/// Each use substitutes a template's variables and validates its own copy of
+/// the relation at what they become, so the instance owes nothing on them.
+fn codecInstanceTemplateVar(self: *Self, var_: Var) ?Var {
+    const frame = self.active_codec_derivation_frame orelse return null;
     const copies = self.codec_derivation_frames.items[frame].instance_copies;
     const root = self.types.resolveVar(var_).var_;
     for (self.final_codec_instance_copy_pairs.items[copies.start..][0..copies.len]) |pair| {
         if (self.types.variableHasRoot(pair.copy, root)) return pair.source;
     }
-    return var_;
+    return null;
 }
 
 fn finishDerivedParseNominal(
@@ -72342,10 +72690,16 @@ fn finishDerivedParseNominal(
     } } };
 }
 
+/// Collect a record's fields in row order. At the final codec boundary
+/// nothing can add a field to a row that is still open, so the row closes
+/// with the fields it has (design.md "Derived Structural Codec Record-Row
+/// Closure"). A row a use can still extend was reported at the boundary that
+/// publishes it (`reportDerivedCodecOpenRecord`).
 fn collectDerivedRecordFields(
     self: *Self,
     record_var: Var,
     field_presences: *std.ArrayList(types_mod.RecordField.Presence),
+    env: *Env,
 ) Allocator.Error!DerivedParseValidation {
     var current = record_var;
     var guard = types_mod.debug.IterationGuard.init("collectDerivedRecordFields");
@@ -72363,7 +72717,12 @@ fn collectDerivedRecordFields(
                 } else return .unsupported;
             },
             .err => return .ok,
-            .flex, .rigid, .field_presence => return .unsupported,
+            .flex => {
+                if (!self.checking_final_codec_dispatch_constraints or
+                    self.varLiteralKind(current) != null) return .unsupported;
+                try self.unifyWith(current, .{ .structure = .empty_record }, env);
+            },
+            .rigid, .field_presence => return .unsupported,
         }
     }
 }
@@ -72687,8 +73046,9 @@ fn stepDerivedEncode(
                 // is that use's obligation. One nothing determines seals to
                 // the empty tag union, which no value has: nothing reaches
                 // its encoder, and the generated encoder gives a tag that
-                // carries it no branch.
-                .flex => .{ .done = if (walk.nominal_backing_depth > 0) .ok else .unsupported },
+                // carries it no branch. Anywhere else a type variable is
+                // encodable only as a use's own obligation.
+                .flex => .{ .done = if (walk.nominal_backing_depth > 0 or self.codecInstanceTemplateVar(resolved.var_) != null) .ok else .unsupported },
                 .rigid => |rigid| .{
                     .done = blk: {
                         if (self.rigidCodecRequirement(rigid, self.cir.idents.encoder_for) != null) {
@@ -72709,24 +73069,19 @@ fn stepDerivedEncode(
         .record => |record_var| {
             if (frame.stage == .start) {
                 frame.stage = .components;
-                var field_presences = std.ArrayList(types_mod.RecordField.Presence).empty;
-                defer field_presences.deinit(self.gpa);
-                if (derivedCodecFailed(try self.collectDerivedRecordFields(record_var, &field_presences))) |result| return .{ .done = result };
+                if (derivedCodecFailed(try self.collectDerivedRecordFields(record_var, &frame.presences, env))) |result| return .{ .done = result };
 
-                const has_fields = field_presences.items.len > 0;
+                const has_fields = frame.presences.items.len > 0;
                 if (derivedCodecFailed(try self.validateDerivedEncodeRecordMethods(record_var, encoding_var, state_var, err_var, constraint, env, region, inputs.failure_expr, has_fields, walk))) |result| return .{ .done = result };
-
-                const vars_top = try self.dupeRecordFieldTypeVars(field_presences.items);
-                frame.scratch_top = vars_top;
-                frame.index = vars_top;
-                frame.inner = self.scratch_record_field_vars.top();
             }
             if (derivedCodecFailed(input)) |failed| return .{ .done = failed };
-            if (frame.index == frame.inner) return .{ .done = .ok };
-            const field_var = self.scratch_record_field_vars.items.items[frame.index];
+            if (frame.index == frame.presences.items.len) return .{ .done = .ok };
+            const presence = frame.presences.items[frame.index];
             frame.index += 1;
-            if (try self.missingTryInfoForVar(field_var)) |info| return .{ .child = .{ .var_ = info.ok_var } };
-            return .{ .child = .{ .var_ = field_var } };
+            if (self.codecFieldMayUseMissingTry(presence)) {
+                if (try self.missingTryInfoForVar(presence.typeVar())) |info| return .{ .child = .{ .var_ = info.ok_var } };
+            }
+            return .{ .child = .{ .var_ = presence.typeVar() } };
         },
         .tuple => |task| {
             if (frame.stage == .start) {

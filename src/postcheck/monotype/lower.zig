@@ -2760,7 +2760,9 @@ const SpecEvidenceTarget = struct {
     /// target's root nor its requirement's callable reaches. It is consumed
     /// when the target specializes and is not part of the evidence's
     /// identity: those variables are determined by the selected targets, and
-    /// the specialization is keyed by its completed substitution.
+    /// the specialization is keyed by its completed substitution. Evidence
+    /// that differs in it is therefore equal but not interchangeable
+    /// (`specEvidenceInterchangeable`).
     substitution: ?EvidenceTargetSubstitution = null,
     callable_contracts: []const SpecEvidence = &.{},
 };
@@ -2860,9 +2862,9 @@ fn evidenceContractRelatesAnything(contract: []const SpecEvidence) bool {
     return false;
 }
 
-/// Hash the parts of `entry` that `specEvidenceShallowEql` compares directly,
-/// so evidence that compares equal hashes equal.
-fn hashSpecEvidenceShallow(hasher: *std.hash.Wyhash, entry: SpecEvidence) void {
+/// Hash parts of `entry` itself that `specEvidenceInterchangeable` compares,
+/// so interchangeable evidence hashes equal.
+fn hashSpecEvidenceShallow(hasher: *std.hash.Wyhash, entry: SpecEvidence) Allocator.Error!void {
     const header = [_]u32{ @backingInt(std.meta.activeTag(entry)), @intCast(evidenceCallableContracts(entry).len) };
     hasher.update(std.mem.asBytes(&header));
     switch (entry) {
@@ -2874,6 +2876,12 @@ fn hashSpecEvidenceShallow(hasher: *std.hash.Wyhash, entry: SpecEvidence) void {
                 @intFromBool(target.local_proc_context != null),
             };
             hasher.update(std.mem.asBytes(&identity));
+            if (target.substitution) |substitution| switch (substitution) {
+                .checked => |checked_subst| for (checked_subst.tys) |ty| {
+                    hasher.update(std.mem.asBytes(&try checked_subst.view.types.canonicalId(ty)));
+                },
+                .recorded => |recorded| hasher.update(std.mem.asBytes(&@intFromPtr(recorded))),
+            };
         },
         .from_callable => |use| hasher.update(&.{@intFromBool(use.independent_callable)}),
         .from_scheme => |index| hasher.update(std.mem.asBytes(&index)),
@@ -4674,13 +4682,43 @@ fn functionRequestNode(
 
 const SpecEvidencePair = struct { a: SpecEvidence, b: SpecEvidence };
 
+const SpecEvidenceComparison = enum {
+    /// Whether two entries are one evidence for a specialization's identity,
+    /// which a target's carried substitution is not part of.
+    identity,
+    /// Whether either entry can replace the other wherever evidence is
+    /// consumed: equal in identity, carrying the same substitutions.
+    interchangeable,
+};
+
+/// Whether two evidence entries are equal in identity. Equal entries can
+/// carry different target substitutions, so equality alone never lets one
+/// replace the other.
 fn specEvidenceEql(allocator: Allocator, a: SpecEvidence, b: SpecEvidence) Allocator.Error!bool {
     return try specEvidenceVectorEql(allocator, &.{a}, &.{b});
 }
 
+fn specEvidenceVectorEql(allocator: Allocator, a: []const SpecEvidence, b: []const SpecEvidence) Allocator.Error!bool {
+    return try compareSpecEvidenceVectors(allocator, .identity, a, b);
+}
+
+/// Whether either evidence entry can replace the other.
+fn specEvidenceInterchangeable(allocator: Allocator, a: SpecEvidence, b: SpecEvidence) Allocator.Error!bool {
+    return try specEvidenceVectorInterchangeable(allocator, &.{a}, &.{b});
+}
+
+fn specEvidenceVectorInterchangeable(allocator: Allocator, a: []const SpecEvidence, b: []const SpecEvidence) Allocator.Error!bool {
+    return try compareSpecEvidenceVectors(allocator, .interchangeable, a, b);
+}
+
 /// Nested evidence follows type nesting, so pairs are compared from a
 /// worklist rather than by recursion.
-fn specEvidenceVectorEql(allocator: Allocator, a: []const SpecEvidence, b: []const SpecEvidence) Allocator.Error!bool {
+fn compareSpecEvidenceVectors(
+    allocator: Allocator,
+    comptime comparison: SpecEvidenceComparison,
+    a: []const SpecEvidence,
+    b: []const SpecEvidence,
+) Allocator.Error!bool {
     if (a.len != b.len) return false;
     if (a.ptr == b.ptr) return true;
     // Most comparisons queue a few pairs; those stay on the stack.
@@ -4692,6 +4730,41 @@ fn specEvidenceVectorEql(allocator: Allocator, a: []const SpecEvidence, b: []con
     for (a, b) |a_entry, b_entry| try pending.append(pending_allocator, .{ .a = a_entry, .b = b_entry });
     while (pending.pop()) |pair| {
         if (!try specEvidenceShallowEql(pending_allocator, pair.a, pair.b, &pending)) return false;
+        if (comparison == .interchangeable and pair.a == .target) {
+            if (!try targetSubstitutionsInterchangeable(pair.a.target.substitution, pair.b.target.substitution)) return false;
+        }
+    }
+    return true;
+}
+
+/// Whether two targets carry the same substitution. A recorded substitution
+/// holds the cells of the one materialization that recorded it, so it is
+/// interchangeable only with itself.
+fn targetSubstitutionsInterchangeable(a: ?EvidenceTargetSubstitution, b: ?EvidenceTargetSubstitution) Allocator.Error!bool {
+    const a_subst = a orelse return b == null;
+    const b_subst = b orelse return false;
+    return switch (a_subst) {
+        .checked => |a_checked| switch (b_subst) {
+            .checked => |b_checked| try checkedTargetSubstitutionEql(a_checked, b_checked),
+            .recorded => false,
+        },
+        .recorded => |a_recorded| switch (b_subst) {
+            .checked => false,
+            .recorded => |b_recorded| a_recorded == b_recorded,
+        },
+    };
+}
+
+fn checkedTargetSubstitutionEql(a: CheckedTargetSubstitution, b: CheckedTargetSubstitution) Allocator.Error!bool {
+    if (!moduleBytesEqual(a.view.key.bytes, b.view.key.bytes)) return false;
+    if (a.alias) |a_alias| {
+        const b_alias = b.alias orelse return false;
+        if (!moduleBytesEqual(a_alias.view.key.bytes, b_alias.view.key.bytes)) return false;
+        if (!std.meta.eql(a_alias.alias, b_alias.alias)) return false;
+    } else if (b.alias != null) return false;
+    if (a.tys.len != b.tys.len) return false;
+    for (a.tys, b.tys) |a_ty, b_ty| {
+        if (!try a.view.types.sameType(a_ty, b_ty)) return false;
     }
     return true;
 }
@@ -4839,6 +4912,68 @@ fn specEvidenceRequiresLocalContext(allocator: Allocator, evidence: []const Spec
         .structural, .from_callable, .from_scheme, .unreachable_value, .checked_error => {},
     };
     return false;
+}
+
+/// Whether evidence names live cells or a declaration context of the graph it
+/// was materialized in.
+fn specEvidenceIsGraphBound(target: *const SpecEvidenceTarget) bool {
+    if (target.local_proc_context != null) return true;
+    const substitution = target.substitution orelse return false;
+    return switch (substitution) {
+        .checked => false,
+        .recorded => |recorded| recorded.* == .live,
+    };
+}
+
+fn evidenceChainIsGraphBound(allocator: Allocator, evidence: EvidenceChain) Allocator.Error!bool {
+    var walk = SpecEvidenceWalk{};
+    defer walk.deinit(allocator);
+    var chain: ?*const EvidenceChain = &evidence;
+    while (chain) |frame| : (chain = frame.parent) {
+        var cursor = frame.vector;
+        while (try walk.next(allocator, &cursor)) |entry| switch (entry) {
+            .target => |target| if (specEvidenceIsGraphBound(target)) return true,
+            .structural, .from_callable, .from_scheme, .unreachable_value, .checked_error => {},
+        };
+    }
+    return false;
+}
+
+/// Whether two chains of equal stored evidence also name the same live cells
+/// and declaration contexts.
+fn evidenceChainsBindSameGraphCells(allocator: Allocator, left: EvidenceChain, right: EvidenceChain) Allocator.Error!bool {
+    var left_walk = SpecEvidenceWalk{};
+    defer left_walk.deinit(allocator);
+    var right_walk = SpecEvidenceWalk{};
+    defer right_walk.deinit(allocator);
+    var left_chain: ?*const EvidenceChain = &left;
+    var right_chain: ?*const EvidenceChain = &right;
+    while (left_chain) |left_frame| : ({
+        left_chain = left_frame.parent;
+        right_chain = right_chain.?.parent;
+    }) {
+        var left_cursor = left_frame.vector;
+        var right_cursor = right_chain.?.vector;
+        if (left_cursor.ptr == right_cursor.ptr) continue;
+        while (try left_walk.next(allocator, &left_cursor)) |left_entry| {
+            const right_entry = (try right_walk.next(allocator, &right_cursor)).?;
+            const left_target = switch (left_entry) {
+                .target => |target| target,
+                .structural, .from_callable, .from_scheme, .unreachable_value, .checked_error => continue,
+            };
+            const right_target = right_entry.target;
+            if (left_target.local_proc_context != right_target.local_proc_context) return false;
+            const left_bound = specEvidenceIsGraphBound(left_target);
+            if (left_bound != specEvidenceIsGraphBound(right_target)) return false;
+            if (!left_bound or left_target.substitution == null) continue;
+            const right_substitution = right_target.substitution orelse return false;
+            switch (left_target.substitution.?) {
+                .checked => {},
+                .recorded => |recorded| if (right_substitution != .recorded or right_substitution.recorded != recorded) return false,
+            }
+        }
+    }
+    return true;
 }
 
 fn specEvidenceContainsStructural(allocator: Allocator, evidence: []const SpecEvidence) Allocator.Error!bool {
@@ -7205,7 +7340,7 @@ const Builder = struct {
     function_scan_path: collections.DenseMap(Type.TypeId, void),
     /// Resolved copies of symbolic callable evidence vectors, by callee
     /// template. Repeated requests over the same open leaves resolve every
-    /// slot identically, so they read an equal copy back instead of
+    /// slot identically, so they read an interchangeable copy back instead of
     /// allocating another identical vector.
     resolved_callable_vectors: collections.AutoChainedBuckets(u64, []const SpecEvidence),
     /// Nested-fn specialization records keyed by function id; the durable
@@ -12860,7 +12995,7 @@ const Builder = struct {
                         edge,
                         request_fn_node,
                         &source_ctx.draft.interface_replay,
-                    )) |expansion| try source_ctx.runInterfaceRelationFrames(.{ .callee = expansion });
+                    )) |expansion| try source_ctx.runInterfaceRelationFrames(.{ .expansion = expansion });
                 } else {
                     try body_ctx.instantiateTemplateDispatchRelations(template, null);
                     try body_ctx.applyCheckedTemplateInterfaceRelations(template, root_node);
@@ -16775,6 +16910,8 @@ const Builder = struct {
     /// not shaped: Lambda Solved relates nothing across a shaped call, and it
     /// would have to relate the function's lambda sets or join the row with
     /// the rows the caller's value flows between (design.md "Row Joins").
+    /// Nor is a request with more parameters than ARC tracks modes for: ARC
+    /// borrows every parameter holding a hole, and owns every later position.
     fn demandShapedRequest(
         self: *Builder,
         types_: *Type.Store,
@@ -16789,6 +16926,7 @@ const Builder = struct {
         const template = view.templates.get(template_ref.template);
         const demands = view.templates.templateDemands(&template);
         if (demands.len != subst.len) Common.invariant("specialization substitution length differed from its template's demand vector");
+        if (types_.span(functionShape(types_, fn_ty, "a demand-shaped request's type was not a function").args).len > Common.max_demand_shaped_params) return null;
         var changed = false;
         const shaped = try self.evidence_arena.allocator().alloc(SealedSubstSlot, subst.len);
         for (subst, demands, shaped) |slot, demand, *out| {
@@ -24700,7 +24838,7 @@ const ActiveConstBindingScope = struct {
 const InterfaceReplayStatus = enum { expanding, expanded, ready };
 
 const InterfaceReplayAddress = struct {
-    kind: enum { procedure, method_signature, method_contract, local_method_contract, evidence_contracts } = .procedure,
+    kind: enum { procedure, local_scope, method_signature, method_contract, local_method_contract, evidence_contracts } = .procedure,
     family: DraftTemplateFamilyAddress,
     evidence_digest: [32]u8,
     /// Bucket selector over the request's exact identity bytes, which remain
@@ -24970,23 +25108,35 @@ const InterfaceReplayEntry = struct {
     request: InterfaceConstraints.Identity,
     input_len: usize,
     /// The classes the request's parametric holes stood for.
-    hole_classes: []const solve.MaybeNodeId,
-    /// The request's node for each parametric hole slot.
+    hole_classes: []const solve.MaybeNodeId = &.{},
+    /// The request's node for each parametric hole slot, or for each unbound
+    /// variable a generalized local scope's request reaches.
     hole_sources: []const NodeId,
     /// Whether some hole slot's node is another unfinished expansion's hole
     /// cell, which relating that expansion back binds to its own request.
-    hole_reaches_unfinished_cell: bool,
+    hole_reaches_unfinished_cell: bool = false,
     /// Whether a request joined this unfinished expansion beyond its own
     /// cells (`UnfinishedJoin`): the expansion's interface then holds the
     /// type that join unified into a cell, which its request identity does
     /// not record, so no other request may reuse it.
     joined_beyond_own_cells: bool = false,
-    /// This expansion's instantiated cell for each parametric hole slot.
+    /// This expansion's instantiated cell for each of `hole_sources`.
     hole_cells: []const NodeId,
+    /// For a generalized local scope's use, the request it expands.
+    local: ?LocalScopeRequest = null,
     roots: []const NodeId,
     summary: ?InterfaceSummary = null,
     status: InterfaceReplayStatus = .expanding,
     lowlink: usize,
+};
+
+/// A generalized local scope's use as its requesting graph holds it.
+const LocalScopeRequest = struct {
+    cells: InterfaceConstraints.RequestCells,
+    evidence: EvidenceChain,
+    /// Whether the evidence names cells or declaration contexts of the
+    /// requesting graph, which the request's identity does not record.
+    evidence_is_graph_bound: bool,
 };
 
 const InterfaceReplayState = struct {
@@ -32919,7 +33069,6 @@ const BodyContext = struct {
         const root = try self.allocator.create(InterfaceScopeFrame);
         root.* = .{
             .ctx = self,
-            .owns_ctx = false,
             .template = template,
             .scope_id = null,
             .scope_root_node = root_node,
@@ -32935,13 +33084,11 @@ const BodyContext = struct {
     };
 
     /// The relations of one checked dispatch scope, applied in order. A
-    /// generalized local scope's relations apply as a child frame in its own
+    /// generalized local scope's use expands as a child frame in its own
     /// context; each direct callee's interface expands as a child frame after
     /// every relation of this scope is applied.
     const InterfaceScopeFrame = struct {
         ctx: *BodyContext,
-        /// Whether `ctx` is this frame's own heap-allocated local context.
-        owns_ctx: bool,
         template: checked.CheckedProcedureTemplate,
         scope_id: ?checked.DispatchScopeId,
         scope_root_node: NodeId,
@@ -32957,12 +33104,12 @@ const BodyContext = struct {
 
     const InterfaceRelationFrame = union(enum) {
         scope: *InterfaceScopeFrame,
-        callee: *DirectCalleeExpansion,
+        expansion: *InterfaceExpansion,
     };
 
     /// Checked specialization relations reach callees' relations through
-    /// call chains and nested local scopes, so each scope and each callee
-    /// expansion is an explicit frame.
+    /// call chains and nested local scopes, so each scope and each expansion
+    /// is an explicit frame.
     fn runInterfaceRelations(self: *BodyContext, root: *InterfaceScopeFrame) Allocator.Error!void {
         try self.runInterfaceRelationFrames(.{ .scope = root });
     }
@@ -32970,42 +33117,23 @@ const BodyContext = struct {
     fn runInterfaceRelationFrames(self: *BodyContext, root: InterfaceRelationFrame) Allocator.Error!void {
         var frames = std.ArrayList(InterfaceRelationFrame).empty;
         defer {
-            var index = frames.items.len;
-            while (index > 0) {
-                index -= 1;
-                switch (frames.items[index]) {
-                    .scope => |frame| self.releaseInterfaceScopeFrame(frame),
-                    .callee => |expansion| expansion.destroy(),
-                }
-            }
+            while (frames.pop()) |frame| self.releaseInterfaceRelationFrame(frame);
             frames.deinit(self.allocator);
         }
-        frames.append(self.allocator, root) catch |err| {
-            switch (root) {
-                .scope => |frame| self.releaseInterfaceScopeFrame(frame),
-                .callee => |expansion| expansion.destroy(),
-            }
-            return err;
-        };
+        try self.pushInterfaceRelationFrame(&frames, root);
         while (frames.items.len != 0) {
             switch (frames.items[frames.items.len - 1]) {
                 .scope => |frame| {
                     if (try self.stepInterfaceScope(frame)) |child| {
-                        frames.append(self.allocator, child) catch |err| {
-                            switch (child) {
-                                .scope => |child_frame| self.releaseInterfaceScopeFrame(child_frame),
-                                .callee => |expansion| expansion.destroy(),
-                            }
-                            return err;
-                        };
+                        try self.pushInterfaceRelationFrame(&frames, child);
                         continue;
                     }
                     _ = frames.pop();
                     self.releaseInterfaceScopeFrame(frame);
                 },
-                .callee => |expansion| {
+                .expansion => |expansion| {
                     if (try expansion.beginScope()) |child| {
-                        try frames.append(self.allocator, .{ .scope = child });
+                        try self.pushInterfaceRelationFrame(&frames, .{ .scope = child });
                         continue;
                     }
                     _ = frames.pop();
@@ -33015,13 +33143,28 @@ const BodyContext = struct {
         }
     }
 
+    /// Give `frames` a frame to run, releasing it when it cannot be pushed.
+    fn pushInterfaceRelationFrame(
+        self: *BodyContext,
+        frames: *std.ArrayList(InterfaceRelationFrame),
+        frame: InterfaceRelationFrame,
+    ) Allocator.Error!void {
+        frames.append(self.allocator, frame) catch |err| {
+            self.releaseInterfaceRelationFrame(frame);
+            return err;
+        };
+    }
+
+    fn releaseInterfaceRelationFrame(self: *BodyContext, frame: InterfaceRelationFrame) void {
+        switch (frame) {
+            .scope => |scope| self.releaseInterfaceScopeFrame(scope),
+            .expansion => |expansion| expansion.destroy(),
+        }
+    }
+
     fn releaseInterfaceScopeFrame(self: *BodyContext, frame: *InterfaceScopeFrame) void {
         frame.pending.deinit(self.allocator);
         if (frame.leave_scope) |scope| _ = frame.active_local_scopes.remove(scope);
-        if (frame.owns_ctx) {
-            frame.ctx.deinit();
-            self.allocator.destroy(frame.ctx);
-        }
         self.allocator.destroy(frame);
     }
 
@@ -33086,6 +33229,18 @@ const BodyContext = struct {
                     const local_scope = local.dispatch_scope orelse
                         Common.invariant("generalized local specialization relation had no checked scope");
                     const request_node = try self.instNode(record.checked_ty);
+                    const use_evidence = try self.evidenceForUseSiteForPurposeAtNode(
+                        record.lookupExpr(),
+                        .specialization_interface,
+                        request_node,
+                    );
+                    const evidence = try enterEvidenceScope(
+                        self.builder,
+                        self.evidence,
+                        local_scope,
+                        local.expr,
+                        use_evidence,
+                    );
                     // A use inside the scope's own relations is a recursive
                     // use. An annotated local can recur at another
                     // instantiation of its own variables, so the use relates
@@ -33094,72 +33249,21 @@ const BodyContext = struct {
                     // that made the scope active already applies its
                     // relations, and what they imply about enclosing
                     // variables is the same at every instantiation.
-                    const recursive_use = frame.active_local_scopes.contains(local_scope);
-                    const local_ctx = try self.allocator.create(BodyContext);
-                    BodyContext.initInto(
-                        local_ctx,
-                        self.allocator,
-                        self.builder,
-                        self.view,
-                        self.owner_template,
-                        self.graph,
-                        self.draft,
-                    ) catch |err| {
-                        self.allocator.destroy(local_ctx);
-                        return err;
-                    };
-                    const child = self.allocator.create(InterfaceScopeFrame) catch |err| {
-                        local_ctx.deinit();
-                        self.allocator.destroy(local_ctx);
-                        return err;
-                    };
-                    child.* = .{
-                        .ctx = local_ctx,
-                        .owns_ctx = true,
-                        .template = frame.template,
-                        .scope_id = local_scope,
-                        .scope_root_node = undefined,
-                        .active_local_scopes = frame.active_local_scopes,
-                        .replay_state = frame.replay_state,
-                    };
-                    errdefer self.releaseInterfaceScopeFrame(child);
-                    local_ctx.owner_context_fn_key = self.owner_context_fn_key;
-                    local_ctx.current_fn_key = self.current_fn_key;
-                    const use_evidence = try self.evidenceForUseSiteForPurposeAtNode(
-                        record.lookupExpr(),
-                        .specialization_interface,
-                        request_node,
-                    );
-                    local_ctx.evidence = try enterEvidenceScope(
-                        self.builder,
-                        self.evidence,
-                        local_scope,
-                        local.expr,
-                        use_evidence,
-                    );
-                    // The scope's relations mention checked variables quantified
-                    // by enclosing frames as well as by the scope itself, and
-                    // some are reachable only through constraints rather than
-                    // through the scope's callable shape. Bind them the way
-                    // lowering the local's use does before any relation
-                    // instantiates them.
-                    if (local.is_alias) {
-                        try local_ctx.seedSubstitution(local_ctx.evidence.schema.?, use_evidence.subst);
-                    } else {
-                        local_ctx.resolves_enclosing_variables = true;
-                    }
-                    const local_root_node = try local_ctx.checkedTemplateInterfaceScopeRootNode(local_scope);
-                    try relateFunctionRequestInterface(self.graph, local_root_node, request_node);
-                    if (recursive_use) {
-                        self.releaseInterfaceScopeFrame(child);
+                    if (frame.active_local_scopes.contains(local_scope)) {
+                        var local_ctx: BodyContext = undefined;
+                        try self.initLocalScopeContext(&local_ctx, evidence, local.is_alias);
+                        defer local_ctx.deinit();
+                        const local_root_node = try local_ctx.checkedTemplateInterfaceScopeRootNode(local_scope);
+                        try relateFunctionRequestInterface(self.graph, local_root_node, request_node);
                         continue;
                     }
-                    try frame.active_local_scopes.put(local_scope, local_root_node);
-                    child.leave_scope = local_scope;
-                    child.scope_root_node = local_root_node;
-
-                    try local_ctx.instantiateTemplateDispatchRelations(frame.template, local_scope);
-                    return .{ .scope = child };
+                    if (try self.beginLocalScopeInterface(
+                        frame,
+                        local_scope,
+                        local.is_alias,
+                        evidence,
+                        request_node,
+                    )) |expansion| return .{ .expansion = expansion };
                 },
             }
         }
@@ -33171,9 +33275,231 @@ const BodyContext = struct {
                 pending.target,
                 pending.request_fn_node,
                 frame.replay_state,
-            )) |expansion| return .{ .callee = expansion };
+            )) |expansion| return .{ .expansion = expansion };
         }
         return null;
+    }
+
+    /// Initialize `out` as the context of a generalized local scope at one
+    /// use of it, whose evidence chain is `evidence`.
+    fn initLocalScopeContext(
+        self: *BodyContext,
+        out: *BodyContext,
+        evidence: EvidenceChain,
+        is_alias: bool,
+    ) Allocator.Error!void {
+        try BodyContext.initInto(
+            out,
+            self.allocator,
+            self.builder,
+            self.view,
+            self.owner_template,
+            self.graph,
+            self.draft,
+        );
+        errdefer out.deinit();
+        out.owner_context_fn_key = self.owner_context_fn_key;
+        out.current_fn_key = self.current_fn_key;
+        out.evidence = evidence;
+        // The scope's relations mention checked variables quantified by
+        // enclosing frames as well as by the scope itself, and some are
+        // reachable only through constraints rather than through the scope's
+        // callable shape. Bind them the way lowering the local's use does
+        // before any relation instantiates them.
+        if (is_alias) {
+            try out.seedSubstitution(evidence.schema.?, evidence.subst);
+        } else {
+            out.resolves_enclosing_variables = true;
+        }
+    }
+
+    /// Relate a use of a generalized local scope at `request_node` to
+    /// everything the scope's relations imply about it: about the use, the
+    /// scope's own variables, and the variables of every enclosing frame its
+    /// relations can mention. A completed expansion is summarized by that
+    /// whole input's identity, so an equal use replays the summary instead of
+    /// expanding the scope, and every scope it uses, again. An expansion is
+    /// returned for the caller to run as a frame.
+    fn beginLocalScopeInterface(
+        self: *BodyContext,
+        frame: *InterfaceScopeFrame,
+        scope_id: checked.DispatchScopeId,
+        is_alias: bool,
+        evidence: EvidenceChain,
+        request_node: NodeId,
+    ) Allocator.Error!?*InterfaceExpansion {
+        const replay_state = frame.replay_state;
+        const replays = self.builder.replay_interface_summaries.enabled();
+        var input_arena = self.graph.acquireArena();
+        var arena_transferred = false;
+        defer if (!arena_transferred) self.graph.releaseArena(input_arena);
+        const scratch = input_arena.allocator();
+        // The request's roots are the use followed by each frame's
+        // substitution cells, innermost frame first.
+        var slot_count: usize = 0;
+        var root_count: usize = 1;
+        var chain: ?*const EvidenceChain = &evidence;
+        while (chain) |scope_frame| : (chain = scope_frame.parent) {
+            slot_count += scope_frame.subst.len;
+            root_count += substitutionNodeCount(scope_frame.subst);
+        }
+        const request_roots = try scratch.alloc(NodeId, root_count);
+        const slot_verdicts = try scratch.alloc(u8, slot_count);
+        request_roots[0] = request_node;
+        var next_root: usize = 1;
+        var next_slot: usize = 0;
+        chain = &evidence;
+        while (chain) |scope_frame| : (chain = scope_frame.parent) {
+            for (scope_frame.subst) |slot| {
+                switch (slot) {
+                    .node => |node| {
+                        request_roots[next_root] = node;
+                        next_root += 1;
+                        slot_verdicts[next_slot] = 0;
+                    },
+                    .checked_error => slot_verdicts[next_slot] = 1,
+                }
+                next_slot += 1;
+            }
+        }
+        const captured = try InterfaceConstraints.captureRequestWithCells(self.graph, scratch, request_roots);
+        const shape = try captured.input.identityInto(self.graph, scratch);
+        const request: InterfaceConstraints.Identity = .{
+            .bytes = try std.mem.concat(scratch, u8, &.{ shape.bytes, slot_verdicts }),
+            .leaves = shape.leaves,
+        };
+        // The stored evidence's innermost frame names the scope.
+        const stored_evidence = try self.builder.constFnEvidence(evidence);
+        const address = InterfaceReplayAddress{
+            .kind = .local_scope,
+            .family = DraftTemplateFamilyAddress.interfaceSummary(self.owner_template),
+            .evidence_digest = stored_evidence.digest.bytes,
+            .input_digest = interfaceRequestBucket(request.bytes),
+        };
+        const local: LocalScopeRequest = .{
+            .cells = captured.cells,
+            .evidence = evidence,
+            .evidence_is_graph_bound = try evidenceChainIsGraphBound(self.allocator, evidence),
+        };
+        if (replays) {
+            // Within one graph, an expansion for these very cells has applied
+            // its relations to them, or will before its component finishes,
+            // whether or not its result can be summarized for other cells.
+            var candidates = replay_state.buckets.get(address);
+            while (candidates.next()) |raw_entry| {
+                const entry = replay_state.entries.items[raw_entry];
+                if (entry.status == .expanding or !storedConstFnEvidenceEql(entry.evidence, stored_evidence) or
+                    !try entry.request.eql(request, self.typeStore(), self.nameStore())) continue;
+                const expanded = entry.local.?;
+                if (!expanded.cells.sameCells(self.graph, local.cells)) continue;
+                if ((expanded.evidence_is_graph_bound or local.evidence_is_graph_bound) and
+                    !try evidenceChainsBindSameGraphCells(self.allocator, expanded.evidence, evidence)) continue;
+                self.builder.count("interface_replay_hits");
+                if (entry.status == .expanded) if (replay_state.current) |current| {
+                    replay_state.entries.items[current].lowlink = @min(replay_state.entries.items[current].lowlink, raw_entry);
+                };
+                try self.relateInterfaceRoots(entry.roots, request_roots);
+                return null;
+            }
+            if (!local.evidence_is_graph_bound) {
+                if (try self.findMemoryInterfaceSummary(address, stored_evidence, request)) |found| {
+                    self.builder.count("interface_summary_hits");
+                    switch (found.summary) {
+                        .unchanged => self.builder.count("interface_summary_unchanged_hits"),
+                        .constraints => |constraints| try self.relateInterfaceRoots(
+                            try self.instantiateFoundConstraints(found.domain, constraints),
+                            request_roots,
+                        ),
+                    }
+                    return null;
+                }
+            }
+        }
+        self.builder.count("interface_summary_expansions");
+        const expansion = try self.allocator.create(InterfaceExpansion);
+        arena_transferred = true;
+        expansion.* = .{
+            .caller = self,
+            .replay_state = replay_state,
+            .input_arena = input_arena,
+            .request_roots = request_roots,
+        };
+        var expanding = false;
+        defer if (!expanding) expansion.destroy();
+        // Expand on independent input cells, so the completed interface holds
+        // only what the scope's relations imply.
+        const graph_arena = self.graph.arena();
+        var variable_count: usize = 0;
+        for (captured.cells.nodes) |cell| {
+            if (cell.variable) variable_count += 1;
+        }
+        const variables = try graph_arena.alloc(NodeId, variable_count);
+        const sources = try graph_arena.alloc(NodeId, variable_count);
+        var next_variable: usize = 0;
+        for (captured.cells.nodes) |cell| if (cell.variable) {
+            sources[next_variable] = cell.source;
+            next_variable += 1;
+        };
+        const roots = try captured.input.instantiateWithVariables(self.graph, captured.cells, variables);
+        const replay_index = replay_state.entries.items.len;
+        try replay_state.entries.append(self.allocator, .{
+            .address = address,
+            .evidence = stored_evidence,
+            .request = try request.copy(graph_arena, InterfaceSummaryCopy{}),
+            .input_len = shape.bytes.len,
+            .hole_sources = sources,
+            .hole_cells = variables,
+            .local = .{
+                .cells = try local.cells.dupe(graph_arena),
+                .evidence = evidence,
+                .evidence_is_graph_bound = local.evidence_is_graph_bound,
+            },
+            .roots = roots,
+            .lowlink = replay_index,
+        });
+        try expansion.enter(replay_index);
+        try replay_state.buckets.append(self.allocator, address, @intCast(replay_index));
+
+        try self.initLocalScopeContext(
+            &expansion.ctx,
+            try rebindEvidenceChain(graph_arena, evidence, roots[1..]),
+            is_alias,
+        );
+        expansion.ctx_live = true;
+        const root_node = try expansion.ctx.checkedTemplateInterfaceScopeRootNode(scope_id);
+        try relateFunctionRequestInterface(self.graph, root_node, roots[0]);
+        try expansion.ctx.instantiateTemplateDispatchRelations(frame.template, scope_id);
+        expansion.open_scope = .{
+            .template = frame.template,
+            .root_node = root_node,
+            .local = .{ .scope_id = scope_id, .active_local_scopes = frame.active_local_scopes },
+        };
+        expansion.roots = roots;
+        expanding = true;
+        return expansion;
+    }
+
+    /// `evidence` over other cells: each frame's substitution slots take
+    /// `nodes` in order, innermost frame first.
+    fn rebindEvidenceChain(arena: Allocator, evidence: EvidenceChain, nodes: []const NodeId) Allocator.Error!EvidenceChain {
+        var rebound = evidence;
+        var frame = &rebound;
+        var next: usize = 0;
+        while (true) {
+            const slots = try arena.dupe(SubstSlot, frame.subst);
+            for (slots) |*slot| if (slot.* == .node) {
+                slot.* = .{ .node = nodes[next] };
+                next += 1;
+            };
+            frame.subst = slots;
+            const enclosing = frame.parent orelse break;
+            const parent = try arena.create(EvidenceChain);
+            parent.* = enclosing.*;
+            frame.parent = parent;
+            frame = parent;
+        }
+        std.debug.assert(next == nodes.len);
+        return rebound;
     }
 
     fn checkedTemplateInterfaceScopeRootNode(
@@ -33478,7 +33804,7 @@ const BodyContext = struct {
         target: checked.ResolvedValueId,
         request_fn_node: NodeId,
         replay_state: *InterfaceReplayState,
-    ) Allocator.Error!?*DirectCalleeExpansion {
+    ) Allocator.Error!?*InterfaceExpansion {
         self.builder.count("interface_relation_requests");
         const record = self.view.resolved_refs.get(target);
         const procedure, const root_evidence = switch (record.ref) {
@@ -33552,7 +33878,7 @@ const BodyContext = struct {
         request_edge: EdgeEvidence,
         request_fn_node: NodeId,
         replay_state: *InterfaceReplayState,
-    ) Allocator.Error!?*DirectCalleeExpansion {
+    ) Allocator.Error!?*InterfaceExpansion {
         var edge = request_edge;
         const evidence_digest = stored_evidence.digest;
         var input_arena = self.graph.acquireArena();
@@ -33632,7 +33958,7 @@ const BodyContext = struct {
             }
         }
         self.builder.count("interface_summary_expansions");
-        const expansion = try self.allocator.create(DirectCalleeExpansion);
+        const expansion = try self.allocator.create(InterfaceExpansion);
         arena_transferred = true;
         expansion.* = .{
             .caller = self,
@@ -33671,15 +33997,11 @@ const BodyContext = struct {
             .roots = roots,
             .lowlink = replay_index,
         });
-        try replay_state.stack.append(self.allocator, replay_index);
-        const parent = replay_state.current;
-        replay_state.current = replay_index;
-        expansion.parent = parent;
-        expansion.restores_current = true;
+        try expansion.enter(replay_index);
         try replay_state.buckets.append(self.allocator, address, @intCast(replay_index));
 
         try BodyContext.initInto(
-            &expansion.callee_ctx,
+            &expansion.ctx,
             self.allocator,
             self.builder,
             callee_view,
@@ -33687,8 +34009,8 @@ const BodyContext = struct {
             self.graph,
             self.draft,
         );
-        expansion.callee_ctx_live = true;
-        const callee_ctx = &expansion.callee_ctx;
+        expansion.ctx_live = true;
+        const callee_ctx = &expansion.ctx;
         callee_ctx.owner_context_fn_key = self.owner_context_fn_key;
         callee_ctx.current_fn_key = self.current_fn_key;
         callee_ctx.evidence = rootEvidenceWithSubstitution(template_ref, templateSchemaIn(callee_view, &template), edge);
@@ -33709,25 +34031,35 @@ const BodyContext = struct {
             try callee_ctx.instantiateTemplateDispatchRelations(template, null);
             expansion.open_scope = .{ .template = template, .root_node = root_node };
         }
-        expansion.replay_index = replay_index;
         expansion.hole_classes = hole_classes;
         expansion.roots = roots;
         expanding = true;
         return expansion;
     }
 
-    /// A callee interface expansion: its replay entry is on the replay stack
-    /// and `replay_state.current` names it until it finishes.
-    const DirectCalleeExpansion = struct {
+    /// The expansion of a direct callee's interface or of a generalized local
+    /// scope's use: its replay entry is on the replay stack and
+    /// `replay_state.current` names it until it finishes.
+    const InterfaceExpansion = struct {
         caller: *BodyContext,
         replay_state: *InterfaceReplayState,
         input_arena: base.SingleThreadArena,
         request_roots: []const NodeId,
-        callee_ctx: BodyContext = undefined,
-        callee_ctx_live: bool = false,
-        /// The callee's open checked relations, applied as a child scope
-        /// frame before the expansion finishes.
-        open_scope: ?struct { template: checked.CheckedProcedureTemplate, root_node: NodeId } = null,
+        ctx: BodyContext = undefined,
+        ctx_live: bool = false,
+        /// The open checked relations, applied as a child scope frame before
+        /// the expansion finishes.
+        open_scope: ?struct {
+            template: checked.CheckedProcedureTemplate,
+            root_node: NodeId,
+            /// The generalized local scope expanding, which is active among
+            /// its use's scopes while its relations apply; null for a direct
+            /// callee's root scope, inside which no scope is active yet.
+            local: ?struct {
+                scope_id: checked.DispatchScopeId,
+                active_local_scopes: *collections.DenseMap(checked.DispatchScopeId, NodeId),
+            } = null,
+        } = null,
         active_local_scopes: ?collections.DenseMap(checked.DispatchScopeId, NodeId) = null,
         parent: ?usize = null,
         restores_current: bool = false,
@@ -33735,29 +34067,44 @@ const BodyContext = struct {
         hole_classes: []const solve.MaybeNodeId = &.{},
         roots: []const NodeId = &.{},
 
-        /// The child frame applying the callee's open relations, once.
-        fn beginScope(expansion: *DirectCalleeExpansion) Allocator.Error!?*InterfaceScopeFrame {
+        /// Put the expansion's replay entry on the replay stack.
+        fn enter(expansion: *InterfaceExpansion, replay_index: usize) Allocator.Error!void {
+            const replay_state = expansion.replay_state;
+            try replay_state.stack.append(expansion.caller.allocator, replay_index);
+            expansion.replay_index = replay_index;
+            expansion.parent = replay_state.current;
+            expansion.restores_current = true;
+            replay_state.current = replay_index;
+        }
+
+        /// The child frame applying the expansion's open relations, once.
+        fn beginScope(expansion: *InterfaceExpansion) Allocator.Error!?*InterfaceScopeFrame {
             const scope = expansion.open_scope orelse return null;
             expansion.open_scope = null;
             const allocator = expansion.caller.allocator;
-            expansion.active_local_scopes = collections.DenseMap(checked.DispatchScopeId, NodeId).init(allocator);
+            const active_local_scopes = if (scope.local) |local| local.active_local_scopes else owned: {
+                expansion.active_local_scopes = collections.DenseMap(checked.DispatchScopeId, NodeId).init(allocator);
+                break :owned &expansion.active_local_scopes.?;
+            };
             const frame = try allocator.create(InterfaceScopeFrame);
+            errdefer allocator.destroy(frame);
+            if (scope.local) |local| try active_local_scopes.put(local.scope_id, scope.root_node);
             frame.* = .{
-                .ctx = &expansion.callee_ctx,
-                .owns_ctx = false,
+                .ctx = &expansion.ctx,
                 .template = scope.template,
-                .scope_id = null,
+                .scope_id = if (scope.local) |local| local.scope_id else null,
                 .scope_root_node = scope.root_node,
-                .active_local_scopes = &expansion.active_local_scopes.?,
+                .active_local_scopes = active_local_scopes,
                 .replay_state = expansion.replay_state,
+                .leave_scope = if (scope.local) |local| local.scope_id else null,
             };
             return frame;
         }
 
-        fn destroy(expansion: *DirectCalleeExpansion) void {
+        fn destroy(expansion: *InterfaceExpansion) void {
             const allocator = expansion.caller.allocator;
             if (expansion.active_local_scopes) |*scopes| scopes.deinit();
-            if (expansion.callee_ctx_live) expansion.callee_ctx.deinit();
+            if (expansion.ctx_live) expansion.ctx.deinit();
             if (expansion.restores_current) expansion.replay_state.current = expansion.parent;
             expansion.caller.graph.releaseArena(expansion.input_arena);
             allocator.destroy(expansion);
@@ -33765,7 +34112,7 @@ const BodyContext = struct {
 
         /// Relate the expansion back to its request and, when it closes a
         /// recursive component, store each member's interface summary.
-        fn finish(expansion: *DirectCalleeExpansion) Allocator.Error!void {
+        fn finish(expansion: *InterfaceExpansion) Allocator.Error!void {
             defer expansion.destroy();
             const self = expansion.caller;
             const replay_state = expansion.replay_state;
@@ -33776,16 +34123,18 @@ const BodyContext = struct {
             const parent = expansion.parent;
             // A component is complete when its root finishes, before the root
             // relates back to its request: every other member has related back
-            // to a request made inside the component. A parametric root's
-            // summary is therefore taken from the component alone, so relating
-            // back cannot fill its holes.
+            // to a request made inside the component. The summary of a
+            // parametric root or of a local scope's use is therefore taken
+            // from the component alone: relating back cannot fill its holes,
+            // or add what the use's body implies about enclosing variables.
             const component_root = replay_state.entries.items[replay_index].lowlink == replay_index;
             const parametric_request = for (hole_classes) |hole_class| {
                 if (hole_class != .none) break true;
             } else false;
+            const local_request = replay_state.entries.items[replay_index].local != null;
             var component_scratch = self.graph.acquireArena();
             defer self.graph.releaseArena(component_scratch);
-            const root_constraints: ?InterfaceConstraints = if (component_root and parametric_request)
+            const root_constraints: ?InterfaceConstraints = if (component_root and (parametric_request or local_request))
                 try InterfaceConstraints.capture(self.graph, component_scratch.allocator(), roots)
             else
                 null;
@@ -33807,12 +34156,18 @@ const BodyContext = struct {
                     // hold the types their holes stood for there; only exact
                     // requests may reuse them. A slot holding another member's
                     // hole cell was settled by that member's request, which
-                    // this member's request identity does not record.
+                    // this member's request identity does not record. A local
+                    // scope's use likewise reaches its use's enclosing
+                    // variables, and evidence bound to this graph is no part
+                    // of its identity.
                     const is_root = index == replay_index;
                     const parametric = for (entry.hole_classes) |hole_class| {
                         if (hole_class != .none) break true;
                     } else false;
-                    if (entry.joined_beyond_own_cells or ((parametric or entry.hole_reaches_unfinished_cell) and !is_root)) {
+                    const graph_bound = if (entry.local) |local| local.evidence_is_graph_bound else false;
+                    if (entry.joined_beyond_own_cells or graph_bound or
+                        ((parametric or entry.hole_reaches_unfinished_cell or entry.local != null) and !is_root))
+                    {
                         entry.status = .ready;
                         if (is_root) break;
                         continue;
@@ -59008,7 +59363,8 @@ const BodyContext = struct {
         if (replacements.items.len == 0) return evidence;
         // Evidence can be shared with another request or lexical frame, so it
         // is never written in place. A request that resolves every slot the
-        // way the previous request over this vector did reads that copy back.
+        // way an earlier request over an interchangeable vector did reads that
+        // copy back.
         // The callee template is identified by its module and its evidence
         // parameter row, which every request over it shares.
         // The key also folds in each resolved entry's shallow identity, so a
@@ -59019,9 +59375,9 @@ const BodyContext = struct {
         var next_hashed: usize = 0;
         for (evidence, 0..) |source_entry, index| {
             if (next_hashed < replacements.items.len and replacements.items[next_hashed].index == index) {
-                hashSpecEvidenceShallow(&key_hasher, replacements.items[next_hashed].entry);
+                try hashSpecEvidenceShallow(&key_hasher, replacements.items[next_hashed].entry);
                 next_hashed += 1;
-            } else hashSpecEvidenceShallow(&key_hasher, source_entry);
+            } else try hashSpecEvidenceShallow(&key_hasher, source_entry);
         }
         const key = key_hasher.final();
         var candidates = self.builder.resolved_callable_vectors.get(key);
@@ -59030,9 +59386,9 @@ const BodyContext = struct {
             var next_replacement: usize = 0;
             for (candidate, evidence, 0..) |cached_entry, source_entry, index| {
                 if (next_replacement < replacements.items.len and replacements.items[next_replacement].index == index) {
-                    if (!try specEvidenceEql(self.allocator, cached_entry, replacements.items[next_replacement].entry)) break :reuse;
+                    if (!try specEvidenceInterchangeable(self.allocator, cached_entry, replacements.items[next_replacement].entry)) break :reuse;
                     next_replacement += 1;
-                } else if (!try specEvidenceEql(self.allocator, cached_entry, source_entry)) break :reuse;
+                } else if (!try specEvidenceInterchangeable(self.allocator, cached_entry, source_entry)) break :reuse;
             }
             return candidate;
         }
@@ -59705,12 +60061,8 @@ const BodyContext = struct {
                 .target => |target| .{ .target = try self.finishEvidenceTarget(site_view, target, purpose) },
                 .contracts => |primary| blk: {
                     const original = evidenceCallableContracts(primary);
-                    var changed: ?[]SpecEvidence = if (original.len == finished.out.len) null else try arena.alloc(SpecEvidence, finished.out.len);
-                    for (finished.out, 0..) |entry, index| {
-                        if (changed == null and !try specEvidenceEql(self.allocator, original[index], entry)) changed = try arena.dupe(SpecEvidence, original);
-                        if (changed) |contracts| contracts[index] = entry;
-                    }
-                    break :blk try withCallableContracts(arena, primary, changed orelse original);
+                    const unchanged = try specEvidenceVectorInterchangeable(self.allocator, original, finished.out);
+                    break :blk try withCallableContracts(arena, primary, if (unchanged) original else finished.out);
                 },
             };
         }
@@ -75861,6 +76213,35 @@ test "specialization evidence equality includes exact target instantiation" {
     var unresolved_nested = exact;
     unresolved_nested.nested = .synthesize;
     try std.testing.expect(!try specEvidenceEql(std.testing.allocator, .{ .target = &exact }, .{ .target = &unresolved_nested }));
+
+    // A carried substitution is not part of the evidence's identity, but a
+    // consumer reads it, so targets that differ in it cannot replace each
+    // other, wherever in the evidence they are.
+    var carried = exact;
+    carried.substitution = .{ .checked = .{ .view = instantiation_view, .tys = &.{check.CheckedTypeIds.fromSynthesized(8)} } };
+    var carried_fresh = exact;
+    carried_fresh.substitution = .{ .checked = .{ .view = instantiation_view, .tys = &.{check.CheckedTypeIds.fromSynthesized(10)} } };
+    var carried_other = exact;
+    carried_other.substitution = .{ .checked = .{ .view = instantiation_view, .tys = &.{check.CheckedTypeIds.fromSynthesized(9)} } };
+    var first_recorded: RecordedTargetSubstitution = .{ .sealed = &.{} };
+    var second_recorded: RecordedTargetSubstitution = .{ .sealed = &.{} };
+    var recorded = exact;
+    recorded.substitution = .{ .recorded = &first_recorded };
+    var recorded_other = exact;
+    recorded_other.substitution = .{ .recorded = &second_recorded };
+    try std.testing.expect(try specEvidenceInterchangeable(std.testing.allocator, .{ .target = &carried }, .{ .target = &carried_fresh }));
+    try std.testing.expect(try specEvidenceInterchangeable(std.testing.allocator, .{ .target = &recorded }, .{ .target = &recorded }));
+    for ([_]*const SpecEvidenceTarget{ &carried_other, &recorded, &exact }) |other| {
+        try std.testing.expect(try specEvidenceEql(std.testing.allocator, .{ .target = &carried }, .{ .target = other }));
+        try std.testing.expect(!try specEvidenceInterchangeable(std.testing.allocator, .{ .target = &carried }, .{ .target = other }));
+    }
+    try std.testing.expect(!try specEvidenceInterchangeable(std.testing.allocator, .{ .target = &recorded }, .{ .target = &recorded_other }));
+    var nested_carried = exact;
+    nested_carried.nested = .{ .resolved = &.{.{ .target = &carried }} };
+    var nested_carried_other = exact;
+    nested_carried_other.nested = .{ .resolved = &.{.{ .target = &carried_other }} };
+    try std.testing.expect(try specEvidenceEql(std.testing.allocator, .{ .target = &nested_carried }, .{ .target = &nested_carried_other }));
+    try std.testing.expect(!try specEvidenceInterchangeable(std.testing.allocator, .{ .target = &nested_carried }, .{ .target = &nested_carried_other }));
 
     var monomorphic = exact;
     monomorphic.instantiation = null;
