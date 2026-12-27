@@ -40,7 +40,7 @@ fn expectNeeds(source: []const u8, expected: []const u8) TestEnv.TestEnvError!vo
     try testing.expectEqualStrings(expected, out.items);
 }
 
-test "a derived is_eq needs nothing of a parameter its type does not store" {
+test "a derived is_eq needs is_eq of a parameter its type does not store, as comparing a value does" {
     try expectNeeds(
         \\Test :: [].{
         \\    Tagged(a) :: { name : Str }.{
@@ -48,7 +48,7 @@ test "a derived is_eq needs nothing of a parameter its type does not store" {
         \\    }
         \\}
     ,
-        \\Test.Tagged.is_eq 1: _a -> {}
+        \\Test.Tagged.is_eq 1 method.is_eq: a, a, (a, a -> Bool) -> {}
         \\
     );
 }
@@ -66,20 +66,24 @@ test "a derived is_eq needs is_eq of a parameter its type stores" {
     );
 }
 
-test "a derived is_eq needs what a stored type's own is_eq needs" {
+test "a derived encoder_for needs what a stored type's own encoder_for needs" {
     try expectNeeds(
         \\Test :: [].{
         \\    Inner(b) :: { b : b }.{
-        \\        is_eq : Inner(b), Inner(b) -> Bool where [b.weird : b -> Str]
-        \\        is_eq = |x, y| x.b.weird() == y.b.weird()
+        \\        encoder_for : encoding -> (Inner(b), state -> Try(state, err))
+        \\            where [encoding.encode_str : Str, state -> Try(state, err), b.weird : b -> Str]
+        \\        encoder_for = |_encoding| {
+        \\            Encoding : encoding
+        \\            |inner, state| Encoding.encode_str(inner.b.weird(), state)
+        \\        }
         \\    }
         \\
-        \\    Outer(a) :: { inner : Inner(a) }.{
-        \\        is_eq : _
+        \\    Outer(a) :: Box(Inner(a)).{
+        \\        encoder_for : _
         \\    }
         \\}
     ,
-        \\Test.Outer.is_eq 1 method.weird: a, a, (a -> Str) -> {}
+        \\Test.Outer.encoder_for 4 method.weird method.encode_str: a, b, c, d, a, (a -> Str), b, (Str, c -> Try(c, d)) -> {}
         \\
     );
 }
