@@ -163,6 +163,28 @@ test "invalid recursion: the tip names an associated item as its definition does
     , "Invalid Recursion", &.{" count = |arg| same(|n| if n == 0.U64 0.U64 else Local.count(n - 1))(arg)"}, &.{});
 }
 
+test "invalid recursion: an associated item refers to itself through its type or by its own name" {
+    try expectReport(
+        \\Local := [A].{
+        \\        count = same(|n| if n == 0.U64 0.U64 else count(n - 1))
+        \\    }
+    , "Invalid Recursion", &.{"calls itself"}, &.{});
+    try expectReport(
+        \\Local := [A].{
+        \\        Inner := [B].{
+        \\            count = same(|n| if n == 0.U64 0.U64 else Local.Inner.count(n - 1))
+        \\        }
+        \\    }
+    , "Invalid Recursion", &.{"calls itself"}, &.{});
+    try expectReport(
+        \\Local := [A].{
+        \\        Inner := [B].{
+        \\            count = same(|n| if n == 0.U64 0.U64 else Inner.count(n - 1))
+        \\        }
+        \\    }
+    , "Invalid Recursion", &.{"calls itself"}, &.{});
+}
+
 test "invalid recursion: the tip stands in for a definition of several lines" {
     try expectReport(
         \\lines = both(
