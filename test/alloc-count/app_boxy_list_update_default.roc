@@ -24,7 +24,8 @@ run! = |input| {
 	update_before = Host.alloc_count!()
 	var $i = 0
 	while $i < count {
-		$outer = $outer.update(0, |inner| inner.append($i)) ?? $outer
+		i = $i
+		$outer = $outer.update(0, |inner| inner.append(i)) ?? $outer
 		$i = $i + 1
 	}
 	update_allocs = Host.alloc_count!() - update_before
@@ -42,7 +43,8 @@ run! = |input| {
 	poly_before = Host.alloc_count!()
 	var $k = 0
 	while $k < count {
-		$nested = update_first($nested, |inner| inner.append($k))
+		k = $k
+		$nested = update_first($nested, |inner| inner.append(k))
 		$k = $k + 1
 	}
 	poly_allocs = Host.alloc_count!() - poly_before

@@ -187,6 +187,19 @@ pub const TypeCheckTask = struct {
     module_env: *ModuleEnv,
     /// Imported module environments (read-only pointers to completed modules)
     imported_envs: []const *ModuleEnv,
+    /// The modules in reach of the check, borrowed from the coordinator's
+    /// module state.
+    owner_envs: []const *const ModuleEnv,
+    /// Which part of the check the task does.
+    part: union(enum) {
+        /// All of it: every import is completely checked.
+        whole,
+        /// Everything that reads imports only through their interfaces.
+        bodies,
+        /// What `bodies` left, once every import is completely checked. The
+        /// task owns the check.
+        finish: *@import("compile_package.zig").ModuleCheck,
+    } = .whole,
     /// Each import's resolution outcome, which `can`'s import-resolution drain
     /// consumes to settle this module's deferred references before checking.
     deferred_imports: []const CanonicalizeImport,
@@ -393,6 +406,23 @@ pub const OwnedSemanticModuleData = struct {
     }
 };
 
+/// A module being checked has published its interface, so its importers can
+/// start. Its own check goes on.
+pub const InterfaceReadyResult = struct {
+    package_name: []const u8,
+    module_id: ModuleId,
+    module_name: []const u8,
+};
+
+/// A module's check up to what waits for its imports to be completely checked.
+pub const BodiesCheckedResult = struct {
+    package_name: []const u8,
+    module_id: ModuleId,
+    module_name: []const u8,
+    /// Owned by the result until the coordinator takes it.
+    module_check: ?*@import("compile_package.zig").ModuleCheck,
+};
+
 /// Result of successfully type-checking a module
 pub const TypeCheckedResult = struct {
     /// Package this module belongs to
@@ -512,6 +542,10 @@ pub const WorkerResult = union(enum) {
     canonicalized: CanonicalizedResult,
     /// Module's canonicalization output was loaded from the canonicalized cache
     canonicalized_cached: CanonicalizedCachedResult,
+    /// A module's importers can start, delivered while its check goes on
+    interface_ready: InterfaceReadyResult,
+    /// Module was checked except for what waits for its imports
+    bodies_checked: BodiesCheckedResult,
     /// Module was successfully type-checked
     type_checked: TypeCheckedResult,
     /// A worker could not complete the compilation operation.
@@ -538,7 +572,7 @@ pub const WorkerResult = union(enum) {
                 var storage: CheckedArtifact.ModuleEnvStorage = .{ .checked_source = r.module_env };
                 storage.deinit();
             },
-            .cached_parse, .canonicalized, .type_checked, .operation_failed, .worker_oom, .wake => {},
+            .cached_parse, .canonicalized, .interface_ready, .bodies_checked, .type_checked, .operation_failed, .worker_oom, .wake => {},
         }
         self.deinit(gpa);
     }
@@ -575,6 +609,8 @@ pub const WorkerResult = union(enum) {
                 for (r.reports.items) |*rep| rep.deinit();
                 r.reports.deinit(gpa);
             },
+            .interface_ready => {},
+            .bodies_checked => |*r| if (r.module_check) |module_check| module_check.abandon(),
             .operation_failed => {},
             .worker_oom => |r| if (r.unfinished_load) |load| load.deinit(),
             .wake => {},

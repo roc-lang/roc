@@ -129,10 +129,11 @@ pub fn Solver(comptime Adapter: type) type {
         };
         const Declaration = struct {
             key: Adapter.Key,
-            body: Adapter.Annotation,
+            /// Null for a declaration an earlier analysis solved.
+            body: ?Adapter.Annotation = null,
             /// Whether a reference stands for the body itself: an alias, but
             /// not a nominal type.
-            transparent: bool,
+            transparent: bool = false,
             /// What an earlier analysis solved, borrowed from the frontend;
             /// null for a declaration this analysis solves.
             solved: ?[]const Positions = null,
@@ -171,18 +172,20 @@ pub fn Solver(comptime Adapter: type) type {
 
         fn register(self: *Self, key: Adapter.Key) Allocator.Error!?usize {
             if (self.by_declaration.get(key)) |index| return index;
-            const solved: ?[]const Positions = switch (self.adapter.solved(key)) {
-                .unknown => null,
+            const registered: Declaration = switch (self.adapter.solved(key)) {
                 .invalid => return null,
-                .positions => |positions| positions,
+                .positions => |positions| .{ .key = key, .solved = positions },
+                .unknown => unsolved: {
+                    const declaration = (try self.adapter.declaration(key)) orelse return null;
+                    const positions = try self.allocator.alloc(Positions, declaration.formal_count);
+                    @memset(positions, .{});
+                    break :unsolved .{ .key = key, .body = declaration.body, .transparent = declaration.transparent, .positions = positions };
+                },
             };
-            const declaration = (try self.adapter.declaration(key)) orelse return null;
-            const positions = try self.allocator.alloc(Positions, if (solved == null) declaration.formal_count else 0);
-            errdefer self.allocator.free(positions);
-            @memset(positions, .{});
+            errdefer self.allocator.free(registered.positions);
             const index = self.declarations.items.len;
             try self.by_declaration.put(self.allocator, key, index);
-            try self.declarations.append(self.allocator, .{ .key = key, .body = declaration.body, .transparent = declaration.transparent, .solved = solved, .positions = positions });
+            try self.declarations.append(self.allocator, registered);
             return index;
         }
 
@@ -204,7 +207,7 @@ pub fn Solver(comptime Adapter: type) type {
             const key = self.declarations.items[index].key;
             var changed = false;
             self.pending.clearRetainingCapacity();
-            try self.push(self.declarations.items[index].body, .{ .same = true, .whole_body = self.declarations.items[index].transparent });
+            try self.push(self.declarations.items[index].body.?, .{ .same = true, .whole_body = self.declarations.items[index].transparent });
             while (self.pending.pop()) |item| {
                 switch (try self.adapter.node(key, item.annotation)) {
                     .formal => |formal| {

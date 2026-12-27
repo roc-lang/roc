@@ -465,6 +465,9 @@ implements those effects. A platform opts in by providing an
 runs). A module that's tested without any platform, like a [type module](modules#type-modules) in a
 package, runs its `expect!`s using the same built-in host that provides `echo!`.
 
+An isolated host is also what lets [`roc repl`](repl#running-effects) run a platform's effects at
+its prompt.
+
 ### Inline `expect`
 
 An `expect` inside a function body checks an assumption each time that code runs:
