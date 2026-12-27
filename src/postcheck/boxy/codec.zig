@@ -329,6 +329,7 @@ pub fn familyFor(program: *Program, module: ModuleIndex, id: DerivationId) Alloc
     const kind: Kind = switch (derivation.kind) {
         .parser => .parser,
         .encoder => .encoder,
+        .equality, .hash => invariant("a derived comparison's contract named a codec family"),
     };
     const key: FamilyKey = .{ .kind = kind, .digest = derivation.content.bytes };
     if (state.family_ids.get(key)) |existing| return existing;
@@ -433,6 +434,7 @@ fn appendNodeConstraintRefs(
             const node = table.evidenceNode(node_id);
             switch (node.nested) {
                 .from_callable => {},
+                .recursive => |repeated| try stack.append(allocator, .{ .node = repeated }),
                 .resolved, .through_alias => |span| try stack.append(allocator, .{ .span = span }),
             }
         },
@@ -766,6 +768,7 @@ fn appendNodeConstraintSubjects(
             const node = table.evidenceNode(node_id);
             switch (node.nested) {
                 .from_callable => {},
+                .recursive => |repeated| try stack.append(allocator, .{ .node = repeated }),
                 .resolved, .through_alias => |span| try stack.append(allocator, .{ .span = span }),
             }
         },
@@ -857,7 +860,9 @@ fn forwardedSubjects(program: *Program, module: ModuleIndex, table: *const stati
     return try subjects.toOwnedSlice(allocator);
 }
 
-fn nestedDerivationEnv(
+/// The bindings, in the outer scope `outer_env`, of the variables contract
+/// `nested_id` names, from the callable and subject types its use names.
+pub fn nestedDerivationEnv(
     program: *Program,
     arena: Allocator,
     module: ModuleIndex,
@@ -906,7 +911,7 @@ fn nodeParamInfo(
 ) Allocator.Error!?NodeParamInfo {
     const allocator = program.allocator;
     switch (node.nested) {
-        .from_callable => return null,
+        .from_callable, .recursive => return null,
         .resolved => switch (node.target.kind) {
             .procedure => |procedure| {
                 const callee = try program.templateRefWorker(procedure.template);
@@ -1036,6 +1041,10 @@ fn collectNodeDictSlots(
             const node = table.evidenceNode(entry.node);
             const span = switch (node.nested) {
                 .from_callable => continue,
+                .recursive => |repeated| {
+                    try stack.append(allocator, .{ .node = .{ .node = repeated, .call_fn = entry.call_fn, .env = entry.env } });
+                    continue;
+                },
                 .resolved, .through_alias => |s| s,
             };
             const param_info = try nodeParamInfo(program, entry.env, module, table, node, entry.call_fn);
@@ -1164,7 +1173,7 @@ fn collectCalls(program: *Program, family_index: u32, forwarded_refs: []const u3
             const resolved: Resolved = switch (call.resolution) {
                 .pending => invariant("a generated codec contract retained an unlinked call"),
                 .checked_error => .{ .checked_error = try convertIn(program, env, call.callable_ty) },
-                .callable => |node| .{ .callable = .{ .node = node, .fn_ty = try convertIn(program, env, call.callable_ty), .checked_fn = call.callable_ty, .env = env } },
+                .callable => |node| .{ .callable = .{ .node = table.evidenceSource(node), .fn_ty = try convertIn(program, env, call.callable_ty), .checked_fn = call.callable_ty, .env = env } },
                 .forwarded => |ref| .{ .forwarded = .{
                     .local = @intCast(std.mem.findScalar(u32, forwarded_refs, ref) orelse invariant("a forwarded generated codec call is outside its family's forwarded calls")),
                     .fn_ty = try convertIn(program, env, call.callable_ty),
@@ -2148,7 +2157,7 @@ const Gen = struct {
                     .callable, .monomorphic => blk: {
                         const nested: []const static_dispatch.CheckedEvidence = if (target_worker.dictionary_params.len == 0) &.{} else switch (node.nested) {
                             .resolved => table.nestedEvidence(node),
-                            .from_callable, .through_alias => invariant("a generated codec call's evidence is not resolved"),
+                            .from_callable, .recursive, .through_alias => invariant("a generated codec call's evidence is not resolved"),
                         };
                         break :blk try b.callInstanceAt(callee, subst, nested, callable.fn_ty, .{ .node = callable.node });
                     },
