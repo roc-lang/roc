@@ -526,3 +526,39 @@ test "issue 13702: a helper also passed to a builtin does not retain the list wh
         \\}
     );
 }
+
+/// `checked` returns the list it was given, from a body too large to inline.
+fn returnedParameterSource(comptime use: []const u8) []const u8 {
+    return
+    \\pad = |x| x + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0
+    \\
+    \\checked = |bytes, n| {
+    \\    x = (n |> pad |> pad |> pad |> pad |> pad) + 0
+    \\    if bytes.len() < x {
+    \\        crash "too few bytes"
+    \\    }
+    \\    bytes
+    \\}
+    \\
+    \\main! = |args| {
+    \\    n = args.len()
+    \\    bytes = List.repeat(n.to_u8_wrap(), 98304)
+    \\
+    ++ "    " ++ use ++ "\n" ++
+        \\    Ok({})
+        \\}
+    ;
+}
+
+test "issue 13702: a list a helper returns as it was given is not retained" {
+    try expectInPlace(comptime returnedParameterSource(
+        \\echo!(checked(bytes, n).set(1, 3)?.get(1)?.to_str())
+    ));
+}
+
+test "issue 13702: a list a helper returns as it was given is retained when the caller reads it again" {
+    try expectRetained(comptime returnedParameterSource(
+        \\changed = checked(bytes, n).set(1, 3)?
+        \\    echo!("${changed.get(1)?.to_str()}/${bytes.get(1)?.to_str()}")
+    ));
+}

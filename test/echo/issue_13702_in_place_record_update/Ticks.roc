@@ -9,4 +9,13 @@ Ticks :: [].{
 			_ => x.plus_wrap(4).bitwise_xor(x.shr_wrap(4))
 		}
 	}
+
+	## Returns the bytes it was given.
+	checked : List(U8), U32 -> List(U8)
+	checked = |bytes, n| {
+		if bytes.len() <= n.to_u64() {
+			crash "too few bytes"
+		}
+		bytes
+	}
 }

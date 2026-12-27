@@ -21100,6 +21100,52 @@ test "RC a base signature owns a record its fields leave only where some outcome
     }
 }
 
+test "RC a base signature owns a parameter it returns whole only where a result is consumed" {
+    // `through` returns its parameter under another name. Its result is
+    // updated, only read, or handed to callers this solve does not see.
+    const Use = enum { updated, read, exported };
+    for ([_]Use{ .updated, .read, .exported }) |use| {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
+        const given = try f.local(f.list_i64);
+        const renamed = try f.local(f.list_i64);
+        const through = try f.addProc(&.{given}, try f.assignRefLocal(renamed, given, try f.ret(renamed)), f.list_i64);
+        f.store.getProcSpecPtr(through).exported = use == .exported;
+
+        const items = try f.local(f.list_i64);
+        const passed = try f.local(f.list_i64);
+        const changed = try f.local(if (use == .updated) f.list_i64 else .u64);
+        const ret = try f.ret(changed);
+        const finish = if (use == .updated)
+            try f.assignLowLevel(changed, &.{passed}, LIR.LowLevel.RcEffect.runtimeUniqueness(1), ret)
+        else
+            try f.store.addCFStmt(.{ .assign_low_level = .{
+                .target = changed,
+                .op = .list_len,
+                .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_len.rcEffect()),
+                .args = try f.span(&.{passed}),
+                .next = ret,
+            } }, .test_fixture);
+        const call = try f.store.addCFStmt(.{ .assign_call = .{
+            .proc = through,
+            .target = passed,
+            .args = try f.span(&.{items}),
+            .next = finish,
+        } }, .test_fixture);
+        const caller = try f.addProc(&.{items}, call, if (use == .updated) f.list_i64 else .u64);
+        _ = try insert(&f.store, &f.layouts, .{ .specialize = false });
+
+        const lends = use == .read;
+        const callee = f.store.getProcSpecImmediate(through);
+        try testing.expectEqual(@as(u64, @intFromBool(lends)), callee.rc_borrowed_params);
+        try testing.expectEqual(lends, callee.rc_ret_borrowed);
+        // The caller passes on the unit it was given, so its own parameter is
+        // owned too and nothing is retained.
+        try testing.expectEqual(@as(u64, @intFromBool(lends)), f.store.getProcSpecImmediate(caller).rc_borrowed_params);
+        for ([_]LIR.LocalId{ given, renamed, items, passed }) |local| try testing.expectEqual(@as(usize, 0), f.countRc(local, .incref));
+    }
+}
+
 test "ARC outcome capability rejects a stale discriminant after return-local rebind" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();

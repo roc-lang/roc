@@ -4439,6 +4439,9 @@ fn appendDefSources(solver: *const Solver, index: u32, sources: *std.ArrayList(u
 ///   proc whose return is owned;
 /// - a return of it, or of a borrowed binding that borrows through it, by a
 ///   proc whose borrowed result a caller consumes (`appendLentReturns`);
+///   a parameter returned whole there is demanded the same way
+///   (`demandReturnedParam`), as is one a worker another module may call
+///   returns whole, whose callers this solve does not see;
 /// - an argument of it, or of a borrowed binding that borrows through it, at
 ///   a borrowed position of a proc in the caller's emission unit whose
 ///   parameter a demanded binding reads through (`retainedReadParams`):
@@ -4482,9 +4485,17 @@ fn demandConsumedMergedBorrows(
         try demanded.append(allocator, target);
     }
     for (0..solver.store.procSpecCount()) |proc_index| {
-        if (solver.sigs[proc_index].ret_mode == .borrowed) continue;
+        const lends = solver.sigs[proc_index].ret_mode == .borrowed;
+        const spec = solver.store.getProcSpecImmediate(@fromBackingInt(@intCast(@as(u32, @intCast(proc_index)))));
+        if (lends and !spec.exported and !spec.module_worker) continue;
         for (solver.proc_returns.of(proc_index)) |value_local| {
-            try work.append(allocator, solver.domain.indexOfRaw(value_local) orelse continue);
+            const value = solver.domain.indexOfRaw(value_local) orelse continue;
+            if (lends) {
+                // Another module's caller may consume the result.
+                _ = try demandReturnedParam(solver, proc_index, value, demanded);
+            } else {
+                try work.append(allocator, value);
+            }
         }
     }
     for (solver.direct_calls.items) |call| {
@@ -4523,7 +4534,7 @@ fn demandConsumedMergedBorrows(
             continue;
         }
         try appendDefSources(solver, source, &work);
-        try appendLentReturns(solver, call_of_target, source, &work);
+        try appendLentReturns(solver, call_of_target, source, &work, demanded);
     }
 }
 
@@ -4785,28 +4796,46 @@ fn callOfTarget(solver: *const Solver) Allocator.Error![]OptionalU32 {
     return result;
 }
 
-/// Appends the values the callee of each call defining `index` returns, when
-/// that callee returns a borrow: a consumed result consumes what the callee
-/// hands back through it, so a merged borrow the callee returns would be
-/// retained by this caller rather than owning the unit its sources could
-/// move into it.
-fn appendLentReturns(solver: *const Solver, call_of_target: []const OptionalU32, index: u32, sources: *std.ArrayList(u32)) Allocator.Error!void {
+/// Follows the consumed result of each call defining `index` into its callee,
+/// when that callee returns a borrow: the consumer consumes what the callee
+/// hands back through it. A parameter the callee returns whole is demanded
+/// (`demandReturnedParam`), and any other returned value is appended to
+/// `sources`: a merged borrow the callee returns would be retained by this
+/// caller rather than owning the unit its sources could move into it.
+fn appendLentReturns(solver: *Solver, call_of_target: []const OptionalU32, index: u32, sources: *std.ArrayList(u32), demanded: *std.ArrayList(u32)) Allocator.Error!void {
     if (solver.join_param.isSet(index)) {
         for (solver.join_defs.items[solver.join_def_offsets[index]..solver.join_def_offsets[index + 1]]) |def| {
-            try appendCalleeReturns(solver, def.call, sources);
+            try appendCalleeReturns(solver, def.call, sources, demanded);
         }
         return;
     }
-    try appendCalleeReturns(solver, call_of_target[index], sources);
+    try appendCalleeReturns(solver, call_of_target[index], sources, demanded);
 }
 
-fn appendCalleeReturns(solver: *const Solver, call: OptionalU32, sources: *std.ArrayList(u32)) Allocator.Error!void {
+fn appendCalleeReturns(solver: *Solver, call: OptionalU32, sources: *std.ArrayList(u32), demanded: *std.ArrayList(u32)) Allocator.Error!void {
     const call_index = call.get() orelse return;
     const callee: usize = @backingInt(solver.unique_calls.items[call_index].callee);
     if (solver.sigs[callee].ret_mode != .borrowed) return;
     for (solver.proc_returns.of(callee)) |value_local| {
-        try sources.append(solver.allocator, solver.domain.indexOfRaw(value_local) orelse continue);
+        const value = solver.domain.indexOfRaw(value_local) orelse continue;
+        if (!try demandReturnedParam(solver, callee, value, demanded)) try sources.append(solver.allocator, value);
     }
+}
+
+/// Demands the borrowed parameter that `value`, which `proc_index` returns,
+/// is under another name, and returns whether it is one. Lending such a
+/// parameter back makes a consumer retain the result while the argument still
+/// holds its own unit, so an update of the result copies the allocation. An
+/// owned parameter takes the argument's unit and returns that same unit
+/// (design.md "Mode Specialization").
+fn demandReturnedParam(solver: *Solver, proc_index: usize, value: u32, demanded: *std.ArrayList(u32)) Allocator.Error!bool {
+    var root = value;
+    while (solver.alias_source[root].get()) |source| root = source;
+    if (!paramIsBorrowed(solver, root)) return false;
+    if (solver.pinned.isSet(proc_index) or solver.demand[root]) return true;
+    solver.demand[root] = true;
+    try demanded.append(solver.allocator, root);
+    return true;
 }
 
 /// The borrowed parameter positions of a worker another module may call

@@ -32293,6 +32293,18 @@ A parameter with a component nothing consumes keeps its solved mode, because
 owning it would take a unit from a caller that uses that component itself
 (Borrowed Read Slots).
 
+A borrowed position the procedure returns whole, under any name, is owned by
+the base signature when some caller consumes the result, or when another
+module may call the procedure and so may consume it. `List.prefetched` returns
+the list it was given, and `List.set(List.prefetched(xs, i), i, x)` updates
+that list. Lent back, the result would be retained for the update while `xs`
+still held its own unit, and the update would copy the list. Owned, the
+position takes `xs`'s unit and returns it. Like the rule above this is a demand
+of the borrow solve, so it reaches the parameters of the callers that pass one
+of their own along. A procedure whose results are only read keeps lending, which
+costs a caller that keeps its argument nothing. A returned component of a
+parameter is not the parameter, and its position keeps its mode.
+
 A borrowed position that a same-SCC tail call reaches with an argument that
 does not outlive frame replacement in its caller's base emission is owned by
 the base signature too. That tail call selects the mandatory owned variant
