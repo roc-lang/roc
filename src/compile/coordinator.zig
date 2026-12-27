@@ -524,14 +524,17 @@ pub const Phase = enum {
     /// module, so this phase is entered as soon as the parse result is
     /// handled, without waiting for any import.
     Canonicalize,
-    /// Canonicalized, waiting for every direct import to complete before
-    /// type checking.
+    /// Canonicalized, waiting for every direct import to publish its
+    /// interface before type checking.
     WaitingOnImports,
     /// Canonicalized app root whose imports are complete, waiting on the
     /// platform's checked requires surface.
     WaitingOnPlatformRequirements,
     /// Imports ready, needs type checking
     TypeCheck,
+    /// Type checked except for what needs every import to be completely
+    /// checked, which one still is not.
+    WaitingToFinish,
     /// Terminal; `ModuleState.completion` records success or failure.
     Done,
 };
@@ -587,8 +590,8 @@ pub const ModuleState = struct {
     source_dir_override: ?[]const u8 = null,
     /// Raw source file state observed by the parse worker before normalization.
     source_file_state: ?watch_inputs.State = null,
-    /// Compiler role assigned during package discovery for this module.
-    module_role: ModuleEnv.ModuleRole = .user,
+    /// Its package's role, assigned from package discovery.
+    module_role: ModuleEnv.ModuleRole,
     /// Top-level names that package metadata requires as compile-time roots.
     explicit_root_ident_names: []const []const u8 = &.{},
     /// Post-canonicalization validation this module receives.
@@ -619,6 +622,13 @@ pub const ModuleState = struct {
     /// Explicit terminal outcome. `.succeeded` means all semantic data required
     /// by dependents, including the module content identity, was produced.
     completion: Completion,
+    /// Whether the module's importers can start checking. Its own check can
+    /// still be running.
+    interface_ready: bool = false,
+    /// The modules in reach of this module's check, set when it is scheduled.
+    owner_envs: []const *const ModuleEnv = &.{},
+    /// The check of a module that is `.WaitingToFinish`.
+    module_check: ?*compile_package.ModuleCheck = null,
     /// Local imports (module IDs within same package)
     imports: std.ArrayList(LocalImportEdge),
     /// External imports (qualified names like "pf.Stdout")
@@ -659,8 +669,9 @@ pub const ModuleState = struct {
     /// lowers a depth.
     pub const unreached_depth: u32 = std.math.maxInt(u32);
 
-    pub fn init(name: []const u8, qualified_name: []const u8, path: []const u8) ModuleState {
+    pub fn init(name: []const u8, qualified_name: []const u8, path: []const u8, module_role: ModuleEnv.ModuleRole) ModuleState {
         return .{
+            .module_role = module_role,
             .name = name,
             .qualified_name = qualified_name,
             .path = path,
@@ -716,6 +727,24 @@ pub const ModuleState = struct {
 
     pub fn completedSuccessfully(self: *const ModuleState) bool {
         return self.phase == .Done and self.completion == .succeeded;
+    }
+
+    /// Whether an importer can read this module's interface.
+    fn interfacePublished(self: *const ModuleState) bool {
+        return switch (self.completion) {
+            .pending => self.interface_ready,
+            .succeeded => self.phase == .Done,
+            .failed => false,
+        };
+    }
+
+    /// How far this module is for an importer waiting to start its check.
+    fn interfaceReadiness(self: *const ModuleState) DependencyReadiness {
+        return switch (self.completion) {
+            .pending => if (self.interface_ready) .succeeded else .waiting,
+            .succeeded => .succeeded,
+            .failed => .failed,
+        };
     }
 
     fn completedWithFailure(self: *const ModuleState) bool {
@@ -777,6 +806,8 @@ pub const ModuleState = struct {
 
     pub fn deinit(self: *ModuleState, gpa: Allocator) void {
         if (self.typing_metadata) |metadata| metadata.deinit(self.moduleEnv().?.gpa);
+        if (self.module_check) |module_check| module_check.abandon();
+        gpa.free(self.owner_envs);
         if (comptime trace_build) {
             std.debug.print("[MOD DEINIT] {s}: starting, semantic={}, ast={}\n", .{
                 self.name,
@@ -940,6 +971,8 @@ pub const PackageState = struct {
     root_file: ?[]const u8,
     /// Source URL data when this package came from a URL bundle.
     url: ?package_source.UrlSource,
+    /// The role of every module of this package.
+    module_role: ModuleEnv.ModuleRole = .user,
     /// All modules in this package
     modules: std.ArrayList(ModuleState),
     /// Module name -> module ID lookup
@@ -1069,7 +1102,7 @@ pub const PackageState = struct {
         const owned_path = try gpa.dupe(u8, path);
         errdefer gpa.free(owned_path);
 
-        try self.modules.append(gpa, ModuleState.init(owned_name, owned_qualified_name, owned_path));
+        try self.modules.append(gpa, ModuleState.init(owned_name, owned_qualified_name, owned_path, self.module_role));
         errdefer _ = self.modules.pop();
         try self.module_names.put(owned_name, id);
 
@@ -1147,10 +1180,12 @@ pub const PackageState = struct {
         self.public_modules_ready = true;
     }
 
-    pub fn getSemanticDataIfSucceeded(self: *PackageState, name: []const u8) ?compile_package.SemanticModuleData {
+    /// The public module `name`, once its interface is published. Its checked
+    /// artifact is there once it is completely checked.
+    fn getPublishedSemanticData(self: *PackageState, name: []const u8) ?compile_package.SemanticModuleData {
         const id = self.getPublicModuleId(name) orelse return null;
         const mod = &self.modules.items[id];
-        if (!mod.completedSuccessfully()) return null;
+        if (!mod.interfacePublished()) return null;
         return mod.semanticData();
     }
 };
@@ -2298,11 +2333,14 @@ pub const ExpectDiagramDemand = union(enum) {
         name: []const u8,
     };
 
-    fn ofModule(self: ExpectDiagramDemand, path: []const u8) ModuleEnv.ExpectDiagrams {
+    /// A dependency has no top-level `expect` to diagram, so its cache entries
+    /// do not depend on what the command diagrams.
+    fn ofModule(self: ExpectDiagramDemand, module: *const ModuleState) ModuleEnv.ExpectDiagrams {
+        if (module.module_role == .dependency) return .effectful;
         return switch (self) {
             .effectful => .effectful,
             .every => .every,
-            .modules => |modules| if (modules.contains(path)) .every else .effectful,
+            .modules => |modules| if (modules.contains(module.path)) .every else .effectful,
         };
     }
 };
@@ -2335,6 +2373,8 @@ pub const Coordinator = struct {
     /// Persistent lane used when the executor runs inline. Keeping it on the
     /// coordinator gives lane-local state the same lifetime in both modes.
     inline_worker_allocs: WorkerAllocators,
+    /// The modules each published interface names.
+    interface_owners: compile_package.InterfaceOwners = .{},
     /// Results a task running on this thread delivered before its own result
     /// (see `deliverEarlyResult`). `handleResult` handles them first.
     inline_early_results: std.ArrayList(WorkerResult) = .empty,
@@ -2638,6 +2678,7 @@ pub const Coordinator = struct {
         self.traceTypeKeyMemory("teardown");
         for (self.inline_early_results.items) |*early| early.discard(self.getWorkerAllocator());
         self.inline_early_results.deinit(self.gpa);
+        self.interface_owners.deinit(self.gpa);
         self.inline_worker_allocs.deinit();
 
         if (comptime trace_build) {
@@ -2665,8 +2706,9 @@ pub const Coordinator = struct {
                         payload_alloc.free(t.imported_artifacts);
                         payload_alloc.free(t.available_artifacts);
                         payload_alloc.free(t.explicit_roots);
-                        if (t.platform_requirements) |surface| {
-                            if (surface.owner_modules.len > 0) payload_alloc.free(surface.owner_modules);
+                        switch (t.part) {
+                            .whole, .bodies => {},
+                            .finish => |module_check| module_check.destroy(),
                         }
                     },
                 }
@@ -3757,7 +3799,11 @@ pub const Coordinator = struct {
         if (has_workers) {
             _ = self.inflight.fetchAdd(1, .monotonic);
         }
-        self.task_channel.sendGrowable(task) catch |err| switch (err) {
+        // A check that only has to finish holds its whole checker until it
+        // does, so it goes ahead of every check that has not started.
+        const finishes_check = task == .type_check and task.type_check.part == .finish;
+        const sent = if (finishes_check) self.task_channel.sendGrowableFirst(task) else self.task_channel.sendGrowable(task);
+        sent catch |err| switch (err) {
             error.Closed => {
                 if (has_workers) {
                     _ = self.inflight.fetchSub(1, .monotonic);
@@ -3816,7 +3862,7 @@ pub const Coordinator = struct {
                 .module_role = mod.module_role,
                 .depth = mod.depth,
                 .validation = mod.validation,
-                .expect_diagrams = self.expect_diagram_demand.ofModule(mod.path),
+                .expect_diagrams = self.expect_diagram_demand.ofModule(mod),
                 .is_entry_module = self.isEntryModule(pkg, module_id),
                 .discovered = discovered,
             },
@@ -5989,7 +6035,7 @@ pub const Coordinator = struct {
             );
         }
 
-        try self.resolvePublicTargetsForModule(pkg, mod);
+        try self.recordPublishedInterface(pkg, mod);
 
         mod.phase = .Done;
         mod.completion = .succeeded;
@@ -6000,10 +6046,7 @@ pub const Coordinator = struct {
         pkg.remaining_modules -= 1;
         self.total_remaining -= 1;
 
-        for (mod.dependents.items) |dep_id| {
-            try self.tryUnblock(pkg, dep_id);
-        }
-        try self.wakeExternalDependents(mod);
+        try self.wakeDependents(pkg, mod);
         // Apps wait only for the platform root (`appShouldWaitForPlatformRequirements`).
         if (self.moduleIsPlatformRoot(mod)) {
             if (self.platform_checked_observer) |observer| if (mod.checkedArtifact()) |platform| observer.observe(observer.context, platform);
@@ -6011,8 +6054,38 @@ pub const Coordinator = struct {
         }
     }
 
+    /// Record what importers of `mod` need to start, from the interface it
+    /// published.
+    fn recordPublishedInterface(self: *Coordinator, pkg: *PackageState, mod: *ModuleState) Allocator.Error!void {
+        const env = mod.moduleEnv() orelse
+            coordinatorInvariant("module '{s}' published an interface without a module environment", .{mod.name});
+        if (env.module_role != .builtin) try self.interface_owners.record(self.gpa, env, mod.owner_envs);
+        try self.resolvePublicTargetsForModule(pkg, mod);
+    }
+
+    /// A module's check goes on while its importers start.
+    fn handleInterfaceReady(self: *Coordinator, result: *const messages.InterfaceReadyResult) Allocator.Error!void {
+        const pkg = self.registeredPackage(result.package_name, result.module_name, "for interface_ready result");
+        const mod = registeredModule(pkg, result.package_name, result.module_id, result.module_name, "for interface_ready result");
+        if (mod.completedWithFailure()) return;
+        try self.recordPublishedInterface(pkg, mod);
+        mod.interface_ready = true;
+        try self.wakeDependents(pkg, mod);
+    }
+
+    /// The rest of a module's check waits for its imports.
+    fn handleBodiesChecked(self: *Coordinator, result: *messages.BodiesCheckedResult) Allocator.Error!void {
+        const pkg = self.registeredPackage(result.package_name, result.module_name, "for bodies_checked result");
+        const mod = registeredModule(pkg, result.package_name, result.module_id, result.module_name, "for bodies_checked result");
+        if (mod.completedWithFailure()) return;
+        mod.module_check = result.module_check.?;
+        result.module_check = null;
+        mod.phase = .WaitingToFinish;
+        try self.tryFinishCheck(pkg, result.module_id, mod);
+    }
+
     /// Resolve nested public selections exactly once, before any dependent can
-    /// consume them. Declaration indices are stable within the completed CIR
+    /// consume them. Declaration indices are stable within the module's CIR
     /// environment and avoid reconstructing qualified names in every importer.
     fn resolvePublicTargetsForModule(
         self: *Coordinator,
@@ -6021,6 +6094,7 @@ pub const Coordinator = struct {
     ) Allocator.Error!void {
         const env = mod.moduleEnv() orelse
             coordinatorInvariant("successful module '{s}' had no module environment", .{mod.name});
+        const published = can.ModuleView.imported(env);
 
         const targets = pkg.public_module_targets_by_source;
         var low: usize = 0;
@@ -6037,7 +6111,7 @@ pub const Coordinator = struct {
             if (!std.mem.eql(u8, target.logicalModule(), mod.name)) break;
             switch (target.selection) {
                 .unresolved_nested_type => {
-                    const statement = compile_package.resolveSelectedType(env, target.source_target) orelse {
+                    const statement = publishedTypeDeclaration(published, target.source_target) orelse {
                         target.selection = .missing_nested_type;
                         continue;
                     };
@@ -6045,13 +6119,19 @@ pub const Coordinator = struct {
                     target.selection = .{ .type_decl = statement };
                 },
                 .whole_module => {
-                    if (compile_package.resolveMainType(env)) |statement| {
+                    if (published.mainType()) |statement| {
                         target.selection = .{ .type_decl = statement };
                     }
                 },
                 .type_decl, .missing_nested_type => {},
             }
         }
+    }
+
+    /// The type declaration a module exposes under `qualified_name`.
+    fn publishedTypeDeclaration(module: can.ModuleView, qualified_name: []const u8) ?can.CIR.Statement.Idx {
+        const target = module.exposed(qualified_name) orelse return null;
+        return @fromBackingInt(target.typeDeclNode() orelse return null);
     }
 
     /// Complete modules with failure and propagate that explicit outcome through
@@ -6086,6 +6166,8 @@ pub const Coordinator = struct {
 
             mod.phase = .Done;
             mod.completion = .failed;
+            if (mod.module_check) |module_check| module_check.abandon();
+            mod.module_check = null;
 
             if (pkg.remaining_modules == 0 or self.total_remaining == 0) {
                 coordinatorInvariant("failed completion counters were already zero for module '{s}'", .{mod.name});
@@ -6237,6 +6319,8 @@ pub const Coordinator = struct {
             .cached_parse => |*r| try self.handleCachedParse(r),
             .canonicalized => |*r| try self.handleCanonicalized(r),
             .canonicalized_cached => |*r| try self.handleCanonicalizedCached(r),
+            .interface_ready => |*r| try self.handleInterfaceReady(r),
+            .bodies_checked => |*r| try self.handleBodiesChecked(r),
             .type_checked => |*r| try self.handleTypeChecked(r),
             .operation_failed => |r| return self.handleOperationFailed(r),
             .worker_oom => return error.OutOfMemory,
@@ -6827,28 +6911,17 @@ pub const Coordinator = struct {
         return .{ .pkg = pkg, .mod = mod };
     }
 
-    fn platformRequirementSurfaceForApp(self: *Coordinator, mod: *ModuleState) ?*PlatformRequirementSurface {
+    fn platformRequirementSurfaceForApp(self: *Coordinator, mod: *ModuleState) ?PlatformRequirementSurface {
         const env = mod.moduleEnv() orelse return null;
         const kind = moduleKindTag(env.module_kind);
         if (kind != .app and kind != .default_app) return null;
         const platform_root = self.platformRootCandidate() orelse return null;
-        if (platform_root.mod.platform_requirement_surface) |*surface| return surface;
-        return null;
-    }
-
-    fn buildPlatformRequirementOwnerEnvs(
-        allocator: Allocator,
-        imported_envs: []const *ModuleEnv,
-        imported_artifacts: []const check.CheckedArtifact.PublishImportArtifact,
-        available_artifacts: []const check.CheckedArtifact.ImportedModuleView,
-    ) Allocator.Error![]const *const ModuleEnv {
-        return compile_package.buildCheckOwnerEnvs(
-            allocator,
-            imported_envs,
-            imported_artifacts,
-            available_artifacts,
-            null,
-        );
+        // Checking the app copies platform-owned types into its store,
+        // including types that only appear in `requires` signatures, so every
+        // module the platform root was checked with is in the app's reach.
+        var surface = platform_root.mod.platform_requirement_surface orelse return null;
+        surface.owner_modules = platform_root.mod.owner_envs;
+        return surface;
     }
 
     /// App roots wait for the registered platform's root module to finish
@@ -6884,80 +6957,111 @@ pub const Coordinator = struct {
         }
     }
 
+    /// Whether every module `mod` imports is completely checked.
+    fn importsCompletelyChecked(pkg: *PackageState, mod: *const ModuleState) bool {
+        for (mod.imports.items) |edge| {
+            if (!pkg.getModule(edge.module_id).?.completedSuccessfully()) return false;
+        }
+        for (mod.external_imports.items) |edge| {
+            const target = edge.target orelse continue;
+            if (!target.module.module().completedSuccessfully()) return false;
+        }
+        return true;
+    }
+
+    /// What finishing a module's check and publishing its artifact reads from
+    /// completely checked modules.
+    const CheckCompletion = struct {
+        imported_artifacts: []const check.CheckedArtifact.PublishImportArtifact,
+        available_artifacts: []const check.CheckedArtifact.ImportedModuleView,
+        explicit_roots: []const check.CheckedArtifact.ExplicitRootRequestInput,
+
+        const none = CheckCompletion{ .imported_artifacts = &.{}, .available_artifacts = &.{}, .explicit_roots = &.{} };
+
+        fn deinit(self: CheckCompletion, allocator: Allocator) void {
+            allocator.free(self.imported_artifacts);
+            allocator.free(self.available_artifacts);
+            allocator.free(self.explicit_roots);
+        }
+    };
+
+    fn buildCheckCompletion(
+        self: *Coordinator,
+        pkg: *PackageState,
+        mod: *ModuleState,
+        checks_requirements: bool,
+        allocator: Allocator,
+    ) Allocator.Error!CheckCompletion {
+        const imported_artifacts = try self.buildTypecheckImportedArtifacts(pkg, mod, allocator);
+        errdefer allocator.free(imported_artifacts);
+        const explicit_roots = try buildExplicitRootRequests(mod, allocator);
+        errdefer allocator.free(explicit_roots);
+
+        // An app checked against its platform's requirements can name types
+        // that only appear in `requires` signatures, so the availability walk
+        // is seeded with the platform root's direct imports, in the root's
+        // import order, and with the root's own artifact when it has one (a
+        // diagnostic-only build publishes it during checking; an executable
+        // build defers that publication). The walk's closure over their imports
+        // and type owners makes each requirement owner available to
+        // publication, including owners from external packages. The seeds are a
+        // function of the platform's import graph alone: the app is scheduled
+        // only after the platform root completed, so every module in that graph
+        // has completed, and no seed depends on which other platform package
+        // modules happen to have finished checking or the order in which they
+        // were discovered.
+        var platform_seeds = std.ArrayList(check.CheckedArtifact.ImportedModuleView).empty;
+        defer platform_seeds.deinit(allocator);
+        if (checks_requirements) {
+            const platform_root = self.platformRootCandidate() orelse
+                coordinatorInvariant("platform requirement surface has no registered platform root", .{});
+            std.debug.assert(platform_root.mod.completion == .succeeded);
+            const platform_artifacts = try self.buildTypecheckImportedArtifacts(platform_root.pkg, platform_root.mod, allocator);
+            defer allocator.free(platform_artifacts);
+            for (platform_artifacts) |platform_import| try platform_seeds.append(allocator, platform_import.view);
+            if (platform_root.mod.checkedArtifact()) |platform_artifact| {
+                try platform_seeds.append(allocator, check.CheckedArtifact.importedView(platform_artifact));
+            }
+        }
+        return .{
+            .imported_artifacts = imported_artifacts,
+            .available_artifacts = try self.collectTypecheckAvailableArtifactViewsSeeded(allocator, imported_artifacts, platform_seeds.items),
+            .explicit_roots = explicit_roots,
+        };
+    }
+
+    /// Start a canonicalized module's check, every import having published its
+    /// interface. When one is not completely checked yet, the check stops
+    /// before what needs that and `tryFinishCheck` schedules the rest.
     fn scheduleTypeCheckForCanonicalizedModule(
         self: *Coordinator,
         pkg: *PackageState,
         module_id: ModuleId,
         mod: *ModuleState,
     ) Allocator.Error!void {
-        var platform_surface: ?messages.PlatformRequirementSurface = if (self.platformRequirementSurfaceForApp(mod)) |surface| surface.* else null;
+        const platform_surface = self.platformRequirementSurfaceForApp(mod);
         const platform_requirement_context: ?check.CheckedArtifact.PlatformRequirementContextKey = if (platform_surface) |surface| surface.context else null;
 
         const task_payload_alloc = self.getWorkerAllocator();
         const imported_envs = try self.buildTypecheckImportedEnvs(pkg, mod, task_payload_alloc);
         errdefer task_payload_alloc.free(imported_envs);
 
-        // All direct imports completed successfully, so their deep content
-        // identities are final; compute this module's identity before the cache-key probe and
+        // Each direct import computed its deep content identity before its own
+        // check started; compute this module's before the cache-key probe and
         // before type-checking (the unifier consumes precomputed identities).
         try mod.moduleEnv().?.ensureContentIdentity(imported_envs);
-        const imported_artifacts = try self.buildTypecheckImportedArtifacts(pkg, mod, task_payload_alloc);
-        errdefer task_payload_alloc.free(imported_artifacts);
-        const explicit_roots = try buildExplicitRootRequests(mod, task_payload_alloc);
-        errdefer task_payload_alloc.free(explicit_roots);
+
+        const owner_envs = try compile_package.buildCheckOwnerEnvs(
+            self.gpa,
+            imported_envs,
+            &self.interface_owners,
+            if (platform_surface) |surface| surface.checkerInput() else null,
+        );
+        self.gpa.free(mod.owner_envs);
+        mod.owner_envs = owner_envs;
 
         // Canonicalization diagnostics are already replayed before admission.
         const canonicalize_diagnostics = mod.moduleEnv().?.diagnosticCount();
-
-        var platform_requirement_imported_envs: []const *ModuleEnv = &.{};
-        var platform_requirement_imported_artifacts: []const check.CheckedArtifact.PublishImportArtifact = &.{};
-        defer {
-            if (platform_requirement_imported_envs.len > 0) task_payload_alloc.free(platform_requirement_imported_envs);
-            if (platform_requirement_imported_artifacts.len > 0) task_payload_alloc.free(platform_requirement_imported_artifacts);
-        }
-
-        // Requirement unification copies platform-owned types into the app's
-        // store, including types that only appear in `requires` signatures, so
-        // the availability walk is seeded with the platform root's direct
-        // imports, in the root's import order, and with the root's own artifact
-        // when it has one (a diagnostic-only build publishes it during checking;
-        // an executable build defers that publication). The walk's closure over
-        // their imports and type owners makes each requirement owner available
-        // to checking and publication, including owners from external packages.
-        // The seeds are a function of the
-        // platform's import graph alone: the app is scheduled only after the
-        // platform root completed, so every module in that graph has completed,
-        // and no seed depends on which other platform package modules happen to
-        // have finished checking or the order in which they were discovered.
-        var platform_seed_list = std.ArrayList(check.CheckedArtifact.ImportedModuleView).empty;
-        defer platform_seed_list.deinit(task_payload_alloc);
-        if (platform_surface != null) {
-            const platform_root = self.platformRootCandidate() orelse
-                coordinatorInvariant("platform requirement surface has no registered platform root", .{});
-            std.debug.assert(platform_root.mod.completion == .succeeded);
-            platform_requirement_imported_envs = try self.buildTypecheckImportedEnvs(platform_root.pkg, platform_root.mod, task_payload_alloc);
-            platform_requirement_imported_artifacts = try self.buildTypecheckImportedArtifacts(platform_root.pkg, platform_root.mod, task_payload_alloc);
-            for (platform_requirement_imported_artifacts) |platform_import| {
-                try platform_seed_list.append(task_payload_alloc, platform_import.view);
-            }
-            if (platform_root.mod.checkedArtifact()) |platform_artifact| {
-                try platform_seed_list.append(task_payload_alloc, check.CheckedArtifact.importedView(platform_artifact));
-            }
-        }
-        const available_artifacts = try self.collectTypecheckAvailableArtifactViewsSeeded(task_payload_alloc, imported_artifacts, platform_seed_list.items);
-        errdefer task_payload_alloc.free(available_artifacts);
-
-        const platform_requirement_owner_envs: []const *const ModuleEnv = if (platform_surface != null)
-            try buildPlatformRequirementOwnerEnvs(
-                task_payload_alloc,
-                platform_requirement_imported_envs,
-                platform_requirement_imported_artifacts,
-                available_artifacts,
-            )
-        else
-            &.{};
-        errdefer if (platform_requirement_owner_envs.len > 0) task_payload_alloc.free(platform_requirement_owner_envs);
-        if (platform_surface) |*surface| surface.owner_modules = platform_requirement_owner_envs;
 
         const deferred_imports = try buildCanonicalizeImports(pkg, mod, task_payload_alloc);
         errdefer task_payload_alloc.free(deferred_imports);
@@ -6967,33 +7071,35 @@ pub const Coordinator = struct {
             &.{};
         errdefer task_payload_alloc.free(missing_public_types);
 
+        const whole = importsCompletelyChecked(pkg, mod);
+        const completion = if (whole) try self.buildCheckCompletion(pkg, mod, platform_surface != null, task_payload_alloc) else CheckCompletion.none;
+        errdefer completion.deinit(task_payload_alloc);
+
         var typing_context: ?*checked_cache_entry.Context = null;
         errdefer if (typing_context) |context| context.deinit();
         if (self.cache_manager) |manager| if (manager.config.enabled) {
-            const owner_envs = try compile_package.buildCheckOwnerEnvs(task_payload_alloc, imported_envs, imported_artifacts, available_artifacts, if (platform_surface) |surface| surface.checkerInput() else null);
-            errdefer task_payload_alloc.free(owner_envs);
+            // The entry's address covers the imports' digests.
+            std.debug.assert(whole);
             var scope = try check.CheckingInterface.makeScope(task_payload_alloc, mod.moduleEnv().?, self.builtin_modules.builtin_module.env, imported_envs, owner_envs);
             errdefer scope.deinit();
             const context = try task_payload_alloc.create(checked_cache_entry.Context);
+            errdefer task_payload_alloc.destroy(context);
             const missing_import_sources = try buildMissingImportSources(mod, task_payload_alloc);
             defer task_payload_alloc.free(missing_import_sources);
             const requirement_owner = if (platform_surface) |surface| scope.ordinal(surface.env.contentIdentityHash().?.*) else null;
-            const key: CheckedArtifact.CheckedModuleArtifactKey = .{ .bytes = checkedEntryKey(CheckedArtifact.typingCacheKeyFromModuleEnv(mod.moduleEnv().?, scope.digest(), requirement_owner, explicit_roots, mod.validation, canonicalized_cache_entry.pinValidationHash(mod.has_source_version_pin, self.source_pin_version), missing_public_types, missing_import_sources), self.specialization_strategy) };
-            context.* = .{ .allocator = task_payload_alloc, .key = key, .scope = scope, .owner_envs = owner_envs };
+            const key: CheckedArtifact.CheckedModuleArtifactKey = .{ .bytes = checkedEntryKey(CheckedArtifact.typingCacheKeyFromModuleEnv(mod.moduleEnv().?, scope.digest(), requirement_owner, completion.explicit_roots, mod.validation, canonicalized_cache_entry.pinValidationHash(mod.has_source_version_pin, self.source_pin_version), missing_public_types, missing_import_sources), self.specialization_strategy) };
+            context.* = .{ .allocator = task_payload_alloc, .key = key, .scope = scope };
             typing_context = context;
             mod.typing_storage_key = key;
         };
         if (typing_context) |context| {
-            if (self.tryLoadCachedCheckedModule(pkg, mod, imported_artifacts, platform_requirement_context, explicit_roots, context)) {
+            if (self.tryLoadCachedCheckedModule(pkg, mod, completion.imported_artifacts, platform_requirement_context, completion.explicit_roots, context)) {
                 try self.replayCachedCheckedReports(mod, canonicalize_diagnostics, imported_envs, if (platform_surface) |surface| .{ .env = surface.env, .filename = surface.path } else null);
                 try self.finishCachedModule(pkg, mod);
                 task_payload_alloc.free(imported_envs);
-                task_payload_alloc.free(imported_artifacts);
-                task_payload_alloc.free(explicit_roots);
-                task_payload_alloc.free(available_artifacts);
                 task_payload_alloc.free(deferred_imports);
                 task_payload_alloc.free(missing_public_types);
-                if (platform_requirement_owner_envs.len > 0) task_payload_alloc.free(platform_requirement_owner_envs);
+                completion.deinit(task_payload_alloc);
                 context.deinit();
                 typing_context = null;
                 return;
@@ -7010,15 +7116,49 @@ pub const Coordinator = struct {
                 .module_env = mod.moduleEnv().?,
                 .typing_context = typing_context,
                 .imported_envs = imported_envs,
+                .owner_envs = owner_envs,
+                .part = if (whole) .whole else .bodies,
                 .deferred_imports = deferred_imports,
                 .missing_public_types = missing_public_types,
-                .imported_artifacts = imported_artifacts,
-                .available_artifacts = available_artifacts,
+                .imported_artifacts = completion.imported_artifacts,
+                .available_artifacts = completion.available_artifacts,
                 .platform_requirements = platform_surface,
-                .explicit_roots = explicit_roots,
+                .explicit_roots = completion.explicit_roots,
                 .validation = mod.validation,
             },
         });
+    }
+
+    /// Schedule the rest of a module's check once every import is completely
+    /// checked.
+    fn tryFinishCheck(self: *Coordinator, pkg: *PackageState, module_id: ModuleId, mod: *ModuleState) Allocator.Error!void {
+        if (!importsCompletelyChecked(pkg, mod)) return;
+        const platform_surface = self.platformRequirementSurfaceForApp(mod);
+        const task_payload_alloc = self.getWorkerAllocator();
+        const completion = try self.buildCheckCompletion(pkg, mod, platform_surface != null, task_payload_alloc);
+        errdefer completion.deinit(task_payload_alloc);
+        const module_check = mod.module_check.?;
+
+        mod.phase = .TypeCheck;
+        try self.enqueueTask(.{
+            .type_check = .{
+                .package_name = pkg.name,
+                .module_id = module_id,
+                .module_name = mod.name,
+                .path = mod.path,
+                .module_env = mod.moduleEnv().?,
+                .imported_envs = module_check.imported_envs,
+                .owner_envs = mod.owner_envs,
+                .part = .{ .finish = module_check },
+                .deferred_imports = &.{},
+                .imported_artifacts = completion.imported_artifacts,
+                .available_artifacts = completion.available_artifacts,
+                .platform_requirements = platform_surface,
+                .explicit_roots = completion.explicit_roots,
+                .validation = mod.validation,
+            },
+        });
+        mod.module_check = null;
     }
 
     /// The public names a package root's header exposes whose selected nested
@@ -7312,7 +7452,7 @@ pub const Coordinator = struct {
             const imp_id = edge.module_id;
             const imp = pkg.getModule(imp_id) orelse
                 coordinatorInvariant("module '{s}' named missing local import {d}", .{ mod.name, imp_id });
-            if (!imp.completedSuccessfully()) {
+            if (!imp.interfacePublished()) {
                 coordinatorInvariant(
                     "module '{s}' canonicalized with local import '{s}' in phase {s}, outcome {s}",
                     .{ mod.name, imp.name, @tagName(imp.phase), @tagName(imp.completion) },
@@ -7460,7 +7600,7 @@ pub const Coordinator = struct {
             if (localImportModuleId(mod, import_name)) |imp_id| {
                 const imp = pkg.getModule(imp_id) orelse
                     coordinatorInvariant("module '{s}' named missing local import {d}", .{ mod.name, imp_id });
-                if (!imp.completedSuccessfully()) {
+                if (!imp.interfacePublished()) {
                     coordinatorInvariant(
                         "module '{s}' type-checked with local import '{s}' in phase {s}, outcome {s}",
                         .{ mod.name, imp.name, @tagName(imp.phase), @tagName(imp.completion) },
@@ -7493,7 +7633,7 @@ pub const Coordinator = struct {
         if (builtin.mode == .debug) {
             for (mod.imports.items) |edge| {
                 const imp = pkg.getModule(edge.module_id).?;
-                std.debug.assert(imp.completedSuccessfully());
+                std.debug.assert(imp.interfacePublished());
             }
         }
 
@@ -7563,6 +7703,7 @@ pub const Coordinator = struct {
     fn tryUnblock(self: *Coordinator, pkg: *PackageState, module_id: ModuleId) Allocator.Error!void {
         const mod = pkg.getModule(module_id) orelse
             coordinatorInvariant("unblock named missing module {d} in package '{s}'", .{ module_id, pkg.name });
+        if (mod.phase == .WaitingToFinish) return self.tryFinishCheck(pkg, module_id, mod);
         if (mod.phase != .WaitingOnImports) return;
 
         // Check local imports
@@ -7570,8 +7711,9 @@ pub const Coordinator = struct {
             const imp_id = edge.module_id;
             const imp = pkg.getModule(imp_id) orelse
                 coordinatorInvariant("module '{s}' named missing local import {d}", .{ mod.name, imp_id });
-            switch (imp.completion) {
-                .pending => {
+            switch (imp.interfaceReadiness()) {
+                .unresolved => unreachable, // a local import names a module of its package
+                .waiting => {
                     if (comptime trace_build) {
                         std.debug.print("[COORD] UNBLOCK WAIT: pkg={s} module={s} waiting on local import {}\n", .{ pkg.name, mod.name, imp_id });
                     }
@@ -7650,7 +7792,7 @@ pub const Coordinator = struct {
                     base.invariant("compile.coordinator.enqueueCanonicalizeTask missing cached AST for {s}", .{mod.name}),
                 .depth = mod.depth,
                 .validation = mod.validation,
-                .expect_diagrams = self.expect_diagram_demand.ofModule(mod.path),
+                .expect_diagrams = self.expect_diagram_demand.ofModule(mod),
                 // The parse task keyed its cache probe on this flag, so it is
                 // the flag canonicalization consumes; recomputing it here
                 // could disagree with the key the entry is stored under.
@@ -7762,9 +7904,11 @@ pub const Coordinator = struct {
         };
     }
 
-    /// Wake every module in another package whose external import selects the
-    /// module that just completed successfully.
-    fn wakeExternalDependents(self: *Coordinator, mod: *const ModuleState) Allocator.Error!void {
+    /// Start or finish every importer that `mod` was the last to hold back.
+    fn wakeDependents(self: *Coordinator, pkg: *PackageState, mod: *const ModuleState) Allocator.Error!void {
+        for (mod.dependents.items) |dep_id| {
+            try self.tryUnblock(pkg, dep_id);
+        }
         for (mod.external_dependents.items) |dependent| {
             try self.tryUnblock(dependent.pkg, dependent.module_id);
         }
@@ -7772,11 +7916,7 @@ pub const Coordinator = struct {
 
     fn externalEdgeReadiness(edge: ExternalImportEdge) DependencyReadiness {
         const target = edge.target orelse return .unresolved;
-        return switch (target.module.module().completion) {
-            .pending => .waiting,
-            .succeeded => .succeeded,
-            .failed => .failed,
-        };
+        return target.module.module().interfaceReadiness();
     }
 
     fn externalImportReadiness(self: *Coordinator, source_pkg: []const u8, import_name: []const u8) DependencyReadiness {
@@ -7788,11 +7928,7 @@ pub const Coordinator = struct {
         const mod = target_pkg.getModule(module_id) orelse
             coordinatorInvariant("external import '{s}' resolved to missing module {d}", .{ import_name, module_id });
 
-        return switch (mod.completion) {
-            .pending => .waiting,
-            .succeeded => .succeeded,
-            .failed => .failed,
-        };
+        return mod.interfaceReadiness();
     }
 
     /// Whether an external dependency has reached a terminal state, or cannot
@@ -7810,7 +7946,7 @@ pub const Coordinator = struct {
         const target_pkg_name = source.shorthands.get(qualified.qualifier) orelse return null;
         const target_pkg = self.packages.get(target_pkg_name) orelse return null;
 
-        return if (target_pkg.getSemanticDataIfSucceeded(qualified.module)) |semantic|
+        return if (target_pkg.getPublishedSemanticData(qualified.module)) |semantic|
             semantic.env
         else
             null;
@@ -7823,7 +7959,7 @@ pub const Coordinator = struct {
         const target_pkg_name = source.shorthands.get(qualified.qualifier) orelse return null;
         const target_pkg = self.packages.get(target_pkg_name) orelse return null;
 
-        return if (target_pkg.getSemanticDataIfSucceeded(qualified.module)) |semantic|
+        return if (target_pkg.getPublishedSemanticData(qualified.module)) |semantic|
             semantic.checked_artifact
         else
             null;
@@ -8552,22 +8688,38 @@ pub const Coordinator = struct {
         };
     }
 
+    /// Tells the coordinator that a module being checked has published its
+    /// interface.
+    const InterfaceAnnouncement = struct {
+        coordinator: *Coordinator,
+        task: *const TypeCheckTask,
+        allocator: Allocator,
+
+        fn deliver(context: *anyopaque) Allocator.Error!void {
+            const self: *InterfaceAnnouncement = @ptrCast(@alignCast(context));
+            return self.coordinator.deliverEarlyResult(self.allocator, .{ .interface_ready = .{
+                .package_name = self.task.package_name,
+                .module_id = self.task.module_id,
+                .module_name = self.task.module_name,
+            } });
+        }
+    };
+
     fn executeTypeCheckFallible(self: *Coordinator, task: TypeCheckTask, task_allocs: WorkerTaskAllocators) TypeCheckWorkerError!WorkerResult {
         var check_timer = startStageTimer(self.roc_ctx.std_io);
 
         const env = task.module_env;
-        defer if (task.typing_context) |context| context.deinit();
-        defer task_allocs.result.free(task.imported_envs);
-        defer task_allocs.result.free(task.deferred_imports);
-        defer task_allocs.result.free(task.missing_public_types);
-        defer task_allocs.result.free(task.imported_artifacts);
-        defer task_allocs.result.free(task.available_artifacts);
-        defer if (task.platform_requirements) |surface| {
-            if (surface.owner_modules.len > 0) task_allocs.result.free(surface.owner_modules);
-        };
-        defer task_allocs.result.free(task.explicit_roots);
-
         const result_alloc = task_allocs.result;
+        defer if (task.typing_context) |context| context.deinit();
+        // A check that waits for its imports keeps its list of them.
+        var keeps_imports = false;
+        defer if (!keeps_imports) result_alloc.free(task.imported_envs);
+        defer result_alloc.free(task.deferred_imports);
+        defer result_alloc.free(task.missing_public_types);
+        defer result_alloc.free(task.imported_artifacts);
+        defer result_alloc.free(task.available_artifacts);
+        defer result_alloc.free(task.explicit_roots);
+
         // The checked artifact can retain memory owned by the checker output.
         // Keep those allocations with the published result instead of the
         // task-local scratch arena, which is reset after the worker task.
@@ -8577,30 +8729,59 @@ pub const Coordinator = struct {
         const ctfe_timing = &local_ctfe_timing;
         var ctfe_options = compile_package.compileTimeFinalizationOptions(self.max_threads, &self.roc_ctx, ctfe_timing, self.specialization_strategy);
         ctfe_options.value_form_roots = self.value_form_roots;
+        const module_check = switch (task.part) {
+            .finish => |module_check| module_check,
+            .whole, .bodies => started: {
+                var announcement = InterfaceAnnouncement{ .coordinator = self, .task = &task, .allocator = result_alloc };
+                break :started try compile_package.ModuleCheck.start(check_alloc, self.roc_ctx.std_io, .{
+                    .env = env,
+                    .builtin_module_env = self.builtin_modules.builtin_module.env,
+                    .imported_envs = task.imported_envs,
+                    .owner_envs = task.owner_envs,
+                    .platform_requirements = if (task.platform_requirements) |surface| surface.checkerInput() else null,
+                    .validation = task.validation,
+                    .deferred_imports = .{ .explicit = task.deferred_imports },
+                    .missing_public_types = task.missing_public_types,
+                    .typing_context = task.typing_context,
+                    // The storage key of an importer's cache entry covers its
+                    // completely checked imports, so a build that has one
+                    // starts each importer once they are.
+                    .interface_ready = if (self.cacheEnabled()) null else .{ .context = &announcement, .notify = InterfaceAnnouncement.deliver },
+                });
+            },
+        };
+        if (task.part == .bodies) {
+            module_check.elapsed_ns += readStageTimer(self.roc_ctx.std_io, &check_timer);
+            keeps_imports = true;
+            return .{ .bodies_checked = .{
+                .package_name = task.package_name,
+                .module_id = task.module_id,
+                .module_name = task.module_name,
+                .module_check = module_check,
+            } };
+        }
+        const earlier_ns = module_check.elapsed_ns;
         // Import resolution runs inside the type-check task and records its
         // own diagnostics on the env, after the canonicalize task already
         // reported the ones canonicalization recorded.
-        const canonicalize_diagnostics = env.diagnosticCount();
-        var typecheck_output = try compile_package.typeCheckModule(
-            check_alloc,
+        const canonicalize_diagnostics = module_check.reported_diagnostics;
+        var typecheck_output = compile_package.finishModuleCheck(
+            module_check,
             result_alloc,
-            env,
-            self.builtin_modules.builtin_module.env,
             self.builtin_modules.checked_artifact.key.digest(),
-            task.imported_envs,
             task.imported_artifacts,
             task.available_artifacts,
-            if (task.platform_requirements) |surface| surface.checkerInput() else null,
             if (task.platform_requirements) |surface| surface.context else null,
             task.explicit_roots,
             task.validation,
             self.roc_ctx.std_io,
             ctfe_options,
-            .{ .explicit = task.deferred_imports },
-            task.missing_public_types,
             task.typing_context,
             self.detailed_publication_timing,
-        );
+        ) catch |err| {
+            module_check.destroy();
+            return err;
+        };
         defer typecheck_output.deinit();
         // On error the coordinator still owns the input environment. Transfer
         // it only when the coordinator accepts the successful publication.
@@ -8611,7 +8792,7 @@ pub const Coordinator = struct {
             }
         }
 
-        const check_and_publish_ns = readStageTimer(self.roc_ctx.std_io, &check_timer);
+        const check_and_publish_ns = earlier_ns + readStageTimer(self.roc_ctx.std_io, &check_timer);
         const local_ctfe = local_ctfe_timing.snapshot();
         self.module_ctfe_timing.addSnapshot(local_ctfe);
         const type_check_ns = check_and_publish_ns -| local_ctfe.total_ns;
@@ -9646,6 +9827,14 @@ test "warm build reloads the immutable platform without checking or republishing
     try std.testing.expectEqualSlices(u8, &cold.artifact_key, &warm.artifact_key);
     try std.testing.expectEqualSlices(u8, cold.executable_root_bytes, warm.executable_root_bytes);
     try std.testing.expectEqualSlices(u8, cold.app_root_bytes, warm.app_root_bytes);
+}
+
+test "a dependency diagrams the same expects whatever the build demands" {
+    const user = ModuleState.init("Main", "app.Main", "/app/Main.roc", .user);
+    const dependency = ModuleState.init("Counter", "counter.Counter", "/packages/Counter.roc", .dependency);
+    try std.testing.expectEqual(ModuleEnv.ExpectDiagrams.every, (ExpectDiagramDemand{ .every = {} }).ofModule(&user));
+    try std.testing.expectEqual(ModuleEnv.ExpectDiagrams.effectful, (ExpectDiagramDemand{ .every = {} }).ofModule(&dependency));
+    try std.testing.expectEqual(ModuleEnv.ExpectDiagrams.effectful, (ExpectDiagramDemand{ .effectful = {} }).ofModule(&dependency));
 }
 
 test "the platform is observed once, before the app is checked, whether checked or cached" {
@@ -13721,10 +13910,10 @@ fn observeImportPhases(
         const importer = findModuleInPackage(app_pkg, importer_name) orelse continue;
         const imported = findModuleInPackage(app_pkg, imported_name) orelse continue;
 
-        const import_incomplete = imported.completion == .pending;
+        const import_incomplete = !imported.interfacePublished();
         const import_not_canonicalized = switch (imported.phase) {
             .Parse, .Parsing, .Canonicalize => true,
-            .WaitingOnImports, .WaitingOnPlatformRequirements, .TypeCheck, .Done => false,
+            .WaitingOnImports, .WaitingOnPlatformRequirements, .TypeCheck, .WaitingToFinish, .Done => false,
         };
         switch (importer.phase) {
             .WaitingOnImports => {
@@ -13733,7 +13922,7 @@ fn observeImportPhases(
                     observations.canonicalized_before_import_canonicalized = true;
                 }
             },
-            .WaitingOnPlatformRequirements, .TypeCheck => {
+            .WaitingOnPlatformRequirements, .TypeCheck, .WaitingToFinish => {
                 observations.reached_type_check = true;
                 if (import_incomplete) observations.type_checked_while_import_incomplete = true;
             },
@@ -13765,7 +13954,7 @@ test "Coordinator canonicalizes a module before its import completes" {
     try std.testing.expect(observations.completed_without_errors);
 }
 
-test "Coordinator type checks a module only after its imports complete" {
+test "Coordinator type checks a module only after its imports publish their interfaces" {
     const allocator = std.testing.allocator;
 
     var tmp_dir = std.testing.tmpDir(.{});
@@ -13776,9 +13965,9 @@ test "Coordinator type checks a module only after its imports complete" {
 
     const observations = try observeImportPhases(allocator, app_path, "main", "Bar");
 
-    // Type checking consumes the imported module's checked output, so it is
-    // what waits: the app root leaves `.WaitingOnImports` only once `Bar` has
-    // completed.
+    // Type checking reads the imported module's interface, so it is what
+    // waits: the app root leaves `.WaitingOnImports` only once `Bar` has
+    // published it.
     try std.testing.expect(observations.reached_type_check);
     try std.testing.expect(!observations.type_checked_while_import_incomplete);
     try std.testing.expect(observations.completed_without_errors);

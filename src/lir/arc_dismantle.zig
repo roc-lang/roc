@@ -2470,6 +2470,10 @@ fn rereadCandidate(
     };
 }
 
+/// A direct call that returns the unit `projection` takes out of a field, on
+/// the outcomes that restitute the argument. The solve ends the field's
+/// observations at the restoring edges of every receipt, so a solve commits
+/// only when each receipt's projection is the take its edges undo.
 const FieldRestitution = struct {
     call_arg: CallArg,
     projection: LIR.CFStmtId,
@@ -3942,6 +3946,19 @@ const ParamEmissionPlaces = struct {
         slot.value_ptr.* = @backingInt(leader);
         return leader;
     }
+
+    /// Whether `local`'s value lives in the ownership place led by `place`:
+    /// a borrow with several lenders lives in the place of each, as ARC's
+    /// ownership-place query counts it.
+    fn inPlace(self: *const ParamEmissionPlaces, leaders: *std.AutoHashMapUnmanaged(u32, u32), local: LIR.LocalId, place: LIR.LocalId) Allocator.Error!bool {
+        if (try self.placeLeader(leaders, local) == place) return true;
+        const extra_anchors = self.solution.extraAnchorsOf(local);
+        if (extra_anchors.len == 0 or !self.placeBindingBorrowed(local)) return false;
+        for (extra_anchors) |anchor| {
+            if (try self.placeLeader(leaders, anchor) == place) return true;
+        }
+        return false;
+    }
 };
 
 /// Where a local's value comes from in the component being solved: the root
@@ -4021,7 +4038,7 @@ fn paramPlaceUsedAfterCall(
     const args = store.getLocalSpan(call.args);
     for (0..GuardedList.borrowLen(args)) |other| {
         if (other == position) continue;
-        if (try places.placeLeader(leaders, GuardedList.at(args, other)) == place) return true;
+        if (try places.inPlace(leaders, GuardedList.at(args, other), place)) return true;
     }
 
     if (scratch.joins_proc != OptionalU32.some(@backingInt(proc))) {
@@ -4038,7 +4055,7 @@ fn paramPlaceUsedAfterCall(
         const facts = try stmtPlaceUses(store, cursor, &places, gpa, &scratch.place_uses);
         if (facts.uses_every_place) return true;
         for (scratch.place_uses.items) |local| {
-            if (try places.placeLeader(leaders, local) == place) return true;
+            if (try places.inPlace(leaders, local, place)) return true;
         }
         if (facts.rebinds == root) continue;
         scratch.successors.clearRetainingCapacity();
@@ -5336,6 +5353,11 @@ pub fn compute(
     defer deferred_takes.deinit(gpa);
     var declined_takes = std.AutoHashMapUnmanaged(u32, void).empty;
     defer declined_takes.deinit(gpa);
+    // The reads of the container being solved whose call's receipt was
+    // declined because the read is no take (see `FieldRestitution`), keyed by
+    // the read's statement.
+    var declined_receipts = collections.DenseMap(LIR.CFStmtId, void).init(gpa);
+    defer declined_receipts.deinit();
     var held_views = std.AutoHashMapUnmanaged(u32, void).empty;
     defer held_views.deinit(gpa);
     // Per read of the container being solved: the earlier read of the same
@@ -5927,6 +5949,7 @@ pub fn compute(
                     try view_demand.append(gpa, demanded);
                 }
                 declined_takes.clearRetainingCapacity();
+                declined_receipts.clearRetainingCapacity();
                 declined_reps.clearRetainingCapacity();
                 reread_sites.clearRetainingCapacity();
                 const order: RereadOrder = .{ .store = store, .reads = candidate.reads.items };
@@ -6079,7 +6102,12 @@ pub fn compute(
                         // result is refined by the explicit alias/discriminant/switch
                         // continuation. This is a total syntactic/metadata boundary:
                         // unsupported continuations simply keep the ordinary schedule.
+                        // The binding must also have exactly one definition: a
+                        // binding defined elsewhere too can reach the call holding
+                        // another value, which must not refill this field.
                         if (!consuming or operand_read_counts[@backingInt(read.target)] != 1) continue;
+                        if (solution.multiple_definitions.isSet(@backingInt(read.target)) or solution.isJoinParam(read.target)) continue;
+                        if (declined_receipts.contains(read.stmt)) continue;
                         // A representative's rereads read its binding, so a
                         // checked call must hand a unit it restores back to
                         // that binding, not to this container's field.
@@ -6113,6 +6141,10 @@ pub fn compute(
                         // every position a row names is owned: each one must
                         // carry a unit the callee can hand back.
                         if ((restitutable & callee_sig.borrowed_params) != 0) continue;
+                        // Nor does it admit an arm whose outcomes disagree
+                        // on what they hand back.
+                        const refining_branches = store.getCFSwitchBranches(store.getCFStmtImmediate(refinement).switch_stmt.branches);
+                        if (arc_sig.defaultOutcomeConflict(solution.sigTable().outcomesOf(.{ .outcomes = outcomes }), refining_branches) != 0) continue;
                         try field_restitutions.append(gpa, .{
                             .call_arg = .{ .stmt = call_stmt_id, .position = position },
                             .projection = read.stmt,
@@ -6511,6 +6543,15 @@ pub fn compute(
                         try declined_takes.put(gpa, @backingInt(read.target), {});
                         declined_any = true;
                     }
+                    // A receipt's read that is no take leaves the field in the
+                    // container, so its call returns nothing to it, and the
+                    // observations past the call must be visible again.
+                    for (field_restitutions.items) |receipt| {
+                        const kind = read_kinds.get(receipt.projection) orelse dismantleInvariant("ARC dismantle lost a receipt's projection");
+                        if (kind.consuming and (solved_mask & receipt.field_mask) == receipt.field_mask) continue;
+                        try declined_receipts.put(receipt.projection, {});
+                        declined_any = true;
+                    }
                     // A representative that is no take leaves the field in the
                     // container, where its rereads must read it.
                     for (reread_rep.items) |reread| {
@@ -6680,8 +6721,8 @@ pub fn compute(
                     }
                 }
                 for (field_restitutions.items) |receipt| {
-                    if ((receipt.field_mask & taken_mask) == 0) continue;
-                    if (!(read_kinds.get(receipt.projection) orelse continue).consuming) continue;
+                    const kind = read_kinds.get(receipt.projection) orelse dismantleInvariant("ARC dismantle lost a receipt's projection");
+                    if (!kind.consuming or (taken_mask & receipt.field_mask) != receipt.field_mask) dismantleInvariant("ARC dismantle committed a receipt whose read is no take");
                     const slot = try result.field_restitution_args.getOrPut(gpa, receipt.call_arg);
                     if (slot.found_existing) {
                         if (slot.value_ptr.place.root != local or
