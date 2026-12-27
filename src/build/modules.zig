@@ -2,7 +2,6 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const stack_budget = @import("../base/stack_budget.zig");
 const Build = std.Build;
 const Module = Build.Module;
 const Step = Build.Step;
@@ -823,6 +822,8 @@ pub const RocModules = struct {
         optimize: OptimizeMode,
         zstd: ?*Dependency,
         test_filters: []const []const u8,
+        /// Main-thread stack, in bytes, for tests that run Roc programs.
+        roc_stack_size: usize,
     ) ModuleTestsResult {
         var tests: std.ArrayList(ModuleTest) = .empty;
         var forced_passes: usize = 0;
@@ -862,7 +863,7 @@ pub const RocModules = struct {
             // Debug call-depth guard assumes the Roc stack budget. On a smaller
             // stack, a program within the guard's depth can fault instead.
             if (module_type == .compile or module_type == .eval) {
-                test_step.stack_size = stack_budget.roc_stack_size;
+                test_step.stack_size = roc_stack_size;
             }
 
             if (module_type == .watch) linkWatchPlatformLibs(test_step, target);
