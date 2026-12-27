@@ -473,7 +473,9 @@ pub const Constants = struct {
     /// imported type, and records where that type's import is written.
     /// 227: a read of a `var` from inside another function is a runtime error
     /// with its own diagnostic, so no closure captures a `var`.
-    pub const CACHE_VERSION = 227;
+    /// 228: each module records the component comparisons of its derived
+    /// `is_eq`s and `to_hash`es whose evidence a type alone may not determine.
+    pub const CACHE_VERSION = 228;
 };
 
 /// Configuration for the Roc cache system.
