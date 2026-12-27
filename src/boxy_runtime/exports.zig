@@ -190,16 +190,6 @@ pub fn roc_desc_build_box(desc: *const TypeDesc, dst: *usize, payload: ?[*]u8) c
     compiled.buildBox(desc, dst, valuePtr(payload), ops());
 }
 
-/// The C-ABI form of `compiled.allocSlot`.
-pub fn roc_desc_slot_alloc(desc: *const TypeDesc, dst: *usize) callconv(.c) void {
-    compiled.allocSlot(desc, dst, ops());
-}
-
-/// The C-ABI form of `compiled.storeSlot`.
-pub fn roc_desc_slot_store(desc: *const TypeDesc, slot: *const usize, value: ?[*]u8, dst: *usize) callconv(.c) void {
-    compiled.storeSlot(desc, slot, valuePtr(value), dst);
-}
-
 /// The C-ABI form of `compiled.listOp`.
 pub fn roc_desc_list_op(request: *const compiled.ListOpRequest) callconv(.c) void {
     compiled.listOp(request, ops());
