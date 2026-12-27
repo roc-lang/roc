@@ -54,13 +54,10 @@ pub const Process = struct {
 };
 
 /// The process among `pid` and its descendants that holds the most memory
-/// right now, or null when `pid` cannot be read. Descendants are followed on
-/// Linux only.
+/// right now, or null when `pid` cannot be read.
 pub fn largestInTree(pid: posix.pid_t) ?Process {
     if (comptime builtin.os.tag == .linux) return linuxLargestInTree(pid, 0);
-    if (comptime builtin.os.tag == .macos) {
-        return .{ .pid = pid, .resident_bytes = macosResidentBytes(pid) orelse return null };
-    }
+    if (comptime builtin.os.tag == .macos) return macosLargestInTree(pid, 0);
     return null;
 }
 
@@ -219,6 +216,28 @@ fn macosResidentBytes(pid: posix.pid_t) ?u64 {
     if (proc_pidinfo(pid, proc_pid_task_info, 0, &info, @sizeOf(ProcTaskInfo)) != @sizeOf(ProcTaskInfo)) return null;
     return info.pti_resident_size;
 }
+
+fn macosLargestInTree(pid: posix.pid_t, depth: usize) ?Process {
+    if (comptime builtin.os.tag != .macos) return null;
+    var largest: Process = .{ .pid = pid, .resident_bytes = macosResidentBytes(pid) orelse return null };
+    if (depth == max_tree_depth) return largest;
+
+    var children: [256]posix.pid_t = undefined;
+    const written = proc_listpids(proc_ppid_only, @intCast(pid), &children, @sizeOf(@TypeOf(children)));
+    const count = @as(usize, @intCast(@max(0, written))) / @sizeOf(posix.pid_t);
+    for (children[0..count]) |child| {
+        const below = macosLargestInTree(child, depth + 1) orelse continue;
+        if (below.resident_bytes > largest.resident_bytes) largest = below;
+    }
+    return largest;
+}
+
+/// Selects the processes whose parent is the given one.
+const proc_ppid_only: u32 = 6;
+
+/// Writes the selected process ids to `buffer` and returns how many bytes it
+/// wrote.
+extern "c" fn proc_listpids(kind: u32, kind_info: u32, buffer: *anyopaque, size: c_int) c_int;
 
 const proc_pid_task_info: c_int = 4;
 

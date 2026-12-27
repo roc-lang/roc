@@ -2008,7 +2008,7 @@ fn retryFailedForAttribution(
                 idx,
                 &.{ "--worker-backend", name },
                 hang_timeout_ms,
-                testMemoryBudget(tc),
+                Pool.budgetBytes(tc),
             );
             // Dupe synthesized error strings into the gpa so the main()
             // cleanup loop (which frees `bd.value` via `gpa.free`) sees
@@ -2114,7 +2114,8 @@ const timeout_result: TestResult = .{
     .backends = undefined,
 };
 
-/// The most any one process of a test may hold resident. Ordinary tests peak
+/// The most any one process of a test may hold resident where the host forks a
+/// test's backends (see `Pool.budgetBytes` for Windows). Ordinary tests peak
 /// near 200 MiB and memory stress tests near 650 MiB, so a test that reaches
 /// its budget is a compiler memory regression.
 fn testMemoryBudget(tc: TestCase) u64 {

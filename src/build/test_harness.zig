@@ -1126,8 +1126,12 @@ pub fn PoolConfig(comptime Spec: type, comptime Result: type) type {
         /// count limits how many tests run at once.
         memory_budget: ?struct {
             /// The most any one process of the given test may hold resident.
+            /// A persistent Windows worker keeps its peak from one test to the
+            /// next, so tests with different budgets need separate pool runs.
             processBytes: *const fn (Spec) u64,
-            /// How many processes of one test can hold that much at once.
+            /// How many processes of one test can hold that much at once. A
+            /// Windows worker does all of a test's work in one process, so its
+            /// budget is that of all of them together.
             processes_per_test: usize = 1,
             /// The result of a test that failed over memory. Text it owns
             /// comes from the allocator, like `deserialize`'s.
@@ -1173,10 +1177,11 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
                 default_timeout_ms;
         }
 
-        /// The most any one process of `spec` may hold resident.
-        fn budgetBytes(spec: Spec) u64 {
+        /// The most any one process of `spec` may hold resident on this host.
+        pub fn budgetBytes(spec: Spec) u64 {
             const budget = cfg.memory_budget orelse return std.math.maxInt(u64);
-            return budget.processBytes(spec);
+            const process_bytes = budget.processBytes(spec);
+            return if (comptime has_fork) process_bytes else process_bytes * budget.processes_per_test;
         }
 
         /// How many of `specs` to run at once: `requested` when the command
@@ -2293,8 +2298,8 @@ test "a process pool fails a test that went over its memory budget, with the pea
 }
 
 test "a process pool stops a test's descendant that goes over the memory budget" {
-    // Only Linux states a process's children (see `host_memory.largestInTree`).
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    // These hosts state a process's children (see `host_memory.largestInTree`).
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
     const result, _ = MemoryTestPool.run(.runaway_descendant);
     try std.testing.expectEqual(.over_budget, result.memory.reason);
 }
