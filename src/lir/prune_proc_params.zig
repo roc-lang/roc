@@ -264,6 +264,7 @@ const Pass = struct {
             if (proc.erased_reuse_arg.get()) |marker| try self.markLive(marker);
             if (proc.erased_capture_arg.get()) |marker| try self.markLive(marker);
         }
+        self.keeps = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(self.allocator, self.param_positions.items.len);
         // A dynamic local's metadata is read wherever the local is, by
         // statements, ARC, and the backends, though no operand names it.
         var metadata: DynMetadata = .empty;
@@ -339,8 +340,7 @@ const Pass = struct {
     fn decide(self: *Pass) Allocator.Error!bool {
         const store = self.store;
         self.pruned.clearRetainingCapacity();
-        self.keeps.deinit(self.allocator);
-        self.keeps = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(self.allocator, self.param_positions.items.len);
+        self.keeps.unsetAll();
         for (self.param_positions.items, 0..) |param, index| {
             const args = store.getLocalSpan(store.getProcSpecImmediate(@fromBackingInt(param.proc)).args);
             if (self.live.isSet(@backingInt(GuardedList.at(args, param.position)))) self.keeps.set(index);
