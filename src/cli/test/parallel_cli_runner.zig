@@ -9405,7 +9405,7 @@ fn customIssue14418PercentInOutputFolderRejected(
         .exit = .{ .code = 1 },
         .stdout_exact = "",
         .contains = &.{
-            .{ .stream = .stderr, .text = "Percent Sign in Folder Name" },
+            .{ .stream = .stderr, .text = "percent sign in folder name" },
             .{ .stream = .stderr, .text = "p%c" },
             .{ .stream = .stderr, .text = "--output" },
         },
@@ -9547,7 +9547,7 @@ fn customIssue14418PercentInCacheFolder(
             .exit = .{ .code = 1 },
             .stdout_exact = "",
             .contains = &.{
-                .{ .stream = .stderr, .text = "Percent Sign in Folder Name" },
+                .{ .stream = .stderr, .text = "percent sign in folder name" },
                 .{ .stream = .stderr, .text = "h%2Fx" },
                 .{ .stream = .stderr, .text = "ROC_CACHE_DIR" },
             },
