@@ -2410,7 +2410,7 @@ pub const Interpreter = struct {
                 .assign_packed_erased_fn => |assign| if (self.store.stmtRow(assign.data).frame) try packs.append(self.allocator, stmt_id),
                 .dyn => |dyn| switch (self.store.stmtRow(dyn.data)) {
                     .erased_slot => |slot| if (slot.storage == null) try packs.append(self.allocator, stmt_id),
-                    .frame_alloc, .frame_region, .place, .address, .table_entry, .copy, .field_addr, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record, .record_update, .tag, .list, .box, .slot_alloc, .slot_store, .eq, .hash, .inspect, .call_erased, .closure, .view, .adapt => {},
+                    .frame_alloc, .frame_region, .place, .address, .table_entry, .copy, .field_addr, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record, .record_update, .tag, .list, .box, .eq, .hash, .inspect, .call_erased, .closure, .view, .adapt => {},
                 },
                 .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => {},
             }
@@ -9023,31 +9023,6 @@ pub const Interpreter = struct {
                 };
                 const dst = try self.targetStorage(frame, target);
                 @memcpy(dst[0..@sizeOf(RocList)], std.mem.asBytes(&list));
-                try self.finishResultStorage(frame, stmt_id, target, dst);
-            },
-            .slot_alloc => |s| {
-                const payload = try self.descAt(frame, s.desc);
-                const word: usize = if (payload.size == 0) 0 else blk: {
-                    const data = try self.allocRocDataWithRc(payload.size, payload.alignment, payload.containsRefcounted());
-                    @memset(data[0..payload.size], 0);
-                    // Its payload holds no value until `slot_store` fills it.
-                    if (builtin.mode == .debug) try self.inflight_zeroed_box_payloads.put(self.allocator, @intFromPtr(data), {});
-                    break :blk @intFromPtr(data);
-                };
-                const dst = try self.targetStorage(frame, target);
-                @as(*align(1) usize, @ptrCast(dst)).* = word;
-                try self.finishResultStorage(frame, stmt_id, target, dst);
-            },
-            .slot_store => |s| {
-                const payload = try self.descAt(frame, s.desc);
-                const word = @as(*align(1) const usize, @ptrCast(try self.localBytes(frame, s.slot))).*;
-                if (payload.size != 0) {
-                    const data: [*]u8 = @ptrFromInt(word);
-                    @memcpy(data[0..payload.size], (try self.localBytes(frame, s.value))[0..payload.size]);
-                    if (builtin.mode == .debug) _ = self.inflight_zeroed_box_payloads.remove(word);
-                }
-                const dst = try self.targetStorage(frame, target);
-                @as(*align(1) usize, @ptrCast(dst)).* = word;
                 try self.finishResultStorage(frame, stmt_id, target, dst);
             },
             .box => |b| {

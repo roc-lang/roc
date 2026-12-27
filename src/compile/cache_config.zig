@@ -475,8 +475,10 @@ pub const Constants = struct {
     /// with its own diagnostic, so no closure captures a `var`.
     /// 228: each module records the component comparisons of its derived
     /// `is_eq`s and `to_hash`es whose evidence a type alone may not determine.
-    /// 229: the identifiers of the methods derived parsers and encoders call.
-    pub const CACHE_VERSION = 229;
+    /// 229: a rejected reference to a local value from a function inside its own
+    /// definition has a diagnostic of its own.
+    /// 230: the identifiers of the methods derived parsers and encoders call.
+    pub const CACHE_VERSION = 230;
 };
 
 /// Configuration for the Roc cache system.

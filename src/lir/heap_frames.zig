@@ -1050,7 +1050,7 @@ const Cycle = struct {
                             continue;
                         },
                         // The other views are of heap storage.
-                        .frame_alloc, .frame_region, .place, .address, .table_entry, .copy, .list_item_addr, .box_payload_addr, .tag_discriminant, .record, .record_update, .tag, .list, .box, .slot_alloc, .slot_store, .eq, .hash, .inspect, .call_erased, .closure, .view, .adapt => continue,
+                        .frame_alloc, .frame_region, .place, .address, .table_entry, .copy, .list_item_addr, .box_payload_addr, .tag_discriminant, .record, .record_update, .tag, .list, .box, .eq, .hash, .inspect, .call_erased, .closure, .view, .adapt => continue,
                     };
                     const dyn = store.localDyn(target) orelse continue;
                     if (dyn.storage != .view) continue;
@@ -1985,7 +1985,7 @@ const SegmentBuilder = struct {
                 call.deferred = false;
                 if (!call.reuse_closure) next = try self.releaseClosure(call.closure, next, origin);
             },
-            .frame_region, .place, .address, .table_entry, .copy, .list_item_addr, .box_payload_addr, .tag_discriminant, .record, .record_update, .tag, .list, .box, .slot_alloc, .slot_store, .eq, .hash, .inspect, .closure, .view, .adapt => return stmt,
+            .frame_region, .place, .address, .table_entry, .copy, .list_item_addr, .box_payload_addr, .tag_discriminant, .record, .record_update, .tag, .list, .box, .eq, .hash, .inspect, .closure, .view, .adapt => return stmt,
         }
         try chain.dyn(target, op);
         return self.takeStmt(try chain.finish(next));
