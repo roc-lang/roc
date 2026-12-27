@@ -13998,9 +13998,23 @@ states between the two types.
 
 Body exposure is bounded by the existing source-body admission and cumulative
 65,536-unit growth budget. The active inline stack is an explicit termination
-proof: an acyclic call needs no constructor-size measure, while recursive
-re-entry is admitted only when both frames have exact constructor sizes and the
-new size is strictly smaller. Exhausting either bound retains the ordinary call.
+proof: an acyclic call needs no constructor-size measure, and a call of a
+function already being inlined is admitted in two cases. The first is that both
+frames have exact constructor sizes and the new size is strictly smaller. The
+second is that some argument is known to be one source function in the active
+frame and a different one in the call, and neither the call nor any frame
+between the two copies code the program shares between places. A frame copies
+shared code unless its function is one the program refers to once, or it is
+passed such a function. A program has finitely many source functions, so an
+endless chain of frames would repeat one choice of known functions endlessly,
+and the size strictly decreases along those. Each copy the second case makes is
+made for a function referred to in one place, so the copies grow with the
+program and not with the number of paths through it, which can double with
+every type that holds another twice. A format's field writer calls the encoder
+of the field it writes, and a record in that field calls the same writer with
+its own field's encoder, so the second case is what resolves every field of a
+nested record to its encoder. Exhausting either bound retains the ordinary
+call.
 
 Tag-case fusion runs under both lowering strategies, in every
 inline mode, at every optimization level, and in every procedure: literal tag
@@ -31862,11 +31876,43 @@ exactly as before these rules, when:
   argument it lent, where an owned return takes the argument's unit through
   the merged borrow, as before these rules;
 - it, or a borrowed binding that borrows through it, is an argument at a
-  borrowed position of a procedure in the caller's emission unit whose
-  parameter a demanded binding reads through (the procedure retains a
-  field or payload it reads out of the parameter): dismantle analysis may
-  give that call an owned variant that takes the read instead (see "Mode
-  Specialization"), and that variant takes the unit its argument holds;
+  borrowed position of a procedure in the caller's emission unit that consumes
+  the parameter there. A procedure consumes a parameter that a demanded
+  binding reads through (the procedure retains a field or payload it reads out
+  of the parameter), and one that it passes on, whole or by a borrow through
+  it, at a position that is consumed in this same sense or that is a worker
+  position of the next rule. Dismantle analysis may give that call an owned
+  variant that takes the read, or forwards the unit to a variant that does
+  (see "Mode Specialization"), and that variant takes the unit its argument
+  holds. So a list wrapped in a record is appended to in place however many
+  procedures only pass the record along before one of them appends. None of
+  the borrows this rule follows is an item of a list or the payload of a box:
+  those stay in their lender's allocation, so whoever consumes one retains it
+  whether its lender is owned or not, and a loop that passes each item of a
+  list on borrows the list. This rule applies only where some use of the
+  merged borrow is the last read of its operand's place (a binding, and the
+  fields and payloads read out of it to reach the operand). There the place's
+  unit is free, and a borrow would keep the place's container live past its
+  own last read, so a call given both the container and the merged borrow
+  could not take the container. A place read after every use of the merged
+  borrow keeps its unit throughout: the procedure may consume its parameter on
+  some paths only, and only a part of it, so owning would retain more, and
+  more often, than the procedure's own retain does. Reads of the container's
+  other parts leave the place alone, so an encoder that wraps each field of a
+  record in turn hands each one over, and one that wraps the whole record once
+  per field lends it until the last. A borrowed call result cannot move out of
+  its lender, so it has the whole lender as its place. An item of a list, the
+  payload of a box, and any part of one have no place, because no unit of
+  theirs is ever free: a merged borrow of one stays borrowed here. An operand
+  that is itself a merged borrow holds no unit of its own, so what counts is
+  whether one of the values it was made from can hand one over. A capture
+  record always can: `erased_capture_take` acquires its values apart from the
+  allocation holding them. A constant has no unit to hand over, so a join
+  parameter that takes an item on one path and a constant on another stays
+  borrowed. A join parameter has one operand per written value and is demanded
+  when any of them passes this test: the procedure takes the unit on those
+  paths, and every other path pays one retain whether the parameter owns or
+  borrows;
 - it, or a borrowed binding that borrows through it, is an argument at a
   borrowed position of a worker another module may call, other than a
   borrowed return's lender or a demand hole: dismantle analysis selects that
@@ -31887,15 +31933,18 @@ exactly as before these rules, when:
   takes no unit from its lender (`erased_capture_take`);
 - no lender qualifies, so it resolves owned anyway.
 
-A demand can flip a parameter to owned and so make another procedure's
-return owned in turn, so the solver settles these demands to a fixpoint
-before it decides which returns borrow. A join parameter's demand flows
-only through the values that jumps write into it: each written value supplies
-the unit, as an owned join parameter's incoming values always have. A
-parameter the join binds directly, by an operation such as a copy of a
-procedure parameter, passes no demand to that operation's input: the binding
-retains its input instead, so a loop that owns what it carries does not make
-its procedure's callers give up their own units.
+A demand can flip a parameter to owned and so make another procedure's return
+owned in turn, so the solver settles these demands to a fixpoint before it
+decides which returns borrow. Each round is one worklist over the bindings a
+consumed value borrows through, and a consumed parameter adds the arguments of
+the calls that may select its owned variant, so a chain of forwarding
+procedures costs one visit per binding, not one round per call. A join
+parameter's demand flows only through the values that jumps write into it: each
+written value supplies the unit, as an owned join parameter's incoming values
+always have. A parameter the join binds directly, by an operation such as a
+copy of a procedure parameter, passes no demand to that operation's input: the
+binding retains its input instead, so a loop that owns what it carries does not
+make its procedure's callers give up their own units.
 
 Emission keeps every anchor live until the borrow's last use: a use of a
 borrowed binding is a use of each of its anchors' liveness groups, and an
