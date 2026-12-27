@@ -1520,6 +1520,13 @@ pub const Interpreter = struct {
         );
     }
 
+    /// The ownership slots of borrowed parameter `position` the procedure
+    /// never reads, as a residual-shell span (`LirProcSpec.rc_param_unread_slots`).
+    fn unreadParamSlots(self: *const LirInterpreter, proc_spec: LirProcSpec, position: usize) LIR.U32Span {
+        if (position >= 64 or (proc_spec.rc_borrowed_params & (@as(u64, 1) << @intCast(position))) == 0) return .empty();
+        return self.store.paramUnreadSlots(proc_spec, position);
+    }
+
     fn setLocalCheckedWithResidualShell(
         self: *LirInterpreter,
         frame: *Frame,
@@ -2230,7 +2237,10 @@ pub const Interpreter = struct {
                 }
                 frame.setLocal(param, coerced);
             } else {
-                try self.setLocalChecked(&frame, null, param, coerced, false);
+                // A borrowed struct parameter's caller may have given away
+                // the slots its body never reads (design.md "Borrowed Read
+                // Slots"), so only the others hold live units.
+                try self.setLocalCheckedWithResidualShell(&frame, null, param, coerced, false, self.unreadParamSlots(proc_spec, i), .items);
             }
         }
         const body = self.requireProcBody(proc_id, proc_spec);
@@ -5533,11 +5543,14 @@ pub const Interpreter = struct {
                 const result = builtins.str.strJoinWithC(self.valueToRocListForLayout(args[0], arg_layout), valueToRocStr(args[1]), &self.roc_ops);
                 break :blk self.rocStrToValue(result, ll.ret_layout);
             },
-            .str_from_parts => blk: {
+            .str_from_parts, .str_from_parts_borrowed => blk: {
                 const parts = try self.allocator.alloc(RocStr, args.len);
                 defer self.allocator.free(parts);
                 for (args, parts) |arg, *part| part.* = valueToRocStr(arg);
-                const result = try self.callGuarded(builtins.str.strFromParts, .{ parts, &self.roc_ops });
+                const result = if (ll.op == .str_from_parts)
+                    try self.callGuarded(builtins.str.strFromParts, .{ parts, updateModeForArg0(ll.unique_args), &self.roc_ops })
+                else
+                    try self.callGuarded(builtins.str.strFromPartsBorrowed, .{ parts, &self.roc_ops });
                 break :blk self.rocStrToValue(result, ll.ret_layout);
             },
             .str_with_capacity => blk: {
@@ -7980,7 +7993,11 @@ pub const Interpreter = struct {
                 }
                 break :blk if (av < 0) -%av else av;
             },
-            .abs_diff => if (av > bv) av -% bv else bv -% av,
+            .abs_diff => blk: {
+                const diff = if (av > bv) av -% bv else bv -% av;
+                if (diff < 0) return self.triggerCrash(CheckedArithmetic.decAbsDiffOverflowMessage());
+                break :blk diff;
+            },
             .mul => blk: {
                 const result = RocDec.mulWithOverflow(RocDec{ .num = av }, RocDec{ .num = bv });
                 if (result.has_overflowed) return self.triggerCrash("Decimal multiplication overflowed!");

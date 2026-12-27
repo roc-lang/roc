@@ -28,7 +28,8 @@
 //!
 //! A local qualifies only when every write to it is a static-backed literal or
 //! a read of all or part of a local that qualifies, so a loop that carries a
-//! constant list in a join parameter releases it for free. `writers` marks the
+//! constant list in a join parameter releases it for free. A procedure's
+//! arguments never qualify: a call writes them. `writers` marks the
 //! writes that are not binders and classifies literals and copies; every other
 //! binder comes from the shared definition walk, whose exhaustive switch
 //! forces a decision for each new statement kind.
@@ -95,6 +96,12 @@ pub fn compute(allocator: Allocator, store: *const LirStore, literals: Literals)
         .other_written = try std.DynamicBitSetUnmanaged.initEmpty(allocator, count),
     };
     defer pass.deinit(allocator);
+    // A procedure starts with its caller's values in its arguments. One that
+    // is also a loop's parameter is written on the way around the loop, too.
+    for (0..store.procSpecCount()) |index| {
+        const args = store.getLocalSpan(store.getProcSpecImmediate(@fromBackingInt(@intCast(@as(u32, @intCast(index))))).args);
+        for (0..args.len) |arg| pass.markOther(GuardedList.at(args, arg));
+    }
     for (0..store.cfStmtCount()) |index| try pass.writers(allocator, @fromBackingInt(@intCast(@as(u32, @intCast(index)))));
 
     var copies = try CopyTargets.init(allocator, count, pass.copies.items);
@@ -102,8 +109,7 @@ pub fn compute(allocator: Allocator, store: *const LirStore, literals: Literals)
     var work: std.ArrayList(u32) = .empty;
     defer work.deinit(allocator);
 
-    // A local with no write at all, such as a procedure argument, holds
-    // whatever its caller passed.
+    // A local with no write at all has no image data written to it.
     var ruled_out = try pass.static_written.clone(allocator);
     defer ruled_out.deinit(allocator);
     ruled_out.setUnion(pass.copy_written);
@@ -486,6 +492,34 @@ test "a join parameter that also copies an unwritten local does not hold image d
     // The alias copies the parameter around the back edge, so it is ruled
     // out with it.
     try std.testing.expect(!immortal.contains(fixture.alias));
+}
+
+test "a procedure argument that a loop also writes a static literal to does not hold image data" {
+    var store = LirStore.init(std.testing.allocator);
+    defer store.deinit();
+    const static = try store.addLocal(.{ .layout_idx = .str });
+    const arg = try store.addLocal(.{ .layout_idx = .str });
+    var joins = Body.JoinParamIndex.init(std.testing.allocator);
+    defer joins.deinit();
+    const id = joins.freshJoinPoint();
+    var back = try store.addCFStmt(.{ .jump = .{ .target = id } }, .test_fixture);
+    back = try store.addCFStmt(.{ .set_local = .{ .target = arg, .value = static, .mode = .initialize_join_param, .next = back } }, .test_fixture);
+    // Only the literal's kind decides immortality, so its slot is never read.
+    back = try store.addCFStmt(.{ .assign_literal = .{ .target = static, .value = .{ .static_data = .{ .id = undefined } }, .next = back } }, .test_fixture);
+    const enter = try store.addCFStmt(.{ .jump = .{ .target = id } }, .test_fixture);
+    const args = try store.addLocalSpan(&.{arg});
+    const body = try store.addCFStmt(.{ .join = .{ .id = id, .params = args, .body = back, .remainder = enter } }, .test_fixture);
+    _ = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(0),
+        .args = args,
+        .body = .some(body),
+        .ret_layout = .str,
+    }, .none);
+    var immortal = try compute(std.testing.allocator, &store, .static_data);
+    defer immortal.deinit(std.testing.allocator);
+    try std.testing.expect(immortal.contains(static));
+    try std.testing.expect(!immortal.contains(arg));
 }
 
 test "copy targets are grouped by source" {

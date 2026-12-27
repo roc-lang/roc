@@ -963,3 +963,31 @@ expect {
 	}
 	ok
 }
+
+# An optional field's slot and the value it holds are at one checked cursor, so
+# a parser still records the field names of a record held there.
+OptionalPoint := { x : I64, note ?: { text : Str } }.{
+	parser_for : _
+}
+
+OptionalRecords : {
+	a ?: { n : I64 },
+	b ?: { c ?: { d ?: I64 } },
+	e ?: (I64, { s : Str }),
+	f ?: OptionalPoint,
+	g : List({ h ?: { i : Bool } }),
+}
+
+parse_optional_records : Str -> Try(OptionalRecords, _)
+parse_optional_records = |s| Json.parse(s)
+
+expect {
+	parsed = parse_optional_records("{\"a\":{\"n\":1},\"b\":{\"c\":{\"d\":2}},\"e\":[3,{\"s\":\"x\"}],\"f\":{\"x\":4,\"note\":{\"text\":\"y\"}},\"g\":[{\"h\":{\"i\":true}},{}]}")?
+	point = parsed.?f ?? { x: 0 }
+	(parsed.?a ?? { n: 0 }).n == 1 and (parsed.?e ?? (0, { s: "" })) == (3, { s: "x" }) and point.x == 4 and (point.?note ?? { text: "" }).text == "y" and parsed.g.len() == 2
+}
+
+expect {
+	parsed = parse_optional_records("{\"g\":[]}")?
+	(parsed.?a ?? { n: 7 }).n == 7 and parsed.g.is_empty()
+}

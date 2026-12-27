@@ -19,7 +19,6 @@ const OwnedCheckedModule = struct {
 
 const ModuleData = struct {
     env: *ModuleEnv,
-    top_level_defs_by_ident: std.AutoHashMapUnmanaged(Ident.Idx, CIR.Def.Idx) = .{},
     ownership: union(enum) {
         borrowed,
         owned_checked: OwnedCheckedModule,
@@ -43,7 +42,6 @@ const ModuleData = struct {
     }
 
     fn deinit(self: *ModuleData, allocator: Allocator) void {
-        self.top_level_defs_by_ident.deinit(allocator);
         switch (self.ownership) {
             .borrowed => {},
             .owned_checked => |owned| {
@@ -122,24 +120,6 @@ pub const Modules = struct {
 
         for (source_modules, 0..) |source_module, i| {
             modules[i] = try source_module.initModuleData(allocator);
-        }
-
-        for (modules, 0..) |*module_data, i| {
-            const module_ = Module{
-                .allocator = allocator,
-                .module_idx = @intCast(i),
-                .data_store = module_data,
-            };
-            for (module_.moduleEnvConst().store.sliceDefs(module_.moduleEnvConst().top_level_value_defs)) |def_idx| {
-                const def = module_.def(def_idx);
-                if (def.data.kind != .let) continue;
-                if (def.pattern.data == .assign) {
-                    const assign = def.pattern.data.assign;
-                    const def_result = try module_data.top_level_defs_by_ident.getOrPut(allocator, assign.ident);
-                    std.debug.assert(!def_result.found_existing);
-                    def_result.value_ptr.* = def_idx;
-                }
-            }
         }
 
         return .{
@@ -278,10 +258,6 @@ pub const Module = struct {
 
     pub fn defType(_: @This(), idx: CIR.Def.Idx) Var {
         return ModuleEnv.varFrom(idx);
-    }
-
-    pub fn topLevelDefByIdent(self: @This(), ident: Ident.Idx) ?CIR.Def.Idx {
-        return self.data_store.top_level_defs_by_ident.get(ident);
     }
 
     /// Return the checked module's method definition table for static-dispatch lowering.
