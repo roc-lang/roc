@@ -4112,8 +4112,7 @@ const InFlightReference = struct {
 const InFlightTarget = union(enum) {
     def: CIR.Def.Idx,
     /// A local binding that holds an in-flight reference of its own
-    /// (`Check.in_flight_locals`).
-    /// or a local function whose own boundary has not run.
+    /// (`Check.in_flight_locals`), or a local function whose own boundary has not run.
     local: CIR.Pattern.Idx,
 };
 
@@ -4164,7 +4163,7 @@ const InFlightLocal = struct {
     /// The outermost local function whose boundary the binding's references
     /// wait for, or null when they lead to a definition.
     leads_to: collections.OptionalId(CIR.Pattern.Idx),
-    /// The variables the binding's type quantifies, once it has generalized:
+    /// The variables the binding's scheme quantifies, once it has generalized:
     /// each use instantiates them.
     quantified: VarRange = .{ .start = 0, .len = 0 },
 };
@@ -55517,6 +55516,8 @@ const SharedRequirement = struct {
             /// The variables a use of a scheme whose type reaches one can
             /// still refine.
             inputs: VarRange,
+            /// The variables a boundary further out quantifies.
+            open: VarRange,
             /// `sharedRequirementShape`, once something compares it.
             shape: ?[32]u8 = null,
             /// How it was made, for a relation no scheme held: another one at
@@ -55628,6 +55629,16 @@ const RequirementSharing = struct {
         return self.members.contains(.{ .def = def_idx orelse return false });
     }
 
+    /// Whether `member` leaves a requirement on a variable that is still open
+    /// to the boundary that quantifies it: what is around a local function is
+    /// open at the function's own boundary, and only the function holds it.
+    fn leavesOpen(self: *const RequirementSharing, member: InFlightTarget) bool {
+        return switch (self.boundary) {
+            .group => false,
+            .local => !self.boundary.owns(member),
+        };
+    }
+
     /// Whether a local binding's scheme states each requirement of its body
     /// itself, as a definition's does.
     fn statesOwnRequirements(self: *const RequirementSharing, pattern: CIR.Pattern.Idx) bool {
@@ -55701,6 +55712,11 @@ const RequirementSharing = struct {
 /// instantiates its own variables at each use. A requirement on one of them is
 /// the local binding's, and each use of the binding needs it at the types the
 /// use gives them.
+///
+/// A local function is a group of one. What its body requires can also reach a
+/// variable of a function still open around it. Such a requirement is the
+/// function's own until the boundary that quantifies the variable, which reads
+/// the same references again.
 ///
 /// `env` is at the boundary's own rank, or, for a local function, at that of
 /// the scope around it.
@@ -56078,7 +56094,8 @@ fn noteSharedRequirementForLocalProcedures(
         };
         if (self.scheme_owner_local_procedures.get(owner)) |pattern| if (self.local_procedure_candidates.getPtr(pattern)) |candidate| {
             const stated = switch (shared.kind) {
-                .explicit => false,
+                // A method's boundary further out is still to state it.
+                .explicit => |explicit| explicit.open.len != 0 and sharing.local_type_parts.contains(pattern) and sharing.leavesOpen(.{ .local = pattern }),
                 .attached => stated: {
                     var interface = self.reach_marks.acquire();
                     defer self.reach_marks.release(&interface);
@@ -56450,6 +56467,11 @@ fn judgeSharedRequirements(self: *Self, sharing: *RequirementSharing, first: usi
         for (shared[first..], first..) |entry, index| {
             sharing.standings.items[sharing.cell(index, member_index)] = switch (entry.kind) {
                 .explicit => |explicit| explicit: {
+                    // The boundary that quantifies the variable answers for a
+                    // method, from the scheme of the function around it.
+                    if (sharing.leavesOpen(member)) for (explicit.open.slice(sharing.relation_vars.items)) |var_| {
+                        if (!interface.contains(var_)) break :explicit .enclosing;
+                    };
                     for (explicit.undecided.slice(sharing.relation_vars.items)) |var_| {
                         if (interface.contains(var_)) continue;
                         if (sharing.boundary.owns(member)) break :explicit .undetermined;
@@ -56552,9 +56574,16 @@ fn sharedExplicitRequirement(
     while (iter.next()) |var_| {
         if (self.codecRelationVarIsInput(var_, &declared, requirement.constraint.fn_name)) try relation_vars.append(self.gpa, var_);
     }
+    const open_start: u32 = @intCast(relation_vars.items.len);
+    iter = relation.constKeyIterator();
+    while (iter.next()) |var_| {
+        const desc = self.types.resolveVar(var_).desc;
+        if (desc.rank != .generalized and canonical_type_keys.isIdentityVariable(desc)) try relation_vars.append(self.gpa, var_);
+    }
     return .{ .requirement = requirement, .kind = .{ .explicit = .{
         .undecided = .{ .start = undecided_start, .len = inputs_start - undecided_start },
-        .inputs = .{ .start = inputs_start, .len = @as(u32, @intCast(relation_vars.items.len)) - inputs_start },
+        .inputs = .{ .start = inputs_start, .len = open_start - inputs_start },
+        .open = .{ .start = open_start, .len = @as(u32, @intCast(relation_vars.items.len)) - open_start },
     } } };
 }
 

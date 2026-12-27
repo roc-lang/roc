@@ -8400,7 +8400,10 @@ functions in its body are judged as those of a definition's are. A reference
 that waits for nothing further out is finished at that boundary, and so is
 every local binding that held one (`InFlightLocal.leads_to`): a later use of
 them is an ordinary use. When the function also refers to something open around
-it, its references stay for that boundary to judge as well.
+it, its references stay for that boundary to judge as well. A requirement that
+reaches a variable still open there, such as the codec of `{ x: outer(0), v: v }`
+in a recursive `outer`, stays on the function's scheme alone until that boundary,
+which quantifies the variable, answers for the encoder too.
 
 A local binding with a type of its own is a step of the propagation between the
 definitions, because each use of it instantiates it separately. In
