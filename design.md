@@ -819,10 +819,9 @@ spelled; a unit image reads the pool form back
 (`UnitImage.poolDigestOfName`), and the backend asserts at compile time that
 its prefix is `lir.Program`'s.
 
-Debug information shows a procedure by its source name and states its
-`roc__p{hash}` symbol as the linkage name ("Procedure Source Names"), so
-tools that read debug info show Roc names while the symbol stays the one
-cached code links under.
+Debug information shows a procedure by its source name alone ("Procedure
+Source Names"), while the `roc__p{hash}` symbol stays the one cached code links
+under. The symbol table is what connects a procedure's address to its symbol.
 
 A symbol's scope says whether its name means the same thing in every program,
 which decides whether code referring to it can be cached and linked into
@@ -916,15 +915,17 @@ top-level `expect`, a destructuring top-level definition, or a REPL expression
 has no enclosing name, and its name is the part after the dot alone. Every
 consumer reads these names; none derives one.
 
-Both native backends put the name in debug information as the subprogram's
-name, with the procedure's symbol as its linkage name; a procedure with no
-source name is shown by its symbol alone. The LLVM backend reads the name from
-the LIR store. The dev backend lifts a procedure's code into an excerpt that
-outlives the LIR it came from, so the excerpt carries the name beside the
-procedure's location (`CodeExcerpt.Excerpt.name`), through unit pieces and
-their cache encoding and through composition, to the DWARF subprogram entry
-(`Dwarf.ProcEntry`). The first placement of an identity supplies the name and
-location its code reports, as it supplies the code.
+Both native backends put the name in debug information as the subprogram's name
+(`DW_AT_name`); a procedure with no source name is named by its symbol. A
+subprogram never has a linkage name (`DW_AT_linkage_name`): tools that find one,
+GDB and `addr2line` among them, show it in place of the name, and a content hash
+demangles to nothing. The LLVM backend reads the name from the LIR store. The
+dev backend lifts a procedure's code into an excerpt that outlives the LIR it
+came from, so the excerpt carries the name beside the procedure's location
+(`CodeExcerpt.Excerpt.name`), through unit pieces and their cache encoding and
+through composition, to the DWARF subprogram entry (`Dwarf.ProcEntry`). The
+first placement of an identity supplies the name and location its code reports,
+as it supplies the code.
 
 A procedure's source location (`LirStore.procLoc`) is where its function is
 defined: the lambda it was written as, or, for a function that is not a source
@@ -15134,6 +15135,19 @@ defaults` in `type_checking_integration.zig` pins the accepted side, and
 `issue 10763 - a stored call result is monomorphic` pins that two wrong
 arguments of one call are each reported.
 
+A requirement a row variable holds about a record or tag union in a formal
+parameter that is not yet related to its argument waits until it is
+(`waiting_on_call_argument`). The callee's row variable can meet the caller's
+type through an earlier argument while that record is still the callee's own:
+in `forward = |a, b| both(a, b)` with `both : { id : Str, ..r }, { key : Str,
+..r } -> Bool where [r.is_eq : r, r -> Bool]`, `a` makes the row variable
+`forward`'s before `b` is related, and the requirement about `both`'s second
+record is decided once that record is `b`, against the requirement
+`forward`'s annotation states about `b` or the type a caller supplies for it,
+never against `both`'s own record. Pinned by
+`test/cli/methods_on_open_rows/TwoRowRecordsForwarded.roc` and
+`src/check/test/issue_14022_test.zig`.
+
 Once every argument has related, the dispatch requirements those relations
 determined settle before the call's result relates to anything around it, as
 a method call's own dispatch settles at the call. An instantiated callee's
@@ -17629,6 +17643,12 @@ standing for that record type. The binding holds one requirement, and
 publishes one evidence parameter, per method and per record type ending in
 the variable, and a body's method call is related to the one stated on the
 value it is called on.
+A body can make two of those record types one type, as `has = |items, item|
+items.contains(item)` does with `has : List({ id : U64, ..r }), { id : U64,
+..r } -> Bool where [r.is_eq : r, r -> Bool]`. Both statements are then about
+that type, so either answers a call on it, and a call one of them already
+answered keeps that one (`recordedWhereMethodSignature`). Pinned by
+`test/cli/methods_on_open_rows/TwoRowRecordsMadeOne.roc`.
 A requirement on `ρ` therefore never depends on which of those records the
 body called the method on.
 
@@ -17701,7 +17721,12 @@ encodes `r` with the encoder each caller supplies, a plain record's derived
 one or a nominal type's own. A derived `map`, `map!`, parser
 or encoder is not held: its derivation decides the row it is derived over
 exactly, closing what it reads (`closeTagRowsForDerivation`), so it is decided
-where it is; a requirement such a derivation leaves on a row variable, about
+where it is. A requirement a callee's scheme carries is not such a call:
+it is already one a row variable holds, and when that row variable becomes a
+row that still ends in a row variable (`{ name : Str, ..r2 }`), the new row
+variable holds it, whatever its method, so `forward = |r| encode(r)` passes
+`encode`'s encoder requirement on to each of its own callers. A requirement such a
+derivation leaves on a row variable, about
 the fields or tags the row stands for rather than the whole value, is
 published as a pathless `row_remainder` evidence parameter dispatching on the
 row variable itself. A literal's conversion
@@ -26289,9 +26314,11 @@ identity digest, its lookup, and its body all follow the shaped type, and two
 requests that agree on everything their body demands reuse one
 specialization. A request is not shaped when a slot is a checking error, when
 its function is also used as a value (a value's type is the program's), when
-its identity depends on its lexical context or a codec contract, or when the
-shaped signature would hold, anywhere in an argument or the result, a type
-Lambda Solved could change (`LayoutKey.solvingCanChange`): a function, a boxed
+its identity depends on its lexical context or a codec contract, when it has
+more parameters than ARC tracks modes for (`max_demand_shaped_params`, past which
+every position is owned, while a parameter holding a hole must be borrowed), or
+when the shaped signature would hold, anywhere in an argument or the result, a
+type Lambda Solved could change (`LayoutKey.solvingCanChange`): a function, a boxed
 erased callable included, or a tag row other than the backing of a builtin
 whose layout is fixed (`Bool`'s). Lambda Solved relates nothing across
 a shaped call, so no lambda set, and no erased callable's member set, ever
@@ -26320,35 +26347,56 @@ lifting preserves the mark.
 The hole is a type of its own in Monotype, Monotype's instantiation graph,
 Lambda Solved, and Lambda Mono, and a layout of its own (`LayoutTag.hole`):
 zero-sized, never refcounted, equal only to itself. Analysis places it only
-as a `List` item or `Box` payload in a parameter type, so a hole-holding value
-is always a list or box header, which every item type shares. A list or box of
-holes is an ordinary list or box layout, distinct from the zero-sized-item
-forms, and `builtinListAbi`/`builtinBoxAbi` report no item for it.
+behind a `List` or `Box` in a parameter type, so a hole-holding value is a list
+or box header, which every item type shares, or a struct with such a header in
+one of its fields. The list or box may hold the hole itself or an item that
+holds one in turn (`List(List(a))`, `List(Key(a))`, a recursive record's list of
+itself). A list or box of holes is an ordinary list or box layout, distinct from
+the zero-sized-item forms, and `builtinListAbi`/`builtinBoxAbi` report no item
+for it.
+
+`layout.Store.layoutHoldsHole` answers whether a layout reaches a hole at any
+depth. The store settles that fact when it finishes the layout, beside the
+layout's recursive-cycle fact (`Store.LayoutFacts`), so each query is one read;
+a recursive component's members hold a hole together.
 
 `layout.Store.acceptsAtHoles` is the one relation later stages use where a
 value meets a hole: a layout accepts another when they are equal, when the
 expected one is a list or box of holes and the actual one is a list or box,
-or when both are structs of one shape whose fields accept pairwise. Direct LIR lowers a shaped call's arguments at their own types, and
-its local assignments and representation boundaries accept a value at a
+when both are lists or both boxes whose items accept, or when both are structs
+of one shape whose fields accept pairwise. Direct LIR lowers a shaped call's
+arguments at their own types, and its local assignments and representation boundaries accept a value at a
 hole-holding layout; an inlined shaped body binds its parameters to the
 caller's locals directly. When a header-only operand is snapshotted inside
 that body, its temporary keeps the concrete binding's item layout. The
 snapshot can then own a reference if its source does not outlive it.
 
-No refcount plan exists for a value holding a hole. ARC borrows every such
-parameter, because the body never consumes it: the solver starts the position
-borrowed and nothing demands it, and a pinned signature (a code-keyed, root,
-hosted, or erased-callable procedure's, which is the one its types determine)
-borrows the position by its type. A tail loop over a shaped procedure makes
-such a parameter a join parameter that each loop jump rebinds. That join
-parameter carries no ownership unit, and rebinding it demands nothing of its
-value: a value holding a hole comes only from the procedure's parameters, so
-every value the loop rebinds it to is a borrow of a parameter that lives for
-the whole call. Two invariants pin this: requesting a
-refcount operation on such a value fails, and so does a procedure signature
-that owns such a parameter. The interpreter's refcount-effect conformance
-observer names such a value's own allocation, a list or box header, and
-nothing behind it.
+A value holding a hole is plain bytes to a shaped body. The demand analysis
+gives a variable `none` only when the body does nothing with the values that
+mention it but pass them whole to positions that demand `none` too, so the body
+reads at most a list's length, which is in the bytes it was passed, and never an
+allocation those bytes name. ARC therefore counts no such value
+(`layout.Store.layoutIsCounted`): it is outside the ARC domain, owns nothing,
+and lends nothing, in a parameter, a local alias, or a join parameter alike. No
+refcount plan exists for one, not even for a record's other fields.
+
+The units behind such an argument stay with the caller, so every signature,
+solved or pinned, borrows the position by its type. Because the callee reads no
+allocation, the caller may release the argument before the call as well as
+after it. A frame-replacing call depends on that: its caller has no frame left
+to release anything in afterwards, and its callee could not release a value
+whose items it cannot name, so the caller releases the argument and then passes
+its bytes (`TailCallLifetime.bytes_only_params`). A tail loop that rebinds such
+a parameter to a value it built does the same with a jump.
+
+The rule holds only while no pass makes a shaped body read more than its source
+did. Splitting a record parameter into one loop parameter per field would read
+the record's other fields, so `scalarize_joins` keeps a parameter that holds a
+hole whole. These invariants pin the rule: requesting a refcount operation on
+such a value fails, so does a procedure signature that owns such a parameter,
+and the ARC certifier rejects a body that reads a counted value out of one. The
+debug interpreter's value checks and refcount-effect conformance observer follow
+no pointer in such a value, whose allocations may be gone.
 
 A shaped specialization's procedure identity renders its holes as holes,
 and the specialization set stays a function of the source tree: the demand
@@ -39709,6 +39757,27 @@ if the app handles it and keeps running. If the app dies from SIGINT, Roc
 finishes cleanup and terminates by SIGINT too, rather than reporting a crash
 or turning the signal into a normal exit code. This also applies to a
 hot-reloading host; until launch, Ctrl+C still interrupts compilation.
+
+SIGTERM, SIGHUP and SIGQUIT work the same way, and so does any of the four
+when it is sent to Roc's process ID alone. The app does not receive such a
+signal by itself, so Roc passes it on. Roc does not pass on a signal the
+terminal sent to the whole process group, because the app already has it.
+macOS does not say whether the terminal or another process sent a signal, so
+there Roc takes SIGINT and SIGQUIT to come from the terminal whenever Roc is in
+its terminal's foreground process group, and passes on everything else.
+SIGKILL cannot be handled, so it ends only Roc.
+
+## Signals And Child Processes
+
+Every process the `roc` command starts is registered in
+`src/cli/child_signals.zig` while it runs, so that none outlives a Roc that
+was asked to end by SIGINT, SIGTERM, SIGHUP or SIGQUIT. An app gets the
+signal, as described above. Any other child works for Roc alone (the `roc`
+processes of `--watch`, and the executables `roc test` runs), so Roc ends all
+of them and then terminates by the signal it received. The exception is an
+interrupt while the interactive REPL runs an effectful input: it ends the
+input, not the REPL. Roc handles these signals only while a child is
+registered, and leaves alone any that it inherited as ignored.
 
 ## Relationship To Cor LSS
 
