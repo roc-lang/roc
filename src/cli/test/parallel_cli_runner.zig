@@ -19265,7 +19265,13 @@ fn customDefaultPlatformLargeCopy(
 
         const executable_path = runnableOutputPath(io, allocator, output_path) catch |err|
             return customInfraFailure(allocator, timer, "failed to find built executable: {}", .{err});
-        if (runRawAndCheck(io, allocator, env, timer, timeout_ms, &.{executable_path}, env.dirs.work_dir, .{
+        // Zig's build runner raises the stack limit that its children inherit, so
+        // the program gets the usual limit, which is smaller than the list.
+        const run_argv: []const []const u8 = if (builtin.os.tag == .windows)
+            &.{executable_path}
+        else
+            &.{ "/bin/sh", "-c", "ulimit -s 8192; exec \"$1\"", "large-copy-runner", executable_path };
+        if (runRawAndCheck(io, allocator, env, timer, timeout_ms, run_argv, env.dirs.work_dir, .{
             .args = &.{},
             .stdout_exact = "25165825 0 1",
             .stderr_exact = "",
