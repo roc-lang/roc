@@ -640,6 +640,9 @@ jobs:
             exit 1
           fi
 
+      - name: Check crash backtraces
+        run: ci/check_crash_backtrace.sh ./zig-out/bin/roc
+
   # roc itself cannot be built on the BSDs (roc-bootstrap ships no LLVM for
   # them), so the BSD smoke test cross-compiles test/echo/all_syntax_test.roc,
   # a builtin platform app, on Linux with the LLVM and dev backends, and runs
