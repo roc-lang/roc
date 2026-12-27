@@ -563,6 +563,8 @@ const extra_modules = [_]ExtraModule{
     .{ .name = "embedded_lld", .root = "src/build/embedded_lld.zig" },
     .{ .name = "roc_str_view", .root = "src/default_platform/roc_str_view.zig" },
     .{ .name = "shim_symbols", .root = "src/builtins/shim_symbols.zig" },
+    .{ .name = "proc_record", .root = "src/default_platform/proc_record.zig" },
+    .{ .name = "eh_frame", .root = "src/backend/dev/object/eh_frame.zig" },
     .{ .name = "raw_pages", .root = "src/raw_pages.zig" },
     .{ .name = "memory_fault", .root = "src/base/memory_fault.zig" },
     .{ .name = "stale_borrow_allocator", .root = "src/stale_borrow_allocator.zig" },
@@ -666,6 +668,15 @@ pub const RocModules = struct {
     // the `base` module; the compiler's own crash handler reaches the same file
     // through `base.memory_fault`, so both report a stack overflow by one rule.
     memory_fault: *Module,
+
+    // The records that name Roc functions in the default platform's Linux
+    // backtraces, which the LLVM backend writes and the runtime reads.
+    proc_record: *Module,
+
+    // The `.eh_frame` reader (`src/backend/dev/object/eh_frame.zig`) as a
+    // standalone module for the default-platform Linux runtime, which walks
+    // the stack with it and is compiled without the `backend` module.
+    eh_frame: *Module,
 
     // The Debug-build allocator wrapper that makes stale borrows fail
     // (`src/stale_borrow_allocator.zig`), shared by `base` and Roc's unit test
@@ -822,6 +833,8 @@ pub const RocModules = struct {
         optimize: OptimizeMode,
         zstd: ?*Dependency,
         test_filters: []const []const u8,
+        /// Main-thread stack, in bytes, for tests that run Roc programs.
+        roc_stack_size: usize,
     ) ModuleTestsResult {
         var tests: std.ArrayList(ModuleTest) = .empty;
         var forced_passes: usize = 0;
@@ -855,6 +868,13 @@ pub const RocModules = struct {
             // the test compile has its own root module, so it needs the file too.
             if (module_type == .eval) {
                 test_step.root_module.addAssemblyFile(b.path("src/eval/host_trampoline.S"));
+            }
+
+            // These modules' tests run Roc programs in the LIR interpreter, whose
+            // Debug call-depth guard assumes the Roc stack budget. On a smaller
+            // stack, a program within the guard's depth can fault instead.
+            if (module_type == .compile or module_type == .eval) {
+                test_step.stack_size = roc_stack_size;
             }
 
             if (module_type == .watch) linkWatchPlatformLibs(test_step, target);

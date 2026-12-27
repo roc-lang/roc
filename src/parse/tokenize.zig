@@ -624,6 +624,11 @@ pub const Token = struct {
                 @compileError("keyword token " ++ name ++ " has no spelling in Token.keywords or Token.header_keywords");
             }
         }
+        // `base` knows these words without depending on the tokenizer.
+        if (keywords.keys().len != base.Ident.reserved_words.len) @compileError("base.Ident.reserved_words differs from Token.keywords");
+        for (base.Ident.reserved_words) |word| {
+            if (!keywords.has(word)) @compileError("reserved word " ++ word ++ " is not in Token.keywords");
+        }
     }
 
     /// The numeric-literal suffixes the tokenizer accepts, derived at comptime
@@ -1526,7 +1531,8 @@ pub const Tokenizer = struct {
                             }
                             try self.pushTokenNormalHere(gpa, tag, start);
                         } else if (n == '?') {
-                            const begins_field = if (self.cursor.peekAt(2)) |c|
+                            const var_prefix_len = self.varSpelledPrefixLenAt(2);
+                            const begins_field = var_prefix_len > 0 or if (self.cursor.peekAt(2)) |c|
                                 (c >= 'a' and c <= 'z') or c >= 0x80
                             else
                                 false;
@@ -1537,6 +1543,7 @@ pub const Tokenizer = struct {
                                 // permitted; `.`/`?`/the lowercase field name stay adjacent.
                                 self.cursor.pos += 2;
                                 const text_start = self.cursor.pos;
+                                self.cursor.pos += var_prefix_len;
                                 const valid = self.cursor.chompIdentGeneral();
                                 const tag: Token.Tag = if (valid)
                                     if (sp) .DotQuestionLowerIdent else .NoSpaceDotQuestionLowerIdent
@@ -1549,10 +1556,14 @@ pub const Tokenizer = struct {
                                 self.cursor.pos += 1;
                                 try self.pushTokenNormalHere(gpa, .Dot, start);
                             }
-                        } else if (n >= 'a' and n <= 'z') {
+                        } else if ((n >= 'a' and n <= 'z') or self.varSpelledPrefixLenAt(1) > 0) {
+                            // A `.$name` or `._$name` field is tokenized like any other so
+                            // the parser can report its name once.
+                            const var_prefix_len = self.varSpelledPrefixLenAt(1);
                             var tag: Token.Tag = if (sp) .DotLowerIdent else .NoSpaceDotLowerIdent;
                             self.cursor.pos += 1;
                             const text_start = self.cursor.pos;
+                            self.cursor.pos += var_prefix_len;
                             if (!self.cursor.chompIdentGeneral()) {
                                 tag = .MalformedDotUnicodeIdent;
                             }
@@ -1830,6 +1841,14 @@ pub const Tokenizer = struct {
                                 tok = .MalformedNamedUnderscoreUnicode;
                             }
                             try self.pushTokenInternedHere(gpa, tok, start, start);
+                        } else if (self.varSpelledPrefixLenAt(0) == 2) {
+                            // `_$name`: an intentionally unused `var`
+                            var tag: Token.Tag = .LowerIdent;
+                            self.cursor.pos += 2;
+                            if (!self.cursor.chompIdentGeneral()) {
+                                tag = .MalformedUnicodeIdent;
+                            }
+                            try self.pushTokenInternedHere(gpa, tag, start, start);
                         } else {
                             self.cursor.pos += 1;
                             try self.pushTokenNormalHere(gpa, .Underscore, start);
@@ -1963,6 +1982,17 @@ pub const Tokenizer = struct {
             // Everything else suggests binary minus
             else => false,
         };
+    }
+
+    /// The length of the `$` or `_$` prefix of a `var`-spelled name starting
+    /// `lookahead` bytes ahead, or 0 if no such name starts there.
+    fn varSpelledPrefixLenAt(self: *Tokenizer, lookahead: u32) u32 {
+        const prefix_len: u32 = switch (self.cursor.peekAt(lookahead) orelse return 0) {
+            '$' => 1,
+            '_' => if (self.cursor.peekAt(lookahead + 1) == '$') 2 else return 0,
+            else => return 0,
+        };
+        return if (std.ascii.isLower(self.cursor.peekAt(lookahead + prefix_len) orelse 0)) prefix_len else 0;
     }
 
     pub fn tokenizeStringLikeLiteral(self: *Tokenizer, gpa: std.mem.Allocator) std.mem.Allocator.Error!void {
@@ -2317,6 +2347,12 @@ fn rebuildBufferForTesting(buf: []const u8, tokens: *TokenizedBuffer, alloc: std
                 if (length > 0 and buf[region.start.offset] == '$') {
                     try buf2.append('$');
                     for (1..length) |_| {
+                        try buf2.append('z');
+                    }
+                } else if (length > 2 and buf[region.start.offset] == '_') {
+                    try buf2.append('_');
+                    try buf2.append('$');
+                    for (2..length) |_| {
                         try buf2.append('z');
                     }
                 } else {
@@ -3045,6 +3081,13 @@ test "tokenizer" {
     try testTokenization(gpa, "$123", &[_]Token.Tag{ .MalformedUnknownToken, .Int });
     try testTokenization(gpa, "$ ", &[_]Token.Tag{.MalformedUnknownToken});
     try testTokenization(gpa, "$foo $bar", &[_]Token.Tag{ .LowerIdent, .LowerIdent });
+    try testTokenization(gpa, "_$foo", &[_]Token.Tag{.LowerIdent});
+    try testTokenization(gpa, "_$foo = $bar", &[_]Token.Tag{ .LowerIdent, .OpAssign, .LowerIdent });
+    try testTokenization(gpa, "_$Foo", &[_]Token.Tag{ .Underscore, .UpperIdent });
+    try testTokenization(gpa, "_$", &[_]Token.Tag{ .Underscore, .MalformedUnknownToken });
+    try testTokenization(gpa, "a.$foo", &[_]Token.Tag{ .LowerIdent, .NoSpaceDotLowerIdent });
+    try testTokenization(gpa, "a._$foo", &[_]Token.Tag{ .LowerIdent, .NoSpaceDotLowerIdent });
+    try testTokenization(gpa, "a.?$foo", &[_]Token.Tag{ .LowerIdent, .NoSpaceDotQuestionLowerIdent });
 
     // Carriage return handling
     try testTokenization(gpa, "a\r\nb", &[_]Token.Tag{ .LowerIdent, .LowerIdent }); // Windows line ending
@@ -3083,14 +3126,14 @@ test "optional record field access tokenization" {
     try testTokenization(gpa, "record.?field(", &.{ .LowerIdent, .NoSpaceDotQuestionLowerIdent, .NoSpaceOpenRound });
     try testTokenization(gpa, "record.?field-1", &.{ .LowerIdent, .NoSpaceDotQuestionLowerIdent, .OpBinaryMinus, .Int });
 
-    // Only the adjacent `.?lowercase` spelling forms the composite token.
+    // Only the adjacent `.?lowercase` spelling (or `.?$name` and `.?_$name`,
+    // which the parser rejects as field names) forms the composite token.
     // Keeping malformed boundaries split gives the parser precise tokens for
     // its optional-access diagnostic and recovery.
     try testTokenization(gpa, "record.?", &.{ .LowerIdent, .Dot, .NoSpaceOpQuestion });
     try testTokenization(gpa, "record.?Field", &.{ .LowerIdent, .Dot, .NoSpaceOpQuestion, .UpperIdent });
     try testTokenization(gpa, "record.?0", &.{ .LowerIdent, .Dot, .NoSpaceOpQuestion, .Int });
     try testTokenization(gpa, "record.?_field", &.{ .LowerIdent, .Dot, .NoSpaceOpQuestion, .NamedUnderscore });
-    try testTokenization(gpa, "record.?$field", &.{ .LowerIdent, .Dot, .NoSpaceOpQuestion, .LowerIdent });
     try testTokenization(gpa, "record.? field", &.{ .LowerIdent, .Dot, .NoSpaceOpQuestion, .LowerIdent });
     try testTokenization(gpa, "record. ?field", &.{ .LowerIdent, .Dot, .OpQuestion, .LowerIdent });
     try testTokenization(gpa, "record.??field", &.{ .LowerIdent, .Dot, .OpDoubleQuestion, .LowerIdent });
