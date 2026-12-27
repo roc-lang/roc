@@ -74,18 +74,28 @@ pub fn defaultOutcomeMask(outcomes: []const Outcome, branches: anytype) ?ParamMa
     var mask: ParamMask = std.math.maxInt(ParamMask);
     var any = false;
     for (outcomes) |outcome| {
-        var explicit = false;
-        for (0..GuardedList.borrowLen(branches)) |index| {
-            if (GuardedList.at(branches, index).value == outcome.discriminant) {
-                explicit = true;
-                break;
-            }
-        }
-        if (explicit) continue;
+        if (outcomeHasExplicitArm(outcome, branches)) continue;
         any = true;
         mask &= outcome.restituted_params;
     }
     return if (any) mask else null;
+}
+
+/// Parameters some but not all of the outcomes reaching a switch's default
+/// arm restitute. The arm cannot tell whether it received such a unit.
+pub fn defaultOutcomeConflict(outcomes: []const Outcome, branches: anytype) ParamMask {
+    var restituted_by_some: ParamMask = 0;
+    for (outcomes) |outcome| {
+        if (!outcomeHasExplicitArm(outcome, branches)) restituted_by_some |= outcome.restituted_params;
+    }
+    return restituted_by_some & ~(defaultOutcomeMask(outcomes, branches) orelse 0);
+}
+
+fn outcomeHasExplicitArm(outcome: Outcome, branches: anytype) bool {
+    for (0..GuardedList.borrowLen(branches)) |index| {
+        if (GuardedList.at(branches, index).value == outcome.discriminant) return true;
+    }
+    return false;
 }
 
 /// One conditionally unique part of a proc's returned value

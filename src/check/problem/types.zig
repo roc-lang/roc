@@ -876,6 +876,9 @@ pub const TypeMismatch = struct {
     /// wrote, which never widens (design.md "Row Joins"); the report says
     /// how to write the value again, tag by tag, instead.
     host_fixed_row: bool = false,
+    /// The value whose host function `host_fixed_origin`, or a `?` context's
+    /// `hosted_origin`, names, until the end of checking traces it.
+    host_origin_value: ?CIR.Expr.Idx = null,
     /// The hosted function the actual value's row is forwarded from, when the
     /// forwarding path is unchanged. Diagnostic-only provenance.
     host_fixed_origin: ?Ident.Idx = null,
@@ -1357,6 +1360,9 @@ pub const DispatcherDoesNotImplMethod = struct {
     /// Set when the method is called on a record or tag union whose row ends
     /// in a row variable an annotation names, whose `where` clause lacks it.
     annotated_row: ?AnnotatedRow = null,
+    /// Set when the dispatcher's type would derive the method from the types
+    /// it contains, but one of them can never support it.
+    derive_blocker: ?DeriveBlocker = null,
 
     /// Type of the dispatcher
     pub const DispatcherType = enum { nominal, rigid };
@@ -1372,11 +1378,30 @@ pub const DispatcherDoesNotImplMethod = struct {
     };
 };
 
+/// The part of a type that keeps a derived `is_eq` or `to_hash` from being
+/// built from the types it contains.
+pub const DeriveBlocker = struct {
+    snapshot: SnapshotContentIdx,
+    kind: Kind,
+
+    pub const Kind = enum {
+        /// A nominal type that has no such method.
+        missing_method,
+        /// A function type, which can never be compared or hashed.
+        function,
+    };
+};
+
 /// Error when an anonymous type (record, tuple, tag union) doesn't support equality
 /// because one or more of its components contain types that don't have is_eq
 pub const TypeDoesNotSupportEquality = struct {
     dispatcher_var: Var,
     dispatcher_snapshot: SnapshotContentIdx,
+    /// Set when the dispatcher's type derives `is_eq` from the types it
+    /// contains, but one of them can never support it. For an anonymous
+    /// structure, whose report explains each function inside it, only a
+    /// nominal part is set here.
+    derive_blocker: ?DeriveBlocker = null,
     fn_var: Var,
     /// The region of the constraint's callable, highlighted when there is no
     /// `owner_region`.

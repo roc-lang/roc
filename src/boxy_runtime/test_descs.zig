@@ -171,7 +171,6 @@ pub const Builder = struct {
         const size: u32 = if (kind == .list) RocList.word_count * word else word;
         var built = desc_mod.leaf(kind, .u8, size, word, .pointer, contains_refcounted);
         built.child = child;
-        built.flags.recursive = kind == .recursive_box;
         return self.one(built);
     }
 
@@ -267,7 +266,6 @@ pub const Builder = struct {
         const entries = self.alloc(Variant, variants.len);
         const labels = self.alloc(?*const Name, variants.len);
         var contains_refcounted = false;
-        var recursive = false;
         for (by_name, 0..) |input_index, discriminant| {
             const input = variants[input_index];
             const payload = switch (input.payloads.len) {
@@ -277,7 +275,6 @@ pub const Builder = struct {
             };
             measure.addPayload(.{ .size = payload.size, .alignment = payload.alignment, .sort_key = sortKeyOf(payload) });
             contains_refcounted = contains_refcounted or payload.flags.contains_refcounted;
-            recursive = recursive or payload.flags.recursive;
             entries[discriminant] = .{
                 .discriminant = @intCast(discriminant),
                 .payload_count = @intCast(input.payloads.len),
@@ -293,7 +290,7 @@ pub const Builder = struct {
             .kind = .tag_union,
             .scalar = .u8,
             .sort_key = @backingInt(if (zero_sized) SortKey.align_1 else metrics.sort_key),
-            .flags = .{ .contains_refcounted = contains_refcounted, .recursive = recursive },
+            .flags = .{ .contains_refcounted = contains_refcounted },
             .count = @intCast(variants.len),
             .discriminant_offset = metrics.discriminant_offset,
             .discriminant_size = discriminant_size,
@@ -313,7 +310,7 @@ pub const Builder = struct {
             .kind = .nominal,
             .scalar = .u8,
             .sort_key = backing.sort_key,
-            .flags = .{ .contains_refcounted = backing.flags.contains_refcounted, .inspect_opaque = inspect_opaque, .recursive = backing.flags.recursive },
+            .flags = .{ .contains_refcounted = backing.flags.contains_refcounted, .inspect_opaque = inspect_opaque },
             .count = 0,
             .discriminant_offset = 0,
             .discriminant_size = 0,
@@ -343,11 +340,9 @@ pub const Builder = struct {
         }
 
         var refcounted_count: u32 = 0;
-        var recursive = false;
         for (members) |member| {
             if (member.is_padding) continue;
             if (member.desc.flags.contains_refcounted) refcounted_count += 1;
-            recursive = recursive or member.desc.flags.recursive;
         }
         // The entries, then the trailer of reference-holding field slots.
         const trailer_words: usize = if (refcounted_count == 0) 0 else refcounted_count + 1;
@@ -398,7 +393,7 @@ pub const Builder = struct {
             .kind = kind,
             .scalar = .u8,
             .sort_key = @backingInt(if (zero_sized) SortKey.align_1 else metrics.sort_key),
-            .flags = .{ .contains_refcounted = refcounted_count != 0, .declared_order = order == .declared, .recursive = recursive },
+            .flags = .{ .contains_refcounted = refcounted_count != 0, .declared_order = order == .declared },
             .count = @intCast(members.len),
             .discriminant_offset = 0,
             .discriminant_size = 0,
