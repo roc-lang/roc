@@ -4600,7 +4600,7 @@ const OperandPlaces = struct {
                     retains = true;
                     continue;
                 }
-                if (!self.merged_borrows.isSet(root) or solver.demand[root] or self.isCaptureRecord(root)) return true;
+                if (!self.merged_borrows.isSet(root) or solver.demand[root]) return true;
                 try self.holders.put(solver.allocator, root, {});
             }
         }
