@@ -48,12 +48,12 @@ Unused(a) := [Unused(a)].{
 show = |x| Str.inspect(x)
 
 main! = |_args| {
-	echo!(Str.inspect(Repeat.Repeat(1.U8, "ab")))
-	echo!(Str.inspect([Repeat.Repeat("s", "c")]))
-	echo!(show({ left: Repeat.Repeat([1.U8], "d"), right: Turns.Turns("t") }))
-	echo!(Repeat.Repeat(1.U8, "e").to_inspect())
-	echo!(Str.inspect(Undecided.Undecided("u")))
-	echo!(Str.inspect(Both.Both(1.U8, "b")))
-	echo!(show(Both.Both("b", Turns.Turns(2.U8))))
+	echo!("${Str.inspect(Repeat.Repeat(1.U8, "ab"))}\n")
+	echo!("${Str.inspect([Repeat.Repeat("s", "c")])}\n")
+	echo!("${show({ left: Repeat.Repeat([1.U8], "d"), right: Turns.Turns("t") })}\n")
+	echo!("${Repeat.Repeat(1.U8, "e").to_inspect()}\n")
+	echo!("${Str.inspect(Undecided.Undecided("u"))}\n")
+	echo!("${Str.inspect(Both.Both(1.U8, "b"))}\n")
+	echo!("${show(Both.Both("b", Turns.Turns(2.U8)))}\n")
 	Ok({})
 }

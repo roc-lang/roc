@@ -57838,11 +57838,19 @@ fn staticDispatchConstraintAcceptsCandidate(
     ) orelse return false;
     const def_var: Var = ModuleEnv.varFrom(method_lookup.binding.type_node_idx);
 
+    // A kept probe keeps this copy, and the copy's requirements derive from
+    // the constraint it answers. The dispatch pass that selects the method
+    // records the scheme use.
+    const evidence: InstantiationEvidence = .{ .dispatch_target = .{
+        .node_idx = 0,
+        .constraint_fn_var = constraint.fn_var,
+        .records_scheme_use = false,
+    } };
     const method_var = if (method_lookup.is_this_module) blk: {
-        break :blk try self.instantiateBindingVar(def_var, env, .use_last_var, .none);
+        break :blk try self.instantiateBindingVar(def_var, env, .use_last_var, evidence);
     } else blk: {
         const imported_scheme = try self.importedMethodScheme(method_lookup);
-        break :blk try self.instantiateVar(imported_scheme, env, .{ .explicit = self.getRegionAt(candidate_var) }, .none);
+        break :blk try self.instantiateVar(imported_scheme, env, .{ .explicit = self.getRegionAt(candidate_var) }, evidence);
     };
 
     // The real unify wrapper, not the throwaway-store probe unify: on the commit
