@@ -207,8 +207,8 @@ const PayloadCondition = struct {
     mask: u64,
 };
 
-/// The facts lowering reads about a whole solved program, derived from it
-/// once. Every consumer of the program borrows the same index, so what a
+/// What lowering reads about a whole solved program, derived from it once.
+/// Every consumer of the program borrows the same index, so what a
 /// consumer does on its own is proportional to the code it lowers: a chain of
 /// compile-time constants lowers one consumer per constant, and none of them
 /// may visit every function or expression of the program.

@@ -6484,7 +6484,7 @@ const InterpreterProgram = struct {
 /// what the program declares, not what the finalization evaluates.
 const PublicationSlots = struct {
     checked_heads: std.AutoHashMapUnmanaged(CheckedProducer, lir.LIR.StaticDataId) = .empty,
-    literal_heads: std.AutoHashMapUnmanaged(lir.LIR.LiteralRootId, lir.LIR.StaticDataId) = .empty,
+    literal_heads: collections.DenseMap(lir.LIR.LiteralRootId, lir.LIR.StaticDataId),
     next: collections.OptionalIndexColumn(lir.LIR.StaticDataId),
 
     const CheckedProducer = struct {
@@ -6494,6 +6494,7 @@ const PublicationSlots = struct {
 
     fn init(allocator: Allocator, result: *const LirProgram.Result) Allocator.Error!PublicationSlots {
         var self = PublicationSlots{
+            .literal_heads = .init(allocator),
             .next = try collections.OptionalIndexColumn(lir.LIR.StaticDataId).initFilled(allocator, result.static_data_values.items.len),
         };
         errdefer self.deinit(allocator);
@@ -6501,7 +6502,11 @@ const PublicationSlots = struct {
             const root = entry.compile_time_root orelse continue;
             const slot: lir.LIR.StaticDataId = @fromBackingInt(@intCast(index));
             const previous: ?lir.LIR.StaticDataId = switch (root.root) {
-                .literal => |id| if (try self.literal_heads.fetchPut(allocator, id, slot)) |head| head.value else null,
+                .literal => |id| blk: {
+                    const head = try self.literal_heads.getOrPut(id);
+                    defer head.value_ptr.* = slot;
+                    break :blk if (head.found_existing) head.value_ptr.* else null;
+                },
                 .checked => |id| blk: {
                     const owner = result.loweringModuleId(root.module) orelse
                         finalizationInvariant("compile-time slot has no declared module");
@@ -6523,7 +6528,7 @@ const PublicationSlots = struct {
 
     fn deinit(self: *PublicationSlots, allocator: Allocator) void {
         self.checked_heads.deinit(allocator);
-        self.literal_heads.deinit(allocator);
+        self.literal_heads.deinit();
         self.next.deinit(allocator);
     }
 };
@@ -6541,7 +6546,7 @@ fn testPublicationSlots(allocator: Allocator) (Allocator.Error || error{TestExpe
     try result.appendLoweringModules(&keys);
     const first_module = result.loweringModuleId(keys[0]).?;
     const second_module = result.loweringModuleId(keys[1]).?;
-    const literal_id: lir.LIR.LiteralRootId = @fromBackingInt(@intCast(0));
+    const literal_id: lir.LIR.LiteralRootId = @fromBackingInt(@intCast(5));
     const producers = [_]lir.LIR.ComptimeProducer{
         .{ .checked = @fromBackingInt(@intCast(7)) },
         .{ .checked = @fromBackingInt(@intCast(7)) },
@@ -8721,10 +8726,6 @@ fn rootSourceEql(a: checked.RootSource, b: checked.RootSource) bool {
         .literal => |left| std.meta.eql(left, b.literal),
         .literal_argument => |left| left == b.literal_argument,
     };
-}
-
-fn artifactMatches(a: anytype, b: checked.CheckedModuleArtifactKey) bool {
-    return std.meta.eql(a.bytes, b.bytes);
 }
 
 /// Lower a module that is still being checked.
