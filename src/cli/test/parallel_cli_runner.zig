@@ -643,6 +643,10 @@ const CustomCase = enum {
     watch_completed_run_refresh_reruns,
     watch_missing_inputs_rest,
     issue_13420_watch_leaves_no_zig_cache_in_cwd,
+    issue_14415_signal_ends_app_dev,
+    issue_14415_signal_ends_app_speed,
+    issue_14415_signal_ends_watch_child,
+    issue_14415_signal_ends_effectful_test,
     hot_reload_dev_shim,
     hot_reload_dev_shim_boxy_unit_images,
     hot_reload_model_boundary,
@@ -891,6 +895,9 @@ const CustomCase = enum {
     glue_rust_tests,
     roc_test_skips_url_dependency_expects,
     issue_12592_inference_reuse_current_tests,
+    echo_releases_strings,
+    issue_14450_closed_stdout,
+    issue_14450_closed_stderr,
 };
 
 const Skip = union(enum) {
@@ -907,6 +914,9 @@ const forced_ice_skip: Skip = if (builtin.mode == .debug) .never else .{ .always
 /// (`wasmFastLinkApplies` in src/cli/main.zig); elsewhere LLD links it, so a
 /// case checking what the composer reports runs only on Linux.
 const wasm_composed_link_skip: Skip = if (builtin.os.tag == .linux) .never else .{ .always = "the wasm dev build composes its output only on Linux hosts" };
+
+/// `ulimit -v`, which limits how much memory a program can map.
+const address_space_limit_skip: Skip = if (builtin.os.tag == .linux) .never else .{ .always = "requires ulimit -v" };
 
 /// The roc binary under test is also built with this runner's
 /// `-Ddev-diagnostics`, so `build_options.dev_diagnostics` says whether it
@@ -1041,6 +1051,10 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .watch_completed_run_refresh_reruns,
         .watch_missing_inputs_rest,
         .issue_13420_watch_leaves_no_zig_cache_in_cwd,
+        .issue_14415_signal_ends_app_dev,
+        .issue_14415_signal_ends_app_speed,
+        .issue_14415_signal_ends_watch_child,
+        .issue_14415_signal_ends_effectful_test,
         .hot_reload_dev_shim,
         .hot_reload_dev_shim_boxy_unit_images,
         .hot_reload_model_boundary,
@@ -1224,6 +1238,9 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .glue_rust_tests,
         .roc_test_skips_url_dependency_expects,
         .issue_12592_inference_reuse_current_tests,
+        .echo_releases_strings,
+        .issue_14450_closed_stdout,
+        .issue_14450_closed_stderr,
         => .host_only,
     };
 }
@@ -1907,6 +1924,9 @@ const issue_13911_shared_closures_in_nominal_stdout =
     "second at 6: [False, False, True]\n";
 
 const echo_cases = [_]CliCase{
+    .{ .id = 0, .suite = .echo, .name = "issue 15103: echo! releases each string it writes (speed)", .backend = .speed, .skip = address_space_limit_skip, .body = .{ .custom = .echo_releases_strings } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14450: roc started without stdout keeps the program's output out of its own files (interpreter)", .backend = .interpreter, .skip = .{ .windows = "closes a stream with a POSIX shell" }, .body = .{ .custom = .issue_14450_closed_stdout } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14450: roc started without stderr keeps the program's dbg output out of its own files (interpreter)", .backend = .interpreter, .skip = .{ .windows = "closes a stream with a POSIX shell" }, .body = .{ .custom = .issue_14450_closed_stderr } },
     .{ .id = 0, .suite = .echo, .name = "issue 13911: closures in a nominal's backing extended in two places call their own bodies (dev, --specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=yes" }, .roc_file = "test/echo/issue_13911_shared_closures_in_nominal.roc", .stdout_exact = issue_13911_shared_closures_in_nominal_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "issue 13911: closures in a nominal's backing extended in two places call their own bodies (size, --specialize=yes)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size", "--specialize=yes" }, .roc_file = "test/echo/issue_13911_shared_closures_in_nominal.roc", .stdout_exact = issue_13911_shared_closures_in_nominal_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "issue 13911: closures in a nominal's backing extended in two places call their own bodies (speed, --specialize=yes)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed", "--specialize=yes" }, .roc_file = "test/echo/issue_13911_shared_closures_in_nominal.roc", .stdout_exact = issue_13911_shared_closures_in_nominal_stdout } } },
@@ -2072,6 +2092,10 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "issue 13467: an annotated local or closed parameter reads a function whose `?` forwards an error row that resolves later (dev, --specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=no" }, .roc_file = "test/echo/issue_13467_method_error_row_under_annotation.roc", .stdout_exact = "Interrupted 1 Serve Bad BadInterrupted 2 Serve Bad BadInterrupted 3 5 BadInterrupted 1 Serve Bad BadInterrupted 4 Serve Bad Bad", .not_contains = &no_panic_or_invariant_needles } } },
     .{ .id = 0, .suite = .echo, .name = "issue 13467: an annotated local or closed parameter reads a function whose `?` forwards an error row that resolves later (interpreter, --specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter", "--specialize=yes" }, .roc_file = "test/echo/issue_13467_method_error_row_under_annotation.roc", .stdout_exact = "Interrupted 1 Serve Bad BadInterrupted 2 Serve Bad BadInterrupted 3 5 BadInterrupted 1 Serve Bad BadInterrupted 4 Serve Bad Bad", .not_contains = &no_panic_or_invariant_needles } } },
     .{ .id = 0, .suite = .echo, .name = "issue 13467: an annotated local or closed parameter reads a function whose `?` forwards an error row that resolves later (interpreter, --specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter", "--specialize=no" }, .roc_file = "test/echo/issue_13467_method_error_row_under_annotation.roc", .stdout_exact = "Interrupted 1 Serve Bad BadInterrupted 2 Serve Bad BadInterrupted 3 5 BadInterrupted 1 Serve Bad BadInterrupted 4 Serve Bad Bad", .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14022: a forwarded encoder requirement on an open row encodes each caller's whole record (dev, --specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=yes" }, .roc_file = "test/echo/issue_14022_forwarded_codec_requirements.roc", .stdout_exact = "user {\"age\":2,\"name\":\"x\"}{\"id\":\"i\",\"name\":\"x\"}", .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14022: a forwarded encoder requirement on an open row encodes each caller's whole record (dev, --specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=no" }, .roc_file = "test/echo/issue_14022_forwarded_codec_requirements.roc", .stdout_exact = "user {\"age\":2,\"name\":\"x\"}{\"id\":\"i\",\"name\":\"x\"}", .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14022: a forwarded encoder requirement on an open row encodes each caller's whole record (interpreter, --specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter", "--specialize=yes" }, .roc_file = "test/echo/issue_14022_forwarded_codec_requirements.roc", .stdout_exact = "user {\"age\":2,\"name\":\"x\"}{\"id\":\"i\",\"name\":\"x\"}", .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14022: a forwarded encoder requirement on an open row encodes each caller's whole record (interpreter, --specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter", "--specialize=no" }, .roc_file = "test/echo/issue_14022_forwarded_codec_requirements.roc", .stdout_exact = "user {\"age\":2,\"name\":\"x\"}{\"id\":\"i\",\"name\":\"x\"}", .not_contains = &no_panic_or_invariant_needles } } },
     .{ .id = 0, .suite = .echo, .name = "issue 13748: a Dict and a Set of zero-sized entries hold, count, list, fold, and find them (interpreter, --specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter", "--specialize=yes" }, .roc_file = "test/echo/issue_13748_zero_sized_dict_and_set.roc", .stdout_exact = "1 1 1 1.0 yes" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 13748: a Dict and a Set of zero-sized entries hold, count, list, fold, and find them (interpreter, --specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter", "--specialize=no" }, .roc_file = "test/echo/issue_13748_zero_sized_dict_and_set.roc", .stdout_exact = "1 1 1 1.0 yes" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 13748: a Dict and a Set of zero-sized entries hold, count, list, fold, and find them (dev, --specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=yes" }, .roc_file = "test/echo/issue_13748_zero_sized_dict_and_set.roc", .stdout_exact = "1 1 1 1.0 yes" } } },
@@ -3930,10 +3954,10 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "issue 11563: derived codecs for repeated and recursive nominals (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "test", "--opt=speed", "--no-cache" }, .roc_file = "test/cli/DerivedCodecRepeatedNominals.roc", .contains = &.{.{ .stream = .stdout, .text = "All (13) tests passed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 11563: derived codecs for repeated and recursive nominals (boxy, interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "test", "--specialize=no", "--opt=interpreter", "--no-cache" }, .roc_file = "test/cli/DerivedCodecRepeatedNominals.roc", .contains = &.{.{ .stream = .stdout, .text = "All (13) tests passed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 11563: derived codecs for repeated and recursive nominals (boxy, dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--specialize=no", "--opt=dev", "--no-cache" }, .roc_file = "test/cli/DerivedCodecRepeatedNominals.roc", .contains = &.{.{ .stream = .stdout, .text = "All (13) tests passed" }} } } },
-    .{ .id = 0, .suite = .subcommands, .name = "derived codecs for user nominals with determined arguments", .body = .{ .command = .{ .args = &.{ "test", "--no-cache" }, .roc_file = "test/cli/DerivedCodecNominalArguments.roc", .contains = &.{.{ .stream = .stdout, .text = "All (10) tests passed" }} } } },
-    .{ .id = 0, .suite = .subcommands, .name = "derived codecs for user nominals with determined arguments (specialized)", .body = .{ .command = .{ .args = &.{ "test", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/DerivedCodecNominalArguments.roc", .contains = &.{.{ .stream = .stdout, .text = "All (10) tests passed" }} } } },
-    .{ .id = 0, .suite = .subcommands, .name = "derived codecs for user nominals with determined arguments (boxy, interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "test", "--specialize=no", "--opt=interpreter", "--no-cache" }, .roc_file = "test/cli/DerivedCodecNominalArguments.roc", .contains = &.{.{ .stream = .stdout, .text = "All (10) tests passed" }} } } },
-    .{ .id = 0, .suite = .subcommands, .name = "derived codecs for user nominals with determined arguments (boxy, dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--specialize=no", "--opt=dev", "--no-cache" }, .roc_file = "test/cli/DerivedCodecNominalArguments.roc", .contains = &.{.{ .stream = .stdout, .text = "All (10) tests passed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "derived codecs for user nominals with determined arguments", .body = .{ .command = .{ .args = &.{ "test", "--no-cache" }, .roc_file = "test/cli/DerivedCodecNominalArguments.roc", .contains = &.{.{ .stream = .stdout, .text = "All (16) tests passed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "derived codecs for user nominals with determined arguments (specialized)", .body = .{ .command = .{ .args = &.{ "test", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/DerivedCodecNominalArguments.roc", .contains = &.{.{ .stream = .stdout, .text = "All (16) tests passed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "derived codecs for user nominals with determined arguments (boxy, interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "test", "--specialize=no", "--opt=interpreter", "--no-cache" }, .roc_file = "test/cli/DerivedCodecNominalArguments.roc", .contains = &.{.{ .stream = .stdout, .text = "All (16) tests passed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "derived codecs for user nominals with determined arguments (boxy, dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--specialize=no", "--opt=dev", "--no-cache" }, .roc_file = "test/cli/DerivedCodecNominalArguments.roc", .contains = &.{.{ .stream = .stdout, .text = "All (16) tests passed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "derived codecs for a user nominal shaped like Try with Null and Missing errors", .body = .{ .command = .{ .args = &.{ "test", "--no-cache" }, .roc_file = "test/cli/DerivedCodecTryShapedUserNominal.roc", .contains = &.{.{ .stream = .stdout, .text = "All (12) tests passed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "derived codecs for a user nominal shaped like Try with Null and Missing errors (specialized)", .body = .{ .command = .{ .args = &.{ "test", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/DerivedCodecTryShapedUserNominal.roc", .contains = &.{.{ .stream = .stdout, .text = "All (12) tests passed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "derived codecs for a user nominal shaped like Try with Null and Missing errors (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "test", "--opt=speed", "--no-cache" }, .roc_file = "test/cli/DerivedCodecTryShapedUserNominal.roc", .contains = &.{.{ .stream = .stdout, .text = "All (12) tests passed" }} } } },
@@ -4002,6 +4026,10 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "roc check --watch reruns when completed child snapshot is stale", .skip = .{ .windows = "watch refresh race test uses a POSIX wrapper script" }, .body = .{ .custom = .watch_completed_run_refresh_reruns } },
     .{ .id = 0, .suite = .subcommands, .name = "roc check --watch rests while its missing imports stay missing", .body = .{ .custom = .watch_missing_inputs_rest } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13420: roc check --watch leaves no .zig-cache in the working directory", .body = .{ .custom = .issue_13420_watch_leaves_no_zig_cache_in_cwd } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14415: the app ends when roc is ended by a signal (dev)", .backend = .dev, .skip = .{ .windows = "Windows has no SIGTERM or SIGHUP" }, .body = .{ .custom = .issue_14415_signal_ends_app_dev } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14415: the app ends when roc is ended by a signal (speed)", .backend = .speed, .skip = .{ .windows = "Windows has no SIGTERM or SIGHUP" }, .body = .{ .custom = .issue_14415_signal_ends_app_speed } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14415: the running check ends when roc check --watch is ended by a signal", .skip = .{ .windows = "Windows has no SIGTERM or SIGHUP" }, .body = .{ .custom = .issue_14415_signal_ends_watch_child } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14415: the running effectful test ends when roc test is ended by a signal", .skip = .{ .windows = "Windows has no SIGTERM or SIGHUP" }, .body = .{ .custom = .issue_14415_signal_ends_effectful_test } },
     .{ .id = 0, .suite = .subcommands, .name = "roc --watch hot reloads dev shim code", .skip = .{ .windows = "generated hot-reload test platform uses POSIX host code" }, .body = .{ .custom = .hot_reload_dev_shim } },
     .{ .id = 0, .suite = .subcommands, .name = "boxy roc --watch with a cache hot reloads dev shim code composed from unit images", .skip = .{ .windows = "generated hot-reload test platform uses POSIX host code" }, .body = .{ .custom = .hot_reload_dev_shim_boxy_unit_images } },
     .{ .id = 0, .suite = .subcommands, .name = "roc --watch hot reloads app-provided Model through Box", .skip = .{ .windows = "generated hot-reload model test platform uses POSIX host code" }, .body = .{ .custom = .hot_reload_model_boundary } },
@@ -5691,6 +5719,16 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "roc test answers a row variable's requirement for each record type ending in it (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/methods_on_open_rows/TwoRowRecords.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (2) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test answers a row variable's requirement for each record type ending in it (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/methods_on_open_rows/TwoRowRecords.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (2) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc check rejects a call whose second record type ending in a row variable lacks the method", .body = .{ .command = .{ .args = &.{ "check", "--no-cache", "--no-color" }, .roc_file = "test/cli/methods_on_open_rows/TwoRowRecordsRejected.roc", .exit = .failure, .occurrences = &.{.{ .stream = .stderr, .text = "missing method", .count = 1 }}, .contains = &.{.{ .stream = .stderr, .text = "1 error and 0 warnings" }}, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test answers a row variable's requirements on two record types through a forwarding function (specialize=yes)", .body = .{ .command = .{ .args = &.{ "test", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/methods_on_open_rows/TwoRowRecordsForwarded.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (10) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test answers a row variable's requirements on two record types through a forwarding function (specialize=no)", .body = .{ .command = .{ .args = &.{ "test", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/methods_on_open_rows/TwoRowRecordsForwarded.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (10) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test answers a row variable's requirements on two record types through a forwarding function (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/methods_on_open_rows/TwoRowRecordsForwarded.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (10) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test answers a row variable's requirements on two record types through a forwarding function (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/methods_on_open_rows/TwoRowRecordsForwarded.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (10) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc check rejects a forwarding function whose annotation does not state its callee's row variable requirement", .body = .{ .command = .{ .args = &.{ "check", "--no-cache", "--no-color" }, .roc_file = "test/cli/methods_on_open_rows/TwoRowRecordsForwardedRejected.roc", .exit = .failure, .occurrences = &.{.{ .stream = .stderr, .text = "missing method", .count = 2 }}, .contains = &.{ .{ .stream = .stderr, .text = "{ id: U64, ..r }" }, .{ .stream = .stderr, .text = "{ key: U64, ..r }" }, .{ .stream = .stderr, .text = "2 errors and 0 warnings" } }, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test answers a row variable's requirements on two record types the body makes one (specialize=yes)", .body = .{ .command = .{ .args = &.{ "test", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/methods_on_open_rows/TwoRowRecordsMadeOne.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (13) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test answers a row variable's requirements on two record types the body makes one (specialize=no)", .body = .{ .command = .{ .args = &.{ "test", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/methods_on_open_rows/TwoRowRecordsMadeOne.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (13) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test answers a row variable's requirements on two record types the body makes one (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/methods_on_open_rows/TwoRowRecordsMadeOne.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (13) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test answers a row variable's requirements on two record types the body makes one (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/methods_on_open_rows/TwoRowRecordsMadeOne.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (13) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc check rejects two different types for the two records a body makes one type", .body = .{ .command = .{ .args = &.{ "check", "--no-cache", "--no-color" }, .roc_file = "test/cli/methods_on_open_rows/TwoRowRecordsMadeOneRejected.roc", .exit = .failure, .occurrences = &.{.{ .stream = .stderr, .text = "type mismatch", .count = 1 }}, .contains = &.{.{ .stream = .stderr, .text = "1 error and 0 warnings" }}, .not_contains = &no_panic_or_invariant_needles } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc check accepts == between a literal and a named value but rejects explicit method calls on a literal receiver", .body = .{ .command = .{ .args = &.{ "check", "--no-cache", "--no-color" }, .roc_file = "test/cli/methods_on_open_rows/LiteralReceivers.roc", .exit = .failure, .occurrences = &.{ .{ .stream = .stderr, .text = "type mismatch", .count = 2 }, .{ .stream = .stderr, .text = "missing method", .count = 2 } }, .contains = &.{.{ .stream = .stderr, .text = "4 errors and 0 warnings" }}, .not_contains = &no_panic_or_invariant_needles } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc check rejects a nominal type without the method an open row needs, at each call", .body = .{ .command = .{ .args = &.{ "check", "--no-cache", "--no-color" }, .roc_file = "test/cli/methods_on_open_rows/NominalWithoutMethod.roc", .exit = .failure, .occurrences = &.{.{ .stream = .stderr, .text = "missing method", .count = 4 }}, .contains = &.{.{ .stream = .stderr, .text = "4 errors and 0 warnings" }}, .not_contains = &no_panic_or_invariant_needles } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc check rejects a plain record or tag union without the method an open row needs, at each call", .body = .{ .command = .{ .args = &.{ "check", "--no-cache", "--no-color" }, .roc_file = "test/cli/methods_on_open_rows/PlainWithoutMethod.roc", .exit = .failure, .occurrences = &.{ .{ .stream = .stderr, .text = "type does not support equality", .count = 3 }, .{ .stream = .stderr, .text = "missing method", .count = 2 } }, .contains = &.{.{ .stream = .stderr, .text = "5 errors and 0 warnings" }}, .not_contains = &no_panic_or_invariant_needles } } },
@@ -5794,6 +5832,7 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "boxy roc test round-trips JSON parse and encode", .timeout_ms = 600_000, .body = .{ .command = .{ .args = &.{ "test", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/JsonEncodeRoundTrip.roc", .contains = &.{.{ .stream = .stdout, .text = "passed" }}, .not_contains = &.{.{ .stream = .stderr, .text = "panic" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test round-trips JSON records with many optional fields", .body = .{ .command = .{ .args = &.{ "test", "--no-cache" }, .roc_file = "test/cli/JsonOptionalRecordRoundTrip.roc", .contains = &.{.{ .stream = .stdout, .text = "passed" }}, .not_contains = &.{.{ .stream = .stderr, .text = "panic" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test derives JSON codecs for ?: optional record fields", .body = .{ .command = .{ .args = &.{ "test", "--no-cache" }, .roc_file = "test/cli/JsonOptionalFieldKinds.roc", .contains = &.{.{ .stream = .stdout, .text = "passed" }}, .not_contains = &.{.{ .stream = .stderr, .text = "panic" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test derives JSON codecs for ?: optional record fields (specialized)", .body = .{ .command = .{ .args = &.{ "test", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/JsonOptionalFieldKinds.roc", .contains = &.{.{ .stream = .stdout, .text = "passed" }}, .not_contains = &.{.{ .stream = .stderr, .text = "panic" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test shares one generated parser contract between a nominal's own and nested derivations", .body = .{ .command = .{ .args = &.{ "test", "--no-cache" }, .roc_file = "test/cli/JsonNestedNominalContract.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (5) tests passed" }}, .not_contains = &.{.{ .stream = .stderr, .text = "panic" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test specializes request-determined result rows at the row their result flows into (issue 12617)", .body = .{ .command = .{ .args = &.{ "test", "--no-cache" }, .roc_file = "test/cli/RequestDeterminedResultRows.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (8) tests passed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "boxy roc test specializes request-determined result rows at the row their result flows into (issue 12617)", .body = .{ .command = .{ .args = &.{ "test", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/RequestDeterminedResultRows.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (8) tests passed" }} } } },
@@ -8614,6 +8653,10 @@ fn runCustomCase(
         .watch_completed_run_refresh_reruns => customWatchCompletedRunRefreshReruns(io, allocator, &env, &timer, timeout_ms),
         .watch_missing_inputs_rest => customWatchMissingInputsRest(io, allocator, &env, &timer, timeout_ms),
         .issue_13420_watch_leaves_no_zig_cache_in_cwd => customIssue13420WatchLeavesNoZigCacheInCwd(io, allocator, &env, &timer, timeout_ms),
+        .issue_14415_signal_ends_app_dev => customIssue14415SignalEndsChild(io, allocator, &env, &timer, timeout_ms, .{ .run = "--opt=dev" }),
+        .issue_14415_signal_ends_app_speed => customIssue14415SignalEndsChild(io, allocator, &env, &timer, timeout_ms, .{ .run = "--opt=speed" }),
+        .issue_14415_signal_ends_watch_child => customIssue14415SignalEndsChild(io, allocator, &env, &timer, timeout_ms, .watch_check),
+        .issue_14415_signal_ends_effectful_test => customIssue14415SignalEndsChild(io, allocator, &env, &timer, timeout_ms, .effectful_test),
         .hot_reload_dev_shim => customHotReloadDevShim(io, allocator, &env, &timer, timeout_ms, .lss_no_cache),
         .hot_reload_dev_shim_boxy_unit_images => customHotReloadDevShim(io, allocator, &env, &timer, timeout_ms, .boxy_cache),
         .hot_reload_model_boundary => customHotReloadModelBoundary(io, allocator, &env, &timer, timeout_ms),
@@ -8875,6 +8918,9 @@ fn runCustomCase(
         .glue_rust_tests => customGlueRustTests(io, allocator, &env, &timer, timeout_ms),
         .roc_test_skips_url_dependency_expects => customRocTestSkipsUrlDependencyExpects(io, allocator, &env, &timer, timeout_ms),
         .issue_12592_inference_reuse_current_tests => customIssue12592(io, allocator, &env, &timer, timeout_ms),
+        .echo_releases_strings => customEchoReleasesStrings(io, allocator, &env, &timer, timeout_ms),
+        .issue_14450_closed_stdout => customIssue14450ClosedStream(io, allocator, &env, &timer, timeout_ms, "test/echo/large_echo_output.roc", ">&-", .{ .args = &.{}, .exit = .not_panic, .stdout_exact = "", .not_contains = &no_panic_or_invariant_needles }),
+        .issue_14450_closed_stderr => customIssue14450ClosedStream(io, allocator, &env, &timer, timeout_ms, "test/echo/large_dbg_output.roc", "2>&-", .{ .args = &.{}, .stdout_exact = "done\n" }),
     };
 
     if (result) |failure| {
@@ -9437,6 +9483,253 @@ fn customIssue13420WatchLeavesNoZigCacheInCwd(
         return customFailure(allocator, timer, "roc check --watch created {s} in its working directory", .{zig_cache_path});
     } else |_| {}
 
+    return null;
+}
+
+/// Announces itself on stdout, then never finishes.
+const issue_14415_app_source =
+    \\main! = |_| {
+    \\    echo!("started")
+    \\    var $n = 0.U64
+    \\    while True { $n = $n.plus_wrap(1) }
+    \\    Ok({})
+    \\}
+    \\
+;
+
+/// Checking this never finishes: `total` is evaluated at compile time.
+const issue_14415_endless_check_source =
+    \\add_up : U64 -> U64
+    \\add_up = |n| {
+    \\    var $i = 0
+    \\    var $sum = 0
+    \\    while $i < n {
+    \\        $sum = $sum + $i
+    \\    }
+    \\    $sum
+    \\}
+    \\
+    \\total = add_up(3)
+    \\
+    \\main! = |_| {
+    \\    echo!(total.to_str())
+    \\    Ok({})
+    \\}
+    \\
+;
+
+/// Becomes the real compiler, announcing in a file when it is the process that
+/// `roc check --watch` starts. Both processes keep the wrapper as `argv[0]`, so
+/// the watching process starts its check through the wrapper too.
+const issue_14415_watch_wrapper_source =
+    \\#!/usr/bin/env bash
+    \\for arg in "$@"; do
+    \\    case "$arg" in
+    \\        --watch-inputs-file=*) echo started > "$ROC_WATCH_CHILD_STARTED" ;;
+    \\    esac
+    \\done
+    \\exec -a "$0" "$ROC_WATCH_REAL_COMPILER" "$@"
+    \\
+;
+
+const Issue14415Command = union(enum) {
+    /// `roc <opt> main.roc`
+    run: []const u8,
+    /// `roc check --watch main.roc`
+    watch_check,
+    /// `roc test main.roc`, running an effectful expect
+    effectful_test,
+};
+
+/// Whether an effectful expect that `roc test` is running has printed `text`.
+/// Its output is collected in a file in the scratch directory of its `roc`.
+fn issue14415EffectfulTestPrinted(io: std.Io, allocator: Allocator, cache_root: []const u8, text: []const u8) bool {
+    const tmp_path = std.fs.path.join(allocator, &.{ cache_root, "tmp" }) catch return false;
+    defer allocator.free(tmp_path);
+    var tmp_dir = std.Io.Dir.cwd().openDir(io, tmp_path, .{ .iterate = true }) catch return false;
+    defer tmp_dir.close(io);
+    var entries = tmp_dir.iterate();
+    while (entries.next(io) catch return false) |entry| {
+        const stdout_path = std.fs.path.join(allocator, &.{ entry.name, "isolated-0", "stdout" }) catch return false;
+        defer allocator.free(stdout_path);
+        const printed = tmp_dir.readFileAlloc(io, stdout_path, allocator, .limited(1024 * 1024)) catch continue;
+        defer allocator.free(printed);
+        if (std.mem.find(u8, printed, text) != null) return true;
+    }
+    return false;
+}
+
+// Repro for https://github.com/roc-lang/roc/issues/14415
+// When `roc` is ended by a signal, the process it started (the app of
+// `roc main.roc`, the check of `roc check --watch`, or the effectful test of
+// `roc test`) must end too.
+fn customIssue14415SignalEndsChild(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+    command: Issue14415Command,
+) ?TestResult {
+    if (comptime builtin.os.tag == .windows) unreachable; // the cases are skipped on Windows
+
+    const work_dir = env.dirs.work_dir;
+    var case_env_map = env.env_map.clone(allocator) catch |err|
+        return customInfraFailure(allocator, timer, "failed to clone environment: {}", .{err});
+    defer case_env_map.deinit();
+
+    const app_path = std.fs.path.join(allocator, &.{ work_dir, "main.roc" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate app path: {}", .{err});
+    defer allocator.free(app_path);
+    const wrapper_path = std.fs.path.join(allocator, &.{ work_dir, "roc-watch-wrapper.sh" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate wrapper path: {}", .{err});
+    defer allocator.free(wrapper_path);
+
+    const platform_absolute = absoluteFromProjectRoot(allocator, "test/fx-open/platform/main.roc") catch |err|
+        return customInfraFailure(allocator, timer, "failed to locate platform: {}", .{err});
+    defer allocator.free(platform_absolute);
+    const platform_path = std.fs.path.relative(allocator, project_root_path, null, work_dir, platform_absolute) catch |err|
+        return customInfraFailure(allocator, timer, "failed to locate platform: {}", .{err});
+    defer allocator.free(platform_path);
+
+    if (command == .watch_check) {
+        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = wrapper_path, .data = issue_14415_watch_wrapper_source }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to write wrapper: {}", .{err});
+        if (runRawAndCheck(io, allocator, env, timer, timeout_ms, &.{ "chmod", "755", wrapper_path }, project_root_path, .{ .args = &.{} })) |failure| return failure;
+        case_env_map.put("ROC_WATCH_REAL_COMPILER", roc_binary_path) catch |err|
+            return customInfraFailure(allocator, timer, "failed to set compiler path: {}", .{err});
+    }
+
+    const run_argv = [_][]const u8{ roc_binary_path, if (command == .run) command.run else "", "--no-cache", app_path };
+    const watch_argv = [_][]const u8{ wrapper_path, "check", "--watch", "--no-cache", app_path };
+    const test_argv = [_][]const u8{ roc_binary_path, "test", "--no-cache", app_path };
+    const argv: []const []const u8 = switch (command) {
+        .run => &run_argv,
+        .watch_check => &watch_argv,
+        .effectful_test => &test_argv,
+    };
+
+    const signals = [_]posix.SIG{ .TERM, .HUP, .INT };
+    var survived: [signals.len]bool = @splat(false);
+    for (signals, &survived) |signal, *child_survived| {
+        const started_path = std.fmt.allocPrint(allocator, "{s}/started-{t}", .{ work_dir, signal }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate started path: {}", .{err});
+        defer allocator.free(started_path);
+        const stderr_path = std.fmt.allocPrint(allocator, "{s}/stderr-{t}", .{ work_dir, signal }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate stderr path: {}", .{err});
+        defer allocator.free(stderr_path);
+        case_env_map.put("ROC_WATCH_CHILD_STARTED", started_path) catch |err|
+            return customInfraFailure(allocator, timer, "failed to set started path: {}", .{err});
+
+        // The path names this case and signal, so no other test prints it.
+        const effectful_source = std.fmt.allocPrint(allocator,
+            \\app [main!] {{ pf: platform "{s}" }}
+            \\
+            \\import pf.Stdout
+            \\
+            \\main! = |_args| Ok({{}})
+            \\
+            \\expect! {{
+            \\    Stdout.line!("{s}")
+            \\    var $n = 0.U64
+            \\    while True {{ $n = $n.plus_wrap(1) }}
+            \\    True
+            \\}}
+            \\
+        , .{ platform_path, started_path }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to render app: {}", .{err});
+        defer allocator.free(effectful_source);
+        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = app_path, .data = switch (command) {
+            .run => issue_14415_app_source,
+            .watch_check => issue_14415_endless_check_source,
+            .effectful_test => effectful_source,
+        } }) catch |err| return customInfraFailure(allocator, timer, "failed to write app: {}", .{err});
+
+        const started_file = std.Io.Dir.cwd().createFile(io, started_path, .{}) catch |err|
+            return customInfraFailure(allocator, timer, "failed to create started file: {}", .{err});
+        defer started_file.close(io);
+        const stderr_file = std.Io.Dir.cwd().createFile(io, stderr_path, .{}) catch |err|
+            return customInfraFailure(allocator, timer, "failed to create stderr file: {}", .{err});
+        defer stderr_file.close(io);
+
+        // An ignored signal stays ignored across exec, so `roc` must start
+        // with the default action even when this runner ignores the signal.
+        var inherited_action: posix.Sigaction = undefined;
+        posix.sigaction(signal, &.{
+            .handler = .{ .handler = posix.SIG.DFL },
+            .mask = posix.sigemptyset(),
+            .flags = 0,
+        }, &inherited_action);
+        const spawned = std.process.spawn(io, .{
+            .argv = argv,
+            .cwd = .{ .path = work_dir },
+            .environ_map = &case_env_map,
+            .stdin = .ignore,
+            .stdout = if (command == .run) .{ .file = started_file } else .ignore,
+            .stderr = .{ .file = stderr_file },
+            .pgid = 0,
+        });
+        posix.sigaction(signal, &inherited_action, null);
+        const child = spawned catch |err|
+            return customInfraFailure(allocator, timer, "roc spawn error: {}", .{err});
+
+        const roc_pid = child.id.?;
+        var roc_reaped = false;
+        defer {
+            posix.kill(-roc_pid, .KILL) catch {};
+            if (!roc_reaped) _ = harness.waitpid(roc_pid, 0);
+        }
+
+        while (true) {
+            const started = std.Io.Dir.cwd().readFileAlloc(io, started_path, allocator, .limited(1024 * 1024)) catch |err|
+                return customInfraFailure(allocator, timer, "failed to read started file: {}", .{err});
+            defer allocator.free(started);
+            if (std.mem.find(u8, started, "started") != null) break;
+            if (command == .effectful_test and issue14415EffectfulTestPrinted(io, allocator, caseCacheRoot(env.dirs), started_path)) break;
+
+            roc_reaped = harness.waitpid(roc_pid, std.c.W.NOHANG).pid == roc_pid;
+            if (roc_reaped or childCommandTimeoutMs(timer, timeout_ms) == null) {
+                const stderr = std.Io.Dir.cwd().readFileAlloc(io, stderr_path, allocator, .limited(1024 * 1024)) catch "";
+                return customFailure(allocator, timer, "roc {s} before the process it runs started; stderr:\n{s}", .{ if (roc_reaped) "ended" else "timed out", stderr });
+            }
+            std.Io.sleep(io, std.Io.Duration.fromMilliseconds(20), .awake) catch {};
+        }
+
+        posix.kill(roc_pid, signal) catch |err|
+            return customInfraFailure(allocator, timer, "failed to signal roc: {}", .{err});
+
+        const grace_ms = 10_000;
+        var waited_ms: u64 = 0;
+        while (!roc_reaped) : (waited_ms += 20) {
+            roc_reaped = harness.waitpid(roc_pid, std.c.W.NOHANG).pid == roc_pid;
+            if (roc_reaped) break;
+            if (waited_ms >= grace_ms)
+                return customFailure(allocator, timer, "roc was still running {d}ms after SIG{t}", .{ grace_ms, signal });
+            std.Io.sleep(io, std.Io.Duration.fromMilliseconds(20), .awake) catch {};
+        }
+
+        // Every process that `roc` starts belongs to its process group, so the
+        // group is gone exactly when `roc` and all of them have ended. SIGCONT
+        // does nothing to a process that is running already.
+        waited_ms = 0;
+        while (true) : (waited_ms += 20) {
+            posix.kill(-roc_pid, .CONT) catch |err| switch (err) {
+                error.ProcessNotFound => break,
+                // Darwin reports this while the last one waits to be reaped.
+                error.PermissionDenied => {},
+                error.Unexpected => return customInfraFailure(allocator, timer, "failed to look for the processes of roc", .{}),
+            };
+            if (waited_ms >= grace_ms) {
+                child_survived.* = true;
+                break;
+            }
+            std.Io.sleep(io, std.Io.Duration.fromMilliseconds(20), .awake) catch {};
+        }
+    }
+
+    for (signals, survived) |signal, child_survived| {
+        if (child_survived) return customFailure(allocator, timer, "the process started by roc kept running after roc was ended by SIG{t}", .{signal});
+    }
     return null;
 }
 
@@ -13694,6 +13987,39 @@ fn customIssue12946NestedFunctionConstantsSharedCache(io: std.Io, allocator: All
         })) |failure| return failure;
     }
     return null;
+}
+
+/// `echo!` takes ownership of its string and releases it, so a program that
+/// echoes 100 MB of separately allocated strings runs in 32 MB.
+fn customEchoReleasesStrings(io: std.Io, allocator: Allocator, env: *const CaseEnv, timer: *harness.Timer, timeout_ms: u64) ?TestResult {
+    const output_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "many_large_echoes" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate output path: {}", .{err});
+    const out_arg = outputArg(allocator, output_path) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate output arg: {}", .{err});
+    if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
+        .args = &.{ "build", "--opt=speed", "--no-cache", out_arg },
+        .roc_file = "test/echo/many_large_echoes.roc",
+        .exit = .success,
+    })) |failure| return failure;
+    return runRawAndCheck(io, allocator, env, timer, timeout_ms, &.{
+        "/bin/sh", "-c", "ulimit -v 32768 && exec \"$0\" > /dev/null", output_path,
+    }, env.dirs.work_dir, .{
+        .args = &.{},
+        .exit = .success,
+        .stderr_exact = "",
+    });
+}
+
+/// Repro for https://github.com/roc-lang/roc/issues/14450: a standard stream
+/// that was closed before `roc` started is not replaced by the shared memory
+/// `roc` runs the program from. `redirect` is the shell redirection that closes
+/// the stream.
+fn customIssue14450ClosedStream(io: std.Io, allocator: Allocator, env: *const CaseEnv, timer: *harness.Timer, timeout_ms: u64, app: []const u8, comptime redirect: []const u8, expected: CommandCase) ?TestResult {
+    const roc_file = absoluteFromProjectRoot(allocator, app) catch |err|
+        return customInfraFailure(allocator, timer, "failed to resolve app path: {}", .{err});
+    return runRawAndCheck(io, allocator, env, timer, timeout_ms, &.{
+        "/bin/sh", "-c", "exec \"$0\" \"$@\" " ++ redirect, roc_binary_path, "--opt=interpreter", "--no-cache", roc_file,
+    }, project_root_path, expected);
 }
 
 /// `roc test --specialize=no` reports the same outcomes for programs whose
