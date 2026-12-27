@@ -141,7 +141,7 @@ pub const Options = struct {
     /// While a group of roots that read each other evaluates, a member whose
     /// evaluation failed by reading a member not yet evaluated is neither
     /// reported nor completed, so the group can run it again.
-    retry: ?*const CycleRetry = null,
+    retry: ?*CycleRetry = null,
     /// Set by an embedder that abandons the compilation. Finalization reads
     /// it between its phases and between evaluation levels, and fails with
     /// `error.Canceled` once it is set.
@@ -175,23 +175,137 @@ pub const Options = struct {
     }
 };
 
-/// The members of a group of compile-time roots that read each other
-/// (design.md "Dependency-Ordered Compile-Time Evaluation").
+/// The compile-time roots an evaluation runs in batches, where a root that
+/// read one not yet complete runs again (design.md "Dependency-Ordered
+/// Compile-Time Evaluation").
 const CycleRetry = struct {
-    pending: []const StaticSlotEnvironment.ProducerOriginKey,
+    const Key = StaticSlotEnvironment.ProducerOriginKey;
 
-    /// Whether a failure with `meaning` read a member not yet evaluated.
-    fn holds(self: *const CycleRetry, meaning: ?lir.LIR.FailureMeaning) bool {
+    allocator: Allocator,
+    members: []const Key,
+    /// The members `complete` was told of, by position.
+    completed: std.DynamicBitSetUnmanaged,
+    /// The members not in `completed`, once a failure has asked for them.
+    incomplete: ?std.AutoHashMapUnmanaged(Key, void) = null,
+
+    /// `members` outlive the retry.
+    fn init(allocator: Allocator, members: []const Key) Allocator.Error!CycleRetry {
+        return .{ .allocator = allocator, .members = members, .completed = try .initEmpty(allocator, members.len) };
+    }
+
+    fn deinit(self: *CycleRetry) void {
+        self.completed.deinit(self.allocator);
+        if (self.incomplete) |*incomplete| incomplete.deinit(self.allocator);
+    }
+
+    /// The member at `position` completed in a batch that has finished, so
+    /// the batches after it read its value.
+    fn complete(self: *CycleRetry, position: usize) void {
+        self.completed.set(position);
+        if (self.incomplete) |*incomplete| _ = incomplete.remove(self.members[position]);
+    }
+
+    /// Whether a failure with `meaning` read a member no finished batch
+    /// completed.
+    fn holds(self: *CycleRetry, meaning: ?lir.LIR.FailureMeaning) Allocator.Error!bool {
         const value = switch (meaning orelse return false) {
             .failed_value => |value| value,
             .checked_error, .literal_rejection, .exhaustiveness => return false,
         };
-        for (self.pending) |member| {
-            if (moduleKeyBytesEqual(member.module, value.module) and member.producer.eql(value.producer)) return true;
+        if (self.incomplete == null) {
+            var incomplete: std.AutoHashMapUnmanaged(Key, void) = .empty;
+            errdefer incomplete.deinit(self.allocator);
+            try incomplete.ensureTotalCapacity(self.allocator, @intCast(self.members.len - self.completed.count()));
+            for (self.members, 0..) |member, position| {
+                if (!self.completed.isSet(position)) incomplete.putAssumeCapacity(member, {});
+            }
+            self.incomplete = incomplete;
         }
-        return false;
+        return self.incomplete.?.contains(.{ .module = value.module, .producer = value.producer });
     }
 };
+
+test "function roots run by the groups that read each other, each as soon as its reads complete" {
+    const allocator = std.testing.allocator;
+    const Read = checked_root_graph.Read;
+    // 1 and 2 read each other, and 1 reads 0; 3 reads 2; 5 reads 4. Root 6
+    // is outside the list, and reads 0 through its wrapper: so does 4.
+    const graph: checked_root_graph.Graph = .{ .deps = &.{
+        &.{},
+        &.{ Read{ .producer = 0 }, Read{ .producer = 2 } },
+        &.{Read{ .producer = 1 }},
+        &.{Read{ .producer = 2 }},
+        &.{Read{ .producer = 6, .through_wrapper = true }},
+        &.{Read{ .producer = 4 }},
+        &.{Read{ .producer = 0 }},
+    } };
+    const Completion = struct {
+        done: [7]bool = @splat(false),
+
+        fn isDone(self: *const @This(), member: u32) bool {
+            return self.done[member];
+        }
+
+        /// Run the next stage, which holds `expected` and completes `completed`.
+        fn stage(self: *@This(), function_roots: *FunctionRoots, expected: []const u32, completed: []const u32) (Allocator.Error || error{TestExpectedEqual})!FunctionRoots.Outcome {
+            try std.testing.expectEqualSlices(u32, expected, try function_roots.startStage(std.testing.allocator));
+            for (completed) |member| self.done[member] = true;
+            return function_roots.finishStage(std.testing.allocator, self);
+        }
+    };
+    {
+        var completion: Completion = .{};
+        var function_roots = try FunctionRoots.init(allocator, &graph, &.{ 0, 1, 2, 3, 4, 5 });
+        defer function_roots.deinit(allocator);
+        try std.testing.expectEqual(.progressing, try completion.stage(&function_roots, &.{0}, &.{0}));
+        // Only the member that failed by reading the other runs again.
+        try std.testing.expectEqual(.progressing, try completion.stage(&function_roots, &.{ 1, 2, 4 }, &.{ 2, 4 }));
+        try std.testing.expectEqual(.progressing, try completion.stage(&function_roots, &.{ 1, 5 }, &.{ 1, 5 }));
+        try std.testing.expectEqual(.complete, try completion.stage(&function_roots, &.{3}, &.{3}));
+    }
+    {
+        // A group no program completes a root of runs again once nothing else
+        // can, and then what is left fails together.
+        var completion: Completion = .{};
+        var function_roots = try FunctionRoots.init(allocator, &graph, &.{ 0, 1, 2, 3, 4, 5 });
+        defer function_roots.deinit(allocator);
+        try std.testing.expectEqual(.progressing, try completion.stage(&function_roots, &.{0}, &.{0}));
+        try std.testing.expectEqual(.progressing, try completion.stage(&function_roots, &.{ 1, 2, 4 }, &.{4}));
+        try std.testing.expectEqual(.progressing, try completion.stage(&function_roots, &.{5}, &.{5}));
+        try std.testing.expectEqual(.failing, try completion.stage(&function_roots, &.{ 1, 2 }, &.{}));
+        try std.testing.expectEqualSlices(u32, &.{ 1, 2, 3 }, try function_roots.startFailures(allocator));
+    }
+    {
+        var completion: Completion = .{};
+        var function_roots = try FunctionRoots.init(allocator, &graph, &.{ 0, 3 });
+        defer function_roots.deinit(allocator);
+        try std.testing.expectEqual(.failing, try completion.stage(&function_roots, &.{ 0, 3 }, &.{}));
+    }
+}
+
+test "a retry holds a member until a finished batch completes it" {
+    const allocator = std.testing.allocator;
+    const Key = CycleRetry.Key;
+    const members = [_]Key{
+        .{ .module = @splat(1), .producer = .{ .checked = @fromBackingInt(@as(u32, 4)) } },
+        .{ .module = @splat(1), .producer = .{ .checked = @fromBackingInt(@as(u32, 5)) } },
+        .{ .module = @splat(2), .producer = .{ .checked = @fromBackingInt(@as(u32, 5)) } },
+    };
+    var retry = try CycleRetry.init(allocator, &members);
+    defer retry.deinit();
+    const Case = struct {
+        fn holds(of: *CycleRetry, member: Key) Allocator.Error!bool {
+            return of.holds(.{ .failed_value = .{ .module = member.module, .producer = member.producer } });
+        }
+    };
+    retry.complete(0);
+    try std.testing.expect(!try Case.holds(&retry, members[0]));
+    try std.testing.expect(try Case.holds(&retry, members[1]));
+    retry.complete(1);
+    try std.testing.expect(!try Case.holds(&retry, members[1]));
+    try std.testing.expect(try Case.holds(&retry, members[2]));
+    try std.testing.expect(!try retry.holds(null));
+}
 
 /// The report destination of a checked module this finalization does not
 /// complete: one whose finalization completed in an earlier compilation, or
@@ -331,8 +445,6 @@ const ProgramPlanIndex = enum(u32) { _ };
 const ProgramPlans = collections.DenseMap(u32, ProgramPlanIndex);
 const SlotSymbolColumn = collections.OptionalIndexColumn(static_data_exports.StaticDataSymbolId);
 /// A position in a module's pending roots.
-const PendingPosition = enum(u32) { _ };
-const PendingPositionColumn = collections.OptionalIndexColumn(PendingPosition);
 /// A position in a module's compile-time request stream.
 const RequestPosition = enum(u32) { _ };
 const RequestPositionColumn = collections.OptionalIndexColumn(RequestPosition);
@@ -3133,7 +3245,7 @@ test "module root dependencies release partial evaluations in request order on O
 /// each other through compile-time value slots (`Program.rootValueSlot`),
 /// and evaluated in the levels the values they read give them
 /// (`ProducerGroups`). A root that read a value not yet complete stays
-/// pending and runs again (`runBoxyPasses`).
+/// pending and runs again (`BoxyBatches.repeat`).
 const ModuleEvaluation = struct {
     /// Position in the evaluations.
     index: u32,
@@ -3149,7 +3261,13 @@ const ModuleEvaluation = struct {
     /// A function-containing value cannot be read until its recipe is stored.
     /// Its batches therefore finish before the ordinary program is submitted.
     phase: enum { classify, functions, function_failures, ordinary } = .classify,
-    function_pending: std.ArrayList(u32) = .empty,
+    /// The roots of the function-value batches, once classified.
+    function_roots: ?FunctionRoots = null,
+    /// The modules a program linked against its imports' objects lowers, and
+    /// the ones a program that lowers everything its roots reach does, once a
+    /// program of either kind starts.
+    linked_modules: ?LoweredModules = null,
+    whole_modules: ?LoweredModules = null,
 
     const Shared = struct {
         modules: []const ProgramModule,
@@ -3160,11 +3278,19 @@ const ModuleEvaluation = struct {
         specialized: []const bool,
         options: Options,
         images: *BoxyLinkedImages,
+
+        /// Whether the root at position `member` is complete.
+        fn isDone(shared: Shared, member: u32) bool {
+            const root = shared.roots[member];
+            return shared.states[root.module].isDone(root.root);
+        }
     };
 
     fn deinit(self: *ModuleEvaluation, allocator: Allocator) void {
         if (self.build) |build| build.destroy();
-        self.function_pending.deinit(allocator);
+        if (self.function_roots) |*function_roots| function_roots.deinit(allocator);
+        if (self.linked_modules) |*modules| modules.deinit(allocator);
+        if (self.whole_modules) |*modules| modules.deinit(allocator);
         allocator.free(self.members);
         allocator.free(self.reads);
     }
@@ -3181,7 +3307,7 @@ const ModuleEvaluation = struct {
     /// Whether the module's program can be lowered: its imports' objects
     /// are known, when it runs against them.
     fn canLower(self: *const ModuleEvaluation, shared: Shared) FinalizeError!bool {
-        if (!self.links(shared)) return true;
+        if (self.linked_modules != null or self.whole_modules != null or !self.links(shared)) return true;
         const source = shared.options.boxy_objects.?;
         return source.ready(source.context, self.artifact(shared));
     }
@@ -3204,16 +3330,15 @@ const ModuleEvaluation = struct {
         const allocator = evaluations.allocator;
         const module = self.artifact(shared);
         const roots = shared.roots;
-        const chosen = try allocator.alloc(bool, roots.len);
-        defer allocator.free(chosen);
-        @memset(chosen, false);
+        var chosen = std.AutoHashMapUnmanaged(u32, void).empty;
+        defer chosen.deinit(allocator);
         var solved = std.ArrayList(u32).empty;
         defer solved.deinit(allocator);
         var work = std.ArrayList(u32).empty;
         defer work.deinit(allocator);
         for (self.members) |member| {
             if (!shared.specialized[member]) continue;
-            chosen[member] = true;
+            try chosen.put(allocator, member, {});
             try work.append(allocator, member);
         }
         var projection: checked_root_graph.Projection = .{};
@@ -3232,29 +3357,28 @@ const ModuleEvaluation = struct {
                 // A literal argument root and an interpolation conversion root
                 // are the `.boxy` evaluator's whatever reads them (design.md
                 // "Literal Arguments").
-                if (chosen[dep]) continue;
+                if (chosen.contains(dep)) continue;
                 if (!functionClassified(shared.modules[roots[dep].module].module.compile_time_roots.root(roots[dep].root))) {
                     try projection.omit(allocator, shared.graph, read);
                     continue;
                 }
-                chosen[dep] = true;
+                try chosen.put(allocator, dep, {});
                 try work.append(allocator, dep);
             }
         }
-        if (solved.items.len != 0) {
-            std.sort.pdq(u32, solved.items, {}, std.sort.asc(u32));
-            if (base.dev_diagnostics.isSet(.trace_boxy_work)) std.debug.print("boxy-work: function roots {any} of {s}\n", .{ solved.items, module.moduleEnvConst().module_name });
+        if (solved.items.len == 0) {
+            self.phase = .ordinary;
+            return;
         }
-
-        self.function_pending = solved;
-        solved = .empty;
-        self.phase = if (self.function_pending.items.len == 0) .ordinary else .functions;
+        std.sort.pdq(u32, solved.items, {}, std.sort.asc(u32));
+        if (base.dev_diagnostics.isSet(.trace_boxy_work)) std.debug.print("boxy-work: function roots {any} of {s}\n", .{ solved.items, module.moduleEnvConst().module_name });
+        self.function_roots = try FunctionRoots.init(allocator, shared.graph, solved.items);
+        self.phase = .functions;
     }
 
     fn startOrdinary(self: *ModuleEvaluation, shared: Shared, evaluations: *ModuleEvaluations) FinalizeError!void {
         const allocator = evaluations.allocator;
         const roots = shared.roots;
-        const module = self.artifact(shared);
         var pending = std.ArrayList(u32).empty;
         defer pending.deinit(allocator);
         for (self.members) |member| {
@@ -3262,21 +3386,35 @@ const ModuleEvaluation = struct {
             try pending.append(allocator, member);
         }
         if (pending.items.len == 0) return self.finish(shared, evaluations);
+        const modules = try self.loweredModules(shared, comptime !compilerHostMustUseInterpreterForCtfe());
+        try self.submit(shared, evaluations, pending.items, modules, false);
+    }
 
-        var lowering_modules = shared.lowering_modules;
-        var target = boxyCompileTimeTarget(shared.options);
-        var run_options = shared.options;
-        var linked = false;
-        if ((comptime !compilerHostMustUseInterpreterForCtfe()) and self.links(shared)) {
+    /// The modules the evaluation's programs lower: its imports as objects
+    /// where `can_link` and the module links them, and otherwise every module
+    /// its roots reach.
+    fn loweredModules(self: *ModuleEvaluation, shared: Shared, comptime can_link: bool) FinalizeError!*LoweredModules {
+        if (can_link and self.links(shared)) {
+            if (self.linked_modules) |*modules| return modules;
             const source = shared.options.boxy_objects.?;
+            const module = self.artifact(shared);
             if (try linkObjects(shared, source, module)) |set| {
-                run_options.boxy_linked_images = shared.images;
-                lowering_modules = .{ .root = checked.loweringViewWithRelations(module, &.{}), .imports = set.views };
-                target = boxyLinkedCompileTimeTarget(source, shared.options);
-                linked = true;
+                var options = shared.options;
+                options.boxy_linked_images = shared.images;
+                self.linked_modules = .{
+                    .lowering_modules = .{ .root = checked.loweringViewWithRelations(module, &.{}), .imports = set.views },
+                    .target = boxyLinkedCompileTimeTarget(source, shared.options),
+                    .options = options,
+                };
+                return &self.linked_modules.?;
             }
         }
-        try self.submit(shared, evaluations, pending.items, lowering_modules, target, run_options, linked);
+        if (self.whole_modules == null) self.whole_modules = .{
+            .lowering_modules = shared.lowering_modules,
+            .target = boxyCompileTimeTarget(shared.options),
+            .options = shared.options,
+        };
+        return &self.whole_modules.?;
     }
 
     /// The objects of `module`'s import closure, registered for its programs
@@ -3291,51 +3429,18 @@ const ModuleEvaluation = struct {
     }
 
     /// Function-valued roots and their pending dependencies keep the same retry
-    /// policy as ordinary evaluation. A batch with no progress gets one final
-    /// failure-reporting program; its failure observations are not discarded.
+    /// policy as ordinary evaluation. When no group of them can progress, the
+    /// rest get one final failure-reporting program, whose failure
+    /// observations are not discarded.
     fn startFunctions(self: *ModuleEvaluation, shared: Shared, evaluations: *ModuleEvaluations) FinalizeError!void {
-        const allocator = evaluations.allocator;
-        const remaining = self.function_pending.items;
-        std.debug.assert(remaining.len != 0);
-        var ready = std.ArrayList(u32).empty;
-        defer ready.deinit(allocator);
-        if (self.phase == .function_failures) {
-            try ready.appendSlice(allocator, remaining);
-        } else {
-            const is_remaining = try allocator.alloc(bool, shared.roots.len);
-            defer allocator.free(is_remaining);
-            @memset(is_remaining, false);
-            for (remaining) |member| is_remaining[member] = true;
-            var projection: checked_root_graph.Projection = .{};
-            defer projection.deinit(allocator);
-            for (remaining) |member| {
-                projection.start(shared.graph, member);
-                const waits = while (projection.next()) |read| {
-                    if (is_remaining[read.producer]) break true;
-                    try projection.omit(allocator, shared.graph, read);
-                } else false;
-                if (!waits) try ready.append(allocator, member);
-            }
-            if (ready.items.len == 0) try ready.appendSlice(allocator, remaining);
-        }
-        var target = boxyCompileTimeTarget(shared.options);
-        var options = shared.options;
-        options.function_roots = self.phase == .functions;
-        var modules = shared.lowering_modules;
-        var linked = false;
-        if (comptime !compilerHostMustUseInterpreterForCtfe() and boxy_object_code == .image) {
-            if (self.links(shared)) {
-                const source = shared.options.boxy_objects.?;
-                if (try linkObjects(shared, source, self.artifact(shared))) |set| {
-                    options.boxy_linked_images = shared.images;
-                    modules = .{ .root = checked.loweringViewWithRelations(self.artifact(shared), &.{}), .imports = set.views };
-                    target = boxyLinkedCompileTimeTarget(source, shared.options);
-                    linked = true;
-                }
-            }
-        }
-        target.boxy_stored_functions = true;
-        try self.submit(shared, evaluations, ready.items, modules, target, options, linked);
+        const function_roots = &self.function_roots.?;
+        const pending = switch (self.phase) {
+            .functions => try function_roots.startStage(evaluations.allocator),
+            .function_failures => try function_roots.startFailures(evaluations.allocator),
+            .classify, .ordinary => unreachable, // start submits function roots in the two function phases alone
+        };
+        const modules = try self.loweredModules(shared, comptime !compilerHostMustUseInterpreterForCtfe() and boxy_object_code == .image);
+        try self.submit(shared, evaluations, pending, modules, true);
     }
 
     /// Every kind of preparation uses the same scheduler. In particular,
@@ -3346,18 +3451,18 @@ const ModuleEvaluation = struct {
         shared: Shared,
         evaluations: *ModuleEvaluations,
         members: []const u32,
-        lowering_modules: lir.CheckedPipeline.CheckedModuleSet,
-        target: lir.CheckedPipeline.TargetConfig,
-        options: Options,
-        linked: bool,
+        modules: *LoweredModules,
+        /// Whether the roots hold function values, or are read by one that
+        /// does.
+        functions: bool,
     ) FinalizeError!void {
         const allocator = evaluations.allocator;
         try noteProgram(allocator, shared, members);
-        Timing.addCount(shared.options.timing, if (target.boxy_stored_functions) .function_programs else .programs, 1);
+        Timing.addCount(shared.options.timing, if (functions) .function_programs else .programs, 1);
         const pending = try allocator.dupe(u32, members);
         const build = build: {
             errdefer allocator.free(pending);
-            break :build try ProgramBuild.create(allocator, self, shared, pending, lowering_modules, target, options, linked);
+            break :build try ProgramBuild.create(allocator, self, shared, pending, modules, functions);
         };
         self.build = build;
         self.state = .building;
@@ -3398,19 +3503,12 @@ const ModuleEvaluation = struct {
             .classify => unreachable, // only a preparation stage submitted by start can complete here
             .ordinary => return self.finish(shared, evaluations),
             .function_failures => self.phase = .ordinary,
-            .functions => {
-                var kept: usize = 0;
-                for (self.function_pending.items) |member| {
-                    const root = shared.roots[member];
-                    if (shared.states[root.module].isDone(root.root)) continue;
-                    self.function_pending.items[kept] = member;
-                    kept += 1;
-                }
-                self.phase = if (kept == 0) .ordinary else if (kept == self.function_pending.items.len) .function_failures else .functions;
-                self.function_pending.shrinkRetainingCapacity(kept);
+            .functions => self.phase = switch (try self.function_roots.?.finishStage(evaluations.allocator, shared)) {
+                .complete => .ordinary,
+                .progressing => .functions,
+                .failing => .function_failures,
             },
         }
-        if (self.phase == .ordinary) self.function_pending.clearRetainingCapacity();
         self.state = .waiting;
     }
 
@@ -3444,18 +3542,34 @@ const ModuleEvaluation = struct {
             .built => {},
         }
         const roots = shared.roots;
-        const states = shared.states;
         const pending = build.pending;
         const options = build.run_options;
         const program = build.program.?.ptr();
         const lowered = &build.lowered.?;
-        const owners = &build.owners.?;
+        const owners = &build.modules.owners.?;
         const groups = &build.groups.?;
         const const_roots = lowered.lir_result.const_roots.items;
+        const keys = try allocator.alloc(CycleRetry.Key, pending.len);
+        defer allocator.free(keys);
+        for (pending, keys) |member, *key| {
+            const root = roots[member];
+            key.* = .{ .module = shared.modules[root.module].module.key.digest().bytes, .producer = .{ .checked = root.root } };
+        }
+        var retry = try CycleRetry.init(allocator, keys);
+        defer retry.deinit();
+        const batches: BoxyBatches = .{
+            .allocator = allocator,
+            .modules = shared.modules,
+            .states = shared.states,
+            .roots = roots,
+            .pending = pending,
+            .options = options,
+            .lowered = lowered,
+            .const_roots = const_roots,
+            .owners = owners,
+        };
         var batch = std.ArrayList(u32).empty;
         defer batch.deinit(allocator);
-        var keys = std.ArrayList(StaticSlotEnvironment.ProducerOriginKey).empty;
-        defer keys.deinit(allocator);
         for (0..groups.level_count) |level| {
             try options.checkCancelRequest();
             batch.clearRetainingCapacity();
@@ -3464,25 +3578,34 @@ const ModuleEvaluation = struct {
             }
             std.sort.pdq(u32, batch.items, {}, std.sort.asc(u32));
             if (batch.items.len == 0) continue;
-            try collectUndoneKeys(allocator, shared.modules, states, roots, pending, &keys, options.function_roots);
-            const retry = CycleRetry{ .pending = keys.items };
             Timing.addCount(options.timing, .batches, 1);
-            try runBoxyBatch(allocator, shared.modules, states, roots, pending, batch.items, options, lowered, const_roots, owners, program, &retry);
+            try batches.run(batch.items, program, &retry);
+            // The values of a program storing function values have no slots,
+            // so a root that read another root of it, complete or not, waits
+            // for its next program.
+            if (options.function_roots) continue;
+            for (batch.items) |local| if (batches.done(local)) retry.complete(local);
+            // A member of a group that reads itself may have read one that
+            // completed after it, so the group finishes before the roots
+            // reading it run.
+            for (groups.atLevel(level)) |group| {
+                if (!group.cyclic) continue;
+                batch.clearRetainingCapacity();
+                for (groups.membersOf(group)) |local| if (!batches.done(local)) try batch.append(allocator, @intCast(local));
+                if (batch.items.len != group.len) try batches.repeat(&batch, program, &retry);
+            }
         }
-        // The levels order the roots by the reads checking records. A root
-        // that read a value not yet complete (a member of a group that reads
-        // itself, or a method a dictionary selects at runtime, which no
-        // checked reference names) stayed pending, and runs again now.
         if (options.function_roots) return;
+        // The levels order the roots by the reads checking records. A root
+        // that read a value no checked reference names (a method a
+        // dictionary selects at runtime) stayed pending, and runs again now.
         batch.clearRetainingCapacity();
-        for (pending, 0..) |member, local| {
-            const root = roots[member];
-            if (!states[root.module].isDone(root.root)) try batch.append(allocator, @intCast(local));
-        }
-        if (batch.items.len != 0) {
-            Timing.addCount(options.timing, .retry_passes, 1);
-            try runBoxyPasses(allocator, shared.modules, states, roots, pending, batch.items, options, lowered, const_roots, owners, program, &keys);
-        }
+        for (0..pending.len) |local| if (!batches.done(@intCast(local))) try batch.append(allocator, @intCast(local));
+        if (batch.items.len == 0) return;
+        Timing.addCount(options.timing, .retry_passes, 1);
+        try batches.repeat(&batch, program, &retry);
+        // No root left can complete, so each fails as it reads.
+        if (batch.items.len != 0) try batches.run(batch.items, program, null);
     }
 
     /// Every root of the module is complete.
@@ -3502,26 +3625,24 @@ const ProgramBuild = struct {
     allocator: Allocator,
     /// Position in the evaluations.
     evaluation: u32,
-    modules: []const ProgramModule,
-    lowering_modules: lir.CheckedPipeline.CheckedModuleSet,
+    program_modules: []const ProgramModule,
+    /// The modules the program lowers, which the evaluation's other programs
+    /// of them share.
+    modules: *LoweredModules,
     roots: []const checked_root_graph.Root,
     graph: *const checked_root_graph.Graph,
     /// The roots the program evaluates: positions in `roots`, ascending.
     pending: []const u32,
-    target: lir.CheckedPipeline.TargetConfig,
-    /// The options the build reads.
-    build_options: Options,
+    /// Whether the roots hold function values, or are read by one that does.
+    functions: bool,
     /// The options the program runs under.
     run_options: Options,
-    /// Whether the program calls its imports' objects.
-    linked: bool,
     outcome: enum { pending, failed, built } = .pending,
     failure: FinalizeError = undefined,
     /// The program's roots in the levels the values they read give them.
     groups: ?ProducerGroups = null,
     /// The program's lowering, which `program` points into.
     lowered: ?lir.CheckedPipeline.LoweredProgram = null,
-    owners: ?ModuleOwners = null,
     program: ?EvaluationProgram(ProgramPtr) = null,
 
     const ProgramPtr = if (compilerHostMustUseInterpreterForCtfe()) *InterpreterProgram else *DevProgram;
@@ -3531,31 +3652,29 @@ const ProgramBuild = struct {
         evaluation: *const ModuleEvaluation,
         shared: ModuleEvaluation.Shared,
         pending: []const u32,
-        lowering_modules: lir.CheckedPipeline.CheckedModuleSet,
-        target: lir.CheckedPipeline.TargetConfig,
-        run_options: Options,
-        linked: bool,
+        modules: *LoweredModules,
+        functions: bool,
     ) Allocator.Error!*ProgramBuild {
         const self = try allocator.create(ProgramBuild);
+        var run_options = modules.options;
+        // A failure-reporting program's roots fail as they read.
+        run_options.function_roots = functions and evaluation.phase == .functions;
         self.* = .{
             .allocator = allocator,
             .evaluation = evaluation.index,
-            .modules = shared.modules,
-            .lowering_modules = lowering_modules,
+            .program_modules = shared.modules,
+            .modules = modules,
             .roots = shared.roots,
             .graph = shared.graph,
             .pending = pending,
-            .target = target,
-            .build_options = run_options,
+            .functions = functions,
             .run_options = run_options,
-            .linked = linked,
         };
         return self;
     }
 
     fn destroy(self: *ProgramBuild) void {
         if (self.program) |*program| program.deinit();
-        if (self.owners) |*owners| owners.deinit(self.allocator);
         if (self.lowered) |*lowered| lowered.deinit();
         if (self.groups) |*groups| groups.deinit(self.allocator);
         self.allocator.free(self.pending);
@@ -3580,47 +3699,17 @@ const ProgramBuild = struct {
     }
 
     fn build(self: *ProgramBuild) FinalizeError!void {
-        const build_started = Timing.startStep(self.build_options.timing);
-        defer Timing.finishStep(self.build_options.timing, build_started, .program_build);
+        const options = self.run_options;
+        const build_started = Timing.startStep(options.timing);
+        defer Timing.finishStep(options.timing, build_started, .program_build);
         const allocator = self.allocator;
         const roots = self.roots;
         const pending = self.pending;
-        var position = try PendingPositionColumn.initFilled(allocator, roots.len);
-        defer position.deinit(allocator);
-        for (pending, 0..) |member, index| position.set(member, @fromBackingInt(@as(u32, @intCast(index))));
-        const local_deps = try allocator.alloc([]const u32, pending.len);
-        var built_deps: usize = 0;
-        defer {
-            for (local_deps[0..built_deps]) |deps| allocator.free(deps);
-            allocator.free(local_deps);
+        {
+            var reads = try PendingReads.init(allocator, self.graph, pending);
+            defer reads.deinit();
+            self.groups = try ProducerGroups.build(allocator, IdentityScheduler{}, reads.rows);
         }
-        var projection: checked_root_graph.Projection = .{};
-        defer projection.deinit(allocator);
-        for (pending, local_deps) |member, *out| {
-            var deps = std.ArrayList(u32).empty;
-            errdefer deps.deinit(allocator);
-            projection.start(self.graph, member);
-            while (projection.next()) |read| {
-                if (position.get(read.producer)) |dep_position| {
-                    try deps.append(allocator, @backingInt(dep_position));
-                } else try projection.omit(allocator, self.graph, read);
-            }
-            // Distinct omitted wrappers can reach the same local producer.
-            // A row needing no expansion was already sorted and unique.
-            if (projection.expanded.count() != 0) {
-                std.sort.pdq(u32, deps.items, {}, std.sort.asc(u32));
-                var unique: usize = 0;
-                for (deps.items) |dep| {
-                    if (unique != 0 and deps.items[unique - 1] == dep) continue;
-                    deps.items[unique] = dep;
-                    unique += 1;
-                }
-                deps.shrinkRetainingCapacity(unique);
-            }
-            out.* = try deps.toOwnedSlice(allocator);
-            built_deps += 1;
-        }
-        self.groups = try ProducerGroups.build(allocator, IdentityScheduler{}, local_deps);
 
         const requests = try allocator.alloc(checked.RootRequest, pending.len);
         defer allocator.free(requests);
@@ -3628,39 +3717,248 @@ const ProgramBuild = struct {
         defer allocator.free(source_modules);
         for (pending, requests, source_modules) |member, *request, *source| {
             request.* = roots[member].request;
-            source.* = self.modules[roots[member].module].module.key.digest();
+            source.* = self.program_modules[roots[member].module].module.key.digest();
         }
-        const lowering_started = Timing.startStep(self.build_options.timing);
-        self.lowered = try lowerFinalizationModulesToLir(allocator, self.lowering_modules, .{ .requests = requests, .source_modules = source_modules }, self.target);
-        Timing.finishStep(self.build_options.timing, lowering_started, .program_lowering);
+        const modules = self.modules;
+        var target = modules.target;
+        target.boxy_stored_functions = self.functions;
+        target.boxy_shared_modules = &modules.set;
+        const lowering_started = Timing.startStep(options.timing);
+        self.lowered = try lowerFinalizationModulesToLir(allocator, modules.lowering_modules, .{ .requests = requests, .source_modules = source_modules }, target);
+        Timing.finishStep(options.timing, lowering_started, .program_lowering);
         const lowered = &self.lowered.?;
         if (lowered.lir_result.const_roots.items.len != pending.len) finalizationInvariant("the Boxy evaluator's lowering published a different count of compile-time roots than it was asked for");
-        if (self.build_options.compile_time_program_observer) |observer| try observer.observe(observer.context, &lowered.lir_result);
-        self.owners = try ModuleOwners.init(allocator, lowered.lir_result.loweringModules(), self.modules);
-        self.owners.?.unfinalized = self.build_options.unfinalized_reports;
-        self.program = try initEvaluationProgram(ProgramPtr, allocator, self.lowering_modules, lowered, self.build_options);
+        if (options.compile_time_program_observer) |observer| try observer.observe(observer.context, &lowered.lir_result);
+        if (modules.owners == null) {
+            modules.owners = try ModuleOwners.init(allocator, lowered.lir_result.loweringModules(), self.program_modules);
+            modules.owners.?.unfinalized = options.unfinalized_reports;
+        }
+        self.program = try initEvaluationProgram(ProgramPtr, allocator, modules.lowering_modules, lowered, options);
         try markRootSlotsUnfilled(self.program.?.ptr(), lowered);
     }
 };
 
-/// The roots of `pending` not yet complete, as a retry names them.
-fn collectUndoneKeys(
-    allocator: Allocator,
-    modules: []const ProgramModule,
-    states: []RootCompletionState,
-    roots: []const checked_root_graph.Root,
-    pending: []const u32,
-    keys: *std.ArrayList(StaticSlotEnvironment.ProducerOriginKey),
-    /// Name the complete roots too: their values have no slot to read.
-    include_done: bool,
-) Allocator.Error!void {
-    keys.clearRetainingCapacity();
-    for (pending) |member| {
-        const root = roots[member];
-        if (!include_done and states[root.module].isDone(root.root)) continue;
-        try keys.append(allocator, .{ .module = modules[root.module].module.key.digest().bytes, .producer = .{ .checked = root.root } });
+/// The modules the programs of one evaluation lower, with what those programs
+/// read about the modules alone: the first program makes it, and each later
+/// one reads it, so a program's setup costs what its own roots reach.
+const LoweredModules = struct {
+    lowering_modules: lir.CheckedPipeline.CheckedModuleSet,
+    /// The target each program lowers under, but for what its roots decide.
+    target: lir.CheckedPipeline.TargetConfig,
+    options: Options,
+    set: ?*lir.CheckedPipeline.BoxyModuleSet = null,
+    /// The report owners of the modules each program's rows name, which
+    /// every program of the set names by the same ids.
+    owners: ?ModuleOwners = null,
+
+    fn deinit(self: *LoweredModules, allocator: Allocator) void {
+        if (self.owners) |*owners| owners.deinit(allocator);
+        if (self.set) |set| set.destroy();
     }
-}
+};
+
+/// The reads of each of a list of roots within the list: each row holds
+/// positions in the list.
+const PendingReads = struct {
+    arena: std.heap.ArenaAllocator,
+    rows: []const []const u32,
+
+    /// The reads of `pending`, distinct positions in the graph's roots.
+    fn init(allocator: Allocator, graph: *const checked_root_graph.Graph, pending: []const u32) Allocator.Error!PendingReads {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        errdefer arena.deinit();
+        var positions = std.AutoHashMapUnmanaged(u32, u32).empty;
+        defer positions.deinit(allocator);
+        try positions.ensureTotalCapacity(allocator, @intCast(pending.len));
+        for (pending, 0..) |member, position| positions.putAssumeCapacity(member, @intCast(position));
+        const rows = try arena.allocator().alloc([]const u32, pending.len);
+        var projection: checked_root_graph.Projection = .{};
+        defer projection.deinit(allocator);
+        var row = std.ArrayList(u32).empty;
+        defer row.deinit(allocator);
+        for (pending, rows) |member, *out| {
+            row.clearRetainingCapacity();
+            projection.start(graph, member);
+            while (projection.next()) |read| {
+                if (positions.get(read.producer)) |position| {
+                    try row.append(allocator, position);
+                } else try projection.omit(allocator, graph, read);
+            }
+            // Distinct omitted wrappers can reach the same local producer.
+            // A row needing no expansion was already sorted and unique.
+            if (projection.expanded.count() != 0) {
+                std.sort.pdq(u32, row.items, {}, std.sort.asc(u32));
+                var unique: usize = 0;
+                for (row.items) |read| {
+                    if (unique != 0 and row.items[unique - 1] == read) continue;
+                    row.items[unique] = read;
+                    unique += 1;
+                }
+                row.shrinkRetainingCapacity(unique);
+            }
+            out.* = try arena.allocator().dupe(u32, row.items);
+        }
+        return .{ .arena = arena, .rows = rows };
+    }
+
+    fn deinit(self: *PendingReads) void {
+        self.arena.deinit();
+    }
+};
+
+/// The order an evaluation's function-holding roots, and the pending roots
+/// they read, run in. Each stage is one program: every group of roots that
+/// read each other whose reads outside the group are complete.
+const FunctionRoots = struct {
+    /// Positions in the evaluation's roots, ascending.
+    members: []const u32,
+    groups: ProducerGroups,
+    states: []Group,
+    /// The groups reading each group, once per read: `Group.readers`.
+    readers: []u32,
+    /// The groups the next stage runs.
+    ready: std.ArrayList(u32) = .empty,
+    /// The groups whose last program completed none of their roots. Each
+    /// runs again once every other group that can complete has, since a value
+    /// no checked reference names may have been what it waited for.
+    stuck: std.ArrayList(u32) = .empty,
+    /// The groups of the stage in progress.
+    running: std.ArrayList(u32) = .empty,
+    /// The roots of the stage in progress.
+    stage: std.ArrayList(u32) = .empty,
+    incomplete_groups: usize,
+    /// Whether a root completed since `stuck` last ran.
+    progressed: bool = false,
+
+    const Group = struct {
+        /// The roots not yet complete.
+        incomplete: u32,
+        /// The reads of groups not yet complete.
+        waits: u32 = 0,
+        /// The groups reading this one: `FunctionRoots.readers` from here to
+        /// the next group's start.
+        readers: u32 = 0,
+    };
+
+    const Outcome = enum { complete, progressing, failing };
+
+    fn init(allocator: Allocator, graph: *const checked_root_graph.Graph, pending: []const u32) Allocator.Error!FunctionRoots {
+        var reads = try PendingReads.init(allocator, graph, pending);
+        defer reads.deinit();
+        const members = try allocator.dupe(u32, pending);
+        errdefer allocator.free(members);
+        var groups = try ProducerGroups.build(allocator, IdentityScheduler{}, reads.rows);
+        errdefer groups.deinit(allocator);
+        const count = groups.groups.items.len;
+        const group_of = try allocator.alloc(u32, members.len);
+        defer allocator.free(group_of);
+        // One more than the groups, so each group's readers end where the
+        // next group's start.
+        const states = try allocator.alloc(Group, count + 1);
+        errdefer allocator.free(states);
+        states[count] = .{ .incomplete = 0 };
+        for (groups.groups.items, states[0..count], 0..) |group, *state, index| {
+            state.* = .{ .incomplete = group.len };
+            for (groups.membersOf(group)) |member| group_of[member] = @intCast(index);
+        }
+        for (reads.rows, group_of) |row, reader| for (row) |read| {
+            if (group_of[read] == reader) continue;
+            states[reader].waits += 1;
+            states[group_of[read] + 1].readers += 1;
+        };
+        for (states[1..], states[0..count]) |*state, previous| state.readers += previous.readers;
+        const readers = try allocator.alloc(u32, states[count].readers);
+        errdefer allocator.free(readers);
+        const next = try allocator.alloc(u32, count);
+        defer allocator.free(next);
+        for (next, states[0..count]) |*slot, state| slot.* = state.readers;
+        for (reads.rows, group_of) |row, reader| for (row) |read| {
+            const group = group_of[read];
+            if (group == reader) continue;
+            readers[next[group]] = reader;
+            next[group] += 1;
+        };
+        var ready = std.ArrayList(u32).empty;
+        errdefer ready.deinit(allocator);
+        for (states[0..count], 0..) |state, index| if (state.waits == 0) try ready.append(allocator, @intCast(index));
+        return .{ .members = members, .groups = groups, .states = states, .readers = readers, .ready = ready, .incomplete_groups = count };
+    }
+
+    fn deinit(self: *FunctionRoots, allocator: Allocator) void {
+        self.stage.deinit(allocator);
+        self.running.deinit(allocator);
+        self.stuck.deinit(allocator);
+        self.ready.deinit(allocator);
+        allocator.free(self.readers);
+        allocator.free(self.states);
+        self.groups.deinit(allocator);
+        allocator.free(self.members);
+    }
+
+    /// The roots of the next stage: positions in the evaluation's roots,
+    /// ascending.
+    fn startStage(self: *FunctionRoots, allocator: Allocator) Allocator.Error![]const u32 {
+        const source = if (self.ready.items.len != 0) &self.ready else blk: {
+            self.progressed = false;
+            break :blk &self.stuck;
+        };
+        std.debug.assert(source.items.len != 0);
+        self.running.clearRetainingCapacity();
+        std.mem.swap(std.ArrayList(u32), source, &self.running);
+        self.stage.clearRetainingCapacity();
+        for (self.running.items) |index| try self.addGroup(allocator, index);
+        std.sort.pdq(u32, self.stage.items, {}, std.sort.asc(u32));
+        return self.stage.items;
+    }
+
+    fn addGroup(self: *FunctionRoots, allocator: Allocator, index: u32) Allocator.Error!void {
+        const group = self.groups.groups.items[index];
+        for (self.groups.membersOf(group)[0..self.states[index].incomplete]) |member| try self.stage.append(allocator, self.members[member]);
+    }
+
+    /// Every root no stage could complete.
+    fn startFailures(self: *FunctionRoots, allocator: Allocator) Allocator.Error![]const u32 {
+        self.stage.clearRetainingCapacity();
+        for (self.states[0..self.groups.groups.items.len], 0..) |state, index| if (state.incomplete != 0) try self.addGroup(allocator, @intCast(index));
+        std.sort.pdq(u32, self.stage.items, {}, std.sort.asc(u32));
+        return self.stage.items;
+    }
+
+    /// Take the stage's completed roots, making ready each group whose reads
+    /// they were the last of.
+    fn finishStage(self: *FunctionRoots, allocator: Allocator, completion: anytype) Allocator.Error!Outcome {
+        for (self.running.items) |index| {
+            const group = self.groups.groups.items[index];
+            const members = self.groups.member_list.items[group.start..][0..group.len];
+            // The group's incomplete roots stay first among its members.
+            const state = &self.states[index];
+            var kept: u32 = 0;
+            for (members[0..state.incomplete]) |*member| {
+                if (completion.isDone(self.members[member.*])) continue;
+                std.mem.swap(usize, &members[kept], member);
+                kept += 1;
+            }
+            const completed = state.incomplete - kept;
+            state.incomplete = kept;
+            if (completed == 0) {
+                try self.stuck.append(allocator, index);
+                continue;
+            }
+            self.progressed = true;
+            if (kept != 0) {
+                try self.ready.append(allocator, index);
+                continue;
+            }
+            self.incomplete_groups -= 1;
+            for (self.readers[state.readers..self.states[index + 1].readers]) |reader| {
+                self.states[reader].waits -= 1;
+                if (self.states[reader].waits == 0) try self.ready.append(allocator, reader);
+            }
+        }
+        if (self.incomplete_groups == 0) return .complete;
+        return if (self.ready.items.len != 0 or self.progressed) .progressing else .failing;
+    }
+};
 
 /// Mark every compile-time value slot of a `.boxy` program failed with the
 /// failure a read of a value not yet evaluated reports: a root reading
@@ -3690,136 +3988,108 @@ fn markRootSlotsUnfilled(program: anytype, lowered: *lir.CheckedPipeline.Lowered
     }
 }
 
-/// Run the roots `batch` (positions in `pending`, which are positions in
-/// `roots`) of a `.boxy` program and store their values, each module's
-/// roots together. `retry` leaves a root whose evaluation read a member of
-/// its group not yet evaluated for the group to run again.
-fn runBoxyBatch(
+/// The roots of a built `.boxy` program, run in batches.
+const BoxyBatches = struct {
     allocator: Allocator,
     modules: []const ProgramModule,
     states: []RootCompletionState,
     roots: []const checked_root_graph.Root,
+    /// The program's roots: positions in `roots`.
     pending: []const u32,
-    batch: []const u32,
     options: Options,
     lowered: *lir.CheckedPipeline.LoweredProgram,
     const_roots: []const LirProgram.ConstRootPlan,
     owners: *ModuleOwners,
-    program: anytype,
-    retry: ?*const CycleRetry,
-) FinalizeError!void {
-    var module_batch = std.ArrayList(u32).empty;
-    defer module_batch.deinit(allocator);
-    const done = try allocator.alloc(bool, batch.len);
-    defer allocator.free(done);
-    @memset(done, false);
-    for (batch, 0..) |first, first_index| {
-        if (done[first_index]) continue;
-        const module_index = roots[pending[first]].module;
-        module_batch.clearRetainingCapacity();
-        for (batch[first_index..], done[first_index..]) |local, *taken| {
-            if (taken.* or roots[pending[local]].module != module_index) continue;
-            taken.* = true;
-            try module_batch.append(allocator, local);
-        }
-        try runBoxyModuleBatch(allocator, modules, states, roots, pending, module_batch.items, options, lowered, const_roots, owners, program, retry);
-    }
-}
 
-/// `runBoxyBatch` for roots of one module.
-fn runBoxyModuleBatch(
-    allocator: Allocator,
-    modules: []const ProgramModule,
-    states: []RootCompletionState,
-    roots: []const checked_root_graph.Root,
-    pending: []const u32,
-    batch: []const u32,
-    options: Options,
-    lowered: *lir.CheckedPipeline.LoweredProgram,
-    const_roots: []const LirProgram.ConstRootPlan,
-    owners: *ModuleOwners,
-    program: anytype,
-    retry: ?*const CycleRetry,
-) FinalizeError!void {
-    const module_index = roots[pending[batch[0]]].module;
-    const entry = modules[module_index];
-    const state = &states[module_index];
-    var stage_options = options;
-    stage_options.retry = retry;
-    const requests = try allocator.alloc(checked.RootRequest, batch.len);
-    defer allocator.free(requests);
-    const root_ids = try allocator.alloc(checked.ComptimeRootId, batch.len);
-    defer allocator.free(root_ids);
-    const plans = try allocator.alloc(LirProgram.ConstRootPlan, batch.len);
-    defer allocator.free(plans);
-    for (batch, requests, root_ids, plans) |local, *request, *root_id, *plan| {
-        const root = roots[pending[local]];
-        if (root.module != module_index) finalizationInvariant("a batch of one module's roots held another module's root");
-        request.* = root.request;
-        root_id.* = root.root;
-        plan.* = const_roots[local];
+    /// Whether the root at position `local` of `pending` is complete.
+    fn done(self: *const BoxyBatches, local: u32) bool {
+        const root = self.roots[self.pending[local]];
+        return self.states[root.module].isDone(root.root);
     }
-    _ = try evalProgramRoots(allocator, entry.module, requests, root_ids, state, entry.problem_store, owners, stage_options, lowered, plans, program);
-    // Every other artifact of the module's checked identity repeats each
-    // root that completed; it owns its own store and diagnostics, while
-    // site observations apply once.
-    for (modules, states, 0..) |alias_entry, *alias_state, alias_index| {
-        if (alias_index == module_index or !alias_entry.module.key.digest().eql(entry.module.key.digest())) continue;
-        var alias_options = stage_options;
-        alias_options.retry = null;
-        const previous_report_sites = owners.report_sites;
-        owners.report_sites = false;
-        defer owners.report_sites = previous_report_sites;
-        const alias_requests = alias_entry.module.root_requests.compileTimeRequests();
-        for (root_ids, plans) |id, plan| {
-            if (!state.isDone(id)) continue;
-            const request_index = alias_state.requestIndexForRoot(id);
-            _ = try evalProgramRoots(allocator, alias_entry.module, &.{alias_requests.at(request_index)}, alias_state.request_root_ids[request_index..][0..1], alias_state, alias_entry.problem_store, owners, alias_options, lowered, &.{plan}, program);
-        }
-    }
-}
 
-/// Evaluate the roots `remaining_roots` (positions in `pending`) that read a
-/// value not yet complete, in passes: each pass runs the roots not yet
-/// complete, in which a read of another such root fails as the recursion
-/// evaluating it in place would end in (its slot is unfilled); a root that
-/// failed only by such a read runs again once another completes, and when a
-/// pass completes none, the rest fail as they read.
-fn runBoxyPasses(
-    allocator: Allocator,
-    modules: []const ProgramModule,
-    states: []RootCompletionState,
-    roots: []const checked_root_graph.Root,
-    pending: []const u32,
-    remaining_roots: []const u32,
-    options: Options,
-    lowered: *lir.CheckedPipeline.LoweredProgram,
-    const_roots: []const LirProgram.ConstRootPlan,
-    owners: *ModuleOwners,
-    program: anytype,
-    keys: *std.ArrayList(StaticSlotEnvironment.ProducerOriginKey),
-) FinalizeError!void {
-    var remaining = std.ArrayList(u32).empty;
-    defer remaining.deinit(allocator);
-    try remaining.appendSlice(allocator, remaining_roots);
-    while (remaining.items.len != 0) {
-        try collectUndoneKeys(allocator, modules, states, roots, pending, keys, false);
-        const retry = CycleRetry{ .pending = keys.items };
-        try runBoxyBatch(allocator, modules, states, roots, pending, remaining.items, options, lowered, const_roots, owners, program, &retry);
-        var kept: usize = 0;
-        for (remaining.items) |local| {
-            const root = roots[pending[local]];
-            if (states[root.module].isDone(root.root)) continue;
-            remaining.items[kept] = local;
-            kept += 1;
+    /// Run the roots `batch` (positions in `pending`) and store their values,
+    /// each module's roots together. `retry` leaves a root that read a member
+    /// of it not yet evaluated to run again.
+    fn run(self: *const BoxyBatches, batch: []const u32, program: anytype, retry: ?*CycleRetry) FinalizeError!void {
+        const allocator = self.allocator;
+        var by_module = std.AutoArrayHashMapUnmanaged(u32, std.ArrayList(u32)).empty;
+        defer {
+            for (by_module.values()) |*locals| locals.deinit(allocator);
+            by_module.deinit(allocator);
         }
-        if (kept == remaining.items.len) {
-            try runBoxyBatch(allocator, modules, states, roots, pending, remaining.items, options, lowered, const_roots, owners, program, null);
-            return;
+        for (batch) |local| {
+            const entry = try by_module.getOrPut(allocator, self.roots[self.pending[local]].module);
+            if (!entry.found_existing) entry.value_ptr.* = .empty;
+            try entry.value_ptr.append(allocator, local);
         }
-        remaining.shrinkRetainingCapacity(kept);
+        for (by_module.keys(), by_module.values()) |module, locals| try self.runModule(module, locals.items, program, retry);
     }
-}
+
+    /// `run` for roots of one module.
+    fn runModule(self: *const BoxyBatches, module_index: u32, batch: []const u32, program: anytype, retry: ?*CycleRetry) FinalizeError!void {
+        const allocator = self.allocator;
+        const owners = self.owners;
+        const entry = self.modules[module_index];
+        const state = &self.states[module_index];
+        var stage_options = self.options;
+        stage_options.retry = retry;
+        const requests = try allocator.alloc(checked.RootRequest, batch.len);
+        defer allocator.free(requests);
+        const root_ids = try allocator.alloc(checked.ComptimeRootId, batch.len);
+        defer allocator.free(root_ids);
+        const plans = try allocator.alloc(LirProgram.ConstRootPlan, batch.len);
+        defer allocator.free(plans);
+        for (batch, requests, root_ids, plans) |local, *request, *root_id, *plan| {
+            const root = self.roots[self.pending[local]];
+            request.* = root.request;
+            root_id.* = root.root;
+            plan.* = self.const_roots[local];
+        }
+        _ = try evalProgramRoots(allocator, entry.module, requests, root_ids, state, entry.problem_store, owners, stage_options, self.lowered, plans, program);
+        // Every other artifact of the module's checked identity repeats each
+        // root that completed; it owns its own store and diagnostics, while
+        // site observations apply once.
+        var alias = owners.nextAlias(module_index);
+        while (alias) |alias_index| : (alias = owners.nextAlias(alias_index)) {
+            const alias_entry = self.modules[alias_index];
+            const alias_state = &self.states[alias_index];
+            var alias_options = stage_options;
+            alias_options.retry = null;
+            const previous_report_sites = owners.report_sites;
+            owners.report_sites = false;
+            defer owners.report_sites = previous_report_sites;
+            const alias_requests = alias_entry.module.root_requests.compileTimeRequests();
+            for (root_ids, plans) |id, plan| {
+                if (!state.isDone(id)) continue;
+                const request_index = alias_state.requestIndexForRoot(id);
+                _ = try evalProgramRoots(allocator, alias_entry.module, &.{alias_requests.at(request_index)}, alias_state.request_root_ids[request_index..][0..1], alias_state, alias_entry.problem_store, owners, alias_options, self.lowered, &.{plan}, program);
+            }
+        }
+    }
+
+    /// Run the roots `remaining` again for as long as each run completes one
+    /// of them: a read of another such root fails as the recursion evaluating
+    /// it in place would end in (its slot is unfilled), so a root that failed
+    /// only by such a read runs again once another completes. Leaves the
+    /// roots no run could complete.
+    fn repeat(self: *const BoxyBatches, remaining: *std.ArrayList(u32), program: anytype, retry: *CycleRetry) FinalizeError!void {
+        while (remaining.items.len != 0) {
+            try self.run(remaining.items, program, retry);
+            var kept: usize = 0;
+            for (remaining.items) |local| {
+                if (self.done(local)) {
+                    retry.complete(local);
+                    continue;
+                }
+                remaining.items[kept] = local;
+                kept += 1;
+            }
+            const progressed = kept != remaining.items.len;
+            remaining.shrinkRetainingCapacity(kept);
+            if (!progressed) return;
+        }
+    }
+};
 
 /// The compile-time requests each finalized module's roots publish, in
 /// request order: all of them, or the ones a demand-driven program demands.
@@ -4566,34 +4836,44 @@ fn Evaluation(comptime ProgramPtr: type) type {
                         finalizationInvariant("a cycle among compile-time roots included a root checking did not hoist");
                 }
             }
+            const keys = try allocator.alloc(CycleRetry.Key, members.len);
+            defer allocator.free(keys);
+            for (members, keys) |ordinal, *key| key.* = self.producerKey(ordinal);
+            var retry = try CycleRetry.init(allocator, keys);
+            defer retry.deinit();
+            // The members not yet completed, as positions in `members`, and
+            // the same members as ordinals.
             var pending = std.ArrayList(usize).empty;
             defer pending.deinit(allocator);
-            try pending.appendSlice(allocator, members);
-            var keys = std.ArrayList(StaticSlotEnvironment.ProducerOriginKey).empty;
-            defer keys.deinit(allocator);
-            for (members) |ordinal| try self.publishPendingFailure(ordinal);
+            var batch = std.ArrayList(usize).empty;
+            defer batch.deinit(allocator);
+            for (members, 0..) |ordinal, position| {
+                try self.publishPendingFailure(ordinal);
+                try pending.append(allocator, position);
+                try batch.append(allocator, ordinal);
+            }
+            const saved = self.options;
+            defer self.options = saved;
             while (pending.items.len != 0) {
-                keys.clearRetainingCapacity();
-                for (pending.items) |ordinal| try keys.append(allocator, self.producerKey(ordinal));
-                const retry = CycleRetry{ .pending = keys.items };
-                var options = self.options;
-                options.retry = &retry;
-                const saved = self.options;
-                self.options = options;
-                defer self.options = saved;
-                try self.evaluateBatch(pending.items);
+                self.options.retry = &retry;
+                try self.evaluateBatch(batch.items);
                 var kept: usize = 0;
-                for (pending.items) |ordinal| {
-                    if (self.done(ordinal)) continue;
-                    pending.items[kept] = ordinal;
+                for (pending.items) |position| {
+                    if (self.done(members[position])) {
+                        retry.complete(position);
+                        continue;
+                    }
+                    pending.items[kept] = position;
+                    batch.items[kept] = members[position];
                     kept += 1;
                 }
                 if (kept == pending.items.len) {
                     self.options = saved;
-                    try self.evaluateBatch(pending.items);
+                    try self.evaluateBatch(batch.items);
                     return;
                 }
                 pending.shrinkRetainingCapacity(kept);
+                batch.shrinkRetainingCapacity(kept);
             }
         }
 
@@ -5316,6 +5596,23 @@ const RootCompletionState = struct {
     }
 };
 
+/// A writer storing the values `lowered`'s roots evaluate to into `module`,
+/// reading the function values among them through `resolver`, the running
+/// evaluator's own.
+fn rootWriter(
+    allocator: Allocator,
+    module: *checked.CheckedModuleArtifact,
+    lowered: *lir.CheckedPipeline.LoweredProgram,
+    resolver: ConstStoreWriter.ErasedCallableResolver,
+) ConstStoreWriter.Writer {
+    var writer = ConstStoreWriter.Writer.init(allocator, module, &lowered.lir_result);
+    writer.setErasedCallableResolver(resolver);
+    if (lowered.boxy_functions) |retained| {
+        writer.setBoxyFunctions(.{ .retained = retained, .result = &lowered.lir_result, .store_module = module.key.digest() });
+    }
+    return writer;
+}
+
 fn evalInterpreterProgramRoots(
     allocator: Allocator,
     module: *checked.CheckedModuleArtifact,
@@ -5334,9 +5631,8 @@ fn evalInterpreterProgramRoots(
     const interpreter = &program.interpreter;
     const host = &program.host;
     program.timing_io = if (options.timing) |timing| timing.std_io else null;
-    var writer = ConstStoreWriter.Writer.init(allocator, module, &lowered.lir_result);
+    var writer = rootWriter(allocator, module, lowered, .{ .context = program, .resolve = InterpreterProgram.resolveStoredCallable });
     defer writer.deinit();
-    writer.setErasedCallableResolver(.{ .context = program, .resolve = InterpreterProgram.resolveStoredCallable });
 
     const execution_started_ns = if (options.timing) |timing| timing.start() else 0;
     var had_problem = false;
@@ -5368,7 +5664,7 @@ fn evalInterpreterProgramRoots(
                         error.Crash => {
                             const message = interpreter.getCrashMessage();
                             const meaning = interpreterFailedAt(&lowered.lir_result, interpreter, program.slotEnvironment()).meaning;
-                            if (options.retry) |retry| if (retry.holds(meaning)) continue;
+                            if (options.retry) |retry| if (try retry.holds(meaning)) continue;
                             failed_message = message;
                             break :blk try unreportedFailedRootPayload(module, compile_time_root, message, RootFailure.of(meaning));
                         },
@@ -5847,7 +6143,7 @@ fn evalInterpreterLiteralRoot(
     };
     // A failure that read a member of its group not yet evaluated
     // (`Options.retry`) leaves the root for the group to run again.
-    if (failure) |failed| if (options.retry) |retry| if (retry.holds(failed.meaning)) return false;
+    if (failure) |failed| if (options.retry) |retry| if (try retry.holds(failed.meaning)) return false;
     for (program.host.debugMessages()) |message| try emitDebugMessage(allocator, options, false, message);
     for (interpreter.getExpectFailures()) |expect_failure| {
         try reportLiteralRootExpectFailure(owners, lowered, plan, expect_failure.message, expect_failure.region, expect_failure.loc);
@@ -5902,7 +6198,7 @@ fn evalDevLiteralRoot(
     };
     // A failure that read a member of its group not yet evaluated
     // (`Options.retry`) leaves the root for the group to run again.
-    if (failure) |failed| if (options.retry) |retry| if (retry.holds(failed.meaning)) return false;
+    if (failure) |failed| if (options.retry) |retry| if (try retry.holds(failed.meaning)) return false;
     for (host.events.items) |event| switch (event) {
         .dbg => |message| try emitDebugMessage(allocator, options, false, message),
         .expect_failed => |expect_failure| {
@@ -7494,21 +7790,16 @@ fn evalDevProgramRoots(
     if (options.store_lock) |lock| lock.lockUncancelable(options.std_io.?);
     defer if (options.store_lock) |lock| lock.unlock(options.std_io.?);
     const store_results_started_ns = if (options.timing) |timing| timing.start() else 0;
-    var writer = ConstStoreWriter.Writer.init(allocator, module, &lowered.lir_result);
-    defer writer.deinit();
-    writer.setErasedCallableResolver(.{
-        .context = @ptrCast(&resolver),
-        .resolve = DevResolver.resolve,
-    });
     if (lowered.boxy_functions) |retained| {
         if (native.linked_images) |images| retained.metadata = .{ .context = images, .get = BoxyLinkedImages.metadataFor, .dataAt = BoxyLinkedImages.dataAt };
-        writer.setBoxyFunctions(.{ .retained = retained, .result = &lowered.lir_result, .store_module = module.key.digest() });
     }
+    var writer = rootWriter(allocator, module, lowered, .{ .context = @ptrCast(&resolver), .resolve = DevResolver.resolve });
+    defer writer.deinit();
 
     var had_problem = false;
     for (jobs[0..jobs_len]) |*job| {
         if (options.retry) |retry| {
-            if (job.result == .crashed and retry.holds(native.failedAt(job.host.failure).meaning)) continue;
+            if (job.result == .crashed and try retry.holds(native.failedAt(job.host.failure).meaning)) continue;
         }
         const payload: checked.CompileTimeRootPayload = switch (job.result) {
             .pending => finalizationInvariant("dev backend compile-time root was not evaluated"),
@@ -8091,7 +8382,7 @@ fn evalCompileTimeRoot(
     slots: *const StaticSlotEnvironment,
     proc: lir.LIR.LirProcSpecId,
     ret_layout: @import("layout").Idx,
-    retry: ?*const CycleRetry,
+    retry: ?*CycleRetry,
 ) FinalizeError!CompileTimeEvalResult {
     const result = interpreter.eval(.{
         .proc_id = proc,
@@ -8110,7 +8401,7 @@ fn evalCompileTimeRoot(
             error.Crash => {
                 const message = interpreter.getCrashMessage();
                 const failed_at = interpreterFailedAt(lir_result, interpreter, slots);
-                if (retry) |group| if (group.holds(failed_at.meaning)) return .retry;
+                if (retry) |group| if (try group.holds(failed_at.meaning)) return .retry;
                 if (exhaustivenessFailure(failed_at.meaning)) |failure| {
                     return .{ .failed = .{ .message = message, .payload = try reportCompileTimeExhaustiveness(problem_store, owners, root_owner, module, root, lir_result, failure, proc) } };
                 }

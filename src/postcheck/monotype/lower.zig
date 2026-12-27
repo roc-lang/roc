@@ -9891,10 +9891,9 @@ const Builder = struct {
     /// The callable-eval binding of a top-level exact procedure alias, by its
     /// checked binding pattern.
     fn callableEvalForAliasBinding(_: *Builder, view: ModuleView, binding: CIR.Pattern.Idx) CallableEvalUse {
-        for (view.callable_eval_templates.templates) |template| {
-            if (template.pattern == binding) return .{ .view = view, .template = template.id };
-        }
-        Common.invariant("method target alias binding had no callable-eval template");
+        const template = view.callable_eval_templates.lookupByPattern(view.compile_time_roots, binding) orelse
+            Common.invariant("method target alias binding had no callable-eval template");
+        return .{ .view = view, .template = template.id };
     }
 
     /// The callable-eval binding behind a procedure use when that binding is
@@ -53153,14 +53152,12 @@ const BodyContext = struct {
                 return try self.lowerConstBodyAtNode(view, eval, const_ref, request_node, null, null, evidence.vector);
             },
             .callable_binding => {
-                for (view.callable_eval_templates.templates) |template| {
-                    if (template.root != constant.id) continue;
-                    const wrapper = view.entry_wrappers.lookupByRoot(template.root) orelse Common.invariant("callable eval template root had no checked entry wrapper");
-                    const entry_template = view.templates.get(wrapper.template.template);
-                    const evidence = try self.deriveEdgeAtRequest(templateSchemaIn(view, &entry_template), try self.graphFunctionNode(&.{}, request_node), .body_lowering);
-                    return try self.lowerPendingCallableEvalBindingValueAtNode(view, template, constant, request_node, evidence.vector);
-                }
-                Common.invariant("a polymorphic callable binding's root has no callable-eval template");
+                const template = view.callable_eval_templates.lookupByRoot(constant.id) orelse
+                    Common.invariant("a polymorphic callable binding's root has no callable-eval template");
+                const wrapper = view.entry_wrappers.lookupByRoot(template.root) orelse Common.invariant("callable eval template root had no checked entry wrapper");
+                const entry_template = view.templates.get(wrapper.template.template);
+                const evidence = try self.deriveEdgeAtRequest(templateSchemaIn(view, &entry_template), try self.graphFunctionNode(&.{}, request_node), .body_lowering);
+                return try self.lowerPendingCallableEvalBindingValueAtNode(view, template, constant, request_node, evidence.vector);
             },
             .hoisted_validation, .expect, .numeral_conversion, .quote_conversion, .interpolation_conversion, .repl_expr, .literal_argument => Common.invariant("a constant instance names a root that is no constant"),
         }

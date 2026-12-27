@@ -960,11 +960,11 @@ fn nodeParamInfo(
                 params: []const static_dispatch.EvidenceParamRecord,
             } = switch (alias.binding) {
                 .top_level => |pattern| blk: {
-                    const template_id = program.callable_eval_by_pattern.get(.{ .module = alias_module, .pattern = pattern }) orelse
+                    const template_id = program.callableEvalOfPattern(alias_module, pattern) orelse
                         invariant("a method's alias binding has no callable-eval template");
                     const view = program.module(alias_module);
                     const template = view.view.callable_eval_templates.templates[@backingInt(template_id)];
-                    const wrapper = program.wrapper_by_root.get(.{ .module = alias_module, .root = template.root }) orelse
+                    const wrapper = program.rootWrapper(alias_module, template.root) orelse
                         invariant("a callable-eval template's root has no entry wrapper");
                     const owner = program.moduleByKey(.{ .bytes = wrapper.artifact.bytes });
                     const templates = owner.view.checked_procedure_templates;

@@ -2064,7 +2064,7 @@ const Decoder = struct {
                 const module_index = self.module();
                 const root: checked.ComptimeRootId = @fromBackingInt(self.word());
                 _ = self.typeOf();
-                const wrapper = program.wrapper_by_root.get(.{ .module = module_index, .root = root }) orelse
+                const wrapper = program.rootWrapper(module_index, root) orelse
                     invariant("a literal argument root has no entry wrapper");
                 return try program.methodEntryWorker(try program.templateRefScopeWorker(wrapper));
             },
@@ -2215,8 +2215,8 @@ test "stored type metadata preserves field defaults across module reindexing" {
     var source_modules: [2]types.ModuleIndex = undefined;
     var destination_modules: [2]types.ModuleIndex = undefined;
     for (0..2) |index| {
-        source_modules[index] = try source.modules.add(&source_program.view(@intCast(index + 1)));
-        destination_modules[index] = try destination.modules.add(&destination_program.view(@intCast(2 - index)));
+        source_modules[index] = try source.module_set.addModule(&source_program.view(@intCast(index + 1)));
+        destination_modules[index] = try destination.module_set.addModule(&destination_program.view(@intCast(2 - index)));
     }
     const name = try source.store.internName("count");
     const number = try source.store.primitive(.u8);
@@ -2730,7 +2730,7 @@ fn captureSerializationScratchCase(allocator: Allocator) (Allocator.Error || err
     try test_program.init(setup, .program);
     defer test_program.deinit();
     const program = test_program.program;
-    const module = try program.modules.add(&test_program.view(9));
+    const module = try program.module_set.addModule(&test_program.view(9));
     const worker_id = try program.crashDictionaryWorker(module, .checked_error);
     const identity = program.result.store.getProcSpecImmediate(program.worker(worker_id).proc).identity;
     var retained = Retained{ .allocator = allocator, .program = program };

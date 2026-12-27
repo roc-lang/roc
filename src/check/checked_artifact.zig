@@ -13111,14 +13111,34 @@ comptime {
 /// Public `CallableEvalTemplateTableView` declaration.
 pub const CallableEvalTemplateTableView = struct {
     templates: []const CallableEvalTemplate = &.{},
+    by_root: []const OptionalId(CallableEvalTemplateId) = &.{},
+
+    /// The template of the callable binding whose compile-time root is `root`.
+    pub fn lookupByRoot(self: CallableEvalTemplateTableView, root: ComptimeRootId) ?CallableEvalTemplate {
+        const root_index = @backingInt(root);
+        if (root_index >= self.by_root.len) return null;
+        const id = self.by_root[root_index].get() orelse return null;
+        return self.templates[@backingInt(id)];
+    }
+
+    /// The template of the callable binding whose checked pattern is
+    /// `pattern`, in the module whose compile-time roots are `roots`.
+    pub fn lookupByPattern(self: CallableEvalTemplateTableView, roots: *const CompileTimeRootTable, pattern: CIR.Pattern.Idx) ?CallableEvalTemplate {
+        const template = self.lookupByRoot(roots.lookupIdByPattern(pattern) orelse return null) orelse return null;
+        std.debug.assert(template.pattern == pattern);
+        return template;
+    }
 };
 
 /// Public `CallableEvalTemplateTable` declaration.
 pub const CallableEvalTemplateTable = struct {
     templates: collections.SafeList(CallableEvalTemplate) = .{},
+    /// The template of each callable binding's compile-time root, by root id.
+    by_root: collections.SafeList(OptionalId(CallableEvalTemplateId)) = .{},
 
     pub const Serialized = extern struct {
         templates: SerializedSlice(CallableEvalTemplate) = .{},
+        by_root: SerializedSlice(OptionalId(CallableEvalTemplateId)) = .{},
         const Serde = artifact_serialize.SliceStoreSerde(CallableEvalTemplateTable, @This());
         pub const serialize = Serde.serialize;
         pub const deserialize = Serde.deserialize;
@@ -13134,6 +13154,12 @@ pub const CallableEvalTemplateTable = struct {
         checked_fn_root: CheckedTypeId,
     ) Allocator.Error!CallableEvalTemplateId {
         const id: CallableEvalTemplateId = @fromBackingInt(@intCast(@as(u32, @intCast(self.templates.items().len))));
+        const root_index = @backingInt(root);
+        if (root_index >= self.by_root.items().len) {
+            try self.by_root.appendNTimes(allocator, .none, root_index + 1 - self.by_root.items().len);
+        }
+        std.debug.assert(self.by_root.items()[root_index] == .none);
+        self.by_root.items()[root_index] = .some(id);
         _ = try self.templates.append(allocator, .{
             .id = id,
             .module_idx = module_idx,
@@ -13150,7 +13176,7 @@ pub const CallableEvalTemplateTable = struct {
     }
 
     pub fn view(self: *const CallableEvalTemplateTable) CallableEvalTemplateTableView {
-        return .{ .templates = self.templates.items() };
+        return .{ .templates = self.templates.items(), .by_root = self.by_root.items() };
     }
 
     /// Only proven forwards may omit evaluation; a lookup can also name a
@@ -25494,6 +25520,7 @@ fn publishLiteralArgumentRoots(
         plans: *const static_dispatch.StaticDispatchPlanTable,
         resolved_value_refs: *const ResolvedValueRefTable,
         top_level_procedure_bindings: *const TopLevelProcedureBindingTable,
+        compile_time_roots: *const CompileTimeRootTable,
         import_views: CheckedImportViews,
         owner: canonical.ArtifactRef,
         edges: *std.ArrayListUnmanaged(EdgeRec),
@@ -25735,9 +25762,8 @@ fn publishLiteralArgumentRoots(
         /// wrapper template, whose body is the alias's forwarded lookup.
         fn callableEvalAliasStep(self: *@This(), alias_view: ?*const ImportedModuleView, pattern: CIR.Pattern.Idx) Allocator.Error!AliasStep {
             const eval_templates: CallableEvalTemplateTableView = if (alias_view) |view| view.callable_eval_templates else self.callable_eval_templates.view();
-            const template = for (eval_templates.templates) |candidate| {
-                if (candidate.pattern == pattern) break candidate;
-            } else checkedArtifactInvariant("a method's alias binding has no callable-eval template", .{});
+            const alias_roots: *const CompileTimeRootTable = if (alias_view) |view| view.compile_time_roots else self.compile_time_roots;
+            const template = eval_templates.lookupByPattern(alias_roots, pattern) orelse checkedArtifactInvariant("a method's alias binding has no callable-eval template", .{});
             const wrapper_table: *const EntryWrapperTable = if (alias_view) |view| view.entry_wrappers else self.entry_wrappers;
             const wrapper = wrapper_table.lookupByRoot(template.root) orelse checkedArtifactInvariant("a callable-eval template's root has no entry wrapper", .{});
             const procedure_templates: *const CheckedProcedureTemplateTable = if (alias_view) |view| view.checked_procedure_templates else self.templates;
@@ -25939,6 +25965,7 @@ fn publishLiteralArgumentRoots(
         }
     };
     var collector: Collector = .{
+        .compile_time_roots = roots,
         .allocator = allocator,
         .plans = plans,
         .resolved_value_refs = resolved_value_refs,
@@ -26734,17 +26761,15 @@ fn publishLiteralArgumentRoots(
     }
 }
 
-/// Whether `items` holds `value`.
 /// Whether the callable binding whose root is `root` is an exact procedure
 /// alias (`f = g`), which instantiates the procedure it names rather than
 /// holding a value of its own.
 fn callableEvalTemplateIsAlias(callable_eval_templates: *const CallableEvalTemplateTable, root: ComptimeRootId) bool {
-    for (callable_eval_templates.templates.items()) |template| {
-        if (template.root == root) return template.forwarded_lookup != .none;
-    }
-    return false;
+    const template = callable_eval_templates.view().lookupByRoot(root) orelse return false;
+    return template.forwarded_lookup != .none;
 }
 
+/// Whether `items` holds `value`.
 fn sliceContains(comptime T: type, items: []const T, value: T) bool {
     for (items) |item| {
         if (item == value) return true;

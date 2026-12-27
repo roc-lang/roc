@@ -280,4 +280,19 @@ pub fn main(init: std.process.Init) anyerror!void {
     try sendAndRequire(interface, gpa,
         \\{"protocol":1,"id":22,"op":"eval","params":{"source":"table = [|n| n + 1, |n| n * 2]\ntable.fold(40, |acc, f| f(acc))"}}
     , &.{ "\"name\":\"table\"", "\"committed\":true", "\"value\":\"82.0\"" });
+
+    // The same definition annotated, then function values that capture data, a
+    // function, and a function of a type variable's method.
+    try sendAndRequire(interface, gpa,
+        \\{"protocol":1,"id":23,"op":"eval","params":{"source":"typed : List((I64 -> I64))\ntyped = [|n| n + 1, |n| n * 2]\ntyped.fold(40, |acc, f| f(acc))"}}
+    , &.{ "\"name\":\"typed\"", "\"committed\":true", "\"value\":\"82\"" });
+    try sendAndRequire(interface, gpa,
+        \\{"protocol":1,"id":24,"op":"eval","params":{"source":"plus : I64 -> (I64 -> I64)\nplus = |a| |b| a + b\nadd = plus(5)\nadd(2)"}}
+    , &.{ "\"name\":\"add\"", "\"committed\":true", "\"value\":\"7\"" });
+    try sendAndRequire(interface, gpa,
+        \\{"protocol":1,"id":25,"op":"eval","params":{"source":"twice : (I64 -> I64) -> (I64 -> I64)\ntwice = |f| |n| f(f(n))\nops = { by_ten: twice(plus(5)), label: \"ten\" }\n(ops.by_ten)(1)"}}
+    , &.{ "\"name\":\"ops\"", "\"committed\":true", "\"value\":\"11\"" });
+    try sendAndRequire(interface, gpa,
+        \\{"protocol":1,"id":26,"op":"eval","params":{"source":"shows : List((I64 -> Str))\nshows = [Str.inspect, |n| Str.inspect([n])]\nshows.map(|f| f(3))"}}
+    , &.{ "\"name\":\"shows\"", "\"committed\":true", "\"value\":\"[\\\"3\\\", \\\"[3]\\\"]\"" });
 }

@@ -99,6 +99,8 @@ pub const BoxyFunctionMetadata = postcheck.Boxy.StoredFn;
 pub const BoxyValueSchema = postcheck.Boxy.ValueSchema;
 /// The names the modules of one link give their workers and nominal types.
 pub const BoxyModuleNames = postcheck.Boxy.Types.ModuleNames;
+/// The checked modules the lowerings of one `.boxy` evaluation share.
+pub const BoxyModuleSet = postcheck.Boxy.ModuleSet;
 
 /// The host boundary of a `.boxy` platform entrypoint: the layouts its
 /// arguments and result are committed at and the named schemas they reach,
@@ -239,6 +241,9 @@ pub const TargetConfig = struct {
     /// With `boxy_compile_time`, the roots hold function values
     /// (`postcheck.Boxy.Lower.Input.stored_functions`).
     boxy_stored_functions: bool = false,
+    /// Where a `.boxy` compile-time evaluator's lowerings keep the module set
+    /// they share (`postcheck.Boxy.Lower.Input.shared_modules`).
+    boxy_shared_modules: ?*?*BoxyModuleSet = null,
     /// With `boxy_unit`, the unit's function metadata is recorded
     /// (`postcheck.Boxy.Lower.Input.function_metadata`).
     boxy_function_metadata: bool = false,
@@ -2646,6 +2651,7 @@ pub const PreparedBoxy = struct {
             .stored_functions = target.boxy_stored_functions,
             .function_metadata = target.boxy_function_metadata,
             .unit = if (target.boxy_unit) |unit| .{ .module = unit } else .program,
+            .shared_modules = target.boxy_shared_modules,
             .timing = if (boxy_detail) |*detail| detail else null,
         });
         boxy_timing_scope.end();

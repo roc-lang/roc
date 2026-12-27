@@ -23875,10 +23875,24 @@ through its own root procedure, never through another object's wrapper.
 
 A function value has no slot for another root to read, so a module's roots
 holding one, with every pending root they read, run first in their own
-programs, in the order their checked reads give
-(`ModuleEvaluation.startFunctions`). A root reading a value that is not stored yet stays pending and runs again once
-it is; if a program completes no root, the rest run once more and fail as they
-read. The module's remaining roots then restore the stored values.
+programs, in the order their checked reads give (`FunctionRoots`). Roots that
+read each other form one group, and each program evaluates the incomplete roots
+of every group whose reads outside itself are complete. A group none of whose
+roots completed runs again once every other group that can complete has, since
+it may have read a value no checked reference names; when that completes
+nothing either, the roots left run once more together and fail as they read.
+The module's remaining roots then restore the stored values.
+
+A chain of such constants is one program per link, so a program's setup costs
+what its own roots reach, not what the module or its imports hold. The
+programs of one evaluation lower the same modules, which the first registers
+in a `Boxy.ModuleSet` (`LoweredModules`) and each later one reads
+(`Input.shared_modules`): the modules by key, identity and link name, their
+source files, lowering ids and report owners, their hosted bindings, and the
+body metadata of each module a program has asked about. The set holds only
+what the checked modules alone decide. A program's types, workers, layouts and
+the values its own roots complete are its own. Everything else a program looks
+up by module it reads from that module's published tables by id.
 
 The stored form lives in `CompileTimeRoot.boxy_value`, beside the payload the
 `.lss` evaluator fills, because a recipe means nothing to Monotype. Each producer

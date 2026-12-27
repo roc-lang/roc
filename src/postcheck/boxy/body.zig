@@ -1647,7 +1647,7 @@ pub const Builder = struct {
     /// Sites"); elsewhere it is a runtime error.
     pub fn comptimeFailure(self: *Builder, checked_site: ?checked.CheckedExhaustivenessSiteId) Allocator.Error!?Match.ComptimeFailure {
         if (!self.comptime_root_body) return null;
-        const owner = self.program.lowering_module_ids[@backingInt(self.module)];
+        const owner = self.program.loweringModuleIds()[@backingInt(self.module)];
         if (checked_site) |site| {
             const record = self.view.view.exhaustiveness_sites.get(site);
             const kind: LIR.ComptimeSiteKind = switch (record.kind) {
@@ -2666,7 +2666,7 @@ pub const Builder = struct {
                         // own type (design.md "Host ABI").
                         if (worker.dictionary_params.len != 0) invariant("a hosted declaration has no where requirements, which checking rejects");
                         const key = worker.key.template;
-                        const hosted = self.program.hosted.get(.{ .module = key.module, .template = key.template }) orelse
+                        const hosted = self.program.module_set.output.?.hosted.get(.{ .module = key.module, .template = key.template }) orelse
                             invariant("a hosted procedure has no host binding");
                         if (hosted.dispatch_index) |dispatch_index| {
                             if (worker.scheme_vars.len == 0) {
@@ -2710,7 +2710,7 @@ pub const Builder = struct {
                 self.comptime_root_body = root.kind != .literal_argument and root.literalConversionKind() == null;
                 try self.tasks.append(self.allocator, .ret);
                 const forwards = root.kind == .callable_binding and if (root.pattern.get()) |pattern| blk: {
-                    const id = self.program.callable_eval_by_pattern.get(.{ .module = self.module, .pattern = pattern }) orelse break :blk false;
+                    const id = self.program.callableEvalOfPattern(self.module, pattern) orelse break :blk false;
                     break :blk self.view.view.callable_eval_templates.templates[@backingInt(id)].forwarded_lookup != .none;
                 } else false;
                 // Unit producers also supply factories for CTFE, and contextual
@@ -4533,7 +4533,7 @@ pub const Builder = struct {
         try self.emitTerminal(.{ .crash = .{
             .msg = .{ .literal = message },
             .extra = try self.store.addStmtRow(LIR.CrashExtra, .{ .failed_value = .{
-                .owner = self.program.lowering_module_ids[@backingInt(module_index)],
+                .owner = self.program.loweringModuleIds()[@backingInt(module_index)],
                 .producer = .{ .checked = root },
             } }),
         } });
@@ -5245,7 +5245,7 @@ pub const Builder = struct {
         defer self.allocator.free(tags);
         if (tags.len == 0) invariant("a literal conversion's error row has no tag");
         const site: LIR.LiteralRejectionSite = .{
-            .owner = self.program.lowering_module_ids[@backingInt(self.module)],
+            .owner = self.program.loweringModuleIds()[@backingInt(self.module)],
             .node = conversion.node,
             .kind = conversion.kind,
         };
@@ -5771,7 +5771,7 @@ pub const Builder = struct {
     /// never reads, a crash nothing calls. This is the instance root's
     /// evaluation, the only place a polymorphic constant's body runs.
     fn callConstantWrapper(self: *Builder, root: checked.ComptimeRootId, own: u32, result_ty: TypeId) Allocator.Error!void {
-        const wrapper = self.program.wrapper_by_root.get(.{ .module = self.module, .root = root }) orelse
+        const wrapper = self.program.rootWrapper(self.module, root) orelse
             invariant("a polymorphic constant's root has no entry wrapper");
         const callee = try self.program.templateRefWorker(wrapper);
         const callee_worker = self.program.worker(callee).*;
@@ -8352,7 +8352,7 @@ pub const Builder = struct {
     /// `module`: the procedure computing the binding's value.
     fn callableEvalWrapper(self: *Builder, module: ModuleIndex, template: checked.CallableEvalTemplateId) Allocator.Error!WorkerId {
         const root = self.program.module(module).view.callable_eval_templates.templates[@backingInt(template)].root;
-        const wrapper = self.program.wrapper_by_root.get(.{ .module = module, .root = root }) orelse
+        const wrapper = self.program.rootWrapper(module, root) orelse
             invariant("a callable-eval binding's root has no entry wrapper");
         return try self.program.templateRefWorker(wrapper);
     }
@@ -8457,7 +8457,7 @@ pub const Builder = struct {
                     try self.emitTerminal(.{ .crash = .{
                         .msg = .{ .literal = literal },
                         .extra = try self.store.addStmtRow(LIR.CrashExtra, .{ .failed_value = .{
-                            .owner = self.program.lowering_module_ids[@backingInt(source.module)],
+                            .owner = self.program.loweringModuleIds()[@backingInt(source.module)],
                             .producer = .{ .checked = failed },
                         } }),
                     } });
@@ -9745,7 +9745,7 @@ pub const Builder = struct {
         const alias = node.target.alias orelse invariant("an alias-instantiated target has no alias binding");
         const alias_module = self.program.moduleByKey(alias.module).index;
         return switch (alias.binding) {
-            .top_level => |pattern| self.callableEvalAliasStep(alias_module, self.program.callable_eval_by_pattern.get(.{ .module = alias_module, .pattern = pattern }) orelse
+            .top_level => |pattern| self.callableEvalAliasStep(alias_module, self.program.callableEvalOfPattern(alias_module, pattern) orelse
                 invariant("a method's alias binding has no callable-eval template")),
             .local => |local| self.localAliasStep(alias_module, local.lookup, local.dispatch_scope),
         };
@@ -9989,7 +9989,7 @@ pub const Builder = struct {
     fn callableEvalAliasStep(self: *Builder, module_index: ModuleIndex, template_id: checked.CallableEvalTemplateId) AliasStep {
         const view = self.program.module(module_index);
         const template = view.view.callable_eval_templates.templates[@backingInt(template_id)];
-        const wrapper = self.program.wrapper_by_root.get(.{ .module = module_index, .root = template.root }) orelse
+        const wrapper = self.program.rootWrapper(module_index, template.root) orelse
             invariant("a callable-eval template's root has no entry wrapper");
         const owner = self.program.moduleByKey(.{ .bytes = wrapper.artifact.bytes });
         const templates = owner.view.checked_procedure_templates;
@@ -11852,7 +11852,7 @@ pub const Builder = struct {
         for (fields, ordered, slots) |field, value, *slot| {
             slot.* = value.get() orelse switch (field.kind) {
                 .presence_slot => try self.buildTag(try self.program.layouts.presenceSlot(field.ty), try self.program.store.internName(@import("layouts.zig").missing_label), &.{}),
-                .inline_slot => try self.defaultValue((try self.program.omittedDefault(.{ .module = self.module, .expr = expr_id, .name = field.name })) orelse
+                .inline_slot => try self.defaultValue((try self.program.omittedDefault(self.module, expr_id, field.name)) orelse
                     invariant("a record construction omits a field it has no default for"), field.ty),
                 .variable_slot => invariant("a record construction omits a field of undetermined kind"),
             };

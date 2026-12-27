@@ -24,6 +24,8 @@ const StaticDescs = @import("static_descs.zig").StaticDescs;
 const Body = @import("body.zig");
 const Codec = @import("codec.zig");
 const const_schema = @import("const_schema.zig");
+const module_set = @import("module_set.zig");
+const ModuleSet = module_set.ModuleSet;
 const StoredFn = @import("stored_fn.zig");
 const Tables = @import("tables.zig");
 const ConstSchema = const_schema.ConstSchema;
@@ -74,6 +76,12 @@ pub const Input = struct {
     function_metadata: bool = false,
     /// What this lowering emits: one program, or one module's object.
     unit: Unit = .program,
+    /// Where the lowerings of one evaluation keep the module set they share:
+    /// the first registers `modules` in it, and each later one, which lowers
+    /// the same modules and names them the same way, reads it. It outlives
+    /// every program reading it, and only one of them lowers at a time. Null
+    /// for a lowering that shares its modules with no other.
+    shared_modules: ?*?*ModuleSet = null,
     /// Receives step durations and worker counts when detailed timing is
     /// enabled; null records nothing.
     timing: ?*Timing = null,
@@ -607,9 +615,6 @@ fn descFormatIsVector(primitive: types.Primitive) bool {
     };
 }
 
-/// An exported procedure binding's identity within its module.
-pub const ExportedBindingKey = struct { module: ModuleIndex, def: @FieldType(checked.ImportedProcedureBindingRef, "def"), pattern: PatternId };
-
 /// The structural methods a dictionary can denote.
 pub const StructuralMethod = enum { is_eq, to_hash, to_inspect };
 
@@ -1019,9 +1024,6 @@ pub const DictionaryRoot = union(enum) {
 /// The overrides of a nominal type, in `Methods` order.
 pub const NominalOverrides = [3]?NominalOverride;
 
-/// A field a record construction omits.
-pub const OmittedField = struct { module: ModuleIndex, expr: ExprId, name: types.NameId };
-
 /// The default a construction's omitted field materializes, and the
 /// omission's index in its module's `record_omitted_defaults`, which names
 /// the omission's literal edge (`checked.LiteralEdge.omission`).
@@ -1060,7 +1062,14 @@ pub const Program = struct {
     pub const StoredValueKey = struct { module: ModuleIndex, node: checked.ConstNodeId, ty: TypeId };
     allocator: Allocator,
     input: Input,
-    modules: types.Modules,
+    /// The checked modules this lowering reads, and what it reads about them
+    /// alone.
+    module_set: *ModuleSet,
+    /// Whether no other program reads `module_set`, so releasing the program
+    /// frees it.
+    owns_module_set: bool,
+    /// The modules of `module_set`.
+    modules: *const types.Modules,
     /// Checked error proofs, owned only until this lowering returns.
     error_types: ?*types.ErrorTypes = null,
     store: types.Store,
@@ -1092,16 +1101,8 @@ pub const Program = struct {
     row_node_reads: std.AutoHashMapUnmanaged(RowNodeRead, TypeId) = .empty,
     /// `Builder.convert`'s conversions under one worker scope environment.
     scope_conversions: ScopeConversions = .{},
-    /// The Builtin module, found on first use (`builtinModule`).
-    builtin_module: ?ModuleIndex = null,
-    /// The templates the Builtin module registers as methods of `List`,
-    /// collected on first use (`isListMethod`).
-    list_methods: ?std.AutoHashMapUnmanaged(TemplateKey, void) = null,
     /// `listItemSlot` of each template asked about.
     list_item_slots: std.AutoHashMapUnmanaged(TemplateKey, ?u32) = .empty,
-    /// The program-local source file of each module, by module index.
-    source_files: []u32 = &.{},
-    lowering_module_ids: []LIR.LoweringModuleId = &.{},
     /// The constant store plans and stored types of the compile-time roots
     /// this lowering evaluates (`ConstSchema`).
     const_schema: ConstSchema = .{},
@@ -1119,35 +1120,16 @@ pub const Program = struct {
     /// module and root (`evaluatesRoot`), each with its request's checked
     /// type (`rootValueType`).
     requested_roots: std.AutoHashMapUnmanaged(RootSlotKey, checked.CheckedTypeId) = .empty,
-    /// Every module's `constant_instance` roots, by the constant and the
-    /// closed type each is the constant's value at (`constantInstance`),
-    /// built at the first lookup.
-    constant_instances: ?std.AutoHashMapUnmanaged(ConstantInstanceKey, RootSlotKey) = null,
+    /// The `constant_instance` root of each constant asked about, by the closed
+    /// type it is the constant's value at (`constantInstance`).
+    constant_instances: std.AutoHashMapUnmanaged(ConstantInstanceKey, RootSlotKey) = .empty,
+    /// The constants whose instance roots `constant_instances` holds.
+    instanced_constants: std.AutoHashMapUnmanaged(struct { module: [32]u8, constant: u32 }, void) = .empty,
     /// The Builtin `Hasher` type, once asked for (`defaultHasher`).
     default_hasher: ?TypeId = null,
-    /// Each module's callable-eval templates, by their binding pattern.
-    callable_eval_by_pattern: std.AutoHashMapUnmanaged(struct { module: ModuleIndex, pattern: PatternId }, checked.CallableEvalTemplateId) = .empty,
-    /// Each module's entry wrappers, by the compile-time root they wrap.
-    wrapper_by_root: std.AutoHashMapUnmanaged(struct { module: ModuleIndex, root: checked.ComptimeRootId }, checked_names.ProcedureTemplateRef) = .empty,
-    /// Each module's exported procedure bindings, by their definition.
-    exported_bindings: std.AutoHashMapUnmanaged(ExportedBindingKey, *const checked.ImportedProcedureBindingView) = .empty,
     observe_expects: bool,
     list_in_place_map: bool,
     arena: std.heap.ArenaAllocator,
-    /// The host binding of each hosted procedure template.
-    hosted: std.AutoHashMapUnmanaged(TemplateKey, HostedEntry) = .empty,
-    /// Body metadata is indexed only when a consumer asks about that module.
-    /// Imported code called only by symbol needs no local body lookup tables.
-    body_indexed: []bool = &.{},
-    /// Types explicitly named by emitted compile-time descriptor notes.
-    /// The generalized-local scope a lambda or closure expression owns.
-    local_scopes: std.AutoHashMapUnmanaged(ExprKey, checked.DispatchScopeId) = .empty,
-    /// The lambda and closure expressions local procedures bind.
-    local_procs: std.AutoHashMapUnmanaged(ExprKey, void) = .empty,
-    /// Each local procedure by the binder that binds it.
-    local_proc_bindings: std.AutoHashMapUnmanaged(BinderKey, checked.LocalProcedureBinding) = .empty,
-    /// Method declarations are immutable callables, unlike ordinary closures.
-    local_method_bindings: std.AutoHashMapUnmanaged(ExprKey, checked.LocalProcedureBinding) = .empty,
     /// `nominalOverrides` of each nominal type asked about.
     nominal_overrides: collections.DenseMapUnmanaged(TypeId, NominalOverrides) = .empty,
     /// `composedInBody` of each type asked about.
@@ -1155,13 +1137,6 @@ pub const Program = struct {
     /// The pairs of types whose components a walk over two types in step
     /// paired, counted in tests.
     test_type_pairs: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
-    /// The nested procedure site of each lambda and closure expression.
-    sites_by_expr: std.AutoHashMapUnmanaged(ExprKey, u32) = .empty,
-    /// The first nested procedure site each default expression owns: a
-    /// default's sites are scanned together, after every template's.
-    default_first_sites: std.AutoHashMapUnmanaged(ExprKey, u32) = .empty,
-    /// The default a record construction that omits a field materializes.
-    omitted_defaults: std.AutoHashMapUnmanaged(OmittedField, OmittedDefault) = .empty,
     /// The generated codec families and their workers.
     codec: Codec.State = .{},
     /// The work of `rewriteTypeWithRowNodes`, kept with its capacity for the
@@ -1195,91 +1170,8 @@ pub const Program = struct {
         }
     };
 
-    /// Index the checked producer's exact scope, capture, local-procedure and
-    /// omitted-default records once when their module is demanded. A missing
-    /// lookup means the producer has no such record, never an unbuilt index.
-    fn indexBodyMetadata(self: *Program, module_index: ModuleIndex) Allocator.Error!void {
-        const module_slot = @backingInt(module_index);
-        if (self.body_indexed[module_slot]) return;
-        const program = self;
-        const allocator = self.allocator;
-        const view = self.module(module_index);
-        const bodies = view.bodies();
-        try bodies.demandIndex();
-        for (view.view.checked_procedure_templates.dispatch_scopes.items(), 0..) |scope, index| {
-            const id: checked.DispatchScopeId = @fromBackingInt(@intCast(index));
-            try program.local_scopes.put(allocator, .{ .module = view.index, .expr = scope.checked_expr }, id);
-            switch (bodies.exprDataKind(scope.checked_expr)) {
-                .closure => try program.local_scopes.put(allocator, .{ .module = view.index, .expr = bodies.exprDataOf(scope.checked_expr, .closure).lambda }, id),
-                .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => {},
-            }
-        }
-        for (view.view.nested_proc_sites.sites.items(), 0..) |site, site_index| {
-            switch (site.owner) {
-                .default_root => |default_expr| {
-                    const first = try program.default_first_sites.getOrPut(allocator, .{ .module = view.index, .expr = default_expr });
-                    if (!first.found_existing) first.value_ptr.* = @intCast(site_index);
-                },
-                .template => {},
-            }
-            const site_expr = site.checked_expr.get() orelse continue;
-            try program.sites_by_expr.put(allocator, .{ .module = view.index, .expr = site_expr }, @intCast(site_index));
-            // A closure's site is also its lambda's, which names its worker.
-            const site_data = view.bodies().exprData(site_expr);
-            if (site_data == .closure) try program.sites_by_expr.put(allocator, .{ .module = view.index, .expr = site_data.closure.lambda }, @intCast(site_index));
-        }
-        for (bodies.recordOmittedDefaults(), 0..) |source_omitted, omission| {
-            const omitted = bodies.recordOmittedDefault(source_omitted);
-            const name = try program.store.internName(view.nameStore().recordFieldLabelText(omitted.field_name));
-            try program.omitted_defaults.put(allocator, .{ .module = view.index, .expr = omitted.expr, .name = name }, .{ .default = omitted.default, .omission = @intCast(omission) });
-        }
-        // A method of a type declared in a function body is a local
-        // procedure its dispatches call, each at its own instantiation.
-        for (view.view.method_registry.entries.items()) |entry| {
-            const target = entry.target orelse continue;
-            switch (target.kind) {
-                .local_proc => |local| {
-                    try program.local_procs.put(allocator, .{ .module = view.index, .expr = local.expr }, {});
-                    try program.local_proc_bindings.put(allocator, .{ .module = view.index, .binder = local.binder }, .{ .binder = local.binder, .expr = local.expr, .dispatch_scope = local.dispatch_scope });
-                    const binding: checked.LocalProcedureBinding = .{ .binder = local.binder, .expr = local.expr, .dispatch_scope = local.dispatch_scope };
-                    try program.local_method_bindings.put(allocator, .{ .module = view.index, .expr = local.expr }, binding);
-                    switch (bodies.exprDataKind(local.expr)) {
-                        .closure => {
-                            const closure = bodies.exprDataOf(local.expr, .closure);
-                            try program.local_procs.put(allocator, .{ .module = view.index, .expr = closure.lambda }, {});
-                            try program.local_method_bindings.put(allocator, .{ .module = view.index, .expr = closure.lambda }, binding);
-                        },
-                        .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => {},
-                    }
-                },
-                .procedure, .structural, .callable_binding => {},
-            }
-        }
-        // A local procedure's uses all reach it through its binding, so its
-        // own scheme's arguments are passed per call.
-        var resolved_refs_2 = view.view.resolved_value_refs.iterator();
-        while (resolved_refs_2.next()) |record| {
-            const local = switch (record.ref) {
-                .local_proc => |local| local,
-                .local_param, .local_value, .local_mutable_version, .pattern_binder, .selected_hoisted_const, .top_level_const, .imported_const, .top_level_proc, .imported_proc, .hosted_proc, .platform_required_declaration, .platform_required_checked_error, .platform_required_const, .platform_required_proc, .promoted_top_level_proc => continue,
-            };
-            try program.local_procs.put(allocator, .{ .module = view.index, .expr = local.expr }, {});
-            try program.local_proc_bindings.put(allocator, .{ .module = view.index, .binder = local.binder }, local);
-            switch (bodies.exprDataKind(local.expr)) {
-                .closure => try program.local_procs.put(allocator, .{ .module = view.index, .expr = bodies.exprDataOf(local.expr, .closure).lambda }, {}),
-                .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => {},
-            }
-        }
-        self.body_indexed[module_slot] = true;
-        base.dev_diagnostics.countTestWork(.boxy_body_index_prepared_modules, 1);
-        base.dev_diagnostics.countTestWork(.boxy_body_index_rows, view.view.checked_procedure_templates.dispatch_scopes.items().len +
-            view.view.nested_proc_sites.sites.items().len + bodies.recordOmittedDefaults().len +
-            view.view.method_registry.entries.items().len + view.view.resolved_value_refs.len());
-    }
-
     pub fn localScope(self: *Program, module_index: ModuleIndex, expr: ExprId) Allocator.Error!?checked.DispatchScopeId {
-        try self.indexBodyMetadata(module_index);
-        return self.local_scopes.get(.{ .module = module_index, .expr = expr });
+        return self.module_set.localScope(module_index, expr);
     }
 
     /// The generalized local whose body holds nested procedure site `site`
@@ -1296,23 +1188,19 @@ pub const Program = struct {
     }
 
     pub fn localProcBinding(self: *Program, module_index: ModuleIndex, binder: BinderId) Allocator.Error!?checked.LocalProcedureBinding {
-        try self.indexBodyMetadata(module_index);
-        return self.local_proc_bindings.get(.{ .module = module_index, .binder = binder });
+        return self.module_set.localProcBinding(module_index, binder);
     }
 
     pub fn localMethodBinding(self: *Program, module_index: ModuleIndex, expr: ExprId) Allocator.Error!?checked.LocalProcedureBinding {
-        try self.indexBodyMetadata(module_index);
-        return self.local_method_bindings.get(.{ .module = module_index, .expr = expr });
+        return self.module_set.localMethodBinding(module_index, expr);
     }
 
     pub fn nestedProcSite(self: *Program, module_index: ModuleIndex, expr: ExprId) Allocator.Error!?u32 {
-        try self.indexBodyMetadata(module_index);
-        return self.sites_by_expr.get(.{ .module = module_index, .expr = expr });
+        return self.module_set.nestedProcSite(module_index, expr);
     }
 
     pub fn isLocalProc(self: *Program, module_index: ModuleIndex, expr: ExprId) Allocator.Error!bool {
-        try self.indexBodyMetadata(module_index);
-        return self.local_procs.contains(.{ .module = module_index, .expr = expr });
+        return self.module_set.isLocalProc(module_index, expr);
     }
 
     /// Whether the lambda or closure expression `expr` of `module_index` is
@@ -1324,13 +1212,33 @@ pub const Program = struct {
         return self.module(module_index).view.nested_proc_sites.sites.items()[site_index].direct_calls_only;
     }
 
-    pub fn omittedDefault(self: *Program, key: OmittedField) Allocator.Error!?OmittedDefault {
-        try self.indexBodyMetadata(key.module);
-        return self.omitted_defaults.get(key);
+    /// The default record construction `expr` of `module_index` gives the
+    /// field `name` that it omits.
+    pub fn omittedDefault(self: *Program, module_index: ModuleIndex, expr: ExprId, name: types.NameId) Allocator.Error!?OmittedDefault {
+        return self.module_set.omittedDefault(module_index, expr, self.store.nameText(name));
+    }
+
+    /// The entry wrapper of compile-time root `root` of `module_index`.
+    pub fn rootWrapper(self: *const Program, module_index: ModuleIndex, root: checked.ComptimeRootId) ?checked_names.ProcedureTemplateRef {
+        const wrapper = self.module(module_index).view.entry_wrappers.lookupByRoot(root) orelse return null;
+        return wrapper.template;
+    }
+
+    /// The callable-eval template of the callable binding whose pattern in
+    /// `module_index` is `pattern`.
+    pub fn callableEvalOfPattern(self: *const Program, module_index: ModuleIndex, pattern: PatternId) ?checked.CallableEvalTemplateId {
+        const view = &self.module(module_index).view;
+        const template = view.callable_eval_templates.lookupByPattern(view.compile_time_roots, pattern) orelse return null;
+        return template.id;
+    }
+
+    /// The lowering id of each module, by module index.
+    pub fn loweringModuleIds(self: *const Program) []const LIR.LoweringModuleId {
+        return self.module_set.output.?.lowering_module_ids;
     }
 
     pub fn converter(self: *Program) types.Converter {
-        return .{ .store = &self.store, .modules = &self.modules, .platform_identities = &self.platform_identities };
+        return .{ .store = &self.store, .modules = self.modules, .platform_identities = &self.platform_identities };
     }
 
     /// Whether this lowering emits the workers of module `index`: every
@@ -1496,7 +1404,7 @@ pub const Program = struct {
                 return .{ .owner = .{ .template = .{ .module = owner_view.index, .template = ref.template } }, .ordinal = ordinal };
             },
             .default_root => |default_expr| {
-                const first = self.default_first_sites.get(.{ .module = module_index, .expr = default_expr }) orelse
+                const first = try self.module_set.defaultFirstSite(module_index, default_expr) orelse
                     invariant("a default-root site's default has no first site");
                 return .{ .owner = .{ .default = .{ .module = module_index, .expr = default_expr } }, .ordinal = site_index - first };
             },
@@ -1507,15 +1415,14 @@ pub const Program = struct {
     pub fn lambdaAt(self: *Program, owner: SiteOwner, ordinal: u32) Allocator.Error!ExprId {
         const module_index, const site_index = switch (owner) {
             .template => |template| blk: {
-                try self.indexBodyMetadata(template.module);
+                try self.module_set.indexBody(template.module);
                 const view = self.module(template.module);
                 const range = view.view.checked_procedure_templates.get(template.template).nested_proc_sites;
                 if (ordinal >= range.len) invariant("a lambda's site ordinal is past its template's sites");
                 break :blk .{ template.module, @backingInt(view.view.nested_proc_sites.template_refs.items()[range.start + ordinal]) };
             },
             .default => |default| blk: {
-                try self.indexBodyMetadata(default.module);
-                const first = self.default_first_sites.get(.{ .module = default.module, .expr = default.expr }) orelse
+                const first = try self.module_set.defaultFirstSite(default.module, default.expr) orelse
                     invariant("a default's lambda names a default with no sites");
                 break :blk .{ default.module, first + ordinal };
             },
@@ -1912,7 +1819,7 @@ pub const Program = struct {
     /// Allocate the exact reachability memo only if a consumer asks for it.
     pub fn hasError(self: *Program, module_index: ModuleIndex, root: checked.CheckedTypeId) Allocator.Error!bool {
         const errors = self.error_types orelse blk: {
-            const created = try types.ErrorTypes.create(self.allocator, &self.modules);
+            const created = try types.ErrorTypes.create(self.allocator, self.modules);
             self.error_types = created;
             break :blk created;
         };
@@ -1940,7 +1847,7 @@ pub const Program = struct {
         self.static_descs.deinit();
         self.layouts.deinit();
         self.store.deinit();
-        self.modules.deinit();
+        if (self.owns_module_set) self.module_set.destroy();
         self.workers.deinit(self.allocator);
         self.worker_ids.deinit(self.allocator);
         self.restores_by_identity.deinit(self.allocator);
@@ -1951,29 +1858,17 @@ pub const Program = struct {
         self.type_contents.deinit(self.allocator);
         self.row_node_reads.deinit(self.allocator);
         self.scope_conversions.types.deinit(self.allocator);
-        if (self.list_methods) |*methods| methods.deinit(self.allocator);
         self.list_item_slots.deinit(self.allocator);
-        self.exported_bindings.deinit(self.allocator);
-        self.callable_eval_by_pattern.deinit(self.allocator);
         self.platform_identities.deinit(self.allocator);
         self.root_value_slots.deinit(self.allocator);
         self.stored_value_slots.deinit(self.allocator);
         self.inline_literal_slots.deinit(self.allocator);
         self.requested_roots.deinit(self.allocator);
-        if (self.constant_instances) |*instances| instances.deinit(self.allocator);
+        self.constant_instances.deinit(self.allocator);
+        self.instanced_constants.deinit(self.allocator);
         self.const_schema.deinit(self.allocator);
-        self.wrapper_by_root.deinit(self.allocator);
-        self.hosted.deinit(self.allocator);
-        self.allocator.free(self.body_indexed);
-        self.local_scopes.deinit(self.allocator);
-        self.local_procs.deinit(self.allocator);
-        self.local_proc_bindings.deinit(self.allocator);
-        self.local_method_bindings.deinit(self.allocator);
-        self.sites_by_expr.deinit(self.allocator);
-        self.default_first_sites.deinit(self.allocator);
         self.nominal_overrides.deinit(self.allocator);
         self.composed_in_body.deinit(self.allocator);
-        self.omitted_defaults.deinit(self.allocator);
         self.codec.deinit(self.allocator);
         self.rewrite_scratch.deinit(self.allocator);
         self.arena.deinit();
@@ -2046,7 +1941,7 @@ pub const Program = struct {
 
     fn callableEvalWrapperRef(self: *const Program, binding: CallableEvalBinding) checked_names.ProcedureTemplateRef {
         const root = self.module(binding.module).view.callable_eval_templates.templates[@backingInt(binding.template)].root;
-        return self.wrapper_by_root.get(.{ .module = binding.module, .root = root }) orelse
+        return self.rootWrapper(binding.module, root) orelse
             invariant("a callable-eval binding's root has no entry wrapper");
     }
 
@@ -2063,7 +1958,7 @@ pub const Program = struct {
             map.userLineIdx(line, offset) orelse return base.SourceLoc.none
         else
             line;
-        return .{ .file = .some(self.source_files[@backingInt(index)]), .line = user_line + 1, .column = column + 1 };
+        return .{ .file = .some(self.module_set.output.?.source_files[@backingInt(index)]), .line = user_line + 1, .column = column + 1 };
     }
 
     /// The source location a procedure template's worker reports: where the
@@ -2323,7 +2218,7 @@ pub const Program = struct {
             .checked_body => {},
             .intrinsic_wrapper, .unimplemented, .entry_wrapper => return null,
         }
-        if (!try self.isListMethod(key)) return null;
+        if (!try self.module_set.isListMethod(key)) return null;
         if (target.params.len == 0) return null;
         const item = switch (self.store.get(target.params[0])) {
             .list => |item| item,
@@ -2337,29 +2232,6 @@ pub const Program = struct {
 
     /// Whether the Builtin module's method registry names template `key`
     /// as a method of `List`.
-    fn isListMethod(self: *Program, key: TemplateKey) Allocator.Error!bool {
-        if (self.list_methods == null) {
-            var methods: std.AutoHashMapUnmanaged(TemplateKey, void) = .empty;
-            errdefer methods.deinit(self.allocator);
-            const builtin = self.builtinModule();
-            for (builtin.view.method_registry.entries.items()) |entry| {
-                switch (entry.key.owner) {
-                    .builtin => |owner| if (owner != .list) continue,
-                    .nominal => continue,
-                }
-                const method = entry.target orelse continue;
-                const ref = switch (method.kind) {
-                    .procedure => |procedure| procedure.template,
-                    .local_proc, .structural, .callable_binding => continue,
-                };
-                const owner_view = self.moduleByKey(.{ .bytes = ref.artifact.bytes });
-                try methods.put(self.allocator, .{ .module = owner_view.index, .template = ref.template }, {});
-            }
-            self.list_methods = methods;
-        }
-        return self.list_methods.?.contains(key);
-    }
-
     /// The worker a direct call of template worker `callee` at the
     /// instantiation `bound` (one type per scheme variable) targets: the
     /// template's integer list worker for the type its list item variable
@@ -3795,31 +3667,14 @@ pub const Program = struct {
 
     /// The Builtin `Hasher`: the hasher every runtime `hash` operation
     /// threads (its state is the `u64` the structural `to_hash` worker takes),
-    /// and so the hasher a nominal's `to_hash` override is called with. It
-    /// is the nominal its declaring module names `Builtin.Hasher`, as
-    /// checking's builtin type table names it.
+    /// and so the hasher a nominal's `to_hash` override is called with
+    /// (`ModuleSet.hasherType`).
     pub fn defaultHasher(self: *Program) Allocator.Error!TypeId {
         if (self.default_hasher) |known| return known;
-        const qualified = can.CIR.builtinTypeSpec("hasher_type").qualified_name;
-        for (self.modules.views.items) |*view| {
-            const env = view.view.module_env;
-            const ident = env.common.findIdent(qualified) orelse continue;
-            for (view.types().nominal_declarations) |declaration| {
-                if (declaration.source_statement >= env.store.nodes.len()) continue;
-                const node: can.CIR.Node.Idx = @fromBackingInt(@intCast(declaration.source_statement));
-                if (env.store.nodes.get(node).tag != .statement_nominal_decl) continue;
-                const statement_idx: can.CIR.Statement.Idx = @fromBackingInt(@intCast(declaration.source_statement));
-                const header = switch (env.store.statementKind(statement_idx)) {
-                    .s_nominal_decl => env.store.statementView(statement_idx).s_nominal_decl.get(.header),
-                    .s_decl, .s_var, .s_var_uninitialized, .s_reassign, .s_crash, .s_dbg, .s_expr, .s_expect, .s_for, .s_while, .s_infinite_loop, .s_breakable_loop, .s_break, .s_return, .s_import, .s_alias_decl, .s_where_alias_decl, .s_type_anno, .s_type_var_alias, .s_runtime_error => continue,
-                };
-                if (!env.store.getTypeHeader(header).name.eql(ident)) continue;
-                const hasher = try self.converter().convert(view.index, declaration.declaration_root, .{ .module = view.index, .vars = &.{}, .bound = &.{} });
-                self.default_hasher = hasher;
-                return hasher;
-            }
-        }
-        invariant("no module of the program declares Builtin.Hasher, which every program imports");
+        const declared = self.module_set.hasherType();
+        const hasher = try self.converter().convert(declared.module, declared.ty, .{ .module = declared.module, .vars = &.{}, .bound = &.{} });
+        self.default_hasher = hasher;
+        return hasher;
     }
 
     /// Whether only a body can compose a descriptor of `root`, so no static
@@ -4427,22 +4282,10 @@ pub const Program = struct {
     fn registeredMethod(self: *Program, scope_module: ModuleIndex, owner_module: ?ModuleIndex, owner: static_dispatch.MethodOwner, method_text: []const u8) ?static_dispatch.CheckedMethodLookup {
         const owner_names = self.module(owner_module orelse scope_module).nameStore();
         const declaring = switch (owner) {
-            .builtin => self.builtinModule(),
+            .builtin => self.module_set.builtinModule(),
             .nominal => self.module(owner_module orelse scope_module),
         };
         return methodIn(declaring, owner_names, owner, method_text);
-    }
-
-    /// The Builtin module, which declares every builtin owner's methods.
-    fn builtinModule(self: *Program) *const types.ModuleView {
-        if (self.builtin_module) |index| return self.module(index);
-        for (self.modules.views.items) |*view| {
-            if (view.view.module_env.module_role == .builtin) {
-                self.builtin_module = view.index;
-                return view;
-            }
-        }
-        invariant("a program reaches a builtin owner's method without the Builtin module");
     }
 
     fn methodIn(view: *const types.ModuleView, owner_names: anytype, owner: static_dispatch.MethodOwner, method_text: []const u8) ?static_dispatch.CheckedMethodLookup {
@@ -4492,8 +4335,7 @@ pub const Program = struct {
     /// which are its own captures and those of the local procedures its
     /// body uses (`NestedProcSite.runtime_captures`).
     pub fn siteCaptures(self: *Program, module_index: ModuleIndex, expr: ExprId) Allocator.Error![]const checked.CheckedCapture {
-        try self.indexBodyMetadata(module_index);
-        const site_index = self.sites_by_expr.get(.{ .module = module_index, .expr = expr }) orelse
+        const site_index = try self.nestedProcSite(module_index, expr) orelse
             invariant("a lambda or closure has no nested procedure site");
         return try self.runtimeCaptures(self.module(module_index), site_index);
     }
@@ -4823,7 +4665,7 @@ pub const Program = struct {
             return try self.rootRestoreWorker(module_index, root, ty);
         if ((payload == .pending or payload == .unevaluated) and !argument.validate_only and self.evaluatesRoot(module_index, root))
             return try self.rootSlotThunkWorker(module_index, root, ty);
-        const wrapper = self.wrapper_by_root.get(.{ .module = module_index, .root = root }) orelse
+        const wrapper = self.rootWrapper(module_index, root) orelse
             invariant("a literal argument root has no entry wrapper");
         return try self.methodEntryWorker(try self.templateRefWorker(wrapper));
     }
@@ -4950,7 +4792,7 @@ pub const Program = struct {
             },
             .imported => |imported| blk: {
                 const owner = self.moduleByKey(imported.artifact);
-                const exported = self.exported_bindings.get(.{ .module = owner.index, .def = imported.def, .pattern = imported.pattern }) orelse
+                const exported = owner.view.exported_procedure_bindings.lookup(imported.def, imported.pattern) orelse
                     invariant("an imported procedure binding is not exported by its module");
                 break :blk .{ .module = owner.index, .body = exported.body };
             },
@@ -4974,7 +4816,7 @@ pub const Program = struct {
     }
 
     /// A compile-time root of a module of the program.
-    pub const RootSlotKey = struct { module: ModuleIndex, root: checked.ComptimeRootId };
+    pub const RootSlotKey = module_set.RootKey;
 
     /// A polymorphic constant, by its module and compile-time root, at a
     /// closed type.
@@ -5001,23 +4843,18 @@ pub const Program = struct {
     /// Arguments").
     pub fn constantInstance(self: *Program, site: checked.LiteralSite, ty: TypeId) Allocator.Error!?RootSlotKey {
         std.debug.assert(site.kind == .constant_instance);
-        if (self.constant_instances == null) {
-            var instances: std.AutoHashMapUnmanaged(ConstantInstanceKey, RootSlotKey) = .empty;
-            errdefer instances.deinit(self.allocator);
-            for (self.modules.views.items) |*view| {
-                for (view.view.compile_time_roots.roots.items()) |root| {
-                    const argument = root.literal_argument orelse continue;
-                    if (argument.site.kind != .constant_instance) continue;
-                    const root_ty = try self.converter().convert(view.index, root.checked_type, .{ .module = view.index, .vars = &.{}, .bound = &.{} });
-                    const entry = try instances.getOrPut(self.allocator, .{ .module = argument.site.module.bytes, .constant = argument.site.node, .ty = root_ty });
-                    const candidate: RootSlotKey = .{ .module = view.index, .root = root.id };
-                    if (!entry.found_existing or self.precedesInstanceRoot(candidate, entry.value_ptr.*, argument.site.module.bytes))
-                        entry.value_ptr.* = candidate;
-                }
+        const constant = try self.instanced_constants.getOrPut(self.allocator, .{ .module = site.module.bytes, .constant = site.node });
+        if (!constant.found_existing) {
+            errdefer _ = self.instanced_constants.remove(.{ .module = site.module.bytes, .constant = site.node });
+            for (try self.module_set.constantInstances(site.module.bytes, site.node)) |candidate| {
+                const root = self.module(candidate.module).view.compile_time_roots.root(candidate.root);
+                const root_ty = try self.converter().convert(candidate.module, root.checked_type, .{ .module = candidate.module, .vars = &.{}, .bound = &.{} });
+                const entry = try self.constant_instances.getOrPut(self.allocator, .{ .module = site.module.bytes, .constant = site.node, .ty = root_ty });
+                if (!entry.found_existing or self.precedesInstanceRoot(candidate, entry.value_ptr.*, site.module.bytes))
+                    entry.value_ptr.* = candidate;
             }
-            self.constant_instances = instances;
         }
-        return self.constant_instances.?.get(.{ .module = site.module.bytes, .constant = site.node, .ty = ty });
+        return self.constant_instances.get(.{ .module = site.module.bytes, .constant = site.node, .ty = ty });
     }
 
     /// Whether compile-time root `candidate` takes precedence over `held`
@@ -5747,10 +5584,33 @@ pub fn poolSlice(comptime T: type, pool: []const T, span: anytype) []const T {
     return pool[span.start..][0..span.len];
 }
 
-/// A program of `input`'s options with no module registered and nothing
+/// The module set of `input`'s modules: the one its evaluation shares, or one
+/// of its own.
+fn moduleSetFor(allocator: Allocator, input: Input) Allocator.Error!*ModuleSet {
+    if (input.shared_modules) |shared| if (shared.*) |set| {
+        set.refreshRoot(input.modules);
+        return set;
+    };
+    const set = try ModuleSet.create(allocator, input.modules, switch (input.unit) {
+        .program => null,
+        .module => |unit| unit.names,
+    });
+    if (input.shared_modules) |shared| shared.* = set;
+    return set;
+}
+
+/// A program of `input`'s options over its registered modules with nothing
 /// lowered yet. The caller owns it: `Program.release` frees all but its
 /// `result`.
 fn createProgram(allocator: Allocator, input: Input) Allocator.Error!*Program {
+    const set = try moduleSetFor(allocator, input);
+    errdefer if (input.shared_modules == null) set.destroy();
+    return createProgramOver(allocator, input, set);
+}
+
+/// A program of `input`'s options over the modules of `set`, which it owns
+/// unless its evaluation shares it.
+fn createProgramOver(allocator: Allocator, input: Input, set: *ModuleSet) Allocator.Error!*Program {
     var result = try LirProgram.Result.init(allocator, input.target_usize);
     const program = allocator.create(Program) catch |err| {
         result.deinit();
@@ -5759,10 +5619,9 @@ fn createProgram(allocator: Allocator, input: Input) Allocator.Error!*Program {
     program.* = .{
         .allocator = allocator,
         .input = input,
-        .modules = .{ .allocator = allocator, .link_names = switch (input.unit) {
-            .program => null,
-            .module => |unit| unit.names,
-        } },
+        .module_set = set,
+        .owns_module_set = input.shared_modules == null,
+        .modules = &set.modules,
         .store = types.Store.init(allocator),
         .layouts = undefined,
         .result = result,
@@ -5787,50 +5646,12 @@ fn createProgram(allocator: Allocator, input: Input) Allocator.Error!*Program {
     return program;
 }
 
-/// Register the program's modules (`Input.modules`) and index what each
-/// declares that lowering looks up by module.
-fn registerModules(program: *Program) Allocator.Error!void {
-    const allocator = program.allocator;
-    const input = program.input;
-    _ = try program.modules.add(&checked.importedView(input.modules.root.module));
-    for (input.modules.imports) |*view| _ = try program.modules.add(view);
-    for (input.modules.root.relation_modules) |*view| {
-        try program.modules.relations.append(allocator, try program.modules.add(view));
-    }
-    program.body_indexed = try allocator.alloc(bool, program.modules.views.items.len);
-    @memset(program.body_indexed, false);
-    try indexModules(program, 0);
-}
-
 /// Register with a schema program (`createSchemaProgram`) the modules of
 /// `views` it does not hold yet. A root's schema reads only the modules its
 /// type names, so a program holding more modules answers it exactly as one
 /// holding fewer.
 pub fn addSchemaModules(program: *Program, views: []const checked.ImportedModuleView) Allocator.Error!void {
-    const first = program.modules.views.items.len;
-    for (views) |*view| _ = try program.modules.add(view);
-    const count = program.modules.views.items.len;
-    if (count == first) return;
-    program.body_indexed = try program.allocator.realloc(program.body_indexed, count);
-    @memset(program.body_indexed[first..], false);
-    try indexModules(program, first);
-}
-
-/// Index what each registered module from position `first` on declares that
-/// lowering looks up by module.
-fn indexModules(program: *Program, first: usize) Allocator.Error!void {
-    const allocator = program.allocator;
-    for (program.modules.views.items[first..]) |view| {
-        for (view.view.exported_procedure_bindings.bindings) |*binding| {
-            try program.exported_bindings.put(allocator, .{ .module = view.index, .def = binding.binding.def, .pattern = binding.binding.pattern }, binding);
-        }
-        for (view.view.callable_eval_templates.templates) |template| {
-            try program.callable_eval_by_pattern.put(allocator, .{ .module = view.index, .pattern = template.pattern }, template.id);
-        }
-        for (view.view.entry_wrappers.wrappers.items()) |wrapper| {
-            try program.wrapper_by_root.put(allocator, .{ .module = view.index, .root = wrapper.root }, wrapper.template);
-        }
-    }
+    for (views) |*view| _ = try program.module_set.addModule(view);
 }
 
 /// A program of `modules` that lowers nothing, whose types, layouts and
@@ -5840,7 +5661,6 @@ fn indexModules(program: *Program, first: usize) Allocator.Error!void {
 pub fn createSchemaProgram(allocator: Allocator, modules: Common.CheckedModules, target_usize: base.target.TargetUsize) Allocator.Error!*Program {
     const program = try createProgram(allocator, .{ .modules = modules, .roots = .{}, .target_usize = target_usize, .compile_time = true });
     errdefer destroySchemaProgram(program);
-    try registerModules(program);
     try solvePlatformIdentities(program);
     return program;
 }
@@ -5868,11 +5688,9 @@ pub fn run(allocator: Allocator, input: Input) Allocator.Error!Output {
     defer program.finishErrorTypes();
     errdefer program.result.deinit();
 
-    try registerModules(program);
     base.dev_diagnostics.countTestWork(.boxy_body_index_available_modules, program.modules.views.items.len);
     try solvePlatformIdentities(program);
-    try seedSourceFiles(program);
-    try initHosted(program);
+    program.result.shareModuleTables((try program.module_set.prepareOutput(input)).tables);
     if (input.timing) |timing| step_started = timing.lap(step_started, .setup);
 
     // A library unit lowers every worker of its module as a root: the
@@ -5929,7 +5747,7 @@ pub fn run(allocator: Allocator, input: Input) Allocator.Error!Output {
             const stored_ty = if (validate_only) try program.store.emptyRecord() else ret;
             try program.result.const_roots.append(allocator, .{
                 .root_order = @intCast(index),
-                .owner = program.lowering_module_ids[@backingInt(source_module)],
+                .owner = program.loweringModuleIds()[@backingInt(source_module)],
                 .request = request,
                 .proc = proc,
                 .ret_layout = try program.layouts.layoutOf(ret),
@@ -6340,7 +6158,7 @@ fn recordExports(program: *Program, stored_value_workers: []const WorkerId) Allo
         /// alias's scope (`Builder.aliasTargetInstance`).
         fn literalRoots(self: @This(), module_index: ModuleIndex, lookup: ExprId) Allocator.Error!void {
             for (self.program.module(module_index).view.checked_procedure_templates.literalEdgeArgs(.{ .use = lookup })) |source| switch (source) {
-                .root => |root| if (self.program.wrapper_by_root.get(.{ .module = module_index, .root = root })) |wrapper| try self.template(module_index, wrapper),
+                .root => |root| if (self.program.rootWrapper(module_index, root)) |wrapper| try self.template(module_index, wrapper),
                 .forwarded, .unbound => {},
             };
         }
@@ -6357,7 +6175,7 @@ fn recordExports(program: *Program, stored_value_workers: []const WorkerId) Allo
                     const owner = self.program.module(current_module);
                     const callable = owner.view.callable_eval_templates.templates[@backingInt(template_id)];
                     const forwarded = callable.forwarded_lookup.get() orelse {
-                        if (self.program.wrapper_by_root.get(.{ .module = current_module, .root = callable.root })) |wrapper| try self.template(current_module, wrapper);
+                        if (self.program.rootWrapper(current_module, callable.root)) |wrapper| try self.template(current_module, wrapper);
                         return;
                     };
                     const ref_id = owner.view.resolved_value_refs.lookupIdByExpr(forwarded) orelse
@@ -6407,7 +6225,7 @@ fn recordExports(program: *Program, stored_value_workers: []const WorkerId) Allo
             .reserved, .stored_const, .unimplemented => {},
         };
         for (view.view.compile_time_roots.roots.items()) |root| switch (root.kind) {
-            .callable_binding => if (program.wrapper_by_root.get(.{ .module = module_index, .root = root.id })) |wrapper| try visit.template(module_index, wrapper),
+            .callable_binding => if (program.rootWrapper(module_index, root.id)) |wrapper| try visit.template(module_index, wrapper),
             .constant, .hoisted_constant, .hoisted_validation, .expect, .numeral_conversion, .quote_conversion, .interpolation_conversion, .repl_expr, .literal_argument => {},
         };
     }
@@ -6523,124 +6341,13 @@ fn unitEmitsTemplate(view: *const types.ModuleView, template: checked.CheckedPro
     };
 }
 
-fn seedSourceFiles(program: *Program) Allocator.Error!void {
-    const allocator = program.allocator;
-    const count = program.modules.views.items.len;
-    const order = try allocator.alloc(u32, count);
-    defer allocator.free(order);
-    for (order, 0..) |*slot, index| slot.* = @intCast(index);
-    std.mem.sort(u32, order, program, struct {
-        fn lessThan(p: *Program, a: u32, b: u32) bool {
-            const a_view = &p.modules.views.items[a];
-            const b_view = &p.modules.views.items[b];
-            return std.mem.order(u8, &p.modules.linkName(a_view.index), &p.modules.linkName(b_view.index)) == .lt;
-        }
-    }.lessThan);
-    program.source_files = try program.arena.allocator().alloc(u32, count);
-    program.lowering_module_ids = try program.arena.allocator().alloc(LIR.LoweringModuleId, count);
-    const files = try allocator.alloc(base.SourceFileEntry, count);
-    defer allocator.free(files);
-    for (order, 0..) |module_position, file_index| {
-        const view = &program.modules.views.items[module_position];
-        files[file_index] = .{
-            .name = view.view.module_env.module_name,
-            // Persisted unit metadata must be identical across checkouts.
-            // In-process programs keep current workspace names for reporting;
-            // cached unit locations rebind through module_identity instead.
-            .qualified_name = switch (program.input.unit) {
-                .module => if (program.input.compile_time) view.view.module_env.qualifiedModuleName() else view.view.module_env.module_name,
-                .program => view.view.module_env.qualifiedModuleName(),
-            },
-            .module_identity = program.modules.linkName(view.index),
-        };
-        program.source_files[module_position] = @intCast(file_index);
-        // A module unit's object outlives the compilation that built it, and
-        // its key covers each module's link name but not its checked key.
-        const failure_identity = if (program.moduleUnit() != null) program.modules.linkName(view.index) else view.key.bytes;
-        program.lowering_module_ids[module_position] = try program.result.appendLoweringModule(view.key, failure_identity);
-    }
-    try program.result.store.setSourceFiles(files);
-}
-
-/// Bind every hosted procedure in scope to its external symbol and dispatch
-/// slot: the platform header's hosted section, in order, when a platform is
-/// in scope; otherwise every declaration in a stable order.
-fn initHosted(program: *Program) Allocator.Error!void {
-    const allocator = program.allocator;
-    if (program.moduleUnit()) |unit| if (unit.hosted_bindings) |bindings| {
-        const root = program.moduleByKey(program.input.modules.root.module.key.digest());
-        for (root.view.hosted_procs.procs.items()) |proc| {
-            try program.hosted.put(allocator, .{ .module = root.index, .template = proc.template.template }, .{
-                .symbol = root.nameStore().externalSymbolNameText(proc.external_symbol_name),
-                .dispatch_index = null,
-            });
-        }
-        for (bindings) |binding| {
-            program.hosted.getPtr(.{ .module = root.index, .template = binding.template }).?.* = .{
-                .symbol = binding.symbol,
-                .dispatch_index = binding.dispatch_index,
-            };
-        }
-        return;
-    };
-    const DefKey = struct { module: ModuleIndex, def: u32 };
-    var by_def: std.AutoHashMapUnmanaged(DefKey, TemplateKey) = .empty;
-    defer by_def.deinit(allocator);
-    const Ordered = struct { key: TemplateKey, order: []const u8, def: u32, digest: [32]u8 };
-    var ordered: std.ArrayList(Ordered) = .empty;
-    defer ordered.deinit(allocator);
-    var platform: ?*const types.ModuleView = null;
-    for (program.modules.views.items) |*view| {
-        if (view.view.module_identity.kind == .platform) platform = view;
-        for (view.view.hosted_procs.procs.items()) |proc| {
-            const owner = program.moduleByKey(.{ .bytes = proc.template.artifact.bytes });
-            const key: TemplateKey = .{ .module = owner.index, .template = proc.template.template };
-            try program.hosted.put(allocator, key, .{
-                .symbol = view.view.canonical_names.externalSymbolNameText(proc.external_symbol_name),
-                .dispatch_index = null,
-            });
-            try by_def.put(allocator, .{ .module = view.index, .def = @backingInt(proc.def_idx) }, key);
-            try ordered.append(allocator, .{ .key = key, .order = proc.orderKey(view.view.hosted_procs), .def = @backingInt(proc.def_idx), .digest = view.key.bytes });
-        }
-    }
-    if (platform) |view| {
-        for (view.view.hosted_bindings.bindings.items(), 0..) |binding, index| {
-            const target = switch (program.input.unit) {
-                .program => program.moduleByKey(binding.target_checked_module),
-                // A unit binds the hosted functions of the modules it lowers;
-                // a binding of another module's function is that module's
-                // unit's.
-                .module => program.modules.find(binding.target_checked_module) orelse continue,
-            };
-            const key = by_def.get(.{ .module = target.index, .def = @backingInt(binding.target_def) }) orelse
-                invariant("a hosted section names a function with no hosted declaration in scope");
-            program.hosted.getPtr(key).?.* = .{
-                .symbol = view.view.canonical_names.externalSymbolNameText(binding.external_symbol_name),
-                .dispatch_index = @intCast(index),
-            };
-        }
-        return;
-    }
-    std.mem.sort(Ordered, ordered.items, {}, struct {
-        fn lessThan(_: void, a: Ordered, b: Ordered) bool {
-            return switch (std.mem.order(u8, a.order, b.order)) {
-                .lt => true,
-                .gt => false,
-                .eq => if (a.def != b.def) a.def < b.def else std.mem.order(u8, &a.digest, &b.digest) == .lt,
-            };
-        }
-    }.lessThan);
-    for (ordered.items, 0..) |item, index| program.hosted.getPtr(item.key).?.dispatch_index = @intCast(index);
-}
-
 /// Bind each platform requirement identity variable to the app type the
 /// app's checking solved it to: the platform's code is lowered at the types
 /// the app provides for its requirements.
 fn solvePlatformIdentities(program: *Program) Allocator.Error!void {
-    const platform = for (program.modules.views.items) |*view| {
-        if (view.view.platform_type_inputs.requirements.items().len != 0) break view;
-    } else return;
-    for (program.modules.views.items) |*app| {
+    const platform = program.module(program.module_set.platform orelse return);
+    for (program.module_set.solvers.items) |app_index| {
+        const app = program.module(app_index);
         const table = app.view.platform_requirement_solutions;
         for (table.solutions.items()) |solution| {
             if (solution.requires_idx >= platform.view.platform_type_inputs.requirements.items().len) invariant("an app solves a requirement its platform does not declare");
@@ -6770,12 +6477,17 @@ pub const TestProgram = struct {
         self.allocator = allocator;
         try self.empty.init(allocator);
         errdefer self.empty.deinit(allocator);
-        self.program = try createProgram(allocator, .{
+        const set = try ModuleSet.createEmpty(allocator, switch (unit) {
+            .program => null,
+            .module => |module| module.names,
+        });
+        errdefer set.destroy();
+        self.program = try createProgramOver(allocator, .{
             .modules = self.empty.modules(),
             .roots = .{},
             .target_usize = .u64,
             .unit = unit,
-        });
+        }, set);
     }
 
     pub fn deinit(self: *TestProgram) void {
@@ -6806,7 +6518,7 @@ test "a generated worker's identity is its content, whatever lowering reaches it
         try test_program.init(allocator, unit);
         defer test_program.deinit();
         const program = test_program.program;
-        const module_index = try program.modules.add(&test_program.view(7));
+        const module_index = try program.module_set.addModule(&test_program.view(7));
         const store = &program.store;
         const number = try store.primitive(.u64);
         // The second lowering interns another type first, so the same
@@ -6847,7 +6559,7 @@ test "Boxy field default identity survives substitution and stable type digests"
         defer test_program.deinit();
         const program = test_program.program;
         for (0..2) |index| {
-            _ = try program.modules.add(&test_program.view(@intCast(if (round == 0) index + 1 else 2 - index)));
+            _ = try program.module_set.addModule(&test_program.view(@intCast(if (round == 0) index + 1 else 2 - index)));
         }
         const store = &program.store;
         const name = try store.internName("count");
@@ -6884,7 +6596,7 @@ test "Boxy error reachability Program owns one lazy memo and releases it before 
     const program = test_program.program;
     var view = test_program.view(1);
     view.checked_types = checked_types.view();
-    const module = try program.modules.add(&view);
+    const module = try program.module_set.addModule(&view);
     defer program.releaseErrorTypes();
     try std.testing.expect(program.error_types == null);
     // Even a lowering that never queried errors can finish without a memo.

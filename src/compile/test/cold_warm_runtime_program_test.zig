@@ -423,7 +423,7 @@ test "top-level constants of every shape lower the same whether evaluated or rea
 }
 
 test "a function value a constant holds lowers the same whether evaluated or read from the cache" {
-    try expectColdEqualsWarm(.specialized_once,
+    try expectColdEqualsWarm(.respecialized,
         \\app [main!] { pf: platform "./.roc_echo_platform/main.roc" }
         \\import pf.Echo
         \\offset = 3.U64
@@ -432,6 +432,18 @@ test "a function value a constant holds lowers the same whether evaluated or rea
         \\    for adder in adders {
         \\        Echo.line!(Str.inspect(adder(List.len(args))))
         \\    }
+        \\    Ok({})
+        \\}
+    );
+}
+
+test "a program that evaluates no constant is specialized once whether its constants are written or read from the cache" {
+    try expectColdEqualsWarm(.specialized_once,
+        \\app [main!] { pf: platform "./.roc_echo_platform/main.roc" }
+        \\import pf.Echo
+        \\offset = 3.U64
+        \\main! = |args| {
+        \\    Echo.line!(Str.inspect(List.len(args) + offset))
         \\    Ok({})
         \\}
     );

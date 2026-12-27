@@ -145,6 +145,8 @@ pub const Var = enum {
 
 /// Stage-owned counters used to prove complete-command reuse skips producers.
 pub const TestWork = enum {
+    /// Modules `.boxy` lowerings registered (`postcheck.Boxy.ModuleSet`).
+    boxy_registered_modules,
     boxy_body_index_available_modules,
     boxy_body_index_prepared_modules,
     boxy_body_index_rows,

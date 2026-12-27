@@ -545,11 +545,25 @@ pub const ModuleTables = struct {
         files: []const base.SourceFileEntry,
         modules: []const checked.ModuleId,
     ) Allocator.Error!*ModuleTables {
+        const identities = try allocator.alloc([32]u8, modules.len);
+        defer allocator.free(identities);
+        for (modules, identities) |module, *identity| identity.* = module.bytes;
+        return buildNamed(allocator, files, modules, identities);
+    }
+
+    /// The tables of a program whose failure meanings name each module by
+    /// its entry of `identities`, held by the caller.
+    pub fn buildNamed(
+        allocator: Allocator,
+        files: []const base.SourceFileEntry,
+        modules: []const checked.ModuleId,
+        identities: []const [32]u8,
+    ) Allocator.Error!*ModuleTables {
         const self = try create(allocator);
         errdefer self.release();
         self.source_files = try LirStore.SourceFileTable.build(allocator, files);
         try self.reserve(modules.len);
-        for (modules) |module| _ = try self.append(module, module.bytes);
+        for (modules, identities) |module, identity| _ = try self.append(module, identity);
         return self;
     }
 

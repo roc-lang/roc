@@ -3,6 +3,8 @@
 
 pub const Lower = @import("lower.zig");
 pub const Types = @import("types.zig");
+/// The checked modules one or more lowerings read.
+pub const ModuleSet = @import("module_set.zig").ModuleSet;
 pub const Layouts = @import("layouts.zig");
 pub const StaticDescs = @import("static_descs.zig");
 /// Type tables: each generic worker's needs list and its recipes.
