@@ -28,7 +28,9 @@ PACKAGES = (
 
 
 def dependencies():
-    """Verify published bytes even on a warm run. Publish extractions atomically."""
+    """Verify published bytes even on a warm run, and apply each package's
+    patch to its extraction. Publish extractions atomically, one directory per
+    archive and patch."""
     CACHE.mkdir(parents=True, exist_ok=True)
     flags = []
     for project, version, digest, sha in PACKAGES:
@@ -36,20 +38,14 @@ def dependencies():
         if hashlib.sha256(archive.read_bytes()).hexdigest() != sha:
             raise ValueError(f"SHA-256 mismatch for {archive}")
         url = f"https://github.com/lukewilliamboswell/{project}/releases/download/{version}/{archive.name}"
-        # The published sources predate the compiler under test, so a patch
-        # beside the archive brings them to its Builtin API.
-        patch = ROOT / "vendor" / f"{project}-{version}.patch"
-        key = sha
-        if patch.is_file():
-            key += "-" + hashlib.sha256(patch.read_bytes()).hexdigest()
-        directory = CACHE / key
+        patch = archive.with_name(f"{digest}.patch").read_bytes()
+        directory = CACHE / hashlib.sha256(sha.encode() + patch).hexdigest()
         if not directory.is_dir():
             with tempfile.TemporaryDirectory(dir=CACHE) as work:
                 unpack = Path(work) / "package"
                 unpack.mkdir()
                 subprocess.run(["tar", "-xf", archive, "-C", unpack], check=True)
-                if patch.is_file():
-                    subprocess.run(["patch", "-p1", "--fuzz=0", "-d", unpack, "-i", patch.resolve()], check=True)
+                subprocess.run(["patch", "--strip=1", "--silent", "--fuzz=0"], cwd=unpack, input=patch, check=True)
                 try:
                     unpack.rename(directory)
                 except OSError:
