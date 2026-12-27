@@ -716,6 +716,28 @@ test "local associated values: expects declare recursive local functions and met
     );
 }
 
+test "local associated values: a method encodes a list of the function around it that no use of the method decides" {
+    for (std.enums.values(base.SpecializationStrategy)) |strategy| {
+        try harness.expectLowersToLirWithOptions(
+            \\both = |m, w| {
+            \\    f = |n, v| {
+            \\        T := [L].{
+            \\            to_inspect = |_| f(0, 7)
+            \\        }
+            \\        if (n == 0) Json.to_str({ x: both(0, []).0, v: v }) else Str.inspect({ t: T.L, n: 1.U8 })
+            \\    }
+            \\    if (m == 0) (w, "") else (w, f(1, 2.U8))
+            \\}
+            \\
+            \\main! = |_args| if both(1, [3.U8]).1 == both(1, [4.I64]).1 { Ok({}) } else { Err(Exit(1)) }
+        , .{
+            .allow_user_errors = true,
+            .expected_report_title = "Missing Method",
+            .specialization_strategy = strategy,
+        });
+    }
+}
+
 test "local associated values: values that depend on each other are rejected and still lower" {
     const programs = [_][]const u8{
         // Directly.

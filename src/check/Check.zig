@@ -14985,9 +14985,11 @@ fn resolvePendingTupleAccess(
 /// receiver is still open in an enclosing frame keeps its result at the
 /// receiver's rank, so no frame nested inside the receiver's quantifies it
 /// first. An access whose receiver generalizes with it stays pending for the
-/// settled sweep, which reports that its arity needs an annotation.
-fn judgeTupleAccessesAtBoundary(self: *Self, env: *Env) Allocator.Error!void {
+/// settled sweep, which reports that its arity needs an annotation. Returns
+/// whether any access was related to its receiver.
+fn judgeTupleAccessesAtBoundary(self: *Self, env: *Env) Allocator.Error!bool {
     std.debug.assert(self.probe_depth == 0);
+    var related = false;
     const boundary_rank = env.rank();
     var write_i: usize = 0;
     var read_i: usize = 0;
@@ -15012,7 +15014,10 @@ fn judgeTupleAccessesAtBoundary(self: *Self, env: *Env) Allocator.Error!void {
             }
         };
         switch (resolution) {
-            .resolved => continue,
+            .resolved => {
+                related = true;
+                continue;
+            },
             .rejected => {
                 try self.rejected_tuple_accesses.append(self.gpa, pending.expr);
                 continue;
@@ -15023,6 +15028,22 @@ fn judgeTupleAccessesAtBoundary(self: *Self, env: *Env) Allocator.Error!void {
         write_i += 1;
     }
     self.pending_tuple_accesses.shrinkRetainingCapacity(write_i);
+    return related;
+}
+
+/// Judge the tuple accesses a generalization boundary owns before the
+/// boundary decides anything else about their results. An access's result can
+/// carry requirements, which the item it is related to must then meet, and a
+/// dispatch can decide the tuple an access reads. So each round that relates
+/// an access checks the dispatches again. Returns whether any access was
+/// related.
+fn settleTupleAccessesAtBoundary(self: *Self, env: *Env) Allocator.Error!bool {
+    var related = false;
+    while (try self.judgeTupleAccessesAtBoundary(env)) {
+        related = true;
+        try self.checkStaticDispatchConstraints(env, false);
+    }
+    return related;
 }
 
 fn resolvePendingTupleAccesses(
@@ -28822,7 +28843,10 @@ fn stepBoundary(self: *Self, state: *BoundaryActivity, input: ?CheckActivityResu
             // this boundary publishes. A relation can pin a receiver, so the
             // boundary runs another round after relating any.
             const related_predeclared_uses = try self.relateGroupPredeclaredUses(state.roots, env);
-            if (!state.replayed_before_capture and !replayed_after_capture and !related_predeclared_uses and
+            // A dispatch that ran since the round began can have decided the
+            // tuple an access reads.
+            const related_tuple_accesses = try self.settleTupleAccessesAtBoundary(env);
+            if (!state.replayed_before_capture and !replayed_after_capture and !related_predeclared_uses and !related_tuple_accesses and
                 self.pending_dispatch_targets.items.len == state.pending_before)
             {
                 self.publishGroupPredeclaredSchemes(state.roots, env);
@@ -28842,6 +28866,7 @@ fn stepBoundary(self: *Self, state: *BoundaryActivity, input: ?CheckActivityResu
     // and they can pin a recursive call's result (e.g. #9885's
     // `reverse(rest).append(first)`). Resolve those before generalizing.
     try self.checkStaticDispatchConstraints(env, false);
+    _ = try self.settleTupleAccessesAtBoundary(env);
     state.stage = .targets_resolved;
     return .{ .push = .{ .pending_targets = .{} } };
 }
@@ -37819,6 +37844,7 @@ const ExprCheckFrame = struct {
                 if (self.generalizes_constant) try checker.keepRequirementVarsWeak(env, self.instantiation_dispatchers_start);
                 return .boundary;
             }
+            _ = try checker.settleTupleAccessesAtBoundary(env);
             // Inner lambda: boundary defaulting runs first—it must see
             // ranks BEFORE they are promoted to generalized. Pending dispatch
             // obligations (pinned at the group's boundary rank) escape this
@@ -41027,6 +41053,7 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
                 try self.checkStaticDispatchConstraints(env, false);
                 try self.judgeRecordDestructBinds(env);
                 try self.dischargeDeferredResultRelations(env);
+                _ = try self.settleTupleAccessesAtBoundary(env);
                 try self.defaultLiteralsAtGeneralizationBoundary(.{
                     .owner = decl_pattern_var,
                     .interface = decl_pattern_var,
@@ -50889,7 +50916,7 @@ fn pendingAccessJudgmentCounts(self: *const Self) PendingAccessJudgmentCounts {
 /// its method choices.
 fn judgePendingAccessesAtBoundary(self: *Self, env: *Env) std.mem.Allocator.Error!void {
     try self.judgeFieldKindsAtBoundary(env);
-    try self.judgeTupleAccessesAtBoundary(env);
+    _ = try self.judgeTupleAccessesAtBoundary(env);
     try self.judgePostponedExhaustiveness(.boundary, env);
 }
 
@@ -55862,6 +55889,12 @@ fn shareInFlightRequirements(self: *Self, boundary: SharingBoundary, env: *Env) 
     }
     for (sharing.undetermined.items) |requirement| {
         try self.copyRelationsOutward(&.{requirement}, &.{}, null, requirement.failure_expr.get(), self.getRegionAt(requirement.receiver_var), outward, env);
+        // No scheme states the relation, so the copy's verdict is the
+        // relation's own.
+        for (self.scratch_evidence_pairs.items) |pair| {
+            if (!self.types.callableHasRoot(requirement.constraint.fn_var, @fromBackingInt(pair.old_var))) continue;
+            try self.final_codec_instance_templates.put(self.gpa, @fromBackingInt(pair.fresh_var), requirement.constraint.fn_var);
+        }
         self.scratch_evidence_pairs.clearRetainingCapacity();
     }
     for (sharing.rejected.keys()) |reference_index| try self.rejectInFlightReference(references[reference_index]);
@@ -65505,7 +65538,11 @@ fn checkFinalGeneratedCodecConstraints(self: *Self, env: *Env) Allocator.Error!v
     try self.checkStaticDispatchConstraints(env, true);
     try self.checkAllConstraints(env);
 
-    // A relation no instance satisfies is rejected for the definition too.
+    try self.rejectTemplatesOfRejectedInstances();
+}
+
+/// A relation no instance satisfies is rejected for the definition too.
+fn rejectTemplatesOfRejectedInstances(self: *Self) Allocator.Error!void {
     var instances = self.final_codec_instance_templates.iterator();
     while (instances.next()) |instance| {
         if (self.types.varStaticDispatchRejected(instance.key_ptr.*)) {
@@ -73169,6 +73206,8 @@ fn freezeBoundaryCodecDerivations(self: *Self, env: *Env) Allocator.Error!void {
     // before the module's contracts freeze; publication reads only their
     // outcomes.
     std.debug.assert(self.final_codec_dispatch_constraints.items.len == 0);
+    // A boundary can have validated an instance too.
+    try self.rejectTemplatesOfRejectedInstances();
     for (self.boundary_codec_derivations.items) |derivation| {
         const roots = derivation.roots;
         try self.recordGeneratedCodecDerivationSnapshot(

@@ -6111,6 +6111,15 @@ the access with a checked runtime error without poisoning shared solved types,
 which may already belong to generalized function signatures. Both ambiguous
 shape and concrete invalid access follow this ownership rule.
 
+A generalization boundary relates each access it owns before it decides
+anything else about the result (`Check.settleTupleAccessesAtBoundary`). A
+recursive function's own result is known only there, so in
+`pair = |n, w| if n == 0 (w, "") else (w, Json.to_str(pair(0, w).0))` the
+result of `.0` becomes `w`'s type at the boundary, and `w`'s type then has the
+requirement the codec put on the result. Relating an access can therefore
+decide a dispatch, and a dispatch can decide the tuple an access reads, so the
+boundary alternates the two until neither changes anything.
+
 The deferred worklist stores the expression identity instead of duplicating its
 source region; diagnostics retrieve that region from CIR. Rejected accesses
 are retired after the resolution pass, with shared traversal scratch and one
@@ -8304,6 +8313,9 @@ from its holders back to their users and gives each user one answer:
   runs whether or not a value of the type exists: a codec, or a contract the
   body dispatches. The reference that leaves them undetermined is then checked
   as a use of a finished definition is, and reports what such a use reports.
+  A definition whose own body states the relation is its first user: the
+  boundary checks one copy of it, and the copy's verdict is the relation's own
+  (`Check.final_codec_instance_templates`), since no scheme states it.
 - **Vacuous.** The requirement dispatches only on a value of the undetermined
   type, and no such value exists. Nothing is recorded.
 
