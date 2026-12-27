@@ -41045,8 +41045,8 @@ const CallCheck = struct {
     shape_result: unifier.Result = undefined,
     arg_index: u32 = 0,
     arg_relation_failed: bool = false,
-    /// The length of the deferred dispatch queue when the call's check
-    /// began. Relating an argument to an instantiated callee's parameter
+    /// How many dispatch relations had yet to be discharged when the call's
+    /// check began. Relating an argument to an instantiated callee's parameter
     /// queues each dispatch requirement whose receiver it determines.
     unsettled_at_start: usize = 0,
 };
