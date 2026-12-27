@@ -18634,10 +18634,7 @@ pub fn finishChecking(self: *Self) std.mem.Allocator.Error!void {
     // A comparison these decide can fix a literal's type parameter, so they
     // are checked before the parameters nothing fixes are grounded.
     try self.decideOpenRowsAtModuleEnd(env, .module);
-    if (try self.groundUnquantifiedLiteralParameters(env)) {
-        // A grounded literal's own relations can now be checked.
-        try self.decideOpenRowsAtModuleEnd(env, .module);
-    }
+    try self.groundUnquantifiedLiteralParameters(env);
     try self.freezeBoundaryCodecDerivations(env);
     try self.reportPolymorphicTopLevelValues();
 
@@ -51400,6 +51397,11 @@ fn finalizeTypes(self: *Self, env: *Env, scope: FinalizeScope) std.mem.Allocator
             try self.checkAllConstraints(env);
         }
     }
+    // Nothing can widen an open row any more, so the methods held on one no
+    // scheme quantified, an inspect instance's included, are decided before
+    // every judgment below that reads what the module's comparisons state: a
+    // repeated dispatch, a tuple access, an infinite type.
+    try self.decideOpenRowsAtModuleEnd(env, .solving);
     try self.settleDispatchRepeats(env);
 
     switch (scope) {
@@ -55705,8 +55707,9 @@ fn rowDefaultDischargesConstraints(self: *Self, range: StaticDispatchConstraint.
 /// exactly one instantiation, the uninhabited `[]` that sealing gives an
 /// unconstrained variable, so it is unified with `[]` here, where the checked
 /// output records it, and the conversion is closed rather than waiting on an
-/// instance no edge supplies. Returns whether it grounded any.
-fn groundUnquantifiedLiteralParameters(self: *Self, env: *Env) std.mem.Allocator.Error!bool {
+/// instance no edge supplies. Such a variable carries no requirement, so no
+/// relation waits for it and grounding it leaves none to check.
+fn groundUnquantifiedLiteralParameters(self: *Self, env: *Env) std.mem.Allocator.Error!void {
     var candidates = std.ArrayList(Var).empty;
     defer candidates.deinit(self.gpa);
     var visited = collections.DenseMap(Var, void).init(self.gpa);
@@ -55719,7 +55722,7 @@ fn groundUnquantifiedLiteralParameters(self: *Self, env: *Env) std.mem.Allocator
     for (self.interpolation_dispatchers.items) |dispatcher| {
         try self.collectUnconstrainedLiteralParameters(dispatcher, &visited, &candidates);
     }
-    if (candidates.items.len == 0) return false;
+    if (candidates.items.len == 0) return;
 
     // The variables some binding's type reaches: a scheme's quantified
     // variables, its where-clause signatures', and a top-level value's.
@@ -55754,7 +55757,6 @@ fn groundUnquantifiedLiteralParameters(self: *Self, env: *Env) std.mem.Allocator
         for (self.types.sliceStaticDispatchConstraints(constraints)) |constraint| try stack.append(self.gpa, constraint.fn_var);
     }
 
-    var grounded = false;
     for (candidates.items) |candidate| {
         const resolved = self.types.resolveVar(candidate);
         if (reached.contains(resolved.var_)) continue;
@@ -55764,9 +55766,9 @@ fn groundUnquantifiedLiteralParameters(self: *Self, env: *Env) std.mem.Allocator
         }
         const empty = try self.freshFromContent(.{ .structure = .empty_tag_union }, env, self.getRegionAt(resolved.var_));
         _ = try self.unify(resolved.var_, empty, env);
-        grounded = true;
     }
-    return grounded;
+    if (builtin.mode == .debug) std.debug.assert(!try self.anyDeferredDispatchReceiverResolved(env) and
+        !self.anyPendingSchemeRequirementNewlyGrounded());
 }
 
 /// The unconstrained flex variables of a literal's type outside every row
@@ -65779,8 +65781,15 @@ fn decideOpenRowsAtModuleEnd(self: *Self, env: *Env, scope: ModuleEndScope) Allo
     }
 }
 
-/// Whether a module or a lone REPL expression finished solving.
-const ModuleEndScope = enum { module, repl_expr };
+const ModuleEndScope = enum {
+    /// `finalizeTypes` still has judgments to make, and validates the derived
+    /// codecs itself.
+    solving,
+    /// A module's value rows closed.
+    module,
+    /// A lone REPL expression's value rows closed.
+    repl_expr,
+};
 
 /// Check the relations the module's closing defaults queued, and the use and
 /// codec work those create, without rescanning every stored scheme.

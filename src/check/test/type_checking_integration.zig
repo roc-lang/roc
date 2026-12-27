@@ -16507,6 +16507,81 @@ test "issue 14379 - a top-level value comparing a tag in a tag whose payload's i
     try expectNestedComparisonRejected("y = same(R(Ok(w)), R(Ok(w)))");
 }
 
+// An `expect` body is no definition, so its open rows are decided when the
+// module finishes. What their comparisons state counts for every judgment made
+// there, as it does for the same comparison in a function.
+
+/// `use` compares a value whose `is_eq` needs a method that needs itself again
+/// at a type nothing ever determines.
+fn expectNestedComparisonRepeatsDispatch(comptime use: []const u8) TestEnv.TestEnvError!void {
+    var test_env = try TestEnv.init("Test",
+        \\Wrap(a) := [Q(a)].{
+        \\    step : Wrap(a) -> Wrap(b)
+        \\    step = |_| crash "unreachable"
+        \\    go = |w| w.step().go()
+        \\    is_eq = |l, _| l.go()
+        \\}
+        \\
+        \\same = |l, r| l == r
+        \\
+        \\
+    ++ use);
+    defer test_env.deinit();
+    try test_env.assertOneTypeError("Recursive Dispatch");
+}
+
+test "issue 14379 - a function comparing a tag whose payload's is_eq repeats a dispatch is rejected" {
+    try expectNestedComparisonRepeatsDispatch("check = |_| same(R(Ok(Wrap.Q(\"x\"))), R(Ok(Wrap.Q(\"y\"))))");
+}
+
+test "issue 14379 - an expect comparing a tag whose payload's is_eq repeats a dispatch is rejected" {
+    try expectNestedComparisonRepeatsDispatch("expect same(Ok(Wrap.Q(\"x\")), Ok(Wrap.Q(\"y\")))");
+    try expectNestedComparisonRepeatsDispatch("expect same(R(Ok(Wrap.Q(\"x\"))), R(Ok(Wrap.Q(\"y\"))))");
+}
+
+test "issue 14379 - an expect comparing a tag in a tag whose payload's is_eq makes an infinite type is rejected" {
+    var test_env = try TestEnv.init("Test",
+        \\W(a, b) := [V(U64)].{
+        \\    is_eq : W(a, List(a)), W(a, List(a)) -> Bool
+        \\    is_eq = |_, _| True
+        \\
+        \\    twin : {} -> W(a, a)
+        \\    twin = |_| W.V(1)
+        \\}
+        \\
+        \\same = |l, r| l == r
+        \\
+        \\expect {
+        \\    w = W.twin({})
+        \\    same(R(Ok(w)), R(Ok(w)))
+        \\}
+    );
+    defer test_env.deinit();
+    try test_env.assertOneTypeError("Infinite Type");
+}
+
+test "issue 14379 - an expect accesses a tuple whose type a nested comparison fixes" {
+    var test_env = try TestEnv.init("Test",
+        \\W(a) := [V(U64)].{
+        \\    is_eq : W((Str, Str)), W((Str, Str)) -> Bool
+        \\    is_eq = |_, _| True
+        \\
+        \\    payload : W(a) -> a
+        \\    payload = |_| crash "no payload"
+        \\}
+        \\
+        \\same = |l, r| l == r
+        \\
+        \\expect {
+        \\    w = W.V(1)
+        \\    equal = same(R(Ok(w)), R(Ok(w)))
+        \\    equal and W.payload(w).0 == "x"
+        \\}
+    );
+    defer test_env.deinit();
+    try test_env.assertNoErrors();
+}
+
 test "issue 14379 - an operator on lists nested in tags rejects a function at any depth" {
     inline for (.{ "T([{s}])", "T([U([{s}])])", "T([U([V([{s}])])])" }) |shape| {
         const value = std.fmt.comptimePrint(shape, .{"|x| x + 1"});

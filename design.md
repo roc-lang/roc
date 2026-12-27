@@ -15059,9 +15059,9 @@ module's open rows (`commitUncommittedTails`, `decideOpenRowsAtModuleEnd`,
 Methods On Open Rows), so no row that a commitment or an open-row requirement
 still decides is a candidate, and after the dispatch work those commitments
 and decisions create is checked, since a component's method can be what fixes
-the variable. Only when it grounds a variable is the work that creates checked
-after it, together with any open row that work leaves undecided. A variable
-carrying a requirement, a row holder's among them, is never a candidate. The
+the variable. A variable carrying a requirement, a row holder's among them, is
+never a candidate, and by then nothing else waits for a variable, so grounding
+one leaves no relation to check, which debug builds assert. The
 literal's
 conversion is then closed: it gets its own conversion root
 (Literal Arguments), and the definition's entry wrapper is called with no
@@ -17626,8 +17626,11 @@ decided in the same place in turn, until none is left: in
 `same(R(Ok(w)), R(Ok(w)))`, deciding the `[R(..)]` row states a comparison on
 the `[Ok(..)]` row, whose decision calls the `is_eq` of `w`'s type. All of these
 are checked before the boundary generalizes, and, when the module finishes,
-before the literal type parameters nothing fixes are grounded, since a
-component's method can be the only thing that fixes a type parameter.
+before the judgments that read what the module's comparisons state
+(`finalizeTypes`). A component's method can be the only thing that fixes a type
+parameter, so it can decide a tuple access, repeat a dispatch
+(`settleDispatchRepeats`), or make an infinite type, and it is checked before
+the literal type parameters nothing fixes are grounded.
 
 Deciding a value nested `d` levels deep therefore decides `d` comparisons, each
 of which asks about everything inside it. What one level learns is kept for the

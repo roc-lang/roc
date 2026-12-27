@@ -25648,19 +25648,25 @@ fn publishLiteralArgumentRoots(
                 const lookup_subst = step_plans.siteSubstitution(step.lookup) orelse &.{};
                 // The next scheme's variables, as the lookup instantiates
                 // them over this scheme's variables, at this edge's types.
-                const composed = try self.allocator.alloc(CheckedTypeId, lookup_subst.len);
-                errdefer self.allocator.free(composed);
-                for (lookup_subst, composed) |checked_ty, *out| {
-                    const projected = if (step.module) |view| blk: {
-                        var projector = CheckedTypeStoreImportProjector.init(self.allocator, self.store, self.names, view);
-                        defer projector.deinit();
-                        break :blk try projector.project(checked_ty);
-                    } else checked_ty;
-                    const formals = if (step.module) |view| try self.projectedVars(view, step.vars) else step.vars;
-                    var substitution = CheckedTypeSubstitution.init(self.allocator, formals, actuals);
-                    defer substitution.deinit();
-                    out.* = try self.store.cloneCheckedTypeRootSubstituting(self.allocator, projected, &substitution);
-                }
+                const composed = composed: {
+                    const composed = try self.allocator.alloc(CheckedTypeId, lookup_subst.len);
+                    errdefer self.allocator.free(composed);
+                    if (lookup_subst.len == 0) break :composed composed;
+                    const projected_vars: ?[]const CheckedTypeId = if (step.module) |view| try self.projectedVars(view, step.vars) else null;
+                    defer if (projected_vars) |vars| self.allocator.free(vars);
+                    const formals = projected_vars orelse step.vars;
+                    for (lookup_subst, composed) |checked_ty, *out| {
+                        const projected = if (step.module) |view| blk: {
+                            var projector = CheckedTypeStoreImportProjector.init(self.allocator, self.store, self.names, view);
+                            defer projector.deinit();
+                            break :blk try projector.project(checked_ty);
+                        } else checked_ty;
+                        var substitution = CheckedTypeSubstitution.init(self.allocator, formals, actuals);
+                        defer substitution.deinit();
+                        out.* = try self.store.cloneCheckedTypeRootSubstituting(self.allocator, projected, &substitution);
+                    }
+                    break :composed composed;
+                };
                 if (owned) |previous| self.allocator.free(previous);
                 owned = composed;
                 actuals = composed;
@@ -25748,9 +25754,11 @@ fn publishLiteralArgumentRoots(
             return procedure_templates.scheme_vars_pool.items()[scope.scheme_vars.start .. scope.scheme_vars.start + scope.scheme_vars.len];
         }
 
-        /// Another module's scheme variables as roots of this store.
+        /// Another module's scheme variables as roots of this store. The caller
+        /// frees them.
         fn projectedVars(self: *@This(), view: *const ImportedModuleView, vars: []const CheckedTypeId) Allocator.Error![]const CheckedTypeId {
             const projected = try self.allocator.alloc(CheckedTypeId, vars.len);
+            errdefer self.allocator.free(projected);
             var projector = CheckedTypeStoreImportProjector.init(self.allocator, self.store, self.names, view);
             defer projector.deinit();
             for (vars, projected) |variable, *out| out.* = try projector.project(variable);
