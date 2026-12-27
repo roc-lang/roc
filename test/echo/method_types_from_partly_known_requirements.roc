@@ -31,10 +31,12 @@ Lookup := [L].{
 	find = |t, x| t.go(x)
 	go = |t, x| if (x == 0) Err(t.why()) else Ok(x)
 	why = |_| NotFound
-	ping = |t, n| if (n == 0) 0 else (match t.find(n) {
-		Ok(k) => k
-		Err(_) => 100
-	}) + t.ping(n - 1)
+	ping = |t, n| if (n == 0) 0 else (
+		match t.find(n) {
+			Ok(k) => k
+			Err(_) => 100
+		}
+	) + t.ping(n - 1)
 }
 
 Fields := [F].{
