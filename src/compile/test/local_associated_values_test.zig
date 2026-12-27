@@ -641,3 +641,61 @@ test "local associated values: comparing and hashing a value that holds a type o
         \\}
     );
 }
+
+test "local associated values: a chain of three values each declared before the one it reads" {
+    try harness.expectAppSucceedsUnderEveryStrategy(
+        \\main! = |args| {
+        \\    k = args.len()
+        \\    Local := [A].{
+        \\        first = Local.second + 1
+        \\        second = Local.third + 1
+        \\        third = k + 0.U64
+        \\    }
+        \\    if Local.first.to_str() == "2" { Ok({}) } else { Err(Exit(1)) }
+        \\}
+    );
+}
+
+test "local associated values: values that depend on each other are rejected and still lower" {
+    const programs = [_][]const u8{
+        // Directly.
+        \\main! = |args| {
+        \\    k = args.len()
+        \\    Local := [A].{
+        \\        first = Local.second + k
+        \\        second = Local.first + k
+        \\    }
+        \\    if Local.first == 0 { Ok({}) } else { Err(Exit(1)) }
+        \\}
+        ,
+        // Through functions the values hold.
+        \\main! = |args| {
+        \\    k = args.len()
+        \\    Local := [A].{
+        \\        first = { get: |n| if n == 0 { k } else { (Local.second.get)(n - 1) } }
+        \\        second = { get: |n| if n == 0 { k } else { (Local.first.get)(n - 1) } }
+        \\    }
+        \\    if (Local.first.get)(3.U64) == 0 { Ok({}) } else { Err(Exit(1)) }
+        \\}
+        ,
+        // Through functions called to compute the values.
+        \\main! = |args| {
+        \\    k = args.len()
+        \\    Local := [A].{
+        \\        first = (|n| Local.second + n)(k)
+        \\        second = (|n| Local.first + n)(k)
+        \\    }
+        \\    if Local.first == 0 { Ok({}) } else { Err(Exit(1)) }
+        \\}
+        ,
+    };
+    for (programs) |program| {
+        for (std.enums.values(base.SpecializationStrategy)) |strategy| {
+            try harness.expectLowersToLirWithOptions(program, .{
+                .allow_user_errors = true,
+                .expected_report_title = "Circular Value Definition",
+                .specialization_strategy = strategy,
+            });
+        }
+    }
+}
