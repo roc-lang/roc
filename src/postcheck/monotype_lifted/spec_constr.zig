@@ -1263,22 +1263,46 @@ const LoopExitSelection = struct {
     },
 };
 
-/// A function currently being inlined, with the number of known-constructor
-/// nodes carried by the call's arguments and captures. A same-function call
-/// nested inside its own inlining may re-enter only when its known-constructor
-/// arguments are strictly smaller, which is what lets an adapter's step inline
-/// `Iter.next` on its own inner iterator (one adapter layer smaller) while
-/// still terminating: the measure strictly decreases and the base iterator's
-/// step calls no further `next`.
+/// A function currently being inlined. A same-function call nested inside its
+/// own inlining may re-enter when its known-constructor arguments are strictly
+/// smaller, which is what lets an adapter's step inline `Iter.next` on its own
+/// inner iterator (one adapter layer smaller). It may also re-enter when it
+/// passes a different known function and nothing inlined since is code the
+/// program shares between places, which is what lets a function that is passed
+/// a field's writer inline its own call for a record in that field.
+///
+/// Inlining terminates: a program has finitely many source functions, so an
+/// endless chain of frames would repeat one choice of known functions
+/// endlessly, and the measure strictly decreases between any two frames that
+/// agree on it. Each further copy a different known function admits is made
+/// for a function the program refers to in one place, so the copies grow with
+/// the program rather than with the number of paths through it.
 const InlineFrame = struct {
     fn_id: Ast.FnId,
     /// The source call this frame inlines, in the enclosing frame's body: a
     /// value that reaches this frame's result is read there.
     call_expr: ?Ast.ExprId = null,
-    /// Null means this acyclic entry had no finite constructor-size proof. A
-    /// recursive re-entry may proceed only when both frames have exact sizes
-    /// and the new measure is strictly smaller.
+    /// The number of known-constructor nodes the call's arguments and captures
+    /// carry. Null means this acyclic entry had no finite constructor-size
+    /// proof. A recursive re-entry that needs the measure may proceed only
+    /// when both frames have exact sizes and the new one is strictly smaller.
     known_size: ?usize,
+    /// The source function each argument is known to be, one entry per
+    /// argument, or empty when none is known to be a function.
+    arg_fns: []const ?Ast.FnId = &.{},
+    /// Whether this frame copies code the program shares between places
+    /// (`Cloner.copiesSharedCode`).
+    copies_shared: bool = true,
+
+    /// Whether a nested call of this frame's function passes it a different
+    /// known function.
+    fn differsFrom(self: InlineFrame, arg_fns: []const ?Ast.FnId) bool {
+        if (self.arg_fns.len == 0 or arg_fns.len == 0) return false;
+        for (self.arg_fns, arg_fns) |active, nested| {
+            if (active != null and nested != null and active.? != nested.?) return true;
+        }
+        return false;
+    }
 };
 
 const ConstructorSize = union(enum) {
@@ -10688,6 +10712,8 @@ const Cloner = struct {
         source_expr: Ast.ExprId = undefined,
         needs_typed_boundary: bool = false,
         exact_call_size: ?usize = null,
+        arg_fns: []const ?Ast.FnId = &.{},
+        copies_shared: bool = true,
         source_args: []const Ast.TypedLocal = &.{},
         args: []const Ast.ExprId = &.{},
         source_captures: []const Ast.TypedLocal = &.{},
@@ -10749,12 +10775,9 @@ const Cloner = struct {
                 for (callable.captures) |capture| callable_call_size = callable_call_size.plus(try self.knownConstructorSize(capture.value));
                 callable_call_size = callable_call_size.plus(try self.argsKnownConstructorSize(task.args_span));
                 task.exact_call_size = callable_call_size.exactValue();
-                for (self.inline_stack.items) |active| {
-                    if (active.fn_id != callable.fn_id) continue;
-                    const current_size = task.exact_call_size orelse return residualCallableCall(frame, task);
-                    const active_size = active.known_size orelse return residualCallableCall(frame, task);
-                    if (current_size == 0 or current_size >= active_size) return residualCallableCall(frame, task);
-                }
+                task.arg_fns = try self.knownArgFns(task.args_span);
+                task.copies_shared = self.copiesSharedCode(callable.fn_id, task.arg_fns);
+                if (!self.admitsReentry(callable.fn_id, task.exact_call_size, task.arg_fns, task.copies_shared)) return residualCallableCall(frame, task);
                 if (!self.admitInlineBodyGrowth(source.size)) return residualCallableCall(frame, task);
 
                 task.source_expr = source.expr;
@@ -10832,6 +10855,8 @@ const Cloner = struct {
         try self.inline_stack.append(self.pass.allocator, .{
             .fn_id = callable.fn_id,
             .known_size = task.exact_call_size,
+            .arg_fns = task.arg_fns,
+            .copies_shared = task.copies_shared,
             .call_expr = task.original_expr,
         });
         // The callee's capture slots are bound only now, once every argument
@@ -10864,6 +10889,8 @@ const Cloner = struct {
         source_expr: Ast.ExprId = undefined,
         needs_typed_boundary: bool = false,
         exact_call_size: ?usize = null,
+        arg_fns: []const ?Ast.FnId = &.{},
+        copies_shared: bool = true,
         source_args: []const Ast.TypedLocal = &.{},
         args: []const Ast.ExprId = &.{},
         captures: []const Ast.TypedLocal = &.{},
@@ -10918,12 +10945,9 @@ const Cloner = struct {
                 if (task.needs_typed_boundary) return plainDirectCall(frame, task);
                 const direct_call_size = (try self.argsKnownConstructorSize(task.args_span)).plus(try self.captureOperandsKnownConstructorSize(task.captures_span));
                 task.exact_call_size = direct_call_size.exactValue();
-                for (self.inline_stack.items) |active| {
-                    if (active.fn_id != callee) continue;
-                    const current_size = task.exact_call_size orelse return plainDirectCall(frame, task);
-                    const active_size = active.known_size orelse return plainDirectCall(frame, task);
-                    if (current_size == 0 or current_size >= active_size) return plainDirectCall(frame, task);
-                }
+                task.arg_fns = try self.knownArgFns(task.args_span);
+                task.copies_shared = self.copiesSharedCode(callee, task.arg_fns);
+                if (!self.admitsReentry(callee, task.exact_call_size, task.arg_fns, task.copies_shared)) return plainDirectCall(frame, task);
                 // A copy may split the callee's source body, so the body is
                 // read again after the copy is recorded.
                 if (task.copies_body) try self.pass.notePrefixCopy(callee);
@@ -11012,6 +11036,8 @@ const Cloner = struct {
         try self.inline_stack.append(self.pass.allocator, .{
             .fn_id = callee,
             .known_size = task.exact_call_size,
+            .arg_fns = task.arg_fns,
+            .copies_shared = task.copies_shared,
             .call_expr = task.original_expr,
         });
         for (task.captures, task.prepared_captures) |capture, capture_value| {
@@ -12340,7 +12366,7 @@ const Cloner = struct {
 
     fn crossingIndex(self: *const Cloner) *const InlineCrossing.Index {
         return self.pass.crossing_index orelse
-            Common.invariant("a clone that admits only productive inlines ran without a crossing index");
+            Common.invariant("a clone that inlines calls ran without a crossing index");
     }
 
     fn crossingSession(self: *const Cloner) *InlineCrossing.Session {
@@ -13551,6 +13577,75 @@ const Cloner = struct {
             if (try self.peekKnownValue(arg)) |value| total = total.plus(try self.knownConstructorSize(value));
         }
         return total;
+    }
+
+    /// Whether a call of `callee` may inline inside the frames already being
+    /// inlined (`InlineFrame`).
+    fn admitsReentry(
+        self: *const Cloner,
+        callee: Ast.FnId,
+        known_size: ?usize,
+        arg_fns: []const ?Ast.FnId,
+        copies_shared: bool,
+    ) bool {
+        // Whether the call, or a frame between it and `active`, copies code
+        // the program shares.
+        var shared = copies_shared;
+        var index = self.inline_stack.items.len;
+        while (index > 0) {
+            index -= 1;
+            const active = self.inline_stack.items[index];
+            if (active.fn_id == callee and (shared or !active.differsFrom(arg_fns))) {
+                const current_size = known_size orelse return false;
+                const active_size = active.known_size orelse return false;
+                if (current_size == 0 or current_size >= active_size) return false;
+            }
+            shared = shared or active.copies_shared;
+        }
+        return true;
+    }
+
+    /// Whether inlining a call of `callee` passed `arg_fns` copies code the
+    /// program shares between places. A function the program refers to once is
+    /// not shared, and neither is the copy of a function made to pass it one.
+    fn copiesSharedCode(self: *const Cloner, callee: Ast.FnId, arg_fns: []const ?Ast.FnId) bool {
+        const index = self.crossingIndex();
+        if (@backingInt(callee) < self.pass.plans.len and index.referenceCount(callee) == 1) return false;
+        for (arg_fns) |maybe_fn| {
+            const arg_fn = maybe_fn orelse continue;
+            if (index.referenceCount(arg_fn) == 1) return false;
+        }
+        return true;
+    }
+
+    /// The source function each argument of a call is known to be, one entry
+    /// per argument, or empty when none is known to be a function.
+    fn knownArgFns(self: *Cloner, span: Ast.Span(Ast.ExprId)) Allocator.Error![]const ?Ast.FnId {
+        const args = self.pass.program.exprSpan(span);
+        var fns: []?Ast.FnId = &.{};
+        for (0..args.len) |index| {
+            const fn_id = try self.knownSourceFn(GuardedList.at(args, index)) orelse continue;
+            if (fns.len == 0) {
+                fns = try self.arena.allocator().alloc(?Ast.FnId, args.len);
+                @memset(fns, null);
+            }
+            fns[index] = fn_id;
+        }
+        return fns;
+    }
+
+    /// The source function `expr_id` is known to be. A function this pass
+    /// made is not one: those have no bound until the pass ends.
+    fn knownSourceFn(self: *Cloner, expr_id: Ast.ExprId) Allocator.Error!?Ast.FnId {
+        const expr = self.pass.program.getExpr(expr_id).data;
+        const fn_id = if (expr == .fn_ref) expr.fn_ref.fn_id else known: {
+            const value = try self.peekKnownValue(expr_id) orelse return null;
+            break :known switch (structuralValue(value)) {
+                .callable => |callable| callable.fn_id,
+                .expr, .runtime_anchor, .static_data_candidate, .tag, .record, .tuple, .nominal => return null,
+            };
+        };
+        return if (@backingInt(fn_id) < self.pass.plans.len) fn_id else null;
     }
 
     fn captureOperandsKnownConstructorSize(self: *Cloner, span: Ast.Span(Ast.CaptureOperand)) Allocator.Error!ConstructorSize {
@@ -18790,6 +18885,95 @@ test "a callable worker's body inlines a call that builds the worker's source" {
     try std.testing.expect(program.getExpr(refused.value.expr).data == .call_proc);
 }
 
+test "a function inlines inside itself when it is passed a different function made for that place" {
+    // `apply(f)` is `f()` and `leaf()` is `{}`. `outer()` is `apply(inner)`,
+    // where `inner()` is `leaf()`. `again()` is `apply(again)`. `user()` is
+    // `shared()`, which `other_user()` also calls and which is
+    // `apply(shared_inner)`, where `shared_inner()` is `leaf()`.
+    const allocator = std.testing.allocator;
+    var program = emptyLiftedProgramForTest(allocator);
+    defer program.deinit();
+    const ty = try program.types.add(.zst);
+    const fn_ty = try program.types.add(.{ .func = .{ .args = Type.Span.empty(), .ret = ty } });
+
+    const Build = struct {
+        program: *Ast.Program,
+        ty: Type.TypeId,
+        fn_ty: Type.TypeId,
+
+        fn define(self: @This(), id: Ast.FnId, args: []const Ast.TypedLocal, body: Ast.ExprId) Allocator.Error!void {
+            self.program.setFn(id, .{
+                .shapes = self.program.finishFnShapes(.{}),
+                .symbol = @fromBackingInt(100 + @backingInt(id)),
+                .args = try self.program.addTypedLocalSpan(args),
+                .captures = .empty(),
+                .body = .{ .roc = body },
+                .ret = self.ty,
+            });
+        }
+
+        fn call(self: @This(), callee: Ast.FnId, passed: ?Ast.FnId) Allocator.Error!Ast.ExprId {
+            const args: Ast.Span(Ast.ExprId) = if (passed) |fn_id| args: {
+                const fn_ref = try self.program.addExpr(.{ .ty = self.fn_ty, .data = .{ .fn_ref = .{ .fn_id = fn_id, .captures = .empty() } } });
+                break :args try self.program.addExprSpan(&.{fn_ref});
+            } else .empty();
+            return self.program.addExpr(.{ .ty = self.ty, .data = .{ .call_proc = .{ .callee = .{ .lifted = callee }, .args = args } } });
+        }
+    };
+    const build = Build{ .program = &program, .ty = ty, .fn_ty = fn_ty };
+
+    const apply = try program.reserveFnSlot();
+    const leaf = try program.reserveFnSlot();
+    const outer = try program.reserveFnSlot();
+    const inner = try program.reserveFnSlot();
+    const again = try program.reserveFnSlot();
+    const user = try program.reserveFnSlot();
+    const other_user = try program.reserveFnSlot();
+    const shared = try program.reserveFnSlot();
+    const shared_inner = try program.reserveFnSlot();
+    const root = try program.reserveFnSlot();
+
+    const f = try program.addLocal(@fromBackingInt(1), fn_ty);
+    const f_ref = try program.addExpr(.{ .ty = fn_ty, .data = .{ .local = f } });
+    try build.define(apply, &.{.{ .local = f, .ty = fn_ty }}, try program.addExpr(.{ .ty = ty, .data = .{ .call_value = .{ .callee = f_ref, .args = .empty() } } }));
+    try build.define(leaf, &.{}, try program.addExpr(.{ .ty = ty, .data = .unit }));
+    try build.define(outer, &.{}, try build.call(apply, inner));
+    try build.define(inner, &.{}, try build.call(leaf, null));
+    try build.define(again, &.{}, try build.call(apply, again));
+    try build.define(user, &.{}, try build.call(shared, null));
+    try build.define(other_user, &.{}, try build.call(shared, null));
+    try build.define(shared, &.{}, try build.call(apply, shared_inner));
+    try build.define(shared_inner, &.{}, try build.call(leaf, null));
+    const apply_outer = try build.call(apply, outer);
+    const apply_again = try build.call(apply, again);
+    const apply_user = try build.call(apply, user);
+    try build.define(root, &.{}, try program.addExpr(.{ .ty = ty, .data = .{ .tuple = try program.addExprSpan(&.{ apply_outer, apply_again, apply_user }) } }));
+
+    var pass = try Pass.init(allocator, &program);
+    defer pass.deinit();
+    const index = try pass.buildCrossingIndex();
+    defer index.deinit();
+    pass.crossing_index = index;
+    var cloner = Cloner.initForRewrite(&pass);
+    defer cloner.deinit();
+
+    // The nested `apply` is passed `inner`, which only `outer` refers to, so
+    // nothing stays a call.
+    const nested = try cloner.cloneExprValue(apply_outer);
+    if (nested.value != .expr) return error.TestUnexpectedResult;
+    try std.testing.expect(program.getExpr(nested.value.expr).data == .unit);
+
+    // The nested `apply` is passed `again` once more, so it stays a call, and
+    // so does the one in `shared`, whose body two functions call.
+    for ([_]Ast.ExprId{ apply_again, apply_user }) |call| {
+        const cloned = try cloner.cloneExprValue(call);
+        if (cloned.value != .expr) return error.TestUnexpectedResult;
+        const residual = program.getExpr(cloned.value.expr).data;
+        try std.testing.expect(residual == .call_proc);
+        try std.testing.expectEqual(apply, residual.call_proc.callee.lifted);
+    }
+}
+
 test "a known record entering a loop is productive only through the parts the loop consumes" {
     // `run(state)` is `loop (s = state) { body }`. Calls pass the record
     // `{ mode: A }`, directly or as the result of `make()`. Join
@@ -18977,6 +19161,9 @@ test "SpecConstr bounds cumulative inlining across small acyclic wrappers" {
     } } });
     var pass = try Pass.init(allocator, &program);
     defer pass.deinit();
+    const crossing_index = try pass.buildCrossingIndex();
+    defer crossing_index.deinit();
+    pass.crossing_index = crossing_index;
     var cloner = Cloner.initForRewrite(&pass);
     defer cloner.deinit();
 
@@ -19173,6 +19360,9 @@ test "issue 12505 SpecConstr charges wide record update expansion to inline grow
 
     var pass = try Pass.init(allocator, &program);
     defer pass.deinit();
+    const crossing_index = try pass.buildCrossingIndex();
+    defer crossing_index.deinit();
+    pass.crossing_index = crossing_index;
     var cloner = Cloner.initForRewrite(&pass);
     defer cloner.deinit();
     const root_source_size = (try exprBodySizeWithin(allocator, &program, call, spec_constr_body_expr_threshold)).exactValue() orelse return error.TestUnexpectedResult;
