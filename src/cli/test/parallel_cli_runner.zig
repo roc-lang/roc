@@ -937,6 +937,25 @@ fn devDiagnosticsSkip(custom: CustomCase) ?[]const u8 {
     return null;
 }
 
+/// Cases that `roc build` a program on a test platform declaring musl targets
+/// and no glibc one. The interpreter backend builds only for `roc`'s own
+/// target, so a glibc `roc` cannot build these with it.
+const musl_platform_build_cases = [_]CustomCase{
+    .build_warning,
+    .issue_12859_build_then_test_boxy,
+    .issue_12859_build_then_test_lss,
+};
+
+fn glibcInterpreterSkip(spec: CliCase) ?[]const u8 {
+    // The build compiles this runner for the target it compiles `roc` for.
+    if (comptime !builtin.target.isGnuLibC()) return null;
+    if (spec.backend != .interpreter or spec.body != .custom) return null;
+    for (musl_platform_build_cases) |case| {
+        if (case == spec.body.custom) return "requires a musl roc, since the interpreter backend builds only for roc's own target";
+    }
+    return null;
+}
+
 const CustomTargetRequirement = union(enum) {
     host_only,
     target: RocTarget,
@@ -7745,7 +7764,7 @@ fn runSingleTest(io: std.Io, allocator: Allocator, spec: CliCase, timeout_ms: u6
         .custom => |custom| devDiagnosticsSkip(custom),
         .platform, .command, .glue_runtime, .snapshot_program => null,
     };
-    if (skipReason(spec.skip) orelse dev_diagnostics_skip orelse hostOnlySkip(spec)) |reason| {
+    if (skipReason(spec.skip) orelse dev_diagnostics_skip orelse hostOnlySkip(spec) orelse glibcInterpreterSkip(spec)) |reason| {
         var timer = harness.Timer.start() catch return .{ .status = .skip, .phase = .setup, .message = reason };
         return .{ .status = .skip, .phase = .setup, .duration_ns = timer.read(), .message = reason };
     }
