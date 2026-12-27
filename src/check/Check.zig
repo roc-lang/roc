@@ -5892,7 +5892,10 @@ fn finalizePromotedLocalProcedures(self: *Self) Allocator.Error!void {
     // binding can have the same type, so the binding itself is what counts.
     var sharing_bindings: collections.DenseMapUnmanaged(Var, void) = .empty;
     defer sharing_bindings.deinit(self.gpa);
+    var method_bindings = try self.localMethodBindings();
+    defer method_bindings.deinit(self.gpa);
     for (self.closed_bindings.items) |binding| {
+        if (method_bindings.contains(binding.root)) continue;
         for (self.enclosingVarsOf(binding)) |enclosing_var| {
             if (!try self.carriesRequirement(enclosing_var)) continue;
             try sharing_bindings.put(self.gpa, binding.root, {});
@@ -5905,7 +5908,7 @@ fn finalizePromotedLocalProcedures(self: *Self) Allocator.Error!void {
         const pattern = entry.key_ptr.*;
         const candidate = entry.value_ptr.*;
         if (candidate.contextual) continue;
-        if (sharing_bindings.contains(ModuleEnv.varFrom(candidate.expr)) or
+        if (sharing_bindings.contains(ModuleEnv.varFrom(self.generalizedExpr(candidate.expr))) or
             sharing_bindings.contains(ModuleEnv.varFrom(pattern))) continue;
         if (self.erroneous_value_patterns.contains(pattern)) continue;
         if (self.erroneous_value_exprs.contains(candidate.expr)) continue;
@@ -54728,10 +54731,15 @@ fn recordSchemeEnclosingVars(self: *Self, roots: []const BoundaryRoot, env: *con
 /// one scheme, which the outermost of them owns. An enclosing binding's
 /// boundary closes after those inside it, so the last one to close with a type
 /// says which variables its scheme shares.
+///
+/// A method of a type declared in a function body shares none
+/// (`localMethodBindings`).
 fn publishSchemeEnclosingVars(self: *Self) Allocator.Error!void {
     const published = &self.cir.binding_scheme_enclosing_vars;
     published.clearRetainingCapacity();
     if (self.scheme_enclosing_vars.items.len == 0) return;
+    var method_bindings = try self.localMethodBindings();
+    defer method_bindings.deinit(self.gpa);
     var owners: collections.DenseMapUnmanaged(Var, u32) = .empty;
     defer owners.deinit(self.gpa);
     for (self.closed_bindings.items, 0..) |binding, position| {
@@ -54739,6 +54747,7 @@ fn publishSchemeEnclosingVars(self: *Self) Allocator.Error!void {
     }
     for (self.closed_bindings.items, 0..) |binding, position| {
         if (owners.get(self.types.resolveVar(binding.root).var_).? != position) continue;
+        if (method_bindings.contains(binding.root)) continue;
         for (self.enclosingVarsOf(binding)) |enclosing_var| {
             if (!try self.carriesRequirement(enclosing_var)) continue;
             _ = try published.append(self.gpa, .{
@@ -54747,6 +54756,42 @@ fn publishSchemeEnclosingVars(self: *Self) Allocator.Error!void {
             });
         }
     }
+}
+
+/// The roots (`ClosedBinding.root`) of the bindings that a dispatch can select
+/// as a method of a type declared in a function body: each such method, and
+/// the local bindings it names. A dispatch reaches one through the type
+/// rather than by name, also from another module, whose copy of the scheme
+/// says nothing of the scopes around the declaration. So the scheme holds
+/// every variable and requirement it mentions.
+fn localMethodBindings(self: *Self) Allocator.Error!collections.DenseMapUnmanaged(Var, void) {
+    var bindings: collections.DenseMapUnmanaged(Var, void) = .empty;
+    errdefer bindings.deinit(self.gpa);
+    if (!try self.moduleDeclaresLocalMethods()) return bindings;
+    for (self.cir.method_defs.entries.items()) |entry| {
+        if (self.cir.store.nodes.get(entry.value.type_node_idx).tag != .statement_decl) continue;
+        const decl = self.cir.store.statementView(@fromBackingInt(@intCast(@backingInt(entry.value.type_node_idx)))).s_decl.decode();
+        var pattern = decl.pattern;
+        var expr = decl.expr;
+        // A binding already present ends the walk, so a chain that returns to
+        // itself does too.
+        while (!bindings.contains(ModuleEnv.varFrom(pattern))) {
+            try bindings.put(self.gpa, ModuleEnv.varFrom(pattern), {});
+            try bindings.put(self.gpa, ModuleEnv.varFrom(self.generalizedExpr(expr)), {});
+            const lookup = self.cir.store.exprAs(expr, .e_lookup_local) orelse break;
+            if (self.patternIsTopLevel(lookup.pattern_idx)) break;
+            pattern = lookup.pattern_idx;
+            expr = (try self.localDeclExprForPattern(pattern)) orelse break;
+        }
+    }
+    return bindings;
+}
+
+/// The expression at which the right-hand side `expr` of a binding
+/// generalizes: a closure's is its lambda (`shouldGeneralize`).
+fn generalizedExpr(self: *const Self, expr: CIR.Expr.Idx) CIR.Expr.Idx {
+    const closure = self.cir.store.exprAs(expr, .e_closure) orelse return expr;
+    return closure.lambda_idx;
 }
 
 /// Whether a variable that `var_` reaches carries a requirement.

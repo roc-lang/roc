@@ -8165,6 +8165,13 @@ variable still belongs to an enclosing scope. The same happens to `k` in
 one owns it. An enclosing boundary closes after those inside it, so of the
 bindings with one type, only what the last to close recorded is published.
 
+A method of a type declared in a function body shares nothing this way, and
+neither does a local function that is one (`encoder_for = helper`). A dispatch
+reaches it through the type rather than by name, also from another module,
+which has a copy of its scheme and no scope around the declaration to read. So
+its scheme lists every requirement it mentions, those on the enclosing
+function's variables included (`Check.localMethodBindings`).
+
 A local function whose scheme mentions such a variable reads the enclosing
 scope's evidence, so it is never promoted to a procedure of its own, which has
 no enclosing scope to read. It can mention one without capturing anything, by
