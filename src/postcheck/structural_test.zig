@@ -1582,7 +1582,7 @@ test "direct LIR lowering records erased-owner provenance for every assign_ref" 
     // The representation-transparent edge is defined once, in `lir_core`
     // (`ErasedOwnerEdge.transparentSource`), and shared with the LIR
     // consumers that verify and re-resolve owned erased calls. Every
-    // `assign_ref` the direct lowerer emits is built by `addAssignRef`, which
+    // `assign_ref` the direct lowerer emits is built by `assignRefStmt`, which
     // records its target's erased-owner state from that edge. The declaration
     // text is assembled at comptime so this test's own source never matches it.
     const direct_lower = @embedFile("solved_lir_lower.zig");
