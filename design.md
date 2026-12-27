@@ -8668,6 +8668,16 @@ class the requirement reaches:
 - the undetermined field kind of a record literal and a record literal's
   uncommitted tail (the rule below).
 
+Of what waits, the boundary reads only what began to wait inside the constant's
+scope (`Check.BeforeConstant`, `Env.before_constant`). Every class an earlier
+requirement reached belonged to an enclosing scope when the constant's scope
+began, so it has nothing of the constant's to pin. Where the constant's own
+types have since joined such a class, either the class is among the scope's
+variables, which the boundary reads, or the rank adjustment lowers what it
+holds to its rank. A module of constants that each leave a method call waiting,
+such as `x = { z: 2.U8 } == { z: 3.U8 }`, therefore reads each waiting call at
+its own constant's boundary alone.
+
 **A record literal's uncommitted tail and undetermined field kinds are not
 open rows.** Neither is a variable the program can write: the record has
 exactly its fields, and its tail only lets a use lift it into a nominal type
@@ -20826,9 +20836,12 @@ without repeating the walk. An entry whose row ends in a variable an annotation
 names has no such proof, since that annotation may answer it. A proof records
 which tails were undecided when it was found: those below the rank of the
 boundary deciding plain methods, or every tail while none is. It holds while at
-least those tails are undecided, so a boundary that starts deciding visits the
-entries, parks again those that wait for an enclosing definition, and leaves
-them parked when it is done.
+least those tails are undecided. The entries parked by one drain may hold under
+different ranks, so the queue records where along the parked prefix the
+required rank rises (`Env.parked_plain_bounds`). A boundary that starts deciding
+keeps every parked entry before the first that needs a higher rank than its
+own, visits the rest, parks again those that wait for an enclosing definition,
+and leaves them parked when it is done.
 
 The accepted side is pinned by `issue 12970: returned callback preserves
 captured method requirements across a where use` and `issue 12970: an

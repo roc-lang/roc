@@ -416,6 +416,8 @@ const Shape = enum {
     forward_calls,
     /// `for` loops, one in each function.
     loops,
+    /// Constants that each compare two records.
+    compared_records,
 };
 
 /// Programs with many calls that checking rejects.
@@ -449,6 +451,8 @@ const Rejected = enum {
     derived_calls,
     /// Records of a field and a missing method's result.
     records,
+    /// Missing methods of records that hold a number whose type a default chose.
+    records_of_numbers,
     /// Number literals too large for their annotated types.
     large_numbers,
     /// Mutable functions called with a number and then with a string.
@@ -471,7 +475,7 @@ const Rejected = enum {
             .derived_calls => try w.writeAll("A := [A(U64)].{\n    go : A, a -> U64 where [a.nope : a -> U64]\n    go = |_, x| x.nope()\n}\n\n"),
             .mutable_functions, .number_parts => try w.writeAll("f = |_| {\n"),
             .used_results => try w.writeAll("main! = |_| {\n"),
-            .calls, .outer_strings, .numbers, .interpolations, .wrong_arguments, .records, .large_numbers, .tuple_items, .loops => {},
+            .calls, .outer_strings, .numbers, .interpolations, .wrong_arguments, .records, .records_of_numbers, .large_numbers, .tuple_items, .loops => {},
         }
         for (0..count) |i| switch (self) {
             .calls => try w.print("f{d} = |x| x.keep{d}()\n\ng{d} = |_| \"a\".nope{d}()\n\n", .{ i, i, i, i }),
@@ -487,6 +491,7 @@ const Rejected = enum {
             .one_function => try w.print("    _r{d} = \"a\".nope(str)\n", .{i}),
             .derived_calls => try w.print("u{d} = |x| (x.keep(), A.A(1).go(\"a\"))\n\n", .{i}),
             .records => try w.print("f{d} = |r| {{ a: r.x, b: \"k\".nope{d}(r) }}\n\n", .{ i, i }),
+            .records_of_numbers => try w.print("x{d} = {{ z: 2 }}.nope()\n\n", .{i}),
             .large_numbers => try w.print("f{d} : U8\nf{d} = 300\n\n", .{ i, i }),
             .tuple_items => try w.print("f{d} = |t| t.0\n\n", .{i}),
             .number_parts => try w.print("    _r{d} = \"a${{1}}b\"\n", .{i}),
@@ -498,7 +503,7 @@ const Rejected = enum {
             .called_functions, .called_nested_functions, .nested_functions, .one_function => try w.writeAll("    (str, i)\n}\n"),
             .mutable_functions, .number_parts => try w.writeAll("    0.U64\n}\n"),
             .used_results => try w.writeAll("    Ok({})\n}\n"),
-            .calls, .shared_string, .outer_strings, .numbers, .interpolations, .wrong_arguments, .uses, .annotated_uses, .derived_calls, .records, .large_numbers, .tuple_items, .loops => {},
+            .calls, .shared_string, .outer_strings, .numbers, .interpolations, .wrong_arguments, .uses, .annotated_uses, .derived_calls, .records, .records_of_numbers, .large_numbers, .tuple_items, .loops => {},
         }
     }
 };
@@ -526,6 +531,8 @@ const Work = struct {
     snapshots: usize,
     tuple_accesses: usize,
     predeclared_uses: usize,
+    constant_requirements: usize,
+    deferred_entries: usize,
     dependency_bindings: usize,
 };
 
@@ -537,7 +544,7 @@ fn workOf(shape: Shape, count: usize) TestEnv.TestEnvError!Work {
     switch (shape) {
         .shared_string, .one_function, .shared_result, .returned_results, .returned_strings, .returned_strings_and_literals, .returned_strings_and_nested, .uses => try w.writeAll("str = \"12\"\n\n"),
         .earlier_strings, .decided_strings => for (0..count) |i| try w.print("str{d} = \"12\"\n\n", .{i}),
-        .own_strings, .parameter, .local_strings, .nested_functions, .called_functions, .parameter_functions, .called_parameter_functions, .outer_index_functions, .called_outer_index_functions, .two_parameter_functions, .called_two_parameter_functions, .interpolating_functions, .called_interpolating_functions, .quote_result_functions, .called_quote_result_functions, .numeral_result_functions, .called_numeral_result_functions, .interpolation_result_functions, .called_interpolation_result_functions, .method_part_result_functions, .called_method_part_result_functions, .two_literal_functions, .called_two_literal_functions, .own_nested_functions, .forward_methods, .forward_calls, .loops => {},
+        .own_strings, .parameter, .local_strings, .nested_functions, .called_functions, .parameter_functions, .called_parameter_functions, .outer_index_functions, .called_outer_index_functions, .two_parameter_functions, .called_two_parameter_functions, .interpolating_functions, .called_interpolating_functions, .quote_result_functions, .called_quote_result_functions, .numeral_result_functions, .called_numeral_result_functions, .interpolation_result_functions, .called_interpolation_result_functions, .method_part_result_functions, .called_method_part_result_functions, .two_literal_functions, .called_two_literal_functions, .own_nested_functions, .forward_methods, .forward_calls, .loops, .compared_records => {},
     }
     switch (shape) {
         .shared_result => try w.writeAll("shared = str.to_utf8().get(0)\n\n"),
@@ -548,7 +555,7 @@ fn workOf(shape: Shape, count: usize) TestEnv.TestEnvError!Work {
         .nested_functions, .called_functions => try w.writeAll("f = |i| {\n    str = \"12\"\n"),
         .forward_methods => try w.writeAll("A := [A(U64)].{\n"),
         .forward_calls => try w.writeAll("use = |_| {\n    a = A.A(1)\n"),
-        .shared_string, .own_strings, .earlier_strings, .own_nested_functions, .returned_results, .returned_strings, .returned_strings_and_literals, .returned_strings_and_nested, .decided_strings, .loops => {},
+        .shared_string, .own_strings, .earlier_strings, .own_nested_functions, .returned_results, .returned_strings, .returned_strings_and_literals, .returned_strings_and_nested, .decided_strings, .loops, .compared_records => {},
     }
     for (0..count) |i| {
         switch (shape) {
@@ -594,20 +601,21 @@ fn workOf(shape: Shape, count: usize) TestEnv.TestEnvError!Work {
             .forward_methods => try w.print("    m{d} : A, U64 -> U64\n    m{d} = |a, i| a.m{d}(i)\n", .{ i, i, i + 1 }),
             .forward_calls => try w.print("    _r{d} = a.m{d}(1)\n", .{ i, i }),
             .loops => try w.print("f{d} = |list| {{\n    for _ in list {{}}\n    0.U64\n}}\n", .{i}),
+            .compared_records => try w.print("x{d} = {{ z: 2.U8 }} == {{ z: 3.U8 }}\n", .{i}),
             .decided_strings => try w.print("f{d} = |s| Str.concat(str{d}, s)\n", .{ i, i }),
         }
         switch (shape) {
             .shared_string, .own_strings, .earlier_strings, .one_function, .parameter, .local_strings, .nested_functions, .called_functions, .parameter_functions, .called_parameter_functions, .outer_index_functions, .called_outer_index_functions, .shared_result => try w.writeAll(" { Ok(x) => x, Err(_) => 0 }\n"),
-            .own_nested_functions, .returned_results, .returned_strings, .returned_strings_and_literals, .returned_strings_and_nested, .uses, .decided_strings, .forward_methods, .forward_calls, .loops, .two_parameter_functions, .called_two_parameter_functions, .interpolating_functions, .called_interpolating_functions, .quote_result_functions, .called_quote_result_functions, .numeral_result_functions, .called_numeral_result_functions, .interpolation_result_functions, .called_interpolation_result_functions, .method_part_result_functions, .called_method_part_result_functions, .two_literal_functions, .called_two_literal_functions => {},
+            .own_nested_functions, .returned_results, .returned_strings, .returned_strings_and_literals, .returned_strings_and_nested, .uses, .decided_strings, .forward_methods, .forward_calls, .loops, .compared_records, .two_parameter_functions, .called_two_parameter_functions, .interpolating_functions, .called_interpolating_functions, .quote_result_functions, .called_quote_result_functions, .numeral_result_functions, .called_numeral_result_functions, .interpolation_result_functions, .called_interpolation_result_functions, .method_part_result_functions, .called_method_part_result_functions, .two_literal_functions, .called_two_literal_functions => {},
         }
         switch (shape) {
             .called_functions, .called_parameter_functions, .called_outer_index_functions, .called_two_parameter_functions, .called_interpolating_functions, .called_quote_result_functions, .called_numeral_result_functions, .called_interpolation_result_functions, .called_method_part_result_functions, .called_two_literal_functions => try w.print("    _a{d} = f{d}(i)\n", .{ i, i }),
-            .shared_string, .own_strings, .earlier_strings, .one_function, .parameter, .local_strings, .nested_functions, .parameter_functions, .outer_index_functions, .own_nested_functions, .shared_result, .returned_results, .returned_strings, .returned_strings_and_literals, .returned_strings_and_nested, .uses, .decided_strings, .forward_methods, .forward_calls, .loops, .two_parameter_functions, .interpolating_functions, .quote_result_functions, .numeral_result_functions, .interpolation_result_functions, .method_part_result_functions, .two_literal_functions => {},
+            .shared_string, .own_strings, .earlier_strings, .one_function, .parameter, .local_strings, .nested_functions, .parameter_functions, .outer_index_functions, .own_nested_functions, .shared_result, .returned_results, .returned_strings, .returned_strings_and_literals, .returned_strings_and_nested, .uses, .decided_strings, .forward_methods, .forward_calls, .loops, .compared_records, .two_parameter_functions, .interpolating_functions, .quote_result_functions, .numeral_result_functions, .interpolation_result_functions, .method_part_result_functions, .two_literal_functions => {},
         }
     }
     switch (shape) {
         .one_function, .parameter, .local_strings, .nested_functions, .called_functions, .parameter_functions, .called_parameter_functions, .outer_index_functions, .called_outer_index_functions, .two_parameter_functions, .called_two_parameter_functions, .interpolating_functions, .called_interpolating_functions, .quote_result_functions, .called_quote_result_functions, .numeral_result_functions, .called_numeral_result_functions, .interpolation_result_functions, .called_interpolation_result_functions, .method_part_result_functions, .called_method_part_result_functions, .two_literal_functions, .called_two_literal_functions => try w.writeAll("    i\n}\n"),
-        .shared_string, .own_strings, .earlier_strings, .own_nested_functions, .shared_result, .returned_results, .returned_strings, .returned_strings_and_literals, .returned_strings_and_nested, .uses, .decided_strings, .loops => {},
+        .shared_string, .own_strings, .earlier_strings, .own_nested_functions, .shared_result, .returned_results, .returned_strings, .returned_strings_and_literals, .returned_strings_and_nested, .uses, .decided_strings, .loops, .compared_records => {},
         .forward_methods => try w.print("    m{d} : A, U64 -> U64\n    m{d} = |_, i| i\n}}\n", .{ count, count }),
         .forward_calls => {
             try w.writeAll("    a\n}\n\nA := [A(U64)].{\n");
@@ -660,6 +668,8 @@ fn workIn(checker: *const Check) Work {
         .snapshots = checker.snapshots.test_capture_steps,
         .tuple_accesses = checker.test_tuple_access_visits,
         .predeclared_uses = checker.test_predeclared_use_visits,
+        .constant_requirements = checker.test_constant_requirement_visits,
+        .deferred_entries = checker.test_deferred_entry_visits,
         .dependency_bindings = checker.test_dependency_binding_visits,
     };
 }
@@ -673,7 +683,7 @@ fn workIn(checker: *const Check) Work {
 fn rereadOffset(shape: Shape) usize {
     return switch (shape) {
         .two_literal_functions, .called_two_literal_functions => 4,
-        .shared_string, .own_strings, .earlier_strings, .one_function, .parameter, .local_strings, .nested_functions, .called_functions, .parameter_functions, .called_parameter_functions, .outer_index_functions, .called_outer_index_functions, .two_parameter_functions, .called_two_parameter_functions, .interpolating_functions, .called_interpolating_functions, .quote_result_functions, .called_quote_result_functions, .numeral_result_functions, .called_numeral_result_functions, .interpolation_result_functions, .called_interpolation_result_functions, .method_part_result_functions, .called_method_part_result_functions, .own_nested_functions, .shared_result, .returned_results, .returned_strings, .returned_strings_and_literals, .returned_strings_and_nested, .uses, .decided_strings, .forward_methods, .forward_calls, .loops => 0,
+        .shared_string, .own_strings, .earlier_strings, .one_function, .parameter, .local_strings, .nested_functions, .called_functions, .parameter_functions, .called_parameter_functions, .outer_index_functions, .called_outer_index_functions, .two_parameter_functions, .called_two_parameter_functions, .interpolating_functions, .called_interpolating_functions, .quote_result_functions, .called_quote_result_functions, .numeral_result_functions, .called_numeral_result_functions, .interpolation_result_functions, .called_interpolation_result_functions, .method_part_result_functions, .called_method_part_result_functions, .own_nested_functions, .shared_result, .returned_results, .returned_strings, .returned_strings_and_literals, .returned_strings_and_nested, .uses, .decided_strings, .forward_methods, .forward_calls, .loops, .compared_records => 0,
     };
 }
 

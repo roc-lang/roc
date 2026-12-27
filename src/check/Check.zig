@@ -828,6 +828,10 @@ unrelated_predeclared_uses: usize = 0,
 /// How many waiting and pending uses, and group frames, recording and relating
 /// uses of predeclared schemes has looked at.
 test_predeclared_use_visits: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
+/// How many waiting requirements the boundaries of polymorphic constants read.
+test_constant_requirement_visits: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
+/// How many deferred entries the passes over them processed.
+test_deferred_entry_visits: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
 /// Backing storage for `PendingPredeclaredUseRelation.fresh`. Reclaimed once
 /// no relation is pending.
 predeclared_relation_vars: std.ArrayListUnmanaged(Var) = .empty,
@@ -2351,6 +2355,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .pending_predeclared_use_relations = .boundary,
     .unrelated_predeclared_uses = .boundary,
     .test_predeclared_use_visits = .scratch,
+    .test_constant_requirement_visits = .scratch,
+    .test_deferred_entry_visits = .scratch,
     .predeclared_relation_vars = .keyed,
     .open_predeclared_schemes = .boundary,
     .predeclared_local_annotations = .lexical,
@@ -10233,8 +10239,11 @@ const Env = struct {
     /// How many leading parked entries have a flexible receiver, and what the
     /// rest were parked under (`DeferredConstraintCheck.PlainWait`).
     parked_flex_len: usize = 0,
-    parked_plain_bound: u32 = 0,
+    parked_plain_bounds: std.ArrayListUnmanaged(ParkedBound) = .empty,
     parked_tails_quantified: u64 = 0,
+    /// How many leading deferred entries were there when the scope of the
+    /// innermost polymorphic constant being checked began.
+    before_constant: usize = 0,
     /// What `pending_choices` calls this env, or 0, and what it calls each
     /// leading parked entry it has taken in, of which the first `asked_len`
     /// are still in place.
@@ -10252,6 +10261,19 @@ const Env = struct {
         position: u32,
         next: collections.OptionalU32,
     };
+
+    /// The parked entry at `position` waits under `bound` and any higher one
+    /// (`plainDecisionBound`), and every entry before it waits under lower ones
+    /// too. Both rise from each to the next.
+    const ParkedBound = struct { position: usize, bound: u32 };
+
+    /// How many leading parked entries wait under `bound`.
+    fn parkedUnder(self: *const Env, bound: u32) usize {
+        var len = self.parked_len;
+        var rises = self.parked_plain_bounds.items;
+        while (rises.len != 0 and rises[rises.len - 1].bound > bound) : (rises.len -= 1) len = rises[rises.len - 1].position;
+        return len;
+    }
 
     /// Lengths of the checker's lists.
     const ScopeStart = struct {
@@ -10298,6 +10320,7 @@ const Env = struct {
         self.clean_index.deinit(gpa);
         self.clean_links.deinit(gpa);
         self.asked.deinit(gpa);
+        self.parked_plain_bounds.deinit(gpa);
     }
 
     /// Forget the clean prefix.
@@ -10312,6 +10335,7 @@ const Env = struct {
     fn truncateQueue(self: *Env, len: usize) void {
         self.deferred_static_dispatch_constraints.shrinkRetainingCapacity(len);
         self.queued_relations.truncate(len);
+        self.before_constant = @min(self.before_constant, len);
         self.truncateClean(len);
     }
 
@@ -10323,6 +10347,10 @@ const Env = struct {
     fn truncateParked(self: *Env, len: usize) void {
         self.parked_len = @min(self.parked_len, len);
         self.parked_flex_len = @min(self.parked_flex_len, len);
+        while (self.parked_plain_bounds.getLastOrNull()) |rise| {
+            if (rise.position < len) break;
+            self.parked_plain_bounds.items.len -= 1;
+        }
         self.asked_len = @min(self.asked_len, len);
     }
 
@@ -37902,9 +37930,11 @@ const ExprCheckFrame = struct {
     /// only the type variables that carry no requirement
     /// (`keepRequirementVarsWeak`).
     generalizes_constant: bool,
-    /// For a polymorphic constant's frame, how many instantiated dispatchers
-    /// were recorded before its right-hand side was checked.
-    instantiation_dispatchers_start: usize,
+    /// For a polymorphic constant's frame, what waited to be checked before its
+    /// right-hand side was.
+    before_constant: BeforeConstant,
+    /// What `Env.before_constant` was around this frame.
+    previous_before_constant: usize,
     /// How many result relations waited for an enclosing scope before this
     /// frame's expression was checked.
     deferred_result_relations_start: usize,
@@ -37927,6 +37957,7 @@ const ExprCheckFrame = struct {
         if (self.rank_pushed) {
             env.var_pool.popRank();
         }
+        if (self.generalizes_constant) env.before_constant = @min(env.before_constant, self.previous_before_constant);
         checker.active_scheme_root = self.previous_active_scheme_root;
         checker.instantiation_is_immediate_callee = self.previous_instantiation_is_immediate_callee;
         checker.instantiation_source_expr = self.previous_instantiation_source;
@@ -38085,7 +38116,7 @@ const ExprCheckFrame = struct {
                 // requirement-carrying variables leave the boundary first, so
                 // boundary defaulting decides none of them: they stay weak, as
                 // a weak value's are.
-                if (self.generalizes_constant) try checker.keepRequirementVarsWeak(env, self.instantiation_dispatchers_start);
+                if (self.generalizes_constant) try checker.keepRequirementVarsWeak(env, self.before_constant);
                 return .boundary;
             }
             // Inner lambda: boundary defaulting runs first—it must see
@@ -38124,7 +38155,7 @@ const ExprCheckFrame = struct {
         try checker.judgePendingAccessesAtBoundary(env);
         checker.unify_scratch.clearPersistentOpenings();
         try checker.linkDeferredUsesFrom(env.rank());
-        if (self.generalizes_constant) try checker.keepRequirementVarsWeak(env, self.instantiation_dispatchers_start);
+        if (self.generalizes_constant) try checker.keepRequirementVarsWeak(env, self.before_constant);
         try checker.generalizeRank(env, &.{.{ .owner = self.expr_var_raw, .interface = self.expr_var }});
         try checker.captureEscapedSchemeDispatchRequirements(&.{.{ .owner = self.expr_var_raw, .interface = self.expr_var }}, env);
         try checker.deduplicateGeneralizedDispatchRequirements(
@@ -38171,7 +38202,7 @@ fn beginExprCheckFrame(
     // Each field is written in place, and the expected type is copied
     // straight from `expected`: a struct literal assigned to `frame.*` would
     // copy the expected type through a temporary.
-    comptime std.debug.assert(std.meta.fieldNames(ExprCheckFrame).len == 25);
+    comptime std.debug.assert(std.meta.fieldNames(ExprCheckFrame).len == 26);
     frame.expr_idx = expr_idx;
     frame.expr = expr;
     frame.expr_region = expr_region;
@@ -38190,7 +38221,8 @@ fn beginExprCheckFrame(
     frame.suppress_group_member_generalize = false;
     frame.should_generalize = false;
     frame.generalizes_constant = false;
-    frame.instantiation_dispatchers_start = self.instantiation_dispatchers.items.len;
+    frame.before_constant = undefined;
+    frame.previous_before_constant = undefined;
     frame.deferred_result_relations_start = self.deferred_result_relations.items.len;
     frame.declared_position_vars_start = self.declared_position_vars.items.len;
     frame.rank_pushed = false;
@@ -38229,6 +38261,16 @@ fn beginExprCheckFrame(
     self.checking_constant_rhs = false;
     if (frame.is_binding_rhs) {
         frame.binding_pattern = binding_rhs_pattern;
+    }
+    if (frame.generalizes_constant) {
+        frame.before_constant = .{
+            .held_receivers = self.scratch_deferred_static_dispatch_constraints.top(),
+            .open_recursive_dispatches = self.open_recursive_dispatches.items.len,
+            .instantiation_dispatchers = self.instantiation_dispatchers.items.len,
+            .final_codec_dispatch_constraints = self.final_codec_dispatch_constraints.items.len,
+        };
+        frame.previous_before_constant = env.before_constant;
+        env.before_constant = env.deferred_static_dispatch_constraints.items().len;
     }
 
     // A recursive group member's top-level RHS lives in the group's shared
@@ -45167,13 +45209,28 @@ fn topLevelConstantGeneralizes(self: *const Self, def_idx: CIR.Def.Idx) bool {
     return !check_order.sccs[group_index].is_recursive;
 }
 
+/// How many entries the checker's lists of waiting requirements held before a
+/// polymorphic constant's scope began. The lists of an `Env` are counted there
+/// (`Env.before_constant`).
+const BeforeConstant = struct {
+    held_receivers: u32,
+    open_recursive_dispatches: usize,
+    instantiation_dispatchers: usize,
+    final_codec_dispatch_constraints: usize,
+};
+
 /// Keep every type variable of the polymorphic constant whose boundary is
 /// generalizing that carries a requirement (a static-dispatch constraint,
 /// a literal conversion among them) out of the constant's scheme, with every
 /// variable its requirements mention (design.md "Polymorphic Constants"). Each
 /// such class is pinned at the enclosing rank, so it stays one weak variable
 /// shared by every use, as a weak value's variables are.
-fn keepRequirementVarsWeak(self: *Self, env: *Env, instantiation_dispatchers_start: usize) std.mem.Allocator.Error!void {
+///
+/// A requirement that already waited when the constant's scope began has nothing
+/// to pin: every class it reached then belongs to an enclosing scope, and what
+/// the constant's own types add to such a class is found through them, by the
+/// scan of the scope's variables here or by the rank adjustment that follows.
+fn keepRequirementVarsWeak(self: *Self, env: *Env, before: BeforeConstant) std.mem.Allocator.Error!void {
     const outer_rank = env.rank().prev();
     var pending: std.ArrayListUnmanaged(Var) = .empty;
     defer pending.deinit(self.gpa);
@@ -45208,24 +45265,28 @@ fn keepRequirementVarsWeak(self: *Self, env: *Env, instantiation_dispatchers_sta
     // A requirement still waiting to be checked (on a structure whose open
     // parts decide it, or on a target not yet checked) is a requirement on
     // everything it reaches.
-    for (self.scratch_deferred_static_dispatch_constraints.sliceFromStart(0)) |deferred| {
+    for (self.scratch_deferred_static_dispatch_constraints.sliceFromStart(before.held_receivers)) |deferred| {
+        if (builtin.is_test) self.test_constant_requirement_visits += 1;
         try pending.append(self.gpa, deferred.var_);
         for (self.types.sliceStaticDispatchConstraints(deferred.constraints)) |constraint| try pending.append(self.gpa, constraint.fn_var);
     }
-    for (env.deferred_static_dispatch_constraints.items()) |deferred| {
+    for (env.deferred_static_dispatch_constraints.items()[env.before_constant..]) |deferred| {
+        if (builtin.is_test) self.test_constant_requirement_visits += 1;
         try pending.append(self.gpa, deferred.var_);
         for (self.types.sliceStaticDispatchConstraints(deferred.constraints)) |constraint| try pending.append(self.gpa, constraint.fn_var);
     }
     // A recursive dispatch whose state is judged once inference finishes
     // (`settleDispatchRepeats`) is a requirement on that state.
-    for (self.open_recursive_dispatches.items) |open| {
+    for (self.open_recursive_dispatches.items[before.open_recursive_dispatches..]) |open| {
+        if (builtin.is_test) self.test_constant_requirement_visits += 1;
         try pending.append(self.gpa, self.dispatch_target_instantiations.items[open.instantiation].receiver_var);
         try pending.append(self.gpa, open.constraint.fn_var);
     }
     // A requirement the body copied out of a scheme onto a receiver it
     // shares with an enclosing scope waits in the registry until that
     // receiver is grounded; its result is decided then.
-    for (self.instantiation_dispatchers.items[instantiation_dispatchers_start..]) |dispatcher| {
+    for (self.instantiation_dispatchers.items[before.instantiation_dispatchers..]) |dispatcher| {
+        if (builtin.is_test) self.test_constant_requirement_visits += 1;
         switch (self.types.resolveVar(dispatcher.dispatcher_var).desc.content) {
             .flex, .rigid => {},
             .alias, .structure, .field_presence, .err => continue,
@@ -45233,7 +45294,8 @@ fn keepRequirementVarsWeak(self: *Self, env: *Env, instantiation_dispatchers_sta
         try pending.append(self.gpa, dispatcher.dispatcher_var);
         for (self.types.sliceStaticDispatchConstraints(dispatcher.constraints)) |constraint| try pending.append(self.gpa, constraint.fn_var);
     }
-    for (self.final_codec_dispatch_constraints.items) |parked| {
+    for (self.final_codec_dispatch_constraints.items[before.final_codec_dispatch_constraints..]) |parked| {
+        if (builtin.is_test) self.test_constant_requirement_visits += 1;
         try pending.append(self.gpa, parked.dispatcher_var);
         try pending.append(self.gpa, parked.constraint.fn_var);
     }
@@ -67097,9 +67159,8 @@ fn unchangedParkedPrefix(self: *const Self, env: *const Env) usize {
     if (env.parked_generation != self.types.watchedClassGeneration() or
         env.parked_use_changes != self.use_owner_changes or
         env.parked_settled_changes != self.parked_settled_changes) return 0;
-    const plain_wait = self.types.watchedTailsQuantified() == env.parked_tails_quantified and
-        self.plainDecisionBound() >= env.parked_plain_bound;
-    return if (plain_wait) env.parked_len else env.parked_flex_len;
+    if (self.types.watchedTailsQuantified() != env.parked_tails_quantified) return env.parked_flex_len;
+    return env.parkedUnder(self.plainDecisionBound());
 }
 
 /// How many leading deferred entries are parked on a still-flexible receiver.
@@ -67116,15 +67177,15 @@ fn extendParkedPrefix(self: *Self, env: *Env) Allocator.Error!void {
     env.parked_generation = self.types.watchedClassGeneration();
     env.parked_use_changes = self.use_owner_changes;
     env.parked_settled_changes = self.parked_settled_changes;
-    env.parked_plain_bound = self.plainDecisionBound();
     env.parked_tails_quantified = self.types.watchedTailsQuantified();
     for (env.deferred_static_dispatch_constraints.items()[env.parked_len..]) |entry| {
         if (entry.waiting_on_target_def) break;
-        const waits_on_flex = switch (entry.retained) {
+        const plain_bound: ?u32 = switch (entry.retained) {
             .none, .unchanged_target => break,
-            .flex => true,
-            .plain_decision => if (self.plainWaitUnchanged(entry)) false else break,
+            .flex => null,
+            .plain_decision => |wait| if (self.plainWaitUnchanged(entry)) wait.bound else break,
         };
+        const waits_on_flex = plain_bound == null;
         const receiver = self.types.resolveVarWord(entry.var_);
         if (waits_on_flex and receiver.word.kind != .flex) break;
         switch (self.entryUseWork(entry)) {
@@ -67138,6 +67199,10 @@ fn extendParkedPrefix(self: *Self, env: *Env) Allocator.Error!void {
         if (waits_on_flex) {
             try self.types.watchClass(receiver.desc_idx, .variable);
             if (env.parked_flex_len == env.parked_len) env.parked_flex_len += 1;
+        }
+        if (plain_bound) |bound| {
+            const highest = if (env.parked_plain_bounds.getLastOrNull()) |rise| rise.bound else 0;
+            if (bound > highest) try env.parked_plain_bounds.append(self.gpa, .{ .position = env.parked_len, .bound = bound });
         }
         env.parked_len += 1;
     }
@@ -67389,6 +67454,7 @@ inline fn processDeferredDispatchEntry(
         enclosing.clearRetainingCapacity();
         self.enclosing_var_ranks_pool.append(self.gpa, enclosing) catch enclosing.deinit(self.gpa);
     }
+    if (builtin.is_test) self.test_deferred_entry_visits += 1;
     const outcome = try self.processDeferredDispatchEntryRelations(env, drain, entry_index, &enclosing);
     if (enclosing.items.len != 0) try self.restoreEnclosingVarRanks(enclosing.items, env);
     return outcome;
