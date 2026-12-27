@@ -84,6 +84,19 @@ const trace = struct {
 const helpers = eval.test_helpers;
 const LoweredProgram = helpers.LoweredProgram;
 
+/// The compiler's baked Builtin module, opened once by `main` and read by
+/// every test. POSIX tests run in forked children, which share the parent's
+/// copy, so it must be open before the pool starts.
+var baked_builtins: eval.BuiltinModules = undefined;
+
+fn bakedBuiltin() helpers.PrePublishedBuiltin {
+    return .{
+        .env = baked_builtins.builtin_module.env,
+        .indices = baked_builtins.builtin_indices,
+        .artifact = &baked_builtins.checked_artifact,
+    };
+}
+
 const RunnerError = helpers.TestHelperError || std.mem.Allocator.Error || std.fmt.ParseIntError || std.process.SpawnError || std.process.Child.WaitError || std.Io.File.OpenError || std.Io.File.Reader.Error || std.Io.File.Writer.Error || std.Io.File.LockError || std.Io.Dir.RealPathFileAllocError || std.Io.Dir.WriteFileError || error{
     NotLink,
     ProcessNotFound,
@@ -745,7 +758,7 @@ fn runSingleTest(io: std.Io, allocator: std.mem.Allocator, tc: TestCase, timeout
     if (tc.skip.interpreter and tc.skip.dev and tc.skip.wasm and tc.skip.llvm) {
         const timings = switch (tc.expected) {
             .inspect_str => blk: {
-                var compiled = helpers.compileInspectedProgram(allocator, io, tc.source_kind, tc.source, tc.imports) catch {
+                var compiled = helpers.compileInspectedProgramWithOptions(allocator, io, tc.source_kind, tc.source, tc.imports, .{ .pre_published_builtin = bakedBuiltin() }) catch {
                     return .{
                         .status = .fail,
                         .message = "INVALID_SYNTAX—skipped inspect test has parse/check/lower errors",
@@ -762,7 +775,7 @@ fn runSingleTest(io: std.Io, allocator: std.mem.Allocator, tc: TestCase, timeout
             },
             .allocations_at_most => |expected| blk: {
                 const wasm_lowering: helpers.WasmLowering = if (tc.skip.wasm or !WASM_BACKEND_IMPLEMENTED) .skip else .lower;
-                var compiled = helpers.compileProgramWithWasm(allocator, io, tc.source_kind, tc.source, tc.imports, allocationLowerOptions(expected, tc.specialization_strategy), wasm_lowering) catch {
+                var compiled = helpers.compileProgramWithWasm(allocator, io, tc.source_kind, tc.source, tc.imports, allocationLowerOptions(expected, tc.specialization_strategy), wasm_lowering, bakedBuiltin()) catch {
                     return .{
                         .status = .fail,
                         .message = "INVALID_SYNTAX—skipped allocation test has parse/check/lower errors",
@@ -778,7 +791,7 @@ fn runSingleTest(io: std.Io, allocator: std.mem.Allocator, tc: TestCase, timeout
                 };
             },
             .comptime_f32_bits, .comptime_f64_bits, .comptime_f32_list_bits, .comptime_f64_list_bits => blk: {
-                var resources = helpers.parseProgram(allocator, tc.source_kind, tc.source, tc.imports, .{ .io = io }) catch {
+                var resources = helpers.parseProgram(allocator, tc.source_kind, tc.source, tc.imports, .{ .io = io, .pre_published_builtin = bakedBuiltin() }) catch {
                     return .{
                         .status = .fail,
                         .message = "INVALID_SYNTAX—skipped compile-time float-bits test has parse/check errors",
@@ -794,7 +807,7 @@ fn runSingleTest(io: std.Io, allocator: std.mem.Allocator, tc: TestCase, timeout
                 };
             },
             .crash, .problem_and_crash => blk: {
-                var compiled = helpers.compileInspectedProgram(allocator, io, tc.source_kind, tc.source, tc.imports) catch {
+                var compiled = helpers.compileInspectedProgramWithOptions(allocator, io, tc.source_kind, tc.source, tc.imports, .{ .pre_published_builtin = bakedBuiltin() }) catch {
                     return .{
                         .status = .fail,
                         .message = "INVALID_SYNTAX—skipped crash test has parse/check/lower errors",
@@ -810,7 +823,7 @@ fn runSingleTest(io: std.Io, allocator: std.mem.Allocator, tc: TestCase, timeout
                 };
             },
             .problem => blk: {
-                var resources = helpers.parseAndCheckProgramForProblems(allocator, tc.source_kind, tc.source, tc.imports, null) catch {
+                var resources = helpers.parseAndCheckProgramForProblems(allocator, tc.source_kind, tc.source, tc.imports, bakedBuiltin()) catch {
                     return .{
                         .status = .pass,
                         .timings = .{},
@@ -928,7 +941,7 @@ fn runComptimeFloatBitsTest(
     imports: []const helpers.ModuleSource,
     expected: TestCase.Expected,
 ) RunnerError!TestOutcome {
-    var resources = try helpers.parseProgram(allocator, source_kind, src, imports, .{ .io = io });
+    var resources = try helpers.parseProgram(allocator, source_kind, src, imports, .{ .io = io, .pre_published_builtin = bakedBuiltin() });
     defer resources.deinit(allocator);
 
     const timings = EvalTimings{
@@ -1170,7 +1183,7 @@ fn runAllocationTest(
     else
         [NUM_BACKENDS]bool{ skip.interpreter, skip.dev, skip.wasm, true };
     const wasm_lowering: helpers.WasmLowering = if (skips[2] or !WASM_BACKEND_IMPLEMENTED) .skip else .lower;
-    var compiled = try helpers.compileProgramWithWasm(allocator, io, source_kind, src, imports, allocationLowerOptions(expected, specialization_strategy), wasm_lowering);
+    var compiled = try helpers.compileProgramWithWasm(allocator, io, source_kind, src, imports, allocationLowerOptions(expected, specialization_strategy), wasm_lowering, bakedBuiltin());
     defer compiled.deinit(allocator);
 
     const timings = EvalTimings{
@@ -1293,7 +1306,7 @@ fn runInspectTest(
         [NUM_BACKENDS]bool{ skip.interpreter, skip.dev, skip.wasm, shouldSkipLlvm(skip.llvm) };
     // Only the wasm backend reads the 32-bit lowering.
     const wasm_lowering: helpers.WasmLowering = if (skips[2] or !WASM_BACKEND_IMPLEMENTED) .skip else .lower;
-    var compiled = try helpers.compileInspectedProgramWithOptions(allocator, io, source_kind, src, imports, .{ .specialization_strategy = specialization_strategy, .wasm = wasm_lowering });
+    var compiled = try helpers.compileInspectedProgramWithOptions(allocator, io, source_kind, src, imports, .{ .pre_published_builtin = bakedBuiltin(), .specialization_strategy = specialization_strategy, .wasm = wasm_lowering });
     defer compiled.deinit(allocator);
 
     const timings = EvalTimings{
@@ -1430,7 +1443,7 @@ fn runTestProblem(
     imports: []const helpers.ModuleSource,
 ) RunnerError!TestOutcome {
     var timer = Timer.start() catch unreachable; // Timer.start always returns a timer; its error set is never produced
-    var resources = helpers.parseAndCheckProgramForProblems(allocator, source_kind, src, imports, null) catch {
+    var resources = helpers.parseAndCheckProgramForProblems(allocator, source_kind, src, imports, bakedBuiltin()) catch {
         // Parse or canonicalize error means a problem was found—that's a pass.
         const elapsed = timer.read();
         return .{
@@ -1463,7 +1476,7 @@ fn runTestProblem(
 
     // Checking found nothing; publish so compile-time evaluation can report
     // problems (e.g. a custom from_numeral rejecting a literal).
-    const comptime_outcome = try helpers.publishProgramForComptimeProblems(allocator, io, source_kind, src, imports, null);
+    const comptime_outcome = try helpers.publishProgramForComptimeProblems(allocator, io, source_kind, src, imports, bakedBuiltin());
     if (comptime_outcome == .comptime_problems) {
         return .{
             .status = .pass,
@@ -1493,7 +1506,7 @@ fn runCrashTest(
     require_problems: bool,
     timeout_ms: u64,
 ) RunnerError!TestOutcome {
-    var compiled = try helpers.compileInspectedProgramWithOptions(allocator, io, source_kind, src, imports, .{ .specialization_strategy = specialization_strategy });
+    var compiled = try helpers.compileInspectedProgramWithOptions(allocator, io, source_kind, src, imports, .{ .pre_published_builtin = bakedBuiltin(), .specialization_strategy = specialization_strategy });
     defer compiled.deinit(allocator);
 
     const can_diags = try compiled.resources.module_env.getDiagnostics();
@@ -2708,6 +2721,9 @@ pub fn main(init: std.process.Init) RunnerError!void {
     // stdout). The worker
     // re-applied the same filters above, so indices stay aligned with the
     // parent's test list.
+    baked_builtins = try eval.BuiltinModules.init(gpa, io);
+    defer baked_builtins.deinit();
+
     trace_worker.stamp("pre worker mode");
     if (Pool.runWorkerMode(io, cli, tests, effectiveHangTimeoutMs(cli))) {
         trace_worker.stamp("worker mode done");

@@ -32,6 +32,19 @@ const test_harness = @import("test_harness");
 const build_options = @import("build_options");
 
 const helpers = eval.test_helpers;
+
+/// The compiler's baked Builtin module, opened once by `main` and read by
+/// every case. POSIX cases run in forked children, which share the parent's
+/// copy, so it must be open before the pool starts.
+var baked_builtins: eval.BuiltinModules = undefined;
+
+fn bakedBuiltin() helpers.PrePublishedBuiltin {
+    return .{
+        .env = baked_builtins.builtin_module.env,
+        .indices = baked_builtins.builtin_indices,
+        .artifact = &baked_builtins.checked_artifact,
+    };
+}
 const InspectedRun = eval.InspectedRun;
 const eval_tests = @import("eval_tests.zig");
 const host_effects_tests = @import("host_effects_tests.zig");
@@ -190,6 +203,7 @@ fn runCase(gpa: std.mem.Allocator, io: std.Io, case: Case) std.mem.Allocator.Err
 
     for (strategies, 0..) |strategy, strategy_index| {
         var compiled = helpers.compileInspectedProgramWithOptions(gpa, io, case.source_kind, case.source, case.imports, .{
+            .pre_published_builtin = bakedBuiltin(),
             .specialization_strategy = strategy,
             .wasm = .lower,
         }) catch |err| switch (err) {
@@ -674,6 +688,9 @@ pub fn main(init: std.process.Init) RunnerError!void {
         }
         try run_list.append(gpa, case);
     }
+
+    baked_builtins = try eval.BuiltinModules.init(gpa, io);
+    defer baked_builtins.deinit();
 
     // Worker modes: the Windows pool spawned this process to execute specific
     // cases. The worker argv template preserves every selection flag, so the

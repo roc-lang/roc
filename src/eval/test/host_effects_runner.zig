@@ -21,6 +21,19 @@ const base = @import("base");
 const harness = @import("test_harness");
 
 const helpers = eval.test_helpers;
+
+/// The compiler's baked Builtin module, opened once by `main` and read by
+/// every test. POSIX tests run in forked children, which share the parent's
+/// copy, so it must be open before the pool starts.
+var baked_builtins: eval.BuiltinModules = undefined;
+
+fn bakedBuiltin() helpers.PrePublishedBuiltin {
+    return .{
+        .env = baked_builtins.builtin_module.env,
+        .indices = baked_builtins.builtin_indices,
+        .artifact = &baked_builtins.checked_artifact,
+    };
+}
 const RuntimeHostEnv = eval.RuntimeHostEnv;
 const LoweredProgram = helpers.LoweredProgram;
 const Interpreter = eval.Interpreter;
@@ -501,7 +514,7 @@ fn matchesExpectation(run: RuntimeHostEnv.RecordedRun, tc: TestCase) bool {
 }
 
 fn runSingleTest(io: std.Io, allocator: std.mem.Allocator, tc: TestCase) TestOutcome {
-    var compiled = helpers.compileProgram(allocator, io, tc.source_kind, tc.source, tc.imports, .{}) catch |err| {
+    var compiled = helpers.compileProgram(allocator, io, tc.source_kind, tc.source, tc.imports, .{}, bakedBuiltin()) catch |err| {
         return .{
             .status = .fail,
             .message = allocator.dupe(u8, @errorName(err)) catch null,
@@ -1151,6 +1164,9 @@ pub fn main(init: std.process.Init) RunnerMainError!void {
         10_000
     else
         30_000;
+
+    baked_builtins = try eval.BuiltinModules.init(gpa, io);
+    defer baked_builtins.deinit();
 
     // On Windows the pool starts copies of this program as its workers.
     if (Pool.runWorkerMode(io, cli, tests, hang_timeout_ms)) return;

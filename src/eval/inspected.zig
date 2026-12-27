@@ -856,8 +856,9 @@ pub fn compileProgram(
     source: []const u8,
     imports: []const ModuleSource,
     options: LowerToLirOptions,
+    pre_published_builtin: ?PrePublishedBuiltin,
 ) Error!CompiledProgram {
-    return compileProgramWithWasm(allocator, io, source_kind, source, imports, options, .lower);
+    return compileProgramWithWasm(allocator, io, source_kind, source, imports, options, .lower, pre_published_builtin);
 }
 
 /// Like `compileProgram`, but optionally skips lowering the 32-bit wasm target
@@ -870,8 +871,13 @@ pub fn compileProgramWithWasm(
     imports: []const ModuleSource,
     options: LowerToLirOptions,
     wasm: WasmLowering,
+    pre_published_builtin: ?PrePublishedBuiltin,
 ) Error!CompiledProgram {
-    var resources = try parseProgram(allocator, source_kind, source, imports, .{ .io = io, .strategy = options.specialization_strategy });
+    var resources = try parseProgram(allocator, source_kind, source, imports, .{
+        .io = io,
+        .strategy = options.specialization_strategy,
+        .pre_published_builtin = pre_published_builtin,
+    });
     errdefer cleanupParseAndCanonical(allocator, resources);
 
     const lowered = try lowerParsedProgramToLirWithOptions(allocator, io, &resources, .native, options);
