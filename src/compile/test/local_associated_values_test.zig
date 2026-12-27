@@ -563,6 +563,20 @@ test "local associated values: a method passes the generic function around it a 
     );
 }
 
+test "local associated values: a requirement passes a method the literal conversion only its body needs" {
+    try harness.expectAppSucceedsUnderEveryStrategy(
+        \\run = |t, y| t.h(y)
+        \\f = |x, k| {
+        \\    T := [T].{
+        \\        h = |_, y| f(y, 0)
+        \\    }
+        \\    if k == 0 { [x] } else { run(T.T, x) }
+        \\}
+        \\
+        \\main! = |_args| if (f("a", 1.U8), f(2.U8, 2.U64)) == (["a"], [2]) { Ok({}) } else { Err(Exit(1)) }
+    );
+}
+
 test "local associated values: a method that calls the generic function around it is called on the type that function returns" {
     try harness.expectAppSucceedsUnderEveryStrategy(
         \\f = |x, k| {

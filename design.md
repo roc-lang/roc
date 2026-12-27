@@ -27711,7 +27711,10 @@ identity variables in identity order (`scheme_vars` on the checked template
 or dispatch scope), with any additional identities from explicit scheme
 requirements appended under the same numbering. An evidence parameter on an
 identity variable names the slot its dispatcher occupies. A composite scheme
-requirement has no such slot and consumes its checked evidence directly. Checking persists every scheme edge: an ordinary instantiation
+requirement has no such slot and consumes its checked evidence directly, so
+evidence that selects a target with such a requirement always carries the
+target's nested evidence as checking resolved it, and lowering never derives
+that vector from the target's callable. Checking persists every scheme edge: an ordinary instantiation
 records the (pristine var, fresh var) pair of every quantified variable it
 copied (an orphan copy of an annotation or expected type is not a use of any
 scheme: it records no edge of its own and leaves every pending record slot to

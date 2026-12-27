@@ -59575,6 +59575,9 @@ const BodyContext = struct {
         refs: []const static_dispatch.CheckedEvidence,
         params: []const static_dispatch.EvidenceParamRecord,
         nested: []SpecEvidence,
+        /// Whether the target's own requirements include one that only its
+        /// checked evidence supplies.
+        requires_checked_evidence: bool,
     };
 
     /// A vector of checked evidence references being materialized. Each
@@ -59753,6 +59756,7 @@ const BodyContext = struct {
             .refs = &.{},
             .params = &.{},
             .nested = &.{},
+            .requires_checked_evidence = requirementsNeedCheckedEvidence(schema.params),
         };
         const refs, const params = switch (node.nested) {
             .from_callable, .recursive => .{ &[_]static_dispatch.CheckedEvidence{}, schema.params },
@@ -59770,6 +59774,9 @@ const BodyContext = struct {
             .from_callable, .recursive => true,
             .resolved, .through_alias => false,
         };
+        if (derives and frame.requires_checked_evidence) {
+            Common.invariant("callable-derived target evidence had a requirement its callable cannot supply");
+        }
         if (!derives and refs.len != params.len) {
             Common.invariant("checked target nested evidence length differed from its requirement schema");
         }
@@ -59809,7 +59816,7 @@ const BodyContext = struct {
             } else null,
             .local_proc_context = frame.lookup.local_proc_context,
             .substitution = if (substitution) |checked_subst| try self.evidenceTargetSubstitution(checked_subst, purpose) else null,
-            .nested = if (nested.len != 0 and evidenceVectorCarriesCheckedContract(nested))
+            .nested = if (nested.len != 0 and (frame.requires_checked_evidence or evidenceVectorCarriesCheckedContract(nested)))
                 .{ .resolved = nested }
             else
                 .synthesize,
@@ -59838,6 +59845,17 @@ const BodyContext = struct {
         } };
         try self.draft.recorded_target_substitutions.append(self.draft.allocator, recorded);
         return .{ .recorded = recorded };
+    }
+
+    /// Whether a target's requirements include a composite scheme requirement.
+    /// It occupies no slot of the target's substitution, so the evidence the
+    /// checked edge resolved is the only source of it, whatever that evidence
+    /// is.
+    fn requirementsNeedCheckedEvidence(params: []const static_dispatch.EvidenceParamRecord) bool {
+        for (params) |param| {
+            if (param.source == .scheme_requirement) return true;
+        }
+        return false;
     }
 
     fn evidenceVectorCarriesCheckedContract(vector: []const SpecEvidence) bool {
