@@ -9282,10 +9282,9 @@ of a node's shape costs what reading the node costs:
   payload-free tag equality (`tagDiscriminantEquality`), whether a string
   literal converts through its target's `from_quote` (`quoteIsCustom`),
   whether an interpolation's target is concretely the builtin `Str` so it
-  concatenates its parts directly (`interpolationIsBuiltinStr`), whether a
-  literal pattern compares through its type's conversion and `is_eq`
-  (`literalPatternIsCustom`), and whether a declaration binds a recursive
-  value (`declIsRecursive`);
+  concatenates its parts directly (`interpolationIsBuiltinStr`), and whether
+  a literal pattern compares through its type's conversion and `is_eq`
+  (`literalPatternIsCustom`);
 - types, from the sealed store: `typeOf` is the node's solver variable's
   checked type, or its image under the pairing's type column when the module
   is read under a platform/app pairing (`PairingTypeColumn`); `exprType` and
