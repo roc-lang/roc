@@ -1291,12 +1291,14 @@ promoted_local_procedure_patterns: collections.DenseMapUnmanaged(CIR.Pattern.Idx
 contextual_dispatch_fn_vars: collections.DenseMapUnmanaged(Var, void) = .empty,
 /// Expressions whose evaluation dispatches an edge in
 /// `contextual_dispatch_fn_vars`: each edge's introducing expression,
-/// each lookup that instantiated a scheme requirement it resolves, and each
-/// lookup in `scheme_supplied_references`.
+/// each lookup that instantiated a scheme requirement it resolves, each
+/// lookup in `scheme_supplied_references`, and each of
+/// `recursive_local_lookups` whose function's scheme has a requirement.
 contextual_dispatch_exprs: collections.DenseMapUnmanaged(CIR.Expr.Idx, void) = .empty,
 /// The in-flight references that take a requirement of their target from the
 /// scheme of the definition or local function around them
-/// (`shareAcrossReference`).
+/// (`shareAcrossReference`), or a top-level function's own from its scheme
+/// (`shareInFlightRequirements`).
 scheme_supplied_references: std.ArrayListUnmanaged(InFlightReference.Use) = .empty,
 /// Top-level defs whose zero-arg function result will be observed as an
 /// executable/eval root. Ordinary thunks may stay polymorphic; these roots may
@@ -54990,12 +54992,17 @@ fn shareInFlightRequirements(self: *Self, group_defs: []const CIR.Def.Idx, env: 
         if (reference.user.get() != target or reference.binding != .none or self.predeclaredSchemeVar(target) != null) break;
         if (!self.scheme_owner_defs.contains(reference.owner.get() orelse break)) break;
     } else {
+        // Each passes on what its definition's own scheme requires.
         var function: ?CIR.Def.Idx = null;
         var takes_requirements = false;
         for (references) |reference| {
-            if (function != reference.target.def) {
-                function = reference.target.def;
-                takes_requirements = try self.schemeTakesRequirements(ModuleEnv.varFrom(self.cir.store.getDef(reference.target.def).expr));
+            const target = switch (reference.target) {
+                .def => |def_idx| def_idx,
+                .local => continue, // an annotated function, which each use instantiates
+            };
+            if (function != target) {
+                function = target;
+                takes_requirements = try self.schemeTakesRequirements(ModuleEnv.varFrom(self.cir.store.getDef(target).expr));
             }
             if (takes_requirements) try self.scheme_supplied_references.append(self.gpa, reference.use);
         }

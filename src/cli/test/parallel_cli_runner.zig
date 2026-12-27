@@ -13038,6 +13038,8 @@ const recursive_literal_requirements_stdout =
     \\big
     \\2 1.0
     \\big
+    \\big big
+    \\5
     \\big
     \\
 ;

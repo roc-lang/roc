@@ -100,26 +100,58 @@ helper_in_method = |count| {
 	Local.L(count).text()
 }
 
+helper_of_annotated_hole = |count| {
+	text : U64 -> _
+	text = |n| {
+		big = |m| m > 1 and text(m - 1) == "small"
+		if big(n) "big" else "small"
+	}
+	text(count)
+}
+
+helper_of_two_functions = |count| {
+	outer = |n| {
+		inner = |k| {
+			check = |m| m > 1.U64 and outer(m - 1) == "small" and inner(m - 2) == 1
+			if check(k) 2 else 1
+		}
+		if inner(n) == 2 "big" else "small"
+	}
+	outer(count)
+}
+
+annotated_helper = |items| {
+	sum : List(U64), U64 -> U64
+	sum = |rest, acc| match rest {
+		[] => acc
+		[first, .. as others] => sum(others, acc + first)
+	}
+	sum(items, 0)
+}
+
 # Evaluated at compile time.
 constant = helper_between(2)
 
 main! = |args| {
 	two = args.len() + 2
-	echo!("${label(two)} ${Str.inspect(is_big(two))}")
+	echo!("${label(two)} ${Str.inspect(is_big(two))}\n")
 	light : U8
 	light = weight(two)
-	echo!("${light.to_str()} ${Str.inspect(weight(two))} ${Str.inspect(is_heavy(two))}")
-	echo!(Str.inspect(lines(args.concat(["a", "b", "c", "d"]))))
-	echo!(Str.inspect(lines(["a", "b", "c", "d"])))
+	echo!("${light.to_str()} ${Str.inspect(weight(two))} ${Str.inspect(is_heavy(two))}\n")
+	at_run_time = lines(args.concat(["a", "b", "c", "d"]))
+	at_compile_time = lines(["a", "b", "c", "d"])
+	echo!("${Str.inspect(at_run_time)}\n${Str.inspect(at_compile_time)}\n")
 	shown : U8
 	shown = show(two)
-	echo!("${shown.to_str()} ${Str.inspect(show(two))}")
-	echo!("${helper_between(two)} ${helpers_in_a_row(two)} ${helpers_nested(two)}")
-	echo!(two_types(two))
-	echo!(helper_encodes(two))
-	echo!(helper_calls_with_constant(two))
-	echo!(calls_itself_with_constant(two))
-	echo!(helper_in_method(two))
-	echo!(constant)
+	echo!("${shown.to_str()} ${Str.inspect(show(two))}\n")
+	echo!("${helper_between(two)} ${helpers_in_a_row(two)} ${helpers_nested(two)}\n")
+	echo!("${two_types(two)}\n")
+	echo!("${helper_encodes(two)}\n")
+	echo!("${helper_calls_with_constant(two)}\n")
+	echo!("${calls_itself_with_constant(two)}\n")
+	echo!("${helper_in_method(two)}\n")
+	echo!("${helper_of_annotated_hole(two)} ${helper_of_two_functions(two)}\n")
+	echo!("${annotated_helper([1, 2, two]).to_str()}\n")
+	echo!("${constant}\n")
 	Ok({})
 }
