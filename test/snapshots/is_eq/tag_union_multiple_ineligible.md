@@ -64,7 +64,7 @@ TYPE DOES NOT SUPPORT EQUALITY - tag_union_multiple_ineligible.md:6:8:6:24
 			(text "    ")
 			(annotated emphasis "Validate")
 			(text " (")
-			(annotated type "a -> Bool\n  where [\n    a.from_numeral : Numeral -> Try(a, [InvalidNumeral(Str)]),\n    a.is_gt : a, a -> Bool,\n  ]")
+			(annotated type "a -> Bool")
 			(text ")")
 			(line-break)
 			(text "        ")

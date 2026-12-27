@@ -209,6 +209,26 @@ test "a variable used as the rest of two kinds of row is named without its requi
     , "Type Mismatch", "`v` can't be the rest of both a tag union and a record.");
 }
 
+test "the parts that keep a type from supporting equality are listed without their requirements" {
+    const title = "Type Does Not Support Equality";
+    const record =
+        \\x = { o: { g: |y| y, n: 2 } } == { o: { g: |y| y, n: 3 } }
+    ;
+    try expectReportShows(record, title,
+        \\    { o: { g: a -> a, n: b } }
+        \\      where [b.from_numeral : Numeral -> Try(b, [InvalidNumeral(Str)])]
+    );
+    try expectReportShows(record, title, ": { g: a -> a, n: b }\n        The ");
+    const tuple =
+        \\x = ({ g: |y| y, n: 2 }, 1.U8) == ({ g: |y| y, n: 3 }, 1.U8)
+    ;
+    try expectReportShows(tuple, title, ": { g: a -> a, n: b }\n        The ");
+    const tag_union =
+        \\x = Foo({ g: |y| y, n: 2 }, 4.U8) == Foo({ g: |y| y, n: 3 }, 5.U8)
+    ;
+    try expectReportShows(tag_union, title, " ({ g: a -> a, n: b }, U8)\n        The ");
+}
+
 test "a loop pattern report does not name the default type of the list's items" {
     try expectReportShows(
         \\x = {

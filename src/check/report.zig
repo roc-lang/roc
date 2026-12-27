@@ -5288,7 +5288,7 @@ pub const ReportBuilder = struct {
             fn explain(fields: @This(), builder: *Self, rep: *Report, index: usize) Allocator.Error!void {
                 const field_name = builder.can_ir.getIdentText(fields.names[index]);
 
-                const field_type_str = try rep.addOwnedString(try builder.getFormattedString(fields.contents[index]));
+                const field_type_str = try rep.addOwnedString(try builder.getFormattedStringWithoutWhere(fields.contents[index]));
 
                 try rep.document.addText("    ");
                 try rep.document.addAnnotated(field_name, .emphasized);
@@ -5325,7 +5325,7 @@ pub const ReportBuilder = struct {
             }
 
             fn explain(elems: @This(), builder: *Self, rep: *Report, index: usize) Allocator.Error!void {
-                const elem_type_str = try rep.addOwnedString(try builder.getFormattedString(elems.contents[index]));
+                const elem_type_str = try rep.addOwnedString(try builder.getFormattedStringWithoutWhere(elems.contents[index]));
 
                 try rep.document.addText("    element ");
                 try builder.addAnnotatedFmt(rep, "{d}", .{index}, .emphasized);
@@ -5379,7 +5379,7 @@ pub const ReportBuilder = struct {
                         if (!first) try rep.document.addText(", ");
                         first = false;
 
-                        const arg_type_str = try rep.addOwnedString(try builder.getFormattedString(arg_content_idx));
+                        const arg_type_str = try rep.addOwnedString(try builder.getFormattedStringWithoutWhere(arg_content_idx));
                         try rep.document.addAnnotated(arg_type_str, .type_variable);
                     }
                     try rep.document.addText(")");
@@ -7736,7 +7736,7 @@ pub const ReportBuilder = struct {
         return @constCast(self.snapshots.?).formatType(idx);
     }
 
-    /// The type's text for the middle of a sentence, which has no where clause.
+    /// The type's text for a sentence or a list item, which has no where clause.
     fn getFormattedStringWithoutWhere(self: *const Self, idx: SnapshotContentIdx) Allocator.Error![]const u8 {
         return @constCast(self.snapshots.?).formatTypeWithoutWhere(idx);
     }

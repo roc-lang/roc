@@ -14513,10 +14513,11 @@ solver. Filling newly allocated presentation nodes is diagnostic construction,
 not a solver-mutating rewrite. Rendered strings have stable owned storage:
 requesting another root cannot invalidate a string already borrowed by a report.
 
-A type in a code block is shown with its where clause. A type named in the middle
-of a sentence is shown without it, because a where clause there separates the
-type from the rest of its sentence. Both forms give a type's variables the same
-names, so a sentence and a code block that show the same type agree.
+A type in a code block is shown with its where clause. A type named in a sentence,
+or in the list of parts that keep a type from supporting equality, is shown
+without it, because a where clause there separates the type from the rest of its
+line. Both forms name one type's variables the same way, so a sentence and a code
+block that show the same type agree.
 
 Constraint collection visits each receiver once per rendering and deduplicates
 exact callable identities before formatting. Equal displayed signatures are
