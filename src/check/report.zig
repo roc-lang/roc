@@ -51,6 +51,7 @@ const CopiedRequirement = problem_mod.CopiedRequirement;
 const DispatcherNotNominal = problem_mod.DispatcherNotNominal;
 const DispatcherDoesNotImplMethod = problem_mod.DispatcherDoesNotImplMethod;
 const TypeDoesNotSupportEquality = problem_mod.TypeDoesNotSupportEquality;
+const DeriveBlocker = problem_mod.DeriveBlocker;
 const TypeDoesNotSupportMap = problem_mod.TypeDoesNotSupportMap;
 const UndeterminedCodecType = problem_mod.UndeterminedCodecType;
 const UndeterminedType = problem_mod.UndeterminedType;
@@ -2933,7 +2934,7 @@ pub const ReportBuilder = struct {
         const types_store = &self.module_env.types;
         const failed_fn = types_store.resolveVar(data.fn_var).var_;
         for (self.module_env.for_loop_dispatch_plans.items()) |plan| {
-            if (types_store.resolveVar(@fromBackingInt(@intCast(plan.iter_fn_var))).var_ != failed_fn) continue;
+            if (!types_store.callableHasRoot(@fromBackingInt(@intCast(plan.iter_fn_var)), failed_fn)) continue;
             const nominal = types_store.resolveVar(data.dispatcher_var).desc.content.unwrapNominalType() orelse return false;
             return nominal.ident.ident_idx.eql(self.module_env.idents.builtin_stream);
         }
@@ -3163,10 +3164,29 @@ pub const ReportBuilder = struct {
             }, self, &report, &report.headline);
         }
 
-        const snapshot_str = try report.addOwnedString(try self.getFormattedString(data.dispatcher_snapshot));
-
         try self.addConstraintFailureHighlight(&report, data.owner_region, data.fn_region);
 
+        if (data.derive_blocker) |blocker| {
+            try self.addDeriveBlockerExplanation(&report, data.dispatcher_snapshot, data.method_name, blocker);
+            switch (blocker.kind) {
+                .missing_method => {
+                    const blocker_str = try report.addOwnedString(try self.getFormattedString(blocker.snapshot));
+                    try report.document.addLineBreaks(2);
+                    try D.renderSlice(&.{
+                        D.bytes("Hint:").withAnnotation(.emphasized),
+                        D.bytes("For this to work,"),
+                        D.bytes(blocker_str).withAnnotation(.inline_code),
+                        D.bytes("would need to have a method named"),
+                        D.ident(data.method_name).withAnnotation(.inline_code),
+                        D.bytes("associated with it in its type's declaration."),
+                    }, self, &report);
+                },
+                .function => {},
+            }
+            return report;
+        }
+
+        const snapshot_str = try report.addOwnedString(try self.getFormattedString(data.dispatcher_snapshot));
         try D.renderSlice(&.{
             D.bytes("The value's type, which does not have a method named "),
             D.ident(data.method_name).withAnnotation(.inline_code).withNoPrecedingSpace(),
@@ -3251,6 +3271,49 @@ pub const ReportBuilder = struct {
         }
 
         return report;
+    }
+
+    /// Explain that the type `outer_snapshot` derives `method_name` from the
+    /// types it contains, and show the contained type that keeps the
+    /// derivation from being built. Ends after the code block showing it.
+    fn addDeriveBlockerExplanation(
+        self: *Self,
+        report: *Report,
+        outer_snapshot: SnapshotContentIdx,
+        method_name: Ident.Idx,
+        blocker: DeriveBlocker,
+    ) Allocator.Error!void {
+        const outer_is_nominal = switch (self.snapshots.?.getContentUnwrapAlias(outer_snapshot)) {
+            .structure => |flat| flat == .nominal_type,
+            .flex, .rigid, .alias, .recursive, .err => false,
+        };
+        const outer_str = try report.addOwnedString(try self.getFormattedString(outer_snapshot));
+        const subject = if (outer_is_nominal)
+            D.bytes(outer_str).withAnnotation(.inline_code)
+        else
+            D.bytes("This type");
+        const method_and_combination = [_]D{
+            subject,
+            D.bytes("gets its"),
+            D.ident(method_name).withAnnotation(.inline_code),
+            D.bytes("method by combining the"),
+            D.ident(method_name).withAnnotation(.inline_code),
+            D.bytes("methods of the types it contains, but it contains"),
+        };
+        switch (blocker.kind) {
+            .missing_method => try D.renderSlice(&(method_and_combination ++ [_]D{
+                D.bytes("this type, which does not have a method named "),
+                D.ident(method_name).withAnnotation(.inline_code).withNoPrecedingSpace(),
+                D.bytes(":").withNoPrecedingSpace(),
+            }), self, report),
+            .function => try D.renderSlice(&(method_and_combination ++ [_]D{
+                D.bytes("this function type, and functions can't be"),
+                D.bytes(if (method_name.eql(self.can_ir.idents.is_eq)) "compared for equality:" else "hashed:"),
+            }), self, report),
+        }
+        const blocker_str = try report.addOwnedString(try self.getFormattedString(blocker.snapshot));
+        try report.document.addLineBreaks(2);
+        try report.document.addCodeBlock(blocker_str);
     }
 
     /// Build a report for a static dispatch whose receiver's type is a type
@@ -3915,6 +3978,10 @@ pub const ReportBuilder = struct {
                 .empty_tag_union,
                 => {},
             }
+        }
+
+        if (data.derive_blocker) |blocker| {
+            try self.addDeriveBlockerExplanation(&report, data.dispatcher_snapshot, self.can_ir.idents.is_eq, blocker);
         }
 
         return report;
