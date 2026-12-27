@@ -670,6 +670,52 @@ test "local associated values: a chain of three values each declared before the 
     );
 }
 
+test "local associated values: expects declare recursive local functions and methods in a cycle" {
+    try harness.expectAppSucceedsUnderEveryStrategy(
+        \\expect {
+        \\    loop = |n, acc| if (n == 0) acc else loop(n - 1, acc + 1)
+        \\    loop(3.U64, 0.U64) == 3
+        \\}
+        \\
+        \\expect {
+        \\    T := [L].{
+        \\        a = |n| T.b(n)
+        \\        b = |n| n
+        \\    }
+        \\    T.a(1.U8) == 1
+        \\}
+        \\
+        \\expect {
+        \\    show = |n, v| {
+        \\        Local := [L(U8)].{
+        \\            to_inspect = |_| show(0, 7)
+        \\        }
+        \\        if (n == 0) Str.inspect({ v: v }) else Str.inspect({ l: Local.L(1), n: 1.U8 })
+        \\    }
+        \\    show(1, 2.U8) == "{ l: { v: 7.0 }, n: 1 }"
+        \\}
+        \\
+        \\expect {
+        \\    T := [L].{
+        \\        a = |n| {
+        \\            g = T.b
+        \\            if (n == 0) 0 else g(n - 1)
+        \\        }
+        \\        b = |n| T.a(n)
+        \\    }
+        \\    T.a(1.U8) == 0
+        \\}
+        \\
+        \\expect {
+        \\    f : U64 -> U64
+        \\    f = |n| if (n == 0) 0 else f(n - 1)
+        \\    f(3) == 0
+        \\}
+        \\
+        \\main! = |_args| Ok({})
+    );
+}
+
 test "local associated values: values that depend on each other are rejected and still lower" {
     const programs = [_][]const u8{
         // Directly.

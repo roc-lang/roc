@@ -19319,6 +19319,7 @@ pub fn checkBodies(self: *Self, skip_numeric_defaults: bool) std.mem.Allocator.E
                     .pure => _ = try self.checkExpectBody(expr_stmt.body, env, &Expected.none(), stmt_region),
                     .effectful => _ = try self.checkExpr(expr_stmt.body, env, &expectBodyExpected(&Expected.none())),
                 }
+                try self.releaseUngroupedInFlightReferences();
                 const body_var: Var = ModuleEnv.varFrom(expr_stmt.body);
 
                 // Expects must be bool expressions
@@ -26345,6 +26346,7 @@ pub fn checkExprRepl(self: *Self, expr_idx: CIR.Expr.Idx) std.mem.Allocator.Erro
     // function there generalizes as a binding's right-hand side does.
     self.checking_instantiated_value = true;
     _ = try self.checkExpr(expr_idx, &env, &Expected.none());
+    try self.releaseUngroupedInFlightReferences();
 
     try self.finalizeTypes(&env, .{ .repl_expr = expr_idx });
     try self.retireOmissionsOfRejectedForeignDefaults();
@@ -51345,6 +51347,7 @@ fn checkPendingDefaults(self: *Self, env: *Env) std.mem.Allocator.Error!void {
         const default_does_fx = try self.checkExpr(pending.default_expr, env, &.{
             .expected_type = .{ .var_ = expected_field_type, .context = .none },
         });
+        try self.releaseUngroupedInFlightReferences();
         // The LIVE purity judgment (design.md "Defaulted Fields"): a default
         // is any pure expression, and the compiler materializes it at every
         // construction site that omits the field—running effects at those
@@ -55472,6 +55475,12 @@ fn releaseInFlightReferences(self: *Self, top: usize) Allocator.Error!void {
         self.in_flight_locals.clearRetainingCapacity();
         self.in_flight_local_vars.clearRetainingCapacity();
     }
+}
+
+/// Drop the in-flight references of a finished expression that belongs to no
+/// definition group, whose local functions' boundaries have all run.
+fn releaseUngroupedInFlightReferences(self: *Self) Allocator.Error!void {
+    if (self.group_stack.items.len == 0) try self.releaseInFlightReferences(0);
 }
 
 /// Drop the in-flight references made in the body of a finished local function
