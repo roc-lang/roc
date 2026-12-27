@@ -406,3 +406,166 @@ test "issue 15079: a conflicting label is reported next to one whose payload is 
     try std.testing.expectEqual(@as(usize, 1), env.checker.problems.problems.items.len);
     try std.testing.expect(env.checker.problems.problems.items[0] == .row_label_conflict);
 }
+
+test "issue 15079: a conflict nested in an annotation's type is reported once, at the annotation" {
+    // Building or matching a value of the outer type opens the inner one again.
+    const tags =
+        \\T(r) := [A(Str), ..r]
+        \\
+        \\W(a) := [Wrap(T(a)), None]
+        \\
+        \\
+    ;
+    const Case = struct { title: []const u8 = "Conflicting Tag", source: []const u8 };
+    const cases = [_]Case{
+        .{ .source = tags ++
+            \\show : W([A(U64), B]) -> Str
+            \\show = |w| match w {
+            \\    Wrap(A(_)) => "a"
+            \\    Wrap(B) => "b"
+            \\    None => ""
+            \\}
+            \\
+            \\first = show(Wrap(B))
+            \\second = show(Wrap(A("x")))
+        },
+        .{ .source = tags ++
+            \\value : W([A(U64), B])
+            \\value = Wrap(B)
+            \\
+            \\shown = match value {
+            \\    Wrap(B) => "b"
+            \\    Wrap(_) => "a"
+            \\    None => ""
+            \\}
+        },
+        .{ .source = tags ++
+            \\V(a) := [Outer(W(a), U64)]
+            \\
+            \\show : V([A(U64), B]) -> Str
+            \\show = |v| match v {
+            \\    Outer(Wrap(B), _) => "b"
+            \\    Outer(_, _) => ""
+            \\}
+            \\
+            \\shown = show(Outer(Wrap(B), 1))
+        },
+        .{ .source = tags ++
+            \\show : List(W([A(U64), B])) -> Str
+            \\show = |ws| match ws {
+            \\    [Wrap(B), ..] => "b"
+            \\    _ => ""
+            \\}
+            \\
+            \\shown = show([Wrap(B), None])
+        },
+        // The alias is a type; what the annotation gives it makes the conflict.
+        .{ .source = tags ++
+            \\Al(r) : W(r)
+            \\
+            \\show : Al([A(U64), B]) -> Str
+            \\show = |w| match w {
+            \\    Wrap(B) => "b"
+            \\    _ => ""
+            \\}
+            \\
+            \\shown = show(Wrap(B))
+        },
+        .{ .source = tags ++
+            \\outer : Str -> Str
+            \\outer = |_| {
+            \\    show : W([A(U64), B]) -> Str
+            \\    show = |w| match w {
+            \\        Wrap(B) => "b"
+            \\        _ => ""
+            \\    }
+            \\    show(Wrap(B))
+            \\}
+        },
+        .{ .title = "Conflicting Field", .source =
+        \\R(r) := { a : Str, ..r }
+        \\
+        \\W(a) := [Wrap(R(a)), None]
+        \\
+        \\get : W({ a : U64, b : Str }) -> Str
+        \\get = |w| match w {
+        \\    Wrap(r) => r.b
+        \\    None => ""
+        \\}
+        \\
+        \\shown = get(Wrap({ a: "x", b: "y" }))
+        },
+        // The annotation's type variables are any types its caller picks.
+        .{ .source =
+        \\T(a, r) := [A(a), ..r]
+        \\
+        \\W(a, r) := [Wrap(T(a, r)), None]
+        \\
+        \\show : W(x, [A(y), B]), x, y -> Str
+        \\show = |w, _, _| match w {
+        \\    Wrap(B) => "b"
+        \\    _ => ""
+        \\}
+        \\
+        \\shown = show(Wrap(B), "x", "y")
+        },
+        // No annotation writes the type; the call's arguments make it.
+        .{ .source = tags ++
+            \\both : W(r), r -> Str
+            \\both = |_, _| "x"
+            \\
+            \\n : U64
+            \\n = 5
+            \\
+            \\shown = both(Wrap(B), A(n))
+        },
+    };
+    for (cases) |case| {
+        var env = try TestEnv.init("Test", case.source);
+        defer env.deinit();
+
+        try env.assertOneTypeError(case.title);
+    }
+}
+
+test "issue 15079: each annotation that writes a conflicting type is reported" {
+    const source =
+        \\T(r) := [A(Str), ..r]
+        \\
+        \\W(a) := [Wrap(T(a)), None]
+        \\
+        \\one : W([A(U64), B]) -> Str
+        \\one = |_| "x"
+        \\
+        \\two : W([A(U64), B]) -> Str
+        \\two = |_| "x"
+        \\
+        \\shown = (one(Wrap(B)), two(Wrap(B)))
+    ;
+    var env = try TestEnv.init("Test", source);
+    defer env.deinit();
+
+    const problems = env.checker.problems.problems.items;
+    try std.testing.expectEqual(@as(usize, 2), problems.len);
+    for (problems) |problem| try std.testing.expect(problem == .row_label_conflict);
+}
+
+test "issue 15079: an annotation may leave a repeated tag's payload to be inferred" {
+    const source =
+        \\T(a, r) := [A(a), ..r]
+        \\
+        \\W(a, r) := [Wrap(T(a, r)), None]
+        \\
+        \\show : W(_, [A(Str), B]) -> Str
+        \\show = |w| match w {
+        \\    Wrap(A(s)) => s
+        \\    _ => ""
+        \\}
+        \\
+        \\shown = show(Wrap(A("x")))
+    ;
+    var env = try TestEnv.init("Test", source);
+    defer env.deinit();
+
+    try env.assertNoErrors();
+}
