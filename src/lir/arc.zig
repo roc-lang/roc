@@ -17512,6 +17512,49 @@ test "uniqueness: a join result cell assigned a field read the record still hold
     try testing.expectEqual(@as(u64, 0), f.uniqueArgsFor(built.appended));
 }
 
+test "uniqueness: a field moved into a second record and read again from the first keeps the check" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+
+    // left = []; right = []; pair = {left, right}; taken = pair[0];
+    // copy = {taken, other}; moved = copy[0]; appended = checked_op(moved);
+    // again = pair[0]; len(again); len(pair[1])
+    // The second read of `pair[0]` becomes an alias of `taken`, which `copy`
+    // therefore receives retained, so `moved` is never the only reference.
+    const left = try f.local(f.list_i64);
+    const right = try f.local(f.list_i64);
+    const other = try f.local(f.list_i64);
+    const pair = try f.local(f.pair_list);
+    const taken = try f.local(f.list_i64);
+    const copy = try f.local(f.pair_list);
+    const moved = try f.local(f.list_i64);
+    const elem = try f.local(.i64);
+    const appended = try f.local(f.list_i64);
+    const again = try f.local(f.list_i64);
+    const rest = try f.local(f.list_i64);
+    const again_len = try f.local(.i64);
+    const rest_len = try f.local(.i64);
+
+    const ret = try f.ret(rest_len);
+    const measure_rest = try f.assignLowLevel(rest_len, &.{rest}, LIR.LowLevel.RcEffect.none(), ret);
+    const read_rest = try f.assignRefField(rest, pair, 1, measure_rest);
+    const measure_again = try f.assignLowLevel(again_len, &.{again}, LIR.LowLevel.RcEffect.none(), read_rest);
+    const read_again = try f.assignRefField(again, pair, 0, measure_again);
+    const append = try f.assignLowLevel(appended, &.{ moved, elem }, LIR.LowLevel.RcEffect.runtimeUniqueness(1), read_again);
+    const read_moved = try f.assignRefField(moved, copy, 0, append);
+    const make_copy = try f.assignStruct(copy, &.{ taken, other }, read_moved);
+    const take = try f.assignRefField(taken, pair, 0, make_copy);
+    const make_pair = try f.assignStruct(pair, &.{ left, right }, take);
+    const other_assign = try f.assignList(other, &.{}, make_pair);
+    const right_assign = try f.assignList(right, &.{}, other_assign);
+    const left_assign = try f.assignList(left, &.{}, right_assign);
+    const elem_assign = try f.assignI64(elem, 5, left_assign);
+    _ = try f.addProc(&.{}, elem_assign, .i64);
+
+    try f.run();
+    try testing.expectEqual(@as(u64, 0), f.uniqueArgsFor(appended));
+}
+
 test "RC an aliased reread of a taken field enters a join retained" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();

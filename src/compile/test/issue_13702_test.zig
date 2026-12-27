@@ -121,7 +121,13 @@ fn listSetRetains(store: *const lir.LirStore) harness.LowerToLirHarnessError!usi
 
     var retained: usize = 0;
     for (increfs.items) |value| {
-        if (set_lists.get(value) != null) retained += 1;
+        // The retain may be of a copy of the reference `List.set` takes.
+        var name: ?lir.LIR.LocalId = value;
+        while (name) |local| : (name = sources.sourceOf(store, local)) {
+            if (set_lists.get(local) == null) continue;
+            retained += 1;
+            break;
+        }
     }
     return retained;
 }
@@ -249,6 +255,84 @@ test "issue 13702: a recursive step lending its old state to a tick-only helper 
 
 test "issue 13702: a helper receiving a returned record whole and reading only tick does not retain the list" {
     try expectInPlace(returned_record_source);
+}
+
+/// A record `main!` builds itself, whose parts lowering also knows by name.
+fn builtRecordSource(comptime helper: []const u8, comptime use: []const u8) []const u8 {
+    return
+    \\pad = |x| x + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0
+    \\
+    \\
+    ++ helper ++
+        \\
+        \\
+        \\main! = |args| {
+        \\    n = args.len()
+        \\    list = List.repeat(n.to_u8_wrap(), 98304)
+        \\
+    ++ "    " ++ use ++
+        \\
+        \\    echo!("${bytes.get(1)?.to_str()}/${tick.to_str()}")
+        \\    Ok({})
+        \\}
+    ;
+}
+
+const advance_helper =
+    \\advance = |s| ((s.tick + 1) |> pad |> pad |> pad |> pad |> pad) + 0
+;
+
+test "issue 13702: the newest version of a built record gives up a shared list" {
+    try expectInPlace(comptime builtRecordSource(advance_helper,
+        \\s = { bytes: list, tick: n }
+        \\    t = { ..s, tick: n + 1 }
+        \\    bytes = t.bytes.set(1, 3)?
+        \\    tick = advance(s) + advance(t)
+    ));
+}
+
+test "issue 13702: a field moved into a newer version and read again from the older one is shared" {
+    // The certifier rejects an unchecked update of `t.name` here, since
+    // `s.name` still names the same string.
+    for (modes) |mode| try harness.expectLowersToLirWithOptions(comptime builtRecordSource(advance_helper,
+        \\s = { bytes: list, name: Str.repeat("ab", n + 12), tick: n }
+        \\    t = { ..s, tick: n + 1 }
+        \\    named = t.name.concat("!")
+        \\    v = { ..t, name: named }
+        \\    tick = advance(s) + advance(t) + advance(v)
+        \\    echo!("${v.name}/${s.name}")
+        \\    bytes = v.bytes
+    ), mode);
+}
+
+test "issue 13702: another name of a built record does not retain its list" {
+    try expectInPlace(comptime builtRecordSource(advance_helper,
+        \\s = { bytes: list, tick: n }
+        \\    t = s
+        \\    bytes = t.bytes.set(1, 3)?
+        \\    tick = advance(s)
+    ));
+}
+
+test "issue 13702: a list inside a built record's record is not retained" {
+    try expectInPlace(comptime builtRecordSource(
+        \\advance = |s| ((s.inner.tick + 1) |> pad |> pad |> pad |> pad |> pad) + s.count + 0
+    ,
+        \\s = { inner: { bytes: list, tick: n }, count: n }
+        \\    bytes = s.inner.bytes.set(1, 3)?
+        \\    tick = advance(s)
+    ));
+}
+
+test "issue 13702: a built record read again whole keeps the retain before List.set" {
+    try expectRetained(comptime builtRecordSource(
+        \\advance = |s| ((s.tick + (s.bytes.get(0) ?? 0).to_u64()) |> pad |> pad |> pad |> pad |> pad) + 0
+    ,
+        \\s = { bytes: list, tick: n }
+        \\    t = { ..s, tick: n + 1 }
+        \\    bytes = s.bytes.set(1, 3)?
+        \\    tick = advance(t)
+    ));
 }
 
 test "issue 13702: a helper that reads the list keeps the retain before List.set" {

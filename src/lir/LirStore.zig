@@ -1909,6 +1909,14 @@ pub fn getLocalSpan(self: *const Self, span: LocalSpan) StoreSpanBorrow(LocalId,
     return self.borrowStoreSpan(LocalId, "local_ids", getLocalSpan, span);
 }
 
+/// Replaces one local of a span this store owns and one statement names.
+pub fn replaceInLocalSpan(self: *Self, span: LocalSpan, index: u32, local: LocalId) void {
+    std.debug.assert(index < span.len);
+    const row = span.start + index;
+    if (self.body_coordinator != null and row < self.body_prefix.local_ids) self.assertBodyMetadataImmutable();
+    self.local_ids.getPtrImmediate(row - if (self.body_coordinator != null) self.body_prefix.local_ids else 0).* = local;
+}
+
 /// Stores u64 values and returns the corresponding flat-storage span.
 pub fn addU64Span(self: *Self, values: []const u64) Allocator.Error!U64Span {
     return self.appendStoreSpan(U64Span, "u64s", values);

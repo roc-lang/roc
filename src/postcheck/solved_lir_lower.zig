@@ -8283,11 +8283,18 @@ const Lowerer = struct {
                     const components = try self.allocator.alloc(LIR.LocalId, task.shape.fields.len);
                     defer self.allocator.free(components);
                     aggregates.fields.write(task.plan.root, components);
+                    try self.readComponentsFromRecord(&task.plan, task.shape, target, components);
+                    const operands = try self.result.store.addLocalSpan(components);
                     task.current = try self.result.store.addCFStmt(.{ .assign_struct = .{
                         .target = target,
-                        .fields = try self.result.store.addLocalSpan(components),
+                        .fields = operands,
                         .next = task.current,
                     } }, task.where.source());
+                    if (task.plan.shares_components) {
+                        for (components, task.shape.field_refcounted) |component, refcounted| {
+                            if (refcounted) try aggregates.noteRead(component, task.current, operands);
+                        }
+                    }
                 }
                 frame.index = task.plan.values.len;
                 frame.cursor = 1;
@@ -9421,6 +9428,7 @@ const Lowerer = struct {
         var source_ty = receiver_ty;
         var first_segment: usize = 0;
         var component: ?LIR.LocalId = null;
+        var component_refcounted = false;
         const receiver_data = self.solved.lifted.getExpr(receiver).data;
         if (receiver_data == .local) {
             if (self.aggregate_bindings) |aggregates| {
@@ -9430,6 +9438,7 @@ const Lowerer = struct {
                         const shape = aggregates.shapes.get(plan.ty).?;
                         const field = shape.indices.get(GuardedList.at(segments, 0).field).?;
                         component = aggregates.fields.get(plan.root, shape.fields.len, field);
+                        component_refcounted = shape.field_refcounted[field];
                         source_ty = shape.fields[field].ty;
                         first_segment = 1;
                     }
@@ -9439,7 +9448,23 @@ const Lowerer = struct {
         const receiver_local = component orelse try self.addTemp(receiver_ty);
         if (first_segment == segments.len) {
             try self.noteReturnForwardingLocal(target, receiver_local);
-            return .{ .ret = try self.assignTypedBoundary(where, target, self.typeOfLocalOr(target, source_ty), receiver_local, source_ty, next) };
+            const target_ty = self.typeOfLocalOr(target, source_ty);
+            if (!component_refcounted) {
+                return .{ .ret = try self.assignTypedBoundary(where, target, target_ty, receiver_local, source_ty, next) };
+            }
+            // Equal layouts take the component as it is; any other target
+            // converts a copy of it, so that one statement reads it.
+            const component_layout = self.result.store.localLayout(receiver_local);
+            const read = if (self.result.store.localLayout(target) == component_layout)
+                try self.assignTypedBoundary(where, target, target_ty, receiver_local, source_ty, next)
+            else converted: {
+                const value = try self.addLocalForLayout(component_layout);
+                try self.local_types.put(value, source_ty);
+                const convert = try self.assignTypedBoundary(where, target, target_ty, value, source_ty, next);
+                break :converted try self.addAssignRef(where.source(), value, LIR.RefOp.local(receiver_local), convert);
+            };
+            try self.aggregate_bindings.?.noteRead(receiver_local, read, .empty());
+            return .{ .ret = read };
         }
 
         const FieldRead = struct {
@@ -9503,7 +9528,14 @@ const Lowerer = struct {
             else
                 try self.assignZst(where, read.target, current);
         }
-        if (component != null) return .{ .ret = current };
+        if (component) |source| {
+            // The outermost read is the only one of the component itself; a
+            // zero-sized field is written without reading it.
+            if (component_refcounted and reads[0].storage_layout != null) {
+                try self.aggregate_bindings.?.noteRead(source, current, .empty());
+            }
+            return .{ .ret = current };
+        }
         return .{ .tail = exprTask(where, receiver_local, receiver, receiver_ty, current) };
     }
 
@@ -10282,11 +10314,17 @@ const Lowerer = struct {
         bindings: collections.DenseMap(Lifted.LocalId, usize),
         shapes: collections.DenseMap(Type.TypeId, RecordShape),
         plans: std.ArrayList(RecordPlan) = .empty,
+        /// Every statement that reads a refcounted component directly, in the
+        /// order lowering emitted them.
+        reads: std.ArrayList(ComponentRead) = .empty,
+        /// Each refcounted component's latest entry in `reads`.
+        latest_read: collections.DenseMap(LIR.LocalId, u32),
 
         fn init(allocator: std.mem.Allocator) AggregateBindings {
             return .{
                 .allocator = allocator,
                 .fields = .{ .allocator = allocator },
+                .latest_read = collections.DenseMap(LIR.LocalId, u32).init(allocator),
                 .bindings = collections.DenseMap(Lifted.LocalId, usize).init(allocator),
                 .shapes = collections.DenseMap(Type.TypeId, RecordShape).init(allocator),
             };
@@ -10298,21 +10336,47 @@ const Lowerer = struct {
                 self.allocator.free(plan.seeds);
             }
             self.plans.deinit(self.allocator);
+            self.reads.deinit(self.allocator);
+            self.latest_read.deinit();
             var shapes = self.shapes.valueIterator();
             while (shapes.next()) |shape| {
                 shape.indices.deinit();
                 self.allocator.free(shape.fields);
                 self.allocator.free(shape.field_layouts);
+                self.allocator.free(shape.field_refcounted);
             }
             self.shapes.deinit();
             self.bindings.deinit();
             self.fields.deinit();
         }
+
+        fn noteRead(self: *AggregateBindings, component: LIR.LocalId, stmt: LIR.CFStmtId, built_from: LIR.LocalSpan) Allocator.Error!void {
+            const latest = try self.latest_read.getOrPut(component);
+            try self.reads.append(self.allocator, .{
+                .stmt = stmt,
+                .built_from = built_from,
+                .previous = if (latest.found_existing) latest.value_ptr.* else null,
+            });
+            latest.value_ptr.* = @intCast(self.reads.items.len - 1);
+        }
+    };
+
+    /// A statement that reads one refcounted record component: a copy or a
+    /// field read of it, or a struct built from it.
+    const ComponentRead = struct {
+        /// The statement, or for a struct the first of the reads put in front
+        /// of it for its other components.
+        stmt: LIR.CFStmtId,
+        /// The struct's operands; empty for a copy or field read.
+        built_from: LIR.LocalSpan,
+        /// The same component's read before this one.
+        previous: ?u32,
     };
 
     const RecordShape = struct {
         fields: []const Type.Field,
         field_layouts: []const layout.Idx,
+        field_refcounted: []const bool,
         return_child: ?usize,
         indices: collections.DenseMap(Type.names.RecordFieldNameId, u32),
         layout_idx: layout.Idx,
@@ -10342,6 +10406,12 @@ const Lowerer = struct {
         values: []const RecordValue,
         seeds: []const RecordSeed,
         base: ?struct { expr: Lifted.ExprId, local: LIR.LocalId, ty: Type.TypeId },
+        /// Whether some components come from an earlier record version.
+        shares_components: bool,
+        /// How many component reads had been lowered when this was planned.
+        /// Everything lowered between then and this binding's own statements
+        /// runs after the binding, so every later read is one it dominates.
+        first_read: usize,
         materialized: ?LIR.LocalId = null,
     };
 
@@ -10378,18 +10448,76 @@ const Lowerer = struct {
             }
             if (named_fields != fields.len) Common.invariant("record layout named field count differed from its type");
         }
+        const field_refcounted = try self.allocator.alloc(bool, fields.len);
+        errdefer self.allocator.free(field_refcounted);
+        for (field_layouts, field_refcounted) |field_layout, *refcounted| {
+            refcounted.* = self.result.layouts.layoutContainsRefcounted(self.result.layouts.getLayout(field_layout));
+        }
         const field_tys = try self.allocator.alloc(Type.TypeId, fields.len);
         defer self.allocator.free(field_tys);
         for (fields, 0..) |field, index| field_tys[index] = field.ty;
         const shape = RecordShape{
             .fields = fields,
             .field_layouts = field_layouts,
+            .field_refcounted = field_refcounted,
             .return_child = try self.singleErasedResultChildIndex(field_tys),
             .indices = indices,
             .layout_idx = layout_idx,
         };
         try aggregates.shapes.put(ty, shape);
         return shape;
+    }
+
+    /// Once a record holds its refcounted components, have every later read
+    /// of one take it from the record. A read of the component itself would
+    /// be a second owner of the value the record holds.
+    fn readComponentsFromRecord(self: *Lowerer, plan: *const RecordPlan, shape: RecordShape, record: LIR.LocalId, components: []const LIR.LocalId) Common.LowerError!void {
+        const aggregates = self.aggregate_bindings.?;
+        if (aggregates.reads.items.len == plan.first_read) return;
+        for (components, shape.field_refcounted, 0..) |component, refcounted, index| {
+            if (!refcounted) continue;
+            const latest = aggregates.latest_read.getPtr(component) orelse continue;
+            const read_op = LIR.RefOp.field(record, @intCast(index));
+            var remaining: ?u32 = latest.*;
+            while (remaining) |id| {
+                if (id < plan.first_read) break;
+                const read = aggregates.reads.items[id];
+                try self.readComponentWith(read, component, read_op);
+                remaining = read.previous;
+            }
+            if (remaining) |id| {
+                latest.* = id;
+            } else {
+                _ = aggregates.latest_read.remove(component);
+            }
+        }
+    }
+
+    /// Make `read`, which names `component`, get that value with `read_op`.
+    fn readComponentWith(self: *Lowerer, read: ComponentRead, component: LIR.LocalId, read_op: LIR.RefOp) Common.LowerError!void {
+        const store = &self.result.store;
+        const origin = store.stmtOrigin(read.stmt);
+        var reader = store.getCFStmt(read.stmt);
+        const builds_struct = read.built_from.len != 0;
+        if (!builds_struct and reader.assign_ref.op.kind == .local) {
+            const target = reader.assign_ref.target;
+            self.replaceErasedOwner(target, component, lir_core.ErasedOwnerEdge.transparentSource(store, &self.result.layouts, read_op, target));
+            reader.assign_ref.op = read_op;
+            return try store.replaceCFStmt(read.stmt, reader, origin);
+        }
+        const value = try self.addLocalForLayout(store.localLayout(component));
+        if (builds_struct) {
+            // A component keeps its field index in every version sharing it.
+            std.debug.assert(GuardedList.at(store.getLocalSpan(read.built_from), read_op.index) == component);
+            store.replaceInLocalSpan(read.built_from, read_op.index, value);
+        } else {
+            std.debug.assert(reader.assign_ref.op.source == component);
+            reader.assign_ref.op = reader.assign_ref.op.withSource(value);
+            self.replaceErasedOwner(reader.assign_ref.target, component, value);
+        }
+        const next = try store.addCFStmt(reader, origin);
+        self.noteErasedOwnerDefinition(value, lir_core.ErasedOwnerEdge.transparentSource(store, &self.result.layouts, read_op, value));
+        try store.replaceCFStmt(read.stmt, .{ .assign_ref = .{ .target = value, .op = read_op, .next = next } }, origin);
     }
 
     /// Whole-value consumers, including retained join locals, must request the
@@ -10505,7 +10633,7 @@ const Lowerer = struct {
         const owned_seeds = try seeds.toOwnedSlice(self.allocator);
         errdefer self.allocator.free(owned_seeds);
         const id = aggregates.plans.items.len;
-        try aggregates.plans.append(self.allocator, .{ .producer = if (expr == .record) .constructor else if (expr == .record_update) .update else .alias, .ty = ty, .root = root, .values = owned_values, .seeds = owned_seeds, .base = record_base });
+        try aggregates.plans.append(self.allocator, .{ .producer = if (expr == .record) .constructor else if (expr == .record_update) .update else .alias, .ty = ty, .root = root, .values = owned_values, .seeds = owned_seeds, .base = record_base, .shares_components = source_plan != null, .first_read = aggregates.reads.items.len });
         errdefer _ = aggregates.plans.pop();
         const previous = aggregates.bindings.get(local);
         try aggregates.bindings.put(local, id);
@@ -11055,6 +11183,14 @@ const Lowerer = struct {
             .pending => if (source) |owner| .{ .alias = owner } else .root,
             .root, .alias, .ambiguous => .ambiguous,
         };
+    }
+
+    /// Restate the provenance of `target`, whose definition reads `source`
+    /// where it read `component`.
+    fn replaceErasedOwner(self: *Lowerer, target: LIR.LocalId, component: LIR.LocalId, source: ?LIR.LocalId) void {
+        const state = self.erasedOwnerStatePtr(target);
+        if (state.* != .alias or state.alias != component) return;
+        state.* = if (source) |owner| .{ .alias = owner } else .root;
     }
 
     fn noteErasedOwnerAmbiguous(self: *Lowerer, target: LIR.LocalId) void {

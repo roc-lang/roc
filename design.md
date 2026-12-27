@@ -29720,7 +29720,17 @@ snapshot order. Record versions share unchanged component-tree nodes; an update
 copies only the tree paths to changed fields, and field reads select those evaluated locals.
 Field names map to committed field indices once per type in the procedure.
 A whole-value use requests one materialization at the original binding; it does
-not rebuild the record at each consumer. Boxed representations remain explicit
+not rebuild the record at each consumer. A materialized record owns its
+refcounted components, so every read of one that the materialization dominates,
+through any version sharing that component, is a field read of the innermost
+such record, and never of the component's own local, which would be a second
+owner. A later materialized version takes a shared refcounted component the same
+way. ARC then sees one owner and can move the field out of a record whose
+remaining readers do not read it. Lowering reaches a binding after everything
+that follows it, so the builder records each direct read of a refcounted
+component and redirects the ones lowered since the binding was planned; each is
+redirected at most once. Components holding nothing refcounted are always read
+directly. Boxed representations remain explicit
 materialized values. Component trees are builder scratch, not another stored IR.
 Their depth is logarithmic in field count, independent of update-chain length.
 The existing unique erased-result component demand follows these bindings back
@@ -34083,6 +34093,11 @@ predecessor rows, jump targets, unresolved statements, and marks) is built in
 one reusable set of store-indexed tables: a build writes only the entries of its
 own statements and locals, and releasing it resets exactly those entries, so
 certification work is proportional to each procedure's body.
+
+The settlement that decides those origins indexes the statements reading each
+local once, over the statements as every earlier ARC step leaves them. Take
+solving turns a repeated read of a taken field into an alias of the take, which
+is then a use of the taken value, so the index is built after take solving.
 
 ### Thread-Confined Reference Counts
 

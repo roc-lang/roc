@@ -121,8 +121,7 @@ pub const UniquenessOptions = struct {
     prove: bool = true,
     /// Whether `solveWithOptions` settles uniqueness (against no takes) before
     /// it returns. A caller that settles once itself, against the takes it
-    /// commits after the solve, turns this off; the solution still carries
-    /// the structure a settlement needs.
+    /// commits after the solve, turns this off.
     settle_in_solve: bool = true,
     executor: ?*const task_executor.Executor = null,
     metrics: ?*UniquenessMetrics = null,
@@ -316,9 +315,12 @@ pub const Solution = struct {
     proc_statements: FrozenProcRows(LIR.CFStmtId) = .{},
     /// Every erased frame's capture record.
     capture_records: std.ArrayList(CaptureRecord) = .empty,
+    /// The locals each proc returns, in statement order.
+    proc_returns: ProcRows(u32) = .{},
     /// Store-shaped settlement inputs built by the first uniqueness
-    /// settlement and reused by every later one on this solution. Null when
-    /// the solve does not prove uniqueness.
+    /// settlement and reused by every later one on this solution. Null before
+    /// one runs. They index which statements read each local, so the first
+    /// settlement follows every rewrite of a statement's operands.
     uniqueness_structure: ?*UniquenessStructure = null,
 
     pub fn deinit(self: *Solution) void {
@@ -342,6 +344,7 @@ pub const Solution = struct {
         self.allocator.free(self.read_slot_spans);
         self.allocator.free(self.proc_statements.starts);
         self.allocator.free(self.proc_statements.items);
+        self.proc_returns.deinit(self.allocator);
         self.allocator.free(self.available_outcome_spans);
         self.allocator.free(self.restitution_params_by_stmt);
         self.allocator.free(self.unique_seed_masks);
@@ -1792,10 +1795,9 @@ pub fn solveWithOptions(
     const statement_starts = try allocator.dupe(u32, solver.proc_stmts.starts.items);
     solution.proc_statements.starts = statement_starts;
     solution.proc_statements.items = try allocator.dupe(LIR.CFStmtId, solver.proc_stmts.items.items);
-    if (options.prove) {
-        solution.uniqueness_structure = try UniquenessStructure.build(allocator, store, rc_local, solution.proc_statements, &solver.proc_returns, options.executor, options.metrics);
-        if (options.settle_in_solve) try settleUniquenessWithOptions(allocator, store, layouts, rc_local, &solution, .none, consume_dead_boxes, options);
-    }
+    solution.proc_returns = solver.proc_returns;
+    solver.proc_returns = .{};
+    if (options.prove and options.settle_in_solve) try settleUniquenessWithOptions(allocator, store, layouts, rc_local, &solution, .none, consume_dead_boxes, options);
     try computeOutcomeRestitution(allocator, store, layouts, rc_local, consume_dead_boxes, &solution, &solver.proc_stmts);
 
     return solution;
@@ -8047,7 +8049,11 @@ pub fn settleUniquenessWithOptions(
     defer memory.deinit();
     const arena = memory.allocator();
     const proc_count = store.procSpecCount();
-    const structure = solution.uniqueness_structure orelse solveInvariant("uniqueness settlement ran on a solution without its structure");
+    const structure = solution.uniqueness_structure orelse built: {
+        const built = try UniquenessStructure.build(allocator, store, rc_local, solution.proc_statements, &solution.proc_returns, options.executor, options.metrics);
+        solution.uniqueness_structure = built;
+        break :built built;
+    };
     if (builtin.mode == .debug and (structure.store != store or structure.stmt_count != store.cfStmtCount() or
         structure.local_count != store.localCount() or structure.proc_count != proc_count or
         !sameResourceTable(structure.rc_local, rc_local)))
