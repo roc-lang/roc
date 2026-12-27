@@ -6,6 +6,7 @@
 const std = @import("std");
 const base = @import("base");
 const Allocator = std.mem.Allocator;
+const format = @import("unbundle").format;
 const c = @import("zstd");
 
 const WriterError = std.Io.Writer.Error;
@@ -42,6 +43,14 @@ pub const CompressingHashWriter = struct {
         const rc = c.ZSTD_CCtx_setParameter(ctx, c.ZSTD_c_compressionLevel, compression_level);
         if (c.ZSTD_isError(rc) != 0) {
             base.invariant("bundle invariant violated: ZSTD_CCtx_setParameter rejected the compression level: {s}", .{c.ZSTD_getErrorName(rc)});
+        }
+
+        // The highest levels choose a larger window than `unbundle` accepts.
+        if (c.ZSTD_getCParams(compression_level, 0, 0).windowLog > format.WINDOW_LOG_MAX) {
+            const window_rc = c.ZSTD_CCtx_setParameter(ctx, c.ZSTD_c_windowLog, format.WINDOW_LOG_MAX);
+            if (c.ZSTD_isError(window_rc) != 0) {
+                base.invariant("bundle invariant violated: ZSTD_CCtx_setParameter rejected the window size: {s}", .{c.ZSTD_getErrorName(window_rc)});
+            }
         }
 
         const out_buffer_size = c.ZSTD_CStreamOutSize();

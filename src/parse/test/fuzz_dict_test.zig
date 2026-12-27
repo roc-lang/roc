@@ -111,7 +111,10 @@ fn singleTokenTag(gpa: std.mem.Allocator, text: []const u8) std.mem.Allocator.Er
     return if (tags.len == 2) tags[0] else null;
 }
 
-/// Every keyword, operator and punctuation tag: each has one spelling.
+/// Every keyword, operator and punctuation tag the tokenizer produces: each has
+/// one spelling. Header keyword tags are left out because only the header
+/// parser assigns them; "fuzz dictionary spells every keyword" covers their
+/// spellings.
 const fixed_spelling_tags = blk: {
     @setEvalBranchQuota(100_000);
     var tags: []const Token.Tag = &.{};
@@ -123,7 +126,10 @@ const fixed_spelling_tags = blk: {
         // `OpPlus`, `KwIf`, ...: not `OpenRound` or `OpaqueName`.
         const operator_or_keyword = name.len > 2 and std.ascii.isUpper(name[2]) and
             (std.mem.startsWith(u8, name, "Op") or std.mem.startsWith(u8, name, "Kw"));
-        if (operator_or_keyword or punctuation) {
+        const header_keyword = for (Token.header_keywords.values()) |h| {
+            if (h == tag) break true;
+        } else false;
+        if ((operator_or_keyword and !header_keyword) or punctuation) {
             tags = tags ++ .{tag};
         }
     }
@@ -159,13 +165,16 @@ test "fuzz dictionary spells every keyword" {
     var entries = try readEntries(gpa);
     defer freeEntries(gpa, &entries);
 
-    for (Token.keywords.keys()) |keyword| {
-        const found = for (entries.items) |entry| {
-            if (std.mem.eql(u8, entry, keyword)) break true;
-        } else false;
-        if (!found) {
-            std.debug.print("roc.dict has no entry for the keyword \"{s}\"\n", .{keyword});
-            return error.MissingKeyword;
+    const keyword_tables = [_][]const []const u8{ Token.keywords.keys(), Token.header_keywords.keys() };
+    for (keyword_tables) |keywords| {
+        for (keywords) |keyword| {
+            const found = for (entries.items) |entry| {
+                if (std.mem.eql(u8, entry, keyword)) break true;
+            } else false;
+            if (!found) {
+                std.debug.print("roc.dict has no entry for the keyword \"{s}\"\n", .{keyword});
+                return error.MissingKeyword;
+            }
         }
     }
 }
