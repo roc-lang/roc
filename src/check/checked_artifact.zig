@@ -24647,7 +24647,7 @@ fn literalRequirementTypeIdentity(
     if (open_marks.len == 0 and !try store.rootContainsIdentityVariables(ty)) return key.bytes;
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     hasher.update(&key.bytes);
-    hasher.update(std.mem.sliceAsBytes(open_marks));
+    for (open_marks) |mark| hasher.update(std.mem.asBytes(&mark));
     for (try orderer.identityRoots(ty)) |variable| {
         const origin: u32 = @backingInt(store.identityOrigin(variable));
         hasher.update(std.mem.asBytes(&origin));
@@ -25404,11 +25404,11 @@ const SchemeTagUnions = struct {
     fn isAround(self: *SchemeTagUnions, scope: anytype, origin: CheckedTypeId) Allocator.Error!bool {
         var current: ?u32 = scope.scope;
         while (current) |id| {
-            if (std.mem.indexOfScalar(CheckedTypeId, try self.of(null, .{ .scope = id }), origin) != null) return true;
+            if (sliceContains(CheckedTypeId, try self.of(null, .{ .scope = id }), origin)) return true;
             current = if (self.templates.dispatch_scopes.items()[id].parent.get()) |parent| @backingInt(parent) else null;
         }
         const template = scope.template orelse return false;
-        return std.mem.indexOfScalar(CheckedTypeId, try self.of(null, .{ .template = template }), origin) != null;
+        return sliceContains(CheckedTypeId, try self.of(null, .{ .template = template }), origin);
     }
 
     /// Append to `marks` where `ty`, a type of this module at an edge in
@@ -25494,8 +25494,8 @@ const SchemeTagUnions = struct {
             const formal_types = self.typesOf(module);
             if (try formal_types.rootIsClosed(pair.formal)) continue;
             if ((try seen.getOrPut(self.allocator, pair)).found_existing) continue;
-            if (std.mem.indexOfScalar(CheckedTypeId, unions, pair.formal)) |index| {
-                if (wholes[index] == .none) wholes[index] = .of(pair.actual);
+            for (unions, wholes) |tag_union, *whole| {
+                if (tag_union == pair.formal and whole.* == .none) whole.* = .of(pair.actual);
             }
             const formal_payload = formal_types.payload(pair.formal);
             if (formal_payload == .alias) {
@@ -25617,7 +25617,7 @@ fn CheckedRow(comptime Label: type) type {
                     return if (Label == canonical.TagLabelId) store.tagLabelText(label) else store.recordFieldLabelText(label);
                 }
             }.of;
-            return std.mem.lessThan(u8, text(names, left.label), text(names, right.label));
+            return std.mem.order(u8, text(names, left.label), text(names, right.label)) == .lt;
         }
     };
 }
@@ -25681,7 +25681,7 @@ fn edgeTagUnions(
     const module: ?*const ImportedModuleView = if (projector) |p| &p.imported else null;
     const signature = tag_unions.signature(module, scheme);
     try tag_unions.relate(projector, unions, wholes, signature.use_ty, actual);
-    if (evidence.len == 0 or std.mem.indexOfScalar(collections.OptionalId(CheckedTypeId), wholes, .none) == null) return wholes;
+    if (evidence.len == 0 or !sliceContains(collections.OptionalId(CheckedTypeId), wholes, .none)) return wholes;
     if (evidence.len != signature.evidence_params.len) checkedArtifactInvariant("an edge's evidence differs from its callee's requirements", .{});
     for (signature.evidence_params, evidence) |param, entry| {
         const callable: CheckedTypeId = switch (entry.resolution) {
