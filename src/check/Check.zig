@@ -383,6 +383,10 @@ pending_record_updates: std.ArrayList(PendingRecordUpdate) = .empty,
 /// whose kind is still flex at a boundary that does not own its rank is
 /// retained for the scope that does (see `judgeRecordDestructBinds`).
 pending_record_destructs: std.ArrayList(PendingRecordDestruct) = .empty,
+/// The conflicts already reported for rows that opening a nominal
+/// application's backing builds, so uses of one written application report its
+/// conflict once (see `validateSettledNominalBackings`).
+reported_nominal_conflicts: std.AutoHashMapUnmanaged(NominalRowConflict, void) = .empty,
 /// Each record pattern's `..rest` binder, and the record pattern it belongs to
 /// (see `patternTakingFieldFromRest`).
 record_rest_binders: collections.DenseMapUnmanaged(CIR.Pattern.Idx, CIR.Pattern.Idx) = .empty,
@@ -2104,6 +2108,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .instantiated_field_kind_watermark = .keyed,
     .pending_record_updates = .boundary,
     .pending_record_destructs = .boundary,
+    .reported_nominal_conflicts = .keyed,
     .record_rest_binders = .keyed,
     .pending_destruct_schemes = .keyed,
     .pending_default_seen = .keyed,
@@ -11446,7 +11451,14 @@ fn validateSettledNominalBackings(
                     // A conflict another settled row already reported, as the
                     // row a constructor opened from this same application,
                     // is reported once.
-                    if (!reported_inner_parts.contains(self.types.resolveVar(conflict.inner.part_var).var_)) {
+                    const written: NominalRowConflict = .{
+                        .decl = decl_idx,
+                        .label = conflict.name,
+                        .argument = self.getRegionAt(conflict.inner.part_var),
+                    };
+                    if (!reported_inner_parts.contains(self.types.resolveVar(conflict.inner.part_var).var_) and
+                        !(try self.reported_nominal_conflicts.getOrPut(self.gpa, written)).found_existing)
+                    {
                         try self.reportRowUnionConflict(row, conflict, entry.origin, env);
                     }
                 } else continue;
@@ -11658,6 +11670,14 @@ fn nominalBackingExtension(
     }
     return range;
 }
+
+/// A label a declaration's backing and the argument written at `argument` both
+/// give one row.
+const NominalRowConflict = struct {
+    decl: types_mod.NominalDecl.Idx,
+    label: Ident.Idx,
+    argument: Region,
+};
 
 /// Two occurrences of one label along a row's extension chain that cannot be
 /// the same field or tag.

@@ -1263,7 +1263,7 @@ test "Monotype materialized list patterns retain graph element provenance" {
     try expectContains(materialized, "self.appendPendingMaterializeSteps(");
     try expectContains(materialized, "sequence_index == rest_index");
     try expectContains(materialized, "self.preRegisterPatternBindersAtNode(request.pattern, value_node)");
-    try expectContains(materialized, "self.relateRecordRestNodeToSource(value_node, rest_node)");
+    try expectContains(materialized, "self.graph.unify(field.ty, source_field_node)");
     try expectContains(materialized, "fn recordRestNodeForPattern(");
     try expectNotContains(materialized, "activeTypeFromCell");
     try expectNotContains(materialized, "activeTypeFromNode");
