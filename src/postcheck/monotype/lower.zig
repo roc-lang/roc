@@ -9851,7 +9851,8 @@ const Builder = struct {
     }
 
     /// Whether every type of a checked span is ground: no variable of any
-    /// kind, error, or pending payload is reachable from it.
+    /// kind, quantified tag tail, error, or pending payload is reachable from
+    /// it, so it is the same type in every specialization.
     fn checkedTypesGround(self: *Builder, view: ModuleView, tys: []const checked.CheckedTypeId) Allocator.Error!bool {
         if (tys.len == 0) return true;
         const key: CheckedSpanKey = .{ .view = @intFromPtr(view), .span = @intFromPtr(tys.ptr), .len = tys.len };
@@ -9865,7 +9866,8 @@ const Builder = struct {
             if ((try seen.getOrPut(ty)).found_existing) continue;
             switch (checkedPayload(view, ty)) {
                 .pending, .field_kind, .err, .flex, .rigid => break :walk false,
-                .empty_record, .empty_tag_union => {},
+                .empty_record => {},
+                .empty_tag_union => if (try view.types.rootVariesByUse(ty)) break :walk false,
                 .alias => |alias| {
                     try pending.append(self.allocator, alias.backing);
                     try pending.appendSlice(self.allocator, alias.args);
@@ -32112,17 +32114,18 @@ const BodyContext = struct {
     //
     // An instance of a checked type is pure under this context's evidence
     // when every variable it reaches is the substitution the evidence gives
-    // that variable and every other part is a function, tuple, empty row, or
-    // primitive. Such an instance has no cell of its own that a later
-    // relation could refine: its variables are the evidence's shared cells,
-    // and no representation evidence can attach to the rest. Two pure
+    // that variable and every other part is a function, tuple, empty row no
+    // use varies, or primitive. Such an instance has no cell of its own that
+    // a later relation could refine: its variables are the evidence's shared
+    // cells, and no representation evidence can attach to the rest. Two pure
     // instances of one checked type under one evidence are therefore the
     // same type wherever they occur, so a fresh pure instance related to a
     // class that already holds one adds nothing to that class.
 
     fn instantiatedNodeIsPure(self: *BodyContext, checked_ty: checked.CheckedTypeId) Allocator.Error!bool {
         return switch (self.view.types.payloadTag(checked_ty)) {
-            .empty_record, .empty_tag_union => true,
+            .empty_record => true,
+            .empty_tag_union => !try self.checkedTypeVariesByUse(checked_ty),
             .flex, .rigid, .alias, .record, .tag_union, .pending, .field_kind, .err => false,
             .function => {
                 const function = checkedPayload(self.view, checked_ty).function;

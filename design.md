@@ -8039,7 +8039,10 @@ uses lift unions into. Within one specialization each occurrence of a type
 that reaches such a tail is its own cell, since the specialization's request
 can lift two equal unions into two nominal types, and a resolved dispatch
 whose callable reaches one is `direct_parametric` (Synthesized Types, Decided
-Variables). The tail itself instantiates to a variable that closes to the
+Variables). A result one specialization derived from a checked type answers for
+another only when no use varies the type: a use site's evidence is derived once
+for all specializations that lower the site only when its substitution reaches
+neither a variable nor such a tail. The tail itself instantiates to a variable that closes to the
 empty tag union by default, not to a finished empty tag union: a captured
 interface relation keeps an undecided type's cells apart, but copies a
 finished type as one shared cell, which two requirements could then lift into
