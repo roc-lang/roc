@@ -4817,6 +4817,9 @@ pub const Function = struct {
     strip: bool,
     debug_locations: std.AutoHashMapUnmanaged(Instruction.Index, DebugLocation) = .empty,
     debug_values: []const Instruction.Index = &.{},
+    /// Data LLVM emits to a named section along with this function's address
+    /// range (the `pcsections` metadata kind).
+    pc_sections: Metadata.Optional = .none,
     extra: []const u32 = &.{},
 
     pub const Index = enum(u32) {
@@ -4869,6 +4872,12 @@ pub const Function = struct {
 
         pub fn setSubprogram(self: Index, subprogram: Metadata, builder: *Builder) void {
             self.ptrConst(builder).global.setDebugMetadata(subprogram, builder);
+        }
+
+        /// `pc_sections` is a tuple of section names, each followed by a
+        /// tuple of the constants to emit there after the address range.
+        pub fn setPcSections(self: Index, pc_sections: Metadata, builder: *Builder) void {
+            self.ptr(builder).pc_sections = pc_sections.toOptional();
         }
     };
 
@@ -10319,9 +10328,10 @@ pub fn print(self: *Builder, w: *Writer) (Writer.Error || Allocator.Error)!void 
                 try w.print(" section {f}", .{function.section.fmtQ(self)});
             }
             try self.printComdat(function.comdat, function.global, " ", w);
-            try w.print("{f}{f}", .{
+            try w.print("{f}{f}{f}", .{
                 function.alignment.fmt(" "),
                 try metadata_formatter.fmt(" !dbg ", global.dbg, null),
+                try metadata_formatter.fmt(" !pcsections ", function.pc_sections, null),
             });
         }
         if (function.instructions.len > 0) {
@@ -15237,6 +15247,12 @@ pub fn toBitcode(self: *Builder, allocator: Allocator, producer: Producer) bitco
                         try metadata_attach_block.writeAbbrevAdapted(MetadataAttachmentBlock.AttachmentGlobalSingle{
                             .kind = .dbg,
                             .metadata = dbg,
+                        }, metadata_adapter);
+                    }
+                    if (func.pc_sections.unwrap()) |pc_sections| {
+                        try metadata_attach_block.writeAbbrevAdapted(MetadataAttachmentBlock.AttachmentGlobalSingle{
+                            .kind = .pcsections,
+                            .metadata = pc_sections,
                         }, metadata_adapter);
                     }
 
