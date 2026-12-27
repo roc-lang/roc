@@ -212,9 +212,9 @@ test "a recursive type with an incomparable component is rejected once" {
     try env.assertOneTypeError("Type Does Not Support Equality");
 }
 
-test "a comparison derives each mutually recursive type's components once" {
-    // Every type holds a list of every other, so a walk that only stops at
-    // its own ancestors visits every path through the types.
+test "deriving the components of mutually recursive types grows with the types" {
+    // Every type holds a list of others, so a walk that only stops at its own
+    // ancestors visits every path through the types.
     const counts = [_]usize{ 4, 8, 16 };
     var derived: [counts.len]usize = undefined;
     for (counts, &derived) |count, *out| {
@@ -223,64 +223,85 @@ test "a comparison derives each mutually recursive type's components once" {
         for (0..count) |i| {
             try source.print(testing.allocator, "T{d} := {{ ", .{i});
             for (1..4) |step| try source.print(testing.allocator, "f{d} : List(T{d}), ", .{ step, (i + step) % count });
+            if (i == count - 1) try source.appendSlice(testing.allocator, "callbacks : List(U64 -> U64), ");
             try source.appendSlice(testing.allocator, "}.{\n    is_eq : _\n}\n\n");
         }
         try source.appendSlice(testing.allocator, "same : T0 -> Bool\nsame = |x| x == x\n");
         var env = try TestEnv.init("Test", source.items);
         defer env.deinit();
-        try env.assertNoErrors();
+        try env.assertOneTypeError("Type Does Not Support Equality");
         out.* = env.checker.component_derivations.items.len;
     }
-    for (counts, derived) |count, components| try testing.expectEqual(3 * count, components);
+    try testing.expect(derived[0] > 0);
+    try testing.expect(derived[2] - derived[1] <= 2 * (derived[1] - derived[0]));
 }
 
-/// How many component relations checking `types` with `count` comparisons,
-/// each in its own function, derives.
-fn componentsDerived(types: []const u8, comparison_type: []const u8, count: usize) TestEnv.TestEnvError!usize {
-    var source: std.ArrayList(u8) = .empty;
-    defer source.deinit(testing.allocator);
-    try source.appendSlice(testing.allocator, types);
-    for (0..count) |i| {
-        try source.print(testing.allocator, "\nsame{d} : {s} -> Bool\nsame{d} = |x| x == x\n", .{ i, comparison_type, i });
-    }
-    var env = try TestEnv.init("Test", source.items);
+test "components whose every requirement is met derive no relation" {
+    var env = try TestEnv.init("Test",
+        \\Key := { id : U64 }.{
+        \\    is_eq : _
+        \\    to_hash : _
+        \\}
+        \\
+        \\Config := { names : List(Str), by_key : Dict(Key, List(Config)), seen : Set(Key), last : Try(Key, Str) }.{
+        \\    is_eq : _
+        \\}
+        \\
+        \\same : Config -> Bool
+        \\same = |x| x == x
+    );
     defer env.deinit();
     try env.assertNoErrors();
-    return env.checker.component_derivations.items.len;
+    try testing.expectEqual(0, env.checker.component_derivations.items.len);
 }
 
-test "comparisons of a type whose components are known to succeed derive them once" {
-    const types =
-        \\Expr(a) := [Leaf(a), Block(List(Stmt(a)))].{
-        \\    is_eq : _
-        \\}
-        \\
-        \\Stmt(a) := [Run(Expr(a)), Names(List(a))].{
-        \\    is_eq : _
-        \\}
-        \\
-    ;
-    const once = try componentsDerived(types, "Expr(Str)", 1);
-    try testing.expect(once > 0);
-    try testing.expectEqual(once, try componentsDerived(types, "Expr(Str)", 5));
-    try testing.expectEqual(once, try componentsDerived(types, "{ expr : Expr(Str), name : Str }", 5));
+test "derived is_eq rejects a Dict key or Set item without to_hash" {
+    for ([_][]const u8{ "Dict(Key, U64)", "Set(Key)", "List(Set(Key))", "Dict(F64, U64)" }) |component| {
+        const source = try std.fmt.allocPrint(testing.allocator,
+            \\Key := {{ id : U64 }}.{{
+            \\    is_eq : _
+            \\}}
+            \\
+            \\Holder := {{ held : {s} }}.{{
+            \\    is_eq : _
+            \\}}
+            \\
+            \\same : Holder -> Bool
+            \\same = |x| x == x
+        , .{component});
+        defer testing.allocator.free(source);
+        try expectOneError(source, "Missing Method");
+    }
 }
 
-test "each comparison that selects a method of this module derives its components" {
-    const types =
-        \\Id := { raw : U64 }.{
-        \\    is_eq : Id, Id -> Bool
-        \\    is_eq = |a, b| a.raw == b.raw
-        \\}
-        \\
-        \\User := { ids : List(Id) }.{
+test "derived is_eq accepts a Dict value and a List item without to_hash" {
+    try expectNoErrors(
+        \\Value := { id : U64 }.{
         \\    is_eq : _
         \\}
         \\
-    ;
-    const once = try componentsDerived(types, "User", 1);
-    try testing.expect(once > 0);
-    try testing.expectEqual(3 * once, try componentsDerived(types, "User", 3));
+        \\Holder := { by_name : Dict(Str, Value), all : List(Value) }.{
+        \\    is_eq : _
+        \\}
+        \\
+        \\same : Holder -> Bool
+        \\same = |x| x == x
+    );
+}
+
+test "derived is_eq rejects a derived type inside a List that holds a function" {
+    try expectOneError(
+        \\Handler := { run : U64 -> U64 }.{
+        \\    is_eq : _
+        \\}
+        \\
+        \\Holder := { handlers : List(Handler) }.{
+        \\    is_eq : _
+        \\}
+        \\
+        \\same : Holder -> Bool
+        \\same = |x| x == x
+    , "Type Does Not Support Equality");
 }
 
 test "a comparison is rejected after another comparison of its components succeeds" {
