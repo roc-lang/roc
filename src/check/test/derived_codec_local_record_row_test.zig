@@ -215,3 +215,62 @@ test "derived encoder: a record literal's field kind pinned by an optional acces
 
     try test_env.assertNoErrors();
 }
+
+test "derived parser: a nominal argument's record used only through field access closes before generalization" {
+    const source =
+        \\Page(a) := { items : List(a) }.{
+        \\    parser_for : _
+        \\}
+        \\
+        \\names = |json| {
+        \\    page = Json.parse(json)?
+        \\    Page.{ items } = page
+        \\    Ok(List.map(items, |person| Str.concat(person.name, "!")))
+        \\}
+    ;
+
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+
+    try test_env.assertDefType("names", "Str -> Try(List(Str), [InvalidJson(Str)])");
+}
+
+test "derived parser: a nominal argument's record used only through field access closes outside any function" {
+    const source =
+        \\Page(a) := { items : List(a) }.{
+        \\    parser_for : _
+        \\}
+        \\
+        \\page = Json.parse("{\"items\":[{\"name\":\"Ann\"}]}")
+        \\
+        \\names = match page {
+        \\    Ok(Page.{ items }) => List.map(items, |person| Str.concat(person.name, "!"))
+        \\    Err(InvalidJson(_)) => []
+        \\}
+    ;
+
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+
+    try test_env.assertNoErrors();
+}
+
+test "derived encoder: a parameter record used only through field access is rejected inside a nominal argument" {
+    const source =
+        \\Page(a) := { items : List(a) }.{
+        \\    encoder_for : _
+        \\}
+        \\
+        \\show = |rec| {
+        \\    _ = Str.concat("", rec.name)
+        \\    Json.to_str(Page.{ items: [rec] })
+        \\}
+        \\
+        \\out = show({ name: "a", age: 3.U8 })
+    ;
+
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+
+    try test_env.assertOneTypeError("Record Fields Not Known");
+}
