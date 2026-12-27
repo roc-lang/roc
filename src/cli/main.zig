@@ -16597,7 +16597,7 @@ const LoadedUnitImages = struct {
                 var word: usize = 0;
                 for ([_]u64{ @intFromPtr(message.ptr), message.len, crashed }, [_]u32{ 0, 1, 16 }) |value, register| {
                     for (0..4) |quarter| {
-                        const imm: u32 = @truncate(value >> @intCast(quarter * 16));
+                        const imm: u32 = @as(u16, @truncate(value >> @intCast(quarter * 16)));
                         const opcode: u32 = if (quarter == 0) 0xd280_0000 else 0xf280_0000;
                         std.mem.writeInt(u32, stub[word * 4 ..][0..4], opcode | (@as(u32, @intCast(quarter)) << 21) | (imm << 5) | register, .little);
                         word += 1;
