@@ -2099,7 +2099,7 @@ const Certifier = struct {
     proc_locals: std.ArrayList(LIR.LocalId) = .empty,
     /// The dynamic products of the proc being certified that are views into
     /// bytes the proc's own locals hold; see `collectInlineViews`.
-    inline_views: std.AutoHashMapUnmanaged(LIR.LocalId, void) = .empty,
+    inline_views: collections.DenseMapUnmanaged(LIR.LocalId, void) = .empty,
     /// Join bodies of the proc being certified, for jump-following scans.
     join_bodies: collections.DenseMap(LIR.JoinPointId, LIR.CFStmtId),
     /// Forward topological component per join in the final-LIR control graph.

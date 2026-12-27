@@ -26497,11 +26497,12 @@ test "an outcome's refining switch is found past the RC statements placed before
         const result = try d.value(desc, .frame);
         const disc = try f.local(.u32);
         const record = try d.value(desc, .param);
-        f.store.getLocalPtr(record).product = try f.store.addStmtRow(LIR.ProductShape, .{
+        const shape = try f.store.addStmtRow(LIR.ProductShape, .{
             .layouts = try f.store.addU32Span(&.{ @backingInt(layout_mod.Idx.str), @backingInt(layout_mod.Idx.str) }),
             .slots = try f.store.addU32Span(&.{ 0, 1, 2 }),
             .descriptors = try f.store.addLocalSpan(&.{ desc, desc }),
         });
+        f.store.getLocalPtr(record).product = shape;
         const field = try f.local(.str);
         const ret = try f.ret(result);
         const refine = try f.switchStmt(disc, ret, ret, null);
