@@ -8152,6 +8152,19 @@ still quantifies with a requirement are published
 (`ModuleEnv.binding_scheme_enclosing_vars`), and both of the evidence pass's
 walks of a scheme, for its parameters and for its variables, stop at them.
 
+A binding can have the very type of the binding around it. In
+
+```roc
+count = |n| if n == 0 "z" else again(n - 1)
+again = count
+```
+
+`again` is checked, and its boundary closes, inside `count`'s, where `count`'s
+variable still belongs to an enclosing scope. The same happens to `k` in
+`f = |x| { k = f ... }`. The two bindings then share one scheme, and the outer
+one owns it. An enclosing boundary closes after those inside it, so of the
+bindings with one type, only what the last to close recorded is published.
+
 A local function whose scheme mentions such a variable reads the enclosing
 scope's evidence, so it is never promoted to a procedure of its own, which has
 no enclosing scope to read. It can mention one without capturing anything, by

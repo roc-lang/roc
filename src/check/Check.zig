@@ -689,9 +689,11 @@ type_schemes: std.ArrayListUnmanaged(TypeScheme) = .empty,
 /// Local schemes leave the solver's active scope before module publication.
 /// Preserve their codec contracts for checked local-procedure bodies.
 retired_binding_scheme_codec_requirements: std.ArrayListUnmanaged(PublishedBindingSchemeRequirement) = .empty,
-/// The variables of enclosing scopes that function-body bindings' schemes
-/// mention, recorded as each binding's boundary closes.
-scheme_enclosing_vars: std.ArrayListUnmanaged(SchemeEnclosingVar) = .empty,
+/// The bindings whose boundaries have closed, in that order, with the
+/// variables of enclosing scopes that each one's scheme mentions.
+closed_bindings: std.ArrayListUnmanaged(ClosedBinding) = .empty,
+/// The variables `closed_bindings` refers to.
+scheme_enclosing_vars: std.ArrayListUnmanaged(Var) = .empty,
 /// Active scheme lookup by stable source vars. Union-find representatives are
 /// deliberately not identities: unification may replace one at any time. Each
 /// binding explicitly registers its expression, pattern, and definition vars
@@ -2237,6 +2239,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .pending_predeclared_scheme_uses = .frame_partitioned,
     .type_schemes = .boundary,
     .retired_binding_scheme_codec_requirements = .keyed,
+    .closed_bindings = .keyed,
     .scheme_enclosing_vars = .keyed,
     .type_scheme_by_var = .keyed,
     .binding_scheme_nodes = .keyed,
@@ -5884,12 +5887,17 @@ fn finalizePromotedLocalProcedures(self: *Self) Allocator.Error!void {
 
     try self.finalizeLocalTypeContexts();
 
-    // A scheme that mentions a variable of an enclosing scope with a
-    // requirement reads that variable's evidence from the scope.
-    var sharing_schemes: collections.DenseMapUnmanaged(Var, void) = .empty;
-    defer sharing_schemes.deinit(self.gpa);
-    for (self.cir.binding_scheme_enclosing_vars.items()) |mention| {
-        try sharing_schemes.put(self.gpa, self.types.resolveVar(@fromBackingInt(@intCast(mention.scheme_root))).var_, {});
+    // A binding whose scheme mentions a variable of an enclosing scope with a
+    // requirement reads that variable's evidence from the scope. The enclosing
+    // binding can have the same type, so the binding itself is what counts.
+    var sharing_bindings: collections.DenseMapUnmanaged(Var, void) = .empty;
+    defer sharing_bindings.deinit(self.gpa);
+    for (self.closed_bindings.items) |binding| {
+        for (self.enclosingVarsOf(binding)) |enclosing_var| {
+            if (!try self.carriesRequirement(enclosing_var)) continue;
+            try sharing_bindings.put(self.gpa, binding.root, {});
+            break;
+        }
     }
 
     var candidates = self.local_procedure_candidates.constIterator();
@@ -5897,8 +5905,8 @@ fn finalizePromotedLocalProcedures(self: *Self) Allocator.Error!void {
         const pattern = entry.key_ptr.*;
         const candidate = entry.value_ptr.*;
         if (candidate.contextual) continue;
-        if (sharing_schemes.contains(self.types.resolveVar(ModuleEnv.varFrom(candidate.expr)).var_) or
-            sharing_schemes.contains(self.types.resolveVar(ModuleEnv.varFrom(pattern)).var_)) continue;
+        if (sharing_bindings.contains(ModuleEnv.varFrom(candidate.expr)) or
+            sharing_bindings.contains(ModuleEnv.varFrom(pattern))) continue;
         if (self.erroneous_value_patterns.contains(pattern)) continue;
         if (self.erroneous_value_exprs.contains(candidate.expr)) continue;
         if (self.hoistExprInvalidated(candidate.expr)) continue;
@@ -28023,6 +28031,7 @@ fn finishRecursiveGroupBoundary(self: *Self, defs: []const CIR.Def.Idx, member_r
             try self.bindTypeSchemeVar(expr_var, predeclared_scheme_var);
         }
     }
+    try self.recordSchemeEnclosingVars(member_roots, env);
     try self.retireNonGeneralizedTypeSchemes(member_roots);
     try self.retireStructurallyPublishedTypeSchemeRequirements(member_roots, env);
     try self.activateSchemeDeferredCodecConstraints(member_roots, env);
@@ -54651,18 +54660,29 @@ fn debugAssertSchemesOutsideBoundaryKeep(self: *Self, roots: []const BoundaryRoo
     }
 }
 
-/// A variable of an enclosing scope that the scheme of `scheme_root`, a
-/// binding in a function body, mentions.
-const SchemeEnclosingVar = struct { scheme_root: Var, enclosing_var: Var };
+/// A binding whose boundary has closed. The variables of enclosing scopes that
+/// its scheme mentions are those in `scheme_enclosing_vars` from
+/// `enclosing_vars_start`.
+const ClosedBinding = struct { root: Var, enclosing_vars_start: u32, enclosing_vars_len: u32 };
 
-/// Record what the schemes of the function-body bindings `roots`, whose
-/// boundary generalized them, share with the scopes around it: the variables
-/// of those scopes that each one's type and requirements mention, and which of
-/// its requirements its type leaves out (design.md "Enclosing Variables Of A
-/// Nested Scheme"). Only here do ranks still tell the two apart.
+fn enclosingVarsOf(self: *const Self, binding: ClosedBinding) []const Var {
+    return self.scheme_enclosing_vars.items[binding.enclosing_vars_start..][0..binding.enclosing_vars_len];
+}
+
+/// Record what the schemes of `roots`, whose boundary generalized them, share
+/// with the scopes around it: the variables of those scopes that each one's
+/// type and requirements mention, and which of its requirements its type
+/// leaves out (design.md "Enclosing Variables Of A Nested Scheme"). Only here
+/// do ranks still tell the two apart.
 fn recordSchemeEnclosingVars(self: *Self, roots: []const BoundaryRoot, env: *const Env) Allocator.Error!void {
     const rank = env.rank();
-    if (!hasEnclosingDefinition(rank)) return;
+    if (!hasEnclosingDefinition(rank)) {
+        // Nothing encloses these, so they own whatever a binding inside them
+        // with the same type recorded.
+        if (self.scheme_enclosing_vars.items.len == 0) return;
+        for (roots) |root| try self.closed_bindings.append(self.gpa, .{ .root = root.owner, .enclosing_vars_start = 0, .enclosing_vars_len = 0 });
+        return;
+    }
     const limit: ReachLimit = .{ .boundary = rank };
     var reached = self.reach_sets.acquire();
     defer self.reach_sets.release(&reached);
@@ -54680,6 +54700,7 @@ fn recordSchemeEnclosingVars(self: *Self, roots: []const BoundaryRoot, env: *con
                 _ = try self.collectReachableVarsWithin(requirement.constraint.fn_var, limit, &reached);
             }
         }
+        const start = self.scheme_enclosing_vars.items.len;
         var iter = reached.keyIterator();
         while (iter.next()) |var_| {
             const resolved = self.types.resolveVar(var_.*);
@@ -54688,27 +54709,51 @@ fn recordSchemeEnclosingVars(self: *Self, roots: []const BoundaryRoot, env: *con
                 .alias, .structure, .field_presence, .err => continue,
             }
             if (resolved.desc.rank == .generalized or @backingInt(resolved.desc.rank) >= @backingInt(rank)) continue;
-            try self.scheme_enclosing_vars.append(self.gpa, .{ .scheme_root = root.owner, .enclosing_var = resolved.var_ });
+            try self.scheme_enclosing_vars.append(self.gpa, resolved.var_);
         }
+        try self.closed_bindings.append(self.gpa, .{
+            .root = root.owner,
+            .enclosing_vars_start = @intCast(start),
+            .enclosing_vars_len = @intCast(self.scheme_enclosing_vars.items.len - start),
+        });
     }
 }
 
 /// Publish the enclosing variables that function-body schemes mention and that
 /// a scheme around them quantifies with a requirement. A variable that
 /// inference decided, or that nothing constrains, takes no evidence.
+///
+/// A binding can have the very type of the one around it, as `again` has in
+/// `count = |n| ... again(n - 1) ...` with `again = count`. The two then have
+/// one scheme, which the outermost of them owns. An enclosing binding's
+/// boundary closes after those inside it, so the last one to close with a type
+/// says which variables its scheme shares.
 fn publishSchemeEnclosingVars(self: *Self) Allocator.Error!void {
     const published = &self.cir.binding_scheme_enclosing_vars;
     published.clearRetainingCapacity();
+    if (self.scheme_enclosing_vars.items.len == 0) return;
+    var owners: collections.DenseMapUnmanaged(Var, u32) = .empty;
+    defer owners.deinit(self.gpa);
+    for (self.closed_bindings.items, 0..) |binding, position| {
+        try owners.put(self.gpa, self.types.resolveVar(binding.root).var_, @intCast(position));
+    }
+    for (self.closed_bindings.items, 0..) |binding, position| {
+        if (owners.get(self.types.resolveVar(binding.root).var_).? != position) continue;
+        for (self.enclosingVarsOf(binding)) |enclosing_var| {
+            if (!try self.carriesRequirement(enclosing_var)) continue;
+            _ = try published.append(self.gpa, .{
+                .scheme_root = @backingInt(binding.root),
+                .enclosing_var = @backingInt(enclosing_var),
+            });
+        }
+    }
+}
+
+/// Whether a variable that `var_` reaches carries a requirement.
+fn carriesRequirement(self: *Self, var_: Var) Allocator.Error!bool {
     var reached = self.reach_marks.acquire();
     defer self.reach_marks.release(&reached);
-    for (self.scheme_enclosing_vars.items) |mention| {
-        reached.clearRetainingCapacity();
-        if (!try self.collectReachableVarsWithin(mention.enclosing_var, .requirements, &reached)) continue;
-        _ = try published.append(self.gpa, .{
-            .scheme_root = @backingInt(mention.scheme_root),
-            .enclosing_var = @backingInt(mention.enclosing_var),
-        });
-    }
+    return self.collectReachableVarsWithin(var_, .requirements, &reached);
 }
 
 /// A relation published on a binding's scheme, when the binding left scope or

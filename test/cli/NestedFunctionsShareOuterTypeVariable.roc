@@ -176,3 +176,41 @@ compared_numbers = |r| {
 
 expect compared_numbers(2.U8) == [Bool.True, Bool.False, Bool.True, Bool.False, Bool.True, Bool.True]
 expect compared_numbers(1.5) == [Bool.False, Bool.False, Bool.False, Bool.False, Bool.False, Bool.False]
+
+# A binding inside another can be another name for it, or for a function of its
+# recursive group. The two have one type, and one scheme that holds its
+# requirements.
+own_name = |x, n| {
+	k = own_name
+	if (n == 0) x == x else k(x, n - 1)
+}
+
+expect own_name("a", 2.U64)
+expect own_name(7.U8, 2.U64)
+
+own_name_inside = |z| {
+	g = |x, n| {
+		h = g
+		if (n == 0) x == x and z == z else h(x, n - 1)
+	}
+	(g(z, 1.U8), g("s", 1.U8))
+}
+
+expect own_name_inside(3.U8) == (Bool.True, Bool.True)
+
+counted = |n| if (n == 0) "z" else counted_again(n - 1)
+
+counted_again = counted
+
+expect counted_again(3.U8) == "z"
+expect counted(2.U64) == "z"
+
+first_of_three = |n, x| if (n == 0) x == x else second_of_three(n - 1, x)
+
+second_of_three = third_of_three
+
+third_of_three = |n, x| if (n == 0) x == x else first_of_three(n - 1, x)
+
+expect first_of_three(3.U8, "s")
+expect second_of_three(3.U8, 7.U64)
+expect third_of_three(2.U8, [1.U8])
