@@ -232,7 +232,7 @@ NO CHANGE
 				(s-let
 					(p-assign (ident "_$immutable"))
 					(e-num (value "0")))
-				(e-dispatch-call (method "plus") (constraint-fn-var 259)
+				(e-dispatch-call (method "plus") (constraint-fn-var 249)
 					(receiver
 						(e-lookup-local
 							(p-assign (ident "n"))))
