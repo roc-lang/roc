@@ -64207,11 +64207,22 @@ fn dispatchStateVarIsSettled(self: *Self, var_: Var) Allocator.Error!bool {
 
 /// Inference has finished, so judge every repeated state it left undecided:
 /// a state whose types still aren't known is a recursive dispatch error.
+///
+/// Inspection's use of an override is a function `T -> Str`: it is called at
+/// every instantiation of its owner, and the rest of the instance is fixed by
+/// nothing else. So a variable a requirement of that use still exposes is
+/// quantified, as one in the body of a function making the same call is.
 fn settleDispatchRepeats(self: *Self, env: *Env) Allocator.Error!void {
     self.settling_dispatch_repeats = true;
     defer self.settling_dispatch_repeats = false;
     if (env.deferred_static_dispatch_constraints.items().len > 0) {
         try self.checkStaticDispatchConstraints(env, true);
+    }
+    if (self.open_recursive_dispatches.items.len == 0) return;
+    var inspect_uses: collections.DenseMapUnmanaged(Var, void) = .empty;
+    defer inspect_uses.deinit(self.gpa);
+    for (self.cir.inspect_override_instances.items()) |instance| {
+        try inspect_uses.put(self.gpa, instance.callableVar(), {});
     }
     var index: usize = 0;
     while (index < self.open_recursive_dispatches.items.len) : (index += 1) {
@@ -64219,6 +64230,7 @@ fn settleDispatchRepeats(self: *Self, env: *Env) Allocator.Error!void {
         const instantiation = self.dispatch_target_instantiations.items[open.instantiation];
         if (try self.dispatchStateVarIsSettled(instantiation.receiver_var) and
             try self.dispatchStateVarIsSettled(open.constraint.fn_var)) continue;
+        if (inspect_uses.contains(self.dispatchDerivationRoot(open.constraint.fn_var))) continue;
         try self.rejectRecursiveStaticDispatch(instantiation.receiver_var, open.constraint, env, open.failure_expr.get(), null);
     }
     self.open_recursive_dispatches.clearRetainingCapacity();

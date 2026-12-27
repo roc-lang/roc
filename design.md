@@ -18684,7 +18684,10 @@ callable, remains a recursive-dispatch error: `settleDispatchRepeats` rejects
 each repeat still waiting and each closed state with a variable neither concrete
 nor quantified. A quantified variable needs no more inference, since each
 instantiation supplies it, so a method that never returns closes with its result
-quantified, as a plain `loop = |x| loop(x)` does. Target selection is also rejected when it re-enters an
+quantified, as a plain `loop = |x| loop(x)` does. Inspection's use of an override
+(Inspect Overrides) is a function `T -> Str` called at every instantiation of
+its owner, so every variable a requirement of that use exposes counts as
+quantified, as it would in the body of a function making the same call. Target selection is also rejected when it re-enters an
 ancestor edge's exact binding with a settled receiver that strictly structurally
 contains that ancestor's settled receiver. Every child constraint minted by
 selecting a target records its parent edge, so the parent graph is
