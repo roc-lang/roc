@@ -4765,11 +4765,18 @@ Existing read and declaration nodes retain their own occurrence data. Any toolin
 indexes over these explicit occurrences belong to the tooling snapshot and are not
 built or serialized by ordinary compilation.
 
-The `$` prefix is a naming convention enforced only as a declaration-site
-warning. Canonicalization reports a mutable binder whose name lacks `$`, or an
-immutable binder whose name starts with `$`, when it identifies the source
-construct as a declaration. Identifier references do not report this warning,
-and neither parsing nor identifier interning treats `$` as a mutability marker.
+The `$` prefix (or `_$`, for an intentionally unused `var`) is a naming
+convention. For binders it is enforced only as a declaration-site warning.
+Canonicalization reports a mutable binder whose name lacks `$`, or an immutable
+binder whose name starts with `$` or `_$`, when it identifies the source
+construct as a declaration. Identifier references do not report this warning.
+Record field labels and package shorthands may never be spelled with `$` or
+`_$`; the parser reports `record_field_name_cannot_be_var` for such a label and
+parses on as if it were spelled normally, so each one gives exactly one error.
+A method or module member name after `.` is never declared with `var` either,
+so the parser reports `dot_name_cannot_be_var` for one spelled that way and
+parses on the same way.
+Neither parsing nor identifier interning treats `$` as a mutability marker.
 Lowering reads a binder's reassignability directly from its CIR pattern tag.
 
 A `var` belongs to the function that declares it. Canonicalization rejects any
@@ -40296,6 +40303,20 @@ are explicitly disabled, so choosing a platform host and choosing instructions
 cannot drift apart. `host_cpu.zig` maps the contract's features to CPUID or OS
 feature queries, and a compile-time equality check rejects any detector mapping
 that does not cover the contract exactly.
+
+The compiler's own floor is separate from every target's. `compiler_host` in
+`src/target/mod.zig` declares the oldest macOS a released compiler runs on and
+the CPU features it uses beyond the architecture baseline, which are SHA-256 on
+AArch64 and nothing elsewhere. `build.zig` compiles for that declaration, and
+`main` asks the OS about the same features before running any command, so a CPU
+without them gets an error naming the missing instructions instead of `Illegal
+instruction`. The query is one OS lookup on AArch64 Linux and Windows and is
+not compiled in anywhere else.
+
+`docs/supported-systems.md` is the one place that tells users what the compiler
+and its targets require. `zig build run-check-supported-systems` renders each
+requirement from `src/target/mod.zig` and Zig's default OS versions and fails if
+the page says something else, so a change to a requirement updates the page.
 
 Every target for which Roc raises the architecture floor has a `v1` twin. On
 x86-64, `x64v1*` means the psABI x86-64-v1 floor (SSE2 and no later
