@@ -924,18 +924,15 @@ const DemandAnalyzer = struct {
     const NamedFn = union(enum) { lambda: CIR.Expr.Idx, def: CIR.Def.Idx, computed };
 
     fn namedFn(self: *const DemandAnalyzer, expr_idx: CIR.Expr.Idx, local_callables: ?*const LocalCallables) NamedFn {
-        switch (self.cir.store.exprKind(expr_idx)) {
-            .e_lambda => return .{ .lambda = expr_idx },
-            .e_closure => return .{ .lambda = self.cir.store.exprView(expr_idx).e_closure.decode().lambda_idx },
-            .e_lookup_local => {
-                const pattern = self.cir.store.exprView(expr_idx).e_lookup_local.decode().pattern_idx;
-                if (local_callables) |locals| {
-                    if (locals.get(pattern)) |lambda| return .{ .lambda = lambda };
-                }
-                return if (self.pattern_to_def.get(pattern)) |def| .{ .def = def } else .computed;
-            },
-            else => return .computed,
+        const kind = self.cir.store.exprKind(expr_idx);
+        if (kind == .e_lambda) return .{ .lambda = expr_idx };
+        if (kind == .e_closure) return .{ .lambda = self.cir.store.exprView(expr_idx).e_closure.decode().lambda_idx };
+        if (kind != .e_lookup_local) return .computed;
+        const pattern = self.cir.store.exprView(expr_idx).e_lookup_local.decode().pattern_idx;
+        if (local_callables) |locals| {
+            if (locals.get(pattern)) |lambda| return .{ .lambda = lambda };
         }
+        return if (self.pattern_to_def.get(pattern)) |def| .{ .def = def } else .computed;
     }
 
     /// The lambda a definition evaluates to, following definitions that only
