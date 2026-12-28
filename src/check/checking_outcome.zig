@@ -15,7 +15,7 @@ const Allocator = std.mem.Allocator;
 pub const Status = enum(u32) { diagnostic_free, with_diagnostics };
 /// A range in the stored diagnostic text pool.
 pub const Text = extern struct { start: u32, len: u32 };
-/// A snapshot and its preserved display text.
+/// A snapshot and its preserved display text, where clause included.
 pub const Formatted = extern struct { snapshot: snapshot.SnapshotContentIdx, text: Text };
 /// Pointer-free snapshot tag with its preserved display text.
 pub const Tag = struct {
@@ -97,7 +97,7 @@ pub fn capture(allocator: Allocator, checker: anytype, scope: ?*const dependenci
     var formatted = std.ArrayList(Formatted).empty;
     for (0..@as(usize, @intCast(snapshots.contents.len()))) |i| {
         const id: snapshot.SnapshotContentIdx = @fromBackingInt(@as(u32, @intCast(i)));
-        if (snapshots.formatted_strings.get(id)) |bytes| try formatted.append(allocator, .{ .snapshot = id, .text = try appendText(allocator, &text, bytes) });
+        if (snapshots.formatted_strings.get(.{ .idx = id, .where_clause = .shown })) |bytes| try formatted.append(allocator, .{ .snapshot = id, .text = try appendText(allocator, &text, bytes) });
     }
     const fields = try allocator.alloc(snapshot.SnapshotRecordField, @intCast(snapshots.record_fields.len()));
     for (fields, 0..) |*field, i| field.* = snapshots.record_fields.get(@fromBackingInt(@as(u32, @intCast(i))));
@@ -183,7 +183,8 @@ pub fn installRendering(
         const text = try allocator.dupe(u8, self.text[formatted.text.start..][0..formatted.text.len]);
         errdefer allocator.free(text);
         try snapshots.formatted_log.ensureUnusedCapacity(allocator, 1);
-        try snapshots.formatted_strings.put(allocator, formatted.snapshot, text);
-        snapshots.formatted_log.appendAssumeCapacity(formatted.snapshot);
+        const key: snapshot.Store.FormattedKey = .{ .idx = formatted.snapshot, .where_clause = .shown };
+        try snapshots.formatted_strings.put(allocator, key, text);
+        snapshots.formatted_log.appendAssumeCapacity(key);
     }
 }

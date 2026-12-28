@@ -841,28 +841,12 @@ pub fn compileBitcodeToObject(gpa: Allocator, std_io: std.Io, config: CompileCon
             // declines these helpers once a caller crosses its size budget --
             // at which point a hot loop's straight-line appends degrade into
             // out-of-line calls exactly where staying inline matters most.
-            // The unchecked leaf helpers behind that failure are pinned with
-            // alwaysinline in every mode: they are tiny and non-recursive, so
-            // inlining them is right at any caller size.
-            // The str concat wrapper is pinned for the same reason: its small-into-
-            // small path is a few word operations that only pay off in registers
-            // at the call site, and every other case is already a call to its
-            // noinline out-of-line half. The str append wrapper, which generated
-            // renderings join their pieces with, is not pinned: it is only the
-            // call to that out-of-line half, so it gets the hint like any other
-            // linked builtin, and a copy of it at a site is a call for a call.
+            // The builtins `BuiltinFn.inlinePin` names are pinned with
+            // alwaysinline instead, so they are inlined at any caller size.
             const inlinehint_kind = externs.LLVMGetEnumAttributeKindForName("inlinehint", "inlinehint".len);
             const inlinehint_attr = externs.LLVMCreateEnumAttribute(externs.LLVMGetModuleContext(builtins_module), inlinehint_kind, 0);
             const alwaysinline_kind = externs.LLVMGetEnumAttributeKindForName("alwaysinline", "alwaysinline".len);
             const alwaysinline_attr = externs.LLVMCreateEnumAttribute(externs.LLVMGetModuleContext(builtins_module), alwaysinline_kind, 0);
-            const pinned_inline_suffixes = [_][]const u8{
-                "roc_builtins_list_append_unsafe",
-                "roc_builtins_list_append_range_within_unsafe",
-                "roc_builtins_list_slack_unique",
-                "roc_builtins_list_replace",
-                "roc_builtins_list_owned_unique",
-                "roc_builtins_str_concat",
-            };
             var builtin_func = externs.LLVMGetFirstFunction(builtins_module);
             while (builtin_func) |fv| : (builtin_func = externs.LLVMGetNextFunction(fv)) {
                 if (externs.LLVMIsDeclaration(fv) != 0) continue;
@@ -872,13 +856,14 @@ pub fn compileBitcodeToObject(gpa: Allocator, std_io: std.Io, config: CompileCon
                 var name_len: usize = 0;
                 const name_ptr = externs.LLVMGetValueName2(fv, &name_len);
                 const name = name_ptr[0..name_len];
-                var pinned = false;
-                for (pinned_inline_suffixes) |suffix| {
-                    if (std.mem.endsWith(u8, name, suffix)) {
-                        pinned = true;
-                        break;
-                    }
-                }
+                // Zig qualifies a wrapper's own symbol with its container.
+                const symbol = name[if (std.mem.findScalarLast(u8, name, '.')) |dot| dot + 1 else 0..];
+                const pin: BuiltinFn.InlinePin = if (BuiltinFn.fromSymbolName(symbol)) |builtin_fn| builtin_fn.inlinePin() else .none;
+                const pinned = switch (pin) {
+                    .none => false,
+                    .speed_build => config.optimization == .speed,
+                    .every_build => true,
+                };
                 if (pinned) {
                     externs.LLVMAddAttributeAtIndex(fv, LLVMAttributeFunctionIndex, alwaysinline_attr);
                 } else if (config.optimization != .size) {

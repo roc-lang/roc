@@ -720,7 +720,7 @@ fn emitConstraints(
     constraints: StaticDispatchConstraint.SafeList.Range,
     entry: StackEntry,
     source: WalkSource,
-    open_row_value: bool,
+    row_tail: bool,
     scratch: *Scratch,
     out: *std.ArrayListUnmanaged(EvidenceParam),
 ) Allocator.Error!void {
@@ -747,9 +747,15 @@ fn emitConstraints(
             try out.append(gpa, .{
                 .dispatcher_var = dispatcher_root,
                 .constraint = constraint,
-                .source = if (open_row_value) (if (constraint.receiver == .open_row_value) .open_row_value else .row_remainder) else switch (source) {
-                    .scheme_callable => .scheme_callable,
-                    .constraint_callable => |constraint_callable| .{ .constraint_callable = constraint_callable },
+                // The walk can reach a row variable first as a type of its own
+                // (a type argument, a rest binder's type); a requirement about
+                // the value its row ends stays one wherever it is reached.
+                .source = switch (constraint.receiver) {
+                    .open_row_value => .open_row_value,
+                    .holder => if (row_tail) .row_remainder else switch (source) {
+                        .scheme_callable => .scheme_callable,
+                        .constraint_callable => |constraint_callable| .{ .constraint_callable = constraint_callable },
+                    },
                 },
                 .path_node = entry.path_node,
                 .path_len = entry.path_len,
