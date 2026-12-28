@@ -321,7 +321,6 @@ pub const StatementData = union(enum) {
     /// Which variant a statement's shape is, without its fields.
     pub const Kind = std.meta.Tag(@This());
 
-    /// A declaration (`declIsRecursive`).
     decl: struct { pattern: PatternId, expr: ExprId },
     /// A local function binding promoted to a procedure of its own.
     promoted_proc: struct { pattern: PatternId, expr: ExprId },
@@ -426,8 +425,6 @@ pub const Binder = struct {
     /// The binder of a promoted local procedure, which names a top-level
     /// procedure rather than a value of the body declaring it.
     is_promoted: bool,
-    /// Bound by a recursive value declaration.
-    recursive_value: bool,
 };
 
 /// The first node id of a module. Id zero is the node store's reserved node,
@@ -741,11 +738,6 @@ pub const CheckedBodies = struct {
         return refs.exprIsRetired(id);
     }
 
-    /// Whether a declaration statement binds a recursive value.
-    pub fn declIsRecursive(self: *const CheckedBodies, id: StatementId) bool {
-        return self.index().isRecursiveDecl(id);
-    }
-
     pub fn externalSymbolName(self: *const CheckedBodies, ident: Ident.Idx) canonical.ExternalSymbolNameId {
         return self.names.lookupExternalSymbolIdent(&self.env.common.idents, ident) orelse invariant("a hosted symbol name was not interned");
     }
@@ -992,15 +984,8 @@ pub const CheckedBodies = struct {
     /// The tag a structural equality compares by discriminant alone: a
     /// payload-free tag on either side.
     pub fn tagDiscriminantEquality(self: *const CheckedBodies, lhs: ExprId, rhs: ExprId) ?TagDiscriminantEquality {
-        if (self.zeroPayloadTag(rhs)) |tag| return .{ .value = lhs, .tag = self.tagLabel(tag) };
-        if (self.zeroPayloadTag(lhs)) |tag| return .{ .value = rhs, .tag = self.tagLabel(tag) };
-        return null;
-    }
-
-    fn zeroPayloadTag(self: *const CheckedBodies, id: ExprId) ?Ident.Idx {
-        const data = self.store().getExpr(id);
-        if (data == .e_zero_argument_tag) return data.e_zero_argument_tag.name;
-        if (data == .e_tag and data.e_tag.args.span.len == 0) return data.e_tag.name;
+        if (self.store().payloadFreeTag(rhs)) |tag| return .{ .value = lhs, .tag = self.tagLabel(tag) };
+        if (self.store().payloadFreeTag(lhs)) |tag| return .{ .value = rhs, .tag = self.tagLabel(tag) };
         return null;
     }
 
@@ -1372,7 +1357,6 @@ pub const CheckedBodies = struct {
             .is_scheme_alias = module_index.isSchemeAlias(pattern_id),
             .destructured_alias = module_index.destructuredAliasDecl(pattern_id),
             .is_promoted = module_index.isPromotedPattern(pattern_id),
-            .recursive_value = module_index.isRecursiveBinder(pattern_id),
         };
     }
 

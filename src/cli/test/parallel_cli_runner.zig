@@ -664,11 +664,11 @@ const CustomCase = enum {
     generated_graph_5_5,
     generated_graph_2_100,
     generated_graph_200_5,
-    issue_11133_llvm_emit_scaling,
     issue_13443_type_checking_rss_window,
     list_builtin_inlined,
     issue_13209_try_exit_loop_state_in_registers,
     issue_13998_list_set_inlined,
+    issue_14858_list_swap_inlined,
     default_platform_linux_disassembly,
     default_platform_build_x64glibc,
     default_platform_build_arm64glibc,
@@ -683,6 +683,7 @@ const CustomCase = enum {
     default_platform_float_libcalls_x64netbsd,
     default_platform_build_x64openbsd,
     default_platform_float_libcalls_x64openbsd,
+    default_platform_large_copy,
     default_platform_build_wasm32,
     default_platform_wasm32_archive_reproducible,
     native_build_thread_count_reproducible,
@@ -1074,11 +1075,11 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .generated_graph_5_5,
         .generated_graph_2_100,
         .generated_graph_200_5,
-        .issue_11133_llvm_emit_scaling,
         .issue_13443_type_checking_rss_window,
         .list_builtin_inlined,
         .issue_13209_try_exit_loop_state_in_registers,
         .issue_13998_list_set_inlined,
+        .issue_14858_list_swap_inlined,
         .native_build_thread_count_reproducible,
         .issue_12798_cache_determinism,
         .native_build_excerpt_round_trip,
@@ -1237,6 +1238,7 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .glue_spec_with_errors,
         .glue_c_tests,
         .glue_type_name_plan_tests,
+        .default_platform_large_copy,
         .glue_rust_tests,
         .roc_test_skips_url_dependency_expects,
         .issue_12592_inference_reuse_current_tests,
@@ -1280,12 +1282,31 @@ fn hostOnlySkipFor(spec: CliCase, host_only: bool) ?[]const u8 {
         else
             null,
         .custom => |custom| switch (customCaseTargetRequirement(custom)) {
-            .host_only => null,
+            .host_only => interpreterBuildSkip(custom, spec.backend),
             .target => |target| if (target.matchesHostOsAndArch()) null else reason,
             .cross_targets => reason,
         },
         .snapshot_program => null,
     };
+}
+
+/// Cases that run `roc build` on a platform with no glibc host.
+const no_glibc_host_build_cases = [_]CustomCase{
+    .build_warning,
+    .issue_12859_build_then_test_boxy,
+    .issue_12859_build_then_test_lss,
+};
+
+/// The interpreter backend builds only for `roc`'s own target, and a
+/// host-only `roc` is a glibc executable on glibc Linux.
+fn interpreterBuildSkip(custom: CustomCase, backend: ?OptMode) ?[]const u8 {
+    if (backend != .interpreter) return null;
+    const native = RocTarget.detectNative();
+    if (native != .x64glibc and native != .arm64glibc) return null;
+    for (no_glibc_host_build_cases) |case| {
+        if (case == custom) return "the interpreter builds only for glibc here, and this case's platform has no glibc host (-Dhost-only build)";
+    }
+    return null;
 }
 
 fn hostOnlySkip(spec: CliCase) ?[]const u8 {
@@ -1313,8 +1334,6 @@ const CliCase = struct {
     /// `--timeout` default: perf-regression guards tighten it to fail fast,
     /// while known-slow cases (e.g. the JSON round-trip) loosen it.
     timeout_ms: ?u64 = null,
-    /// Wall-clock scaling comparisons require no competing runner cases.
-    scheduling: enum { parallel, exclusive } = .parallel,
     body: Body,
 
     const Body = union(enum) {
@@ -1817,7 +1836,7 @@ const to_inspect_override_forms_stdout =
     \\{ v: Lambda(1) } [Lambda(1)] { v: LambdaAnn(2) } [LambdaAnn(2)] { v: Alias(3) } [Alias(3)] { v: AliasAnn(4) } [AliasAnn(4)] { v: HelperAnn(5) } [HelperAnn(5)] { v: { count: 6 } } [{ count: 6 }]
     \\LocalLambda(1) LocalLambdaAnn(2) LocalAlias(3) LocalAliasAnn(4)
     \\{ v: LocalLambda(1) } [LocalLambda(1)] { v: LocalLambdaAnn(2) } [LocalLambdaAnn(2)] { v: LocalAlias(3) } [LocalAlias(3)] { v: LocalAliasAnn(4) } [LocalAliasAnn(4)]
-    \\Plain Shown("x") { inner: 3 } { v: Shown([1]) } [Shown([1])]
+    \\Plain Shown("x") { inner: 3 } { inner: 4 } { v: Shown([1]) } [Shown([1])]
     \\Lambda(7) Alias(8) LocalAlias(9) 10
     \\
 ;
@@ -2060,6 +2079,7 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "issue 14023: List.set fallback rereads a record whose only refcounted field it took, after a closure call (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/arc_complete_field_set_after_erased_call.roc", .stdout_exact = "[2, 2] [1, 2]" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 14023: List.set fallback rereads a record whose only refcounted field it took, after a closure call (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/arc_complete_field_set_after_erased_call.roc", .stdout_exact = "[2, 2] [1, 2]" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 14023: List.set fallback rereads a record whose only refcounted field it took, after a closure call (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed" }, .roc_file = "test/echo/arc_complete_field_set_after_erased_call.roc", .stdout_exact = "[2, 2] [1, 2]" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14459: a generic queue that calls itself with its lists swapped keeps them alive (dev, --specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=no" }, .roc_file = "test/echo/issue_14459_generic_queue.roc", .stdout_exact = "[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12810: keep_if over a match on a Try with several Ok constructors (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter" }, .roc_file = "test/echo/arc_keep_if_try_match.roc", .stdout_exact = "1" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12810: keep_if over a match on a Try with several Ok constructors (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/arc_keep_if_try_match.roc", .stdout_exact = "1" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12810: keep_if over a match on a Try with several Ok constructors (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/arc_keep_if_try_match.roc", .stdout_exact = "1" } } },
@@ -3005,8 +3025,8 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "issue 11740: Boxy carries literal evidence through generated codec callbacks (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--specialize=no" }, .roc_file = "test/echo/issue_11740_generated_callbacks.roc", .stdout_exact = "{\"items\":[\"no\"]}{\"items\":[\"no\"]}", .occurrences = &.{.{ .stream = .stderr, .text = "[dbg] \"low\"", .count = 2 }} } } },
     .{ .id = 0, .suite = .echo, .name = "issue 11740: Boxy converts a custom quoted literal in generic code at compile time (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--specialize=no" }, .roc_file = "test/echo/issue_11740.roc", .stdout_exact = "2", .occurrences = &.{.{ .stream = .stderr, .text = "[dbg] \"low\"", .count = 1 }} } } },
     .{ .id = 0, .suite = .echo, .name = "issue 11740: Boxy converts a custom quoted literal in generic code at compile time (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--specialize=no" }, .roc_file = "test/echo/issue_11740.roc", .stdout_exact = "2", .occurrences = &.{.{ .stream = .stderr, .text = "[dbg] \"low\"", .count = 1 }} } } },
-    .{ .id = 0, .suite = .echo, .name = "issue 11992: Boxy recursive values captured through functions (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--specialize=no" }, .roc_file = "test/echo/issue_11992_boxy_recursive_values.roc", .stdout_exact = "abababababab,oo,5.0,tt,gg,7,xxx2,done,big,h" } } },
-    .{ .id = 0, .suite = .echo, .name = "issue 11992: Boxy recursive values captured through functions (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--specialize=no" }, .roc_file = "test/echo/issue_11992_boxy_recursive_values.roc", .stdout_exact = "abababababab,oo,5.0,tt,gg,7,xxx2,done,big,h" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 11992: Boxy top-level value referring to itself through a function (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--specialize=no" }, .roc_file = "test/echo/issue_11992_boxy_top_level_recursive_value.roc", .stdout_exact = "tt,xxx2,done,big,h" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 11992: Boxy top-level value referring to itself through a function (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--specialize=no" }, .roc_file = "test/echo/issue_11992_boxy_top_level_recursive_value.roc", .stdout_exact = "tt,xxx2,done,big,h" } } },
     .{ .id = 0, .suite = .echo, .name = "open tag rows compared, hashed, and inspected in generic code (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--specialize=no" }, .roc_file = "test/echo/boxy_open_union_methods.roc", .stdout_exact = "True,False,True,False,True,True,True,False,True,False,2.0,3,4,3,nope;Yes(2.0);Pair(weird, \"x\");,10.0" } } },
     .{ .id = 0, .suite = .echo, .name = "open tag rows compared, hashed, and inspected in generic code (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--specialize=no" }, .roc_file = "test/echo/boxy_open_union_methods.roc", .stdout_exact = "True,False,True,False,True,True,True,False,True,False,2.0,3,4,3,nope;Yes(2.0);Pair(weird, \"x\");,10.0" } } },
     .{ .id = 0, .suite = .echo, .name = "open tag rows compared, hashed, and inspected in generic code (interpreter, specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--specialize=yes" }, .roc_file = "test/echo/boxy_open_union_methods.roc", .stdout_exact = "True,False,True,False,True,True,True,False,True,False,2.0,3,4,3,nope;Yes(2.0);Pair(weird, \"x\");,10.0" } } },
@@ -3185,6 +3205,62 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "echo platform: issue 12016 lambdas a record stores through a conditional (dev backend)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache" }, .roc_file = "test/echo/issue_12016_stored_branch_lambdas.roc", .stdout_exact = "hi\nmatch\nblock\nlist\n" } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: issue 12016 lambdas a record stores through a conditional (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/issue_12016_stored_branch_lambdas.roc", .stdout_exact = "hi\nmatch\nblock\nlist\n" } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: issue 12016 lambdas a record stores through a conditional (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/issue_12016_stored_branch_lambdas.roc", .stdout_exact = "hi\nmatch\nblock\nlist\n" } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: recursive definitions share what they require of their types (interpreter, specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/recursive_group_requirements.roc", .exit = .success, .stdout_exact = recursive_group_requirements_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: recursive definitions share what they require of their types (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/recursive_group_requirements.roc", .exit = .success, .stdout_exact = recursive_group_requirements_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: recursive definitions share what they require of their types (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/recursive_group_requirements.roc", .exit = .success, .stdout_exact = recursive_group_requirements_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: recursive definitions share what they require of their types (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/recursive_group_requirements.roc", .exit = .success, .stdout_exact = recursive_group_requirements_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a method of a local type converts its literals at each call's types (interpreter, specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/local_method_literals.roc", .exit = .success, .stdout_exact = "8 8.5 3\n(2, 5, 6)\n(2.5, 5, 6)\n4 z 3\n" } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a method of a local type converts its literals at each call's types (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/local_method_literals.roc", .exit = .success, .stdout_exact = "8 8.5 3\n(2, 5, 6)\n(2.5, 5, 6)\n4 z 3\n" } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a method of a local type converts its literals at each call's types (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/local_method_literals.roc", .exit = .success, .stdout_exact = "8 8.5 3\n(2, 5, 6)\n(2.5, 5, 6)\n4 z 3\n" } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a method of a local type converts its literals at each call's types (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/local_method_literals.roc", .exit = .success, .stdout_exact = "8 8.5 3\n(2, 5, 6)\n(2.5, 5, 6)\n4 z 3\n" } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a method of a local type another module declares converts its literals at each use's types (interpreter, specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/local_method_literals_import.roc", .exit = .success, .stdout_exact = "Ok(130)\nOk(129.5)\nOk(131) Ok(119)\n(11, 12, (21, 32))\n" } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a method of a local type another module declares converts its literals at each use's types (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/local_method_literals_import.roc", .exit = .success, .stdout_exact = "Ok(130)\nOk(129.5)\nOk(131) Ok(119)\n(11, 12, (21, 32))\n" } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a method of a local type another module declares converts its literals at each use's types (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/local_method_literals_import.roc", .exit = .success, .stdout_exact = "Ok(130)\nOk(129.5)\nOk(131) Ok(119)\n(11, 12, (21, 32))\n" } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a method of a local type another module declares converts its literals at each use's types (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/local_method_literals_import.roc", .exit = .success, .stdout_exact = "Ok(130)\nOk(129.5)\nOk(131) Ok(119)\n(11, 12, (21, 32))\n" } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a method of a local type keeps its codecs outside its function (interpreter, specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/local_type_codecs.roc", .exit = .success, .stdout_exact = local_type_codecs_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a method of a local type keeps its codecs outside its function (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/local_type_codecs.roc", .exit = .success, .stdout_exact = local_type_codecs_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a method of a local type keeps its codecs outside its function (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/local_type_codecs.roc", .exit = .success, .stdout_exact = local_type_codecs_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a method of a local type keeps its codecs outside its function (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/local_type_codecs.roc", .exit = .success, .stdout_exact = local_type_codecs_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a method of a local type takes what its recursive functions need (interpreter, specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/local_type_group_codecs.roc", .exit = .success, .stdout_exact = local_type_group_codecs_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a method of a local type takes what its recursive functions need (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/local_type_group_codecs.roc", .exit = .success, .stdout_exact = local_type_group_codecs_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a method of a local type takes what its recursive functions need (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/local_type_group_codecs.roc", .exit = .success, .stdout_exact = local_type_group_codecs_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a method of a local type takes what its recursive functions need (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/local_type_group_codecs.roc", .exit = .success, .stdout_exact = local_type_group_codecs_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a derived comparison or hash uses the evidence of its components (interpreter, specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/derived_component_evidence.roc", .exit = .success, .stdout_exact = derived_component_evidence_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a derived comparison or hash uses the evidence of its components (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/derived_component_evidence.roc", .exit = .success, .stdout_exact = derived_component_evidence_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a derived comparison or hash uses the evidence of its components (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/derived_component_evidence.roc", .exit = .success, .stdout_exact = derived_component_evidence_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a derived comparison or hash uses the evidence of its components (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/derived_component_evidence.roc", .exit = .success, .stdout_exact = derived_component_evidence_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a to_inspect method of a generic type reads polymorphic constants (interpreter, specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/to_inspect_reads_polymorphic_constant.roc", .exit = .success, .stdout_exact = to_inspect_reads_polymorphic_constant_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a to_inspect method of a generic type reads polymorphic constants (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/to_inspect_reads_polymorphic_constant.roc", .exit = .success, .stdout_exact = to_inspect_reads_polymorphic_constant_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a to_inspect method of a generic type reads polymorphic constants (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/to_inspect_reads_polymorphic_constant.roc", .exit = .success, .stdout_exact = to_inspect_reads_polymorphic_constant_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a to_inspect method of a generic type reads polymorphic constants (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/to_inspect_reads_polymorphic_constant.roc", .exit = .success, .stdout_exact = to_inspect_reads_polymorphic_constant_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a local function encodes what a parameter of the function around it returns (interpreter, specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/local_codec_of_outer_result.roc", .exit = .success, .stdout_exact = local_codec_of_outer_result_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a local function encodes what a parameter of the function around it returns (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/local_codec_of_outer_result.roc", .exit = .success, .stdout_exact = local_codec_of_outer_result_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a local function encodes what a parameter of the function around it returns (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/local_codec_of_outer_result.roc", .exit = .success, .stdout_exact = local_codec_of_outer_result_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a local function encodes what a parameter of the function around it returns (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/local_codec_of_outer_result.roc", .exit = .success, .stdout_exact = local_codec_of_outer_result_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a method of a local type reads local names for functions outside its function (interpreter, specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/local_method_names.roc", .exit = .success, .stdout_exact = local_method_names_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a method of a local type reads local names for functions outside its function (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/local_method_names.roc", .exit = .success, .stdout_exact = local_method_names_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a method of a local type reads local names for functions outside its function (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/local_method_names.roc", .exit = .success, .stdout_exact = local_method_names_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a method of a local type reads local names for functions outside its function (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/local_method_names.roc", .exit = .success, .stdout_exact = local_method_names_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: inspection gives an override the literals and codecs it needs (interpreter, specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/inspect_override_needs.roc", .exit = .success, .stdout_exact = inspect_override_needs_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: inspection gives an override the literals and codecs it needs (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/inspect_override_needs.roc", .exit = .success, .stdout_exact = inspect_override_needs_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: inspection gives an override the literals and codecs it needs (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/inspect_override_needs.roc", .exit = .success, .stdout_exact = inspect_override_needs_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: inspection gives an override the literals and codecs it needs (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/inspect_override_needs.roc", .exit = .success, .stdout_exact = inspect_override_needs_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: another module calls recursive definitions that share requirements (interpreter, specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/recursive_group_import.roc", .exit = .success, .stdout_exact = recursive_group_import_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: another module calls recursive definitions that share requirements (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/recursive_group_import.roc", .exit = .success, .stdout_exact = recursive_group_import_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: another module calls recursive definitions that share requirements (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/recursive_group_import.roc", .exit = .success, .stdout_exact = recursive_group_import_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: another module calls recursive definitions that share requirements (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/recursive_group_import.roc", .exit = .success, .stdout_exact = recursive_group_import_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a method a local type binds to a function works wherever it is called (interpreter, specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/local_method_aliases.roc", .exit = .success, .stdout_exact = local_method_aliases_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a method a local type binds to a function works wherever it is called (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/local_method_aliases.roc", .exit = .success, .stdout_exact = local_method_aliases_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a method a local type binds to a function works wherever it is called (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/local_method_aliases.roc", .exit = .success, .stdout_exact = local_method_aliases_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a method a local type binds to a function works wherever it is called (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/local_method_aliases.roc", .exit = .success, .stdout_exact = local_method_aliases_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a comparison method shares what its recursive group requires (interpreter, specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/comparison_needs_from_group.roc", .exit = .success, .stdout_exact = comparison_needs_from_group_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a comparison method shares what its recursive group requires (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/comparison_needs_from_group.roc", .exit = .success, .stdout_exact = comparison_needs_from_group_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a comparison method shares what its recursive group requires (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/comparison_needs_from_group.roc", .exit = .success, .stdout_exact = comparison_needs_from_group_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a comparison method shares what its recursive group requires (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/comparison_needs_from_group.roc", .exit = .success, .stdout_exact = comparison_needs_from_group_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: recursive methods pass on what their recursion needs (interpreter, specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/recursive_method_evidence.roc", .exit = .success, .stdout_exact = recursive_method_evidence_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: recursive methods pass on what their recursion needs (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/recursive_method_evidence.roc", .exit = .success, .stdout_exact = recursive_method_evidence_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: recursive methods pass on what their recursion needs (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/recursive_method_evidence.roc", .exit = .success, .stdout_exact = recursive_method_evidence_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: recursive methods pass on what their recursion needs (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/recursive_method_evidence.roc", .exit = .success, .stdout_exact = recursive_method_evidence_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a rejected polymorphic value annotation runs until the binding is reached (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--no-cache" }, .roc_file = "test/echo/value_annotation_not_polymorphic.roc", .exit = .{ .code = 1 }, .stdout_exact = "1 1\nreaching empty\n", .contains = &.{ .{ .stream = .stderr, .text = "value is not polymorphic" }, .{ .stream = .stderr, .text = "3 errors and 0 warnings" }, .{ .stream = .stderr, .text = "Roc application crashed" } }, .not_contains = &.{ .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a rejected polymorphic value annotation runs until the binding is reached (dev backend)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache" }, .roc_file = "test/echo/value_annotation_not_polymorphic.roc", .exit = .{ .code = 1 }, .stdout_exact = "1 1\nreaching empty\n", .contains = &.{ .{ .stream = .stderr, .text = "value is not polymorphic" }, .{ .stream = .stderr, .text = "3 errors and 0 warnings" }, .{ .stream = .stderr, .text = "Roc application crashed" } }, .not_contains = &.{ .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a rejected polymorphic value annotation runs until the binding is reached (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/value_annotation_not_polymorphic.roc", .exit = .{ .code = 1 }, .stdout_exact = "1 1\nreaching empty\n", .contains = &.{ .{ .stream = .stderr, .text = "value is not polymorphic" }, .{ .stream = .stderr, .text = "3 errors and 0 warnings" }, .{ .stream = .stderr, .text = "Roc application crashed" } }, .not_contains = &.{ .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "panic" } } } } },
@@ -3199,6 +3275,14 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "echo platform: a parser constant with an open output row is read at a closed union, and forwarded through generic functions (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/polymorphic_constant_parser.roc", .exit = .{ .code = 2 }, .stdout_exact = "left 12\nright 7\nno match\n[1] [\"s\"]\n[2] [\"t\"]\n", .contains = &.{.{ .stream = .stderr, .text = "0 errors and 2 warnings" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "value is not polymorphic" } } } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: polymorphic constants are used at several types (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/polymorphic_constant_empty.roc", .exit = .success, .stdout_exact = "1 2\ns 7\npastel purple vibrant purple\n", .contains = &.{ .{ .stream = .stderr, .text = "[dbg] 3" }, .{ .stream = .stderr, .text = "[dbg] \"three\"" } }, .not_contains = &.{ .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "value is not polymorphic" } } } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a parser constant with an open output row is read at a closed union, and forwarded through generic functions (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/polymorphic_constant_parser.roc", .exit = .{ .code = 2 }, .stdout_exact = "left 12\nright 7\nno match\n[1] [\"s\"]\n[2] [\"t\"]\n", .contains = &.{.{ .stream = .stderr, .text = "0 errors and 2 warnings" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "value is not polymorphic" } } } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a constant is read at the nominal type its own type lifts to, opaque types included (interpreter, specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/lifted_constant_instances.roc", .exit = .success, .stdout_exact = "(\"5\", \"6\", \"7\", \"x!\", \"8\")\n(\"5\", \"stop\")\n(1, 2, (\"top\", 1), (\"local\", 2), 1, 2)\n(\"bare\", \"second\", \"tuple\", \"payload\")\n(Stop(Ok(1)), Send(Text))\n", .not_contains = &.{ .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "panic" } } } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a constant is read at the nominal type its own type lifts to, opaque types included (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/lifted_constant_instances.roc", .exit = .success, .stdout_exact = "(\"5\", \"6\", \"7\", \"x!\", \"8\")\n(\"5\", \"stop\")\n(1, 2, (\"top\", 1), (\"local\", 2), 1, 2)\n(\"bare\", \"second\", \"tuple\", \"payload\")\n(Stop(Ok(1)), Send(Text))\n", .not_contains = &.{ .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "panic" } } } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a constant is read at the nominal type its own type lifts to, opaque types included (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/lifted_constant_instances.roc", .exit = .success, .stdout_exact = "(\"5\", \"6\", \"7\", \"x!\", \"8\")\n(\"5\", \"stop\")\n(1, 2, (\"top\", 1), (\"local\", 2), 1, 2)\n(\"bare\", \"second\", \"tuple\", \"payload\")\n(Stop(Ok(1)), Send(Text))\n", .not_contains = &.{ .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "panic" } } } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a constant is read at the nominal type its own type lifts to, opaque types included (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/lifted_constant_instances.roc", .exit = .success, .stdout_exact = "(\"5\", \"6\", \"7\", \"x!\", \"8\")\n(\"5\", \"stop\")\n(1, 2, (\"top\", 1), (\"local\", 2), 1, 2)\n(\"bare\", \"second\", \"tuple\", \"payload\")\n(Stop(Ok(1)), Send(Text))\n", .not_contains = &.{ .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "panic" } } } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a constant is read by a method body specialized at a wider result row (interpreter, specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/widened_constant_instances.roc", .exit = .success, .stdout_exact = "Ok(cv) Ok(cv) Ok(cv)\nOk(second and long enough to be on the heap) Ok(second and long enough to be on the heap) Ok(second and long enough to be on the heap)\nErr(called) Err(called) Err(called)\n", .not_contains = &.{ .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "panic" } } } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a constant is read by a method body specialized at a wider result row (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/widened_constant_instances.roc", .exit = .success, .stdout_exact = "Ok(cv) Ok(cv) Ok(cv)\nOk(second and long enough to be on the heap) Ok(second and long enough to be on the heap) Ok(second and long enough to be on the heap)\nErr(called) Err(called) Err(called)\n", .not_contains = &.{ .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "panic" } } } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a constant is read by a method body specialized at a wider result row (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/widened_constant_instances.roc", .exit = .success, .stdout_exact = "Ok(cv) Ok(cv) Ok(cv)\nOk(second and long enough to be on the heap) Ok(second and long enough to be on the heap) Ok(second and long enough to be on the heap)\nErr(called) Err(called) Err(called)\n", .not_contains = &.{ .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "panic" } } } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a constant is read by a method body specialized at a wider result row (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/widened_constant_instances.roc", .exit = .success, .stdout_exact = "Ok(cv) Ok(cv) Ok(cv)\nOk(second and long enough to be on the heap) Ok(second and long enough to be on the heap) Ok(second and long enough to be on the heap)\nErr(called) Err(called) Err(called)\n", .not_contains = &.{ .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a dbg in a polymorphic constant is reported once, by its canonical instance, and instances render through Str.inspect and dbg (interpreter, specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/polymorphic_constant_dbg.roc", .exit = .success, .stdout_exact = "[1] [\"a\"]\nPurple\n", .occurrences = &.{ .{ .stream = .stderr, .text = "[dbg] \"building noisy\"", .count = 1 }, .{ .stream = .stderr, .text = "[dbg] Purple", .count = 1 } }, .not_contains = &.{ .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: polymorphic constants written without .. build clean, and an instance forwarded through generic functions and read in a recursive one is computed once at compile time (interpreter, specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/polymorphic_constant_forwarding.roc", .exit = .success, .stdout_exact = "left 12 right 7 no match\n[1] [\"a\"]\n[2] [\"b\"]\n[5] [\"c\"]\n", .occurrences = &.{.{ .stream = .stderr, .text = "[dbg] \"building empty_items\"", .count = 1 }}, .not_contains = &.{ .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "warning" } } } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a dbg in a polymorphic constant is reported once, by its canonical instance, and instances render through Str.inspect and dbg (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/polymorphic_constant_dbg.roc", .exit = .success, .stdout_exact = "[1] [\"a\"]\nPurple\n", .occurrences = &.{ .{ .stream = .stderr, .text = "[dbg] \"building noisy\"", .count = 1 }, .{ .stream = .stderr, .text = "[dbg] Purple", .count = 1 } }, .not_contains = &.{ .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "panic" } } } } },
@@ -3942,10 +4026,10 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "issue 11563: derived codecs for repeated and recursive nominals (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "test", "--opt=speed", "--no-cache" }, .roc_file = "test/cli/DerivedCodecRepeatedNominals.roc", .contains = &.{.{ .stream = .stdout, .text = "All (13) tests passed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 11563: derived codecs for repeated and recursive nominals (boxy, interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "test", "--specialize=no", "--opt=interpreter", "--no-cache" }, .roc_file = "test/cli/DerivedCodecRepeatedNominals.roc", .contains = &.{.{ .stream = .stdout, .text = "All (13) tests passed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 11563: derived codecs for repeated and recursive nominals (boxy, dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--specialize=no", "--opt=dev", "--no-cache" }, .roc_file = "test/cli/DerivedCodecRepeatedNominals.roc", .contains = &.{.{ .stream = .stdout, .text = "All (13) tests passed" }} } } },
-    .{ .id = 0, .suite = .subcommands, .name = "derived codecs for user nominals with determined arguments", .body = .{ .command = .{ .args = &.{ "test", "--no-cache" }, .roc_file = "test/cli/DerivedCodecNominalArguments.roc", .contains = &.{.{ .stream = .stdout, .text = "All (10) tests passed" }} } } },
-    .{ .id = 0, .suite = .subcommands, .name = "derived codecs for user nominals with determined arguments (specialized)", .body = .{ .command = .{ .args = &.{ "test", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/DerivedCodecNominalArguments.roc", .contains = &.{.{ .stream = .stdout, .text = "All (10) tests passed" }} } } },
-    .{ .id = 0, .suite = .subcommands, .name = "derived codecs for user nominals with determined arguments (boxy, interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "test", "--specialize=no", "--opt=interpreter", "--no-cache" }, .roc_file = "test/cli/DerivedCodecNominalArguments.roc", .contains = &.{.{ .stream = .stdout, .text = "All (10) tests passed" }} } } },
-    .{ .id = 0, .suite = .subcommands, .name = "derived codecs for user nominals with determined arguments (boxy, dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--specialize=no", "--opt=dev", "--no-cache" }, .roc_file = "test/cli/DerivedCodecNominalArguments.roc", .contains = &.{.{ .stream = .stdout, .text = "All (10) tests passed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "derived codecs for user nominals with determined arguments", .body = .{ .command = .{ .args = &.{ "test", "--no-cache" }, .roc_file = "test/cli/DerivedCodecNominalArguments.roc", .contains = &.{.{ .stream = .stdout, .text = "All (16) tests passed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "derived codecs for user nominals with determined arguments (specialized)", .body = .{ .command = .{ .args = &.{ "test", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/DerivedCodecNominalArguments.roc", .contains = &.{.{ .stream = .stdout, .text = "All (16) tests passed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "derived codecs for user nominals with determined arguments (boxy, interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "test", "--specialize=no", "--opt=interpreter", "--no-cache" }, .roc_file = "test/cli/DerivedCodecNominalArguments.roc", .contains = &.{.{ .stream = .stdout, .text = "All (16) tests passed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "derived codecs for user nominals with determined arguments (boxy, dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--specialize=no", "--opt=dev", "--no-cache" }, .roc_file = "test/cli/DerivedCodecNominalArguments.roc", .contains = &.{.{ .stream = .stdout, .text = "All (16) tests passed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "derived codecs for a user nominal shaped like Try with Null and Missing errors", .body = .{ .command = .{ .args = &.{ "test", "--no-cache" }, .roc_file = "test/cli/DerivedCodecTryShapedUserNominal.roc", .contains = &.{.{ .stream = .stdout, .text = "All (12) tests passed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "derived codecs for a user nominal shaped like Try with Null and Missing errors (specialized)", .body = .{ .command = .{ .args = &.{ "test", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/DerivedCodecTryShapedUserNominal.roc", .contains = &.{.{ .stream = .stdout, .text = "All (12) tests passed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "derived codecs for a user nominal shaped like Try with Null and Missing errors (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "test", "--opt=speed", "--no-cache" }, .roc_file = "test/cli/DerivedCodecTryShapedUserNominal.roc", .contains = &.{.{ .stream = .stdout, .text = "All (12) tests passed" }} } } },
@@ -4675,7 +4759,6 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "large constant string lists build in dev within the perf guard (boxy)", .backend = .dev, .timeout_ms = 120_000, .body = .{ .command = .{ .args = &.{ "build", "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/LargeConstantStringListsBuildTime.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "successfully building" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "reached unreachable code" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "spec-constr re-cloning keeps the inline scope chain bounded", .backend = .speed, .timeout_ms = 60_000, .body = .{ .command = .{ .args = &.{ "build", "--opt=speed", "--no-cache" }, .roc_file = "test/cli/SpecConstrInlineScopeRebaseGrowth.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "successfully building" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "overflowed its stack memory" }, .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "segmentation fault" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13443: --timings attributes Shared Lowering + Compile-Time Eval RSS peaks to that phase, not Type Checking", .timeout_ms = 300_000, .body = .{ .custom = .issue_13443_type_checking_rss_window } },
-    .{ .id = 0, .suite = .subcommands, .name = "issue 11133: LLVM Optimize + Emit stays proportional to procedure count", .backend = .speed, .timeout_ms = 600_000, .scheduling = .exclusive, .body = .{ .custom = .issue_11133_llvm_emit_scaling } },
     // Repro for https://github.com/roc-lang/roc/issues/11783: a Stream pipeline
     // must specialize like the equivalent List pipeline. When the bug is live,
     // the run below blows far past this budget (the same pipeline with List.map
@@ -5197,6 +5280,7 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "list builtins inline in native --opt=speed build", .body = .{ .custom = .list_builtin_inlined } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13209: an Iter.custom loop left with ? keeps its state off the stack as one left with break does", .body = .{ .custom = .issue_13209_try_exit_loop_state_in_registers } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13998: a --opt=speed build inlines List.set in a helper a loop calls", .body = .{ .custom = .issue_13998_list_set_inlined } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14858: a --opt=speed build inlines List.swap in a helper a loop calls", .body = .{ .custom = .issue_14858_list_swap_inlined } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform x64musl matches direct write assembly", .skip = .{ .always = "TODO: direct-write default-platform codegen" }, .body = .{ .custom = .default_platform_linux_disassembly } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform x64glibc succeeds", .body = .{ .custom = .default_platform_build_x64glibc } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform arm64glibc succeeds", .body = .{ .custom = .default_platform_build_arm64glibc } },
@@ -5211,6 +5295,7 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform x64netbsd links float library calls on every backend", .body = .{ .custom = .default_platform_float_libcalls_x64netbsd } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform x64openbsd succeeds", .body = .{ .custom = .default_platform_build_x64openbsd } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform x64openbsd links float library calls on every backend", .body = .{ .custom = .default_platform_float_libcalls_x64openbsd } },
+    .{ .id = 0, .suite = .subcommands, .name = "a built default platform program moves a list larger than the stack", .body = .{ .custom = .default_platform_large_copy } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform wasm32 archive succeeds", .body = .{ .custom = .default_platform_build_wasm32 } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform wasm32 archive output is reproducible", .body = .{ .custom = .default_platform_wasm32_archive_reproducible } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build native dev output is identical across thread counts and repeated builds", .timeout_ms = 600_000, .body = .{ .custom = .native_build_thread_count_reproducible } },
@@ -5821,6 +5906,7 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "boxy roc test round-trips JSON parse and encode", .timeout_ms = 600_000, .body = .{ .command = .{ .args = &.{ "test", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/JsonEncodeRoundTrip.roc", .contains = &.{.{ .stream = .stdout, .text = "passed" }}, .not_contains = &.{.{ .stream = .stderr, .text = "panic" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test round-trips JSON records with many optional fields", .body = .{ .command = .{ .args = &.{ "test", "--no-cache" }, .roc_file = "test/cli/JsonOptionalRecordRoundTrip.roc", .contains = &.{.{ .stream = .stdout, .text = "passed" }}, .not_contains = &.{.{ .stream = .stderr, .text = "panic" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test derives JSON codecs for ?: optional record fields", .body = .{ .command = .{ .args = &.{ "test", "--no-cache" }, .roc_file = "test/cli/JsonOptionalFieldKinds.roc", .contains = &.{.{ .stream = .stdout, .text = "passed" }}, .not_contains = &.{.{ .stream = .stderr, .text = "panic" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test derives JSON codecs for ?: optional record fields (specialized)", .body = .{ .command = .{ .args = &.{ "test", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/JsonOptionalFieldKinds.roc", .contains = &.{.{ .stream = .stdout, .text = "passed" }}, .not_contains = &.{.{ .stream = .stderr, .text = "panic" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test shares one generated parser contract between a nominal's own and nested derivations", .body = .{ .command = .{ .args = &.{ "test", "--no-cache" }, .roc_file = "test/cli/JsonNestedNominalContract.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (5) tests passed" }}, .not_contains = &.{.{ .stream = .stderr, .text = "panic" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test specializes request-determined result rows at the row their result flows into (issue 12617)", .body = .{ .command = .{ .args = &.{ "test", "--no-cache" }, .roc_file = "test/cli/RequestDeterminedResultRows.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (8) tests passed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "boxy roc test specializes request-determined result rows at the row their result flows into (issue 12617)", .body = .{ .command = .{ .args = &.{ "test", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/RequestDeterminedResultRows.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (8) tests passed" }} } } },
@@ -8657,11 +8743,11 @@ fn runCustomCase(
         .generated_graph_5_5 => customGeneratedModuleGraph(io, allocator, &env, &timer, timeout_ms, .{ .roc_file_count = 5, .symbols_per_file = 5 }),
         .generated_graph_2_100 => customGeneratedModuleGraph(io, allocator, &env, &timer, timeout_ms, .{ .roc_file_count = 2, .symbols_per_file = 100 }),
         .generated_graph_200_5 => customGeneratedModuleGraph(io, allocator, &env, &timer, timeout_ms, .{ .roc_file_count = 200, .symbols_per_file = 5 }),
-        .issue_11133_llvm_emit_scaling => customIssue11133LlvmEmitScaling(io, allocator, &env, &timer, timeout_ms),
         .issue_13443_type_checking_rss_window => customIssue13443TypeCheckingRssWindow(io, allocator, &env, &timer, timeout_ms),
         .list_builtin_inlined => customListBuiltinInlined(io, allocator, &env, &timer, timeout_ms),
         .issue_13209_try_exit_loop_state_in_registers => customIssue13209TryExitLoopState(io, allocator, &env, &timer, timeout_ms),
-        .issue_13998_list_set_inlined => customIssue13998ListSetInlined(io, allocator, &env, &timer, timeout_ms),
+        .issue_13998_list_set_inlined => customListWriteInlined(io, allocator, &env, &timer, timeout_ms, issue_13998_app, .list_set),
+        .issue_14858_list_swap_inlined => customListWriteInlined(io, allocator, &env, &timer, timeout_ms, issue_14858_app, .list_swap),
         .default_platform_linux_disassembly => customDefaultPlatformLinuxDisassembly(io, allocator, &env, &timer, timeout_ms),
         .default_platform_build_x64glibc => customDefaultPlatformBuild(io, allocator, &env, &timer, timeout_ms, .x64glibc),
         .default_platform_build_arm64glibc => customDefaultPlatformBuild(io, allocator, &env, &timer, timeout_ms, .arm64glibc),
@@ -8676,6 +8762,7 @@ fn runCustomCase(
         .default_platform_float_libcalls_x64netbsd => customDefaultPlatformFloatLibcallsBuild(io, allocator, &env, &timer, timeout_ms, .x64netbsd),
         .default_platform_build_x64openbsd => customDefaultPlatformBuild(io, allocator, &env, &timer, timeout_ms, .x64openbsd),
         .default_platform_float_libcalls_x64openbsd => customDefaultPlatformFloatLibcallsBuild(io, allocator, &env, &timer, timeout_ms, .x64openbsd),
+        .default_platform_large_copy => customDefaultPlatformLargeCopy(io, allocator, &env, &timer, timeout_ms),
         .default_platform_build_wasm32 => customDefaultPlatformBuild(io, allocator, &env, &timer, timeout_ms, .wasm32),
         .default_platform_wasm32_archive_reproducible => customDefaultPlatformWasm32ArchiveReproducible(io, allocator, &env, &timer, timeout_ms),
         .issue_12798_cache_determinism => customIssue12798CacheDeterminism(io, allocator, &env, &timer, timeout_ms),
@@ -13445,6 +13532,193 @@ fn customDefaultPlatformBuild(
 
     return null;
 }
+
+/// `test/echo/local_method_names.roc`'s output.
+const local_method_names_stdout =
+    \\zero more zero
+    \\5 2 a!
+    \\0 1 2.0 2.5 9
+    \\8 8
+    \\zero a! more!
+    \\zero 3 text text 5
+    \\done done
+    \\
+;
+
+/// `test/echo/local_codec_of_outer_result.roc`'s output.
+const local_codec_of_outer_result_stdout =
+    \\{"y":0} {"y":"s"}
+    \\{"y":{"a":1}}{"y":{"a":1}} {"y":["s"]}{"y":["s"]}
+    \\7 s
+    \\
+;
+
+/// `test/echo/derived_component_evidence.roc`'s output.
+const derived_component_evidence_stdout =
+    \\direct: True False
+    \\structure: False True
+    \\marker: True False
+    \\generic marker: True False
+    \\generic list: True False
+    \\recursive: True False
+    \\recursive list: True False
+    \\mutual: True False
+    \\containers: True False
+    \\changing: True False
+    \\constant: True False
+    \\no payload: False True True True False
+    \\changing list: True False
+    \\compile time: True False
+    \\named: True False True
+    \\named locally: True False True
+    \\named in a module: True False True
+    \\keys: 2 Ok("uno")
+    \\own keys: 2 1
+    \\sizes: 2 2 2
+    \\
+;
+
+/// `test/echo/to_inspect_reads_polymorphic_constant.roc`'s output.
+const to_inspect_reads_polymorphic_constant_stdout =
+    \\U(1 5) [U(2 6)] { items: [A(1 1)] }
+    \\C(3) C(3) { items: [C(3)] } { items: [U(2 6)] }
+    \\[A(2 2)] [A(2 2)] [A(2 2)] [A(2 2)]
+    \\
+;
+
+/// `test/echo/local_type_group_codecs.roc`'s output.
+const local_type_group_codecs_stdout =
+    \\{"v":3} {"inner":"{\"v\":7.0}"} {"v":3} {"inner":"{\"v\":7.0}"} {"v":4.5}
+    \\{"l":"{\"v\":7.0}"} {"v":3} {"l":"{\"v\":7.0}"} {"v":4.5}
+    \\{"o":"[\"{\\\"v\\\":7.0}\"]"} {"v":3} {"o":"[\"{\\\"v\\\":7.0}\"]"} {"v":4.5}
+    \\p {"v":7.0} {"v":3} q {"v":7.0} {"v":4.5}
+    \\{"inner":"{\"y\":0.0}","v":3} ["{\"y\":0.0}"] {"y":0.0}
+    \\[{"v":7.0}] {"v":3} [{"v":7.0}] {"v":4.5}
+    \\other { local: seven, n: 1 }
+    \\
+;
+
+/// `test/echo/local_type_codecs.roc`'s output.
+const local_type_codecs_stdout =
+    \\"l" ["l"] {"v":3} {"v":"s"}
+    \\{"inner":"b","v":3} {"inner":"b","v":"s"}
+    \\{"v":3} {"inner":"{\"v\":41.0}","v":3} {"inner":"{\"v\":41.0}","v":2} {"inner":"{\"v\":41.0}","v":41.0}
+    \\{"v":3} {"v":41} {"v":41.0} {"v":41.0}
+    \\Ok(3) Ok("s")
+    \\{"a":3} {"a":"s"} {"a":"t"}
+    \\{"v":3} {"inner":"{\"v\":41.0}"} ["{\"inner\":\"{\\\"v\\\":41.0}\"}"]
+    \\
+;
+
+/// `test/echo/recursive_group_requirements.roc`'s output.
+const recursive_group_requirements_stdout =
+    \\{"a":1,"b":"x"}
+    \\{"a":"y","b":2}
+    \\other
+    \\[1,"x"]
+    \\["y",2]
+    \\{"v":41.0}
+    \\{"v":41}
+    \\{"v":3}
+    \\[12.0,"end"]
+    \\[12.0,"end"]
+    \\[12,"end"]
+    \\{"v":7.0}
+    \\{"v":3}
+    \\{"x":3,"y":7.0}
+    \\{"x":"s","y":7.0}
+    \\{"x":"s","y":7}
+    \\{"v":8.0}
+    \\{"v":3.0}
+    \\{"v":3}
+    \\{"v":3}
+    \\mentioned 0
+    \\{"v":1}
+    \\mentioned 3
+    \\{"v":5}
+    \\{"v":3}
+    \\{"left":"s"} {"right":3}
+    \\4
+    \\{"v":"s"}
+    \\{"v":3}
+    \\{"v":"s"}
+    \\{"v":3}
+    \\{"v":41}
+    \\{"v":3}
+    \\{"v":41.0}
+    \\{"v":3}
+    \\{"inner":"{\"v\":41.0}"}
+    \\{"x":3,"y":7.0} {"x":"s","y":7.0} {"x":3,"y":7.0}
+    \\{"x":"s","y":7}
+    \\{"x":3,"y":7.0} {"x":"s","y":7.0} {"x":3,"y":7.0}
+    \\{"x":"s","y":7}
+    \\{"x":3,"y":4} {"x":"s","y":4}
+    \\3 3 v v
+    \\41.0
+    \\9
+    \\1
+    \\1
+    \\"text"
+    \\"other"
+    \\{"v":3} {"v":41} {"v":41} {"v":41.0} {"v":41.0}
+    \\3 41 "41" 41.0
+    \\7
+    \\
+;
+
+/// `test/echo/inspect_override_needs.roc`'s output.
+const inspect_override_needs_stdout =
+    \\[N(4)] { p: P(5), q: [P(5)] } {"inner":{"x":1},"n":2.0}
+    \\{"v":3} { i: {"v":7.0}, l: [{"v":7.0}] }{"v":3}
+    \\[N(4)] { e: {"inner":{"x":1},"n":2.0} } G(5)
+    \\{"v":3} [{"v":7.0}]{"v":3}
+    \\
+;
+
+/// `test/echo/local_method_aliases.roc`'s output.
+const local_method_aliases_stdout =
+    \\shown 1 shown 1 [shown 1]
+    \\shown 2 shown 2 [shown 2]
+    \\shown 3 shown 3 { l: shown 3, other: "s" } shown 4 shown 4 { l: shown 4, other: 5 }
+    \\pair 7 ignored pair 7 pair 7 pair 7 pair s
+    \\pair 9.0 ignored pair 9.0 pair 9.0 pair 9.0 pair s
+    \\shown 7 shown 7 { v: 3 } [{ v: 3 }] shown 7 shown 7 { v: "s" } [{ v: "s" }]
+    \\2 1 done 3 2 1 done 3 2 1 done
+    \\
+;
+
+/// `test/echo/comparison_needs_from_group.roc`'s output.
+const comparison_needs_from_group_stdout =
+    \\{"v":3} differs
+    \\same
+    \\differs True True
+    \\differs
+    \\1
+    \\
+;
+
+/// `test/echo/recursive_method_evidence.roc`'s output.
+const recursive_method_evidence_stdout =
+    \\1 1.5
+    \\3 4.5
+    \\pong ping
+    \\{"a":1,"b":"x"} [1.5,"y"]
+    \\{"a":1,"b":"x"} [1.5,"y"]
+    \\b{"p":1,"q":"x"}c{"p":1,"q":"x"}d{"p":1,"q":"x"} a[1.5,"y"]c[1.5,"y"]d[1.5,"y"]
+    \\False False False, True True True
+    \\
+;
+
+/// `test/echo/recursive_group_import.roc`'s output.
+const recursive_group_import_stdout =
+    \\42.0
+    \\42
+    \\{"a":7.0,"b":"x"}
+    \\{"a":7,"b":"x"}
+    \\{"a":2,"b":"z"}
+    \\{"v":41.0} {"v":41.0}
+    \\
+;
 
 const default_platform_float_libcalls_app = "test/echo/runtime_float_libcalls.roc";
 const default_platform_float_libcalls_stdout = "rem: 1.5 1.5 -1.5, div_trunc: 3 3, floor: Ok(7) Ok(7), ceiling: Ok(8) Ok(8)";
@@ -19345,166 +19619,6 @@ fn timingsRowHighRssMb(stderr: []const u8, phase_name: []const u8) ?u64 {
     return null;
 }
 
-/// The `--timings` row that covers LLVM's optimization pipeline and object
-/// emission for the app.
-const llvm_emit_phase_name = "LLVM Optimize + Emit";
-
-/// Procedure counts for the scaling comparison. The larger app is eight times
-/// the smaller one, so its LLVM phase should cost about eight times as much.
-const llvm_scaling_small_procs: usize = 500;
-const llvm_scaling_large_procs: usize = 4000;
-
-/// Allow 14x the time for 8x the input: room for runner variation and LLVM's
-/// cost on larger functions, still well below the 64x of quadratic growth.
-const llvm_scaling_slack_numerator: u64 = 7;
-const llvm_scaling_slack_denominator: u64 = 4;
-
-/// Growth ratios are only meaningful once the phase is long enough to measure,
-/// so a large app that finishes this fast satisfies the guard outright. The
-/// Windows CI host runs several test shards at once, which moves the phase's
-/// fixed cost enough to matter at this size, so its floor is higher.
-const llvm_scaling_floor_ms: u64 = if (builtin.os.tag == .windows) 7500 else 250;
-
-fn customIssue11133LlvmEmitScaling(
-    io: std.Io,
-    allocator: Allocator,
-    env: *const CaseEnv,
-    timer: *harness.Timer,
-    timeout_ms: u64,
-) ?TestResult {
-    // Repro for https://github.com/roc-lang/roc/issues/11133.
-    //
-    // Scale the number of Roc procedures in the same binary call tree.
-    // Inlining can turn that into larger LLVM functions rather than more of them.
-    var small_ms: u64 = 0;
-    if (measureLlvmOptimizeEmitMs(io, allocator, env, timer, timeout_ms, "llvm_scaling_small.roc", llvm_scaling_small_procs, &small_ms)) |failure| return failure;
-
-    var large_ms: u64 = 0;
-    if (measureLlvmOptimizeEmitMs(io, allocator, env, timer, timeout_ms, "llvm_scaling_large.roc", llvm_scaling_large_procs, &large_ms)) |failure| return failure;
-
-    const proportional_growth: u64 = @intCast(llvm_scaling_large_procs / llvm_scaling_small_procs);
-    const budget_ms = @max(
-        small_ms * proportional_growth * llvm_scaling_slack_numerator / llvm_scaling_slack_denominator,
-        llvm_scaling_floor_ms,
-    );
-    if (large_ms > budget_ms) {
-        return customFailure(
-            allocator,
-            timer,
-            "{s} took {d}ms for {d} procedures and {d}ms for {d} procedures; {d}x the procedures may cost at most {d}ms",
-            .{ llvm_emit_phase_name, large_ms, llvm_scaling_large_procs, small_ms, llvm_scaling_small_procs, proportional_growth, budget_ms },
-        );
-    }
-    return null;
-}
-
-fn measureLlvmOptimizeEmitMs(
-    io: std.Io,
-    allocator: Allocator,
-    env: *const CaseEnv,
-    timer: *harness.Timer,
-    timeout_ms: u64,
-    file_name: []const u8,
-    proc_count: usize,
-    out_ms: *u64,
-) ?TestResult {
-    const app_path = writeCallTreeApp(io, allocator, env.dirs.work_dir, file_name, proc_count) catch |err|
-        return customInfraFailure(allocator, timer, "failed to write the {d}-procedure app: {}", .{ proc_count, err });
-    const output_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "llvm_scaling_output" }) catch |err|
-        return customInfraFailure(allocator, timer, "failed to allocate output path: {}", .{err});
-    const out_arg = outputArg(allocator, output_path) catch |err|
-        return customInfraFailure(allocator, timer, "failed to allocate output arg: {}", .{err});
-    const child_timeout_ms = childCommandTimeoutMs(timer, timeout_ms) orelse
-        return timeoutFailure(allocator, timer, .build, "case timeout exhausted before roc build started");
-
-    const args: []const []const u8 = &.{ "build", "--no-cache", "--timings", out_arg };
-    const result = runRocInEnv(io, allocator, env, args, app_path, .absolute, &.{}, null, child_timeout_ms) catch |err|
-        return customInfraFailure(allocator, timer, "roc build spawn error: {}", .{err});
-    if (checkCommandExpectation(allocator, result, .{ .args = args, .exit = .success })) |message| {
-        return failureFromRun(allocator, timer, result, message);
-    }
-
-    out_ms.* = llvmOptimizeEmitMs(result.stderr) orelse
-        return customFailure(allocator, timer, "roc build --timings reported no \"{s}\" row for the {d}-procedure app", .{ llvm_emit_phase_name, proc_count });
-    return null;
-}
-
-/// Writes an app whose `proc_count` procedures form a binary call tree, each
-/// with one `Str.concat` statement, so procedure count is the only thing that
-/// grows between two sizes.
-fn writeCallTreeApp(
-    io: std.Io,
-    allocator: Allocator,
-    dir_path: []const u8,
-    file_name: []const u8,
-    proc_count: usize,
-) CliRunnerError![]const u8 {
-    const platform_absolute = try absoluteFromProjectRoot(allocator, "test/fx-open/platform/main.roc");
-    const platform_path = try std.fs.path.relative(allocator, project_root_path, null, dir_path, platform_absolute);
-    // Windows accepts forward slashes, which need no escaping in Roc strings.
-    if (builtin.os.tag == .windows) std.mem.replaceScalar(u8, platform_path, '\\', '/');
-
-    var dir = try std.Io.Dir.openDirAbsolute(io, dir_path, .{});
-    defer dir.close(io);
-
-    var file = try dir.createFile(io, file_name, .{});
-    defer file.close(io);
-
-    var write_buffer: [4096]u8 = undefined;
-    var writer = file.writer(io, &write_buffer);
-    const out = &writer.interface;
-
-    try out.print("app [main!] {{ pf: platform \"{s}\" }}\n\nimport pf.Stdout\n\n", .{platform_path});
-
-    var proc_idx: usize = 0;
-    while (proc_idx < proc_count) : (proc_idx += 1) {
-        const left = 2 * proc_idx + 1;
-        const right = 2 * proc_idx + 2;
-        try out.print("f{d} : Str -> Str\n", .{proc_idx});
-        try out.print("f{d} = |s| {{\n", .{proc_idx});
-        try out.writeAll("    a1 = Str.concat(s, \"1\")\n");
-        if (right < proc_count) {
-            try out.print("    Str.concat(f{d}(a1), f{d}(a1))\n", .{ left, right });
-        } else if (left < proc_count) {
-            try out.print("    f{d}(a1)\n", .{left});
-        } else {
-            try out.writeAll("    a1\n");
-        }
-        try out.writeAll("}\n\n");
-    }
-
-    try out.writeAll(
-        \\main! : List(Str) => Try({}, [Exit(I32)])
-        \\main! = |args| {
-        \\    Stdout.line!(f0(args.len().to_str()))
-        \\    Ok({})
-        \\}
-        \\
-    );
-    try out.flush();
-
-    return try std.fs.path.join(allocator, &.{ dir_path, file_name });
-}
-
-/// Reads the duration off the `--timings` phase row, which always renders as
-/// underscore-grouped milliseconds.
-fn llvmOptimizeEmitMs(stderr: []const u8) ?u64 {
-    const row_start = std.mem.find(u8, stderr, llvm_emit_phase_name) orelse return null;
-    const after_name = stderr[row_start + llvm_emit_phase_name.len ..];
-    const row = after_name[0 .. std.mem.findScalar(u8, after_name, '\n') orelse after_name.len];
-
-    var idx = std.mem.findAny(u8, row, "0123456789") orelse return null;
-    var ms: u64 = 0;
-    while (idx < row.len) : (idx += 1) {
-        const char = row[idx];
-        if (char == '_') continue;
-        if (char < '0' or char > '9') break;
-        ms = ms * 10 + @as(u64, char - '0');
-    }
-    if (!std.mem.startsWith(u8, row[idx..], "ms")) return null;
-    return ms;
-}
-
 fn customFmtReformatsFile(io: std.Io, allocator: Allocator, env: *const CaseEnv, timer: *harness.Timer, timeout_ms: u64) ?TestResult {
     const source = std.Io.Dir.cwd().readFileAlloc(io, "test/cli/needs_formatting.roc", allocator, .limited(10 * 1024)) catch |err|
         return customInfraFailure(allocator, timer, "failed to read source: {}", .{err});
@@ -19995,6 +20109,44 @@ fn customLlvmObjectsLeaveOnlyRocSymbols(
     return null;
 }
 
+/// A default platform program built for this host copies a list far larger than
+/// its stack. `roc build` is needed because only a standalone executable copies
+/// with the memory routines and stack that a user's program has.
+fn customDefaultPlatformLargeCopy(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+) ?TestResult {
+    for ([_][]const u8{ "--opt=dev", "--opt=speed" }) |opt_arg| {
+        const output_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, opt_arg["--opt=".len..] }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate output path: {}", .{err});
+        const out_arg = outputArg(allocator, output_path) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate output arg: {}", .{err});
+        if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
+            .args = &.{ "build", opt_arg, "--no-cache", out_arg },
+            .roc_file = "test/cli/default_platform_large_copy.roc",
+            .contains = &.{.{ .stream = .stdout, .text = "successfully building" }},
+        })) |failure| return failure;
+
+        const executable_path = runnableOutputPath(io, allocator, output_path) catch |err|
+            return customInfraFailure(allocator, timer, "failed to find built executable: {}", .{err});
+        // Zig's build runner raises the stack limit that its children inherit, so
+        // the program gets the usual limit, which is smaller than the list.
+        const run_argv: []const []const u8 = if (builtin.os.tag == .windows)
+            &.{executable_path}
+        else
+            &.{ "/bin/sh", "-c", "ulimit -s 8192; exec \"$1\"", "large-copy-runner", executable_path };
+        if (runRawAndCheck(io, allocator, env, timer, timeout_ms, run_argv, env.dirs.work_dir, .{
+            .args = &.{},
+            .stdout_exact = "25165825 0 1",
+            .stderr_exact = "",
+        })) |failure| return failure;
+    }
+    return null;
+}
+
 /// A helper that overwrites four elements of the list it is given with
 /// `List.set`, called eight times per iteration of a loop. `orig` shares the
 /// list, so the first write copies it and every write checks at
@@ -20035,28 +20187,59 @@ const issue_13998_app =
     \\
 ;
 
-/// At `--opt=speed` every `List.set` in `issue_13998_app` is inlined, so its
-/// common path (a uniqueness check and a store) runs in the caller rather
-/// than behind a call: no code generated for the program calls
-/// `roc_builtins_list_set`.
-fn customIssue13998ListSetInlined(
+/// A helper that orders four items of the list it is given with `List.swap`,
+/// called four times per iteration of a loop, with the list shared as in
+/// `issue_13998_app`.
+const issue_14858_app =
+    \\order : List(U32), U64, U64, U64, U64 -> List(U32)
+    \\order = |st, a, b, c, d| {
+    \\    var $st = st
+    \\    $st = if ($st.get(a) ?? 0) > ($st.get(b) ?? 0) { $st.swap(a, b) ?? $st } else { $st }
+    \\    $st = if ($st.get(c) ?? 0) > ($st.get(d) ?? 0) { $st.swap(c, d) ?? $st } else { $st }
+    \\    $st.swap(b, c) ?? $st
+    \\}
+    \\
+    \\main! = |args| {
+    \\    var $s = List.repeat(args.len().to_u32_wrap(), 16)
+    \\    orig = $s
+    \\    var $r = 0
+    \\    while $r < 10 {
+    \\        $s = order($s, 0, 4, 8, 12)
+    \\        $s = order($s, 1, 5, 9, 13)
+    \\        $s = order($s, 2, 6, 10, 14)
+    \\        $s = order($s, 3, 7, 11, 15)
+    \\        $r = $r + 1
+    \\    }
+    \\    echo!((($s.get(0) ?? 0) + (orig.get(1) ?? 0)).to_str())
+    \\    Ok({})
+    \\}
+    \\
+;
+
+/// At `--opt=speed` every call `app` makes to the item-writing builtin
+/// `write` is inlined, so its common path (a uniqueness check and the write)
+/// runs in the caller rather than behind a call: no code generated for the
+/// program calls the builtin.
+fn customListWriteInlined(
     io: std.Io,
     allocator: Allocator,
     env: *const CaseEnv,
     timer: *harness.Timer,
     timeout_ms: u64,
+    app: []const u8,
+    write: BuiltinFn,
 ) ?TestResult {
     const target = llvmRuntimeHostTarget() orelse
         return .{ .status = .skip, .phase = .setup, .duration_ns = timer.read(), .message = "no native LLVM target for this host" };
-    const app_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "issue_13998.roc" }) catch |err|
+    const app_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "list_write.roc" }) catch |err|
         return customInfraFailure(allocator, timer, "failed to allocate app path: {}", .{err});
-    const output_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "issue_13998" }) catch |err|
+    const output_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "list_write" }) catch |err|
         return customInfraFailure(allocator, timer, "failed to allocate output path: {}", .{err});
     const out_arg = outputArg(allocator, output_path) catch |err|
         return customInfraFailure(allocator, timer, "failed to allocate output arg: {}", .{err});
     const target_arg = std.fmt.allocPrint(allocator, "--target={s}", .{target}) catch |err|
         return customInfraFailure(allocator, timer, "failed to allocate target arg: {}", .{err});
-    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = app_path, .data = issue_13998_app }) catch |err|
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = app_path, .data = app }) catch |err|
         return customInfraFailure(allocator, timer, "failed to write app: {}", .{err});
 
     if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
@@ -20073,13 +20256,13 @@ fn customIssue13998ListSetInlined(
     const object = object_symbols.read(allocator, bytes) catch |err|
         return customFailure(allocator, timer, "failed to read {s}: {}", .{ object_path, err });
 
-    const list_set = BuiltinFn.list_set.symbolName();
-    var list_set_calls: usize = 0;
+    const symbol = write.symbolName();
+    var write_calls: usize = 0;
     for (object.references) |reference| {
-        if (std.mem.startsWith(u8, reference.source, "roc__p") and std.mem.endsWith(u8, reference.target, list_set)) list_set_calls += 1;
+        if (std.mem.startsWith(u8, reference.source, "roc__p") and std.mem.endsWith(u8, reference.target, symbol)) write_calls += 1;
     }
-    if (list_set_calls != 0) {
-        return customFailure(allocator, timer, "{s}: Roc procedures call {s} from {d} sites", .{ object_path, list_set, list_set_calls });
+    if (write_calls != 0) {
+        return customFailure(allocator, timer, "{s}: Roc procedures call {s} from {d} sites", .{ object_path, symbol, write_calls });
     }
     return null;
 }
@@ -27589,26 +27772,7 @@ pub fn main(init: std.process.Init) CliRunnerError!void {
     const worker_argv_template = try harness.buildWorkerArgvTemplate(init.io, spec_arena.allocator(), init.minimal.args);
 
     var wall_timer = harness.Timer.start() catch @panic("no clock");
-    // Drain each parallel batch before a case that requires exclusive timing.
-    // Keep the original case indices for re-executed Windows workers and the
-    // original run timeline for statistics across all batches.
-    var batch_start: usize = 0;
-    while (batch_start < tests.len) {
-        var batch_end = batch_start + 1;
-        if (tests[batch_start].scheduling == .parallel) {
-            while (batch_end < tests.len and tests[batch_end].scheduling == .parallel) : (batch_end += 1) {}
-        }
-        const batch_offset_ns = wall_timer.read();
-        const batch_workers = @min(max_children, batch_end - batch_start);
-        Pool.runWithSpans(init.io, tests[batch_start..batch_end], results[batch_start..batch_end], spans[batch_start..batch_end], batch_workers, timeout_ms, gpa, worker_argv_template, args.child_debug);
-        for (spans[batch_start..batch_end]) |*maybe_span| {
-            if (maybe_span.*) |*span| {
-                span.start_ns += batch_offset_ns;
-                span.end_ns += batch_offset_ns;
-            }
-        }
-        batch_start = batch_end;
-    }
+    Pool.runWithSpans(init.io, tests, results, spans, max_children, timeout_ms, gpa, worker_argv_template, args.child_debug);
     const wall_ns = wall_timer.read();
 
     printResults(tests, results, args.verbose, gpa, wall_ns, max_children);
