@@ -8,6 +8,7 @@ const Region = base.Region;
 const Ident = base.Ident;
 const StringLiteral = base.StringLiteral;
 const Report = reporting.Report;
+const Pattern = @import("Pattern.zig").Pattern;
 
 const Allocator = std.mem.Allocator;
 
@@ -113,6 +114,16 @@ pub const Diagnostic = union(enum) {
     /// For example: `a = a` or `a = [a, b]`. Only functions can reference themselves (for recursion).
     self_referential_definition: struct {
         ident: Ident.Idx,
+        region: Region,
+    },
+    /// A function inside a block-local value refers to that value, so the value
+    /// would hold a reference to itself.
+    /// For example: `t = { call: |{}| t }` or `count = same(|n| count(n - 1))`.
+    /// Checking reports it, once it knows whether the value is a function.
+    recursive_value: struct {
+        ident: Ident.Idx,
+        /// The value's binder.
+        pattern: Pattern.Idx,
         region: Region,
     },
     /// A top-level non-function value participates in a recursive SCC.
@@ -236,6 +247,20 @@ pub const Diagnostic = union(enum) {
         region: Region,
     },
     var_across_function_boundary: struct {
+        region: Region,
+    },
+    /// A function reads a `var` declared outside it.
+    var_captured_by_function: struct {
+        ident: Ident.Idx,
+        /// The name the error suggests for a constant holding the var's value.
+        constant: Ident.Idx,
+        region: Region,
+    },
+    /// A method of a type declared in a function body reads a `var` of that
+    /// function. The method couldn't read a constant holding the var's value
+    /// either, because methods never capture.
+    var_captured_by_method: struct {
+        ident: Ident.Idx,
         region: Region,
     },
     /// The left side of a var update call (`x->f(args)`) names a binding
@@ -583,6 +608,7 @@ pub const Diagnostic = union(enum) {
             .ident_not_in_scope => |d| d.region,
             .read_uninitialized_var => |d| d.region,
             .self_referential_definition => |d| d.region,
+            .recursive_value => |d| d.region,
             .circular_value_definition => |d| d.region,
             .local_reference_before_definition => |d| d.region,
             .mutually_recursive_local_definitions => |d| d.region,
@@ -609,6 +635,8 @@ pub const Diagnostic = union(enum) {
             .default_not_allowed_on_local_type_decl => |d| d.region,
             .record_default_reference_cycle => |d| d.region,
             .var_across_function_boundary => |d| d.region,
+            .var_captured_by_function => |d| d.region,
+            .var_captured_by_method => |d| d.region,
             .var_update_call_target_immutable => |d| d.region,
             .var_update_call_target_field => |d| d.region,
             .var_update_call_target_not_binding => |d| d.region,

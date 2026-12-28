@@ -967,6 +967,41 @@ pub fn assertOneTypeWarning(self: *TestEnv, expected: []const u8) TestEnvError!v
     try self.assertOnlyTypeWarnings(&.{expected});
 }
 
+/// A type declaration and the type its name shadows, by 1-based source lines.
+pub const ShadowedTypeLines = struct {
+    name: []const u8,
+    line: u32,
+    original_line: u32,
+};
+
+/// Assert that the only reports are type shadowing warnings, and exactly the
+/// expected ones in the order they are reported.
+pub fn assertOnlyTypesShadowed(self: *TestEnv, expected: []const ShadowedTypeLines) TestEnvError!void {
+    try self.assertNoParseProblems();
+    try self.assertNoTypeProblems();
+
+    const diagnostics = try self.module_env.getDiagnostics();
+    defer self.gpa.free(diagnostics);
+
+    var found: usize = 0;
+    for (diagnostics) |diagnostic| {
+        if (diagnostic == .type_shadowed_warning and found < expected.len) {
+            const warning = diagnostic.type_shadowed_warning;
+            const actual = ShadowedTypeLines{
+                .name = self.module_env.getIdent(warning.name),
+                .line = self.module_env.calcRegionInfo(warning.region).start_line_idx + 1,
+                .original_line = self.module_env.calcRegionInfo(warning.original_region).start_line_idx + 1,
+            };
+            try testing.expectEqualDeep(expected[found], actual);
+            found += 1;
+            continue;
+        }
+        std.debug.print("unexpected diagnostic: {s}\n", .{@tagName(diagnostic)});
+        return error.TestUnexpectedResult;
+    }
+    try testing.expectEqual(expected.len, found);
+}
+
 /// A 1-based source span: line plus inclusive start column and exclusive end
 /// column, all on that one line.
 pub const SourceSpan = struct {
@@ -1117,15 +1152,19 @@ pub fn assertOneTypeProblemMsgContains(self: *TestEnv, expected_title: []const u
 
 /// Render the sole type problem, checking its title. The caller owns the text.
 pub fn allocOneTypeProblemMsg(self: *TestEnv, expected_title: []const u8) TestEnvError![]u8 {
-    try self.assertNoParseProblems();
-
     try testing.expectEqual(1, self.checker.problems.problems.items.len);
-    const problem = self.checker.problems.problems.items[0];
+    return self.allocTypeProblemMsgAt(0, expected_title);
+}
+
+/// Render the type problem at `index`, checking its title. The caller owns the
+/// text.
+pub fn allocTypeProblemMsgAt(self: *TestEnv, index: usize, expected_title: []const u8) TestEnvError![]u8 {
+    try self.assertNoParseProblems();
 
     var report_builder = try self.initReportBuilder();
     defer report_builder.deinit();
 
-    var report = try report_builder.build(problem);
+    var report = try report_builder.build(self.checker.problems.problems.items[index]);
     defer report.deinit();
 
     try testing.expectEqualStrings(expected_title, report.title);
@@ -1135,6 +1174,32 @@ pub fn allocOneTypeProblemMsg(self: *TestEnv, expected_title: []const u8) TestEn
 
     try renderReportToMarkdownBuffer(&report_buf, &report);
     return report_buf.toOwnedSlice();
+}
+
+/// Render the sole type error, checking its title. Warnings may accompany it.
+/// The caller owns the text.
+pub fn allocOneTypeErrorMsg(self: *TestEnv, expected_title: []const u8) TestEnvError![]u8 {
+    try self.assertNoParseProblems();
+
+    var report_builder = try self.initReportBuilder();
+    defer report_builder.deinit();
+
+    var rendered: ?[]u8 = null;
+    errdefer if (rendered) |text| self.gpa.free(text);
+    for (self.checker.problems.problems.items) |problem| {
+        var report = try report_builder.build(problem);
+        defer report.deinit();
+        if (report.severity == .warning) continue;
+
+        try testing.expectEqualStrings(expected_title, report.title);
+        try testing.expect(rendered == null);
+        var report_buf = try std.array_list.Managed(u8).initCapacity(self.gpa, 256);
+        defer report_buf.deinit();
+        try renderReportToMarkdownBuffer(&report_buf, &report);
+        rendered = try report_buf.toOwnedSlice();
+    }
+    try testing.expect(rendered != null);
+    return rendered.?;
 }
 
 /// Assert that there was a single type error when checking the input. Assert
