@@ -16084,8 +16084,10 @@ const EvidencePass = struct {
             const codec_identity = @import("codec_identity.zig");
             var keys = CheckedTypeKeys.initExact(self.allocator, self.names, &self.checked_types.store);
             defer keys.deinit();
-            try codec_identity.intern(self.allocator, &keys, self.plan_table);
-            try codec_identity.digestContents(self.allocator, self.import_views.current_owner, &keys, self.names, self.plan_table);
+            var components = try codec_identity.Components.init(self.allocator, self.plan_table);
+            defer components.deinit(self.allocator);
+            try codec_identity.intern(self.allocator, &keys, &components, self.plan_table);
+            try codec_identity.digestContents(self.allocator, self.import_views.current_owner, &keys, self.names, &components, self.plan_table);
         }
         if (builtin.mode == .debug) try self.debugVerifyGeneratedCodecRoleAgreement();
     }

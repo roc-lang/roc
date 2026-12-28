@@ -12539,10 +12539,11 @@ for specialization reuse. Type-role keys and call metadata select candidates;
 equality compares all source and frozen roles, every method selection, and
 nested evidence and substitutions. One alpha-equivalence bijection covers all
 type roots, including cross-root sharing. Cycles are compared as finite proof
-graphs. Contracts intern in table order, and a nested contract that already
-holds its identity is compared by that identity rather than by walking its
-proof graph again, so interning a chain of nested contracts costs one
-comparison per contract rather than one per contract below it. Types compare by
+graphs. Contracts intern one strongly connected component of nested-contract
+references at a time, each after every component it reaches, and a nested
+contract that already holds its identity is compared by that identity rather
+than by walking its proof graph again, so interning a chain of nested contracts
+costs one comparison per contract rather than one per contract below it. Types compare by
 their encodings: each type root encodes as a reference after the roots before
 it in its own contract (`Engine.referencesEqual`), so equal encodings mean equal
 types with the same variables shared, and comparing two copies of a chain walks
