@@ -229,7 +229,10 @@ test "a comparison derives each mutually recursive type's components once" {
         var env = try TestEnv.init("Test", source.items);
         defer env.deinit();
         try env.assertNoErrors();
-        out.* = env.checker.component_derivations.items.len;
+        out.* = 0;
+        for (env.checker.component_derivations.items) |derivation| {
+            if (derivation.kind == .dispatch) out.* += 1;
+        }
     }
     for (counts, derived) |count, components| try testing.expectEqual(3 * count, components);
 }
@@ -281,6 +284,57 @@ test "each comparison that selects a method of this module derives its component
     const once = try componentsDerived(types, "User", 1);
     try testing.expect(once > 0);
     try testing.expectEqual(3 * once, try componentsDerived(types, "User", 3));
+}
+
+test "each comparison that selects an imported method with requirements derives its components" {
+    var shown = try TestEnv.init("Shown",
+        \\Shown(a) := [S(a)].{
+        \\    is_eq = |Shown.S(x), Shown.S(y)| x.to_str() == y.to_str()
+        \\}
+    );
+    defer shown.deinit();
+    try shown.assertNoErrors();
+
+    var counts: [2]usize = undefined;
+    for ([_][]const u8{
+        "",
+        \\
+        \\again : Holder -> Bool
+        \\again = |x| x == x
+        ,
+    }, &counts) |second, *count| {
+        const source = try std.mem.concat(testing.allocator, u8, &.{
+            \\import Shown
+            \\
+            \\Holder := { shown : List(Shown(U8)) }.{
+            \\    is_eq : _
+            \\}
+            \\
+            \\same : Holder -> Bool
+            \\same = |x| x == x
+            \\
+            ,
+            second,
+        });
+        defer testing.allocator.free(source);
+        var env = try TestEnv.initWithImport("Test", source, "Shown", &shown);
+        defer env.deinit();
+        try env.assertNoErrors();
+        count.* = env.checker.component_derivations.items.len;
+    }
+    try testing.expect(counts[0] > 0);
+    try testing.expectEqual(2 * counts[0], counts[1]);
+}
+
+test "a comparison closes over applications whose arguments change once" {
+    try expectNoErrors(
+        \\Turn(a) := [More(List(a), Turn(List(U8))), End].{
+        \\    is_eq : _
+        \\}
+        \\
+        \\same : Turn(Str) -> Bool
+        \\same = |x| x == x
+    );
 }
 
 test "a comparison is rejected after another comparison of its components succeeds" {
