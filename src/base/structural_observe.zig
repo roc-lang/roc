@@ -71,9 +71,10 @@ pub const Meta = struct {
     stage: u32 = 0,
 };
 
-var next_run_id: std.atomic.Value(u64) = .init(0);
+// Counters are 32-bit because wasm32 compilers have no 64-bit atomics.
+var next_run_id: std.atomic.Value(u32) = .init(0);
 var next_stage_id: std.atomic.Value(u32) = .init(0);
-var active_run_id: std.atomic.Value(u64) = .init(0);
+var active_run_id: std.atomic.Value(u32) = .init(0);
 var active_stage_id: std.atomic.Value(u32) = .init(0);
 
 /// Allocate a fresh monotonic lowering-run identifier for correlating
@@ -702,7 +703,7 @@ pub fn DataEmitter(comptime Ctx: type) type {
                             return;
                         }
                     }
-                    unreachable;
+                    unreachable; // the loop compares the active tag with every field of `T`
                 },
                 .type, .noreturn, .comptime_float, .comptime_int, .undefined, .null, .error_union, .error_set, .@"fn", .@"opaque", .frame, .@"anyframe", .vector, .enum_literal, .spirv => @compileError("structural_observe: unsupported value type " ++ @typeName(T)),
             }
