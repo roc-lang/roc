@@ -41,10 +41,13 @@ pub const Consumer = enum {
     /// known record or tuple gains nothing here; the walk follows its
     /// fields through the loop variable to the consumers that read them.
     loop,
-    /// A field or item read, or a record or tuple pattern. A call-pattern
-    /// worker already takes a known record or tuple argument apart without
-    /// inlining, so a read makes an inline productive only when it reads a
-    /// part of the call's result.
+    /// A field or item read, or a record or tuple pattern. Neither argument
+    /// nor result field/item reads make an inline productive by themselves: a
+    /// call-pattern worker already takes a known record or tuple argument
+    /// apart, and returning a record or tuple of opaque values is a flat value
+    /// return whose fields the caller reads directly. Records and tuples still
+    /// count as `known_parts` so the walk descends through their fields to any
+    /// `match`, `call`, or `loop` on a known tag or callable inside them.
     project,
 };
 
@@ -55,7 +58,7 @@ pub const Consumers = std.EnumSet(Consumer);
 pub const argument_consumers: Consumers = .initMany(&.{ .match, .call, .loop });
 
 /// The consumers a part of a call's result can meet.
-pub const result_consumers: Consumers = .initMany(&.{ .match, .call, .loop, .project });
+pub const result_consumers: Consumers = .initMany(&.{ .match, .call, .loop });
 
 /// Every consumer. A part some consumer gains from is known structure, which
 /// a walk follows into and through.
@@ -698,9 +701,11 @@ pub const Index = struct {
 
     /// Decide which functions always inline as wrappers: a `WrapperBody`
     /// that lies on no call cycle, where inlining would only unroll the
-    /// recursion, and that passes none of its direct calls a value it builds
-    /// where the callee's extent consumes it, which would inline that callee
-    /// into every copy of the body.
+    /// recursion, that is not a layout-resolved Builtin wrapper (which must
+    /// stay a direct call until LIR lowering folds its `match`), and that
+    /// passes none of its direct calls a value it builds itself where the
+    /// callee's extent consumes it, which would inline that callee into every
+    /// copy of the body.
     pub fn classifyWrappers(self: *Index, session: *Session) Allocator.Error!void {
         const gpa = self.gpa;
         const program = session.program;
@@ -710,6 +715,7 @@ pub const Index = struct {
             const body = maybe_body orelse continue;
             const fn_id: Ast.FnId = @fromBackingInt(@as(u32, @intCast(index)));
             if (self.on_cycle[index]) continue;
+            if (Ast.layoutResolvedOpOf(program, body) != null) continue;
             if (try WrapperBody.wrapperBody(gpa, program, fn_id) == null) continue;
             self.wrapper[index] = !try self.bodySpecializesCall(session, fn_id, body, &stack);
         }
@@ -834,6 +840,7 @@ pub const Session = struct {
     built_desc_memo: std.AutoHashMapUnmanaged(BuiltKey, BuiltDescEntry) = .empty,
     /// Built passes, kept for the session's life.
     built_arena: collections.SingleThreadArena,
+    reads_memo: std.AutoHashMapUnmanaged(ReadsKey, bool) = .empty,
     walk: Walk,
 
     /// Start a session over `index` reading `program`.
@@ -855,6 +862,7 @@ pub const Session = struct {
         self.built_memo.deinit(self.gpa);
         self.built_desc_memo.deinit(self.gpa);
         self.built_arena.deinit();
+        self.reads_memo.deinit(self.gpa);
         self.walk.deinit(self.gpa);
     }
 
@@ -909,15 +917,32 @@ pub const Session = struct {
         return null;
     }
 
+    /// `base` followed by every step of `tail`.
+    fn appendPath(self: *Session, base: PathId, tail: PathId) Allocator.Error!PathId {
+        if (tail == .root) return base;
+        var steps: std.ArrayList(Step) = .empty;
+        defer steps.deinit(self.gpa);
+        try self.paths.items(self.gpa, tail, &steps);
+        var id = base;
+        for (steps.items) |step| id = try self.paths.push(self.gpa, id, step);
+        return id;
+    }
+
     /// An expression's key names the body it is read in: a local reads as
     /// a slot only of its own body.
-    const BuiltKey = struct { kind: enum(u8) { expr, result }, id: u32, body: u32, path: PathId };
+    const BuiltKeyKind = enum(u8) { expr, result };
+    const BuiltKey = struct { kind: BuiltKeyKind, id: u32, body: u32, path: PathId };
+    const ActiveBuiltNode = struct { kind: BuiltKeyKind, id: u32, body: u32 };
     const BuiltEntry = union(enum) { in_progress, done: Built };
     const BuiltDescEntry = union(enum) { in_progress, done: BuiltDescendant };
 
+    fn activeNodeOf(key: BuiltKey) ActiveBuiltNode {
+        return .{ .kind = key.kind, .id = key.id, .body = key.body };
+    }
+
     /// What `fn_id` builds at `path` of its result on every path that
-    /// returns normally. A function whose result reaches itself at the same
-    /// part builds nothing there: the least fixed point.
+    /// returns normally. A function whose result reaches itself builds
+    /// nothing there: the least fixed point.
     pub fn builtAt(self: *Session, fn_id: Ast.FnId, path: PathId) Allocator.Error!Built {
         if (!self.index.isOriginal(fn_id)) return .{};
         return self.evalBuilt(resultKey(fn_id, path));
@@ -945,7 +970,8 @@ pub const Session = struct {
     /// Evaluate `root` and everything it needs on an explicit stack, so
     /// nesting and call chains never become native call depth. A node that
     /// needs an unfinished one is retried after it finishes; a node on the
-    /// stack reads as building nothing.
+    /// stack reads as building nothing at any path, bounding recursive field
+    /// and item reads.
     fn evalBuilt(self: *Session, root: BuiltKey) Allocator.Error!Built {
         if (self.built_memo.get(root)) |entry| return switch (entry) {
             .done => |built| built,
@@ -953,27 +979,33 @@ pub const Session = struct {
         };
         var stack: std.ArrayList(BuiltKey) = .empty;
         defer stack.deinit(self.gpa);
+        var active: std.AutoHashMapUnmanaged(ActiveBuiltNode, void) = .empty;
+        defer active.deinit(self.gpa);
         try stack.append(self.gpa, root);
         try self.built_memo.put(self.gpa, root, .in_progress);
+        try active.put(self.gpa, activeNodeOf(root), {});
         while (stack.getLastOrNull()) |key| {
             var missing: ?BuiltKey = null;
-            const result = try self.computeBuilt(key, &missing);
+            const result = try self.computeBuilt(key, &missing, &active);
             if (missing) |needed| {
                 try self.built_memo.put(self.gpa, needed, .in_progress);
+                try active.put(self.gpa, activeNodeOf(needed), {});
                 try stack.append(self.gpa, needed);
                 continue;
             }
             try self.built_memo.put(self.gpa, key, .{ .done = result });
+            _ = active.remove(activeNodeOf(key));
             _ = stack.pop();
         }
         return self.built_memo.get(root).?.done;
     }
 
-    fn child(self: *Session, key: BuiltKey, missing: *?BuiltKey) ?Built {
+    fn child(self: *Session, key: BuiltKey, missing: *?BuiltKey, active: *const std.AutoHashMapUnmanaged(ActiveBuiltNode, void)) ?Built {
         if (self.built_memo.get(key)) |entry| return switch (entry) {
             .done => |built| built,
             .in_progress => Built{},
         };
+        if (active.contains(activeNodeOf(key))) return Built{};
         if (missing.* == null) missing.* = key;
         return null;
     }
@@ -997,16 +1029,16 @@ pub const Session = struct {
     }
 
     /// Compute `key` from finished children, or name a missing child.
-    fn computeBuilt(self: *Session, key: BuiltKey, missing: *?BuiltKey) Allocator.Error!Built {
+    fn computeBuilt(self: *Session, key: BuiltKey, missing: *?BuiltKey, active: *const std.AutoHashMapUnmanaged(ActiveBuiltNode, void)) Allocator.Error!Built {
         const p = self.program;
         const path = key.path;
         const body_fn = key.body;
         switch (key.kind) {
             .result => {
                 const body = self.index.bodies[key.id] orelse return .{};
-                var result = self.child(exprKey(body_fn, body, path), missing) orelse return .{};
+                var result = self.child(exprKey(body_fn, body, path), missing, active) orelse return .{};
                 for (self.index.returns[key.id].items) |ret| {
-                    const value = self.child(exprKey(body_fn, ret, path), missing) orelse return .{};
+                    const value = self.child(exprKey(body_fn, ret, path), missing, active) orelse return .{};
                     result = try self.meet(result, value);
                 }
                 // A function that never returns normally builds nothing a
@@ -1018,11 +1050,11 @@ pub const Session = struct {
         const e: Ast.ExprId = @fromBackingInt(key.id);
         const first = self.firstStep(path);
         switch (p.getExpr(e).data) {
-            .typed_boundary => |b| return self.child(exprKey(body_fn, b.value, path), missing) orelse .{},
-            .row_widen => |w| return self.child(exprKey(body_fn, w.value, path), missing) orelse .{},
-            .nominal => |b| return self.child(exprKey(body_fn, b, path), missing) orelse .{},
+            .typed_boundary => |b| return self.child(exprKey(body_fn, b.value, path), missing, active) orelse .{},
+            .row_widen => |w| return self.child(exprKey(body_fn, w.value, path), missing, active) orelse .{},
+            .nominal => |b| return self.child(exprKey(body_fn, b, path), missing, active) orelse .{},
             .static_data_candidate => |c| switch (c.value) {
-                .runtime => |r| return self.child(exprKey(body_fn, r, path), missing) orelse .{},
+                .runtime => |r| return self.child(exprKey(body_fn, r, path), missing, active) orelse .{},
                 // A stored candidate is an opaque leaf to the clone.
                 .stored => return .{},
             },
@@ -1036,15 +1068,15 @@ pub const Session = struct {
                 }
                 const maybe_def = self.index.defs.get(local) orelse return .{};
                 const def = maybe_def.get() orelse return .{};
-                return self.child(exprKey(body_fn, def, path), missing) orelse .{};
+                return self.child(exprKey(body_fn, def, path), missing, active) orelse .{};
             },
-            .let_ => |let_| return self.child(exprKey(body_fn, let_.rest, path), missing) orelse .{},
-            .block => |block| return self.child(exprKey(body_fn, block.final_expr, path), missing) orelse .{},
+            .let_ => |let_| return self.child(exprKey(body_fn, let_.rest, path), missing, active) orelse .{},
+            .block => |block| return self.child(exprKey(body_fn, block.final_expr, path), missing, active) orelse .{},
             .if_ => |if_| {
-                var result = self.child(exprKey(body_fn, if_.final_else, path), missing) orelse return .{};
+                var result = self.child(exprKey(body_fn, if_.final_else, path), missing, active) orelse return .{};
                 const bs = p.ifBranchSpan(if_.branches);
                 for (0..bs.len) |i| {
-                    const value = self.child(exprKey(body_fn, GuardedList.at(bs, i).body, path), missing) orelse return .{};
+                    const value = self.child(exprKey(body_fn, GuardedList.at(bs, i).body, path), missing, active) orelse return .{};
                     result = try self.meet(result, value);
                 }
                 return result;
@@ -1053,21 +1085,21 @@ pub const Session = struct {
                 var result: Built = .{ .diverges = true };
                 const bs = p.branchSpan(m.branches);
                 for (0..bs.len) |i| {
-                    const value = self.child(exprKey(body_fn, GuardedList.at(bs, i).body, path), missing) orelse return .{};
+                    const value = self.child(exprKey(body_fn, GuardedList.at(bs, i).body, path), missing, active) orelse return .{};
                     result = try self.meet(result, value);
                 }
                 return result;
             },
             .join_point => |j| {
-                const body = self.child(exprKey(body_fn, j.body, path), missing) orelse return .{};
-                const remainder = self.child(exprKey(body_fn, j.remainder, path), missing) orelse return .{};
+                const body = self.child(exprKey(body_fn, j.body, path), missing, active) orelse return .{};
+                const remainder = self.child(exprKey(body_fn, j.remainder, path), missing, active) orelse return .{};
                 return self.meet(body, remainder);
             },
             .tag => |tag| {
                 const step = first orelse return .{ .kinds = .initMany(&.{ .match, .loop }) };
                 const ps = p.exprSpan(tag.payloads);
                 for (0..ps.len) |i| {
-                    if (step.isPayload(tag.name, @intCast(i))) return self.child(exprKey(body_fn, GuardedList.at(ps, i), try self.suffix(path)), missing) orelse .{};
+                    if (step.isPayload(tag.name, @intCast(i))) return self.child(exprKey(body_fn, GuardedList.at(ps, i), try self.suffix(path)), missing, active) orelse .{};
                 }
                 return .{};
             },
@@ -1076,7 +1108,7 @@ pub const Session = struct {
                 const fs = p.fieldExprSpan(span);
                 for (0..fs.len) |i| {
                     const fe = GuardedList.at(fs, i);
-                    if (step.isField(fe.name)) return self.child(exprKey(body_fn, fe.value, try self.suffix(path)), missing) orelse .{};
+                    if (step.isField(fe.name)) return self.child(exprKey(body_fn, fe.value, try self.suffix(path)), missing, active) orelse .{};
                 }
                 return .{};
             },
@@ -1085,7 +1117,7 @@ pub const Session = struct {
                 const fs = p.fieldExprSpan(u.fields);
                 for (0..fs.len) |i| {
                     const fe = GuardedList.at(fs, i);
-                    if (step.isField(fe.name)) return self.child(exprKey(body_fn, fe.value, try self.suffix(path)), missing) orelse .{};
+                    if (step.isField(fe.name)) return self.child(exprKey(body_fn, fe.value, try self.suffix(path)), missing, active) orelse .{};
                 }
                 // The base's own parts are what the base builds, which this
                 // summary does not see through.
@@ -1095,15 +1127,27 @@ pub const Session = struct {
                 const step = first orelse return .{ .kinds = .initOne(.project) };
                 const is = p.exprSpan(span);
                 for (0..is.len) |i| {
-                    if (step.isItem(@intCast(i))) return self.child(exprKey(body_fn, GuardedList.at(is, i), try self.suffix(path)), missing) orelse .{};
+                    if (step.isItem(@intCast(i))) return self.child(exprKey(body_fn, GuardedList.at(is, i), try self.suffix(path)), missing, active) orelse .{};
                 }
                 return .{};
+            },
+            .field_access => |a| {
+                const segs = p.fieldAccessSegmentSpan(a.segments);
+                var deeper: PathId = .root;
+                for (0..segs.len) |i| deeper = try self.paths.push(self.gpa, deeper, Step.field(GuardedList.at(segs, i).field));
+                deeper = try self.appendPath(deeper, path);
+                return self.child(exprKey(body_fn, a.receiver, deeper), missing, active) orelse .{};
+            },
+            .tuple_access => |a| {
+                const head = try self.paths.push(self.gpa, .root, Step.item(a.elem_index));
+                const deeper = try self.appendPath(head, path);
+                return self.child(exprKey(body_fn, a.tuple, deeper), missing, active) orelse .{};
             },
             .fn_ref => return if (first == null) .{ .kinds = .initMany(&.{ .call, .loop }) } else .{},
             .call_proc => |call| {
                 const callee = Ast.localDirectCallee(call) orelse return .{};
                 if (!self.index.isOriginal(callee)) return .{};
-                const inner = self.child(resultKey(callee, path), missing) orelse return .{};
+                const inner = self.child(resultKey(callee, path), missing, active) orelse return .{};
                 var result: Built = .{ .kinds = inner.kinds };
                 var passes: std.ArrayList(Built.Pass) = .empty;
                 const as = p.exprSpan(call.args);
@@ -1116,7 +1160,7 @@ pub const Session = struct {
                             if (captureSlot(p, callee, op.id) == pass.slot.index) break op.value;
                         } else Common.invariant("direct call supplied no operand for a capture its callee passes through"),
                     };
-                    const value = self.child(exprKey(body_fn, source, pass.path), missing) orelse return .{};
+                    const value = self.child(exprKey(body_fn, source, pass.path), missing, active) orelse return .{};
                     result.kinds.setUnion(value.kinds);
                     try passes.appendSlice(self.built_arena.allocator(), value.passes);
                 }
@@ -1124,7 +1168,7 @@ pub const Session = struct {
                 return result;
             },
             .@"unreachable", .return_, .jump, .break_, .continue_, .crash, .checked_error, .comptime_exhaustiveness_failed, .literal_rejected, .expect_err => return .{ .diverges = true },
-            .field_access, .tuple_access, .unit, .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .comptime_value, .list, .call_value, .low_level, .structural_eq, .structural_hash, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .loop_, .dbg, .expect => return .{},
+            .unit, .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .comptime_value, .list, .call_value, .low_level, .structural_eq, .structural_hash, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .loop_, .dbg, .expect => return .{},
             .lambda, .def_ref, .fn_def => Common.invariant("pre-lift function expression reached inline crossing"),
         }
     }
@@ -1138,27 +1182,35 @@ pub const Session = struct {
         };
         var stack: std.ArrayList(BuiltKey) = .empty;
         defer stack.deinit(self.gpa);
+        var active: std.AutoHashMapUnmanaged(ActiveBuiltNode, void) = .empty;
+        defer active.deinit(self.gpa);
         try stack.append(self.gpa, root);
         try self.built_desc_memo.put(self.gpa, root, .in_progress);
+        try active.put(self.gpa, activeNodeOf(root), {});
         while (stack.getLastOrNull()) |key| {
             var missing: ?BuiltKey = null;
-            const result = try self.computeBuiltDescendant(key, &missing);
+            const result = try self.computeBuiltDescendant(key, &missing, &active);
             if (missing) |needed| {
                 try self.built_desc_memo.put(self.gpa, needed, .in_progress);
+                try active.put(self.gpa, activeNodeOf(needed), {});
                 try stack.append(self.gpa, needed);
                 continue;
             }
             try self.built_desc_memo.put(self.gpa, key, .{ .done = result });
+            _ = active.remove(activeNodeOf(key));
             _ = stack.pop();
         }
         return self.built_desc_memo.get(root).?.done;
     }
 
-    fn descChild(self: *Session, key: BuiltKey, missing: *?BuiltKey) ?BuiltDescendant {
+    fn descChild(self: *Session, key: BuiltKey, missing: *?BuiltKey, active: *const std.AutoHashMapUnmanaged(ActiveBuiltNode, void)) ?BuiltDescendant {
         if (self.built_desc_memo.get(key)) |entry| return switch (entry) {
             .done => |desc| desc,
             .in_progress => desc_top,
         };
+        // A read's path grows each time a recursive body reaches it, so a node
+        // already being evaluated at any path may hold anything.
+        if (active.contains(activeNodeOf(key))) return desc_top;
         if (missing.* == null) missing.* = key;
         return null;
     }
@@ -1196,16 +1248,16 @@ pub const Session = struct {
         return .{ .kinds = kinds, .passes = passes.items };
     }
 
-    fn computeBuiltDescendant(self: *Session, key: BuiltKey, missing: *?BuiltKey) Allocator.Error!BuiltDescendant {
+    fn computeBuiltDescendant(self: *Session, key: BuiltKey, missing: *?BuiltKey, active: *const std.AutoHashMapUnmanaged(ActiveBuiltNode, void)) Allocator.Error!BuiltDescendant {
         const p = self.program;
         const path = key.path;
         const body_fn = key.body;
         switch (key.kind) {
             .result => {
                 const body = self.index.bodies[key.id] orelse return .{};
-                var result = self.descChild(exprKey(body_fn, body, path), missing) orelse return .{};
+                var result = self.descChild(exprKey(body_fn, body, path), missing, active) orelse return .{};
                 for (self.index.returns[key.id].items) |ret| {
-                    const value = self.descChild(exprKey(body_fn, ret, path), missing) orelse return .{};
+                    const value = self.descChild(exprKey(body_fn, ret, path), missing, active) orelse return .{};
                     result = try self.descMeet(result, value);
                 }
                 return if (result.diverges) .{} else result;
@@ -1215,11 +1267,11 @@ pub const Session = struct {
         const e: Ast.ExprId = @fromBackingInt(key.id);
         const first = self.firstStep(path);
         switch (p.getExpr(e).data) {
-            .typed_boundary => |b| return self.descChild(exprKey(body_fn, b.value, path), missing) orelse .{},
-            .row_widen => |w| return self.descChild(exprKey(body_fn, w.value, path), missing) orelse .{},
-            .nominal => |b| return self.descChild(exprKey(body_fn, b, path), missing) orelse .{},
+            .typed_boundary => |b| return self.descChild(exprKey(body_fn, b.value, path), missing, active) orelse .{},
+            .row_widen => |w| return self.descChild(exprKey(body_fn, w.value, path), missing, active) orelse .{},
+            .nominal => |b| return self.descChild(exprKey(body_fn, b, path), missing, active) orelse .{},
             .static_data_candidate => |c| switch (c.value) {
-                .runtime => |r| return self.descChild(exprKey(body_fn, r, path), missing) orelse .{},
+                .runtime => |r| return self.descChild(exprKey(body_fn, r, path), missing, active) orelse .{},
                 .stored => return .{},
             },
             .local => |local| {
@@ -1230,15 +1282,15 @@ pub const Session = struct {
                 }
                 const maybe_def = self.index.defs.get(local) orelse return .{};
                 const def = maybe_def.get() orelse return .{};
-                return self.descChild(exprKey(body_fn, def, path), missing) orelse .{};
+                return self.descChild(exprKey(body_fn, def, path), missing, active) orelse .{};
             },
-            .let_ => |let_| return self.descChild(exprKey(body_fn, let_.rest, path), missing) orelse .{},
-            .block => |block| return self.descChild(exprKey(body_fn, block.final_expr, path), missing) orelse .{},
+            .let_ => |let_| return self.descChild(exprKey(body_fn, let_.rest, path), missing, active) orelse .{},
+            .block => |block| return self.descChild(exprKey(body_fn, block.final_expr, path), missing, active) orelse .{},
             .if_ => |if_| {
-                var result = self.descChild(exprKey(body_fn, if_.final_else, path), missing) orelse return .{};
+                var result = self.descChild(exprKey(body_fn, if_.final_else, path), missing, active) orelse return .{};
                 const bs = p.ifBranchSpan(if_.branches);
                 for (0..bs.len) |i| {
-                    const value = self.descChild(exprKey(body_fn, GuardedList.at(bs, i).body, path), missing) orelse return .{};
+                    const value = self.descChild(exprKey(body_fn, GuardedList.at(bs, i).body, path), missing, active) orelse return .{};
                     result = try self.descMeet(result, value);
                 }
                 return result;
@@ -1247,27 +1299,27 @@ pub const Session = struct {
                 var result: BuiltDescendant = .{ .diverges = true };
                 const bs = p.branchSpan(m.branches);
                 for (0..bs.len) |i| {
-                    const value = self.descChild(exprKey(body_fn, GuardedList.at(bs, i).body, path), missing) orelse return .{};
+                    const value = self.descChild(exprKey(body_fn, GuardedList.at(bs, i).body, path), missing, active) orelse return .{};
                     result = try self.descMeet(result, value);
                 }
                 return result;
             },
             .join_point => |j| {
-                const body = self.descChild(exprKey(body_fn, j.body, path), missing) orelse return .{};
-                const remainder = self.descChild(exprKey(body_fn, j.remainder, path), missing) orelse return .{};
+                const body = self.descChild(exprKey(body_fn, j.body, path), missing, active) orelse return .{};
+                const remainder = self.descChild(exprKey(body_fn, j.remainder, path), missing, active) orelse return .{};
                 return self.descMeet(body, remainder);
             },
             .tag => |tag| {
                 const ps = p.exprSpan(tag.payloads);
                 if (first) |step| {
                     for (0..ps.len) |i| {
-                        if (step.isPayload(tag.name, @intCast(i))) return self.descChild(exprKey(body_fn, GuardedList.at(ps, i), try self.suffix(path)), missing) orelse .{};
+                        if (step.isPayload(tag.name, @intCast(i))) return self.descChild(exprKey(body_fn, GuardedList.at(ps, i), try self.suffix(path)), missing, active) orelse .{};
                     }
                     return .{};
                 }
                 var result: BuiltDescendant = .{ .kinds = .initMany(&.{ .match, .loop }) };
                 for (0..ps.len) |i| {
-                    const val = self.descChild(exprKey(body_fn, GuardedList.at(ps, i), .root), missing) orelse return .{};
+                    const val = self.descChild(exprKey(body_fn, GuardedList.at(ps, i), .root), missing, active) orelse return .{};
                     result = try self.descUnion(result, val);
                     if (result.top) return desc_top;
                 }
@@ -1278,14 +1330,14 @@ pub const Session = struct {
                 if (first) |step| {
                     for (0..fs.len) |i| {
                         const fe = GuardedList.at(fs, i);
-                        if (step.isField(fe.name)) return self.descChild(exprKey(body_fn, fe.value, try self.suffix(path)), missing) orelse .{};
+                        if (step.isField(fe.name)) return self.descChild(exprKey(body_fn, fe.value, try self.suffix(path)), missing, active) orelse .{};
                     }
                     return .{};
                 }
                 var result: BuiltDescendant = .{ .kinds = .initOne(.project) };
                 for (0..fs.len) |i| {
                     const fe = GuardedList.at(fs, i);
-                    const val = self.descChild(exprKey(body_fn, fe.value, .root), missing) orelse return .{};
+                    const val = self.descChild(exprKey(body_fn, fe.value, .root), missing, active) orelse return .{};
                     result = try self.descUnion(result, val);
                     if (result.top) return desc_top;
                 }
@@ -1296,14 +1348,14 @@ pub const Session = struct {
                 if (first) |step| {
                     for (0..fs.len) |i| {
                         const fe = GuardedList.at(fs, i);
-                        if (step.isField(fe.name)) return self.descChild(exprKey(body_fn, fe.value, try self.suffix(path)), missing) orelse .{};
+                        if (step.isField(fe.name)) return self.descChild(exprKey(body_fn, fe.value, try self.suffix(path)), missing, active) orelse .{};
                     }
                     return .{};
                 }
                 var result: BuiltDescendant = .{ .kinds = .initOne(.project) };
                 for (0..fs.len) |i| {
                     const fe = GuardedList.at(fs, i);
-                    const val = self.descChild(exprKey(body_fn, fe.value, .root), missing) orelse return .{};
+                    const val = self.descChild(exprKey(body_fn, fe.value, .root), missing, active) orelse return .{};
                     result = try self.descUnion(result, val);
                     if (result.top) return desc_top;
                 }
@@ -1313,23 +1365,35 @@ pub const Session = struct {
                 const is = p.exprSpan(span);
                 if (first) |step| {
                     for (0..is.len) |i| {
-                        if (step.isItem(@intCast(i))) return self.descChild(exprKey(body_fn, GuardedList.at(is, i), try self.suffix(path)), missing) orelse .{};
+                        if (step.isItem(@intCast(i))) return self.descChild(exprKey(body_fn, GuardedList.at(is, i), try self.suffix(path)), missing, active) orelse .{};
                     }
                     return .{};
                 }
                 var result: BuiltDescendant = .{ .kinds = .initOne(.project) };
                 for (0..is.len) |i| {
-                    const val = self.descChild(exprKey(body_fn, GuardedList.at(is, i), .root), missing) orelse return .{};
+                    const val = self.descChild(exprKey(body_fn, GuardedList.at(is, i), .root), missing, active) orelse return .{};
                     result = try self.descUnion(result, val);
                     if (result.top) return desc_top;
                 }
                 return result;
             },
+            .field_access => |a| {
+                const segs = p.fieldAccessSegmentSpan(a.segments);
+                var deeper: PathId = .root;
+                for (0..segs.len) |i| deeper = try self.paths.push(self.gpa, deeper, Step.field(GuardedList.at(segs, i).field));
+                deeper = try self.appendPath(deeper, path);
+                return self.descChild(exprKey(body_fn, a.receiver, deeper), missing, active) orelse .{};
+            },
+            .tuple_access => |a| {
+                const head = try self.paths.push(self.gpa, .root, Step.item(a.elem_index));
+                const deeper = try self.appendPath(head, path);
+                return self.descChild(exprKey(body_fn, a.tuple, deeper), missing, active) orelse .{};
+            },
             .fn_ref => return if (first == null) .{ .kinds = .initMany(&.{ .call, .loop }) } else .{},
             .call_proc => |call| {
                 const callee = Ast.localDirectCallee(call) orelse return .{};
                 if (!self.index.isOriginal(callee)) return .{};
-                const inner = self.descChild(resultKey(callee, path), missing) orelse return .{};
+                const inner = self.descChild(resultKey(callee, path), missing, active) orelse return .{};
                 if (inner.top) return desc_top;
                 var result: BuiltDescendant = .{ .kinds = inner.kinds };
                 const as = p.exprSpan(call.args);
@@ -1342,16 +1406,28 @@ pub const Session = struct {
                             if (captureSlot(p, callee, op.id) == pass.slot.index) break op.value;
                         } else Common.invariant("direct call supplied no operand for a capture its callee passes through"),
                     };
-                    const value = self.descChild(exprKey(body_fn, source, pass.path), missing) orelse return .{};
+                    const value = self.descChild(exprKey(body_fn, source, pass.path), missing, active) orelse return .{};
                     result = try self.descUnion(result, value);
                     if (result.top) return desc_top;
                 }
                 return result;
             },
             .@"unreachable", .return_, .jump, .break_, .continue_, .crash, .checked_error, .comptime_exhaustiveness_failed, .literal_rejected, .expect_err => return .{ .diverges = true },
-            .field_access, .tuple_access, .unit, .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .comptime_value, .list, .call_value, .low_level, .structural_eq, .structural_hash, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .loop_, .dbg, .expect => return .{},
+            .unit, .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .comptime_value, .list, .call_value, .low_level, .structural_eq, .structural_hash, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .loop_, .dbg, .expect => return .{},
             .lambda, .def_ref, .fn_def => Common.invariant("pre-lift function expression reached inline crossing"),
         }
+    }
+
+    /// Whether every path through `fn_id` that returns reads the part at `part`
+    /// of the parameter or capture at `slot`, where `part` steps through
+    /// record fields and tuple items only. A direct call reads an operand when
+    /// its callee does; a call within the body's own call cycle counts as no
+    /// read, so the answer never depends on which function was asked about
+    /// first.
+    pub fn readsOnEveryPath(self: *Session, fn_id: Ast.FnId, slot: Slot, part: []const Step) Allocator.Error!bool {
+        var query: PathReads = .{ .session = self };
+        defer query.deinit();
+        return query.run(.{ .fn_id = fn_id, .slot = slot, .part = try self.pathOf(part) });
     }
 
     /// Whether a known part of the value passed at `slot` meets an argument
@@ -1388,6 +1464,7 @@ pub const Session = struct {
     /// for `argumentCrosses`.
     pub fn resultCrosses(self: *Session, oracle: Oracle, root_fn: ?Ast.FnId, frames: []const RootFrame, call_expr: Ast.ExprId) Allocator.Error!bool {
         if (!try oracle.known(oracle.ctx, &.{}, known_parts)) return false;
+        if (!try oracle.has_known_descendant(oracle.ctx, &.{}, result_consumers)) return false;
         try self.walk.begin(self, oracle, result_consumers, root_fn, frames);
         defer self.walk.end();
         const root = try self.walk.rootEntry(frames.len);
@@ -1397,6 +1474,381 @@ pub const Session = struct {
         }
         try self.walk.seedEntryState(root, Item.expr(call_expr), .root, 0);
         return self.walk.run();
+    }
+};
+
+const ReadsKey = struct { fn_id: Ast.FnId, slot: Slot, part: PathId };
+
+/// The evaluation of one `Session.readsOnEveryPath` query: an and-or tree over
+/// the body, walked on an explicit stack. Code that runs in sequence reads the
+/// part when any piece of it does, alternatives read it when each of them
+/// does, and code that never returns satisfies every query.
+const PathReads = struct {
+    session: *Session,
+    nodes: std.ArrayList(Node) = .empty,
+    groups: std.ArrayList(Group) = .empty,
+    /// The locals that hold the part, and where it lies in each.
+    holders: std.AutoHashMapUnmanaged(Holder, PathId) = .empty,
+    children: std.ArrayList(Ast.ExprChild) = .empty,
+    steps: std.ArrayList(Step) = .empty,
+    walks: u32 = 0,
+
+    const Holder = struct { walk: u32, local: Ast.LocalId };
+
+    const Node = union(enum) {
+        expr: Ast.ExprId,
+        stmt: Ast.StmtId,
+        /// The branches of a match, one of which runs.
+        match_arms: Ast.ExprId,
+        match_arm: struct { match: Ast.ExprId, index: u32 },
+        /// An `if` from condition `index` on.
+        if_from: struct { if_: Ast.ExprId, index: u32 },
+        /// Body `index` of an `if`, or everything after it.
+        if_split: struct { if_: Ast.ExprId, index: u32 },
+        /// Two expressions, one of which runs.
+        either: [2]Ast.ExprId,
+        /// A value holding the part, passed to a direct call.
+        passed: ReadsKey,
+    };
+
+    /// The body a node lies in, and the walk of it the node belongs to.
+    const Site = struct { body: Ast.FnId, walk: u32 };
+
+    const Group = struct {
+        /// Whether every child must read the part, rather than any.
+        every: bool,
+        first: u32,
+        next: u32,
+        site: Site,
+        /// The query this group answers, if it is a whole body.
+        answers: ?ReadsKey = null,
+    };
+
+    /// What an expression that only names a value or reads a part of it has to do with
+    /// the part.
+    const View = union(enum) {
+        /// Not a local that holds the part, nor a field or item read from one.
+        unrelated,
+        /// The value holds the part, at this path.
+        holds: PathId,
+        /// The value lies inside the part.
+        inside,
+        /// The value was taken from beside the part.
+        beside,
+    };
+
+    fn deinit(self: *PathReads) void {
+        const gpa = self.session.gpa;
+        self.nodes.deinit(gpa);
+        self.groups.deinit(gpa);
+        self.holders.deinit(gpa);
+        self.children.deinit(gpa);
+        self.steps.deinit(gpa);
+    }
+
+    fn run(self: *PathReads, key: ReadsKey) Allocator.Error!bool {
+        var answer = try self.enterBody(key);
+        while (self.groups.items.len != 0) {
+            const group = &self.groups.items[self.groups.items.len - 1];
+            // A sequence settles at its first read, alternatives at the first
+            // one without a read.
+            const settled = if (answer) |value| value != group.every else false;
+            if (!settled and group.next < self.nodes.items.len) {
+                const node = self.nodes.items[group.next];
+                group.next += 1;
+                answer = try self.enter(group.site, node);
+                continue;
+            }
+            const value = if (settled) !group.every else group.every;
+            if (group.answers) |answered| try self.session.reads_memo.put(self.session.gpa, answered, value);
+            self.nodes.shrinkRetainingCapacity(group.first);
+            _ = self.groups.pop();
+            answer = value;
+        }
+        return answer.?;
+    }
+
+    /// Answer `key` at once, or push the group that will.
+    fn enterBody(self: *PathReads, key: ReadsKey) Allocator.Error!?bool {
+        const index = self.session.index;
+        // A body this index does not hold may read anything it is passed.
+        if (!index.isOriginal(key.fn_id)) return true;
+        const body = index.bodies[@backingInt(key.fn_id)] orelse return true;
+        if (self.session.reads_memo.get(key)) |value| return value;
+        const p = self.session.program;
+        const f = p.getFn(key.fn_id);
+        const local = GuardedList.at(p.typedLocalSpan(switch (key.slot.kind) {
+            .arg => f.args,
+            .capture => f.captures,
+        }), key.slot.index).local;
+        const site: Site = .{ .body = key.fn_id, .walk = self.walks };
+        self.walks += 1;
+        try self.holders.put(self.session.gpa, .{ .walk = site.walk, .local = local }, key.part);
+        try self.push(site, false, &.{.{ .expr = body }});
+        self.groups.items[self.groups.items.len - 1].answers = key;
+        return null;
+    }
+
+    fn push(self: *PathReads, site: Site, every: bool, nodes: []const Node) Allocator.Error!void {
+        const first: u32 = @intCast(self.nodes.items.len);
+        try self.nodes.appendSlice(self.session.gpa, nodes);
+        try self.groups.append(self.session.gpa, .{ .every = every, .first = first, .next = first, .site = site });
+    }
+
+    fn addNode(self: *PathReads, node: Node) Allocator.Error!void {
+        try self.nodes.append(self.session.gpa, node);
+    }
+
+    /// Push a sequence of everything directly beneath an expression.
+    fn pushChildren(self: *PathReads, site: Site, expr: Ast.ExprId) Allocator.Error!void {
+        self.children.clearRetainingCapacity();
+        try Ast.appendChildren(self.session.gpa, self.session.program, expr, &self.children);
+        try self.push(site, false, &.{});
+        for (self.children.items) |child| try self.addNode(switch (child) {
+            .expr => |id| .{ .expr = id },
+            .stmt => |id| .{ .stmt = id },
+        });
+    }
+
+    fn view(self: *PathReads, site: Site, expr: Ast.ExprId) Allocator.Error!View {
+        const p = self.session.program;
+        // The field and item reads around the local, outermost first.
+        self.steps.clearRetainingCapacity();
+        var current = expr;
+        var path = while (true) {
+            const data = p.getExpr(current).data;
+            if (data == .local) {
+                break self.holders.get(.{ .walk = site.walk, .local = data.local }) orelse return .unrelated;
+            } else if (data == .field_access) {
+                const segments = p.fieldAccessSegmentSpan(data.field_access.segments);
+                var index = segments.len;
+                while (index > 0) {
+                    index -= 1;
+                    try self.steps.append(self.session.gpa, Step.field(GuardedList.at(segments, index).field));
+                }
+                current = data.field_access.receiver;
+            } else if (data == .tuple_access) {
+                try self.steps.append(self.session.gpa, Step.item(data.tuple_access.elem_index));
+                current = data.tuple_access.tuple;
+            } else if (data == .typed_boundary) {
+                current = data.typed_boundary.value;
+            } else if (data == .row_widen) {
+                current = data.row_widen.value;
+            } else if (data == .nominal) {
+                current = data.nominal;
+            } else return .unrelated;
+        };
+        while (self.steps.pop()) |step| {
+            const next = self.session.firstStep(path) orelse return .inside;
+            if (!next.eql(step)) return .beside;
+            path = try self.session.suffix(path);
+        }
+        return .{ .holds = path };
+    }
+
+    /// Bind a value holding the part at `path` to `pattern`: note the local
+    /// that now holds the part, if any, and return whether the pattern itself
+    /// reads the part.
+    fn bind(self: *PathReads, site: Site, pattern: Ast.PatId, path: PathId) Allocator.Error!bool {
+        const p = self.session.program;
+        var current = pattern;
+        var rest = path;
+        while (true) switch (p.getPat(current).data) {
+            .bind => |local| {
+                try self.holders.put(self.session.gpa, .{ .walk = site.walk, .local = local }, rest);
+                return false;
+            },
+            .as => |as_| {
+                try self.holders.put(self.session.gpa, .{ .walk = site.walk, .local = as_.local }, rest);
+                current = as_.pattern;
+            },
+            .nominal => |inner| current = inner,
+            .wildcard => return false,
+            .record => |span| {
+                const step = self.session.firstStep(rest) orelse return true;
+                const destructs = p.recordDestructSpan(span);
+                current = for (0..destructs.len) |index| {
+                    const destruct = GuardedList.at(destructs, index);
+                    if (step.isField(destruct.name)) break destruct.pattern;
+                } else return false;
+                rest = try self.session.suffix(rest);
+            },
+            .tuple => |span| {
+                const step = self.session.firstStep(rest) orelse return true;
+                const items = p.patSpan(span);
+                current = for (0..items.len) |index| {
+                    if (step.isItem(@intCast(index))) break GuardedList.at(items, index);
+                } else return false;
+                rest = try self.session.suffix(rest);
+            },
+            .tag, .list, .int_lit, .dec_lit, .frac_f32_lit, .frac_f64_lit, .str_lit, .str_pattern => return true,
+        };
+    }
+
+    /// What binding `value` to `pattern` answers, or null when `value` is
+    /// evaluated like any other expression.
+    fn bindValue(self: *PathReads, site: Site, pattern: Ast.PatId, value: Ast.ExprId) Allocator.Error!?bool {
+        return switch (try self.view(site, value)) {
+            .unrelated => null,
+            .holds => |path| try self.bind(site, pattern, path),
+            .inside => true,
+            .beside => false,
+        };
+    }
+
+    /// Answer `node` at once, or push the group that will.
+    fn enter(self: *PathReads, site: Site, node: Node) Allocator.Error!?bool {
+        const p = self.session.program;
+        switch (node) {
+            .passed => |key| {
+                if (self.session.index.sameScc(site.body, key.fn_id)) return false;
+                return self.enterBody(key);
+            },
+            .match_arms => |match| {
+                const count = p.branchSpan(p.getExpr(match).data.match_.branches).len;
+                try self.push(site, true, &.{});
+                for (0..count) |index| try self.addNode(.{ .match_arm = .{ .match = match, .index = @intCast(index) } });
+            },
+            .match_arm => |arm| {
+                const branch = GuardedList.at(p.branchSpan(p.getExpr(arm.match).data.match_.branches), arm.index);
+                try self.push(site, false, &.{});
+                const bindings = p.stmtSpan(branch.bindings);
+                for (0..bindings.len) |index| try self.addNode(.{ .stmt = GuardedList.at(bindings, index) });
+                if (branch.guard.get()) |guard| try self.addNode(.{ .expr = guard });
+                try self.addNode(.{ .expr = branch.body });
+            },
+            .if_from => |from| {
+                const if_ = p.getExpr(from.if_).data.if_;
+                const branches = p.ifBranchSpan(if_.branches);
+                if (from.index == branches.len) return self.enter(site, .{ .expr = if_.final_else });
+                try self.push(site, false, &.{
+                    .{ .expr = GuardedList.at(branches, from.index).cond },
+                    .{ .if_split = .{ .if_ = from.if_, .index = from.index } },
+                });
+            },
+            .if_split => |split| try self.push(site, true, &.{
+                .{ .expr = GuardedList.at(p.ifBranchSpan(p.getExpr(split.if_).data.if_.branches), split.index).body },
+                .{ .if_from = .{ .if_ = split.if_, .index = split.index + 1 } },
+            }),
+            .either => |exprs| try self.push(site, true, &.{ .{ .expr = exprs[0] }, .{ .expr = exprs[1] } }),
+            .stmt => |stmt| switch (p.getStmt(stmt)) {
+                .let_ => |let_| return try self.bindValue(site, let_.pat, let_.value) orelse
+                    self.enter(site, .{ .expr = let_.value }),
+                .expr, .expect, .dbg => |expr| return self.enter(site, .{ .expr = expr }),
+                .return_ => |ret| return self.enter(site, .{ .expr = ret.value }),
+                .uninitialized => return false,
+                .crash, .checked_error => return true,
+            },
+            .expr => |expr| switch (p.getExpr(expr).data) {
+                .local, .field_access, .tuple_access, .typed_boundary, .row_widen, .nominal => switch (try self.view(site, expr)) {
+                    .unrelated => try self.pushChildren(site, expr),
+                    .holds, .inside => return true,
+                    .beside => return false,
+                },
+                .record_update => |update| {
+                    // Replacing the field that holds the part does not read it.
+                    const fields = p.fieldExprSpan(update.fields);
+                    const replaced = switch (try self.view(site, update.base)) {
+                        .holds => |path| if (self.session.firstStep(path)) |step| for (0..fields.len) |index| {
+                            if (step.isField(GuardedList.at(fields, index).name)) break true;
+                        } else false else false,
+                        .unrelated, .inside, .beside => false,
+                    };
+                    if (!replaced) {
+                        try self.pushChildren(site, expr);
+                        return null;
+                    }
+                    try self.push(site, false, &.{});
+                    for (0..fields.len) |index| try self.addNode(.{ .expr = GuardedList.at(fields, index).value });
+                },
+                .match_ => |match| {
+                    const branches = p.branchSpan(match.branches);
+                    var scrutinee_read: ?bool = null;
+                    for (0..branches.len) |index| {
+                        // Every branch's pattern is a test the match may run.
+                        const read = try self.bindValue(site, GuardedList.at(branches, index).pat, match.scrutinee) orelse break;
+                        scrutinee_read = read or (scrutinee_read orelse false);
+                    }
+                    if (scrutinee_read) |read| if (read) return true;
+                    try self.push(site, false, &.{});
+                    if (scrutinee_read == null) try self.addNode(.{ .expr = match.scrutinee });
+                    try self.addNode(.{ .match_arms = expr });
+                },
+                .if_ => return self.enter(site, .{ .if_from = .{ .if_ = expr, .index = 0 } }),
+                .let_ => |let_| {
+                    const bound = try self.bindValue(site, let_.bind, let_.value);
+                    if (bound) |read| if (read) return true;
+                    try self.push(site, false, &.{});
+                    if (bound == null) try self.addNode(.{ .expr = let_.value });
+                    try self.addNode(.{ .expr = let_.rest });
+                },
+                .if_initialized_payload => |payload| try self.push(site, false, &.{
+                    .{ .expr = payload.cond },
+                    .{ .either = .{ payload.initialized, payload.uninitialized } },
+                }),
+                // An `Err` leaves without running the rest.
+                .try_sequence => |sequence| try self.push(site, false, &.{.{ .expr = sequence.try_expr }}),
+                .try_record_sequence => |sequence| try self.push(site, false, &.{.{ .expr = sequence.try_expr }}),
+                // A path leaves through the remainder or, after a jump,
+                // through the join's body, which answers for it.
+                .join_point => |join| return self.enter(site, .{ .either = .{ join.body, join.remainder } }),
+                // A loop is left by the pass that breaks out of it, so a pass
+                // that continues answers nothing.
+                .continue_, .jump => return true,
+                .@"unreachable", .crash, .checked_error, .comptime_exhaustiveness_failed, .literal_rejected, .expect_err => return true,
+                .call_proc => |call| {
+                    const callee = Ast.localDirectCallee(call) orelse {
+                        try self.pushChildren(site, expr);
+                        return null;
+                    };
+                    try self.push(site, false, &.{});
+                    const args = p.exprSpan(call.args);
+                    for (0..args.len) |index| try self.addOperand(site, GuardedList.at(args, index), callee, .{ .kind = .arg, .index = @intCast(index) });
+                    const operands = p.captureOperandSpan(call.captures);
+                    for (0..operands.len) |index| {
+                        const operand = GuardedList.at(operands, index);
+                        try self.addOperand(site, operand.value, callee, .{ .kind = .capture, .index = captureSlot(p, callee, operand.id) });
+                    }
+                },
+                .unit,
+                .int_lit,
+                .frac_f32_lit,
+                .frac_f64_lit,
+                .dec_lit,
+                .str_lit,
+                .bytes_lit,
+                .static_data_candidate,
+                .comptime_value,
+                .uninitialized,
+                .uninitialized_payload,
+                => return false,
+                .list,
+                .tuple,
+                .record,
+                .tag,
+                .fn_ref,
+                .call_value,
+                .low_level,
+                .structural_eq,
+                .structural_hash,
+                .block,
+                .loop_,
+                .break_,
+                .return_,
+                .dbg,
+                .expect,
+                => try self.pushChildren(site, expr),
+                .lambda, .def_ref, .fn_def => Common.invariant("pre-lift function expression reached inline crossing"),
+            },
+        }
+        return null;
+    }
+
+    fn addOperand(self: *PathReads, site: Site, value: Ast.ExprId, callee: Ast.FnId, slot: Slot) Allocator.Error!void {
+        try self.addNode(switch (try self.view(site, value)) {
+            .holds => |part| .{ .passed = .{ .fn_id = callee, .slot = slot, .part = part } },
+            .unrelated, .inside, .beside => .{ .expr = value },
+        });
     }
 };
 
@@ -2599,6 +3051,136 @@ fn testConsumes(t: *TestProgram, seed: *TestSeed, callee: Ast.FnId) Allocator.Er
     return session.calleeConsumes(seed.oracle(), callee, .{ .kind = .arg, .index = 0 });
 }
 
+/// Whether every returning path of `fn_id` reads `part` of its last parameter,
+/// asked of a freshly indexed `t`.
+fn testReadsLast(t: *TestProgram, fn_id: Ast.FnId, part: []const Step) (Allocator.Error || error{TestExpectedEqual})!bool {
+    const gpa = std.testing.allocator;
+    const bodies = try t.bodies(gpa);
+    defer gpa.free(bodies);
+    const index = try Index.build(gpa, &t.program, bodies);
+    defer index.deinit();
+    var session = try Session.init(gpa, index, &t.program);
+    defer session.deinit();
+    const slot: Slot = .{ .kind = .arg, .index = @intCast(t.program.typedLocalSpan(t.program.getFn(fn_id).args).len - 1) };
+    const first = try session.readsOnEveryPath(fn_id, slot, part);
+    // The recorded answer agrees with the computed one.
+    try std.testing.expectEqual(first, try session.readsOnEveryPath(fn_id, slot, part));
+    return first;
+}
+
+test "a parameter read in one branch of a match is not read on every path" {
+    var t = try TestProgram.init(std.testing.allocator);
+    defer t.deinit();
+    const res = try t.local();
+    const old = try t.local();
+    const keep = try t.function(&.{ res, old }, &.{}, try t.matchOne(try t.ref(res), try t.tagPat("Err", &.{}), try t.ref(old)));
+    try std.testing.expect(!try testReadsLast(&t, keep, &.{}));
+
+    // Another name for the parameter is not a read of it.
+    const res2 = try t.local();
+    const old2 = try t.local();
+    const alias = try t.local();
+    const renamed = try t.function(&.{ res2, old2 }, &.{}, try t.let(
+        alias,
+        try t.ref(old2),
+        try t.matchOne(try t.ref(res2), try t.tagPat("Err", &.{}), try t.ref(alias)),
+    ));
+    try std.testing.expect(!try testReadsLast(&t, renamed, &.{}));
+}
+
+test "a parameter read before a match, or in every branch that returns, is read on every path" {
+    var t = try TestProgram.init(std.testing.allocator);
+    defer t.deinit();
+    const res = try t.local();
+    const old = try t.local();
+    const held = try t.local();
+    const before = try t.function(&.{ res, old }, &.{}, try t.let(
+        held,
+        try t.record("held", try t.ref(old)),
+        try t.matchOne(try t.ref(res), try t.tagPat("Err", &.{}), try t.unit()),
+    ));
+    try std.testing.expect(try testReadsLast(&t, before, &.{}));
+
+    const res2 = try t.local();
+    const old2 = try t.local();
+    const diverges = try t.function(&.{ res2, old2 }, &.{}, try t.expr(.{ .match_ = .{
+        .scrutinee = try t.ref(res2),
+        .branches = try t.program.addBranchSpan(&.{
+            .{ .pat = try t.tagPat("Err", &.{}), .body = try t.ref(old2) },
+            .{ .pat = try t.wildcard(), .body = try t.expr(.@"unreachable") },
+        }),
+    } }));
+    try std.testing.expect(try testReadsLast(&t, diverges, &.{}));
+}
+
+test "a parameter passed to a direct call is read as its callee reads it" {
+    var t = try TestProgram.init(std.testing.allocator);
+    defer t.deinit();
+    const res = try t.local();
+    const old = try t.local();
+    const keep = try t.function(&.{ res, old }, &.{}, try t.matchOne(try t.ref(res), try t.tagPat("Err", &.{}), try t.ref(old)));
+    const outer_res = try t.local();
+    const outer_old = try t.local();
+    const outer = try t.function(&.{ outer_res, outer_old }, &.{}, try t.call(keep, &.{ try t.ref(outer_res), try t.ref(outer_old) }));
+    try std.testing.expect(!try testReadsLast(&t, outer, &.{}));
+
+    const x = try t.local();
+    const identity = try t.function(&.{x}, &.{}, try t.ref(x));
+    const y = try t.local();
+    const caller = try t.function(&.{y}, &.{}, try t.call(identity, &.{try t.ref(y)}));
+    try std.testing.expect(try testReadsLast(&t, caller, &.{}));
+}
+
+test "a field read in one branch is not read on every path, whatever its record is" {
+    var t = try TestProgram.init(std.testing.allocator);
+    defer t.deinit();
+    const res = Step.field(try t.fieldName("res"));
+    const old = Step.field(try t.fieldName("old"));
+
+    // match s.res { Err => s.old, _ => {} }
+    const s = try t.local();
+    const reads = try t.function(&.{s}, &.{}, try t.matchOne(try t.access(try t.ref(s), "res"), try t.tagPat("Err", &.{}), try t.access(try t.ref(s), "old")));
+    try std.testing.expect(try testReadsLast(&t, reads, &.{res}));
+    try std.testing.expect(!try testReadsLast(&t, reads, &.{old}));
+
+    // { res, old } = s
+    const s2 = try t.local();
+    const res2 = try t.local();
+    const old2 = try t.local();
+    const destructure = try t.program.addPat(.{ .ty = t.ty, .data = .{ .record = try t.program.addRecordDestructSpan(&.{
+        .{ .name = try t.fieldName("res"), .pattern = try t.bind(res2) },
+        .{ .name = try t.fieldName("old"), .pattern = try t.bind(old2) },
+    }) } });
+    const destructures = try t.function(&.{s2}, &.{}, try t.expr(.{ .let_ = .{
+        .bind = destructure,
+        .value = try t.ref(s2),
+        .rest = try t.matchOne(try t.ref(res2), try t.tagPat("Err", &.{}), try t.ref(old2)),
+    } }));
+    try std.testing.expect(try testReadsLast(&t, destructures, &.{res}));
+    try std.testing.expect(!try testReadsLast(&t, destructures, &.{old}));
+
+    // The record passed on whole is read as the callee reads its field.
+    const s3 = try t.local();
+    const forwards = try t.function(&.{s3}, &.{}, try t.call(destructures, &.{try t.ref(s3)}));
+    try std.testing.expect(try testReadsLast(&t, forwards, &.{res}));
+    try std.testing.expect(!try testReadsLast(&t, forwards, &.{old}));
+
+    // Replacing a field is no read of what it held.
+    const s4 = try t.local();
+    const replaces = try t.function(&.{s4}, &.{}, try t.update(try t.ref(s4), "old", try t.unit()));
+    try std.testing.expect(try testReadsLast(&t, replaces, &.{res}));
+    try std.testing.expect(!try testReadsLast(&t, replaces, &.{old}));
+}
+
+test "a parameter only a recursive call receives is not read" {
+    var t = try TestProgram.init(std.testing.allocator);
+    defer t.deinit();
+    const x = try t.local();
+    const loop = try t.program.reserveFnSlot();
+    try t.define(loop, &.{x}, &.{}, try t.call(loop, &.{try t.ref(x)}));
+    try std.testing.expect(!try testReadsLast(&t, loop, &.{}));
+}
+
 test "a known part the callee only stores meets no consumer" {
     var t = try TestProgram.init(std.testing.allocator);
     defer t.deinit();
@@ -2895,4 +3477,76 @@ test "a record seed with no tag or callable descendants skips walking and return
         .{ .steps = &.{mode}, .kinds = record_kinds },
     } };
     try std.testing.expect(!try testConsumes(&t, &dead_seed, callee));
+}
+
+test "a projected record result is productive only when a known tag or callable inside it meets a consumer" {
+    const gpa = std.testing.allocator;
+    var t = try TestProgram.init(gpa);
+    defer t.deinit();
+    const field = Step.field(try t.fieldName("value"));
+    const callee = try t.function(&.{}, &.{}, try t.unit());
+    const call_plain = try t.call(callee, &.{});
+    const caller_project = try t.function(&.{}, &.{}, try t.access(call_plain, "value"));
+    const call_matched = try t.call(callee, &.{});
+    const caller_match = try t.function(&.{}, &.{}, try t.matchOne(try t.access(call_matched, "value"), try t.tagPat("A", &.{}), try t.unit()));
+    const bodies = try t.bodies(gpa);
+    defer gpa.free(bodies);
+    const index = try Index.build(gpa, &t.program, bodies);
+    defer index.deinit();
+    var session = try Session.init(gpa, index, &t.program);
+    defer session.deinit();
+
+    // Reading a field of a returned record of opaque values is not productive by itself.
+    var opaque_record: TestSeed = .{ .known_paths = &.{
+        .{ .steps = &.{}, .kinds = record_kinds },
+    } };
+    try std.testing.expect(!try session.resultCrosses(opaque_record.oracle(), caller_project, &.{}, call_plain));
+    try std.testing.expect(!try session.resultCrosses(opaque_record.oracle(), caller_match, &.{}, call_matched));
+
+    // A known tag inside the returned record still crosses through the field read to the match.
+    var tagged_record: TestSeed = .{ .known_paths = &.{
+        .{ .steps = &.{}, .kinds = record_kinds },
+        .{ .steps = &.{field}, .kinds = tag_kinds },
+    } };
+    try std.testing.expect(!try session.resultCrosses(tagged_record.oracle(), caller_project, &.{}, call_plain));
+    try std.testing.expect(try session.resultCrosses(tagged_record.oracle(), caller_match, &.{}, call_matched));
+}
+
+test "builtAt follows field reads when a constructor copies fields from a config record and terminates on recursive field reads" {
+    const gpa = std.testing.allocator;
+    var t = try TestProgram.init(gpa);
+    defer t.deinit();
+
+    // `custom = |config| { tag: config.tag }`
+    const cfg = try t.local();
+    const custom = try t.function(&.{cfg}, &.{}, try t.record("tag", try t.access(try t.ref(cfg), "tag")));
+    // `make = || custom({ tag: A })`
+    const make = try t.function(&.{}, &.{}, try t.call(custom, &.{try t.record("tag", try t.tag("A", &.{}))}));
+    // `rec = || rec().tag` (recursive field read must terminate with empty Built)
+    const rec = try t.program.reserveFnSlot();
+    try t.define(rec, &.{}, &.{}, try t.access(try t.call(rec, &.{}), "tag"));
+
+    const bodies = try t.bodies(gpa);
+    defer gpa.free(bodies);
+    const index = try Index.build(gpa, &t.program, bodies);
+    defer index.deinit();
+    var session = try Session.init(gpa, index, &t.program);
+    defer session.deinit();
+
+    const tag_step = Step.field(try t.fieldName("tag"));
+    const built_make = try session.builtAt(make, try session.pathOf(&.{tag_step}));
+    try std.testing.expect(built_make.kinds.contains(.match));
+
+    const built_rec = try session.builtAt(rec, .root);
+    try std.testing.expectEqual(@as(usize, 0), built_rec.kinds.count());
+
+    // The descendant summary follows the same reads, and a recursive one may
+    // hold anything.
+    const desc_custom = try session.builtDescendant(custom, .root);
+    try std.testing.expectEqual(@as(usize, 1), desc_custom.passes.len);
+    try std.testing.expectEqual(try session.pathOf(&.{tag_step}), desc_custom.passes[0].path);
+    const desc_make = try session.builtDescendant(make, .root);
+    try std.testing.expect(desc_make.kinds.contains(.match));
+    const desc_rec = try session.builtDescendant(rec, .root);
+    try std.testing.expect(desc_rec.top);
 }

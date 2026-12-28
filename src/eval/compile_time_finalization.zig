@@ -56,11 +56,12 @@ pub const DebugObserver = struct {
     observe: *const fn (*anyopaque, []const u8) Allocator.Error!void,
 };
 
-/// Reads each `.boxy` compile-time program once it is lowered, before it
-/// runs: instrumentation that measures the programs compile-time evaluation
+/// Reads each compile-time program once it is lowered, before it runs: each
+/// `.boxy` program and each stage of a Solved program's evaluation.
+/// Instrumentation that measures the programs compile-time evaluation
 /// builds. A program can be lowered on any thread of the post-check
 /// executor, so `observe` synchronizes whatever it shares.
-pub const BoxyProgramObserver = struct {
+pub const CompileTimeProgramObserver = struct {
     context: *anyopaque,
     observe: *const fn (*anyopaque, *const lir.Program.Result) Allocator.Error!void,
 };
@@ -81,10 +82,6 @@ pub const Options = struct {
     /// Runtime outcomes already supplied by the caller. Only their literal
     /// conversion obligations may specialize; these roots never execute.
     discovery_roots: lir.CheckedPipeline.RootRequestSet = .{},
-    /// Validate every compile-time root, as an explicit test run does. Such a
-    /// program lowers its compile-time roots on demand (design.md
-    /// "Demand-Driven Compile-Time Evaluation").
-    validate_every_comptime_root: bool = false,
     max_threads: usize = 0,
     /// Borrow the coordinator's workers after all frontend tasks have finished.
     /// Standalone finalizers without a coordinator lower on their calling thread.
@@ -92,7 +89,7 @@ pub const Options = struct {
     stderr: ?StderrWriter = null,
     event_callback: ?EventCallback = null,
     debug_observer: ?DebugObserver = null,
-    boxy_program_observer: ?BoxyProgramObserver = null,
+    compile_time_program_observer: ?CompileTimeProgramObserver = null,
     debug_events: ?*DebugEvents = null,
     /// Artifact copies store results independently; shared slots publish once.
     publish_shared_slots: bool = true,
@@ -111,13 +108,12 @@ pub const Options = struct {
     timing: ?*Timing = null,
     /// Retain each stage's native excerpts for in-memory consumers.
     keep_artifacts: bool = false,
-    /// The strategy whose evaluator completes the roots holding function
-    /// values and the roots reading them: `.lss` specializes those into a
+    /// The evaluator for pending compile-time values: `.lss` specializes a
     /// Solved program and evaluates it in dependency-ordered stages; `.boxy`
-    /// lowers them as Boxy programs, as either strategy lowers every other
-    /// root (design.md "Compile-Time Evaluation Strategy"). Every producer of
-    /// checked modules names it: the strategy of the runtime program that
-    /// consumes the modules, or `.boxy` when nothing lowers them for runtime.
+    /// lowers Boxy programs (design.md "Compile-Time Evaluation Strategy").
+    /// Every producer names its strategy, including commands without a
+    /// runtime consumer. Value-form roots need no evaluator; literal argument
+    /// and interpolation conversion roots retain their Boxy validation path.
     strategy: base.SpecializationStrategy,
     /// Produce both strategies' representations, including literal argument
     /// roots under `.lss` (design.md "Literal Arguments").
@@ -130,7 +126,6 @@ pub const Options = struct {
     boxy_objects: ?BoxyObjectSource = null,
     /// The loaded objects a native program links against.
     boxy_linked_images: ?*BoxyLinkedImages = null,
-    boxy_function_objects: ?FunctionObjectSource = null,
     /// A program of `ModuleEvaluation.startFunctions`: a root reading a value not yet
     /// complete stays pending for its next program.
     function_roots: bool = false,
@@ -268,8 +263,7 @@ const DebugEvents = struct {
     }
 
     /// Replay the observations an earlier compilation stored for the roots
-    /// this compilation demands: every root, or, for a demand-driven
-    /// compilation, the stored roots its program demands.
+    /// this compilation restores.
     fn appendStored(self: *DebugEvents, module: *const checked.CheckedModuleArtifact) Allocator.Error!void {
         for (module.compile_time_debug.entries.items()) |entry| {
             if (self.fresh_roots.contains(.{ .module = module.key.digest().bytes, .root = entry.root })) continue;
@@ -349,6 +343,11 @@ pub const ProgramModule = struct {
     problem_store: ?*check.problem.Store,
 };
 
+/// Module identities `ModuleOwners.init` examines, counted in tests only.
+threadlocal var test_owner_probes: usize = 0;
+/// Roots `ModuleEvaluations.init` examines, counted in tests only.
+threadlocal var test_evaluation_root_visits: usize = 0;
+
 /// Resolution from one lowered program's dense checked-module ids to the
 /// modules this finalization owns.
 ///
@@ -407,18 +406,31 @@ const ModuleOwners = struct {
         errdefer positions.deinit(allocator);
         var next_alias = try ModulePositionColumn.initFilled(allocator, modules.len);
         errdefer next_alias.deinit(allocator);
-        for (lowering_modules, 0..) |key, lowering_index| {
-            var previous: ?usize = null;
-            for (modules, 0..) |entry, index| {
-                if (!entry.module.key.digest().eql(key)) continue;
-                const module_position: ModulePosition = @fromBackingInt(@as(u32, @intCast(index)));
-                if (previous) |prior| {
-                    next_alias.set(prior, module_position);
-                } else {
-                    positions.set(lowering_index, module_position);
-                }
-                previous = index;
+        // The artifacts of each identity the lowering names, chained in
+        // module order.
+        const Chain = struct { first: ?u32 = null, last: ?u32 = null };
+        var chains = std.AutoHashMapUnmanaged([32]u8, Chain).empty;
+        defer chains.deinit(allocator);
+        try chains.ensureTotalCapacity(allocator, @intCast(lowering_modules.len));
+        for (lowering_modules) |key| {
+            if (builtin.is_test) test_owner_probes += 1;
+            const entry = chains.getOrPutAssumeCapacity(key.bytes);
+            if (!entry.found_existing) entry.value_ptr.* = .{};
+        }
+        for (modules, 0..) |entry, index| {
+            if (builtin.is_test) test_owner_probes += 1;
+            const chain = chains.getPtr(entry.module.key.digest().bytes) orelse continue;
+            if (chain.last) |prior| {
+                next_alias.set(prior, @fromBackingInt(@as(u32, @intCast(index))));
+            } else {
+                chain.first = @intCast(index);
             }
+            chain.last = @intCast(index);
+        }
+        for (lowering_modules, 0..) |key, lowering_index| {
+            if (builtin.is_test) test_owner_probes += 1;
+            const first = chains.get(key.bytes).?.first orelse continue;
+            positions.set(lowering_index, @fromBackingInt(first));
         }
         return .{ .modules = modules, .positions = positions, .next_alias = next_alias, .lowering_modules = lowering_modules };
     }
@@ -1052,7 +1064,6 @@ pub fn finalizeProgram(
     defer debug_events.deinit();
 
     const lss_runtime = if (runtime_target) |target| target.specialization_strategy == .lss else false;
-    const demand_driven = options.validate_every_comptime_root;
     const owned_imports = try allocator.dupe(checked.ImportedModuleView, lowering_modules.imports);
     errdefer allocator.free(owned_imports);
     const owned_relations = try allocator.dupe(checked.ImportedModuleView, lowering_modules.root.relation_modules);
@@ -1060,25 +1071,17 @@ pub fn finalizeProgram(
     const owned_runtime_roots = try cloneRootRequests(allocator, runtime_roots);
     errdefer deinitRootRequests(allocator, owned_runtime_roots);
 
-    // Every root whose evaluation reads no function value is the `.boxy`
-    // evaluator's, and completes first in one program, so the specialization
-    // restores every value it reads, as a compilation of cached modules
-    // does; the literal argument roots that read a value the Solved program
-    // computes complete once that program's roots have (design.md
-    // "Compile-Time Evaluation Under `.lss`"). The plan reads which roots
-    // remain pending after it.
-    var function_types: checked_root_graph.FunctionTypeMemo = .{};
-    defer function_types.deinit(allocator);
+    // Values requiring execution all use the selected strategy. Literal
+    // argument validation follows once the Solved program's values exist.
     try completeValueFormRoots(allocator, modules, lowering_modules, null, options);
-    try evaluateBoxyRoots(allocator, modules, lowering_modules, options, &debug_events, &function_types, .before_solved);
     var plan = try planRoots(allocator, modules, lowering_modules, program_roots, options.discovery_roots, lss_runtime, options.timing);
     defer plan.deinit(allocator);
     var evaluated_literals: LiteralRootIdentities = .empty;
     defer evaluated_literals.deinit(allocator);
     const verify_literals = builtin.mode == .debug and lss_runtime and !plan.continued;
-    var specialized = try specializeAndEvaluate(allocator, modules, lowering_modules, program_roots, &plan, runtime_target, options, &debug_events, demand_driven, if (verify_literals) .{ .record = &evaluated_literals } else .none);
+    var specialized = try specializeAndEvaluate(allocator, modules, lowering_modules, program_roots, &plan, runtime_target, options, &debug_events, if (verify_literals) .{ .record = &evaluated_literals } else .none);
     errdefer specialized.deinit();
-    try evaluateBoxyRoots(allocator, modules, lowering_modules, options, &debug_events, &function_types, .after_solved);
+    try evaluateBoxyValidationRoots(allocator, modules, lowering_modules, options, &debug_events);
     var runtime_stages: ProgramSession.RuntimeStages = .evaluation;
     errdefer switch (runtime_stages) {
         .evaluation => {},
@@ -1088,7 +1091,7 @@ pub fn finalizeProgram(
     specialized.prepared = null;
     errdefer if (runtime_prepared) |*prepared| prepared.deinit();
     if (lss_runtime and !plan.continued) {
-        // Every compile-time root this program demands has completed and is
+        // Every compile-time root this program requests has completed and is
         // stored in its module, which is where a compilation finding the
         // modules in the checked cache reads it from. The runtime consumer
         // must not depend on which of the two this compilation is, so it
@@ -1126,7 +1129,6 @@ pub fn finalizeProgram(
             runtime_target,
             quiet_options,
             &quiet_events,
-            demand_driven,
             if (verify_literals) .{ .verify = &evaluated_literals } else .none,
         );
         runtime_prepared = respecialized.prepared;
@@ -1134,7 +1136,7 @@ pub fn finalizeProgram(
         runtime_stages = .{ .respecialized = respecialized.completed };
         respecialized.completed = null;
     }
-    sealUndemandedRoots(modules);
+    sealUnevaluatedRoots(modules);
     const runtime_positions = try runtimeRootPositions(allocator, program_roots, runtime_roots, lss_runtime);
     var positions_owned = true;
     errdefer if (positions_owned) allocator.free(runtime_positions);
@@ -1161,36 +1163,15 @@ pub fn finalizeProgram(
     };
 }
 
-/// Which pending roots of a Solved compilation `evaluateBoxyRoots`
-/// evaluates.
-const BoxyPhase = enum {
-    /// Before the Solved program is specialized: every pending root that
-    /// neither holds a function value nor reads, directly or through other
-    /// roots, a value of a root that does. A literal argument root holding a
-    /// function value counts as holding none: the `.boxy` evaluator
-    /// evaluates it for its outcome and discards the value.
-    before_solved,
-    /// After the Solved program's roots completed: every literal argument
-    /// root still pending, with every pending root whose value one reads (a
-    /// root the Solved program did not demand).
-    after_solved,
-};
-
-/// Evaluate pending roots of a Solved compilation's modules with the `.boxy`
-/// evaluator, and store their values in their modules (design.md
-/// "Compile-Time Evaluation Under `.lss`"). A root holding a function value
-/// is the Solved program's, since a `.boxy` function value means nothing to
-/// Monotype ("Stored Function Values"), and so is every root that reads one;
-/// a literal argument root is the `.boxy` evaluator's whatever it reads
-/// ("Literal Arguments").
-fn evaluateBoxyRoots(
+/// Complete Boxy-only literal argument and interpolation validation after
+/// the Solved program, including any pending dependencies it did not demand
+/// (design.md "Literal Arguments").
+fn evaluateBoxyValidationRoots(
     allocator: Allocator,
     modules: []const ProgramModule,
     lowering_modules: lir.CheckedPipeline.CheckedModuleSet,
     options: Options,
     debug_events: *DebugEvents,
-    function_types: *checked_root_graph.FunctionTypeMemo,
-    phase: BoxyPhase,
 ) FinalizeError!void {
     // The pending roots of the first artifact of each checked identity;
     // another artifact of the same identity repeats its results.
@@ -1202,7 +1183,8 @@ fn evaluateBoxyRoots(
     for (modules, 0..) |entry, index| {
         const entry_key = try canonical_modules.getOrPut(allocator, entry.module.key.digest().bytes);
         if (entry_key.found_existing) continue;
-        for (entry.module.root_requests.compile_time_requests.items()) |request| {
+        for (entry.module.root_requests.compile_time_schedule.items()) |request_order| {
+            const request = entry.module.root_requests.requests.items()[request_order];
             const root_id = compileTimeRootForRequest(entry.module, request);
             const root = entry.module.compile_time_roots.root(root_id);
             if (root.payload != .pending) continue;
@@ -1210,60 +1192,34 @@ fn evaluateBoxyRoots(
             try pending.append(allocator, .{ .module = @intCast(index), .root = root_id, .request = request });
         }
     }
-    if (pending.items.len == 0) return;
-    if (phase == .after_solved and !any_literal) return;
+    if (!any_literal) return;
 
     const artifacts = try allocator.alloc(*checked.CheckedModuleArtifact, modules.len);
     defer allocator.free(artifacts);
     for (modules, artifacts) |entry, *artifact| artifact.* = entry.module;
-    var graph = if (phase == .before_solved)
-        try checked_root_graph.buildForBoxySelection(allocator, artifacts, lowering_modules, pending.items)
-    else
-        try checked_root_graph.build(allocator, artifacts, pending.items);
+    var graph = try checked_root_graph.build(allocator, artifacts, pending.items);
     defer graph.deinit(allocator);
     const chosen = try allocator.alloc(bool, pending.items.len);
     defer allocator.free(chosen);
-    switch (phase) {
-        // A root waits for the Solved program when it holds a function
-        // value or its evaluation reads a value of one that does, directly
-        // or through other roots.
-        .before_solved => {
-            for (pending.items, chosen, graph.unavailable_boxy_reads) |root, *flag, unavailable| {
-                flag.* = !unavailable and (artifacts[root.module].compile_time_roots.root(root.root).isBoxyEvaluated() or
-                    !try checked_root_graph.rootHoldsFunction(allocator, function_types, artifacts, lowering_modules, root));
-            }
-            var changed = true;
-            while (changed) {
-                changed = false;
-                for (graph.deps, chosen) |deps, *flag| {
-                    if (!flag.*) continue;
-                    for (deps) |dep| if (!chosen[dep]) {
-                        flag.* = false;
-                        changed = true;
-                        break;
-                    };
-                }
-            }
-        },
-        .after_solved => {
-            var work = std.ArrayList(u32).empty;
-            defer work.deinit(allocator);
-            for (pending.items, chosen, 0..) |root, *flag, ordinal| {
-                flag.* = artifacts[root.module].compile_time_roots.root(root.root).isBoxyEvaluated();
-                if (flag.*) try work.append(allocator, @intCast(ordinal));
-            }
-            while (work.pop()) |ordinal| for (graph.deps[ordinal]) |dep| {
-                if (chosen[dep]) continue;
-                chosen[dep] = true;
-                try work.append(allocator, dep);
-            };
-        },
+    var work = std.ArrayList(u32).empty;
+    defer work.deinit(allocator);
+    for (pending.items, chosen, 0..) |root, *flag, ordinal| {
+        flag.* = artifacts[root.module].compile_time_roots.root(root.root).isBoxyEvaluated();
+        if (flag.*) try work.append(allocator, @intCast(ordinal));
     }
+    while (work.pop()) |ordinal| for (graph.deps[ordinal]) |read| {
+        const dep = read.producer;
+        if (chosen[dep]) continue;
+        chosen[dep] = true;
+        try work.append(allocator, dep);
+    };
     var selected = std.ArrayList(checked_root_graph.Root).empty;
     defer selected.deinit(allocator);
     for (pending.items, chosen) |root, flag| if (flag) try selected.append(allocator, root);
     if (selected.items.len == 0) return;
-    try evaluateRootsBoxy(allocator, modules, lowering_modules, selected.items, options, debug_events, function_types);
+    var function_types: checked_root_graph.FunctionTypeMemo = .{};
+    defer function_types.deinit(allocator);
+    try evaluateRootsBoxy(allocator, modules, lowering_modules, selected.items, options, debug_events, &function_types);
     for (modules) |entry| {
         if (entry.problem_store) |store| try finishPendingExhaustiveness(entry.module, store);
     }
@@ -1379,7 +1335,8 @@ fn planRoots(
     var plan = RootPlan{};
     errdefer plan.deinit(allocator);
     for (modules) |entry| {
-        for (entry.module.root_requests.compile_time_requests.items()) |request| {
+        for (entry.module.root_requests.compile_time_schedule.items()) |request_order| {
+            const request = entry.module.root_requests.requests.items()[request_order];
             // A reopened artifact's roots that an earlier compilation
             // evaluated are read from its store like any other module's.
             const root_id = compileTimeRootForRequest(entry.module, request);
@@ -1452,7 +1409,8 @@ fn computeLiteralDemand(
     var declared = std.AutoHashMapUnmanaged(lir.CheckedPipeline.LiteralDemand.DeclaredRoot, void).empty;
     defer declared.deinit(allocator);
     for (modules) |entry| {
-        for (entry.module.root_requests.compile_time_requests.items()) |request| {
+        for (entry.module.root_requests.compile_time_schedule.items()) |request_order| {
+            const request = entry.module.root_requests.requests.items()[request_order];
             try declared.put(allocator, .{ .module = entry.module.key.digest(), .root = compileTimeRootForRequest(entry.module, request) }, {});
         }
     }
@@ -1471,7 +1429,6 @@ fn specializeAndEvaluate(
     runtime_target: ?lir.CheckedPipeline.TargetConfig,
     options: Options,
     debug_events: *DebugEvents,
-    demand_driven: bool,
     literal_check: LiteralRootCheck,
 ) FinalizeError!SpecializedProgram {
     const requests = &plan.requests;
@@ -1489,10 +1446,7 @@ fn specializeAndEvaluate(
         return result;
     }
     // The compile-time roots the specialized program publishes, ahead of its
-    // program roots: every requested one, or, for a demand-driven program,
-    // the ones it demands.
-    var demand: ?lir.CheckedPipeline.ComptimeDemand = null;
-    defer if (demand) |*owned| owned.deinit();
+    // program roots.
     var published = PublishedRequests{};
     defer published.deinit(allocator);
 
@@ -1520,8 +1474,6 @@ fn specializeAndEvaluate(
     // made under the runtime's Solved policy.
     const solved_policy = if (continued) lir.CheckedPipeline.SolvedPolicy.fromTarget(runtime_target.?) else check_solved_policy;
     var host_target = compileTimeTarget(options, solved_policy);
-    host_target.demand_driven_comptime_roots = demand_driven;
-    host_target.validate_every_comptime_root = options.validate_every_comptime_root;
     const host_lir_policy = lir.CheckedPipeline.LirPolicy.fromTarget(host_target);
     if (runtime_target) |target| {
         host_target.work_metrics = target.work_metrics;
@@ -1548,26 +1500,22 @@ fn specializeAndEvaluate(
             }
         },
     }
-    demand = monotype.takeComptimeDemand();
-    const compile_time_root_count = demand.?.root_reads.len;
-    result.compile_time_root_count = compile_time_root_count;
-    if (!demand_driven and compile_time_root_count != requested_root_count)
-        finalizationInvariant("compile-time evaluation published a different count of compile-time roots than it requested");
-    if (options.timing) |timing| timing.recordRoots(demand.?);
-    try published.init(allocator, modules, monotype.program.rootsView()[0..compile_time_root_count], monotype.program.view().lowering_modules);
+    result.compile_time_root_count = requested_root_count;
+    if (options.timing) |timing| timing.roots_evaluated.add(requested_root_count);
+    try published.init(allocator, modules, monotype.program.rootsView()[0..requested_root_count], monotype.program.view().lowering_modules);
     // An LSS runtime consumer continues this Solved program.
     const shares_solved = continued;
     // Function values this program evaluates are stored, and a stored
     // function holds its declared captures. A program with compile-time
     // roots is never a runtime program: `finalizeProgram` specializes the
     // runtime program again, without them.
-    monotype.program.retains_declared_captures = compile_time_root_count != 0;
+    monotype.program.retains_declared_captures = requested_root_count != 0;
     monotype_owned = false;
     var prepared = try lir.CheckedPipeline.prepareMonotypeToSolved(monotype);
     var prepared_owned = true;
     errdefer if (prepared_owned) prepared.deinit();
 
-    if (compile_time_root_count != 0 or prepared.literalRootCount() != 0) {
+    if (requested_root_count != 0 or prepared.literalRootCount() != 0) {
         try options.checkCancelRequest();
         // The compile-time roots are published first, so compile-time
         // evaluation's own share of the root plan is the positions before
@@ -1580,7 +1528,7 @@ fn specializeAndEvaluate(
             .inline_expects = host_target.inline_expects,
             .observers = lir.CheckedPipeline.Observers.fromTarget(host_target),
             .lir_policy = host_lir_policy,
-        }, compile_time_root_count, evaluation_options);
+        }, requested_root_count, evaluation_options);
     } else {
         for (modules) |entry| {
             if (entry.problem_store) |store| try finishPendingExhaustiveness(entry.module, store);
@@ -1593,7 +1541,6 @@ fn specializeAndEvaluate(
     } else {
         prepared.deinit();
     }
-    try recordEvaluatedRootReads(allocator, modules, &published, demand.?);
     return result;
 }
 
@@ -1615,8 +1562,6 @@ pub const boxy_object_code: BoxyObjectCode = if (backend.dev.UnitImageLoader != 
 
 /// One imported module's object, loaded into the compiler's process.
 pub const BoxyObject = struct {
-    function_owner: ?[32]u8 = null,
-    function_metadata: []const u8 = &.{},
     /// The module's checked key.
     module: [32]u8,
     /// The module's code, in the form this host loads (`boxy_object_code`):
@@ -1636,6 +1581,9 @@ pub const BoxyImage = struct {
     /// `backend.dev.CodeLocations` over offsets from the start of the
     /// image's text.
     code_locations: []const u8,
+    /// `lir.CheckedPipeline.BoxyFunctionMetadata` of the function values the
+    /// image's code and data make.
+    function_metadata: []const u8,
 };
 
 /// A module's imports as objects, and as the views its unit lowers against.
@@ -1643,14 +1591,6 @@ pub const BoxyObjectSet = struct {
     /// Every transitive import's object, each before those of its importers.
     objects: []const BoxyObject,
     views: []const checked.ImportedModuleView,
-};
-
-/// An immutable producer snapshot. A worker requests exactly the module
-/// objects its emitted native references demand, before linking its program.
-pub const FunctionObjectSource = struct {
-    context: *anyopaque,
-    views: []const checked.ImportedModuleView,
-    prepare: *const fn (*anyopaque, Allocator, []const []const u8) FinalizeError![]const BoxyObject,
 };
 
 /// Where a `.boxy` evaluation gets the objects of a module's imports, and
@@ -1665,7 +1605,6 @@ pub const BoxyObjectSource = struct {
     /// The objects of `module`'s import closure, which `ready` reported
     /// known. Null when an import has no standalone object in this compilation.
     objects: *const fn (context: *anyopaque, module: *const checked.CheckedModuleArtifact) FinalizeError!?BoxyObjectSet,
-    functions: *const fn (context: *anyopaque, module: *const checked.CheckedModuleArtifact) FinalizeError!?FunctionObjectSource,
     /// Every compile-time root of `module` is complete, so its object can
     /// be built: the evaluation of a module importing it may need it.
     completed: *const fn (context: *anyopaque, module: *const checked.CheckedModuleArtifact) FinalizeError!void,
@@ -1698,7 +1637,8 @@ pub const BoxyObjectSource = struct {
 /// objects can be asked for as soon as the module is checked.
 pub fn evaluationLinksImportObjects(module: *const checked.CheckedModuleArtifact, value_form_roots: Options.ValueFormRoots) bool {
     if (module.platform_type_inputs.requirements.items().len != 0) return false;
-    for (module.root_requests.compile_time_requests.items()) |request| {
+    for (module.root_requests.compile_time_schedule.items()) |request_order| {
+        const request = module.root_requests.requests.items()[request_order];
         const root = module.compile_time_roots.root(compileTimeRootForRequest(module, request));
         if (!root.needsEvaluation(.boxy)) continue;
         if (value_form_roots == .write and root.completion == .write_value) continue;
@@ -1738,17 +1678,36 @@ const BoxyLinkedImages = struct {
     registered: std.AutoHashMapUnmanaged([32]u8, void) = .empty,
     candidates: std.ArrayList(Candidate) = .empty,
     providers: std.StringHashMapUnmanaged(usize) = .empty,
+    /// The registered unit images' function metadata, by module.
     function_metadata: std.AutoHashMapUnmanaged([32]u8, []const u8) = .empty,
-    function_addresses: std.AutoHashMapUnmanaged(usize, FunctionOrigin) = .empty,
+    /// What the function metadata of each image a program storing function
+    /// values selected describes, by loaded address.
+    origins: std.AutoHashMapUnmanaged(usize, Origin) = .empty,
+    /// The constant stores of the modules whose objects are registered, by
+    /// image digest, and the stored images the loaded images' pool imports
+    /// name, placed once each (design.md "Constant Pool").
+    pool_index: ?check.ConstStore.ImageIndex = null,
+    pool: switch (boxy_object_code) {
+        .image => ?ImageLoader.Pool,
+        .pieces => void,
+    } = switch (boxy_object_code) {
+        .image => null,
+        .pieces => {},
+    },
 
-    const FunctionOrigin = struct { owner: [32]u8, identity: lir.LIR.ProcIdentity };
+    /// The unit a loaded address belongs to, and what is there: a procedure,
+    /// or a type table or capture-record descriptor by its ordinal in the
+    /// unit's metadata.
+    const Origin = struct { owner: [32]u8, what: union(enum) { function: lir.LIR.ProcIdentity, data: u32 } };
 
     const Candidate = struct {
         object: BoxyImage,
-        function_owner: ?[32]u8 = null,
+        module: [32]u8,
         view: backend.dev.UnitImage.View,
         dependencies: []const usize,
         loaded_index: ?usize = null,
+        /// Whether `origins` holds what the image's metadata describes.
+        origins_indexed: bool = false,
     };
 
     /// Owned by one program. Neither array changes when other workers load
@@ -1785,6 +1744,11 @@ const BoxyLinkedImages = struct {
             .image => image.unload(),
             .pieces => image.deinit(),
         };
+        switch (boxy_object_code) {
+            .image => if (self.pool) |*pool| pool.deinit(),
+            .pieces => {},
+        }
+        if (self.pool_index) |*index| index.deinit();
         self.images.deinit(self.allocator);
         self.code.deinit(self.allocator);
         switch (boxy_object_code) {
@@ -1801,11 +1765,31 @@ const BoxyLinkedImages = struct {
         self.candidates.deinit(self.allocator);
         self.providers.deinit(self.allocator);
         self.function_metadata.deinit(self.allocator);
-        self.function_addresses.deinit(self.allocator);
+        self.origins.deinit(self.allocator);
     }
 
     fn lock(self: *BoxyLinkedImages) void {
         while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
+    }
+
+    /// Register the constant stores of `views`, the modules whose objects a
+    /// program links against, where the loaded images' pool imports are
+    /// found.
+    fn addStores(self: *BoxyLinkedImages, views: []const checked.ImportedModuleView) FinalizeError!void {
+        if (comptime boxy_object_code == .pieces) return;
+        self.lock();
+        defer self.mutex.unlock();
+        if (self.pool_index == null) self.pool_index = .init(self.allocator);
+        for (views) |view| try self.pool_index.?.addStore(view.const_store);
+    }
+
+    /// The stored image whose digest is `digest`, under the lock a load
+    /// holds.
+    fn findPoolImage(context: *anyopaque, digest: [32]u8) error{OutOfMemory}!?backend.dev.UnitImage.PoolImage {
+        const self: *BoxyLinkedImages = @ptrCast(@alignCast(context));
+        const index = if (self.pool_index) |*registered| registered else return null;
+        const image = try index.find(digest) orelse return null;
+        return .{ .bytes = image.bytes, .pointers = image.pointers, .alignment = image.alignment };
     }
 
     /// Register imports-first producer records without mapping executable
@@ -1826,6 +1810,8 @@ const BoxyLinkedImages = struct {
             var dependencies = std.AutoArrayHashMapUnmanaged(usize, void).empty;
             defer dependencies.deinit(self.allocator);
             for (view.imports()) |import| {
+                // A stored image is the constant pool's, not an object's.
+                if (import.flags & backend.dev.UnitImage.import_pool != 0) continue;
                 const name = view.name(import.name);
                 if (backend.dev.HostSplice.hostFunction(name) != null) continue;
                 if (self.providers.get(name)) |provider| {
@@ -1835,11 +1821,11 @@ const BoxyLinkedImages = struct {
                 }
             }
             const owned_dependencies = try self.allocator.dupe(usize, dependencies.keys());
-            self.candidates.append(self.allocator, .{ .object = object.code.image, .view = view, .dependencies = owned_dependencies, .function_owner = object.function_owner }) catch |err| {
+            self.candidates.append(self.allocator, .{ .object = object.code.image, .view = view, .dependencies = owned_dependencies, .module = object.module }) catch |err| {
                 self.allocator.free(owned_dependencies);
                 return err;
             };
-            if (object.function_owner) |owner| try self.function_metadata.put(self.allocator, owner, object.function_metadata);
+            try self.function_metadata.put(self.allocator, object.module, object.code.image.function_metadata);
             const index = self.candidates.items.len - 1;
             const symbols = view.symbols();
             for (view.exports()) |export_index| {
@@ -1852,7 +1838,9 @@ const BoxyLinkedImages = struct {
 
     /// Load whole images in producer order, following every image import,
     /// including data and callback references. No atom layout is rewritten.
-    fn select(self: *BoxyLinkedImages, allocator: Allocator, names: []const []const u8, timing: ?*Timing) FinalizeError!Selection {
+    /// `stores_functions` says whether the program stores function values,
+    /// whose code and data the selected images hold.
+    fn select(self: *BoxyLinkedImages, allocator: Allocator, names: []const []const u8, stores_functions: bool, timing: ?*Timing) FinalizeError!Selection {
         self.lock();
         defer self.mutex.unlock();
         if (comptime boxy_object_code == .pieces) {
@@ -1889,6 +1877,10 @@ const BoxyLinkedImages = struct {
                 try self.loadImage(candidate, index, timing);
                 candidate.loaded_index = self.images.items.len - 1;
                 newly_loaded += 1;
+            }
+            if (stores_functions and !candidate.origins_indexed) {
+                try self.indexOrigins(candidate);
+                candidate.origins_indexed = true;
             }
             loaded_index.* = candidate.loaded_index.?;
             image.* = .{ .code = self.code.items[loaded_index.*], .locations = self.locations.items[loaded_index.*] };
@@ -1933,7 +1925,8 @@ const BoxyLinkedImages = struct {
         const view = candidate.view;
         var diagnostic: ImageLoader.Diagnostic = .{};
         var binding_context = ImportContext{ .images = self, .provider = provider };
-        var image = ImageLoader.load(self.allocator, view, .{ .context = &binding_context, .resolve = resolveImport }, &diagnostic) catch |err| switch (err) {
+        if (self.pool == null) self.pool = .{ .gpa = self.allocator, .source = .{ .context = self, .find = findPoolImage } };
+        var image = ImageLoader.load(self.allocator, view, .{ .context = &binding_context, .resolve = resolveImport, .pool = &self.pool.? }, &diagnostic) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.FlushInstructionCacheFailed => return error.FlushInstructionCacheFailed,
             error.UndefinedImport => finalizationInvariantFmt("a cached Boxy module's image imports {s}, which nothing loaded defines", .{diagnostic.name}),
@@ -1943,17 +1936,6 @@ const BoxyLinkedImages = struct {
         (backend.dev.CodeLocations{ .bytes = object.code_locations }).dumpAllocationMap(@intFromPtr(image.text().ptr));
         const symbols = view.symbols();
         try self.exports.ensureUnusedCapacity(self.allocator, @intCast(view.exports().len));
-        if (candidate.function_owner) |owner| {
-            const metadata = lir.CheckedPipeline.BoxyFunctionMetadata.MetadataView.init(self.function_metadata.get(owner).?) catch unreachable; // cache admission validated this retained metadata before registering the image
-            // Cache admission checked these indices against the image. Reserve
-            // before publishing any addresses so allocation failure leaves no
-            // pointers into an image that is about to be unloaded.
-            try self.function_addresses.ensureUnusedCapacity(self.allocator, metadata.function_count);
-            var functions = metadata.functions();
-            while (functions.next()) |function| {
-                self.function_addresses.putAssumeCapacity(image.symbolAddress(symbols[function.symbol]), .{ .owner = owner, .identity = function.identity });
-            }
-        }
         for (view.exports()) |index| {
             const symbol = symbols[index];
             if (self.providers.get(view.name(symbol.name)).? != provider) continue;
@@ -1967,17 +1949,49 @@ const BoxyLinkedImages = struct {
         if (timing) |active| active.finishUnitStep(load_started_ns, &active.unit_load_ns);
     }
 
+    /// Record what `candidate`'s metadata describes in its loaded image, under
+    /// `select`'s lock.
+    fn indexOrigins(self: *BoxyLinkedImages, candidate: *const Candidate) Allocator.Error!void {
+        const image = &self.images.items[candidate.loaded_index.?];
+        const symbols = candidate.view.symbols();
+        // The unit's build encoded the metadata from this image's symbols, and
+        // a debug compiler checked a restored entry's.
+        const metadata = lir.CheckedPipeline.BoxyFunctionMetadata.MetadataView.init(candidate.object.function_metadata) catch finalizationInvariant("an admitted unit's function metadata does not read");
+        const owner = candidate.module;
+        try self.origins.ensureUnusedCapacity(self.allocator, metadata.function_count + metadata.table_count + metadata.record_count);
+        var functions = metadata.functions();
+        while (functions.next()) |function| {
+            self.origins.putAssumeCapacity(image.symbolAddress(symbols[function.symbol]), .{ .owner = owner, .what = .{ .function = function.identity } });
+        }
+        for ([_]@TypeOf(metadata.tableSymbols()){ metadata.tableSymbols(), metadata.recordSymbols() }) |data| {
+            var data_symbols = data;
+            var ordinal: u32 = 0;
+            while (data_symbols.next()) |symbol| : (ordinal += 1) {
+                self.origins.putAssumeCapacity(image.symbolAddress(symbols[symbol]), .{ .owner = owner, .what = .{ .data = ordinal } });
+            }
+        }
+    }
+
     fn metadataFor(raw: *anyopaque, owner: [32]u8) []const u8 {
         const self: *BoxyLinkedImages = @ptrCast(@alignCast(raw));
         self.lock();
         defer self.mutex.unlock();
-        return self.function_metadata.get(owner) orelse finalizationInvariant("a loaded function unit has no producer metadata");
+        return self.function_metadata.get(owner) orelse finalizationInvariant("a loaded unit has no function metadata");
     }
 
-    fn functionAt(self: *BoxyLinkedImages, address: usize) ?FunctionOrigin {
+    fn originAt(self: *BoxyLinkedImages, address: usize) ?Origin {
         self.lock();
         defer self.mutex.unlock();
-        return self.function_addresses.get(address);
+        return self.origins.get(address);
+    }
+
+    fn dataAt(raw: *anyopaque, address: usize) ?lir.CheckedPipeline.BoxyFunctionMetadata.MetadataSource.DataOrigin {
+        const self: *BoxyLinkedImages = @ptrCast(@alignCast(raw));
+        const origin = self.originAt(address) orelse return null;
+        return switch (origin.what) {
+            .data => |ordinal| .{ .owner = origin.owner, .ordinal = ordinal },
+            .function => finalizationInvariant("a function value's type table is at a procedure's address"),
+        };
     }
 
     /// Compose a unit's pieces into an object and load it. The object holds
@@ -2073,6 +2087,7 @@ fn boxyCompileTimeTarget(options: Options) lir.CheckedPipeline.TargetConfig {
         .boxy_compile_time = true,
         .checked_module_state = .checking_finalization,
         .inline_expects = .run,
+        .list_in_place_map = true,
         .reads_branch_expectations = false,
         .erased_capture_prefix = if (compilerHostMustUseInterpreterForCtfe()) 0 else builtins.erased_callable.hot_reload_capture_prefix_size,
         .post_check_executor = options.post_check_executor,
@@ -2156,7 +2171,8 @@ fn finalizeProgramBoxy(
     for (modules, 0..) |entry, index| {
         const entry_key = try canonical_modules.getOrPut(allocator, entry.module.key.digest().bytes);
         if (entry_key.found_existing) continue;
-        for (entry.module.root_requests.compile_time_requests.items()) |request| {
+        for (entry.module.root_requests.compile_time_schedule.items()) |request_order| {
+            const request = entry.module.root_requests.requests.items()[request_order];
             const root_id = compileTimeRootForRequest(entry.module, request);
             if (!entry.module.compile_time_roots.root(root_id).needsEvaluation(.boxy)) continue;
             try roots.append(allocator, .{ .module = @intCast(index), .root = root_id, .request = request });
@@ -2205,10 +2221,8 @@ fn finalizeProgramBoxy(
 /// for it. The roots of a module it reads complete before it: the module's
 /// own, because the writer completes the roots that read other constants
 /// after the rest, each after the ones it reads, and an imported module's,
-/// because the writer completes a module after its imports. The pending
-/// roots are those the strategy's `.boxy` evaluation takes: every root still
-/// needing evaluation under `.boxy`, and under `.lss`, where that evaluation
-/// runs before the Solved program is specialized, every root still pending.
+/// because the writer completes a module after its imports.
+/// It completes pending value-form roots before either evaluator runs.
 /// Every artifact of one checked identity owns its own store, so each
 /// completes its own roots.
 fn completeValueFormRoots(
@@ -2245,7 +2259,8 @@ fn completeValueFormRoots(
         // reads.
         var readers = std.ArrayList(checked.RootRequest).empty;
         defer readers.deinit(allocator);
-        for (module.root_requests.compile_time_requests.items()) |request| {
+        for (module.root_requests.compile_time_schedule.items()) |request_order| {
+            const request = module.root_requests.requests.items()[request_order];
             const root = module.compile_time_roots.root(compileTimeRootForRequest(module, request));
             if (!valueFormRootPending(root, options.strategy)) continue;
             if (root.reads_constants) {
@@ -2334,8 +2349,8 @@ const ValueFormModuleWriting = struct {
         const root_schema_started = Timing.startStep(options.timing);
         const root_schema = try schema.root(module.key.digest(), request);
         Timing.finishStep(options.timing, root_schema_started, .value_form_root_schemas);
-        const payload: checked.CompileTimeRootPayload = .{ .const_node = try writer.storeCheckedRoot(root_schema.plan, root_schema.ret_layout, root.rootExpr(), root.reads_constants) };
         const root_type = try writer.storeType(root_schema.ret_type);
+        const payload: checked.CompileTimeRootPayload = .{ .const_node = try writer.storeCheckedRoot(root_schema.plan, root_schema.ret_layout, root_type, root.rootExpr(), root.reads_constants) };
         module.compile_time_roots.fillPayload(root_id, payload);
         finishConstRoot(module, root, payload, root_type);
         self.writing.completed += 1;
@@ -2366,7 +2381,7 @@ fn valueFormReaderOrder(allocator: Allocator, module: *const checked.CheckedModu
     for (readers, runs) |request, *run| {
         const root = module.compile_time_roots.root(compileTimeRootForRequest(module, request));
         lookups.clearRetainingCapacity();
-        try checked.appendValueFormConstReads(allocator, bodies, root.rootExpr(), &stack, &lookups);
+        try checked.appendValueFormConstReads(allocator, &bodies, root.rootExpr(), &stack, &lookups);
         run.* = .{ .start = @intCast(reads.items.len), .len = 0 };
         for (lookups.items) |lookup| {
             const const_ref = bodies.constLookupRef(lookup) orelse finalizationInvariant("a value-form root reads a lookup that names no constant");
@@ -2438,7 +2453,7 @@ fn evaluateRootsBoxy(
     function_types: *checked_root_graph.FunctionTypeMemo,
 ) FinalizeError!void {
     if (roots.len == 0) return;
-    if (options.timing) |timing| timing.recordBoxyRoots(roots.len);
+    if (options.timing) |timing| timing.roots_evaluated.add(roots.len);
     var evaluation_options = options;
     evaluation_options.debug_events = debug_events;
     // A module's program reads each root it completes from the root's
@@ -2457,7 +2472,7 @@ fn evaluateRootsBoxy(
         allocator.free(states);
     }
     for (modules, states) |entry, *state| {
-        state.* = try RootCompletionState.init(allocator, entry.module, entry.module.root_requests.compile_time_requests.items());
+        state.* = try RootCompletionState.initScheduled(allocator, entry.module);
         states_initialized += 1;
     }
 
@@ -2485,7 +2500,7 @@ fn evaluateRootsBoxy(
     const classification_step_started = Timing.startStep(options.timing);
     const classification_started = if (base.dev_diagnostics.isSet(.trace_boxy_work)) (if (options.timing) |timing| nowNs(timing.std_io) else 0) else 0;
     for (roots, specialized) |root, *flag| {
-        flag.* = !artifacts[root.module].compile_time_roots.root(root.root).isBoxyEvaluated() and
+        flag.* = functionClassified(artifacts[root.module].compile_time_roots.root(root.root)) and
             try checked_root_graph.rootHoldsFunction(allocator, function_types, artifacts, lowering_modules, root);
     }
     Timing.finishStep(options.timing, classification_step_started, .root_classification);
@@ -2496,10 +2511,7 @@ fn evaluateRootsBoxy(
     // programs that follow it (`EarlyEvaluation.resetImages`).
     var own_images = BoxyLinkedImages{ .allocator = allocator };
     defer own_images.deinit();
-    var own_function_images = BoxyLinkedImages{ .allocator = allocator };
-    defer own_function_images.deinit();
     const images = if (options.early_evaluation) |early| &early.images else &own_images;
-    const function_images = if (options.early_evaluation) |early| &early.function_images else &own_function_images;
     // A compilation that links module objects compiles each module's code
     // once, in its object, so each module's roots run as a program of their
     // own against its imports' objects. Without objects, a module's program
@@ -2521,7 +2533,6 @@ fn evaluateRootsBoxy(
         .specialized = specialized,
         .options = evaluation_options,
         .images = images,
-        .function_images = function_images,
     };
     evaluations.run(shared) catch |err| {
         if (source) |objects| objects.abort(objects.context, err);
@@ -2551,7 +2562,6 @@ pub const EarlyEvaluation = struct {
     debug_events: DebugEvents,
     progress: DevProgressReporter,
     images: BoxyLinkedImages,
-    function_images: BoxyLinkedImages,
     function_types: checked_root_graph.FunctionTypeMemo = .{},
     /// The value schema of every module taken so far, once one has a
     /// value-form root.
@@ -2603,7 +2613,6 @@ pub const EarlyEvaluation = struct {
                 .specialized = self.specialized,
                 .options = early.options,
                 .images = &early.images,
-                .function_images = &early.function_images,
             };
         }
 
@@ -2631,7 +2640,6 @@ pub const EarlyEvaluation = struct {
             .debug_events = .{ .allocator = allocator },
             .progress = undefined,
             .images = .{ .allocator = allocator },
-            .function_images = .{ .allocator = allocator },
         };
         self.options.strategy = .boxy;
         self.options.debug_events = &self.debug_events;
@@ -2651,8 +2659,6 @@ pub const EarlyEvaluation = struct {
         std.debug.assert(!self.running());
         self.images.deinit();
         self.images = .{ .allocator = self.allocator };
-        self.function_images.deinit();
-        self.function_images = .{ .allocator = self.allocator };
     }
 
     pub fn destroy(self: *EarlyEvaluation) void {
@@ -2662,7 +2668,6 @@ pub const EarlyEvaluation = struct {
         self.completed.deinit(allocator);
         self.function_types.deinit(allocator);
         if (self.schema) |*schema| schema.deinit();
-        self.function_images.deinit();
         self.images.deinit();
         self.progress.deinit();
         self.debug_events.deinit();
@@ -2700,7 +2705,8 @@ pub const EarlyEvaluation = struct {
         for (program_modules[1..]) |program_module| try source.completed(source.context, program_module.module);
         var roots = std.ArrayList(checked_root_graph.Root).empty;
         defer roots.deinit(allocator);
-        for (module.root_requests.compile_time_requests.items()) |request| {
+        for (module.root_requests.compile_time_schedule.items()) |request_order| {
+            const request = module.root_requests.requests.items()[request_order];
             const root_id = compileTimeRootForRequest(module, request);
             if (!module.compile_time_roots.root(root_id).needsEvaluation(.boxy)) continue;
             try roots.append(allocator, .{ .module = 0, .root = root_id, .request = request });
@@ -2714,7 +2720,7 @@ pub const EarlyEvaluation = struct {
         errdefer allocator.free(specialized);
         const classification_started = Timing.startStep(options.timing);
         for (roots.items, specialized) |root, *flag| {
-            flag.* = !artifacts[root.module].compile_time_roots.root(root.root).isBoxyEvaluated() and
+            flag.* = functionClassified(artifacts[root.module].compile_time_roots.root(root.root)) and
                 try checked_root_graph.rootHoldsFunction(allocator, &self.function_types, artifacts, lowering, root);
         }
         Timing.finishStep(options.timing, classification_started, .root_classification);
@@ -2727,7 +2733,7 @@ pub const EarlyEvaluation = struct {
             allocator.free(specialized);
             return false;
         };
-        if (options.timing) |timing| timing.recordBoxyRoots(roots.items.len);
+        if (options.timing) |timing| timing.roots_evaluated.add(roots.items.len);
 
         const entry = try allocator.create(Module);
         errdefer allocator.destroy(entry);
@@ -2744,7 +2750,7 @@ pub const EarlyEvaluation = struct {
             allocator.free(states);
         }
         for (owned_modules, states) |program_module, *state| {
-            state.* = try RootCompletionState.init(allocator, program_module.module, program_module.module.root_requests.compile_time_requests.items());
+            state.* = try RootCompletionState.initScheduled(allocator, program_module.module);
             states_initialized += 1;
         }
         if (Timing.detailOf(options.timing)) |timing| recordRootKinds(timing, artifacts, owned_roots);
@@ -2882,7 +2888,8 @@ pub const EarlyEvaluation = struct {
 /// Whether `module` has a value-form root still to complete under `.boxy`
 /// (`completeValueFormRoots`).
 fn hasPendingValueFormRoot(module: *const checked.CheckedModuleArtifact) bool {
-    for (module.root_requests.compile_time_requests.items()) |request| {
+    for (module.root_requests.compile_time_schedule.items()) |request_order| {
+        const request = module.root_requests.requests.items()[request_order];
         const root = module.compile_time_roots.root(compileTimeRootForRequest(module, request));
         if (root.completion == .write_value and root.needsEvaluation(.boxy)) return true;
     }
@@ -2915,39 +2922,66 @@ const ModuleEvaluations = struct {
             count += 1;
         }
         const items = try allocator.alloc(ModuleEvaluation, count);
-        errdefer allocator.free(items);
-        var initialized: usize = 0;
-        errdefer for (items[0..initialized]) |*item| item.deinit(allocator);
+        var modules_initialized: usize = 0;
+        // Items are filled by module order, not necessarily by position in
+        // the evaluation array. Only release rows that actually own slices.
+        errdefer {
+            for (0..modules_initialized) |module| {
+                if (of_module.get(module)) |pos| items[@backingInt(pos)].deinit(allocator);
+            }
+            allocator.free(items);
+        }
         var members = std.ArrayList(u32).empty;
         defer members.deinit(allocator);
         var reads = std.ArrayList(u32).empty;
         defer reads.deinit(allocator);
+        // Whether the evaluation being built already reads each other one.
+        // Only its `reads` are set, and they are cleared after it.
         const read = try allocator.alloc(bool, count);
         defer allocator.free(read);
+        @memset(read, false);
+        // The roots grouped by evaluation, ascending within each: those of
+        // evaluation `e` are `by_evaluation[starts[e]..starts[e + 1]]`.
+        const starts = try allocator.alloc(u32, count + 1);
+        defer allocator.free(starts);
+        @memset(starts, 0);
+        for (roots) |root| starts[@backingInt(of_module.get(root.module).?) + 1] += 1;
+        for (1..starts.len) |position| starts[position] += starts[position - 1];
+        const by_evaluation = try allocator.alloc(u32, roots.len);
+        defer allocator.free(by_evaluation);
+        const next = try allocator.dupe(u32, starts[0..count]);
+        defer allocator.free(next);
+        for (roots, 0..) |root, ordinal| {
+            const position = @backingInt(of_module.get(root.module).?);
+            by_evaluation[next[position]] = @intCast(ordinal);
+            next[position] += 1;
+        }
         for (modules, 0..) |_, module_index| {
             const position: u32 = @backingInt(of_module.get(module_index) orelse continue);
             members.clearRetainingCapacity();
             reads.clearRetainingCapacity();
-            @memset(read, false);
-            for (roots, 0..) |root, ordinal| {
-                if (root.module != module_index) continue;
-                try members.append(allocator, @intCast(ordinal));
-                // The graph names every value a root's evaluation reads,
-                // through everything its lowering reaches.
-                for (graph.deps[ordinal]) |dep| {
-                    const other: u32 = @backingInt(of_module.get(roots[dep].module).?);
+            for (by_evaluation[starts[position]..starts[position + 1]]) |ordinal| {
+                if (builtin.is_test) test_evaluation_root_visits += 1;
+                try members.append(allocator, ordinal);
+                // Every module waits for its immediate producers, which
+                // themselves wait for theirs before they can complete.
+                for (graph.deps[ordinal]) |edge| {
+                    const other: u32 = @backingInt(of_module.get(roots[edge.producer].module).?);
                     if (other == position or read[other]) continue;
                     read[other] = true;
                     try reads.append(allocator, other);
                 }
             }
+            const owned = try allocator.dupe(u32, members.items);
+            errdefer allocator.free(owned);
             items[position] = .{
                 .index = position,
                 .module = @intCast(module_index),
-                .members = try allocator.dupe(u32, members.items),
+                .members = owned,
                 .reads = try allocator.dupe(u32, reads.items),
             };
-            initialized += 1;
+            modules_initialized = module_index + 1;
+            for (reads.items) |other| read[other] = false;
         }
         return .{ .allocator = allocator, .items = items, .of_module = of_module, .remaining = count };
     }
@@ -3032,6 +3066,21 @@ const ModuleEvaluations = struct {
     }
 };
 
+test "module root dependencies release partial evaluations in request order on OOM" {
+    const Case = struct {
+        fn run(allocator: Allocator) FinalizeError!void {
+            const modules: [2]ProgramModule = undefined; // init uses only their positions
+            var roots: [2]checked_root_graph.Root = undefined;
+            roots[0].module = 1;
+            roots[1].module = 0;
+            const graph: checked_root_graph.Graph = .{ .deps = &.{ &.{.{ .producer = 1 }}, &.{} } };
+            var evaluations = try ModuleEvaluations.init(allocator, &modules, &roots, &graph);
+            defer evaluations.deinit();
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+}
+
 /// The pending roots of one module, or of every module in a compilation
 /// that links no module objects (`evaluateRootsBoxy`), through the steps of
 /// their evaluation. The roots whose values hold function values run first,
@@ -3068,7 +3117,6 @@ const ModuleEvaluation = struct {
         specialized: []const bool,
         options: Options,
         images: *BoxyLinkedImages,
-        function_images: *BoxyLinkedImages,
     };
 
     fn deinit(self: *ModuleEvaluation, allocator: Allocator) void {
@@ -3125,9 +3173,13 @@ const ModuleEvaluation = struct {
             chosen[member] = true;
             try work.append(allocator, member);
         }
+        var projection: checked_root_graph.Projection = .{};
+        defer projection.deinit(allocator);
         while (work.pop()) |member| {
             try solved.append(allocator, member);
-            for (shared.graph.deps[member]) |dep| {
+            projection.start(shared.graph, member);
+            while (projection.next()) |read| {
+                const dep = read.producer;
                 // A root another evaluation owns completed before this one
                 // started (`ModuleEvaluations.readsDone`).
                 if (@backingInt(evaluations.of_module.get(roots[dep].module).?) != self.index) {
@@ -3137,7 +3189,11 @@ const ModuleEvaluation = struct {
                 // A literal argument root and an interpolation conversion root
                 // are the `.boxy` evaluator's whatever reads them (design.md
                 // "Literal Arguments").
-                if (chosen[dep] or shared.modules[roots[dep].module].module.compile_time_roots.root(roots[dep].root).isBoxyEvaluated()) continue;
+                if (chosen[dep]) continue;
+                if (!functionClassified(shared.modules[roots[dep].module].module.compile_time_roots.root(roots[dep].root))) {
+                    try projection.omit(allocator, shared.graph, read);
+                    continue;
+                }
                 chosen[dep] = true;
                 try work.append(allocator, dep);
             }
@@ -3170,10 +3226,7 @@ const ModuleEvaluation = struct {
         var linked = false;
         if ((comptime !compilerHostMustUseInterpreterForCtfe()) and self.links(shared)) {
             const source = shared.options.boxy_objects.?;
-            if (try source.objects(source.context, module)) |set| {
-                const registration_started = Timing.startStep(shared.options.timing);
-                try shared.images.prepare(set.objects, shared.options.timing);
-                Timing.finishStep(shared.options.timing, registration_started, .image_registration);
+            if (try linkObjects(shared, source, module)) |set| {
                 run_options.boxy_linked_images = shared.images;
                 lowering_modules = .{ .root = checked.loweringViewWithRelations(module, &.{}), .imports = set.views };
                 target = boxyLinkedCompileTimeTarget(source, shared.options);
@@ -3181,6 +3234,17 @@ const ModuleEvaluation = struct {
             }
         }
         try self.submit(shared, evaluations, pending.items, lowering_modules, target, run_options, linked);
+    }
+
+    /// The objects of `module`'s import closure, registered for its programs
+    /// to link against, or null when an import has none.
+    fn linkObjects(shared: Shared, source: BoxyObjectSource, module: *const checked.CheckedModuleArtifact) FinalizeError!?BoxyObjectSet {
+        const set = try source.objects(source.context, module) orelse return null;
+        const registration_started = Timing.startStep(shared.options.timing);
+        try shared.images.addStores(set.views);
+        try shared.images.prepare(set.objects, shared.options.timing);
+        Timing.finishStep(shared.options.timing, registration_started, .image_registration);
+        return set;
     }
 
     /// Function-valued roots and their pending dependencies keep the same retry
@@ -3199,9 +3263,13 @@ const ModuleEvaluation = struct {
             defer allocator.free(is_remaining);
             @memset(is_remaining, false);
             for (remaining) |member| is_remaining[member] = true;
+            var projection: checked_root_graph.Projection = .{};
+            defer projection.deinit(allocator);
             for (remaining) |member| {
-                const waits = for (shared.graph.deps[member]) |dep| {
-                    if (is_remaining[dep]) break true;
+                projection.start(shared.graph, member);
+                const waits = while (projection.next()) |read| {
+                    if (is_remaining[read.producer]) break true;
+                    try projection.omit(allocator, shared.graph, read);
                 } else false;
                 if (!waits) try ready.append(allocator, member);
             }
@@ -3215,10 +3283,9 @@ const ModuleEvaluation = struct {
         if (comptime !compilerHostMustUseInterpreterForCtfe() and boxy_object_code == .image) {
             if (self.links(shared)) {
                 const source = shared.options.boxy_objects.?;
-                if (try source.functions(source.context, self.artifact(shared))) |objects| {
-                    options.boxy_function_objects = objects;
-                    options.boxy_linked_images = shared.function_images;
-                    modules = .{ .root = checked.loweringViewWithRelations(self.artifact(shared), &.{}), .imports = objects.views };
+                if (try linkObjects(shared, source, self.artifact(shared))) |set| {
+                    options.boxy_linked_images = shared.images;
+                    modules = .{ .root = checked.loweringViewWithRelations(self.artifact(shared), &.{}), .imports = set.views };
                     target = boxyLinkedCompileTimeTarget(source, shared.options);
                     linked = true;
                 }
@@ -3485,11 +3552,28 @@ const ProgramBuild = struct {
             for (local_deps[0..built_deps]) |deps| allocator.free(deps);
             allocator.free(local_deps);
         }
+        var projection: checked_root_graph.Projection = .{};
+        defer projection.deinit(allocator);
         for (pending, local_deps) |member, *out| {
             var deps = std.ArrayList(u32).empty;
             errdefer deps.deinit(allocator);
-            for (self.graph.deps[member]) |dep| {
-                if (position.get(dep)) |dep_position| try deps.append(allocator, @backingInt(dep_position));
+            projection.start(self.graph, member);
+            while (projection.next()) |read| {
+                if (position.get(read.producer)) |dep_position| {
+                    try deps.append(allocator, @backingInt(dep_position));
+                } else try projection.omit(allocator, self.graph, read);
+            }
+            // Distinct omitted wrappers can reach the same local producer.
+            // A row needing no expansion was already sorted and unique.
+            if (projection.expanded.count() != 0) {
+                std.sort.pdq(u32, deps.items, {}, std.sort.asc(u32));
+                var unique: usize = 0;
+                for (deps.items) |dep| {
+                    if (unique != 0 and deps.items[unique - 1] == dep) continue;
+                    deps.items[unique] = dep;
+                    unique += 1;
+                }
+                deps.shrinkRetainingCapacity(unique);
             }
             out.* = try deps.toOwnedSlice(allocator);
             built_deps += 1;
@@ -3509,7 +3593,7 @@ const ProgramBuild = struct {
         Timing.finishStep(self.build_options.timing, lowering_started, .program_lowering);
         const lowered = &self.lowered.?;
         if (lowered.lir_result.const_roots.items.len != pending.len) finalizationInvariant("the Boxy evaluator's lowering published a different count of compile-time roots than it was asked for");
-        if (self.build_options.boxy_program_observer) |observer| try observer.observe(observer.context, &lowered.lir_result);
+        if (self.build_options.compile_time_program_observer) |observer| try observer.observe(observer.context, &lowered.lir_result);
         self.owners = try ModuleOwners.init(allocator, lowered.lir_result.lowering_modules.items, self.modules);
         self.owners.?.unfinalized = self.build_options.unfinalized_reports;
         self.program = try initEvaluationProgram(ProgramPtr, allocator, self.lowering_modules, lowered, self.build_options);
@@ -3644,11 +3728,11 @@ fn runBoxyModuleBatch(
         const previous_report_sites = owners.report_sites;
         owners.report_sites = false;
         defer owners.report_sites = previous_report_sites;
-        const alias_requests = alias_entry.module.root_requests.compile_time_requests.items();
+        const alias_requests = alias_entry.module.root_requests.compileTimeRequests();
         for (root_ids, plans) |id, plan| {
             if (!state.isDone(id)) continue;
             const request_index = alias_state.requestIndexForRoot(id);
-            _ = try evalProgramRoots(allocator, alias_entry.module, alias_requests[request_index..][0..1], alias_state.request_root_ids[request_index..][0..1], alias_state, alias_entry.problem_store, owners, alias_options, lowered, &.{plan}, program);
+            _ = try evalProgramRoots(allocator, alias_entry.module, &.{alias_requests.at(request_index)}, alias_state.request_root_ids[request_index..][0..1], alias_state, alias_entry.problem_store, owners, alias_options, lowered, &.{plan}, program);
         }
     }
 }
@@ -3696,7 +3780,7 @@ fn runBoxyPasses(
 }
 
 /// The compile-time requests each finalized module's roots publish, in
-/// request order: all of them, or the ones a demand-driven program demands.
+/// request order: those the program evaluates.
 const PublishedRequests = struct {
     by_module: [][]checked.RootRequest = &.{},
 
@@ -3719,7 +3803,8 @@ const PublishedRequests = struct {
         for (modules, self.by_module) |entry, *slot| {
             var list = std.ArrayList(checked.RootRequest).empty;
             errdefer list.deinit(allocator);
-            for (entry.module.root_requests.compile_time_requests.items()) |request| {
+            for (entry.module.root_requests.compile_time_schedule.items()) |request_order| {
+                const request = entry.module.root_requests.requests.items()[request_order];
                 if (demanded.contains(.{ .module = entry.module.key.bytes, .root = compileTimeRootForRequest(entry.module, request) }))
                     try list.append(allocator, request);
             }
@@ -3733,48 +3818,6 @@ const PublishedRequests = struct {
         self.* = .{};
     }
 };
-
-/// Record, for every root this compilation evaluated, the checked roots its
-/// body reads, beside the reads earlier compilations recorded for roots they
-/// evaluated.
-fn recordEvaluatedRootReads(
-    allocator: Allocator,
-    modules: []const ProgramModule,
-    published: *const PublishedRequests,
-    demand: lir.CheckedPipeline.ComptimeDemand,
-) Allocator.Error!void {
-    var refs = std.ArrayList(checked.CompileTimeRootReadTable.Ref).empty;
-    defer refs.deinit(allocator);
-    var inputs = std.ArrayList(checked.CompileTimeRootReadTable.Input).empty;
-    defer inputs.deinit(allocator);
-    var ranges = std.ArrayList(struct { start: usize, len: usize }).empty;
-    defer ranges.deinit(allocator);
-    var position: usize = 0;
-    for (modules, published.by_module) |entry, requests| {
-        refs.clearRetainingCapacity();
-        inputs.clearRetainingCapacity();
-        ranges.clearRetainingCapacity();
-        for (requests) |_| {
-            const start = refs.items.len;
-            for (demand.rootReads(position)) |read| try refs.append(allocator, .{ .module = read.module.bytes, .root = read.root });
-            try ranges.append(allocator, .{ .start = start, .len = refs.items.len - start });
-            position += 1;
-        }
-        for (requests, ranges.items) |request, range| {
-            try inputs.append(allocator, .{ .root = compileTimeRootForRequest(entry.module, request), .reads = refs.items[range.start..][0..range.len] });
-        }
-        if (inputs.items.len == 0) continue;
-        const merged = try checked.CompileTimeRootReadTable.merge(
-            entry.module.evaluationAllocator(),
-            entry.module.compile_time_root_reads,
-            entry.module.compile_time_roots.roots.items().len,
-            inputs.items,
-        );
-        if (entry.module.freesReplacedEvaluationColumns()) entry.module.compile_time_root_reads.deinit(entry.module.evaluationAllocator());
-        entry.module.compile_time_root_reads = merged;
-    }
-    if (position != demand.root_reads.len) finalizationInvariant("published compile-time roots did not match the finalized modules' demanded requests");
-}
 
 /// The requests of `set` without the literal argument roots of the program's
 /// modules, which a Solved program never specializes. The requests and their
@@ -3829,11 +3872,12 @@ fn isLiteralArgumentRequest(
     return false;
 }
 
-/// A requested root nothing demanded stays unevaluated: the explicit state a
-/// later compilation that demands it evaluates it from.
-fn sealUndemandedRoots(modules: []const ProgramModule) void {
+/// A requested root this compilation did not evaluate stays unevaluated: the
+/// explicit state a later compilation evaluates it from.
+fn sealUnevaluatedRoots(modules: []const ProgramModule) void {
     for (modules) |entry| {
-        for (entry.module.root_requests.compile_time_requests.items()) |request| {
+        for (entry.module.root_requests.compile_time_schedule.items()) |request_order| {
+            const request = entry.module.root_requests.requests.items()[request_order];
             const root = compileTimeRootForRequest(entry.module, request);
             if (entry.module.compile_time_roots.root(root).payload == .pending) {
                 entry.module.compile_time_roots.fillPayload(root, .unevaluated);
@@ -3917,7 +3961,7 @@ fn initEvaluationProgram(
 ) FinalizeError!EvaluationProgram(ProgramPtr) {
     if (ProgramPtr == *InterpreterProgram) return .{ .storage = try InterpreterProgram.init(allocator, lowering_modules, lowered, options) };
     var native = try DevProgram.init(allocator, lowering_modules, lowered, options);
-    native.codegen.static_strings = native.static_strings.view();
+    if (native.extraction) |*kept| native.codegen.static_strings = kept.static_strings.view();
     return .{ .storage = native };
 }
 
@@ -4038,6 +4082,7 @@ fn evaluateStaged(
         }, stage_producers.items, producers, lifted.loweringModules());
         if (stage.lir_result.root_procs.items.len != stage_roots.items.len)
             finalizationInvariant("compile-time stage lowering changed its requested root count");
+        if (options.compile_time_program_observer) |observer| try observer.observe(observer.context, &stage.lir_result);
         var program_storage = try initEvaluationProgram(ProgramPtr, allocator, lowering_modules, stage, options);
         defer program_storage.deinit();
         const program = program_storage.ptr();
@@ -4338,19 +4383,40 @@ fn Evaluation(comptime ProgramPtr: type) type {
             defer root_ids.deinit(allocator);
             var plans = std.ArrayList(LirProgram.ConstRootPlan).empty;
             defer plans.deinit(allocator);
-            for (0..self.modules.len) |module_index| {
+            // The batch's checked roots by module, each module's in batch
+            // order, and the modules in ascending order.
+            const BatchRoot = struct {
+                module: usize,
+                position: usize,
+                ordinal: usize,
+
+                fn lessThan(_: void, a: @This(), b: @This()) bool {
+                    return if (a.module != b.module) a.module < b.module else a.position < b.position;
+                }
+            };
+            var batch_roots = std.ArrayList(BatchRoot).empty;
+            defer batch_roots.deinit(allocator);
+            for (producers, 0..) |ordinal, position| {
+                if (ordinal >= self.roots.len) continue;
+                try batch_roots.append(allocator, .{ .module = self.roots[ordinal].module, .position = position, .ordinal = ordinal });
+            }
+            std.sort.pdq(BatchRoot, batch_roots.items, {}, BatchRoot.lessThan);
+            var run_start: usize = 0;
+            while (run_start < batch_roots.items.len) {
+                const module_index = batch_roots.items[run_start].module;
+                var run_end = run_start;
+                while (run_end < batch_roots.items.len and batch_roots.items[run_end].module == module_index) : (run_end += 1) {}
                 requests.clearRetainingCapacity();
                 root_ids.clearRetainingCapacity();
                 plans.clearRetainingCapacity();
-                for (producers) |ordinal| {
-                    if (ordinal >= self.roots.len) continue;
-                    if (self.roots[ordinal].module != module_index) continue;
+                for (batch_roots.items[run_start..run_end]) |batch_root| {
+                    const ordinal = batch_root.ordinal;
                     try requests.append(allocator, self.published.by_module[module_index][self.roots[ordinal].request]);
                     try root_ids.append(allocator, self.rootId(ordinal));
                     try plans.append(allocator, self.rootPlan(ordinal));
                 }
-                if (requests.items.len == 0) continue;
                 try self.evaluateModuleRoots(module_index, requests.items, root_ids.items, plans.items);
+                run_start = run_end;
             }
             for (producers) |ordinal| {
                 if (ordinal < self.roots.len) continue;
@@ -4648,20 +4714,12 @@ pub const Timing = struct {
     unit_load_ns: TimingCounter = .{},
     specialization_passes: TimingCounter = .{},
     respecialization_passes: TimingCounter = .{},
-    /// Compile-time roots a Solved program declared, and how many of them it
-    /// published for evaluation, plus every root the `.boxy` evaluator
-    /// evaluated, which it both declares and evaluates.
-    roots_declared: TimingCounter = .{},
+    /// Compile-time roots a Solved program published for evaluation, plus
+    /// every root the `.boxy` evaluator evaluated.
     roots_evaluated: TimingCounter = .{},
     /// Roots the checked-value writer completed, which no evaluator ran
     /// (design.md "Value-Form Roots").
     roots_completed_directly: TimingCounter = .{},
-    /// Process footprint range observed at burst boundaries. Compile-time
-    /// evaluation runs as bursts interleaved with checking, so the progress
-    /// reporter cannot window-sample it; the brackets that already time each
-    /// burst fold a footprint reading at the same points.
-    mem_min: MemMinCounter = MemMinCounter.init(unsampled_mem_min),
-    mem_max: MemMaxCounter = .{},
     native_emission_mutex: std.atomic.Mutex = .unlocked,
     native_emission: NativeProcCompiler.Metrics = .{},
     /// Detailed step durations and work counts (`Step`, `Count`), recorded
@@ -4797,11 +4855,8 @@ pub const Timing = struct {
             .unit_load_ns = self.unit_load_ns.load(),
             .specialization_passes = self.specialization_passes.load(),
             .respecialization_passes = self.respecialization_passes.load(),
-            .roots_declared = self.roots_declared.load(),
             .roots_evaluated = self.roots_evaluated.load(),
             .roots_completed_directly = self.roots_completed_directly.load(),
-            .mem_min = self.mem_min.load(),
-            .mem_max = self.mem_max.load(),
             .native_emission = self.native_emission,
             .steps_ns = loadAll(step_count, &self.steps_ns),
             .counts = loadAll(count_count, &self.counts),
@@ -4833,53 +4888,29 @@ pub const Timing = struct {
         self.unit_load_ns.add(snapshot_value.unit_load_ns);
         self.specialization_passes.add(snapshot_value.specialization_passes);
         self.respecialization_passes.add(snapshot_value.respecialization_passes);
-        self.roots_declared.add(snapshot_value.roots_declared);
         self.roots_evaluated.add(snapshot_value.roots_evaluated);
         self.roots_completed_directly.add(snapshot_value.roots_completed_directly);
-        self.mem_min.min(snapshot_value.mem_min);
-        self.mem_max.max(snapshot_value.mem_max);
         for (&self.steps_ns, snapshot_value.steps_ns) |*counter, value| counter.add(value);
         for (&self.counts, snapshot_value.counts) |*counter, value| counter.add(value);
         for (&self.roots_by_kind, snapshot_value.roots_by_kind) |*counter, value| counter.add(value);
     }
 
     fn start(self: *Timing) i64 {
-        self.sampleMemory();
         return nowNs(self.std_io);
     }
 
-    fn recordRoots(self: *Timing, demand: lir.CheckedPipeline.ComptimeDemand) void {
-        self.roots_declared.add(demand.declared_root_count);
-        self.roots_evaluated.add(demand.root_reads.len);
-    }
-
-    /// The `.boxy` evaluator evaluates every root it is handed.
-    fn recordBoxyRoots(self: *Timing, count: usize) void {
-        self.roots_declared.add(count);
-        self.roots_evaluated.add(count);
-    }
-
-    fn sampleMemory(self: *Timing) void {
-        const bytes = base.process_memory.currentBytes() orelse return;
-        self.mem_min.min(bytes);
-        self.mem_max.max(bytes);
-    }
-
     fn finishExecution(self: *Timing, started_ns: i64) void {
-        self.sampleMemory();
         const elapsed: u64 = @intCast(@max(0, nowNs(self.std_io) - started_ns));
         self.execution_ns.add(elapsed);
     }
 
     /// Add the time since `started_ns` to `counter`, one of the module
-    /// object loading steps, without the footprint reading a burst boundary
-    /// takes.
+    /// object loading steps.
     fn finishUnitStep(self: *Timing, started_ns: i64, counter: *TimingCounter) void {
         counter.add(@intCast(@max(0, nowNs(self.std_io) - started_ns)));
     }
 
     fn finish(self: *Timing, started_ns: i64, phase: TimingPhase) void {
-        self.sampleMemory();
         const elapsed_ns: u64 = @intCast(@max(0, nowNs(self.std_io) - started_ns));
         switch (phase) {
             .total => self.total_ns.add(elapsed_ns),
@@ -4891,13 +4922,7 @@ pub const Timing = struct {
     }
 };
 
-const MemMinCounter = base.ConcurrentU64;
-const MemMaxCounter = base.ConcurrentU64;
 const TimingCounter = base.ConcurrentU64;
-
-/// The `mem_min` before any footprint sample: above every footprint, so
-/// folding a sample in with `min` keeps the sample.
-pub const unsampled_mem_min: u64 = std.math.maxInt(u64);
 
 /// Immutable compile-time finalization timings for progress reporting.
 pub const TimingSnapshot = struct {
@@ -4912,12 +4937,8 @@ pub const TimingSnapshot = struct {
     unit_load_ns: u64 = 0,
     specialization_passes: u64 = 0,
     respecialization_passes: u64 = 0,
-    roots_declared: u64 = 0,
     roots_evaluated: u64 = 0,
     roots_completed_directly: u64 = 0,
-    /// The smallest sampled process footprint, or `unsampled_mem_min`.
-    mem_min: u64 = unsampled_mem_min,
-    mem_max: u64 = 0,
     native_emission: NativeProcCompiler.Metrics = .{},
     steps_ns: [Timing.step_count]u64 = @splat(0),
     counts: [Timing.count_count]u64 = @splat(0),
@@ -4955,8 +4976,6 @@ test "shared lowering timing preserves full snapshots through aggregation" {
         .store_results_ns = 113,
         .unit_compose_ns = 117,
         .unit_load_ns = 119,
-        .mem_min = 127,
-        .mem_max = 131,
         .native_emission = .{ .tasks_submitted = 3, .procedures_emitted = 5, .procedures_reused = 7, .peak_inflight_fragments = 2 },
     };
     var first = Timing.init(std.testing.io);
@@ -4972,8 +4991,6 @@ test "shared lowering timing preserves full snapshots through aggregation" {
     const result = second.snapshot();
     try std.testing.expectEqualDeep(expected_lowering.snapshot(), result.lowering);
     try std.testing.expectEqual(@as(u64, 202), result.total_ns);
-    try std.testing.expectEqual(@as(u64, 127), result.mem_min);
-    try std.testing.expectEqual(@as(u64, 131), result.mem_max);
     try std.testing.expectEqual(@as(u64, 6), result.native_emission.tasks_submitted);
     try std.testing.expectEqual(@as(u64, 10), result.native_emission.procedures_emitted);
     try std.testing.expectEqual(@as(u64, 14), result.native_emission.procedures_reused);
@@ -5009,10 +5026,10 @@ fn finalize(
 ) FinalizeError!void {
     const raw_options = context orelse finalizationInvariant("the checking finalizer was installed without its options");
     const options = @as(*const Options, @ptrCast(@alignCast(raw_options))).*;
-    const requests = module.root_requests.compile_time_requests.items();
-    const total_started_ns = if (requests.len != 0) if (options.timing) |timing| timing.start() else 0 else 0;
-    if (requests.len != 0) {
-        const lowering_imports = try finalizationImports(allocator, checked.importedView(module), imports, available_modules);
+    const request_count = module.root_requests.compile_time_schedule.items().len;
+    const total_started_ns = if (request_count != 0) if (options.timing) |timing| timing.start() else 0 else 0;
+    if (request_count != 0) {
+        const lowering_imports = try finalizationImports(allocator, &checked.importedView(module), imports, available_modules);
         defer allocator.free(lowering_imports);
 
         if (options.strategy == .boxy) {
@@ -5037,16 +5054,14 @@ fn finalize(
     }
 
     try module.const_store.verifyComplete();
-    if (requests.len != 0) {
+    if (request_count != 0) {
         if (options.timing) |timing| timing.finish(total_started_ns, .total);
     }
 }
 
 /// Complete one module's roots under `.lss` as a program of that module
-/// alone: the `.boxy` evaluator completes every root that neither holds a
-/// function value nor reads one, and the Solved program the rest (design.md
-/// "Compile-Time Evaluation Under `.lss`"). The module's imports are already
-/// complete.
+/// alone (design.md "Compile-Time Evaluation Under `.lss`").
+/// The module's imports are already complete.
 fn finalizeSolvedModule(
     allocator: Allocator,
     module: *checked.CheckedModuleArtifact,
@@ -5091,28 +5106,41 @@ const RootCompletionState = struct {
     /// absent when this module requests no evaluation of that root.
     request_index_by_root: RequestPositionColumn,
 
+    /// The completion state of `requests`, a subset of `module`'s
+    /// compile-time requests.
     fn init(
         allocator: Allocator,
         module: *checked.CheckedModuleArtifact,
         requests: []const checked.RootRequest,
     ) Allocator.Error!RootCompletionState {
+        var state = try initEmpty(allocator, module, requests.len);
+        for (requests, 0..) |request, i| state.recordRequest(i, request);
+        return state;
+    }
+
+    /// The completion state of all of `module`'s compile-time requests.
+    fn initScheduled(
+        allocator: Allocator,
+        module: *checked.CheckedModuleArtifact,
+    ) Allocator.Error!RootCompletionState {
+        const requests = module.root_requests.compileTimeRequests();
+        var state = try initEmpty(allocator, module, requests.len());
+        for (0..requests.len()) |i| state.recordRequest(i, requests.at(i));
+        return state;
+    }
+
+    fn initEmpty(
+        allocator: Allocator,
+        module: *checked.CheckedModuleArtifact,
+        request_count: usize,
+    ) Allocator.Error!RootCompletionState {
         const statuses = try allocator.alloc(RootStatus, module.compile_time_roots.roots.items().len);
         errdefer allocator.free(statuses);
         @memset(statuses, .pending);
 
-        const request_root_ids = try allocator.alloc(checked.ComptimeRootId, requests.len);
+        const request_root_ids = try allocator.alloc(checked.ComptimeRootId, request_count);
         errdefer allocator.free(request_root_ids);
-        var request_index_by_root = try RequestPositionColumn.initFilled(allocator, module.compile_time_roots.roots.items().len);
-        errdefer request_index_by_root.deinit(allocator);
-        for (requests, 0..) |request, i| {
-            const root_id = compileTimeRootForRequest(module, request);
-            const raw = @backingInt(root_id);
-            if (request_index_by_root.get(raw) != null) {
-                finalizationInvariant("compile-time root was requested more than once");
-            }
-            request_root_ids[i] = root_id;
-            request_index_by_root.set(raw, @fromBackingInt(@as(u32, @intCast(i))));
-        }
+        const request_index_by_root = try RequestPositionColumn.initFilled(allocator, module.compile_time_roots.roots.items().len);
 
         return .{
             .allocator = allocator,
@@ -5121,6 +5149,17 @@ const RootCompletionState = struct {
             .request_root_ids = request_root_ids,
             .request_index_by_root = request_index_by_root,
         };
+    }
+
+    /// Record `request` as the `index`th request.
+    fn recordRequest(self: *RootCompletionState, index: usize, request: checked.RootRequest) void {
+        const root_id = compileTimeRootForRequest(self.module, request);
+        const raw = @backingInt(root_id);
+        if (self.request_index_by_root.get(raw) != null) {
+            finalizationInvariant("compile-time root was requested more than once");
+        }
+        self.request_root_ids[index] = root_id;
+        self.request_index_by_root.set(raw, @fromBackingInt(@as(u32, @intCast(index))));
     }
 
     /// Position of a compile-time root in this module's request stream. The
@@ -5217,7 +5256,7 @@ fn evalInterpreterProgramRoots(
                 };
                 defer interpreter.dropValue(eval_result.value, root.ret_layout);
                 const stored = try storeRootValue(&writer, root, compile_time_root, eval_result.value);
-                if (options.publish_shared_slots) try program.publishRoot(lowered, root.owner, .{ .checked = root_id }, root.shape(), eval_result.value);
+                if (options.publish_shared_slots) try program.publishRoot(lowered, root.owner, .{ .checked = root_id }, root.shape(), eval_result.value, storedAtRootLayout(module, root, &lowered.lir_result, stored));
                 succeeded = true;
                 break :blk stored;
             }
@@ -5228,7 +5267,7 @@ fn evalInterpreterProgramRoots(
                 .value => |value| {
                     defer interpreter.dropValue(value.value, root.ret_layout);
                     const stored = try storeRootValue(&writer, root, compile_time_root, value.value);
-                    if (options.publish_shared_slots) try program.publishRoot(lowered, root.owner, .{ .checked = root_id }, root.shape(), value.value);
+                    if (options.publish_shared_slots) try program.publishRoot(lowered, root.owner, .{ .checked = root_id }, root.shape(), value.value, storedAtRootLayout(module, root, &lowered.lir_result, stored));
                     succeeded = true;
                     break :blk stored;
                 },
@@ -5500,7 +5539,7 @@ const EmbeddedReport = enum {
 fn reportEmbeddedFailure(
     maybe_problem_store: ?*check.problem.Store,
     module: *const checked.CheckedModuleArtifact,
-    root_region: base.Region,
+    root_source: RootSource,
     owners: *const ModuleOwners,
     lir_result: *const lir.Program.Result,
     failed_at: FailedAt,
@@ -5537,7 +5576,7 @@ fn reportEmbeddedFailure(
         // failure, so the report stays with that result, which a later
         // compilation restores without converting the literal again.
         if (!artifactMatches(loweredModuleOfKey(lir_result, failed_at.meaning.?.literal_rejection.module), module.key)) {
-            return try reportForeignLiteralRejection(maybe_problem_store, module, root_region, owners, site, message);
+            return try reportForeignLiteralRejection(maybe_problem_store, module, root_source.body, owners, site, message);
         }
         if (!owners.report_sites) return .reported_elsewhere;
         try reportLiteralRejection(owners, site, message);
@@ -5547,7 +5586,7 @@ fn reportEmbeddedFailure(
     // The literal root's failure is decided again by every compilation that
     // makes the root, not by this module alone.
     store.unreproducible_reports = true;
-    const site = comptimeFailureSiteFromLoc(module, &lir_result.store, root_region, embedded.region, embedded.loc);
+    const site = comptimeFailureSiteFromLoc(module, &lir_result.store, root_source, embedded.region, embedded.loc);
     if (embedded.kind) |kind| {
         if (literalRejectionReported(store, kind, site.region)) return .reported;
         const message_idx = try store.putExtraString(embedded.message);
@@ -5561,7 +5600,8 @@ fn reportEmbeddedFailure(
         const message_idx = try store.putExtraString(embedded.message);
         _ = try store.appendProblem(.{ .comptime_crash = .{
             .message = message_idx,
-            .region = site.region,
+            .region = site.definitionRegion(),
+            .failure_region = site.failureRegion(),
             .origin = try comptimeFailureOrigin(store, site),
         } });
     }
@@ -5592,7 +5632,7 @@ fn reportForeignLiteralRejection(
         display_ident.eql(env.display_module_name_idx)
     else
         false;
-    const failure_site: ComptimeFailureSite = .{ .region = root_region, .foreign = .{
+    const failure_site: ComptimeFailureSite = .{ .region = root_region, .root = .single(root_region), .foreign = .{
         .module_name = if (bare_name_collides) literal_env.qualifiedModuleName() else literal_env.module_name,
         .qualified = bare_name_collides,
         .line = info.start_line_idx + 1,
@@ -5682,7 +5722,7 @@ fn evalInterpreterLiteralRoot(
             };
         };
         defer interpreter.dropValue(result.value, plan.ret_layout);
-        if (options.publish_shared_slots) try program.publishRoot(lowered, plan.site.owner, producer, plan.shape(), result.value);
+        if (options.publish_shared_slots) try program.publishRoot(lowered, plan.site.owner, producer, plan.shape(), result.value, null);
         break :evaluated null;
     };
     // A failure that read a member of its group not yet evaluated
@@ -5752,7 +5792,7 @@ fn evalDevLiteralRoot(
         .crashed => {},
     };
     const failed = failure orelse {
-        if (options.publish_shared_slots) try native.publishRoot(lowered, plan.site.owner, producer, plan.shape(), .{ .ptr = ret_buf.ptr });
+        if (options.publish_shared_slots) try native.publishRoot(lowered, plan.site.owner, producer, plan.shape(), .{ .ptr = ret_buf.ptr }, null);
         if (options.publish_shared_slots) try native.publishFailure(lowered, plan.site.owner, producer, null);
         return true;
     };
@@ -5800,11 +5840,12 @@ fn reportLiteralRootFailure(
     while (targets.nextTarget()) |owner| {
         const store = owner.problem_store orelse continue;
         const literal_region = literalSourceRegion(owner.module, plan.site.node);
-        const site = comptimeFailureSiteFromLoc(owner.module, &lowered.lir_result.store, literal_region, failure.region, failure.loc);
+        const site = comptimeFailureSiteFromLoc(owner.module, &lowered.lir_result.store, .single(literal_region), failure.region, failure.loc);
         const message_idx = try store.putExtraString(failure.message);
         _ = try store.appendProblem(.{ .comptime_crash = .{
             .message = message_idx,
-            .region = site.region,
+            .region = site.definitionRegion(),
+            .failure_region = site.failureRegion(),
             .origin = try comptimeFailureOrigin(store, site),
         } });
     }
@@ -5822,11 +5863,12 @@ fn reportLiteralRootExpectFailure(
     while (targets.nextTarget()) |owner| {
         const store = owner.problem_store orelse continue;
         const literal_region = literalSourceRegion(owner.module, plan.site.node);
-        const site = comptimeFailureSiteFromLoc(owner.module, &lowered.lir_result.store, literal_region, region, loc);
+        const site = comptimeFailureSiteFromLoc(owner.module, &lowered.lir_result.store, .single(literal_region), region, loc);
         const message_idx = try store.putExtraString(message);
         _ = try store.appendProblem(.{ .comptime_expect_failed = .{
             .message = message_idx,
-            .region = site.region,
+            .region = site.definitionRegion(),
+            .failure_region = site.failureRegion(),
             .origin = try comptimeFailureOrigin(store, site),
         } });
     }
@@ -6319,8 +6361,8 @@ const InterpreterProgram = struct {
         self.interpreter.setStaticData(slots.addresses);
     }
 
-    fn publishRoot(self: *InterpreterProgram, lowered: *lir.CheckedPipeline.LoweredProgram, module: lir.LIR.LoweringModuleId, producer: lir.LIR.ComptimeProducer, shape: LirProgram.RootShape, value: @import("value.zig").Value) FinalizeError!void {
-        try self.slotEnvironment().publishRoot(lowered, module, producer, shape, value, .{ .context = self, .resolve = resolveCallable }, .{ .resolve = resolveFunction });
+    fn publishRoot(self: *InterpreterProgram, lowered: *lir.CheckedPipeline.LoweredProgram, module: lir.LIR.LoweringModuleId, producer: lir.LIR.ComptimeProducer, shape: LirProgram.RootShape, value: @import("value.zig").Value, stored: ?check.ConstStore.ConstImageView) FinalizeError!void {
+        try self.slotEnvironment().publishRoot(lowered, module, producer, shape, value, stored, .{ .context = self, .resolve = resolveCallable }, .{ .resolve = resolveFunction });
         try self.slotEnvironment().publishFailure(lowered, module, producer, null, .{ .resolve = resolveFunction });
         self.refreshCallableMetadata();
     }
@@ -6565,6 +6607,9 @@ const StaticSlotEnvironment = struct {
         producer: lir.LIR.ComptimeProducer,
         plan: LirProgram.RootShape,
         value: @import("value.zig").Value,
+        /// The image the value was stored as, when it is at the root's
+        /// layout (`storedAtRootLayout`).
+        stored: ?check.ConstStore.ConstImageView,
         callables: NativeRootExport.CallableResolver,
         functions: backend.StaticDataImageFunctionResolver,
     ) FinalizeError!void {
@@ -6580,15 +6625,24 @@ const StaticSlotEnvironment = struct {
             // pointer slot, while the root's own procedure returns the union
             // unboxed. Both describe the same value, and the freezer emits the
             // payload as its own node with a relocation into the slot.
+            //
+            // A value stored as an image at the root's layout is the image's
+            // block, which a slot of that layout reads as it is.
             const destination_layout = entry.layout_idx;
             const exports = if (root.role.value.plan == plan.plan)
-                try NativeRootExport.freezeRootIntoSlot(self.allocator, &lowered.lir_result, slot, plan, value, callables, destination_layout)
+                if (stored != null and destination_layout == plan.ret_layout)
+                    try NativeRootExport.slotFromImage(self.allocator, &lowered.lir_result, slot, destination_layout, stored.?)
+                else
+                    try NativeRootExport.freezeRootIntoSlot(self.allocator, &lowered.lir_result, slot, plan, value, callables, destination_layout)
             else converted: {
                 // This slot's checked use requires a different representation.
                 // Convert the completed data by its explicit pair of plans;
                 // no Roc instructions rerun its construction at the read.
                 if (entry.representation_of == null) finalizationInvariant("a root's alternate representation has no canonical source");
-                const source = try NativeRootExport.freezeRootIntoSlot(self.allocator, &lowered.lir_result, slot, plan, value, callables, plan.ret_layout);
+                const source = if (stored) |image|
+                    try NativeRootExport.slotFromImage(self.allocator, &lowered.lir_result, slot, plan.ret_layout, image)
+                else
+                    try NativeRootExport.freezeRootIntoSlot(self.allocator, &lowered.lir_result, slot, plan, value, callables, plan.ret_layout);
                 defer static_data_exports.deinitStaticData(self.allocator, source);
                 var source_entry = entry;
                 source_entry.layout_idx = plan.ret_layout;
@@ -6784,14 +6838,18 @@ fn evaluationDemand(allocator: Allocator, result: *LirProgram.Result, roots: []c
 
 const DevProgram = struct {
     allocator: Allocator,
-    static_strings: backend.StaticStringData.Table,
     slots: StaticSlotEnvironment,
     codegen: backend.HostLirCodeGen,
     /// Native data and symbols linked into the evaluation image.
     splice: backend.dev.HostSplice,
     executable: backend.ExecutableMemory,
     entry_offsets: collections.DenseMap(lir.LIR.LirProcSpecId, usize),
-    excerpts: ?NativeProcCompiler.Retained,
+    /// What building the image read that only extracting its excerpts
+    /// (`extractExcerpts`) reads again. A program built without
+    /// `Options.keep_artifacts` frees it, with the code generator's copy of
+    /// the code and the splice's carried data, as soon as the image is
+    /// linked, rather than holding it while its roots run.
+    extraction: ?Extraction,
     /// The bytes the program's erased callables reserve before their
     /// captures (`LirProgram.Result.erased_capture_prefix`).
     capture_prefix: u32,
@@ -6808,6 +6866,14 @@ const DevProgram = struct {
     /// The program's lowering, whose module table reads the modules failure
     /// meanings name (`lir.Program.Result.meaningByCheckedKey`).
     lir_result: *const lir.Program.Result,
+
+    const Extraction = struct {
+        /// The string literals the procedures were compiled against.
+        static_strings: backend.StaticStringData.Table,
+        /// The compiled procedures' fragments, which the splice's carried
+        /// data borrows.
+        fragments: NativeProcCompiler.Retained,
+    };
 
     fn init(allocator: Allocator, modules: lir.CheckedPipeline.CheckedModuleSet, lowered: *lir.CheckedPipeline.LoweredProgram, options: Options) FinalizeError!DevProgram {
         const static_data_started_ns = if (options.timing) |timing| timing.start() else 0;
@@ -6892,12 +6958,7 @@ const DevProgram = struct {
         if (options.boxy_linked_images) |images| {
             const references = try splice.externalReferences(&codegen, materialized);
             defer allocator.free(references);
-            if (options.boxy_function_objects) |source| {
-                const objects = try source.prepare(source.context, allocator, references);
-                defer allocator.free(objects);
-                try images.prepare(objects, options.timing);
-            }
-            image_selection = try images.select(allocator, references, options.timing);
+            image_selection = try images.select(allocator, references, lowered.boxy_functions != null, options.timing);
         }
         Timing.finishStep(options.timing, image_selection_started, .image_selection);
         const splice_started = Timing.startStep(options.timing);
@@ -6961,15 +7022,25 @@ const DevProgram = struct {
         errdefer allocator.destroy(root_allocator);
         root_allocator.* = ThreadSafeAllocator.init(allocator);
 
+        // The linked image holds its own copy of the code and carried data.
+        var extraction: ?Extraction = .{ .static_strings = static_strings, .fragments = artifacts };
+        if (!options.keep_artifacts) {
+            codegen.releaseLinkedCode();
+            codegen.static_strings = .{};
+            splice.releaseCarriedData();
+            artifacts.deinit();
+            static_strings.deinit();
+            extraction = null;
+        }
+
         return .{
             .allocator = allocator,
-            .static_strings = static_strings,
             .slots = slots,
             .codegen = codegen,
             .splice = splice,
             .executable = executable,
             .entry_offsets = entry_offsets,
-            .excerpts = artifacts,
+            .extraction = extraction,
             .capture_prefix = lowered.lir_result.erased_capture_prefix,
             .root_allocator = root_allocator,
             .linked_images = options.boxy_linked_images,
@@ -7016,8 +7087,8 @@ const DevProgram = struct {
         return base_address + (self.codegen.compiledProcSymbol(proc) orelse return null).code_start;
     }
 
-    fn publishRoot(self: *DevProgram, lowered: *lir.CheckedPipeline.LoweredProgram, module: lir.LIR.LoweringModuleId, producer: lir.LIR.ComptimeProducer, shape: LirProgram.RootShape, value: @import("value.zig").Value) FinalizeError!void {
-        try self.slots.publishRoot(lowered, module, producer, shape, value, .{ .context = self, .resolve = resolveCallable }, .{ .context = self, .resolve = resolveFrozenFunction });
+    fn publishRoot(self: *DevProgram, lowered: *lir.CheckedPipeline.LoweredProgram, module: lir.LIR.LoweringModuleId, producer: lir.LIR.ComptimeProducer, shape: LirProgram.RootShape, value: @import("value.zig").Value, stored: ?check.ConstStore.ConstImageView) FinalizeError!void {
+        try self.slots.publishRoot(lowered, module, producer, shape, value, stored, .{ .context = self, .resolve = resolveCallable }, .{ .context = self, .resolve = resolveFrozenFunction });
     }
     fn publishFailure(self: *DevProgram, lowered: *const lir.CheckedPipeline.LoweredProgram, module: lir.LIR.LoweringModuleId, producer: lir.LIR.ComptimeProducer, failure: ?SlotFailure) FinalizeError!void {
         try self.slots.publishFailure(lowered, module, producer, failure, .{ .context = self, .resolve = resolveFrozenFunction });
@@ -7099,6 +7170,7 @@ const DevProgram = struct {
     /// values it reads. Its procedures are a dev build's object code, so a
     /// build splices them as its own.
     fn extractExcerpts(self: *DevProgram, lowered: *const lir.CheckedPipeline.LoweredProgram) Allocator.Error!backend.dev.CodeExcerpt.Set {
+        const kept = &self.extraction.?; // only a program built with `keep_artifacts` is extracted
         const frozen = lowered.frozen_static_data orelse finalizationInvariant("compile-time stage froze no completed values");
         return backend.dev.CodeExcerpt.extract(
             backend.HostLirCodeGen,
@@ -7106,7 +7178,7 @@ const DevProgram = struct {
             &self.codegen,
             lowered.lir_result.store.getProcSpecs(),
             &lowered.lir_result.layouts,
-            self.static_strings.exports,
+            kept.static_strings.exports,
             frozen.exports,
             self.splice.data.items,
         ) catch |err| switch (err) {
@@ -7122,9 +7194,9 @@ const DevProgram = struct {
         self.executable.deinit();
         self.splice.deinit();
         self.codegen.deinit();
-        if (self.excerpts) |*excerpts| excerpts.deinit();
+        if (self.extraction) |*kept| kept.fragments.deinit();
         self.slots.deinit();
-        self.static_strings.deinit();
+        if (self.extraction) |*kept| kept.static_strings.deinit();
         self.* = undefined;
     }
 };
@@ -7293,9 +7365,12 @@ fn evalDevProgramRoots(
                     };
                 }
             }
-            if (self.images) |images| if (images.functionAt(runtime_addr)) |origin| return .{
-                .external = .{ .owner = origin.owner, .identity = origin.identity },
-                .capture_ptr = builtins.erased_callable.capturePtr(data_ptr) + self.capture_prefix,
+            if (self.images) |images| if (images.originAt(runtime_addr)) |origin| switch (origin.what) {
+                .function => |identity| return .{
+                    .external = .{ .owner = origin.owner, .identity = identity },
+                    .capture_ptr = builtins.erased_callable.capturePtr(data_ptr) + self.capture_prefix,
+                },
+                .data => finalizationInvariant("a function value's code is at a type table's address"),
             };
             finalizationInvariant("dev backend erased callable result did not map to a compiled proc");
         }
@@ -7319,7 +7394,7 @@ fn evalDevProgramRoots(
         .resolve = DevResolver.resolve,
     });
     if (lowered.boxy_functions) |retained| {
-        if (native.linked_images) |images| retained.metadata = .{ .context = images, .get = BoxyLinkedImages.metadataFor };
+        if (native.linked_images) |images| retained.metadata = .{ .context = images, .get = BoxyLinkedImages.metadataFor, .dataAt = BoxyLinkedImages.dataAt };
         writer.setBoxyFunctions(.{ .retained = retained, .result = &lowered.lir_result, .store_module = module.key.digest() });
     }
 
@@ -7370,7 +7445,7 @@ fn evalDevProgramRoots(
         // A function value has no slot form: a reader of this root runs
         // again once its value is stored (`ModuleEvaluation.startFunctions`).
         const publishes = options.publish_shared_slots and (failure_message != null or (try writer.planFunctionStrategy(job.root.plan)) != .boxy);
-        if (publishes and failure_message == null) try native.publishRoot(lowered, job.root.owner, .{ .checked = job.root_id }, job.root.shape(), .{ .ptr = job.ret_buf.ptr });
+        if (publishes and failure_message == null) try native.publishRoot(lowered, job.root.owner, .{ .checked = job.root_id }, job.root.shape(), .{ .ptr = job.ret_buf.ptr }, storedAtRootLayout(module, job.root, &lowered.lir_result, payload));
         if (options.publish_shared_slots and failure_message != null) {
             const failed_at = native.failedAt(job.host.failure);
             try native.slots.publishFailureOrigin(job.root.owner, .{ .checked = job.root_id }, .{ .loc = failed_at.loc, .region = failed_at.region }, &lowered.lir_result);
@@ -7553,6 +7628,37 @@ fn rootBodySourceRegion(
     };
 }
 
+/// The source a compile-time root evaluates, in its module.
+const RootSource = struct {
+    /// The root's `rootBodySourceRegion`, where a failure without a place in
+    /// this module's source is reported.
+    body: base.Region,
+    /// The expression the root evaluates. For a hoisted pattern root this is
+    /// the expression its pattern matches, which lies outside `body`.
+    evaluated: base.Region,
+
+    fn of(module: *const checked.CheckedModuleArtifact, root: checked.CompileTimeRoot) RootSource {
+        const body = rootBodySourceRegion(module, root);
+        const hoisted_body = root.hoisted_body orelse return .single(body);
+        return switch (hoisted_body) {
+            .expr, .valueless_binding, .pattern_error => .single(body),
+            .pattern_extraction, .pattern_validation => .{
+                .body = body,
+                .evaluated = module.moduleEnvConst().store.getExprRegion(root.rootExpr()),
+            },
+        };
+    }
+
+    /// A root whose whole source is `region`.
+    fn single(region: base.Region) RootSource {
+        return .{ .body = region, .evaluated = region };
+    }
+
+    fn contains(self: RootSource, region: base.Region) bool {
+        return regionWithin(region, self.body) or regionWithin(region, self.evaluated);
+    }
+};
+
 /// The source region of a literal's CIR node: an expression, or a custom
 /// literal pattern.
 fn literalSourceRegion(module: *const checked.CheckedModuleArtifact, node: u32) base.Region {
@@ -7618,7 +7724,8 @@ fn devCrashedRootPayload(
     had_problem: *bool,
 ) FinalizeError!checked.CompileTimeRootPayload {
     const lir_store = &lir_result.store;
-    switch (try reportEmbeddedFailure(problem_store, module, devRootSourceRegion(module, root), owners, lir_result, failed_at, message)) {
+    const root_source = RootSource.of(module, root);
+    switch (try reportEmbeddedFailure(problem_store, module, root_source, owners, lir_result, failed_at, message)) {
         .reported => {
             had_problem.* = true;
             return try failedRootPayload(module, root, message, RootFailure.of(failed_at.meaning));
@@ -7634,16 +7741,11 @@ fn devCrashedRootPayload(
         finalizationInvariant("compile-time root crashed without a checking problem store");
     };
     const message_idx = try store.putExtraString(message);
-    const site = comptimeFailureSiteFromLoc(
-        module,
-        lir_store,
-        devRootSourceRegion(module, root),
-        failed_at.region,
-        failed_at.loc,
-    );
+    const site = comptimeFailureSiteFromLoc(module, lir_store, root_source, failed_at.region, failed_at.loc);
     _ = try store.appendProblem(.{ .comptime_crash = .{
         .message = message_idx,
-        .region = site.region,
+        .region = site.definitionRegion(),
+        .failure_region = site.failureRegion(),
         .origin = try comptimeFailureOrigin(store, site),
     } });
     had_problem.* = true;
@@ -7661,7 +7763,8 @@ fn reportDevHostEvents(
     events: []const CompileTimeHost.HostEvent,
 ) FinalizeError!bool {
     var had_problem = false;
-    const root_region = rootBodySourceRegion(module, root);
+    if (!reportsObservations(root)) return false;
+    const root_source = RootSource.of(module, root);
     for (events) |event| {
         switch (event) {
             .dbg => |msg| try reportDebugMessage(allocator, options, module.key.digest(), root, msg),
@@ -7671,13 +7774,14 @@ fn reportDevHostEvents(
                 const site = comptimeFailureSiteFromLoc(
                     module,
                     lir_store,
-                    root_region,
+                    root_source,
                     failed_at.region,
                     failed_at.loc,
                 );
                 _ = try store.appendProblem(.{ .comptime_expect_failed = .{
                     .message = message_idx,
-                    .region = site.region,
+                    .region = site.definitionRegion(),
+                    .failure_region = site.failureRegion(),
                     .origin = try comptimeFailureOrigin(store, site),
                 } });
                 had_problem = true;
@@ -7695,7 +7799,17 @@ fn reportInterpreterDebugMessages(
     root: checked.CompileTimeRoot,
     messages: []const []const u8,
 ) Allocator.Error!void {
+    if (!reportsObservations(root)) return;
     for (messages) |msg| try reportDebugMessage(allocator, options, module, root, msg);
+}
+
+/// Whether a root's evaluation reports its `dbg` output and `expect`
+/// failures: every root's but a polymorphic constant's instance other than
+/// its canonical one, which alone reports what the constant's body observes
+/// (design.md "Polymorphic Constants").
+fn reportsObservations(root: checked.CompileTimeRoot) bool {
+    const argument = root.literal_argument orelse return true;
+    return argument.site.kind != .constant_instance or argument.canonical;
 }
 
 fn reportDebugMessage(allocator: Allocator, options: Options, module: checked.ModuleId, root: checked.CompileTimeRoot, message: []const u8) Allocator.Error!void {
@@ -7747,7 +7861,7 @@ fn reportLiteralRejection(
         const store = owner.problem_store orelse continue;
         const region = literalSourceRegion(owner.module, site.node);
         if (literalRejectionReported(store, site.kind, region)) continue;
-        const failure_site = comptimeFailureSiteFrom(owner.module, region, null, null, null);
+        const failure_site = comptimeFailureSiteFrom(owner.module, .single(region), null, null, null);
         const message_idx = try store.putExtraString(message);
         switch (site.kind) {
             .numeral => _ = try store.appendProblem(.{ .comptime_invalid_numeral = .{
@@ -7829,20 +7943,22 @@ fn reportCompileTimeExpectFailures(
     failures: []const ExpectFailure,
 ) FinalizeError!bool {
     if (failures.len == 0) return false;
+    if (!reportsObservations(root)) return false;
     const problem_store = maybe_problem_store orelse return false;
-    const root_region = rootBodySourceRegion(module, root);
+    const root_source = RootSource.of(module, root);
     for (failures) |failure| {
         const message_idx = try problem_store.putExtraString(failure.message);
         const site = comptimeFailureSiteFromLoc(
             module,
             lir_store,
-            root_region,
+            root_source,
             failure.region,
             failure.loc,
         );
         _ = try problem_store.appendProblem(.{ .comptime_expect_failed = .{
             .message = message_idx,
-            .region = site.region,
+            .region = site.definitionRegion(),
+            .failure_region = site.failureRegion(),
             .origin = try comptimeFailureOrigin(problem_store, site),
         } });
     }
@@ -7922,7 +8038,8 @@ fn reportCompileTimeExhaustiveness(
 /// is the running compile-time root when that root belongs to `module`, and
 /// null otherwise: a root of another module cannot name this module's root
 /// ids, so it can never be the root a site's validation was explicitly
-/// delegated to.
+/// delegated to. Any root the site's policy names may decide it: each of
+/// them evaluates the site.
 fn comptimeSiteMayResolvePending(
     module: *const checked.CheckedModuleArtifact,
     root_id: ?checked.ComptimeRootId,
@@ -7931,7 +8048,13 @@ fn comptimeSiteMayResolvePending(
     const site = module.exhaustiveness_sites.get(checked_site);
     if (site.requires_pairing) return false;
     return switch (site.policy) {
-        .compile_time_replaced_by_root => |owner_root| if (root_id) |id| owner_root == id else false,
+        .compile_time_replaced_by_roots => |span| {
+            const id = root_id orelse return false;
+            for (module.exhaustiveness_sites.replacingRoots(span)) |replacing| {
+                if (replacing == id) return true;
+            }
+            return false;
+        },
         .compile_time_only => true,
         .runtime_reachable,
         .not_pending,
@@ -7968,11 +8091,18 @@ fn appendCompileTimeExhaustivenessProblem(
                 .runtime_reachable => {},
                 .not_pending,
                 .compile_time_only,
-                .compile_time_replaced_by_root,
+                .compile_time_replaced_by_roots,
                 => finalizationInvariant("compile-time exhaustiveness failure had an impossible site policy"),
             };
         }
-        const matched = try problem_store.appendEmpiricalExhaustivenessFailureRetaining(checked_site, owner.module.exhaustiveness_sites.get(checked_site).requires_pairing);
+        // More than one root can evaluate one site: each instance root of a
+        // polymorphic constant runs the constant's body, each pattern root
+        // of a destructure runs its right-hand side and pattern, and a root
+        // may hold another root's destructure. The
+        // first failure reports the site; the diagnostic stays pending, marked
+        // reported, so each later root's identical failure matches it
+        // without reporting it again. `finishPendingExhaustiveness` drops it.
+        const matched = try problem_store.appendEmpiricalExhaustivenessFailureRetaining(checked_site, true);
         if (!matched) {
             finalizationInvariant("empirical exhaustiveness failure had no pending static diagnostic");
         }
@@ -7997,7 +8127,7 @@ fn discardUnreachedRootComptimeSites(
             const site = owner.module.exhaustiveness_sites.get(checked_site);
             if (site.requires_pairing) continue;
             switch (site.policy) {
-                .compile_time_replaced_by_root,
+                .compile_time_replaced_by_roots,
                 .compile_time_only,
                 => problem_store.discardPendingStaticExhaustiveness(checked_site),
                 .runtime_reachable,
@@ -8016,7 +8146,10 @@ fn discardUnreachedRootComptimeSites(
 /// reached a missing case, unless the root is a guarded root that failed and
 /// left its original expression to runtime, which decides the site
 /// statically again, exactly as if the root had not been selected. Every
-/// other site is decided by its checking mode.
+/// other site is decided by its checking mode. A match that misses the tags a
+/// non-exhaustive nominal type does not list is reported whatever evaluation
+/// found: no value decides those tags, which are missing because the type may
+/// gain them.
 pub fn finishPendingExhaustiveness(module: *const checked.CheckedModuleArtifact, store: *check.problem.Store) Allocator.Error!void {
     var retained: usize = 0;
     for (store.pending_static_exhaustiveness.items) |pending| {
@@ -8028,7 +8161,8 @@ pub fn finishPendingExhaustiveness(module: *const checked.CheckedModuleArtifact,
             continue;
         }
         const decided_statically = if (site) |checked_site| switch (checked_site.policy) {
-            .compile_time_replaced_by_root => |root| switch (module.compile_time_roots.root(root).payload) {
+            // The first replacing root replaces the site's source occurrence.
+            .compile_time_replaced_by_roots => |span| switch (module.compile_time_roots.root(module.exhaustiveness_sites.replacingRoots(span)[0]).payload) {
                 .runtime => true,
                 .const_node, .fn_value, .discarded, .expect => false,
                 // A root this compilation never evaluated ran none of the
@@ -8039,7 +8173,7 @@ pub fn finishPendingExhaustiveness(module: *const checked.CheckedModuleArtifact,
             .runtime_reachable => true,
             .compile_time_only, .not_pending => pending.mode == .static,
         } else pending.mode == .static;
-        if (decided_statically) _ = try store.appendProblem(pending.problem);
+        if (decided_statically or pending.missesUnlistedTags()) _ = try store.appendProblem(pending.problem);
     }
     store.pending_static_exhaustiveness.items.len = retained;
 }
@@ -8053,8 +8187,8 @@ fn reportCompileTimeCrash(
     lir_result: *const lir.Program.Result,
     message: []const u8,
 ) FinalizeError!checked.CompileTimeRootPayload {
-    const root_region = rootBodySourceRegion(module, root);
-    switch (try reportEmbeddedFailure(maybe_problem_store, module, root_region, owners, lir_result, failed_at, message)) {
+    const root_source = RootSource.of(module, root);
+    switch (try reportEmbeddedFailure(maybe_problem_store, module, root_source, owners, lir_result, failed_at, message)) {
         .reported, .reported_elsewhere => return try failedRootPayload(module, root, message, RootFailure.of(failed_at.meaning)),
         .none => {},
     }
@@ -8063,10 +8197,11 @@ fn reportCompileTimeCrash(
         finalizationInvariant("compile-time root crashed without a checking problem store");
     };
     const message_idx = try problem_store.putExtraString(message);
-    const site = comptimeFailureSiteFromLoc(module, &lir_result.store, root_region, failed_at.region, failed_at.loc);
+    const site = comptimeFailureSiteFromLoc(module, &lir_result.store, root_source, failed_at.region, failed_at.loc);
     _ = try problem_store.appendProblem(.{ .comptime_crash = .{
         .message = message_idx,
-        .region = site.region,
+        .region = site.definitionRegion(),
+        .failure_region = site.failureRegion(),
         .origin = try comptimeFailureOrigin(problem_store, site),
     } });
     return try failedRootPayload(module, root, message, RootFailure.of(failed_at.meaning));
@@ -8126,7 +8261,7 @@ const RootFailure = enum {
         return switch (payload) {
             .const_node => |node| switch (module.const_store.get(node)) {
                 .checked_error => .checked_error,
-                .pending, .zst, .scalar, .str, .list, .box, .tuple, .record, .crash, .tag, .nominal, .fn_value, .boxy_fn => .crash,
+                .image, .pending, .list, .box, .tuple, .record, .crash, .tag, .nominal, .fn_value, .boxy_fn => .crash,
             },
             .pending, .unevaluated, .fn_value, .discarded, .expect, .runtime => .crash,
         };
@@ -8155,6 +8290,9 @@ const ComptimeFailureSite = struct {
     /// A region in the finalized module's source: the failed statement when
     /// it belongs to this module, otherwise the consuming compile-time root.
     region: base.Region,
+    /// The source of the consuming compile-time root: the definition whose
+    /// evaluation failed.
+    root: RootSource,
     /// The failed statement's declaring module when it is not the finalized
     /// module (source inlined across modules, e.g. a `??` field default
     /// materialized per specialization).
@@ -8166,6 +8304,22 @@ const ComptimeFailureSite = struct {
         line: u32,
         column: u32,
     },
+
+    /// The region a crash or failed expect report leads with: the failed
+    /// statement when it lies inside the definition's source, otherwise the
+    /// definition.
+    fn definitionRegion(self: ComptimeFailureSite) base.Region {
+        return if (self.failureRegion() == null) self.region else self.root.evaluated;
+    }
+
+    /// The failed statement's region when it is in this module but outside
+    /// the definition's source (in a helper function the definition called),
+    /// which the report shows after the definition.
+    fn failureRegion(self: ComptimeFailureSite) ?base.Region {
+        if (self.foreign != null) return null;
+        if (self.root.contains(self.region)) return null;
+        return self.region;
+    }
 };
 
 /// Resolve a compile-time failure's report site from the failed LIR
@@ -8187,25 +8341,25 @@ const ComptimeFailureSite = struct {
 /// files as its link names them (`ModuleNames`), a whole program by content.
 fn fileIsModule(file: base.SourceFileEntry, module: *const checked.CheckedModuleArtifact) bool {
     if (base.byte_encoding.digestsEql(&file.module_identity, &module.module_identity.stable_hash)) return true;
-    return base.byte_encoding.digestsEql(&file.module_identity, &ModuleNames.stableName(checked.importedView(module)));
+    return base.byte_encoding.digestsEql(&file.module_identity, &ModuleNames.stableName(&checked.importedView(module)));
 }
 
 fn comptimeFailureSiteFrom(
     module: *const checked.CheckedModuleArtifact,
-    root_region: base.Region,
+    root: RootSource,
     failed_region: ?base.Region,
     failed_loc: ?base.SourceLoc,
     failed_file: ?base.SourceFileEntry,
 ) ComptimeFailureSite {
-    const loc = failed_loc orelse return .{ .region = root_region, .foreign = null };
-    const file = failed_file orelse return .{ .region = root_region, .foreign = null };
+    const loc = failed_loc orelse return .{ .region = root.body, .root = root, .foreign = null };
+    const file = failed_file orelse return .{ .region = root.body, .root = root, .foreign = null };
     const env = module.moduleEnvConst();
-    if (fileIsModule(file, module)) return .{ .region = failed_region orelse root_region, .foreign = null };
+    if (fileIsModule(file, module)) return .{ .region = failed_region orelse root.body, .root = root, .foreign = null };
     const bare_name_collides = if (env.common.idents.lookup(base.Ident.for_text(file.name))) |display_ident|
         display_ident.eql(env.display_module_name_idx)
     else
         false;
-    return .{ .region = root_region, .foreign = .{
+    return .{ .region = root.body, .root = root, .foreign = .{
         .module_name = if (bare_name_collides) file.qualified_name else file.name,
         .qualified = bare_name_collides,
         .line = loc.line,
@@ -8218,7 +8372,7 @@ fn comptimeFailureSiteFrom(
 fn comptimeFailureSiteFromLoc(
     module: *const checked.CheckedModuleArtifact,
     lir_store: *const lir.LirStore,
-    root_region: base.Region,
+    root: RootSource,
     failed_region: ?base.Region,
     failed_loc: ?base.SourceLoc,
 ) ComptimeFailureSite {
@@ -8230,7 +8384,7 @@ fn comptimeFailureSiteFromLoc(
         } else null)
     else
         null;
-    return comptimeFailureSiteFrom(module, root_region, failed_region, failed_loc, failed_file);
+    return comptimeFailureSiteFrom(module, root, failed_region, failed_loc, failed_file);
 }
 
 fn comptimeFailureOrigin(
@@ -8248,17 +8402,17 @@ fn comptimeFailureOrigin(
 
 fn finalizationImports(
     allocator: Allocator,
-    root: checked.ImportedModuleView,
+    root: *const checked.ImportedModuleView,
     imports: []const checked.PublishImportArtifact,
     available_modules: []const checked.ImportedModuleView,
 ) Allocator.Error![]checked.ImportedModuleView {
     var out = std.ArrayList(checked.ImportedModuleView).empty;
     errdefer out.deinit(allocator);
 
-    for (imports) |import| {
-        try appendUniqueImport(allocator, root, &out, import.view);
+    for (imports) |*import| {
+        try appendUniqueImport(allocator, root, &out, &import.view);
     }
-    for (available_modules) |module| {
+    for (available_modules) |*module| {
         try appendUniqueImport(allocator, root, &out, module);
     }
 
@@ -8267,19 +8421,24 @@ fn finalizationImports(
 
 fn appendUniqueImport(
     allocator: Allocator,
-    root: checked.ImportedModuleView,
+    root: *const checked.ImportedModuleView,
     out: *std.ArrayList(checked.ImportedModuleView),
-    module: checked.ImportedModuleView,
+    module: *const checked.ImportedModuleView,
 ) Allocator.Error!void {
     if (sameModuleIdentity(root, module)) return;
-    for (out.items) |existing| {
+    for (out.items) |*existing| {
         if (sameModuleIdentity(existing, module)) return;
     }
-    try out.append(allocator, module);
+    try out.append(allocator, module.*);
 }
 
-fn sameModuleIdentity(a: checked.ImportedModuleView, b: checked.ImportedModuleView) bool {
+fn sameModuleIdentity(a: *const checked.ImportedModuleView, b: *const checked.ImportedModuleView) bool {
     return std.meta.eql(a.module_identity.stable_hash, b.module_identity.stable_hash);
+}
+
+/// Whether `inner` lies entirely inside `outer`.
+fn regionWithin(inner: base.Region, outer: base.Region) bool {
+    return outer.start.offset <= inner.start.offset and inner.end.offset <= outer.end.offset;
 }
 
 fn regionsEqual(a: base.Region, b: base.Region) bool {
@@ -8307,6 +8466,7 @@ fn compileTimeRootForRequest(
         .platform_required_binding,
         .hosted_export,
         .test_expect,
+        .test_expect_effectful,
         .dev_expr,
         => finalizationInvariant("non compile-time request reached compile-time root lookup"),
     };
@@ -8315,6 +8475,16 @@ fn compileTimeRootForRequest(
     }
 
     return root_id;
+}
+
+/// Whether a root may hold a function value, so that it runs in a program
+/// that stores function values: every root but a literal argument root that
+/// is no polymorphic constant's instance and an interpolation conversion
+/// root, which hold none (design.md "Literal Arguments"). A polymorphic
+/// constant's instance is stored whatever it holds (design.md "Polymorphic
+/// Constants").
+fn functionClassified(root: checked.CompileTimeRoot) bool {
+    return !root.isBoxyEvaluated();
 }
 
 /// Store an evaluated root's value; a hoisted validation keeps no value,
@@ -8328,6 +8498,26 @@ fn storeRootValue(
     if (compile_time_root.kind == .hoisted_validation) return .discarded;
     if (compile_time_root.validateOnly()) return .discarded;
     return writer.storeRoot(root, value);
+}
+
+/// The image `payload` stores root `root`'s value as, when the image is the
+/// value at the root's layout in `program`: a value that is data alone, stored
+/// at the shape it was evaluated at (`ConstRootPlan.stored`), by an
+/// evaluation at the 64-bit width images are written at.
+fn storedAtRootLayout(
+    module: *const checked.CheckedModuleArtifact,
+    root: LirProgram.ConstRootPlan,
+    program: *const LirProgram.Result,
+    payload: checked.CompileTimeRootPayload,
+) ?check.ConstStore.ConstImageView {
+    if (root.stored != null or program.layouts.targetUsize() != .u64) return null;
+    const node = switch (payload) {
+        .const_node => |node| node,
+        // A function, an expectation, or a value not stored has no image.
+        .pending, .unevaluated, .fn_value, .discarded, .expect, .runtime => return null,
+    };
+    const image = module.const_store.imageOf(node) orelse return null;
+    return module.const_store.image(image);
 }
 
 /// Record a root's final payload and stored type and mark it done.
@@ -8366,9 +8556,9 @@ fn completeRoot(
     module.compile_time_roots.roots.items()[@backingInt(root_id)].lss_value_has_functions = function_strategy == .lss and switch (payload) {
         .fn_value => true,
         .const_node => |node| switch (module.const_store.get(node)) {
-            .crash, .checked_error => false,
+            .image, .crash, .checked_error => false,
             .pending => unreachable, // A completed root's stored node is fully published.
-            .zst, .scalar, .str, .list, .box, .tuple, .record, .tag, .nominal, .fn_value, .boxy_fn => true,
+            .list, .box, .tuple, .record, .tag, .nominal, .fn_value, .boxy_fn => true,
         },
         .pending, .unevaluated, .discarded, .expect, .runtime => false,
     };
@@ -8437,7 +8627,8 @@ pub fn finishConstRoot(
     };
     module.const_templates.fillStoredConst(const_ref, stored);
     if (root.kind == .constant) {
-        module.exported_const_templates.fillStoredConst(const_ref, stored);
+        // A constant root's source is its top-level definition (checked above).
+        module.exported_const_templates.fillStoredConst(root.source.def, const_ref, stored);
     }
 }
 
@@ -8529,6 +8720,70 @@ test "module owners resolve a lowered program's module ids to their finalized mo
     try std.testing.expectEqual(@as(?u32, 2), owners.nextAlias(0));
     try std.testing.expectEqual(@as(?u32, null), owners.nextAlias(1));
     try std.testing.expectEqual(@as(?u32, null), owners.nextAlias(2));
+}
+
+/// Module identities `ModuleOwners.init` examines for `count` modules that a
+/// lowering carries and this finalization completes.
+fn ownerProbes(count: usize) (Allocator.Error || error{TestExpectedEqual})!usize {
+    const allocator = std.testing.allocator;
+    const keys = try allocator.alloc(checked.ModuleId, count);
+    defer allocator.free(keys);
+    const artifacts = try allocator.alloc(checked.CheckedModuleArtifact, count);
+    defer allocator.free(artifacts);
+    const modules = try allocator.alloc(ProgramModule, count);
+    defer allocator.free(modules);
+    for (keys, artifacts, modules, 0..) |*key, *artifact, *module, index| {
+        key.* = .{};
+        std.mem.writeInt(u32, key.bytes[0..4], @intCast(index + 1), .little);
+        // Only `key` is read, so the rest of each artifact stays out of this test.
+        artifact.key = .{ .bytes = key.bytes };
+        module.* = .{ .module = artifact, .problem_store = null };
+    }
+    std.mem.reverse(ProgramModule, modules);
+    test_owner_probes = 0;
+    var owners = try ModuleOwners.init(allocator, keys, modules);
+    defer owners.deinit(allocator);
+    for (0..count) |index| {
+        try std.testing.expectEqual(@as(?u32, @intCast(count - 1 - index)), owners.position(@fromBackingInt(@intCast(index))));
+    }
+    return test_owner_probes;
+}
+
+test "module owners examine each module identity a constant number of times" {
+    const small = try ownerProbes(16);
+    try std.testing.expectEqual(2 * small, try ownerProbes(32));
+    try std.testing.expectEqual(4 * small, try ownerProbes(64));
+}
+
+/// Roots `ModuleEvaluations.init` examines for `count` modules of one root each.
+fn evaluationRootVisits(count: usize) (FinalizeError || error{TestExpectedEqual})!usize {
+    const allocator = std.testing.allocator;
+    const modules = try allocator.alloc(ProgramModule, count);
+    defer allocator.free(modules); // init uses only their positions
+    const roots = try allocator.alloc(checked_root_graph.Root, count);
+    defer allocator.free(roots);
+    const deps = try allocator.alloc([]const checked_root_graph.Read, count);
+    defer allocator.free(deps);
+    for (roots, deps, 0..) |*root, *dep, index| {
+        root.module = @intCast(count - 1 - index);
+        dep.* = &.{};
+    }
+    const graph: checked_root_graph.Graph = .{ .deps = deps };
+    test_evaluation_root_visits = 0;
+    var evaluations = try ModuleEvaluations.init(allocator, modules, roots, &graph);
+    defer evaluations.deinit();
+    try std.testing.expectEqual(count, evaluations.items.len);
+    for (evaluations.items) |item| {
+        try std.testing.expectEqual(@as(usize, 1), item.members.len);
+        try std.testing.expectEqual(item.module, roots[item.members[0]].module);
+    }
+    return test_evaluation_root_visits;
+}
+
+test "module evaluations examine each root a constant number of times" {
+    const small = try evaluationRootVisits(16);
+    try std.testing.expectEqual(2 * small, try evaluationRootVisits(32));
+    try std.testing.expectEqual(4 * small, try evaluationRootVisits(64));
 }
 
 test "compile-time progress elapsed rejects unset and future timestamps" {
@@ -8646,15 +8901,15 @@ fn ctfeSelectionTest(allocator: Allocator, built: CtfeSelectionImages) (Finalize
     var images = BoxyLinkedImages{ .allocator = allocator };
     defer images.deinit();
     const objects = [_]BoxyObject{
-        .{ .module = @splat(1), .code = .{ .image = .{ .bytes = leaf, .code_locations = &.{0} } }, .hosted_symbols = &.{} },
-        .{ .module = @splat(2), .code = .{ .image = .{ .bytes = middle, .code_locations = &.{0} } }, .hosted_symbols = &.{} },
-        .{ .module = @splat(3), .code = .{ .image = .{ .bytes = unused, .code_locations = &.{0} } }, .hosted_symbols = &.{} },
+        .{ .module = @splat(1), .code = .{ .image = .{ .bytes = leaf, .code_locations = &.{0}, .function_metadata = &.{} } }, .hosted_symbols = &.{} },
+        .{ .module = @splat(2), .code = .{ .image = .{ .bytes = middle, .code_locations = &.{0}, .function_metadata = &.{} } }, .hosted_symbols = &.{} },
+        .{ .module = @splat(3), .code = .{ .image = .{ .bytes = unused, .code_locations = &.{0}, .function_metadata = &.{} } }, .hosted_symbols = &.{} },
     };
     try images.prepare(&objects, null);
     try images.prepare(&objects, null);
     try std.testing.expectEqual(@as(usize, 3), images.candidates.items.len);
     try std.testing.expectEqual(@as(usize, 0), images.images.items.len);
-    const first = try images.select(allocator, &.{"callback"}, null);
+    const first = try images.select(allocator, &.{"callback"}, false, null);
     defer first.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 2), first.indices.len);
     try std.testing.expectEqual(@as(usize, 2), images.images.items.len);
@@ -8662,7 +8917,7 @@ fn ctfeSelectionTest(allocator: Allocator, built: CtfeSelectionImages) (Finalize
     const Fn = *const fn () callconv(.c) i32;
     const callback: *const Fn = @ptrFromInt(images.lookup("callback").?);
     try std.testing.expectEqual(@as(i32, 42), callback.*());
-    const second = try images.select(allocator, &.{"unused"}, null);
+    const second = try images.select(allocator, &.{"unused"}, false, null);
     defer second.deinit(allocator);
     // Growing the shared arrays must not invalidate the first program's ranges.
     try std.testing.expectEqual(@as(usize, 2), first.images.len);
@@ -8670,7 +8925,7 @@ fn ctfeSelectionTest(allocator: Allocator, built: CtfeSelectionImages) (Finalize
     try std.testing.expectEqualSlices(u8, objects[0].code.image.code_locations, leaf_location.locations.bytes);
     try std.testing.expect(first.codeAt(images.lookup("unused").?) == null);
     try std.testing.expectEqual(@as(i32, 42), callback.*());
-    const again = try images.select(allocator, &.{"callback"}, null);
+    const again = try images.select(allocator, &.{"callback"}, false, null);
     defer again.deinit(allocator);
     try std.testing.expectEqualSlices(usize, first.indices, again.indices);
     try std.testing.expectEqual(@as(usize, 3), images.images.items.len);
@@ -8702,18 +8957,18 @@ test "CTFE image demand keeps registration bindings independent of load order" {
     var images = BoxyLinkedImages{ .allocator = allocator };
     defer images.deinit();
     try images.prepare(&.{
-        .{ .module = @splat(1), .code = .{ .image = .{ .bytes = weak, .code_locations = &.{0} } }, .hosted_symbols = &.{} },
-        .{ .module = @splat(2), .code = .{ .image = .{ .bytes = first, .code_locations = &.{0} } }, .hosted_symbols = &.{} },
-        .{ .module = @splat(3), .code = .{ .image = .{ .bytes = second, .code_locations = &.{0} } }, .hosted_symbols = &.{} },
+        .{ .module = @splat(1), .code = .{ .image = .{ .bytes = weak, .code_locations = &.{0}, .function_metadata = &.{} } }, .hosted_symbols = &.{} },
+        .{ .module = @splat(2), .code = .{ .image = .{ .bytes = first, .code_locations = &.{0}, .function_metadata = &.{} } }, .hosted_symbols = &.{} },
+        .{ .module = @splat(3), .code = .{ .image = .{ .bytes = second, .code_locations = &.{0}, .function_metadata = &.{} } }, .hosted_symbols = &.{} },
     }, null);
-    const later = try images.select(allocator, &.{"second_pointer"}, null);
+    const later = try images.select(allocator, &.{"second_pointer"}, false, null);
     defer later.deinit(allocator);
     try std.testing.expect(images.lookup("shared") == null);
-    const earlier = try images.select(allocator, &.{"shared"}, null);
+    const earlier = try images.select(allocator, &.{"shared"}, false, null);
     defer earlier.deinit(allocator);
     const expected = images.images.items[images.candidates.items[1].loaded_index.?].regionAddress(.block);
     try std.testing.expectEqual(expected, images.lookup("shared").?);
-    const weak_selection = try images.select(allocator, &.{"weak_pointer"}, null);
+    const weak_selection = try images.select(allocator, &.{"weak_pointer"}, false, null);
     defer weak_selection.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 1), weak_selection.indices.len);
     const pointer: *const usize = @ptrFromInt(images.lookup("weak_pointer").?);
@@ -9010,7 +9265,7 @@ fn testInterpreterSlot(failure_message: ?[]const u8) (FinalizeError || Interpret
         try owner.publishRoot(&lowered, module_id, .{ .checked = root_id }, .{
             .ret_layout = .str,
             .plan = value_plan,
-        }, value.value);
+        }, value.value, null);
         owner.interpreter.dropValue(value.value, .str);
         const dependent = try owner.interpreter.eval(.{ .proc_id = consumer_proc, .ret_layout = .str });
         defer owner.interpreter.dropValue(dependent.value, .str);

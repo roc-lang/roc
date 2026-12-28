@@ -37,7 +37,7 @@ REDUNDANT PATTERN - match_redundant_alternative_issue_12152.md:3:11:3:17
 		(document
 			(source-region (file "match_redundant_alternative_issue_12152.md") (start 3 11) (end 3 17) (annotation warning) (line-text "\tFoo(x) | Foo(x) => x"))
 			(line-break)
-			(reflow "This pattern can never match because earlier patterns already cover all the values it would match."))))
+			(reflow "Earlier patterns already handle every case covered by this pattern, so it will never match."))))
 ~~~
 # TOKENS
 ~~~zig

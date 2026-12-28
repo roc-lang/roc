@@ -1,8 +1,10 @@
-//! Fuzzing for `roc fmt` comment preservation and stability.
+//! Fuzzing for `roc fmt` meaning and comment preservation and stability.
 //!
 //! Each input generates a syntactically valid module, inserts comments between
 //! its tokens, and checks that formatting keeps every comment, that the
-//! formatted output parses, and that formatting it again changes nothing.
+//! formatted output parses, that formatting it again changes nothing, and
+//! that the formatted output means what the module means
+//! (`fmt.formattingPreservesMeaning`).
 //!
 //! To build just the repro executable:
 //!   zig build build-repro-format
@@ -78,7 +80,7 @@ const upgrading: fmt.Options = .{ .compiler_version = "nightly-2026-August-1-bbb
 const SourceKind = enum { generated, commented };
 
 fn checkFormatting(gpa: std.mem.Allocator, source: []const u8, debug: bool, kind: SourceKind, options: fmt.Options) void {
-    const formatted = fmt.moduleFmtsStableWithOptions(gpa, source, debug, options) catch |err| {
+    const formatted = fmt.moduleFmtsStablePreservingAstWithOptions(gpa, source, debug, options) catch |err| {
         switch (err) {
             // A line break where the module had none can change how it
             // parses, so inserting comments may produce invalid source.

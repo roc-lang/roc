@@ -1,6 +1,6 @@
 InspectUnpinnedExpectFailure := {}
 
-# A failed `expect` reports the top-level values it mentions, including the
+# A failed `expect` diagrams the values it mentions, including the
 # ones whose types keep a part that nothing pins.
 empty = []
 

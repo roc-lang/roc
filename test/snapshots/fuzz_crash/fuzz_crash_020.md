@@ -159,6 +159,7 @@ NAME NOT IN SCOPE - fuzz_crash_020.md:78:9:78:14
 NAME NOT IN SCOPE - fuzz_crash_020.md:80:3:80:6
 NAME NOT IN SCOPE - fuzz_crash_020.md:86:9:86:11
 NAME NOT IN SCOPE - fuzz_crash_020.md:87:11:87:12
+DUPLICATE DEFINITION - fuzz_crash_020.md:88:1:88:2
 NAME NOT IN SCOPE - fuzz_crash_020.md:92:11:92:15
 NAME NOT IN SCOPE - fuzz_crash_020.md:94:3:94:6
 NAME NOT IN SCOPE - fuzz_crash_020.md:96:34:96:37
@@ -221,6 +222,7 @@ DECLARATION HAS NO VALUE - fuzz_crash_020.md:116:1:116:13
 			(line-break)
 			(text "For example:")
 			(line-break)
+			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "Err(msg) => crash msg")
@@ -244,6 +246,7 @@ DECLARATION HAS NO VALUE - fuzz_crash_020.md:116:1:116:13
 			(line-break)
 			(line-break)
 			(text "For example:")
+			(line-break)
 			(line-break)
 			(annotation-start code-block)
 			(indent 1)
@@ -269,6 +272,7 @@ DECLARATION HAS NO VALUE - fuzz_crash_020.md:116:1:116:13
 			(line-break)
 			(text "For example:")
 			(line-break)
+			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "Err(msg) => crash msg")
@@ -292,6 +296,7 @@ DECLARATION HAS NO VALUE - fuzz_crash_020.md:116:1:116:13
 			(line-break)
 			(line-break)
 			(text "For example:")
+			(line-break)
 			(line-break)
 			(annotation-start code-block)
 			(indent 1)
@@ -317,6 +322,7 @@ DECLARATION HAS NO VALUE - fuzz_crash_020.md:116:1:116:13
 			(line-break)
 			(text "For example:")
 			(line-break)
+			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "Err(msg) => crash msg")
@@ -341,6 +347,7 @@ DECLARATION HAS NO VALUE - fuzz_crash_020.md:116:1:116:13
 			(line-break)
 			(text "For example:")
 			(line-break)
+			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "Err(msg) => crash msg")
@@ -364,6 +371,7 @@ DECLARATION HAS NO VALUE - fuzz_crash_020.md:116:1:116:13
 			(line-break)
 			(line-break)
 			(text "For example:")
+			(line-break)
 			(line-break)
 			(annotation-start code-block)
 			(indent 1)
@@ -531,9 +539,9 @@ DECLARATION HAS NO VALUE - fuzz_crash_020.md:116:1:116:13
 			(annotated symbol-unqualified "lue")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_lue")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "fuzz_crash_020.md") (start 52 11) (end 52 14) (annotation error) (line-text "\tmatch a {lue  {"))))
 	(report
@@ -558,9 +566,9 @@ DECLARATION HAS NO VALUE - fuzz_crash_020.md:116:1:116:13
 			(annotated symbol-unqualified "er")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_er")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "fuzz_crash_020.md") (start 57 2) (end 57 4) (annotation error) (line-text "\ter #ent"))))
 	(report
@@ -585,9 +593,9 @@ DECLARATION HAS NO VALUE - fuzz_crash_020.md:116:1:116:13
 			(annotated symbol-unqualified "est")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_est")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "fuzz_crash_020.md") (start 60 12) (end 60 15) (annotation error) (line-text "\t\t[1, 2, 3,est]123"))))
 	(report
@@ -669,7 +677,9 @@ DECLARATION HAS NO VALUE - fuzz_crash_020.md:116:1:116:13
 			(annotated symbol-unqualified "ke")
 			(reflow " in this scope."))
 		(document
-			(reflow "Is it misspelled, or is there an import missing?")
+			(reflow "Did you mean ")
+			(annotated symbol-unqualified "me")
+			(reflow "?")
 			(line-break)
 			(line-break)
 			(source-region (file "fuzz_crash_020.md") (start 86 9) (end 86 11) (annotation error) (line-text "\t)crash ke\"Unr!\" #)"))))
@@ -686,6 +696,27 @@ DECLARATION HAS NO VALUE - fuzz_crash_020.md:116:1:116:13
 			(line-break)
 			(line-break)
 			(source-region (file "fuzz_crash_020.md") (start 87 11) (end 87 12) (annotation error) (line-text "\ti= \"H, ${d}\""))))
+	(report
+		(severity warning)
+		(title "Duplicate Definition")
+		(region (start 88 1) (end 88 2))
+		(headline
+			(reflow "The name ")
+			(annotated symbol-unqualified "t")
+			(reflow " is being redeclared here."))
+		(document
+			(source-region (file "fuzz_crash_020.md") (start 88 1) (end 88 2) (annotation error) (line-text "t = ["))
+			(line-break)
+			(reflow "In this scope, ")
+			(annotated symbol-unqualified "t")
+			(reflow " was already defined in ")
+			(source-location
+				(file "fuzz_crash_020.md")
+				(line 116)
+				(column 1))
+			(reflow ".")
+			(line-break)
+			(source-region (file "fuzz_crash_020.md") (start 116 1) (end 116 13) (annotation dim) (line-text "t : V((a,c))"))))
 	(report
 		(severity runtime_error)
 		(title "Name Not In Scope")
@@ -708,7 +739,9 @@ DECLARATION HAS NO VALUE - fuzz_crash_020.md:116:1:116:13
 			(annotated symbol-unqualified "ber")
 			(reflow " in this scope."))
 		(document
-			(reflow "Is it misspelled, or is there an import missing?")
+			(reflow "Did you mean ")
+			(annotated symbol-unqualified "er")
+			(reflow "?")
 			(line-break)
 			(line-break)
 			(source-region (file "fuzz_crash_020.md") (start 94 3) (end 94 6) (annotation error) (line-text "\t\tber + n"))))
@@ -794,7 +827,9 @@ DECLARATION HAS NO VALUE - fuzz_crash_020.md:116:1:116:13
 			(annotated symbol-unqualified "nd")
 			(reflow " in this scope."))
 		(document
-			(reflow "Is it misspelled, or is there an import missing?")
+			(reflow "Did you mean ")
+			(annotated symbol-unqualified "rd")
+			(reflow "?")
 			(line-break)
 			(line-break)
 			(source-region (file "fuzz_crash_020.md") (start 97 30) (end 97 32) (annotation error) (line-text "\tt = (123, \"World\", tag, O, (nd, t), [1, 2, 3])"))))
@@ -846,7 +881,9 @@ DECLARATION HAS NO VALUE - fuzz_crash_020.md:116:1:116:13
 			(annotated symbol-unqualified "ne")
 			(reflow " in this scope."))
 		(document
-			(reflow "Is it misspelled, or is there an import missing?")
+			(reflow "Did you mean ")
+			(annotated symbol-unqualified "me")
+			(reflow "?")
 			(line-break)
 			(line-break)
 			(source-region (file "fuzz_crash_020.md") (start 102 4) (end 102 6) (annotation error) (line-text "\t\t(ne, tuple),"))))
@@ -952,9 +989,9 @@ DECLARATION HAS NO VALUE - fuzz_crash_020.md:116:1:116:13
 			(annotated symbol-unqualified "w")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_w")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "fuzz_crash_020.md") (start 76 2) (end 76 3) (annotation error) (line-text "\tw = \"d\""))))
 	(report
@@ -966,9 +1003,9 @@ DECLARATION HAS NO VALUE - fuzz_crash_020.md:116:1:116:13
 			(annotated symbol-unqualified "i")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_i")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "fuzz_crash_020.md") (start 87 2) (end 87 3) (annotation error) (line-text "\ti= \"H, ${d}\""))))
 	(report
@@ -980,9 +1017,9 @@ DECLARATION HAS NO VALUE - fuzz_crash_020.md:116:1:116:13
 			(annotated symbol-unqualified "rd")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_rd")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "fuzz_crash_020.md") (start 96 2) (end 96 4) (annotation error) (line-text "\trd = { foo: 123, bar: \"H\", baz: tag, qux: Ok(world),ned }"))))
 	(report
@@ -994,9 +1031,9 @@ DECLARATION HAS NO VALUE - fuzz_crash_020.md:116:1:116:13
 			(annotated symbol-unqualified "t")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_t")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "fuzz_crash_020.md") (start 97 2) (end 97 3) (annotation error) (line-text "\tt = (123, \"World\", tag, O, (nd, t), [1, 2, 3])"))))
 	(report
@@ -1169,13 +1206,23 @@ DECLARATION HAS NO VALUE - fuzz_crash_020.md:116:1:116:13
 		(document
 			(source-region (file "fuzz_crash_020.md") (start 58 6) (end 58 11) (annotation error) (line-text "\t\t\t1\t\"for\" => 20[1, ] # t"))
 			(line-break)
-			(reflow "The type was determined to be:")
+			(reflow "Other code expects this to have the type:")
 			(line-break)
 			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "[Blue]")
-			(annotation-end)))
+			(annotation-end)
+			(line-break)
+			(line-break)
+			(reflow "String literals can only have the type")
+			(reflow " ")
+			(annotated code "Str")
+			(reflow ", or another type with a")
+			(reflow " ")
+			(annotated code "from_quote")
+			(reflow " ")
+			(reflow "method.")))
 	(report
 		(severity runtime_error)
 		(title "Type Mismatch")
@@ -1265,7 +1312,7 @@ DECLARATION HAS NO VALUE - fuzz_crash_020.md:116:1:116:13
 			(line-break)
 			(source-region (file "fuzz_crash_020.md") (start 58 4) (end 58 5) (annotation error) (line-text "\t\t\t1\t\"for\" => 20[1, ] # t"))
 			(line-break)
-			(reflow "The type was determined to be:")
+			(reflow "Other code expects this to have the type:")
 			(line-break)
 			(line-break)
 			(annotation-start code-block)
@@ -1281,13 +1328,23 @@ DECLARATION HAS NO VALUE - fuzz_crash_020.md:116:1:116:13
 		(document
 			(source-region (file "fuzz_crash_020.md") (start 86 11) (end 86 17) (annotation error) (line-text "\t)crash ke\"Unr!\" #)"))
 			(line-break)
-			(reflow "The type was determined to be:")
+			(reflow "Other code expects this to have the type:")
 			(line-break)
 			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "{}")
-			(annotation-end)))
+			(annotation-end)
+			(line-break)
+			(line-break)
+			(reflow "String literals can only have the type")
+			(reflow " ")
+			(annotated code "Str")
+			(reflow ", or another type with a")
+			(reflow " ")
+			(annotated code "from_quote")
+			(reflow " ")
+			(reflow "method.")))
 	(report
 		(severity runtime_error)
 		(title "Reference Has No Value")
@@ -1809,7 +1866,8 @@ import
 	Ba
 Map(a, b) : Lis, (ab) -> List(b)
 
-MapML # Ag
+MapML( # Cb,
+) # Ag
 	: # Aon
 		List( # rg
 		),
@@ -1965,7 +2023,7 @@ expect {
 					(e-num (value "5"))))))
 	(d-let
 		(p-assign (ident "one"))
-		(e-runtime-error (tag "erroneous_value_expr"))
+		(e-anno-only)
 		(annotation
 			(ty-malformed)))
 	(d-let
@@ -1981,8 +2039,7 @@ expect {
 						(if-branch
 							(e-runtime-error (tag "ident_not_in_scope"))
 							(e-block
-								(s-dbg
-									(e-runtime-error (tag "ident_not_in_scope")))
+								(s-runtime-error (tag "ident_not_in_scope"))
 								(e-runtime-error (tag "ident_not_in_scope")))))
 					(if-else
 						(e-block
@@ -1997,7 +2054,7 @@ expect {
 			(e-runtime-error (tag "erroneous_value_expr"))))
 	(d-let
 		(p-assign (ident "main!"))
-		(e-runtime-error (tag "erroneous_value_expr"))
+		(e-anno-only)
 		(annotation
 			(ty-malformed)))
 	(d-let
@@ -2013,7 +2070,7 @@ expect {
 		(e-empty_record))
 	(d-let
 		(p-assign (ident "t"))
-		(e-runtime-error (tag "erroneous_value_expr"))
+		(e-anno-only)
 		(annotation
 			(ty-malformed)))
 	(s-import (mod "pf.Stdout")

@@ -15,7 +15,8 @@ const std = @import("std");
 const invariant = @import("base").invariant;
 const dev_diagnostics = @import("base").dev_diagnostics;
 const builtin = @import("builtin");
-const isaOfOrNull = @import("isa.zig").isaOfOrNull;
+const abiOf = @import("isa.zig").abiOf;
+const abiOfOrNull = @import("isa.zig").abiOfOrNull;
 const Allocator = std.mem.Allocator;
 
 const layout = @import("layout");
@@ -113,6 +114,10 @@ const PatchedRefs = struct {
     /// Where each datum starts in the object's read-only data
     /// (`UnitImage.SymbolAtoms.data_starts`).
     data_starts: std.ArrayList(u64) = .empty,
+    /// The stored images the kept code names, which the image leaves to the
+    /// constant pool and imports (`UnitImage.BuildOptions.pool_names`), in
+    /// name order.
+    pool_names: std.ArrayList([]const u8) = .empty,
     /// Whether some excerpt also has symbolic references, which the
     /// assembly resolves without reporting them here.
     incomplete: bool = false,
@@ -120,6 +125,7 @@ const PatchedRefs = struct {
     pub fn deinit(self: *PatchedRefs, allocator: Allocator) void {
         self.edges.deinit(allocator);
         self.data_starts.deinit(allocator);
+        self.pool_names.deinit(allocator);
     }
 };
 
@@ -324,44 +330,41 @@ pub const ObjectFileCompiler = struct {
     /// Whole-Program Dead Code"): every procedure, helper and entrypoint
     /// wrapper lifted out of the unit's code as its own excerpt, with the
     /// constants it names under their content names. No object is encoded.
+    /// The pieces take `static_data_exports`, allocated by `self.allocator`
+    /// (`static_data.buildStaticData`), even on failure: their constants
+    /// share those exports' payload bytes rather than copying them. The
+    /// pieces keep the exports alive at least as long as themselves, so a
+    /// caller may still read them while it holds the pieces, but never
+    /// frees them.
     pub fn compileToPieces(
         self: *ObjectFileCompiler,
         lir_store: *const LirStore,
         layout_store: *const layout.Store,
         entrypoints: []const Entrypoint,
-        static_data_exports: []const StaticDataExport,
+        static_data_exports: []StaticDataExport,
         proc_specs: []const LirProcSpec,
         target: RocTarget,
     ) CompilationError!UnitPieces.Pieces {
-        const enum_info = @typeInfo(RocTarget).@"enum";
-        const default_target = target.defaultCpuTarget();
-        inline for (enum_info.field_values) |field_value| {
-            const comptime_target: RocTarget = @fromBackingInt(@intCast(field_value));
-            if (comptime comptime_target.defaultCpuTarget() != comptime_target) continue;
-            if (default_target == comptime_target) {
-                if (comptime isaOfOrNull(comptime_target) != null) {
-                    return compilePiecesWithCodeGen(
-                        LirCodeGenMod.LirCodeGen(comptime_target),
-                        self.allocator,
-                        lir_store,
-                        layout_store,
-                        entrypoints,
-                        static_data_exports,
-                        proc_specs,
-                        target,
-                        self.enable_default_platform_runtime,
-                        self.erased_capture_prefix,
-                        self.timing,
-                        self.post_check_executor,
-                        self.internal_entrypoints,
-                        self.relocatable_expect_sites,
-                    );
-                } else {
-                    return CompilationError.UnsupportedTarget;
-                }
-            }
+        const exports = try UnitExports.keep(self.allocator, lir_store, target, static_data_exports);
+        defer exports.keeper.release();
+        switch (abiOfOrNull(target) orelse return CompilationError.UnsupportedTarget) {
+            inline .x86_64_sysv, .x86_64_windows, .aarch64_aapcs, .aarch64_apple, .aarch64_windows => |abi| return compilePiecesWithCodeGen(
+                LirCodeGenMod.LirCodeGen(abi),
+                self.allocator,
+                lir_store,
+                layout_store,
+                entrypoints,
+                exports,
+                proc_specs,
+                target,
+                self.enable_default_platform_runtime,
+                self.erased_capture_prefix,
+                self.timing,
+                self.post_check_executor,
+                self.internal_entrypoints,
+                self.relocatable_expect_sites,
+            ),
         }
-        return CompilationError.UnsupportedTarget;
     }
 
     /// Compose the pieces of a program's units into one relocatable object
@@ -373,20 +376,9 @@ pub const ObjectFileCompiler = struct {
         target: RocTarget,
         options: ComposeOptions,
     ) CompilationError!CompilationResult {
-        const enum_info = @typeInfo(RocTarget).@"enum";
-        const default_target = target.defaultCpuTarget();
-        inline for (enum_info.field_values) |field_value| {
-            const comptime_target: RocTarget = @fromBackingInt(@intCast(field_value));
-            if (comptime comptime_target.defaultCpuTarget() != comptime_target) continue;
-            if (default_target == comptime_target) {
-                if (comptime isaOfOrNull(comptime_target) != null) {
-                    return composeWithCodeGen(LirCodeGenMod.LirCodeGen(comptime_target), self.allocator, inputs, target, options, self.timing, self.post_check_executor);
-                } else {
-                    return CompilationError.UnsupportedTarget;
-                }
-            }
+        switch (abiOfOrNull(target) orelse return CompilationError.UnsupportedTarget) {
+            inline .x86_64_sysv, .x86_64_windows, .aarch64_aapcs, .aarch64_apple, .aarch64_windows => |abi| return composeWithCodeGen(LirCodeGenMod.LirCodeGen(abi), self.allocator, inputs, target, options, self.timing, self.post_check_executor),
         }
-        return CompilationError.UnsupportedTarget;
     }
 
     /// Which pieces of a unit its image keeps.
@@ -620,7 +612,7 @@ fn compileWithCodeGen(
     // names, into the code generator the object is encoded from.
     var symbol_relocations_started_ns = if (timing) |timings| timings.start() else 0;
     codegen.finishImage() catch return CompilationError.OutOfMemory;
-    var catalog = CodeExcerpt.PreparedData.init(allocator, static_strings.exports, static_data_exports, native_data) catch return CompilationError.OutOfMemory;
+    var catalog = CodeExcerpt.PreparedData.init(allocator, static_strings.exports, static_data_exports, .copy, native_data) catch return CompilationError.OutOfMemory;
     defer catalog.deinit();
     var staged = CodeExcerpt.extractCataloged(CodeGen, allocator, &codegen, proc_specs, layout_store, &catalog) catch |err| switch (err) {
         error.OutOfMemory => return CompilationError.OutOfMemory,
@@ -750,7 +742,7 @@ fn compileWithCodeGen(
     var symbols = std.ArrayList(SymbolDefinition).empty;
     defer symbols.deinit(allocator);
 
-    var rodata = std.ArrayList(u8).empty;
+    var rodata: Rodata = .{};
     defer rodata.deinit(allocator);
 
     var rodata_relocations = std.ArrayList(ObjectWriter.IndexedDataRelocation).empty;
@@ -838,7 +830,6 @@ fn compileWithCodeGen(
                 }) catch return CompilationError.OutOfMemory;
                 dwarf_procs.append(allocator, .{
                     .name = if (excerpt.name.len != 0) excerpt.name else symbol_name,
-                    .linkage_name = if (excerpt.name.len != 0) symbol_name else null,
                     .code_start = start,
                     .code_size = excerpt.code.len,
                     .loc = excerpt.loc,
@@ -956,7 +947,7 @@ fn compileWithCodeGen(
     if (timing) |timings| timings.finish(symbol_relocations_started_ns, .symbol_relocations);
 
     const object_bytes: []const u8 = if (emit_object)
-        try encodeObject(allocator, lir_store, target, &final, code, rodata.items, zero_fill_size, resolved.symbols, relocations, rodata_relocations.items, dwarf_procs.items, timing)
+        try encodeObject(allocator, lir_store, target, &final, code, rodata.bytes(), zero_fill_size, resolved.symbols, relocations, rodata_relocations.items, dwarf_procs.items, timing)
     else
         &.{};
     errdefer allocator.free(object_bytes);
@@ -1013,7 +1004,7 @@ fn encodeObject(
     target: RocTarget,
     codegen: anytype,
     code: []const u8,
-    rodata: []const u8,
+    rodata: UnitImage.PiecedBytes,
     zero_fill_size: u64,
     symbols: []const ObjectWriter.Symbol,
     relocations: []const IndexedRelocation,
@@ -1037,7 +1028,7 @@ fn encodeObject(
         symbols,
         relocations,
         rodata_relocations,
-        codegen.getUnwindFunctions(),
+        .{ .functions = codegen.getUnwindFunctions(), .marks = codegen.getUnwindMarks() },
         .{
             .line = dwarf_sections.debug_line,
             .abbrev = dwarf_sections.debug_abbrev,
@@ -1094,7 +1085,7 @@ fn buildCompositionImage(
     target: RocTarget,
     codegen: anytype,
     code: []const u8,
-    rodata: []const u8,
+    rodata: UnitImage.PiecedBytes,
     zero_fill_size: u64,
     symbols: []const ObjectWriter.Symbol,
     relocations: []const IndexedRelocation,
@@ -1109,7 +1100,7 @@ fn buildCompositionImage(
     defer _ = ObjectFileCompiler.Timing.lapDetail(timing, image_started, "unit_image_ns");
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
-    const object = ObjectWriter.indexedImageObject(arena_state.allocator(), target, code, rodata, zero_fill_size, symbols, relocations, rodata_relocations, codegen.getUnwindFunctions(), .{
+    const object = ObjectWriter.indexedImageObject(arena_state.allocator(), target, code, rodata, zero_fill_size, symbols, relocations, rodata_relocations, .{ .functions = codegen.getUnwindFunctions(), .marks = codegen.getUnwindMarks() }, .{
         .line = dwarf_sections.debug_line,
         .abbrev = dwarf_sections.debug_abbrev,
         .info = dwarf_sections.debug_info,
@@ -1132,6 +1123,7 @@ fn buildCompositionImage(
         // Code reached only through references the image cannot see keeps
         // the whole image together.
         .atoms = if (patched.incomplete) .whole else .{ .symbols = .{ .edges = patched.edges.items, .data_starts = patched.data_starts.items } },
+        .pool_names = patched.pool_names.items,
     }) catch |err| switch (err) {
         error.OutOfMemory => return CompilationError.OutOfMemory,
         error.InvalidObject,
@@ -1202,11 +1194,27 @@ fn resolveObjectSymbols(
     return .{ .symbols = symbols };
 }
 
+/// An object's read-only data as its writer is given it: each export a
+/// piece at its aligned offset, borrowed from the export, so the data is
+/// copied once, into what the writer writes.
+const Rodata = struct {
+    len: usize = 0,
+    pieces: std.ArrayList(UnitImage.SectionPiece) = .empty,
+
+    fn deinit(self: *Rodata, allocator: Allocator) void {
+        self.pieces.deinit(allocator);
+    }
+
+    fn bytes(self: *const Rodata) UnitImage.PiecedBytes {
+        return .{ .len = self.len, .pieces = self.pieces.items };
+    }
+};
+
 fn appendStaticDataExports(
     allocator: Allocator,
     table: *SymbolTable.Table,
     exports: []const StaticDataExport,
-    rodata: *std.ArrayList(u8),
+    rodata: *Rodata,
     zero_fill_size: *u64,
     relocations: *std.ArrayList(ObjectWriter.IndexedDataRelocation),
     symbols: *std.ArrayList(SymbolDefinition),
@@ -1222,7 +1230,7 @@ fn appendStaticDataExports(
     var helpers = std.AutoHashMap(layout.RcHelperKey, SymbolTable.Id).init(allocator);
     defer helpers.deinit();
     for (exports, data_symbols) |data_export, definition_id| {
-        const start = rodata.items.len;
+        const start = rodata.len;
         try appendStaticDataExport(allocator, data_export, definition_id, rodata, zero_fill_size, symbols);
         // A zero-fill export has no relocations, so this offset is only ever
         // used for exports placed in readonly data.
@@ -1273,7 +1281,7 @@ fn appendStaticDataExport(
     allocator: Allocator,
     data_export: StaticDataExport,
     id: SymbolTable.Id,
-    rodata: *std.ArrayList(u8),
+    rodata: *Rodata,
     zero_fill_size: *u64,
     static_data_symbols: *std.ArrayList(SymbolDefinition),
 ) CompilationError!void {
@@ -1303,13 +1311,11 @@ fn appendStaticDataExport(
         };
         return;
     }
-    const aligned_offset = std.mem.alignForward(usize, rodata.items.len, alignment);
-    rodata.appendNTimes(allocator, 0, aligned_offset - rodata.items.len) catch {
+    const aligned_offset = std.mem.alignForward(usize, rodata.len, alignment);
+    rodata.pieces.append(allocator, .{ .offset = aligned_offset, .bytes = data_export.bytes }) catch {
         return CompilationError.OutOfMemory;
     };
-    rodata.appendSlice(allocator, data_export.bytes) catch {
-        return CompilationError.OutOfMemory;
-    };
+    rodata.len = aligned_offset + data_export.bytes.len;
 
     static_data_symbols.append(allocator, .{ .id = id, .symbol = .{
         .name = data_export.symbol_name,
@@ -1340,7 +1346,7 @@ fn compileStaticDataObjectBytes(
     var symbols = std.ArrayList(SymbolDefinition).empty;
     defer symbols.deinit(allocator);
 
-    var rodata = std.ArrayList(u8).empty;
+    var rodata: Rodata = .{};
     defer rodata.deinit(allocator);
 
     var rodata_relocations = std.ArrayList(ObjectWriter.IndexedDataRelocation).empty;
@@ -1366,12 +1372,12 @@ fn compileStaticDataObjectBytes(
         allocator,
         target,
         &.{},
-        rodata.items,
+        rodata.bytes(),
         zero_fill_size,
         resolved.symbols,
         &.{},
         rodata_relocations.items,
-        &.{},
+        .{},
         null,
         &output,
     ) catch |err| switch (err) {
@@ -1384,6 +1390,37 @@ fn compileStaticDataObjectBytes(
         .allocator = allocator,
     };
 }
+
+/// A unit's literal backings and frozen constants, which the data catalogs
+/// of its pieces borrow payload bytes from: their keeper (`CodeExcerpt.
+/// DataOwner.initKeeper`) frees them when the last catalog retaining it goes.
+const UnitExports = struct {
+    allocator: Allocator,
+    literal_backings: StaticStringData.Table,
+    constants: []StaticDataExport,
+    keeper: *CodeExcerpt.DataOwner,
+
+    /// Keep `constants`, which the result owns even on failure, with the
+    /// literal backings of `lir_store`. The caller holds the keeper's first
+    /// reference.
+    fn keep(allocator: Allocator, lir_store: *const LirStore, target: RocTarget, constants: []StaticDataExport) CompilationError!*UnitExports {
+        errdefer static_data_export.deinitStaticData(allocator, constants);
+        const self = allocator.create(UnitExports) catch return CompilationError.OutOfMemory;
+        errdefer allocator.destroy(self);
+        var literal_backings = StaticStringData.build(allocator, lir_store, target) catch return CompilationError.OutOfMemory;
+        errdefer literal_backings.deinit();
+        self.* = .{ .allocator = allocator, .literal_backings = literal_backings, .constants = constants, .keeper = undefined };
+        self.keeper = CodeExcerpt.DataOwner.initKeeper(allocator, .{ .context = self, .release = release }) catch return CompilationError.OutOfMemory;
+        return self;
+    }
+
+    fn release(context: *anyopaque) void {
+        const self: *UnitExports = @ptrCast(@alignCast(context));
+        self.literal_backings.deinit();
+        static_data_export.deinitStaticData(self.allocator, self.constants);
+        self.allocator.destroy(self);
+    }
+};
 
 /// Runtime-to-comptime dispatch for compilation.
 /// Uses inline for over RocTarget enum fields to select the correct LirCodeGen instantiation.
@@ -1398,7 +1435,7 @@ fn compilePiecesWithCodeGen(
     lir_store: *const LirStore,
     layout_store: *const layout.Store,
     entrypoints: []const Entrypoint,
-    static_data_exports: []const StaticDataExport,
+    exports: *const UnitExports,
     proc_specs: []const LirProcSpec,
     target: RocTarget,
     enable_default_platform_runtime: bool,
@@ -1409,13 +1446,15 @@ fn compilePiecesWithCodeGen(
     relocatable_expect_sites: bool,
 ) CompilationError!UnitPieces.Pieces {
     const backend_setup_started_ns = if (timing) |timings| timings.start() else 0;
-    var static_strings = StaticStringData.build(allocator, lir_store, target) catch return CompilationError.OutOfMemory;
-    defer static_strings.deinit();
+    const static_data_exports = exports.constants;
+    // Every catalog of the unit borrows the payload bytes of its literal
+    // backings and constants, which the keeper holds as long as any of them.
+    const borrowed: CodeExcerpt.PreparedData.ExportPayload = .{ .borrow = exports.keeper };
     var codegen = CodeGen.initWithCapturePrefix(
         allocator,
         lir_store,
         layout_store,
-        static_strings.view(),
+        exports.literal_backings.view(),
         erased_capture_prefix,
         target.cpuLevel(),
     ) catch return CompilationError.OutOfMemory;
@@ -1443,6 +1482,7 @@ fn compilePiecesWithCodeGen(
         .timing = if (native_timing) |*native| native else null,
         .static_helpers = static_rc_helpers,
         .constant_exports = static_data_exports,
+        .export_payload = borrowed,
     }) catch return CompilationError.OutOfMemory;
     ObjectFileCompiler.Timing.addNative(timing, native_timing);
     defer retained.deinit();
@@ -1461,7 +1501,7 @@ fn compilePiecesWithCodeGen(
     var detail_started = ObjectFileCompiler.Timing.startDetail(timing);
     codegen.finishImage() catch return CompilationError.OutOfMemory;
     detail_started = ObjectFileCompiler.Timing.lapDetail(timing, detail_started, "finish_image_ns");
-    var catalog = CodeExcerpt.PreparedData.init(allocator, static_strings.exports, static_data_exports, &.{}) catch return CompilationError.OutOfMemory;
+    var catalog = CodeExcerpt.PreparedData.init(allocator, exports.literal_backings.exports, static_data_exports, borrowed, &.{}) catch return CompilationError.OutOfMemory;
     defer catalog.deinit();
     detail_started = ObjectFileCompiler.Timing.lapDetail(timing, detail_started, "catalog_ns");
     var staged = CodeExcerpt.extractCataloged(CodeGen, allocator, &codegen, proc_specs, layout_store, &catalog) catch |err| switch (err) {
@@ -1472,12 +1512,13 @@ fn compilePiecesWithCodeGen(
     detail_started = ObjectFileCompiler.Timing.lapDetail(timing, detail_started, "piece_extraction_ns");
     // The unit's constants under their content names, so pieces of
     // different units can meet in one program.
-    var named = CodeExcerpt.combineDistinct(allocator, &.{&staged}) catch return CompilationError.OutOfMemory;
-    errdefer named.deinit();
-    detail_started = ObjectFileCompiler.Timing.lapDetail(timing, detail_started, "content_naming_ns");
     var arena = collections.SingleThreadArena.init(allocator);
     errdefer arena.deinit();
     const a = arena.allocator();
+    var distinct_data = CodeExcerpt.DistinctData{ .arena = a };
+    var named = CodeExcerpt.combineUnit(allocator, &staged, &distinct_data) catch return CompilationError.OutOfMemory;
+    errdefer named.deinit();
+    detail_started = ObjectFileCompiler.Timing.lapDetail(timing, detail_started, "content_naming_ns");
     var host_visible = std.ArrayList(CodeExcerpt.DataItem).empty;
     defer host_visible.deinit(allocator);
     {
@@ -1496,6 +1537,7 @@ fn compilePiecesWithCodeGen(
     // the units compose.
     var exported_names = CodeExcerpt.ContentNames.initItems(allocator, host_visible.items) catch return CompilationError.OutOfMemory;
     defer exported_names.deinit();
+    distinct_data.collect(&exported_names) catch return CompilationError.OutOfMemory;
     const exported_data = a.alloc(CodeExcerpt.DataItem, host_visible.items.len) catch return CompilationError.OutOfMemory;
     for (host_visible.items, exported_data) |item, *owned| owned.* = CodeExcerpt.renamedData(a, item, &exported_names) catch return CompilationError.OutOfMemory;
     const helper_aliases = a.alloc(UnitPieces.HelperAlias, static_rc_helpers.len) catch return CompilationError.OutOfMemory;
@@ -1514,6 +1556,12 @@ fn compilePiecesWithCodeGen(
             .identity = identity,
         };
     }
+    const distinct_names = distinct_data.toOwnedSlice() catch return CompilationError.OutOfMemory;
+    // The host-visible constants share the catalog's payload bytes, so the
+    // pieces retain its owner, and they retain the exports' keeper, which
+    // keeps the exports alive for the caller as long as the pieces
+    // (`compileToPieces`); nothing fallible follows.
+    const data_owners = CodeExcerpt.retainPayloadOwners(a, exported_data, exports.keeper) catch return CompilationError.OutOfMemory;
     _ = ObjectFileCompiler.Timing.lapDetail(timing, detail_started, "piece_data_ns");
     if (timing) |timings| timings.finish(extraction_started_ns, .symbol_relocations);
     return .{
@@ -1522,7 +1570,9 @@ fn compilePiecesWithCodeGen(
         .erased_capture_prefix = erased_capture_prefix,
         .source_files = source_files,
         .exported_data = exported_data,
+        .data_owners = data_owners,
         .helper_aliases = helper_aliases,
+        .distinct_data = distinct_names,
     };
 }
 
@@ -1656,7 +1706,7 @@ fn composeWithCodeGen(
     }
     var symbols = std.ArrayList(SymbolDefinition).empty;
     defer symbols.deinit(allocator);
-    var rodata = std.ArrayList(u8).empty;
+    var rodata: Rodata = .{};
     defer rodata.deinit(allocator);
     var rodata_relocations = std.ArrayList(ObjectWriter.IndexedDataRelocation).empty;
     defer rodata_relocations.deinit(allocator);
@@ -1669,15 +1719,23 @@ fn composeWithCodeGen(
     var dwarf_procs = std.ArrayList(Dwarf.ProcEntry).empty;
     defer dwarf_procs.deinit(allocator);
     {
-        const data_exports = allocator.alloc(static_data_export.StaticDataExport, canonical.data.len) catch return CompilationError.OutOfMemory;
-        defer allocator.free(data_exports);
+        // A unit image leaves the stored images its code names to the
+        // constant pool: it defines none of them and imports each by name
+        // (design.md "Constant Pool").
+        var data_exports = std.ArrayList(static_data_export.StaticDataExport).initCapacity(allocator, canonical.data.len) catch return CompilationError.OutOfMemory;
+        defer data_exports.deinit(allocator);
         var data_relocations = std.ArrayList([]static_data_export.StaticDataRelocation).empty;
         defer {
             for (data_relocations.items) |relocations| allocator.free(relocations);
             data_relocations.deinit(allocator);
         }
-        for (canonical.data, data_exports) |datum, *out| {
+        for (canonical.data) |datum| {
             const item = datum.item;
+            if (options.unit_image and item.pool_image) {
+                patched_refs.pool_names.append(allocator, item.name) catch return CompilationError.OutOfMemory;
+                continue;
+            }
+            const out = data_exports.addOneAssumeCapacity();
             const relocations = allocator.alloc(static_data_export.StaticDataRelocation, item.relocations.len) catch return CompilationError.OutOfMemory;
             data_relocations.append(allocator, relocations) catch {
                 allocator.free(relocations);
@@ -1701,7 +1759,7 @@ fn composeWithCodeGen(
                 .relocations = relocations,
             };
         }
-        try appendStaticDataExports(allocator, &final.codegen.symbols, data_exports, &rodata, &zero_fill_size, &rodata_relocations, &symbols, if (options.unit_image) &patched_refs.data_starts else null);
+        try appendStaticDataExports(allocator, &final.codegen.symbols, data_exports.items, &rodata, &zero_fill_size, &rodata_relocations, &symbols, if (options.unit_image) &patched_refs.data_starts else null);
     }
     for (canonical.set.excerpts, starts) |excerpt, start| switch (excerpt.kind) {
         .proc => |identity| {
@@ -1728,7 +1786,6 @@ fn composeWithCodeGen(
             }) catch return CompilationError.OutOfMemory;
             dwarf_procs.append(allocator, .{
                 .name = if (excerpt.name.len != 0) excerpt.name else symbol_name,
-                .linkage_name = if (excerpt.name.len != 0) symbol_name else null,
                 .code_start = start,
                 .code_size = excerpt.code.len,
                 .loc = excerpt.loc,
@@ -1793,14 +1850,15 @@ fn composeWithCodeGen(
     defer resolved.deinit(allocator);
     if (timing) |timings| timings.finish(symbol_relocations_started_ns, .symbol_relocations);
     if (options.unit_image) {
-        const image = try buildCompositionImage(allocator, &store, target, &final, code, rodata.items, zero_fill_size, resolved.symbols, relocations, rodata_relocations.items, dwarf_procs.items, &patched_refs, timing);
+        const image = try buildCompositionImage(allocator, &store, target, &final, code, rodata.bytes(), zero_fill_size, resolved.symbols, relocations, rodata_relocations.items, dwarf_procs.items, &patched_refs, timing);
         errdefer allocator.free(image);
         if (options.check_unit_image or dev_diagnostics.isSet(.dev_unit_image_roundtrip)) {
-            const object_bytes = try encodeObject(allocator, &store, target, &final, code, rodata.items, zero_fill_size, resolved.symbols, relocations, rodata_relocations.items, dwarf_procs.items, null);
+            const object_bytes = try encodeObject(allocator, &store, target, &final, code, rodata.bytes(), zero_fill_size, resolved.symbols, relocations, rodata_relocations.items, dwarf_procs.items, null);
             defer allocator.free(object_bytes);
             const read_back = UnitImage.build(allocator, &.{object_bytes}, .{
                 .keep_debug = true,
                 .atoms = if (patched_refs.incomplete) .whole else .{ .symbols = .{ .edges = patched_refs.edges.items, .data_starts = patched_refs.data_starts.items } },
+                .pool_names = patched_refs.pool_names.items,
             }) catch |err| switch (err) {
                 error.OutOfMemory => return CompilationError.OutOfMemory,
                 error.InvalidObject,
@@ -1822,7 +1880,7 @@ fn composeWithCodeGen(
             .code_locations = if (options.capture_code_locations) try encodeCodeLocations(allocator, &store, &final) else &.{},
         };
     }
-    const object_bytes = try encodeObject(allocator, &store, target, &final, code, rodata.items, zero_fill_size, resolved.symbols, relocations, rodata_relocations.items, dwarf_procs.items, timing);
+    const object_bytes = try encodeObject(allocator, &store, target, &final, code, rodata.bytes(), zero_fill_size, resolved.symbols, relocations, rodata_relocations.items, dwarf_procs.items, timing);
     errdefer allocator.free(object_bytes);
     return CompilationResult{
         .object_bytes = object_bytes,
@@ -1850,39 +1908,28 @@ fn crossCompileDispatch(
     executor: ?Executor,
     reuse_same_program: ?*const NativeProcCompiler.Retained,
 ) CompilationError!CompilationResult {
-    const enum_info = @typeInfo(RocTarget).@"enum";
-    const default_target = target.defaultCpuTarget();
-    inline for (enum_info.field_values) |field_value| {
-        const comptime_target: RocTarget = @fromBackingInt(@intCast(field_value));
-        if (comptime comptime_target.defaultCpuTarget() != comptime_target) continue;
-        if (default_target == comptime_target) {
-            if (comptime isaOfOrNull(comptime_target) != null) {
-                return compileWithCodeGen(
-                    LirCodeGenMod.LirCodeGen(comptime_target),
-                    allocator,
-                    lir_store,
-                    layout_store,
-                    entrypoints,
-                    static_data_exports,
-                    proc_specs,
-                    target,
-                    enable_default_platform_runtime,
-                    erased_capture_prefix,
-                    timing,
-                    capture_all_procedures,
-                    link_unit,
-                    capture_excerpts,
-                    capture_code_locations,
-                    emit_object,
-                    executor,
-                    reuse_same_program,
-                );
-            } else {
-                return CompilationError.UnsupportedTarget;
-            }
-        }
+    switch (abiOfOrNull(target) orelse return CompilationError.UnsupportedTarget) {
+        inline .x86_64_sysv, .x86_64_windows, .aarch64_aapcs, .aarch64_apple, .aarch64_windows => |abi| return compileWithCodeGen(
+            LirCodeGenMod.LirCodeGen(abi),
+            allocator,
+            lir_store,
+            layout_store,
+            entrypoints,
+            static_data_exports,
+            proc_specs,
+            target,
+            enable_default_platform_runtime,
+            erased_capture_prefix,
+            timing,
+            capture_all_procedures,
+            link_unit,
+            capture_excerpts,
+            capture_code_locations,
+            emit_object,
+            executor,
+            reuse_same_program,
+        ),
     }
-    return CompilationError.UnsupportedTarget;
 }
 
 // Tests
@@ -1966,7 +2013,6 @@ test "ObjectFileCompiler native emission skips static initializers and captures 
 
 test "issue 12943: a procedure's source name survives unit pieces and composition" {
     const allocator = std.testing.allocator;
-    var named_symbol: [lir.ProcIdentity.symbol_name_len]u8 = undefined;
     const encoded = encoded: {
         var store = LirStore.init(allocator);
         defer store.deinit();
@@ -1987,7 +2033,6 @@ test "issue 12943: a procedure's source name survives unit pieces and compositio
             .ret_layout = .i64,
         }, .none);
         try store.setProcDebugName(named, "App.answer");
-        _ = store.getProcSpec(named).identity.writeSymbolName(&named_symbol);
 
         var compiler = ObjectFileCompiler.init(allocator);
         var pieces = try compiler.compileToPieces(&store, &layouts, &.{}, &.{}, store.getProcSpecs(), .x64linux);
@@ -2004,10 +2049,64 @@ test "issue 12943: a procedure's source name survives unit pieces and compositio
     var composed = try compiler.composeObject(&.{&pieces}, .x64linux, .{ .roots = null });
     defer composed.deinit();
 
-    // The subprogram entry: source name, then the symbol as linkage name.
-    var entry_buffer: [16 + lir.ProcIdentity.symbol_name_len]u8 = undefined;
-    const entry = try std.fmt.bufPrint(&entry_buffer, "App.answer\x00{s}\x00", .{named_symbol});
-    try std.testing.expect(std.mem.find(u8, composed.object_bytes, entry) != null);
+    const debug_info = try ObjectWriter.elfSectionData(composed.object_bytes, ".debug_info");
+    try std.testing.expect(std.mem.find(u8, debug_info, "App.answer\x00") != null);
+}
+
+// repro for https://github.com/roc-lang/roc/issues/14423
+//
+// GDB and addr2line show a subprogram's linkage name in place of its source
+// name, so a procedure with a source name is described by that name alone. The
+// symbol table is what connects its code to its `roc__p{hash}` symbol.
+test "issue 14423: debug info describes a named procedure without its hash symbol" {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var layouts = try layout.Store.init(allocator, .u64);
+    defer layouts.deinit();
+    try store.setSourceFiles(&.{.{ .name = "main", .qualified_name = "main", .module_identity = @splat(0) }});
+    const result_local = try store.addLocal(.{ .layout_idx = .i64 });
+    const ret = try store.addCFStmt(.{ .ret = .{ .value = result_local } }, .test_fixture);
+    const body = try store.addCFStmt(.{ .assign_literal = .{
+        .target = result_local,
+        .value = .{ .i64_literal = .{ .value = 42, .layout_idx = .i64 } },
+        .next = ret,
+    } }, .test_fixture);
+    // One procedure with a source location and one without.
+    const names = [_][]const u8{ "outer", "helper" };
+    const locs = [_]@import("base").SourceLoc{ .{ .file = .some(0), .line = 8, .column = 1 }, .none };
+    var symbols: [names.len][lir.ProcIdentity.symbol_name_len]u8 = undefined;
+    for (names, locs, &symbols, 1..) |name, loc, *symbol, identity| {
+        const proc = try store.addProcSpec(.{
+            .name = store.freshSyntheticSymbol(),
+            .identity = lir.LIR.ProcIdentity.forTest(@intCast(identity)),
+            .args = lir.LIR.LocalSpan.empty(),
+            .body = .some(body),
+            .ret_layout = .i64,
+        }, loc);
+        try store.setProcDebugName(proc, name);
+        _ = store.getProcSpec(proc).identity.writeSymbolName(symbol);
+    }
+
+    // An object emitted directly, and one composed from unit pieces.
+    var every_procedure = ObjectFileCompiler.initForExcerpts(allocator);
+    var direct = try every_procedure.compileToObjectFile(&store, &layouts, &.{}, &.{}, store.getProcSpecs(), .x64linux);
+    defer direct.deinit();
+    var compiler = ObjectFileCompiler.init(allocator);
+    var pieces = try compiler.compileToPieces(&store, &layouts, &.{}, &.{}, store.getProcSpecs(), .x64linux);
+    defer pieces.deinit();
+    var composed = try compiler.composeObject(&.{&pieces}, .x64linux, .{ .roots = null });
+    defer composed.deinit();
+
+    for ([_][]const u8{ direct.object_bytes, composed.object_bytes }) |object| {
+        const debug_info = try ObjectWriter.elfSectionData(object, ".debug_info");
+        const symbol_names = try ObjectWriter.elfSectionData(object, ".strtab");
+        for (names, &symbols) |name, *symbol| {
+            try std.testing.expect(std.mem.find(u8, debug_info, name) != null);
+            try std.testing.expect(std.mem.find(u8, symbol_names, symbol) != null);
+            try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, debug_info, symbol));
+        }
+    }
 }
 
 test "ObjectFileCompiler runtime static-root excerpts own only reachable canonical data" {
@@ -2114,7 +2213,7 @@ test "ObjectFileCompiler runtime static-root excerpts own only reachable canonic
         try store.setSourceFiles(files);
         var layouts = try layout.Store.init(allocator, .u64);
         defer layouts.deinit();
-        const CG = LirCodeGenMod.LirCodeGen(target);
+        const CG = LirCodeGenMod.LirCodeGen(abiOf(target));
         var receiver = try CG.init(allocator, &store, &layouts, .{}, .default);
         defer receiver.deinit();
         var procs = std.AutoHashMap(lir.ProcIdentity, lir.LIR.LirProcSpecId).init(allocator);
@@ -2142,5 +2241,98 @@ test "ObjectFileCompiler runtime static-root excerpts own only reachable canonic
             const value: [*]const u8 = @ptrFromInt(output[0]);
             try std.testing.expectEqualStrings(text, value[0..output[2]]);
         }
+    }
+}
+
+test "every procedure and refcount helper in a unit image has call frame information" {
+    const allocator = std.testing.allocator;
+    const eh_frame = @import("object/eh_frame.zig");
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var layouts = try layout.Store.init(allocator, .u64);
+    defer layouts.deinit();
+    // Dropping a list of strings takes an unnamed helper that drops each
+    // element.
+    const list_str = try layouts.insertList(.str);
+    const list = try store.addLocal(.{ .layout_idx = list_str });
+    const result = try store.addLocal(.{ .layout_idx = .i64 });
+    const ret = try store.addCFStmt(.{ .ret = .{ .value = result } }, .test_fixture);
+    const answer = try store.addCFStmt(.{ .assign_literal = .{
+        .target = result,
+        .value = .{ .i64_literal = .{ .value = 42, .layout_idx = .i64 } },
+        .next = ret,
+    } }, .test_fixture);
+    const drop = try store.addCFStmt(.{ .decref = .{
+        .value = list,
+        .rc = try store.addRcHelperRef(lir.LIR.RcHelper.fromConcrete(.{ .op = .decref, .layout_idx = list_str })),
+        .next = answer,
+    } }, .test_fixture);
+    _ = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = lir.LIR.ProcIdentity.forTest(1),
+        .args = try store.addLocalSpan(&.{list}),
+        .body = .some(drop),
+        .ret_layout = .i64,
+    }, .none);
+
+    for ([_]RocTarget{ .x64linux, .arm64linux, .x64mac, .arm64mac }) |target| {
+        var compiler = ObjectFileCompiler.init(allocator);
+        var pieces = try compiler.compileToPieces(&store, &layouts, &.{}, &.{}, store.getProcSpecs(), target);
+        defer pieces.deinit();
+        var functions: usize = 0;
+        var helpers: usize = 0;
+        for (pieces.set.excerpts) |excerpt| switch (excerpt.kind) {
+            .proc, .rc_helper, .entrypoint => {
+                // Every function carries the frame its unwind rows come from.
+                try std.testing.expect(excerpt.frame != null);
+                functions += 1;
+                if (excerpt.kind == .rc_helper) helpers += 1;
+            },
+            .message_pool_run, .branch_island => {},
+        };
+        try std.testing.expect(helpers >= 1);
+
+        const image = try compiler.buildUnitImage(&pieces, target, .every_procedure, null);
+        defer allocator.free(image);
+        const view = try UnitImage.View.init(image);
+        const records = view.ehFrame();
+        const isa: eh_frame.Isa = if (target.toCpuArch() == .aarch64) .aarch64 else .x86_64;
+        var starts: std.ArrayList([2]u64) = .empty;
+        defer starts.deinit(allocator);
+        var it: eh_frame.Iterator = .{ .bytes = records };
+        while (try it.next()) |record| switch (record.kind) {
+            .cie => {},
+            .fde => |fde| {
+                // The FDE's address is a site into the block.
+                const start: u64 = for (view.sites()) |site| {
+                    if (@as(UnitImage.Region, @fromBackingInt(site.region)) != .eh_frame) continue;
+                    if (site.offset != fde.pc_begin.offset) continue;
+                    try std.testing.expectEqual(UnitImage.Region.block, @as(UnitImage.Region, @fromBackingInt(site.target_region)));
+                    break @intCast(site.addend);
+                } else return error.TestUnexpectedResult;
+                try starts.append(allocator, .{ start, start + fde.pc_range });
+                // At its first instruction a function's frame is the call's.
+                const entry = try eh_frame.rowAt(records, fde, 0);
+                try std.testing.expectEqual(@as(u64, isa.sp()), entry.cfa_reg);
+                switch (isa) {
+                    .x86_64 => {
+                        try std.testing.expectEqual(@as(i64, 8), entry.cfa_offset);
+                        try std.testing.expectEqual(eh_frame.Rule{ .at_cfa = -8 }, entry.regs[isa.returnAddressColumn()]);
+                    },
+                    .aarch64 => {
+                        try std.testing.expectEqual(@as(i64, 0), entry.cfa_offset);
+                        try std.testing.expectEqual(eh_frame.Rule.same, entry.regs[isa.returnAddressColumn()]);
+                    },
+                }
+            },
+        };
+        // One FDE per function, none overlapping another.
+        try std.testing.expectEqual(functions, starts.items.len);
+        std.mem.sort([2]u64, starts.items, {}, struct {
+            fn lessThan(_: void, a: [2]u64, b: [2]u64) bool {
+                return a[0] < b[0];
+            }
+        }.lessThan);
+        for (starts.items[0 .. starts.items.len - 1], starts.items[1..]) |a, b| try std.testing.expect(a[1] <= b[0]);
     }
 }

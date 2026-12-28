@@ -15,7 +15,8 @@
 //! canonical names its identifiers stand for, the checked identity and owning
 //! artifact of every module its named types come from, the checked facts of
 //! every nominal declaration it holds, and per variable whether publication
-//! reached it and through which row-tail positions. A variable's row default
+//! reached it, through which row-tail positions, and whether its type reaches
+//! a flex or rigid variable or an uncommitted tag tail. A variable's row default
 //! is the one rendering decision that depends on more than the variable: it
 //! comes from the row-tail positions publication reached it through
 //! (`reach`).
@@ -89,13 +90,34 @@ pub const SealedCapabilityRow = struct {
     }
 };
 
-/// Per solver variable: whether publication reached it, and through which
-/// row-tail positions.
+/// Per solver variable: whether publication reached it, through which
+/// row-tail positions, and whether its type reaches a flex or rigid variable
+/// or an uncommitted tag tail.
 pub const SealedVarFacts = packed struct(u8) {
     reached: bool = false,
     record_tail: bool = false,
     tag_tail: bool = false,
-    _padding: u5 = 0,
+    /// Whether the checked type of this class representative reaches a flex
+    /// or rigid variable through the children its payload renders
+    /// (`markReachingFacts`), marked when publication first reaches it.
+    /// Meaningful only on reached representatives.
+    identity_variables: bool = false,
+    /// Whether that type reaches, through the same children, an uncommitted
+    /// tag tail a scheme quantified (`SealedTypeView.uncommittedTagTail`).
+    /// Marked, and meaningful, together with `identity_variables`.
+    uncommitted_tag_tail: bool = false,
+    _padding: u3 = 0,
+
+    /// Add what a child's type reaches to what this type reaches. Returns
+    /// whether that was anything new.
+    fn addReached(self: *SealedVarFacts, child: SealedVarFacts) bool {
+        const identity_variables = self.identity_variables or child.identity_variables;
+        const uncommitted_tag_tail = self.uncommitted_tag_tail or child.uncommitted_tag_tail;
+        const grew = identity_variables != self.identity_variables or uncommitted_tag_tail != self.uncommitted_tag_tail;
+        self.identity_variables = identity_variables;
+        self.uncommitted_tag_tail = uncommitted_tag_tail;
+        return grew;
+    }
 };
 
 /// Append the variable of every one of `facts` publication reached to `out`,
@@ -127,6 +149,60 @@ pub fn sameVar(var_: Var) Var {
     return var_;
 }
 
+/// What reading the rows of a sealed type needs: the module's sealed solver
+/// store and the names and module identities publication resolved for it.
+pub const SealedNames = struct {
+    env: *const ModuleEnv,
+    names: []const SealedNameRow,
+    origins: []const SealedOriginRow,
+
+    fn typeStore(self: SealedNames) *const types.Store {
+        return &self.env.types;
+    }
+
+    fn nameRow(self: SealedNames, ident: Ident.Idx) SealedNameRow {
+        const index: usize = ident.idx;
+        if (index >= self.names.len) invariant("a sealed checked type named an identifier publication never interned", .{});
+        return self.names[index];
+    }
+
+    fn present(id: anytype) @TypeOf(id).CompactPayload {
+        return id.get() orelse invariant("a sealed checked type named an identifier in a name space publication never interned it in", .{});
+    }
+
+    fn typeName(self: SealedNames, ident: Ident.Idx) canonical.TypeNameId {
+        return present(self.nameRow(ident).type_name);
+    }
+
+    fn recordFieldLabel(self: SealedNames, ident: Ident.Idx) canonical.RecordFieldLabelId {
+        return present(self.nameRow(ident).record_field_label);
+    }
+
+    fn tagLabel(self: SealedNames, ident: Ident.Idx) canonical.TagLabelId {
+        return present(self.nameRow(ident).tag_label);
+    }
+
+    fn methodName(self: SealedNames, ident: Ident.Idx) canonical.MethodNameId {
+        return present(self.nameRow(ident).method_name);
+    }
+
+    fn originRow(self: SealedNames, origin: base.ModuleIdentity.Idx) *const SealedOriginRow {
+        const index: usize = @backingInt(origin);
+        if (index >= self.origins.len) invariant("a sealed checked type named a module identity publication never resolved", .{});
+        return &self.origins[index];
+    }
+
+    fn originIdentity(self: SealedNames, origin: base.ModuleIdentity.Idx) canonical.ModuleIdentityId {
+        return present(self.originRow(origin).identity);
+    }
+
+    fn originOwner(self: SealedNames, origin: base.ModuleIdentity.Idx) *const ModuleId {
+        const row = self.originRow(origin);
+        if (row.has_owner == 0) invariant("a sealed checked type named a type from a module with no available checked owner", .{});
+        return &row.owner;
+    }
+};
+
 /// Checked types read directly from a module's sealed solver store.
 pub const SealedTypeView = struct {
     env: *const ModuleEnv,
@@ -154,46 +230,22 @@ pub const SealedTypeView = struct {
         };
     }
 
-    fn nameRow(self: SealedTypeView, ident: Ident.Idx) SealedNameRow {
-        const index: usize = ident.idx;
-        if (index >= self.names.len) invariant("a sealed checked type named an identifier publication never interned", .{});
-        return self.names[index];
-    }
-
-    fn present(id: anytype) @TypeOf(id).CompactPayload {
-        return id.get() orelse invariant("a sealed checked type named an identifier in a name space publication never interned it in", .{});
+    /// The names, module identities and solver store the rows of this
+    /// view's types read.
+    fn sealedNames(self: SealedTypeView) SealedNames {
+        return .{ .env = self.env, .names = self.names, .origins = self.origins };
     }
 
     fn typeName(self: SealedTypeView, ident: Ident.Idx) canonical.TypeNameId {
-        return present(self.nameRow(ident).type_name);
-    }
-
-    fn recordFieldLabel(self: SealedTypeView, ident: Ident.Idx) canonical.RecordFieldLabelId {
-        return present(self.nameRow(ident).record_field_label);
-    }
-
-    fn tagLabel(self: SealedTypeView, ident: Ident.Idx) canonical.TagLabelId {
-        return present(self.nameRow(ident).tag_label);
-    }
-
-    fn methodName(self: SealedTypeView, ident: Ident.Idx) canonical.MethodNameId {
-        return present(self.nameRow(ident).method_name);
-    }
-
-    fn originRow(self: SealedTypeView, origin: base.ModuleIdentity.Idx) *const SealedOriginRow {
-        const index: usize = @backingInt(origin);
-        if (index >= self.origins.len) invariant("a sealed checked type named a module identity publication never resolved", .{});
-        return &self.origins[index];
+        return self.sealedNames().typeName(ident);
     }
 
     fn originIdentity(self: SealedTypeView, origin: base.ModuleIdentity.Idx) canonical.ModuleIdentityId {
-        return present(self.originRow(origin).identity);
+        return self.sealedNames().originIdentity(origin);
     }
 
     fn originOwner(self: SealedTypeView, origin: base.ModuleIdentity.Idx) *const ModuleId {
-        const row = self.originRow(origin);
-        if (row.has_owner == 0) invariant("a sealed checked type named a type from a module with no available checked owner", .{});
-        return &row.owner;
+        return self.sealedNames().originOwner(origin);
     }
 
     /// The box payload capability representation publication gave the
@@ -212,7 +264,7 @@ pub const SealedTypeView = struct {
             first = if (rows[first + half].var_ <= raw) first + half else first;
             span -= half;
         }
-        return if (rows[first].var_ == raw) rows[first].representation else null;
+        return if (std.math.order(rows[first].var_, raw) == .eq) rows[first].representation else null;
     }
 
     fn facts(self: SealedTypeView, var_: Var) SealedVarFacts {
@@ -227,6 +279,22 @@ pub const SealedTypeView = struct {
     /// Whether publication reached `var_`'s class.
     pub fn reaches(self: SealedTypeView, var_: Var) bool {
         return self.facts(self.representative(var_)).reached;
+    }
+
+    /// Whether `var_`'s checked type reaches a flex or rigid variable.
+    /// `var_` is its class's checked representative.
+    pub fn hasIdentityVariables(self: SealedTypeView, var_: Var) bool {
+        return self.facts(var_).identity_variables;
+    }
+
+    /// What a scheme rooted at `var_`, its class's checked representative,
+    /// holds when its type reaches no flex or rigid variable: whether it
+    /// reaches an uncommitted tag tail. Null for a type that reaches a
+    /// variable or that publication never reached.
+    pub fn closedSchemeTagTail(self: SealedTypeView, var_: Var) ?bool {
+        const var_facts = self.facts(var_);
+        if (!var_facts.reached or var_facts.identity_variables) return null;
+        return var_facts.uncommitted_tag_tail;
     }
 
     /// The kind of `var_`'s checked type: the tag `payload` returns, read
@@ -262,6 +330,30 @@ pub const SealedTypeView = struct {
         return tag;
     }
 
+    /// The declaration key of `var_`'s checked type when it is a nominal
+    /// type, and null otherwise: the key `payload` names, read without
+    /// decoding the payload.
+    pub fn nominalKey(self: SealedTypeView, var_: Var) ?canonical.NominalTypeKey {
+        const type_store = self.typeStore();
+        const desc_idx = type_store.resolveDescIdx(var_);
+        if (type_store.wordAt(desc_idx).kind != .nominal_type) {
+            std.debug.assert(self.payloadTag(var_) != .nominal);
+            return null;
+        }
+        const nominal = type_store.nominalAt(desc_idx);
+        const key: canonical.NominalTypeKey = .{
+            .module = self.originIdentity(nominal.origin_module),
+            .source_decl = nominal.statement(),
+        };
+        if (std.debug.runtime_safety) {
+            const decoded = self.payload(var_).nominal;
+            if (decoded.origin_module != key.module or decoded.source_decl != key.source_decl) {
+                invariant("checked type {d}'s nominal key disagreed with its decoded payload", .{@backingInt(var_)});
+            }
+        }
+        return key;
+    }
+
     /// `var_`'s checked type. `var_` is its class's checked representative,
     /// and publication reached it. The content is read by kind from the
     /// stored descriptor, so only the payload of the kind found is decoded.
@@ -271,7 +363,7 @@ pub const SealedTypeView = struct {
         const desc_idx = type_store.resolveDescIdx(var_);
         const word = type_store.wordAt(desc_idx);
         if (std.debug.runtime_safety) {
-            if (type_store.resolveVarWord(var_).var_ != var_) invariant("checked type {d} names a solver variable that is not its class's representative", .{@backingInt(var_)});
+            if (!type_store.isClassRoot(var_)) invariant("checked type {d} names a solver variable that is not its class's representative", .{@backingInt(var_)});
             if (!self.facts(var_).reached) invariant("checked type {d} names a solver variable publication never reached", .{@backingInt(var_)});
         }
         const flags = word.flags();
@@ -286,7 +378,7 @@ pub const SealedTypeView = struct {
                 const variable_facts = checked_artifact.flexVariableFacts(env, flex, flags.bounded_row_ext);
                 return .{ .flex = .{
                     .name = if (flex.name) |name| checked_artifact.checkedVariableNameText(env, name) else null,
-                    .constraints = .{ .sealed = .{ .constraints = type_store.sliceStaticDispatchConstraints(flex.constraints), .view = self } },
+                    .constraints = .{ .sealed = .{ .constraints = type_store.sliceStaticDispatchConstraints(flex.constraints), .names = self.sealedNames() } },
                     .numeric_default_phase = variable_facts.numeric_default_phase,
                     .row_default = self.rowDefault(var_, .{ .flex = flex }),
                     .row_default_discharges_constraints = variable_facts.row_default_discharges_constraints,
@@ -303,7 +395,7 @@ pub const SealedTypeView = struct {
                 const variable_facts = checked_artifact.rigidVariableFacts(env, rigid);
                 return .{ .rigid = .{
                     .name = checked_artifact.checkedVariableNameText(env, rigid.name),
-                    .constraints = .{ .sealed = .{ .constraints = type_store.sliceStaticDispatchConstraints(rigid.constraints), .view = self } },
+                    .constraints = .{ .sealed = .{ .constraints = type_store.sliceStaticDispatchConstraints(rigid.constraints), .names = self.sealedNames() } },
                     .numeric_default_phase = variable_facts.numeric_default_phase,
                     .row_default = self.rowDefault(var_, .{ .rigid = rigid }),
                     .row_default_discharges_constraints = variable_facts.row_default_discharges_constraints,
@@ -327,8 +419,10 @@ pub const SealedTypeView = struct {
             .record => {
                 const record = type_store.recordAt(desc_idx);
                 if (record.fields.len() == 0 and checked_artifact.checkedRecordExtIsEmpty(env, record.ext)) return .empty_record;
+                // Sealing flattened every row its roots reach.
+                std.debug.assert(type_store.kindOf(record.ext) != .record);
                 return .{ .record = .{
-                    .fields = .{ .sealed = .{ .fields = type_store.getRecordFieldsSlice(record.fields), .view = self } },
+                    .fields = .{ .sealed = .{ .fields = type_store.getRecordFieldsSlice(record.fields), .names = self.sealedNames() } },
                     .ext = type_ids.fromVar(record.ext),
                 } };
             },
@@ -356,8 +450,9 @@ pub const SealedTypeView = struct {
             .tag_union => {
                 const tag_union = type_store.tagUnionAt(desc_idx);
                 if (tag_union.tags.len() == 0 and checked_artifact.checkedTagUnionExtIsEmpty(env, tag_union.ext)) return .empty_tag_union;
+                std.debug.assert(type_store.kindOf(tag_union.ext) != .tag_union);
                 return .{ .tag_union = .{
-                    .tags = .{ .sealed = .{ .tags = type_store.getTagsSlice(tag_union.tags), .view = self } },
+                    .tags = .{ .sealed = .{ .tags = type_store.getTagsSlice(tag_union.tags), .names = self.sealedNames() } },
                     .ext = type_ids.fromVar(tag_union.ext),
                 } };
             },
@@ -373,10 +468,14 @@ pub const SealedTypeView = struct {
     }
 
     /// The row default of the variable `var_` whose content is `content`,
-    /// from the row-tail positions publication reached it through.
+    /// from the row-tail positions publication reached it through. A
+    /// variable required to be a record row is one wherever it is reached,
+    /// such as a nominal type's argument for a formal its backing extends a
+    /// record with.
     fn rowDefault(self: SealedTypeView, var_: Var, content: types.Content) ?RowDefault {
         const var_facts = self.facts(var_);
-        const candidate: ?RowDefault = if (var_facts.record_tail) .empty_record else if (var_facts.tag_tail) .empty_tag_union else null;
+        const record_row = var_facts.record_tail or self.env.types.resolveVarWord(var_).word.requiresRecordRow();
+        const candidate: ?RowDefault = if (record_row) .empty_record else if (var_facts.tag_tail) .empty_tag_union else null;
         return checked_artifact.checkedRowDefaultForContent(self.env, content, candidate);
     }
 };
@@ -384,14 +483,14 @@ pub const SealedTypeView = struct {
 /// The fields of a sealed record row, in the row's order.
 pub const SealedRecordFieldRows = struct {
     fields: types.RecordField.SafeMultiList.Slice,
-    view: SealedTypeView,
+    names: SealedNames,
 
     pub fn len(self: SealedRecordFieldRows) usize {
         return self.fields.len;
     }
 
     pub fn get(self: SealedRecordFieldRows, index: usize) CheckedRecordField {
-        const view = self.view;
+        const view = self.names;
         const name = view.recordFieldLabel(self.fields.items(.name)[index]);
         // The value and kind axes are independent; see design.md "Field Kinds".
         return switch (self.fields.items(.presence)[index].decode()) {
@@ -413,7 +512,7 @@ pub const SealedRecordFieldRows = struct {
 /// The tags of a sealed tag union row, in the row's order.
 pub const SealedTagRows = struct {
     tags: types.Tag.SafeMultiList.Slice,
-    view: SealedTypeView,
+    names: SealedNames,
 
     pub fn len(self: SealedTagRows) usize {
         return self.tags.len;
@@ -421,8 +520,8 @@ pub const SealedTagRows = struct {
 
     pub fn get(self: SealedTagRows, index: usize) CheckedTag {
         return .{
-            .name = self.view.tagLabel(self.tags.items(.name)[index]),
-            .args = type_ids.fromVars(self.view.typeStore().sliceVars(self.tags.items(.args)[index])),
+            .name = self.names.tagLabel(self.tags.items(.name)[index]),
+            .args = type_ids.fromVars(self.names.typeStore().sliceVars(self.tags.items(.args)[index])),
         };
     }
 };
@@ -432,7 +531,7 @@ pub const SealedTagRows = struct {
 /// resolves that variable to its class's representative.
 pub const SealedConstraintRows = struct {
     constraints: []const types.StaticDispatchConstraint,
-    view: SealedTypeView,
+    names: SealedNames,
 
     pub fn len(self: SealedConstraintRows) usize {
         return self.constraints.len;
@@ -440,9 +539,9 @@ pub const SealedConstraintRows = struct {
 
     pub fn get(self: SealedConstraintRows, index: usize) CheckedStaticDispatchConstraint {
         const source = self.constraints[index];
-        const type_store = self.view.typeStore();
+        const type_store = self.names.typeStore();
         return .{
-            .fn_name = self.view.methodName(source.fn_name),
+            .fn_name = self.names.methodName(source.fn_name),
             .fn_ty = type_ids.fromVar(type_store.resolveVar(source.fn_var).var_),
             .origin = source.origin,
             .numeral = .of(type_store.constraintNumeralInfo(source)),
@@ -463,7 +562,7 @@ pub const SealedTypeColumns = struct {
 /// canonical name of every identifier the store's types use, resolve every
 /// module identity they name and every nominal declaration the store holds,
 /// and mark no variable reached. `reach` marks the variables publication
-/// reaches.
+/// reaches, and which of them reach a flex or rigid variable.
 pub fn buildColumns(
     allocator: Allocator,
     env: *const ModuleEnv,
@@ -524,6 +623,179 @@ pub fn buildColumns(
                 builtin,
             ),
         });
+    }
+}
+
+/// Scratch for `reach`, kept by the caller with its capacity between walks;
+/// empty between walks.
+pub const ReachScratch = struct {
+    /// The walk's work list.
+    pending: std.ArrayList(Var) = .empty,
+    /// The representatives the walk reached for the first time.
+    newly_reached: std.ArrayList(Var) = .empty,
+    /// Per variable: one more than its position in `newly_reached` while it
+    /// is newly reached, else zero. Sized to the store on the first walk
+    /// that reaches anything, and zero again between walks.
+    positions: std.ArrayList(u32) = .empty,
+    /// Edges between newly reached representatives, as child and parent
+    /// positions, and the parents of each position once placed.
+    edges: std.ArrayList([2]u32) = .empty,
+    parent_starts: std.ArrayList(u32) = .empty,
+    parents: std.ArrayList(u32) = .empty,
+    work: std.ArrayList(u32) = .empty,
+
+    pub fn deinit(self: *ReachScratch, allocator: Allocator) void {
+        self.pending.deinit(allocator);
+        self.newly_reached.deinit(allocator);
+        self.positions.deinit(allocator);
+        self.edges.deinit(allocator);
+        self.parent_starts.deinit(allocator);
+        self.parents.deinit(allocator);
+        self.work.deinit(allocator);
+    }
+
+    fn clear(self: *ReachScratch) void {
+        self.pending.clearRetainingCapacity();
+        for (self.newly_reached.items) |var_| {
+            if (@backingInt(var_) < self.positions.items.len) self.positions.items[@backingInt(var_)] = 0;
+        }
+        self.newly_reached.clearRetainingCapacity();
+        self.edges.clearRetainingCapacity();
+        self.parent_starts.clearRetainingCapacity();
+        self.parents.clearRetainingCapacity();
+        self.work.clearRetainingCapacity();
+    }
+};
+
+/// Mark, on each representative a walk newly reached, whether its checked
+/// type reaches a flex or rigid variable and whether it reaches an
+/// uncommitted tag tail: a type reaches what it is itself and what its
+/// children reach, over the children `SealedTypeView.payload` renders. Every
+/// child of a reached representative is reached, so each child is either
+/// newly reached too or was reached by an earlier walk, whose fact is
+/// already marked. The new facts are computed backward from the variables,
+/// the tails and the earlier facts over the reversed edges between the newly reached
+/// representatives, so cycles among them are classified exactly and each
+/// edge is visited at most once per fact.
+fn markReachingFacts(allocator: Allocator, env: *const ModuleEnv, var_facts: []SealedVarFacts, scratch: *ReachScratch) Allocator.Error!void {
+    const reached = scratch.newly_reached.items;
+    if (scratch.positions.items.len < var_facts.len) try scratch.positions.appendNTimes(allocator, 0, var_facts.len - scratch.positions.items.len);
+    for (reached, 1..) |var_, position_plus_one| scratch.positions.items[@backingInt(var_)] = @intCast(position_plus_one);
+
+    var lister = IdentityEdgeLister{ .allocator = allocator, .env = env, .var_facts = var_facts, .scratch = scratch };
+    for (reached, 0..) |var_, position| {
+        lister.parent = @intCast(position);
+        lister.reached = switch (env.types.kindOf(var_)) {
+            .flex, .rigid => .{ .identity_variables = true },
+            .empty_tag_union => .{ .uncommitted_tag_tail = isUncommittedTagTail(env, var_) },
+            // A row with no tags over an empty tail renders as the empty tag
+            // union, without a child for its tail.
+            .tag_union => .{ .uncommitted_tag_tail = isUncommittedTagTail(env, env.types.tagUnionAt(env.types.resolveDescIdx(var_)).ext) },
+            .err, .field_presence, .alias, .empty_record, .record, .tuple, .nominal_type, .fn_pure, .fn_unbound, .fn_effectful => .{},
+        };
+        try identityChildren(env, var_, &lister);
+        if (var_facts[@backingInt(var_)].addReached(lister.reached)) try scratch.work.append(allocator, @intCast(position));
+    }
+
+    // Parents of each newly reached representative, placed by child.
+    const starts = &scratch.parent_starts;
+    try starts.appendNTimes(allocator, 0, reached.len + 1);
+    for (scratch.edges.items) |edge| starts.items[edge[0] + 1] += 1;
+    for (1..reached.len + 1) |position| starts.items[position] += starts.items[position - 1];
+    try scratch.parents.resize(allocator, scratch.edges.items.len);
+    for (scratch.edges.items) |edge| {
+        const child, const parent = edge;
+        // `starts[child]` serves as the fill cursor and ends at the start of
+        // `child + 1`'s parents, so each is restored after placing below.
+        scratch.parents.items[starts.items[child]] = parent;
+        starts.items[child] += 1;
+    }
+    var position = reached.len;
+    while (position > 0) : (position -= 1) starts.items[position] = starts.items[position - 1];
+    starts.items[0] = 0;
+
+    while (scratch.work.pop()) |child| {
+        const child_facts = var_facts[@backingInt(reached[child])];
+        for (scratch.parents.items[starts.items[child]..starts.items[child + 1]]) |parent| {
+            if (var_facts[@backingInt(reached[parent])].addReached(child_facts)) try scratch.work.append(allocator, parent);
+        }
+    }
+}
+
+/// Whether the class of `var_` is an empty tag union inference closed a row
+/// with and a scheme quantified (design.md "Uncommitted Tag Tails").
+fn isUncommittedTagTail(env: *const ModuleEnv, var_: Var) bool {
+    const word = env.types.resolveVarWord(var_).word;
+    return word.kind == .empty_tag_union and word.flags().uncommitted_tag_tail;
+}
+
+/// Lists the edges between newly reached representatives, and collects what
+/// the children an earlier walk marked reach.
+const IdentityEdgeLister = struct {
+    allocator: Allocator,
+    env: *const ModuleEnv,
+    var_facts: []const SealedVarFacts,
+    scratch: *ReachScratch,
+    parent: u32 = 0,
+    reached: SealedVarFacts = .{},
+
+    fn child(self: *IdentityEdgeLister, var_: Var) Allocator.Error!void {
+        const representative = self.env.types.resolveVarWord(var_).var_;
+        const position_plus_one = self.scratch.positions.items[@backingInt(representative)];
+        if (position_plus_one != 0) {
+            try self.scratch.edges.append(self.allocator, .{ position_plus_one - 1, self.parent });
+        } else {
+            _ = self.reached.addReached(self.var_facts[@backingInt(representative)]);
+        }
+    }
+};
+
+/// Call `sink.child` for each child of the representative `var_` whose fact
+/// decides `var_`'s identity-variable fact: the children
+/// `SealedTypeView.payload` renders, read by kind from the stored descriptor.
+/// A flex or rigid variable decides its own fact, so its constraints are not
+/// children here.
+fn identityChildren(env: *const ModuleEnv, var_: Var, sink: anytype) Allocator.Error!void {
+    const type_store = &env.types;
+    const desc_idx = type_store.resolveDescIdx(var_);
+    switch (type_store.kindAt(desc_idx)) {
+        .err, .field_presence, .flex, .rigid, .empty_record, .empty_tag_union => {},
+        .alias => {
+            const alias = type_store.aliasAt(desc_idx);
+            try sink.child(type_store.getAliasBackingVar(alias));
+            for (type_store.sliceAliasArgs(alias)) |arg| try sink.child(arg);
+        },
+        .record => {
+            const record = type_store.recordAt(desc_idx);
+            if (record.fields.len() == 0 and checked_artifact.checkedRecordExtIsEmpty(env, record.ext)) return;
+            for (type_store.getRecordFieldsSlice(record.fields).items(.presence)) |presence| {
+                switch (presence.decode()) {
+                    .required => |type_var| try sink.child(type_var),
+                    .unknown => |unknown| {
+                        // A presence variable renders as a child only
+                        // while it is undetermined.
+                        if (type_store.kindOf(unknown.presence) == .flex) try sink.child(unknown.presence);
+                        try sink.child(unknown.var_);
+                    },
+                }
+            }
+            try sink.child(record.ext);
+        },
+        .tuple => for (type_store.sliceVars(type_store.tupleAt(desc_idx).elems)) |elem| try sink.child(elem),
+        .nominal_type => for (type_store.sliceNominalArgs(type_store.nominalAt(desc_idx))) |arg| try sink.child(arg),
+        .fn_pure, .fn_effectful, .fn_unbound => {
+            const func = type_store.funcAt(desc_idx);
+            for (type_store.sliceVars(func.args)) |arg| try sink.child(arg);
+            try sink.child(func.ret);
+        },
+        .tag_union => {
+            const tag_union = type_store.tagUnionAt(desc_idx);
+            if (tag_union.tags.len() == 0 and checked_artifact.checkedTagUnionExtIsEmpty(env, tag_union.ext)) return;
+            for (type_store.getTagsSlice(tag_union.tags).items(.args)) |args| {
+                for (type_store.sliceVars(args)) |arg| try sink.child(arg);
+            }
+            try sink.child(tag_union.ext);
+        },
     }
 }
 
@@ -614,34 +886,46 @@ const ColumnBuilder = struct {
 };
 
 /// Mark every variable reachable from `root` reached, recording the row-tail
-/// positions each is reached through. Each representative this reaches for
-/// the first time is appended to `newly_reached` when one is given.
-pub fn reach(allocator: Allocator, env: *const ModuleEnv, var_facts: []SealedVarFacts, root: Var, newly_reached: ?*std.ArrayList(Var)) Allocator.Error!void {
-    var walker = ReachWalker{ .env = env, .var_facts = var_facts, .newly_reached = newly_reached };
-    defer walker.pending.deinit(allocator);
+/// positions each is reached through, and mark what the type of each
+/// representative this reaches for the first time reaches
+/// (`markReachingFacts`). Each such representative is also appended to
+/// `newly_reached` when one is given. `scratch` is the caller's, empty on entry and on return.
+pub fn reach(allocator: Allocator, env: *const ModuleEnv, var_facts: []SealedVarFacts, scratch: *ReachScratch, root: Var, newly_reached: ?*std.ArrayList(Var)) Allocator.Error!void {
+    std.debug.assert(scratch.pending.items.len == 0 and scratch.newly_reached.items.len == 0);
+    errdefer scratch.clear();
+    var walker = ReachWalker{ .env = env, .var_facts = var_facts, .newly_reached = &scratch.newly_reached, .pending = &scratch.pending };
     try walker.reach(allocator, root, null);
+    // Most walks start at a type an earlier walk reached and reach nothing.
+    if (scratch.newly_reached.items.len == 0) return;
     while (walker.pending.pop()) |var_| try walker.expand(allocator, var_);
+    try markReachingFacts(allocator, env, var_facts, scratch);
+    if (newly_reached) |list| try list.appendSlice(allocator, scratch.newly_reached.items);
+    scratch.clear();
 }
 
 const ReachWalker = struct {
     env: *const ModuleEnv,
     var_facts: []SealedVarFacts,
-    newly_reached: ?*std.ArrayList(Var),
-    pending: std.ArrayList(Var) = .empty,
+    newly_reached: *std.ArrayList(Var),
+    pending: *std.ArrayList(Var),
 
     fn reach(self: *ReachWalker, allocator: Allocator, var_: Var, tail: ?RowDefault) Allocator.Error!void {
         const resolved = self.env.types.resolveVarWord(var_);
         const var_facts = &self.var_facts[@backingInt(resolved.var_)];
         if (!var_facts.reached) {
             var_facts.reached = true;
-            if (self.newly_reached) |list| try list.append(allocator, resolved.var_);
+            try self.newly_reached.append(allocator, resolved.var_);
             try self.pending.append(allocator, resolved.var_);
         }
         switch (tail orelse return) {
             .empty_record => var_facts.record_tail = true,
             .empty_tag_union => var_facts.tag_tail = true,
         }
-        if (std.debug.runtime_safety and var_facts.record_tail and var_facts.tag_tail and
+        // A variable required to be a record row has the empty record as its
+        // default wherever it is reached (`SealedTypeView.rowDefault`), so it
+        // is a record tail here too.
+        const record_row = var_facts.record_tail or resolved.word.requiresRecordRow();
+        if (std.debug.runtime_safety and record_row and var_facts.tag_tail and
             checked_artifact.checkedRowDefaultForContent(self.env, self.env.types.resolveVar(var_).desc.content, .empty_record) != null)
         {
             invariant("checked row variable {d} received incompatible defaults", .{@backingInt(resolved.var_)});
@@ -683,6 +967,7 @@ const ReachWalker = struct {
                         },
                     }
                 }
+                std.debug.assert(type_store.kindOf(record.ext) != .record);
                 try self.reach(allocator, record.ext, .empty_record);
             },
             .tuple => for (type_store.sliceVars(type_store.tupleAt(desc_idx).elems)) |elem| try self.reach(allocator, elem, null),
@@ -698,6 +983,7 @@ const ReachWalker = struct {
                 for (type_store.getTagsSlice(tag_union.tags).items(.args)) |args| {
                     for (type_store.sliceVars(args)) |arg| try self.reach(allocator, arg, null);
                 }
+                std.debug.assert(type_store.kindOf(tag_union.ext) != .tag_union);
                 try self.reach(allocator, tag_union.ext, .empty_tag_union);
             },
         }
@@ -707,9 +993,15 @@ const ReachWalker = struct {
 /// Check `source` against the builtin module, publish it, and render every
 /// source type publication reached through the sealed type view, asserting
 /// that each child is a reached checked representative and each row is flat.
-const ViewTestError = @import("test/TestEnv.zig").TestEnvError || error{ CorruptArtifact, CorruptBuiltinArtifact, BuiltinArtifactVersionMismatch };
+const ViewTestError = @import("test/TestEnv.zig").TestEnvError || error{CorruptArtifact};
 
 fn expectViewRendersPublishedTypes(source: []const u8) ViewTestError!void {
+    return expectViewRendersPublishedTypesAfterErrors(source, &.{});
+}
+
+/// `expectViewRendersPublishedTypes` for a source whose checking reports
+/// exactly the type problems titled `expected_type_errors`, in order.
+fn expectViewRendersPublishedTypesAfterErrors(source: []const u8, expected_type_errors: []const []const u8) ViewTestError!void {
     const TestEnv = @import("test/TestEnv.zig");
     const compiled_builtins = @import("compiled_builtins");
     const CheckedModuleArtifact = checked_artifact.CheckedModuleArtifact;
@@ -717,10 +1009,14 @@ fn expectViewRendersPublishedTypes(source: []const u8) ViewTestError!void {
 
     var test_env = try TestEnv.init("SealedTypeViewTest", source);
     defer test_env.deinit();
-    try test_env.assertNoErrors();
+    if (expected_type_errors.len == 0) {
+        try test_env.assertNoErrors();
+    } else {
+        try test_env.assertTypeErrorTitles(expected_type_errors);
+    }
     try std.testing.expect(test_env.module_env.types.isSealed());
 
-    var builtin_artifact = try CheckedModuleArtifact.viewStaticBuiltin(compiled_builtins.builtin_artifact_bin, allocator, .{ .static_builtin = test_env.builtin_module.env });
+    var builtin_artifact = CheckedModuleArtifact.viewStaticBuiltin(compiled_builtins.builtin_artifact_bin, allocator, .{ .static_builtin = test_env.builtin_module.env });
     try builtin_artifact.attachSealedTypes(allocator, std.testing.io);
     defer builtin_artifact.deinitRetainingModuleEnv(allocator);
 
@@ -743,7 +1039,9 @@ fn expectViewRendersPublishedTypes(source: []const u8) ViewTestError!void {
     defer module_index.deinit(allocator);
     const publication_keys = try checked_artifact.SealedTypeKeys.create(allocator, std.testing.io, module.moduleEnvConst());
     defer publication_keys.destroy();
-    var publication = try CheckedTypeStore.fromModule(allocator, module, &names, ModuleId{}, &imports, &.{}, &module_index, &.{}, &.{}, publication_keys);
+    var views = try checked_artifact.DependencyViewIndex.init(allocator, &imports, &.{}, &.{});
+    defer views.deinit(allocator);
+    var publication = try CheckedTypeStore.fromModule(allocator, module, &names, ModuleId{}, &imports, &.{}, &views, &module_index, &.{}, &.{}, publication_keys);
     defer publication.deinit(allocator);
 
     const view = publication.store.sealedView(module.moduleEnvConst());
@@ -753,6 +1051,10 @@ fn expectViewRendersPublishedTypes(source: []const u8) ViewTestError!void {
         const var_: Var = @fromBackingInt(@intCast(raw));
         if (view.representative(var_) != var_) continue;
         try expectRenders(view, var_);
+        // The published identity-variable fact agrees with a walk of the
+        // rendered types.
+        const id = type_ids.fromVar(var_);
+        try std.testing.expectEqual(try publication.store.view().walkIdentityVariablesForTest(id), try publication.store.rootContainsIdentityVariables(id));
         rendered += 1;
     }
     try std.testing.expect(rendered != 0);
@@ -787,12 +1089,12 @@ fn expectRenders(view: SealedTypeView, var_: Var) error{ TestUnexpectedResult, T
                 if (field.kind.undeterminedVariable()) |variable| try expectChild(view, variable);
             }
             try expectChild(view, record.ext);
-            try std.testing.expect(view.payload(type_ids.asVar(record.ext)) != .record);
+            try std.testing.expect(view.payloadTag(type_ids.asVar(record.ext)) != .record);
         },
         .tag_union => |tag_union| {
             for (0..tag_union.tags.len()) |index| for (tag_union.tags.get(index).args) |arg| try expectChild(view, arg);
             try expectChild(view, tag_union.ext);
-            try std.testing.expect(view.payload(type_ids.asVar(tag_union.ext)) != .tag_union);
+            try std.testing.expect(view.payloadTag(type_ids.asVar(tag_union.ext)) != .tag_union);
         },
     }
 }
@@ -954,4 +1256,58 @@ test "sealed type view renders published types: bounded row extensions" {
         \\wrap : a -> [Wrapped(a)]
         \\wrap = |a| Wrapped(a)
     );
+}
+
+test "sealed type view renders published types: a row variable ending both a record and a tag union" {
+    // Found by `fuzz-check-syntax`. A rigid written as both `{ ..v }` and
+    // `[A, ..v]` is one variable of two row kinds (design.md "Record Row
+    // Variables"). Checking rejects the second row's tail where it is
+    // written, so publication never reaches it as both kinds of row tail: in
+    // one annotation, in one a caller then uses, and in an alias declaration.
+    try expectViewRendersPublishedTypesAfterErrors(
+        \\f : {..v}, [A, ..v] -> Str
+        \\f = |_, _| ""
+    , &.{"Type Mismatch"});
+    try expectViewRendersPublishedTypesAfterErrors(
+        \\f : {..v} -> [A, ..v]
+        \\f = |_| A
+        \\
+        \\g = |r| f(r)
+    , &.{"Type Mismatch"});
+    try expectViewRendersPublishedTypesAfterErrors(
+        \\T(v) : ({..v}, [A, ..v])
+        \\
+        \\f : T(v) -> Str
+        \\f = |_| ""
+    , &.{"Type Mismatch"});
+}
+
+test "sealed type view publishes a nominal whose backing applies a number type to arguments" {
+    // Number types take no type arguments. Checking rejects the application,
+    // and publication accepts the rejected declaration and the value that
+    // uses it.
+    try expectViewRendersPublishedTypesAfterErrors(
+        \\Foo := [Val(I64(U8))]
+        \\
+        \\foo : Foo
+        \\foo = Foo.Val(1)
+    , &.{"Too Many Args"});
+}
+
+test "sealed type view publishes a nominal whose backing applies a requires for-clause alias to arguments" {
+    // A `requires` for-clause alias takes no type arguments. Checking
+    // rejects the application, and publication accepts the rejected
+    // declaration and the value that uses it.
+    try expectViewRendersPublishedTypesAfterErrors(
+        \\platform ""
+        \\    requires { [Model : m] for main : U8 }
+        \\    exposes []
+        \\    packages {}
+        \\    provides {}
+        \\
+        \\X := [A(Model(U8))]
+        \\
+        \\x : X
+        \\x = X.A(1)
+    , &.{"Too Many Args"});
 }

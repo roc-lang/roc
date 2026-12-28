@@ -11,8 +11,10 @@
 //! failure path: every column holds the same entries whichever storage backs
 //! it.
 //!
-//! No reader relies on a column's address across appends. `seal` returns the
-//! unused tail of a reservation to the kernel and forbids further growth.
+//! No reader relies on a column's address across appends. `seal` releases the
+//! column's unused capacity (a reservation's unused tail goes back to the
+//! kernel, and an allocated column moves into a block that holds exactly its
+//! entries) and forbids further growth.
 //! Serialization writes the logical length only, and `deserializeInto`
 //! returns a borrowed view over the serialized bytes. A borrowed view reads
 //! and writes its entries where they lie and owns nothing. The first growth of
@@ -43,6 +45,15 @@ const reservation_growth_factor: usize = 4;
 
 /// The most entries a column holds: indices and range counts are `u32`.
 const max_len: usize = std.math.maxInt(u32);
+
+/// Whether this build hunts stale borrows. A Debug build moves a column on
+/// every growth step: an allocated column to a fresh allocation instead of
+/// growing it in place, and a reserved column to a fresh reservation whose
+/// predecessor is made inaccessible (`Reservation.retire`) instead of
+/// committing more of the one it has. A slice or pointer held across a growth
+/// then reads memory that is gone. It also overwrites the entries a shrink
+/// drops with `undefined`.
+const hunt_stale_borrows = @import("builtin").mode == .debug;
 
 const Storage = enum {
     /// Grows through the allocator passed to each growing call.
@@ -168,7 +179,8 @@ pub fn ReservedList(comptime T: type, comptime density: Density) type {
                     new_capacity = @min(new_capacity, max_len);
                     const old_len = self.items.len;
                     const old_block = self.items.ptr[0..self.capacity];
-                    const block = if (gpa.remap(old_block, new_capacity)) |remapped| remapped else blk: {
+                    const remapped: ?[]T = if (hunt_stale_borrows) null else gpa.remap(old_block, new_capacity);
+                    const block = if (remapped) |in_place| in_place else blk: {
                         const fresh = try gpa.alloc(T, new_capacity);
                         @memcpy(fresh[0..old_len], self.items);
                         storage_work.add(.bytes_copied, old_len * @sizeOf(T));
@@ -179,6 +191,10 @@ pub fn ReservedList(comptime T: type, comptime density: Density) type {
                     self.capacity = block.len;
                 },
                 .reserved => {
+                    if (hunt_stale_borrows and self.reservation.bytes.len != 0) {
+                        storage_work.add(.relocations, 1);
+                        return self.moveToReservation(gpa, needed_bytes);
+                    }
                     if (needed_bytes > self.reservation.bytes.len and self.reservation.bytes.len != 0) {
                         if (comptime zeroed_pages.can_remap_reservations) {
                             try self.reservation.relocateLinux(try reservationBytes(needed_bytes), density);
@@ -215,7 +231,7 @@ pub fn ReservedList(comptime T: type, comptime density: Density) type {
             storage_work.add(.bytes_copied, self.items.len * @sizeOf(T));
             switch (self.storage) {
                 .allocated => if (self.capacity != 0) gpa.free(self.items.ptr[0..self.capacity]),
-                .reserved => self.reservation.release(),
+                .reserved => if (hunt_stale_borrows) self.reservation.retire() else self.reservation.release(),
                 .borrowed => {},
             }
             self.storage = .reserved;
@@ -265,6 +281,8 @@ pub fn ReservedList(comptime T: type, comptime density: Density) type {
         /// appended again are written in full.
         pub fn shrinkRetainingCapacity(self: *Self, new_len: usize) void {
             std.debug.assert(new_len <= self.items.len);
+            // A borrowed column's entries belong to the serialized bytes.
+            if (hunt_stale_borrows and self.storage != .borrowed) @memset(self.items[new_len..], undefined);
             self.items.len = new_len;
         }
 
@@ -276,13 +294,47 @@ pub fn ReservedList(comptime T: type, comptime density: Density) type {
             return cloned;
         }
 
-        /// Return a reservation's unused tail to the kernel and forbid growth.
-        pub fn seal(self: *Self) void {
-            if (self.storage == .reserved and self.reservation.bytes.len != 0) {
-                self.reservation.trim(self.items.len * @sizeOf(T));
-                self.refreshFromReservation();
+        /// Release the column's unused capacity and forbid growth: a
+        /// reservation returns its unused tail to the kernel, and an allocated
+        /// column moves into a block that holds exactly its entries.
+        pub fn seal(self: *Self, gpa: Allocator) Allocator.Error!void {
+            switch (self.storage) {
+                .reserved => if (self.reservation.bytes.len != 0) {
+                    self.reservation.trim(self.items.len * @sizeOf(T));
+                    self.refreshFromReservation();
+                },
+                .allocated => try self.releaseUnusedAllocation(gpa),
+                .borrowed => {},
             }
             self.sealed = true;
+        }
+
+        /// Forbid growth of a view over serialized bytes, which owns nothing
+        /// to release.
+        pub fn sealView(self: *Self) void {
+            std.debug.assert(self.storage == .borrowed);
+            self.sealed = true;
+        }
+
+        fn releaseUnusedAllocation(self: *Self, gpa: Allocator) Allocator.Error!void {
+            if (self.capacity == self.items.len) return;
+            const old_block = self.items.ptr[0..self.capacity];
+            const length = self.items.len;
+            if (length == 0) {
+                gpa.free(old_block);
+                self.items = &.{};
+                self.capacity = 0;
+                return;
+            }
+            const block = if (gpa.remap(old_block, length)) |remapped| remapped else blk: {
+                const fresh = try gpa.alloc(T, length);
+                @memcpy(fresh, self.items);
+                storage_work.add(.bytes_copied, length * @sizeOf(T));
+                gpa.free(old_block);
+                break :blk fresh;
+            };
+            self.items = block[0..length];
+            self.capacity = block.len;
         }
 
         /// A range from `start_int` to the end of the column.
@@ -562,9 +614,15 @@ pub fn ReservedColumns(comptime T: type, comptime density: Density) type {
             return cloned;
         }
 
-        /// Seal every column.
-        pub fn seal(self: *Self) void {
-            inline for (field_names) |name| @field(self.columns, name).seal();
+        /// Seal every column, releasing its unused capacity.
+        pub fn seal(self: *Self, gpa: Allocator) Allocator.Error!void {
+            inline for (field_names) |name| try @field(self.columns, name).seal(gpa);
+            self.refreshCapacity();
+        }
+
+        /// Forbid growth of views over serialized bytes.
+        pub fn sealView(self: *Self) void {
+            inline for (field_names) |name| @field(self.columns, name).sealView();
             self.refreshCapacity();
         }
 
@@ -610,13 +668,21 @@ pub fn ReservedColumns(comptime T: type, comptime density: Density) type {
         pub const Serialized = extern struct {
             columns: SerializedColumns,
 
-            /// Reject a column extent that reaches outside the buffer.
-            pub fn validateRelocations(self: *const Serialized, backing_len: u64) error{CorruptArtifact}!void {
-                const row_count = @field(self.columns, field_names[0]).len;
+            /// The row count: the length of the first column, which
+            /// `validateShape` checks every other column matches.
+            pub fn len(self: *const Serialized) u64 {
+                return @field(self.columns, field_names[0]).len;
+            }
+
+            /// Every column holds the same number of rows, as `serialize`
+            /// writes them. Called by `validateSerializedRelocations` after
+            /// each column's extent is validated, which only Debug builds
+            /// run over cache entries (`base.checks_cache_contents`), where a
+            /// failure is a compiler invariant. Constant time.
+            pub fn validateShape(self: *const Serialized) error{CorruptArtifact}!void {
+                const row_count = self.len();
                 inline for (field_names) |name| {
-                    const column = &@field(self.columns, name);
-                    if (column.len != row_count) return error.CorruptArtifact;
-                    try column.validateRelocations(backing_len);
+                    if (@field(self.columns, name).len != row_count) return error.CorruptArtifact;
                 }
             }
 
@@ -690,7 +756,7 @@ test "sealing trims the reservation, and serialization round-trips the logical l
     var list = try ReservedList(u32, .dense).init(testing.allocator, 1 << 18);
     defer list.deinit(testing.allocator);
     for (0..5000) |i| _ = try list.append(testing.allocator, @intCast(i * 7));
-    list.seal();
+    try list.seal(testing.allocator);
     try testing.expect(list.reservation.bytes.len < (1 << 20));
     try testing.expectEqual(@as(u32, 4999 * 7), list.items[4999]);
 
@@ -721,6 +787,21 @@ test "sealing trims the reservation, and serialization round-trips the logical l
     defer copied.deinit(testing.allocator);
     _ = try copied.append(testing.allocator, 1);
     try testing.expectEqual(@as(u64, 5001), copied.len());
+}
+
+test "sealing an allocated column releases its unused capacity" {
+    var list = try ReservedList(u32, .dense).init(testing.allocator, 4);
+    defer list.deinit(testing.allocator);
+    for (0..100) |i| _ = try list.append(testing.allocator, @intCast(i * 3));
+    try testing.expect(list.capacity > list.items.len);
+    try list.seal(testing.allocator);
+    try testing.expectEqual(list.items.len, list.capacity);
+    for (list.items, 0..) |item, i| try testing.expectEqual(@as(u32, @intCast(i * 3)), item);
+
+    var empty = try ReservedList(u64, .dense).init(testing.allocator, 16);
+    defer empty.deinit(testing.allocator);
+    try empty.seal(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), empty.capacity);
 }
 
 test "a borrowed view copies itself into allocated storage on its first growth" {
@@ -883,22 +964,31 @@ test "an allocation failure at any column of an append leaves every column at th
     }
 }
 
-test "serialized columns reject inconsistent extents and row counts" {
+test "serialized lists reject inconsistent extents" {
     const List = ReservedList(u32, .dense);
     var single: List.Serialized = .{ .offset = 0, .len = 2, .capacity = 3 };
     try testing.expectError(error.CorruptArtifact, single.validateRelocations(16));
     single = .{ .offset = 0, .len = @as(u64, std.math.maxInt(u32)) + 1, .capacity = @as(u64, std.math.maxInt(u32)) + 1 };
     try testing.expectError(error.CorruptArtifact, single.validateRelocations(std.math.maxInt(u64)));
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13537
+// Debug builds check every cache entry they load through
+// `validateSerializedRelocations`, which must report columns whose row
+// counts disagree, so a writer that broke the columns' lockstep trips the
+// invariant on load.
+test "debug cache checks report serialized columns whose row counts disagree" {
+    const serde_validation = @import("serde_validation.zig");
     const Columns = ReservedColumns(Row, .dense);
     var columns: Columns.Serialized = .{ .columns = .{
         .wide = .{ .offset = 0, .len = 2, .capacity = 2 },
         .narrow = .{ .offset = 16, .len = 1, .capacity = 1 },
         .mid = .{ .offset = 20, .len = 2, .capacity = 2 },
     } };
-    try testing.expectError(error.CorruptArtifact, columns.validateRelocations(28));
+    try testing.expectError(error.CorruptArtifact, serde_validation.validateSerializedRelocations(Columns.Serialized, &columns, 28));
     columns.columns.narrow.len = 2;
     columns.columns.narrow.capacity = 2;
-    try columns.validateRelocations(28);
+    try serde_validation.validateSerializedRelocations(Columns.Serialized, &columns, 28);
 }
 
 test "reserved columns report unrepresentable element extents as allocation failure" {
@@ -912,7 +1002,7 @@ test "parallel columns serialize live rows in declared field order" {
     defer original.deinit(testing.allocator);
     _ = try original.append(testing.allocator, .{ .wide = 19, .narrow = 2, .mid = 41 });
     _ = try original.append(testing.allocator, .{ .wide = 23, .narrow = 3, .mid = 43 });
-    original.seal();
+    try original.seal(testing.allocator);
     var writer = CompactWriter.init();
     defer writer.deinit(testing.allocator);
     var header: Columns.Serialized = undefined;
@@ -920,7 +1010,7 @@ test "parallel columns serialize live rows in declared field order" {
     const bytes = try testing.allocator.alignedAlloc(u8, CompactWriter.SERIALIZATION_ALIGNMENT, writer.total_bytes);
     defer testing.allocator.free(bytes);
     _ = try writer.writeToBuffer(bytes);
-    try header.validateRelocations(bytes.len);
+    try @import("serde_validation.zig").validateSerializedRelocations(Columns.Serialized, &header, bytes.len);
     try testing.expect(header.columns.wide.offset < header.columns.narrow.offset);
     try testing.expect(header.columns.narrow.offset < header.columns.mid.offset);
     var view = header.deserializeInto(@intFromPtr(bytes.ptr));

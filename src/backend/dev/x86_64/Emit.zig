@@ -3,12 +3,12 @@
 //! This module provides low-level x86_64 instruction encoding for the dev backend.
 //! It generates machine code bytes that can be executed directly on x86_64 processors.
 //!
-//! The Emit function is parameterized by RocTarget to enable full cross-compilation.
-//! Each target variant is specialized at comptime with the correct calling convention.
+//! The Emit function is parameterized by the dev-backend `Abi`, which selects
+//! the calling convention at comptime.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const RocTarget = @import("roc_target").RocTarget;
+const Abi = @import("../isa.zig").Abi;
 const Registers = @import("Registers.zig");
 const RegisterWidth = Registers.RegisterWidth;
 const SystemV = @import("SystemV.zig");
@@ -17,11 +17,10 @@ const WindowsFastcall = @import("WindowsFastcall.zig");
 const Relocation = @import("../Relocation.zig").IndexedRelocation;
 
 /// x86_64 instruction emitter for generating machine code.
-/// Parameterized by target for cross-compilation support.
-pub fn Emit(comptime target: RocTarget) type {
-    // Validate this is an x86_64 target
-    if (target.toCpuArch() != .x86_64) {
-        @compileError("x86_64.Emit requires an x86_64 target");
+/// Parameterized by the calling convention of the code it emits.
+pub fn Emit(comptime machine_abi: Abi) type {
+    if (machine_abi.isa() != .x86_64) {
+        @compileError("x86_64.Emit requires an x86_64 ABI");
     }
 
     return struct {
@@ -31,31 +30,58 @@ pub fn Emit(comptime target: RocTarget) type {
         pub const GeneralReg = Registers.GeneralReg;
         pub const FloatReg = Registers.FloatReg;
 
-        /// The target this Emit was instantiated for
-        pub const roc_target = target;
+        /// The ABI this Emit was instantiated for
+        pub const code_abi = machine_abi;
 
         /// Calling convention constants derived from target
         pub const CC = struct {
-            pub const PARAM_REGS = if (target.isWindows())
+            pub const PARAM_REGS = if (machine_abi.isWindows())
                 WindowsFastcall.GENERAL_PARAM_REGS
             else
                 SystemV.GENERAL_PARAM_REGS;
 
-            pub const FLOAT_PARAM_REGS = if (target.isWindows())
+            pub const FLOAT_PARAM_REGS = if (machine_abi.isWindows())
                 WindowsFastcall.FLOAT_PARAM_REGS
             else
                 SystemV.FLOAT_PARAM_REGS;
 
-            pub const RETURN_REGS = if (target.isWindows())
+            pub const RETURN_REGS = if (machine_abi.isWindows())
                 [_]Registers.GeneralReg{.RAX}
             else
                 [_]Registers.GeneralReg{ .RAX, .RDX };
 
-            pub const SHADOW_SPACE: u8 = if (target.isWindows()) 32 else 0;
+            pub const SHADOW_SPACE: u8 = if (machine_abi.isWindows()) 32 else 0;
             pub const SCRATCH_REG = Registers.GeneralReg.R11;
             pub const BASE_PTR = Registers.GeneralReg.RBP;
             pub const STACK_PTR = Registers.GeneralReg.RSP;
             pub const STACK_ALIGNMENT: u32 = 16;
+
+            /// Roc-internal return registers, in order, for results of
+            /// compiled-proc calls; a result of several words fills them from
+            /// the first.
+            pub const ROC_RET_REGS = [_]Registers.GeneralReg{ .RAX, .RDX, .RCX, .R8, .R9, .R10, .R11, .RDI, .RSI };
+            /// Register that addresses the caller's stack arguments in
+            /// internal procs that receive them. The frame pointer does, since
+            /// incoming arguments sit at a fixed offset above it.
+            pub const CALLER_STACK_ARG_BASE_REG = BASE_PTR;
+            /// Offset of the first incoming stack argument from
+            /// `CALLER_STACK_ARG_BASE_REG`: the saved frame pointer and the
+            /// return address, then the shadow space.
+            pub const INCOMING_STACK_ARG_BASE_OFFSET: i32 = 16 + @as(i32, SHADOW_SPACE);
+            /// Register a frame-replacing call hands to the frame teardown:
+            /// the callee's address. It carries no argument, is not
+            /// callee-saved, and is not used by address materialization.
+            pub const TAIL_CALL_TARGET_REG = Registers.GeneralReg.R11;
+            /// The stack-pointer distance to the callee's frame. x86_64's
+            /// tail calls do not use it; R10 is free for it like R11.
+            pub const TAIL_CALL_DELTA_REG = Registers.GeneralReg.R10;
+            /// Callee-saved register that holds an entrypoint's result pointer.
+            pub const RESULT_PTR_SAVE_REG = Registers.GeneralReg.RBX;
+            /// Callee-saved register that holds the RocOps pointer.
+            pub const ROC_OPS_SAVE_REG = Registers.GeneralReg.R12;
+            /// Register that holds an immediate result while it is stored
+            /// through the hidden return pointer, which `SCRATCH_REG` holds.
+            pub const RET_PTR_COPY_REG = Registers.GeneralReg.RAX;
 
             /// Align a stack size to the platform's required alignment.
             pub fn alignStackSize(size: u32) u32 {
@@ -700,6 +726,24 @@ pub fn Emit(comptime target: RocTarget) type {
                 try self.buf.append(self.allocator, 0x89); // MOV r/m, r
             }
             try self.emitModRmDisp(src.enc(), base, disp);
+        }
+
+        /// LOCK ADD QWORD [base + disp], src: an atomic read-modify-write add.
+        pub fn lockAddMemReg(self: *Self, base: GeneralReg, disp: i32, src: GeneralReg) Allocator.Error!void {
+            try self.buf.append(self.allocator, 0xF0); // LOCK
+            try self.emitRex(.w64, src, base);
+            try self.buf.append(self.allocator, 0x01); // ADD r/m64, r64
+            try self.emitModRmDisp(src.enc(), base, disp);
+        }
+
+        /// LOCK XADD QWORD [base + disp], reg: atomically adds `reg` to the
+        /// memory operand and leaves the memory operand's previous value in
+        /// `reg`. A locked instruction is a full barrier.
+        pub fn lockXaddMemReg(self: *Self, base: GeneralReg, disp: i32, reg: GeneralReg) Allocator.Error!void {
+            try self.buf.append(self.allocator, 0xF0); // LOCK
+            try self.emitRex(.w64, reg, base);
+            try self.buf.appendSlice(self.allocator, &.{ 0x0F, 0xC1 }); // XADD r/m64, r64
+            try self.emitModRmDisp(reg.enc(), base, disp);
         }
 
         /// MOVZX r32, BYTE [base + disp] (zero-extend byte to 64 bits)
@@ -1364,7 +1408,7 @@ pub fn Emit(comptime target: RocTarget) type {
 }
 
 // Target-specific Emit types for cross-platform testing
-const LinuxEmit = Emit(.x64linux);
+const LinuxEmit = Emit(.x86_64_sysv);
 
 // Tests
 
@@ -1525,6 +1569,17 @@ test "imul reg64, reg64 - all combinations" {
             try std.testing.expect(found_0f);
         }
     }
+}
+
+test "mul r64 encodes the widening unsigned multiply" {
+    var emit = LinuxEmit.init(std.testing.allocator);
+    defer emit.deinit();
+
+    // mul rcx = 48 F7 E1; mul r9 = 49 F7 E1; mul rsi = 48 F7 E6
+    try emit.mulReg(.w64, .RCX);
+    try emit.mulReg(.w64, .R9);
+    try emit.mulReg(.w64, .RSI);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0x48, 0xF7, 0xE1, 0x49, 0xF7, 0xE1, 0x48, 0xF7, 0xE6 }, emit.buf.items);
 }
 
 test "cmp reg64, reg64 - all combinations" {
@@ -2080,6 +2135,39 @@ test "movMemReg 32-bit width" {
     try emit.movMemReg(.w32, .RBP, -16, .RAX);
     // opcode (89) + ModRM (45) + disp8 (-16)
     try std.testing.expectEqualSlices(u8, &[_]u8{ 0x89, 0x45, 0xF0 }, emit.buf.items);
+}
+
+test "lockAddMemReg encodes LOCK ADD r/m64, r64" {
+    var emit = LinuxEmit.init(std.testing.allocator);
+    defer emit.deinit();
+
+    // lock add [rax-8], rcx
+    try emit.lockAddMemReg(.RAX, -8, .RCX);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0xF0, 0x48, 0x01, 0x48, 0xF8 }, emit.buf.items);
+
+    emit.buf.clearRetainingCapacity();
+    // lock add [r12-8], r9 needs REX.R, REX.B, and a SIB byte
+    try emit.lockAddMemReg(.R12, -8, .R9);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0xF0, 0x4D, 0x01, 0x4C, 0x24, 0xF8 }, emit.buf.items);
+
+    emit.buf.clearRetainingCapacity();
+    // lock add [rax+0x100], rcx takes a 32-bit displacement
+    try emit.lockAddMemReg(.RAX, 0x100, .RCX);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0xF0, 0x48, 0x01, 0x88, 0x00, 0x01, 0x00, 0x00 }, emit.buf.items);
+}
+
+test "lockXaddMemReg encodes LOCK XADD r/m64, r64" {
+    var emit = LinuxEmit.init(std.testing.allocator);
+    defer emit.deinit();
+
+    // lock xadd [rdx-8], rsi
+    try emit.lockXaddMemReg(.RDX, -8, .RSI);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0xF0, 0x48, 0x0F, 0xC1, 0x72, 0xF8 }, emit.buf.items);
+
+    emit.buf.clearRetainingCapacity();
+    // lock xadd [r13+0], r10: R13 as a base takes an explicit displacement, not RIP-relative
+    try emit.lockXaddMemReg(.R13, 0, .R10);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0xF0, 0x4D, 0x0F, 0xC1, 0x55, 0x00 }, emit.buf.items);
 }
 
 test "movMemReg 8-bit width" {

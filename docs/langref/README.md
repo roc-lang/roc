@@ -1,5 +1,3 @@
-⚠️ **NOTE:** This reference describes Roc's current development version. Features and behavior may change before 0.1.0. Known limitations are noted in the relevant sections. If you'd like to contribute to this (other than minor corrections of obvious mistakes), **definitely** mention it in the [langref Zulip channel](https://roc.zulipchat.com/#narrow/channel/316715-contributing/topic/language.20reference/with/564909757) before getting started on anything!
-
 # Language Reference
 
 This is Roc's language reference (or _langref_ for short).
@@ -20,6 +18,7 @@ If you're looking for a beginner tutorial, check out [roc-lang.org/tutorial](htt
   - [`=` (assignment)](statements#assignment)
     - [Type Annotations](statements#type-annotations)
     - [Reassignment with `var`](statements#reassignment)
+    - [Var Update Calls (`->`)](statements#var-update-calls)
   - [`import`](statements#import)
   - [`dbg`](statements#dbg)
   - [`expect`](statements#expect)
@@ -208,6 +207,14 @@ If you're looking for a beginner tutorial, check out [roc-lang.org/tutorial](htt
     - [Host](platforms#host)
     - [Memory management](platforms#memory-management)
     - [Program start](platforms#program-start)
+
+### Tools
+
+- [The REPL](repl)
+  - [Commands](repl#commands)
+  - [Root Modules](repl#root-modules)
+  - [Running Effects](repl#running-effects)
+  - [Tests in the REPL](repl#tests-in-the-repl)
 
 ### Advanced
 

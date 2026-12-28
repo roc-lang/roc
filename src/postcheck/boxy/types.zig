@@ -38,12 +38,12 @@ pub const ModuleView = struct {
     /// What `Modules.linkName` returns.
     link_name: [32]u8,
 
-    pub fn types(self: *const ModuleView) checked.CheckedTypeStoreView {
-        return self.view.checked_types;
+    pub fn types(self: *const ModuleView) *const checked.CheckedTypeStoreView {
+        return &self.view.checked_types;
     }
 
-    pub fn bodies(self: *const ModuleView) checked.CheckedBodies {
-        return self.view.checked_bodies;
+    pub fn bodies(self: *const ModuleView) *const checked.CheckedBodies {
+        return &self.view.checked_bodies;
     }
 
     pub fn nameStore(self: *const ModuleView) *const names.CanonicalNameStore {
@@ -149,7 +149,7 @@ pub const ModuleNames = struct {
         self.content_named.deinit(allocator);
     }
 
-    pub fn of(self: *const ModuleNames, view: checked.ImportedModuleView) [32]u8 {
+    pub fn of(self: *const ModuleNames, view: *const checked.ImportedModuleView) [32]u8 {
         if (self.content_named.contains(view.key.bytes)) return view.module_identity.stable_hash;
         return stableName(view);
     }
@@ -158,7 +158,7 @@ pub const ModuleNames = struct {
     pub fn fromViews(allocator: Allocator, views: []const checked.ImportedModuleView) Allocator.Error!ModuleNames {
         var owners: std.AutoHashMapUnmanaged([32]u8, ?[32]u8) = .empty;
         defer owners.deinit(allocator);
-        for (views) |view| {
+        for (views) |*view| {
             const entry = try owners.getOrPut(allocator, stableName(view));
             if (!entry.found_existing) {
                 entry.value_ptr.* = view.module_identity.stable_hash;
@@ -168,14 +168,14 @@ pub const ModuleNames = struct {
         }
         var result: ModuleNames = .{};
         errdefer result.deinit(allocator);
-        for (views) |view| {
+        for (views) |*view| {
             if (owners.get(stableName(view)).? == null) try result.content_named.put(allocator, view.key.bytes, {});
         }
         return result;
     }
 
     /// The name a body edit leaves alone (`fromViews`).
-    pub fn stableName(view: checked.ImportedModuleView) [32]u8 {
+    pub fn stableName(view: *const checked.ImportedModuleView) [32]u8 {
         var hasher = base.Sha256.init(.{});
         hasher.update("roc.boxy.module_name.v1");
         hasher.update(view.module_env.module_name);
@@ -212,13 +212,13 @@ pub const Modules = struct {
     }
 
     /// Add a module unless one with the same key is present.
-    pub fn add(self: *Modules, view: checked.ImportedModuleView) Allocator.Error!ModuleIndex {
+    pub fn add(self: *Modules, view: *const checked.ImportedModuleView) Allocator.Error!ModuleIndex {
         const entry = try self.by_key.getOrPut(self.allocator, view.key.bytes);
         if (entry.found_existing) return entry.value_ptr.*;
         const index: ModuleIndex = @fromBackingInt(@intCast(self.views.items.len));
         entry.value_ptr.* = index;
         const link_name = if (self.link_names) |link_names| link_names.of(view) else view.module_identity.stable_hash;
-        try self.views.append(self.allocator, .{ .index = index, .key = view.key.digest(), .view = view, .link_name = link_name });
+        try self.views.append(self.allocator, .{ .index = index, .key = view.key.digest(), .view = view.*, .link_name = link_name });
         try self.by_identity.put(self.allocator, view.module_identity.stable_hash, index);
         const named = try self.by_link_name.getOrPut(self.allocator, link_name);
         if (!named.found_existing) named.value_ptr.* = index;
@@ -508,7 +508,7 @@ pub const Env = struct {
         if (module != self.module) return null;
         if (self.positions) |positions| {
             std.debug.assert(positions.vars.ptr == self.vars.ptr and positions.vars.len == self.vars.len);
-            return positions.map.get(id) orelse return null;
+            return positions.get(id) orelse return null;
         }
         for (self.vars, 0..) |variable, index| {
             if (variable == id) return index;
@@ -587,7 +587,7 @@ pub const LazySubstitution = struct {
                 try bindings.append(allocator, .{ .variable = ty, .source = resolved.source });
                 if (!resolved.descend) continue;
             }
-            switch (store.payload(ty)) {
+            switch (store.payloadTag(ty)) {
                 // Use precisely the converter's row flattening and alias
                 // traversal, with the field-kind reads finish performs too.
                 .alias, .record, .tag_union, .tuple, .function, .nominal => {
@@ -705,25 +705,76 @@ pub fn CheckedTypeMap(comptime V: type) type {
 /// The position of each variable of a scope's variable list `vars`, for
 /// `Env.lookup`: a variable listed twice (an enclosing scheme's variable that
 /// a generalized local's scheme lists again) is at its first position, where
-/// a scan finds it.
+/// a scan finds it. A sorted index uses space proportional to the scope's
+/// variable count, independent of how far apart their checked ids are.
 pub const VarPositions = struct {
     vars: []const checked.CheckedTypeId,
-    map: CheckedTypeMap(u32) = .empty,
+    /// The sorted, distinct prefix of an allocation of `vars.len` entries.
+    sorted: []const Entry,
+
+    const Entry = struct {
+        variable: checked.CheckedTypeId,
+        position: u32,
+
+        fn lessThan(_: void, a: Entry, b: Entry) bool {
+            if (a.variable != b.variable) return @backingInt(a.variable) < @backingInt(b.variable);
+            return a.position < b.position;
+        }
+    };
 
     pub fn init(allocator: Allocator, vars: []const checked.CheckedTypeId) Allocator.Error!VarPositions {
-        var positions: VarPositions = .{ .vars = vars };
-        errdefer positions.deinit(allocator);
-        for (vars, 0..) |variable, index| {
-            const entry = try positions.map.getOrPut(allocator, variable);
-            if (!entry.found_existing) entry.value_ptr.* = @intCast(index);
+        const entries = try allocator.alloc(Entry, vars.len);
+        for (entries, vars, 0..) |*entry, variable, index| {
+            entry.* = .{ .variable = variable, .position = @intCast(index) };
         }
-        return positions;
+        std.mem.sortUnstable(Entry, entries, {}, Entry.lessThan);
+        var len: usize = 0;
+        for (entries) |entry| {
+            if (len != 0 and entries[len - 1].variable == entry.variable) continue;
+            entries[len] = entry;
+            len += 1;
+        }
+        return .{ .vars = vars, .sorted = entries[0..len] };
+    }
+
+    fn get(self: *const VarPositions, variable: checked.CheckedTypeId) ?u32 {
+        var low: usize = 0;
+        var high = self.sorted.len;
+        while (low < high) {
+            const mid = low + (high - low) / 2;
+            const entry = self.sorted[mid];
+            if (entry.variable == variable) return entry.position;
+            if (@backingInt(entry.variable) < @backingInt(variable)) low = mid + 1 else high = mid;
+        }
+        return null;
     }
 
     pub fn deinit(self: *VarPositions, allocator: Allocator) void {
-        self.map.deinit(allocator);
+        allocator.free(self.sorted.ptr[0..self.vars.len]);
     }
 };
+
+test "Boxy scope lookup preserves first positions across sparse checked ids" {
+    const testing = std.testing;
+    const source = check.CheckedTypeIds.fromVar(@fromBackingInt(17));
+    const distant = check.CheckedTypeIds.fromVar(@fromBackingInt(1 << 24));
+    const synthesized = check.CheckedTypeIds.fromSynthesized(17);
+    const vars = [_]checked.CheckedTypeId{ synthesized, distant, source, distant, synthesized };
+    var positions = try VarPositions.init(testing.allocator, &vars);
+    defer positions.deinit(testing.allocator);
+
+    const bound = [_]TypeId{ @fromBackingInt(10), @fromBackingInt(11), @fromBackingInt(12), @fromBackingInt(13), @fromBackingInt(14) };
+    const env: Env = .{ .module = @fromBackingInt(2), .vars = &vars, .bound = &bound, .positions = &positions };
+    try testing.expectEqual(@as(?TypeId, bound[0]), env.lookup(env.module, synthesized));
+    try testing.expectEqual(@as(?TypeId, bound[1]), env.lookup(env.module, distant));
+    try testing.expectEqual(@as(?TypeId, bound[2]), env.lookup(env.module, source));
+    try testing.expectEqual(null, env.lookup(env.module, check.CheckedTypeIds.fromVar(@fromBackingInt(18))));
+    try testing.expectEqual(null, env.lookup(@fromBackingInt(1), source));
+
+    var empty = try VarPositions.init(testing.allocator, &.{});
+    defer empty.deinit(testing.allocator);
+    try testing.expectEqual(null, empty.get(source));
+}
 
 /// How many erased-callable slots a value of a type holds
 /// (`Converter.erasedResultSlots`).
@@ -731,14 +782,25 @@ pub const ErasedSlots = enum(u32) { none = 0, single = 1, several = 2 };
 
 /// The program-wide type store.
 pub const Store = struct {
+    /// What is reachable from a node.
+    const Reach = packed struct(u8) {
+        /// Whether the node's representation is independent of every type
+        /// variable: no `variable` node is reachable from it except through a
+        /// function type, whose values are erased callables.
+        closed: bool,
+        /// Unlike representation closure, includes function arguments and results.
+        variable_free: bool,
+        /// Whether no variable, kind variable or closed row node
+        /// (`tail_node_of`) is reachable from the node, function arguments and
+        /// results included. Such a type has no position an instantiation binds.
+        binding_free: bool,
+        _: u5 = 0,
+    };
+
     allocator: Allocator,
     nodes: std.ArrayList(Node) = .empty,
-    /// Whether each node's representation is independent of every type
-    /// variable: no `variable` node is reachable from it except through a
-    /// function type, whose values are erased callables.
-    closed_flags: std.ArrayList(bool) = .empty,
-    /// Unlike representation closure, includes function arguments and results.
-    variable_free_flags: std.ArrayList(bool) = .empty,
+    /// What is reachable from each node, computed as it is interned.
+    reach: std.ArrayList(Reach) = .empty,
     /// The payload of each presence-slot type (design.md "Field Kinds"),
     /// recorded as `intern` meets its reserved labels, which no source type
     /// can spell, however the type came to be interned.
@@ -760,6 +822,13 @@ pub const Store = struct {
     /// over the module's whole id range; this one keeps its storage across
     /// walks, so a walk pays only for the entries it adds.
     checked_walk: CheckedTypeMap(void) = .empty,
+    /// The work lists of finished `Converter.convert` calls, kept with their
+    /// capacity for later ones. Each conversion takes its own, so one that a
+    /// conversion's step starts never moves the outer one's lists.
+    convert_pool: std.ArrayList(ConvertScratch) = .empty,
+    /// The types whose children `Converter.convert` converted, counted in
+    /// tests.
+    test_converted_composites: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
     /// The node `intern` gave each primitive, the variable of each low index,
     /// the empty record and the empty tag union, once one was asked for:
     /// these leaves are asked for far more often than they are new, and
@@ -863,8 +932,7 @@ pub const Store = struct {
     pub fn deinit(self: *Store) void {
         self.presence_payloads.deinit(self.allocator);
         self.nodes.deinit(self.allocator);
-        self.closed_flags.deinit(self.allocator);
-        self.variable_free_flags.deinit(self.allocator);
+        self.reach.deinit(self.allocator);
         self.type_ids.deinit(self.allocator);
         self.fields.deinit(self.allocator);
         self.tags.deinit(self.allocator);
@@ -891,7 +959,60 @@ pub const Store = struct {
         self.decl_keys_indexed.deinit(self.allocator);
         self.decl_by_source.deinit(self.allocator);
         self.decl_sources_indexed.deinit(self.allocator);
+        for (self.convert_pool.items) |*scratch| scratch.deinit(self.allocator);
+        self.convert_pool.deinit(self.allocator);
     }
+
+    /// The work lists of one `Converter.convert`.
+    const ConvertScratch = struct {
+        frames: std.ArrayList(Converter.Frame) = .empty,
+        results: std.ArrayList(TypeId) = .empty,
+        pending: std.ArrayList(Converter.Child) = .empty,
+        reaches: std.ArrayList(bool) = .empty,
+        /// The row a `Converter.finish` of a record or tag union builds.
+        fields: std.ArrayList(Field) = .empty,
+        tags: std.ArrayList(TagInput) = .empty,
+        /// What this call converted that no table of the store keeps, so a
+        /// type the call reaches again is one it already converted.
+        converted: std.AutoHashMapUnmanaged(ClosedKey, ClosedMemo) = .empty,
+
+        /// The most entries `converted` keeps room for between calls:
+        /// clearing it costs its capacity, which one large conversion would
+        /// otherwise charge every later one.
+        const retained_converted_capacity = 256;
+
+        fn isEmpty(self: *const ConvertScratch) bool {
+            return self.frames.items.len == 0 and self.results.items.len == 0 and
+                self.pending.items.len == 0 and self.reaches.items.len == 0 and
+                self.fields.items.len == 0 and self.tags.items.len == 0 and
+                self.converted.count() == 0;
+        }
+
+        fn clear(self: *ConvertScratch, allocator: Allocator) void {
+            self.frames.clearRetainingCapacity();
+            self.results.clearRetainingCapacity();
+            self.pending.clearRetainingCapacity();
+            self.reaches.clearRetainingCapacity();
+            self.fields.clearRetainingCapacity();
+            self.tags.clearRetainingCapacity();
+            if (self.converted.count() != 0) {
+                if (self.converted.capacity() > retained_converted_capacity)
+                    self.converted.clearAndFree(allocator)
+                else
+                    self.converted.clearRetainingCapacity();
+            }
+        }
+
+        fn deinit(self: *ConvertScratch, allocator: Allocator) void {
+            self.frames.deinit(allocator);
+            self.results.deinit(allocator);
+            self.pending.deinit(allocator);
+            self.reaches.deinit(allocator);
+            self.fields.deinit(allocator);
+            self.tags.deinit(allocator);
+            self.converted.deinit(allocator);
+        }
+    };
 
     /// The declaration with nominal key `key` in `view`'s type store.
     /// The nominal declaration of `view` declared at source statement
@@ -975,58 +1096,79 @@ pub const Store = struct {
     }
 
     pub fn isClosed(self: *const Store, id: TypeId) bool {
-        return self.closed_flags.items[@backingInt(id)];
+        return self.reach.items[@backingInt(id)].closed;
     }
 
     pub fn isVariableFree(self: *const Store, id: TypeId) bool {
-        return self.variable_free_flags.items[@backingInt(id)];
+        return self.reach.items[@backingInt(id)].variable_free;
     }
 
     /// Computed once from interned children; adapters need signature variables
     /// even though an erased callable itself always has a closed layout.
     fn inputVariableFree(self: *const Store, node: NodeInput) bool {
+        return self.inputFree(node, isVariableFree);
+    }
+
+    /// Whether `id` has no position an instantiation binds
+    /// (`Reach.binding_free`), so relating it to another type binds nothing.
+    pub fn isBindingFree(self: *const Store, id: TypeId) bool {
+        return self.reach.items[@backingInt(id)].binding_free;
+    }
+
+    fn inputBindingFree(self: *const Store, node: NodeInput) bool {
+        const tail_node = switch (node) {
+            .record => |record| record.tail_node,
+            .tag_union => |tag_union| tag_union.tail_node,
+            .primitive, .empty_record, .tuple, .list, .box, .nominal, .function, .variable => null,
+        };
+        return tail_node == null and self.inputFree(node, isBindingFree);
+    }
+
+    /// Whether `node` is no variable, has no kind variable, and `childFree`
+    /// holds of its every child.
+    fn inputFree(self: *const Store, node: NodeInput, comptime childFree: fn (*const Store, TypeId) bool) bool {
         switch (node) {
             .primitive, .empty_record => {},
             .variable => return false,
-            .list, .box => |child| return self.isVariableFree(child),
+            .list, .box => |child| return childFree(self, child),
             .record => |record| {
                 for (record.fields) |field| {
-                    if (field.kind == .variable_slot or !self.isVariableFree(field.ty)) return false;
+                    if (field.kind == .variable_slot or !childFree(self, field.ty)) return false;
                 }
                 if (record.ext) |ext| {
-                    if (!self.isVariableFree(ext)) return false;
+                    if (!childFree(self, ext)) return false;
                 }
                 if (record.declared) |declared| {
                     for (declared.padding) |child| {
-                        if (!self.isVariableFree(child)) return false;
+                        if (!childFree(self, child)) return false;
                     }
                 }
             },
             .tuple => |items| {
                 for (items) |child| {
-                    if (!self.isVariableFree(child)) return false;
+                    if (!childFree(self, child)) return false;
                 }
             },
             .tag_union => |tags| {
                 for (tags.tags) |tag| {
                     for (tag.payloads) |child| {
-                        if (!self.isVariableFree(child)) return false;
+                        if (!childFree(self, child)) return false;
                     }
                 }
                 if (tags.ext) |ext| {
-                    if (!self.isVariableFree(ext)) return false;
+                    if (!childFree(self, ext)) return false;
                 }
             },
             .nominal => |nominal| {
                 for (nominal.args) |child| {
-                    if (!self.isVariableFree(child)) return false;
+                    if (!childFree(self, child)) return false;
                 }
             },
             .function => |function| {
                 for (function.args) |child| {
-                    if (!self.isVariableFree(child)) return false;
+                    if (!childFree(self, child)) return false;
                 }
-                return self.isVariableFree(function.ret);
+                return childFree(self, function.ret);
             },
         }
         return true;
@@ -1234,8 +1376,16 @@ pub const Store = struct {
             .tag_union => |tag_union| if (tag_union.tail_node) |position| try self.tail_node_of.put(self.allocator, id, position),
             .primitive, .empty_record, .tuple, .list, .box, .nominal, .function, .variable => {},
         }
-        try self.closed_flags.append(self.allocator, closed);
-        try self.variable_free_flags.append(self.allocator, self.inputVariableFree(node));
+        const variable_free = self.inputVariableFree(node);
+        const binding_free = variable_free and self.inputBindingFree(node);
+        // A closed remainder's fields or tags are the row's own, so
+        // instantiating a binding-free type leaves it as it is.
+        if (std.debug.runtime_safety and binding_free) switch (node) {
+            .record => |record| std.debug.assert(record.ext == null),
+            .tag_union => |tag_union| std.debug.assert(tag_union.ext == null),
+            .primitive, .empty_record, .tuple, .list, .box, .nominal, .function, .variable => {},
+        };
+        try self.reach.append(self.allocator, .{ .closed = closed, .variable_free = variable_free, .binding_free = binding_free });
         switch (node) {
             .tag_union => |tag_union| if (tag_union.ext == null and tag_union.tags.len == 2 and
                 std.mem.eql(u8, self.nameText(tag_union.tags[0].name), missing_label) and
@@ -1474,9 +1624,8 @@ pub const Converter = struct {
         ty: checked.CheckedTypeId,
         /// The checked payload of `ty`, read once by `leaf`.
         payload: checked.CheckedTypePayload,
-        /// `rootHasIdentityVariables` of `ty`, as `leaf` found it; null
-        /// when the converter seals undetermined kinds and memoizes nothing.
-        identity_variables: ?bool,
+        /// `rootHasIdentityVariables` of `ty`, as `leaf` found it.
+        identity_variables: bool,
         /// The children converted so far, in `results`.
         results_start: usize,
         /// Children still to convert, in `pending`.
@@ -1494,17 +1643,18 @@ pub const Converter = struct {
     pub fn convert(self: Converter, module: ModuleIndex, ty: checked.CheckedTypeId, env: Env) Allocator.Error!TypeId {
         if (env.lazy_substitution != null) return LazySubstitution.convert(self, module, ty, env);
         const allocator = self.store.allocator;
-        var frames: std.ArrayList(Frame) = .empty;
-        defer frames.deinit(allocator);
-        var results: std.ArrayList(TypeId) = .empty;
-        defer results.deinit(allocator);
-        var pending: std.ArrayList(Child) = .empty;
-        defer pending.deinit(allocator);
-
+        var scratch = self.store.convert_pool.pop() orelse Store.ConvertScratch{};
+        std.debug.assert(scratch.isEmpty());
+        defer {
+            scratch.clear(allocator);
+            self.store.convert_pool.append(allocator, scratch) catch scratch.deinit(allocator);
+        }
+        const frames = &scratch.frames;
+        const results = &scratch.results;
+        const pending = &scratch.pending;
         // Whether each converted child reaches a record or tag union a scope
         // can name as a closed row node, parallel to `results`.
-        var reaches: std.ArrayList(bool) = .empty;
-        defer reaches.deinit(allocator);
+        const reaches = &scratch.reaches;
 
         // A scope that names closed row nodes converts a type holding one to
         // the node's marked type or to the use's whole value, so a type
@@ -1513,7 +1663,7 @@ pub const Converter = struct {
         var root_reaches = false;
         switch (try self.leaf(module, ty, env, &shared, &root_reaches)) {
             .done => |done| return done,
-            .composite => |composite| try self.pushFrame(&frames, &pending, results.items.len, module, ty, composite),
+            .composite => |composite| try self.pushFrame(frames, pending, results.items.len, module, ty, composite),
         }
         while (frames.items.len > 0) {
             const top = &frames.items[frames.items.len - 1];
@@ -1527,26 +1677,38 @@ pub const Converter = struct {
                         try reaches.append(allocator, child_reaches);
                     },
                     .composite => |composite| {
+                        if (scratch.converted.count() != 0) if (scratch.converted.get(.{ .module = child.module, .ty = child.ty })) |known| {
+                            try results.append(allocator, known.ty);
+                            try reaches.append(allocator, known.reaches_row_node);
+                            continue;
+                        };
                         if (frames.items.len > 1_000_000) invariant("checked type conversion nested past every finite type");
-                        try self.pushFrame(&frames, &pending, results.items.len, child.module, child.ty, composite);
+                        try self.pushFrame(frames, pending, results.items.len, child.module, child.ty, composite);
                     },
                 }
                 continue;
             }
             const frame = frames.pop().?;
+            if (@import("builtin").is_test) self.store.test_converted_composites += 1;
             const children = results.items[frame.results_start..];
-            const built = try self.finish(frame.module, frame.ty, frame.payload, children, env);
+            const built = try self.finish(&scratch, frame.module, frame.ty, frame.payload, children, env);
             const built_reaches = frame.ends_in_uncommitted_tail or std.mem.findScalar(bool, reaches.items[frame.results_start..], true) != null;
             results.shrinkRetainingCapacity(frame.results_start);
             reaches.shrinkRetainingCapacity(frame.results_start);
             pending.shrinkRetainingCapacity(frame.pending_start);
             // A type with no identity variables converts the same under
-            // every environment that names no closed row node it reaches.
+            // every environment that names no closed row node it reaches. An
+            // undetermined field kind is an identity variable, so such a type
+            // also converts the same whether or not undetermined kinds seal.
             const memo: Store.ClosedMemo = .{ .ty = built, .reaches_row_node = built_reaches };
-            if (frame.identity_variables == false and (!built_reaches or try self.namesNoRow(env, &shared))) {
+            if (!frame.identity_variables and (!built_reaches or try self.namesNoRow(env, &shared))) {
                 try self.store.closed_memo.put(allocator, .{ .module = frame.module, .ty = frame.ty }, memo);
-            } else if (schemeKey(frame.module, frame.ty, env)) |key| {
-                if (!self.seal_undetermined_kinds) try self.store.scheme_memo.put(allocator, key, memo);
+            } else if (if (self.seal_undetermined_kinds) null else schemeKey(frame.module, frame.ty, env)) |key| {
+                try self.store.scheme_memo.put(allocator, key, memo);
+            } else if (frames.items.len != 0) {
+                // The environment is one for the whole call, so within it a
+                // type always converts alike.
+                try scratch.converted.put(allocator, .{ .module = frame.module, .ty = frame.ty }, memo);
             }
             if (frames.items.len == 0) return built;
             try results.append(allocator, built);
@@ -1624,7 +1786,7 @@ pub const Converter = struct {
     /// identity variable (`Frame.identity_variables`).
     const Leaf = union(enum) {
         done: TypeId,
-        composite: struct { payload: checked.CheckedTypePayload, identity_variables: ?bool },
+        composite: struct { payload: checked.CheckedTypePayload, identity_variables: bool },
     };
 
     /// The node for `ty` when it needs no children converted first.
@@ -1646,8 +1808,8 @@ pub const Converter = struct {
         }
         if (self.platformIdentity(module, ty)) |solved| return .{ .done = solved };
         const view = self.modules.get(module);
-        const identity_variables: ?bool = if (self.seal_undetermined_kinds) null else try rootHasIdentityVariables(view, ty);
-        if (identity_variables == false) {
+        const identity_variables = try rootHasIdentityVariables(view, ty);
+        if (!identity_variables) {
             if (self.store.closed_memo.get(.{ .module = module, .ty = ty })) |memo| {
                 if (!memo.reaches_row_node or try self.namesNoRow(env, shared)) {
                     reaches.* = memo.reaches_row_node;
@@ -1735,17 +1897,29 @@ pub const Converter = struct {
         };
     }
 
+    /// The numeric default `sealedScheme` seals `variable` (of `module`)
+    /// to, or null when it seals to anything else.
+    pub fn numericDefault(self: Converter, module: ModuleIndex, variable: checked.CheckedTypeId) Allocator.Error!?TypeId {
+        return switch (self.modules.get(module).types().payload(variable)) {
+            .flex, .rigid => |payload| try self.sealNumericDefault(payload),
+            .pending, .field_kind, .err, .alias, .record, .tuple, .nominal, .function, .empty_record, .tag_union, .empty_tag_union => null,
+        };
+    }
+
+    fn sealNumericDefault(self: Converter, variable: checked.CheckedTypeVariable) Allocator.Error!?TypeId {
+        const phase = variable.numeric_default_phase orelse return null;
+        const target = checked.literal_defaulting.defaultTargetForPhase(phase) orelse
+            invariant("a checking-finalized numeric variable reached Boxy lowering unresolved");
+        return switch (target) {
+            .dec => try self.store.primitive(.dec),
+            .str => try self.store.primitive(.str),
+        };
+    }
+
     /// A variable the converting scope does not bind: it seals to its row
     /// default or its numeric default (`CheckedTypePayload.variableSealsToRowDefault`).
     fn sealVariable(self: Converter, variable: checked.CheckedTypeVariable) Allocator.Error!TypeId {
-        if (variable.numeric_default_phase) |phase| {
-            const target = checked.literal_defaulting.defaultTargetForPhase(phase) orelse
-                invariant("a checking-finalized numeric variable reached Boxy lowering unresolved");
-            return switch (target) {
-                .dec => try self.store.primitive(.dec),
-                .str => try self.store.primitive(.str),
-            };
-        }
+        if (try self.sealNumericDefault(variable)) |numeric| return numeric;
         if (variable.row_default) |row_default| return switch (row_default) {
             .empty_record => try self.store.emptyRecord(),
             .empty_tag_union => try self.store.emptyTagUnion(),
@@ -1829,7 +2003,7 @@ pub const Converter = struct {
                         .pending, .field_kind, .err, .flex, .rigid, .record, .tuple, .nominal, .function, .empty_record, .empty_tag_union => break,
                     }
                 }
-                switch (types.payload(current)) {
+                switch (types.payloadTag(current)) {
                     .empty_tag_union => ends_in_uncommitted_tail = types.uncommittedTagTail(current),
                     .pending, .field_kind, .err, .flex, .rigid, .alias, .record, .tuple, .nominal, .function, .empty_record, .tag_union => try pending.append(allocator, .{ .module = module, .ty = current }),
                 }
@@ -1838,13 +2012,15 @@ pub const Converter = struct {
                 for (function.args) |arg| try pending.append(allocator, .{ .module = module, .ty = arg });
                 try pending.append(allocator, .{ .module = module, .ty = function.ret });
             },
-            .nominal => |nominal| for (nominal.args) |arg| try pending.append(allocator, .{ .module = module, .ty = arg }),
+            .nominal => |nominal| if (nominalHoldsArguments(nominal)) for (nominal.args) |arg| try pending.append(allocator, .{ .module = module, .ty = arg }),
             .pending, .field_kind, .err, .flex, .rigid, .empty_record, .empty_tag_union => unreachable, // `leaf` answers these
         }
         return ends_in_uncommitted_tail;
     }
 
-    fn finish(self: Converter, module: ModuleIndex, ty: checked.CheckedTypeId, payload: checked.CheckedTypePayload, children: []const TypeId, env: Env) Allocator.Error!TypeId {
+    /// Build `ty` from its converted `children`, its row in the lists of
+    /// `scratch`, the calling conversion's own.
+    fn finish(self: Converter, scratch: *Store.ConvertScratch, module: ModuleIndex, ty: checked.CheckedTypeId, payload: checked.CheckedTypePayload, children: []const TypeId, env: Env) Allocator.Error!TypeId {
         const allocator = self.store.allocator;
         const view = self.modules.get(module);
         const types = view.types();
@@ -1858,8 +2034,8 @@ pub const Converter = struct {
                 .effectful = checked.finalizedFunctionKind(function.kind) == .effectful,
             } }),
             .record => |record| {
-                var fields: std.ArrayList(Field) = .empty;
-                defer fields.deinit(allocator);
+                const fields = &scratch.fields;
+                fields.clearRetainingCapacity();
                 var child_index: usize = 0;
                 var current_fields = record.fields;
                 var current = record.ext;
@@ -1880,7 +2056,7 @@ pub const Converter = struct {
                         .pending, .field_kind, .err, .flex, .rigid, .tuple, .nominal, .function, .empty_record, .tag_union, .empty_tag_union => break,
                     }
                 }
-                var ext: ?TypeId = switch (types.payload(current)) {
+                var ext: ?TypeId = switch (types.payloadTag(current)) {
                     .empty_record => null,
                     .pending, .field_kind, .err, .flex, .rigid, .alias, .record, .tuple, .nominal, .function, .tag_union, .empty_tag_union => children[child_index],
                 };
@@ -1905,8 +2081,8 @@ pub const Converter = struct {
                 return try self.store.intern(.{ .record = .{ .fields = fields.items, .ext = ext, .tail_node = tail_node } });
             },
             .tag_union => |tag_union| {
-                var tags: std.ArrayList(TagInput) = .empty;
-                defer tags.deinit(allocator);
+                const tags = &scratch.tags;
+                tags.clearRetainingCapacity();
                 var child_index: usize = 0;
                 var current_tags = tag_union.tags;
                 var current = tag_union.ext;
@@ -1930,7 +2106,7 @@ pub const Converter = struct {
                         .pending, .field_kind, .err, .flex, .rigid, .record, .tuple, .nominal, .function, .empty_record, .empty_tag_union => break,
                     }
                 }
-                var ext: ?TypeId = switch (types.payload(current)) {
+                var ext: ?TypeId = switch (types.payloadTag(current)) {
                     .empty_tag_union => null,
                     .pending, .field_kind, .err, .flex, .rigid, .alias, .record, .tuple, .nominal, .function, .empty_record, .tag_union => children[child_index],
                 };
@@ -1993,7 +2169,8 @@ pub const Converter = struct {
                         // Generated codecs' serialization evidence: a field
                         // set is the list of its field handles, and a
                         // tag-union spec is the callable that parses its
-                        // union.
+                        // union. A field set or handle holds no argument
+                        // (`nominalHoldsArguments`), so it has no children.
                         .fields => return try self.store.intern(.{ .list = try self.fieldHandle() }),
                         .field => return try self.fieldHandle(),
                         .parse_tag_union_spec => {
@@ -2362,10 +2539,10 @@ test "record interning preserves immutable field default identities" {
     var view = empty_modules.view();
     view.key = .{ .bytes = @splat(1) };
     view.module_identity.stable_hash = view.key.bytes;
-    const first_module = try modules.add(view);
+    const first_module = try modules.add(&view);
     view.key.bytes = @splat(2);
     view.module_identity.stable_hash = view.key.bytes;
-    const second_module = try modules.add(view);
+    const second_module = try modules.add(&view);
     const count = try store.internName("count");
     const u8_ty = try store.primitive(.u8);
     var fields = [_]Field{.{ .name = count, .ty = u8_ty, .kind = .inline_slot }};
@@ -2546,6 +2723,26 @@ test "adapter signatures retain variables behind erased callable layouts" {
     try std.testing.expect(!store.isVariableFree(try store.intern(.{ .list = generic })));
 }
 
+test "a type is binding free when no variable or closed row node is reachable from it" {
+    var store = Store.init(std.testing.allocator);
+    defer store.deinit();
+    const number = try store.primitive(.u64);
+    const name = try store.internName("a");
+    const fields = [_]Field{.{ .name = name, .ty = number, .kind = .inline_slot }};
+    const plain = try store.intern(.{ .record = .{ .fields = &fields, .ext = null } });
+    const row_node = try store.intern(.{ .record = .{ .fields = &fields, .ext = null, .tail_node = 0 } });
+    const open = try store.intern(.{ .record = .{ .fields = &fields, .ext = try store.variable(0) } });
+    const slot_fields = [_]Field{.{ .name = name, .ty = number, .kind = .variable_slot }};
+    const kind_variable = try store.intern(.{ .record = .{ .fields = &slot_fields, .ext = null } });
+    try std.testing.expect(store.isVariableFree(row_node));
+    for ([_]TypeId{ number, plain, row_node, open, kind_variable }, [_]bool{ true, true, false, false, false }) |ty, expected| {
+        try std.testing.expectEqual(expected, store.isBindingFree(ty));
+        try std.testing.expectEqual(expected, store.isBindingFree(try store.intern(.{ .list = ty })));
+        try std.testing.expectEqual(expected, store.isBindingFree(try store.intern(.{ .function = .{ .args = &.{ty}, .ret = number, .effectful = false } })));
+        try std.testing.expectEqual(expected, store.isBindingFree(try store.intern(.{ .tag_union = .{ .tags = &.{.{ .name = name, .payloads = &.{ty} }}, .ext = null } })));
+    }
+}
+
 // Independent pre-memo traversal, used only by the regression tests.
 fn hasErrorUnmemoized(allocator: Allocator, modules: *const Modules, module: ModuleIndex, root: checked.CheckedTypeId) Allocator.Error!bool {
     const types = modules.get(module).types();
@@ -2597,7 +2794,7 @@ fn addErrorTestModule(empty: *const Common.EmptyCheckedModulesForTest, modules: 
     view.key = .{ .bytes = identity };
     view.module_identity.stable_hash = identity;
     view.checked_types = store.view();
-    return try modules.add(view);
+    return try modules.add(&view);
 }
 
 fn errorTestStore(allocator: Allocator) Allocator.Error!checked.CheckedTypeStore {
@@ -2719,6 +2916,40 @@ test "Boxy literal substitution composes deep chains without native recursion" {
         env = try LazySubstitution.init(arena.allocator(), module, &.{variable}, &.{variable}, module, env, empty);
     }
     try std.testing.expectEqual(try store.emptyRecord(), try converter.convert(module, variable, env));
+}
+
+test "Boxy conversion shares a closed type whether or not undetermined kinds seal" {
+    const a = std.testing.allocator;
+    var checked_store = try errorTestStore(a);
+    defer checked_store.deinit(a);
+    // Each tuple holds the one below it twice, so walking every path to a
+    // leaf would take 2^64 steps.
+    const depth = 64;
+    var tuples: [depth]checked.CheckedTypeId = undefined;
+    var below = try checked_store.appendSyntheticPayloadRoot(a, .empty_record);
+    for (&tuples) |*tuple| {
+        tuple.* = try checked_store.appendSyntheticPayloadRoot(a, .{ .tuple = try a.dupe(checked.CheckedTypeId, &.{ below, below }) });
+        below = tuple.*;
+    }
+    var empty_modules: Common.EmptyCheckedModulesForTest = undefined;
+    try empty_modules.init(a);
+    defer empty_modules.deinit(a);
+    var modules = Modules{ .allocator = a };
+    defer modules.deinit();
+    const module = try addErrorTestModule(&empty_modules, &modules, &checked_store);
+    var store = Store.init(a);
+    defer store.deinit();
+    const env: Env = .{ .module = module, .vars = &.{}, .bound = &.{} };
+    const sealing: Converter = .{ .store = &store, .modules = &modules, .seal_undetermined_kinds = true };
+    // Checked on a small type first, so a conversion that remembers nothing
+    // fails here instead of walking the whole graph.
+    const small = try sealing.convert(module, tuples[1], env);
+    const memo = store.closed_memo.get(.{ .module = module, .ty = tuples[1] }) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(small, memo.ty);
+
+    const whole = try sealing.convert(module, tuples[depth - 1], env);
+    const converter: Converter = .{ .store = &store, .modules = &modules };
+    try std.testing.expectEqual(whole, try converter.convert(module, tuples[depth - 1], env));
 }
 
 test "Boxy error reachability separates modules and preserves proofs across append-only publication" {
@@ -2946,4 +3177,51 @@ test "Boxy error reachability work stays bounded by shared graph nodes" {
         try std.testing.expectEqual(count * 3 + 1, errors.stats().queries);
         try std.testing.expectEqual(capacity, errors.stats().retained_array_capacity_bytes);
     }
+}
+
+// Repro for https://github.com/roc-lang/roc/issues/14365: a conversion visits
+// each type once, however many paths through its root reach it.
+test "issue 14365: Boxy conversion work stays bounded by shared graph nodes" {
+    const a = std.testing.allocator;
+    for ([_]usize{ 8, 12, 16 }) |count| {
+        var checked_store = try errorTestStore(a);
+        defer checked_store.deinit(a);
+        const variable = try checked_store.reserveSyntheticTypeRoot(a);
+        try checked_store.declareIdentityInstance(a, variable);
+        try checked_store.fillSyntheticTypeRoot(a, variable, .{ .flex = .{} });
+        var root = variable;
+        for (0..count) |_| {
+            root = try checked_store.appendSyntheticPayloadRoot(a, .{ .tuple = try a.dupe(checked.CheckedTypeId, &.{ root, root }) });
+        }
+        var empty_modules: Common.EmptyCheckedModulesForTest = undefined;
+        try empty_modules.init(a);
+        defer empty_modules.deinit(a);
+        var modules = Modules{ .allocator = a };
+        defer modules.deinit();
+        const module = try addErrorTestModule(&empty_modules, &modules, &checked_store);
+        var store = Store.init(a);
+        defer store.deinit();
+        const converter: Converter = .{ .store = &store, .modules = &modules };
+        const env: Env = .{ .module = module, .vars = &.{variable}, .bound = &.{try store.variable(0)} };
+        _ = try converter.convert(module, root, env);
+        try std.testing.expectEqual(count, store.test_converted_composites);
+    }
+}
+
+/// Whether a nominal's Boxy representation holds its arguments. The
+/// serialization evidence `Encoding.FieldName.FieldNames(_shape)` and
+/// `Encoding.FieldName(_shape)` is the list of field handles and one field
+/// handle whatever `_shape` is (`Converter.nominalNode`): in Boxy the
+/// phantom only tied a handle to its field set for checking (design.md
+/// "Structural Serialization Methods"), so conversion never reads it and a
+/// codec family's variables never include it.
+pub fn nominalHoldsArguments(nominal: @FieldType(checked.CheckedTypePayload, "nominal")) bool {
+    const builtin_nominal = switch (nominal.representation) {
+        .builtin => |builtin_nominal| builtin_nominal,
+        .local_declaration, .imported_declaration, .local_box_payload_capability, .imported_box_payload_capability, .opaque_without_backing => return true,
+    };
+    return switch (checked.builtinRuntimeEncoding(builtin_nominal)) {
+        .fields, .field => false,
+        .primitive, .bool_tag_union, .try_nominal, .list, .box, .declared_backing, .parse_tag_union_spec => true,
+    };
 }

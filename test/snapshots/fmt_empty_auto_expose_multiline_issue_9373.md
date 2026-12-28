@@ -65,9 +65,9 @@ EndOfFile,
 (file
 	(type-mod)
 	(statements
-		(s-import (raw "A / B") (alias "X1"))
-		(s-import (raw "A / B / C") (alias "X2"))
-		(s-import (raw "A / B / C / D") (alias "X3"))))
+		(s-import (raw "A/B") (alias "X1"))
+		(s-import (raw "A/B/C") (alias "X2"))
+		(s-import (raw "A/B/C/D") (alias "X3"))))
 ~~~
 # FORMATTED
 ~~~roc

@@ -20,6 +20,7 @@ const RangeProve = @import("range_prove.zig");
 const ReturnSlot = @import("return_slot.zig");
 const ErasedOwner = @import("erased_owner.zig");
 const StrAppend = @import("str_append.zig");
+const ConstantOperands = @import("constant_operands.zig");
 
 /// Completed compile-time scalar roots a forked continuation lowers as literals.
 pub const CompletedScalarValues = postcheck.ComptimeScalarValues.CompletedScalarValues;
@@ -29,8 +30,11 @@ pub const CompletedErasedMembers = postcheck.CompletedErasedMembers;
 /// Which runtime specializations compile-time evaluation must lower.
 pub const LiteralDemand = postcheck.LiteralDemand;
 const TagReachability = @import("tag_reachability.zig");
+const ScopedGvn = @import("scoped_gvn.zig");
+const SinkPure = @import("sink_pure.zig");
 const ReachableProcs = @import("reachable_procs.zig");
 const DebugPrint = @import("debug_print.zig");
+const PassDump = @import("pass_dump.zig");
 const LIR = core.LIR;
 const CheckedArithmetic = core.CheckedArithmetic;
 const LirImage = @import("lir_image.zig");
@@ -96,6 +100,45 @@ pub const BoxyValueSchema = postcheck.Boxy.ValueSchema;
 /// The names the modules of one link give their workers and nominal types.
 pub const BoxyModuleNames = postcheck.Boxy.Types.ModuleNames;
 
+/// The host boundary of a `.boxy` platform entrypoint: the layouts its
+/// arguments and result are committed at and the named schemas they reach,
+/// for a caller that runs the entrypoint from unit images without lowering
+/// its program (design.md "Unit-Image Glue Execution").
+pub const BoxyEntrypointBoundary = struct {
+    schema: postcheck.Boxy.EntrypointSchema,
+    runtime_value_schemas: RuntimeValueSchemaStore,
+
+    /// The boundary of the entrypoint `request` asks for, a root of the root
+    /// module of `modules`.
+    pub fn init(allocator: Allocator, modules: CheckedModuleSet, request: checked.RootRequest, target_usize: base.target.TargetUsize) Allocator.Error!BoxyEntrypointBoundary {
+        var schema = try postcheck.Boxy.EntrypointSchema.init(allocator, modules, request, target_usize);
+        const named = schema.named;
+        schema.named = postcheck.SolvedLirLower.RuntimeSchemaStore.init(allocator);
+        return .{ .schema = schema, .runtime_value_schemas = convertRuntimeSchemas(allocator, named) };
+    }
+
+    pub fn deinit(self: *BoxyEntrypointBoundary) void {
+        self.runtime_value_schemas.deinit();
+        self.schema.deinit();
+        self.* = undefined;
+    }
+
+    /// The store every layout of the boundary is committed in.
+    pub fn layouts(self: *const BoxyEntrypointBoundary) *const @import("layout").Store {
+        return self.schema.layouts();
+    }
+
+    /// The layout of each argument, in order.
+    pub fn argLayouts(self: *const BoxyEntrypointBoundary) []const @import("layout").Idx {
+        return self.schema.arg_layouts;
+    }
+
+    /// The layout of the result.
+    pub fn retLayout(self: *const BoxyEntrypointBoundary) @import("layout").Idx {
+        return self.schema.ret_layout;
+    }
+};
+
 /// Resource failure while lowering checked modules to LIR, plus the one
 /// checked input this entrance rejects outright: see
 /// `requireHostedProceduresBound`.
@@ -151,6 +194,9 @@ pub const WorkMetrics = struct {
     monotype_runs: u32 = 0,
     solved_runs: u32 = 0,
     lir_continuations: u32 = 0,
+    /// Whole-occurrence comparisons lambda-set instance discovery made
+    /// (`LambdaSolved.Instances.Census.instance_comparisons`).
+    lambda_instance_comparisons: usize = 0,
     /// What the range prover's work on the lowered procedures cost.
     range_prove: RangeProve.WorkStats = .{},
 };
@@ -177,12 +223,6 @@ pub const TargetConfig = struct {
     checked_module_state: CheckedModuleState = .complete,
     /// The compilation session supplies evaluated root slots for these reads.
     comptime_value_reads: bool = false,
-    /// With `comptime_value_reads`, the program lowers and publishes only the
-    /// compile-time roots it demands (design.md "Demand-Driven Compile-Time
-    /// Evaluation").
-    demand_driven_comptime_roots: bool = false,
-    /// Validate every compile-time root, as an explicit test run does.
-    validate_every_comptime_root: bool = false,
     /// For `.boxy`: the module whose object this lowering emits, with every
     /// other module's worker an imported symbol (design.md "Per-Module
     /// Output"); null lowers everything the roots reach as one program.
@@ -193,8 +233,9 @@ pub const TargetConfig = struct {
     /// With `boxy_compile_time`, the roots hold function values
     /// (`postcheck.Boxy.Lower.Input.stored_functions`).
     boxy_stored_functions: bool = false,
-    /// Content identity of a compiler-only module unit's function/type metadata.
-    boxy_function_unit: ?[32]u8 = null,
+    /// With `boxy_unit`, the unit's function metadata is recorded
+    /// (`postcheck.Boxy.Lower.Input.function_metadata`).
+    boxy_function_metadata: bool = false,
     /// The compilation session evaluates the program's literal roots.
     literal_roots: bool = false,
     inline_mode: InlineMode = .none,
@@ -210,11 +251,14 @@ pub const TargetConfig = struct {
     /// consumers drop them and the rest keep them and skip the analysis.
     immortal_string_literals: bool = false,
     /// Direct-call inlining scope for SpecConstr's value-aware clones.
-    /// Optimized builds use `.all_calls`; dev builds use `.no_calls`
-    /// so post-check time and emitted program size stay bounded. Consulted
-    /// only when `inline_mode` is not `.none`, since that is what gates
-    /// SpecConstr itself.
+    /// Optimized builds use `.all_calls`. Consulted only when `inline_mode`
+    /// runs SpecConstr; `.wrappers_and_source_single_use` requires
+    /// `.no_calls` (`specConstrCloneInlining`).
     spec_constr_clone_inlining: SpecConstrCloneInlining = .all_calls,
+    /// Whether a SpecConstr call-pattern worker may stay beside the function
+    /// it copies (`SpecConstrCallPatternCopies`). Consulted only when
+    /// `inline_mode` runs SpecConstr.
+    spec_constr_call_pattern_copies: SpecConstrCallPatternCopies = .beside_original,
     inline_expects: InlineExpectMode = .run,
     /// Whether ARC may consume a dead Box lender while unboxing.
     consume_dead_boxes: bool = false,
@@ -226,9 +270,9 @@ pub const TargetConfig = struct {
     zero_dict_seed: bool = false,
     /// Allow `List.map` and `List.update` to reuse a unique input list's
     /// allocation. Map additionally requires interchangeable input and output
-    /// element layouts. Optimized builds enable this; dev builds and
-    /// compile-time evaluation leave it off so the in-place branches are
-    /// dropped during lowering.
+    /// element layouts. Every `.boxy` build and optimized `.lss` builds enable
+    /// this; unoptimized `.lss` builds leave it off so the in-place branches
+    /// are dropped during lowering.
     list_in_place_map: bool = false,
     /// Record each platform entrypoint's host boundary digest in its root
     /// metadata. Only consumers that compare host interfaces across hot
@@ -272,6 +316,15 @@ pub const TargetConfig = struct {
     /// is enabled for optimized builds and kept off for dev and compile-time
     /// evaluation.
     tag_reachability: bool = false,
+    /// Run pre-ARC scoped GVN, copy propagation, aggregate beta-reduction,
+    /// constant/branch-dominance switch folding, and dead pure-def cleanup.
+    /// Enabled for optimized builds (`--opt=speed`, `--opt=size`) and kept off
+    /// for dev and compile-time evaluation.
+    scoped_gvn: bool = false,
+    /// Sink `PureTotal` statements into the single switch arm that consumes
+    /// them before ARC. Enabled for optimized builds and kept off for dev and
+    /// compile-time evaluation.
+    sink_pure: bool = false,
     /// The consumer reads the cold-default marks of switches on `bool_likely`
     /// conditions, so the `branch_expectation` pass runs. Only the LLVM
     /// backend reads them; dev builds, the interpreter and compile-time
@@ -377,6 +430,7 @@ pub const Timing = struct {
     monotype_parallel_specialization_tasks_submitted: TimingCounter = .{},
     monotype_parallel_specialization_tasks_committed: TimingCounter = .{},
     monotype_parallel_specialization_tasks_discarded_ready: TimingCounter = .{},
+    monotype_parallel_specialization_tasks_discarded_early: TimingCounter = .{},
     monotype_parallel_task_waves: TimingCounter = .{},
     monotype_parallel_peak_worker_lanes_available: TimingCounter = .{},
     monotype_parallel_peak_worker_lanes_used: TimingCounter = .{},
@@ -538,6 +592,7 @@ pub const Timing = struct {
                 .specialization_tasks_submitted = self.monotype_parallel_specialization_tasks_submitted.load(),
                 .specialization_tasks_committed = self.monotype_parallel_specialization_tasks_committed.load(),
                 .specialization_tasks_discarded_ready = self.monotype_parallel_specialization_tasks_discarded_ready.load(),
+                .specialization_tasks_discarded_early = self.monotype_parallel_specialization_tasks_discarded_early.load(),
                 .task_waves = self.monotype_parallel_task_waves.load(),
                 .peak_worker_lanes_available = self.monotype_parallel_peak_worker_lanes_available.load(),
                 .peak_worker_lanes_used = self.monotype_parallel_peak_worker_lanes_used.load(),
@@ -704,6 +759,7 @@ pub const Timing = struct {
         self.monotype_parallel_specialization_tasks_submitted.add(parallel.specialization_tasks_submitted);
         self.monotype_parallel_specialization_tasks_committed.add(parallel.specialization_tasks_committed);
         self.monotype_parallel_specialization_tasks_discarded_ready.add(parallel.specialization_tasks_discarded_ready);
+        self.monotype_parallel_specialization_tasks_discarded_early.add(parallel.specialization_tasks_discarded_early);
         self.monotype_parallel_task_waves.add(parallel.task_waves);
         self.monotype_parallel_peak_worker_lanes_available.max(parallel.peak_worker_lanes_available);
         self.monotype_parallel_peak_worker_lanes_used.max(parallel.peak_worker_lanes_used);
@@ -849,10 +905,10 @@ pub const codegen_step_count = @typeInfo(CodegenStep).@"enum".field_names.len;
 /// A step of the specializing (`.lss`) stages that detailed timing
 /// itemizes.
 pub const LssStep = enum {
-    /// Lambda-set solving's analysis solve, which finds row-joined types.
-    lambda_analysis_solve,
+    /// Finding the row-joined types from the program's join edges.
+    lambda_row_joins,
     lambda_solver_setup,
-    /// The real lambda-set solve and its finishing passes.
+    /// The lambda-set solve and its finishing passes.
     lambda_solve,
 };
 
@@ -883,9 +939,16 @@ pub const PassStep = enum {
     erased_owner,
     return_slot,
     str_append,
+    /// Lowering 128-bit division by constants and Dec multiplication by
+    /// literals to multiplies and shifts.
+    constant_operands,
     tag_reachability,
     /// Dropping procedures and data nothing references, before ARC.
     reachable_procs_before_arc,
+    /// Pre-ARC scoped GVN, beta-reduction, switch folding, and dead-code cleanup.
+    scoped_gvn,
+    /// Sinking `PureTotal` chains into single switch arms before ARC.
+    sink_pure,
     /// Solving which function parameters never outlive their call, and
     /// building the callables passed only to them in their frames.
     frame_callables,
@@ -985,7 +1048,7 @@ pub const UnitRecord = struct {
     }
 
     /// The unit's own work, excluding the time it waited for its imports.
-    pub fn workNs(self: UnitRecord) u64 {
+    pub fn workNs(self: *const UnitRecord) u64 {
         var total: u64 = 0;
         for (self.steps_ns, 0..) |value, index| {
             if (index == @backingInt(UnitStep.import_wait) or index == @backingInt(UnitStep.queue_wait)) continue;
@@ -1417,7 +1480,25 @@ pub const RuntimeTagSchema = postcheck.SolvedLirLower.RuntimeTagSchema;
 pub const RuntimeTagUnionSchema = postcheck.SolvedLirLower.RuntimeTagUnionSchema;
 pub const InlineMode = postcheck.SolvedInline.Mode;
 pub const SpecConstrCloneInlining = postcheck.MonotypeLifted.SpecConstr.CloneInlining;
+pub const SpecConstrCallPatternCopies = postcheck.MonotypeLifted.SpecConstr.CallPatternCopies;
 pub const InlineExpectMode = postcheck.SolvedLirLower.InlineExpectMode;
+
+/// SpecConstr's clone-inlining scope under `target`'s inline mode, or null
+/// when that mode runs no SpecConstr. `.wrappers_and_source_single_use`
+/// inlines a body at its module's one source call, which every program lowers
+/// once per specialization of the function holding it; a SpecConstr clone
+/// that inlined that function at several calls in one body would copy the
+/// call, so a consumer selecting that mode selects `.no_calls`.
+fn specConstrCloneInlining(target: TargetConfig) ?SpecConstrCloneInlining {
+    return switch (target.inline_mode) {
+        .none, .procedures => null,
+        .wrappers => target.spec_constr_clone_inlining,
+        .wrappers_and_source_single_use => switch (target.spec_constr_clone_inlining) {
+            .no_calls => .no_calls,
+            .all_calls => base.invariant("source single-use inlining requires SpecConstr clone inlining `.no_calls`", .{}),
+        },
+    };
+}
 
 /// One consumer's explicit share of a shared producer program: the producer
 /// root positions it is responsible for, and whether it materializes the
@@ -1450,7 +1531,7 @@ pub const Observers = struct {
         return observers;
     }
 
-    fn applyTo(self: Observers, target: *TargetConfig) void {
+    fn applyTo(self: *const Observers, target: *TargetConfig) void {
         inline for (@typeInfo(Observers).@"struct".field_names) |field_name| {
             @field(target, field_name) = @field(self, field_name);
         }
@@ -1463,6 +1544,7 @@ pub const Observers = struct {
 pub const SolvedPolicy = struct {
     inline_mode: InlineMode,
     spec_constr_clone_inlining: SpecConstrCloneInlining,
+    spec_constr_call_pattern_copies: SpecConstrCallPatternCopies,
 
     pub fn fromTarget(target: TargetConfig) SolvedPolicy {
         var policy: SolvedPolicy = undefined;
@@ -1497,6 +1579,8 @@ pub const LirPolicy = struct {
     thread_confined_rc: bool,
     layout_request_const_plans: bool,
     tag_reachability: bool,
+    scoped_gvn: bool,
+    sink_pure: bool,
     reads_branch_expectations: bool,
     prove_ranges: bool,
 
@@ -1666,7 +1750,8 @@ pub const LoweredProgram = struct {
     target_usize: base.target.TargetUsize,
     runtime_value_schemas: RuntimeValueSchemaStore,
     frozen_static_data: ?LirProgram.FrozenStaticData = null,
-    /// See `TargetConfig.boxy_stored_functions`.
+    /// See `TargetConfig.boxy_stored_functions` and
+    /// `TargetConfig.boxy_function_metadata`.
     boxy_functions: ?*postcheck.Boxy.StoredFn.Retained = null,
 
     pub fn deinit(self: *LoweredProgram) void {
@@ -1741,17 +1826,6 @@ pub const PreparedMonotype = struct {
     target: TargetConfig,
     root_count: usize,
     test_plan_metadata: []postcheck.Common.RootTestPlanMetadata,
-    /// What a shared program demands of compile-time evaluation; null for a
-    /// program that reads no compile-time root slots. The compile-time
-    /// consumer takes it before the program continues to Solved.
-    comptime_demand: ?ComptimeDemand = null,
-
-    /// Take ownership of the program's compile-time demand.
-    pub fn takeComptimeDemand(self: *PreparedMonotype) ComptimeDemand {
-        const demand = self.comptime_demand orelse checkedPipelineInvariant("Monotype program recorded no compile-time demand");
-        self.comptime_demand = null;
-        return demand;
-    }
 
     /// A shared program preserves both expect semantics explicitly. A program
     /// specialized for one mode cannot acquire the missing continuation later.
@@ -1777,13 +1851,10 @@ pub const PreparedMonotype = struct {
     pub fn deinit(self: *PreparedMonotype) void {
         self.program.deinit();
         self.allocator.free(self.test_plan_metadata);
-        if (self.comptime_demand) |*demand| demand.deinit();
         self.* = undefined;
     }
 };
 
-/// See `postcheck.Monotype.Lower.ComptimeDemand`.
-pub const ComptimeDemand = postcheck.Monotype.Lower.ComptimeDemand;
 /// See `PreparedSolved.producerGraph`.
 pub const ComptimeRootGraph = postcheck.ComptimeRootGraph;
 /// See `postcheck.Common.ComptimeRootRead`.
@@ -1834,8 +1905,6 @@ pub fn prepareCheckedModulesMonotype(
 
     const test_plan_metadata = try allocator.dupe(postcheck.Common.RootTestPlanMetadata, roots.test_plan_metadata);
     errdefer allocator.free(test_plan_metadata);
-    var comptime_demand: ComptimeDemand = .{ .allocator = allocator };
-    errdefer comptime_demand.deinit();
     var monotype_scope = PipelineStageScope.begin(target.timing, .monotype);
     defer monotype_scope.end();
     var monotype_timing: ?postcheck.Monotype.Lower.Timing = if (target.timing) |timing|
@@ -1868,9 +1937,6 @@ pub fn prepareCheckedModulesMonotype(
             .{
                 .post_check_executor = target.post_check_executor,
                 .comptime_value_reads = target.comptime_value_reads,
-                .demand_driven_comptime_roots = target.demand_driven_comptime_roots,
-                .validate_every_comptime_root = target.validate_every_comptime_root,
-                .comptime_demand_out = if (target.comptime_value_reads) &comptime_demand else null,
                 .literal_roots = target.literal_roots,
                 .replay_interface_summaries = target.replay_interface_summaries,
                 .target_usize = target.target_usize,
@@ -1885,18 +1951,10 @@ pub fn prepareCheckedModulesMonotype(
         );
     };
     if (SpecCensus.enabled()) try SpecCensus.runMonotype(allocator, modules, &mono);
-    // A demand-driven program publishes only the compile-time roots it
-    // demands; every other program publishes one root per request.
+    // The program publishes one root per request.
     const root_count = mono.rootsView().len;
-    if (!target.demand_driven_comptime_roots and root_count != roots.requests.len) {
+    if (root_count != roots.requests.len) {
         checkedPipelineInvariant("Monotype lowering published a root count different from its requests");
-    }
-    if (target.demand_driven_comptime_roots) {
-        // Only compile-time requests are removed, all from the prefix. Test
-        // reporting retains its original source/result identity while its
-        // execution position follows the producer's selected root prefix.
-        const omitted: u32 = @intCast(roots.requests.len - root_count);
-        for (test_plan_metadata) |*metadata| metadata.request_index -= omitted;
     }
     return .{
         .allocator = allocator,
@@ -1904,7 +1962,6 @@ pub fn prepareCheckedModulesMonotype(
         .target = target,
         .root_count = root_count,
         .test_plan_metadata = test_plan_metadata,
-        .comptime_demand = if (target.comptime_value_reads) comptime_demand else null,
     };
 }
 
@@ -1915,11 +1972,6 @@ pub fn prepareMonotypeToSolved(prepared: PreparedMonotype) Allocator.Error!Prepa
     const target = prepared.target;
     if (target.work_metrics) |metrics| metrics.solved_runs += 1;
     errdefer allocator.free(prepared.test_plan_metadata);
-    // Only a compile-time consumer reads the demand, and it takes it first.
-    if (prepared.comptime_demand) |demand| {
-        var unread = demand;
-        unread.deinit();
-    }
     var mono = prepared.program;
     var mono_owned = true;
     errdefer if (mono_owned) mono.deinit();
@@ -1937,6 +1989,7 @@ pub fn prepareMonotypeToSolved(prepared: PreparedMonotype) Allocator.Error!Prepa
     var lifted_owned = true;
     errdefer if (lifted_owned) lifted.deinit();
     lift_timing_scope.end();
+    const lifted_export_number = try postcheck.MonotypeLifted.IrExport.exportLifted(allocator, &lifted, .after_lift, null);
 
     var local_spec_constr_metrics: SpecConstrParallelMetrics = .{};
     const spec_constr_metrics = specConstrMetricsOutput(target, &local_spec_constr_metrics);
@@ -1944,15 +1997,16 @@ pub fn prepareMonotypeToSolved(prepared: PreparedMonotype) Allocator.Error!Prepa
         .executor = target.post_check_executor,
         .metrics_out = spec_constr_metrics,
     };
-    var procedure_usage = if (target.inline_mode != .none and target.inline_mode != .procedures) blk: {
+    var procedure_usage = if (specConstrCloneInlining(target)) |clone_inlining| blk: {
         var spec_constr_timing_scope = PipelineStageScope.begin(target.timing, .spec_constr);
         defer spec_constr_timing_scope.end();
-        const usage = try postcheck.MonotypeLifted.SpecConstr.runAndCollectProcedureUsageWithOptions(allocator, &lifted, target.spec_constr_clone_inlining, spec_constr_options);
+        const usage = try postcheck.MonotypeLifted.SpecConstr.runAndCollectProcedureUsageWithOptions(allocator, &lifted, clone_inlining, target.spec_constr_call_pattern_copies, spec_constr_options);
         spec_constr_timing_scope.end();
         break :blk usage;
     } else postcheck.MonotypeLifted.SpecConstr.OwnedProcedureUsage.empty(allocator);
     defer procedure_usage.deinit();
     if (target.timing) |timing| timing.addSpecConstrParallel(spec_constr_metrics.?.*);
+    _ = try postcheck.MonotypeLifted.IrExport.exportLifted(allocator, &lifted, .after_spec_constr, lifted_export_number);
 
     const lifted_expr_count = lifted.exprCount();
     if (target.lifted_expr_count_out) |slot| slot.* = lifted_expr_count;
@@ -1967,12 +2021,13 @@ pub fn prepareMonotypeToSolved(prepared: PreparedMonotype) Allocator.Error!Prepa
     var solved = try postcheck.LambdaSolved.Solve.runTimed(allocator, lifted_input, if (solve_detail) |*detail| detail else null);
     if (solve_detail) |detail| {
         const timing = target.timing.?;
-        timing.lss_steps_ns[@backingInt(LssStep.lambda_analysis_solve)].add(detail.analysis_ns);
+        timing.lss_steps_ns[@backingInt(LssStep.lambda_row_joins)].add(detail.row_joins_ns);
         timing.lss_steps_ns[@backingInt(LssStep.lambda_solver_setup)].add(detail.setup_ns);
         timing.lss_steps_ns[@backingInt(LssStep.lambda_solve)].add(detail.solve_ns);
     }
     errdefer solved.deinit();
     lambda_solve_timing_scope.end();
+    if (target.work_metrics) |metrics| metrics.lambda_instance_comparisons += solved.instances.census.instance_comparisons;
 
     var inline_plan_timing_scope = PipelineStageScope.begin(target.timing, .inline_plan);
     defer inline_plan_timing_scope.end();
@@ -2236,13 +2291,10 @@ const PendingSegment = struct {
         self.len += 1;
     }
 
-    fn flush(self: *PendingSegment, allocator: Allocator, result: *LirProgram.Result, target: TargetConfig, timing: ?*ProcPasses.Timing) Allocator.Error!void {
-        return self.flushGuarded(allocator, result, target, timing, null);
-    }
-
-    /// Flush a segment whose `prune_join_params` phase keeps the reads of
-    /// `guarded_reads` (`ProcPasses.runSegmentTimed`).
-    fn flushGuarded(self: *PendingSegment, allocator: Allocator, result: *LirProgram.Result, target: TargetConfig, timing: ?*ProcPasses.Timing, guarded_reads: ?*const std.DynamicBitSetUnmanaged) Allocator.Error!void {
+    /// Run the gathered phases as one segment; its `prune_join_params`
+    /// phase, if any, keeps the reads of `guarded_reads`
+    /// (`ProcPasses.runSegmentTimed`).
+    fn flush(self: *PendingSegment, allocator: Allocator, result: *LirProgram.Result, target: TargetConfig, timing: ?*ProcPasses.Timing, guarded_reads: ?*const std.DynamicBitSetUnmanaged) Allocator.Error!void {
         const len = self.len;
         self.len = 0;
         try runProcedureSegment(allocator, result, target, self.phases[0..len], timing, guarded_reads);
@@ -2257,6 +2309,8 @@ fn finishLoweredOutput(
     frozen: *?LirProgram.FrozenStaticData,
 ) LowerResourceError!LoweredProgram {
     verifyArithmeticBoundary(&lowered.lir_result.store);
+    PassDump.beginRun();
+    PassDump.program(&lowered.lir_result, "lowered");
     var lir_passes_timing_scope = PipelineStageScope.begin(target.timing, .lir_passes);
     defer lir_passes_timing_scope.end();
     var local_pass_metrics: LirPassParallelMetrics = .{};
@@ -2272,8 +2326,15 @@ fn finishLoweredOutput(
     defer if (proc_pass_detail) |*detail| target.timing.?.addProcPasses(detail);
     const pass_timing: ?*ProcPasses.Timing = if (proc_pass_detail) |*detail| detail else null;
     // Consecutive fusible phases share one task per procedure
-    // (`PendingSegment`); each other phase ends the segment before it.
+    // (`PendingSegment`); loop append promotion ends the segment before it.
     var segment: PendingSegment = .{};
+    // A read of a compile-time value whose evaluation can fail is guarded
+    // after ARC, so pruning keeps it even when nothing reads its value. The
+    // slots are a function of the program's static data alone, which no
+    // procedure-local phase changes.
+    var segment_guarded_reads = try @import("comptime_value_guards.zig").guardedSlots(allocator, &lowered.lir_result, if (frozen.*) |*data| data else null);
+    defer if (segment_guarded_reads) |*set| set.deinit(allocator);
+    const guarded: ?*const std.DynamicBitSetUnmanaged = if (segment_guarded_reads) |*set| set else null;
     // Branch expectations are read off the lowered switches before any
     // rewrite reshapes them.
     if (target.reads_branch_expectations) segment.add(.branch_expectation);
@@ -2286,49 +2347,45 @@ fn finishLoweredOutput(
     // sites in `.wrappers`, whose `Try` results the caller matches
     // immediately, every inlined call that returns a tag, and a flag loop's
     // merge join under either strategy, whose header switches on the flag.
-    if (target.fuse_tag_cases) {
-        try segment.flush(allocator, &lowered.lir_result, pass_target, pass_timing);
-        try runProcedurePass(allocator, &lowered.lir_result, pass_target, .tag_fusion, pass_timing);
-    }
+    if (target.fuse_tag_cases) segment.add(.tag_fusion);
     // Every mode: a join parameter nothing reads still keeps its written
     // value alive past any consuming call on the entry path. Scalarization
     // first gives each variable carried out of a construct with its result
     // its own parameter, so pruning can remove it.
     segment.add(.scalarize);
     segment.add(.prune_join_params);
-    {
-        // A read of a compile-time value whose evaluation can fail is guarded
-        // after ARC, so pruning keeps it even when nothing reads its value.
-        // The slots are a function of the program's static data alone, which
-        // no phase of the segment changes.
-        var guarded_reads = try @import("comptime_value_guards.zig").guardedSlots(allocator, &lowered.lir_result, if (frozen.*) |*data| data else null);
-        defer if (guarded_reads) |*set| set.deinit(allocator);
-        // Loop append promotion reads the bodies of the procedures a loop
-        // calls, so it runs after every procedure's earlier phases committed.
-        try segment.flushGuarded(allocator, &lowered.lir_result, pass_target, pass_timing, if (guarded_reads) |*set| set else null);
-    }
+    // Loop append promotion reads the bodies of the procedures a loop calls,
+    // so it runs after every procedure's earlier phases committed.
     if (target.promote_loop_appends.enabled()) {
+        try segment.flush(allocator, &lowered.lir_result, pass_target, pass_timing, guarded);
+        PassDump.program(&lowered.lir_result, "after_prune_segment");
         try runProcedurePass(allocator, &lowered.lir_result, pass_target, .loop_append, pass_timing);
+        PassDump.program(&lowered.lir_result, "after_loop_append");
     }
-    if (target.prove_ranges) {
-        try runProcedurePass(allocator, &lowered.lir_result, pass_target, .range, pass_timing);
-    }
-    if (target.reuse_boxes) {
-        try runProcedurePass(allocator, &lowered.lir_result, pass_target, .box_reuse, pass_timing);
-    }
+    if (target.prove_ranges) segment.add(.range);
+    if (target.reuse_boxes) segment.add(.box_reuse);
+    try segment.flush(allocator, &lowered.lir_result, pass_target, pass_timing, guarded);
+    PassDump.program(&lowered.lir_result, "after_proc_passes");
     // No procedure-local rewrite runs after this, and the steps below append
     // and replace rows without recording body chunks.
     lowered.lir_result.store.releaseBodyChunks();
     var return_slot_scope = PassStepScope.begin(target.timing, .return_slot);
     try ReturnSlot.run(&lowered.lir_result.store, &lowered.lir_result.layouts);
     return_slot_scope.end();
+    PassDump.program(&lowered.lir_result, "after_return_slot");
     var str_append_scope = PassStepScope.begin(target.timing, .str_append);
     try StrAppend.run(&lowered.lir_result.store, &lowered.lir_result.layouts);
     str_append_scope.end();
+    PassDump.program(&lowered.lir_result, "after_str_append");
+    var constant_operands_scope = PassStepScope.begin(target.timing, .constant_operands);
+    try ConstantOperands.run(&lowered.lir_result.store);
+    constant_operands_scope.end();
+    PassDump.program(&lowered.lir_result, "after_constant_operands");
     if (target.tag_reachability) {
         var tag_reachability_scope = PassStepScope.begin(target.timing, .tag_reachability);
         try TagReachability.run(&lowered.lir_result);
         tag_reachability_scope.end();
+        PassDump.program(&lowered.lir_result, "after_tag_reachability");
     }
     var reachable_scope = PassStepScope.begin(target.timing, .reachable_procs_before_arc);
     if (frozen.*) |*data| {
@@ -2337,6 +2394,22 @@ fn finishLoweredOutput(
         try ReachableProcs.run(&lowered.lir_result);
     }
     reachable_scope.end();
+    if (target.scoped_gvn) {
+        var scoped_gvn_scope = PassStepScope.begin(target.timing, .scoped_gvn);
+        var guarded_reads = try @import("comptime_value_guards.zig").guardedSlots(allocator, &lowered.lir_result, if (frozen.*) |*data| data else null);
+        defer if (guarded_reads) |*set| set.deinit(allocator);
+        _ = try ScopedGvn.run(allocator, &lowered.lir_result.store, &lowered.lir_result.layouts, if (guarded_reads) |*set| set else null);
+        scoped_gvn_scope.end();
+        PassDump.program(&lowered.lir_result, "after_scoped_gvn");
+    }
+    if (target.sink_pure) {
+        var sink_pure_scope = PassStepScope.begin(target.timing, .sink_pure);
+        var guarded_reads = try @import("comptime_value_guards.zig").guardedSlots(allocator, &lowered.lir_result, if (frozen.*) |*data| data else null);
+        defer if (guarded_reads) |*set| set.deinit(allocator);
+        _ = try SinkPure.run(allocator, &lowered.lir_result.store, if (guarded_reads) |*set| set else null);
+        sink_pure_scope.end();
+        PassDump.program(&lowered.lir_result, "after_sink_pure");
+    }
     // Every erased call names the allocation root its closure's unit belongs
     // to, reached through the representation-transparent aliases of the
     // final body: rewrites above (inlining, join forwarding and pruning) can
@@ -2413,14 +2486,15 @@ fn finishLoweredOutput(
         try result.boxy_exports.ensureUnusedCapacity(result.store.allocator, @intCast(published_variants.items.len));
         for (published_variants.items) |published| {
             try result.exported_procs.append(result.store.allocator, published.variant);
-            const worker_export = result.boxy_exports.get(result.store.getProcSpec(published.worker).identity) orelse
+            const worker_export = result.boxy_exports.get(result.store.getProcSpecImmediate(published.worker).identity) orelse
                 checkedPipelineInvariant("an exported worker publishing an outcome variant has no export record of its unit");
-            result.boxy_exports.putAssumeCapacity(result.store.getProcSpec(published.variant).identity, .{ .visible = worker_export.visible });
+            result.boxy_exports.putAssumeCapacity(result.store.getProcSpecImmediate(published.variant).identity, .{ .visible = worker_export.visible });
         }
     }
     if (target.timing) |timing| timing.addArcParallel(arc_metrics.?.*);
     if (arc_detail) |*detail| target.timing.?.addArc(detail);
     arc_timing_scope.end();
+    PassDump.program(&lowered.lir_result, "after_arc");
 
     // Which function parameters never outlive their call, and the callables
     // built in their caller's frame for them (design.md "Frame Callables").
@@ -2525,7 +2599,7 @@ pub const PreparedBoxy = struct {
             .host_boundary_digests = target.host_boundary_digests,
             .compile_time = target.boxy_compile_time,
             .stored_functions = target.boxy_stored_functions,
-            .function_unit = target.boxy_function_unit,
+            .function_metadata = target.boxy_function_metadata,
             .unit = if (target.boxy_unit) |unit| .{ .module = unit } else .program,
             .timing = if (boxy_detail) |*detail| detail else null,
         });
@@ -2622,13 +2696,13 @@ pub fn requireHostedProceduresBound(
     }
 
     const root_view = checked.importedView(modules.root.module);
-    const bindings = platformHostedBindings(root_view, modules) orelse return;
+    const bindings = platformHostedBindings(&root_view, modules) orelse return;
 
-    if (!hostedProceduresBound(root_view, bindings)) return error.HostedFunctionNotBound;
-    for (modules.imports) |imported| {
+    if (!hostedProceduresBound(&root_view, bindings)) return error.HostedFunctionNotBound;
+    for (modules.imports) |*imported| {
         if (!hostedProceduresBound(imported, bindings)) return error.HostedFunctionNotBound;
     }
-    for (modules.root.relation_modules) |relation| {
+    for (modules.root.relation_modules) |*relation| {
         if (!hostedProceduresBound(relation, bindings)) return error.HostedFunctionNotBound;
     }
 }
@@ -2636,7 +2710,7 @@ pub fn requireHostedProceduresBound(
 /// The hosted bindings of the one platform module visible to this lowering, or
 /// null when no platform module is in scope and so no section binds anything.
 fn platformHostedBindings(
-    root_view: checked.ImportedModuleView,
+    root_view: *const checked.ImportedModuleView,
     modules: CheckedModuleSet,
 ) ?[]const checked.HostedBinding {
     if (root_view.module_identity.kind == .platform) return root_view.hosted_bindings.bindings.items();
@@ -2650,7 +2724,7 @@ fn platformHostedBindings(
 }
 
 fn hostedProceduresBound(
-    view: checked.ImportedModuleView,
+    view: *const checked.ImportedModuleView,
     bindings: []const checked.HostedBinding,
 ) bool {
     for (view.hosted_procs.procs.items()) |proc| {
@@ -2698,12 +2772,13 @@ fn collectLayoutRequests(
 /// Select ABI roots for native object/archive/shared-library outputs.
 pub fn selectPlatformExportRoots(
     allocator: Allocator,
-    requests: []const checked.RootRequest,
+    requests: checked.RootRequestSubset,
 ) Allocator.Error![]checked.RootRequest {
     var selected = std.ArrayList(checked.RootRequest).empty;
     errdefer selected.deinit(allocator);
 
-    for (requests) |request| {
+    var candidates = requests.iterator();
+    while (candidates.next()) |request| {
         if (request.kind != .provided_export) continue;
         try selected.append(allocator, request);
     }
@@ -3001,8 +3076,8 @@ const SpecCensus = if (!base.dev_diagnostics.available) struct {
         if (key.export_name.get()) |export_name| return info.names.exportNameText(export_name);
         const def_idx = key.source_def_idx.get() orelse return "?";
         const def = info.env.store.getDef(@fromBackingInt(@intCast(def_idx)));
-        return switch (info.env.store.getPattern(def.pattern)) {
-            inline .assign, .var_assign => |assign| info.env.getIdent(assign.ident),
+        return switch (info.env.store.patternKind(def.pattern)) {
+            inline .assign, .var_assign => |kind| info.env.getIdent(@field(info.env.store.patternView(def.pattern), @tagName(kind)).get(.ident)),
             .as,
             .applied_tag,
             .nominal,
@@ -3070,7 +3145,7 @@ const SpecCensus = if (!base.dev_diagnostics.available) struct {
         return null;
     }
 
-    fn checkedTypeHasVariable(allocator: Allocator, types: checked.CheckedTypeStoreView, root: checked.CheckedTypeId) Allocator.Error!bool {
+    fn checkedTypeHasVariable(allocator: Allocator, types: *const checked.CheckedTypeStoreView, root: checked.CheckedTypeId) Allocator.Error!bool {
         var visited = collections.DenseMap(checked.CheckedTypeId, void).init(allocator);
         defer visited.deinit();
         var stack = std.ArrayList(checked.CheckedTypeId).empty;
@@ -3361,7 +3436,7 @@ const SpecCensus = if (!base.dev_diagnostics.available) struct {
                     if (callable_kind_is_template and sub < info.templates.templates.items().len) {
                         const source_fn_ty = info.templates.templates.items()[sub].checked_fn_root;
                         if (info.types.containsId(source_fn_ty)) {
-                            poly = if (try checkedTypeHasVariable(allocator, info.types, source_fn_ty)) 1 else 0;
+                            poly = if (try checkedTypeHasVariable(allocator, &info.types, source_fn_ty)) 1 else 0;
                         }
                     }
                 }

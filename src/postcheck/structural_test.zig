@@ -738,7 +738,7 @@ test "Monotype indirect calls retain graph-native function provenance" {
     try std.testing.expect(direct_prepare < direct_complete);
     const prepare_source = sourceSliceBetween(lower_source, "fn stepPrepareArgs(", "fn stepRelate(");
     try expectContains(prepare_source, "if (direct_call) {");
-    try expectContains(prepare_source, ".relate = .{ .expr = ExprSite.read(task.checked_exprs[task.index]), .expected_node = task.nodes[task.index] }");
+    try expectContains(prepare_source, "evidenceCallBoxed(self, .relate, RelateTask{ .expr = ExprSite.read(task.checked_exprs[task.index]), .expected_node = task.nodes[task.index] })");
     try expectContains(prepare_source, ".draft_nested = .{ .ctx = self, .expr = expr, .request_fn_node = request_fn_node }");
 }
 
@@ -764,7 +764,7 @@ test "Monotype open specialization lookup covers the complete function interface
         try expectContains(lookup_source, "if (selection.selected()) |raw_spec|");
         try expectNotContains(lookup_source, "functionInterfaceAnchor");
     }
-    try expectContains(template_source, "template_spec_lookup.openPairs(lookup_prefix)");
+    try expectContains(template_source, "template_spec_lookup.openPairs(prefix)");
     try expectContains(template_source, "if (open_pairs.len != 0)");
     try expectContains(template_source, ".interface_roots = interface_roots.items");
     try expectContains(template_source, "template_specs_by_template.get(template_ref)");
@@ -1106,8 +1106,8 @@ test "Monotype inspect-only unresolved values defer until final graph sealing" {
         "fn exprImpossibilityProof(",
     );
     try expectContains(current_proof, "self.function_entry_demand_guards.len");
-    try expectContains(current_proof, "combined = try self.anyImpossibilityProof(&.{ combined, frame.proof })");
-    try expectContains(current_proof, "return try self.anyImpossibilityProof(&.{ combined, expression_proof })");
+    try expectContains(current_proof, "combined = try self.anyTwoImpossibilityProofs(combined, frame.proof)");
+    try expectContains(current_proof, "return try self.anyTwoImpossibilityProofs(combined, expression_proof)");
     try expectNotContains(current_proof, "std.ArrayList");
 
     const frame_addresses = sourceSliceBetween(
@@ -1116,7 +1116,7 @@ test "Monotype inspect-only unresolved values defer until final graph sealing" {
         "fn runtimeDemandGuardsForPattern(",
     );
     try expectNotContains(frame_addresses, "function_entry_demand_guards");
-    try expectContains(lower_source, "child.function_entry_demand_guards = self.function_entry_demand_guards");
+    try expectContains(lower_source, ".function_entry_demand_guards = self.function_entry_demand_guards");
     try expectContains(lower_source, "child.function_entry_demand_guards = &.{}");
 
     const seal_source = sourceSliceBetween(
@@ -1127,7 +1127,7 @@ test "Monotype inspect-only unresolved values defer until final graph sealing" {
     try expectContains(seal_source, "try graph.freezeRelations()");
     try expectContains(seal_source, "try self.emitDraftDeferredInspects(body_draft, graph, &sealer)");
     try expectContains(lower_source, "try self.prepareDraftInspectMethods(body_draft, graph, boundary)");
-    try expectContains(lower_source, "try self.methodTargetCalleeAtNode(lookup, request_node, null)");
+    try expectContains(lower_source, "try self.inspectOverrideCalleeAtNode(lookup, request_node)");
     try expectContains(lower_source, "ctx.frozen_inspect_method_calls = &prepared_methods");
     const freeze = std.mem.find(u8, seal_source, "try graph.freezeRelations()").?;
     const emit = std.mem.find(u8, seal_source, "try self.emitDraftDeferredInspects").?;
@@ -1180,7 +1180,7 @@ test "Monotype iterator One bodies preserve explicit reachability guard frames" 
         "fn beginIteratorOneBranch(",
         "fn finishIteratorLoop(",
     );
-    try expectContains(iterator, "self.constrainCheckedInterfaceToCell(self.view.bodies.pattern(for_.pattern).ty, item_cell)");
+    try expectContains(iterator, "self.constrainCheckedInterfaceToCell(self.view.bodies.patternType(for_.pattern), item_cell)");
     try expectContains(iterator, "self.withIteratorOneRuntimeDemandGuardFrame(for_.pattern, step)");
     try expectContains(iterator, "task.one_guard_frames = self.runtime_demand_guard_frames");
     try expectContains(lower_source, "self.runtime_demand_guard_frames = task.one_guard_frames");
@@ -1278,10 +1278,10 @@ test "Monotype recursive materialization predicate stays paired with graph shell
         "fn patternNeedsExplicitBinding(",
         "const CheckedPatternRefutabilityAdapter",
     );
-    try expectContains(predicate, ".as => |as| try children.append(self.allocator, as.pattern)");
-    try expectContains(predicate, ".applied_tag => |tag|");
-    try expectContains(predicate, ".nominal => |nominal| try children.append(self.allocator, nominal.backing_pattern)");
-    try expectContains(predicate, ".tuple => |items|");
+    try expectContains(predicate, ".as => try children.append(self.allocator, self.view.bodies.patternDataOf(pattern_id, .as).pattern)");
+    try expectContains(predicate, ".applied_tag => try children.appendSlice(self.allocator, self.view.bodies.patternDataOf(pattern_id, .applied_tag).args)");
+    try expectContains(predicate, ".nominal => try children.append(self.allocator, self.view.bodies.patternDataOf(pattern_id, .nominal).backing_pattern)");
+    try expectContains(predicate, ".tuple => try children.appendSlice(self.allocator, self.view.bodies.patternDataOf(pattern_id, .tuple))");
     try expectContains(predicate, "patternRequiresOwnMaterialization");
     try expectContains(predicate, "recordDestructsHaveOptionalField");
 
@@ -1353,7 +1353,12 @@ test "Monotype returns consume the active specialization return cell" {
     );
     try expectContains(lower_source, "self.current_return_target = .{ .lambda = lambda_id, .cell = body_ret_cell, .output = return_output }");
     try expectContains(lower_return, "task.lambda != target.lambda");
-    try expectContains(lower_return, "requestLowerChild(self, task.expr, target.cell)");
+    // An ordinary return lowers at the active return cell unless its checked
+    // type is one the composed result only includes. The body, in both of its
+    // lowering paths, and the return decide that by the same rule.
+    try expectContains(lower_return, "try self.returnedValueOwnCell(task.expr, task.lambda, target.cell) orelse target.cell");
+    try expectContains(lower_source, "self.returnedValueOwnCell(ExprSite.read(checked_body), lambda_id, body_ret_cell)");
+    try expectContains(lower_source, "self.returnedValueOwnCell(checked_body, lambda_id, ret_cell)");
     // A return names its lambda's result, which the lambda settles once its
     // body has selected an output witness.
     try expectContains(lower_return, "task.target = target.output");

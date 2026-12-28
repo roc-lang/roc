@@ -139,9 +139,9 @@ pub const ResolvedDispatchTarget = struct {
     /// The dispatch this one was derived for (a component of a derived
     /// method, comparison, or hash), whose demand includes this one's.
     parent_fn_var: collections.OptionalId(Var),
-    /// The expression that introduced the dispatch. A structural comparison
-    /// or hash carries no callable variable of its own, so its component
-    /// dispatches are found through the expression they serve.
+    /// The expression that introduced the dispatch. A derived comparison or
+    /// hash selects no method of its own, so its component dispatches are
+    /// found through the expression they serve.
     intro_expr: collections.OptionalId(CIR.Expr.Idx),
     target: Target,
 
@@ -435,9 +435,13 @@ const DemandAnalyzer = struct {
     graph_def_set: collections.DenseMap(CIR.Def.Idx, void),
     pattern_to_def: collections.DenseMap(CIR.Pattern.Idx, CIR.Def.Idx),
     resolved_dispatch: std.AutoHashMapUnmanaged(Var, DispatchResolution) = .{},
-    /// Dispatch roots by the expression that introduced them, for the
-    /// structural comparisons and hashes whose nodes carry no callable.
+    /// Dispatch roots by the expression that introduced them, for the derived
+    /// comparisons and hashes.
     dispatch_by_intro: std.AutoHashMapUnmanaged(CIR.Expr.Idx, std.ArrayListUnmanaged(Var)) = .{},
+    /// The callable roots of the derived comparisons and hashes whose nodes
+    /// stay dispatches because their components have evidence
+    /// (`ModuleEnv.structural_components`).
+    derived_comparisons: collections.DenseMap(Var, void),
     /// Present once checking has run: function values then demand their
     /// bodies whenever their holder can invoke them (design.md "Function
     /// Values In Strict Demand"). Before checking, nothing is known of what
@@ -496,6 +500,7 @@ const DemandAnalyzer = struct {
             .graph_def_set = .init(allocator),
             .pattern_to_def = .init(allocator),
             .foreign = foreign,
+            .derived_comparisons = .init(allocator),
             .scheme_use_by_node = .init(allocator),
             .summaries = .init(allocator),
             .active_lambdas = .init(allocator),
@@ -552,13 +557,17 @@ const DemandAnalyzer = struct {
             }
         }
 
+        for (cir.structural_components.items()) |component| {
+            try analyzer.derived_comparisons.put(cir.types.resolveVar(@fromBackingInt(@intCast(component.parent_fn_var))).var_, {});
+        }
+
         for (cir.scheme_uses.items(), 0..) |record, record_index| {
             switch (@as(ModuleEnv.SchemeUseRecord.Slot, @fromBackingInt(@intCast(record.slot_kind)))) {
                 .value_use, .shared_value_use => {
                     const entry = try analyzer.scheme_use_by_node.getOrPut(@fromBackingInt(@intCast(record.node_idx)));
                     if (!entry.found_existing) entry.value_ptr.* = @intCast(record_index);
                 },
-                .nested_function_use, .dispatch_target, .recursive_dispatch_target, .recursive_reference, .recursive_value_reference, .where_method_use, .platform_requirement => {},
+                .nested_function_use, .dispatch_target, .recursive_dispatch_target, .recursive_reference, .where_method_use, .platform_requirement => {},
             }
         }
 
@@ -583,6 +592,7 @@ const DemandAnalyzer = struct {
         self.graph_def_set.deinit();
         var resolved_iter = self.resolved_dispatch.valueIterator();
         while (resolved_iter.next()) |resolution| resolution.deinit(self.allocator);
+        self.derived_comparisons.deinit();
         self.resolved_dispatch.deinit(self.allocator);
         var intro_iter = self.dispatch_by_intro.valueIterator();
         while (intro_iter.next()) |roots| roots.deinit(self.allocator);
@@ -651,7 +661,7 @@ const DemandAnalyzer = struct {
     fn computeSummaries(self: *DemandAnalyzer) std.mem.Allocator.Error!void {
         for (self.summary_defs) |def_idx| {
             const lambda_idx = self.lambdaFromDef(def_idx) orelse continue;
-            if (self.cir.store.getExpr(lambda_idx) == .e_lambda) try self.summary_lambdas.put(lambda_idx, {});
+            if (self.cir.store.exprKind(lambda_idx) == .e_lambda) try self.summary_lambdas.put(lambda_idx, {});
         }
         defer self.summary_lambdas.clearRetainingCapacity();
         defer self.reader = null;
@@ -679,7 +689,7 @@ const DemandAnalyzer = struct {
         while (next < queue.items.len) : (next += 1) {
             const lambda_idx = queue.items[next];
             if (!stale.remove(lambda_idx)) continue;
-            if (self.cir.store.getExpr(lambda_idx) != .e_lambda) {
+            if (self.cir.store.exprKind(lambda_idx) != .e_lambda) {
                 const nothing = DemandSummary{};
                 if (try self.mergeSummary(lambda_idx, &nothing)) try self.markReadersStale(lambda_idx, &stale, &queue);
                 continue;
@@ -696,7 +706,7 @@ const DemandAnalyzer = struct {
                     }
                     continue;
                 }
-                const args = self.cir.store.slicePatterns(self.cir.store.getExpr(job.lambda).e_lambda.args);
+                const args = self.cir.store.slicePatterns(self.cir.store.exprView(job.lambda).e_lambda.get(.args));
                 if (job.next_part <= args.len) {
                     // Each argument pattern and the body is a walk of its own.
                     job.walk.deinit(self);
@@ -704,7 +714,7 @@ const DemandAnalyzer = struct {
                     if (job.next_part < args.len) {
                         try job.walk.push(self.allocator, .{ .visit_pattern = args[job.next_part] });
                     } else {
-                        try job.walk.push(self.allocator, .{ .visit = self.cir.store.getExpr(job.lambda).e_lambda.body });
+                        try job.walk.push(self.allocator, .{ .visit = self.cir.store.exprView(job.lambda).e_lambda.get(.body) });
                     }
                     job.next_part += 1;
                     continue;
@@ -788,48 +798,78 @@ const DemandAnalyzer = struct {
     /// when it can invoke a function value it does not name. A call through
     /// a binder that no call site's argument resolved is such an invocation.
     fn expandDeps(self: *DemandAnalyzer, demand: *DemandSummary) std.mem.Allocator.Error!void {
-        var visited = collections.DenseMap(CIR.Expr.Idx, void).init(self.allocator);
-        defer visited.deinit();
-        var pending = std.ArrayList(CIR.Expr.Idx).empty;
-        defer pending.deinit(self.allocator);
+        var expansion = Expansion.init(self.allocator);
+        defer expansion.deinit(self.allocator);
+        try self.startExpansion(demand, &expansion);
+        try self.drainExpansion(demand, &expansion, null);
+    }
+
+    /// The lambdas one demand's expansion has visited and has yet to visit.
+    /// Kept across calls, it lets function values that join the demand
+    /// later be expanded without revisiting what was already expanded.
+    const Expansion = struct {
+        visited: collections.DenseMap(CIR.Expr.Idx, void),
+        pending: std.ArrayList(CIR.Expr.Idx) = .empty,
+
+        fn init(allocator: std.mem.Allocator) Expansion {
+            return .{ .visited = .init(allocator) };
+        }
+
+        fn deinit(expansion: *Expansion, allocator: std.mem.Allocator) void {
+            expansion.visited.deinit();
+            expansion.pending.deinit(allocator);
+        }
+    };
+
+    /// Queue a demand's own roots: the lambdas it reaches through
+    /// `deps_from`, and the function values it holds when it invokes.
+    fn startExpansion(self: *DemandAnalyzer, demand: *DemandSummary, expansion: *Expansion) std.mem.Allocator.Error!void {
         var roots = demand.deps_from.keyIterator();
-        while (roots.next()) |lambda_idx| try pending.append(self.allocator, lambda_idx.*);
+        while (roots.next()) |lambda_idx| try expansion.pending.append(self.allocator, lambda_idx.*);
         if (self.foreign != null and demand.called_patterns.count() != 0) demand.invokes = true;
-        while (true) {
-            while (pending.pop()) |lambda_idx| {
-                if ((try visited.getOrPut(lambda_idx)).found_existing) continue;
-                const summary = self.summaries.getPtr(lambda_idx) orelse continue;
-                var deps = summary.deps.keyIterator();
-                while (deps.next()) |def_idx| _ = try demand.addDep(self.allocator, def_idx.*);
-                var callees = summary.deps_from.keyIterator();
-                while (callees.next()) |callee| try pending.append(self.allocator, callee.*);
-                if (self.foreign == null) continue;
-                var values = summary.fn_values.keyIterator();
-                while (values.next()) |value| _ = try demand.addFnValue(self.allocator, value.*);
-                if (summary.invokes) demand.invokes = true;
+        if (demand.invokes) try self.queueFnValues(demand, expansion);
+    }
+
+    /// Expand every queued lambda into `demand`, queueing each function
+    /// value that joins it while it invokes. `new_deps`, when given, records
+    /// each graph dep newly added.
+    fn drainExpansion(
+        self: *DemandAnalyzer,
+        demand: *DemandSummary,
+        expansion: *Expansion,
+        new_deps: ?*std.ArrayList(CIR.Def.Idx),
+    ) std.mem.Allocator.Error!void {
+        while (expansion.pending.pop()) |lambda_idx| {
+            if ((try expansion.visited.getOrPut(lambda_idx)).found_existing) continue;
+            const summary = self.summaries.getPtr(lambda_idx) orelse continue;
+            var deps = summary.deps.keyIterator();
+            while (deps.next()) |def_idx| {
+                if (!try demand.addDep(self.allocator, def_idx.*)) continue;
+                if (new_deps) |added| try added.append(self.allocator, def_idx.*);
             }
-            if (!try self.invokeFnValues(demand, &visited, &pending)) return;
+            var callees = summary.deps_from.keyIterator();
+            while (callees.next()) |callee| try expansion.pending.append(self.allocator, callee.*);
+            if (self.foreign == null) continue;
+            var values = summary.fn_values.keyIterator();
+            while (values.next()) |value| {
+                if (!try demand.addFnValue(self.allocator, value.*)) continue;
+                if (demand.invokes) try expansion.pending.append(self.allocator, value.*);
+            }
+            if (summary.invokes and !demand.invokes) {
+                demand.invokes = true;
+                try self.queueFnValues(demand, expansion);
+            }
         }
     }
 
-    /// When `demand` can invoke a function value it does not name, queue
-    /// every function value it reaches that `visited` has not expanded; true
-    /// when any was queued.
-    fn invokeFnValues(
-        self: *DemandAnalyzer,
-        demand: *const DemandSummary,
-        visited: *const collections.DenseMap(CIR.Expr.Idx, void),
-        pending: *std.ArrayList(CIR.Expr.Idx),
-    ) std.mem.Allocator.Error!bool {
-        if (!demand.invokes) return false;
-        var queued = false;
+    /// Queue every function value `demand` holds that `expansion` has not
+    /// visited.
+    fn queueFnValues(self: *DemandAnalyzer, demand: *const DemandSummary, expansion: *Expansion) std.mem.Allocator.Error!void {
         var values = demand.fn_values.keyIterator();
         while (values.next()) |value| {
-            if (visited.contains(value.*)) continue;
-            try pending.append(self.allocator, value.*);
-            queued = true;
+            if (expansion.visited.contains(value.*)) continue;
+            try expansion.pending.append(self.allocator, value.*);
         }
-        return queued;
     }
 
     fn addGraphDep(self: *DemandAnalyzer, out: *DemandSummary, def_idx: CIR.Def.Idx) std.mem.Allocator.Error!void {
@@ -885,8 +925,7 @@ const DemandAnalyzer = struct {
         _ = try current.addFnValue(self.allocator, lambda_idx);
         // Definitions' lambdas are summarized as jobs of their own.
         if (self.summary_lambdas.contains(lambda_idx) or self.active_lambdas.contains(lambda_idx)) return;
-        const expr = self.cir.store.getExpr(lambda_idx);
-        if (expr != .e_lambda) return;
+        const expr = self.cir.store.exprAs(lambda_idx, .e_lambda) orelse return;
         if ((try self.walked_value_lambdas.getOrPut(self.allocator, lambda_idx)).found_existing) return;
         if (self.reader) |reader| {
             const walked = try self.value_lambdas_walked_by.getOrPut(self.allocator, reader);
@@ -897,8 +936,8 @@ const DemandAnalyzer = struct {
         try walk.frames.ensureUnusedCapacity(self.allocator, 1);
         walk.frames.appendAssumeCapacity(try self.takeFrame());
         try walk.push(self.allocator, .{ .finish_value_lambda = lambda_idx });
-        try walk.push(self.allocator, .{ .visit = expr.e_lambda.body });
-        try self.pushPatternSpanReversed(walk, expr.e_lambda.args);
+        try walk.push(self.allocator, .{ .visit = expr.body });
+        try self.pushPatternSpanReversed(walk, expr.args);
     }
 
     /// The local definition an associated lookup checking resolved names,
@@ -1028,8 +1067,8 @@ const DemandAnalyzer = struct {
         /// the called lambda's demand summary, or record an unresolved
         /// called pattern.
         apply_call_target: struct { func: CIR.Expr.Idx, args: CIR.Expr.Span },
-        /// The summary-application half of a called-pattern argument (the
-        /// argument's construction visit is pushed separately).
+        /// Apply the summary of the value a call passes for a parameter the
+        /// callee calls. The call's operands were already visited.
         apply_called_value: CIR.Expr.Idx,
         /// Apply one selected dispatch target's demand summary to the frame
         /// whose dispatch selected it. A target whose summary job has not run
@@ -1191,8 +1230,7 @@ const DemandAnalyzer = struct {
         demand_node: ?CIR.Node.Idx,
     ) std.mem.Allocator.Error!void {
         if (self.active_lambdas.contains(lambda_idx)) return;
-        const expr = self.cir.store.getExpr(lambda_idx);
-        if (expr != .e_lambda) return;
+        const expr = self.cir.store.exprAs(lambda_idx, .e_lambda) orelse return;
 
         try self.active_lambdas.put(lambda_idx, {});
         try walk.frames.ensureUnusedCapacity(self.allocator, 1);
@@ -1200,8 +1238,8 @@ const DemandAnalyzer = struct {
         // The finish item pops first-in-last-out: argument patterns and the
         // body run inside the frame, then the frame folds into its parent.
         try walk.push(self.allocator, .{ .finish_lambda = .{ .lambda = lambda_idx, .args = call_args, .demand_node = demand_node } });
-        try walk.push(self.allocator, .{ .visit = expr.e_lambda.body });
-        try self.pushPatternSpanReversed(walk, expr.e_lambda.args);
+        try walk.push(self.allocator, .{ .visit = expr.body });
+        try self.pushPatternSpanReversed(walk, expr.args);
     }
 
     /// Fold one lambda's demand summary into `into` for a call with
@@ -1248,8 +1286,8 @@ const DemandAnalyzer = struct {
         var called_iter = summary.called_patterns.keyIterator();
         while (called_iter.next()) |pattern_idx| {
             if (self.callArgForPattern(lambda_idx, call_args, pattern_idx.*)) |arg_expr| {
+                // The call visited its arguments before applying its target.
                 try walk.push(self.allocator, .{ .apply_called_value = arg_expr });
-                try walk.push(self.allocator, .{ .visit = arg_expr });
             } else {
                 _ = try into.addCalledPattern(self.allocator, pattern_idx.*);
             }
@@ -1363,38 +1401,43 @@ const DemandAnalyzer = struct {
     }
 
     fn visitStmt(self: *DemandAnalyzer, walk: *Walk, current: *DemandSummary, stmt_idx: CIR.Statement.Idx) std.mem.Allocator.Error!void {
-        switch (self.cir.store.getStatement(stmt_idx)) {
-            .s_decl => |decl| {
+        switch (self.cir.store.statementKind(stmt_idx)) {
+            .s_decl => {
+                const decl = self.cir.store.statementView(stmt_idx).s_decl.decode();
                 // Register the callable only after its RHS subtree walked.
                 try walk.push(self.allocator, .{ .remember_local = .{ .pattern = decl.pattern, .expr = decl.expr } });
                 try walk.push(self.allocator, .{ .visit_pattern = decl.pattern });
                 try walk.push(self.allocator, .{ .visit = decl.expr });
             },
-            .s_var => |var_stmt| {
+            .s_var => {
+                const var_stmt = self.cir.store.statementView(stmt_idx).s_var.decode();
                 try walk.push(self.allocator, .{ .remember_local = .{ .pattern = var_stmt.pattern_idx, .expr = var_stmt.expr } });
                 try walk.push(self.allocator, .{ .visit_pattern = var_stmt.pattern_idx });
                 try walk.push(self.allocator, .{ .visit = var_stmt.expr });
             },
             .s_var_uninitialized => {},
-            .s_reassign => |reassign| {
+            .s_reassign => {
+                const reassign = self.cir.store.statementView(stmt_idx).s_reassign.decode();
                 try walk.push(self.allocator, .{ .visit_pattern = reassign.pattern_idx });
                 try walk.push(self.allocator, .{ .visit = reassign.expr });
             },
-            .s_dbg => |dbg| try walk.push(self.allocator, .{ .visit = dbg.expr }),
-            .s_expr => |expr_stmt| try walk.push(self.allocator, .{ .visit = expr_stmt.expr }),
-            .s_expect => |expect| try walk.push(self.allocator, .{ .visit = expect.body }),
-            .s_for => |for_stmt| {
+            .s_dbg => try walk.push(self.allocator, .{ .visit = self.cir.store.statementView(stmt_idx).s_dbg.get(.expr) }),
+            .s_expr => try walk.push(self.allocator, .{ .visit = self.cir.store.statementView(stmt_idx).s_expr.get(.expr) }),
+            .s_expect => try walk.push(self.allocator, .{ .visit = self.cir.store.statementView(stmt_idx).s_expect.get(.body) }),
+            .s_for => {
+                const for_stmt = self.cir.store.statementView(stmt_idx).s_for.decode();
                 try self.applyForLoopDispatch(walk, current, ModuleEnv.nodeIdxFrom(stmt_idx));
                 try walk.push(self.allocator, .{ .visit = for_stmt.body });
                 try walk.push(self.allocator, .{ .visit_pattern = for_stmt.patt });
                 try walk.push(self.allocator, .{ .visit = for_stmt.expr });
             },
-            inline .s_while, .s_infinite_loop, .s_breakable_loop => |while_stmt| {
+            inline .s_while, .s_infinite_loop, .s_breakable_loop => |kind| {
+                const while_stmt = @field(self.cir.store.statementView(stmt_idx), @tagName(kind)).decode();
                 try walk.push(self.allocator, .{ .visit = while_stmt.body });
                 try walk.push(self.allocator, .{ .visit = while_stmt.cond });
             },
-            .s_return => |ret| try walk.push(self.allocator, .{ .visit = ret.expr }),
-            .s_runtime_error => |runtime_error| try self.pushExprSpanReversed(walk, runtime_error.evaluated),
+            .s_return => try walk.push(self.allocator, .{ .visit = self.cir.store.statementView(stmt_idx).s_return.get(.expr) }),
+            .s_runtime_error => try self.pushExprSpanReversed(walk, self.cir.store.statementView(stmt_idx).s_runtime_error.get(.evaluated)),
             .s_import, .s_alias_decl, .s_nominal_decl, .s_where_alias_decl, .s_type_anno, .s_type_var_alias, .s_crash, .s_break => {},
         }
     }
@@ -1408,8 +1451,9 @@ const DemandAnalyzer = struct {
     ) std.mem.Allocator.Error!void {
         try self.visitLiteralNode(walk, current, ModuleEnv.nodeIdxFrom(expr_idx));
 
-        switch (self.cir.store.getExpr(expr_idx)) {
-            .e_lookup_local => |lookup| {
+        switch (self.cir.store.exprKind(expr_idx)) {
+            .e_lookup_local => {
+                const lookup = self.cir.store.exprView(expr_idx).e_lookup_local.decode();
                 if (local_callables.get(lookup.pattern_idx)) |lambda_idx| {
                     try self.noteFnValue(walk, current, lambda_idx);
                 } else if (self.pattern_to_def.get(lookup.pattern_idx)) |def_idx| {
@@ -1417,13 +1461,15 @@ const DemandAnalyzer = struct {
                     if (self.lambdaFromDef(def_idx)) |lambda_idx| try self.noteFnValue(walk, current, lambda_idx);
                 }
             },
-            .e_lookup_associated_resolved => |resolved| {
+            .e_lookup_associated_resolved => {
+                const resolved = self.cir.store.exprView(expr_idx).e_lookup_associated_resolved.decode();
                 if (self.associatedLocalDef(resolved)) |def_idx| {
                     try self.addGraphDep(current, def_idx);
                     if (self.lambdaFromDef(def_idx)) |lambda_idx| try self.noteFnValue(walk, current, lambda_idx);
                 }
             },
-            .e_call => |call| {
+            .e_call => {
+                const call = self.cir.store.exprView(expr_idx).e_call.decode();
                 // Operands first, then the target's summary applies—
                 // pushed in reverse so pops run func, args, apply.
                 try walk.push(self.allocator, .{ .apply_call_target = .{ .func = call.func, .args = call.args } });
@@ -1431,7 +1477,8 @@ const DemandAnalyzer = struct {
                 try walk.push(self.allocator, .{ .visit = call.func });
             },
             .e_lambda => try self.noteFnValue(walk, current, expr_idx),
-            .e_closure => |closure| {
+            .e_closure => {
+                const closure = self.cir.store.exprView(expr_idx).e_closure.decode();
                 for (self.cir.store.sliceCaptures(closure.captures)) |capture_idx| {
                     const capture = self.cir.store.getCapture(capture_idx);
                     if (self.pattern_to_def.get(capture.pattern_idx)) |def_idx| {
@@ -1440,7 +1487,8 @@ const DemandAnalyzer = struct {
                 }
                 try self.noteFnValue(walk, current, closure.lambda_idx);
             },
-            .e_if => |if_expr| {
+            .e_if => {
+                const if_expr = self.cir.store.exprView(expr_idx).e_if.decode();
                 const branches = self.cir.store.sliceIfBranches(if_expr.branches);
                 var i = branches.len;
                 while (i > 0) {
@@ -1451,7 +1499,8 @@ const DemandAnalyzer = struct {
                 }
                 try walk.push(self.allocator, .{ .visit = if_expr.final_else });
             },
-            .e_match => |match_expr| {
+            .e_match => {
+                const match_expr = self.cir.store.exprView(expr_idx).e_match.decode();
                 try walk.push(self.allocator, .{ .visit = match_expr.cond });
                 const branches = self.cir.store.sliceMatchBranches(match_expr.branches);
                 var i = branches.len;
@@ -1471,8 +1520,9 @@ const DemandAnalyzer = struct {
                     }
                 }
             },
-            .e_list => |list| try self.pushExprSpanReversed(walk, list.elems),
-            .e_record => |record| {
+            .e_list => try self.pushExprSpanReversed(walk, self.cir.store.exprView(expr_idx).e_list.get(.elems)),
+            .e_record => {
+                const record = self.cir.store.exprView(expr_idx).e_record.decode();
                 const fields = self.cir.store.sliceRecordFields(record.fields);
                 var i = fields.len;
                 while (i > 0) {
@@ -1482,38 +1532,45 @@ const DemandAnalyzer = struct {
                 }
                 if (record.ext) |ext_idx| try walk.push(self.allocator, .{ .visit = ext_idx });
             },
-            .e_field_access => |access| try walk.push(self.allocator, .{ .visit = access.receiver }),
-            .e_method_call => |call| {
+            .e_field_access => try walk.push(self.allocator, .{ .visit = self.cir.store.exprView(expr_idx).e_field_access.get(.receiver) }),
+            .e_method_call => {
+                const call = self.cir.store.exprView(expr_idx).e_method_call.decode();
                 try self.pushExprSpanReversed(walk, call.args);
                 try walk.push(self.allocator, .{ .visit = call.receiver });
             },
-            .e_dispatch_call => |call| {
-                try self.applyDispatchRequirement(walk, current, call.constraint_fn_var, null);
+            .e_dispatch_call => {
+                const call = self.cir.store.exprView(expr_idx).e_dispatch_call.decode();
+                try self.applyExprDispatch(walk, current, expr_idx, call.constraint_fn_var);
                 try self.pushExprSpanReversed(walk, call.args);
                 try walk.push(self.allocator, .{ .visit = call.receiver });
             },
-            .e_interpolation => |interpolation| {
+            .e_interpolation => {
+                const interpolation = self.cir.store.exprView(expr_idx).e_interpolation.decode();
                 if (interpolation.constraint_fn_var) |fn_var| try self.applyDispatchRequirement(walk, current, fn_var, null);
                 if (interpolation.assembler_fn_var) |fn_var| try self.applyDispatchRequirement(walk, current, fn_var, null);
                 try walk.push(self.allocator, .{ .visit = interpolation.first });
                 try self.pushExprSpanReversed(walk, interpolation.parts);
             },
-            .e_structural_eq => |eq| {
+            .e_structural_eq => {
+                const eq = self.cir.store.exprView(expr_idx).e_structural_eq.decode();
                 try self.applyIntroducedDispatches(walk, current, expr_idx);
                 try walk.push(self.allocator, .{ .visit = eq.lhs });
                 try walk.push(self.allocator, .{ .visit = eq.rhs });
             },
-            .e_structural_hash => |h| {
+            .e_structural_hash => {
+                const h = self.cir.store.exprView(expr_idx).e_structural_hash.decode();
                 try self.applyIntroducedDispatches(walk, current, expr_idx);
                 try walk.push(self.allocator, .{ .visit = h.value });
                 try walk.push(self.allocator, .{ .visit = h.hasher });
             },
-            .e_method_eq => |eq| {
-                try self.applyDispatchRequirement(walk, current, eq.constraint_fn_var, null);
+            .e_method_eq => {
+                const eq = self.cir.store.exprView(expr_idx).e_method_eq.decode();
+                try self.applyExprDispatch(walk, current, expr_idx, eq.constraint_fn_var);
                 try walk.push(self.allocator, .{ .visit = eq.lhs });
                 try walk.push(self.allocator, .{ .visit = eq.rhs });
             },
-            .e_type_method_call => |call| {
+            .e_type_method_call => {
+                const call = self.cir.store.exprView(expr_idx).e_type_method_call.decode();
                 // Method bindings are final once checking has run.
                 if (self.foreign != null) {
                     if (self.cir.lookupMethodBindingForOwnerConst(call.type_dispatch_stmt, call.method_name)) |binding| {
@@ -1522,18 +1579,21 @@ const DemandAnalyzer = struct {
                 }
                 try self.pushExprSpanReversed(walk, call.args);
             },
-            .e_type_dispatch_call => |call| {
-                try self.applyDispatchRequirement(walk, current, call.constraint_fn_var, null);
+            .e_type_dispatch_call => {
+                const call = self.cir.store.exprView(expr_idx).e_type_dispatch_call.decode();
+                try self.applyExprDispatch(walk, current, expr_idx, call.constraint_fn_var);
                 try self.pushExprSpanReversed(walk, call.args);
             },
-            .e_tuple_access => |tuple_access| try walk.push(self.allocator, .{ .visit = tuple_access.tuple }),
-            .e_tuple => |tuple| try self.pushExprSpanReversed(walk, tuple.elems),
-            .e_binop => |binop| {
+            .e_tuple_access => try walk.push(self.allocator, .{ .visit = self.cir.store.exprView(expr_idx).e_tuple_access.get(.tuple) }),
+            .e_tuple => try self.pushExprSpanReversed(walk, self.cir.store.exprView(expr_idx).e_tuple.get(.elems)),
+            .e_binop => {
+                const binop = self.cir.store.exprView(expr_idx).e_binop.decode();
                 try walk.push(self.allocator, .{ .visit = binop.lhs });
                 try walk.push(self.allocator, .{ .visit = binop.rhs });
             },
-            .e_unary_minus => |unop| try walk.push(self.allocator, .{ .visit = unop.expr }),
-            .e_block => |block| {
+            .e_unary_minus => try walk.push(self.allocator, .{ .visit = self.cir.store.exprView(expr_idx).e_unary_minus.get(.expr) }),
+            .e_block => {
+                const block = self.cir.store.exprView(expr_idx).e_block.decode();
                 try walk.push(self.allocator, .{ .visit = block.final_expr });
                 const stmts = self.cir.store.sliceStatements(block.stmts);
                 var i = stmts.len;
@@ -1542,8 +1602,9 @@ const DemandAnalyzer = struct {
                     try walk.push(self.allocator, .{ .visit_stmt = stmts[i] });
                 }
             },
-            .e_tag => |tag| try self.pushExprSpanReversed(walk, tag.args),
-            .e_nominal => |nominal| {
+            .e_tag => try self.pushExprSpanReversed(walk, self.cir.store.exprView(expr_idx).e_tag.get(.args)),
+            .e_nominal => {
+                const nominal = self.cir.store.exprView(expr_idx).e_nominal.decode();
                 // A local construction that omits declared defaulted fields
                 // materializes those defaults here, so the omitted defaults'
                 // expressions contribute this walk's demands: explicit
@@ -1562,20 +1623,22 @@ const DemandAnalyzer = struct {
                 }
                 try walk.push(self.allocator, .{ .visit = nominal.backing_expr });
             },
-            .e_run_low_level => |run_ll| try self.pushExprSpanReversed(walk, run_ll.args),
+            .e_run_low_level => try self.pushExprSpanReversed(walk, self.cir.store.exprView(expr_idx).e_run_low_level.get(.args)),
             // A foreign construction's omitted defaults live in the foreign
             // module and are that module's own compile-time roots; only the
             // supplied values contribute local demands.
-            .e_nominal_external => |nominal| try walk.push(self.allocator, .{ .visit = nominal.backing_expr }),
-            .e_deferred_import_ref => |deferred| {
+            .e_nominal_external => try walk.push(self.allocator, .{ .visit = self.cir.store.exprView(expr_idx).e_nominal_external.get(.backing_expr) }),
+            .e_deferred_import_ref => {
+                const deferred = self.cir.store.exprView(expr_idx).e_deferred_import_ref.decode();
                 if (deferred.backing) |backing| try walk.push(self.allocator, .{ .visit = backing.expr });
             },
-            .e_dbg => |dbg| try walk.push(self.allocator, .{ .visit = dbg.expr }),
-            .e_expect_err => |expect_err| try walk.push(self.allocator, .{ .visit = expect_err.expr }),
-            .e_expect => |expect| try walk.push(self.allocator, .{ .visit = expect.body }),
-            .e_return => |ret| try walk.push(self.allocator, .{ .visit = ret.expr }),
+            .e_dbg => try walk.push(self.allocator, .{ .visit = self.cir.store.exprView(expr_idx).e_dbg.get(.expr) }),
+            .e_expect_err => try walk.push(self.allocator, .{ .visit = self.cir.store.exprView(expr_idx).e_expect_err.get(.expr) }),
+            .e_expect => try walk.push(self.allocator, .{ .visit = self.cir.store.exprView(expr_idx).e_expect.get(.body) }),
+            .e_return => try walk.push(self.allocator, .{ .visit = self.cir.store.exprView(expr_idx).e_return.get(.expr) }),
             .e_break => {},
-            .e_for => |for_expr| {
+            .e_for => {
+                const for_expr = self.cir.store.exprView(expr_idx).e_for.decode();
                 try self.applyForLoopDispatch(walk, current, ModuleEnv.nodeIdxFrom(expr_idx));
                 try walk.push(self.allocator, .{ .visit = for_expr.body });
                 try walk.push(self.allocator, .{ .visit_pattern = for_expr.patt });
@@ -1606,7 +1669,7 @@ const DemandAnalyzer = struct {
             .e_lookup_required,
             .e_crash,
             => {},
-            .e_runtime_error => |runtime_error| try self.pushExprSpanReversed(walk, runtime_error.evaluated),
+            .e_runtime_error => try self.pushExprSpanReversed(walk, self.cir.store.exprView(expr_idx).e_runtime_error.get(.evaluated)),
         }
     }
 
@@ -1627,13 +1690,14 @@ const DemandAnalyzer = struct {
     ) std.mem.Allocator.Error!void {
         try self.visitLiteralNode(walk, current, ModuleEnv.nodeIdxFrom(pattern_idx));
 
-        switch (self.cir.store.getPattern(pattern_idx)) {
-            .as => |as_pattern| try walk.push(self.allocator, .{ .visit_pattern = as_pattern.pattern }),
-            .applied_tag => |tag| try self.pushPatternSpanReversed(walk, tag.args),
-            .nominal => |nominal| try walk.push(self.allocator, .{ .visit_pattern = nominal.backing_pattern }),
-            .nominal_external => |nominal| try walk.push(self.allocator, .{ .visit_pattern = nominal.backing_pattern }),
-            .deferred_import_ref => |deferred| try walk.push(self.allocator, .{ .visit_pattern = deferred.backing_pattern }),
-            .record_destructure => |record| {
+        switch (self.cir.store.patternKind(pattern_idx)) {
+            .as => try walk.push(self.allocator, .{ .visit_pattern = self.cir.store.patternView(pattern_idx).as.get(.pattern) }),
+            .applied_tag => try self.pushPatternSpanReversed(walk, self.cir.store.patternView(pattern_idx).applied_tag.get(.args)),
+            .nominal => try walk.push(self.allocator, .{ .visit_pattern = self.cir.store.patternView(pattern_idx).nominal.get(.backing_pattern) }),
+            .nominal_external => try walk.push(self.allocator, .{ .visit_pattern = self.cir.store.patternView(pattern_idx).nominal_external.get(.backing_pattern) }),
+            .deferred_import_ref => try walk.push(self.allocator, .{ .visit_pattern = self.cir.store.patternView(pattern_idx).deferred_import_ref.get(.backing_pattern) }),
+            .record_destructure => {
+                const record = self.cir.store.patternView(pattern_idx).record_destructure.decode();
                 const destructs = self.cir.store.sliceRecordDestructs(record.destructs);
                 var i = destructs.len;
                 while (i > 0) {
@@ -1642,7 +1706,8 @@ const DemandAnalyzer = struct {
                     try walk.push(self.allocator, .{ .visit_pattern = destruct.kind.toPatternIdx() });
                 }
             },
-            .list => |list| {
+            .list => {
+                const list = self.cir.store.patternView(pattern_idx).list.decode();
                 if (list.rest_info) |rest| {
                     if (rest.pattern) |rest_pattern| {
                         try walk.push(self.allocator, .{ .visit_pattern = rest_pattern });
@@ -1650,8 +1715,9 @@ const DemandAnalyzer = struct {
                 }
                 try self.pushPatternSpanReversed(walk, list.patterns);
             },
-            .tuple => |tuple| try self.pushPatternSpanReversed(walk, tuple.patterns),
-            .str_interpolation => |str| {
+            .tuple => try self.pushPatternSpanReversed(walk, self.cir.store.patternView(pattern_idx).tuple.get(.patterns)),
+            .str_interpolation => {
+                const str = self.cir.store.patternView(pattern_idx).str_interpolation.decode();
                 for (0..str.steps.span.len) |offset| {
                     const step = self.cir.store.getStrPatternStep(str.steps, @intCast(offset));
                     if (step.capture) |capture| {
@@ -1724,8 +1790,23 @@ const DemandAnalyzer = struct {
         try self.beginApplyLambdaSummary(walk, current, lambda_idx, no_source_args, null, retry);
     }
 
-    /// Apply every dispatch derived for a structural comparison or hash: the
-    /// node itself has no callable, so its components are found through the
+    /// Apply the dispatch an expression makes. A derived comparison or hash
+    /// evaluates its components' dispatches.
+    fn applyExprDispatch(
+        self: *DemandAnalyzer,
+        walk: *Walk,
+        current: *DemandSummary,
+        expr_idx: CIR.Expr.Idx,
+        fn_var: Var,
+    ) std.mem.Allocator.Error!void {
+        try self.applyDispatchRequirement(walk, current, fn_var, null);
+        if (self.derived_comparisons.count() == 0) return;
+        if (!self.derived_comparisons.contains(self.cir.types.resolveVar(fn_var).var_)) return;
+        try self.applyIntroducedDispatches(walk, current, expr_idx);
+    }
+
+    /// Apply every dispatch derived for a derived comparison or hash, which
+    /// selects no method of its own: its components are found through the
     /// expression they serve.
     fn applyIntroducedDispatches(
         self: *DemandAnalyzer,
@@ -1813,10 +1894,9 @@ const DemandAnalyzer = struct {
         call_args: CIR.Expr.Span,
         pattern_idx: CIR.Pattern.Idx,
     ) ?CIR.Expr.Idx {
-        const lambda_expr = self.cir.store.getExpr(lambda_idx);
-        if (lambda_expr != .e_lambda) return null;
+        const lambda_expr = self.cir.store.exprAs(lambda_idx, .e_lambda) orelse return null;
 
-        const args = self.cir.store.slicePatterns(lambda_expr.e_lambda.args);
+        const args = self.cir.store.slicePatterns(lambda_expr.args);
         const call_arg_exprs = self.cir.store.sliceExpr(call_args);
         const arg_count = @min(args.len, call_arg_exprs.len);
         for (args[0..arg_count], call_arg_exprs[0..arg_count]) |arg_pattern, arg_expr| {
@@ -1851,21 +1931,24 @@ fn appendChildPatterns(
     out: *std.ArrayList(CIR.Pattern.Idx),
     allocator: std.mem.Allocator,
 ) std.mem.Allocator.Error!void {
-    switch (cir.store.getPattern(pattern_idx)) {
-        .as => |as_pattern| try out.append(allocator, as_pattern.pattern),
-        .applied_tag => |tag| {
+    switch (cir.store.patternKind(pattern_idx)) {
+        .as => try out.append(allocator, cir.store.patternView(pattern_idx).as.get(.pattern)),
+        .applied_tag => {
+            const tag = cir.store.patternView(pattern_idx).applied_tag.decode();
             for (cir.store.slicePatterns(tag.args)) |arg| {
                 try out.append(allocator, arg);
             }
         },
-        inline .nominal, .nominal_external, .deferred_import_ref => |nominal| try out.append(allocator, nominal.backing_pattern),
-        .record_destructure => |record| {
+        inline .nominal, .nominal_external, .deferred_import_ref => |kind| try out.append(allocator, @field(cir.store.patternView(pattern_idx), @tagName(kind)).get(.backing_pattern)),
+        .record_destructure => {
+            const record = cir.store.patternView(pattern_idx).record_destructure.decode();
             for (cir.store.sliceRecordDestructs(record.destructs)) |destruct_idx| {
                 const destruct = cir.store.getRecordDestruct(destruct_idx);
                 try out.append(allocator, destruct.kind.toPatternIdx());
             }
         },
-        .list => |list| {
+        .list => {
+            const list = cir.store.patternView(pattern_idx).list.decode();
             for (cir.store.slicePatterns(list.patterns)) |item| {
                 try out.append(allocator, item);
             }
@@ -1875,12 +1958,14 @@ fn appendChildPatterns(
                 }
             }
         },
-        .tuple => |tuple| {
+        .tuple => {
+            const tuple = cir.store.patternView(pattern_idx).tuple.decode();
             for (cir.store.slicePatterns(tuple.patterns)) |item| {
                 try out.append(allocator, item);
             }
         },
-        .str_interpolation => |str| {
+        .str_interpolation => {
+            const str = cir.store.patternView(pattern_idx).str_interpolation.decode();
             for (0..str.steps.span.len) |offset| {
                 const step = cir.store.getStrPatternStep(str.steps, @intCast(offset));
                 if (step.capture) |capture| {
@@ -2009,6 +2094,16 @@ pub fn buildUncheckedGroupDependencyGraph(
     return graph;
 }
 
+/// A value definition whose demand can invoke a function value it does not
+/// name, with the expansion of its demand kept to continue.
+const Invoker = struct {
+    index: u32,
+    expansion: DemandAnalyzer.Expansion,
+};
+
+/// `read_by` for a definition no invoker has read yet.
+const no_reader = std.math.maxInt(u32);
+
 /// Build the strict-demand graph after checking. This is the same demand
 /// analysis `buildUncheckedGroupDependencyGraph` runs, over every definition
 /// and with checker-produced inputs: the selected
@@ -2044,35 +2139,61 @@ pub fn buildCheckedDependencyGraph(
     }
     var position = std.AutoHashMapUnmanaged(CIR.Def.Idx, u32).empty;
     defer position.deinit(allocator);
-    for (defs_slice, demands, 0..) |def_idx, *demand, index| {
-        try position.put(allocator, def_idx, @intCast(index));
+    try position.ensureTotalCapacity(allocator, @intCast(defs_slice.len));
+    for (defs_slice, 0..) |def_idx, index| position.putAssumeCapacity(def_idx, @intCast(index));
+    const is_value = try allocator.alloc(bool, defs_slice.len);
+    defer allocator.free(is_value);
+    var invokers = std.ArrayList(Invoker).empty;
+    defer {
+        for (invokers.items) |*invoker| invoker.expansion.deinit(allocator);
+        invokers.deinit(allocator);
+    }
+    for (defs_slice, demands, is_value, 0..) |def_idx, *demand, *value, index| {
         try analyzer.collectDefDependencies(def_idx, demand);
-        try analyzer.expandDeps(demand);
+        value.* = analyzer.lambdaFromDef(def_idx) == null;
+        var expansion = DemandAnalyzer.Expansion.init(allocator);
+        var kept = false;
+        defer if (!kept) expansion.deinit(allocator);
+        try analyzer.startExpansion(demand, &expansion);
+        try analyzer.drainExpansion(demand, &expansion, null);
+        if (value.* and demand.invokes) {
+            try invokers.append(allocator, .{ .index = @intCast(index), .expansion = expansion });
+            kept = true;
+        }
     }
 
     // A value read by another value hands it every function value it holds,
     // and a value that can invoke a function value it does not name reaches
-    // the bodies of all it holds. Both only grow, so iterate to the fixpoint.
-    var reads = std.ArrayList(CIR.Def.Idx).empty;
-    defer reads.deinit(allocator);
-    var changed = true;
-    while (changed) {
-        changed = false;
-        for (defs_slice, demands) |def_idx, *demand| {
-            if (analyzer.lambdaFromDef(def_idx) != null) continue;
-            const before = .{ demand.deps.count(), demand.fn_values.count(), demand.invokes };
-            reads.clearRetainingCapacity();
-            var dep_iter = demand.deps.keyIterator();
-            while (dep_iter.next()) |dep| try reads.append(allocator, dep.*);
-            for (reads.items) |dep| {
-                if (dep == def_idx or analyzer.lambdaFromDef(dep) != null) continue;
-                const read = &demands[position.get(dep).?];
-                var values = read.fn_values.keyIterator();
-                while (values.next()) |value| _ = try demand.addFnValue(allocator, value.*);
+    // the bodies of all it holds. Only those bodies' demands become edges,
+    // so only a value that invokes gathers what it holds: everything held by
+    // the values it reads, directly or through other values, and by the
+    // bodies it then reaches.
+    const read_by = try allocator.alloc(u32, defs_slice.len);
+    defer allocator.free(read_by);
+    @memset(read_by, no_reader);
+    var pending_reads = std.ArrayList(u32).empty;
+    defer pending_reads.deinit(allocator);
+    var new_deps = std.ArrayList(CIR.Def.Idx).empty;
+    defer new_deps.deinit(allocator);
+    for (invokers.items) |*invoker| {
+        const demand = &demands[invoker.index];
+        read_by[invoker.index] = invoker.index;
+        var dep_iter = demand.deps.keyIterator();
+        while (dep_iter.next()) |dep| try pending_reads.append(allocator, position.get(dep.*).?);
+        while (pending_reads.items.len != 0) {
+            while (pending_reads.pop()) |read| {
+                if (!is_value[read] or read_by[read] == invoker.index) continue;
+                read_by[read] = invoker.index;
+                var values = demands[read].fn_values.keyIterator();
+                while (values.next()) |fn_value| {
+                    if (try demand.addFnValue(allocator, fn_value.*)) try invoker.expansion.pending.append(allocator, fn_value.*);
+                }
+                var read_deps = demands[read].deps.keyIterator();
+                while (read_deps.next()) |dep| try pending_reads.append(allocator, position.get(dep.*).?);
             }
-            try analyzer.expandDeps(demand);
-            const after = .{ demand.deps.count(), demand.fn_values.count(), demand.invokes };
-            if (!std.meta.eql(before, after)) changed = true;
+            new_deps.clearRetainingCapacity();
+            try analyzer.drainExpansion(demand, &invoker.expansion, &new_deps);
+            for (new_deps.items) |dep| try pending_reads.append(allocator, position.get(dep).?);
         }
     }
 
@@ -2193,19 +2314,25 @@ pub fn collectNameReferences(
     try scratch_stack.append(allocator, root_expr);
 
     while (scratch_stack.pop()) |expr_idx| {
-        switch (cir.store.getExpr(expr_idx)) {
-            .e_lookup_local => |lookup| {
+        // A literal-only subtree names no definition
+        // (`NodeStore.exprIsLiteralOnly`).
+        if (cir.store.exprIsLiteralOnly(expr_idx)) continue;
+        switch (cir.store.exprKind(expr_idx)) {
+            .e_lookup_local => {
+                const lookup = cir.store.exprView(expr_idx).e_lookup_local.decode();
                 if (pattern_to_def.get(lookup.pattern_idx)) |def_idx| {
                     try out.put(def_idx, {});
                 }
             },
-            .e_type_method_call => |call| {
+            .e_type_method_call => {
+                const call = cir.store.exprView(expr_idx).e_type_method_call.decode();
                 if (cir.lookupMethodBindingForOwnerConst(call.type_dispatch_stmt, call.method_name)) |binding| {
                     try out.put(binding.def_idx, {});
                 }
                 for (cir.store.sliceExpr(call.args)) |arg| try scratch_stack.append(allocator, arg);
             },
-            .e_type_dispatch_call => |call| {
+            .e_type_dispatch_call => {
+                const call = cir.store.exprView(expr_idx).e_type_dispatch_call.decode();
                 switch (call.owner) {
                     .statement => |stmt| if (cir.lookupMethodBindingForOwnerConst(stmt, call.method_name)) |binding| {
                         try out.put(binding.def_idx, {});
@@ -2214,8 +2341,9 @@ pub fn collectNameReferences(
                 }
                 for (cir.store.sliceExpr(call.args)) |arg| try scratch_stack.append(allocator, arg);
             },
-            .e_lambda => |lambda| try scratch_stack.append(allocator, lambda.body),
-            .e_closure => |closure| {
+            .e_lambda => try scratch_stack.append(allocator, cir.store.exprView(expr_idx).e_lambda.get(.body)),
+            .e_closure => {
+                const closure = cir.store.exprView(expr_idx).e_closure.decode();
                 try scratch_stack.append(allocator, closure.lambda_idx);
                 for (cir.store.sliceCaptures(closure.captures)) |capture_idx| {
                     const capture = cir.store.getCapture(capture_idx);
@@ -2224,11 +2352,13 @@ pub fn collectNameReferences(
                     }
                 }
             },
-            .e_call => |call| {
+            .e_call => {
+                const call = cir.store.exprView(expr_idx).e_call.decode();
                 try scratch_stack.append(allocator, call.func);
                 for (cir.store.sliceExpr(call.args)) |arg| try scratch_stack.append(allocator, arg);
             },
-            .e_if => |if_expr| {
+            .e_if => {
+                const if_expr = cir.store.exprView(expr_idx).e_if.decode();
                 try scratch_stack.append(allocator, if_expr.final_else);
                 for (cir.store.sliceIfBranches(if_expr.branches)) |branch_idx| {
                     const branch = cir.store.getIfBranch(branch_idx);
@@ -2236,7 +2366,8 @@ pub fn collectNameReferences(
                     try scratch_stack.append(allocator, branch.body);
                 }
             },
-            .e_match => |match_expr| {
+            .e_match => {
+                const match_expr = cir.store.exprView(expr_idx).e_match.decode();
                 try scratch_stack.append(allocator, match_expr.cond);
                 for (cir.store.sliceMatchBranches(match_expr.branches)) |branch_idx| {
                     const branch = cir.store.getMatchBranch(branch_idx);
@@ -2244,81 +2375,97 @@ pub fn collectNameReferences(
                     try scratch_stack.append(allocator, branch.value);
                 }
             },
-            .e_list => |list| {
+            .e_list => {
+                const list = cir.store.exprView(expr_idx).e_list.decode();
                 for (cir.store.sliceExpr(list.elems)) |elem| try scratch_stack.append(allocator, elem);
             },
-            .e_record => |record| {
+            .e_record => {
+                const record = cir.store.exprView(expr_idx).e_record.decode();
                 if (record.ext) |ext_idx| try scratch_stack.append(allocator, ext_idx);
                 for (cir.store.sliceRecordFields(record.fields)) |field_idx| {
                     const field = cir.store.getRecordField(field_idx);
                     try scratch_stack.append(allocator, field.value);
                 }
             },
-            .e_field_access => |access| try scratch_stack.append(allocator, access.receiver),
-            inline .e_method_call, .e_dispatch_call => |call| {
+            .e_field_access => try scratch_stack.append(allocator, cir.store.exprView(expr_idx).e_field_access.get(.receiver)),
+            inline .e_method_call, .e_dispatch_call => |kind| {
+                const call = @field(cir.store.exprView(expr_idx), @tagName(kind)).decode();
                 try scratch_stack.append(allocator, call.receiver);
                 for (cir.store.sliceExpr(call.args)) |arg| try scratch_stack.append(allocator, arg);
             },
-            .e_interpolation => |interpolation| {
+            .e_interpolation => {
+                const interpolation = cir.store.exprView(expr_idx).e_interpolation.decode();
                 try scratch_stack.append(allocator, interpolation.first);
                 for (cir.store.sliceExpr(interpolation.parts)) |part| try scratch_stack.append(allocator, part);
             },
-            .e_structural_eq => |eq| {
+            .e_structural_eq => {
+                const eq = cir.store.exprView(expr_idx).e_structural_eq.decode();
                 try scratch_stack.append(allocator, eq.lhs);
                 try scratch_stack.append(allocator, eq.rhs);
             },
-            .e_structural_hash => |h| {
+            .e_structural_hash => {
+                const h = cir.store.exprView(expr_idx).e_structural_hash.decode();
                 try scratch_stack.append(allocator, h.hasher);
                 try scratch_stack.append(allocator, h.value);
             },
-            .e_method_eq => |eq| {
+            .e_method_eq => {
+                const eq = cir.store.exprView(expr_idx).e_method_eq.decode();
                 try scratch_stack.append(allocator, eq.lhs);
                 try scratch_stack.append(allocator, eq.rhs);
             },
-            .e_tuple_access => |tuple_access| try scratch_stack.append(allocator, tuple_access.tuple),
-            .e_tuple => |tuple| {
+            .e_tuple_access => try scratch_stack.append(allocator, cir.store.exprView(expr_idx).e_tuple_access.get(.tuple)),
+            .e_tuple => {
+                const tuple = cir.store.exprView(expr_idx).e_tuple.decode();
                 for (cir.store.sliceExpr(tuple.elems)) |elem| try scratch_stack.append(allocator, elem);
             },
-            .e_binop => |binop| {
+            .e_binop => {
+                const binop = cir.store.exprView(expr_idx).e_binop.decode();
                 try scratch_stack.append(allocator, binop.lhs);
                 try scratch_stack.append(allocator, binop.rhs);
             },
-            .e_unary_minus => |unop| try scratch_stack.append(allocator, unop.expr),
-            .e_block => |block| {
+            .e_unary_minus => try scratch_stack.append(allocator, cir.store.exprView(expr_idx).e_unary_minus.get(.expr)),
+            .e_block => {
+                const block = cir.store.exprView(expr_idx).e_block.decode();
                 for (cir.store.sliceStatements(block.stmts)) |stmt_idx| {
-                    switch (cir.store.getStatement(stmt_idx)) {
-                        .s_decl => |decl| try scratch_stack.append(allocator, decl.expr),
-                        .s_var => |var_stmt| try scratch_stack.append(allocator, var_stmt.expr),
+                    switch (cir.store.statementKind(stmt_idx)) {
+                        .s_decl => try scratch_stack.append(allocator, cir.store.statementView(stmt_idx).s_decl.get(.expr)),
+                        .s_var => try scratch_stack.append(allocator, cir.store.statementView(stmt_idx).s_var.get(.expr)),
                         .s_var_uninitialized => {},
-                        inline .s_reassign, .s_dbg, .s_expr => |reassign| try scratch_stack.append(allocator, reassign.expr),
-                        .s_expect => |expect| try scratch_stack.append(allocator, expect.body),
-                        .s_for => |for_stmt| {
+                        inline .s_reassign, .s_dbg, .s_expr => |kind| try scratch_stack.append(allocator, @field(cir.store.statementView(stmt_idx), @tagName(kind)).get(.expr)),
+                        .s_expect => try scratch_stack.append(allocator, cir.store.statementView(stmt_idx).s_expect.get(.body)),
+                        .s_for => {
+                            const for_stmt = cir.store.statementView(stmt_idx).s_for.decode();
                             try scratch_stack.append(allocator, for_stmt.expr);
                             try scratch_stack.append(allocator, for_stmt.body);
                         },
-                        .s_while => |while_stmt| {
+                        .s_while => {
+                            const while_stmt = cir.store.statementView(stmt_idx).s_while.decode();
                             try scratch_stack.append(allocator, while_stmt.cond);
                             try scratch_stack.append(allocator, while_stmt.body);
                         },
-                        .s_infinite_loop => |loop_stmt| {
+                        .s_infinite_loop => {
+                            const loop_stmt = cir.store.statementView(stmt_idx).s_infinite_loop.decode();
                             try scratch_stack.append(allocator, loop_stmt.cond);
                             try scratch_stack.append(allocator, loop_stmt.body);
                         },
-                        .s_breakable_loop => |loop_stmt| {
+                        .s_breakable_loop => {
+                            const loop_stmt = cir.store.statementView(stmt_idx).s_breakable_loop.decode();
                             try scratch_stack.append(allocator, loop_stmt.cond);
                             try scratch_stack.append(allocator, loop_stmt.body);
                         },
-                        .s_return => |ret| try scratch_stack.append(allocator, ret.expr),
-                        .s_runtime_error => |runtime_error| try scratch_stack.appendSlice(allocator, cir.store.sliceExpr(runtime_error.evaluated)),
+                        .s_return => try scratch_stack.append(allocator, cir.store.statementView(stmt_idx).s_return.get(.expr)),
+                        .s_runtime_error => try scratch_stack.appendSlice(allocator, cir.store.sliceExpr(cir.store.statementView(stmt_idx).s_runtime_error.get(.evaluated))),
                         .s_import, .s_alias_decl, .s_nominal_decl, .s_where_alias_decl, .s_type_anno, .s_type_var_alias, .s_crash, .s_break => {},
                     }
                 }
                 try scratch_stack.append(allocator, block.final_expr);
             },
-            .e_tag => |tag| {
+            .e_tag => {
+                const tag = cir.store.exprView(expr_idx).e_tag.decode();
                 for (cir.store.sliceExpr(tag.args)) |arg| try scratch_stack.append(allocator, arg);
             },
-            .e_nominal => |nominal| {
+            .e_nominal => {
+                const nominal = cir.store.exprView(expr_idx).e_nominal.decode();
                 // Omitted defaulted fields materialize at this construction,
                 // so their expressions' references are this def's references
                 // (shared enumeration with DefaultCycles; see the doc
@@ -2333,20 +2480,23 @@ pub fn collectNameReferences(
             },
             // Foreign defaults are the foreign module's concern; only the
             // supplied values contribute local references.
-            .e_nominal_external => |nominal| try scratch_stack.append(allocator, nominal.backing_expr),
-            .e_deferred_import_ref => |deferred| {
+            .e_nominal_external => try scratch_stack.append(allocator, cir.store.exprView(expr_idx).e_nominal_external.get(.backing_expr)),
+            .e_deferred_import_ref => {
+                const deferred = cir.store.exprView(expr_idx).e_deferred_import_ref.decode();
                 if (deferred.backing) |backing| try scratch_stack.append(allocator, backing.expr);
             },
-            .e_run_low_level => |run_ll| {
+            .e_run_low_level => {
+                const run_ll = cir.store.exprView(expr_idx).e_run_low_level.decode();
                 for (cir.store.sliceExpr(run_ll.args)) |arg| try scratch_stack.append(allocator, arg);
             },
-            .e_dbg => |dbg| try scratch_stack.append(allocator, dbg.expr),
-            .e_expect_err => |expect_err| try scratch_stack.append(allocator, expect_err.expr),
-            .e_expect => |expect| try scratch_stack.append(allocator, expect.body),
+            .e_dbg => try scratch_stack.append(allocator, cir.store.exprView(expr_idx).e_dbg.get(.expr)),
+            .e_expect_err => try scratch_stack.append(allocator, cir.store.exprView(expr_idx).e_expect_err.get(.expr)),
+            .e_expect => try scratch_stack.append(allocator, cir.store.exprView(expr_idx).e_expect.get(.body)),
             // NOTE: `ret.lambda` is a back-reference to the enclosing lambda,
             // not a child; walking it would loop.
-            .e_return => |ret| try scratch_stack.append(allocator, ret.expr),
-            .e_for => |for_expr| {
+            .e_return => try scratch_stack.append(allocator, cir.store.exprView(expr_idx).e_return.get(.expr)),
+            .e_for => {
+                const for_expr = cir.store.exprView(expr_idx).e_for.decode();
                 try scratch_stack.append(allocator, for_expr.expr);
                 try scratch_stack.append(allocator, for_expr.body);
             },
@@ -2377,12 +2527,13 @@ pub fn collectNameReferences(
             .e_lookup_required,
             .e_crash,
             => {},
-            .e_lookup_associated_local => |lookup| {
+            .e_lookup_associated_local => {
+                const lookup = cir.store.exprView(expr_idx).e_lookup_associated_local.decode();
                 if (try associated_targets.topLevelDef(lookup)) |def_idx| {
                     try out.put(def_idx, {});
                 }
             },
-            .e_runtime_error => |runtime_error| try scratch_stack.appendSlice(allocator, cir.store.sliceExpr(runtime_error.evaluated)),
+            .e_runtime_error => try scratch_stack.appendSlice(allocator, cir.store.sliceExpr(cir.store.exprView(expr_idx).e_runtime_error.get(.evaluated))),
         }
     }
 }

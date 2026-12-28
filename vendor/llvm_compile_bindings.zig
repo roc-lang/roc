@@ -48,7 +48,13 @@ pub const Context = opaque {
 
     pub const parseBitcodeInContext2 = LLVMParseBitcodeInContext2;
     extern fn LLVMParseBitcodeInContext2(C: *Context, MemBuf: *MemoryBuffer, OutModule: **Module) Bool;
+
+    pub const createEnumAttribute = LLVMCreateEnumAttribute;
+    extern fn LLVMCreateEnumAttribute(C: *Context, KindID: c_uint, Val: u64) *Attribute;
 };
+
+/// Opaque handle to an LLVM attribute.
+pub const Attribute = opaque {};
 
 /// Opaque handle to an LLVM module containing functions, globals, and metadata.
 pub const Module = opaque {
@@ -124,9 +130,19 @@ pub const Value = opaque {
     pub const removeStringAttributeAtIndex = LLVMRemoveStringAttributeAtIndex;
     extern fn LLVMRemoveStringAttributeAtIndex(FnVal: *Value, Idx: c_uint, Name: [*]const u8, Len: c_uint) void;
 
+    pub const removeEnumAttributeAtIndex = LLVMRemoveEnumAttributeAtIndex;
+    extern fn LLVMRemoveEnumAttributeAtIndex(FnVal: *Value, Idx: c_uint, KindID: c_uint) void;
+
+    pub const addAttributeAtIndex = LLVMAddAttributeAtIndex;
+    extern fn LLVMAddAttributeAtIndex(FnVal: *Value, Idx: c_uint, A: *Attribute) void;
+
     pub const deleteGlobal = LLVMDeleteGlobal;
     extern fn LLVMDeleteGlobal(GlobalVar: *Value) void;
 };
+
+/// The kind ID of the enum attribute `name`, or 0 when LLVM has none by that name.
+pub const getEnumAttributeKindForName = LLVMGetEnumAttributeKindForName;
+extern fn LLVMGetEnumAttributeKindForName(Name: [*]const u8, SLen: usize) c_uint;
 
 /// Runs LLVM global dead-code elimination on a module whose unused definitions
 /// have already been made internal.
@@ -201,6 +217,12 @@ pub const TargetMachine = opaque {
         coverage: Coverage,
         no_target_libcalls: bool,
         lower_memory_intrinsics_to_loops: bool,
+        /// See `ZigLLVMEmitOptions` in zig_llvm.h: with `codegen_threads` above 1,
+        /// code generation of a large module may write extra objects.
+        extra_bin_filenames: ?[*]const [*:0]const u8 = null,
+        extra_bin_filename_count: c_uint = 0,
+        codegen_threads: c_uint = 1,
+        bin_files_written: ?*c_uint = null,
 
         pub const LtoPhase = enum(c_int) {
             None,

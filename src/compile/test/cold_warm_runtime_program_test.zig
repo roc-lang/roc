@@ -6,7 +6,8 @@
 //! the same static data.
 
 const std = @import("std");
-const build_options = @import("build_options");
+const base = @import("base");
+const compiler_identity = @import("compiler_identity");
 const collections = @import("collections");
 const check = @import("check");
 const eval = @import("eval");
@@ -101,6 +102,19 @@ fn buildWithCacheAtTarget(gpa: std.mem.Allocator, cache_dir: []const u8, app_pat
 /// the app's package, so their expects are the build's discovery-only roots,
 /// and the runtime program carries internal static data.
 fn buildWithCacheAndTests(gpa: std.mem.Allocator, cache_dir: []const u8, app_path: []const u8, target: lir.CheckedPipeline.TargetConfig, program_tests: bool) BuildError!Built {
+    return buildWithCacheCollectingNames(gpa, cache_dir, app_path, target, program_tests, null);
+}
+
+/// `buildWithCacheAndTests`, also appending to `debug_names` each runtime
+/// procedure's debug name that it has, one per line.
+fn buildWithCacheCollectingNames(
+    gpa: std.mem.Allocator,
+    cache_dir: []const u8,
+    app_path: []const u8,
+    target: lir.CheckedPipeline.TargetConfig,
+    program_tests: bool,
+    debug_names: ?*std.ArrayList(u8),
+) BuildError!Built {
     var stderr_capture: StderrCapture = .{ .gpa = gpa };
     defer stderr_capture.bytes.deinit(gpa);
     var roc_ctx = CoreCtx.os(gpa, gpa, std.testing.io);
@@ -116,7 +130,7 @@ fn buildWithCacheAndTests(gpa: std.mem.Allocator, cache_dir: []const u8, app_pat
         1,
         roc_target.RocTarget.detectNative(),
         &builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         &cache_manager,
         roc_ctx,
         target.specialization_strategy,
@@ -157,6 +171,10 @@ fn buildWithCacheAndTests(gpa: std.mem.Allocator, cache_dir: []const u8, app_pat
     for (0..result.store.procSpecCount()) |index| {
         try lir.DebugPrint.writeProc(gpa, &result.store, &result.layouts, @fromBackingInt(@intCast(index)), &out.writer);
         try out.writer.writeByte('\n');
+        if (debug_names) |collected| {
+            const name = result.store.procDebugName(@fromBackingInt(@intCast(index))) orelse continue;
+            try collected.print(gpa, "{s}\n", .{name});
+        }
     }
     for (result.static_data_values.items, 0..) |value, index| {
         try out.writer.print("static s{d} layout={d} initializer={?d}\n", .{ index, @backingInt(value.layout_idx), if (value.initializer.get()) |proc| @backingInt(proc) else null });
@@ -247,14 +265,12 @@ const ExpectError = BuildError ||
 /// Which program a cold build's runtime consumer continues (design.md
 /// "Compile-Time Evaluation Under `.lss`").
 const ColdProgram = enum {
-    /// Every compile-time root reads no function value, so the `.boxy`
-    /// evaluator completes them all before the Solved program is
-    /// specialized, and that program restores their stored values exactly
-    /// as a warm build's does: it is specialized once.
+    /// Every compile-time root completes in value form, with no program,
+    /// so the Solved program restores their stored values exactly as a
+    /// warm build's does: it is specialized once.
     specialized_once,
-    /// The Solved program evaluates a root holding a function value, so
-    /// the runtime consumer continues a program specialized again from the
-    /// stored values.
+    /// The Solved program evaluates a pending root, so the runtime consumer
+    /// continues a program specialized again from the stored values.
     respecialized,
 };
 
@@ -372,7 +388,7 @@ test "issue 12930: a program's expects stay out of its runtime program whether e
 }
 
 test "a hoisted string a body computes lowers the same whether evaluated or read from the cache" {
-    try expectColdEqualsWarm(.specialized_once,
+    try expectColdEqualsWarm(.respecialized,
         \\app [main!] { pf: platform "./.roc_echo_platform/main.roc" }
         \\import pf.Echo
         \\main! = |_args| {
@@ -385,7 +401,7 @@ test "a hoisted string a body computes lowers the same whether evaluated or read
 }
 
 test "top-level constants of every shape lower the same whether evaluated or read from the cache" {
-    try expectColdEqualsWarm(.specialized_once,
+    try expectColdEqualsWarm(.respecialized,
         \\app [main!] { pf: platform "./.roc_echo_platform/main.roc" }
         \\import pf.Echo
         \\small = "ab".concat("c")
@@ -421,7 +437,7 @@ test "a function value a constant holds lowers the same whether evaluated or rea
     );
 }
 
-test "strategy root readiness preserves nested callable representations across a shared cache" {
+test "each strategy keeps nested callable representations in its own cache entry" {
     if (is_freestanding) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -467,16 +483,17 @@ test "strategy root readiness preserves nested callable representations across a
     try std.testing.expect(same_lss.cache_hits > 0);
     try std.testing.expectEqualDeep(first.first_lss_function, same_lss.first_lss_function);
 
+    // Each strategy files its own checked entry (a stored image is at its
+    // writer's layouts), so the Boxy build checks cold beside the LSS
+    // entry, stores Boxy function values and no LSS ones, and its warm
+    // build reads them back.
     var boxy_target = dev_target;
     boxy_target.specialization_strategy = .boxy;
     const boxy = try buildWithCacheAtTarget(gpa, cache, app, boxy_target);
     defer gpa.free(boxy.program);
-    try std.testing.expect(boxy.cache_hits > 0);
     try std.testing.expect(boxy.boxy_functions > 0);
     try std.testing.expect(boxy.first_boxy_function != null);
     try std.testing.expectEqual(@as(usize, 0), boxy.pending_boxy_functions);
-    try std.testing.expectEqualDeep(first.first_lss_function, boxy.first_lss_function);
-    try std.testing.expectEqual(first.lss_functions, boxy.lss_functions);
     try std.testing.expectEqual(first.debug_observations, boxy.debug_observations);
     // These are always-active RF assertions over the emitted immutable graph,
     // not an expectation that a debug invariant happens to catch the bug.
@@ -487,14 +504,13 @@ test "strategy root readiness preserves nested callable representations across a
     defer gpa.free(same_boxy.program);
     try std.testing.expect(same_boxy.cache_hits > 0);
     try std.testing.expectEqualDeep(boxy.first_boxy_function, same_boxy.first_boxy_function);
-    try std.testing.expectEqualDeep(first.first_lss_function, same_boxy.first_lss_function);
     try std.testing.expectEqual(@as(usize, 0), same_boxy.invalid_static_parts);
 
+    // The LSS entry is untouched by the Boxy builds.
     const last = try buildWithCacheAtTarget(gpa, cache, app, dev_target);
     defer gpa.free(last.program);
     try std.testing.expect(last.cache_hits > 0);
     try std.testing.expectEqualDeep(first.first_lss_function, last.first_lss_function);
-    try std.testing.expectEqualDeep(boxy.first_boxy_function, last.first_boxy_function);
     try std.testing.expectEqual(first.debug_observations, last.debug_observations);
 }
 
@@ -603,7 +619,7 @@ test "a mutable variable assigned inside an operand lowers the same whether eval
     // operand's consumer, where the later read of the variable is in its
     // scope, and an operand ahead of it is named at its own position first;
     // debug builds verify the sequenced form of every lifted body.
-    try expectColdEqualsWarm(.specialized_once,
+    try expectColdEqualsWarm(.respecialized,
         \\app [main!] { pf: platform "./.roc_echo_platform/main.roc" }
         \\import pf.Echo
         \\identity : U64 -> U64
@@ -1019,4 +1035,63 @@ test "a closure restored from an imported module stores its captures again" {
         \\    stored = make("a captured string long enough to live on the heap")
         \\}
     );
+}
+
+// https://github.com/roc-lang/roc/issues/13609
+test "issue 13609: a lambda a constant holds keeps its source name whether evaluated or read from the cache" {
+    if (is_freestanding) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "cache");
+    try tmp.dir.createDirPath(io, "app/.roc_echo_platform");
+    try tmp.dir.writeFile(io, .{ .sub_path = "app/.roc_echo_platform/main.roc", .data = platform_main });
+    try tmp.dir.writeFile(io, .{ .sub_path = "app/.roc_echo_platform/Echo.roc", .data = platform_echo });
+    // `add_seven` is a compile-time constant holding the lambda `make_adder`
+    // returns, and `Pt`'s defaulted field holds a lambda of its own.
+    try tmp.dir.writeFile(io, .{ .sub_path = "app/main.roc", .data =
+        \\app [main!] { pf: platform "./.roc_echo_platform/main.roc" }
+        \\import pf.Echo
+        \\make_adder : U64 -> (U64 -> U64)
+        \\make_adder = |offset| |value| value + offset
+        \\add_seven = make_adder(7)
+        \\Pt := { x : U64, f : U64 -> U64 ?? |v| v + 1 }
+        \\main! = |args| {
+        \\    p : Pt
+        \\    p = { x: List.len(args) }
+        \\    Echo.line!(Str.inspect(add_seven((p.f)(p.x))))
+        \\    Ok({})
+        \\}
+    });
+    const cache = try tmp.dir.realPathFileAlloc(io, "cache", gpa);
+    defer gpa.free(cache);
+    const app = try tmp.dir.realPathFileAlloc(io, "app/main.roc", gpa);
+    defer gpa.free(app);
+
+    for ([_]base.SpecializationStrategy{ .lss, .boxy }) |strategy| {
+        const target: lir.CheckedPipeline.TargetConfig = .{ .specialization_strategy = strategy };
+        var cold_names = std.ArrayList(u8).empty;
+        defer cold_names.deinit(gpa);
+        const cold = try buildWithCacheCollectingNames(gpa, cache, app, target, false, &cold_names);
+        defer gpa.free(cold.program);
+        var warm_names = std.ArrayList(u8).empty;
+        defer warm_names.deinit(gpa);
+        const warm = try buildWithCacheCollectingNames(gpa, cache, app, target, false, &warm_names);
+        defer gpa.free(warm.program);
+        try std.testing.expect(warm.cache_hits > 0);
+        // `add_seven`'s value was stored, and the warm build read it back.
+        try std.testing.expect(switch (strategy) {
+            .lss => warm.lss_functions > 0,
+            .boxy => warm.boxy_functions > 0,
+        });
+        for ([_][]const u8{ cold_names.items, warm_names.items }) |names| {
+            for ([_][]const u8{ "make_adder.lambda@4:23\n", "Pt.f.lambda@6:36\n" }) |expected| {
+                if (std.mem.find(u8, names, expected) == null) {
+                    std.debug.print("{s}: no procedure named {s}procedure debug names:\n{s}", .{ @tagName(strategy), expected, names });
+                    return error.TestUnexpectedResult;
+                }
+            }
+        }
+    }
 }

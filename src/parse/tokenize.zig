@@ -53,6 +53,7 @@ pub const Token = struct {
         MalformedNumberUnicodeSuffix, // malformed, but should be treated similar to an int in the parser
         MalformedNumberNoDigits, // malformed, but should be treated similar to an int in the parser
         MalformedNumberNoExponentDigits, // malformed, but should be treated similar to an int in the parser
+        MalformedNumberMisplacedSeparator, // malformed, but should be treated similar to an int in the parser
 
         // Should be treated as StringPart in the parser, but we forward the error to the ast
         MalformedInvalidUnicodeEscapeSequence,
@@ -143,19 +144,15 @@ pub const Token = struct {
         KwDbg,
         KwElse,
         KwExpect,
+        KwExpectBang,
         KwExposes,
         KwExposing,
         KwFor,
         KwForBang,
-        KwGenerates,
-        KwHas,
         KwHosted,
         KwIf,
-        KwImplements,
         KwImport,
-        KwImports,
         KwIn,
-        KwInterface,
         KwMatch,
         KwModule,
         KwPackage,
@@ -168,7 +165,6 @@ pub const Token = struct {
         KwVar,
         KwWhere,
         KwWhile,
-        KwWith,
         KwBreak,
 
         MalformedUnknownToken,
@@ -251,19 +247,15 @@ pub const Token = struct {
                 .KwDbg,
                 .KwElse,
                 .KwExpect,
+                .KwExpectBang,
                 .KwExposes,
                 .KwExposing,
                 .KwFor,
                 .KwForBang,
-                .KwGenerates,
-                .KwHas,
                 .KwHosted,
                 .KwIf,
-                .KwImplements,
                 .KwImport,
-                .KwImports,
                 .KwIn,
-                .KwInterface,
                 .KwMatch,
                 .KwModule,
                 .KwPackage,
@@ -276,7 +268,6 @@ pub const Token = struct {
                 .KwVar,
                 .KwWhere,
                 .KwWhile,
-                .KwWith,
                 .KwBreak,
                 => false,
 
@@ -290,6 +281,7 @@ pub const Token = struct {
                 .MalformedNumberBadSuffix,
                 .MalformedNumberNoDigits,
                 .MalformedNumberNoExponentDigits,
+                .MalformedNumberMisplacedSeparator,
                 .MalformedNumberUnicodeSuffix,
                 .MalformedOpaqueNameUnicode,
                 .MalformedOpaqueNameWithoutName,
@@ -346,6 +338,7 @@ pub const Token = struct {
                 tok == .MalformedNumberUnicodeSuffix or
                 tok == .MalformedNumberNoDigits or
                 tok == .MalformedNumberNoExponentDigits or
+                tok == .MalformedNumberMisplacedSeparator or
                 tok == .CloseRound or
                 tok == .CloseSquare or
                 tok == .CloseCurly or
@@ -410,19 +403,15 @@ pub const Token = struct {
                 .KwDbg,
                 .KwElse,
                 .KwExpect,
+                .KwExpectBang,
                 .KwExposes,
                 .KwExposing,
                 .KwFor,
                 .KwForBang,
-                .KwGenerates,
-                .KwHas,
                 .KwHosted,
                 .KwIf,
-                .KwImplements,
                 .KwImport,
-                .KwImports,
                 .KwIn,
-                .KwInterface,
                 .KwMatch,
                 .KwModule,
                 .KwPackage,
@@ -435,7 +424,6 @@ pub const Token = struct {
                 .KwVar,
                 .KwWhere,
                 .KwWhile,
-                .KwWith,
                 .KwBreak,
                 => .keyword,
 
@@ -473,6 +461,7 @@ pub const Token = struct {
                 .MalformedNumberUnicodeSuffix,
                 .MalformedNumberNoDigits,
                 .MalformedNumberNoExponentDigits,
+                .MalformedNumberMisplacedSeparator,
                 => .number,
 
                 .StringStart,
@@ -570,49 +559,57 @@ pub const Token = struct {
         }
     }
 
+    /// Words reserved everywhere in a file. The tokenizer turns each into its
+    /// keyword token, so none of them can be used as a name.
     pub const keywords = std.StaticStringMap(Tag).initComptime(.{
         .{ "and", .OpAnd },
-        .{ "app", .KwApp },
         .{ "as", .KwAs },
+        .{ "break", .KwBreak },
         .{ "crash", .KwCrash },
         .{ "dbg", .KwDbg },
         .{ "else", .KwElse },
         .{ "expect", .KwExpect },
-        .{ "exposes", .KwExposes },
+        .{ "expect!", .KwExpectBang },
         .{ "exposing", .KwExposing },
         .{ "for", .KwFor },
         .{ "for!", .KwForBang },
-        .{ "generates", .KwGenerates },
-        .{ "has", .KwHas },
-        .{ "hosted", .KwHosted },
         .{ "if", .KwIf },
-        .{ "implements", .KwImplements },
         .{ "import", .KwImport },
-        .{ "imports", .KwImports },
         .{ "in", .KwIn },
-        .{ "interface", .KwInterface },
         .{ "match", .KwMatch },
-        .{ "module", .KwModule },
         .{ "or", .OpOr },
+        .{ "return", .KwReturn },
+        .{ "var", .KwVar },
+        .{ "where", .KwWhere },
+        .{ "while", .KwWhile },
+    });
+
+    /// Words that are keywords only in a module header. The tokenizer emits
+    /// each of them as a `LowerIdent`, so they are ordinary names everywhere
+    /// else in the file. When the header parser accepts one of them as a
+    /// keyword, it retags that token with the keyword tag here, so the token
+    /// buffer records exactly which occurrences are header keywords.
+    pub const header_keywords = std.StaticStringMap(Tag).initComptime(.{
+        .{ "app", .KwApp },
+        .{ "exposes", .KwExposes },
+        .{ "hosted", .KwHosted },
+        .{ "module", .KwModule },
         .{ "package", .KwPackage },
         .{ "packages", .KwPackages },
         .{ "platform", .KwPlatform },
         .{ "provides", .KwProvides },
         .{ "requires", .KwRequires },
-        .{ "return", .KwReturn },
         .{ "targets", .KwTargets },
-        .{ "var", .KwVar },
-        .{ "where", .KwWhere },
-        .{ "while", .KwWhile },
-        .{ "with", .KwWith },
-        .{ "break", .KwBreak },
     });
 
     /// The source spelling of a keyword token, or null for any other token.
-    /// Read from `keywords`, so the recognizer and every writer of keyword
-    /// text share one table.
+    /// Read from `keywords` and `header_keywords`, so the recognizers and every
+    /// writer of keyword text share those tables.
     pub fn keywordText(tag: Tag) ?[]const u8 {
         for (keywords.keys(), keywords.values()) |text, keyword_tag| {
+            if (keyword_tag == tag) return text;
+        }
+        for (header_keywords.keys(), header_keywords.values()) |text, keyword_tag| {
             if (keyword_tag == tag) return text;
         }
         return null;
@@ -620,12 +617,17 @@ pub const Token = struct {
 
     comptime {
         @setEvalBranchQuota(100_000);
-        // A keyword token tag without a spelling in `keywords` could be
-        // neither recognized nor written back out.
+        // A keyword token tag without a spelling in `keywords` or
+        // `header_keywords` could be neither recognized nor written back out.
         for (std.meta.fieldNames(Tag)) |name| {
             if (std.mem.startsWith(u8, name, "Kw") and keywordText(@field(Tag, name)) == null) {
-                @compileError("keyword token " ++ name ++ " has no spelling in Token.keywords");
+                @compileError("keyword token " ++ name ++ " has no spelling in Token.keywords or Token.header_keywords");
             }
+        }
+        // `base` knows these words without depending on the tokenizer.
+        if (keywords.keys().len != base.Ident.reserved_words.len) @compileError("base.Ident.reserved_words differs from Token.keywords");
+        for (base.Ident.reserved_words) |word| {
+            if (!keywords.has(word)) @compileError("reserved word " ++ word ++ " is not in Token.keywords");
         }
     }
 
@@ -786,9 +788,15 @@ pub const Cursor = struct {
     messages: []Diagnostic,
     message_count: u32,
     has_non_carriage_return_errors: bool = false,
+    /// Where the first diagnostic that did not fit in `messages` points.
+    /// Meaningful only once `message_count` exceeds `messages.len`.
+    first_dropped_region: base.Region = base.Region.zero(),
     tab_width: u8 = 4, // TODO: make this configurable
     /// The value facts of the number token `chompNumber` scanned last.
     number: NumberScanner = .{},
+    /// Whether the number token `chompNumber` is scanning has a digit
+    /// separator without a digit of its radix on both sides.
+    misplaced_separator: bool = false,
 
     /// Initialize a Cursor with the given input buffer and a pre-allocated messages slice.
     pub fn init(buf: []const u8, messages: []Diagnostic) Cursor {
@@ -800,17 +808,17 @@ pub const Cursor = struct {
         };
     }
 
-    fn pushMessageHere(self: *Cursor, tag: Diagnostic.Tag) void {
-        self.pushMessage(tag, self.pos, self.pos);
-    }
-
+    /// Record a diagnostic for the source bytes `begin..end`. Every
+    /// diagnostic covers at least one byte, so a report always has source
+    /// text to point at.
     fn pushMessage(self: *Cursor, tag: Diagnostic.Tag, begin: u32, end: u32) void {
+        std.debug.assert(begin < end and end <= self.buf.len);
         if (tag != .MisplacedCarriageReturn) self.has_non_carriage_return_errors = true;
+        const region = base.Region.from_raw_offsets(begin, end);
         if (self.message_count < self.messages.len) {
-            self.messages[self.message_count] = Diagnostic{
-                .tag = tag,
-                .region = base.Region.from_raw_offsets(begin, end),
-            };
+            self.messages[self.message_count] = Diagnostic{ .tag = tag, .region = region };
+        } else if (self.message_count == self.messages.len) {
+            self.first_dropped_region = region;
         }
         self.message_count += 1;
     }
@@ -855,7 +863,7 @@ pub const Cursor = struct {
                 if (self.pos < self.buf.len and self.buf[self.pos] == '\n') {
                     self.pos += 1;
                 } else {
-                    self.pushMessageHere(.MisplacedCarriageReturn);
+                    self.pushMessage(.MisplacedCarriageReturn, self.pos - 1, self.pos);
                 }
             } else if (b == '#') {
                 self.pos += 1;
@@ -863,7 +871,7 @@ pub const Cursor = struct {
                     self.pos += 1;
                 }
             } else if (b >= 0 and b <= 31) {
-                self.pushMessageHere(.AsciiControl);
+                self.pushMessage(.AsciiControl, self.pos, self.pos + 1);
                 self.pos += 1;
             } else {
                 break;
@@ -874,9 +882,11 @@ pub const Cursor = struct {
     /// Chomp a number token starting at its first digit, recording its value
     /// facts in `self.number`.
     pub fn chompNumber(self: *Cursor) Token.Tag {
-        const initialDigit = self.buf[self.pos];
+        const start = self.pos;
+        const initialDigit = self.buf[start];
         self.pos += 1;
         self.number = .{};
+        self.misplaced_separator = false;
         self.number.decimalDigit(initialDigit - '0');
 
         var tok = Token.Tag.Int;
@@ -884,24 +894,25 @@ pub const Cursor = struct {
             var saw_separator = false;
             while (true) {
                 const c = self.peek() orelse 0;
-                if (self.chompBasePrefixedInteger(c)) |prefixed| {
-                    // `parseInto` reads a base prefix only right after the
-                    // leading `0`, so a separator before it spells a
-                    // different number there.
-                    if (saw_separator) self.number.scanned.flags.exact = false;
-                    tok = prefixed;
-                    break;
+                // A base prefix is the two characters `0x`, `0o` or `0b`
+                // with nothing between them. After a separator the letter
+                // is not a prefix, so `0_x10` ends in the bad suffix `x10`.
+                if (!saw_separator) {
+                    if (self.chompBasePrefixedInteger(c)) |prefixed| {
+                        tok = prefixed;
+                        break;
+                    }
                 }
                 switch (c) {
                     '0'...'9' => {
-                        self.pushMessageHere(.LeadingZero);
                         tok = self.chompNumberBase10();
                         tok = self.chompNumberSuffix(tok);
+                        self.pushMessage(.LeadingZero, start, self.pos);
                         break;
                     },
                     NumericLiteral.digit_separator => {
                         saw_separator = true;
-                        self.pos += 1;
+                        self.chompDigitSeparator(10);
                         continue;
                     },
                     '.' => {
@@ -920,8 +931,24 @@ pub const Cursor = struct {
             tok = self.chompNumberBase10();
             tok = self.chompNumberSuffix(tok);
         }
+        if (self.misplaced_separator) {
+            tok = tok.updateIfNotMalformed(.MalformedNumberMisplacedSeparator);
+        }
         self.number.finish();
         return tok;
+    }
+
+    /// Chomp the digit separator at the cursor, recording whether it lacks a
+    /// digit of `radix` on either side. A base prefix letter, a decimal point,
+    /// an exponent marker or sign, another separator, or the end of the
+    /// number is not a digit, so `0x_10`, `1_`, `1__0`, `1_.5` and `1e_5` each
+    /// have a misplaced separator.
+    fn chompDigitSeparator(self: *Cursor, comptime radix: u8) void {
+        std.debug.assert(self.buf[self.pos] == NumericLiteral.digit_separator);
+        const digit_before = self.pos > 0 and NumericLiteral.isDigitInRadix(self.buf[self.pos - 1], radix);
+        const digit_after = self.pos + 1 < self.buf.len and NumericLiteral.isDigitInRadix(self.buf[self.pos + 1], radix);
+        if (!digit_before or !digit_after) self.misplaced_separator = true;
+        self.pos += 1;
     }
 
     /// Chomp a base prefix letter and the integer it introduces, if `c` (the
@@ -930,7 +957,7 @@ pub const Cursor = struct {
         inline for (NumericLiteral.base_prefixes) |prefix| {
             if (c == prefix.lower or c == prefix.upper) {
                 if (c == prefix.upper) {
-                    self.pushMessageHere(.UppercaseBase);
+                    self.pushMessage(.UppercaseBase, self.pos, self.pos + 1);
                 }
                 self.pos += 1;
                 var tok = Token.Tag.Int;
@@ -967,7 +994,7 @@ pub const Cursor = struct {
                     }
                     self.pos += 1;
                 } else if (c == NumericLiteral.digit_separator) {
-                    self.pos += 1;
+                    self.chompDigitSeparator(10);
                 } else {
                     break;
                 }
@@ -1035,7 +1062,7 @@ pub const Cursor = struct {
                 if (position == .after_point) self.number.fraction_digits += 1;
                 self.pos += 1;
             } else if (c == NumericLiteral.digit_separator) {
-                self.pos += 1;
+                self.chompDigitSeparator(10);
             } else {
                 break;
             }
@@ -1053,7 +1080,7 @@ pub const Cursor = struct {
                 self.number.radixDigit(radix, digit);
                 self.pos += 1;
             } else if (c == NumericLiteral.digit_separator) {
-                self.pos += 1;
+                self.chompDigitSeparator(radix);
             } else {
                 break;
             }
@@ -1281,26 +1308,26 @@ pub const Cursor = struct {
             // Single-byte UTF-8 (ASCII)
             // Allow tab (0x09) in addition to standard printable ASCII
             if (!std.ascii.isPrint(c) and c != '\t') {
-                self.pushMessageHere(.NonPrintableUnicodeInStrLiteral);
+                self.pushMessage(.NonPrintableUnicodeInStrLiteral, self.pos, self.pos + 1);
             }
             self.pos += 1;
             return c;
         }
 
         const utf8_len = std.unicode.utf8ByteSequenceLength(c) catch {
-            self.pushMessageHere(.InvalidUtf8InSource);
+            self.pushMessage(.InvalidUtf8InSource, self.pos, self.pos + 1);
             self.pos += 1;
             return null;
         };
         if (self.pos + utf8_len > self.buf.len) {
             // Incomplete UTF-8 sequence at end of input
-            self.pushMessageHere(.InvalidUtf8InSource);
+            self.pushMessage(.InvalidUtf8InSource, self.pos, self.pos + 1);
             self.pos += 1;
             return null;
         }
         const utf8_bytes = self.buf[self.pos .. self.pos + utf8_len];
         const codepoint = std.unicode.utf8Decode(utf8_bytes) catch {
-            self.pushMessageHere(.InvalidUtf8InSource);
+            self.pushMessage(.InvalidUtf8InSource, self.pos, self.pos + 1);
             self.pos += 1;
             return null;
         };
@@ -1312,7 +1339,7 @@ pub const Cursor = struct {
             (codepoint >= 0xD800 and codepoint <= 0xDFFF) or // Surrogate pairs (invalid in UTF-8)
             codepoint == 0xFFFE or codepoint == 0xFFFF) // Non-characters
         {
-            self.pushMessageHere(.NonPrintableUnicodeInStrLiteral);
+            self.pushMessage(.NonPrintableUnicodeInStrLiteral, self.pos, self.pos + utf8_len);
         }
 
         // Valid UTF-8 sequence - advance by the full sequence length
@@ -1326,6 +1353,9 @@ pub const TokenOutput = struct {
     tokens: TokenizedBuffer,
     messages: []Diagnostic,
     extra_messages_dropped: usize,
+    /// Where the first dropped diagnostic points. Meaningful only when
+    /// `extra_messages_dropped` is nonzero.
+    first_dropped_region: base.Region,
     /// Fatal status survives diagnostic buffer exhaustion.
     has_errors: bool,
     /// Formatting eligibility is independent of the diagnostic buffer capacity.
@@ -1342,6 +1372,8 @@ const StringKind = enum {
 const StringInterpolationState = struct {
     kind: StringKind,
     curly_depth: u32,
+    /// Where the string literal this interpolation interrupts begins.
+    opening_quote_pos: u32,
 };
 
 /// The tokenizer that uses a Cursor and produces a TokenizedBuffer.
@@ -1379,6 +1411,7 @@ pub const Tokenizer = struct {
             .tokens = self.output,
             .messages = self.cursor.messages[0..actual_message_count],
             .extra_messages_dropped = self.cursor.message_count - actual_message_count,
+            .first_dropped_region = self.cursor.first_dropped_region,
             .has_errors = self.cursor.message_count != 0,
             .has_non_carriage_return_errors = self.cursor.has_non_carriage_return_errors,
             .source_rejected = self.source_rejected,
@@ -1498,7 +1531,8 @@ pub const Tokenizer = struct {
                             }
                             try self.pushTokenNormalHere(gpa, tag, start);
                         } else if (n == '?') {
-                            const begins_field = if (self.cursor.peekAt(2)) |c|
+                            const var_prefix_len = self.varSpelledPrefixLenAt(2);
+                            const begins_field = var_prefix_len > 0 or if (self.cursor.peekAt(2)) |c|
                                 (c >= 'a' and c <= 'z') or c >= 0x80
                             else
                                 false;
@@ -1509,6 +1543,7 @@ pub const Tokenizer = struct {
                                 // permitted; `.`/`?`/the lowercase field name stay adjacent.
                                 self.cursor.pos += 2;
                                 const text_start = self.cursor.pos;
+                                self.cursor.pos += var_prefix_len;
                                 const valid = self.cursor.chompIdentGeneral();
                                 const tag: Token.Tag = if (valid)
                                     if (sp) .DotQuestionLowerIdent else .NoSpaceDotQuestionLowerIdent
@@ -1521,10 +1556,14 @@ pub const Tokenizer = struct {
                                 self.cursor.pos += 1;
                                 try self.pushTokenNormalHere(gpa, .Dot, start);
                             }
-                        } else if (n >= 'a' and n <= 'z') {
+                        } else if ((n >= 'a' and n <= 'z') or self.varSpelledPrefixLenAt(1) > 0) {
+                            // A `.$name` or `._$name` field is tokenized like any other so
+                            // the parser can report its name once.
+                            const var_prefix_len = self.varSpelledPrefixLenAt(1);
                             var tag: Token.Tag = if (sp) .DotLowerIdent else .NoSpaceDotLowerIdent;
                             self.cursor.pos += 1;
                             const text_start = self.cursor.pos;
+                            self.cursor.pos += var_prefix_len;
                             if (!self.cursor.chompIdentGeneral()) {
                                 tag = .MalformedDotUnicodeIdent;
                             }
@@ -1786,9 +1825,7 @@ pub const Tokenizer = struct {
 
                         const last = self.string_interpolation_stack.pop() orelse unreachable; // the enclosing branch checked the stack is non-empty
                         try self.pushTokenNormalHere(gpa, .CloseStringInterpolation, start);
-                        // For string interpolations, we don't have the original opening quote position
-                        // so we use the current position as a fallback
-                        try self.tokenizeStringLikeLiteralBody(gpa, last.kind, self.cursor.pos);
+                        try self.tokenizeStringLikeLiteralBody(gpa, last.kind, last.opening_quote_pos);
                     } else {
                         try self.pushTokenNormalHere(gpa, .CloseCurly, start);
                     }
@@ -1804,6 +1841,14 @@ pub const Tokenizer = struct {
                                 tok = .MalformedNamedUnderscoreUnicode;
                             }
                             try self.pushTokenInternedHere(gpa, tok, start, start);
+                        } else if (self.varSpelledPrefixLenAt(0) == 2) {
+                            // `_$name`: an intentionally unused `var`
+                            var tag: Token.Tag = .LowerIdent;
+                            self.cursor.pos += 2;
+                            if (!self.cursor.chompIdentGeneral()) {
+                                tag = .MalformedUnicodeIdent;
+                            }
+                            try self.pushTokenInternedHere(gpa, tag, start, start);
                         } else {
                             self.cursor.pos += 1;
                             try self.pushTokenNormalHere(gpa, .Underscore, start);
@@ -1939,6 +1984,17 @@ pub const Tokenizer = struct {
         };
     }
 
+    /// The length of the `$` or `_$` prefix of a `var`-spelled name starting
+    /// `lookahead` bytes ahead, or 0 if no such name starts there.
+    fn varSpelledPrefixLenAt(self: *Tokenizer, lookahead: u32) u32 {
+        const prefix_len: u32 = switch (self.cursor.peekAt(lookahead) orelse return 0) {
+            '$' => 1,
+            '_' => if (self.cursor.peekAt(lookahead + 1) == '$') 2 else return 0,
+            else => return 0,
+        };
+        return if (std.ascii.isLower(self.cursor.peekAt(lookahead + prefix_len) orelse 0)) prefix_len else 0;
+    }
+
     pub fn tokenizeStringLikeLiteral(self: *Tokenizer, gpa: std.mem.Allocator) std.mem.Allocator.Error!void {
         const start = self.cursor.pos;
         std.debug.assert(self.cursor.peek() == '"');
@@ -1966,7 +2022,7 @@ pub const Tokenizer = struct {
     const open_curly = '{';
     const close_curly = '}';
 
-    pub fn tokenizeStringLikeLiteralBody(self: *Tokenizer, gpa: std.mem.Allocator, kind: StringKind, opening_quote_pos: usize) std.mem.Allocator.Error!void {
+    pub fn tokenizeStringLikeLiteralBody(self: *Tokenizer, gpa: std.mem.Allocator, kind: StringKind, opening_quote_pos: u32) std.mem.Allocator.Error!void {
         const start = self.cursor.pos;
         var string_part_tag: Token.Tag = .StringPart;
         while (self.cursor.pos < self.cursor.buf.len) {
@@ -1976,13 +2032,13 @@ pub const Tokenizer = struct {
                 const dollar_start = self.cursor.pos;
                 self.cursor.pos += 2;
                 try self.pushTokenNormalHere(gpa, .OpenStringInterpolation, dollar_start);
-                try self.string_interpolation_stack.append(.{ .kind = kind, .curly_depth = 0 });
+                try self.string_interpolation_stack.append(.{ .kind = kind, .curly_depth = 0, .opening_quote_pos = opening_quote_pos });
                 return;
             } else if (c == '\n') {
                 try self.pushTokenNormalHere(gpa, string_part_tag, start);
                 if (kind == .single_line) {
                     // Include the opening quote in the error region
-                    self.cursor.pushMessage(.UnclosedString, @intCast(opening_quote_pos), @intCast(self.cursor.pos));
+                    self.cursor.pushMessage(.UnclosedString, opening_quote_pos, self.cursor.pos);
                     try self.pushTokenNormalHere(gpa, .StringEnd, self.cursor.pos);
                 }
                 return;
@@ -2006,7 +2062,7 @@ pub const Tokenizer = struct {
         }
         if (kind == .single_line) {
             // Include the opening quote in the error region
-            self.cursor.pushMessage(.UnclosedString, @intCast(opening_quote_pos), @intCast(self.cursor.pos));
+            self.cursor.pushMessage(.UnclosedString, opening_quote_pos, self.cursor.pos);
         }
         try self.pushTokenNormalHere(gpa, string_part_tag, start);
     }
@@ -2291,6 +2347,12 @@ fn rebuildBufferForTesting(buf: []const u8, tokens: *TokenizedBuffer, alloc: std
                 if (length > 0 and buf[region.start.offset] == '$') {
                     try buf2.append('$');
                     for (1..length) |_| {
+                        try buf2.append('z');
+                    }
+                } else if (length > 2 and buf[region.start.offset] == '_') {
+                    try buf2.append('_');
+                    try buf2.append('$');
+                    for (2..length) |_| {
                         try buf2.append('z');
                     }
                 } else {
@@ -2592,19 +2654,15 @@ fn rebuildBufferForTesting(buf: []const u8, tokens: *TokenizedBuffer, alloc: std
             .KwDbg,
             .KwElse,
             .KwExpect,
+            .KwExpectBang,
             .KwExposes,
             .KwExposing,
             .KwFor,
             .KwForBang,
-            .KwGenerates,
-            .KwHas,
             .KwHosted,
             .KwIf,
-            .KwImplements,
             .KwImport,
-            .KwImports,
             .KwIn,
-            .KwInterface,
             .KwModule,
             .KwPackage,
             .KwPackages,
@@ -2617,7 +2675,6 @@ fn rebuildBufferForTesting(buf: []const u8, tokens: *TokenizedBuffer, alloc: std
             .KwMatch,
             .KwWhere,
             .KwWhile,
-            .KwWith,
             .KwBreak,
             => try buf2.appendSlice(Token.keywordText(token.tag).?),
 
@@ -2626,6 +2683,7 @@ fn rebuildBufferForTesting(buf: []const u8, tokens: *TokenizedBuffer, alloc: std
             .MalformedNumberUnicodeSuffix,
             .MalformedNumberNoDigits,
             .MalformedNumberNoExponentDigits,
+            .MalformedNumberMisplacedSeparator,
             .MalformedInvalidUnicodeEscapeSequence,
             .MalformedInvalidEscapeSequence,
             .MalformedUnicodeIdent,
@@ -2652,6 +2710,10 @@ test "keyword text is the inverse of keyword recognition" {
     for (Token.keywords.keys(), Token.keywords.values()) |text, tag| {
         try std.testing.expectEqualStrings(text, Token.keywordText(tag).?);
     }
+    for (Token.header_keywords.keys(), Token.header_keywords.values()) |text, tag| {
+        try std.testing.expectEqualStrings(text, Token.keywordText(tag).?);
+        try std.testing.expectEqual(@as(?Token.Tag, null), Token.keywords.get(text));
+    }
     try std.testing.expectEqual(@as(?[]const u8, null), Token.keywordText(.LowerIdent));
     try std.testing.expectEqual(@as(?[]const u8, null), Token.keywordText(.OpPlus));
 }
@@ -2660,21 +2722,22 @@ test "number tokens the tokenizer accepts are numbers to the value parser" {
     const gpa = std.testing.allocator;
     const corpus = [_][]const u8{
         // Decimal integers, separators, leading zeros.
-        "0",      "7",     "42",          "1_000",    "1_",      "0_1",    "007",    "0_",
+        "0",      "7",      "42",          "1_000",  "0_1",      "007",   "10_0",
         // Every base prefix in both spellings, with separators.
-        "0x1F",   "0X1f",  "0xdead_BEEF", "0x_1",     "0x1_",    "0o17",   "0O7_7",  "0b1010",
+        "0x1F",   "0X1f",   "0xdead_BEEF", "0x1_2",  "0o17",     "0O7_7", "0b1010",
         "0B1",    "0b1_0",
         // Fractions and exponents.
-        "3.14",        "0.0",      "1_0.5_0", "1e10",   "1E10",   "2.5e-3",
-        "1e+7",   "0e0",   "1.e5",        "1.5E+1_0",
+         "3.14",        "0.0",    "1_0.5_0",  "1e10",  "1E10",
+        "2.5e-3", "1e+7",   "0e0",         "1.e5",   "1.5E+1_0",
         // Deprecated suffixes, including hex digits that spell one.
-        "12u8",    "0xFFu8", "0x1f32", "0b1i64",
-        "1.5f64", "10dec", "1e3f32",
+        "12u8",  "0xFFu8",
+        "0x1f32", "0b1i64", "1.5f64",      "10dec",  "1e3f32",
         // Malformed: no digits after a prefix, digits outside the radix, empty
-        // exponents, unknown suffixes.
-             "0x",       "0o",      "0b",     "0x_",    "0xG",
-        "0o8",    "0b2",   "0b12",        "1e",       "1e+",     "1.5e-",  "12abc",  "0x1Fzz",
-        "1.5q",
+        // exponents, unknown suffixes, misplaced separators.
+          "0x",    "0o",
+        "0b",     "0x_",    "0xG",         "0o8",    "0b2",      "0b12",  "1e",
+        "1e+",    "1.5e-",  "12abc",       "0x1Fzz", "1.5q",     "1_",    "0_",
+        "0x_1",   "0x1_",   "1__0",        "1e_5",
     };
 
     var accepted: usize = 0;
@@ -2815,10 +2878,11 @@ test "tokenizer number records at the edges of the exact form" {
         .{ .text = "000.000", .outcome = .exact },
         .{ .text = "1_000_000", .outcome = .exact },
         .{ .text = "0_1", .outcome = .exact },
-        .{ .text = "1_.5_0", .outcome = .exact },
-        // A separator before a base prefix: the text parser reads `0_`.
-        .{ .text = "0_x10", .outcome = .inexact },
-        .{ .text = "0_b1", .outcome = .inexact },
+        .{ .text = "1_0.5_0", .outcome = .exact },
+        .{ .text = "1_.5_0", .outcome = .not_a_number },
+        // A separator before a base letter leaves no base prefix.
+        .{ .text = "0_x10", .outcome = .not_a_number },
+        .{ .text = "0_b1", .outcome = .not_a_number },
         // Base prefixes up to and past 64 bits.
         .{ .text = "0xFFFF_FFFF_FFFF_FFFF", .outcome = .exact },
         .{ .text = "0x1_0000_0000_0000_0000", .outcome = .inexact },
@@ -3017,6 +3081,13 @@ test "tokenizer" {
     try testTokenization(gpa, "$123", &[_]Token.Tag{ .MalformedUnknownToken, .Int });
     try testTokenization(gpa, "$ ", &[_]Token.Tag{.MalformedUnknownToken});
     try testTokenization(gpa, "$foo $bar", &[_]Token.Tag{ .LowerIdent, .LowerIdent });
+    try testTokenization(gpa, "_$foo", &[_]Token.Tag{.LowerIdent});
+    try testTokenization(gpa, "_$foo = $bar", &[_]Token.Tag{ .LowerIdent, .OpAssign, .LowerIdent });
+    try testTokenization(gpa, "_$Foo", &[_]Token.Tag{ .Underscore, .UpperIdent });
+    try testTokenization(gpa, "_$", &[_]Token.Tag{ .Underscore, .MalformedUnknownToken });
+    try testTokenization(gpa, "a.$foo", &[_]Token.Tag{ .LowerIdent, .NoSpaceDotLowerIdent });
+    try testTokenization(gpa, "a._$foo", &[_]Token.Tag{ .LowerIdent, .NoSpaceDotLowerIdent });
+    try testTokenization(gpa, "a.?$foo", &[_]Token.Tag{ .LowerIdent, .NoSpaceDotQuestionLowerIdent });
 
     // Carriage return handling
     try testTokenization(gpa, "a\r\nb", &[_]Token.Tag{ .LowerIdent, .LowerIdent }); // Windows line ending
@@ -3055,14 +3126,14 @@ test "optional record field access tokenization" {
     try testTokenization(gpa, "record.?field(", &.{ .LowerIdent, .NoSpaceDotQuestionLowerIdent, .NoSpaceOpenRound });
     try testTokenization(gpa, "record.?field-1", &.{ .LowerIdent, .NoSpaceDotQuestionLowerIdent, .OpBinaryMinus, .Int });
 
-    // Only the adjacent `.?lowercase` spelling forms the composite token.
+    // Only the adjacent `.?lowercase` spelling (or `.?$name` and `.?_$name`,
+    // which the parser rejects as field names) forms the composite token.
     // Keeping malformed boundaries split gives the parser precise tokens for
     // its optional-access diagnostic and recovery.
     try testTokenization(gpa, "record.?", &.{ .LowerIdent, .Dot, .NoSpaceOpQuestion });
     try testTokenization(gpa, "record.?Field", &.{ .LowerIdent, .Dot, .NoSpaceOpQuestion, .UpperIdent });
     try testTokenization(gpa, "record.?0", &.{ .LowerIdent, .Dot, .NoSpaceOpQuestion, .Int });
     try testTokenization(gpa, "record.?_field", &.{ .LowerIdent, .Dot, .NoSpaceOpQuestion, .NamedUnderscore });
-    try testTokenization(gpa, "record.?$field", &.{ .LowerIdent, .Dot, .NoSpaceOpQuestion, .LowerIdent });
     try testTokenization(gpa, "record.? field", &.{ .LowerIdent, .Dot, .NoSpaceOpQuestion, .LowerIdent });
     try testTokenization(gpa, "record. ?field", &.{ .LowerIdent, .Dot, .OpQuestion, .LowerIdent });
     try testTokenization(gpa, "record.??field", &.{ .LowerIdent, .Dot, .OpDoubleQuestion, .LowerIdent });
@@ -3161,6 +3232,58 @@ test "tokenizer with invalid UTF-8" {
         try std.testing.expect(messages.len > 0);
         try std.testing.expectEqual(Diagnostic.Tag.InvalidUtf8InSource, messages[0].tag);
     }
+}
+
+test "issue 13366: every tokenizer diagnostic covers the source it reports" {
+    const gpa = std.testing.allocator;
+    const cases = [_]struct { source: []const u8, tag: Diagnostic.Tag, start: u32, end: u32 }{
+        .{ .source = "n = 0000", .tag = .LeadingZero, .start = 4, .end = 8 },
+        .{ .source = "n = 007.5e2", .tag = .LeadingZero, .start = 4, .end = 11 },
+        .{ .source = "n = 0_12u8", .tag = .LeadingZero, .start = 4, .end = 10 },
+        .{ .source = "n = 0X1F", .tag = .UppercaseBase, .start = 5, .end = 6 },
+        .{ .source = "n = 0B_11", .tag = .UppercaseBase, .start = 5, .end = 6 },
+        .{ .source = "a\rb", .tag = .MisplacedCarriageReturn, .start = 1, .end = 2 },
+        .{ .source = "a \x01 b", .tag = .AsciiControl, .start = 2, .end = 3 },
+        .{ .source = "s = \"a\x01b\"", .tag = .NonPrintableUnicodeInStrLiteral, .start = 6, .end = 7 },
+        .{ .source = "s = \"a\u{85}b\"", .tag = .NonPrintableUnicodeInStrLiteral, .start = 6, .end = 8 },
+        .{ .source = "s = \"a\xffb\"", .tag = .InvalidUtf8InSource, .start = 6, .end = 7 },
+        .{ .source = "s = \"a\xc3", .tag = .InvalidUtf8InSource, .start = 6, .end = 7 },
+        .{ .source = "s = \"a${x}\nt = 1", .tag = .UnclosedString, .start = 4, .end = 10 },
+        .{ .source = "s = \"a${x}", .tag = .UnclosedString, .start = 4, .end = 10 },
+        .{ .source = "s = \"${\"${x} b\n", .tag = .UnclosedString, .start = 7, .end = 14 },
+    };
+    for (cases) |case| {
+        var diagnostics: [4]Diagnostic = undefined;
+        var env = try CommonEnv.init(gpa, try gpa.dupe(u8, ""));
+        defer env.deinit(gpa);
+
+        var tokenizer = try Tokenizer.init(&env, gpa, case.source, &diagnostics);
+        defer tokenizer.deinit(gpa);
+        try tokenizer.tokenize(gpa);
+
+        const messages = tokenizer.cursor.messages[0..tokenizer.cursor.message_count];
+        try std.testing.expect(messages.len > 0);
+        try std.testing.expectEqual(case.tag, messages[0].tag);
+        try std.testing.expectEqual(case.start, messages[0].region.start.offset);
+        try std.testing.expectEqual(case.end, messages[0].region.end.offset);
+    }
+}
+
+test "the first diagnostic past the buffer's capacity records where it points" {
+    const gpa = std.testing.allocator;
+    var diagnostics: [1]Diagnostic = undefined;
+    var env = try CommonEnv.init(gpa, try gpa.dupe(u8, ""));
+    defer env.deinit(gpa);
+
+    var tokenizer = try Tokenizer.init(&env, gpa, "a = 01\nb = 0X2\nc = 03\n", &diagnostics);
+    try tokenizer.tokenize(gpa);
+    var output = tokenizer.finishAndDeinit();
+    defer output.tokens.deinit(gpa);
+
+    try std.testing.expectEqual(@as(usize, 1), output.messages.len);
+    try std.testing.expectEqual(@as(usize, 2), output.extra_messages_dropped);
+    try std.testing.expectEqual(@as(u32, 12), output.first_dropped_region.start.offset);
+    try std.testing.expectEqual(@as(u32, 13), output.first_dropped_region.end.offset);
 }
 
 test "single quote around invalid UTF-8 is malformed" {
@@ -3431,6 +3554,138 @@ test "number suffixes" {
     // malformed token so the digit prefix cannot become a tuple access.
     try testTokenization(gpa, "x.70000c", &[_]Token.Tag{ .LowerIdent, .MalformedNumberBadSuffix });
     try testTokenization(gpa, "x.0u8", &[_]Token.Tag{ .LowerIdent, .MalformedNumberBadSuffix });
+}
+
+test "a base prefix is contiguous" {
+    const gpa = std.testing.allocator;
+
+    // A separator between the `0` and the base letter leaves the letter and
+    // the digits after it as a suffix the number does not accept.
+    try testTokenization(gpa, "0_x10", &[_]Token.Tag{.MalformedNumberBadSuffix});
+    try testTokenization(gpa, "0_X10", &[_]Token.Tag{.MalformedNumberBadSuffix});
+    try testTokenization(gpa, "0_b1", &[_]Token.Tag{.MalformedNumberBadSuffix});
+    try testTokenization(gpa, "0_o7", &[_]Token.Tag{.MalformedNumberBadSuffix});
+    try testTokenization(gpa, "0__x10", &[_]Token.Tag{.MalformedNumberBadSuffix});
+    try testTokenization(gpa, "-0_x10", &[_]Token.Tag{.MalformedNumberBadSuffix});
+    try testTokenization(gpa, "0_x", &[_]Token.Tag{.MalformedNumberBadSuffix});
+
+    // An uppercase letter after a separator is not a base prefix either, so
+    // the tokenizer reports nothing about its case.
+    {
+        var messages: [4]Diagnostic = undefined;
+        var cursor = Cursor.init("0_B11", &messages);
+        try std.testing.expectEqual(Token.Tag.MalformedNumberBadSuffix, cursor.chompNumber());
+        try std.testing.expectEqual(@as(u32, 0), cursor.message_count);
+    }
+
+    // Separators between two digits keep the number.
+    try testTokenization(gpa, "0x1_0", &[_]Token.Tag{.Int});
+    try testTokenization(gpa, "1_0", &[_]Token.Tag{.Int});
+    try testTokenization(gpa, "0_1", &[_]Token.Tag{.Int});
+
+    // A minus before an underscore is not part of a number.
+    try testTokenization(gpa, "-_1", &[_]Token.Tag{ .OpUnaryMinus, .NamedUnderscore });
+
+    // The tokenizer's value for each accepted spelling is the one the text
+    // parser derives.
+    const values = [_]struct { text: []const u8, value: u64 }{
+        .{ .text = "0x1_0", .value = 16 },
+        .{ .text = "0b1_0", .value = 2 },
+        .{ .text = "0o1_7", .value = 15 },
+        .{ .text = "1_0", .value = 10 },
+        .{ .text = "0_1", .value = 1 },
+    };
+    for (values) |case| {
+        errdefer std.debug.print("number text: '{s}'\n", .{case.text});
+        var messages: [4]Diagnostic = undefined;
+        var cursor = Cursor.init(case.text, &messages);
+        try std.testing.expectEqual(Token.Tag.Int, cursor.chompNumber());
+        try std.testing.expectEqual(case.text.len, cursor.pos);
+        try std.testing.expect(cursor.number.scanned.flags.exact);
+        try std.testing.expectEqual(case.value, cursor.number.scanned.significand);
+        try std.testing.expectEqual(@as(i32, 0), cursor.number.scanned.exponent10);
+        try std.testing.expectEqual(ScannedOutcome.exact, try expectScannedMatchesText(gpa, case.text));
+    }
+}
+
+test "issue 13508: every digit separator needs a digit on both sides" {
+    // repro for https://github.com/roc-lang/roc/issues/13508
+    // docs/langref/numbers.md requires a digit on both sides of every
+    // underscore in a numeric literal, so each of these is a single
+    // malformed number token rather than an `Int`.
+    const gpa = std.testing.allocator;
+    const cases = [_][]const u8{ "0x_10", "0_", "1_", "1__0" };
+    for (cases) |text| {
+        errdefer std.debug.print("number text: '{s}'\n", .{text});
+        var messages: [10]Diagnostic = undefined;
+
+        var env = try CommonEnv.init(gpa, try gpa.dupe(u8, ""));
+        defer env.deinit(gpa);
+
+        var tokenizer = try Tokenizer.init(&env, gpa, text, &messages);
+        defer tokenizer.deinit(gpa);
+        try tokenizer.tokenize(gpa);
+
+        const tags = tokenizer.output.tokens.items(.tag);
+        try std.testing.expectEqual(@as(usize, 2), tags.len);
+        try std.testing.expect(tags[0].isMalformed());
+        try std.testing.expectEqual(Token.Tag.EndOfFile, tags[1]);
+    }
+}
+
+test "a digit separator needs a digit of its radix on both sides" {
+    const gpa = std.testing.allocator;
+
+    const accepted = [_]struct { text: []const u8, tag: Token.Tag }{
+        .{ .text = "1_000_000", .tag = .Int },
+        .{ .text = "0x1_F", .tag = .Int },
+        .{ .text = "0xa_b", .tag = .Int },
+        .{ .text = "0o1_7", .tag = .Int },
+        .{ .text = "0b1_0", .tag = .Int },
+        .{ .text = "1_0.2_5", .tag = .Float },
+        .{ .text = "0.1_5", .tag = .Float },
+        .{ .text = "1e1_0", .tag = .Float },
+        .{ .text = "1.5e-1_0", .tag = .Float },
+    };
+    for (accepted) |case| {
+        errdefer std.debug.print("number text: '{s}'\n", .{case.text});
+        try testTokenization(gpa, case.text, &[_]Token.Tag{case.tag});
+    }
+
+    const rejected = [_][]const u8{
+        // After a base prefix, or before the end of the digits.
+        "0x_10",  "0o_7",  "0b_1",  "0x10_",  "0b1_",
+        // Trailing, or two in a row.
+        "1_",     "0_",    "1__0",  "0__1",   "0x1__0",
+        // Beside a decimal point.
+        "1_.5",   "0_.5",  "1.5_",  "1.5__0",
+        // Beside an exponent marker or its sign, or trailing the exponent.
+        "1_e5",
+        "1e_5",   "1e+_5", "1e-_5", "1e5_",   "1.5_e5",
+        "1e5__0",
+        // Before a deprecated type suffix.
+        "1_u8",
+        // After a minus sign the rule is the same.
+         "-1_",   "-0x_10", "-1__0",
+    };
+    for (rejected) |text| {
+        errdefer std.debug.print("number text: '{s}'\n", .{text});
+        var messages: [4]Diagnostic = undefined;
+        var cursor = Cursor.init(text, &messages);
+        if (text[0] == '-') cursor.pos = 1;
+        try std.testing.expectEqual(Token.Tag.MalformedNumberMisplacedSeparator, cursor.chompNumber());
+        try std.testing.expectEqual(text.len, cursor.pos);
+    }
+
+    // A separator after a leading zero and before a base letter is reported
+    // as the bad suffix it leaves, and a prefix with no digits as having none.
+    try testTokenization(gpa, "0_x10", &[_]Token.Tag{.MalformedNumberBadSuffix});
+    try testTokenization(gpa, "0x_", &[_]Token.Tag{.MalformedNumberNoDigits});
+
+    // A separator before a digit outside the number's radix leaves that
+    // digit as a bad suffix.
+    try testTokenization(gpa, "0b1_2", &[_]Token.Tag{.MalformedNumberBadSuffix});
+    try testTokenization(gpa, "0o1_8", &[_]Token.Tag{.MalformedNumberBadSuffix});
 }
 
 test "malformed unicode identifiers" {

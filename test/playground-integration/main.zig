@@ -1433,6 +1433,20 @@ pub fn main(init: std.process.Init) anyerror!void {
         .steps = repl_function_steps,
     });
 
+    // A definition named `main`, which the REPL's own expression wrapper
+    // must not replace or shadow.
+    var repl_main_steps = try allocator.alloc(MessageStep, 5);
+    repl_main_steps[0] = .{ .message = .{ .type = "INIT" }, .expected_status = "SUCCESS" };
+    repl_main_steps[1] = .{ .message = .{ .type = "INIT_REPL" }, .expected_status = "SUCCESS", .expected_message_contains = "REPL initialized" };
+    repl_main_steps[2] = .{ .message = .{ .type = "REPL_STEP", .input = "main = 40.I64" }, .expected_status = "SUCCESS", .expected_result_output_contains = "assigned `main`" };
+    repl_main_steps[3] = .{ .message = .{ .type = "REPL_STEP", .input = "main" }, .expected_status = "SUCCESS", .expected_result_output_contains = "40" };
+    repl_main_steps[4] = .{ .message = .{ .type = "REPL_STEP", .input = "main + 2.I64" }, .expected_status = "SUCCESS", .expected_result_output_contains = "42" };
+
+    try test_cases.append(allocator, .{
+        .name = "REPL - Definition Named main",
+        .steps = repl_main_steps,
+    });
+
     if (case_filters.items.len > 0) {
         var kept = std.ArrayList(TestCase).empty;
         for (test_cases.items) |case| {

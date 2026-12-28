@@ -28,6 +28,7 @@ TYPE APPLICATION NEEDS PARENTHESES - fuzz_crash_004.md:2:1:2:1
 			(line-break)
 			(text "For example:")
 			(line-break)
+			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "List(U8)")

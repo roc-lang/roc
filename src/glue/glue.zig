@@ -25,7 +25,7 @@
 const std = @import("std");
 const collections = @import("collections");
 const builtin = @import("builtin");
-const build_options = @import("build_options");
+const compiler_identity = @import("compiler_identity");
 const Allocator = std.mem.Allocator;
 const base = @import("base");
 const parse = @import("parse");
@@ -38,6 +38,7 @@ const layout = @import("layout");
 const lir = @import("lir");
 const GuardedList = lir.LirStore.GuardedList;
 const llvm_compile = @import("llvm_compile");
+const backend = @import("backend");
 
 const ModuleEnv = can.ModuleEnv;
 const BuildEnv = compile.BuildEnv;
@@ -51,6 +52,7 @@ const RocStr = builtins.str.RocStr;
 const RocList = builtins.list.RocList;
 
 const eval_mod = @import("eval");
+const unbundle = @import("unbundle");
 
 /// Backend used to execute the glue spec.
 pub const GlueOpt = enum {
@@ -72,6 +74,40 @@ pub const GlueArgs = struct {
     /// is the only plugin considered: its stamp must verify, and a mismatch
     /// is an explicit error (reinstall), never a rebuild.
     installed_plugin_path: ?[]const u8 = null,
+    /// The caller builds and loads the glue spec itself, from unit images
+    /// (design.md "Unit-Image Glue Execution"), instead of this module
+    /// compiling a plugin object. Asked for the generator only once the
+    /// platform has been checked and its types collected.
+    generator: ?GeneratorSource = null,
+};
+
+/// `roc_make_glue` in the `(ret_ptr, args_ptr)` convention: the result buffer,
+/// then the address of the one `List(Types)` argument.
+pub const GlueEntryFn = *const fn ([*]u8, ?*anyopaque) callconv(.c) void;
+
+/// The host boundary of `roc_make_glue`: the committed layouts values cross
+/// it at, and the named schemas that locate their fields and tags.
+pub const GlueBoundary = struct {
+    layouts: *const layout.Store,
+    schemas: *const lir.CheckedPipeline.RuntimeValueSchemaStore,
+    types_layout: layout.Idx,
+    ret_layout: layout.Idx,
+};
+
+/// A glue spec loaded into this process, ready to call. Whatever `entry`
+/// points into, and everything `boundary` borrows, outlives the copying of
+/// the generator's result: returned values can borrow the generator's
+/// immutable data.
+pub const LoadedGenerator = struct {
+    entry: GlueEntryFn,
+    boundary: GlueBoundary,
+};
+
+/// A caller-owned glue spec, built and loaded when `load` is called. `load`
+/// reports its own diagnostics.
+pub const GeneratorSource = struct {
+    context: *anyopaque,
+    load: *const fn (context: *anyopaque) GlueError!LoadedGenerator,
 };
 
 /// Error types for glue generation operations.
@@ -268,54 +304,50 @@ fn rocGlueInner(gpa: Allocator, stderr: *std.Io.Writer, stdout: *std.Io.Writer, 
         error.HostedFunctionNotBound => return error.CompilationFailed,
     };
 
-    // 5. Compile glue spec through checked artifacts and lower to LIR.
-    var spec = try compileGlueSpec(gpa, stderr, args.glue_spec, args.no_cache, args.report_config, args.specialization_strategy, std_io);
-    defer spec.deinit(gpa);
-    const lowered = &spec.lowered;
-    const root_artifact = spec.root_artifact;
-    const glue_proc = spec.glue_proc;
-    const arg_layouts = spec.arg_layouts;
-
-    // 6. Construct List(Types) using the exact committed LIR layout and invoke the requested backend.
+    // 5. Take the caller's loaded glue spec, or compile it through checked
+    // artifacts, lower it to LIR and load its plugin object.
     var runtime_env = eval_mod.RuntimeHostEnv.init(gpa);
     defer runtime_env.deinit();
-    const glue_writer = GlueRocValueWriter{
-        .layouts = &lowered.lir_result.layouts,
-        .schemas = &lowered.runtime_value_schemas,
-        .roc_ops = runtime_env.get_ops(),
+    var spec: ?CompiledGlueSpec = null;
+    defer if (spec) |*compiled| compiled.deinit(gpa);
+    var plugin: ?BuiltGluePlugin = null;
+    defer if (plugin) |built| built.deinit(gpa);
+    var plugin_image: ?eval_mod.object_image.Image = null;
+    defer if (plugin_image) |*image| image.deinit();
+    var dev_code: ?*DevGlueCode = null;
+    defer if (dev_code) |code| code.destroy();
+    var installed: ?InstalledGlueSpec = null;
+    defer if (installed) |*spec_plugin| spec_plugin.deinit(gpa);
+    const generator: LoadedGenerator = if (args.generator) |source|
+        try source.load(source.context)
+    else loaded: {
+        if (builtin.target.os.tag == .freestanding) return error.GluePluginUnavailable;
+        // An installed plugin is already compiled, so its spec is only
+        // checked; otherwise `--opt=dev` means the dev backend, and the
+        // optimized levels mean LLVM.
+        if (args.installed_plugin_path) |installed_path| {
+            installed = .{};
+            try installed.?.load(gpa, stderr, args, installed_path, std_io);
+            break :loaded installed.?.generator();
+        }
+        spec = try compileGlueSpec(gpa, stderr, args.glue_spec, args.no_cache, args.report_config, args.specialization_strategy, std_io);
+        const compiled = &spec.?;
+        if (args.opt == .dev) {
+            dev_code = try DevGlueCode.create(gpa, compiled);
+            break :loaded .{ .entry = dev_code.?.entry(), .boundary = compiled.boundary() };
+        }
+        const stamp = gluePluginStamp(compiled.root_artifact.executableIdentity(), args.specialization_strategy);
+        plugin = .{ .bytes = try buildGluePlugin(gpa, &compiled.lowered, .{
+            .root = CheckedArtifact.loweringViewWithRelations(compiled.root_artifact, compiled.relation_artifacts),
+            .imports = compiled.imported_artifacts,
+        }, compiled.glue_proc, compiled.arg_layouts, stamp, args.opt, std_io) };
+        plugin_image = try loadVerifiedGluePlugin(gpa, stderr, plugin.?, &stamp, true);
+        const entry = plugin_image.?.lookup(GlueEntryFn, builtins.shim_symbols.roc_make_glue) orelse return error.GluePluginUnavailable;
+        break :loaded .{ .entry = entry, .boundary = compiled.boundary() };
     };
-    var types_list = constructTypesRocList(&glue_writer, collected_modules.items, provides_entries.items, &type_table, arg_layouts[0]);
 
-    const proc = lowered.lir_result.store.getProcSpec(glue_proc);
-    const ret_size_align = lowered.lir_result.layouts.layoutSizeAlign(lowered.lir_result.layouts.getLayout(proc.ret_layout));
-    const ret_alignment = std.mem.Alignment.fromByteUnits(ret_size_align.alignment.toByteUnits());
-    const result_ptr = gpa.rawAlloc(ret_size_align.size, ret_alignment, @returnAddress()) orelse {
-        return error.OutOfMemory;
-    };
-    const result_buf = result_ptr[0..ret_size_align.size];
-    defer gpa.rawFree(result_buf, ret_alignment, @returnAddress());
-    if (result_buf.len > 0) @memset(result_buf, 0);
-
-    const glue_result = switch (args.opt) {
-        .dev, .size, .speed => try runGlueSpecPlugin(
-            gpa,
-            stderr,
-            lowered,
-            .{
-                .root = CheckedArtifact.loweringViewWithRelations(root_artifact, spec.relation_artifacts),
-                .imports = spec.imported_artifacts,
-            },
-            glue_proc,
-            arg_layouts,
-            &types_list,
-            result_buf.ptr,
-            &glue_writer,
-            &runtime_env,
-            root_artifact.executableIdentity(),
-            args,
-            std_io,
-        ),
-    };
+    // 6. Construct List(Types) at the boundary's committed layout and call the generator.
+    const glue_result = try runGenerator(gpa, stderr, generator, &runtime_env, collected_modules.items, provides_entries.items, &type_table);
     defer glue_result.deinit();
     try writeHostEvents(stderr, &runtime_env);
 
@@ -330,21 +362,30 @@ fn rocGlueInner(gpa: Allocator, stderr: *std.Io.Writer, stdout: *std.Io.Writer, 
         return;
     }
 
-    std.Io.Dir.cwd().createDirPath(std_io, args.output_dir) catch {
+    // Each name is a file to create in the output directory, so every name
+    // is checked before any file is written.
+    for (files) |file| {
+        if (!unbundle.isPortableFileName(file.name)) {
+            stderr.print("Error: The glue spec returned the file name \"{s}\", which is not a plain file name. Each file name must name a file directly inside the output directory.\n", .{file.name}) catch {};
+            return error.CompilationFailed;
+        }
+    }
+
+    var output_dir = std.Io.Dir.cwd().createDirPathOpen(std_io, args.output_dir, .{}) catch {
         printPath(gpa, stderr, "Error: Could not create output directory: {s}\n", args.output_dir, args.report_config) catch {};
         return error.CompilationFailed;
     };
+    defer output_dir.close(std_io);
 
     stdout.print("Glue spec returned {d} file(s):\n", .{files.len}) catch {};
     for (files) |file| {
-        const file_name = file.name;
-        const file_path = std.fs.path.join(gpa, &.{ args.output_dir, file_name }) catch {
+        const file_path = std.fs.path.join(gpa, &.{ args.output_dir, file.name }) catch {
             return error.OutOfMemory;
         };
         defer gpa.free(file_path);
 
-        std.Io.Dir.cwd().writeFile(std_io, .{
-            .sub_path = file_path,
+        output_dir.writeFile(std_io, .{
+            .sub_path = file.name,
             .data = file.content,
         }) catch {
             printPath(gpa, stderr, "Error: Could not write file '{s}'\n", file_path, args.report_config) catch {};
@@ -369,6 +410,16 @@ const CompiledGlueSpec = struct {
     arg_layouts: []const layout.Idx,
     root_artifact: *const CheckedArtifact.CheckedModuleArtifact,
 
+    /// The boundary this lowering committed for `roc_make_glue`.
+    fn boundary(self: *const CompiledGlueSpec) GlueBoundary {
+        return .{
+            .layouts = &self.lowered.lir_result.layouts,
+            .schemas = &self.lowered.runtime_value_schemas,
+            .types_layout = self.arg_layouts[0],
+            .ret_layout = self.lowered.lir_result.store.getProcSpec(self.glue_proc).ret_layout,
+        };
+    }
+
     fn deinit(self: *CompiledGlueSpec, gpa: Allocator) void {
         gpa.free(self.arg_layouts);
         self.lowered.deinit();
@@ -380,9 +431,35 @@ const CompiledGlueSpec = struct {
     }
 };
 
-/// Compile a glue spec (an app on the compiler-owned glue platform) and
-/// lower it to LIR, ready for plugin codegen or interpretation.
-fn compileGlueSpec(
+/// A glue spec checked through the module cache: its checked modules and
+/// the platform entrypoints they provide, with nothing lowered.
+const CheckedGlueSpec = struct {
+    build_env: *BuildEnv,
+    imported_artifacts: []check.CheckedArtifact.ImportedModuleView,
+    relation_artifacts: []check.CheckedArtifact.ImportedModuleView,
+    lir_roots: []check.CheckedModule.RootRequest,
+    root_artifact: *const CheckedArtifact.CheckedModuleArtifact,
+
+    /// The module set a lowering of the spec's entrypoints reads.
+    fn modules(self: *const CheckedGlueSpec) lir.CheckedPipeline.CheckedModuleSet {
+        return .{
+            .root = CheckedArtifact.loweringViewWithRelations(self.root_artifact, self.relation_artifacts),
+            .imports = self.imported_artifacts,
+        };
+    }
+
+    fn deinit(self: *CheckedGlueSpec, gpa: Allocator) void {
+        gpa.free(self.lir_roots);
+        gpa.free(self.relation_artifacts);
+        gpa.free(self.imported_artifacts);
+        self.build_env.deinit();
+        gpa.destroy(self.build_env);
+    }
+};
+
+/// Check a glue spec (an app on the compiler-owned glue platform),
+/// rendering its diagnostics.
+fn checkGlueSpec(
     gpa: Allocator,
     stderr: *std.Io.Writer,
     glue_spec: []const u8,
@@ -390,7 +467,7 @@ fn compileGlueSpec(
     report_config: reporting.ReportingConfig,
     specialization_strategy: base.SpecializationStrategy,
     std_io: std.Io,
-) GlueError!CompiledGlueSpec {
+) GlueError!CheckedGlueSpec {
     std.Io.Dir.cwd().access(std_io, glue_spec, .{}) catch {
         return error.GlueSpecNotFound;
     };
@@ -419,8 +496,9 @@ fn compileGlueSpec(
         _ = try build_env.renderDiagnostics(stderr, report_config);
         return error.CompilationFailed;
     };
-    _ = try build_env.renderDiagnostics(stderr, report_config);
-    if (!build_env.executable_artifacts_finalized) {
+    // A spec with errors does not say what files it means to generate.
+    const diagnostics = try build_env.renderDiagnostics(stderr, report_config);
+    if (diagnostics.errors > 0 or !build_env.executable_artifacts_finalized) {
         return error.CompilationFailed;
     }
 
@@ -434,10 +512,45 @@ fn compileGlueSpec(
     };
     errdefer gpa.free(relation_artifacts);
 
-    const lir_roots = lir.CheckedPipeline.selectPlatformEntrypointRoots(gpa, root_artifact.root_requests.runtime_requests.items()) catch {
+    const lir_roots = lir.CheckedPipeline.selectPlatformEntrypointRoots(gpa, root_artifact.root_requests.runtimeRequests()) catch {
         return error.OutOfMemory;
     };
-    errdefer gpa.free(lir_roots);
+    return .{
+        .build_env = build_env,
+        .imported_artifacts = imported_artifacts,
+        .relation_artifacts = relation_artifacts,
+        .lir_roots = lir_roots,
+        .root_artifact = root_artifact,
+    };
+}
+
+/// Why a checked app is not a glue spec, reported against its path.
+fn reportNotGlueSpec(gpa: Allocator, stderr: *std.Io.Writer, glue_spec: []const u8, report_config: reporting.ReportingConfig, comptime reason: []const u8) GlueError {
+    printPath(gpa, stderr, "Error: '{s}' is not a glue spec: " ++ reason ++ "\n", glue_spec, report_config) catch {};
+    return error.CompilationFailed;
+}
+
+const no_make_glue_reason = "its platform does not provide `" ++ builtins.shim_symbols.roc_make_glue ++ "`.";
+const make_glue_arity_reason = "`" ++ builtins.shim_symbols.roc_make_glue ++ "` must take exactly one argument.";
+
+/// Compile a glue spec (an app on the compiler-owned glue platform) and
+/// lower it to LIR, ready for dev-backend or plugin codegen.
+fn compileGlueSpec(
+    gpa: Allocator,
+    stderr: *std.Io.Writer,
+    glue_spec: []const u8,
+    no_cache: bool,
+    report_config: reporting.ReportingConfig,
+    specialization_strategy: base.SpecializationStrategy,
+    std_io: std.Io,
+) GlueError!CompiledGlueSpec {
+    var checked_spec = try checkGlueSpec(gpa, stderr, glue_spec, no_cache, report_config, specialization_strategy, std_io);
+    errdefer checked_spec.deinit(gpa);
+    const build_env = checked_spec.build_env;
+    const root_artifact = checked_spec.root_artifact;
+    const imported_artifacts = checked_spec.imported_artifacts;
+    const relation_artifacts = checked_spec.relation_artifacts;
+    const lir_roots = checked_spec.lir_roots;
 
     // The width the glue *script* executes at on this machine. This is a runner
     // implementation detail: the emitted ABI facts inside the Types payload were
@@ -460,16 +573,16 @@ fn compileGlueSpec(
     };
     errdefer lowered.deinit();
 
+    // Any app is a well-formed program, but only one whose platform provides
+    // `roc_make_glue` over one argument is a glue spec.
     const glue_proc = selectGlueSpecRootProc(root_artifact, &lowered, builtins.shim_symbols.roc_make_glue) orelse
-        glueInvariant("glue spec produced no published make_glue platform root", .{});
+        return reportNotGlueSpec(gpa, stderr, glue_spec, report_config, no_make_glue_reason);
 
     const arg_layouts = argLayoutsForProc(gpa, &lowered.lir_result.store, glue_proc) catch {
         return error.OutOfMemory;
     };
     errdefer gpa.free(arg_layouts);
-    if (arg_layouts.len != 1) {
-        glueInvariant("make_glue expected one List(Types) argument, got {d}", .{arg_layouts.len});
-    }
+    if (arg_layouts.len != 1) return reportNotGlueSpec(gpa, stderr, glue_spec, report_config, make_glue_arity_reason);
 
     return .{
         .build_env = build_env,
@@ -542,10 +655,10 @@ fn buildGlueSpecPluginFileInner(
 ) GlueError!void {
     if (builtin.target.os.tag == .freestanding) return error.GluePluginUnavailable;
 
-    var spec = try compileGlueSpec(gpa, stderr, glue_spec, false, report_config, .lss, std_io);
+    var spec = try compileGlueSpec(gpa, stderr, glue_spec, false, report_config, InstalledGlueSpec.strategy, std_io);
     defer spec.deinit(gpa);
 
-    const stamp = gluePluginStamp(spec.root_artifact.executableIdentity(), .lss);
+    const stamp = gluePluginStamp(spec.root_artifact.executableIdentity(), InstalledGlueSpec.strategy);
     const object = try buildGluePlugin(gpa, &spec.lowered, .{
         .root = CheckedArtifact.loweringViewWithRelations(spec.root_artifact, spec.relation_artifacts),
         .imports = spec.imported_artifacts,
@@ -583,33 +696,34 @@ const BuiltGluePlugin = struct {
     }
 };
 
-/// Copy the returned files before unloading the plugin: Roc results can borrow
-/// immutable bytes from its image, whereas the caller owns the extracted files.
-fn runGlueSpecPlugin(
+/// Marshal the collected platform types across `generator`'s boundary, call
+/// it, and copy the files it returns: Roc results can borrow immutable bytes
+/// from the generator's image, whereas the caller owns the extracted files.
+fn runGenerator(
     gpa: Allocator,
     stderr: *std.Io.Writer,
-    lowered: *lir.CheckedPipeline.LoweredProgram,
-    modules: compile.static_data_exports.ModuleViews,
-    glue_proc: lir.LirProcSpecId,
-    arg_layouts: []const layout.Idx,
-    types_list: *RocList,
-    result_ptr: [*]u8,
-    writer: *const GlueRocValueWriter,
+    generator: LoadedGenerator,
     runtime_env: *eval_mod.RuntimeHostEnv,
-    executable_identity: [32]u8,
-    args: GlueArgs,
-    std_io: std.Io,
+    collected_modules: []const CollectedModuleTypeInfo,
+    provides_entries: []const CollectedProvidesEntry,
+    type_table: *const TypeTable,
 ) GlueError!GlueResultFiles {
-    if (builtin.target.os.tag == .freestanding) return error.GluePluginUnavailable;
+    const boundary = generator.boundary;
+    const writer = GlueRocValueWriter{
+        .layouts = boundary.layouts,
+        .schemas = boundary.schemas,
+        .roc_ops = runtime_env.get_ops(),
+    };
+    var types_list = constructTypesRocList(&writer, collected_modules, provides_entries, type_table, boundary.types_layout);
 
-    const stamp = gluePluginStamp(executable_identity, args.specialization_strategy);
-    const plugin = try getOrBuildGluePlugin(gpa, lowered, modules, glue_proc, arg_layouts, stamp, args, std_io);
-    defer plugin.deinit(gpa);
-    var lib = try loadVerifiedGluePlugin(gpa, stderr, plugin, &stamp, true);
-    defer lib.deinit();
-
-    const GlueEntryFn = *const fn ([*]u8, ?*anyopaque) callconv(.c) void;
-    const entry = lib.lookup(GlueEntryFn, builtins.shim_symbols.roc_make_glue) orelse return error.GluePluginUnavailable;
+    const ret_size_align = boundary.layouts.layoutSizeAlign(boundary.layouts.getLayout(boundary.ret_layout));
+    const ret_alignment = std.mem.Alignment.fromByteUnits(ret_size_align.alignment.toByteUnits());
+    const result_ptr = gpa.rawAlloc(ret_size_align.size, ret_alignment, @returnAddress()) orelse {
+        return error.OutOfMemory;
+    };
+    const result_buf = result_ptr[0..ret_size_align.size];
+    defer gpa.rawFree(result_buf, ret_alignment, @returnAddress());
+    if (result_buf.len > 0) @memset(result_buf, 0);
 
     runtime_env.resetObservation();
     var crash_boundary = runtime_env.enterCrashBoundary();
@@ -627,7 +741,7 @@ fn runGlueSpecPlugin(
             self.entry(self.result, self.types);
         }
     };
-    var glue_call: GlueCall = .{ .entry = entry, .result = result_ptr, .types = @ptrCast(types_list) };
+    var glue_call: GlueCall = .{ .entry = generator.entry, .result = result_buf.ptr, .types = @ptrCast(&types_list) };
     _ = try crash_boundary.run(GlueCall, &glue_call, GlueCall.call);
 
     switch (runtime_env.crashState()) {
@@ -637,26 +751,188 @@ fn runGlueSpecPlugin(
             return error.CompilationFailed;
         },
     }
-    return try extractGlueResult(gpa, writer, result_ptr, lowered.lir_result.store.getProcSpec(glue_proc).ret_layout);
+    return try extractGlueResult(gpa, &writer, result_buf.ptr, boundary.ret_layout);
 }
 
-fn getOrBuildGluePlugin(
+/// A glue spec's whole lowered program compiled by the dev backend into this
+/// process's executable memory, with its frozen data beside it: what a
+/// `--opt=dev` glue run executes when its spec does not run from unit images.
+/// Nothing here is persisted. It outlives the copying of the generator's
+/// result, which can borrow the frozen data and static strings.
+const DevGlueCode = if (backend.host_lir_codegen_available) struct {
     gpa: Allocator,
-    lowered: *lir.CheckedPipeline.LoweredProgram,
-    modules: compile.static_data_exports.ModuleViews,
-    glue_proc: lir.LirProcSpecId,
-    arg_layouts: []const layout.Idx,
-    stamp: GluePluginStampV1,
-    args: GlueArgs,
-    std_io: std.Io,
-) GlueError!BuiltGluePlugin {
-    if (args.installed_plugin_path) |installed_path| {
-        const bytes = readPluginFile(gpa, installed_path, std_io) orelse return error.GluePluginUnavailable;
-        return .{ .bytes = bytes };
+    static_data: []compile.static_data_exports.StaticDataExport,
+    static_strings: backend.StaticStringData.Table,
+    static_image: backend.StaticDataImage,
+    executable: backend.ExecutableMemory,
+
+    const Self = @This();
+
+    fn create(gpa: Allocator, spec: *CompiledGlueSpec) GlueError!*Self {
+        const lowered = &spec.lowered;
+        const store = &lowered.lir_result.store;
+        const static_data = compile.static_data_exports.buildStaticDataForWidth(gpa, .{
+            .root = CheckedArtifact.loweringViewWithRelations(spec.root_artifact, spec.relation_artifacts),
+            .imports = spec.imported_artifacts,
+        }, lowered, base.target.TargetUsize.native, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.UnsupportedTarget => unreachable, // Glue executes at the supported native pointer width.
+        };
+        errdefer compile.static_data_exports.deinitStaticData(gpa, static_data);
+
+        var static_strings = try backend.StaticStringData.build(gpa, store, backend.dev.LirCodeGenMod.host_lir_codegen_target);
+        errdefer static_strings.deinit();
+        var static_image = backend.StaticDataImage.init(gpa, static_data) catch |err| return frozenDataError(err);
+        errdefer static_image.deinit();
+        const addresses = static_image.lirValueAddresses(gpa, lowered.lir_result.static_data_values.items.len) catch |err| return frozenDataError(err);
+        defer gpa.free(addresses);
+
+        var codegen = try backend.HostLirCodeGen.initWithCapturePrefix(
+            gpa,
+            store,
+            &lowered.lir_result.layouts,
+            static_strings.view(),
+            lowered.lir_result.erased_capture_prefix,
+            roc_target.host_cpu.level(),
+        );
+        defer codegen.deinit();
+        codegen.setNativeStaticData(addresses);
+        try codegen.compileAllProcSpecs(store.getProcSpecs());
+        const helpers = try backend.collectRequiredRcHelpers(gpa, static_data);
+        defer gpa.free(helpers);
+        try codegen.compileStaticDataRcHelpers(helpers);
+        const wrapper = try codegen.generateEntrypointWrapper(
+            builtins.shim_symbols.roc_make_glue,
+            spec.glue_proc,
+            spec.arg_layouts,
+            store.getProcSpec(spec.glue_proc).ret_layout,
+        );
+        try codegen.finishImage();
+        var executable = backend.ExecutableMemory.initWithEntryOffsetAndUnwindInfo(
+            codegen.getGeneratedCode(),
+            wrapper.offset,
+            codegen.getUnwindFunctions(),
+        ) catch return error.OutOfMemory;
+        errdefer executable.deinit();
+
+        const Resolver = struct {
+            codegen: *const backend.HostLirCodeGen,
+            executable: *const backend.ExecutableMemory,
+
+            fn resolve(raw: ?*anyopaque, relocation: backend.StaticDataRelocation) ?usize {
+                const self: *@This() = @ptrCast(@alignCast(raw.?));
+                const address = @intFromPtr(self.executable.codePtr());
+                if (relocation.rc_helper) |helper| return address + (self.codegen.compiledStaticDataRcHelperOffset(helper) orelse return null);
+                const proc_id = relocation.procedure.get() orelse return null;
+                return address + (self.codegen.compiledProcSymbol(proc_id) orelse return null).code_start;
+            }
+        };
+        var resolver = Resolver{ .codegen = &codegen, .executable = &executable };
+        static_image.resolveFunctionRelocations(.{ .context = &resolver, .resolve = Resolver.resolve }) catch |err| return frozenDataError(err);
+
+        const self = try gpa.create(Self);
+        self.* = .{
+            .gpa = gpa,
+            .static_data = static_data,
+            .static_strings = static_strings,
+            .static_image = static_image,
+            .executable = executable,
+        };
+        return self;
     }
 
-    return .{ .bytes = try buildGluePlugin(gpa, lowered, modules, glue_proc, arg_layouts, stamp, args.opt, std_io) };
-}
+    /// The frozen graph is compiler output, so only allocation can fail.
+    fn frozenDataError(err: backend.StaticDataImageError) Allocator.Error {
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.DuplicateStaticDataSymbol,
+            error.InvalidStaticDataAlignment,
+            error.InvalidStaticDataRelocation,
+            error.MissingStaticDataSymbol,
+            error.UnresolvedStaticFunction,
+            => glueInvariant("invalid frozen data graph for a glue spec: {s}", .{@errorName(err)}),
+        };
+    }
+
+    fn entry(self: *const Self) GlueEntryFn {
+        return @ptrCast(@alignCast(self.executable.entryPtr()));
+    }
+
+    fn destroy(self: *Self) void {
+        const gpa = self.gpa;
+        self.executable.deinit();
+        self.static_image.deinit();
+        self.static_strings.deinit();
+        compile.static_data_exports.deinitStaticData(gpa, self.static_data);
+        gpa.destroy(self);
+    }
+} else struct {
+    const Self = @This();
+
+    fn create(_: Allocator, _: *CompiledGlueSpec) GlueError!*Self {
+        return error.DevBackendUnavailable;
+    }
+
+    fn entry(_: *const Self) GlueEntryFn {
+        unreachable; // `create` never returns one on a host without the dev backend
+    }
+
+    fn destroy(_: *Self) void {}
+};
+
+/// An installed glue spec: its prebuilt plugin object, loaded and verified
+/// against the spec's checked modules, and the host boundary values cross
+/// `roc_make_glue` under. The plugin was compiled at install time, so nothing
+/// is lowered here: the stamp needs only the checked root's identity, and
+/// the boundary is the entrypoint's (`BoxyEntrypointBoundary`), which commits
+/// the host ABI layouts every strategy's entrypoint wrapper is compiled
+/// against.
+const InstalledGlueSpec = struct {
+    checked_spec: ?CheckedGlueSpec = null,
+    boundary: ?lir.CheckedPipeline.BoxyEntrypointBoundary = null,
+    plugin: ?BuiltGluePlugin = null,
+    image: ?eval_mod.object_image.Image = null,
+    entry: ?GlueEntryFn = null,
+
+    /// The strategy `buildGlueSpecPluginFile` builds and stamps plugins under.
+    const strategy: base.SpecializationStrategy = .lss;
+
+    fn load(self: *InstalledGlueSpec, gpa: Allocator, stderr: *std.Io.Writer, args: GlueArgs, installed_path: []const u8, std_io: std.Io) GlueError!void {
+        self.checked_spec = try checkGlueSpec(gpa, stderr, args.glue_spec, args.no_cache, args.report_config, strategy, std_io);
+        const checked_spec = &self.checked_spec.?;
+        const request = for (checked_spec.lir_roots) |root| {
+            const symbol = checked_spec.root_artifact.providedEntrypointName(root) orelse continue;
+            if (std.mem.eql(u8, symbol, builtins.shim_symbols.roc_make_glue)) break root;
+        } else return reportNotGlueSpec(gpa, stderr, args.glue_spec, args.report_config, no_make_glue_reason);
+        self.boundary = try lir.CheckedPipeline.BoxyEntrypointBoundary.init(gpa, checked_spec.modules(), request, base.target.TargetUsize.native);
+        if (self.boundary.?.argLayouts().len != 1) return reportNotGlueSpec(gpa, stderr, args.glue_spec, args.report_config, make_glue_arity_reason);
+
+        const stamp = gluePluginStamp(checked_spec.root_artifact.executableIdentity(), strategy);
+        self.plugin = .{ .bytes = readPluginFile(gpa, installed_path, std_io) orelse return error.GluePluginUnavailable };
+        self.image = try loadVerifiedGluePlugin(gpa, stderr, self.plugin.?, &stamp, true);
+        self.entry = self.image.?.lookup(GlueEntryFn, builtins.shim_symbols.roc_make_glue) orelse return error.GluePluginUnavailable;
+    }
+
+    fn generator(self: *const InstalledGlueSpec) LoadedGenerator {
+        const boundary = &self.boundary.?;
+        return .{
+            .entry = self.entry.?,
+            .boundary = .{
+                .layouts = boundary.layouts(),
+                .schemas = &boundary.runtime_value_schemas,
+                .types_layout = boundary.argLayouts()[0],
+                .ret_layout = boundary.retLayout(),
+            },
+        };
+    }
+
+    fn deinit(self: *InstalledGlueSpec, gpa: Allocator) void {
+        if (self.image) |*image| image.deinit();
+        if (self.plugin) |plugin| plugin.deinit(gpa);
+        if (self.boundary) |*boundary| boundary.deinit();
+        if (self.checked_spec) |*checked_spec| checked_spec.deinit(gpa);
+    }
+};
 
 /// The bytes of a plugin object file, or null when it cannot be read.
 fn readPluginFile(gpa: Allocator, path: []const u8, std_io: std.Io) ?[]u8 {
@@ -700,6 +976,12 @@ fn buildGluePlugin(
         codegen.plugin_stamp_bytes = std.mem.asBytes(&stamp);
         codegen.plugin_stamp_alignment = @alignOf(GluePluginStampV1);
         codegen.emit_debug_info = opt == .dev;
+        codegen.optimization = switch (opt) {
+            .dev => .none,
+            // Only a linked object's build marks its functions `minsize`,
+            // which the size selection relies on.
+            .size, .speed => .speed,
+        };
         defer codegen.deinit();
 
         codegen.embed_static_data = true;
@@ -738,7 +1020,27 @@ fn loadVerifiedGluePlugin(
     expected: *const GluePluginStampV1,
     report_errors: bool,
 ) GlueError!eval_mod.object_image.Image {
-    var image = eval_mod.object_image.load(gpa, plugin.bytes) catch |err| switch (err) {
+    var parse_arena = std.heap.ArenaAllocator.init(gpa);
+    defer parse_arena.deinit();
+    const parsed = eval_mod.object_image.parse(parse_arena.allocator(), plugin.bytes) catch |err|
+        return gluePluginLoadFailed(stderr, err, report_errors);
+
+    // The stamp is plain data, so it is compared before any of the plugin's
+    // code is mapped, let alone run.
+    const actual = parsed.globalBytes("roc_plugin_stamp_v1", @sizeOf(GluePluginStampV1));
+    if (actual == null or !std.mem.eql(u8, actual.?, std.mem.asBytes(expected))) {
+        if (report_errors) {
+            stderr.print("Error verifying the compiled glue plugin stamp: GluePluginStampMismatch\n", .{}) catch {};
+        }
+        return error.GluePluginStampMismatch;
+    }
+
+    return eval_mod.object_image.loadParsed(gpa, parsed) catch |err|
+        return gluePluginLoadFailed(stderr, err, report_errors);
+}
+
+fn gluePluginLoadFailed(stderr: *std.Io.Writer, err: eval_mod.object_image.LoadError, report_errors: bool) GlueError {
+    switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.UnsupportedObject,
         error.MalformedObject,
@@ -752,23 +1054,6 @@ fn loadVerifiedGluePlugin(
             }
             return error.GluePluginUnavailable;
         },
-    };
-    errdefer image.deinit();
-    verifyGluePluginStamp(&image, expected) catch |err| {
-        if (report_errors) {
-            stderr.print("Error verifying the compiled glue plugin stamp: {s}\n", .{@errorName(err)}) catch {};
-        }
-        return err;
-    };
-    return image;
-}
-
-fn verifyGluePluginStamp(image: *const eval_mod.object_image.Image, expected: *const GluePluginStampV1) GlueError!void {
-    const StampFn = *const fn () callconv(.c) *const GluePluginStampV1;
-    const stamp_fn = image.lookup(StampFn, "roc_plugin_stamp_v1") orelse return error.GluePluginStampMismatch;
-    const actual = stamp_fn();
-    if (!std.mem.eql(u8, std.mem.asBytes(actual), std.mem.asBytes(expected))) {
-        return error.GluePluginStampMismatch;
     }
 }
 
@@ -829,6 +1114,45 @@ test "glue plugin output hash includes specialization strategy" {
     try std.testing.expect(!std.mem.eql(u8, &lss_hash, &boxy_hash));
 }
 
+// A plugin's stamp is data outside its code, so a plugin built for another
+// compiler is refused before any of its code is mapped or run.
+test "glue plugin stamp is read-only data checked before loading" {
+    if (builtin.target.os.tag == .freestanding) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var diagnostics = std.Io.Writer.Allocating.init(gpa);
+    defer diagnostics.deinit();
+    var spec = compileGlueSpec(gpa, &diagnostics.writer, "src/glue/src/DebugGlue.roc", true, reporting.ReportingConfig.initMarkdown(), .lss, std.testing.io) catch |err| {
+        std.debug.print("{s}", .{diagnostics.written()});
+        return err;
+    };
+    defer spec.deinit(gpa);
+    const stamp = gluePluginStamp(spec.root_artifact.executableIdentity(), .lss);
+    const plugin = BuiltGluePlugin{ .bytes = try buildGluePlugin(gpa, &spec.lowered, .{
+        .root = CheckedArtifact.loweringViewWithRelations(spec.root_artifact, spec.relation_artifacts),
+        .imports = spec.imported_artifacts,
+    }, spec.glue_proc, spec.arg_layouts, stamp, .size, std.testing.io) };
+    defer plugin.deinit(gpa);
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const parsed = try eval_mod.object_image.parse(arena.allocator(), plugin.bytes);
+    var stamp_symbols: usize = 0;
+    for (parsed.symbols) |symbol| {
+        if (!std.mem.eql(u8, symbol.name, "roc_plugin_stamp_v1")) continue;
+        stamp_symbols += 1;
+        try std.testing.expect(symbol.kind == .defined and symbol.global);
+        try std.testing.expect(parsed.sections[symbol.section].kind == .readonly);
+    }
+    try std.testing.expectEqual(@as(usize, 1), stamp_symbols);
+    const stamp_bytes = parsed.globalBytes("roc_plugin_stamp_v1", @sizeOf(GluePluginStampV1)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&stamp), stamp_bytes);
+
+    var image = try loadVerifiedGluePlugin(gpa, &diagnostics.writer, plugin, &stamp, false);
+    image.deinit();
+    const other_stamp = gluePluginStamp(spec.root_artifact.executableIdentity(), .boxy);
+    try std.testing.expectError(error.GluePluginStampMismatch, loadVerifiedGluePlugin(gpa, &diagnostics.writer, plugin, &other_stamp, false));
+}
+
 fn hashTarget() [32]u8 {
     var hasher = std.crypto.hash.Blake3.init(.{});
     hashTaggedBytes(&hasher, "roc-target", RocTarget.detectNative().toName());
@@ -845,8 +1169,9 @@ fn hashTarget() [32]u8 {
 
 fn hashCompiler() [32]u8 {
     var hasher = std.crypto.hash.Blake3.init(.{});
-    hashTaggedBytes(&hasher, "compiler-version", build_options.compiler_compatibility_id);
-    hashTaggedBytes(&hasher, "compiler-artifact-hash", &build_options.compiler_artifact_hash);
+    const artifact_hash = compiler_identity.artifactHash();
+    hashTaggedBytes(&hasher, "compiler-version", compiler_identity.compatibilityId());
+    hashTaggedBytes(&hasher, "compiler-artifact-hash", &artifact_hash);
     var digest: [32]u8 = undefined;
     hasher.final(&digest);
     return digest;
@@ -1423,17 +1748,16 @@ const TypeTable = struct {
     /// opens at different arguments (which convert to different structures).
     open_ctx: u32 = 0,
     next_open_ctx: u32 = 0,
-    /// Stable open-context ids keyed by open identity (declaration + resolved
-    /// args), so the same concrete backing opened at multiple use sites shares
-    /// one context and its per-open entries deduplicate (a monotonic counter
-    /// would mint duplicate anonymous structs that the ABI emitter can't
-    /// reconcile).
+    /// Stable open-context ids keyed by open identity (see `OpenCtxEntry`), so
+    /// the same concrete backing opened at multiple use sites shares one
+    /// context and its per-open entries deduplicate (a monotonic counter would
+    /// mint duplicate anonymous structs that the ABI emitter can't reconcile).
     open_ctxs: std.ArrayList(OpenCtxEntry) = .empty,
     /// Per-open memo (keyed by open ctx + checked type) providing dedup for
     /// non-nominal declaration-space types while `var_map` is bypassed.
     open_memo: std.AutoHashMap(OpenMemoKey, u64),
     /// Nominal backings currently being opened, so a recursive backing
-    /// reference to the same (declaration, args) resolves to the in-progress
+    /// reference to the same open identity resolves to the in-progress
     /// type-table entry instead of opening forever.
     active_opens: std.ArrayList(ActiveOpen) = .empty,
     gpa: std.mem.Allocator,
@@ -1471,6 +1795,10 @@ const TypeTable = struct {
     const BoundSource = struct {
         artifact: *const CheckedArtifact.CheckedModuleArtifact,
         checked_type: CheckedArtifact.CheckedTypeId,
+        /// For a formal binding, the context of the backing opening that
+        /// established it: the context its argument is read in. 0 for a
+        /// binding made outside any opening.
+        bound_in: u32 = 0,
     };
 
     const BoundRecordField = struct {
@@ -1505,14 +1833,23 @@ const TypeTable = struct {
     };
 
     const ActiveOpen = struct {
-        decl: NominalDeclIdentity,
-        arg_keys: []const TypeTableKey,
+        ctx: u32,
         entry_idx: u64,
     };
 
+    /// The identity of a backing opening: the declaration, its application's
+    /// args resolved through the bindings active where it is opened, and the
+    /// context those args are read in. An arg resolves to a checked type in
+    /// some declaration's space, so one that still mentions a bound formal
+    /// (`{ a : p0 }` in `N0(p0) := Try({ a : p0 }, Str)`) means a different
+    /// type under each instantiation of that declaration; `scope` is then the
+    /// context of the opening that bound the formal, which pins its meaning.
+    /// Args that mention no bound formal mean the same type wherever they
+    /// appear, so their `scope` is 0 and every use site shares the open.
     const OpenCtxEntry = struct {
         decl: NominalDeclIdentity,
         arg_keys: []const TypeTableKey,
+        scope: u32,
         ctx: u32,
     };
 
@@ -1544,7 +1881,6 @@ const TypeTable = struct {
         self.var_map.deinit();
         self.template_bindings.deinit();
         self.open_memo.deinit();
-        for (self.active_opens.items) |open| self.gpa.free(open.arg_keys);
         self.active_opens.deinit(self.gpa);
         for (self.open_ctxs.items) |entry| self.gpa.free(entry.arg_keys);
         self.open_ctxs.deinit(self.gpa);
@@ -1552,26 +1888,43 @@ const TypeTable = struct {
         self.box_wrappers.deinit(self.gpa);
     }
 
-    /// Find or assign a stable open-context id for an open identity.
+    /// Find or assign the stable open-context id for opening the backing of
+    /// `nominal` (an application of `lookup`'s declaration) under the active
+    /// bindings. See `OpenCtxEntry` for what identifies an open.
     fn ctxForOpen(
         self: *TypeTable,
-        decl: NominalDeclIdentity,
-        arg_keys: []const TypeTableKey,
+        artifact: *const CheckedArtifact.CheckedModuleArtifact,
+        nominal: CheckedArtifact.CheckedNominalType,
+        lookup: NominalDeclarationLookup,
     ) Allocator.Error!u32 {
+        const decl = lookup.identity();
+        const arg_keys = try self.gpa.alloc(TypeTableKey, nominal.args.len);
+        var owned = false;
+        defer if (!owned) self.gpa.free(arg_keys);
+        var scope: u32 = 0;
+        for (nominal.args, arg_keys) |arg, *arg_key| {
+            const resolved = try self.substituteFormal(artifact, arg);
+            arg_key.* = .{ .artifact_key = resolved.artifact.key, .checked_type = resolved.checked_type };
+            if (scope == 0 and self.template_bindings.count() != 0) {
+                if (try self.boundFormalScope(resolved.artifact, resolved.checked_type)) |bound_in| scope = bound_in;
+            }
+        }
         for (self.open_ctxs.items) |entry| {
+            if (entry.scope != scope) continue;
             if (!entry.decl.eql(decl)) continue;
             if (!typeTableKeysEqual(entry.arg_keys, arg_keys)) continue;
             return entry.ctx;
         }
+        try self.open_ctxs.ensureUnusedCapacity(self.gpa, 1);
         self.next_open_ctx += 1;
         const ctx = self.next_open_ctx;
-        const owned = try self.gpa.dupe(TypeTableKey, arg_keys);
-        errdefer self.gpa.free(owned);
-        try self.open_ctxs.append(self.gpa, .{
+        self.open_ctxs.appendAssumeCapacity(.{
             .decl = decl,
-            .arg_keys = owned,
+            .arg_keys = arg_keys,
+            .scope = scope,
             .ctx = ctx,
         });
+        owned = true;
         return ctx;
     }
 
@@ -1581,39 +1934,51 @@ const TypeTable = struct {
         artifact: *const CheckedArtifact.CheckedModuleArtifact,
         checked_type: CheckedArtifact.CheckedTypeId,
     ) Allocator.Error!BoundSource {
-        var cur = BoundSource{ .artifact = artifact, .checked_type = checked_type };
-        // Follow the binding chain: a nested opening can bind a formal to an
-        // outer formal, which is bound in turn to a concrete argument.
-        while (self.template_bindings.count() != 0) {
-            const key = TypeTableKey{ .artifact_key = cur.artifact.key, .checked_type = cur.checked_type };
-            const bound = self.template_bindings.get(key) orelse break;
-            cur = bound;
-        }
-        cur.checked_type = try cur.artifact.typesView().canonicalId(cur.checked_type);
-        return cur;
+        // A binding already holds its argument resolved through the bindings
+        // in force where the application was opened (`bindNominalFormals`),
+        // so one lookup answers it. Following a bound source as a key again
+        // would read a formal of an outer opening as one of an inner opening
+        // of the same declaration.
+        const key = TypeTableKey{ .artifact_key = artifact.key, .checked_type = checked_type };
+        if (self.template_bindings.get(key)) |bound| return bound;
+        return .{ .artifact = artifact, .checked_type = try artifact.typesView().canonicalId(checked_type) };
     }
 
+    /// Bind `lookup`'s declaration formals to `nominal`'s arguments, resolved
+    /// through the enclosing bindings. `bound_in` is the context of the
+    /// backing opening that establishes the bindings (0 when the bindings
+    /// open no glue entry).
     fn bindNominalFormals(
         self: *TypeTable,
         artifact: *const CheckedArtifact.CheckedModuleArtifact,
         nominal: CheckedArtifact.CheckedNominalType,
         lookup: NominalDeclarationLookup,
+        bound_in: u32,
+        resolved_args: []BoundSource,
         saved: []?BoundSource,
         bound_formals: []bool,
     ) Allocator.Error!void {
         const formals = lookup.declaration.formalArgs(&lookup.artifact.checked_types);
-        if (formals.len != nominal.args.len) glueInvariant("nominal application arity disagreed with its declaration in glue metadata opening", .{});
+        if (formals.len != nominal.args.len) glueInvariant("nominal application arity disagreed with its declaration in glue nominal opening", .{});
 
-        for (formals, nominal.args, saved, bound_formals) |formal, arg, *slot, *is_bound| {
+        // Resolve every argument through the enclosing bindings before binding
+        // any formal: the substitution is simultaneous, so an argument that
+        // mentions a formal this opening rebinds still means the enclosing
+        // binding of it.
+        for (nominal.args, resolved_args) |arg, *resolved| {
+            resolved.* = try self.substituteFormal(artifact, arg);
+        }
+        for (formals, resolved_args, saved, bound_formals) |formal, resolved, *slot, *is_bound| {
             const fkey = TypeTableKey{ .artifact_key = lookup.artifact.key, .checked_type = formal };
-            const resolved = try self.substituteFormal(artifact, arg);
+            // A polymorphic application binds a formal to itself; leaving it
+            // unbound resolves it as the rigid it is.
             if (checkedArtifactKeysEqual(resolved.artifact.key, fkey.artifact_key) and resolved.checked_type == fkey.checked_type) {
                 is_bound.* = false;
                 continue;
             }
             is_bound.* = true;
             slot.* = self.template_bindings.get(fkey);
-            try self.template_bindings.put(fkey, .{ .artifact = resolved.artifact, .checked_type = resolved.checked_type });
+            try self.template_bindings.put(fkey, .{ .artifact = resolved.artifact, .checked_type = resolved.checked_type, .bound_in = bound_in });
         }
     }
 
@@ -1763,11 +2128,13 @@ const TypeTable = struct {
             .alias => |alias| return try self.collectRecordFieldsForRootBound(src.artifact, alias.backing, fields),
             .nominal => |nominal| {
                 const lookup = self.nominalDeclarationFor(src.artifact, nominal) orelse return false;
+                const resolved_args = try self.gpa.alloc(BoundSource, nominal.args.len);
+                defer self.gpa.free(resolved_args);
                 const saved = try self.gpa.alloc(?BoundSource, nominal.args.len);
                 defer self.gpa.free(saved);
                 const bound_formals = try self.gpa.alloc(bool, nominal.args.len);
                 defer self.gpa.free(bound_formals);
-                try self.bindNominalFormals(src.artifact, nominal, lookup, saved, bound_formals);
+                try self.bindNominalFormals(src.artifact, nominal, lookup, 0, resolved_args, saved, bound_formals);
                 defer self.restoreNominalFormals(lookup, saved, bound_formals);
                 return try self.collectRecordFieldsForRootBound(lookup.artifact, lookup.declaration.backing, fields);
             },
@@ -1958,29 +2325,19 @@ const TypeTable = struct {
         try buf.append(self.gpa, ']');
     }
 
-    /// If a checked type is a non-builtin nominal application with a resolvable
-    /// declaration, return the identity (declaration + resolved args) used to
-    /// detect recursive backing references during opening. Caller owns arg_keys.
-    fn nominalOpenIdentity(
+    /// The open-context id of a user-declared nominal application's backing
+    /// opening, or null for any other type.
+    fn nominalOpenCtx(
         self: *TypeTable,
         artifact: *const CheckedArtifact.CheckedModuleArtifact,
         checked_type: CheckedArtifact.CheckedTypeId,
-    ) Allocator.Error!?struct { decl: NominalDeclIdentity, arg_keys: []TypeTableKey } {
+    ) Allocator.Error!?u32 {
         const payload = checkedTypePayload(artifact, checked_type);
         if (payload != .nominal) return null;
         const nominal = payload.nominal;
         if (nominal.builtin != null) return null;
         const lookup = self.nominalDeclarationFor(artifact, nominal) orelse return null;
-        const arg_keys = try self.gpa.alloc(TypeTableKey, nominal.args.len);
-        errdefer self.gpa.free(arg_keys);
-        for (nominal.args, arg_keys) |arg, *arg_key| {
-            const resolved = try self.substituteFormal(artifact, arg);
-            arg_key.* = .{ .artifact_key = resolved.artifact.key, .checked_type = resolved.checked_type };
-        }
-        return .{
-            .decl = lookup.identity(),
-            .arg_keys = arg_keys,
-        };
+        return try self.ctxForOpen(artifact, nominal, lookup);
     }
 
     fn freeEntry(self: *TypeTable, entry: CollectedTypeInfo) void {
@@ -2122,7 +2479,7 @@ const TypeTable = struct {
         // with the formal sealed to zero size. Such a root is only ever a
         // stored callable's argument or result, and `convertFunc` answers the
         // error by leaving the callable's signature opaque.
-        if (self.template_bindings.count() != 0 and try self.mentionsBoundFormal(src.artifact, src.checked_type)) {
+        if (self.template_bindings.count() != 0 and try self.boundFormalScope(src.artifact, src.checked_type) != null) {
             return error.UnresolvedByValue;
         }
         const idx = self.getOrInsert(src.artifact, src.checked_type, .by_value) catch |err| switch (err) {
@@ -2141,66 +2498,68 @@ const TypeTable = struct {
         return idx;
     }
 
-    /// True when a checked type contains, anywhere inside it, a type variable
-    /// that the active nominal backing opening binds to an argument. The type
-    /// itself is checked after formal substitution, so only nested mentions
-    /// matter.
-    fn mentionsBoundFormal(
+    /// When a checked type contains, anywhere inside it, a type variable that
+    /// an active nominal backing opening binds to an argument, the context of
+    /// the opening that bound the first one found; null when it contains none.
+    /// A type lies in one declaration's space, so every formal it mentions was
+    /// bound by the same opening. The type itself is checked after formal
+    /// substitution, so only nested mentions matter.
+    fn boundFormalScope(
         self: *TypeTable,
         artifact: *const CheckedArtifact.CheckedModuleArtifact,
         checked_type: CheckedArtifact.CheckedTypeId,
-    ) Allocator.Error!bool {
+    ) Allocator.Error!?u32 {
         var visited = std.AutoHashMap(TypeTableKey, void).init(self.gpa);
         defer visited.deinit();
-        return self.mentionsBoundFormalInner(artifact, checked_type, &visited);
+        return self.boundFormalScopeInner(artifact, checked_type, &visited);
     }
 
-    fn mentionsBoundFormalInner(
+    fn boundFormalScopeInner(
         self: *TypeTable,
         artifact: *const CheckedArtifact.CheckedModuleArtifact,
         checked_type: CheckedArtifact.CheckedTypeId,
         visited: *std.AutoHashMap(TypeTableKey, void),
-    ) Allocator.Error!bool {
+    ) Allocator.Error!?u32 {
         const key = TypeTableKey{ .artifact_key = artifact.key, .checked_type = checked_type };
-        if (visited.contains(key)) return false;
+        if (visited.contains(key)) return null;
         try visited.put(key, {});
         switch (checkedTypePayload(artifact, checked_type)) {
-            .pending, .field_kind, .err, .empty_record, .empty_tag_union => return false,
-            .flex, .rigid => return self.template_bindings.contains(key),
-            .alias => |alias| return self.mentionsBoundFormalInner(artifact, alias.backing, visited),
+            .pending, .field_kind, .err, .empty_record, .empty_tag_union => return null,
+            .flex, .rigid => return if (self.template_bindings.get(key)) |binding| binding.bound_in else null,
+            .alias => |alias| return self.boundFormalScopeInner(artifact, alias.backing, visited),
             .record => |record| {
                 for (0..record.fields.len()) |field_index| {
                     const field = record.fields.get(field_index);
-                    if (try self.mentionsBoundFormalInner(artifact, field.ty, visited)) return true;
+                    if (try self.boundFormalScopeInner(artifact, field.ty, visited)) |scope| return scope;
                 }
-                return self.mentionsBoundFormalInner(artifact, record.ext, visited);
+                return self.boundFormalScopeInner(artifact, record.ext, visited);
             },
             .tuple => |items| {
                 for (items) |item| {
-                    if (try self.mentionsBoundFormalInner(artifact, item, visited)) return true;
+                    if (try self.boundFormalScopeInner(artifact, item, visited)) |scope| return scope;
                 }
-                return false;
+                return null;
             },
             .nominal => |nominal| {
                 for (nominal.args) |arg| {
-                    if (try self.mentionsBoundFormalInner(artifact, arg, visited)) return true;
+                    if (try self.boundFormalScopeInner(artifact, arg, visited)) |scope| return scope;
                 }
-                return false;
+                return null;
             },
             .function => |func| {
                 for (func.args) |arg| {
-                    if (try self.mentionsBoundFormalInner(artifact, arg, visited)) return true;
+                    if (try self.boundFormalScopeInner(artifact, arg, visited)) |scope| return scope;
                 }
-                return self.mentionsBoundFormalInner(artifact, func.ret, visited);
+                return self.boundFormalScopeInner(artifact, func.ret, visited);
             },
             .tag_union => |tag_union| {
                 for (0..tag_union.tags.len()) |tag_index| {
                     const tag = tag_union.tags.get(tag_index);
                     for (tag.args) |arg| {
-                        if (try self.mentionsBoundFormalInner(artifact, arg, visited)) return true;
+                        if (try self.boundFormalScopeInner(artifact, arg, visited)) |scope| return scope;
                     }
                 }
-                return self.mentionsBoundFormalInner(artifact, tag_union.ext, visited);
+                return self.boundFormalScopeInner(artifact, tag_union.ext, visited);
             },
         }
     }
@@ -2236,16 +2595,12 @@ const TypeTable = struct {
             return error.UnresolvedByValue;
         }
 
-        // A recursive backing reference to a nominal currently being opened (same
-        // declaration + resolved args) resolves to that open's in-progress entry.
-        const open_identity = try self.nominalOpenIdentity(artifact, checked_type);
-        var open_arg_keys: ?[]TypeTableKey = if (open_identity) |ident| ident.arg_keys else null;
-        defer if (open_arg_keys) |keys| self.gpa.free(keys);
-        if (open_identity) |ident| {
+        // A recursive backing reference to a nominal currently being opened
+        // (same open identity) resolves to that open's in-progress entry.
+        const nominal_ctx = try self.nominalOpenCtx(artifact, checked_type);
+        if (nominal_ctx) |ctx| {
             for (self.active_opens.items) |open| {
-                if (!open.decl.eql(ident.decl)) continue;
-                if (!typeTableKeysEqual(open.arg_keys, ident.arg_keys)) continue;
-                return open.entry_idx;
+                if (open.ctx == ctx) return open.entry_idx;
             }
         }
 
@@ -2276,25 +2631,8 @@ const TypeTable = struct {
             break :idx reserved;
         };
 
-        // Register this nominal as an active open (transferring ownership of
-        // arg_keys) so its backing's recursive references resolve to `idx`.
-        var pushed_open = false;
-        if (open_identity) |ident| {
-            try self.active_opens.append(self.gpa, .{
-                .decl = ident.decl,
-                .arg_keys = ident.arg_keys,
-                .entry_idx = idx,
-            });
-            open_arg_keys = null; // ownership moved to active_opens
-            pushed_open = true;
-        }
-        defer if (pushed_open) {
-            const popped = self.active_opens.pop().?;
-            self.gpa.free(popped.arg_keys);
-        };
-
         const repr: CollectedTypeRepr = switch (position) {
-            .by_value => self.convertCheckedType(artifact, checked_type) catch |err| switch (err) {
+            .by_value => self.convertCheckedType(artifact, checked_type, idx) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.UnresolvedByValue => {
                     // The innermost composite holding the variable by value is the
@@ -2311,7 +2649,7 @@ const TypeTable = struct {
                 // opaque pointer target.
                 const mark = self.beginSpeculation();
                 defer self.endSpeculation();
-                break :repr self.convertCheckedType(artifact, checked_type) catch |err| switch (err) {
+                break :repr self.convertCheckedType(artifact, checked_type, idx) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.UnresolvedByValue => {
                         self.rollbackSpeculation(mark);
@@ -3306,20 +3644,23 @@ const TypeTable = struct {
         return tags;
     }
 
+    /// Convert a checked type into the representation of the type-table entry
+    /// `entry_idx`, which is reserved and in progress.
     fn convertCheckedType(
         self: *TypeTable,
         artifact: *const CheckedArtifact.CheckedModuleArtifact,
         checked_type: CheckedArtifact.CheckedTypeId,
+        entry_idx: u64,
     ) TypeTableError!CollectedTypeRepr {
         const payload = checkedTypePayload(artifact, checked_type);
         return switch (payload) {
             .pending => glueInvariant("pending checked type reached glue type table", .{}),
             .field_kind, .err => glueInvariant("erroneous checked type reached glue type table", .{}),
             .flex, .rigid => |variable| try convertTypeVariable(variable),
-            .alias => |alias| try self.convertCheckedType(artifact, alias.backing),
+            .alias => |alias| try self.convertCheckedType(artifact, alias.backing, entry_idx),
             .record => |record| try self.convertRecord(artifact, record.fields, record.ext),
             .tuple => |items| try self.convertTuple(artifact, items),
-            .nominal => |nominal| try self.convertNominal(artifact, nominal),
+            .nominal => |nominal| try self.convertNominal(artifact, nominal, entry_idx),
             .function => |func| try self.convertFunc(artifact, func),
             .empty_record, .empty_tag_union => .unit,
             .tag_union => |tag_union| try self.convertTagUnion(artifact, tag_union.tags, tag_union.ext),
@@ -3338,6 +3679,7 @@ const TypeTable = struct {
         self: *TypeTable,
         artifact: *const CheckedArtifact.CheckedModuleArtifact,
         nominal: CheckedArtifact.CheckedNominalType,
+        entry_idx: u64,
     ) TypeTableError!CollectedTypeRepr {
         const display_name = TypeTable.getTypeDisplayName(artifact.canonical_names.typeNameText(nominal.name));
 
@@ -3400,58 +3742,34 @@ const TypeTable = struct {
             // Open the declaration's backing TEMPLATE with the application's
             // args substituted for the declaration's formals (issue #9983).
             const decl = lookup.declaration;
-            const formals = decl.formalArgs(&lookup.artifact.checked_types);
-            if (formals.len != nominal.args.len) glueInvariant("nominal application arity disagreed with its declaration in glue backing opening", .{});
+            // Identify the open through the enclosing bindings, before this
+            // open's bindings shadow anything.
+            const ctx = try self.ctxForOpen(artifact, nominal, lookup);
 
-            // Resolve the application's args through the CURRENT (outer)
-            // bindings before this open's bindings shadow anything, giving the
-            // open its concrete identity.
-            const resolved_arg_keys = try self.gpa.alloc(TypeTableKey, nominal.args.len);
-            defer self.gpa.free(resolved_arg_keys);
-            for (nominal.args, resolved_arg_keys) |arg, *arg_key| {
-                const resolved = try self.substituteFormal(artifact, arg);
-                arg_key.* = .{ .artifact_key = resolved.artifact.key, .checked_type = resolved.checked_type };
-            }
-
-            const saved = try self.gpa.alloc(?BoundSource, formals.len);
+            const resolved_args = try self.gpa.alloc(BoundSource, nominal.args.len);
+            defer self.gpa.free(resolved_args);
+            const saved = try self.gpa.alloc(?BoundSource, nominal.args.len);
             defer self.gpa.free(saved);
-            const bound_formals = try self.gpa.alloc(bool, formals.len);
+            const bound_formals = try self.gpa.alloc(bool, nominal.args.len);
             defer self.gpa.free(bound_formals);
-            for (formals, nominal.args, saved, bound_formals) |formal, arg, *slot, *is_bound| {
-                const fkey = TypeTableKey{ .artifact_key = lookup.artifact.key, .checked_type = formal };
-                // A polymorphic application binds a formal to itself (arg == formal,
-                // a bare rigid). Skip it: leaving the formal unbound resolves it as
-                // a rigid in-context and avoids a self-referential binding cycle.
-                const resolved = try self.substituteFormal(artifact, arg);
-                if (std.meta.eql(resolved.artifact.key, fkey.artifact_key) and resolved.checked_type == fkey.checked_type) {
-                    is_bound.* = false;
-                    continue;
-                }
-                is_bound.* = true;
-                slot.* = self.template_bindings.get(fkey);
-                try self.template_bindings.put(fkey, .{ .artifact = artifact, .checked_type = arg });
-            }
-            defer {
-                for (formals, saved, bound_formals) |formal, slot, is_bound| {
-                    if (!is_bound) continue;
-                    const fkey = TypeTableKey{ .artifact_key = lookup.artifact.key, .checked_type = formal };
-                    if (slot) |prev| {
-                        const binding = self.template_bindings.getPtr(fkey) orelse unreachable; // the loop above put fkey, and nested bindings of it only overwrite it
-                        binding.* = prev;
-                    } else {
-                        _ = self.template_bindings.remove(fkey);
-                    }
-                }
-            }
+            try self.bindNominalFormals(artifact, nominal, lookup, ctx, resolved_args, saved, bound_formals);
+            defer self.restoreNominalFormals(lookup, saved, bound_formals);
 
             const prev_ctx = self.open_ctx;
-            self.open_ctx = try self.ctxForOpen(lookup.identity(), resolved_arg_keys);
+            self.open_ctx = ctx;
             defer self.open_ctx = prev_ctx;
+
+            // Register the open as in progress, so its backing's recursive
+            // references resolve to `entry_idx`. That entry is this nominal's
+            // own, or that of a nominal whose backing this one is
+            // (`N0(p0) := T(p0)`), which has the same representation.
+            try self.active_opens.append(self.gpa, .{ .ctx = ctx, .entry_idx = entry_idx });
+            defer _ = self.active_opens.pop();
 
             // The backing may itself be a formal (`Wrapper(a) := a`), which the
             // bindings just established resolve to the application's argument.
             const backing = try self.substituteFormal(lookup.artifact, decl.backing);
-            break :open_blk try self.convertCheckedType(backing.artifact, backing.checked_type);
+            break :open_blk try self.convertCheckedType(backing.artifact, backing.checked_type, entry_idx);
         } else glueInvariant("nominal glue conversion could not find declaration backing", .{});
 
         if (backing_repr == .record) {
@@ -5155,6 +5473,65 @@ test "Str.from_utf8 in a dev glue plugin accepts well-formed text and rejects il
     try std.testing.expectEqualStrings(&expected, result);
 }
 
+// A `File` names a file to create in the output directory, so a name that
+// reaches outside it is refused, and no file of the result is written.
+test "glue refuses file names that leave the output directory" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "main.roc", .data =
+        \\platform "names-probe"
+        \\    requires {} { main : U64 -> U64 }
+        \\    exposes []
+        \\    packages {}
+        \\    provides { "roc_probe": probe }
+        \\    targets: {}
+        \\
+        \\probe : U64 -> U64
+        \\probe = |n| main(n)
+    });
+    const platform_path = try tmp.dir.realPathFileAlloc(io, "main.roc", gpa);
+    defer gpa.free(platform_path);
+    try tmp.dir.createDirPath(io, "out");
+    const out_dir = try tmp.dir.realPathFileAlloc(io, "out", gpa);
+    defer gpa.free(out_dir);
+
+    for ([_][]const u8{ "../escaped.txt", "sub/../../escaped.txt", "..\\\\escaped.txt" }) |name| {
+        var spec_source = std.Io.Writer.Allocating.init(gpa);
+        defer spec_source.deinit();
+        try spec_source.writer.print(
+            \\app [make_glue] {{ pf: platform glue }}
+            \\
+            \\import pf.Types
+            \\import pf.File
+            \\
+            \\make_glue : List(Types) -> Try(List(File), Str)
+            \\make_glue = |_| Ok([{{ name: "kept.txt", content: "kept" }}, {{ name: "{s}", content: "escaped" }}])
+        , .{name});
+        try tmp.dir.writeFile(io, .{ .sub_path = "Spec.roc", .data = spec_source.written() });
+        const spec_path = try tmp.dir.realPathFileAlloc(io, "Spec.roc", gpa);
+        defer gpa.free(spec_path);
+
+        var stderr = std.Io.Writer.Allocating.init(gpa);
+        defer stderr.deinit();
+        var stdout = std.Io.Writer.Allocating.init(gpa);
+        defer stdout.deinit();
+        try std.testing.expectError(error.CompilationFailed, rocGlue(gpa, &stderr.writer, &stdout.writer, .{
+            .glue_spec = spec_path,
+            .output_dir = out_dir,
+            .platform_path = platform_path,
+            .report_config = reporting.ReportingConfig.initMarkdown(),
+            .opt = .dev,
+            .no_cache = true,
+        }, io));
+
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "escaped.txt", .{}));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "out/..\\escaped.txt", .{}));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "out/kept.txt", .{}));
+    }
+}
+
 // Lock the schema-directed marshaller against the actual checked glue platform.
 // No Zig extern record mirror participates in this boundary.
 test "glue platform marshalling schema matches checked Roc records" {
@@ -5167,7 +5544,53 @@ test "glue platform marshalling schema matches checked Roc records" {
             return err;
         };
         defer spec.deinit(gpa);
-        try checkGluePlatformMarshallingSchema(&spec);
+        try checkGluePlatformMarshallingSchema(spec.boundary());
+    }
+}
+
+/// The host boundary of `spec`'s `roc_make_glue` entrypoint, which a glue
+/// run from unit images marshals under instead of a lowered program's layouts.
+fn testEntrypointBoundary(gpa: Allocator, spec: *const CompiledGlueSpec) Allocator.Error!lir.CheckedPipeline.BoxyEntrypointBoundary {
+    const request = for (spec.lir_roots) |root| {
+        const symbol = spec.root_artifact.providedEntrypointName(root) orelse continue;
+        if (std.mem.eql(u8, symbol, builtins.shim_symbols.roc_make_glue)) break root;
+    } else unreachable; // compileGlueSpec selected a `roc_make_glue` root from these requests
+    return lir.CheckedPipeline.BoxyEntrypointBoundary.init(
+        gpa,
+        .{ .root = CheckedArtifact.loweringViewWithRelations(spec.root_artifact, spec.relation_artifacts), .imports = spec.imported_artifacts },
+        request,
+        base.target.TargetUsize.native,
+    );
+}
+
+fn glueBoundaryOf(boundary: *const lir.CheckedPipeline.BoxyEntrypointBoundary) GlueBoundary {
+    return .{
+        .layouts = boundary.layouts(),
+        .schemas = &boundary.runtime_value_schemas,
+        .types_layout = boundary.argLayouts()[0],
+        .ret_layout = boundary.retLayout(),
+    };
+}
+
+// A glue run from unit images, or from an installed plugin, lowers no
+// program, so the entrypoint boundary is its only source of layouts. It must
+// pass the same lock as the programs both strategies lower, and marshal every
+// value of the protocol to the same bytes: the generator on the other side
+// was compiled against one of those programs.
+test "glue entrypoint boundary marshals as the lowered program of either strategy does" {
+    const gpa = std.testing.allocator;
+    var diagnostics = std.Io.Writer.Allocating.init(gpa);
+    defer diagnostics.deinit();
+    for ([_]base.SpecializationStrategy{ .lss, .boxy }) |strategy| {
+        var spec = compileGlueSpec(gpa, &diagnostics.writer, "src/glue/src/DebugGlue.roc", true, reporting.ReportingConfig.initMarkdown(), strategy, std.testing.io) catch |err| {
+            std.debug.print("{s}", .{diagnostics.written()});
+            return err;
+        };
+        defer spec.deinit(gpa);
+        var boundary = try testEntrypointBoundary(gpa, &spec);
+        defer boundary.deinit();
+        try std.testing.expectEqual(@as(usize, 1), boundary.argLayouts().len);
+        try std.testing.expectEqual(try glueWireDigest(spec.boundary()), try glueWireDigest(glueBoundaryOf(&boundary)));
     }
 }
 
@@ -5183,6 +5606,21 @@ fn expectGlueSchemaEqual(expected: anytype, actual: anytype) GlueSchemaLockError
 const GlueProtocolLock = struct {
     schemas: *const lir.CheckedPipeline.RuntimeValueSchemaStore,
     layouts: *const layout.Store,
+    /// When set, digests the bytes the marshaller depends on at every record
+    /// and tag union the walk reaches: sizes, alignments, each named field's
+    /// offset and each named tag's discriminant. Two boundaries with equal
+    /// digests marshal every value identically.
+    wire: ?*std.hash.Wyhash = null,
+
+    fn digest(self: @This(), values: []const u64) void {
+        const hasher = self.wire orelse return;
+        hasher.update(std.mem.sliceAsBytes(values));
+    }
+
+    fn digestSizeAlign(self: @This(), idx: layout.Idx) void {
+        const size_align = self.layouts.layoutSizeAlign(self.layouts.getLayout(idx));
+        self.digest(&[_]u64{ size_align.size, size_align.alignment.toByteUnits() });
+    }
 
     const Type = enum {
         u64_,
@@ -5324,9 +5762,11 @@ const GlueProtocolLock = struct {
         } else return error.GlueSchemaMismatch;
         try expectGlueSchemaEqual(fields.len, schema.fields.len);
         try expectGlueSchemaEqual(fields.len, self.layouts.getStructInfo(value).fields.len);
+        self.digestSizeAlign(idx);
         inline for (fields) |field| {
             const logical_index = schema.fieldLogicalIndex(field.name) orelse return error.GlueSchemaMismatch;
             const field_layout = self.layouts.getStructFieldLayoutByOriginalIndex(value.getStruct().idx, logical_index);
+            self.digest(&[_]u64{self.layouts.getStructFieldOffsetByOriginalIndex(value.getStruct().idx, logical_index)});
             try self.check(field_layout, field.type);
         }
     }
@@ -5340,20 +5780,32 @@ const GlueProtocolLock = struct {
         const info = self.layouts.getTagUnionInfo(value);
         try expectGlueSchemaEqual(tags.len, schema.tags.len);
         try expectGlueSchemaEqual(tags.len, info.variants.len);
+        self.digestSizeAlign(idx);
         inline for (tags) |tag| {
             const discriminant = schema.tagDiscriminant(tag.name) orelse return error.GlueSchemaMismatch;
             if (discriminant >= info.variants.len) return error.GlueSchemaMismatch;
+            self.digest(&[_]u64{discriminant});
+            self.digestSizeAlign(info.variants.get(discriminant).payload_layout);
             try self.check(info.variants.get(discriminant).payload_layout, tag.type);
         }
     }
 };
 
-fn checkGluePlatformMarshallingSchema(spec: *const CompiledGlueSpec) GlueSchemaLockError!void {
-    const lock = GlueProtocolLock{ .schemas = &spec.lowered.runtime_value_schemas, .layouts = &spec.lowered.lir_result.layouts };
-    try expectGlueSchemaEqual(@as(usize, 1), spec.arg_layouts.len);
-    try lock.check(spec.arg_layouts[0], .list_types);
-    const proc = spec.lowered.lir_result.store.getProcSpec(spec.glue_proc);
-    try lock.tagUnion(proc.ret_layout, "Builtin.Try", &.{ .{ .name = "Err", .type = .str_ }, .{ .name = "Ok", .type = .list_file } });
+fn checkGluePlatformMarshallingSchema(boundary: GlueBoundary) GlueSchemaLockError!void {
+    return lockGluePlatformMarshalling(boundary, null);
+}
+
+/// Check `boundary` against the protocol and digest its wire layout.
+fn glueWireDigest(boundary: GlueBoundary) GlueSchemaLockError!u64 {
+    var hasher = std.hash.Wyhash.init(0);
+    try lockGluePlatformMarshalling(boundary, &hasher);
+    return hasher.final();
+}
+
+fn lockGluePlatformMarshalling(boundary: GlueBoundary, wire: ?*std.hash.Wyhash) GlueSchemaLockError!void {
+    const lock = GlueProtocolLock{ .schemas = boundary.schemas, .layouts = boundary.layouts, .wire = wire };
+    try lock.check(boundary.types_layout, .list_types);
+    try lock.tagUnion(boundary.ret_layout, "Builtin.Try", &.{ .{ .name = "Err", .type = .str_ }, .{ .name = "Ok", .type = .list_file } });
 }
 
 // Deliberately mutate checked Roc declarations, not a handwritten layout table.
@@ -5387,6 +5839,12 @@ test "glue platform schema lock rejects field rename addition and type mutation"
             defer gpa.free(destination);
             try source_dir.copyFile(entry.name, tmp.dir, destination, io, .{});
         }
+        // These modules hold a glue spec's helper functions, which read the
+        // marshalled records' fields. No marshalled record reaches one, so
+        // each is empty here and the mutated platform still checks.
+        inline for (.{ "ArgShape", "GlueInput", "TypeNamePlan", "TypeTable" }) |helper| {
+            try tmp.dir.writeFile(io, .{ .sub_path = "platform/" ++ helper ++ ".roc", .data = helper ++ " := [].{}\n" });
+        }
         const mutation_path = try std.fs.path.join(gpa, &.{ "platform", mutation.path });
         defer gpa.free(mutation_path);
         try tmp.dir.writeFile(io, .{ .sub_path = mutation_path, .data = mutation.source });
@@ -5409,6 +5867,249 @@ test "glue platform schema lock rejects field rename addition and type mutation"
             return err;
         };
         defer spec.deinit(gpa);
-        try std.testing.expectError(error.GlueSchemaMismatch, checkGluePlatformMarshallingSchema(&spec));
+        try std.testing.expectError(error.GlueSchemaMismatch, checkGluePlatformMarshallingSchema(spec.boundary()));
+        var boundary = try testEntrypointBoundary(gpa, &spec);
+        defer boundary.deinit();
+        try std.testing.expectError(error.GlueSchemaMismatch, checkGluePlatformMarshallingSchema(glueBoundaryOf(&boundary)));
     }
+}
+
+/// Builds a single-file platform, registers each provided export's signature
+/// with one `TypeTable` the way `rocGlueInner` does, attaches committed
+/// layouts, and hands the table and the exports' result entries to `checkTable`.
+const GlueTypeTableCheckError = error{ TestUnexpectedResult, TestExpectedEqual };
+
+const GlueTypeTableTestError = std.Io.Dir.WriteFileError ||
+    std.Io.Dir.RealPathFileAllocError ||
+    compile.build.InitError ||
+    compile.build.BuildRootError ||
+    TypeTableError ||
+    lir.CheckedPipeline.HostedBindingError ||
+    GlueTypeTableCheckError;
+
+fn expectGlueTypeTable(source: []const u8, comptime checkTable: fn (table: *const TypeTable, results: []const u64) GlueTypeTableCheckError!void) GlueTypeTableTestError!void {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "main.roc", .data = source });
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(cwd);
+    const path = try tmp.dir.realPathFileAlloc(io, "main.roc", gpa);
+    defer gpa.free(path);
+    var env = try BuildEnv.init(gpa, .single_threaded, 1, RocTarget.detectNative(), cwd, io, .lss);
+    defer env.deinit();
+    try env.build(path);
+    var diagnostics = std.Io.Writer.Allocating.init(gpa);
+    defer diagnostics.deinit();
+    const counts = try env.renderDiagnostics(&diagnostics.writer, reporting.ReportingConfig.initMarkdown());
+    if (counts.errors != 0) std.debug.print("{s}", .{diagnostics.written()});
+    try std.testing.expectEqual(@as(u32, 0), counts.errors);
+    const modules = try env.getModulesInSerializationOrder(gpa);
+    defer gpa.free(modules);
+    var artifacts = ArtifactKeyMap.init(gpa);
+    defer artifacts.deinit();
+    var platform: ?*const CheckedArtifact.CheckedModuleArtifact = null;
+    for (modules) |mod| {
+        const artifact = mod.semantic.checked_artifact orelse continue;
+        try artifacts.put(artifact.key.digest(), artifact);
+        if (mod.is_platform_main) platform = artifact;
+    }
+    const artifact = platform orelse return error.TestUnexpectedResult;
+    const exports = artifact.provided_exports.exports.items();
+
+    var table = TypeTable.init(gpa, &artifacts);
+    defer table.deinit();
+    const results = try gpa.alloc(u64, exports.len);
+    defer gpa.free(results);
+    for (exports, results) |provided, *result| {
+        table.boundary_value_name = artifact.canonical_names.exportNameText(provided.procedure.source_name);
+        const signature = table.providedProcedureSignature(artifact, provided.procedure.checked_type) catch |err| {
+            if (table.unresolved_error) |msg| std.debug.print("{s}\n", .{msg});
+            return err;
+        };
+        gpa.free(signature.arg_ids);
+        result.* = signature.ret_id;
+    }
+    table.boundary_value_name = null;
+    try table.attachAbiLayouts(&env);
+    try checkTable(&table, results);
+}
+
+fn issue13715Payload(table: *const TypeTable, root: u64, tag_name: []const u8) u64 {
+    for (table.entries.items[@intCast(root)].repr.tag_union.tags) |tag| {
+        if (std.mem.eql(u8, tag.name, tag_name)) return tag.payload_ids[0];
+    }
+    std.debug.panic("glue entry {d} has no `{s}` tag", .{ root, tag_name });
+}
+
+// https://github.com/roc-lang/roc/issues/13715: a generic nominal whose
+// backing applies another generic nominal to a composite argument that
+// mentions its own parameter. Each instantiation of the outer nominal is a
+// different type all the way down.
+test "issue 13715: record argument mentioning the parameter is converted per instantiation" {
+    // `N0({})` and `N0(F64)` have different `Ok` payloads (`{ a : {} }` and
+    // `{ a : F64 }`), so each gets its own glue entry and committed layout.
+    try expectGlueTypeTable(
+        \\platform "repro"
+        \\    requires { unused : {} -> {} }
+        \\    exposes []
+        \\    packages {}
+        \\    provides {
+        \\        "entry_0": entry_0,
+        \\        "entry_1": entry_1,
+        \\    }
+        \\    targets: {}
+        \\
+        \\N0(p0) := Try({ a : p0 }, Str)
+        \\
+        \\entry_0 : {} -> N0({})
+        \\entry_0 = |_| N0.(Ok({ a: {} }))
+        \\
+        \\entry_1 : {} -> N0(F64)
+        \\entry_1 = |_| N0.(Ok({ a: 2.5 }))
+    , struct {
+        fn check(table: *const TypeTable, results: []const u64) GlueTypeTableCheckError!void {
+            const payload_0 = issue13715Payload(table, results[0], "Ok");
+            const payload_1 = issue13715Payload(table, results[1], "Ok");
+            try std.testing.expect(payload_0 != payload_1);
+            try std.testing.expectEqual(@as(u64, 0), table.entries.items[@intCast(payload_0)].abi.?.size_align.size64);
+            try std.testing.expectEqual(@as(u64, 8), table.entries.items[@intCast(payload_1)].abi.?.size_align.size64);
+        }
+    }.check);
+}
+
+test "issue 13715: tag union argument mentioning the parameter is converted per instantiation" {
+    // A tag union argument mentioning the parameter.
+    try expectGlueTypeTable(
+        \\platform "repro"
+        \\    requires { unused : {} -> {} }
+        \\    exposes []
+        \\    packages {}
+        \\    provides {
+        \\        "entry_0": entry_0,
+        \\        "entry_1": entry_1,
+        \\    }
+        \\    targets: {}
+        \\
+        \\N0(p0) := Try(U64, [G(p0), D])
+        \\
+        \\entry_0 : {} -> N0(U8)
+        \\entry_0 = |_| N0.(Err(G(1)))
+        \\
+        \\entry_1 : {} -> N0(Str)
+        \\entry_1 = |_| N0.(Err(G("x")))
+    , struct {
+        fn check(table: *const TypeTable, results: []const u64) GlueTypeTableCheckError!void {
+            const g_0 = issue13715Payload(table, issue13715Payload(table, results[0], "Err"), "G");
+            const g_1 = issue13715Payload(table, issue13715Payload(table, results[1], "Err"), "G");
+            try std.testing.expect(table.entries.items[@intCast(g_0)].repr == .u8_);
+            try std.testing.expect(table.entries.items[@intCast(g_1)].repr == .str_);
+        }
+    }.check);
+}
+
+test "issue 13715: boxed argument mentioning the parameter is converted per instantiation" {
+    // `Box(U8)` and `Box(Str)` share a layout, so conflating them corrupts
+    // the generated element type without tripping any layout check.
+    try expectGlueTypeTable(
+        \\platform "repro"
+        \\    requires { unused : {} -> {} }
+        \\    exposes []
+        \\    packages {}
+        \\    provides {
+        \\        "entry_0": entry_0,
+        \\        "entry_1": entry_1,
+        \\    }
+        \\    targets: {}
+        \\
+        \\N0(p0) := List(p0)
+        \\N1(p0) := N0(Box(p0))
+        \\
+        \\entry_0 : {} -> N1(U8)
+        \\entry_0 = |_| N1.(N0.([]))
+        \\
+        \\entry_1 : {} -> N1(Str)
+        \\entry_1 = |_| N1.(N0.([]))
+    , struct {
+        fn check(table: *const TypeTable, results: []const u64) GlueTypeTableCheckError!void {
+            var boxed: [2]CollectedTypeRepr = undefined;
+            for (results, &boxed) |root, *repr| {
+                const elem = table.entries.items[@intCast(root)].repr.list.elem_id;
+                repr.* = table.entries.items[@intCast(table.entries.items[@intCast(elem)].repr.box.inner_id)].repr;
+            }
+            try std.testing.expect(boxed[0] == .u8_);
+            try std.testing.expect(boxed[1] == .str_);
+        }
+    }.check);
+}
+
+test "issue 13715: recursive nominal opened at a composite argument reuses its entry in progress" {
+    // A recursive nominal opened at a composite argument: its backing's
+    // recursive reference reads that argument in the outer opening's context,
+    // so it is the same open and resolves to the entry in progress.
+    try expectGlueTypeTable(
+        \\platform "repro"
+        \\    requires { unused : {} -> {} }
+        \\    exposes []
+        \\    packages {}
+        \\    provides {
+        \\        "entry_0": entry_0,
+        \\        "entry_1": entry_1,
+        \\    }
+        \\    targets: {}
+        \\
+        \\T(a) := [L(a), N(Box(T(a)))]
+        \\N0(p0) := T({ a : p0 })
+        \\
+        \\entry_0 : {} -> N0(U8)
+        \\entry_0 = |_| N0.(T.(L({ a: 1 })))
+        \\
+        \\entry_1 : {} -> N0(Str)
+        \\entry_1 = |_| N0.(T.(L({ a: "x" })))
+    , struct {
+        fn check(table: *const TypeTable, results: []const u64) GlueTypeTableCheckError!void {
+            for (results) |root| {
+                const node = issue13715Payload(table, root, "N");
+                const inner = table.entries.items[@intCast(node)].repr.box.inner_id;
+                try std.testing.expectEqual(node, issue13715Payload(table, inner, "N"));
+            }
+            const field_0 = table.entries.items[@intCast(issue13715Payload(table, results[0], "L"))].repr.record.fields[0].type_id;
+            const field_1 = table.entries.items[@intCast(issue13715Payload(table, results[1], "L"))].repr.record.fields[0].type_id;
+            try std.testing.expect(table.entries.items[@intCast(field_0)].repr == .u8_);
+            try std.testing.expect(table.entries.items[@intCast(field_1)].repr == .str_);
+        }
+    }.check);
+}
+
+test "issue 13715: nested reopen of a nominal in progress is a different instantiation" {
+    // Opening `N1(N1(p1))` inside `N2`, itself inside `N1(N2(...))`, reaches
+    // the same declaration-space arguments as the enclosing `N1` open that is
+    // still in progress. It is a different instantiation, so it is converted
+    // rather than reusing that unfinished entry.
+    try expectGlueTypeTable(
+        \\platform "repro"
+        \\    requires { unused : {} -> {} }
+        \\    exposes []
+        \\    packages {}
+        \\    provides { "entry_0": entry_0 }
+        \\    targets: {}
+        \\
+        \\N1(p0) := Try(Try(p0, p0), I32)
+        \\N2(p0, p1) := Try(N1(U8), N1(N1(p1)))
+        \\
+        \\entry_0 : {} -> N1(N2(U64, U64))
+        \\entry_0 = |_| N1.(Err(7))
+    , struct {
+        fn check(table: *const TypeTable, results: []const u64) GlueTypeTableCheckError!void {
+            // N1(N2(U64, U64)) -> Ok: Try(N2, N2) -> Ok: N2(U64, U64)
+            // -> Err: N1(N1(U64)) -> Ok: Try(N1(U64), N1(U64)) -> Ok: N1(U64)
+            // -> Ok: Try(U64, U64) -> Ok: U64
+            var entry = results[0];
+            for ([_][]const u8{ "Ok", "Ok", "Err", "Ok", "Ok", "Ok", "Ok" }) |tag| {
+                entry = issue13715Payload(table, entry, tag);
+            }
+            try std.testing.expect(table.entries.items[@intCast(entry)].repr == .u64_);
+        }
+    }.check);
 }

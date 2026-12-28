@@ -35,11 +35,17 @@
 //! This file depends on `std` alone, so Roc's build graph can convert the
 //! support objects with it.
 const std = @import("std");
+/// Whether reading an image checks that this compiler wrote it: Debug builds
+/// only, as `base.checks_cache_contents` says (design.md "Cache storage").
+/// This file depends on `std` alone, so it states the same rule itself.
+const checks_contents = @import("builtin").mode == .debug;
+const builtin = @import("builtin");
+const eh_frame = @import("object/eh_frame.zig");
 const Allocator = std.mem.Allocator;
 
 const magic = "RBXU".*;
 /// Format version; bump whenever the encoding or its contents change.
-pub const format_version: u32 = 8;
+pub const format_version: u32 = 11;
 /// Alignment of the code block inside an image, and of every region the
 /// linker places.
 pub const page_size: u32 = 4096;
@@ -58,12 +64,16 @@ pub const Region = enum(u8) {
     pdata = 6,
     /// A COFF object's `.xdata`: the unwind information the entries name.
     xdata = 7,
+    /// An ELF or Mach-O image's call frame information: `.eh_frame`
+    /// records whose pointers are all 4-byte pc-relative (`normalizeEhFrames`),
+    /// each FDE's address field a site into the block.
+    eh_frame = 8,
 
     /// Whether the region is mapped into the executable's address space.
     /// A debug region's addresses are offsets in its output section.
     pub fn isAllocated(self: Region) bool {
         return switch (self) {
-            .block, .data, .bss, .pdata, .xdata => true,
+            .block, .data, .bss, .pdata, .xdata, .eh_frame => true,
             .debug_line, .debug_info, .debug_abbrev => false,
         };
     }
@@ -114,6 +124,10 @@ pub const SymbolType = enum(u8) { notype = 0, object = 1, func = 2 };
 pub const symbol_exported: u8 = 1;
 /// `Symbol.flags` and `Import.flags` bit: a weak definition or reference.
 pub const symbol_weak: u8 = 2;
+/// `Import.flags` bit: the import names a stored constant's image in the
+/// constant pool (`BuildOptions.pool_names`), which no image defines: a link
+/// places the pool images its reached atoms name (design.md "Constant Pool").
+pub const import_pool: u32 = 4;
 
 /// One symbol the image defines.
 pub const Symbol = extern struct {
@@ -254,8 +268,39 @@ pub const Ref = extern struct {
     reserved: [3]u8 = @splat(0),
 };
 
+/// The prefix of a pool import's name: `roc__i` followed by the image
+/// digest in lowercase hex (`lir.Program.poolImageSymbolName` writes it).
+pub const pool_symbol_prefix = "roc__i";
+
+/// The image digest the pool import named `name` names.
+pub fn poolDigestOfName(name: []const u8) ?[32]u8 {
+    if (name.len != pool_symbol_prefix.len + 64 or !std.mem.startsWith(u8, name, pool_symbol_prefix)) return null;
+    var digest: [32]u8 = undefined;
+    _ = std.fmt.hexToBytes(&digest, name[pool_symbol_prefix.len..]) catch return null;
+    return digest;
+}
+
+/// A stored constant's image as the constant pool reads it from the store
+/// holding it: its block, the offsets of the block's pointer words, each
+/// holding the block offset it points at, and the block's alignment.
+pub const PoolImage = struct {
+    bytes: []const u8,
+    pointers: []const u32,
+    alignment: u32,
+};
+
+/// Finds a stored image by its digest in the stores of a compilation's
+/// checked modules.
+pub const PoolSource = struct {
+    context: *anyopaque,
+    find: *const fn (context: *anyopaque, digest: [32]u8) error{OutOfMemory}!?PoolImage,
+};
+
 /// `edges()` entry bit marking an import index rather than an atom.
 pub const edge_import: u32 = 1 << 31;
+/// `edges()` entry bit marking an atom of the writable data rather than of
+/// the block (`View.dataAtoms`).
+pub const edge_data: u32 = 1 << 30;
 
 /// A code reference the object's assembly resolved in place, with no
 /// relocation: the offsets, in the first object's text section, of the
@@ -302,18 +347,23 @@ const Header = extern struct {
     pdata_size: u32,
     xdata_offset: u32,
     xdata_size: u32,
+    eh_frame_offset: u32,
+    eh_frame_size: u32,
     /// The block's atoms: the start offset of each, ascending, the first
     /// at 0; an atom runs to the next one's start or the block's end.
     atoms_offset: u32,
     atom_count: u32,
     /// For each symbol, the atom holding it (absent outside the block).
     symbol_atoms_offset: u32,
-    /// For each atom, the start of its outgoing edges, and one end entry.
+    /// For each atom, the block's then the writable data's, the start of its
+    /// outgoing edges, and one end entry.
     edge_starts_offset: u32,
     edges_offset: u32,
     edge_count: u32,
-    /// What is reached whenever the image is placed: the targets of its
-    /// writable data, encoded like `edges()` entries.
+    /// What is reached whenever the image is placed, encoded like `edges()`
+    /// entries: the writable data atoms that hold no datum of the static
+    /// data (the global offset table, and any data an object kept outside
+    /// its static data), and what the image's unwind tables name.
     roots_offset: u32,
     root_count: u32,
     /// For each atom, the start of its `Ref`s (ascending by offset), and
@@ -321,8 +371,15 @@ const Header = extern struct {
     ref_starts_offset: u32,
     refs_offset: u32,
     ref_count: u32,
+    /// The writable data's atoms: the start offset of each, ascending, the
+    /// first at 0. Each datum of the static data the object placed there
+    /// starts one; an atom runs to the next one's start or the data's end.
+    data_atoms_offset: u32,
+    data_atom_count: u32,
     total_size: u32,
-    reserved: u32 = 0,
+    /// The call frame information's sites, which end the sites
+    /// (`View.ehFrameSites`).
+    eh_frame_site_count: u32,
     /// BLAKE3 of the image's bytes with this field zeroed: what places the
     /// image in a link and identifies its content, whatever compiler or key
     /// produced it.
@@ -332,7 +389,8 @@ const Header = extern struct {
 /// The alignment an image's bytes need in memory for `View`.
 pub const alignment: std.mem.Alignment = .@"16";
 
-/// Why bytes are not an image this compiler wrote.
+/// Why bytes are not an image this compiler wrote, which only Debug builds
+/// check.
 pub const ReadError = error{InvalidImage};
 
 /// Read access to an encoded image, borrowing its bytes.
@@ -340,7 +398,14 @@ pub const View = struct {
     bytes: []align(alignment.toByteUnits()) const u8,
     header: Header,
 
+    /// View `bytes`, which only this compiler writes. Debug builds check
+    /// that they are an image it wrote (design.md "Cache storage").
     pub fn init(bytes: []align(alignment.toByteUnits()) const u8) ReadError!View {
+        if (checks_contents) try check(bytes);
+        return .{ .bytes = bytes, .header = std.mem.bytesToValue(Header, bytes[0..@sizeOf(Header)]) };
+    }
+
+    fn check(bytes: []align(alignment.toByteUnits()) const u8) ReadError!void {
         if (bytes.len < @sizeOf(Header)) return error.InvalidImage;
         const header = std.mem.bytesToValue(Header, bytes[0..@sizeOf(Header)]);
         if (!std.mem.eql(u8, &header.magic, &magic)) return error.InvalidImage;
@@ -358,19 +423,28 @@ pub const View = struct {
         try checkRange(bytes.len, header.debug_abbrev_offset, header.debug_abbrev_size, 1);
         try checkRange(bytes.len, header.pdata_offset, header.pdata_size, 1);
         try checkRange(bytes.len, header.xdata_offset, header.xdata_size, 1);
+        try checkRange(bytes.len, header.eh_frame_offset, header.eh_frame_size, 1);
+        const total_atoms = std.math.add(u32, header.atom_count, header.data_atom_count) catch return error.InvalidImage;
+        const edge_starts_count = std.math.add(u32, total_atoms, 1) catch return error.InvalidImage;
+        const ref_starts_count = std.math.add(u32, header.atom_count, 1) catch return error.InvalidImage;
         try checkRange(bytes.len, header.atoms_offset, header.atom_count, @sizeOf(u32));
         try checkRange(bytes.len, header.symbol_atoms_offset, header.symbol_count, @sizeOf(u32));
-        try checkRange(bytes.len, header.edge_starts_offset, header.atom_count + 1, @sizeOf(u32));
+        try checkRange(bytes.len, header.data_atoms_offset, header.data_atom_count, @sizeOf(u32));
+        try checkRange(bytes.len, header.edge_starts_offset, edge_starts_count, @sizeOf(u32));
         try checkRange(bytes.len, header.edges_offset, header.edge_count, @sizeOf(u32));
         try checkRange(bytes.len, header.roots_offset, header.root_count, @sizeOf(u32));
-        try checkRange(bytes.len, header.ref_starts_offset, header.atom_count + 1, @sizeOf(u32));
+        try checkRange(bytes.len, header.ref_starts_offset, ref_starts_count, @sizeOf(u32));
         try checkRange(bytes.len, header.refs_offset, header.ref_count, @sizeOf(Ref));
-        if (header.atom_count == 0) return error.InvalidImage;
+        if (header.atom_count == 0 or header.data_atom_count == 0) return error.InvalidImage;
         if (header.text_size > header.block_size or header.import_site_count > header.site_count) return error.InvalidImage;
+        if (header.eh_frame_site_count > header.site_count - header.import_site_count) return error.InvalidImage;
         if (header.strings_size == 0 or bytes[header.strings_offset + header.strings_size - 1] != 0) return error.InvalidImage;
         if (header.block_offset % page_size != 0 or header.symbols_offset % 8 != 0 or header.exports_offset % 8 != 0 or
-            header.imports_offset % 8 != 0 or header.sites_offset % 8 != 0) return error.InvalidImage;
-        return .{ .bytes = bytes, .header = header };
+            header.imports_offset % 8 != 0 or header.sites_offset % 8 != 0 or
+            header.atoms_offset % @alignOf(u32) != 0 or header.symbol_atoms_offset % @alignOf(OptionalAtom) != 0 or
+            header.data_atoms_offset % @alignOf(u32) != 0 or header.edge_starts_offset % @alignOf(u32) != 0 or
+            header.edges_offset % @alignOf(u32) != 0 or header.roots_offset % @alignOf(u32) != 0 or
+            header.ref_starts_offset % @alignOf(u32) != 0 or header.refs_offset % @alignOf(Ref) != 0) return error.InvalidImage;
     }
 
     pub fn block(self: View) []const u8 {
@@ -420,6 +494,19 @@ pub const View = struct {
     pub fn localSites(self: View) []const Site {
         return self.sites()[self.header.import_site_count..];
     }
+    /// The call frame information's sites, which end the local sites: the
+    /// address field of each FDE, in the FDEs' order.
+    pub fn ehFrameSites(self: View) []const Site {
+        const all = self.sites();
+        return all[all.len - self.header.eh_frame_site_count ..];
+    }
+    /// The sites a link fills one by one: every site but the call frame
+    /// information's, which a link fills as it writes the records holding
+    /// them (`eh_frame_link.ImageRecords.write`).
+    pub fn sitesOutsideEhFrame(self: View) []const Site {
+        const all = self.sites();
+        return all[0 .. all.len - self.header.eh_frame_site_count];
+    }
     /// The string table: NUL-terminated names, starting with an empty one.
     /// It is also the image's ELF string table blob.
     pub fn strings(self: View) []const u8 {
@@ -446,6 +533,11 @@ pub const View = struct {
     pub fn xdata(self: View) []const u8 {
         return self.bytes[self.header.xdata_offset..][0..self.header.xdata_size];
     }
+    /// The call frame information of an ELF or Mach-O image, empty for a
+    /// COFF one.
+    pub fn ehFrame(self: View) []const u8 {
+        return self.bytes[self.header.eh_frame_offset..][0..self.header.eh_frame_size];
+    }
     /// The start offsets of the block's atoms, ascending.
     pub fn atoms(self: View) []const u32 {
         return table(u32, self.bytes, self.header.atoms_offset, self.header.atom_count);
@@ -459,11 +551,55 @@ pub const View = struct {
     pub fn symbolAtoms(self: View) []const OptionalAtom {
         return table(OptionalAtom, self.bytes, self.header.symbol_atoms_offset, self.header.symbol_count);
     }
-    /// The outgoing edges of atom `index`: atom indices, and import indices
-    /// marked with `edge_import`.
+    /// The outgoing edges of atom `index`, a block atom below `atoms().len`
+    /// and the writable data's atom `index - atoms().len` from there: block
+    /// atom indices, data atom indices marked with `edge_data`, and import
+    /// indices marked with `edge_import`.
     pub fn atomEdges(self: View, index: u32) []const u32 {
-        const starts = table(u32, self.bytes, self.header.edge_starts_offset, self.header.atom_count + 1);
+        const starts = table(u32, self.bytes, self.header.edge_starts_offset, self.header.atom_count + self.header.data_atom_count + 1);
         return table(u32, self.bytes, self.header.edges_offset, self.header.edge_count)[starts[index]..starts[index + 1]];
+    }
+    /// The start offsets of the writable data's atoms, ascending, the first
+    /// at 0.
+    pub fn dataAtoms(self: View) []const u32 {
+        return table(u32, self.bytes, self.header.data_atoms_offset, self.header.data_atom_count);
+    }
+    /// How many atoms the image has, its block's and its writable data's:
+    /// the indices `atomEdges` takes.
+    pub fn atomCount(self: View) u32 {
+        return self.header.atom_count + self.header.data_atom_count;
+    }
+    /// The atom index (as `atomEdges` takes it) of the writable data's atom
+    /// holding data offset `offset`.
+    pub fn dataAtomOf(self: View, offset: u64) u32 {
+        return self.header.atom_count + (Atoms{ .starts = self.dataAtoms() }).of(offset);
+    }
+    /// The atom (as `atomEdges` takes it) holding `site`'s field, for a field
+    /// in the block or the writable data; null for a field the link places
+    /// whenever it places the image.
+    pub fn siteAtom(self: View, site: Site) ?u32 {
+        return switch (@as(Region, @fromBackingInt(site.region))) {
+            .block => site.atom.get(),
+            .data => self.dataAtomOf(site.offset),
+            .bss, .debug_line, .debug_info, .debug_abbrev, .pdata, .xdata, .eh_frame => null,
+        };
+    }
+    /// The atom (as `atomEdges` takes it) holding symbol `index`, for a
+    /// symbol in the block or the writable data.
+    pub fn symbolAtom(self: View, index: u32) ?u32 {
+        const symbol = self.symbols()[index];
+        return switch (@as(Region, @fromBackingInt(symbol.region))) {
+            .block => self.symbolAtoms()[index].get(),
+            .data => self.dataAtomOf(symbol.value),
+            .bss, .debug_line, .debug_info, .debug_abbrev, .pdata, .xdata, .eh_frame => null,
+        };
+    }
+    /// The edge entry `entry` (of `atomEdges` or `roots`) decoded: an atom
+    /// index as `atomEdges` takes it, or an import index.
+    pub fn decodeEdge(self: View, entry: u32) union(enum) { atom: u32, import: u32 } {
+        if (entry & edge_import != 0) return .{ .import = entry & ~edge_import };
+        if (entry & edge_data != 0) return .{ .atom = self.header.atom_count + (entry & ~edge_data) };
+        return .{ .atom = entry };
     }
     /// What is reached whenever the image is placed, encoded like
     /// `atomEdges` entries.
@@ -487,6 +623,7 @@ pub const View = struct {
             .debug_abbrev => self.debugAbbrev(),
             .pdata => self.pdata(),
             .xdata => self.xdata(),
+            .eh_frame => self.ehFrame(),
         };
     }
 
@@ -549,11 +686,14 @@ pub const BuildOptions = struct {
     atoms: union(enum) {
         /// One atom: the image is placed whole.
         whole,
-        /// One atom per symbol in the text and per datum in the read-only
-        /// data, with every reference between them a relocation or a
-        /// patched code reference.
+        /// One atom per symbol in the text and per datum in the static data,
+        /// with every reference between them a relocation or a patched code
+        /// reference.
         symbols: SymbolAtoms,
     },
+    /// The names of the stored constants' images the object references and
+    /// does not define, sorted: each becomes an import marked `import_pool`.
+    pool_names: []const []const u8 = &.{},
 };
 
 /// The atoms of a block built from one object: the text's symbols start
@@ -621,7 +761,7 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
     var bss_size: u64 = 0;
     var bss_align: u64 = 8;
     var debug_sizes = [_]u64{ 0, 0, 0 };
-    var unwind_sizes = [_]u64{ 0, 0 };
+    var unwind_sizes = [_]u64{ 0, 0, 0 };
     for (parsed, places) |object, object_places| {
         for (object.sections, 0..) |section, index| {
             if (section.class != .text) continue;
@@ -635,7 +775,7 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
     for (parsed, places) |object, object_places| {
         for (object.sections, 0..) |section, index| {
             switch (section.class) {
-                .text, .skip => {},
+                .text, .skip, .compact_unwind => {},
                 .rodata => {
                     block_align = @max(block_align, section.addralign);
                     block_size = std.mem.alignForward(u64, block_size, section.addralign);
@@ -659,6 +799,7 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
                 .debug_abbrev => placeDebug(&object_places[index], &debug_sizes[2], .debug_abbrev, section.size),
                 .pdata => placeAligned(&object_places[index], &unwind_sizes[0], .pdata, section.size, 4),
                 .xdata => placeAligned(&object_places[index], &unwind_sizes[1], .xdata, section.size, section.addralign),
+                .eh_frame => placeAligned(&object_places[index], &unwind_sizes[2], .eh_frame, section.size, eh_frame.record_align),
             }
         }
     }
@@ -673,18 +814,17 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
     if (block_align > page_size or data_align > page_size or bss_align > page_size) return error.UnsupportedSection;
     const limit = std.math.maxInt(u32);
     if (block_size > limit or data_size > limit or bss_size > limit or debug_sizes[0] > limit or debug_sizes[1] > limit or debug_sizes[2] > limit) return error.ImageTooLarge;
-    if (unwind_sizes[0] > limit or unwind_sizes[1] > limit) return error.ImageTooLarge;
+    if (unwind_sizes[0] > limit or unwind_sizes[1] > limit or unwind_sizes[2] > limit) return error.ImageTooLarge;
 
-    const block_bytes = try arena.alloc(u8, @intCast(block_size));
-    @memset(block_bytes, 0);
-    const data_bytes = try arena.alloc(u8, @intCast(data_size));
-    @memset(data_bytes, 0);
+    // The block and the writable data are written once, straight from the
+    // objects' sections into the image as it is encoded, and the block's
+    // in-place references are patched there (`Sites.block_patches`).
     var debug_bytes: [3][]u8 = undefined;
     for (&debug_bytes, debug_sizes) |*slot, size| {
         slot.* = try arena.alloc(u8, @intCast(size));
         @memset(slot.*, 0);
     }
-    var unwind_bytes: [2][]u8 = undefined;
+    var unwind_bytes: [3][]u8 = undefined;
     for (&unwind_bytes, unwind_sizes) |*slot, size| {
         slot.* = try arena.alloc(u8, @intCast(size));
         @memset(slot.*, 0);
@@ -694,16 +834,16 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
             const place = place_or_null orelse continue;
             if (section.class == .bss) continue;
             const destination: []u8 = switch (place.region) {
-                .block => block_bytes,
-                .data => data_bytes,
+                .block, .data => continue,
                 .bss => unreachable, // only zero-fill sections are placed there, and they have no bytes
                 .debug_line => debug_bytes[0],
                 .debug_info => debug_bytes[1],
                 .debug_abbrev => debug_bytes[2],
                 .pdata => unwind_bytes[0],
                 .xdata => unwind_bytes[1],
+                .eh_frame => unwind_bytes[2],
             };
-            @memcpy(destination[@intCast(place.offset)..][0..section.bytes.len], section.bytes);
+            section.writeContents(destination[@intCast(place.offset)..]);
         }
     }
 
@@ -740,6 +880,9 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
             const section = symbol.section orelse continue;
             const place = object_places[section] orelse continue;
             if (!place.region.isAllocated()) continue;
+            // A symbol in the call frame information, such as an AArch64
+            // `$d` mapping symbol, names nothing a link resolves.
+            if (place.region == .eh_frame) continue;
             if (symbol.name.len == 0) continue;
             const is_global = symbol.bind != .local;
             if (is_global) {
@@ -796,12 +939,52 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
             atom_starts.shrinkRetainingCapacity(kept);
         },
     }
+    // Data atoms: one per datum of the static data when the object placed
+    // its static data in the writable data (an ELF object's pointer-bearing
+    // `.data.rel.ro`, Mach-O's `__DATA,__const`), each reached only through
+    // an edge; and roots for the rest of the writable data, which holds no
+    // datum (the global offset table, and data an object keeps outside its
+    // static data), so it is reached whenever the image is placed.
+    var data_atom_starts: std.ArrayList(u32) = .empty;
+    try data_atom_starts.append(arena, 0);
+    var datum_starts: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    switch (options.atoms) {
+        .whole => {},
+        .symbols => |symbol_atoms| if (symbol_atoms.data_starts.len != 0) {
+            const data_index = parsed[0].static_data_section orelse return error.InvalidObject;
+            const data_place = places[0][data_index] orelse return error.InvalidObject;
+            if (data_place.region == .data) {
+                for (symbol_atoms.data_starts) |start| {
+                    if (start > parsed[0].sections[data_index].size) return error.InvalidObject;
+                    const offset = std.math.cast(u32, data_place.offset + start) orelse return error.ImageTooLarge;
+                    try data_atom_starts.append(arena, offset);
+                    try datum_starts.put(arena, offset, {});
+                }
+                // What follows the static data starts an atom of its own.
+                try data_atom_starts.append(arena, std.math.cast(u32, data_place.offset + parsed[0].sections[data_index].size) orelse return error.ImageTooLarge);
+            }
+        },
+    }
+    if (got_slots.count() != 0) try data_atom_starts.append(arena, @intCast(got_offset));
+    std.mem.sort(u32, data_atom_starts.items, {}, std.sort.asc(u32));
+    {
+        var kept: usize = 1;
+        for (data_atom_starts.items[1..]) |start| {
+            if (start == data_atom_starts.items[kept - 1] or start >= data_size) continue;
+            data_atom_starts.items[kept] = start;
+            kept += 1;
+        }
+        data_atom_starts.shrinkRetainingCapacity(kept);
+    }
     var sites = Sites{
         .arena = arena,
         .options = options,
         .atom_list = .{ .starts = atom_starts.items },
-        .block_bytes = block_bytes,
+        .data_atom_list = .{ .starts = data_atom_starts.items },
     };
+    for (data_atom_starts.items, 0..) |start, index| {
+        if (!datum_starts.contains(start)) try sites.root_atoms.append(arena, edge_data | @as(u32, @intCast(index)));
+    }
     switch (options.atoms) {
         .whole => {},
         .symbols => |symbol_atoms| {
@@ -846,7 +1029,9 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
                     const kind = reloc.kind.siteKind();
                     if (reloc.offset + kindWidth(kind) > site_section.size) return error.InvalidObject;
                     const site_offset = site_place.offset + reloc.offset;
-                    const point = targetPoint(target, kind, reloc.addend + reloc.pc_trailing, object.x86_64);
+                    // Only an instruction's displacement counts from the
+                    // end of its field; a data field counts from its start.
+                    const point = targetPoint(target, kind, reloc.addend + reloc.pc_trailing, object.x86_64 and site_section.class != .eh_frame);
                     try sites.noteEdge(site_place, site_offset, target, symbol, point, &resolution.import);
                     try sites.add(site_place, site_offset, kind, target, symbol.name, symbol.bind == .weak, reloc.addend, point, &resolution.import);
                 },
@@ -889,7 +1074,8 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
             .name = try strings.add(import_names[original]),
             .first_site = first,
             .site_count = count,
-            .flags = if (import_index.values()[original].weak) symbol_weak else 0,
+            .flags = (if (import_index.values()[original].weak) symbol_weak else 0) |
+                (if (findSortedName(options.pool_names, import_names[original])) import_pool else 0),
         };
         first += count;
     }
@@ -903,7 +1089,30 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
         all_sites[import_records[sorted].first_site + fill[sorted]] = site;
         fill[sorted] += 1;
     }
-    @memcpy(all_sites[sites.import_sites.items.len..], sites.local_sites.items);
+    // The local sites in the order found, but the call frame information's
+    // last, by offset: one per FDE, in the FDEs' order (`View.ehFrameSites`).
+    const eh_frame_site_count = eh_frame_sites: {
+        const locals = all_sites[sites.import_sites.items.len..];
+        var front: usize = 0;
+        var back: usize = locals.len;
+        for (sites.local_sites.items) |site| {
+            if (@as(Region, @fromBackingInt(site.region)) == .eh_frame) continue;
+            locals[front] = site;
+            front += 1;
+        }
+        for (sites.local_sites.items) |site| {
+            if (@as(Region, @fromBackingInt(site.region)) != .eh_frame) continue;
+            back -= 1;
+            locals[back] = site;
+        }
+        std.debug.assert(front == back);
+        std.sort.pdq(Site, locals[front..], {}, struct {
+            fn lessThan(_: void, a: Site, b: Site) bool {
+                return a.offset < b.offset;
+            }
+        }.lessThan);
+        break :eh_frame_sites locals.len - front;
+    };
 
     // Edges by atom, imports by their sorted index, without repeats.
     const atom_list = sites.atom_list;
@@ -912,9 +1121,10 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
     }
     std.mem.sort(EdgePair, sites.edge_pairs.items, {}, EdgePair.lessThan);
     var edge_targets: std.ArrayList(u32) = .empty;
-    const edge_starts = try arena.alloc(u32, atom_list.starts.len + 1);
+    const all_atom_count = atom_list.starts.len + sites.data_atom_list.starts.len;
+    const edge_starts = try arena.alloc(u32, all_atom_count + 1);
     var pair_at: usize = 0;
-    for (0..atom_list.starts.len) |atom| {
+    for (0..all_atom_count) |atom| {
         edge_starts[atom] = @intCast(edge_targets.items.len);
         var previous: ?u32 = null;
         while (pair_at < sites.edge_pairs.items.len and sites.edge_pairs.items[pair_at].from == atom) : (pair_at += 1) {
@@ -925,7 +1135,7 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
             previous = to;
         }
     }
-    edge_starts[atom_list.starts.len] = @intCast(edge_targets.items.len);
+    edge_starts[all_atom_count] = @intCast(edge_targets.items.len);
     const root_atoms = &sites.root_atoms;
     // References by atom, each atom's by offset.
     const ref_entries = &sites.ref_entries;
@@ -964,8 +1174,8 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
     // The header begins the image.
     const header_offset = layout.reserve(@sizeOf(Header), 8);
     std.debug.assert(header_offset == 0);
-    const block_offset = layout.reserve(block_bytes.len, page_size);
-    const data_offset = layout.reserve(data_bytes.len, 16);
+    const block_offset = layout.reserve(@intCast(block_size), page_size);
+    const data_offset = layout.reserve(@intCast(data_size), 16);
     const symbols_offset = layout.reserve(symbol_records.items.len * @sizeOf(Symbol), 8);
     const exports_offset = layout.reserve(exported.items.len * @sizeOf(u32), 8);
     const imports_offset = layout.reserve(import_records.len * @sizeOf(Import), 8);
@@ -976,6 +1186,7 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
     const debug_abbrev_offset = layout.reserve(debug_bytes[2].len, 8);
     const pdata_offset = layout.reserve(unwind_bytes[0].len, 8);
     const xdata_offset = layout.reserve(unwind_bytes[1].len, 8);
+    const eh_frame_offset = layout.reserve(unwind_bytes[2].len, 8);
     const atoms_offset = layout.reserve(atom_list.starts.len * @sizeOf(u32), 8);
     const symbol_atoms_offset = layout.reserve(symbol_atoms.len * @sizeOf(u32), 8);
     const edge_starts_offset = layout.reserve(edge_starts.len * @sizeOf(u32), 8);
@@ -983,6 +1194,7 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
     const roots_offset = layout.reserve(root_atoms.items.len * @sizeOf(u32), 8);
     const ref_starts_offset = layout.reserve(ref_starts.len * @sizeOf(u32), 8);
     const refs_offset = layout.reserve(refs.len * @sizeOf(Ref), 8);
+    const data_atoms_offset = layout.reserve(sites.data_atom_list.starts.len * @sizeOf(u32), 8);
     const total = std.mem.alignForward(u64, layout.end, 16);
     if (total > limit) return error.ImageTooLarge;
 
@@ -992,11 +1204,11 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
         .magic = magic,
         .version = format_version,
         .block_offset = block_offset,
-        .block_size = @intCast(block_bytes.len),
+        .block_size = @intCast(block_size),
         .block_align = @intCast(block_align),
         .text_size = @intCast(text_size),
         .data_offset = data_offset,
-        .data_size = @intCast(data_bytes.len),
+        .data_size = @intCast(data_size),
         .data_align = @intCast(data_align),
         .bss_size = @intCast(bss_size),
         .bss_align = @intCast(bss_align),
@@ -1021,6 +1233,8 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
         .pdata_size = @intCast(unwind_bytes[0].len),
         .xdata_offset = xdata_offset,
         .xdata_size = @intCast(unwind_bytes[1].len),
+        .eh_frame_offset = eh_frame_offset,
+        .eh_frame_size = @intCast(unwind_bytes[2].len),
         .atoms_offset = atoms_offset,
         .atom_count = @intCast(atom_list.starts.len),
         .symbol_atoms_offset = symbol_atoms_offset,
@@ -1032,12 +1246,34 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
         .ref_starts_offset = ref_starts_offset,
         .refs_offset = refs_offset,
         .ref_count = @intCast(refs.len),
+        .data_atoms_offset = data_atoms_offset,
+        .data_atom_count = @intCast(sites.data_atom_list.starts.len),
         .total_size = @intCast(total),
+        .eh_frame_site_count = @intCast(eh_frame_site_count),
         .digest = @splat(0),
     };
     @memcpy(out[0..@sizeOf(Header)], std.mem.asBytes(&header));
-    @memcpy(out[block_offset..][0..block_bytes.len], block_bytes);
-    @memcpy(out[data_offset..][0..data_bytes.len], data_bytes);
+    const block_bytes = out[block_offset..][0..@intCast(block_size)];
+    const data_bytes = out[data_offset..][0..@intCast(data_size)];
+    for (parsed, places) |object, object_places| {
+        for (object.sections, object_places) |section, place_or_null| {
+            const place = place_or_null orelse continue;
+            if (section.class == .bss) continue;
+            const destination = switch (place.region) {
+                .block => block_bytes,
+                .data => data_bytes,
+                .bss, .debug_line, .debug_info, .debug_abbrev, .pdata, .xdata, .eh_frame => continue,
+            };
+            section.writeContents(destination[@intCast(place.offset)..]);
+        }
+    }
+    for (sites.block_patches.items) |patch| {
+        const field = block_bytes[@intCast(patch.offset)..][0..@intCast(kindWidth(patch.kind))];
+        if (!applySite(field, patch.kind, patch.total, patch.offset)) {
+            allocator.free(out);
+            return error.RelocationOutOfRange;
+        }
+    }
     @memcpy(out[symbols_offset..][0 .. symbol_records.items.len * @sizeOf(Symbol)], std.mem.sliceAsBytes(symbol_records.items));
     @memcpy(out[exports_offset..][0 .. exported.items.len * @sizeOf(u32)], std.mem.sliceAsBytes(exported.items));
     @memcpy(out[imports_offset..][0 .. import_records.len * @sizeOf(Import)], std.mem.sliceAsBytes(import_records));
@@ -1048,6 +1284,7 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
     @memcpy(out[debug_abbrev_offset..][0..debug_bytes[2].len], debug_bytes[2]);
     @memcpy(out[pdata_offset..][0..unwind_bytes[0].len], unwind_bytes[0]);
     @memcpy(out[xdata_offset..][0..unwind_bytes[1].len], unwind_bytes[1]);
+    @memcpy(out[eh_frame_offset..][0..unwind_bytes[2].len], unwind_bytes[2]);
     @memcpy(out[atoms_offset..][0 .. atom_list.starts.len * @sizeOf(u32)], std.mem.sliceAsBytes(atom_list.starts));
     @memcpy(out[symbol_atoms_offset..][0 .. symbol_atoms.len * @sizeOf(u32)], std.mem.sliceAsBytes(symbol_atoms));
     @memcpy(out[edge_starts_offset..][0 .. edge_starts.len * @sizeOf(u32)], std.mem.sliceAsBytes(edge_starts));
@@ -1055,6 +1292,7 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
     @memcpy(out[roots_offset..][0 .. root_atoms.items.len * @sizeOf(u32)], std.mem.sliceAsBytes(root_atoms.items));
     @memcpy(out[ref_starts_offset..][0 .. ref_starts.len * @sizeOf(u32)], std.mem.sliceAsBytes(ref_starts));
     @memcpy(out[refs_offset..][0 .. refs.len * @sizeOf(Ref)], std.mem.sliceAsBytes(refs));
+    @memcpy(out[data_atoms_offset..][0 .. sites.data_atom_list.starts.len * @sizeOf(u32)], std.mem.sliceAsBytes(sites.data_atom_list.starts));
     var content_digest: [32]u8 = undefined;
     std.crypto.hash.Blake3.hash(out, &content_digest, .{});
     @memcpy(out[@offsetOf(Header, "digest")..][0..32], &content_digest);
@@ -1295,13 +1533,19 @@ const Resolutions = struct {
 
 const PendingImport = struct { weak: bool };
 const PendingSite = struct { import: u32, site: Site };
+/// A field at block offset `offset` that resolves in place to `total`.
+const BlockPatch = struct { offset: u64, kind: SiteKind, total: i64 };
 
 /// The sites, edges and resolved references `build` collects.
 const Sites = struct {
     arena: Allocator,
     options: BuildOptions,
     atom_list: Atoms,
-    block_bytes: []u8,
+    /// The writable data's atom starts (`View.dataAtoms`).
+    data_atom_list: Atoms,
+    /// The fields resolved in place in the block, patched once the block is
+    /// written into the image.
+    block_patches: std.ArrayList(BlockPatch) = .empty,
     import_index: std.StringArrayHashMapUnmanaged(PendingImport) = .empty,
     import_sites: std.ArrayList(PendingSite) = .empty,
     local_sites: std.ArrayList(Site) = .empty,
@@ -1324,28 +1568,44 @@ const Sites = struct {
         return self.atom_list.of(std.math.cast(u64, point) orelse return error.InvalidObject);
     }
 
-    /// What the field's atom reaches. A field in writable data is always
-    /// placed, so what it reaches is a root. A reference through a section
-    /// symbol names no symbol whose atom it reaches, so atoms by symbol
-    /// admit none from the block. `point` is the block offset the field
-    /// reaches when its target is in the block (`targetPoint`).
+    /// The atom (as `View.atomEdges` takes it) holding a field at
+    /// `site_offset` of `region`, for a field in the block or the writable
+    /// data.
+    fn fieldAtom(self: *const Sites, region: Region, site_offset: u64) ?u32 {
+        return switch (region) {
+            .block => self.atom_list.of(site_offset),
+            .data => @as(u32, @intCast(self.atom_list.starts.len)) + self.data_atom_list.of(site_offset),
+            .bss, .debug_line, .debug_info, .debug_abbrev, .pdata, .xdata, .eh_frame => null,
+        };
+    }
+
+    /// What the field's atom reaches: a field in the block or the writable
+    /// data reaches its target from its own atom; one elsewhere that is
+    /// placed (an unwind table's) reaches an import as a root. A reference
+    /// through a section symbol names no symbol whose atom it reaches, so
+    /// atoms by symbol admit none from the block. `point` is the offset in
+    /// its target's region the field reaches when its target is in the
+    /// block or the writable data (`targetPoint`).
     fn noteEdge(self: *Sites, site_place: Place, site_offset: u64, target: ?Definition, symbol: ObjectSymbol, point: i64, import: *?u32) BuildError!void {
-        const site_atom: ?u32 = if (site_place.region == .block) self.atom_list.of(site_offset) else null;
+        const from = self.fieldAtom(site_place.region, site_offset);
         if (target) |local| {
-            if (local.region == .block and self.options.atoms != .whole) {
-                if (symbol.kind == .section and site_place.region == .block) return error.UnsupportedRelocation;
-                const to = try self.atomAt(point);
-                switch (site_place.region) {
-                    .block => try self.edge_pairs.append(self.arena, .{ .from = site_atom.?, .to = to }),
-                    .data => try self.root_atoms.append(self.arena, to),
-                    // An unwind entry names its function without reaching
-                    // it: a link keeps the entries of the atoms it places.
-                    .bss, .debug_line, .debug_info, .debug_abbrev, .pdata, .xdata => {},
-                }
-            }
+            const site_from = from orelse return;
+            const to: u32 = switch (local.region) {
+                .block => to: {
+                    if (self.options.atoms == .whole) return;
+                    if (symbol.kind == .section and site_place.region == .block) return error.UnsupportedRelocation;
+                    break :to try self.atomAt(point);
+                },
+                .data => edge_data | self.data_atom_list.of(std.math.cast(u64, point) orelse return error.InvalidObject),
+                // Zero-fill is placed with its image; an unwind entry names
+                // its function without reaching it, and a link keeps the
+                // entries of the atoms it places.
+                .bss, .debug_line, .debug_info, .debug_abbrev, .pdata, .xdata, .eh_frame => return,
+            };
+            try self.edge_pairs.append(self.arena, .{ .from = site_from, .to = to });
         } else if (site_place.region.isAllocated()) {
             const to = edge_import | try self.importIndex(symbol.name, import);
-            if (site_place.region == .block) try self.edge_pairs.append(self.arena, .{ .from = site_atom.?, .to = to }) else try self.root_atoms.append(self.arena, to);
+            if (from) |site_from| try self.edge_pairs.append(self.arena, .{ .from = site_from, .to = to }) else try self.root_atoms.append(self.arena, to);
         }
     }
 
@@ -1378,8 +1638,7 @@ const Sites = struct {
             if (relative and site_place.region == .block and local.region == .block) {
                 // The block is placed page aligned, so page and low-bit
                 // arithmetic over block offsets holds wherever it lands.
-                const field = self.block_bytes[@intCast(site_offset)..][0..@intCast(kindWidth(kind))];
-                if (!applySite(field, kind, total, site_offset)) return error.RelocationOutOfRange;
+                try self.block_patches.append(self.arena, .{ .offset = site_offset, .kind = kind, .total = total });
                 try self.noteRef(site_atom.?, site_offset, RefKind.ofSite(kind), target_atom.?, total);
                 return;
             }
@@ -1410,12 +1669,29 @@ const Sites = struct {
     }
 };
 
+/// Whether the sorted `names` holds `wanted`.
+fn findSortedName(names: []const []const u8, wanted: []const u8) bool {
+    var low: usize = 0;
+    var high: usize = names.len;
+    while (low < high) {
+        const mid = low + (high - low) / 2;
+        switch (std.mem.order(u8, names[mid], wanted)) {
+            .lt => low = mid + 1,
+            .gt => high = mid,
+            .eq => return true,
+        }
+    }
+    return false;
+}
+
 /// The offset a field of `kind` against `local` plus `addend` reaches in
 /// its target's region: the target plus the addend, less the -4 an x86_64
-/// `pc32` field carries for its own width.
-fn targetPoint(local: ?Definition, kind: SiteKind, addend: i64, x86_64: bool) i64 {
+/// instruction's `pc32` field (`instruction_pc32`) carries for its own
+/// width. A call frame information field is relative to itself, not to an
+/// instruction's end, and carries none.
+fn targetPoint(local: ?Definition, kind: SiteKind, addend: i64, instruction_pc32: bool) i64 {
     const definition = local orelse return 0;
-    return @as(i64, @intCast(definition.offset)) + addend + @as(i64, if (x86_64 and kind == .pc32) 4 else 0);
+    return @as(i64, @intCast(definition.offset)) + addend + @as(i64, if (instruction_pc32 and kind == .pc32) 4 else 0);
 }
 
 const Strings = struct {
@@ -1470,12 +1746,17 @@ pub const SectionClass = enum {
     debug_abbrev,
     pdata,
     xdata,
+    /// Call frame information (`.eh_frame`, `__eh_frame`).
+    eh_frame,
+    /// A Mach-O object's `__LD,__compact_unwind` entries, which become
+    /// `.eh_frame` records (`normalizeEhFrames`) and are not placed.
+    compact_unwind,
 
     /// Whether the section's bytes are mapped into the executable.
     pub fn isAllocated(self: SectionClass) bool {
         return switch (self) {
-            .text, .rodata, .data, .bss, .pdata, .xdata => true,
-            .skip, .debug_line, .debug_info, .debug_abbrev => false,
+            .text, .rodata, .data, .bss, .pdata, .xdata, .eh_frame => true,
+            .skip, .debug_line, .debug_info, .debug_abbrev, .compact_unwind => false,
         };
     }
 };
@@ -1483,10 +1764,65 @@ pub const SectionClass = enum {
 /// An input object's section, classified.
 pub const Section = struct {
     class: SectionClass,
-    /// The section's contents; empty for zero-fill.
+    /// The section's contents; empty for zero-fill, and for a section whose
+    /// contents are `pieced`.
     bytes: []const u8,
+    /// The contents of a section a writer holds in pieces (its static
+    /// data), instead of `bytes`.
+    pieced: ?PiecedBytes = null,
     size: u64,
     addralign: u64,
+    /// The section's address in a Mach-O object's one address space, which
+    /// an unrelocated pointer field holds an address in.
+    addr: u64 = 0,
+
+    /// Write the section's contents to the start of `destination`.
+    pub fn writeContents(self: Section, destination: []u8) void {
+        if (self.pieced) |pieced| return pieced.writeTo(destination[0..@intCast(pieced.len)]);
+        @memcpy(destination[0..self.bytes.len], self.bytes);
+    }
+};
+
+/// One stretch of a section's contents, `offset` bytes into it.
+pub const SectionPiece = struct {
+    offset: u64,
+    bytes: []const u8,
+};
+
+/// A section's contents as pieces at increasing, non-overlapping offsets,
+/// zero wherever no piece lies. A writer holds its static data this way:
+/// each datum is a piece borrowed from where the datum lives, so writing
+/// the section copies each datum once, straight to where it is written.
+pub const PiecedBytes = struct {
+    len: u64 = 0,
+    pieces: []const SectionPiece = &.{},
+
+    /// The contents of one contiguous run of bytes, held by `piece`.
+    pub fn whole(piece: *const [1]SectionPiece) PiecedBytes {
+        std.debug.assert(piece[0].offset == 0);
+        return .{ .len = piece[0].bytes.len, .pieces = piece };
+    }
+
+    /// Write the contents to `destination`, which is exactly as long.
+    pub fn writeTo(self: PiecedBytes, destination: []u8) void {
+        std.debug.assert(destination.len == self.len);
+        var at: usize = 0;
+        for (self.pieces) |piece| {
+            const start: usize = @intCast(piece.offset);
+            if (builtin.mode == .debug) std.debug.assert(start >= at and start + piece.bytes.len <= destination.len);
+            @memset(destination[at..start], 0);
+            @memcpy(destination[start..][0..piece.bytes.len], piece.bytes);
+            at = start + piece.bytes.len;
+        }
+        @memset(destination[at..], 0);
+    }
+
+    /// Append the contents to `out`, which has room for them.
+    pub fn appendAssumeCapacity(self: PiecedBytes, out: *std.ArrayList(u8)) void {
+        const start = out.items.len;
+        out.items.len += @intCast(self.len);
+        self.writeTo(out.items[start..]);
+    }
 };
 
 /// How an input object's symbol binds across objects.
@@ -1556,6 +1892,78 @@ pub const Reloc = struct {
     /// for. Part of the PC bias for atom lookup, not an offset into the atom.
     pc_trailing: u8 = 0,
 };
+
+/// A pointer field of an object's call frame information: the field at
+/// `offset` of section `section` holds the distance from itself to symbol
+/// `symbol` plus `addend`.
+pub const EhPointer = struct {
+    section: u32,
+    offset: u64,
+    symbol: u32,
+    addend: i64,
+};
+
+/// An FDE's address field in `.eh_frame` records the dev backend encoded,
+/// and the offset in the text section of the code it describes.
+pub const EhFrameSite = struct {
+    field_offset: u32,
+    text_offset: u32,
+};
+
+/// Take section `section_index`, `.eh_frame` records the dev backend
+/// encoded in the one form unit images hold (`eh_frame.normalize`), as
+/// they are but for each FDE's address, which becomes a PC-relative
+/// relocation against `text_symbol` at its site, its field zero as
+/// `normalize` leaves it. Debug builds check that normalizing the records
+/// would change nothing.
+pub fn addNormalizedEhFrame(arena: Allocator, sections: []Section, section_index: u32, text_symbol: u32, sites: []const EhFrameSite, relocs: *std.ArrayList(Reloc)) Allocator.Error!void {
+    const section = &sections[section_index];
+    const bytes = try arena.dupe(u8, section.bytes);
+    for (sites) |site| @memset(bytes[site.field_offset..][0..4], 0);
+    section.bytes = bytes;
+    if (builtin.mode == .debug) {
+        const normalized = eh_frame.normalize(arena, section.bytes) catch |err| std.debug.panic("the dev backend's call frame information does not normalize: {s}", .{@errorName(err)});
+        std.debug.assert(std.mem.eql(u8, normalized.bytes, section.bytes));
+        std.debug.assert(normalized.addresses.len == sites.len);
+        for (normalized.addresses, sites) |moved, site| std.debug.assert(moved.in == site.field_offset and moved.out == site.field_offset);
+    }
+    try relocs.ensureUnusedCapacity(arena, sites.len);
+    for (sites) |site| {
+        relocs.appendAssumeCapacity(.{ .section = section_index, .offset = site.field_offset, .kind = .pc32, .symbol = text_symbol, .addend = site.text_offset });
+    }
+    section.addralign = eh_frame.record_align;
+}
+
+/// Put every call frame information section of an object in the one form
+/// images carry (`eh_frame.normalize`), each FDE's address a `pc32`
+/// relocation (appended to `relocs`) to what `pointers`, the section's
+/// pointer fields, say it names. Every object reader passes its call frame
+/// information through here; the dev backend's image objects are encoded
+/// in that form already (`addNormalizedEhFrame`), so an image holds the
+/// same bytes whichever way its object arrived.
+pub fn normalizeEhFrames(arena: Allocator, sections: []Section, pointers: []const EhPointer, relocs: *std.ArrayList(Reloc)) BuildError!void {
+    var by_field: std.AutoHashMapUnmanaged(struct { u32, u64 }, EhPointer) = .empty;
+    for (pointers) |pointer| {
+        const gop = try by_field.getOrPut(arena, .{ pointer.section, pointer.offset });
+        if (gop.found_existing) return error.InvalidObject;
+        gop.value_ptr.* = pointer;
+    }
+    for (sections, 0..) |*section, index| {
+        if (section.class != .eh_frame) continue;
+        const normalized = eh_frame.normalize(arena, section.bytes) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.InvalidEhFrame => error.InvalidObject,
+            error.UnsupportedEhFrame => error.UnsupportedSection,
+        };
+        for (normalized.addresses) |moved| {
+            const pointer = by_field.get(.{ @intCast(index), moved.in }) orelse return error.InvalidObject;
+            try relocs.append(arena, .{ .section = @intCast(index), .offset = moved.out, .kind = .pc32, .symbol = pointer.symbol, .addend = pointer.addend });
+        }
+        section.bytes = normalized.bytes;
+        section.size = normalized.bytes.len;
+        section.addralign = eh_frame.record_align;
+    }
+}
 
 /// An input object in the form `buildObjects` consumes, whatever format it
 /// came in.
@@ -1683,6 +2091,7 @@ fn parseElf(arena: Allocator, bytes: []const u8, options: BuildOptions) BuildErr
         }
     }
     var relocs: std.ArrayList(Reloc) = .empty;
+    var eh_pointers: std.ArrayList(EhPointer) = .empty;
     for (raw) |section| {
         if (section.type != SHT_RELA) continue;
         if (section.info >= raw.len) return error.InvalidObject;
@@ -1694,15 +2103,29 @@ fn parseElf(arena: Allocator, bytes: []const u8, options: BuildOptions) BuildErr
             const r_sym: u32 = @truncate(r_info >> 32);
             const r_type: u32 = @truncate(r_info);
             if (r_sym >= symbols.len) return error.InvalidObject;
+            const offset = readU64(entries, at);
+            const addend: i64 = @bitCast(readU64(entries, at + 16));
+            if (sections[section.info].class == .eh_frame) {
+                // A pointer in the call frame information holds its
+                // target's distance from the field.
+                const pc_relative = if (machine == EM_AARCH64)
+                    r_type == R_AARCH64_PREL32 or r_type == R_AARCH64_PREL64
+                else
+                    r_type == R_X86_64_PC32 or r_type == R_X86_64_PC64;
+                if (!pc_relative) return error.UnsupportedRelocation;
+                try eh_pointers.append(arena, .{ .section = section.info, .offset = offset, .symbol = r_sym, .addend = addend });
+                continue;
+            }
             try relocs.append(arena, .{
                 .section = section.info,
-                .offset = readU64(entries, at),
+                .offset = offset,
                 .kind = if (machine == EM_AARCH64) try classifyAarch64Reloc(r_type) else try classifyX86_64Reloc(r_type),
                 .symbol = r_sym,
-                .addend = @bitCast(readU64(entries, at + 16)),
+                .addend = addend,
             });
         }
     }
+    try normalizeEhFrames(arena, sections, eh_pointers.items, &relocs);
     return .{ .sections = sections, .symbols = symbols, .relocs = relocs.items, .text_section = text_section, .static_data_section = static_data_section, .x86_64 = machine == EM_X86_64 };
 }
 
@@ -1733,9 +2156,10 @@ pub fn classifyAarch64Reloc(r_type: u32) BuildError!RelocKind {
 
 fn classifyElf(name: []const u8, section_type: u32, flags: u64, addralign: u64, options: BuildOptions) BuildError!SectionClass {
     const consumed = section_type == SHT_NULL or section_type == SHT_SYMTAB or section_type == SHT_STRTAB or section_type == SHT_RELA;
-    // Unwind tables (typed on x86_64, named on AArch64) and the
-    // address-significance table are not placed.
-    const dropped = section_type == SHT_X86_64_UNWIND or section_type == SHT_LLVM_ADDRSIG or std.mem.eql(u8, name, ".eh_frame");
+    // Call frame information is typed on x86_64 and named on AArch64; the
+    // address-significance table is not placed.
+    if (section_type == SHT_X86_64_UNWIND or std.mem.eql(u8, name, ".eh_frame")) return .eh_frame;
+    const dropped = section_type == SHT_LLVM_ADDRSIG;
     if (consumed or dropped) return .skip;
     if (flags & SHF_TLS != 0) return error.UnsupportedSection;
     if (flags & SHF_ALLOC != 0) {
@@ -1825,6 +2249,7 @@ fn parseMachO(arena: Allocator, bytes: []const u8, options: BuildOptions) BuildE
             .bytes = if (class == .bss) &.{} else bytes[section.offset..][0..@intCast(section.size)],
             .size = section.size,
             .addralign = @as(u64, 1) << @intCast(section.@"align"),
+            .addr = section.addr,
         };
     }
     // The object's symbols, then one section symbol per section, which a
@@ -1874,8 +2299,13 @@ fn parseMachO(arena: Allocator, bytes: []const u8, options: BuildOptions) BuildE
     // section, or to the section's end.
     try sizeByPosition(arena, symbols[0..nsyms], sections);
     var relocs: std.ArrayList(Reloc) = .empty;
+    var eh_pointers: std.ArrayList(EhPointer) = .empty;
     for (raw.items, sections, 0..) |section, classified, section_index| {
         if (classified.class == .skip) continue;
+        if (classified.class == .eh_frame) {
+            try readMachOEhFramePointers(arena, bytes, section.reloff, section.nreloc, x86_64, symbols[0..nsyms], sections, @intCast(section_index), &eh_pointers);
+            continue;
+        }
         var pending_addend: ?i64 = null;
         for (0..section.nreloc) |index| {
             const entry = section.reloff + index * 8;
@@ -1966,7 +2396,145 @@ fn parseMachO(arena: Allocator, bytes: []const u8, options: BuildOptions) BuildE
         if (pending_addend != null) return error.InvalidObject;
     }
     try addMachODebugOffsetRelocs(arena, sections, nsyms, &relocs);
+    try addMachOImplicitEhPointers(arena, sections, nsyms, &eh_pointers);
+    try translateCompactUnwind(arena, sections, symbols, &relocs, &eh_pointers, x86_64);
+    try normalizeEhFrames(arena, sections, eh_pointers.items, &relocs);
     return .{ .sections = sections, .symbols = symbols, .relocs = relocs.items, .text_section = text_section, .static_data_section = static_data_section, .x86_64 = x86_64 };
+}
+
+/// The pointer fields of a Mach-O `__eh_frame` that carry relocations: a
+/// `SUBTRACTOR` naming a symbol at or before the field, paired with an
+/// `UNSIGNED` naming the target, which together store the target's
+/// distance from the subtracted symbol plus the field's contents.
+fn readMachOEhFramePointers(
+    arena: Allocator,
+    bytes: []const u8,
+    reloff: u32,
+    nreloc: u32,
+    x86_64: bool,
+    symbols: []const ObjectSymbol,
+    sections: []const Section,
+    section_index: u32,
+    pointers: *std.ArrayList(EhPointer),
+) BuildError!void {
+    const subtractor: u32 = if (x86_64) X86_64_RELOC_SUBTRACTOR else ARM64_RELOC_SUBTRACTOR;
+    const unsigned: u32 = if (x86_64) X86_64_RELOC_UNSIGNED else ARM64_RELOC_UNSIGNED;
+    const section = sections[section_index];
+    var index: u32 = 0;
+    while (index < nreloc) : (index += 2) {
+        if (index + 1 == nreloc) return error.InvalidObject;
+        const first = reloff + index * 8;
+        const second = first + 8;
+        const r_address = readU32(bytes, first);
+        const sub_info = readU32(bytes, first + 4);
+        const target_info = readU32(bytes, second + 4);
+        if (readU32(bytes, second) != r_address) return error.InvalidObject;
+        // Both halves name symbols the object defines, by symbol index.
+        const extern_bits = (sub_info >> 27) & 1 & ((target_info >> 27) & 1);
+        if (sub_info >> 28 != subtractor or target_info >> 28 != unsigned or extern_bits == 0) return error.UnsupportedRelocation;
+        if ((sub_info >> 25) & 3 != (target_info >> 25) & 3) return error.InvalidObject;
+        const width: u64 = switch ((sub_info >> 25) & 3) {
+            2 => 4,
+            3 => 8,
+            else => return error.UnsupportedRelocation,
+        };
+        if (@as(u64, r_address) + width > section.size) return error.InvalidObject;
+        const sub_symbol = sub_info & 0xff_ffff;
+        const target_symbol = target_info & 0xff_ffff;
+        if (sub_symbol >= symbols.len or target_symbol >= symbols.len) return error.InvalidObject;
+        const subtracted = symbols[sub_symbol];
+        const subtracted_section = subtracted.section orelse return error.UnsupportedRelocation;
+        const field = section.bytes[r_address..];
+        const stored: i64 = if (width == 8) @bitCast(readU64(field, 0)) else @as(i32, @bitCast(readU32(field, 0)));
+        const subtracted_address: i64 = @intCast(sections[subtracted_section].addr + subtracted.value);
+        const field_address: i64 = @intCast(section.addr + r_address);
+        try pointers.append(arena, .{ .section = section_index, .offset = r_address, .symbol = target_symbol, .addend = stored + field_address - subtracted_address });
+    }
+}
+
+/// The FDE address fields of a Mach-O object's `__eh_frame` that carry no
+/// relocation: each holds the distance from itself to its code in the
+/// object's one address space, which names the section holding that
+/// address (by its section symbol, after the object's `symbol_count`
+/// symbols). Fields `pointers` already holds are relocated ones.
+pub fn addMachOImplicitEhPointers(arena: Allocator, sections: []const Section, symbol_count: u32, pointers: *std.ArrayList(EhPointer)) BuildError!void {
+    var relocated: std.AutoHashMapUnmanaged(struct { u32, u64 }, void) = .empty;
+    for (pointers.items) |pointer| try relocated.put(arena, .{ pointer.section, pointer.offset }, {});
+    for (sections, 0..) |section, section_index| {
+        if (section.class != .eh_frame) continue;
+        var it: eh_frame.Iterator = .{ .bytes = section.bytes };
+        while (it.next() catch return error.InvalidObject) |record| {
+            const fde = switch (record.kind) {
+                .cie => continue,
+                .fde => |fde| fde,
+            };
+            if (relocated.contains(.{ @intCast(section_index), fde.pc_begin.offset })) continue;
+            const target = eh_frame.pointerTarget(section.bytes, section.addr, fde.pc_begin) catch return error.UnsupportedSection;
+            const holder = for (sections, 0..) |candidate, candidate_index| {
+                if (candidate.class != .text) continue;
+                if (target >= candidate.addr and target < candidate.addr + candidate.size) break candidate_index;
+            } else return error.InvalidObject;
+            try pointers.append(arena, .{
+                .section = @intCast(section_index),
+                .offset = fde.pc_begin.offset,
+                .symbol = symbol_count + @as(u32, @intCast(holder)),
+                .addend = @intCast(target - sections[holder].addr),
+            });
+        }
+    }
+}
+
+/// Zig emits an FDE for nearly every function, also those its
+/// `__compact_unwind` entries describe; the rest (on arm64, FRAME and
+/// FRAMELESS functions such as its panic stubs) have only a compact entry.
+/// Each of those becomes an FDE made from its encoding
+/// (`eh_frame.compactArm64`), and the compact entries' section holds those
+/// FDEs as call frame information of its own; an entry an FDE covers from
+/// its function's start is dropped. A DWARF-mode entry names an FDE, so one
+/// without it is malformed.
+fn translateCompactUnwind(arena: Allocator, sections: []Section, symbols: []const ObjectSymbol, relocs: *std.ArrayList(Reloc), pointers: *std.ArrayList(EhPointer), x86_64: bool) BuildError!void {
+    const compact_index = sectionOfClass(sections, .compact_unwind) orelse return;
+    const compact = sections[compact_index];
+    const compact_entry_size = 32;
+    var starts: std.AutoHashMapUnmanaged(struct { u32, i64 }, void) = .empty;
+    for (pointers.items) |pointer| {
+        const symbol = symbols[pointer.symbol];
+        const section = symbol.section orelse return error.InvalidObject;
+        try starts.put(arena, .{ section, @as(i64, @intCast(symbol.value)) + pointer.addend }, {});
+    }
+    var encoder: eh_frame.Encoder = .{ .isa = .aarch64 };
+    var cie: ?u32 = null;
+    var kept: usize = 0;
+    for (relocs.items) |reloc| {
+        if (reloc.section != compact_index) {
+            relocs.items[kept] = reloc;
+            kept += 1;
+            continue;
+        }
+        if (reloc.offset % compact_entry_size != 0) continue;
+        if (reloc.kind != .abs64 or reloc.offset + compact_entry_size > compact.size) return error.UnsupportedRelocation;
+        const length = readU32(compact.bytes, @intCast(reloc.offset + 8));
+        const encoding = readU32(compact.bytes, @intCast(reloc.offset + 12));
+        if (encoding == 0) continue;
+        const symbol = symbols[reloc.symbol];
+        const function_section = symbol.section orelse return error.InvalidObject;
+        if (starts.contains(.{ function_section, @as(i64, @intCast(symbol.value)) + reloc.addend })) continue;
+        if (x86_64) return error.UnsupportedSection;
+        if (eh_frame.CompactArm64Mode.of(encoding) == .dwarf) return error.InvalidObject;
+        const frame = eh_frame.compactArm64(encoding) catch return error.UnsupportedSection;
+        const cie_offset = cie orelse first: {
+            const offset = try encoder.appendCie(arena);
+            cie = offset;
+            break :first offset;
+        };
+        const field = try encoder.appendFde(arena, cie_offset, 0, length, frame.state, &.{}, 0, frame.saved);
+        try pointers.append(arena, .{ .section = compact_index, .offset = field, .symbol = reloc.symbol, .addend = reloc.addend });
+    }
+    relocs.shrinkRetainingCapacity(kept);
+    sections[compact_index] = if (cie == null)
+        .{ .class = .skip, .bytes = &.{}, .size = 0, .addralign = 1 }
+    else
+        .{ .class = .eh_frame, .bytes = encoder.out.items, .size = encoder.out.items.len, .addralign = eh_frame.record_align };
 }
 
 /// Mach-O DWARF refers from `__debug_info` into `__debug_abbrev` and
@@ -2091,8 +2659,7 @@ fn skipForm(bytes: []const u8, at: usize, form: u64, address_size: u8) BuildErro
 fn classifyMachO(segname: []const u8, sectname: []const u8, flags: u32, options: BuildOptions) BuildError!SectionClass {
     const section_type = flags & SECTION_TYPE;
     if (std.mem.eql(u8, segname, "__TEXT")) {
-        // Unwind tables are not placed.
-        if (std.mem.eql(u8, sectname, "__eh_frame") or std.mem.eql(u8, sectname, "__unwind_info")) return .skip;
+        if (std.mem.eql(u8, sectname, "__eh_frame")) return .eh_frame;
         if (std.mem.eql(u8, sectname, "__text") or flags & S_ATTR_PURE_INSTRUCTIONS != 0) {
             if (section_type != S_REGULAR) return error.UnsupportedSection;
             return .text;
@@ -2105,7 +2672,7 @@ fn classifyMachO(segname: []const u8, sectname: []const u8, flags: u32, options:
         if (section_type == S_ZEROFILL or section_type == S_GB_ZEROFILL) return .bss;
         return error.UnsupportedSection;
     }
-    if (std.mem.eql(u8, segname, "__LD") and std.mem.eql(u8, sectname, "__compact_unwind")) return .skip;
+    if (std.mem.eql(u8, segname, "__LD") and std.mem.eql(u8, sectname, "__compact_unwind")) return .compact_unwind;
     if (std.mem.eql(u8, segname, "__DWARF")) {
         if (!options.keep_debug) return .skip;
         if (std.mem.eql(u8, sectname, "__debug_line")) return .debug_line;
@@ -2470,12 +3037,14 @@ const STV_DEFAULT = 0;
 const STV_PROTECTED = 3;
 const R_X86_64_64 = 1;
 const R_X86_64_PC32 = 2;
+const R_X86_64_PC64 = 24;
 const R_X86_64_PLT32 = 4;
 const R_X86_64_32 = 10;
 const R_X86_64_32S = 11;
 const R_AARCH64_ABS64 = 257;
 const R_AARCH64_ABS32 = 258;
 const R_AARCH64_PREL32 = 261;
+const R_AARCH64_PREL64 = 260;
 const R_AARCH64_ADR_PREL_PG_HI21 = 275;
 const R_AARCH64_ADD_ABS_LO12_NC = 277;
 const R_AARCH64_LDST8_ABS_LO12_NC = 278;
@@ -2562,6 +3131,8 @@ const ARM64_RELOC_PAGEOFF12 = 4;
 const ARM64_RELOC_GOT_LOAD_PAGE21 = 5;
 const ARM64_RELOC_GOT_LOAD_PAGEOFF12 = 6;
 const ARM64_RELOC_ADDEND = 10;
+const ARM64_RELOC_SUBTRACTOR = 1;
+const X86_64_RELOC_SUBTRACTOR = 5;
 const X86_64_RELOC_UNSIGNED = 0;
 const X86_64_RELOC_SIGNED = 1;
 const X86_64_RELOC_BRANCH = 2;
@@ -3414,7 +3985,10 @@ test "issue 13221: a local Mach-O SIGNED_1 retains the atom at the effective add
     defer allocator.free(image);
     const view = try View.init(image);
     try std.testing.expectEqualSlices(u32, &.{ 0, 8 }, view.atoms());
-    try std.testing.expectEqualSlices(u32, &.{1}, view.roots());
+    // The writable data holds no datum of the static data, so its one atom
+    // is a root, and it reaches the second text atom.
+    try std.testing.expectEqualSlices(u32, &.{edge_data | 0}, view.roots());
+    try std.testing.expectEqualSlices(u32, &.{1}, view.atomEdges(view.dataAtomOf(0)));
     const site = view.localSites()[0];
     try std.testing.expectEqual(@as(u32, 1), site.target);
     try std.testing.expectEqual(@as(i64, 8 - 5), site.addend);
@@ -3513,7 +4087,8 @@ test "objects link to each other inside one image, strong over weak" {
     try std.testing.expectEqual(@as(usize, 3), view.exports().len);
 }
 
-test "a corrupt image is rejected" {
+test "Debug builds reject a corrupt image" {
+    if (!checks_contents) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var text: [4]u8 = @splat(0xc3);
     const object = try TestObject.encode(allocator, &.{
@@ -3557,7 +4132,10 @@ test "atoms by symbol record every reference between them" {
     try std.testing.expectEqualSlices(u32, &.{ 3, edge_import | 0 }, view.atomEdges(1));
     try std.testing.expectEqualSlices(u32, &.{0}, view.atomEdges(2));
     try std.testing.expectEqualSlices(u32, &.{}, view.atomEdges(3));
-    try std.testing.expectEqualSlices(u32, &.{2}, view.roots());
+    // The writable data holds no datum of the static data (it is in the
+    // block), so its one atom is a root, which reaches third's atom.
+    try std.testing.expectEqualSlices(u32, &.{edge_data | 0}, view.roots());
+    try std.testing.expectEqualSlices(u32, &.{2}, view.atomEdges(view.dataAtomOf(0)));
     try std.testing.expectEqual(@as(?u32, 1), view.importSites(view.imports()[0])[0].atom.get());
     try std.testing.expectEqual(@as(?u32, null), view.localSites()[0].atom.get());
     // The data word refers into third's atom.
@@ -3707,6 +4285,72 @@ test "an arm64 Mach-O object becomes an image with its C names" {
     try std.testing.expectEqualSlices(u8, image, again);
 }
 
+test "an arm64 Mach-O object's compact unwind entries become FDEs in its image" {
+    const allocator = std.testing.allocator;
+    // _framed: a frame with x19 and x20 saved; _leaf: 32 bytes of stack,
+    // no frame.
+    const text = words(&.{ ret_instruction, ret_instruction, ret_instruction, ret_instruction });
+    var compact: [64]u8 = @splat(0);
+    std.mem.writeInt(u32, compact[8..12], 8, .little);
+    std.mem.writeInt(u32, compact[12..16], @as(u32, @backingInt(eh_frame.CompactArm64Mode.frame)) << 24 | 0x1, .little);
+    std.mem.writeInt(u32, compact[40..44], 8, .little);
+    std.mem.writeInt(u32, compact[44..48], @as(u32, @backingInt(eh_frame.CompactArm64Mode.frameless)) << 24 | (2 << 12), .little);
+    const object = try TestMachObject.encode(allocator, &.{
+        .{ .segname = "__TEXT", .sectname = "__text", .bytes = &text, .flags = S_ATTR_PURE_INSTRUCTIONS },
+        .{ .segname = "__LD", .sectname = "__compact_unwind", .bytes = &compact, .@"align" = 3 },
+    }, &.{
+        .{ .name = "_framed", .section = 1, .value = 0, .external = true },
+        .{ .name = "_leaf", .section = 1, .value = 8, .external = true },
+    }, &.{
+        .{ .section = 2, .offset = 0, .symbol = 1, .type = ARM64_RELOC_UNSIGNED, .pcrel = false, .length = 3 },
+        .{ .section = 2, .offset = 32, .symbol = 2, .type = ARM64_RELOC_UNSIGNED, .pcrel = false, .length = 3 },
+    });
+    defer allocator.free(object);
+    const image = try build(allocator, &.{object}, .{ .keep_debug = false, .atoms = .whole });
+    defer allocator.free(image);
+    const view = try View.init(image);
+
+    // One FDE per entry, each a site to its function in the block.
+    const records = view.ehFrame();
+    var fdes: [2]eh_frame.Fde = undefined;
+    var count: usize = 0;
+    var it: eh_frame.Iterator = .{ .bytes = records };
+    while (try it.next()) |record| switch (record.kind) {
+        .cie => {},
+        .fde => |fde| {
+            fdes[count] = fde;
+            count += 1;
+        },
+    };
+    try std.testing.expectEqual(@as(usize, 2), count);
+    var starts: [2]i64 = undefined;
+    for (fdes, &starts) |fde, *start| {
+        start.* = for (view.sites()) |site| {
+            if (site.region != @backingInt(Region.eh_frame) or site.offset != fde.pc_begin.offset) continue;
+            try std.testing.expectEqual(@backingInt(Region.block), site.target_region);
+            break site.addend;
+        } else return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(u64, 8), fde.pc_range);
+    }
+    try std.testing.expectEqualSlices(i64, &.{ 0, 8 }, &starts);
+
+    // The frame: the CFA 16 above the frame pointer, which is saved at the
+    // CFA - 16, the link register at - 8, and x19 and x20 below them.
+    const framed = try eh_frame.rowAt(records, fdes[0], 4);
+    try std.testing.expectEqual(@as(u64, 29), framed.cfa_reg);
+    try std.testing.expectEqual(@as(i64, 16), framed.cfa_offset);
+    try std.testing.expectEqual(eh_frame.Rule{ .at_cfa = -16 }, framed.regs[29]);
+    try std.testing.expectEqual(eh_frame.Rule{ .at_cfa = -8 }, framed.regs[30]);
+    try std.testing.expectEqual(eh_frame.Rule{ .at_cfa = -24 }, framed.regs[19]);
+    try std.testing.expectEqual(eh_frame.Rule{ .at_cfa = -32 }, framed.regs[20]);
+    // The leaf: the CFA 32 above the stack pointer, the return address in
+    // the link register.
+    const leaf = try eh_frame.rowAt(records, fdes[1], 4);
+    try std.testing.expectEqual(@as(u64, 31), leaf.cfa_reg);
+    try std.testing.expectEqual(@as(i64, 32), leaf.cfa_offset);
+    try std.testing.expectEqual(eh_frame.Rule.same, leaf.regs[30]);
+}
+
 test "a Mach-O debug section relocates text addresses by section" {
     const allocator = std.testing.allocator;
     const text = words(&.{ret_instruction});
@@ -3828,4 +4472,22 @@ test "function table entries sort by address" {
     try std.testing.expectEqual(@as(u32, 7), std.mem.readInt(u32, entries[4..8], .little));
     try std.testing.expectEqual(@as(u32, 0x2000), std.mem.readInt(u32, entries[12..16], .little));
     try std.testing.expectEqual(@as(u32, 0x3000), std.mem.readInt(u32, entries[24..28], .little));
+}
+
+test "pieced section contents write each piece in place and zero between them" {
+    const pieces = [_]SectionPiece{
+        .{ .offset = 2, .bytes = "ab" },
+        .{ .offset = 4, .bytes = "cde" },
+        .{ .offset = 9, .bytes = "f" },
+    };
+    const pieced: PiecedBytes = .{ .len = 12, .pieces = &pieces };
+    var written: [12]u8 = @splat(0xaa);
+    pieced.writeTo(&written);
+    try std.testing.expectEqualSlices(u8, "\x00\x00abcde\x00\x00f\x00\x00", &written);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(std.testing.allocator);
+    try out.ensureTotalCapacityPrecise(std.testing.allocator, 13);
+    out.appendAssumeCapacity('>');
+    pieced.appendAssumeCapacity(&out);
+    try std.testing.expectEqualSlices(u8, ">\x00\x00abcde\x00\x00f\x00\x00", out.items);
 }

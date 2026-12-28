@@ -41,7 +41,7 @@ const line_size = 6 * @sizeOf(u32);
 const site_size = 2 * @sizeOf(u32) + 32 + 2 * @sizeOf(u32);
 const file_size = 32 + 4 * @sizeOf(u32);
 
-/// One encoded table, whose bytes `validate` accepted.
+/// One encoded table, as `encode` wrote it.
 bytes: []const u8,
 
 /// A source line table row.
@@ -134,8 +134,9 @@ pub fn encode(allocator: Allocator, input: Input) Allocator.Error![]u8 {
     return try bytes.toOwnedSlice(allocator);
 }
 
-/// Whether `bytes` is a table every lookup can read: a cached file can be
-/// truncated or altered, and that is a cache miss.
+/// Whether `bytes` is a table every lookup can read. Only this compiler
+/// writes these tables, so only Debug builds check this (design.md "Cache
+/// storage").
 pub fn validate(bytes: []const u8) bool {
     if (bytes.len < header_size) return false;
     const table = Self{ .bytes = bytes };

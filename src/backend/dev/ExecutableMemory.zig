@@ -219,7 +219,7 @@ pub const ExecutableMemory = struct {
         const used_size = if (xdata_size == 0) code.len else xdata_offset + xdata_size;
 
         // Round up to page size
-        const page_size = std.heap.page_size_min;
+        const page_size = std.heap.pageSize();
         const alloc_size = std.mem.alignForward(usize, used_size, page_size);
 
         // Allocate memory with read-write permissions initially
@@ -251,7 +251,7 @@ pub const ExecutableMemory = struct {
             return error.EmptyCode;
         }
 
-        const page_size = std.heap.page_size_min;
+        const page_size = std.heap.pageSize();
         const alloc_size = std.mem.alignForward(usize, total_size, page_size);
         const memory = try allocateMemory(alloc_size);
 
@@ -271,7 +271,7 @@ pub const ExecutableMemory = struct {
     /// returned by `initWritable` executable, and leave the page-aligned rest
     /// writable data.
     pub fn finishWriteExecutablePrefix(self: *Self, executable_len: usize) error{ MprotectFailed, VirtualProtectFailed, FlushInstructionCacheFailed, UnsupportedPlatform }!void {
-        std.debug.assert(std.mem.isAligned(executable_len, std.heap.page_size_min) and executable_len <= self.memory.len);
+        std.debug.assert(std.mem.isAligned(executable_len, std.heap.pageSize()) and executable_len <= self.memory.len);
         try protectExecutable(self.memory[0..executable_len]);
     }
 

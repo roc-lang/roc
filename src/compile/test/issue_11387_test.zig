@@ -10,7 +10,7 @@
 
 const std = @import("std");
 const base = @import("base");
-const build_options = @import("build_options");
+const compiler_identity = @import("compiler_identity");
 const collections = @import("collections");
 const builtins = @import("builtins");
 const eval = @import("eval");
@@ -40,9 +40,9 @@ const erased_platform_main =
 ;
 
 const erased_platform_module =
-    \\Erased := Box((() -> {})).{
-    \\    erase! : Box((() -> a)) -> Erased
-    \\    restore! : Erased -> Box((() -> a))
+    \\Erased(a) := Box((() -> {})).{
+    \\    erase! : Box((() -> a)) -> Erased(a)
+    \\    restore! : Erased(a) -> Box((() -> a))
     \\}
 ;
 
@@ -81,11 +81,11 @@ const effectful_erased_platform_main =
 ;
 
 const effectful_erased_platform_module =
-    \\Erased := Box((() -> {})).{
-    \\    erase! : Box((() -> a)) => Erased
-    \\    restore! : Erased => Box((() -> a))
-    \\    stash! : Box(a) => Erased
-    \\    unstash! : Erased => Box(a)
+    \\Erased(a) := Box((() -> {})).{
+    \\    erase! : Box((() -> a)) => Erased(a)
+    \\    restore! : Erased(a) => Box((() -> a))
+    \\    stash! : Box(a) => Erased(a)
+    \\    unstash! : Erased(a) => Box(a)
     \\}
 ;
 
@@ -160,7 +160,7 @@ fn expectReports(app_path: []const u8, expectation: ReportExpectation) TestError
         1,
         roc_target.RocTarget.detectNative(),
         &builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         null,
         CoreCtx.default(gpa, arena, std.testing.io),
         .lss,
@@ -546,7 +546,7 @@ test "issue 11387: generic caller round-trips a boxed getter through hosted func
         \\app [main!] { pf: platform "./platform/main.roc" }
         \\import pf.Erased
         \\
-        \\hide! : a => Erased
+        \\hide! : a => Erased(a)
         \\hide! = |value| Erased.erase!(Box.box(|| value))
         \\
         \\main! : () => U64
@@ -595,7 +595,7 @@ test "issue 11387: generic hosted function passed as a value round-trips a boxed
         \\app [main!] { pf: platform "./platform/main.roc" }
         \\import pf.Erased
         \\
-        \\apply! : (Box(U64) => Erased), Box(U64) => Erased
+        \\apply! : (Box(U64) => Erased(U64)), Box(U64) => Erased(U64)
         \\apply! = |f!, boxed| f!(boxed)
         \\
         \\main! : () => U64

@@ -14,13 +14,86 @@ const static_dispatch = check.StaticDispatchRegistry;
 const Inspected = eval.Inspected;
 const graph_mod = eval.checked_root_graph;
 const Root = graph_mod.Root;
+const Read = graph_mod.Read;
 const TemplateKey = graph_mod.TemplateKey;
 const Walker = graph_mod.Walker;
 const FunctionTypeMemo = graph_mod.FunctionTypeMemo;
-const buildForBoxySelection = graph_mod.buildForBoxySelection;
 const rootHoldsFunction = graph_mod.rootHoldsFunction;
 
-test "Boxy selection retains imported representation readiness and shares cyclic summaries" {
+test "checked root graph shares a pending initializer and reaches through an omitted function value" {
+    const allocator = std.testing.allocator;
+    var parsed = try Inspected.parseProgram(allocator, .module,
+        \\module [answer]
+        \\base : I64
+        \\base = 5 + 2
+        \\offset : I64
+        \\offset = base * 2
+        \\calls : List(I64 -> I64)
+        \\calls = [|n| n + offset]
+        \\answer : I64
+        \\answer = calls.fold(1, |acc, f| f(acc))
+    , &.{}, .{ .io = std.testing.io, .roots = .published_only, .evaluation_phase = .post_frontend });
+    defer parsed.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), parsed.checker.problems.problems.items.len);
+    const module = &parsed.checked_artifact;
+    var roots: [4]Root = undefined;
+    for ([_][]const u8{ "answer", "calls", "offset", "base" }, &roots) |name, *root| {
+        const def = parsed.can.explicitRootDefByName(name).?;
+        root.* = for (module.root_requests.compile_time_schedule.items()) |order| {
+            const req = module.root_requests.requests.items()[order];
+            if (req.source == .def and req.source.def == def)
+                break .{ .module = 0, .root = req.compile_time_root.get().?, .request = req };
+        } else return error.TestExpectedEqual;
+    }
+    const modules = [_]*const checked.CheckedModuleArtifact{ module, &parsed.import_artifacts[0] };
+    var graph = try graph_mod.build(allocator, &modules, &roots);
+    defer graph.deinit(allocator);
+    for (graph.deps[0..3], 1..) |reads, producer| {
+        try std.testing.expectEqualSlices(graph_mod.Read, &.{.{ .producer = @intCast(producer), .through_wrapper = true }}, reads);
+    }
+    try std.testing.expectEqual(@as(usize, 0), graph.deps[3].len);
+
+    // Both when building a smaller graph and when projecting a stage of
+    // the existing graph, `answer` still reads `base` behind BOTH wrappers.
+    var subset = try graph_mod.build(allocator, &modules, &.{ roots[0], roots[3] });
+    defer subset.deinit(allocator);
+    try std.testing.expectEqualSlices(graph_mod.Read, &.{.{ .producer = 1, .through_wrapper = true }}, subset.deps[0]);
+    var projection: graph_mod.Projection = .{};
+    defer projection.deinit(allocator);
+    projection.start(&graph, 0);
+    var found = false;
+    while (projection.next()) |read| {
+        if (read.producer == 3) found = true else try projection.omit(allocator, &graph, read);
+    }
+    try std.testing.expect(found);
+}
+
+test "projected reads cross excluded wrapper cycles but not slot-only reads" {
+    // Root 0 reaches 3 through the omitted cycle 1 <-> 2. It reads 4's
+    // value, not its initializer, so it must not acquire a read of 5.
+    const graph: graph_mod.Graph = .{ .deps = &.{
+        &.{ Read{ .producer = 1, .through_wrapper = true }, Read{ .producer = 4 } },
+        &.{Read{ .producer = 2, .through_wrapper = true }},
+        &.{ Read{ .producer = 0 }, Read{ .producer = 1, .through_wrapper = true }, Read{ .producer = 3 } },
+        &.{},
+        &.{Read{ .producer = 5 }},
+        &.{},
+    } };
+    var projection: graph_mod.Projection = .{};
+    defer projection.deinit(std.testing.allocator);
+    for ([_]bool{ false, true, false }) |include_middle| {
+        projection.start(&graph, 0);
+        var seen: [6]bool = @splat(false);
+        while (projection.next()) |read| {
+            if (read.producer == 3 or read.producer == 5 or (include_middle and read.producer == 2)) {
+                seen[read.producer] = true;
+            } else try projection.omit(std.testing.allocator, &graph, read);
+        }
+        try std.testing.expectEqual([6]bool{ false, false, include_middle, !include_middle, false, false }, seen);
+    }
+}
+
+test "Boxy root graph shares cyclic summaries across roots" {
     const allocator = std.testing.allocator;
     var parsed = try Inspected.parseProgram(allocator, .module,
         \\module [first, second, third]
@@ -52,19 +125,18 @@ test "Boxy selection retains imported representation readiness and shares cyclic
     defer allocator.free(views);
     views[0] = checked.importedView(consumer);
     for (parsed.import_artifacts, views[1..]) |*artifact, *view| view.* = checked.importedView(artifact);
-    var has_lss_only_value = false;
-    for (views[1..]) |view| for (view.compile_time_roots.roots.items()) |root| {
-        if (!root.needsEvaluation(.lss) and root.needsEvaluation(.boxy)) has_lss_only_value = true;
-    };
-    try std.testing.expect(has_lss_only_value);
-    try std.testing.expectEqual(@as(usize, 3), consumer.root_requests.compile_time_requests.items().len);
+    try std.testing.expectEqual(@as(usize, 3), consumer.root_requests.compile_time_schedule.items().len);
     var roots: [3]Root = undefined;
-    for (&roots, consumer.root_requests.compile_time_requests.items()) |*root, request| {
+    for (&roots, consumer.root_requests.compile_time_schedule.items()) |*root, order| {
+        const request = consumer.root_requests.requests.items()[order];
         root.* = .{ .module = 0, .root = request.compile_time_root.get().?, .request = request };
     }
-    var graph = try buildForBoxySelection(allocator, &.{consumer}, .{ .root = checked.loweringView(consumer), .imports = views[1..] }, &roots);
+    const artifacts = try allocator.alloc(*const checked.CheckedModuleArtifact, views.len);
+    defer allocator.free(artifacts);
+    artifacts[0] = consumer;
+    for (parsed.import_artifacts, artifacts[1..]) |*artifact, *out| out.* = artifact;
+    var graph = try graph_mod.build(allocator, artifacts, &roots);
     defer graph.deinit(allocator);
-    try std.testing.expectEqualSlices(bool, &.{ true, true, false }, graph.unavailable_boxy_reads);
     // The imported values are visible, not roots this batch owns or schedules.
     for (graph.deps) |deps| try std.testing.expectEqual(@as(usize, 0), deps.len);
 
@@ -72,12 +144,11 @@ test "Boxy selection retains imported representation readiness and shares cyclic
     for ([_]bool{ false, true }) |reverse| {
         var walker = try Walker.initViews(allocator, views, &roots);
         defer walker.deinit();
-        walker.check_unlisted_readiness = true;
         for (0..roots.len) |position| {
             const ordinal = if (reverse) roots.len - 1 - position else position;
             const deps = try walker.dependencies(roots[ordinal], @intCast(ordinal));
-            allocator.free(deps);
-            try std.testing.expectEqual(graph.unavailable_boxy_reads[ordinal], walker.unavailable_boxy_read);
+            defer allocator.free(deps);
+            try std.testing.expectEqualSlices(Read, graph.deps[ordinal], deps);
         }
         const decoded = walker.summaries.count();
         const edges = walker.summary_templates.items.len;
@@ -86,8 +157,8 @@ test "Boxy selection retains imported representation readiness and shares cyclic
             for (0..roots.len) |position| {
                 const ordinal = if (round % 2 == 0) position else roots.len - 1 - position;
                 const deps = try walker.dependencies(roots[ordinal], @intCast(ordinal));
-                allocator.free(deps);
-                try std.testing.expectEqual(graph.unavailable_boxy_reads[ordinal], walker.unavailable_boxy_read);
+                defer allocator.free(deps);
+                try std.testing.expectEqualSlices(Read, graph.deps[ordinal], deps);
             }
         }
         try std.testing.expectEqual(decoded, walker.summaries.count());
@@ -97,12 +168,12 @@ test "Boxy selection retains imported representation readiness and shares cyclic
     }
 
     const FailureCase = struct {
-        fn run(a: Allocator, module: *checked.CheckedModuleArtifact, imports: []const checked.ImportedModuleView, requested: []const Root) Allocator.Error!void {
-            var candidate = try buildForBoxySelection(a, &.{module}, .{ .root = checked.loweringView(module), .imports = imports }, requested);
+        fn run(a: Allocator, modules: []const *const checked.CheckedModuleArtifact, requested: []const Root) Allocator.Error!void {
+            var candidate = try graph_mod.build(a, modules, requested);
             defer candidate.deinit(a);
         }
     };
-    try std.testing.checkAllAllocationFailures(allocator, FailureCase.run, .{ consumer, views[1..], @as([]const Root, &roots) });
+    try std.testing.checkAllAllocationFailures(allocator, FailureCase.run, .{ @as([]const *const checked.CheckedModuleArtifact, artifacts), @as([]const Root, &roots) });
 }
 
 test "CTFE root classification resolves nominal backings throughout the checked program" {
@@ -134,8 +205,8 @@ test "CTFE root classification resolves nominal backings throughout the checked 
         // imports in order; `Holder` is the program's only import.
         try std.testing.expectEqual(@as(usize, 2), parsed.import_artifacts.len);
         const holder = &parsed.import_artifacts[1];
-        try std.testing.expectEqual(@as(usize, 1), consumer.root_requests.compile_time_requests.items().len);
-        const request = consumer.root_requests.compile_time_requests.items()[0];
+        try std.testing.expectEqual(@as(usize, 1), consumer.root_requests.compile_time_schedule.items().len);
+        const request = consumer.root_requests.compileTimeRequests().at(0);
         // A nominal can be supplied by the ownership anchor, a platform
         // relation, or an ordinary import. None needs a pending CTFE root.
         const root: Root = .{ .module = 0, .root = request.compile_time_root.get().?, .request = request };
@@ -176,7 +247,8 @@ test "a publication's strategy alone decides which evaluator stores a function-h
         var holding: usize = 0;
         var memo: FunctionTypeMemo = .{};
         defer memo.deinit(allocator);
-        for (module.root_requests.compile_time_requests.items()) |request| {
+        for (module.root_requests.compile_time_schedule.items()) |request_order| {
+            const request = module.root_requests.requests.items()[request_order];
             const root_id = request.compile_time_root.get().?;
             const root = module.compile_time_roots.root(root_id);
             if (root.kind != .constant) continue;
@@ -210,7 +282,8 @@ fn expectSharedDependencies(source: []const u8, imports: []const Inspected.Modul
     var roots = std.ArrayList(Root).empty;
     defer roots.deinit(allocator);
     for (modules.items, 0..) |module, index| {
-        for (module.root_requests.compile_time_requests.items()) |request| {
+        for (module.root_requests.compile_time_schedule.items()) |request_order| {
+            const request = module.root_requests.requests.items()[request_order];
             try roots.append(allocator, .{ .module = @intCast(index), .root = request.compile_time_root.get().?, .request = request });
         }
     }
@@ -231,7 +304,7 @@ fn expectSharedDependencies(source: []const u8, imports: []const Inspected.Modul
             try std.testing.expect(evidence_probe.pending.items.len > 0);
             const targets = try allocator.dupe(TemplateKey, evidence_probe.pending.items);
             defer allocator.free(targets);
-            const reads = try allocator.dupe(u32, evidence_probe.reads.items);
+            const reads = try allocator.dupe(Read, evidence_probe.reads.items);
             defer allocator.free(reads);
             evidence_probe.pending.clearRetainingCapacity();
             evidence_probe.reads.clearRetainingCapacity();
@@ -239,7 +312,7 @@ fn expectSharedDependencies(source: []const u8, imports: []const Inspected.Modul
             try evidence_probe.nodes.append(allocator, id);
             try evidence_probe.drainNodes(@intCast(module_index));
             try std.testing.expectEqualSlices(TemplateKey, targets, evidence_probe.pending.items);
-            try std.testing.expectEqualSlices(u32, reads, evidence_probe.reads.items);
+            try std.testing.expectEqualSlices(Read, reads, evidence_probe.reads.items);
             probed_evidence = true;
             break :evidence;
         }
@@ -247,7 +320,7 @@ fn expectSharedDependencies(source: []const u8, imports: []const Inspected.Modul
     try std.testing.expect(probed_evidence);
     var shared = try Walker.init(allocator, modules.items, roots.items);
     defer shared.deinit();
-    var expected = std.ArrayList([]const u32).empty;
+    var expected = std.ArrayList([]const Read).empty;
     defer {
         for (expected.items) |deps| allocator.free(deps);
         expected.deinit(allocator);
@@ -264,8 +337,8 @@ fn expectSharedDependencies(source: []const u8, imports: []const Inspected.Modul
         total_reads += deps.len;
         const actual = try shared.dependencies(root, @intCast(ordinal));
         defer allocator.free(actual);
-        try std.testing.expectEqualSlices(u32, deps, actual);
-        for (actual) |dependency| try std.testing.expect(dependency != ordinal);
+        try std.testing.expectEqualSlices(Read, deps, actual);
+        for (actual) |dependency| try std.testing.expect(dependency.producer != ordinal);
     }
     try std.testing.expect(total_reads > 0);
     const decoded = shared.summaries.count();
@@ -279,7 +352,7 @@ fn expectSharedDependencies(source: []const u8, imports: []const Inspected.Modul
         ordinal -= 1;
         const actual = try shared.dependencies(roots.items[ordinal], @intCast(ordinal));
         defer allocator.free(actual);
-        try std.testing.expectEqualSlices(u32, expected.items[ordinal], actual);
+        try std.testing.expectEqualSlices(Read, expected.items[ordinal], actual);
     }
     try std.testing.expectEqual(decoded, shared.summaries.count());
     try std.testing.expectEqual(templates_len, shared.summary_templates.items.len);
@@ -329,4 +402,74 @@ test "checked dependency summaries preserve function-valued constant reads" {
         \\first = chosen(1.I64)
         \\second = chosen(2.I64)
     , &.{});
+}
+
+test "polymorphic constant instances read no instance that reads them back" {
+    const allocator = std.testing.allocator;
+    // `program`'s canonical instance requires a `description` instance of
+    // its own type, and its body reads `store` at `store`'s canonical type,
+    // whose instance reads a `description` instance in turn.
+    var parsed = try Inspected.parseProgram(allocator, .module,
+        \\module [program]
+        \\description = Hidden
+        \\store = { d: description }
+        \\program = {
+        \\    a: [store.d, Shown],
+        \\    b: match store.d {
+        \\        Hidden => "hidden"
+        \\    },
+        \\}
+    , &.{}, .{ .io = std.testing.io, .roots = .published_only });
+    defer parsed.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), parsed.checker.problems.problems.items.len);
+    var modules = std.ArrayList(*const checked.CheckedModuleArtifact).empty;
+    defer modules.deinit(allocator);
+    try modules.append(allocator, &parsed.checked_artifact);
+    for (parsed.import_artifacts) |*artifact| try modules.append(allocator, artifact);
+    var roots = std.ArrayList(Root).empty;
+    defer roots.deinit(allocator);
+    var instances: usize = 0;
+    for (modules.items, 0..) |module, index| {
+        var requests = module.root_requests.compileTimeRequests().iterator();
+        while (requests.next()) |request| {
+            const root = request.compile_time_root.get().?;
+            if (module.compile_time_roots.root(root).literal_argument) |argument| {
+                if (argument.site.kind == .constant_instance) instances += 1;
+            }
+            try roots.append(allocator, .{ .module = @intCast(index), .root = root, .request = request });
+        }
+    }
+    // The canonical instance of each constant, and the instances other
+    // frames require.
+    try std.testing.expect(instances > 3);
+    var graph = try graph_mod.build(allocator, modules.items, roots.items);
+    defer graph.deinit(allocator);
+    // Depth-first search for a cycle: 0 unvisited, 1 on the stack, 2 done.
+    const states = try allocator.alloc(u8, roots.items.len);
+    defer allocator.free(states);
+    @memset(states, 0);
+    const Frame = struct { root: u32, next: u32 };
+    var stack = std.ArrayList(Frame).empty;
+    defer stack.deinit(allocator);
+    for (0..roots.items.len) |start| {
+        if (states[start] != 0) continue;
+        states[start] = 1;
+        try stack.append(allocator, .{ .root = @intCast(start), .next = 0 });
+        while (stack.items.len != 0) {
+            const top = &stack.items[stack.items.len - 1];
+            const deps = graph.deps[top.root];
+            if (top.next == deps.len) {
+                states[top.root] = 2;
+                _ = stack.pop();
+                continue;
+            }
+            const producer = deps[top.next].producer;
+            top.next += 1;
+            try std.testing.expect(states[producer] != 1);
+            if (states[producer] == 0) {
+                states[producer] = 1;
+                try stack.append(allocator, .{ .root = producer, .next = 0 });
+            }
+        }
+    }
 }

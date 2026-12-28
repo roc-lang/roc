@@ -57,10 +57,10 @@ pub const StringLiteralId = enum(u32) { _ };
 /// Identifier for a compile-time-observed control-flow site.
 pub const ComptimeSiteId = enum(u32) { _ };
 
-/// Checked-blob identity borrowed only while a body draft is being built.
-pub const ConstBlobView = struct {
+/// An image-root string borrowed only while a body draft is being built.
+pub const ImageStringView = struct {
     module_bytes: [32]u8,
-    data: check.ConstStore.ConstBlobDataId,
+    image: check.ConstStore.ConstImageId,
     bytes: []const u8,
 };
 
@@ -101,7 +101,7 @@ pub const SharedLiteralBacking = struct {
     }
 };
 
-const ConstBlobKey = struct { module_bytes: [32]u8, data: check.ConstStore.ConstBlobDataId };
+const ImageStringKey = struct { module_bytes: [32]u8, image: check.ConstStore.ConstImageId };
 
 /// Owned string bytes plus the exact slice used by this literal.
 pub const StringLiteral = struct {
@@ -340,9 +340,6 @@ pub const FnTemplate = struct {
     /// Identity in the common frozen Monotype owner, stamped by lifting.
     /// Consumer-specific symbols and layout specializations never replace it.
     frozen_fn: collections.OptionalId(FnId) = .none,
-    /// Exact callable worker specialization key, emitted by SpecConstr:
-    /// SHA-256 template, callable-ABI, and capture-ABI digests in that order.
-    frozen_worker: ?[96]u8 = null,
     fn_def: FnDef,
     source_fn_ty: checked.CheckedTypeId,
     source_fn_key: names.TypeDigest,
@@ -403,7 +400,7 @@ pub const FnTemplate = struct {
 };
 
 comptime {
-    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(FnTemplate) == 464);
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(FnTemplate) == 368);
 }
 
 /// A specialized Monotype function.
@@ -879,8 +876,7 @@ fn methodTargetIdentityEql(
     right: static_dispatch.MethodTarget,
     right_callable_key: names.CanonicalTypeKey,
 ) bool {
-    return left.module_idx == right.module_idx and
-        left.def_idx == right.def_idx and
+    return left.def_idx == right.def_idx and
         valueEql(left.kind, right.kind) and
         keyBytesEql(left_callable_key, right_callable_key);
 }
@@ -915,7 +911,6 @@ fn writeMethodTarget(
         },
         .local_proc, .structural, .callable_binding => {},
     }
-    writeU32(hasher, target.module_idx);
     writeU32(hasher, @backingInt(target.def_idx));
     writeU8(hasher, @backingInt(target.kind));
     switch (target.kind) {
@@ -929,6 +924,7 @@ fn writeMethodTarget(
             writeU32(hasher, @backingInt(procedure.template.template));
         },
         .local_proc => |local| {
+            writeEvidenceModule(hasher, &local.module.bytes, site_names);
             writeU32(hasher, @backingInt(local.binder));
             writeU32(hasher, @backingInt(local.expr));
         },
@@ -971,7 +967,6 @@ test "function evidence identity uses checked callable type keys" {
     const left_targets = [_]check.ConstStore.ConstFnTargetEvidence{.{
         .view = .{},
         .method = .{
-            .module_idx = 3,
             .def_idx = @fromBackingInt(@intCast(4)),
             .kind = .{ .structural = .parser },
             .callable_ty = @fromBackingInt(@intCast(5)),
@@ -1466,11 +1461,11 @@ pub const StaticDataCandidateValue = union(enum) {
     /// Compiler-only data initializer. Runtime code reads its frozen value.
     runtime: ExprId,
     /// A non-empty list stored in a checked module's `ConstStore` whose items
-    /// reach no function value, crash, or checked error. Static data freezes
-    /// it straight from its stored node, which the candidate's static data
-    /// request names, through the target const plan of the candidate's type,
-    /// so no expression builds it or any of its items.
-    stored: StoredStaticList,
+    /// reach no function value, crash, or checked error, or a box or product
+    /// stored as an image. Static data freezes it straight from its stored
+    /// node or image, which the candidate's static data request names, so no
+    /// expression builds it or any of its parts.
+    stored,
 
     /// The compiler-only initializer expression, when one is needed.
     pub fn subexpression(self: StaticDataCandidateValue) ?ExprId {
@@ -1488,11 +1483,6 @@ pub const StaticDataCandidateValue = union(enum) {
             .stored => null,
         };
     }
-};
-
-/// A stored list that static data freezes from its `ConstStore` node.
-pub const StoredStaticList = struct {
-    item_count: u32,
 };
 
 /// Explicit result relation between independently specialized Monotype graphs.
@@ -1880,19 +1870,24 @@ pub const Stmt = union(enum(u8)) {
 /// Top-level or generated Monotype definition.
 pub const Def = struct {
     symbol: Common.Symbol,
-    fn_def: ?FnTemplate = null,
+    /// The function specialization this definition lowers, whose
+    /// `Fn.source` is the definition's function template.
     fn_id: collections.OptionalId(FnId) = .none,
-    /// Content identity of a definition that has no function template: a
-    /// static-data request thunk or a procedure-binding root, identified by
-    /// the checked request that produced it. Null when `fn_def` is present.
+    /// Content identity of a definition that has no function specialization:
+    /// a static-data request thunk or a procedure-binding root, identified by
+    /// the checked request that produced it. Null when `fn_id` is present.
     root_identity: ?names.TypeDigest = null,
+    /// Where the function is defined: the lambda it was written as, or for a
+    /// function that is not a source lambda, the expression it evaluates.
+    /// Debug info names this as the procedure's declaration.
+    decl_loc: base.SourceLoc,
     args: Span(TypedLocal),
     body: FnBody,
     ret: Type.TypeId,
 };
 
 comptime {
-    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(Def) == 536);
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(Def) == 80);
 }
 
 /// Body availability for a top-level or generated Monotype definition.
@@ -1928,12 +1923,21 @@ pub const SignatureVarStep = union(enum(u8)) {
 /// Nested function definition discovered before lifting.
 pub const NestedDef = struct {
     symbol: Common.Symbol,
-    fn_def: FnTemplate,
+    /// The function specialization this definition lowers, whose
+    /// `Fn.source` is the definition's function template.
     fn_id: FnId,
+    /// Where the function is defined: the lambda it was written as, or for a
+    /// function that is not a source lambda, the expression it evaluates.
+    /// Debug info names this as the procedure's declaration.
+    decl_loc: base.SourceLoc,
     args: Span(TypedLocal),
     body: ExprId,
     ret: Type.TypeId,
 };
+
+comptime {
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(NestedDef) == 36);
+}
 
 /// Source procedure names for runtime diagnostics, keyed by generated symbol.
 /// Procedure debug-name entry.
@@ -2035,13 +2039,33 @@ pub const RuntimeSchemaRequest = struct {
 pub const StaticDataValue = union(enum) {
     /// A checked constant's stored value, or one stored node of it.
     stored: Common.StaticDataRequest,
+    /// The stored image of a compile-time root that no constant names, such
+    /// as a `literal_argument` root's (design.md "Stored Images").
+    stored_root: StoredRootStaticData,
+    /// A part holding no function of a stored value holding one, stored as
+    /// an image of its own.
+    stored_image: StoredImageStaticData,
     /// A value-form expression its body keeps
     /// (`CompileTimeRootTable.inline_literals`), built by the candidate's
     /// initializer expression.
     inline_literal: InlineLiteralStaticData,
 };
 
-/// The value-form expression `expr` of `module` that its body keeps.
+/// The stored image `node` of `module`, at `checked_type` of that module.
+pub const StoredRootStaticData = struct {
+    module: checked.ModuleId,
+    node: checked.ConstNodeId,
+    checked_type: checked.CheckedTypeId,
+};
+
+/// The image node `node` of `module`'s constant store.
+pub const StoredImageStaticData = struct {
+    module: checked.ModuleId,
+    node: checked.ConstNodeId,
+};
+
+/// The value-form expression `expr` of `module` that its body keeps, or a
+/// non-empty list that is a part of one.
 pub const InlineLiteralStaticData = struct {
     module: checked.ModuleId,
     expr: can.CIR.Expr.Idx,
@@ -2126,17 +2150,17 @@ pub const ProgramView = struct {
     local_name_table: *const LocalNameTable,
     next_symbol: u32,
 
-    pub fn getComptimeValueRoot(self: ProgramView, id: Common.ComptimeValueRootId) Common.ComptimeValueRoot {
+    pub fn getComptimeValueRoot(self: *const ProgramView, id: Common.ComptimeValueRootId) Common.ComptimeValueRoot {
         return self.comptime_value_roots[@backingInt(id)];
     }
 
-    pub fn fnSource(self: ProgramView, id: FnId) FnTemplate {
+    pub fn fnSource(self: *const ProgramView, id: FnId) FnTemplate {
         const raw = @backingInt(id);
         if (raw >= self.fns.len) Common.invariant("Monotype function id referenced a missing specialization");
         return self.fns[raw].source;
     }
 
-    pub fn constFnEvidence(self: ProgramView, spans: ConstEvidenceSpans) check.ConstStore.ConstFnEvidenceVector {
+    pub fn constFnEvidence(self: *const ProgramView, spans: ConstEvidenceSpans) check.ConstStore.ConstFnEvidenceVector {
         return .{
             .nodes = self.const_fn_evidence[spans.nodes.start..][0..spans.nodes.len],
             .targets = self.const_fn_evidence_targets[spans.targets.start..][0..spans.targets.len],
@@ -2144,11 +2168,11 @@ pub const ProgramView = struct {
         };
     }
 
-    pub fn constFnEvidenceFrames(self: ProgramView, span: Span(check.ConstStore.ConstFnEvidenceFrame)) []const check.ConstStore.ConstFnEvidenceFrame {
+    pub fn constFnEvidenceFrames(self: *const ProgramView, span: Span(check.ConstStore.ConstFnEvidenceFrame)) []const check.ConstStore.ConstFnEvidenceFrame {
         return self.const_fn_evidence_frames[span.start..][0..span.len];
     }
 
-    pub fn procDebugName(self: ProgramView, symbol: Common.Symbol) ?names.ExportNameId {
+    pub fn procDebugName(self: *const ProgramView, symbol: Common.Symbol) ?names.ExportNameId {
         return self.proc_debug_names.get(symbol);
     }
 
@@ -2156,7 +2180,7 @@ pub const ProgramView = struct {
     /// ids. Active snapshots are rejected by graph-scoped sealing while the
     /// graph maps still exist; completed views must additionally be frozen and
     /// contain only in-bounds final type ids.
-    pub fn verifyCompletedTypeIds(self: ProgramView) ?CompletedTypeIdVerifyError {
+    pub fn verifyCompletedTypeIds(self: *const ProgramView) ?CompletedTypeIdVerifyError {
         if (!self.types.frozen) return .type_store_not_frozen;
 
         for (self.specs) |spec| {
@@ -2170,13 +2194,9 @@ pub const ProgramView = struct {
             if (!self.typeRefInBounds(fn_.source.mono_fn_ty)) return .fn_type_out_of_bounds;
         }
         for (self.defs) |def| {
-            if (def.fn_def) |fn_def| {
-                if (!self.typeRefInBounds(fn_def.mono_fn_ty)) return .def_type_out_of_bounds;
-            }
             if (!self.typeRefInBounds(def.ret)) return .def_type_out_of_bounds;
         }
         for (self.nested_defs) |def| {
-            if (!self.typeRefInBounds(def.fn_def.mono_fn_ty)) return .nested_def_type_out_of_bounds;
             if (!self.typeRefInBounds(def.ret)) return .nested_def_type_out_of_bounds;
         }
         for (self.exprs) |expr| {
@@ -2201,7 +2221,7 @@ pub const ProgramView = struct {
         return null;
     }
 
-    pub fn verifyCallTargets(self: ProgramView) ?CallTargetVerifyError {
+    pub fn verifyCallTargets(self: *const ProgramView) ?CallTargetVerifyError {
         for (self.defs) |def| {
             if (def.fn_id.get()) |fn_id| {
                 if (self.verifyFnDefinition(fn_id, def.args)) |err| return err;
@@ -2232,11 +2252,11 @@ pub const ProgramView = struct {
         return null;
     }
 
-    fn typeRefInBounds(self: ProgramView, ty: Type.TypeId) bool {
+    fn typeRefInBounds(self: *const ProgramView, ty: Type.TypeId) bool {
         return @backingInt(ty) < self.types.types.len;
     }
 
-    fn verifyFnDefinition(self: ProgramView, fn_id: FnId, args: Span(TypedLocal)) ?CallTargetVerifyError {
+    fn verifyFnDefinition(self: *const ProgramView, fn_id: FnId, args: Span(TypedLocal)) ?CallTargetVerifyError {
         const raw_fn = @backingInt(fn_id);
         if (raw_fn >= self.fns.len) return .local_fn_out_of_bounds;
         const raw_ty = @backingInt(self.fns[raw_fn].source.mono_fn_ty);
@@ -2247,6 +2267,156 @@ pub const ProgramView = struct {
         return null;
     }
 };
+
+/// One relation between a value's Monotype and its destination's that may
+/// relate two different Monotypes, so a row join may change a row through it
+/// (design.md "Row Joins"): a row widening, a typed boundary, a `return` and
+/// its function's result, and a nominal expression's or pattern's backing and
+/// its named type's backing. Every program records one for each of these it
+/// holds when it creates or rewrites it, and Lambda Solved finds the
+/// row-joined Monotypes from them (`RowJoins.joinedTypes`).
+pub const RowJoinEdge = struct {
+    value: Type.TypeId,
+    destination: Type.TypeId,
+};
+
+/// The join edge `expr` makes, reading its children's types from `program`
+/// (a Monotype or lifted program).
+pub fn exprRowJoinEdge(program: anytype, expr: Expr) ?RowJoinEdge {
+    return switch (expr.data) {
+        .row_widen => |widen| .{ .value = program.getExpr(widen.value).ty, .destination = expr.ty },
+        .typed_boundary => |boundary| .{ .value = program.getExpr(boundary.value).ty, .destination = expr.ty },
+        .return_ => |ret| .{ .value = program.getExpr(ret.value).ty, .destination = ret.target },
+        // A nominal value is solved against its named type's backing; a
+        // named type without one, and a compiler-generated `Fields` or
+        // `Field` backing, leave it unrelated.
+        .nominal => |backing| if (nominalExprJoinDestination(&program.types, expr.ty)) |destination|
+            .{ .value = program.getExpr(backing).ty, .destination = destination }
+        else
+            null,
+        .local,
+        .unit,
+        .@"unreachable",
+        .int_lit,
+        .frac_f32_lit,
+        .frac_f64_lit,
+        .dec_lit,
+        .str_lit,
+        .bytes_lit,
+        .static_data_candidate,
+        .comptime_value,
+        .list,
+        .tuple,
+        .record,
+        .record_update,
+        .tag,
+        .let_,
+        .lambda,
+        .def_ref,
+        .fn_def,
+        .fn_ref,
+        .call_value,
+        .call_proc,
+        .low_level,
+        .field_access,
+        .tuple_access,
+        .structural_eq,
+        .structural_hash,
+        .match_,
+        .if_,
+        .uninitialized,
+        .uninitialized_payload,
+        .if_initialized_payload,
+        .try_sequence,
+        .try_record_sequence,
+        .block,
+        .loop_,
+        .break_,
+        .continue_,
+        .join_point,
+        .jump,
+        .crash,
+        .checked_error,
+        .comptime_exhaustiveness_failed,
+        .dbg,
+        .expect_err,
+        .literal_rejected,
+        .expect,
+        => null,
+    };
+}
+
+/// The join edge `pat` makes: a nominal pattern's backing is bound against
+/// its named type's backing, or against the named type itself when it has
+/// none; a compiler-generated backing is bound at its own type.
+pub fn patRowJoinEdge(program: anytype, pat: Pat) ?RowJoinEdge {
+    return switch (pat.data) {
+        .nominal => |backing| if (nominalPatJoinDestination(&program.types, pat.ty)) |destination|
+            .{ .value = program.getPat(backing).ty, .destination = destination }
+        else
+            null,
+        .bind,
+        .wildcard,
+        .as,
+        .record,
+        .tuple,
+        .list,
+        .tag,
+        .int_lit,
+        .dec_lit,
+        .frac_f32_lit,
+        .frac_f64_lit,
+        .str_lit,
+        .str_pattern,
+        => null,
+    };
+}
+
+/// The join edge `stmt` makes.
+pub fn stmtRowJoinEdge(program: anytype, stmt: Stmt) ?RowJoinEdge {
+    return switch (stmt) {
+        .return_ => |ret| .{ .value = program.getExpr(ret.value).ty, .destination = ret.target },
+        .uninitialized,
+        .let_,
+        .expr,
+        .expect,
+        .dbg,
+        .crash,
+        .checked_error,
+        => null,
+    };
+}
+
+/// What a nominal expression of type `ty` joins its backing's type against:
+/// its named type's backing, or nothing when the named type has none or its
+/// backing is compiler-generated.
+pub fn nominalExprJoinDestination(types: *const Type.Store, ty: Type.TypeId) ?Type.TypeId {
+    if (generatedBacking(types, ty)) return null;
+    return namedBacking(types, ty);
+}
+
+/// What a nominal pattern of type `ty` binds its backing pattern's type
+/// against: its named type's backing, or the named type itself when it has
+/// none, and nothing when its backing is compiler-generated.
+pub fn nominalPatJoinDestination(types: *const Type.Store, ty: Type.TypeId) ?Type.TypeId {
+    if (generatedBacking(types, ty)) return null;
+    return namedBacking(types, ty) orelse ty;
+}
+
+fn namedBacking(types: *const Type.Store, ty: Type.TypeId) ?Type.TypeId {
+    const content = types.get(ty);
+    if (content != .named) return null;
+    return if (content.named.backing.get()) |backing| backing.ty else null;
+}
+
+/// Whether `ty` is a `Fields` or `Field` nominal, whose backing the compiler
+/// generates.
+fn generatedBacking(types: *const Type.Store, ty: Type.TypeId) bool {
+    const content = types.get(ty);
+    if (content != .named) return false;
+    const owner = content.named.builtin_owner.get() orelse return false;
+    return owner == .fields or owner == .field;
+}
 
 /// Mutable builder-side Monotype program storage plus side arrays.
 pub const ProgramBuilder = struct {
@@ -2286,7 +2456,8 @@ pub const ProgramBuilder = struct {
     string_literals: ProgramList(StringLiteral, "string_literals"),
     /// Backing pool for `FnBody.hosted` spans.
     signature_var_steps: ProgramList(SignatureVarStep, "signature_var_steps") = .empty,
-    const_blob_backings: std.AutoHashMapUnmanaged(ConstBlobKey, *SharedLiteralBacking) = .empty,
+    image_strings: std.AutoHashMapUnmanaged(ImageStringKey, *SharedLiteralBacking) = .empty,
+    file_backings: std.AutoHashMapUnmanaged([32]u8, *SharedLiteralBacking) = .empty,
     proc_debug_names: ProcDebugNameMap,
     roots: ProgramList(Root, "roots"),
     literal_roots: ProgramList(LiteralRoot, "literal_roots"),
@@ -2298,6 +2469,11 @@ pub const ProgramBuilder = struct {
     comptime_value_reads: ProgramList(Common.ComptimeValueRoot, "comptime_value_reads"),
     runtime_schema_requests: ProgramList(RuntimeSchemaRequest, "runtime_schema_requests"),
     static_data_values: ProgramList(StaticDataValue, "static_data_values"),
+    /// Every join edge among this program's rows (`RowJoinEdge`).
+    row_join_edges: std.ArrayList(RowJoinEdge) = .empty,
+    /// Debug builds: whether a body's reserved rows still wait for their
+    /// copy, during which nothing else may add, change or read rows.
+    rows_copying: if (@import("builtin").mode == .debug) bool else void = if (@import("builtin").mode == .debug) false else {},
     /// Immutable descriptors live outside hot expression rows.
     comptime_value_roots: ProgramList(Common.ComptimeValueRoot, "comptime_value_roots") = .empty,
     comptime_sites: ProgramList(ComptimeSite, "comptime_sites"),
@@ -2423,6 +2599,7 @@ pub const ProgramBuilder = struct {
         }
         try result.local_names.appendSlice(allocator, self.local_names.unsafeRawItemsForView());
         result.local_name_table = try self.local_name_table.clone(allocator);
+        try result.row_join_edges.appendSlice(allocator, self.row_join_edges.items);
         result.next_symbol = self.next_symbol;
         result.current_loc = self.current_loc;
         result.current_region = self.current_region;
@@ -2430,6 +2607,7 @@ pub const ProgramBuilder = struct {
     }
 
     pub fn deinit(self: *ProgramBuilder) void {
+        self.row_join_edges.deinit(self.allocator);
         self.local_name_table.deinit(self.allocator);
         self.local_names.deinit(self.allocator);
         self.stmt_regions.deinit(self.allocator);
@@ -2453,9 +2631,12 @@ pub const ProgramBuilder = struct {
         self.literal_root_by_identity.deinit(self.allocator);
         self.proc_debug_names.deinit();
         for (self.string_literals.unsafeRawItemsForView()) |literal| literal.deinit(self.allocator);
-        var backings = self.const_blob_backings.valueIterator();
+        var backings = self.image_strings.valueIterator();
         while (backings.next()) |owner| owner.*.release();
-        self.const_blob_backings.deinit(self.allocator);
+        self.image_strings.deinit(self.allocator);
+        var files = self.file_backings.valueIterator();
+        while (files.next()) |owner| owner.*.release();
+        self.file_backings.deinit(self.allocator);
         self.string_literals.deinit(self.allocator);
         self.signature_var_steps.deinit(self.allocator);
         self.if_branches.deinit(self.allocator);
@@ -2556,10 +2737,6 @@ pub const ProgramBuilder = struct {
         return self.nested_defs.unsafeRawItemsForView()[@backingInt(id)];
     }
 
-    pub fn setNestedDefSource(self: *ProgramBuilder, id: NestedDefId, source: FnTemplate) void {
-        self.nested_defs.getPtrImmediate(@backingInt(id)).fn_def = source;
-    }
-
     pub fn nestedDefsView(self: *const ProgramBuilder) []const NestedDef {
         return self.nested_defs.unsafeRawItemsForView();
     }
@@ -2646,12 +2823,30 @@ pub const ProgramBuilder = struct {
         return id;
     }
 
+    /// Mark whether a body's reserved rows still wait for their copy.
+    pub fn setRowsCopying(self: *ProgramBuilder, copying: bool) void {
+        if (@import("builtin").mode == .debug) self.rows_copying = copying;
+    }
+
+    fn assertRowsNotCopying(self: *const ProgramBuilder) void {
+        if (@import("builtin").mode == .debug and self.rows_copying) {
+            Common.invariant("Monotype program rows were used while a body's reserved rows were unwritten");
+        }
+    }
+
     pub fn addExpr(self: *ProgramBuilder, expr: Expr) std.mem.Allocator.Error!ExprId {
+        self.assertRowsNotCopying();
         const id: ExprId = @fromBackingInt(@intCast(@as(u32, @intCast(self.exprs.len()))));
         try self.exprs.append(self.allocator, expr);
         try self.expr_locs.append(self.allocator, self.current_loc);
         try self.expr_regions.append(self.allocator, self.current_region);
+        if (exprRowJoinEdge(self, expr)) |edge| try self.row_join_edges.append(self.allocator, edge);
         return id;
+    }
+
+    /// The source location `addExpr` recorded for `id`.
+    pub fn exprLoc(self: *const ProgramBuilder, id: ExprId) base.SourceLoc {
+        return self.expr_locs.get(@backingInt(id));
     }
 
     pub fn exprsView(self: *const ProgramBuilder) []const Expr {
@@ -2663,6 +2858,7 @@ pub const ProgramBuilder = struct {
     }
 
     pub fn getExpr(self: *const ProgramBuilder, id: ExprId) Expr {
+        self.assertRowsNotCopying();
         return self.exprs.unsafeRawItemsForView()[@backingInt(id)];
     }
 
@@ -2670,8 +2866,10 @@ pub const ProgramBuilder = struct {
         return self.exprs.get(index);
     }
 
-    pub fn setExpr(self: *ProgramBuilder, id: ExprId, expr: Expr) void {
+    pub fn setExpr(self: *ProgramBuilder, id: ExprId, expr: Expr) std.mem.Allocator.Error!void {
+        self.assertRowsNotCopying();
         self.exprs.set(@backingInt(id), expr);
+        if (exprRowJoinEdge(self, expr)) |edge| try self.row_join_edges.append(self.allocator, edge);
     }
 
     pub fn patCount(self: *const ProgramBuilder) usize {
@@ -2679,6 +2877,7 @@ pub const ProgramBuilder = struct {
     }
 
     pub fn getPat(self: *const ProgramBuilder, id: PatId) Pat {
+        self.assertRowsNotCopying();
         return self.pats.unsafeRawItemsForView()[@backingInt(id)];
     }
 
@@ -2728,16 +2927,20 @@ pub const ProgramBuilder = struct {
     }
 
     pub fn addPat(self: *ProgramBuilder, pat: Pat) std.mem.Allocator.Error!PatId {
+        self.assertRowsNotCopying();
         const id: PatId = @fromBackingInt(@intCast(@as(u32, @intCast(self.pats.len()))));
         try self.pats.append(self.allocator, pat);
+        if (patRowJoinEdge(self, pat)) |edge| try self.row_join_edges.append(self.allocator, edge);
         return id;
     }
 
     pub fn addStmt(self: *ProgramBuilder, stmt: Stmt) std.mem.Allocator.Error!StmtId {
+        self.assertRowsNotCopying();
         const id: StmtId = @fromBackingInt(@intCast(@as(u32, @intCast(self.stmts.len()))));
         try self.stmts.append(self.allocator, stmt);
         try self.stmt_locs.append(self.allocator, self.current_loc);
         try self.stmt_regions.append(self.allocator, self.current_region);
+        if (stmtRowJoinEdge(self, stmt)) |edge| try self.row_join_edges.append(self.allocator, edge);
         return id;
     }
 
@@ -2766,14 +2969,26 @@ pub const ProgramBuilder = struct {
         return try self.addStringView(text, 0, @intCast(text.len));
     }
 
-    /// Restore a checked blob as a literal, copying each owner-relative
-    /// checked blob at most once.
-    pub fn addConstBlobView(self: *ProgramBuilder, module_bytes: [32]u8, data: check.ConstStore.ConstBlobDataId, bytes: []const u8) std.mem.Allocator.Error!StringLiteralId {
+    /// The importer already identified these exact bytes. Give all modules'
+    /// references one immutable owner, without comparing their copies again.
+    pub fn addFileLiteral(self: *ProgramBuilder, digest: base.SourceDigest, bytes: []const u8) std.mem.Allocator.Error!StringLiteralId {
+        const slot = try self.file_backings.getOrPut(self.allocator, digest.bytes);
+        if (!slot.found_existing) {
+            errdefer _ = self.file_backings.remove(digest.bytes);
+            slot.value_ptr.* = try SharedLiteralBacking.init(self.allocator, bytes);
+        }
+        const owner = slot.value_ptr.*;
+        std.debug.assert(owner.bytes.len == bytes.len);
+        return self.addSharedStringView(owner, 0, @intCast(bytes.len), 0, @intCast(bytes.len));
+    }
+
+    /// Restore a string literal from a checked image, copying its bytes once.
+    pub fn addImageString(self: *ProgramBuilder, module_bytes: [32]u8, image: check.ConstStore.ConstImageId, bytes: []const u8) std.mem.Allocator.Error!StringLiteralId {
         const len = std.math.cast(u32, bytes.len) orelse return error.OutOfMemory;
-        const key = ConstBlobKey{ .module_bytes = module_bytes, .data = data };
-        const owner = self.const_blob_backings.get(key) orelse blk: {
+        const key = ImageStringKey{ .module_bytes = module_bytes, .image = image };
+        const owner = self.image_strings.get(key) orelse blk: {
             const created = try SharedLiteralBacking.init(self.allocator, bytes);
-            self.const_blob_backings.put(self.allocator, key, created) catch |err| {
+            self.image_strings.put(self.allocator, key, created) catch |err| {
                 created.release();
                 return err;
             };
@@ -3099,17 +3314,28 @@ test "monotype ast declarations are referenced" {
     std.testing.refAllDecls(@This());
 }
 
-test "restored constant blob views share storage across IR ownership transfers" {
+test "whole-file imports share their owner across modules" {
+    var program = ProgramBuilder.init(std.testing.allocator);
+    defer program.deinit();
+    const a = "example";
+    const b = try std.testing.allocator.dupe(u8, a);
+    defer std.testing.allocator.free(b);
+    const digest = base.SourceDigest.of(a);
+    const first = try program.addFileLiteral(digest, a);
+    const second = try program.addFileLiteral(digest, b);
+    try std.testing.expectEqual(program.stringLiteral(first).shared.?, program.stringLiteral(second).shared.?);
+    try std.testing.expectEqualStrings(a, program.stringLiteral(second).text());
+}
+
+test "restored image strings share storage across IR ownership transfers" {
     const gpa = std.testing.allocator;
-    var const_store = check.ConstStore.ConstStore.init(gpa);
-    defer const_store.deinit();
-    const data = try const_store.addBlobData("abcdefgh");
+    const image: check.ConstStore.ConstImageId = @fromBackingInt(7);
 
     var program = ProgramBuilder.init(gpa);
     var program_alive = true;
     defer if (program_alive) program.deinit();
-    const a = try program.addConstBlobView(@splat(0), data, "abcdefgh");
-    const b = try program.addConstBlobView(@splat(0), data, "abcdefgh");
+    const a = try program.addImageString(@splat(0), image, "abcdefgh");
+    const b = try program.addImageString(@splat(0), image, "abcdefgh");
     const first = program.string_literals.get(@backingInt(a));
     const second = program.string_literals.get(@backingInt(b));
     try std.testing.expectEqual(first.backing.ptr, second.backing.ptr);
@@ -3201,7 +3427,7 @@ test "completed monotype type id verifier requires frozen in-bounds type ids" {
 
     var out_of_bounds_expr = program.getExpr(expr_id);
     out_of_bounds_expr.ty = @fromBackingInt(@intCast(99));
-    program.setExpr(expr_id, out_of_bounds_expr);
+    try program.setExpr(expr_id, out_of_bounds_expr);
     try std.testing.expectEqual(
         CompletedTypeIdVerifyError.expr_type_out_of_bounds,
         program.view().verifyCompletedTypeIds().?,
@@ -3264,6 +3490,7 @@ test "monotype call target verifier checks local slots" {
         try program.defs.append(std.testing.allocator, .{
             .symbol = undefined, // symbol is not inspected by the call-target verifier
             .fn_id = .some(fn_id),
+            .decl_loc = base.SourceLoc.none,
             .args = Span(TypedLocal).empty(),
             .body = .{ .hosted = .empty() },
             .ret = unit_ty,
@@ -3333,7 +3560,7 @@ test "setExpr resolves slot after RHS append" {
     const target = try program.addExpr(.{ .ty = unit_ty, .data = .unit });
     const rhs = try program.addExpr(.{ .ty = unit_ty, .data = .uninitialized });
 
-    program.setExpr(target, .{ .ty = unit_ty, .data = .{ .nominal = rhs } });
+    try program.setExpr(target, .{ .ty = unit_ty, .data = .{ .nominal = rhs } });
 
     try std.testing.expectEqual(ExprData{ .nominal = rhs }, program.getExpr(target).data);
 }

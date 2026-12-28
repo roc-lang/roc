@@ -35,9 +35,15 @@ pub const ConcurrentU64 = @import("ConcurrentU64.zig").ConcurrentU64;
 pub const SmallStringInterner = @import("SmallStringInterner.zig");
 
 pub const invariant = @import("invariant.zig").invariant;
+/// Whether this build checks what a cache entry it reads contains, beyond
+/// the length its file records at both ends: Debug builds only (design.md
+/// "Cache storage"). Every other property of an entry is a compiler
+/// invariant, so a content check that fails calls `invariant`.
+pub const checks_cache_contents = builtin.mode == .debug;
 /// Tests that pin a compiler invariant firing, by running the violation in a
 /// child copy of the test binary.
 pub const death_test = @import("death_test.zig");
+pub const expect_err_message = @import("expect_err_message.zig");
 /// Per-thread record of in-flight compiler work, printed when the compiler
 /// crashes.
 pub const ice_context = @import("ice_context.zig");
@@ -89,7 +95,7 @@ pub const byte_encoding = @import("byte_encoding.zig");
 pub const line_record = @import("line_record.zig");
 
 /// Allocator wrapper that recycles freed large blocks instead of unmapping them.
-pub const LargeBlockAllocator = @import("LargeBlockAllocator.zig");
+pub const LargeBlockAllocator = @import("LargeBlockAllocator.zig").LargeBlockAllocator;
 /// Logical CPU counts used to size worker pools.
 pub const cpu_count = @import("cpu_count.zig");
 /// Developer-only environment variables, read only by compilers built with developer diagnostics.
@@ -97,20 +103,47 @@ pub const dev_diagnostics = @import("dev_diagnostics.zig");
 /// Settings only tests may change; production builds fix them at compile time.
 pub const TestSwitch = @import("test_switch.zig").TestSwitch;
 
-var default_large_blocks: LargeBlockAllocator = LargeBlockAllocator.init(defaultBackingGpa());
+/// The compiler's allocator for requests of up to 32 KiB.
+pub const SmallBlockAllocator = @import("SmallBlockAllocator.zig");
+
+var default_small_blocks: SmallBlockAllocator = .init;
+var default_large_blocks: LargeBlockAllocator(defaultBackingGpa()) = .{};
+
+/// The Debug-build allocator wrapper that makes stale borrows fail; see
+/// `src/stale_borrow_allocator.zig`.
+pub const StaleBorrowAllocator = @import("stale_borrow_allocator");
+
+var default_stale_borrow: if (StaleBorrowAllocator.available) StaleBorrowAllocator else void =
+    if (StaleBorrowAllocator.available) StaleBorrowAllocator.init(default_large_blocks.allocator(), .{}) else {};
+
+/// Whether small requests go to `SmallBlockAllocator`: on targets without libc,
+/// and where it measures faster than libc's malloc (musl and macOS).
+const uses_small_block_pool = builtin.target.os.tag != .freestanding and
+    (!builtin.link_libc or builtin.target.abi.isMusl() or builtin.target.os.tag.isDarwin());
 
 fn defaultBackingGpa() std.mem.Allocator {
-    if (builtin.link_libc and !builtin.target.abi.isMusl()) return std.heap.c_allocator;
+    if (uses_small_block_pool) return default_small_blocks.allocator();
+    if (builtin.target.os.tag == .freestanding) return std.heap.wasm_allocator;
+    return std.heap.c_allocator;
+}
+
+/// Non-tracing storage for Roc values during in-process evaluation. Sharing
+/// the compiler's small-block pool lets execution reuse pages freed by lowering.
+pub fn runtimeBytesAllocator() std.mem.Allocator {
+    if (uses_small_block_pool) return default_small_blocks.allocator();
+    if (builtin.target.os.tag == .freestanding) return std.heap.wasm_allocator;
     return std.heap.smp_allocator;
 }
 
 /// The default general-purpose allocator for the current target (fast, not leak-checking).
-/// Large blocks are recycled by `LargeBlockAllocator`; everything else goes to libc's
-/// malloc (its ASan/Valgrind/LD_PRELOAD tooling, and on LLVM paths it's the allocator
-/// LLVM already uses)—except on musl, whose malloc is slow, where smp_allocator wins.
-/// Without libc it is smp_allocator, and wasm_allocator on freestanding.
+/// Large blocks are recycled by `LargeBlockAllocator`. Smaller requests go to
+/// `SmallBlockAllocator` on macOS, on musl and on targets without libc; with
+/// any other libc they go to libc's malloc. Freestanding targets use
+/// wasm_allocator. Debug builds off freestanding wrap it in
+/// `StaleBorrowAllocator`.
 pub fn defaultGpa() std.mem.Allocator {
     if (builtin.target.os.tag == .freestanding) return std.heap.wasm_allocator;
+    if (StaleBorrowAllocator.available) return default_stale_borrow.allocator();
     return default_large_blocks.allocator();
 }
 
@@ -119,7 +152,8 @@ test {
     const module_path_mod = @import("module_path.zig");
     std.testing.refAllDecls(ident);
     std.testing.refAllDecls(TextRankCache);
-    std.testing.refAllDecls(LargeBlockAllocator);
+    std.testing.refAllDecls(@import("LargeBlockAllocator.zig"));
+    std.testing.refAllDecls(SmallBlockAllocator);
     std.testing.refAllDecls(cpu_count);
     std.testing.refAllDecls(dev_diagnostics);
     std.testing.refAllDecls(TypeDigestHasher);
@@ -212,6 +246,7 @@ test "base tests" {
     std.testing.refAllDecls(@import("DataSpan.zig"));
     std.testing.refAllDecls(@import("eval_stack.zig"));
     std.testing.refAllDecls(@import("death_test.zig"));
+    if (StaleBorrowAllocator.available) std.testing.refAllDecls(@import("stale_borrow_test.zig"));
     std.testing.refAllDecls(@import("Ident.zig"));
     std.testing.refAllDecls(@import("ice_context.zig"));
     std.testing.refAllDecls(@import("InternedBytes.zig"));
@@ -227,6 +262,7 @@ test "base tests" {
     std.testing.refAllDecls(@import("signal_handler.zig"));
     std.testing.refAllDecls(@import("Scratch.zig"));
     std.testing.refAllDecls(@import("state_discipline.zig"));
+    std.testing.refAllDecls(@import("expect_err_message.zig"));
     std.testing.refAllDecls(@import("SExprTree.zig"));
     std.testing.refAllDecls(@import("SerialStringInterner.zig"));
     std.testing.refAllDecls(@import("SmallStringInterner.zig"));
@@ -236,6 +272,7 @@ test "base tests" {
     std.testing.refAllDecls(@import("StringLiteral.zig"));
     std.testing.refAllDecls(@import("table_storage_death_test.zig"));
     std.testing.refAllDecls(@import("target.zig"));
+    std.testing.refAllDecls(@import("annotation_positions.zig"));
     std.testing.refAllDecls(@import("url.zig"));
     std.testing.refAllDecls(@import("doc_comment.zig"));
 }

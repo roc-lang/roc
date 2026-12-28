@@ -11,6 +11,11 @@ const checked = check.CheckedModule;
 const LIR = lir_core.LIR;
 const LiteralDemand = @import("literal_demand.zig");
 
+/// The most parameters a demand-shaped procedure can have (design.md
+/// "Specialization By Demand"). ARC borrows every parameter holding a demand
+/// hole, and it owns every parameter past the positions it tracks.
+pub const max_demand_shaped_params = LIR.tracked_param_count;
+
 /// Span into one of a post-check IR's flat side tables.
 ///
 /// The three post-check IRs all address their side tables the same way, so the
@@ -82,8 +87,8 @@ pub const CheckedModules = struct {
     /// does before it reads any of their bodies.
     pub fn demandBodyIndexes(self: CheckedModules) std.mem.Allocator.Error!void {
         try self.root.module.bodies().demandIndex();
-        for (self.root.relation_modules) |view| try view.checked_bodies.demandIndex();
-        for (self.imports) |view| try view.checked_bodies.demandIndex();
+        for (self.root.relation_modules) |*view| try view.checked_bodies.demandIndex();
+        for (self.imports) |*view| try view.checked_bodies.demandIndex();
     }
 };
 

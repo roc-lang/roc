@@ -14,7 +14,7 @@ main! : List(String) -> Try({}, _)
 tag_tuple : Value((a, b, c))
 ~~~
 # EXPECTED
-ASCII CONTROL CHARACTER - :0:0:0:0
+ASCII CONTROL CHARACTER - fuzz_crash_048.md:4:12:4:13
 UNDECLARED TYPE - fuzz_crash_048.md:2:7:2:12
 UNDECLARED TYPE - fuzz_crash_048.md:6:14:6:20
 UNDECLARED TYPE - fuzz_crash_048.md:7:13:7:18
@@ -30,9 +30,11 @@ DECLARATION HAS NO VALUE - fuzz_crash_048.md:7:1:7:29
 	(report
 		(severity runtime_error)
 		(title "ASCII Control Character")
+		(region (start 4 12) (end 4 13))
 		(headline
 			(reflow "ASCII control characters are not allowed in Roc source code."))
-		(document))
+		(document
+			(source-region (file "fuzz_crash_048.md") (start 4 12) (end 4 13) (annotation error) (line-text "add_one : (\u{11}"))))
 	(report
 		(severity runtime_error)
 		(title "Undeclared Type")
@@ -191,7 +193,7 @@ EndOfFile,
 			(ty-lookup (name "U64") (builtin))))
 	(d-let
 		(p-assign (ident "bar"))
-		(e-runtime-error (tag "erroneous_value_expr"))
+		(e-anno-only)
 		(annotation
 			(ty-malformed)))
 	(d-let
@@ -213,7 +215,7 @@ EndOfFile,
 					(ty-lookup (name "U32") (builtin))))))
 	(d-let
 		(p-assign (ident "main!"))
-		(e-runtime-error (tag "erroneous_value_expr"))
+		(e-anno-only)
 		(annotation
 			(ty-fn (effectful false)
 				(ty-apply (name "List") (builtin)
@@ -223,7 +225,7 @@ EndOfFile,
 					(ty-underscore)))))
 	(d-let
 		(p-assign (ident "tag_tuple"))
-		(e-runtime-error (tag "erroneous_value_expr"))
+		(e-anno-only)
 		(annotation
 			(ty-malformed))))
 ~~~

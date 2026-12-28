@@ -7,6 +7,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 const base = @import("base");
+const reporting = @import("reporting");
 const state_discipline = base.state_discipline;
 const collections = @import("collections");
 const parse = @import("parse");
@@ -20,6 +21,7 @@ const CoreCtx = ctx_mod.CoreCtx;
 
 const CIR = @import("CIR.zig");
 const DefaultCycles = @import("DefaultCycles.zig");
+const IndexedScratch = @import("IndexedScratch.zig").IndexedScratch;
 const Scope = @import("Scope.zig");
 
 const tokenize = parse.tokenize;
@@ -72,6 +74,8 @@ pub const ModuleInitContext = struct {
     compiler_version: ?[]const u8 = null,
     /// How this module's compile-time roots are established. See `Validation`.
     validation: Validation = .checking,
+    /// Which top-level `expect`s record their intermediate values.
+    expect_diagrams: ModuleEnv.ExpectDiagrams = .effectful,
     /// Whether this file is the build's entry module: the file the compiler was
     /// pointed at, rather than a module discovered inside some package.
     ///
@@ -256,6 +260,11 @@ expect_context: ExpectContext = .none,
 /// (zero outside any `expect`). A var whose declaring scope's index is below
 /// this was declared outside that `expect`, so the body cannot reassign it.
 expect_scope_floor: u32 = 0,
+/// The capture state of the top-level `expect` whose body is being
+/// canonicalized, if any (design.md "Expect Failure Diagrams").
+expect_capture: ?*ExpectCapture = null,
+/// Numbers the temporaries a diagrammed `expect` binds.
+expect_capture_tmp_counter: u32 = 0,
 scopes: std.ArrayList(Scope) = .empty,
 /// Identifier bindings of every open scope, each scope's listed from its
 /// `Scope.ident_head`.
@@ -326,14 +335,16 @@ is_entry_module: bool = false,
 pending_provides_entries: std.ArrayListUnmanaged(PendingProvidesEntry) = .empty,
 /// Tracks which pattern indices have been used/referenced
 used_patterns: collections.DenseMap(Pattern.Idx, void),
-/// Patterns for values that resolve from module-global storage rather than
-/// closure capture.
-globally_resolvable_patterns: collections.DenseMap(Pattern.Idx, void),
+/// Binders introduced by shorthand record fields, like `x` in `{ x, y }`.
+/// Their name is also the field's label, so an unused one is reported with
+/// advice to write the field as `x: _x`.
+shorthand_record_field_binders: collections.DenseMap(Pattern.Idx, void),
+/// Patterns no closure captures: those of values that resolve from
+/// module-global storage, and those of declarations with no implementation in a
+/// function body (`ModuleEnv.bodyless_local_defs`), which have no value.
+uncaptured_patterns: collections.DenseMap(Pattern.Idx, void),
 /// Builtin types that are automatically available in every non-Builtin module.
 builtin_auto_imported_types: collections.DenseMap(Ident.Idx, AutoImportedType),
-/// Auto-imported builtin type names that some type declaration in this
-/// source also declares. Only these can yield to a source declaration.
-builtin_type_names_declared_in_source: collections.DenseMap(Ident.Idx, void),
 /// Whether any import in this module was rejected. Valid modules never need
 /// the lexical recovery-table walk at source lookups.
 has_rejected_import_names: bool = false,
@@ -390,14 +401,9 @@ scratch_pattern_ids: base.Scratch(Pattern.Idx),
 /// Scratch free variables
 scratch_free_vars: base.Scratch(Pattern.Idx),
 /// Scratch captures (free variables being collected)
-scratch_captures: base.Scratch(Pattern.Idx),
+scratch_captures: PatternScratch,
 /// Scratch bound variables (for filtering out locally-bound vars from captures)
-scratch_bound_vars: base.Scratch(Pattern.Idx),
-/// Membership index over a run of `scratch_bound_vars`, rebuilt by
-/// `indexBoundVarsFrom` for each run of free vars checked against it. It is
-/// direct-indexed by pattern id and retained across queries, so a query
-/// clears only the entries the previous query put in it.
-bound_vars_index: collections.DenseMap(Pattern.Idx, void),
+scratch_bound_vars: PatternScratch,
 /// Scratch holding the bound-pattern set of each in-progress declaration (the
 /// `defining_bound_vars` span points into this). Kept separate from
 /// `scratch_bound_vars` so it survives across the body canonicalization without
@@ -416,14 +422,14 @@ defining_bound_positions: std.AutoHashMapUnmanaged(Pattern.Idx, u32) = .empty,
 scratch_reassign_targets: base.Scratch(Pattern.Idx),
 /// Local function declaration patterns that are visible as direct local
 /// procedures in the current canonicalization context.
-scratch_local_function_patterns: base.Scratch(Pattern.Idx),
+scratch_local_function_patterns: collections.IndexedStack(Pattern.Idx),
 /// Names declared in the current (and enclosing) block bodies, recorded from
 /// parser-owned declaration inventory so a lookup miss can tell "used before
 /// its local definition" apart from a genuinely unknown identifier. Each entry
 /// also carries the forward-reference markers used to classify
 /// use-before-definition vs mutual recursion at block end. Snapshot/rollback
 /// per block.
-scratch_block_local_defs: base.Scratch(BlockLocalDef),
+scratch_block_local_defs: IndexedScratch(BlockLocalDef, Ident.Idx, BlockLocalDef.key),
 /// Local type declarations found inside function bodies, including the types
 /// nested in their associated blocks.
 /// Collected during canonicalization, then added to all_statements at the end.
@@ -456,10 +462,13 @@ current_local_def_ident: ?Ident.Idx = null,
 /// lookup-hit path mark `refs_back` on that entry in O(1) when the def
 /// references its forward-referencer back. null when not in a local def body
 /// or the def has no resolvable name.
-current_local_def_index: ?usize = null,
+current_local_def_index: ?u32 = null,
 /// Counter for generating unique `#interp_N` locals in interpolated string
 /// desugaring.
 interp_tmp_counter: u32 = 0,
+/// Counter for generating unique `#var_update_N` locals, each holding the
+/// value of a var update call used as an expression.
+var_update_tmp_counter: u32 = 0,
 /// Whether the current declaration-pattern canonicalization should reuse
 /// existing mutable binders when it encounters `$name` patterns.
 allow_pattern_var_reuse: bool = false,
@@ -508,6 +517,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .in_statement_position = .lexical,
     .expect_context = .lexical,
     .expect_scope_floor = .lexical,
+    .expect_capture = .lexical,
+    .expect_capture_tmp_counter = .keyed,
     .scopes = .lexical,
     .ident_bindings = .lexical,
     .alias_bindings = .lexical,
@@ -535,9 +546,9 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .is_entry_module = .input,
     .pending_provides_entries = .settled,
     .used_patterns = .keyed,
-    .globally_resolvable_patterns = .keyed,
+    .shorthand_record_field_binders = .keyed,
+    .uncaptured_patterns = .keyed,
     .builtin_auto_imported_types = .input,
-    .builtin_type_names_declared_in_source = .input,
     .has_rejected_import_names = .keyed,
     .import_indices = .keyed,
     .parser_type_decl_states = .keyed,
@@ -566,7 +577,6 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .scratch_free_vars = .scratch,
     .scratch_captures = .scratch,
     .scratch_bound_vars = .scratch,
-    .bound_vars_index = .scratch,
     .scratch_defining_bound_vars = .frame_partitioned,
     .defining_bound_positions = .lexical,
     .scratch_reassign_targets = .scratch,
@@ -581,6 +591,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .current_local_def_ident = .lexical,
     .current_local_def_index = .lexical,
     .interp_tmp_counter = .keyed,
+    .var_update_tmp_counter = .keyed,
     .allow_pattern_var_reuse = .lexical,
     .var_binder_position = .lexical,
     .pattern_binders = .frame_partitioned,
@@ -619,6 +630,12 @@ fn debugAssertFramesBalanced(self: *const Self) void {
 const Ident = base.Ident;
 const Region = base.Region;
 
+fn patternKey(idx: Pattern.Idx) Pattern.Idx {
+    return idx;
+}
+
+const PatternScratch = IndexedScratch(Pattern.Idx, Pattern.Idx, patternKey);
+
 /// A name declared in a block body (for sequential local-let scoping). Recorded
 /// from parser-owned declaration inventory; used to recognize "used before its
 /// local definition".
@@ -640,6 +657,10 @@ const BlockLocalDef = struct {
     /// Set while canonicalizing THIS def's body if it references its
     /// forward-referencer back—completing a 2-cycle (mutual recursion).
     refs_back: bool = false,
+
+    fn key(self: BlockLocalDef) Ident.Idx {
+        return self.ident;
+    }
 };
 // ModuleEnv is already imported at the top
 const CalledVia = base.CalledVia;
@@ -973,9 +994,9 @@ pub fn deinit(
     self.active_decl_import_alias_entries.deinit(gpa);
     self.forward_prepared_import_aliases.deinit();
     self.used_patterns.deinit();
-    self.globally_resolvable_patterns.deinit();
+    self.shorthand_record_field_binders.deinit();
+    self.uncaptured_patterns.deinit();
     self.builtin_auto_imported_types.deinit();
-    self.builtin_type_names_declared_in_source.deinit();
     self.parser_type_decl_states.deinit();
     self.forward_prepared_type_decls.deinit(gpa);
     self.forward_type_scope_eligibility.deinit();
@@ -1003,7 +1024,6 @@ pub fn deinit(
     self.scratch_free_vars.deinit();
     self.scratch_captures.deinit();
     self.scratch_bound_vars.deinit();
-    self.bound_vars_index.deinit();
     self.scratch_defining_bound_vars.deinit();
     self.defining_bound_positions.deinit(gpa);
     self.scratch_reassign_targets.deinit();
@@ -1053,6 +1073,7 @@ fn initInternal(
 ) std.mem.Allocator.Error!Self {
     // Use env.gpa for all allocations since internal methods use self.env.gpa
     const gpa = env.gpa;
+    if (maybe_context) |context| env.expect_diagrams = context.expect_diagrams;
 
     // Create the canonicalizer with scopes
     var result = Self{
@@ -1063,11 +1084,12 @@ fn initInternal(
         .ident_bindings = .init(gpa),
         .alias_bindings = .init(gpa),
         .used_patterns = .init(gpa),
+        .shorthand_record_field_binders = .init(gpa),
         .forward_prepared_import_aliases = .init(gpa),
         .parser_type_decl_states = .init(gpa),
         .forward_type_scope_eligibility = .init(gpa),
         .active_decl_scopes = .init(gpa),
-        .globally_resolvable_patterns = .init(gpa),
+        .uncaptured_patterns = .init(gpa),
         .compiler_version = if (maybe_context) |context| context.compiler_version else null,
         .validation = if (maybe_context) |context| context.validation else .checking,
         // `initBuiltin` passes no context. A builtin module is never a default
@@ -1079,7 +1101,6 @@ fn initInternal(
         .active_decl_import_aliases = .init(gpa),
         .exposed_idents = .init(gpa),
         .builtin_auto_imported_types = .init(gpa),
-        .builtin_type_names_declared_in_source = .init(gpa),
         .alias_cycle_references = .init(gpa),
         .alias_cycle_scopes = .init(gpa),
         .value_forward_references = std.AutoHashMapUnmanaged(ValueForwardKey, Scope.ForwardReference){},
@@ -1100,13 +1121,12 @@ fn initInternal(
         .scratch_pattern_ids = try base.Scratch(Pattern.Idx).init(gpa),
         .type_var_scopes = .init(gpa),
         .scratch_free_vars = try base.Scratch(Pattern.Idx).init(gpa),
-        .scratch_captures = try base.Scratch(Pattern.Idx).init(gpa),
-        .scratch_bound_vars = try base.Scratch(Pattern.Idx).init(gpa),
-        .bound_vars_index = collections.DenseMap(Pattern.Idx, void).init(gpa),
+        .scratch_captures = .init(gpa),
+        .scratch_bound_vars = .init(gpa),
         .scratch_defining_bound_vars = try base.Scratch(Pattern.Idx).init(gpa),
         .scratch_reassign_targets = try base.Scratch(Pattern.Idx).init(gpa),
-        .scratch_local_function_patterns = try base.Scratch(Pattern.Idx).init(gpa),
-        .scratch_block_local_defs = try base.Scratch(BlockLocalDef).init(gpa),
+        .scratch_local_function_patterns = .init(gpa),
+        .scratch_block_local_defs = .init(gpa),
         .scratch_local_type_decls = try std.ArrayList(CIR.Statement.Idx).initCapacity(gpa, 0),
         .scratch_global_value_defs = try std.ArrayList(CIR.Def.Idx).initCapacity(gpa, 0),
         .assoc_alias_sink_arena = base.SingleThreadArena.init(gpa),
@@ -1124,7 +1144,6 @@ fn initInternal(
                 context.builtin_types.builtin_indices,
             );
             try result.setupAutoImportedBuiltinTypes(env, gpa);
-            try result.recordBuiltinTypeNamesDeclaredInSource();
         }
     }
 
@@ -1229,6 +1248,8 @@ const DeferredRef = struct {
     exposed_item: ?CIR.ExposedItem.Idx = null,
     /// Whether a file import binds the file's raw bytes rather than its text.
     file_import_is_bytes: bool = false,
+    /// For a shadowed type, where its import is written.
+    shadowed_region: ?Region = null,
 };
 
 /// Append a deferred import reference to the env's worklist. The node it
@@ -1261,6 +1282,8 @@ fn pushDeferredRef(self: *Self, ref: DeferredRef) std.mem.Allocator.Error!Module
         .diagnostic_region_end = if (ref.diagnostic_region) |r| r.end.offset else 0,
         .tag_receiver_end = ref.tag_receiver_end,
         .exposed_item = if (ref.exposed_item) |item| @backingInt(item) else 0,
+        .shadowed_region_start = if (ref.shadowed_region) |r| r.start.offset else 0,
+        .shadowed_region_end = if (ref.shadowed_region) |r| r.end.offset else 0,
     });
     return @fromBackingInt(@intCast(idx));
 }
@@ -1449,32 +1472,31 @@ fn addAutoImportedNominalTagExpr(
 pub fn explicitRootDefByName(self: *const Self, name: []const u8) ?CIR.Def.Idx {
     for (self.env.store.sliceDefs(self.env.top_level_value_defs)) |def_idx| {
         const def = self.env.store.getDef(def_idx);
-        const pattern = self.env.store.getPattern(def.pattern);
-        if (pattern != .assign) continue;
-        if (std.mem.eql(u8, self.env.getIdent(pattern.assign.ident), name)) return def_idx;
+        const pattern = self.env.store.patternAs(def.pattern, .assign) orelse continue;
+        if (std.mem.eql(u8, self.env.getIdent(pattern.ident), name)) return def_idx;
     }
     return null;
 }
 
-fn markGloballyResolvablePattern(self: *Self, pattern_idx: Pattern.Idx) std.mem.Allocator.Error!void {
-    try self.globally_resolvable_patterns.put(pattern_idx, {});
+fn markUncapturedPattern(self: *Self, pattern_idx: Pattern.Idx) std.mem.Allocator.Error!void {
+    try self.uncaptured_patterns.put(pattern_idx, {});
 }
 
-/// Mark the binders of a top-level pattern globally resolvable. With an
-/// `owner`, the walk also records `owner` as the owner of every node of the
-/// pattern (`ModuleEnv.top_level_def_owners`).
-fn markBoundPatternsGloballyResolvable(self: *Self, pattern_idx: Pattern.Idx, owner: ?CIR.Def.Idx) std.mem.Allocator.Error!void {
+/// Mark the binders of a top-level pattern, which resolve from module-global
+/// storage, as never captured. With an `owner`, the walk also records `owner`
+/// as the owner of every node of the pattern (`ModuleEnv.top_level_def_owners`).
+fn markBoundPatternsUncaptured(self: *Self, pattern_idx: Pattern.Idx, owner: ?CIR.Def.Idx) std.mem.Allocator.Error!void {
     const bound_vars_top = self.scratch_bound_vars.top();
     defer self.scratch_bound_vars.clearFrom(bound_vars_top);
 
     try self.collectBoundVarsInto(&self.scratch_bound_vars, pattern_idx, false, owner);
     for (self.scratch_bound_vars.sliceFromStart(bound_vars_top)) |bound_pattern_idx| {
-        try self.markGloballyResolvablePattern(bound_pattern_idx);
+        try self.markUncapturedPattern(bound_pattern_idx);
     }
 }
 
 fn freeVarsForLocalLookup(self: *Self, pattern_idx: Pattern.Idx) std.mem.Allocator.Error!DataSpan {
-    if (self.isGloballyResolvablePattern(pattern_idx)) return DataSpan.empty();
+    if (self.isUncapturedPattern(pattern_idx)) return DataSpan.empty();
 
     const free_vars_start = self.scratch_free_vars.top();
     try self.scratch_free_vars.append(pattern_idx);
@@ -1486,7 +1508,7 @@ fn appendPropagatedFreeVar(
     captures_top: u32,
     pattern_idx: Pattern.Idx,
 ) std.mem.Allocator.Error!void {
-    if (self.isGloballyResolvablePattern(pattern_idx) or self.isLocalFunctionPattern(pattern_idx)) return;
+    if (self.isUncapturedPattern(pattern_idx) or self.isLocalFunctionPattern(pattern_idx)) return;
     if (self.scratch_captures.containsFrom(captures_top, pattern_idx)) return;
 
     try self.scratch_captures.append(pattern_idx);
@@ -1506,7 +1528,7 @@ fn recordGlobalValueDef(self: *Self, def_idx: CIR.Def.Idx) std.mem.Allocator.Err
     const def = self.env.store.getDef(def_idx);
     try self.env.addTopLevelDefOwner(def_idx, ModuleEnv.nodeIdxFrom(def_idx));
     try self.env.addTopLevelDefOwner(def_idx, ModuleEnv.nodeIdxFrom(def.expr));
-    try self.markBoundPatternsGloballyResolvable(def.pattern, def_idx);
+    try self.markBoundPatternsUncaptured(def.pattern, def_idx);
     try self.scratch_global_value_defs.append(self.env.gpa, def_idx);
 }
 
@@ -1528,16 +1550,21 @@ fn globalDefIntroducesValueBinding(
     def_idx: CIR.Def.Idx,
 ) bool {
     const def = self.env.store.getDef(def_idx);
-    const expr = self.env.store.getExpr(def.expr);
+    const expr_kind = self.env.store.exprKind(def.expr);
     // A generated method marker authorizes a compiler-owned method-registry
     // target; it never denotes a Roc value or procedure body of its own.
-    if (expr == .e_derived_method) return false;
+    if (expr_kind == .e_derived_method) return false;
     // A superseded annotation has no binding, while an orphan annotation
     // remains the selected valueless declaration for diagnostic recovery.
-    return expr != .e_anno_only or self.topLevelDefIsSelected(selected_by_ident, def_idx);
+    return expr_kind != .e_anno_only or self.topLevelDefIsSelected(selected_by_ident, def_idx);
 }
 
 /// Register a method on its owner declaration.
+///
+/// Only a nominal declaration owns methods. An alias or where-alias with an
+/// associated block was already reported by the parser; its items remain
+/// ordinary associated values reachable through the alias's name, but the
+/// alias owns no methods (design.md: an alias cannot have an associated block).
 fn registerAssociatedMethodIdent(
     self: *Self,
     owner_stmt_idx: Statement.Idx,
@@ -1545,6 +1572,7 @@ fn registerAssociatedMethodIdent(
     qualified_ident: Ident.Idx,
     binding: ModuleEnv.MethodBinding,
 ) std.mem.Allocator.Error!void {
+    if (self.env.store.getStatement(owner_stmt_idx) != .s_nominal_decl) return;
     // The associated-value duplicate check rejects a second declaration of one
     // method, so each owner-and-name pair is registered once.
     try self.env.appendMethodForMethodOwner(ModuleEnv.MethodOwner.initSelf(owner_stmt_idx), method_ident, qualified_ident, binding);
@@ -1611,23 +1639,6 @@ pub fn populateModuleEnvs(
             .qualified_type_ident = qualified_ident,
             .import_identity = .compiler_builtin,
         });
-    }
-}
-
-fn recordBuiltinTypeNamesDeclaredInSource(self: *Self) std.mem.Allocator.Error!void {
-    const decl_index = &self.parse_ir.decl_index;
-    for (decl_index.type_paths.items) |path| {
-        if (self.builtin_auto_imported_types.contains(path.name)) {
-            try self.builtin_type_names_declared_in_source.put(path.name, {});
-        }
-    }
-    for (decl_index.scopes.items, 0..) |_, scope_pos| {
-        const scope_idx: AST.DeclIndex.ScopeIdx = @fromBackingInt(@intCast(scope_pos));
-        for (decl_index.scopeNames(scope_idx, .type)) |name| {
-            if (self.builtin_auto_imported_types.contains(name.ident)) {
-                try self.builtin_type_names_declared_in_source.put(name.ident, {});
-            }
-        }
     }
 }
 
@@ -1882,9 +1893,9 @@ fn parserDeclIsDefiningAssocAlias(self: *const Self, decl_idx: AST.DeclIndex.Dec
 
 fn parserTypeDeclCanPrepare(self: *const Self, decl: AST.DeclIndex.Decl) bool {
     // Where aliases are preparable too: a where clause may name one before its
-    // declaration, and the placeholder arm in ensureParserTypeDeclBinding fills
-    // it in when the real declaration is canonicalized.
-    if (declIndexTypeKind(decl.kind) == null and decl.kind != .where_alias) return false;
+    // declaration, and the placeholder prepareParserTypeDecl creates is filled
+    // in when the real declaration is canonicalized.
+    if (declIndexTypeKind(decl.kind) == null) return false;
 
     const ast_stmt_idx: AST.Statement.Idx = @fromBackingInt(@intCast(decl.statement));
     const ast_stmt = self.parse_ir.store.getStatement(ast_stmt_idx);
@@ -2090,8 +2101,8 @@ fn debugAssertLocalFunctionDeclRecorded(
 ) void {
     if (!std.debug.runtime_safety) return;
     if (self.parse_ir.decl_index.declForStatement(@backingInt(ast_stmt_idx)) == null) return;
-    switch (self.env.store.getExpr(expr_idx)) {
-        .e_lambda, .e_closure => if (!self.scratch_local_function_patterns.contains(pattern_idx)) {
+    switch (self.env.store.exprKind(expr_idx)) {
+        .e_lambda, .e_closure => if (!self.isLocalFunctionPattern(pattern_idx)) {
             base.invariant("canonicalization invariant violated: a block declaration whose expression is a lambda or closure is not recorded as a local function", .{});
         },
         .e_num,
@@ -2184,10 +2195,31 @@ fn moduleParserTypePathForSegments(
     return null;
 }
 
+/// The declaration of the plain type name `ident` that is visible here but has
+/// not bound its name yet, when it takes precedence over `bound`, the nearest
+/// binding the name has. A declaration binds its name when it is canonicalized
+/// or first referenced, yet its name means that declaration throughout its
+/// scope, so a binding from an enclosing scope yields to it. So does the
+/// binding of an auto-imported builtin.
+fn unboundTypeDecl(
+    self: *Self,
+    ident: Ident.Idx,
+    bound: ?TypeBindingLocation,
+) std.mem.Allocator.Error!?ActiveDeclTypeEntry {
+    const entry = self.activeDeclScopeDeclaresType(ident) orelse return null;
+    if (bound) |location| {
+        if (location.scope_index >= entry.binding.canonical_scope and
+            !typeBindingIsAutoImportedBuiltin(location.binding.*)) return null;
+    }
+    const decl = self.parse_ir.decl_index.decls.items[@backingInt(entry.decl_idx)];
+    if (!try self.parserScopeCanSupplyForwardTypeDecl(decl.scope)) return null;
+    return entry;
+}
+
 fn visibleParserTypePathForSegments(
     self: *Self,
     segments: []const Ident.Idx,
-) ?AST.DeclIndex.TypePathIdx {
+) std.mem.Allocator.Error!?AST.DeclIndex.TypePathIdx {
     if (segments.len == 0) return null;
 
     if (segments.len > 1 and std.mem.eql(u8, self.env.getIdent(segments[0]), self.env.module_name)) {
@@ -2195,23 +2227,17 @@ fn visibleParserTypePathForSegments(
     }
 
     const root_ident = segments[0];
-    if (self.scopeLookupTypeBindingInCanonicalScopes(root_ident)) |binding_location| {
-        if (self.typePathForBinding(binding_location.binding.*)) |root_path| {
-            return self.parserTypePathFromRoot(root_path, segments[1..]);
-        }
-    }
+    const bound = self.scopeLookupTypeBindingInCanonicalScopes(root_ident);
+    const visible_root = if (try self.unboundTypeDecl(root_ident, bound)) |entry|
+        self.parse_ir.decl_index.decls.items[@backingInt(entry.decl_idx)].type_path.get()
+    else if (bound) |location|
+        self.typePathForBinding(location.binding.*)
+    else
+        null;
+    if (visible_root) |root_path| return self.parserTypePathFromRoot(root_path, segments[1..]);
 
-    if (self.currentTypeAnnoOwnerPath()) |owner_path| {
-        if (self.parse_ir.decl_index.findTypePathRelative(owner_path, segments)) |path| {
-            return path;
-        }
-    }
-
-    if (self.activeDeclScopeDeclaresType(root_ident)) |active_type| {
-        const decl = self.parse_ir.decl_index.decls.items[@backingInt(active_type.decl_idx)];
-        if (decl.type_path.get()) |root_path| {
-            return self.parserTypePathFromRoot(root_path, segments[1..]);
-        }
+    if (self.nestedTypePathOfDefinition(root_ident)) |root_path| {
+        if (self.parserTypePathFromRoot(root_path, segments[1..])) |path| return path;
     }
 
     return self.moduleParserTypePathForSegments(segments);
@@ -2309,7 +2335,7 @@ fn qualifierTypePath(
         try self.scratch_idents.append(ident);
     }
 
-    return self.visibleParserTypePathForSegments(self.scratch_idents.sliceFromStart(top));
+    return try self.visibleParserTypePathForSegments(self.scratch_idents.sliceFromStart(top));
 }
 
 /// Whether `key.item` is declared in an associated block that gets
@@ -2324,6 +2350,22 @@ fn associatedValueExists(
     while (iter.next()) |decl_idx| {
         const decl = self.parse_ir.decl_index.decls.items[@backingInt(decl_idx)];
         if (try self.parserScopeCanSupplyForwardTypeDecl(decl.scope)) return true;
+    }
+    return false;
+}
+
+/// Whether the declaration that supplies `key.item` is an annotation with no
+/// implementation. The first declaration of an item supplies it; every later
+/// one is reported as a redeclaration and dropped.
+fn associatedValueIsBodyless(
+    self: *Self,
+    key: AST.DeclIndex.AssocValue,
+) std.mem.Allocator.Error!bool {
+    var iter = self.parse_ir.decl_index.assocValueDecls(key.owner, key.item).iter();
+    while (iter.next()) |decl_idx| {
+        const decl = self.parse_ir.decl_index.decls.items[@backingInt(decl_idx)];
+        if (!try self.parserScopeCanSupplyForwardTypeDecl(decl.scope)) continue;
+        return decl.kind == .value_anno and decl.paired_decl.get() == null;
     }
     return false;
 }
@@ -2356,8 +2398,8 @@ fn getOrCreateAssocForwardPattern(
         break :blk new_pattern_idx;
     };
 
-    if (globally_resolvable) {
-        try self.markGloballyResolvablePattern(pattern_idx);
+    if (globally_resolvable or try self.associatedValueIsBodyless(key)) {
+        try self.markUncapturedPattern(pattern_idx);
     }
     try self.assoc_forward_pattern_keys.put(pattern_idx, key);
     try self.used_patterns.put(pattern_idx, {});
@@ -2658,6 +2700,7 @@ fn placeholderTypeDeclStatement(
             .header = header_idx,
             .anno = .placeholder,
             .is_opaque = type_decl.kind == .@"opaque",
+            .is_non_exhaustive = false,
         } },
         .where_alias => Statement{ .s_where_alias_decl = .{
             .header = header_idx,
@@ -2754,91 +2797,37 @@ fn registerTypeDecl(
         break :blk try self.env.addTypeHeader(qualified_header, region);
     } else header_idx;
 
-    // A forward reference to this type may have parked a placeholder under a
-    // source-visible alias (`Foo.Bar`) while the real associated-block pass keys
-    // the declaration by its module-qualified name (`Mod.Foo.Bar`). Reuse that
-    // placeholder statement so all earlier TypeAnno.lookup nodes point at the
-    // real declaration once this function fills it in below.
-    if (parent_name != null and !qualified_name_idx.eql(type_header.name)) {
-        try self.adoptPlaceholderTypeAlias(qualified_name_idx, relative_name_idx);
-        try self.adoptPlaceholderTypeAlias(qualified_name_idx, type_header.name);
-    }
-
-    // Check if this parser path was already introduced. Associated-block scopes
-    // exit after their body is canonicalized, so same-path redeclarations must
-    // be detected from the parser's explicit path buckets instead of incidental
-    // canonical scope contents.
+    // The parser's declaration index identifies this declaration: a forward
+    // reference to it recorded the statement it prepared under this AST
+    // statement, and an earlier declaration of the same type shares its type
+    // path. A name alone never identifies it, since unrelated types may share
+    // one.
     var is_redeclaration = false;
-    const type_decl_stmt_idx = if (self.preparedParserTypeDeclStatement(ast_stmt_idx)) |prepared_stmt_idx| blk: {
-        break :blk prepared_stmt_idx;
-    } else if (self.priorParserTypeDeclStatementForPath(ast_stmt_idx)) |existing_stmt_idx| blk: {
-        is_redeclaration = true;
-        try self.pushTypeRedeclaredDiagnostic(existing_stmt_idx, region, qualified_name_idx);
-        break :blk try self.env.addStatement(placeholderTypeDeclStatement(type_decl, final_header_idx), region);
-    } else if (try self.scopeLookupTypeDecl(qualified_name_idx)) |existing_stmt_idx| blk: {
-        // Type was already introduced - check if it's a placeholder or a real declaration
-        const existing_stmt = self.env.store.getStatement(existing_stmt_idx);
-        const awaiting_real_decl = if (existing_stmt == .s_alias_decl)
-            existing_stmt.s_alias_decl.anno == .placeholder
-        else if (existing_stmt == .s_nominal_decl)
-            existing_stmt.s_nominal_decl.anno == .placeholder
-        else if (existing_stmt == .s_where_alias_decl)
-            existing_stmt.s_where_alias_decl.receiver == .placeholder
-        else
-            false;
-
-        if (awaiting_real_decl) {
-            // A previous lookup prepared this statement; fill it in below.
-            break :blk existing_stmt_idx;
-        } else {
-            is_redeclaration = true;
-            // It's a real declaration - this is a redeclaration error
-            // Still create a new statement and report the error
-            try self.pushTypeRedeclaredDiagnostic(existing_stmt_idx, region, qualified_name_idx);
-
-            // Create a new statement for the redeclared type (so both declarations exist in the IR)
-            break :blk try self.env.addStatement(placeholderTypeDeclStatement(type_decl, final_header_idx), region);
-        }
-    } else blk: {
-        // Type was not introduced yet - create a placeholder statement
+    const type_decl_stmt_idx = if (self.preparedParserTypeDeclStatement(ast_stmt_idx)) |prepared_stmt_idx|
+        prepared_stmt_idx
+    else blk: {
         const stmt_idx = try self.env.addStatement(placeholderTypeDeclStatement(type_decl, final_header_idx), region);
-
-        // Introduce the type name into scope early to support recursive references
-        try self.introduceType(qualified_name_idx, stmt_idx, region);
-
+        if (ast_stmt_idx) |idx| try self.recordTypeDeclPath(stmt_idx, self.parserTypePathForAstStatement(idx));
+        if (self.priorParserTypeDeclStatementForPath(ast_stmt_idx)) |existing_stmt_idx| {
+            is_redeclaration = true;
+            try self.pushTypeRedeclaredDiagnostic(existing_stmt_idx, region, qualified_name_idx);
+        } else {
+            // The annotation may refer to the type it defines, by plain or
+            // qualified name.
+            try self.recordParserTypeDeclState(ast_stmt_idx, .{ .prepared = stmt_idx });
+            if (parent_name == null) try self.introduceType(qualified_name_idx, stmt_idx, region);
+        }
         break :blk stmt_idx;
     };
 
-    // For nested types, also add an unqualified alias so child scopes can find it
-    // E.g., when introducing "Builtin.Bool", also add "Bool" -> "Builtin.Bool"
-    // This allows nested scopes (like Str's or Num.U8's associated blocks) to find Bool via scope lookup
+    // A nested type binds its plain name in the enclosing block's scope.
+    // References from elsewhere qualify it, and resolve through its type path.
     if (parent_name != null) {
-        // The unqualified name shadows an auto-imported builtin type wherever
-        // it is visible. Its bindings carry no diagnostics, so the declaration
-        // reports that once, here.
-        if (!is_redeclaration and self.lookupBuiltinAutoImportedType(type_header.name) != null) {
-            try self.env.pushDiagnostic(Diagnostic{ .builtin_type_shadowed_warning = .{
-                .name = type_header.name,
-                .region = region,
-            } });
-        }
         try self.introduceAssociatedTypeAliasInScope(
-            self.scopes.items.len - 1,
+            self.currentScopeIdx(),
             type_header.name,
             type_decl_stmt_idx,
         );
-        if (ast_stmt_idx) |idx| {
-            if (self.parserTypePathForAstStatement(idx)) |path| {
-                const source_path_name = try self.typePathIdent(path, false);
-                if (!source_path_name.eql(type_header.name)) {
-                    try self.introduceAssociatedTypeAliasInScope(
-                        self.scopes.items.len - 1,
-                        source_path_name,
-                        type_decl_stmt_idx,
-                    );
-                }
-            }
-        }
     }
 
     // Process type parameters and annotation in a separate scope
@@ -2849,6 +2838,7 @@ fn registerTypeDecl(
     // Set while canonicalizing a where alias body, which needs the receiver and
     // the header's parameters in scope.
     var where_alias_clauses = CIR.WhereClause.Span.empty;
+    var nominal_non_exhaustive = false;
     const anno_idx = maybe_cycle_anno orelse blk: {
         // Enter a new scope for type parameters
         const type_var_scope = self.scopeEnterTypeVar();
@@ -2896,7 +2886,11 @@ fn registerTypeDecl(
 
         break :blk switch (type_decl.kind) {
             .alias => try self.canonicalizeTypeAnno(type_decl.anno, .type_decl_anno),
-            .nominal, .@"opaque" => try self.canonicalizeNominalBackingAnno(type_decl.anno, .top_level),
+            .nominal, .@"opaque" => nb: {
+                const backing = try self.canonicalizeNominalBackingAnno(type_decl.anno, .top_level);
+                nominal_non_exhaustive = backing.non_exhaustive;
+                break :nb backing.anno;
+            },
             .where_alias => wa_blk: {
                 const receiver = where_alias_receiver orelse unreachable; // set above for this kind
                 where_alias_clauses = try self.canonicalizeWhereAliasClauses(type_decl, final_header_idx, receiver);
@@ -2931,6 +2925,7 @@ fn registerTypeDecl(
                         .header = final_header_idx,
                         .anno = anno_idx,
                         .is_opaque = type_decl.kind == .@"opaque",
+                        .is_non_exhaustive = nominal_non_exhaustive,
                     },
                 };
             },
@@ -2949,8 +2944,11 @@ fn registerTypeDecl(
     // The parser inventory and every scope insertion already carry the exact
     // declaration kind. Completing a placeholder fills its body without
     // changing the kind observed by any existing scope alias.
-    std.debug.assert(std.meta.activeTag(self.env.store.getStatement(type_decl_stmt_idx)) == std.meta.activeTag(type_decl_stmt));
+    std.debug.assert(self.env.store.statementKind(type_decl_stmt_idx) == std.meta.activeTag(type_decl_stmt));
     try self.env.store.setStatementNode(type_decl_stmt_idx, type_decl_stmt);
+    if (parent_name != null and !is_redeclaration) {
+        try self.reportShadowedType(self.currentScopeIdx(), type_header.name, region, type_decl_stmt_idx);
+    }
     if (ast_stmt_idx) |idx| {
         try self.parser_type_decl_states.put(
             idx,
@@ -2959,7 +2957,6 @@ fn registerTypeDecl(
             else
                 ParserTypeDeclState{ .registered = type_decl_stmt_idx },
         );
-        try self.recordTypeDeclPath(type_decl_stmt_idx, self.parserTypePathForAstStatement(idx));
     }
     try self.type_decl_statements.append(self.env.gpa, type_decl_stmt_idx);
     if (append_statement_now) {
@@ -2970,7 +2967,10 @@ fn registerTypeDecl(
 
     // Exposed type names must resolve to the canonical type-decl statement idx
     // so importing modules consume an explicit exported-binding fact.
-    if (self.exposed_types.contains(type_header.name)) {
+    // A top-level declaration owns its exposed name, so a nested type never
+    // stands in for one that has the same plain name.
+    const owns_exposed_name = parent_name == null or !self.moduleDeclaresType(type_header.name);
+    if (owns_exposed_name and self.exposed_types.contains(type_header.name)) {
         try self.env.setExposedTypeNodeIndexById(type_header.name, node_idx_u32);
     }
 
@@ -2985,7 +2985,7 @@ fn registerTypeDecl(
     }
 
     // Remove from exposed_type_idents since the type is now fully defined
-    _ = self.exposed_type_idents.remove(type_header.name);
+    if (owns_exposed_name) _ = self.exposed_type_idents.remove(type_header.name);
 
     return if (is_redeclaration)
         TypeDeclRegistration{ .redeclared = type_decl_stmt_idx }
@@ -3038,57 +3038,243 @@ fn pushTypeRedeclarationForBinding(
     }
 }
 
+/// What a type declaration's plain name shadows.
+const ShadowedType = union(enum) {
+    /// A type the compiler auto-imports.
+    builtin,
+    /// A declaration written in this module, and its statement once it has one.
+    declared: struct { stmt_idx: ?Statement.Idx, region: Region },
+    /// An import that has bound its name.
+    imported: Scope.ExternalTypeBinding,
+    /// An import that has not bound its name yet, and where it is written.
+    unbound_import: Region,
+
+    /// Where the shadowed type is written in this module.
+    fn sourceRegion(self: ShadowedType) ?Region {
+        return switch (self) {
+            .builtin => null,
+            .declared => |declared| declared.region,
+            .imported => |external| external.origin_region,
+            .unbound_import => |region| region,
+        };
+    }
+};
+
 fn pushTypeShadowingWarning(
     self: *Self,
     name_ident: Ident.Idx,
     region: Region,
-    shadowed: Scope.TypeBinding,
+    shadowed: ShadowedType,
 ) std.mem.Allocator.Error!void {
-    switch (shadowed) {
-        .external_nominal => |external| if (self.externalTypeBindingIsCompilerBuiltin(external)) {
-            // A type named after a reserved module name is already covered by
-            // the module's `module_name_reserved` error.
-            if (name_ident.eql(self.env.display_module_name_idx) and self.moduleNameIsReserved()) return;
-            try self.env.pushDiagnostic(Diagnostic{ .builtin_type_shadowed_warning = .{
-                .name = name_ident,
-                .region = region,
-            } });
-        } else {
-            try self.env.pushDiagnostic(Diagnostic{ .type_shadowed_warning = .{
-                .name = name_ident,
-                .region = region,
-                .original_region = external.origin_region,
-            } });
-        },
-        .local_nominal, .local_alias, .local_where_alias, .associated_nominal => try self.env.pushDiagnostic(Diagnostic{ .type_shadowed_warning = .{
+    if (shadowed.sourceRegion()) |original_region| {
+        try self.env.pushDiagnostic(Diagnostic{ .type_shadowed_warning = .{
             .name = name_ident,
             .region = region,
-            .original_region = self.typeBindingOriginalRegion(shadowed),
-        } }),
+            .original_region = original_region,
+        } });
+        return;
     }
+
+    // A type named after a reserved module name is already covered by the
+    // module's `module_name_reserved` error.
+    if (name_ident.eql(self.env.display_module_name_idx) and self.moduleNameIsReserved()) return;
+    try self.env.pushDiagnostic(Diagnostic{ .builtin_type_shadowed_warning = .{
+        .name = name_ident,
+        .region = region,
+    } });
+}
+
+/// Report the type that binding `name` in scope `scope_idx` shadows, if there
+/// is one. A declaration reports this once, when it is registered, and
+/// `stmt_idx` is its statement; an import has none. An alias that only gives
+/// the shadowed type its own name again hides nothing, so it reports nothing.
+/// When only the imported modules can tell whether it does, the deferred import
+/// worklist carries the question.
+fn reportShadowedType(
+    self: *Self,
+    scope_idx: usize,
+    name: Ident.Idx,
+    region: Region,
+    stmt_idx: ?Statement.Idx,
+) std.mem.Allocator.Error!void {
+    const shadowed = self.shadowedType(scope_idx, name) orelse return;
+    if (stmt_idx) |idx| {
+        if (self.aliasedType(idx)) |aliased| {
+            if (aliased.base == .pending and shadowed == .imported) {
+                if (shadowed.imported.import_idx) |import_idx| {
+                    return self.deferShadowedType(name, region, aliased.anno, shadowed.imported, import_idx);
+                }
+            }
+            if (self.typeReferenceIsShadowedType(aliased.base, name, shadowed)) return;
+        }
+    }
+    try self.pushTypeShadowingWarning(name, region, shadowed);
+}
+
+/// Leave whether the alias `name`, for the type `anno` names, shadows the type
+/// `binding` binds to the drain that resolves both.
+fn deferShadowedType(
+    self: *Self,
+    name: Ident.Idx,
+    region: Region,
+    anno: TypeAnno.Idx,
+    binding: Scope.ExternalTypeBinding,
+    import_idx: Import.Idx,
+) std.mem.Allocator.Error!void {
+    var ref = externalTypeBindingRef(binding, import_idx, name, .shadowed_type, region);
+    ref.shadowed_region = binding.origin_region;
+    const deferred = try self.pushDeferredRef(ref);
+    self.setDeferredRefNode(deferred, @backingInt(anno));
+}
+
+/// The type reference an alias declaration consists of, and what it resolved
+/// to in this module.
+const AliasedType = struct {
+    anno: TypeAnno.Idx,
+    base: TypeAnno.LocalOrExternal,
+};
+
+/// The type the declaration `stmt_idx` only gives a name to: its annotation is
+/// a reference to one type, passing on the declaration's own parameters
+/// unchanged. Null for any other declaration.
+fn aliasedType(self: *const Self, stmt_idx: Statement.Idx) ?AliasedType {
+    if (self.env.store.statementKind(stmt_idx) != .s_alias_decl) return null;
+    const alias = self.env.store.getStatement(stmt_idx).s_alias_decl;
+    if (alias.anno == .placeholder) return null;
+
+    var anno_idx = alias.anno;
+    var anno = self.env.store.getTypeAnno(anno_idx);
+    while (anno == .parens) {
+        anno_idx = anno.parens.anno;
+        anno = self.env.store.getTypeAnno(anno_idx);
+    }
+    const base_type: TypeAnno.LocalOrExternal, const args: []const TypeAnno.Idx = switch (anno) {
+        .lookup => |lookup| .{ lookup.base, &.{} },
+        .apply => |apply| .{ apply.base, self.env.store.sliceTypeAnnos(apply.args) },
+        .rigid_var,
+        .rigid_var_lookup,
+        .underscore,
+        .tag_union,
+        .tag,
+        .tuple,
+        .record,
+        .@"fn",
+        .parens,
+        .malformed,
+        => return null,
+    };
+
+    const params = self.env.store.sliceTypeAnnos(self.env.store.getTypeHeader(alias.header).args);
+    if (args.len != params.len) return null;
+    for (args, params) |arg, param| {
+        const lookup = self.env.store.typeAnnoAs(arg, .rigid_var_lookup) orelse return null;
+        if (lookup.ref != param) return null;
+    }
+
+    return .{ .anno = anno_idx, .base = base_type };
+}
+
+/// Whether a type reference resolved to the type that `name` shadows, when this
+/// module alone settles it.
+fn typeReferenceIsShadowedType(
+    self: *const Self,
+    target: TypeAnno.LocalOrExternal,
+    name: Ident.Idx,
+    shadowed: ShadowedType,
+) bool {
+    switch (shadowed) {
+        .builtin => switch (target) {
+            .builtin => |builtin_type| return TypeAnno.Builtin.fromBytes(self.env.getIdentText(name)) == builtin_type,
+            .external => |external| {
+                const builtin_type = self.lookupBuiltinAutoImportedType(name) orelse return false;
+                const builtin_stmt_idx = builtin_type.statement_idx orelse return false;
+                return self.importIsCompilerBuiltin(external.module_idx) and
+                    builtin_type.env.getExposedNodeIndexByStatementIdx(builtin_stmt_idx) == external.target_node_idx;
+            },
+            .local, .external_identity, .pending => return false,
+        },
+        .declared => |declared| return target == .local and declared.stmt_idx == target.local.decl_idx,
+        .imported, .unbound_import => return false,
+    }
+}
+
+/// The nearest type outside scope `scope_idx` that `name` means there. A
+/// declaration of an enclosing whole-scope block or of the module counts
+/// whether or not canonicalization has reached it, so what a name shadows does
+/// not depend on which of two declarations is written first.
+fn shadowedType(self: *Self, scope_idx: usize, name: Ident.Idx) ?ShadowedType {
+    if (scope_idx == 0) return null;
+
+    const decl_index = &self.parse_ir.decl_index;
+    const enclosing_decl = blk: {
+        var maybe_entry_idx = self.active_decl_types.get(name);
+        while (maybe_entry_idx) |entry_idx| {
+            const entry = self.active_decl_type_entries.items[entry_idx];
+            if (entry.binding.canonical_scope < scope_idx) break :blk entry;
+            maybe_entry_idx = entry.previous;
+        }
+        break :blk null;
+    };
+
+    var outer_idx = scope_idx;
+    while (outer_idx > 0) {
+        outer_idx -= 1;
+        if (enclosing_decl) |entry| {
+            if (entry.binding.canonical_scope == outer_idx) {
+                const decl = decl_index.decls.items[@backingInt(entry.decl_idx)];
+                const ast_stmt_idx: AST.Statement.Idx = @fromBackingInt(@intCast(decl.statement));
+                return .{ .declared = .{
+                    .stmt_idx = if (self.parser_type_decl_states.get(ast_stmt_idx)) |state| parserTypeDeclStateStatement(state) else null,
+                    .region = self.parserDeclRegion(decl),
+                } };
+            }
+        }
+        const location = self.typeBindingLocationInScope(outer_idx, name) orelse continue;
+        switch (location.binding.*) {
+            .external_nominal => |external| if (!self.externalTypeBindingIsCompilerBuiltin(external)) {
+                return .{ .imported = external };
+            },
+            // At the top level, this binding is the plain name of a type
+            // nested in the module's main type. That type is declared inside
+            // the main type's block, so a declaration outside that block does
+            // not shadow it, and inside the block it is an enclosing
+            // declaration or the declaration being reported.
+            .associated_nominal => |stmt| if (outer_idx > 0) {
+                return .{ .declared = .{ .stmt_idx = stmt, .region = self.env.store.getStatementRegion(stmt) } };
+            },
+            .local_nominal, .local_alias, .local_where_alias => |stmt| {
+                return .{ .declared = .{ .stmt_idx = stmt, .region = self.env.store.getStatementRegion(stmt) } };
+            },
+        }
+    }
+
+    // An import binds its name when it is canonicalized, yet names the import
+    // throughout the module.
+    if (self.active_decl_import_aliases.get(name)) |entry_idx| {
+        const entry = self.active_decl_import_alias_entries.items[entry_idx];
+        return .{ .unbound_import = self.parserDeclRegion(decl_index.decls.items[@backingInt(entry.decl_idx)]) };
+    }
+
+    return if (self.lookupBuiltinAutoImportedType(name) != null) .builtin else null;
 }
 
 fn handleTypeBindingDecision(
     self: *Self,
+    scope_idx: usize,
     name_ident: Ident.Idx,
     region: Region,
     decision: Scope.TypeBindingDecision,
-    report_parent_shadowing: bool,
+    stmt_idx: ?Statement.Idx,
 ) std.mem.Allocator.Error!void {
     switch (decision) {
-        .inserted,
         .idempotent_current,
         .narrowed_import_alias,
         => {},
-        .inserted_shadowing_parent => |shadowed| {
-            if (report_parent_shadowing) {
-                try self.pushTypeShadowingWarning(name_ident, region, shadowed);
-            }
-        },
+        .inserted => try self.reportShadowedType(scope_idx, name_ident, region, stmt_idx),
         .replaced_current_external => |external| {
             const existing = Scope.TypeBinding{ .external_nominal = external };
             if (self.externalTypeBindingIsCompilerBuiltin(external)) {
-                try self.pushTypeShadowingWarning(name_ident, region, existing);
+                try self.pushTypeShadowingWarning(name_ident, region, .builtin);
             } else {
                 try self.pushTypeRedeclarationForBinding(existing, name_ident, region);
             }
@@ -3097,16 +3283,6 @@ fn handleTypeBindingDecision(
             try self.pushTypeRedeclarationForBinding(existing, name_ident, region);
         },
     }
-}
-
-fn typeBindingInputFromBinding(binding: Scope.TypeBinding) Scope.TypeBindingInput {
-    return switch (binding) {
-        .local_nominal => |stmt| Scope.TypeBindingInput{ .local_nominal = stmt },
-        .local_alias => |stmt| Scope.TypeBindingInput{ .local_alias = stmt },
-        .local_where_alias => |stmt| Scope.TypeBindingInput{ .local_where_alias = stmt },
-        .associated_nominal => |stmt| Scope.TypeBindingInput{ .associated_nominal = stmt },
-        .external_nominal => |external| Scope.TypeBindingInput{ .external_nominal = external },
-    };
 }
 
 fn introduceTypeBindingWithoutDiagnostics(
@@ -3137,44 +3313,17 @@ fn introduceAssociatedTypeAliasInScope(
     );
 }
 
-fn typeStatementAwaitingRealDecl(self: *Self, stmt_idx: Statement.Idx) bool {
-    const stmt = self.env.store.getStatement(stmt_idx);
-    if (stmt == .s_alias_decl) return stmt.s_alias_decl.anno == .placeholder;
-    if (stmt == .s_nominal_decl) return stmt.s_nominal_decl.anno == .placeholder;
-    if (stmt == .s_where_alias_decl) return stmt.s_where_alias_decl.receiver == .placeholder;
-    return false;
-}
-
-fn adoptPlaceholderTypeAlias(
-    self: *Self,
-    target_name: Ident.Idx,
-    alias_name: Ident.Idx,
-) std.mem.Allocator.Error!void {
-    if (target_name.eql(alias_name)) return;
-    if ((try self.scopeLookupTypeDecl(target_name)) != null) return;
-
-    var scope_idx = self.scopes.items.len;
-    while (scope_idx > 0) {
-        scope_idx -= 1;
-        const scope = &self.scopes.items[scope_idx];
-        const binding = scope.type_bindings.get(alias_name) orelse continue;
-        const stmt_idx = typeBindingStatement(binding) orelse continue;
-        if (!self.typeStatementAwaitingRealDecl(stmt_idx)) continue;
-
-        const binding_copy = binding;
-        try self.introduceTypeBindingWithoutDiagnostics(
-            self.scopes.items.len - 1,
-            target_name,
-            typeBindingInputFromBinding(binding_copy),
-        );
-        return;
-    }
+/// Whether the module declares a type named `name` at its top level.
+fn moduleDeclaresType(self: *const Self, name: Ident.Idx) bool {
+    const module_types = self.parse_ir.decl_index.scopeDeclsNamed(self.moduleParserScopeIdx(), .type, name);
+    return self.firstUsableParserTypeDecl(module_types) != null;
 }
 
 fn declIndexTypeKind(kind: AST.DeclIndex.DeclKind) ?AST.TypeDeclKind {
     if (kind == .type_alias) return .alias;
     if (kind == .nominal) return .nominal;
     if (kind == .@"opaque") return .@"opaque";
+    if (kind == .where_alias) return .where_alias;
     return null;
 }
 
@@ -3285,7 +3434,7 @@ fn parserTypePathForQualifiedIdent(
     }
 
     const segments = self.scratch_idents.sliceFromStart(top);
-    return self.visibleParserTypePathForSegments(segments);
+    return try self.visibleParserTypePathForSegments(segments);
 }
 
 fn putTypeBindingInScope(
@@ -3303,156 +3452,139 @@ fn putTypeBindingInScope(
         name_ident,
         localTypeBindingInputForKind(kind, stmt_idx),
     );
-    try self.handleTypeBindingDecision(name_ident, region, decision, true);
+    try self.handleTypeBindingDecision(scope_idx, name_ident, region, decision, stmt_idx);
 }
 
-fn putTypeAliasInScope(
-    self: *Self,
-    scope_idx: usize,
-    alias_name: Ident.Idx,
-    stmt_idx: Statement.Idx,
-) std.mem.Allocator.Error!void {
-    const decision = try Scope.introduceTypeBinding(
-        self.env.gpa,
-        self.scopes.items,
-        scope_idx,
-        alias_name,
-        Scope.TypeBindingInput{ .associated_nominal = stmt_idx },
-    );
-    switch (decision) {
-        .inserted,
-        .inserted_shadowing_parent,
-        .idempotent_current,
-        .narrowed_import_alias,
-        => {},
-        .replaced_current_external,
-        .rejected_current_conflict,
-        .redeclared_current,
-        => {},
-    }
-}
-
-fn ensureParserTypeDeclBinding(
+/// The statement of the parser declaration `decl_idx`, preparing a placeholder
+/// that the declaration fills in later when it has not been reached yet.
+/// Returns null for a declaration that no reference can select.
+fn prepareParserTypeDecl(
     self: *Self,
     decl_idx: AST.DeclIndex.DeclIdx,
-    binding: ActiveDeclBinding,
 ) std.mem.Allocator.Error!?Statement.Idx {
     const decl_index = &self.parse_ir.decl_index;
     const decl = decl_index.decls.items[@backingInt(decl_idx)];
     if (!self.parserTypeDeclCanPrepare(decl)) return null;
     if (!self.parserTypeDeclIsSelected(decl_idx)) return null;
     if (!try self.parserScopeCanSupplyForwardTypeDecl(decl.scope)) return null;
-    const kind = declIndexTypeKind(decl.kind) orelse if (decl.kind == .where_alias)
-        AST.TypeDeclKind.where_alias
-    else
-        return null;
-    const name_ident = decl.nameIdent() orelse return null;
+
     const ast_stmt_idx: AST.Statement.Idx = @fromBackingInt(@intCast(decl.statement));
+    if (self.parser_type_decl_states.get(ast_stmt_idx)) |state| return parserTypeDeclStateStatement(state);
+
+    const binding = self.activeWholeScopeBindingForDeclScope(decl.scope) orelse return null;
+    const kind = declIndexTypeKind(decl.kind) orelse return null;
+    const name_ident = decl.nameIdent() orelse return null;
+    const type_path = decl.type_path.get() orelse return null;
     const region = self.parserDeclRegion(decl);
 
-    const stmt_idx = if (self.parser_type_decl_states.get(ast_stmt_idx)) |state| switch (state) {
-        inline .prepared, .registered, .redeclared => |stmt_idx| stmt_idx,
-        .rejected => return null,
-    } else blk: {
-        const type_path = decl.type_path.get();
-        const canonical_name = if (type_path) |path|
-            try self.typePathIdent(path, self.typePathNeedsModulePrefix(path))
-        else
-            name_ident;
-        const relative_name = if (type_path) |path|
-            try self.typePathIdent(path, false)
-        else
-            name_ident;
+    const header_idx = try self.env.addTypeHeader(.{
+        .name = try self.typePathIdent(type_path, self.typePathNeedsModulePrefix(type_path)),
+        .relative_name = try self.typePathIdent(type_path, false),
+        .args = TypeAnno.Span{ .span = DataSpan.empty() },
+    }, region);
 
-        const header_idx = try self.env.addTypeHeader(.{
-            .name = canonical_name,
-            .relative_name = relative_name,
-            .args = TypeAnno.Span{ .span = DataSpan.empty() },
-        }, region);
-
-        const placeholder_stmt = switch (kind) {
-            .alias => Statement{ .s_alias_decl = .{
-                .header = header_idx,
-                .anno = .placeholder,
-            } },
-            .nominal, .@"opaque" => Statement{ .s_nominal_decl = .{
-                .header = header_idx,
-                .anno = .placeholder,
-                .is_opaque = kind == .@"opaque",
-            } },
-            .where_alias => Statement{ .s_where_alias_decl = .{
-                .header = header_idx,
-                .receiver = .placeholder,
-                .where = CIR.WhereClause.Span.empty,
-            } },
-        };
-        const new_stmt_idx = try self.env.addStatement(placeholder_stmt, region);
-        try self.parser_type_decl_states.put(ast_stmt_idx, .{ .prepared = new_stmt_idx });
-        try self.forward_prepared_type_decls.append(self.env.gpa, new_stmt_idx);
-        try self.recordTypeDeclPath(new_stmt_idx, type_path);
-        break :blk new_stmt_idx;
+    const placeholder_stmt = switch (kind) {
+        .alias => Statement{ .s_alias_decl = .{
+            .header = header_idx,
+            .anno = .placeholder,
+        } },
+        .nominal, .@"opaque" => Statement{ .s_nominal_decl = .{
+            .header = header_idx,
+            .anno = .placeholder,
+            .is_opaque = kind == .@"opaque",
+            .is_non_exhaustive = false,
+        } },
+        .where_alias => Statement{ .s_where_alias_decl = .{
+            .header = header_idx,
+            .receiver = .placeholder,
+            .where = CIR.WhereClause.Span.empty,
+        } },
     };
+    const stmt_idx = try self.env.addStatement(placeholder_stmt, region);
+    try self.parser_type_decl_states.put(ast_stmt_idx, .{ .prepared = stmt_idx });
+    try self.forward_prepared_type_decls.append(self.env.gpa, stmt_idx);
+    try self.recordTypeDeclPath(stmt_idx, type_path);
 
-    const owner_scope_idx = binding.canonical_scope;
-    if (decl.type_path.get()) |path| {
-        const canonical_name = try self.typePathIdent(path, self.typePathNeedsModulePrefix(path));
-        const relative_name = try self.typePathIdent(path, false);
-        try self.putTypeBindingInScope(owner_scope_idx, canonical_name, stmt_idx, kind, region);
-        if (!relative_name.eql(canonical_name)) {
-            try self.putTypeAliasInScope(owner_scope_idx, relative_name, stmt_idx);
-        }
-
-        const root_name = self.typePathRootName(path);
-        const should_bind_short_name = owner_scope_idx != 0 or
-            std.mem.eql(u8, self.env.getIdent(root_name), self.env.module_name);
-        if (should_bind_short_name) {
-            try self.putTypeAliasInScope(owner_scope_idx, name_ident, stmt_idx);
-        }
-    } else {
-        try self.putTypeBindingInScope(owner_scope_idx, name_ident, stmt_idx, kind, region);
-    }
+    if (binding.canonical_scope == 0) try self.bindMainTypeNestedName(type_path, name_ident, stmt_idx);
 
     return stmt_idx;
 }
 
-fn ensureParserTypeBinding(
+/// The module's main type IS the module namespace, so its direct nested types
+/// are part of the module's own type surface: file-level items reference them
+/// by their bare name, unless the file declares a type of that name itself.
+fn bindMainTypeNestedName(
     self: *Self,
-    ident_idx: Ident.Idx,
-) std.mem.Allocator.Error!?TypeBindingLocation {
-    if (try self.parserTypePathForQualifiedIdent(ident_idx)) |path| {
-        var decl_iter = self.parse_ir.decl_index.typeDeclsForPath(path).iter();
-        while (decl_iter.next()) |decl_idx| {
-            if (self.parserDeclIsDefiningAssocAlias(decl_idx)) continue;
-            const decl = self.parse_ir.decl_index.decls.items[@backingInt(decl_idx)];
-            if (!self.parserTypeDeclCanPrepare(decl)) continue;
-            if (self.activeWholeScopeBindingForDeclScope(decl.scope)) |binding| {
-                if ((try self.ensureParserTypeDeclBinding(decl_idx, binding)) != null) {
-                    return self.typeBindingLocationInScope(binding.canonical_scope, ident_idx);
-                }
-            }
-        }
-    }
+    path: AST.DeclIndex.TypePathIdx,
+    name: Ident.Idx,
+    stmt_idx: Statement.Idx,
+) std.mem.Allocator.Error!void {
+    if (!self.typePathIsNestedInMainType(path) or self.moduleDeclaresType(name)) return;
+    try self.introduceAssociatedTypeAliasInScope(0, name, stmt_idx);
+}
 
-    if (self.currentTypeAnnoOwnerPath()) |_| {
-        const segments = [_]Ident.Idx{ident_idx};
-        if (self.visibleParserTypePathForSegments(&segments)) |path| {
-            var decl_iter = self.parse_ir.decl_index.typeDeclsForPath(path).iter();
-            while (decl_iter.next()) |decl_idx| {
-                if (self.parserDeclIsDefiningAssocAlias(decl_idx)) continue;
-                const decl = self.parse_ir.decl_index.decls.items[@backingInt(decl_idx)];
-                if (!self.parserTypeDeclCanPrepare(decl)) continue;
-                if (self.activeWholeScopeBindingForDeclScope(decl.scope)) |binding| {
-                    if ((try self.ensureParserTypeDeclBinding(decl_idx, binding)) != null) {
-                        return self.typeBindingLocationInScope(binding.canonical_scope, ident_idx);
-                    }
-                }
-            }
-        }
-    }
+/// Whether `path` names a type declared directly in the block of the module's
+/// main type.
+fn typePathIsNestedInMainType(self: *const Self, path_idx: AST.DeclIndex.TypePathIdx) bool {
+    const type_paths = self.parse_ir.decl_index.type_paths.items;
+    const parent_idx = type_paths[@backingInt(path_idx)].parent.get() orelse return false;
+    const parent = type_paths[@backingInt(parent_idx)];
+    return parent.parent.get() == null and
+        parent.scope == self.moduleParserScopeIdx() and
+        std.mem.eql(u8, self.env.getIdent(parent.name), self.env.module_name);
+}
 
-    const active_type = self.activeDeclScopeDeclaresType(ident_idx) orelse return null;
-    if ((try self.ensureParserTypeDeclBinding(active_type.decl_idx, active_type.binding)) == null) return null;
-    return self.typeBindingLocationInScope(active_type.binding.canonical_scope, ident_idx);
+/// The statement of the declaration a nested type's path selects.
+fn prepareNestedTypeDeclForPath(
+    self: *Self,
+    path: AST.DeclIndex.TypePathIdx,
+) std.mem.Allocator.Error!?Statement.Idx {
+    const decl_index = &self.parse_ir.decl_index;
+    if (decl_index.type_paths.items[@backingInt(path)].parent.get() == null) return null;
+    const decl_idx = self.firstUsableParserTypeDecl(decl_index.typeDeclsForPath(path)) orelse return null;
+    if (self.parserDeclIsDefiningAssocAlias(decl_idx)) return null;
+    return try self.prepareParserTypeDecl(decl_idx);
+}
+
+/// The path of the nested type that the type definition being canonicalized
+/// names by its plain name. The name is visible to the definition wherever
+/// plain names of types nested in its surroundings are: inside another block,
+/// and at the top level for the module's main type.
+fn nestedTypePathOfDefinition(self: *Self, name: Ident.Idx) ?AST.DeclIndex.TypePathIdx {
+    const owner_path = self.currentTypeAnnoOwnerPath() orelse return null;
+    const decl_index = &self.parse_ir.decl_index;
+    const path = decl_index.findTypePath(owner_path, name) orelse return null;
+    const decl_idx = self.firstUsableParserTypeDecl(decl_index.typeDeclsForPath(path)) orelse return null;
+    const decl = decl_index.decls.items[@backingInt(decl_idx)];
+    const binding = self.activeWholeScopeBindingForDeclScope(decl.scope) orelse return null;
+    if (binding.canonical_scope == 0 and !self.typePathIsNestedInMainType(path)) return null;
+    return path;
+}
+
+/// Bind the plain name of a declaration referenced ahead of it, in the scope
+/// that declares it.
+fn bindForwardTypeName(
+    self: *Self,
+    entry: ActiveDeclTypeEntry,
+    stmt_idx: Statement.Idx,
+) std.mem.Allocator.Error!Scope.TypeBinding {
+    const decl_index = &self.parse_ir.decl_index;
+    const decl = decl_index.decls.items[@backingInt(entry.decl_idx)];
+    const scope_idx = entry.binding.canonical_scope;
+    switch (decl_index.scopes.items[@backingInt(decl.scope)].kind) {
+        .associated => try self.introduceAssociatedTypeAliasInScope(scope_idx, entry.ident, stmt_idx),
+        .module, .block => try self.putTypeBindingInScope(
+            scope_idx,
+            entry.ident,
+            stmt_idx,
+            declIndexTypeKind(decl.kind) orelse
+                base.invariant("canonicalization invariant violated: active type declaration {d} does not declare a type", .{@backingInt(entry.decl_idx)}),
+            self.parserDeclRegion(decl),
+        ),
+    }
+    const location = self.typeBindingLocationInScope(scope_idx, entry.ident) orelse
+        base.invariant("canonicalization invariant violated: forward type declaration {d} did not bind its name", .{@backingInt(entry.decl_idx)});
+    return location.binding.*;
 }
 
 /// Free a nested associated block's own alias sinks. Nested blocks finish
@@ -3533,9 +3665,9 @@ fn bindAssociatedMemberNames(
     var entry_idx = active_scope.value_entry_start;
     while (entry_idx < entries_end) : (entry_idx += 1) {
         const entry = self.active_decl_value_entries.items[entry_idx];
-        const member_region = self.parserValueDeclNameRegion(entry.decl_idx);
+        const member_region = try self.parserValueDeclNameRegion(entry.decl_idx, entry.ident);
 
-        if (self.associatedMemberShadowedRegion(entry, block_scope_idx)) |original_region| {
+        if (try self.associatedMemberShadowedRegion(entry, block_scope_idx)) |original_region| {
             if (!self.parserDeclAuthorizesDerivedMethod(entry.decl_idx)) try self.env.pushDiagnostic(Diagnostic{ .shadowing_warning = .{
                 .ident = entry.ident,
                 .region = member_region,
@@ -3575,7 +3707,7 @@ fn associatedMemberShadowedRegion(
     self: *Self,
     entry: ActiveDeclValueEntry,
     block_scope_idx: usize,
-) ?Region {
+) std.mem.Allocator.Error!?Region {
     const outer_binding = self.scopeBindings(.ident).innermostBinding(entry.ident);
     if (outer_binding) |binding| std.debug.assert(binding.scope < block_scope_idx);
 
@@ -3586,7 +3718,7 @@ fn associatedMemberShadowedRegion(
         else
             true;
         if (decl_is_nearest) {
-            return self.parserValueDeclNameRegion(previous.decl_idx);
+            return try self.parserValueDeclNameRegion(previous.decl_idx, previous.ident);
         }
     }
 
@@ -3594,15 +3726,58 @@ fn associatedMemberShadowedRegion(
     return self.env.store.getPatternRegion(binding.value);
 }
 
-/// The region of the name a parser value declaration binds: its pattern when it
-/// has one, otherwise the whole declaration.
-fn parserValueDeclNameRegion(self: *Self, decl_idx: AST.DeclIndex.DeclIdx) Region {
+/// The region of the name `ident` that a parser value declaration binds: the
+/// name within its pattern when it has one, otherwise the whole declaration.
+fn parserValueDeclNameRegion(self: *Self, decl_idx: AST.DeclIndex.DeclIdx, ident: Ident.Idx) std.mem.Allocator.Error!Region {
     const decl = self.parse_ir.decl_index.decls.items[@backingInt(decl_idx)];
-    if (decl.pattern.get()) |ast_pattern| {
-        const pattern_idx: AST.Pattern.Idx = @fromBackingInt(ast_pattern);
-        return self.parse_ir.tokenizedRegionToRegion(self.parse_ir.store.getPattern(pattern_idx).to_tokenized_region());
+    const root: AST.Pattern.Idx = @fromBackingInt(decl.pattern.get() orelse return self.parserDeclRegion(decl));
+
+    const root_pattern = self.parse_ir.store.getPattern(root);
+    if (root_pattern == .ident) return self.parse_ir.tokenizedRegionToRegion(root_pattern.to_tokenized_region());
+
+    // A destructuring declaration binds each of its names somewhere inside
+    // its pattern. The walk is an explicit worklist (zero-recursion policy).
+    var pending = std.ArrayListUnmanaged(AST.Pattern.Idx).empty;
+    defer pending.deinit(self.env.gpa);
+    try pending.append(self.env.gpa, root);
+    while (pending.pop()) |pattern_idx| {
+        const pattern = self.parse_ir.store.getPattern(pattern_idx);
+        const name_tok: Token.Idx = switch (pattern) {
+            .ident => |p| p.ident_tok,
+            .as => |p| blk: {
+                try pending.append(self.env.gpa, p.pattern);
+                break :blk p.name;
+            },
+            .record => |p| {
+                for (self.parse_ir.store.patternRecordFieldSlice(p.fields)) |field_idx| {
+                    const field = self.parse_ir.store.getPatternRecordField(field_idx);
+                    if (field.value) |value| {
+                        try pending.append(self.env.gpa, value);
+                    } else if (field.name) |field_name_tok| {
+                        if (self.tokenNamesIdent(field_name_tok, ident)) return self.parse_ir.tokens.resolve(field_name_tok);
+                    }
+                }
+                continue;
+            },
+            .list_rest => |p| p.name orelse continue,
+            .tag => |p| {
+                try pending.appendSlice(self.env.gpa, self.parse_ir.store.patternSlice(p.args));
+                continue;
+            },
+            inline .list, .tuple => |p| {
+                try pending.appendSlice(self.env.gpa, self.parse_ir.store.patternSlice(p.patterns));
+                continue;
+            },
+            .var_ident, .alternatives, .int, .frac, .typed_int, .typed_frac, .string, .single_quote, .underscore, .malformed => continue,
+        };
+        if (self.tokenNamesIdent(name_tok, ident)) return self.parse_ir.tokens.resolve(name_tok);
     }
-    return self.parserDeclRegion(decl);
+    return self.parse_ir.tokenizedRegionToRegion(root_pattern.to_tokenized_region());
+}
+
+fn tokenNamesIdent(self: *const Self, tok: Token.Idx, ident: Ident.Idx) bool {
+    const tok_ident = self.parse_ir.tokens.resolveIdentifier(tok) orelse return false;
+    return tok_ident.eql(ident);
 }
 
 fn exitAssociatedBlockState(self: *Self, state: *AssociatedItemsState) void {
@@ -3758,7 +3933,7 @@ fn findOrCreateAssocPattern(
     if (assoc_key) |key| {
         if (self.assoc_value_patterns.get(key)) |existing| {
             if (globally_resolvable) {
-                try self.markGloballyResolvablePattern(existing);
+                try self.markUncapturedPattern(existing);
             }
             return existing;
         }
@@ -3777,7 +3952,7 @@ fn findOrCreateAssocPattern(
         break :blk new_pattern_idx;
     };
     if (globally_resolvable) {
-        try self.markGloballyResolvablePattern(pattern_idx);
+        try self.markUncapturedPattern(pattern_idx);
     }
     if (assoc_key) |key| {
         try self.assoc_value_patterns.put(self.env.gpa, key, pattern_idx);
@@ -3965,6 +4140,7 @@ fn prepareAssociatedDeclBody(
     anno_name_region: ?Region,
     type_var_scope: ?TypeVarScopeIdx,
 ) std.mem.Allocator.Error!AssociatedDeclBodyWork {
+    self.scopes.items[self.currentScopeIdx()].in_method = self.declBodyIsLambda(decl.body);
     const pattern_region = self.parse_ir.tokenizedRegionToRegion(self.parse_ir.store.getPattern(decl.pattern).to_tokenized_region());
     try self.warnAboutBindingName(decl_ident, pattern_region, .immutable);
     const pattern_idx = try self.findOrCreateAssocPattern(
@@ -4082,7 +4258,6 @@ fn registerNestedTypeDecl(
     ast_stmt_idx: AST.Statement.Idx,
     parent_name: Ident.Idx,
     relative_name_idx: ?Ident.Idx,
-    type_name: Ident.Idx,
     owner_is_module_visible: bool,
     nested_type_decl: std.meta.fieldInfo(AST.Statement, .type_decl).type,
 ) std.mem.Allocator.Error!?NestedTypeDeclRegistration {
@@ -4108,28 +4283,8 @@ fn registerNestedTypeDecl(
         try self.env.setExposedTypeNodeIndexById(nested_qualified_idx, node_idx_u32);
     }
 
-    const current_scope_idx = self.scopes.items.len - 1;
-    try self.introduceAssociatedTypeAliasInScope(current_scope_idx, nested_type_ident, nested_type_decl_idx);
-
-    const user_qualified_ident_idx = try self.insertQualifiedIdent(
-        self.env.getIdent(type_name),
-        self.env.getIdent(nested_type_ident),
-    );
-    try self.introduceAssociatedTypeAliasInScope(current_scope_idx, user_qualified_ident_idx, nested_type_decl_idx);
-
-    if (owner_is_module_visible) {
-        // Also publish the user-facing qualified name (e.g. `Test.MyBool`)
-        // at the module scope so references from outside the associated
-        // block—like `x = Test.MyBool.method(...)` at top level—
-        // can still resolve the nested type after this scope is exited.
-        try self.introduceAssociatedTypeAliasInScope(0, user_qualified_ident_idx, nested_type_decl_idx);
-
-        // The module's main type IS the module namespace, so its direct nested
-        // types are part of the module's own type surface: file-level items
-        // reference them by their bare name.
-        if (std.mem.eql(u8, self.env.getIdent(type_name), self.env.module_name)) {
-            try self.introduceAssociatedTypeAliasInScope(0, nested_type_ident, nested_type_decl_idx);
-        }
+    if (self.parserTypePathForAstStatement(ast_stmt_idx)) |path| {
+        try self.bindMainTypeNestedName(path, nested_type_ident, nested_type_decl_idx);
     }
 
     return registration;
@@ -4296,6 +4451,7 @@ const SavedExpectState = struct {
     expect_context: ExpectContext,
     loop_depth: u32,
     expect_scope_floor: u32,
+    expect_capture: ?*ExpectCapture,
 };
 
 /// Begin canonicalizing an `expect` body. Loops enclosing the `expect` are not
@@ -4308,7 +4464,9 @@ fn enterExpect(self: *Self, context: ExpectContext) SavedExpectState {
         .expect_context = self.expect_context,
         .loop_depth = self.loop_depth,
         .expect_scope_floor = self.expect_scope_floor,
+        .expect_capture = self.expect_capture,
     };
+    self.expect_capture = null;
     self.expect_context = context;
     self.loop_depth = 0;
     self.expect_scope_floor = @intCast(self.scopes.items.len);
@@ -4319,6 +4477,7 @@ fn exitExpect(self: *Self, saved: SavedExpectState) void {
     self.expect_context = saved.expect_context;
     self.loop_depth = saved.loop_depth;
     self.expect_scope_floor = saved.expect_scope_floor;
+    self.expect_capture = saved.expect_capture;
 }
 
 /// The diagnostic for reassigning `pattern_idx`, a var declared outside the
@@ -4331,6 +4490,25 @@ fn varReassignedInExpectDiagnostic(self: *Self, ident: Ident.Idx, pattern_idx: P
     } };
 }
 
+/// The kind an `expect` was written with.
+fn writtenExpectKind(kind: AST.ExpectKind) CIR.ExpectKind {
+    return switch (kind) {
+        .pure => .pure,
+        .effectful => .effectful,
+    };
+}
+
+/// The kind of an `expect` inside a body. Only `roc test` runs an `expect!`,
+/// so one written inside a body is reported here. It keeps its kind, which
+/// tells checking that the mistake in it is already reported.
+fn inlineExpectKind(self: *Self, kind: AST.ExpectKind, region: Region) std.mem.Allocator.Error!CIR.ExpectKind {
+    switch (kind) {
+        .pure => {},
+        .effectful => try self.env.pushDiagnostic(Diagnostic{ .effectful_expect_not_top_level = .{ .region = region } }),
+    }
+    return writtenExpectKind(kind);
+}
+
 /// The diagnostic for a `break` with no loop to exit. Directly inside an
 /// `expect`, loops enclosing the `expect` are unreachable (see `enterExpect`).
 fn breakWithoutLoopDiagnostic(self: *const Self, region: Region) Diagnostic {
@@ -4338,6 +4516,616 @@ fn breakWithoutLoopDiagnostic(self: *const Self, region: Region) Diagnostic {
         Diagnostic{ .control_flow_in_expect = .{ .region = region, .kind = .break_keyword } }
     else
         Diagnostic{ .break_outside_loop = .{ .region = region } };
+}
+
+/// What canonicalizing a marked source expression of a diagrammed `expect`
+/// adds to it. Every marked expression is a candidate for a captured value.
+const ExpectCapturePosition = struct {
+    /// The expression continues the expect's final-expression chain: a block
+    /// continues with its final expression, an `if` or `match` with each of
+    /// its branches.
+    chain: bool = false,
+    /// The expression runs on only some paths, so a slot records whether
+    /// control entered it.
+    conditional: bool = false,
+};
+
+/// The capture state of one top-level `expect` (design.md "Expect Failure
+/// Diagrams").
+///
+/// The expect's final expression is rewritten so that each intermediate value
+/// is also written to a slot: a `var` declared ahead of the body, holding
+/// `Err({})` until its expression runs and `Ok(value)` afterwards. A passing
+/// expect only writes slots. A failing one renders them with `Str.inspect`
+/// into the message of an `e_expect_err`, from which the test reporter draws
+/// the diagram.
+const ExpectCapture = struct {
+    /// The marked source expressions not yet canonicalized.
+    positions: std.AutoHashMapUnmanaged(AST.Expr.Idx, ExpectCapturePosition) = .empty,
+    /// The var pattern of each slot, in slot order.
+    slots: std.ArrayList(Pattern.Idx) = .empty,
+    /// This expect's records in node order. Their statement is filled in
+    /// once it exists.
+    records: std.ArrayList(ModuleEnv.ExpectCapture) = .empty,
+    /// The expression the diagram shows. It is the body until
+    /// `final_reached`.
+    final_region: Region,
+    /// Whether canonicalization has entered the final expression. A block's
+    /// final expression is the last thing in it, so everything this expect
+    /// canonicalizes from then on is inside the final expression.
+    final_reached: bool = false,
+
+    fn deinit(self: *ExpectCapture, gpa: std.mem.Allocator) void {
+        self.positions.deinit(gpa);
+        self.slots.deinit(gpa);
+        self.records.deinit(gpa);
+    }
+};
+
+/// The value capture `enterExpectCapturePosition` planned for an expression.
+const ExpectValueCapture = struct {
+    /// The token the value's diagram line hangs from.
+    anchor: Region,
+    /// Set for a construction (a list, tuple, record, tag application or
+    /// interpolated string): the slot count before its parts were
+    /// canonicalized. A construction whose parts added no slot is a literal,
+    /// which the diagram does not repeat.
+    slots_before: ?usize = null,
+};
+
+const ExprFinishExpectCaptureWork = struct {
+    capture: *ExpectCapture,
+    /// The whole source expression.
+    source_region: Region,
+    value: ?ExpectValueCapture,
+    conditional: bool,
+};
+
+/// Begin capturing the intermediate values of the top-level `expect` whose
+/// body is `body`, or return null when this module does not diagram an expect
+/// of its kind (`ModuleEnv.expect_diagrams`). Called after `enterExpect`,
+/// whose `exitExpect` restores the capture state this replaces. The caller
+/// ends it with `finishExpectCaptureRoot`, `recordExpectCaptures` and
+/// `destroyExpectCapture`.
+fn beginExpectCapture(self: *Self, kind: AST.ExpectKind, body: AST.Expr.Idx) std.mem.Allocator.Error!?*ExpectCapture {
+    switch (self.env.expect_diagrams) {
+        .effectful => if (kind == .pure) return null,
+        .every => {},
+    }
+    const capture = try self.env.gpa.create(ExpectCapture);
+    errdefer self.env.gpa.destroy(capture);
+    capture.* = .{
+        .final_region = self.parse_ir.tokenizedRegionToRegion(self.parse_ir.store.getExpr(body).to_tokenized_region()),
+    };
+    errdefer capture.deinit(self.env.gpa);
+    try capture.positions.put(self.env.gpa, body, .{ .chain = true });
+    self.expect_capture = capture;
+    return capture;
+}
+
+fn destroyExpectCapture(self: *Self, capture: *ExpectCapture) void {
+    capture.deinit(self.env.gpa);
+    self.env.gpa.destroy(capture);
+}
+
+/// File the records of a canonicalized top-level `expect` under its statement.
+fn recordExpectCaptures(self: *Self, capture: *const ExpectCapture, stmt_idx: Statement.Idx) std.mem.Allocator.Error!void {
+    for (capture.records.items) |record| {
+        var filed = record;
+        filed.expect_stmt = @backingInt(stmt_idx);
+        try self.env.recordExpectCapture(filed);
+    }
+}
+
+fn markExpectCapturePosition(self: *Self, capture: *ExpectCapture, expr: AST.Expr.Idx, position: ExpectCapturePosition) std.mem.Allocator.Error!void {
+    try capture.positions.put(self.env.gpa, expr, position);
+}
+
+/// The anchor of a value named by `token`: the name without the `.` a
+/// qualified or attached name's token begins with.
+fn expectCaptureNameAnchor(self: *Self, token: Token.Idx) Region {
+    const region = self.parse_ir.tokens.resolve(token);
+    const text = self.env.getSource(region);
+    if (text.len > 1 and text[0] == '.') {
+        return .{ .start = .{ .offset = region.start.offset + 1 }, .end = region.end };
+    }
+    return region;
+}
+
+/// The anchor of a delimited construction: its opening delimiter when it
+/// fits on one line, its closing delimiter otherwise, so that the diagram of
+/// a construction's last line shows the whole value.
+fn expectCaptureDelimiterAnchor(self: *Self, region: Region) Region {
+    const text = self.env.getSource(region);
+    if (std.mem.findScalar(u8, text, '\n') == null or region.end.offset == region.start.offset) {
+        return .{ .start = region.start, .end = .{ .offset = @min(region.start.offset + 1, region.end.offset) } };
+    }
+    return .{ .start = .{ .offset = region.end.offset - 1 }, .end = region.end };
+}
+
+/// The anchor of a call: the callee's name when it has one, and otherwise
+/// the callee expression's first character.
+fn expectCaptureCalleeAnchor(self: *Self, callee: AST.Expr.Idx) Region {
+    const ast_callee = self.parse_ir.store.getExpr(callee);
+    switch (ast_callee) {
+        .ident => |ident| return self.expectCaptureNameAnchor(ident.token),
+        .tag => |tag| return self.expectCaptureNameAnchor(tag.token),
+        .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .lambda, .apply, .record_updater, .field_access, .method_call, .tuple_access, .incomplete_access, .arrow_call, .var_update_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .block, .for_expr, .malformed => {
+            const region = self.parse_ir.tokenizedRegionToRegion(ast_callee.to_tokenized_region());
+            return .{ .start = region.start, .end = .{ .offset = @min(region.start.offset + 1, region.end.offset) } };
+        },
+    }
+}
+
+/// Plan the capture of a marked source expression about to be canonicalized,
+/// and mark the parts of it that are captured in turn. Returns null when
+/// canonicalizing the expression adds nothing to it.
+fn enterExpectCapturePosition(
+    self: *Self,
+    capture: *ExpectCapture,
+    expr: AST.Expr,
+    position: ExpectCapturePosition,
+) std.mem.Allocator.Error!?ExprFinishExpectCaptureWork {
+    const source_region = self.parse_ir.tokenizedRegionToRegion(expr.to_tokenized_region());
+    var conditional = position.conditional;
+
+    const value: ?ExpectValueCapture = value: {
+        // Parentheses are not an expression of their own.
+        if (expr == .tuple) {
+            const items = self.parse_ir.store.exprSlice(expr.tuple.items);
+            if (items.len == 1) {
+                try self.markExpectCapturePosition(capture, items[0], position);
+                conditional = false;
+                break :value null;
+            }
+        }
+        if (position.chain) {
+            // The branches of a final `if` or `match` are part of it.
+            if (!capture.final_reached and expr != .block) {
+                capture.final_region = source_region;
+                capture.final_reached = true;
+            }
+            switch (expr) {
+                .block => |block| {
+                    const statements = self.parse_ir.store.statementSlice(block.statements);
+                    if (statements.len != 0) {
+                        const last = self.parse_ir.store.getStatement(statements[statements.len - 1]);
+                        if (last == .expr) try self.markExpectCapturePosition(capture, last.expr.expr, .{ .chain = true });
+                    }
+                    break :value null;
+                },
+                .if_then_else => |if_expr| {
+                    try self.markExpectCapturePosition(capture, if_expr.condition, .{});
+                    try self.markExpectCapturePosition(capture, if_expr.then, .{ .chain = true, .conditional = true });
+                    try self.markExpectCapturePosition(capture, if_expr.@"else", .{ .chain = true, .conditional = true });
+                    break :value null;
+                },
+                .match => |match| {
+                    try self.markExpectCapturePosition(capture, match.expr, .{});
+                    for (self.parse_ir.store.matchBranchSlice(match.branches)) |branch_idx| {
+                        const branch = self.parse_ir.store.getBranch(branch_idx);
+                        try self.markExpectCapturePosition(capture, branch.body, .{ .chain = true, .conditional = true });
+                    }
+                    break :value null;
+                },
+                .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .tag, .lambda, .apply, .record_updater, .field_access, .method_call, .var_update_call, .tuple_access, .incomplete_access, .arrow_call, .bin_op, .suffix_single_question, .unary_op, .if_without_else, .ident, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .for_expr, .malformed => {},
+            }
+        }
+        break :value try self.planExpectValueCapture(capture, expr, source_region);
+    };
+
+    if (value == null and !conditional) return null;
+    return .{
+        .capture = capture,
+        .source_region = source_region,
+        .value = value,
+        .conditional = conditional,
+    };
+}
+
+/// Decide whether a source expression's value is captured, and mark its
+/// parts. Literals and functions have no value worth showing; lambdas, loops
+/// and nested blocks are not entered, because their contents can run any
+/// number of times.
+fn planExpectValueCapture(
+    self: *Self,
+    capture: *ExpectCapture,
+    expr: AST.Expr,
+    source_region: Region,
+) std.mem.Allocator.Error!?ExpectValueCapture {
+    switch (expr) {
+        .ident => |ident| return .{ .anchor = self.expectCaptureNameAnchor(ident.token) },
+        inline .string, .multiline_string, .typed_string, .typed_multiline_string => |string| {
+            for (self.parse_ir.store.exprSlice(string.parts)) |part| {
+                if (self.parse_ir.store.getExpr(part) != .string_part) try self.markExpectCapturePosition(capture, part, .{});
+            }
+            return .{
+                .anchor = .{ .start = source_region.start, .end = .{ .offset = @min(source_region.start.offset + 1, source_region.end.offset) } },
+                .slots_before = capture.slots.items.len,
+            };
+        },
+        inline .list, .tuple => |collection| {
+            for (self.parse_ir.store.exprSlice(collection.items)) |item| try self.markExpectCapturePosition(capture, item, .{});
+            return .{ .anchor = self.expectCaptureDelimiterAnchor(source_region), .slots_before = capture.slots.items.len };
+        },
+        .record => |record| {
+            if (record.ext) |ext| try self.markExpectCapturePosition(capture, ext, .{});
+            for (self.parse_ir.store.recordFieldSlice(record.fields)) |field_idx| {
+                const field = self.parse_ir.store.getRecordField(field_idx);
+                if (field.value.asSupplied()) |supplied| try self.markExpectCapturePosition(capture, supplied, .{});
+            }
+            return .{ .anchor = self.expectCaptureDelimiterAnchor(source_region), .slots_before = capture.slots.items.len };
+        },
+        .apply => |apply| {
+            for (self.parse_ir.store.exprSlice(apply.args)) |arg| try self.markExpectCapturePosition(capture, arg, .{});
+            const anchor = self.expectCaptureCalleeAnchor(apply.@"fn");
+            if (self.parse_ir.store.getExpr(apply.@"fn") == .tag) {
+                return .{ .anchor = anchor, .slots_before = capture.slots.items.len };
+            }
+            return .{ .anchor = anchor };
+        },
+        .method_call => |call| {
+            try self.markExpectCapturePosition(capture, call.receiver, .{});
+            for (self.parse_ir.store.exprSlice(call.args)) |arg| try self.markExpectCapturePosition(capture, arg, .{});
+            return .{ .anchor = self.expectCaptureNameAnchor(call.method_token) };
+        },
+        // The target is the binding the call writes, so its value is not
+        // captured in its place.
+        .var_update_call => |call| {
+            try self.markExpectCaptureVarUpdateArgs(capture, call);
+            return .{ .anchor = self.expectCaptureNameAnchor(call.method_token) };
+        },
+        .field_access => |access| {
+            try self.markExpectCapturePosition(capture, access.receiver, .{});
+            const segments = self.parse_ir.store.fieldAccessSegmentSlice(access.segments);
+            if (segments.len == 0) return null;
+            return .{ .anchor = self.expectCaptureNameAnchor(segments[segments.len - 1].field_token) };
+        },
+        .tuple_access => |access| {
+            try self.markExpectCapturePosition(capture, access.expr, .{});
+            return .{ .anchor = self.expectCaptureNameAnchor(access.elem_token) };
+        },
+        .arrow_call => |arrow| {
+            try self.markExpectCapturePosition(capture, arrow.left, .{});
+            switch (self.parse_ir.store.getExpr(arrow.right)) {
+                .apply => |apply| {
+                    for (self.parse_ir.store.exprSlice(apply.args)) |arg| try self.markExpectCapturePosition(capture, arg, .{});
+                    return .{ .anchor = self.expectCaptureCalleeAnchor(apply.@"fn") };
+                },
+                .method_call => |call| {
+                    for (self.parse_ir.store.exprSlice(call.args)) |arg| try self.markExpectCapturePosition(capture, arg, .{});
+                    return .{ .anchor = self.expectCaptureNameAnchor(call.method_token) };
+                },
+                .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .tag, .lambda, .record_updater, .field_access, .tuple_access, .incomplete_access, .arrow_call, .var_update_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .ident, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .block, .for_expr, .malformed => return .{ .anchor = self.expectCaptureCalleeAnchor(arrow.right) },
+            }
+        },
+        .bin_op => |bin_op| {
+            const operator = self.parse_ir.tokens.tokenTag(bin_op.operator);
+            if (operator == .OpQuestion) {
+                // A `?` after a var update call is part of the call.
+                const left = self.parse_ir.store.getExpr(bin_op.left);
+                if (left == .var_update_call) {
+                    try self.markExpectCaptureVarUpdateArgs(capture, left.var_update_call);
+                    try self.markExpectCapturePosition(capture, bin_op.right, .{});
+                    return .{ .anchor = self.parse_ir.tokens.resolve(bin_op.operator) };
+                }
+            }
+            try self.markExpectCapturePosition(capture, bin_op.left, .{});
+            try self.markExpectCapturePosition(capture, bin_op.right, .{
+                .conditional = operator == .OpAnd or operator == .OpOr,
+            });
+            return .{ .anchor = self.parse_ir.tokens.resolve(bin_op.operator) };
+        },
+        .unary_op => |unary| {
+            try self.markExpectCapturePosition(capture, unary.expr, .{});
+            return .{ .anchor = self.parse_ir.tokens.resolve(unary.operator) };
+        },
+        .suffix_single_question => |unary| {
+            // A `?` after a var update call is part of the call.
+            const operand = self.parse_ir.store.getExpr(unary.expr);
+            if (operand == .var_update_call) {
+                try self.markExpectCaptureVarUpdateArgs(capture, operand.var_update_call);
+                return null;
+            }
+            try self.markExpectCapturePosition(capture, unary.expr, .{});
+            return null;
+        },
+        .if_then_else => |if_expr| {
+            try self.markExpectCapturePosition(capture, if_expr.condition, .{});
+            try self.markExpectCapturePosition(capture, if_expr.then, .{ .conditional = true });
+            try self.markExpectCapturePosition(capture, if_expr.@"else", .{ .conditional = true });
+            return .{ .anchor = self.parse_ir.tokens.resolve(expr.to_tokenized_region().start) };
+        },
+        .match => |match| {
+            try self.markExpectCapturePosition(capture, match.expr, .{});
+            for (self.parse_ir.store.matchBranchSlice(match.branches)) |branch_idx| {
+                const branch = self.parse_ir.store.getBranch(branch_idx);
+                try self.markExpectCapturePosition(capture, branch.body, .{ .conditional = true });
+            }
+            return .{ .anchor = self.parse_ir.tokens.resolve(expr.to_tokenized_region().start) };
+        },
+        .int,
+        .frac,
+        .typed_int,
+        .typed_frac,
+        .single_quote,
+        .string_part,
+        .tag,
+        .lambda,
+        .record_updater,
+        .if_without_else,
+        .dbg,
+        .crash,
+        .record_builder,
+        .nominal_record,
+        .nominal_apply,
+        .ellipsis,
+        .@"break",
+        .@"return",
+        .block,
+        .for_expr,
+        .incomplete_access,
+        .malformed,
+        => return null,
+    }
+}
+
+/// Marks the arguments of a var update call as capture positions.
+fn markExpectCaptureVarUpdateArgs(self: *Self, capture: *ExpectCapture, call: AST.VarUpdateCall) std.mem.Allocator.Error!void {
+    for (self.parse_ir.store.exprSlice(call.args)) |arg| try self.markExpectCapturePosition(capture, arg, .{});
+}
+
+/// Add a slot to a diagrammed `expect`, returning its index.
+fn addExpectCaptureSlot(self: *Self, capture: *ExpectCapture) std.mem.Allocator.Error!u32 {
+    var name_buf: [40]u8 = undefined;
+    const name = std.fmt.bufPrint(&name_buf, "#expect_slot_{d}", .{self.expect_capture_tmp_counter}) catch unreachable; // the prefix plus at most 10 digits of a u32 fits in 40 bytes
+    self.expect_capture_tmp_counter += 1;
+    const ident = try self.env.insertIdent(Ident.for_text(name));
+    const pattern_idx = try self.env.addPattern(Pattern{ .var_assign = .{ .ident = ident } }, Region.zero());
+    const slot: u32 = @intCast(capture.slots.items.len);
+    try capture.slots.append(self.env.gpa, pattern_idx);
+    return slot;
+}
+
+/// `$slot = Ok(value)`.
+fn addExpectCaptureSlotWrite(
+    self: *Self,
+    capture: *const ExpectCapture,
+    slot: u32,
+    value: Expr.Idx,
+) std.mem.Allocator.Error!Statement.Idx {
+    const region = Region.zero();
+    const args_start = self.env.store.scratchExprTop();
+    try self.env.store.addScratchExpr(value);
+    const args = try self.env.store.exprSpanFrom(args_start);
+    const ok = try self.addTryTagExpr(try self.resolveTryNominalTarget(), self.env.idents.ok, args, region);
+    return try self.env.addStatement(Statement{ .s_reassign = .{
+        .pattern_idx = capture.slots.items[slot],
+        .expr = ok,
+    } }, region);
+}
+
+/// Wrap a canonicalized marked expression in what its position planned.
+///
+/// The block stands for the expression and has its region. Every other node
+/// made here has the empty region at the start of the file: none of them is
+/// written in the source, so no query by source position may find one.
+fn finishExpectCapture(
+    self: *Self,
+    state: ExprFinishExpectCaptureWork,
+    canonicalized: CanonicalizedExpr,
+) std.mem.Allocator.Error!Expr.Idx {
+    const capture = state.capture;
+    const region = state.source_region;
+    var expr_idx = canonicalized.idx;
+
+    // An expression that never finishes, or that canonicalization rejected,
+    // has no value to capture.
+    const has_value = !canonicalized.diverges and self.env.store.exprKind(expr_idx) != .e_runtime_error;
+
+    if (state.value) |value| {
+        const is_literal = if (value.slots_before) |before| capture.slots.items.len == before else false;
+        if (has_value and !is_literal) {
+            // `{ #value = <expr>; $slot = Ok(#value); #value }`
+            const slot = try self.addExpectCaptureSlot(capture);
+            var name_buf: [40]u8 = undefined;
+            const name = std.fmt.bufPrint(&name_buf, "#expect_value_{d}", .{slot}) catch unreachable; // the prefix plus at most 10 digits of a u32 fits in 40 bytes
+            const value_ident = try self.env.insertIdent(Ident.for_text(name));
+            const value_pattern = try self.env.addPattern(Pattern{ .assign = .{ .ident = value_ident } }, Region.zero());
+
+            const stmts_top = self.env.store.scratchTop("statements");
+            const decl = try self.env.addStatement(Statement{ .s_decl = .{
+                .pattern = value_pattern,
+                .expr = expr_idx,
+                .anno = null,
+            } }, Region.zero());
+            try self.env.store.addScratchStatement(decl);
+            const written = try self.env.addExpr(CIR.Expr{ .e_lookup_local = .{ .pattern_idx = value_pattern } }, Region.zero());
+            try self.env.store.addScratchStatement(try self.addExpectCaptureSlotWrite(capture, slot, written));
+            const stmts = try self.env.store.statementSpanFrom(stmts_top);
+            const result = try self.env.addExpr(CIR.Expr{ .e_lookup_local = .{ .pattern_idx = value_pattern } }, Region.zero());
+            expr_idx = try self.env.addExpr(CIR.Expr{ .e_block = .{
+                .stmts = stmts,
+                .final_expr = result,
+            } }, region);
+            try capture.records.append(self.env.gpa, .{
+                .expect_stmt = 0,
+                .node_idx = @backingInt(ModuleEnv.nodeIdxFrom(expr_idx)),
+                .kind = @backingInt(ModuleEnv.ExpectCapture.Kind.value),
+                .slot = slot,
+                .anchor_start = value.anchor.start.offset,
+                .anchor_end = value.anchor.end.offset,
+                .region_start = region.start.offset,
+                .region_end = region.end.offset,
+            });
+        }
+    }
+
+    if (state.conditional) {
+        // `{ $slot = Ok({}); <expr> }`
+        const slot = try self.addExpectCaptureSlot(capture);
+        const stmts_top = self.env.store.scratchTop("statements");
+        const entered = try self.env.addExpr(CIR.Expr{ .e_empty_record = .{} }, Region.zero());
+        try self.env.store.addScratchStatement(try self.addExpectCaptureSlotWrite(capture, slot, entered));
+        const stmts = try self.env.store.statementSpanFrom(stmts_top);
+        expr_idx = try self.env.addExpr(CIR.Expr{ .e_block = .{
+            .stmts = stmts,
+            .final_expr = expr_idx,
+        } }, region);
+        try capture.records.append(self.env.gpa, .{
+            .expect_stmt = 0,
+            .node_idx = @backingInt(ModuleEnv.nodeIdxFrom(expr_idx)),
+            .kind = @backingInt(ModuleEnv.ExpectCapture.Kind.region),
+            .slot = slot,
+            .anchor_start = region.start.offset,
+            .anchor_end = region.end.offset,
+            .region_start = region.start.offset,
+            .region_end = region.end.offset,
+        });
+    }
+
+    return expr_idx;
+}
+
+/// A call to the compiler-owned `Str.inspect`.
+fn addStrInspectCall(self: *Self, operand: Expr.Idx, region: Region) std.mem.Allocator.Error!Expr.Idx {
+    const inspect_ident = try self.env.insertIdent(Ident.for_text("inspect"));
+    const callee = if (self.builtin_auto_imported_types.get(self.env.idents.str)) |str_info| blk: {
+        const str_stmt = str_info.statement_idx orelse
+            base.invariant("compiler invariant violated: auto-imported builtin type Str has no declaration", .{});
+        const type_node = str_info.env.getExposedNodeIndexByStatementIdx(str_stmt) orelse
+            base.invariant("compiler invariant violated: auto-imported builtin type Str has no exposed node", .{});
+        break :blk try self.canonicalizedExternalAssociatedLookup(
+            try self.getOrCreateCompilerBuiltinAutoImport(),
+            type_node,
+            self.env.idents.str,
+            inspect_ident,
+            region,
+        );
+    } else blk: {
+        // Builtin.roc refers to its own Str declaration.
+        const builtin_ident = try self.env.insertIdent(Ident.for_text("Builtin"));
+        const owner_path = self.moduleParserTypePathForSegments(&.{ builtin_ident, self.env.idents.str }) orelse
+            base.invariant("compiler invariant violated: Builtin.roc has no Builtin.Str type path", .{});
+        const qualified = try self.insertQualifiedIdent("Builtin.Str", "inspect");
+        const pattern = (try self.lookupOrCreateAssocValuePattern(owner_path, inspect_ident, qualified, region)) orelse
+            base.invariant("compiler invariant violated: Builtin.roc has no Builtin.Str.inspect value", .{});
+        break :blk try self.canonicalizedAssociatedLookup(owner_path, inspect_ident, pattern, region);
+    };
+    const args_start = self.env.store.scratchExprTop();
+    try self.env.store.addScratchExpr(operand);
+    const args = try self.env.store.exprSpanFrom(args_start);
+    return self.env.addExpr(.{ .e_call = .{
+        .func = callee.idx,
+        .args = args,
+        .called_via = .apply,
+    } }, region);
+}
+
+/// The failure of a diagrammed `expect` at one site: an `e_expect_err` whose
+/// message lists the rendering of every slot that exists so far, followed by
+/// the rendering of `payload` when the site has one. A slot created later
+/// belongs to an expression that cannot have finished when control is here.
+fn addExpectCaptureReport(
+    self: *Self,
+    capture: *ExpectCapture,
+    kind: ModuleEnv.ExpectCapture.Kind,
+    payload: ?Expr.Idx,
+    region: Region,
+    diagrammed: Region,
+) std.mem.Allocator.Error!Expr.Idx {
+    const elems_start = self.env.store.scratchExprTop();
+    for (capture.slots.items) |slot_pattern| {
+        const slot_value = try self.env.addExpr(CIR.Expr{ .e_lookup_local = .{ .pattern_idx = slot_pattern } }, Region.zero());
+        try self.env.store.addScratchExpr(try self.addStrInspectCall(slot_value, Region.zero()));
+    }
+    if (payload) |payload_expr| try self.env.store.addScratchExpr(try self.addStrInspectCall(payload_expr, Region.zero()));
+    const elems = try self.env.store.exprSpanFrom(elems_start);
+    const renderings = try self.env.addExpr(CIR.Expr{ .e_list = .{ .elems = elems } }, Region.zero());
+
+    const report = try self.env.addExpr(CIR.Expr{ .e_expect_err = .{
+        .expr = renderings,
+        .snippet = try self.env.insertString(self.env.getSource(region)),
+    } }, region);
+    try capture.records.append(self.env.gpa, .{
+        .expect_stmt = 0,
+        .node_idx = @backingInt(ModuleEnv.nodeIdxFrom(report)),
+        .kind = @backingInt(kind),
+        .slot = @intCast(capture.slots.items.len),
+        .anchor_start = diagrammed.start.offset,
+        .anchor_end = diagrammed.end.offset,
+        .region_start = diagrammed.start.offset,
+        .region_end = diagrammed.end.offset,
+    });
+    return report;
+}
+
+/// Complete a diagrammed `expect`: declare its slots ahead of the body, and
+/// fail with the capture report when the body is `False`. An expect that
+/// captured nothing and reports nothing keeps its body as written.
+///
+/// ```roc
+/// {
+///     var $slot_0 = Err({})
+///     ...
+///     if <body> True else <capture report>
+/// }
+/// ```
+fn finishExpectCaptureRoot(self: *Self, capture: *ExpectCapture, body: Expr.Idx, statement_region: Region) std.mem.Allocator.Error!Expr.Idx {
+    // A `?` in the final expression reports to the diagram even when no
+    // value was captured.
+    if (capture.records.items.len == 0) return body;
+    const body_region = self.env.store.getExprRegion(body);
+
+    // The report fails at the whole statement, a region no `?` inside the
+    // statement can have, so a failure's region names its site.
+    const report = try self.addExpectCaptureReport(capture, .root_site, null, statement_region, capture.final_region);
+
+    const stmts_top = self.env.store.scratchTop("statements");
+    const try_target = try self.resolveTryNominalTarget();
+    const slot_region = Region.zero();
+    for (capture.slots.items) |slot_pattern| {
+        const args_start = self.env.store.scratchExprTop();
+        const unit = try self.env.addExpr(CIR.Expr{ .e_empty_record = .{} }, slot_region);
+        try self.env.store.addScratchExpr(unit);
+        const args = try self.env.store.exprSpanFrom(args_start);
+        const not_reached = try self.addTryTagExpr(try_target, self.env.idents.err, args, slot_region);
+        const slot_decl = try self.env.addStatement(Statement{ .s_var = .{
+            .pattern_idx = slot_pattern,
+            .expr = not_reached,
+            .anno = null,
+        } }, slot_region);
+        try self.env.store.addScratchStatement(slot_decl);
+        try capture.records.append(self.env.gpa, .{
+            .expect_stmt = 0,
+            .node_idx = @backingInt(ModuleEnv.nodeIdxFrom(slot_decl)),
+            .kind = @backingInt(ModuleEnv.ExpectCapture.Kind.slot_decl),
+            .slot = @backingInt(unit),
+            .anchor_start = 0,
+            .anchor_end = 0,
+            .region_start = 0,
+            .region_end = 0,
+        });
+    }
+    const stmts = try self.env.store.statementSpanFrom(stmts_top);
+
+    const if_scratch_top = self.env.store.scratchIfBranchTop();
+    const if_branch_idx = try self.env.addIfBranch(Expr.IfBranch{
+        .cond = body,
+        .body = try self.addBoolTagExpr(self.env.idents.true_tag, Region.zero()),
+    }, body_region);
+    try self.env.store.addScratchIfBranch(if_branch_idx);
+    const branches = try self.env.store.ifBranchSpanFrom(if_scratch_top);
+    const passed_or_report = try self.env.addExpr(Expr{ .e_if = .{
+        .branches = branches,
+        .final_else = report,
+        .origin = .expect_capture,
+    } }, body_region);
+
+    return try self.env.addExpr(CIR.Expr{ .e_block = .{
+        .stmts = stmts,
+        .final_expr = passed_or_report,
+    } }, body_region);
 }
 
 /// Canonicalize an `expect` written directly inside an associated block.
@@ -4351,16 +5139,27 @@ fn breakWithoutLoopDiagnostic(self: *const Self, region: Region) Diagnostic {
 fn canonicalizeAssociatedExpectNow(self: *Self, work: AssociatedExpectWork) std.mem.Allocator.Error!void {
     const saved_expect = self.enterExpect(if (work.owner_is_module_visible) .top_level else .@"inline");
     defer self.exitExpect(saved_expect);
+    const capture = if (work.owner_is_module_visible) try self.beginExpectCapture(work.expect.kind, work.expect.body) else null;
+    defer if (capture) |owned| self.destroyExpectCapture(owned);
 
     const body = try self.canonicalizeExpr(work.expect.body);
-    try self.finishAssociatedExpect(work, body);
+    try self.finishAssociatedExpect(work, body, capture);
 }
 
-fn finishAssociatedExpect(self: *Self, work: AssociatedExpectWork, body: CanonicalizedExpr) std.mem.Allocator.Error!void {
+fn finishAssociatedExpect(
+    self: *Self,
+    work: AssociatedExpectWork,
+    canonicalized: CanonicalizedExpr,
+    capture: ?*ExpectCapture,
+) std.mem.Allocator.Error!void {
     const region = self.parse_ir.tokenizedRegionToRegion(work.expect.region);
+    var body = canonicalized;
+    if (capture) |active| body.idx = try self.finishExpectCaptureRoot(active, body.idx, region);
     const stmt_idx = try self.env.addStatement(Statement{ .s_expect = .{
         .body = body.idx,
+        .kind = if (work.owner_is_module_visible) writtenExpectKind(work.expect.kind) else try self.inlineExpectKind(work.expect.kind, region),
     } }, region);
+    if (capture) |active| try self.recordExpectCaptures(active, stmt_idx);
 
     if (work.owner_is_module_visible) {
         try self.env.store.addScratchStatement(stmt_idx);
@@ -4376,6 +5175,7 @@ fn canonicalizeAssociatedItems(
     self: *Self,
     state: *AssociatedItemsState,
 ) std.mem.Allocator.Error!AssociatedItemsResult {
+    self.scopes.items[self.currentScopeIdx()].in_method = false;
     const work = state.work;
     const owner_stmt_idx = work.owner_stmt_idx;
     const parent_name = work.qualified_name_idx;
@@ -4407,15 +5207,16 @@ fn canonicalizeAssociatedItems(
                     stmt_idx,
                     parent_name,
                     relative_name_idx,
-                    type_name,
                     owner_is_module_visible,
                     nested_type_decl,
                 )) orelse continue;
                 const nested_type_decl_idx = nested_registration.stmt_idx;
 
                 // A type nested in a block-local type is itself a local type
-                // declaration, listed in `all_statements` like its owner.
-                if (block_context != null and !nested_registration.is_redeclaration) {
+                // declaration, listed in `all_statements` like its owner. A
+                // redeclaration is listed too: it is checked like any other
+                // declaration, and its own members name it.
+                if (block_context != null) {
                     try self.scratch_local_type_decls.append(self.env.gpa, nested_type_decl_idx);
                 }
 
@@ -4574,7 +5375,7 @@ fn canonicalizeAssociatedItems(
                     }
                     const parent_text = self.env.getIdent(parent_name);
                     const name_text = self.env.getIdent(name_ident);
-                    const annotation_expr_kind: AnnotationExprKind = if (self.env.store.getTypeAnno(type_anno_idx) == .underscore)
+                    const annotation_expr_kind: AnnotationExprKind = if (self.env.store.typeAnnoKind(type_anno_idx) == .underscore)
                         if (self.derivedMethodKind(name_ident)) |kind|
                             .{ .derived = .{ .kind = kind, .owner = owner_stmt_idx } }
                         else
@@ -4622,7 +5423,9 @@ fn canonicalizeAssociatedItems(
                     const def_cir_anno = self.env.store.getDef(def_idx);
                     const anno_pattern_idx = def_cir_anno.pattern;
                     if (owner_is_module_visible) {
-                        try self.markGloballyResolvablePattern(anno_pattern_idx);
+                        try self.markUncapturedPattern(anno_pattern_idx);
+                    } else {
+                        try self.recordBodylessLocalDef(def_idx);
                     }
                     if (assoc_key) |key| {
                         try self.assoc_value_patterns.put(self.env.gpa, key, anno_pattern_idx);
@@ -4726,6 +5529,8 @@ fn canonicalizeAssociatedItems(
             .@"return" => |return_stmt| try self.reportInvalidAssociatedStatement("return", return_stmt.region),
             .@"break" => |break_stmt| try self.reportInvalidAssociatedStatement("break", break_stmt.region),
             .expect => |expect_stmt| {
+                // A module-visible associated `expect` is a top-level one.
+                if (owner_is_module_visible and self.env.module_role == .dependency) continue;
                 state.next = i + 1;
                 return .{ .expect_body = .{
                     .state = state,
@@ -5006,19 +5811,25 @@ pub fn canonicalizeFile(
             },
             .expect => |e| {
                 // Top-level expect statement
+                if (self.env.module_role == .dependency) continue;
                 const region = self.parse_ir.tokenizedRegionToRegion(e.region);
 
                 const saved_expect = self.enterExpect(.top_level);
                 defer self.exitExpect(saved_expect);
+                const capture = try self.beginExpectCapture(e.kind, e.body);
+                defer if (capture) |owned| self.destroyExpectCapture(owned);
 
                 // Canonicalize the expect expression
                 const can_expect = try self.canonicalizeExpr(e.body);
+                const expect_body = if (capture) |active| try self.finishExpectCaptureRoot(active, can_expect.idx, region) else can_expect.idx;
 
                 // Create expect statement
                 const expect_stmt = Statement{ .s_expect = .{
-                    .body = can_expect.idx,
+                    .body = expect_body,
+                    .kind = writtenExpectKind(e.kind),
                 } };
                 const expect_stmt_idx = try self.env.addStatement(expect_stmt, region);
+                if (capture) |active| try self.recordExpectCaptures(active, expect_stmt_idx);
                 try self.env.store.addScratchStatement(expect_stmt_idx);
             },
             .@"for" => |for_stmt| {
@@ -5136,11 +5947,15 @@ pub fn canonicalizeFile(
                                 self.destructuredLiteralShapesMatch(decl.pattern, decl.body) and
                                 try self.destructuredLiteralPatternBindsName(decl.pattern, name_ident);
 
-                            if (names_match) {
+                            if (names_match and skipped_malformed) {
+                                // The malformed statements in between mean the annotation had
+                                // parse errors, so it is not attached (to avoid confusing type
+                                // mismatch errors). The next iteration canonicalizes the decl
+                                // outside this annotation's type variable scope: a def the
+                                // annotation does not annotate must not see its type variables.
+                            } else if (names_match) {
                                 i = next_i;
-                                // If we skipped malformed statements, the annotation had parse errors;
-                                // don't attach it (to avoid confusing type mismatch errors).
-                                _ = try self.canonicalizeStmtDecl(next_stmt_id, decl, if (skipped_malformed) null else TypeAnnoIdent{
+                                _ = try self.canonicalizeStmtDecl(next_stmt_id, decl, TypeAnnoIdent{
                                     .name = name_ident,
                                     .anno_idx = type_anno_idx,
                                     .where = where_clauses,
@@ -5216,15 +6031,14 @@ pub fn canonicalizeFile(
     defer top_level_value_defs_by_ident.deinit(self.env.gpa);
     for (self.scratch_global_value_defs.items) |def_idx| {
         const def = self.env.store.getDef(def_idx);
-        const pattern = self.env.store.getPattern(def.pattern);
-        if (pattern != .assign) continue;
+        const pattern = self.env.store.patternAs(def.pattern, .assign) orelse continue;
 
-        const selected = try top_level_value_defs_by_ident.getOrPut(self.env.gpa, pattern.assign.ident);
+        const selected = try top_level_value_defs_by_ident.getOrPut(self.env.gpa, pattern.ident);
         if (!selected.found_existing) {
             selected.value_ptr.* = def_idx;
         } else {
             const prior = self.env.store.getDef(selected.value_ptr.*);
-            if (self.env.store.getExpr(prior.expr) == .e_anno_only and self.env.store.getExpr(def.expr) != .e_anno_only) {
+            if (self.env.store.exprKind(prior.expr) == .e_anno_only and self.env.store.exprKind(def.expr) != .e_anno_only) {
                 selected.value_ptr.* = def_idx;
             }
         }
@@ -5554,8 +6368,7 @@ fn createAnnotationPattern(
     // Introduce the identifier to scope so it can be referenced
     switch (try self.scopeIntroduceInternal(self.env.gpa, .ident, ident, new_pattern_idx, true)) {
         .success => {},
-        .shadowing_warning => |shadowed_pattern_idx| {
-            const original_region = self.env.store.getPatternRegion(shadowed_pattern_idx);
+        .shadowing_warning => |original_region| {
             try self.env.pushDiagnostic(Diagnostic{ .shadowing_warning = .{
                 .ident = ident,
                 .region = region,
@@ -5888,16 +6701,16 @@ fn canonicalizeDestructuredLiteralDef(
         break :blk switch (item.part) {
             .pattern => |sub_pattern| try self.canonicalizePatternInGroup(sub_pattern) orelse
                 try self.pushPatternNotCanonicalized(sub_pattern),
-            .name => |name| try self.bindDestructuredName(name.ident, name.region),
+            .name => |name| try self.bindPatternName(name.ident, name.region),
         };
     };
     if (self.currentScopeIdx() == 0) {
-        try self.markBoundPatternsGloballyResolvable(pattern_idx, null);
+        try self.markBoundPatternsUncaptured(pattern_idx, null);
     }
 
-    const pattern = self.env.store.getPattern(pattern_idx);
+    const pattern = self.env.store.patternAs(pattern_idx, .assign);
     const mb_anno_idx: ?Annotation.Idx = if (mb_anno) |anno_info| anno: {
-        if (pattern != .assign or !pattern.assign.ident.eql(anno_info.name)) break :anno null;
+        if (pattern == null or !pattern.?.ident.eql(anno_info.name)) break :anno null;
         break :anno try self.createAnnotationFromTypeAnno(
             anno_info.anno_idx,
             anno_info.where,
@@ -5927,8 +6740,8 @@ fn canonicalizeDestructuredLiteralDef(
     }, region);
     try self.env.store.addScratchDef(def_idx);
     try self.recordGlobalValueDef(def_idx);
-    if (pattern == .assign) {
-        try self.recordExposedNamedDef(pattern.assign.ident, self.env.getIdent(pattern.assign.ident), def_idx);
+    if (pattern != null) {
+        try self.recordExposedNamedDef(pattern.?.ident, self.env.getIdent(pattern.?.ident), def_idx);
     } else {
         try self.recordExposedDestructuredNames(def_idx);
     }
@@ -5983,10 +6796,11 @@ fn destructuredLiteralPatternBindsName(self: *Self, root: AST.Pattern.Idx, name:
     return false;
 }
 
-/// Bind a name a top-level destructured literal introduces: the placeholder
-/// of a reference ahead of the declaration when there is one, otherwise a new
-/// binder introduced into scope like a punned record field's.
-fn bindDestructuredName(self: *Self, ident: Ident.Idx, region: Region) std.mem.Allocator.Error!Pattern.Idx {
+/// Bind a name that a pattern introduces with no pattern node of its own, such
+/// as a string pattern's capture or a punned field of a destructured literal:
+/// the placeholder of a reference ahead of the declaration when there is one,
+/// otherwise a new binder introduced into scope.
+fn bindPatternName(self: *Self, ident: Ident.Idx, region: Region) std.mem.Allocator.Error!Pattern.Idx {
     if (try self.claimPatternBinder(ident, region)) |duplicate| return duplicate;
     if (try self.adoptForwardBinder(ident, region)) |placeholder| {
         try self.warnAboutBindingName(ident, region, .immutable);
@@ -5995,12 +6809,12 @@ fn bindDestructuredName(self: *Self, ident: Ident.Idx, region: Region) std.mem.A
     const pattern_idx = try self.env.addPattern(Pattern{ .assign = .{ .ident = ident } }, region);
     switch (try self.scopeIntroduceInternal(self.env.gpa, .ident, ident, pattern_idx, true)) {
         .success => try self.warnAboutBindingName(ident, region, .immutable),
-        .shadowing_warning => |shadowed_pattern_idx| {
+        .shadowing_warning => |original_region| {
             try self.warnAboutBindingName(ident, region, .immutable);
             try self.env.pushDiagnostic(Diagnostic{ .shadowing_warning = .{
                 .ident = ident,
                 .region = region,
-                .original_region = self.env.store.getPatternRegion(shadowed_pattern_idx),
+                .original_region = original_region,
             } });
         },
         .top_level_var_error => unreachable, // an `.assign` pattern is not a var pattern
@@ -6060,7 +6874,7 @@ fn collectBoundVarsToScratch(self: *Self, pattern_idx: Pattern.Idx) Allocator.Er
 /// A pattern replaced by a runtime error still introduced the binders written
 /// in its source, so the walk reads each pattern as written. With an `owner`,
 /// the walk records `owner` as the owner of every pattern node it visits.
-fn collectBoundVarsInto(self: *Self, target: *base.Scratch(Pattern.Idx), pattern_idx: Pattern.Idx, comptime skip_existing: bool, owner: ?CIR.Def.Idx) Allocator.Error!void {
+fn collectBoundVarsInto(self: *Self, target: anytype, pattern_idx: Pattern.Idx, comptime skip_existing: bool, owner: ?CIR.Def.Idx) Allocator.Error!void {
     var stack_allocator_state_buffer: [1024]u8 align(@alignOf(usize)) = undefined;
     var stack_allocator_state = std.heap.BufferFirstAllocator.init(&stack_allocator_state_buffer, self.env.gpa);
     const stack_allocator = stack_allocator_state.allocator();
@@ -6073,7 +6887,7 @@ fn collectBoundVarsInto(self: *Self, target: *base.Scratch(Pattern.Idx), pattern
         const pattern = self.env.store.getSourcePattern(current_idx);
         switch (pattern) {
             .assign, .var_assign => {
-                if (!skip_existing or !target.contains(current_idx)) try target.append(current_idx);
+                if (!skip_existing or !target.containsFrom(0, current_idx)) try target.append(current_idx);
             },
             .record_destructure => |destructure| {
                 const destructs = self.env.store.sliceRecordDestructs(destructure.destructs);
@@ -6104,7 +6918,7 @@ fn collectBoundVarsInto(self: *Self, target: *base.Scratch(Pattern.Idx), pattern
                 }
             },
             .as => |as_pat| {
-                if (!skip_existing or !target.contains(current_idx)) try target.append(current_idx);
+                if (!skip_existing or !target.containsFrom(0, current_idx)) try target.append(current_idx);
                 try pending.append(stack_allocator, as_pat.pattern);
             },
             .list => |list| {
@@ -6223,6 +7037,34 @@ fn endDefiningBoundVars(self: *Self, saved: ?DataSpan) void {
         self.scratch_defining_bound_vars.clearFrom(restore_top);
     }
     self.defining_bound_vars = saved;
+}
+
+/// Suspend the eager initialization context for a lambda body. The lambda runs
+/// only once called, so its body may mention names whose definitions are still
+/// in progress; `isEnclosingUnfinishedLocal` finds those that would make the
+/// value being defined hold a reference to itself.
+fn suspendDefiningBoundVars(self: *Self) Allocator.Error!?DataSpan {
+    const saved = self.defining_bound_vars;
+    if (saved) |span| {
+        // A singleton context has no index entry until something needs one.
+        if (span.len == 1) {
+            const bound = self.scratch_defining_bound_vars.sliceFromSpan(span)[0];
+            try self.defining_bound_positions.put(self.env.gpa, bound, span.start);
+        }
+    }
+    self.defining_bound_vars = null;
+    return saved;
+}
+
+/// Whether `pattern_idx` is a block-local value whose own initializer contains
+/// the lambda being canonicalized. The lambda would capture the value while the
+/// value holds the lambda, which is a reference cycle. A module-level value is
+/// not captured, so a function inside it may refer to it.
+fn isEnclosingUnfinishedLocal(self: *Self, pattern_idx: Pattern.Idx) bool {
+    const suspended_end = if (self.defining_bound_vars) |span| span.start else self.scratch_defining_bound_vars.top();
+    if (suspended_end == 0) return false;
+    const position = self.defining_bound_positions.get(pattern_idx) orelse return false;
+    return position < suspended_end and !self.isUncapturedPattern(pattern_idx);
 }
 
 /// Whether the binding is unfinished in this eager initialization context.
@@ -6789,7 +7631,7 @@ fn processRequiresEntries(self: *Self, requires_entries: AST.RequiresEntry.Span)
                 alias.alias_name,
                 Scope.TypeBindingInput{ .local_alias = alias.alias_stmt_idx },
             );
-            try self.handleTypeBindingDecision(alias.alias_name, alias_region, alias_decision, true);
+            try self.handleTypeBindingDecision(0, alias.alias_name, alias_region, alias_decision, alias.alias_stmt_idx);
         }
 
         // Store the required type in the module env
@@ -6932,11 +7774,11 @@ fn resolveUnqualifiedLiteralTypeSuffix(
         .name = type_ident,
         .region = region,
     } } };
-    const binding_location = (try self.scopeLookupOrPrepareTypeBinding(type_ident)) orelse {
+    const binding = (try self.scopeLookupOrPrepareTypeBinding(type_ident)) orelse {
         const num_kind = self.env.idents.numKindFromTypeIdent(type_ident) orelse return undeclared;
         return .{ .resolved = .{ .name = type_ident, .target = .{ .resolved = .{ .builtin = num_kind } } } };
     };
-    const target: LiteralSuffixTarget = switch (binding_location.binding.*) {
+    const target: LiteralSuffixTarget = switch (binding) {
         .local_nominal, .local_alias, .local_where_alias, .associated_nominal => |stmt_idx| .{ .resolved = .{ .local = stmt_idx } },
         .external_nominal => |external| blk: {
             if (external.import_idx) |import_idx| {
@@ -7149,7 +7991,7 @@ fn checkExposedTypeSurfaces(self: *Self) std.mem.Allocator.Error!void {
     }
 
     for (renamed_nominals.keys(), renamed_nominals.values()) |nominal_idx, alias_idx| {
-        const alias_header = self.env.store.getTypeHeader(self.env.store.getStatement(alias_idx).s_alias_decl.header);
+        const alias_header = self.env.store.getTypeHeader(self.env.store.statementView(alias_idx).s_alias_decl.get(.header));
         try self.checkPublicNominalStatementSurface(
             nominal_idx,
             alias_header.name,
@@ -7178,7 +8020,7 @@ fn collectRenamedNominals(
     defer public_aliases.deinit(gpa);
     var public_iter = public_type_decls.keyIterator();
     while (public_iter.next()) |stmt_idx| {
-        if (self.env.store.getStatement(stmt_idx.*) == .s_alias_decl) try public_aliases.append(gpa, stmt_idx.*);
+        if (self.env.store.statementKind(stmt_idx.*) == .s_alias_decl) try public_aliases.append(gpa, stmt_idx.*);
     }
     if (public_aliases.items.len == 0) return;
     std.mem.sort(Statement.Idx, public_aliases.items, self, statementPrecedesInSource);
@@ -7224,7 +8066,7 @@ fn aliasRenamedNominal(
     next_positions: *std.ArrayList(?u32),
 ) std.mem.Allocator.Error!?Statement.Idx {
     const gpa = self.env.gpa;
-    const alias = self.env.store.getStatement(alias_idx).s_alias_decl;
+    const alias = self.env.store.statementView(alias_idx).s_alias_decl.decode();
     const public_params = self.env.store.sliceTypeAnnos(self.env.store.getTypeHeader(alias.header).args);
 
     positions.clearRetainingCapacity();
@@ -7284,9 +8126,8 @@ fn aliasParamPosition(
     params: []const TypeAnno.Idx,
     positions: []const ?u32,
 ) ?u32 {
-    const arg_anno = self.env.store.getTypeAnno(self.typeAnnoWithoutParens(arg));
-    if (arg_anno != .rigid_var_lookup) return null;
-    const referenced = arg_anno.rigid_var_lookup.ref;
+    const arg_anno = self.env.store.typeAnnoAs(self.typeAnnoWithoutParens(arg), .rigid_var_lookup) orelse return null;
+    const referenced = arg_anno.ref;
     for (params, positions) |param, position| {
         if (param == referenced) return position;
     }
@@ -7296,9 +8137,8 @@ fn aliasParamPosition(
 fn typeAnnoWithoutParens(self: *Self, anno_idx: TypeAnno.Idx) TypeAnno.Idx {
     var current = anno_idx;
     while (true) {
-        const anno = self.env.store.getTypeAnno(current);
-        if (anno != .parens) return current;
-        current = anno.parens.anno;
+        const anno = self.env.store.typeAnnoAs(current, .parens) orelse return current;
+        current = anno.anno;
     }
 }
 
@@ -7388,9 +8228,8 @@ fn checkPublicNominalStatementSurface(
     if (checked_public_nominals.contains(stmt_idx)) return;
     try checked_public_nominals.put(self.env.gpa, stmt_idx, {});
 
-    const stmt = self.env.store.getStatement(stmt_idx);
-    if (stmt != .s_nominal_decl) return;
-    const nominal = stmt.s_nominal_decl;
+    const stmt = self.env.store.statementAs(stmt_idx, .s_nominal_decl) orelse return;
+    const nominal = stmt;
     if (nominal.is_opaque) return;
 
     const header = self.env.store.getTypeHeader(nominal.header);
@@ -7417,8 +8256,9 @@ fn checkPublicNominalTypeSurface(
     defer visited_alias_uses.deinit(gpa);
 
     while (stack.pop()) |frame| {
-        switch (self.env.store.getTypeAnno(frame.anno)) {
-            .lookup => |lookup| {
+        switch (self.env.store.typeAnnoKind(frame.anno)) {
+            .lookup => {
+                const lookup = self.env.store.typeAnnoView(frame.anno).lookup.decode();
                 const lookup_region = self.env.store.getTypeAnnoRegion(frame.anno);
                 try self.checkPublicTypeSurfaceBase(
                     exposed_type,
@@ -7431,7 +8271,8 @@ fn checkPublicNominalTypeSurface(
                     &stack,
                 );
             },
-            .apply => |apply| {
+            .apply => {
+                const apply = self.env.store.typeAnnoView(frame.anno).apply.decode();
                 const lookup_region = self.env.store.getTypeAnnoRegion(frame.anno);
                 const args = self.env.store.sliceTypeAnnos(apply.args);
                 var i = args.len;
@@ -7454,7 +8295,8 @@ fn checkPublicNominalTypeSurface(
                     &stack,
                 );
             },
-            .record => |record| {
+            .record => {
+                const record = self.env.store.typeAnnoView(frame.anno).record.decode();
                 if (record.ext) |ext| {
                     try stack.append(gpa, .{
                         .anno = ext,
@@ -7475,7 +8317,8 @@ fn checkPublicNominalTypeSurface(
                     });
                 }
             },
-            .tag_union => |tag_union| {
+            .tag_union => {
+                const tag_union = self.env.store.typeAnnoView(frame.anno).tag_union.decode();
                 if (tag_union.ext) |ext| {
                     try stack.append(gpa, .{
                         .anno = ext,
@@ -7495,7 +8338,8 @@ fn checkPublicNominalTypeSurface(
                     });
                 }
             },
-            .tag => |tag| {
+            .tag => {
+                const tag = self.env.store.typeAnnoView(frame.anno).tag.decode();
                 const args = self.env.store.sliceTypeAnnos(tag.args);
                 var i = args.len;
                 while (i > 0) {
@@ -7507,7 +8351,8 @@ fn checkPublicNominalTypeSurface(
                     });
                 }
             },
-            .tuple => |tuple| {
+            .tuple => {
+                const tuple = self.env.store.typeAnnoView(frame.anno).tuple.decode();
                 const elems = self.env.store.sliceTypeAnnos(tuple.elems);
                 var i = elems.len;
                 while (i > 0) {
@@ -7519,7 +8364,8 @@ fn checkPublicNominalTypeSurface(
                     });
                 }
             },
-            .@"fn" => |func| {
+            .@"fn" => {
+                const func = self.env.store.typeAnnoView(frame.anno).@"fn".decode();
                 try stack.append(gpa, .{
                     .anno = func.ret,
                     .field_name = frame.field_name,
@@ -7537,7 +8383,8 @@ fn checkPublicNominalTypeSurface(
                     });
                 }
             },
-            .parens => |parens| {
+            .parens => {
+                const parens = self.env.store.typeAnnoView(frame.anno).parens.decode();
                 try stack.append(gpa, .{
                     .anno = parens.anno,
                     .field_name = frame.field_name,
@@ -8102,8 +8949,7 @@ fn createFileImportDef(
         const new_pattern_idx = try self.env.addPattern(pattern, region);
         switch (try self.scopeIntroduceInternal(self.env.gpa, .ident, name_ident, new_pattern_idx, true)) {
             .success => {},
-            .shadowing_warning => |shadowed_pattern_idx| {
-                const original_region = self.env.store.getPatternRegion(shadowed_pattern_idx);
+            .shadowing_warning => |original_region| {
                 try self.env.pushDiagnostic(Diagnostic{ .shadowing_warning = .{
                     .ident = name_ident,
                     .region = region,
@@ -8326,7 +9172,7 @@ fn canonicalizeDeclWithAnnotation(
         break :blk try self.canonicalizePatternOrMalformed(decl.pattern);
     };
     if (self.currentScopeIdx() == 0) {
-        try self.markBoundPatternsGloballyResolvable(pattern_idx, null);
+        try self.markBoundPatternsUncaptured(pattern_idx, null);
     }
 
     // Track the declaration's bound binders so a reference to one of them on the
@@ -8548,6 +9394,15 @@ fn canonicalizedMalformedExpr(self: *Self, diagnostic: Diagnostic) std.mem.Alloc
     };
 }
 
+/// The result of an expression rejected after its operands were
+/// canonicalized. `idx` keeps none of them, so it reads no variables: the
+/// ones they added since `free_vars_start` are dropped with them, and an
+/// enclosing expression collects none of them.
+fn canonicalizedRejectedExpr(self: *Self, idx: Expr.Idx, free_vars_start: u32) CanonicalizedExpr {
+    self.scratch_free_vars.clearFrom(free_vars_start);
+    return .{ .idx = idx, .free_vars = DataSpan.empty(), .diverges = false };
+}
+
 fn canonicalizedRuntimeErrorExpr(self: *Self, diagnostic: Diagnostic) std.mem.Allocator.Error!CanonicalizedExpr {
     return CanonicalizedExpr{
         .idx = try self.env.pushRuntimeErrorExpr(Expr.Idx, diagnostic),
@@ -8556,12 +9411,30 @@ fn canonicalizedRuntimeErrorExpr(self: *Self, diagnostic: Diagnostic) std.mem.Al
     };
 }
 
+/// What replaces a reference to `pattern_idx` that would make a block-local
+/// value hold a reference to itself, or null for any other reference.
+fn rejectedRecursiveValue(
+    self: *Self,
+    ident: Ident.Idx,
+    pattern_idx: Pattern.Idx,
+    region: Region,
+) std.mem.Allocator.Error!?CanonicalizedExpr {
+    if (!self.isEnclosingUnfinishedLocal(pattern_idx)) return null;
+    return try self.canonicalizedRuntimeErrorExpr(Diagnostic{ .recursive_value = .{
+        .ident = ident,
+        .pattern = pattern_idx,
+        .region = region,
+    } });
+}
+
 fn canonicalizedLocalLookup(
     self: *Self,
+    ident: Ident.Idx,
     pattern_idx: Pattern.Idx,
     region: Region,
 ) std.mem.Allocator.Error!CanonicalizedExpr {
     try self.used_patterns.put(pattern_idx, {});
+    if (try self.rejectedRecursiveValue(ident, pattern_idx, region)) |rejected| return rejected;
 
     const expr_idx = try self.env.addExpr(CIR.Expr{ .e_lookup_local = .{
         .pattern_idx = pattern_idx,
@@ -8588,6 +9461,7 @@ fn canonicalizedAssociatedLookup(
         } });
     }
     try self.used_patterns.put(pattern_idx, {});
+    if (try self.rejectedRecursiveValue(ident, pattern_idx, region)) |rejected| return rejected;
     return self.canonicalizedAssociatedForwardLookup(owner_path, pattern_idx, region);
 }
 
@@ -8781,6 +9655,15 @@ fn canonicalizeQualifiedIdentExpr(
     }
     const qualified_ident = try self.joinedQualifiedIdent(qualifier_tokens, ident);
 
+    // The qualifier's type path identifies the member, which unrelated types
+    // of the same name may also declare.
+    const owner_path = try self.qualifierTypePath(qualifier_tokens);
+    if (owner_path) |path| {
+        if (try self.lookupOrCreateAssocValuePattern(path, ident, qualified_ident, region)) |pattern_idx| {
+            return .{ .expr = try self.canonicalizedAssociatedLookup(path, qualified_ident, pattern_idx, region) };
+        }
+    }
+
     switch (self.scopeLookup(.ident, qualified_ident)) {
         .found => |found_pattern_idx| {
             if (self.isDefiningBoundVar(found_pattern_idx)) {
@@ -8789,18 +9672,14 @@ fn canonicalizeQualifiedIdentExpr(
                     .region = region,
                 } }) };
             }
-            return .{ .expr = try self.canonicalizedLocalLookup(found_pattern_idx, region) };
+            return .{ .expr = try self.canonicalizedLocalLookup(qualified_ident, found_pattern_idx, region) };
         },
         .not_found => {},
     }
 
-    const owner_path = try self.qualifierTypePath(qualifier_tokens);
     if (owner_path) |path| {
-        if (try self.lookupOrCreateAssocValuePattern(path, ident, qualified_ident, region)) |pattern_idx| {
-            return .{ .expr = try self.canonicalizedAssociatedLookup(path, qualified_ident, pattern_idx, region) };
-        }
         if (self.typeStatementForPath(path)) |type_stmt_idx| {
-            if (self.env.store.getStatement(type_stmt_idx) == .s_alias_decl) {
+            if (self.env.store.statementKind(type_stmt_idx) == .s_alias_decl) {
                 const type_ident = try self.joinedQualifierIdent(qualifier_tokens);
                 return .{ .expr = try self.canonicalizedLocalAssociatedLookup(
                     @backingInt(type_stmt_idx),
@@ -8896,8 +9775,8 @@ fn typeDispatchOwnerStatement(
 
     if (!method_name.eql(self.env.idents.parser_for)) return null;
 
-    const binding_location = (try self.scopeLookupOrPrepareTypeBinding(owner_name)) orelse return null;
-    return switch (binding_location.binding.*) {
+    const binding = (try self.scopeLookupOrPrepareTypeBinding(owner_name)) orelse return null;
+    return switch (binding) {
         .local_alias => |stmt_idx| stmt_idx,
         .local_nominal, .local_where_alias, .associated_nominal, .external_nominal => null,
     };
@@ -8943,14 +9822,13 @@ fn canonicalizeTypeAssociatedLookup(
 
     const type_qualified_idx = try self.insertQualifiedIdent(self.env.getIdent(module_alias), self.env.getIdent(ident));
 
-    if (local_type_binding) |binding_location| {
-        if (self.typePathForBinding(binding_location.binding.*)) |owner_path| {
+    if (local_type_binding) |binding| {
+        if (self.typePathForBinding(binding)) |owner_path| {
             if (try self.lookupOrCreateAssocValuePattern(owner_path, ident, type_qualified_idx, region)) |pattern_idx| {
                 return try self.canonicalizedAssociatedLookup(owner_path, type_qualified_idx, pattern_idx, region);
             }
         }
 
-        const binding = binding_location.binding.*;
         if (binding == .local_alias) {
             return try self.canonicalizedLocalAssociatedLookup(
                 @backingInt(binding.local_alias),
@@ -8971,7 +9849,7 @@ fn canonicalizeTypeAssociatedLookup(
             if (ext.target_node_idx) |type_node_idx| {
                 const type_stmt: Statement.Idx = @fromBackingInt(@intCast(type_node_idx));
                 if (self.lookupBuiltinAutoImportedType(ext.module_ident)) |builtin_type| {
-                    if (builtin_type.env.store.getStatement(type_stmt) == .s_alias_decl) {
+                    if (builtin_type.env.store.statementKind(type_stmt) == .s_alias_decl) {
                         return try self.canonicalizedExternalAssociatedLookup(
                             import_idx,
                             type_node_idx,
@@ -9028,7 +9906,7 @@ fn canonicalizeTypeAssociatedLookup(
 
     switch (self.scopeLookup(.ident, type_qualified_idx)) {
         .found => |found_pattern_idx| {
-            return try self.canonicalizedLocalLookup(found_pattern_idx, region);
+            return try self.canonicalizedLocalLookup(type_qualified_idx, found_pattern_idx, region);
         },
         .not_found => {
             return try self.canonicalizedMalformedExpr(Diagnostic{ .nested_value_not_found = .{
@@ -9190,7 +10068,7 @@ fn builtinAliasStatement(
         const type_ident = info.env.common.findIdent(qualified) orelse return null;
         break :node info.env.getExposedTypeNodeIndexById(type_ident) orelse return null;
     };
-    if (info.env.store.getStatement(@fromBackingInt(@intCast(type_node))) != .s_alias_decl) return null;
+    if (info.env.store.statementKind(@fromBackingInt(@intCast(type_node))) != .s_alias_decl) return null;
     return type_node;
 }
 
@@ -9213,37 +10091,106 @@ fn canonicalizeUnqualifiedIdentExpr(
     ident: Ident.Idx,
     region: Region,
 ) std.mem.Allocator.Error!CanonicalizedExpr {
-    switch (self.scopeLookup(.ident, ident)) {
-        .found => |innermost_pattern_idx| {
-            const found_pattern_idx = if (self.isDefiningBoundVar(innermost_pattern_idx)) blk: {
-                // A non-lambda associated member is not a valid target for its
-                // own body, so its name there means whatever the member
-                // shadows.
-                const binding = self.scopeBindings(.ident).innermostBinding(ident) orelse unreachable; // the scope lookup just found it
-                if (self.scopes.items[binding.scope].associated_type_name == null) {
-                    return try self.canonicalizedMalformedExpr(Diagnostic{ .self_referential_definition = .{
-                        .ident = ident,
-                        .region = region,
-                    } });
-                }
-                const outer = self.scopeBindings(.ident).shadowedBinding(binding) orelse
-                    return try self.canonicalizeUnboundUnqualifiedIdentExpr(ident, region);
-                break :blk outer.value;
-            } else innermost_pattern_idx;
+    const bindings = self.scopeBindings(.ident);
+    const innermost = bindings.innermostBinding(ident) orelse
+        return try self.canonicalizeUnboundUnqualifiedIdentExpr(ident, region);
+    const binding = if (self.isDefiningBoundVar(innermost.value)) blk: {
+        // A non-lambda associated member is not a valid target for its own
+        // body, so its name there means whatever the member shadows.
+        if (self.scopes.items[innermost.scope].associated_type_name == null) {
+            return try self.canonicalizedMalformedExpr(Diagnostic{ .self_referential_definition = .{
+                .ident = ident,
+                .region = region,
+            } });
+        }
+        break :blk bindings.shadowedBinding(innermost) orelse
+            return try self.canonicalizeUnboundUnqualifiedIdentExpr(ident, region);
+    } else innermost;
 
-            try self.checkUsedUnderscoreVariable(ident, region);
+    try self.checkUsedUnderscoreVariable(ident, region);
 
-            if (self.current_local_def_index) |idx| {
-                const entry = &self.scratch_block_local_defs.items.items[idx];
-                if (entry.fwd_ref_from) |fwd_from| {
-                    if (fwd_from.eql(ident)) entry.refs_back = true;
-                }
-            }
-
-            return try self.canonicalizedLocalLookup(found_pattern_idx, region);
-        },
-        .not_found => return try self.canonicalizeUnboundUnqualifiedIdentExpr(ident, region),
+    if (self.isVarPattern(binding.value) and self.crossesFunctionBoundary(binding.scope)) {
+        try self.used_patterns.put(binding.value, {});
+        if (self.crossesMethodBoundary(binding.scope)) {
+            return try self.canonicalizedMalformedExpr(Diagnostic{ .var_captured_by_method = .{
+                .ident = ident,
+                .region = region,
+            } });
+        }
+        return try self.canonicalizedMalformedExpr(Diagnostic{ .var_captured_by_function = .{
+            .ident = ident,
+            .constant = try self.constantNameForVar(ident),
+            .region = region,
+        } });
     }
+
+    if (self.current_local_def_index) |idx| {
+        const entry = self.scratch_block_local_defs.at(idx);
+        if (entry.fwd_ref_from) |fwd_from| {
+            if (fwd_from.eql(ident)) entry.refs_back = true;
+        }
+    }
+
+    return try self.canonicalizedLocalLookup(ident, binding.value, region);
+}
+
+/// The name an error suggests for a constant that holds the value of the `var`
+/// named `ident`: the name without its `$`, with as many `current_` prefixes
+/// as it takes to be a name the constant could have.
+fn constantNameForVar(self: *Self, ident: Ident.Idx) std.mem.Allocator.Error!Ident.Idx {
+    var name = std.ArrayList(u8).empty;
+    defer name.deinit(self.env.gpa);
+    try name.appendSlice(self.env.gpa, std.mem.trimStart(u8, self.env.getIdent(ident), "$"));
+    while (true) {
+        const constant = try self.env.insertIdent(Ident.for_text(name.items));
+        const taken = Token.keywords.has(name.items) or
+            self.scopeContains(.ident, constant) != null or
+            self.active_decl_values.contains(constant);
+        if (!taken) return constant;
+        try name.insertSlice(self.env.gpa, 0, "current_");
+    }
+}
+
+/// The value name `ident` most likely misspells among the unqualified value
+/// names that resolve where `ident` was written, or `NONE` when none is close
+/// enough. Innermost names win ties. Neither a value whose own definition is
+/// being canonicalized nor an underscore-prefixed name is suggested, because
+/// using either is itself reported.
+fn closestResolvableValueName(self: *Self, ident: Ident.Idx) std.mem.Allocator.Error!Ident.Idx {
+    const gpa = self.env.gpa;
+    var closest = try reporting.suggestion.Closest(Ident.Idx).init(gpa, self.env.getIdent(ident));
+    defer closest.deinit(gpa);
+
+    var scope_index = self.scopes.items.len;
+    while (scope_index > 0) {
+        scope_index -= 1;
+        const scope = &self.scopes.items[scope_index];
+        var next = scope.ident_head;
+        while (next.get()) |slot| {
+            const binding = self.ident_bindings.slots.items[slot];
+            if (!binding.name.attributes.ignored and !self.isDefiningBoundVar(binding.value)) {
+                closest.consider(self.env.getIdent(binding.name), binding.name);
+            }
+            next = binding.next_in_scope;
+        }
+        // Exposed items include type and module names, which never name a value.
+        var exposed = scope.exposed_items.keyIterator();
+        while (exposed.next()) |name| {
+            if (!self.isSourceTagIdent(name.*)) closest.consider(self.env.getIdent(name.*), name.*);
+        }
+    }
+    for (self.env.requires_types.items()) |required| {
+        closest.consider(self.env.getIdent(required.ident), required.ident);
+    }
+    for (self.active_decl_value_entries.items) |entry| {
+        const parser_decl_scope = self.parse_ir.decl_index.scopes.items[@backingInt(entry.binding.parser_scope)];
+        if (parser_decl_scope.kind != .module) continue;
+        if (entry.ident.attributes.ignored) continue;
+        // A bound name resolves through its binding, already considered above.
+        if (self.scopeLookup(.ident, entry.ident) == .found) continue;
+        closest.consider(self.env.getIdent(entry.ident), entry.ident);
+    }
+    return closest.best orelse Ident.Idx.NONE;
 }
 
 /// Canonicalize an unqualified name no open scope binds, or that names only the
@@ -9278,8 +10225,8 @@ fn canonicalizeUnboundUnqualifiedIdentExpr(
     }
 
     if (self.current_local_def_ident) |from_ident| {
-        if (self.blockLocalDefIndex(ident)) |idx| {
-            const entry = &self.scratch_block_local_defs.items.items[idx];
+        if (self.scratch_block_local_defs.lastIndex(ident)) |idx| {
+            const entry = self.scratch_block_local_defs.at(idx);
             if (entry.fwd_ref_region == null) {
                 entry.fwd_ref_region = region;
                 entry.fwd_ref_from = from_ident;
@@ -9329,6 +10276,7 @@ fn canonicalizeUnboundUnqualifiedIdentExpr(
         }
         return try self.canonicalizedMalformedExpr(Diagnostic{ .ident_not_in_scope = .{
             .ident = ident,
+            .suggestion = try self.closestResolvableValueName(ident),
             .region = region,
         } });
     };
@@ -9343,6 +10291,7 @@ fn canonicalizeUnboundUnqualifiedIdentExpr(
         .block => {
             return try self.canonicalizedMalformedExpr(Diagnostic{ .ident_not_in_scope = .{
                 .ident = ident,
+                .suggestion = try self.closestResolvableValueName(ident),
                 .region = region,
             } });
         },
@@ -9365,8 +10314,8 @@ fn canonicalizeUnboundUnqualifiedIdentExpr(
         break :blk new_pattern_idx;
     };
 
-    try self.markGloballyResolvablePattern(ref_pattern_idx);
-    return try self.canonicalizedLocalLookup(ref_pattern_idx, region);
+    try self.markUncapturedPattern(ref_pattern_idx);
+    return try self.canonicalizedLocalLookup(ident, ref_pattern_idx, region);
 }
 
 fn resolveTryNominalTarget(self: *Self) std.mem.Allocator.Error!TryNominalTarget {
@@ -9593,10 +10542,14 @@ fn addTryErrBranchValue(
     region: Region,
 ) std.mem.Allocator.Error!Expr.Idx {
     return switch (self.expect_context) {
-        .top_level => try self.env.addExpr(CIR.Expr{ .e_expect_err = .{
-            .expr = payload_expr,
-            .snippet = try self.env.insertString(self.env.getSource(region)),
-        } }, region),
+        // A `?` ahead of the final expression has nothing of it to show.
+        .top_level => if (self.expect_capture != null and self.expect_capture.?.final_reached)
+            try self.addExpectCaptureReport(self.expect_capture.?, .try_site, payload_expr, region, region)
+        else
+            try self.env.addExpr(CIR.Expr{ .e_expect_err = .{
+                .expr = payload_expr,
+                .snippet = try self.env.insertString(self.env.getSource(region)),
+            } }, region),
         .@"inline" => try self.env.pushMalformed(Expr.Idx, Diagnostic{ .control_flow_in_expect = .{
             .region = region,
             .kind = .try_suffix,
@@ -9615,9 +10568,10 @@ fn warnTrailingTrySuffix(self: *Self, root: Expr.Idx) std.mem.Allocator.Error!vo
     var pending = std.ArrayList(Expr.Idx).empty;
     defer pending.deinit(self.env.gpa);
     try pending.append(self.env.gpa, root);
-    while (pending.pop()) |expr_idx| switch (self.env.store.getExpr(expr_idx)) {
-        .e_block => |block| try pending.append(self.env.gpa, block.final_expr),
-        .e_if => |if_expr| {
+    while (pending.pop()) |expr_idx| switch (self.env.store.exprKind(expr_idx)) {
+        .e_block => try pending.append(self.env.gpa, self.env.store.exprView(expr_idx).e_block.get(.final_expr)),
+        .e_if => {
+            const if_expr = self.env.store.exprView(expr_idx).e_if.decode();
             try pending.append(self.env.gpa, if_expr.final_else);
             const branches = self.env.store.sliceIfBranches(if_expr.branches);
             var i = branches.len;
@@ -9626,7 +10580,8 @@ fn warnTrailingTrySuffix(self: *Self, root: Expr.Idx) std.mem.Allocator.Error!vo
                 try pending.append(self.env.gpa, self.env.store.getIfBranch(branches[i]).body);
             }
         },
-        .e_match => |match_expr| {
+        .e_match => {
+            const match_expr = self.env.store.exprView(expr_idx).e_match.decode();
             if (match_expr.is_try_suffix) {
                 try self.env.pushDiagnostic(Diagnostic{ .trailing_try_suffix = .{
                     .region = self.trySuffixOperatorRegion(expr_idx),
@@ -9838,6 +10793,12 @@ fn finishSingleQuestionBinop(
         };
 
         const branch_value_idx = try self.addTryErrBranchValue(try_target, transformed_err_idx, region);
+        if (self.env.store.exprKind(branch_value_idx) == .e_runtime_error) {
+            // A rejected `?` keeps no handler, so it reads only the variables
+            // of the tried expression, which come before the handler's.
+            const lhs_vars = can_lhs.free_vars;
+            self.scratch_free_vars.clearFrom(if (lhs_vars.len == 0) free_vars_start else lhs_vars.start + lhs_vars.len);
+        }
 
         try self.appendTryMatchBranch(err_branch_pat_span, branch_value_idx, region);
     }
@@ -9898,7 +10859,7 @@ fn beginBlockState(
         .stmt_start = self.env.store.scratch.?.statements.top(),
         .captures_top = self.scratch_captures.top(),
         .bound_vars_top = self.scratch_bound_vars.top(),
-        .local_functions_top = self.scratch_local_function_patterns.top(),
+        .local_functions_top = self.scratch_local_function_patterns.count(),
         .block_defs_top = self.scratch_block_local_defs.top(),
         .free_vars_top = self.scratch_free_vars.top(),
         .result_start = result_start,
@@ -9917,7 +10878,7 @@ fn finishStatementListState(self: *Self, block: BlockState) std.mem.Allocator.Er
     defer self.in_statement_position = block.saved_stmt_pos;
     defer self.scratch_bound_vars.clearFrom(block.bound_vars_top);
     defer self.scratch_captures.clearFrom(block.captures_top);
-    defer self.scratch_local_function_patterns.clearFrom(block.local_functions_top);
+    defer self.scratch_local_function_patterns.truncate(block.local_functions_top);
     defer self.scratch_block_local_defs.clearFrom(block.block_defs_top);
     defer self.scratch_free_vars.clearFrom(block.free_vars_top);
 
@@ -9937,7 +10898,7 @@ fn finishBlockState(
     defer self.in_statement_position = block.saved_stmt_pos;
     defer self.scratch_bound_vars.clearFrom(block.bound_vars_top);
     defer self.scratch_captures.clearFrom(block.captures_top);
-    defer self.scratch_local_function_patterns.clearFrom(block.local_functions_top);
+    defer self.scratch_local_function_patterns.truncate(block.local_functions_top);
     defer self.scratch_block_local_defs.clearFrom(block.block_defs_top);
 
     try self.classifyBlockLocalForwardRefs(block.block_defs_top);
@@ -9986,7 +10947,7 @@ fn finishBlockState(
 
 fn blockHasUninitializedVar(self: *Self, stmts: Statement.Span) bool {
     for (self.env.store.sliceStatements(stmts)) |stmt_idx| {
-        if (self.env.store.getStatement(stmt_idx) == .s_var_uninitialized) return true;
+        if (self.env.store.statementKind(stmt_idx) == .s_var_uninitialized) return true;
     }
     return false;
 }
@@ -10443,8 +11404,9 @@ const DefiniteInitAnalyzer = struct {
     /// leaf directly.
     fn expandExpr(self: *@This(), frame: *Frame, expr_idx: Expr.Idx, breaks: *std.ArrayList(InitState)) Allocator.Error!?Step {
         const state = frame.state;
-        frame.job = switch (self.can.env.store.getExpr(expr_idx)) {
-            .e_lookup_local => |lookup| {
+        frame.job = switch (self.can.env.store.exprKind(expr_idx)) {
+            .e_lookup_local => {
+                const lookup = self.can.env.store.exprView(expr_idx).e_lookup_local.decode();
                 if (state.isTrackedUninitialized(lookup.pattern_idx)) {
                     try self.reportUninitializedRead(expr_idx, lookup.pattern_idx);
                 }
@@ -10469,7 +11431,6 @@ const DefiniteInitAnalyzer = struct {
             .e_empty_list,
             .e_empty_record,
             .e_zero_argument_tag,
-            .e_runtime_error,
             .e_ellipsis,
             .e_anno_only,
             .e_derived_method,
@@ -10477,54 +11438,91 @@ const DefiniteInitAnalyzer = struct {
             .e_lambda,
             .e_hosted_lambda,
             => return .{ .done = true },
+            .e_runtime_error => seqJob(null, self.can.env.store.exprView(expr_idx).e_runtime_error.get(.evaluated), null),
             .e_crash => return .{ .done = false },
             .e_break => {
                 try breaks.append(self.allocator, try state.clone(self.allocator));
                 return .{ .done = false };
             },
-            .e_str => |str| seqJob(null, str.span, null),
-            .e_list => |list| seqJob(null, list.elems, null),
-            .e_tuple => |tuple| seqJob(null, tuple.elems, null),
-            .e_tag => |tag| seqJob(null, tag.args, null),
-            .e_nominal => |nominal| .{ .expr = nominal.backing_expr },
-            .e_nominal_external => |nominal| .{ .expr = nominal.backing_expr },
-            .e_deferred_import_ref => |deferred| if (deferred.backing) |backing|
+            .e_str => seqJob(null, self.can.env.store.exprView(expr_idx).e_str.get(.span), null),
+            .e_list => seqJob(null, self.can.env.store.exprView(expr_idx).e_list.get(.elems), null),
+            .e_tuple => seqJob(null, self.can.env.store.exprView(expr_idx).e_tuple.get(.elems), null),
+            .e_tag => seqJob(null, self.can.env.store.exprView(expr_idx).e_tag.get(.args), null),
+            .e_nominal => .{ .expr = self.can.env.store.exprView(expr_idx).e_nominal.get(.backing_expr) },
+            .e_nominal_external => .{ .expr = self.can.env.store.exprView(expr_idx).e_nominal_external.get(.backing_expr) },
+            .e_deferred_import_ref => if (self.can.env.store.exprView(expr_idx).e_deferred_import_ref.get(.backing)) |backing|
                 .{ .expr = backing.expr }
             else
                 return .{ .done = true },
-            .e_record => |record| .{ .record = .{ .fields = record.fields, .ext = record.ext } },
-            .e_call => |call| seqJob(call.func, call.args, null),
-            .e_binop => |binop| if (binop.op == .@"and" or binop.op == .@"or")
-                .{ .short_circuit = .{ .lhs = binop.lhs, .rhs = binop.rhs } }
-            else
-                seqJob(binop.lhs, Expr.Span{ .span = DataSpan.empty() }, binop.rhs),
-            .e_unary_minus => |unary| .{ .expr = unary.expr },
-            .e_field_access => |field| .{ .expr = field.receiver },
-            .e_method_call => |call| seqJob(call.receiver, call.args, null),
-            .e_dispatch_call => |call| seqJob(call.receiver, call.args, null),
-            .e_interpolation => |interpolation| seqJob(interpolation.first, interpolation.parts, null),
-            .e_structural_eq => |eq| seqJob(eq.lhs, Expr.Span{ .span = DataSpan.empty() }, eq.rhs),
-            .e_structural_hash => |h| seqJob(h.value, Expr.Span{ .span = DataSpan.empty() }, h.hasher),
-            .e_method_eq => |eq| seqJob(eq.lhs, Expr.Span{ .span = DataSpan.empty() }, eq.rhs),
-            .e_type_method_call => |call| seqJob(null, call.args, null),
-            .e_type_dispatch_call => |call| seqJob(null, call.args, null),
-            .e_tuple_access => |access| .{ .expr = access.tuple },
-            .e_block => |block| .{ .block = .{
-                .stmts = block.stmts,
-                .final_expr = block.final_expr,
-                .track_new_vars = false,
-            } },
-            .e_if => |if_| .{ .if_ = .{ .if_ = if_ } },
-            .e_match => |match| .{ .match = .{ .match = match } },
-            .e_dbg => |dbg| .{ .expr = dbg.expr },
-            .e_expect_err => |expect_err| .{ .expr = expect_err.expr },
-            .e_expect => |expect| .{ .expr = expect.body },
-            .e_return => |ret| return pushWithPost(frame, .{ .expr = ret.expr }, .force_false),
-            .e_for => |for_| .{ .loop = .{ .cond = for_.expr, .body = for_.body, .kind = .ordinary } },
-            .e_run_low_level => |run_| if (run_.op == .crash)
-                return pushWithPost(frame, seqJob(null, run_.args, null), .force_false)
-            else
-                seqJob(null, run_.args, null),
+            .e_record => record_blk: {
+                const record = self.can.env.store.exprView(expr_idx).e_record.decode();
+                break :record_blk .{ .record = .{ .fields = record.fields, .ext = record.ext } };
+            },
+            .e_call => call_blk: {
+                const call = self.can.env.store.exprView(expr_idx).e_call.decode();
+                break :call_blk seqJob(call.func, call.args, null);
+            },
+            .e_binop => binop_blk: {
+                const binop = self.can.env.store.exprView(expr_idx).e_binop.decode();
+                break :binop_blk if (binop.op == .@"and" or binop.op == .@"or")
+                    .{ .short_circuit = .{ .lhs = binop.lhs, .rhs = binop.rhs } }
+                else
+                    seqJob(binop.lhs, Expr.Span{ .span = DataSpan.empty() }, binop.rhs);
+            },
+            .e_unary_minus => .{ .expr = self.can.env.store.exprView(expr_idx).e_unary_minus.get(.expr) },
+            .e_field_access => .{ .expr = self.can.env.store.exprView(expr_idx).e_field_access.get(.receiver) },
+            .e_method_call => call_blk: {
+                const call = self.can.env.store.exprView(expr_idx).e_method_call.decode();
+                break :call_blk seqJob(call.receiver, call.args, null);
+            },
+            .e_dispatch_call => call_blk: {
+                const call = self.can.env.store.exprView(expr_idx).e_dispatch_call.decode();
+                break :call_blk seqJob(call.receiver, call.args, null);
+            },
+            .e_interpolation => interpolation_blk: {
+                const interpolation = self.can.env.store.exprView(expr_idx).e_interpolation.decode();
+                break :interpolation_blk seqJob(interpolation.first, interpolation.parts, null);
+            },
+            .e_structural_eq => eq_blk: {
+                const eq = self.can.env.store.exprView(expr_idx).e_structural_eq.decode();
+                break :eq_blk seqJob(eq.lhs, Expr.Span{ .span = DataSpan.empty() }, eq.rhs);
+            },
+            .e_structural_hash => h_blk: {
+                const h = self.can.env.store.exprView(expr_idx).e_structural_hash.decode();
+                break :h_blk seqJob(h.value, Expr.Span{ .span = DataSpan.empty() }, h.hasher);
+            },
+            .e_method_eq => eq_blk: {
+                const eq = self.can.env.store.exprView(expr_idx).e_method_eq.decode();
+                break :eq_blk seqJob(eq.lhs, Expr.Span{ .span = DataSpan.empty() }, eq.rhs);
+            },
+            .e_type_method_call => seqJob(null, self.can.env.store.exprView(expr_idx).e_type_method_call.get(.args), null),
+            .e_type_dispatch_call => seqJob(null, self.can.env.store.exprView(expr_idx).e_type_dispatch_call.get(.args), null),
+            .e_tuple_access => .{ .expr = self.can.env.store.exprView(expr_idx).e_tuple_access.get(.tuple) },
+            .e_block => block_blk: {
+                const block = self.can.env.store.exprView(expr_idx).e_block.decode();
+                break :block_blk .{ .block = .{
+                    .stmts = block.stmts,
+                    .final_expr = block.final_expr,
+                    .track_new_vars = false,
+                } };
+            },
+            .e_if => .{ .if_ = .{ .if_ = self.can.env.store.exprView(expr_idx).e_if.decode() } },
+            .e_match => .{ .match = .{ .match = self.can.env.store.exprView(expr_idx).e_match.decode() } },
+            .e_dbg => .{ .expr = self.can.env.store.exprView(expr_idx).e_dbg.get(.expr) },
+            .e_expect_err => .{ .expr = self.can.env.store.exprView(expr_idx).e_expect_err.get(.expr) },
+            .e_expect => .{ .expr = self.can.env.store.exprView(expr_idx).e_expect.get(.body) },
+            .e_return => return pushWithPost(frame, .{ .expr = self.can.env.store.exprView(expr_idx).e_return.get(.expr) }, .force_false),
+            .e_for => for__blk: {
+                const for_ = self.can.env.store.exprView(expr_idx).e_for.decode();
+                break :for__blk .{ .loop = .{ .cond = for_.expr, .body = for_.body, .kind = .ordinary } };
+            },
+            .e_run_low_level => run__blk: {
+                const run_ = self.can.env.store.exprView(expr_idx).e_run_low_level.decode();
+                break :run__blk if (run_.op == .crash)
+                    return pushWithPost(frame, seqJob(null, run_.args, null), .force_false)
+                else
+                    seqJob(null, run_.args, null);
+            },
         };
         return null;
     }
@@ -10539,22 +11537,38 @@ const DefiniteInitAnalyzer = struct {
         breaks: *std.ArrayList(InitState),
     ) Allocator.Error!?Step {
         const state = frame.state;
-        frame.job = switch (self.can.env.store.getStatement(stmt_idx)) {
-            .s_decl => |decl| .{ .expr = decl.expr },
-            .s_var => |var_| .{ .expr = var_.expr },
-            .s_var_uninitialized => |var_| {
+        frame.job = switch (self.can.env.store.statementKind(stmt_idx)) {
+            .s_decl => .{ .expr = self.can.env.store.statementView(stmt_idx).s_decl.get(.expr) },
+            .s_var => .{ .expr = self.can.env.store.statementView(stmt_idx).s_var.get(.expr) },
+            .s_var_uninitialized => {
+                const var_ = self.can.env.store.statementView(stmt_idx).s_var_uninitialized.decode();
                 if (track_new_vars) try state.addUninitialized(self.allocator, var_.pattern_idx);
                 return .{ .done = true };
             },
-            .s_reassign => |reassign| return pushWithPost(frame, .{ .expr = reassign.expr }, .{ .reassign = reassign.pattern_idx }),
-            .s_dbg => |dbg| .{ .expr = dbg.expr },
-            .s_expr => |expr| .{ .expr = expr.expr },
-            .s_expect => |expect| .{ .expr = expect.body },
-            .s_for => |for_| .{ .loop = .{ .cond = for_.expr, .body = for_.body, .kind = .ordinary } },
-            .s_while => |while_| .{ .loop = .{ .cond = while_.cond, .body = while_.body, .kind = .ordinary } },
-            .s_infinite_loop => |loop| .{ .loop = .{ .cond = loop.cond, .body = loop.body, .kind = .infinite } },
-            .s_breakable_loop => |loop| .{ .loop = .{ .cond = loop.cond, .body = loop.body, .kind = .breakable } },
-            .s_return => |ret| return pushWithPost(frame, .{ .expr = ret.expr }, .force_false),
+            .s_reassign => {
+                const reassign = self.can.env.store.statementView(stmt_idx).s_reassign.decode();
+                return pushWithPost(frame, .{ .expr = reassign.expr }, .{ .reassign = reassign.pattern_idx });
+            },
+            .s_dbg => .{ .expr = self.can.env.store.statementView(stmt_idx).s_dbg.get(.expr) },
+            .s_expr => .{ .expr = self.can.env.store.statementView(stmt_idx).s_expr.get(.expr) },
+            .s_expect => .{ .expr = self.can.env.store.statementView(stmt_idx).s_expect.get(.body) },
+            .s_for => for__blk: {
+                const for_ = self.can.env.store.statementView(stmt_idx).s_for.decode();
+                break :for__blk .{ .loop = .{ .cond = for_.expr, .body = for_.body, .kind = .ordinary } };
+            },
+            .s_while => while__blk: {
+                const while_ = self.can.env.store.statementView(stmt_idx).s_while.decode();
+                break :while__blk .{ .loop = .{ .cond = while_.cond, .body = while_.body, .kind = .ordinary } };
+            },
+            .s_infinite_loop => loop_blk: {
+                const loop = self.can.env.store.statementView(stmt_idx).s_infinite_loop.decode();
+                break :loop_blk .{ .loop = .{ .cond = loop.cond, .body = loop.body, .kind = .infinite } };
+            },
+            .s_breakable_loop => loop_blk: {
+                const loop = self.can.env.store.statementView(stmt_idx).s_breakable_loop.decode();
+                break :loop_blk .{ .loop = .{ .cond = loop.cond, .body = loop.body, .kind = .breakable } };
+            },
+            .s_return => return pushWithPost(frame, .{ .expr = self.can.env.store.statementView(stmt_idx).s_return.get(.expr) }, .force_false),
             .s_break => {
                 try breaks.append(self.allocator, try state.clone(self.allocator));
                 return .{ .done = false };
@@ -10639,33 +11653,38 @@ const DefiniteInitAnalyzer = struct {
 
         try pending.append(stack_allocator, pattern_idx);
         while (pending.pop()) |current_idx| {
-            const pattern = self.can.env.store.getPattern(current_idx);
-            switch (pattern) {
+            switch (self.can.env.store.patternKind(current_idx)) {
                 .assign, .var_assign => state.markInitialized(current_idx),
-                .as => |as| {
+                .as => {
+                    const as = self.can.env.store.patternView(current_idx).as.decode();
                     state.markInitialized(current_idx);
                     try pending.append(stack_allocator, as.pattern);
                 },
-                .applied_tag => |tag| {
+                .applied_tag => {
+                    const tag = self.can.env.store.patternView(current_idx).applied_tag.decode();
                     for (self.can.env.store.slicePatterns(tag.args)) |child| try pending.append(stack_allocator, child);
                 },
-                .nominal => |nominal| try pending.append(stack_allocator, nominal.backing_pattern),
-                .nominal_external => |nominal| try pending.append(stack_allocator, nominal.backing_pattern),
-                .deferred_import_ref => |deferred| try pending.append(stack_allocator, deferred.backing_pattern),
-                .record_destructure => |record| {
+                .nominal => try pending.append(stack_allocator, self.can.env.store.patternView(current_idx).nominal.get(.backing_pattern)),
+                .nominal_external => try pending.append(stack_allocator, self.can.env.store.patternView(current_idx).nominal_external.get(.backing_pattern)),
+                .deferred_import_ref => try pending.append(stack_allocator, self.can.env.store.patternView(current_idx).deferred_import_ref.get(.backing_pattern)),
+                .record_destructure => {
+                    const record = self.can.env.store.patternView(current_idx).record_destructure.decode();
                     for (self.can.env.store.sliceRecordDestructs(record.destructs)) |destruct_idx| {
                         const destruct = self.can.env.store.getRecordDestruct(destruct_idx);
                         try pending.append(stack_allocator, destruct.kind.toPatternIdx());
                     }
                 },
-                .list => |list| {
+                .list => {
+                    const list = self.can.env.store.patternView(current_idx).list.decode();
                     for (self.can.env.store.slicePatterns(list.patterns)) |child| try pending.append(stack_allocator, child);
                     if (list.rest_info) |rest| if (rest.pattern) |child| try pending.append(stack_allocator, child);
                 },
-                .tuple => |tuple| {
+                .tuple => {
+                    const tuple = self.can.env.store.patternView(current_idx).tuple.decode();
                     for (self.can.env.store.slicePatterns(tuple.patterns)) |child| try pending.append(stack_allocator, child);
                 },
-                .str_interpolation => |str| {
+                .str_interpolation => {
+                    const str = self.can.env.store.patternView(current_idx).str_interpolation.decode();
                     var i: u32 = str.steps.span.len;
                     while (i > 0) {
                         i -= 1;
@@ -10697,6 +11716,13 @@ const DefiniteInitAnalyzer = struct {
     }
 };
 
+/// Record a declaration in a function body that has no implementation. It has
+/// no value, so no closure captures its pattern.
+fn recordBodylessLocalDef(self: *Self, def_idx: CIR.Def.Idx) std.mem.Allocator.Error!void {
+    _ = try self.env.bodyless_local_defs.append(self.env.gpa, def_idx);
+    try self.markUncapturedPattern(self.env.store.getDef(def_idx).pattern);
+}
+
 fn createBlockAnnoOnlyStatement(
     self: *Self,
     ident: Ident.Idx,
@@ -10706,7 +11732,7 @@ fn createBlockAnnoOnlyStatement(
     name_region: Region,
 ) std.mem.Allocator.Error!CanonicalizedStatement {
     const def_idx = try self.createAnnotationDef(ident, ident, name_region, type_anno_idx, .ordinary, where_clauses, region, null);
-    try self.env.store.addScratchDef(def_idx);
+    try self.recordBodylessLocalDef(def_idx);
 
     const def = self.env.store.getDef(def_idx);
     const stmt_idx = try self.env.addStatement(Statement{ .s_decl = .{
@@ -10716,6 +11742,444 @@ fn createBlockAnnoOnlyStatement(
     } }, region);
 
     return CanonicalizedStatement{ .idx = stmt_idx, .free_vars = DataSpan.empty(), .diverges = false };
+}
+
+/// Whether a write to the `var` binding `binding` of `ident`, written at
+/// `region`, is allowed where it is written. Every reassignment of a single
+/// `var` name goes through this check: `$x = value` and the var update call
+/// `$x->f(args)` alike.
+const VarWriteCheck = union(enum) {
+    allowed,
+    rejected: VarWriteRejection,
+};
+
+const VarWriteRejection = union(enum) {
+    /// The `var` is declared outside the function the write is in.
+    across_function_boundary: Diagnostic,
+    /// The `var` is declared outside the `expect` the write is in.
+    in_expect: Diagnostic,
+};
+
+fn checkVarWrite(self: *Self, ident: Ident.Idx, binding: ScopeBindingLookup, region: Region) std.mem.Allocator.Error!VarWriteCheck {
+    std.debug.assert(self.isVarPattern(binding.pattern_idx));
+    try self.env.store.recordWriteOccurrence(binding.pattern_idx, region);
+    if (binding.crosses_function_boundary) {
+        return .{ .rejected = .{ .across_function_boundary = Diagnostic{ .var_across_function_boundary = .{
+            .region = region,
+        } } } };
+    }
+    if (binding.scope_idx < self.expect_scope_floor) {
+        return .{ .rejected = .{ .in_expect = self.varReassignedInExpectDiagnostic(ident, binding.pattern_idx, region) } };
+    }
+    return .allowed;
+}
+
+/// Adds the statement a rejected write to `pattern_idx` leaves in its block.
+fn addRejectedVarWriteStatement(
+    self: *Self,
+    block: BlockState,
+    pattern_idx: Pattern.Idx,
+    rejection: VarWriteRejection,
+    region: Region,
+    form: Statement.ReassignForm,
+) std.mem.Allocator.Error!void {
+    const stmt_idx = try self.rejectedVarWriteStatement(pattern_idx, rejection, region, form);
+    try self.addOwnBlockStatement(block, CanonicalizedStatement{ .idx = stmt_idx, .free_vars = DataSpan.empty(), .diverges = false });
+}
+
+/// The statement a rejected write to `pattern_idx` leaves in place of the
+/// write.
+fn rejectedVarWriteStatement(
+    self: *Self,
+    pattern_idx: Pattern.Idx,
+    rejection: VarWriteRejection,
+    region: Region,
+    form: Statement.ReassignForm,
+) std.mem.Allocator.Error!Statement.Idx {
+    return switch (rejection) {
+        .across_function_boundary => |diagnostic| try self.env.addStatement(Statement{ .s_reassign = .{
+            .pattern_idx = pattern_idx,
+            .expr = try self.env.pushMalformed(Expr.Idx, diagnostic),
+            .form = form,
+        } }, region),
+        // No `s_reassign`: the rejected write must not appear in CIR as a
+        // write to a var outside the `expect`.
+        .in_expect => |diagnostic| try self.env.addStatement(Statement{ .s_expr = .{
+            .expr = try self.env.pushMalformed(Expr.Idx, diagnostic),
+        } }, region),
+    };
+}
+
+/// A `?` written directly after a var update call. It belongs inside the
+/// call's desugaring: it applies to the method's result before that result
+/// is assigned or destructured (design.md "Var Update Calls").
+const VarUpdateTry = union(enum) {
+    none,
+    /// `$x->f(args)?`
+    suffix,
+    /// `$x->f(args) ? handler`
+    handler: AST.BinOp,
+};
+
+/// A var update call as written: the call, the `?` after it, and the region
+/// of both together.
+const VarUpdateCallSyntax = struct {
+    call: AST.VarUpdateCall,
+    try_: VarUpdateTry,
+    region: Region,
+};
+
+/// The var update call `expr_idx` is, with any `?` written directly after
+/// it. Parentheses end the call: in `($x->f(a))?` the `?` applies to the
+/// parenthesized expression's value.
+fn varUpdateCallSyntax(self: *const Self, expr_idx: AST.Expr.Idx) ?VarUpdateCallSyntax {
+    const store = &self.parse_ir.store;
+    // Every block statement comes through here, so the node tags rule out
+    // everything else before any node is decoded.
+    if (!store.isVarUpdateCallWithTry(&self.parse_ir.tokens, expr_idx)) return null;
+    return switch (store.getExpr(expr_idx)) {
+        .var_update_call => |call| .{
+            .call = call,
+            .try_ = .none,
+            .region = self.parse_ir.tokenizedRegionToRegion(call.region),
+        },
+        .suffix_single_question => |question| switch (store.getExpr(question.expr)) {
+            .var_update_call => |call| .{
+                .call = call,
+                .try_ = .suffix,
+                .region = self.parse_ir.tokenizedRegionToRegion(question.region),
+            },
+            .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .tag, .lambda, .apply, .record_updater, .field_access, .method_call, .tuple_access, .incomplete_access, .arrow_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .ident, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .block, .for_expr, .malformed => null,
+        },
+        .bin_op => |bin_op| if (self.parse_ir.tokens.tokens.items(.tag)[bin_op.operator] != .OpQuestion)
+            null
+        else switch (store.getExpr(bin_op.left)) {
+            .var_update_call => |call| .{
+                .call = call,
+                .try_ = .{ .handler = bin_op },
+                .region = self.parse_ir.tokenizedRegionToRegion(bin_op.region),
+            },
+            .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .tag, .lambda, .apply, .record_updater, .field_access, .method_call, .tuple_access, .incomplete_access, .arrow_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .ident, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .block, .for_expr, .malformed => null,
+        },
+        .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .tag, .lambda, .apply, .record_updater, .field_access, .method_call, .tuple_access, .incomplete_access, .arrow_call, .unary_op, .if_then_else, .if_without_else, .match, .ident, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .block, .for_expr, .malformed => null,
+    };
+}
+
+/// What the left side of a var update call writes.
+const VarUpdateTarget = union(enum) {
+    /// The `var` binding the call writes.
+    write: Pattern.Idx,
+    /// A `var` binding the call may not write where it is written.
+    rejected_write: struct {
+        pattern_idx: Pattern.Idx,
+        rejection: VarWriteRejection,
+    },
+    /// The left side is not a `var` binding.
+    not_var: Diagnostic,
+    /// No open scope binds the left side's name. The name canonicalizes as
+    /// an ordinary expression: it either reports its own error or names a
+    /// value that is not a `var` binding.
+    unbound: Ident.Idx,
+};
+
+fn resolveVarUpdateTarget(self: *Self, target: AST.Expr.Idx) std.mem.Allocator.Error!VarUpdateTarget {
+    const target_expr = self.parse_ir.store.getExpr(target);
+    const region = self.parse_ir.tokenizedRegionToRegion(target_expr.to_tokenized_region());
+    switch (target_expr) {
+        .ident => |ident| {
+            if (ident.qualifiers.span.len != 0) {
+                return .{ .not_var = Diagnostic{ .var_update_call_target_not_binding = .{ .region = region } } };
+            }
+            const ident_idx = self.parse_ir.tokens.resolveIdentifier(ident.token) orelse
+                return .{ .not_var = Diagnostic{ .var_update_call_target_not_binding = .{ .region = region } } };
+            const binding = self.scopeFindBinding(.ident, ident_idx) orelse return .{ .unbound = ident_idx };
+            if (!self.isVarPattern(binding.pattern_idx)) {
+                try self.used_patterns.put(binding.pattern_idx, {});
+                return .{ .not_var = Diagnostic{ .var_update_call_target_immutable = .{
+                    .ident = ident_idx,
+                    .region = region,
+                } } };
+            }
+            return switch (try self.checkVarWrite(ident_idx, binding, region)) {
+                .allowed => .{ .write = binding.pattern_idx },
+                .rejected => |rejection| {
+                    try self.used_patterns.put(binding.pattern_idx, {});
+                    return .{ .rejected_write = .{
+                        .pattern_idx = binding.pattern_idx,
+                        .rejection = rejection,
+                    } };
+                },
+            };
+        },
+        .field_access => return .{ .not_var = Diagnostic{ .var_update_call_target_field = .{ .region = region } } },
+        .int, .frac, .typed_int, .typed_frac, .single_quote, .string_part, .string, .multiline_string, .typed_string, .typed_multiline_string, .list, .tuple, .record, .tag, .lambda, .apply, .record_updater, .method_call, .tuple_access, .incomplete_access, .arrow_call, .var_update_call, .bin_op, .suffix_single_question, .unary_op, .if_then_else, .if_without_else, .match, .dbg, .crash, .record_builder, .nominal_record, .nominal_apply, .ellipsis, .@"break", .@"return", .block, .for_expr, .malformed => return .{ .not_var = Diagnostic{ .var_update_call_target_not_binding = .{ .region = region } } },
+    }
+}
+
+/// Schedules canonicalization of the method call a var update call makes,
+/// `target.method(args)`, with the `?` written after the call applied to its
+/// result. The result is one child expression.
+fn scheduleVarUpdateMethodCall(
+    self: *Self,
+    stacks: *ExprKernelWork,
+    frame_allocator: std.mem.Allocator,
+    syntax: VarUpdateCallSyntax,
+) std.mem.Allocator.Error!void {
+    switch (syntax.try_) {
+        .none => {},
+        .suffix => try stacks.pushChild(.finish_suffix_single_question, frame_allocator, .{
+            .region = syntax.region,
+            .free_vars_start = self.scratch_free_vars.top(),
+        }),
+        .handler => |bin_op| {
+            const rhs_is_bare_tag = self.parse_ir.store.getExpr(bin_op.right) == .tag;
+            try stacks.pushChild(.finish_single_question_binop, frame_allocator, .{
+                .bin_op = bin_op,
+                .region = syntax.region,
+                .free_vars_start = self.scratch_free_vars.top(),
+                .rhs_is_bare_tag = rhs_is_bare_tag,
+            });
+            if (!rhs_is_bare_tag) {
+                try stacks.push(.parse, frame_allocator, .{ .idx = bin_op.right, .target = .scratch });
+            }
+        },
+    }
+
+    const call = syntax.call;
+    const method_name = self.parse_ir.tokens.resolveIdentifier(call.method_token) orelse unreachable; // the parser makes a var update call's method token a lowercase identifier, which is always interned
+    const method_name_region = self.parse_ir.tokens.resolve(call.method_token);
+    const args_slice = self.parse_ir.store.exprSlice(call.args);
+    try stacks.pushChild(.finish_method_call, frame_allocator, .{
+        .region = self.parse_ir.tokenizedRegionToRegion(call.region),
+        .free_vars_start = self.scratch_free_vars.top(),
+        .method_name = method_name,
+        .method_name_region = method_name_region,
+        .arg_count = args_slice.len,
+    });
+    var i = args_slice.len;
+    while (i > 0) {
+        i -= 1;
+        try stacks.push(.parse, frame_allocator, .{ .idx = args_slice[i], .target = .scratch });
+    }
+    try stacks.push(.parse, frame_allocator, .{ .idx = call.target, .target = .scratch });
+}
+
+/// Where a var update call written as a statement puts its statement.
+const VarUpdateStatementSink = union(enum) {
+    /// The next statement of a block.
+    block: struct {
+        block: BlockState,
+        next: usize,
+    },
+    /// A loop body written as this one statement. The payload is the
+    /// number of child slots in use where the loop body starts.
+    loop_body: usize,
+};
+
+/// How a rejected var update call is left in CIR.
+const VarUpdateRejection = union(enum) {
+    /// The call becomes this malformed node.
+    malformed: Diagnostic,
+    /// A write the var rules reject, written as a statement: it leaves the
+    /// statement a rejected `$x = ...` leaves.
+    write_statement: struct {
+        pattern_idx: Pattern.Idx,
+        rejection: VarWriteRejection,
+    },
+};
+
+/// The children a rejected var update call canonicalizes only for their
+/// lookups and diagnostics: its arguments, its `?` handler, and its target,
+/// unless that is canonicalized on its own or is a `var` the call may not
+/// write, whose rejection is the only thing to report about it. Their results
+/// and free variables are dropped.
+const VarUpdateDiscardedChildren = struct {
+    count: u32,
+    free_vars_start: u32,
+};
+
+/// Schedules the children of a var update call whose call is rejected, so
+/// their names count as used and their own errors are reported. Pushed after
+/// the work that discards them.
+fn scheduleVarUpdateDiscardedChildren(
+    self: *Self,
+    stacks: *ExprKernelWork,
+    frame_allocator: std.mem.Allocator,
+    syntax: VarUpdateCallSyntax,
+    with_target: bool,
+) std.mem.Allocator.Error!void {
+    if (with_target) try stacks.push(.parse, frame_allocator, .{ .idx = syntax.call.target, .target = .scratch });
+    switch (syntax.try_) {
+        .none, .suffix => {},
+        .handler => |bin_op| try stacks.push(.parse, frame_allocator, .{ .idx = bin_op.right, .target = .scratch }),
+    }
+    const args = self.parse_ir.store.exprSlice(syntax.call.args);
+    var i = args.len;
+    while (i > 0) {
+        i -= 1;
+        try stacks.push(.parse, frame_allocator, .{ .idx = args[i], .target = .scratch });
+    }
+}
+
+fn varUpdateDiscardedChildren(self: *const Self, syntax: VarUpdateCallSyntax, with_target: bool) VarUpdateDiscardedChildren {
+    const handler_count: u32 = switch (syntax.try_) {
+        .none, .suffix => 0,
+        .handler => 1,
+    };
+    return .{
+        .count = @as(u32, @intCast(syntax.call.args.span.len)) + handler_count + @intFromBool(with_target),
+        .free_vars_start = self.scratch_free_vars.top(),
+    };
+}
+
+/// Schedules a rejected var update call: its discarded children, then the
+/// rejection left in its place.
+fn scheduleVarUpdateRejected(
+    self: *Self,
+    stacks: *ExprKernelWork,
+    frame_allocator: std.mem.Allocator,
+    syntax: VarUpdateCallSyntax,
+    rejection: VarUpdateRejection,
+    sink: ?VarUpdateStatementSink,
+    as_child: bool,
+    with_target: bool,
+) std.mem.Allocator.Error!void {
+    const finish: ExprFinishVarUpdateRejectedWork = .{
+        .rejection = rejection,
+        .sink = sink,
+        .region = syntax.region,
+        .discarded = self.varUpdateDiscardedChildren(syntax, with_target),
+    };
+    if (as_child) {
+        try stacks.pushChild(.finish_var_update_rejected, frame_allocator, finish);
+    } else {
+        try stacks.push(.finish_var_update_rejected, frame_allocator, finish);
+    }
+    try self.scheduleVarUpdateDiscardedChildren(stacks, frame_allocator, syntax, with_target);
+}
+
+/// Schedules a var update call used as an expression:
+/// `{ (#var_update_N, $x) = $x.f(args); #var_update_N }`. Its result is one
+/// child expression.
+fn scheduleVarUpdateCallExpr(
+    self: *Self,
+    stacks: *ExprKernelWork,
+    frame_allocator: std.mem.Allocator,
+    syntax: VarUpdateCallSyntax,
+) std.mem.Allocator.Error!void {
+    try self.scheduleResolvedVarUpdateCallExpr(stacks, frame_allocator, syntax, try self.resolveVarUpdateTarget(syntax.call.target), false);
+}
+
+/// Schedules a var update call used as an expression whose target is already
+/// resolved. `as_child` stores the result as a child of the work pushed
+/// before it.
+fn scheduleResolvedVarUpdateCallExpr(
+    self: *Self,
+    stacks: *ExprKernelWork,
+    frame_allocator: std.mem.Allocator,
+    syntax: VarUpdateCallSyntax,
+    target: VarUpdateTarget,
+    as_child: bool,
+) std.mem.Allocator.Error!void {
+    switch (target) {
+        .write => |pattern_idx| {
+            const finish: ExprFinishVarUpdateCallExprWork = .{
+                .pattern_idx = pattern_idx,
+                .region = syntax.region,
+            };
+            if (as_child) {
+                try stacks.pushChild(.finish_var_update_call_expr, frame_allocator, finish);
+            } else {
+                try stacks.push(.finish_var_update_call_expr, frame_allocator, finish);
+            }
+            try self.scheduleVarUpdateMethodCall(stacks, frame_allocator, syntax);
+        },
+        .rejected_write => |rejected| try self.scheduleVarUpdateRejected(stacks, frame_allocator, syntax, .{ .malformed = switch (rejected.rejection) {
+            .across_function_boundary, .in_expect => |diagnostic| diagnostic,
+        } }, null, as_child, false),
+        .not_var => |diagnostic| try self.scheduleVarUpdateRejected(stacks, frame_allocator, syntax, .{ .malformed = diagnostic }, null, as_child, true),
+        .unbound => |ident| try self.scheduleVarUpdateUnboundTarget(stacks, frame_allocator, syntax, ident, as_child),
+    }
+}
+
+/// Schedules the left side of a var update call whose name no open scope
+/// binds, as an ordinary expression, and its rejection. `as_child` stores the
+/// rejection as a child of the work pushed before it.
+fn scheduleVarUpdateUnboundTarget(
+    self: *Self,
+    stacks: *ExprKernelWork,
+    frame_allocator: std.mem.Allocator,
+    syntax: VarUpdateCallSyntax,
+    ident: Ident.Idx,
+    as_child: bool,
+) std.mem.Allocator.Error!void {
+    const target = syntax.call.target;
+    const finish: ExprFinishVarUpdateUnboundTargetWork = .{
+        .ident = ident,
+        .region = self.parse_ir.tokenizedRegionToRegion(self.parse_ir.store.getExpr(target).to_tokenized_region()),
+        .discarded = self.varUpdateDiscardedChildren(syntax, false),
+    };
+    if (as_child) {
+        try stacks.pushChild(.finish_var_update_unbound_target, frame_allocator, finish);
+    } else {
+        try stacks.push(.finish_var_update_unbound_target, frame_allocator, finish);
+    }
+    // The target finishes last, so its result is the last child.
+    try stacks.push(.parse, frame_allocator, .{ .idx = target, .target = .scratch });
+    try self.scheduleVarUpdateDiscardedChildren(stacks, frame_allocator, syntax, false);
+}
+
+/// Schedules a var update call written as a statement: `$x = $x.f(args)`.
+fn scheduleVarUpdateStatement(
+    self: *Self,
+    stacks: *ExprKernelWork,
+    frame_allocator: std.mem.Allocator,
+    syntax: VarUpdateCallSyntax,
+    sink: VarUpdateStatementSink,
+) std.mem.Allocator.Error!void {
+    switch (try self.resolveVarUpdateTarget(syntax.call.target)) {
+        .write => |pattern_idx| {
+            try stacks.push(.finish_var_update_stmt, frame_allocator, .{
+                .sink = sink,
+                .pattern_idx = pattern_idx,
+                .region = syntax.region,
+            });
+            try self.scheduleVarUpdateMethodCall(stacks, frame_allocator, syntax);
+        },
+        .rejected_write => |rejected| try self.scheduleVarUpdateRejected(stacks, frame_allocator, syntax, .{ .write_statement = .{
+            .pattern_idx = rejected.pattern_idx,
+            .rejection = rejected.rejection,
+        } }, sink, false, false),
+        .not_var => |diagnostic| try self.scheduleVarUpdateRejected(stacks, frame_allocator, syntax, .{ .malformed = diagnostic }, sink, false, true),
+        .unbound => |ident| {
+            switch (sink) {
+                .block => |b| try stacks.push(.finish_block_expr_stmt, frame_allocator, .{
+                    .block = b.block,
+                    .next = b.next,
+                    .region = syntax.region,
+                }),
+                .loop_body => |result_start| try stacks.push(.finish_loop_body_stmt, frame_allocator, .{
+                    .region = syntax.region,
+                    .result_start = result_start,
+                }),
+            }
+            try self.scheduleVarUpdateUnboundTarget(stacks, frame_allocator, syntax, ident, true);
+        },
+    }
+}
+
+/// A loop body that is the single statement `stmt`, in a block whose final
+/// expression is `{}`.
+fn singleStatementLoopBody(self: *Self, stmt: CanonicalizedStatement, region: Region) std.mem.Allocator.Error!CanonicalizedExpr {
+    const stmt_start = self.env.store.scratch.?.statements.top();
+    try self.env.store.addScratchStatement(stmt.idx);
+    const stmts = try self.env.store.statementSpanFrom(stmt_start);
+    const final_expr = try self.env.addExpr(CIR.Expr{ .e_empty_record = .{} }, region);
+    const block_idx = try self.env.addExpr(CIR.Expr{ .e_block = .{
+        .stmts = stmts,
+        .final_expr = final_expr,
+    } }, region);
+    return CanonicalizedExpr{ .idx = block_idx, .free_vars = stmt.free_vars, .diverges = stmt.diverges };
 }
 
 fn scheduleBlockDeclContinuation(
@@ -10748,35 +12212,16 @@ fn scheduleBlockDeclContinuation(
             if (self.scopeFindBinding(.ident, ident_idx)) |existing_binding| {
                 const existing_pattern_idx = existing_binding.pattern_idx;
                 if (self.isVarPattern(existing_pattern_idx)) {
-                    try self.env.store.recordWriteOccurrence(existing_pattern_idx, ident_region);
-                    if (existing_binding.crosses_function_boundary) {
-                        if (type_var_scope) |scope_idx| {
-                            self.scopeExitTypeVar(scope_idx);
-                        }
-                        const malformed_idx = try self.env.pushMalformed(Expr.Idx, Diagnostic{ .var_across_function_boundary = .{
-                            .region = ident_region,
-                        } });
-                        const reassign_idx = try self.env.addStatement(Statement{ .s_reassign = .{
-                            .pattern_idx = existing_pattern_idx,
-                            .expr = malformed_idx,
-                        } }, ident_region);
-                        try self.addOwnBlockStatement(block, CanonicalizedStatement{ .idx = reassign_idx, .free_vars = DataSpan.empty(), .diverges = false });
-                        try stacks.push(.block_next, frame_allocator, .{ .block = block, .next = next });
-                        return;
-                    }
-                    if (existing_binding.scope_idx < self.expect_scope_floor) {
-                        if (type_var_scope) |scope_idx| {
-                            self.scopeExitTypeVar(scope_idx);
-                        }
-                        // No `s_reassign`: the rejected write must not appear
-                        // in CIR as a write to a var outside the `expect`.
-                        const malformed_idx = try self.env.pushMalformed(Expr.Idx, self.varReassignedInExpectDiagnostic(ident_idx, existing_pattern_idx, ident_region));
-                        const stmt_idx = try self.env.addStatement(Statement{ .s_expr = .{
-                            .expr = malformed_idx,
-                        } }, ident_region);
-                        try self.addOwnBlockStatement(block, CanonicalizedStatement{ .idx = stmt_idx, .free_vars = DataSpan.empty(), .diverges = false });
-                        try stacks.push(.block_next, frame_allocator, .{ .block = block, .next = next });
-                        return;
+                    switch (try self.checkVarWrite(ident_idx, existing_binding, ident_region)) {
+                        .allowed => {},
+                        .rejected => |rejection| {
+                            if (type_var_scope) |scope_idx| {
+                                self.scopeExitTypeVar(scope_idx);
+                            }
+                            try self.addRejectedVarWriteStatement(block, existing_pattern_idx, rejection, ident_region, .assignment);
+                            try stacks.push(.block_next, frame_allocator, .{ .block = block, .next = next });
+                            return;
+                        },
                     }
 
                     try stacks.push(.finish_block_reassign_stmt, frame_allocator, .{
@@ -10824,9 +12269,7 @@ fn scheduleBlockDeclContinuation(
     self.pattern_reused_existing_var = saved_pattern_reused_existing_var;
 
     const is_lambda = self.parserValueDeclIsLambda(ast_stmt_idx);
-    if (is_lambda and !self.scratch_local_function_patterns.contains(pattern_idx)) {
-        try self.scratch_local_function_patterns.append(pattern_idx);
-    }
+    if (is_lambda) _ = try self.scratch_local_function_patterns.getOrPush(pattern_idx);
 
     const saved_current_local_def_ident = self.current_local_def_ident;
     const saved_current_local_def_index = self.current_local_def_index;
@@ -10834,9 +12277,9 @@ fn scheduleBlockDeclContinuation(
     if (ast_decl_pattern == .ident) {
         const decl_ident = self.parse_ir.tokens.resolveIdentifier(ast_decl_pattern.ident.ident_tok);
         self.current_local_def_ident = decl_ident;
-        self.current_local_def_index = if (decl_ident) |di| self.blockLocalDefIndex(di) else null;
+        self.current_local_def_index = if (decl_ident) |di| self.scratch_block_local_defs.lastIndex(di) else null;
         if (self.current_local_def_index) |idx| {
-            if (self.scratch_block_local_defs.items.items[idx].fwd_ref_region != null) {
+            if (self.scratch_block_local_defs.at(idx).fwd_ref_region != null) {
                 try self.used_patterns.put(pattern_idx, {});
             }
         }
@@ -10851,7 +12294,7 @@ fn scheduleBlockDeclContinuation(
     }
     self.scratch_reassign_targets.clearFrom(reassign_targets_start);
 
-    try stacks.push(.finish_block_decl_stmt, frame_allocator, .{
+    var finish: ExprFinishBlockDeclStmtWork = .{
         .block = block,
         .next = next,
         .region = region,
@@ -10863,7 +12306,31 @@ fn scheduleBlockDeclContinuation(
         .saved_current_local_def_ident = saved_current_local_def_ident,
         .saved_current_local_def_index = saved_current_local_def_index,
         .type_var_scope = type_var_scope,
-    });
+    };
+
+    // `name = $x->f(args)` is `(name, $x) = $x.f(args)`: the pair is
+    // destructured into the name directly, with no block around the call
+    // (design.md "Var Update Calls").
+    const plain_name = ast_decl_pattern == .ident and !pattern_reused_existing_var and mb_validated_anno == null;
+    if (plain_name) {
+        if (self.varUpdateCallSyntax(d.body)) |syntax| {
+            const target = try self.resolveVarUpdateTarget(syntax.call.target);
+            switch (target) {
+                .write => |var_pattern| {
+                    finish.var_update_var = var_pattern;
+                    try stacks.push(.finish_block_decl_stmt, frame_allocator, finish);
+                    try self.scheduleVarUpdateMethodCall(stacks, frame_allocator, syntax);
+                },
+                .rejected_write, .not_var, .unbound => {
+                    try stacks.push(.finish_block_decl_stmt, frame_allocator, finish);
+                    try self.scheduleResolvedVarUpdateCallExpr(stacks, frame_allocator, syntax, target, true);
+                },
+            }
+            return;
+        }
+    }
+
+    try stacks.push(.finish_block_decl_stmt, frame_allocator, finish);
     try stacks.push(.parse, frame_allocator, .{ .idx = d.body, .target = .scratch });
 }
 
@@ -10948,6 +12415,7 @@ fn canonicalizeBlockTypeDeclStatement(
     };
 
     var where_alias_clauses = CIR.WhereClause.Span.empty;
+    var nominal_non_exhaustive = false;
     const anno_idx = blk: {
         const type_var_scope = self.scopeEnterTypeVar();
         defer self.scopeExitTypeVar(type_var_scope);
@@ -10970,7 +12438,11 @@ fn canonicalizeBlockTypeDeclStatement(
             // Block statements are this function's only route, so this call
             // site is the explicit "block-local" signal for the default
             // restriction (see NominalDeclScope).
-            .nominal, .@"opaque" => try self.canonicalizeNominalBackingAnno(type_decl.anno, .block_local),
+            .nominal, .@"opaque" => nb: {
+                const backing = try self.canonicalizeNominalBackingAnno(type_decl.anno, .block_local);
+                nominal_non_exhaustive = backing.non_exhaustive;
+                break :nb backing.anno;
+            },
             .where_alias => wa_blk: {
                 const receiver = where_alias_receiver orelse unreachable; // set above for this kind
                 where_alias_clauses = try self.canonicalizeWhereAliasClauses(type_decl, header_idx, receiver);
@@ -10991,6 +12463,7 @@ fn canonicalizeBlockTypeDeclStatement(
                 .header = header_idx,
                 .anno = anno_idx,
                 .is_opaque = type_decl.kind == .@"opaque",
+                .is_non_exhaustive = nominal_non_exhaustive,
             },
         },
         .where_alias => .{
@@ -11136,15 +12609,15 @@ fn isInfiniteLoopCondition(self: *const Self, cond: Expr.Idx) bool {
 }
 
 fn exprIsBareTrueTag(self: *const Self, expr_idx: Expr.Idx) bool {
-    const expr = self.env.store.getExpr(expr_idx);
-    return expr == .e_tag and expr.e_tag.name.eql(self.env.idents.true_tag) and expr.e_tag.args.span.len == 0;
+    const expr = self.env.store.exprAs(expr_idx, .e_tag);
+    return expr != null and expr.?.name.eql(self.env.idents.true_tag) and expr.?.args.span.len == 0;
 }
 
 fn isBuiltinBoolLocalNominal(self: *const Self, nominal_type_decl: Statement.Idx) bool {
     if (self.env.module_role != .builtin) return false;
 
-    const stmt = self.env.store.getStatement(nominal_type_decl);
-    return stmt == .s_nominal_decl and self.env.store.getTypeHeader(stmt.s_nominal_decl.header).name.eql(self.env.idents.bool);
+    const stmt = self.env.store.statementAs(nominal_type_decl, .s_nominal_decl);
+    return stmt != null and self.env.store.getTypeHeader(stmt.?.header).name.eql(self.env.idents.bool);
 }
 
 fn isBuiltinBoolExternalNominal(self: *const Self, module: Expr.NominalExternalModule, target_node_idx: u32) bool {
@@ -11183,15 +12656,16 @@ fn scanLoopExitFacts(self: *Self, body: Expr.Idx) std.mem.Allocator.Error!LoopEx
     while (pending.pop()) |frame| {
         switch (frame) {
             .expr => |expr_frame| {
-                const expr = self.env.store.getExpr(expr_frame.idx);
-                switch (expr) {
-                    .e_block => |block| {
+                switch (self.env.store.exprKind(expr_frame.idx)) {
+                    .e_block => {
+                        const block = self.env.store.exprView(expr_frame.idx).e_block.decode();
                         try pending.append(stack_allocator, .{ .expr = .{ .idx = block.final_expr, .loop_depth = expr_frame.loop_depth } });
                         for (self.env.store.sliceStatements(block.stmts)) |stmt_idx| {
                             try pending.append(stack_allocator, .{ .stmt = .{ .idx = stmt_idx, .loop_depth = expr_frame.loop_depth } });
                         }
                     },
-                    .e_if => |if_expr| {
+                    .e_if => {
+                        const if_expr = self.env.store.exprView(expr_frame.idx).e_if.decode();
                         try pending.append(stack_allocator, .{ .expr = .{ .idx = if_expr.final_else, .loop_depth = expr_frame.loop_depth } });
                         for (self.env.store.sliceIfBranches(if_expr.branches)) |branch_idx| {
                             const branch = self.env.store.getIfBranch(branch_idx);
@@ -11199,7 +12673,8 @@ fn scanLoopExitFacts(self: *Self, body: Expr.Idx) std.mem.Allocator.Error!LoopEx
                             try pending.append(stack_allocator, .{ .expr = .{ .idx = branch.cond, .loop_depth = expr_frame.loop_depth } });
                         }
                     },
-                    .e_match => |match_expr| {
+                    .e_match => {
+                        const match_expr = self.env.store.exprView(expr_frame.idx).e_match.decode();
                         try pending.append(stack_allocator, .{ .expr = .{ .idx = match_expr.cond, .loop_depth = expr_frame.loop_depth } });
                         for (self.env.store.sliceMatchBranches(match_expr.branches)) |branch_idx| {
                             const branch = self.env.store.getMatchBranch(branch_idx);
@@ -11209,70 +12684,83 @@ fn scanLoopExitFacts(self: *Self, body: Expr.Idx) std.mem.Allocator.Error!LoopEx
                             try pending.append(stack_allocator, .{ .expr = .{ .idx = branch.value, .loop_depth = expr_frame.loop_depth } });
                         }
                     },
-                    .e_call => |call| {
+                    .e_call => {
+                        const call = self.env.store.exprView(expr_frame.idx).e_call.decode();
                         try pending.append(stack_allocator, .{ .expr = .{ .idx = call.func, .loop_depth = expr_frame.loop_depth } });
                         for (self.env.store.sliceExpr(call.args)) |arg| {
                             try pending.append(stack_allocator, .{ .expr = .{ .idx = arg, .loop_depth = expr_frame.loop_depth } });
                         }
                     },
-                    .e_binop => |binop| {
+                    .e_binop => {
+                        const binop = self.env.store.exprView(expr_frame.idx).e_binop.decode();
                         try pending.append(stack_allocator, .{ .expr = .{ .idx = binop.lhs, .loop_depth = expr_frame.loop_depth } });
                         try pending.append(stack_allocator, .{ .expr = .{ .idx = binop.rhs, .loop_depth = expr_frame.loop_depth } });
                     },
-                    .e_unary_minus => |unary| try pending.append(stack_allocator, .{ .expr = .{ .idx = unary.expr, .loop_depth = expr_frame.loop_depth } }),
-                    .e_field_access => |field| try pending.append(stack_allocator, .{ .expr = .{ .idx = field.receiver, .loop_depth = expr_frame.loop_depth } }),
-                    .e_method_call => |call| {
+                    .e_unary_minus => try pending.append(stack_allocator, .{ .expr = .{ .idx = self.env.store.exprView(expr_frame.idx).e_unary_minus.get(.expr), .loop_depth = expr_frame.loop_depth } }),
+                    .e_field_access => try pending.append(stack_allocator, .{ .expr = .{ .idx = self.env.store.exprView(expr_frame.idx).e_field_access.get(.receiver), .loop_depth = expr_frame.loop_depth } }),
+                    .e_method_call => {
+                        const call = self.env.store.exprView(expr_frame.idx).e_method_call.decode();
                         try pending.append(stack_allocator, .{ .expr = .{ .idx = call.receiver, .loop_depth = expr_frame.loop_depth } });
                         for (self.env.store.sliceExpr(call.args)) |arg| {
                             try pending.append(stack_allocator, .{ .expr = .{ .idx = arg, .loop_depth = expr_frame.loop_depth } });
                         }
                     },
-                    .e_dispatch_call => |call| {
+                    .e_dispatch_call => {
+                        const call = self.env.store.exprView(expr_frame.idx).e_dispatch_call.decode();
                         try pending.append(stack_allocator, .{ .expr = .{ .idx = call.receiver, .loop_depth = expr_frame.loop_depth } });
                         for (self.env.store.sliceExpr(call.args)) |arg| {
                             try pending.append(stack_allocator, .{ .expr = .{ .idx = arg, .loop_depth = expr_frame.loop_depth } });
                         }
                     },
-                    .e_interpolation => |interpolation| {
+                    .e_interpolation => {
+                        const interpolation = self.env.store.exprView(expr_frame.idx).e_interpolation.decode();
                         try pending.append(stack_allocator, .{ .expr = .{ .idx = interpolation.first, .loop_depth = expr_frame.loop_depth } });
                         for (self.env.store.sliceExpr(interpolation.parts)) |part| {
                             try pending.append(stack_allocator, .{ .expr = .{ .idx = part, .loop_depth = expr_frame.loop_depth } });
                         }
                     },
-                    .e_structural_eq => |eq| {
+                    .e_structural_eq => {
+                        const eq = self.env.store.exprView(expr_frame.idx).e_structural_eq.decode();
                         try pending.append(stack_allocator, .{ .expr = .{ .idx = eq.lhs, .loop_depth = expr_frame.loop_depth } });
                         try pending.append(stack_allocator, .{ .expr = .{ .idx = eq.rhs, .loop_depth = expr_frame.loop_depth } });
                     },
-                    .e_structural_hash => |h| {
+                    .e_structural_hash => {
+                        const h = self.env.store.exprView(expr_frame.idx).e_structural_hash.decode();
                         try pending.append(stack_allocator, .{ .expr = .{ .idx = h.value, .loop_depth = expr_frame.loop_depth } });
                         try pending.append(stack_allocator, .{ .expr = .{ .idx = h.hasher, .loop_depth = expr_frame.loop_depth } });
                     },
-                    .e_method_eq => |eq| {
+                    .e_method_eq => {
+                        const eq = self.env.store.exprView(expr_frame.idx).e_method_eq.decode();
                         try pending.append(stack_allocator, .{ .expr = .{ .idx = eq.lhs, .loop_depth = expr_frame.loop_depth } });
                         try pending.append(stack_allocator, .{ .expr = .{ .idx = eq.rhs, .loop_depth = expr_frame.loop_depth } });
                     },
-                    .e_type_method_call => |call| {
+                    .e_type_method_call => {
+                        const call = self.env.store.exprView(expr_frame.idx).e_type_method_call.decode();
                         for (self.env.store.sliceExpr(call.args)) |arg| {
                             try pending.append(stack_allocator, .{ .expr = .{ .idx = arg, .loop_depth = expr_frame.loop_depth } });
                         }
                     },
-                    .e_type_dispatch_call => |call| {
+                    .e_type_dispatch_call => {
+                        const call = self.env.store.exprView(expr_frame.idx).e_type_dispatch_call.decode();
                         for (self.env.store.sliceExpr(call.args)) |arg| {
                             try pending.append(stack_allocator, .{ .expr = .{ .idx = arg, .loop_depth = expr_frame.loop_depth } });
                         }
                     },
-                    .e_tuple_access => |access| try pending.append(stack_allocator, .{ .expr = .{ .idx = access.tuple, .loop_depth = expr_frame.loop_depth } }),
-                    .e_list => |list| {
+                    .e_tuple_access => try pending.append(stack_allocator, .{ .expr = .{ .idx = self.env.store.exprView(expr_frame.idx).e_tuple_access.get(.tuple), .loop_depth = expr_frame.loop_depth } }),
+                    .e_list => {
+                        const list = self.env.store.exprView(expr_frame.idx).e_list.decode();
                         for (self.env.store.sliceExpr(list.elems)) |elem| {
                             try pending.append(stack_allocator, .{ .expr = .{ .idx = elem, .loop_depth = expr_frame.loop_depth } });
                         }
                     },
-                    .e_tuple => |tuple| {
+                    .e_tuple => {
+                        const tuple = self.env.store.exprView(expr_frame.idx).e_tuple.decode();
                         for (self.env.store.sliceExpr(tuple.elems)) |elem| {
                             try pending.append(stack_allocator, .{ .expr = .{ .idx = elem, .loop_depth = expr_frame.loop_depth } });
                         }
                     },
-                    .e_record => |record| {
+                    .e_record => {
+                        const record = self.env.store.exprView(expr_frame.idx).e_record.decode();
                         if (record.ext) |ext| {
                             try pending.append(stack_allocator, .{ .expr = .{ .idx = ext, .loop_depth = expr_frame.loop_depth } });
                         }
@@ -11281,29 +12769,34 @@ fn scanLoopExitFacts(self: *Self, body: Expr.Idx) std.mem.Allocator.Error!LoopEx
                             try pending.append(stack_allocator, .{ .expr = .{ .idx = field.value, .loop_depth = expr_frame.loop_depth } });
                         }
                     },
-                    .e_str => |str| {
+                    .e_str => {
+                        const str = self.env.store.exprView(expr_frame.idx).e_str.decode();
                         for (self.env.store.sliceExpr(str.span)) |segment| {
                             try pending.append(stack_allocator, .{ .expr = .{ .idx = segment, .loop_depth = expr_frame.loop_depth } });
                         }
                     },
-                    .e_tag => |tag| {
+                    .e_tag => {
+                        const tag = self.env.store.exprView(expr_frame.idx).e_tag.decode();
                         for (self.env.store.sliceExpr(tag.args)) |arg| {
                             try pending.append(stack_allocator, .{ .expr = .{ .idx = arg, .loop_depth = expr_frame.loop_depth } });
                         }
                     },
-                    .e_nominal => |nominal| try pending.append(stack_allocator, .{ .expr = .{ .idx = nominal.backing_expr, .loop_depth = expr_frame.loop_depth } }),
-                    .e_nominal_external => |nominal| try pending.append(stack_allocator, .{ .expr = .{ .idx = nominal.backing_expr, .loop_depth = expr_frame.loop_depth } }),
-                    .e_deferred_import_ref => |deferred| {
+                    .e_nominal => try pending.append(stack_allocator, .{ .expr = .{ .idx = self.env.store.exprView(expr_frame.idx).e_nominal.get(.backing_expr), .loop_depth = expr_frame.loop_depth } }),
+                    .e_nominal_external => try pending.append(stack_allocator, .{ .expr = .{ .idx = self.env.store.exprView(expr_frame.idx).e_nominal_external.get(.backing_expr), .loop_depth = expr_frame.loop_depth } }),
+                    .e_deferred_import_ref => {
+                        const deferred = self.env.store.exprView(expr_frame.idx).e_deferred_import_ref.decode();
                         if (deferred.backing) |backing| {
                             try pending.append(stack_allocator, .{ .expr = .{ .idx = backing.expr, .loop_depth = expr_frame.loop_depth } });
                         }
                     },
-                    .e_dbg => |dbg| try pending.append(stack_allocator, .{ .expr = .{ .idx = dbg.expr, .loop_depth = expr_frame.loop_depth } }),
-                    .e_expect => |expect| try pending.append(stack_allocator, .{ .expr = .{ .idx = expect.body, .loop_depth = expr_frame.loop_depth } }),
-                    .e_expect_err => |expect_err| {
+                    .e_dbg => try pending.append(stack_allocator, .{ .expr = .{ .idx = self.env.store.exprView(expr_frame.idx).e_dbg.get(.expr), .loop_depth = expr_frame.loop_depth } }),
+                    .e_expect => try pending.append(stack_allocator, .{ .expr = .{ .idx = self.env.store.exprView(expr_frame.idx).e_expect.get(.body), .loop_depth = expr_frame.loop_depth } }),
+                    .e_expect_err => {
+                        const expect_err = self.env.store.exprView(expr_frame.idx).e_expect_err.decode();
                         try pending.append(stack_allocator, .{ .expr = .{ .idx = expect_err.expr, .loop_depth = expr_frame.loop_depth } });
                     },
-                    .e_return => |ret| {
+                    .e_return => {
+                        const ret = self.env.store.exprView(expr_frame.idx).e_return.decode();
                         if (self.enclosing_lambda == null or ret.lambda == self.enclosing_lambda.?) {
                             facts.has_exit = true;
                         }
@@ -11318,11 +12811,13 @@ fn scanLoopExitFacts(self: *Self, body: Expr.Idx) std.mem.Allocator.Error!LoopEx
                     .e_crash => {
                         facts.has_exit = true;
                     },
-                    .e_for => |for_expr| {
+                    .e_for => {
+                        const for_expr = self.env.store.exprView(expr_frame.idx).e_for.decode();
                         try pending.append(stack_allocator, .{ .expr = .{ .idx = for_expr.expr, .loop_depth = expr_frame.loop_depth } });
                         try pending.append(stack_allocator, .{ .expr = .{ .idx = for_expr.body, .loop_depth = expr_frame.loop_depth + 1 } });
                     },
-                    .e_run_low_level => |run_low_level| {
+                    .e_run_low_level => {
+                        const run_low_level = self.env.store.exprView(expr_frame.idx).e_run_low_level.decode();
                         for (self.env.store.sliceExpr(run_low_level.args)) |arg| {
                             try pending.append(stack_allocator, .{ .expr = .{ .idx = arg, .loop_depth = expr_frame.loop_depth } });
                         }
@@ -11351,43 +12846,52 @@ fn scanLoopExitFacts(self: *Self, body: Expr.Idx) std.mem.Allocator.Error!LoopEx
                     .e_empty_list,
                     .e_empty_record,
                     .e_zero_argument_tag,
-                    .e_runtime_error,
                     .e_ellipsis,
                     .e_anno_only,
                     .e_derived_method,
                     => {},
+                    .e_runtime_error => {
+                        const runtime_error = self.env.store.exprView(expr_frame.idx).e_runtime_error.decode();
+                        for (self.env.store.sliceExpr(runtime_error.evaluated)) |operand| {
+                            try pending.append(stack_allocator, .{ .expr = .{ .idx = operand, .loop_depth = expr_frame.loop_depth } });
+                        }
+                    },
                 }
             },
             .stmt => |stmt_frame| {
-                const stmt = self.env.store.getStatement(stmt_frame.idx);
-                switch (stmt) {
-                    .s_decl => |decl| try pending.append(stack_allocator, .{ .expr = .{ .idx = decl.expr, .loop_depth = stmt_frame.loop_depth } }),
-                    .s_var => |var_stmt| try pending.append(stack_allocator, .{ .expr = .{ .idx = var_stmt.expr, .loop_depth = stmt_frame.loop_depth } }),
+                switch (self.env.store.statementKind(stmt_frame.idx)) {
+                    .s_decl => try pending.append(stack_allocator, .{ .expr = .{ .idx = self.env.store.statementView(stmt_frame.idx).s_decl.get(.expr), .loop_depth = stmt_frame.loop_depth } }),
+                    .s_var => try pending.append(stack_allocator, .{ .expr = .{ .idx = self.env.store.statementView(stmt_frame.idx).s_var.get(.expr), .loop_depth = stmt_frame.loop_depth } }),
                     .s_var_uninitialized => {},
-                    .s_reassign => |reassign| try pending.append(stack_allocator, .{ .expr = .{ .idx = reassign.expr, .loop_depth = stmt_frame.loop_depth } }),
-                    .s_dbg => |dbg| try pending.append(stack_allocator, .{ .expr = .{ .idx = dbg.expr, .loop_depth = stmt_frame.loop_depth } }),
-                    .s_expr => |expr_stmt| try pending.append(stack_allocator, .{ .expr = .{ .idx = expr_stmt.expr, .loop_depth = stmt_frame.loop_depth } }),
-                    .s_expect => |expect| try pending.append(stack_allocator, .{ .expr = .{ .idx = expect.body, .loop_depth = stmt_frame.loop_depth } }),
-                    .s_for => |for_stmt| {
+                    .s_reassign => try pending.append(stack_allocator, .{ .expr = .{ .idx = self.env.store.statementView(stmt_frame.idx).s_reassign.get(.expr), .loop_depth = stmt_frame.loop_depth } }),
+                    .s_dbg => try pending.append(stack_allocator, .{ .expr = .{ .idx = self.env.store.statementView(stmt_frame.idx).s_dbg.get(.expr), .loop_depth = stmt_frame.loop_depth } }),
+                    .s_expr => try pending.append(stack_allocator, .{ .expr = .{ .idx = self.env.store.statementView(stmt_frame.idx).s_expr.get(.expr), .loop_depth = stmt_frame.loop_depth } }),
+                    .s_expect => try pending.append(stack_allocator, .{ .expr = .{ .idx = self.env.store.statementView(stmt_frame.idx).s_expect.get(.body), .loop_depth = stmt_frame.loop_depth } }),
+                    .s_for => {
+                        const for_stmt = self.env.store.statementView(stmt_frame.idx).s_for.decode();
                         try pending.append(stack_allocator, .{ .expr = .{ .idx = for_stmt.expr, .loop_depth = stmt_frame.loop_depth } });
                         try pending.append(stack_allocator, .{ .expr = .{ .idx = for_stmt.body, .loop_depth = stmt_frame.loop_depth + 1 } });
                     },
-                    .s_while => |while_stmt| {
+                    .s_while => {
+                        const while_stmt = self.env.store.statementView(stmt_frame.idx).s_while.decode();
                         try pending.append(stack_allocator, .{ .expr = .{ .idx = while_stmt.cond, .loop_depth = stmt_frame.loop_depth } });
                         try pending.append(stack_allocator, .{ .expr = .{ .idx = while_stmt.body, .loop_depth = stmt_frame.loop_depth + 1 } });
                     },
-                    .s_infinite_loop => |loop_stmt| {
+                    .s_infinite_loop => {
+                        const loop_stmt = self.env.store.statementView(stmt_frame.idx).s_infinite_loop.decode();
                         try pending.append(stack_allocator, .{ .expr = .{ .idx = loop_stmt.cond, .loop_depth = stmt_frame.loop_depth } });
                         try pending.append(stack_allocator, .{ .expr = .{ .idx = loop_stmt.body, .loop_depth = stmt_frame.loop_depth + 1 } });
                     },
-                    .s_breakable_loop => |loop_stmt| {
+                    .s_breakable_loop => {
+                        const loop_stmt = self.env.store.statementView(stmt_frame.idx).s_breakable_loop.decode();
                         try pending.append(stack_allocator, .{ .expr = .{ .idx = loop_stmt.cond, .loop_depth = stmt_frame.loop_depth } });
                         try pending.append(stack_allocator, .{ .expr = .{ .idx = loop_stmt.body, .loop_depth = stmt_frame.loop_depth + 1 } });
                     },
                     .s_crash => {
                         facts.has_exit = true;
                     },
-                    .s_return => |ret| {
+                    .s_return => {
+                        const ret = self.env.store.statementView(stmt_frame.idx).s_return.decode();
                         if (self.enclosing_lambda == null or ret.lambda == self.enclosing_lambda.?) {
                             facts.has_exit = true;
                         }
@@ -11434,16 +12938,6 @@ pub fn canonicalizeStatementForSnapshot(
     std.debug.assert(result == null);
 }
 
-/// Index the bound vars recorded in `scratch_bound_vars` since `start` for
-/// membership queries over a run of free vars.
-fn indexBoundVarsFrom(self: *Self, start: u32) std.mem.Allocator.Error!*const collections.DenseMap(Pattern.Idx, void) {
-    self.bound_vars_index.clearRetainingCapacity();
-    for (self.scratch_bound_vars.sliceFromStart(start)) |pattern_idx| {
-        try self.bound_vars_index.put(pattern_idx, {});
-    }
-    return &self.bound_vars_index;
-}
-
 /// What the expression kernel is started on.
 const ExprKernelRoot = union(enum) {
     /// An expression; the kernel returns its canonicalized form.
@@ -11469,6 +12963,23 @@ fn runExprKernel(
     @setEvalBranchQuota(10_000);
 
     self.env.debugAssertArraysInSync();
+
+    // A failed child may never resume its block/lambda continuation. Restore
+    // this kernel's indexed scratch, including any entries shadowing its caller.
+    const block_defs_top = self.scratch_block_local_defs.top();
+    const local_functions_top = self.scratch_local_function_patterns.count();
+    const initial_captures_top = self.scratch_captures.top();
+    const initial_bound_vars_top = self.scratch_bound_vars.top();
+    const initial_def_ident = self.current_local_def_ident;
+    const initial_def_index = self.current_local_def_index;
+    errdefer {
+        self.scratch_block_local_defs.clearFrom(block_defs_top);
+        self.scratch_local_function_patterns.truncate(local_functions_top);
+        self.scratch_captures.clearFrom(initial_captures_top);
+        self.scratch_bound_vars.clearFrom(initial_bound_vars_top);
+        self.current_local_def_ident = initial_def_ident;
+        self.current_local_def_index = initial_def_index;
+    }
 
     const frame_allocator = self.env.gpa;
     const kernel_scratch = try self.takeExprKernelScratch();
@@ -11520,6 +13031,30 @@ fn runExprKernel(
             const idx = parse_work.idx;
             current_result_target = parse_work.target;
             const expr = self.parse_ir.store.getExpr(idx);
+            if (self.expect_capture) |capture| {
+                if (!parse_work.capture_entered) {
+                    if (capture.positions.fetchRemove(idx)) |position| {
+                        if (try self.enterExpectCapturePosition(capture, expr, position.value)) |finish| {
+                            try stacks.push(.finish_expect_capture, frame_allocator, finish);
+                            try stacks.push(.parse, frame_allocator, .{
+                                .idx = idx,
+                                .target = .scratch,
+                                .loop_body = parse_work.loop_body,
+                                .capture_entered = true,
+                            });
+                            continue :expr_kernel_loop .dispatch;
+                        }
+                    }
+                }
+            }
+            if (parse_work.loop_body) {
+                if (self.varUpdateCallSyntax(idx)) |syntax| {
+                    // A loop body is statements, so a var update call
+                    // written as the whole body is one written as a statement.
+                    try self.scheduleVarUpdateStatement(&stacks, frame_allocator, syntax, .{ .loop_body = child_slots.items.len });
+                    continue :expr_kernel_loop .dispatch;
+                }
+            }
             if (parse_work.loop_body and expr != .block) {
                 // A loop body written as a single expression is that one
                 // statement, in a block whose final expression is `{}`.
@@ -12052,6 +13587,7 @@ fn runExprKernel(
                     try stacks.push(.finish_record_builder, frame_allocator, .{
                         .region = region,
                         .mapper = mapper_expr.tag,
+                        .free_vars_start = self.scratch_free_vars.top(),
                         .captures_top = self.scratch_captures.top(),
                         .fields = .{ .start = fields_start, .len = field_work.items.len - fields_start },
                         .explicit_value_count = explicit_value_count,
@@ -12118,8 +13654,7 @@ fn runExprKernel(
                     const saved_loop_depth = self.loop_depth;
                     self.loop_depth = 0;
 
-                    const saved_defining_bound_vars = self.defining_bound_vars;
-                    self.defining_bound_vars = null;
+                    const saved_defining_bound_vars = try self.suspendDefiningBoundVars();
 
                     try stacks.push(.finish_lambda, frame_allocator, .{
                         .region = region,
@@ -12247,6 +13782,13 @@ fn runExprKernel(
                     });
                     try stacks.push(.parse, frame_allocator, .{ .idx = e.expr, .target = .scratch });
                 },
+                .incomplete_access => |e| {
+                    try stacks.push(.finish_incomplete_access, frame_allocator, .{
+                        .region = self.parse_ir.tokenizedRegionToRegion(e.region),
+                        .free_vars_start = self.scratch_free_vars.top(),
+                    });
+                    try stacks.push(.parse, frame_allocator, .{ .idx = e.expr, .target = .scratch });
+                },
                 .dbg => |e| {
                     try stacks.push(.finish_dbg, frame_allocator, .{
                         .region = self.parse_ir.tokenizedRegionToRegion(e.region),
@@ -12263,11 +13805,16 @@ fn runExprKernel(
                     try self.warnRedundantReturn(@backingInt(idx), e.region);
                     try stacks.push(.finish_return, frame_allocator, .{
                         .region = self.parse_ir.tokenizedRegionToRegion(e.region),
+                        .free_vars_start = self.scratch_free_vars.top(),
                         .redundant = self.isRedundantReturn(@backingInt(idx)),
                     });
                     try stacks.push(.parse, frame_allocator, .{ .idx = e.expr, .target = .scratch });
                 },
                 .suffix_single_question => |e| {
+                    if (self.varUpdateCallSyntax(idx)) |syntax| {
+                        try self.scheduleVarUpdateCallExpr(&stacks, frame_allocator, syntax);
+                        continue :expr_kernel_loop .dispatch;
+                    }
                     try stacks.push(.finish_suffix_single_question, frame_allocator, .{
                         .region = self.parse_ir.tokenizedRegionToRegion(e.region),
                         .free_vars_start = self.scratch_free_vars.top(),
@@ -12296,6 +13843,10 @@ fn runExprKernel(
                     const region = self.parse_ir.tokenizedRegionToRegion(e.region);
                     const op_token = self.parse_ir.tokens.tokens.get(e.operator);
                     if (op_token.tag == .OpQuestion) {
+                        if (self.varUpdateCallSyntax(idx)) |syntax| {
+                            try self.scheduleVarUpdateCallExpr(&stacks, frame_allocator, syntax);
+                            continue :expr_kernel_loop .dispatch;
+                        }
                         // `lhs ? handler`: on Err, map the err payload through the
                         // handler and early-return. A bare tag rhs is applied as a
                         // constructor rather than canonicalized and called.
@@ -12320,6 +13871,14 @@ fn runExprKernel(
                     });
                     try stacks.push(.parse, frame_allocator, .{ .idx = e.right, .target = .scratch });
                     try stacks.push(.parse, frame_allocator, .{ .idx = e.left, .target = .scratch });
+                },
+                .var_update_call => |e| {
+                    const syntax = VarUpdateCallSyntax{
+                        .call = e,
+                        .try_ = .none,
+                        .region = self.parse_ir.tokenizedRegionToRegion(e.region),
+                    };
+                    try self.scheduleVarUpdateCallExpr(&stacks, frame_allocator, syntax);
                 },
                 .method_call => |e| {
                     const region = self.parse_ir.tokenizedRegionToRegion(e.region);
@@ -12616,9 +14175,12 @@ fn runExprKernel(
                 .expect_body => |expect_work| {
                     const saved_expect = self.enterExpect(if (expect_work.owner_is_module_visible) .top_level else .@"inline");
                     errdefer self.exitExpect(saved_expect);
+                    const capture = if (expect_work.owner_is_module_visible) try self.beginExpectCapture(expect_work.expect.kind, expect_work.expect.body) else null;
+                    errdefer if (capture) |owned| self.destroyExpectCapture(owned);
                     try stacks.push(.finish_associated_expect, frame_allocator, .{
                         .work = expect_work,
                         .saved_expect = saved_expect,
+                        .capture = capture,
                     });
                     try stacks.push(.parse, frame_allocator, .{ .idx = expect_work.expect.body, .target = .scratch });
                 },
@@ -12633,12 +14195,13 @@ fn runExprKernel(
         },
         .finish_associated_expect => {
             const state = stacks.take(.finish_associated_expect);
+            defer if (state.capture) |owned| self.destroyExpectCapture(owned);
             self.exitExpect(state.saved_expect);
 
             const result_start = child_slots.items.len - 1;
             const body = child_slots.items[result_start].expr;
             child_slots.shrinkRetainingCapacity(result_start);
-            try self.finishAssociatedExpect(state.work, body);
+            try self.finishAssociatedExpect(state.work, body, state.capture);
             try stacks.push(.associated_next, frame_allocator, state.work.state);
 
             continue :expr_kernel_loop .dispatch;
@@ -12685,7 +14248,15 @@ fn runExprKernel(
             const next = state.next + 1;
             const ends_block_expr = work.terminal == .block_expr and state.next == work.stmt_idxs.len - 1;
 
-            if (ends_block_expr and (ast_stmt == .expr or ast_stmt == .dbg or ast_stmt == .@"return" or ast_stmt == .crash)) {
+            // A var update call written as a block's last statement is still
+            // a statement, so the block's value is `{}`, as it is after a
+            // reassignment.
+            const ends_with_value = switch (ast_stmt) {
+                .expr => |expr_stmt| self.varUpdateCallSyntax(expr_stmt.expr) == null,
+                .dbg, .@"return", .crash => true,
+                .decl, .@"var", .expect, .@"for", .@"while", .@"break", .import, .file_import, .type_decl, .type_anno, .malformed => false,
+            };
+            if (ends_block_expr and ends_with_value) {
                 switch (ast_stmt) {
                     .expr => |expr_stmt| {
                         try stacks.push(.finish_block_final_expr, frame_allocator, .{
@@ -12762,12 +14333,16 @@ fn runExprKernel(
                     try stacks.push(.parse, frame_allocator, .{ .idx = ast_expr, .target = .scratch });
                 },
                 .expr => |expr_stmt| {
-                    try stacks.push(.finish_block_expr_stmt, frame_allocator, .{
-                        .block = work,
-                        .next = next,
-                        .region = self.parse_ir.tokenizedRegionToRegion(expr_stmt.region),
-                    });
-                    try stacks.push(.parse, frame_allocator, .{ .idx = expr_stmt.expr, .target = .scratch });
+                    if (self.varUpdateCallSyntax(expr_stmt.expr)) |syntax| {
+                        try self.scheduleVarUpdateStatement(&stacks, frame_allocator, syntax, .{ .block = .{ .block = work, .next = next } });
+                    } else {
+                        try stacks.push(.finish_block_expr_stmt, frame_allocator, .{
+                            .block = work,
+                            .next = next,
+                            .region = self.parse_ir.tokenizedRegionToRegion(expr_stmt.region),
+                        });
+                        try stacks.push(.parse, frame_allocator, .{ .idx = expr_stmt.expr, .target = .scratch });
+                    }
                 },
                 .crash => |c| {
                     try stacks.push(.finish_block_crash_stmt, frame_allocator, .{
@@ -12788,10 +14363,12 @@ fn runExprKernel(
                     try stacks.push(.parse, frame_allocator, .{ .idx = d.expr, .target = .scratch });
                 },
                 .expect => |e_| {
+                    const expect_region = self.parse_ir.tokenizedRegionToRegion(e_.region);
                     try stacks.push(.finish_block_expect_stmt, frame_allocator, .{
                         .block = work,
                         .next = next,
-                        .region = self.parse_ir.tokenizedRegionToRegion(e_.region),
+                        .region = expect_region,
+                        .kind = try self.inlineExpectKind(e_.kind, expect_region),
                         .saved_expect = self.enterExpect(.@"inline"),
                     });
                     try stacks.push(.parse, frame_allocator, .{ .idx = e_.body, .target = .scratch });
@@ -13119,6 +14696,7 @@ fn runExprKernel(
             const expr = child_slots.items[result_start].expr;
             const stmt_idx = try self.env.addStatement(Statement{ .s_expect = .{
                 .body = expr.idx,
+                .kind = state.kind,
             } }, state.region);
             // Optimized builds omit inline expects, so code after one is
             // reachable even when its body never finishes.
@@ -13156,8 +14734,9 @@ fn runExprKernel(
                         .region = state.region,
                         .context = .return_expr,
                     } });
-                const diverges = self.env.store.getExpr(return_expr_idx) == .e_return;
-                const block_expr = try self.finishBlockState(state.block, CanonicalizedExpr{ .idx = return_expr_idx, .free_vars = expr.free_vars, .diverges = diverges });
+                // A rejected return keeps no operand, so it reads no variables.
+                const diverges = self.env.store.exprKind(return_expr_idx) == .e_return;
+                const block_expr = try self.finishBlockState(state.block, CanonicalizedExpr{ .idx = return_expr_idx, .free_vars = if (diverges) expr.free_vars else DataSpan.empty(), .diverges = diverges });
                 try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, block_expr);
             } else {
                 const stmt_idx = if (self.expect_context != .none)
@@ -13175,8 +14754,9 @@ fn runExprKernel(
                         .region = state.region,
                         .context = .return_statement,
                     } });
-                const diverges = self.env.store.getStatement(stmt_idx) == .s_return;
-                try self.addOwnBlockStatement(state.block, CanonicalizedStatement{ .idx = stmt_idx, .free_vars = expr.free_vars, .diverges = diverges });
+                // A rejected return keeps no operand, so it reads no variables.
+                const diverges = self.env.store.statementKind(stmt_idx) == .s_return;
+                try self.addOwnBlockStatement(state.block, CanonicalizedStatement{ .idx = stmt_idx, .free_vars = if (diverges) expr.free_vars else DataSpan.empty(), .diverges = diverges });
                 try stacks.push(.block_next, frame_allocator, .{ .block = state.block, .next = state.next });
             }
 
@@ -13216,6 +14796,124 @@ fn runExprKernel(
 
             continue :expr_kernel_loop .dispatch;
         },
+        .finish_var_update_stmt => {
+            const state = stacks.take(.finish_var_update_stmt);
+            const result_start = child_slots.items.len - 1;
+            const expr = child_slots.items[result_start].expr;
+            const stmt = CanonicalizedStatement{
+                .idx = try self.env.addStatement(Statement{ .s_reassign = .{
+                    .pattern_idx = state.pattern_idx,
+                    .expr = expr.idx,
+                    .form = .var_update_statement,
+                } }, state.region),
+                .free_vars = expr.free_vars,
+                .diverges = expr.diverges,
+            };
+            switch (state.sink) {
+                .block => |b| {
+                    try self.addOwnBlockStatement(b.block, stmt);
+                    child_slots.shrinkRetainingCapacity(b.block.result_start);
+                    try stacks.push(.block_next, frame_allocator, .{ .block = b.block, .next = b.next });
+                },
+                .loop_body => |loop_result_start| {
+                    child_slots.shrinkRetainingCapacity(loop_result_start);
+                    try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, try self.singleStatementLoopBody(stmt, state.region));
+                },
+            }
+
+            continue :expr_kernel_loop .dispatch;
+        },
+        .finish_var_update_call_expr => {
+            const state = stacks.take(.finish_var_update_call_expr);
+            const result_start = child_slots.items.len - 1;
+            const call = child_slots.items[result_start].expr;
+            child_slots.shrinkRetainingCapacity(result_start);
+
+            var name_buf: [40]u8 = undefined;
+            const name = std.fmt.bufPrint(&name_buf, "#var_update_{d}", .{self.var_update_tmp_counter}) catch unreachable; // the prefix plus at most 10 digits of a u32 fits in 40 bytes
+            self.var_update_tmp_counter += 1;
+            const returned_ident = try self.env.insertIdent(Ident.for_text(name));
+            const returned_pattern = try self.env.addPattern(Pattern{ .assign = .{ .ident = returned_ident } }, state.region);
+            const patterns_top = self.env.store.scratchPatternTop();
+            try self.env.store.addScratchPattern(returned_pattern);
+            try self.env.store.addScratchPattern(state.pattern_idx);
+            const pair_pattern = try self.env.addPattern(Pattern{ .tuple = .{
+                .patterns = try self.env.store.patternSpanFrom(patterns_top),
+            } }, state.region);
+            const reassign_idx = try self.env.addStatement(Statement{ .s_reassign = .{
+                .pattern_idx = pair_pattern,
+                .expr = call.idx,
+                .form = .var_update_expression,
+            } }, state.region);
+            const stmts_top = self.env.store.scratch.?.statements.top();
+            try self.env.store.addScratchStatement(reassign_idx);
+            const stmts = try self.env.store.statementSpanFrom(stmts_top);
+            const returned_lookup = try self.env.addExpr(CIR.Expr{ .e_lookup_local = .{
+                .pattern_idx = returned_pattern,
+            } }, state.region);
+            try self.used_patterns.put(returned_pattern, {});
+            const block_idx = try self.env.addExpr(CIR.Expr{ .e_block = .{
+                .stmts = stmts,
+                .final_expr = returned_lookup,
+            } }, state.region);
+            try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, CanonicalizedExpr{ .idx = block_idx, .free_vars = call.free_vars, .diverges = call.diverges });
+
+            continue :expr_kernel_loop .dispatch;
+        },
+        .finish_var_update_rejected => {
+            const state = stacks.take(.finish_var_update_rejected);
+            child_slots.shrinkRetainingCapacity(child_slots.items.len - state.discarded.count);
+            self.scratch_free_vars.clearFrom(state.discarded.free_vars_start);
+            const sink = state.sink orelse {
+                const diagnostic = switch (state.rejection) {
+                    .malformed => |diagnostic| diagnostic,
+                    .write_statement => unreachable, // a rejected write used as a value becomes a malformed node
+                };
+                try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, try self.canonicalizedMalformedExpr(diagnostic));
+                continue :expr_kernel_loop .dispatch;
+            };
+            const stmt = CanonicalizedStatement{
+                .idx = switch (state.rejection) {
+                    .malformed => |diagnostic| try self.env.addStatement(Statement{ .s_expr = .{
+                        .expr = try self.env.pushMalformed(Expr.Idx, diagnostic),
+                    } }, state.region),
+                    .write_statement => |write| try self.rejectedVarWriteStatement(write.pattern_idx, write.rejection, state.region, .var_update_statement),
+                },
+                .free_vars = DataSpan.empty(),
+                .diverges = false,
+            };
+            switch (sink) {
+                .block => |b| {
+                    try self.addOwnBlockStatement(b.block, stmt);
+                    child_slots.shrinkRetainingCapacity(b.block.result_start);
+                    try stacks.push(.block_next, frame_allocator, .{ .block = b.block, .next = b.next });
+                },
+                .loop_body => |loop_result_start| {
+                    child_slots.shrinkRetainingCapacity(loop_result_start);
+                    try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, try self.singleStatementLoopBody(stmt, state.region));
+                },
+            }
+
+            continue :expr_kernel_loop .dispatch;
+        },
+        .finish_var_update_unbound_target => {
+            const state = stacks.take(.finish_var_update_unbound_target);
+            const result_start = child_slots.items.len - 1;
+            const target = child_slots.items[result_start].expr;
+            child_slots.shrinkRetainingCapacity(result_start - state.discarded.count);
+            self.scratch_free_vars.clearFrom(state.discarded.free_vars_start);
+            // A name that reports its own error keeps that error alone.
+            const result = if (self.env.store.exprKind(target.idx) == .e_runtime_error)
+                target
+            else
+                try self.canonicalizedMalformedExpr(Diagnostic{ .var_update_call_target_immutable = .{
+                    .ident = state.ident,
+                    .region = state.region,
+                } });
+            try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, result);
+
+            continue :expr_kernel_loop .dispatch;
+        },
         .finish_block_decl_stmt => {
             const state = stacks.take(.finish_block_decl_stmt);
             defer if (state.type_var_scope) |scope_idx| self.scopeExitTypeVar(scope_idx);
@@ -13226,7 +14924,19 @@ fn runExprKernel(
             const result_start = child_slots.items.len - 1;
             const expr = child_slots.items[result_start].expr;
             self.debugAssertLocalFunctionDeclRecorded(state.ast_stmt_idx, state.pattern_idx, expr.idx);
-            const stmt_idx = if (state.pattern_reused_existing_var)
+            const stmt_idx = if (state.var_update_var) |var_pattern| blk: {
+                const patterns_top = self.env.store.scratchPatternTop();
+                try self.env.store.addScratchPattern(state.pattern_idx);
+                try self.env.store.addScratchPattern(var_pattern);
+                const pair_pattern = try self.env.addPattern(Pattern{ .tuple = .{
+                    .patterns = try self.env.store.patternSpanFrom(patterns_top),
+                } }, state.region);
+                break :blk try self.env.addStatement(Statement{ .s_reassign = .{
+                    .pattern_idx = pair_pattern,
+                    .expr = expr.idx,
+                    .form = .var_update_expression,
+                } }, state.region);
+            } else if (state.pattern_reused_existing_var)
                 try self.env.addStatement(Statement{ .s_reassign = .{
                     .pattern_idx = state.pattern_idx,
                     .expr = expr.idx,
@@ -13296,7 +15006,7 @@ fn runExprKernel(
             // does not mistake a soon-to-be-cleared loop capture for an existing
             // block capture.
             self.scratch_captures.clearFrom(state.captures_top);
-            const diverges = state.cond.diverges or self.env.store.getStatement(stmt_idx) == .s_infinite_loop;
+            const diverges = state.cond.diverges or self.env.store.statementKind(stmt_idx) == .s_infinite_loop;
             try self.addOwnBlockStatement(state.block, CanonicalizedStatement{ .idx = stmt_idx, .free_vars = free_vars, .diverges = diverges });
             child_slots.shrinkRetainingCapacity(state.block.result_start);
             try stacks.push(.block_next, frame_allocator, .{ .block = state.block, .next = state.next });
@@ -13470,7 +15180,10 @@ fn runExprKernel(
                 const suffix_target = if (state.type_suffix) |suffix| switch (try self.resolveLiteralTypeSuffix(suffix, state.region)) {
                     .resolved => |resolved| resolved.target,
                     .malformed => |diagnostic| {
+                        // The rejected literal keeps no interpolated
+                        // expression, so it reads no variables.
                         diverges = false;
+                        self.scratch_free_vars.clearFrom(state.free_vars_start);
                         break :blk try self.env.pushMalformed(Expr.Idx, diagnostic);
                     },
                 } else null;
@@ -13538,6 +15251,16 @@ fn runExprKernel(
 
             continue :expr_kernel_loop .dispatch;
         },
+        .finish_expect_capture => {
+            const state = stacks.take(.finish_expect_capture);
+            const result_start = child_slots.items.len - 1;
+            var captured = child_slots.items[result_start].expr;
+            child_slots.shrinkRetainingCapacity(result_start);
+            captured.idx = try self.finishExpectCapture(state, captured);
+            try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, captured);
+
+            continue :expr_kernel_loop .dispatch;
+        },
         .finish_dbg => {
             const state = stacks.take(.finish_dbg);
             const result_start = child_slots.items.len - 1;
@@ -13594,9 +15317,12 @@ fn runExprKernel(
                     .context = .return_expr,
                 } });
 
-            const diverges = self.env.store.getExpr(return_expr) == .e_return;
+            const result = if (self.env.store.exprKind(return_expr) == .e_return)
+                CanonicalizedExpr{ .idx = return_expr, .free_vars = can_inner.free_vars, .diverges = true }
+            else
+                self.canonicalizedRejectedExpr(return_expr, state.free_vars_start);
             child_slots.shrinkRetainingCapacity(result_start);
-            try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, CanonicalizedExpr{ .idx = return_expr, .free_vars = can_inner.free_vars, .diverges = diverges });
+            try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, result);
 
             continue :expr_kernel_loop .dispatch;
         },
@@ -13614,7 +15340,7 @@ fn runExprKernel(
                     .region = state.region,
                 } });
                 child_slots.shrinkRetainingCapacity(result_start);
-                try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, CanonicalizedExpr{ .idx = expr_idx, .free_vars = DataSpan.empty(), .diverges = false });
+                try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, self.canonicalizedRejectedExpr(expr_idx, state.free_vars_start));
                 continue :expr_kernel_loop .dispatch;
             };
 
@@ -13628,6 +15354,23 @@ fn runExprKernel(
             const free_vars_span = self.scratch_free_vars.spanFrom(state.free_vars_start);
             child_slots.shrinkRetainingCapacity(result_start);
             try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, CanonicalizedExpr{ .idx = expr_idx, .free_vars = free_vars_span, .diverges = can_tuple.diverges });
+
+            continue :expr_kernel_loop .dispatch;
+        },
+        .finish_incomplete_access => {
+            const state = stacks.take(.finish_incomplete_access);
+            const result_start = child_slots.items.len - 1;
+            const can_receiver = child_slots.items[result_start].expr;
+
+            // The parser already reported the access. Its receiver is a
+            // complete expression, evaluated before the access crashes.
+            const expr_idx = try self.env.pushRuntimeErrorExprAfter(Diagnostic{ .expr_syntax_error = .{
+                .region = state.region,
+            } }, &.{can_receiver.idx});
+
+            const free_vars_span = self.scratch_free_vars.spanFrom(state.free_vars_start);
+            child_slots.shrinkRetainingCapacity(result_start);
+            try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, CanonicalizedExpr{ .idx = expr_idx, .free_vars = free_vars_span, .diverges = can_receiver.diverges });
 
             continue :expr_kernel_loop .dispatch;
         },
@@ -13712,7 +15455,7 @@ fn runExprKernel(
                                 .region = state.region,
                             } });
                             child_slots.shrinkRetainingCapacity(result_start);
-                            try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, CanonicalizedExpr{ .idx = malformed_idx, .free_vars = DataSpan.empty(), .diverges = false });
+                            try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, self.canonicalizedRejectedExpr(malformed_idx, state.free_vars_start));
                             continue :expr_kernel_loop .dispatch;
                         }
                     }
@@ -13730,7 +15473,7 @@ fn runExprKernel(
                         .region = state.region,
                     } });
                     child_slots.shrinkRetainingCapacity(result_start);
-                    try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, CanonicalizedExpr{ .idx = expr_idx, .free_vars = DataSpan.empty(), .diverges = false });
+                    try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, self.canonicalizedRejectedExpr(expr_idx, state.free_vars_start));
                     continue :expr_kernel_loop .dispatch;
                 }
 
@@ -13747,7 +15490,7 @@ fn runExprKernel(
                     .region = state.region,
                 } });
                 child_slots.shrinkRetainingCapacity(result_start);
-                try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, CanonicalizedExpr{ .idx = expr_idx, .free_vars = DataSpan.empty(), .diverges = false });
+                try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, self.canonicalizedRejectedExpr(expr_idx, state.free_vars_start));
                 continue :expr_kernel_loop .dispatch;
             };
 
@@ -13927,7 +15670,7 @@ fn runExprKernel(
                     .region = state.region,
                 } });
                 child_slots.shrinkRetainingCapacity(result_start);
-                try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, CanonicalizedExpr{ .idx = malformed_idx, .free_vars = DataSpan.empty(), .diverges = false });
+                try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, self.canonicalizedRejectedExpr(malformed_idx, state.free_vars_start));
                 continue :expr_kernel_loop .dispatch;
             };
 
@@ -13986,7 +15729,7 @@ fn runExprKernel(
                     .region = state.region,
                 } });
                 child_slots.shrinkRetainingCapacity(result_start);
-                try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, CanonicalizedExpr{ .idx = malformed_idx, .free_vars = DataSpan.empty(), .diverges = false });
+                try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, self.canonicalizedRejectedExpr(malformed_idx, state.free_vars_start));
                 continue :expr_kernel_loop .dispatch;
             };
 
@@ -14248,7 +15991,7 @@ fn runExprKernel(
                 .malformed => |diagnostic| {
                     child_slots.shrinkRetainingCapacity(result_start);
                     const expr_idx = try self.env.pushMalformed(Expr.Idx, diagnostic);
-                    try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, CanonicalizedExpr{ .idx = expr_idx, .free_vars = DataSpan.empty(), .diverges = false });
+                    try storeExprKernelOutput(&last_expr, &child_slots, frame_allocator, current_result_target, self.canonicalizedRejectedExpr(expr_idx, state.free_vars_start));
                     continue :expr_kernel_loop .dispatch;
                 },
             };
@@ -14272,7 +16015,7 @@ fn runExprKernel(
                 try self.scratch_free_vars.append(fv);
             }
             if (map2_callee == .local) {
-                if (!self.isGloballyResolvablePattern(map2_callee.local)) {
+                if (!self.isUncapturedPattern(map2_callee.local)) {
                     try self.scratch_free_vars.append(map2_callee.local);
                 }
             }
@@ -14304,15 +16047,8 @@ fn runExprKernel(
             }
 
             const body_free_vars_slice = self.scratch_free_vars.sliceFromSpan(can_body.free_vars);
-            const bound_vars_view = try self.indexBoundVarsFrom(bound_vars_top);
             for (body_free_vars_slice) |fv| {
-                if (!self.scratch_captures.containsFrom(state.captures_top, fv) and
-                    !bound_vars_view.contains(fv) and
-                    !self.isGloballyResolvablePattern(fv) and
-                    !self.isLocalFunctionPattern(fv))
-                {
-                    try self.scratch_captures.append(fv);
-                }
+                try self.appendPropagatedFreeVarExcludingBound(state.captures_top, bound_vars_top, fv);
             }
 
             self.scratch_free_vars.clearFrom(state.body_free_vars_start);
@@ -14329,6 +16065,7 @@ fn runExprKernel(
             const capture_info: Expr.Capture.Span = blk: {
                 const scratch_start = self.env.store.scratch.?.captures.top();
                 for (captures_slice) |pattern_idx| {
+                    std.debug.assert(!self.isVarPattern(pattern_idx)); // `canonicalizeUnqualifiedIdentExpr` rejects a read of a var from inside another function
                     const name = self.boundPatternIdent(pattern_idx) orelse
                         base.invariant("canonicalization invariant violated: a captured pattern binds no identifier", .{});
                     const capture = Expr.Capture{
@@ -14744,10 +16481,9 @@ fn runExprKernel(
                 @memcpy(guard_free_vars_copy, guard_fv_slice);
 
                 self.scratch_free_vars.clearFrom(state.body_free_vars_start);
-                const bound_vars_view = try self.indexBoundVarsFrom(state.branch_bound_vars_top);
                 for (guard_free_vars_copy) |fv| {
-                    if (!bound_vars_view.contains(fv) and
-                        !self.isGloballyResolvablePattern(fv) and
+                    if (!self.scratch_bound_vars.containsFrom(state.branch_bound_vars_top, fv) and
+                        !self.isUncapturedPattern(fv) and
                         !self.isLocalFunctionPattern(fv))
                     {
                         try self.scratch_free_vars.append(fv);
@@ -14794,10 +16530,9 @@ fn runExprKernel(
                 @memcpy(body_free_vars_copy, body_fv_slice);
 
                 self.scratch_free_vars.clearFrom(state.body_free_vars_start_after_guard);
-                const bound_vars_view = try self.indexBoundVarsFrom(state.branch_bound_vars_top);
                 for (body_free_vars_copy) |fv| {
-                    if (!bound_vars_view.contains(fv) and
-                        !self.isGloballyResolvablePattern(fv) and
+                    if (!self.scratch_bound_vars.containsFrom(state.branch_bound_vars_top, fv) and
+                        !self.isUncapturedPattern(fv) and
                         !self.isLocalFunctionPattern(fv))
                     {
                         try self.scratch_free_vars.append(fv);
@@ -15021,7 +16756,7 @@ fn resolveRecordBuilderMap2(
             return try self.externalRecordBuilderMap2(import_idx, builtin_type.env, @backingInt(stmt_idx), resolved.name, map2_name, missing);
         },
         .local => |stmt_idx| {
-            if (self.env.store.getStatement(stmt_idx) == .s_alias_decl) {
+            if (self.env.store.statementKind(stmt_idx) == .s_alias_decl) {
                 return .{ .resolved = .{ .local_associated = .{
                     .type_stmt = stmt_idx,
                     .type_ident = resolved.name,
@@ -15068,7 +16803,7 @@ fn externalRecordBuilderMap2(
     missing: RecordBuilderMap2Resolution,
 ) std.mem.Allocator.Error!RecordBuilderMap2Resolution {
     const type_stmt: Statement.Idx = @fromBackingInt(@intCast(type_node_idx));
-    if (external_env.store.getStatement(type_stmt) == .s_alias_decl) {
+    if (external_env.store.statementKind(type_stmt) == .s_alias_decl) {
         return .{ .resolved = .{ .external_associated = .{
             .module_idx = import_idx,
             .type_node_idx = type_node_idx,
@@ -15710,6 +17445,7 @@ fn notCanonicalized(kind: ModuleEnv.DeferredRefKind, region: Region) Diagnostic 
         .hosted_entry,
         .file_import,
         .header_exposure,
+        .shadowed_type,
         => Diagnostic{ .expr_not_canonicalized = .{ .region = region } },
     };
 }
@@ -16137,43 +17873,7 @@ fn introduceStringPatternCapture(
         } });
     };
 
-    if (self.var_binder_position != null and self.bindsVar(ident_idx)) {
-        return try self.rejectVarBinder(ident_idx, self.parse_ir.tokens.resolve(token));
-    }
-
-    const pattern_idx = try self.env.addPattern(Pattern{ .assign = .{
-        .ident = ident_idx,
-    } }, region);
-
-    switch (try self.scopeIntroduceInternal(self.env.gpa, .ident, ident_idx, pattern_idx, true)) {
-        .success => try self.warnAboutBindingName(ident_idx, self.parse_ir.tokens.resolve(token), .immutable),
-        .shadowing_warning => |shadowed_pattern_idx| {
-            try self.warnAboutBindingName(ident_idx, self.parse_ir.tokens.resolve(token), .immutable);
-            const original_region = self.env.store.getPatternRegion(shadowed_pattern_idx);
-            try self.env.pushDiagnostic(Diagnostic{ .shadowing_warning = .{
-                .ident = ident_idx,
-                .region = region,
-                .original_region = original_region,
-            } });
-        },
-        .top_level_var_error => {
-            return try self.env.pushMalformed(Pattern.Idx, Diagnostic{
-                .invalid_top_level_statement = .{
-                    .stmt = try self.env.insertString("var"),
-                    .region = region,
-                },
-            });
-        },
-        .var_across_function_boundary => {
-            return try self.env.pushMalformed(Pattern.Idx, Diagnostic{ .ident_already_in_scope = .{
-                .ident = ident_idx,
-                .region = region,
-            } });
-        },
-        .var_reassigned_in_expect, .var_reassignment_ok => unreachable, // is_declaration is true, and these results require a non-declaration
-    }
-
-    return pattern_idx;
+    return try self.bindPatternName(ident_idx, self.parse_ir.tokens.resolve(token));
 }
 
 fn canonicalizeStringPattern(
@@ -16204,13 +17904,13 @@ fn canonicalizeStringPattern(
                 }
             },
             .capture => |capture| {
+                if (capture.unreachable_after_capture) {
+                    try self.env.pushDiagnostic(Diagnostic{ .unreachable_string_pattern_capture = .{
+                        .region = self.parse_ir.tokenizedRegionToRegion(capture.region),
+                    } });
+                    continue;
+                }
                 if (pending_capture) |pending| {
-                    if (current_text.items.len == 0) {
-                        try self.env.pushDiagnostic(Diagnostic{ .unreachable_string_pattern_capture = .{
-                            .region = self.parse_ir.tokenizedRegionToRegion(capture.region),
-                        } });
-                        continue;
-                    }
                     const delimiter = try self.env.insertString(current_text.items);
                     current_text.clearRetainingCapacity();
                     try steps.append(self.env.gpa, .{
@@ -16306,7 +18006,7 @@ fn desugarInterpolatedString(
     const stmts_top = self.env.store.scratchTop("statements");
     for (items_top..items_end) |item_pos| {
         const interp_idx = self.scratch_expr_ids.items.items[item_pos];
-        if (self.env.store.getExpr(interp_idx) == .e_str_segment) continue;
+        if (self.env.store.exprKind(interp_idx) == .e_str_segment) continue;
         var name_buf: [32]u8 = undefined;
         const name = std.fmt.bufPrint(&name_buf, "#interp_{d}", .{self.interp_tmp_counter}) catch unreachable; // "#interp_" plus at most 10 digits of a u32 fits in 32 bytes
         self.interp_tmp_counter += 1;
@@ -16331,7 +18031,7 @@ fn desugarInterpolatedString(
     var item_pos = items_top;
     while (true) : (item_pos += 1) {
         const gap_ends = item_pos == items_end or
-            self.env.store.getExpr(self.scratch_expr_ids.items.items[item_pos]) != .e_str_segment;
+            self.env.store.exprKind(self.scratch_expr_ids.items.items[item_pos]) != .e_str_segment;
         if (!gap_ends) {
             pending_segment = self.scratch_expr_ids.items.items[item_pos];
             continue;
@@ -16860,6 +18560,7 @@ const ExprKernelLabel = enum {
     associated_exit,
     finish_associated_decl_body,
     finish_associated_expect,
+    finish_expect_capture,
     block_next,
     finish_block,
     finish_statement_list,
@@ -16872,6 +18573,10 @@ const ExprKernelLabel = enum {
     finish_block_return_stmt,
     finish_block_var_stmt,
     finish_block_reassign_stmt,
+    finish_var_update_stmt,
+    finish_var_update_call_expr,
+    finish_var_update_unbound_target,
+    finish_var_update_rejected,
     finish_block_decl_stmt,
     block_while_after_cond,
     finish_block_while_stmt,
@@ -16884,6 +18589,7 @@ const ExprKernelLabel = enum {
     finish_crash,
     finish_return,
     finish_tuple_access,
+    finish_incomplete_access,
     finish_unary,
     finish_suffix_single_question,
     finish_bin_op,
@@ -16924,6 +18630,9 @@ const ExprParseWork = struct {
     /// The expression is a loop body, which only includes statements: every
     /// line of it, including the last, is canonicalized as a statement.
     loop_body: bool = false,
+    /// The expression's position in a diagrammed `expect` is already entered:
+    /// this work canonicalizes the expression itself.
+    capture_entered: bool = false,
 };
 
 const ExprChildSlot = struct {
@@ -16956,6 +18665,8 @@ fn storeExprKernelOutput(
 const ExprFinishAssociatedExpectWork = struct {
     work: AssociatedExpectWork,
     saved_expect: SavedExpectState,
+    /// The expect's capture state, owned by this work, when it is a test root.
+    capture: ?*ExpectCapture,
 };
 
 const ExprFinishAssociatedDeclBodyWork = struct {
@@ -17011,6 +18722,7 @@ const ExprFinishBlockExpectStmtWork = struct {
     block: BlockState,
     next: usize,
     region: Region,
+    kind: CIR.ExpectKind,
     saved_expect: SavedExpectState,
 };
 
@@ -17041,6 +18753,32 @@ const ExprFinishBlockReassignStmtWork = struct {
     type_var_scope: ?TypeVarScopeIdx,
 };
 
+const ExprFinishVarUpdateStmtWork = struct {
+    sink: VarUpdateStatementSink,
+    pattern_idx: Pattern.Idx,
+    region: Region,
+};
+
+const ExprFinishVarUpdateCallExprWork = struct {
+    pattern_idx: Pattern.Idx,
+    region: Region,
+};
+
+const ExprFinishVarUpdateUnboundTargetWork = struct {
+    ident: Ident.Idx,
+    region: Region,
+    /// The call's canonicalized arguments, discarded under the target.
+    discarded: VarUpdateDiscardedChildren,
+};
+
+const ExprFinishVarUpdateRejectedWork = struct {
+    rejection: VarUpdateRejection,
+    /// Where the statement goes; null for a call used as a value.
+    sink: ?VarUpdateStatementSink,
+    region: Region,
+    discarded: VarUpdateDiscardedChildren,
+};
+
 const ExprFinishBlockDeclStmtWork = struct {
     block: BlockState,
     next: usize,
@@ -17051,8 +18789,11 @@ const ExprFinishBlockDeclStmtWork = struct {
     annotation: ?Annotation.Idx,
     saved_defining_bound_vars: ?DataSpan,
     saved_current_local_def_ident: ?Ident.Idx,
-    saved_current_local_def_index: ?usize,
+    saved_current_local_def_index: ?u32,
     type_var_scope: ?TypeVarScopeIdx,
+    /// The `var` a body written as `$x->f(args)` updates. The statement then
+    /// destructures the method's pair into the declared name and the var.
+    var_update_var: ?Pattern.Idx = null,
 };
 
 const ExprBlockWhileAfterCondWork = struct {
@@ -17134,6 +18875,7 @@ const ExprFinishCrashWork = struct {
 
 const ExprFinishReturnWork = struct {
     region: Region,
+    free_vars_start: u32,
     /// The parser recorded this return in its function's result position.
     redundant: bool,
 };
@@ -17147,6 +18889,11 @@ const ExprFinishTupleAccessWork = struct {
 const ExprFinishUnaryWork = struct {
     region: Region,
     operator: Token.Idx,
+};
+
+const ExprFinishIncompleteAccessWork = struct {
+    region: Region,
+    free_vars_start: u32,
 };
 
 const ExprFinishSuffixSingleQuestionWork = struct {
@@ -17277,6 +19024,7 @@ const ExprFinishIfWithoutElseWork = struct {
 const ExprFinishRecordBuilderWork = struct {
     region: Region,
     mapper: AST.TagExpr,
+    free_vars_start: u32,
     captures_top: u32,
     fields: ExprWorkSpan,
     explicit_value_count: usize,
@@ -17378,6 +19126,7 @@ fn exprKernelPayload(comptime label: ExprKernelLabel) type {
         .associated_exit => *AssociatedItemsState,
         .finish_associated_decl_body => ExprFinishAssociatedDeclBodyWork,
         .finish_associated_expect => ExprFinishAssociatedExpectWork,
+        .finish_expect_capture => ExprFinishExpectCaptureWork,
         .block_next => ExprBlockNextWork,
         .finish_block => ExprFinishBlockWork,
         .finish_statement_list => ExprFinishStatementListWork,
@@ -17390,6 +19139,10 @@ fn exprKernelPayload(comptime label: ExprKernelLabel) type {
         .finish_block_return_stmt => ExprFinishBlockReturnStmtWork,
         .finish_block_var_stmt => ExprFinishBlockVarStmtWork,
         .finish_block_reassign_stmt => ExprFinishBlockReassignStmtWork,
+        .finish_var_update_stmt => ExprFinishVarUpdateStmtWork,
+        .finish_var_update_call_expr => ExprFinishVarUpdateCallExprWork,
+        .finish_var_update_unbound_target => ExprFinishVarUpdateUnboundTargetWork,
+        .finish_var_update_rejected => ExprFinishVarUpdateRejectedWork,
         .finish_block_decl_stmt => ExprFinishBlockDeclStmtWork,
         .block_while_after_cond => ExprBlockWhileAfterCondWork,
         .finish_block_while_stmt => ExprFinishBlockWhileStmtWork,
@@ -17402,6 +19155,7 @@ fn exprKernelPayload(comptime label: ExprKernelLabel) type {
         .finish_crash => ExprFinishCrashWork,
         .finish_return => ExprFinishReturnWork,
         .finish_tuple_access => ExprFinishTupleAccessWork,
+        .finish_incomplete_access => ExprFinishIncompleteAccessWork,
         .finish_unary => ExprFinishUnaryWork,
         .finish_suffix_single_question => ExprFinishSuffixSingleQuestionWork,
         .finish_bin_op => ExprFinishBinOpWork,
@@ -17463,10 +19217,13 @@ const ExprKernelWork = struct {
                     continue;
                 },
                 .finish_associated_expect => {
-                    can.exitExpect(self.take(.finish_associated_expect).saved_expect);
+                    const finish = self.take(.finish_associated_expect);
+                    can.exitExpect(finish.saved_expect);
+                    if (finish.capture) |owned| can.destroyExpectCapture(owned);
                     continue;
                 },
                 .parse,
+                .finish_expect_capture,
                 .block_next,
                 .finish_block,
                 .finish_statement_list,
@@ -17479,6 +19236,10 @@ const ExprKernelWork = struct {
                 .finish_block_return_stmt,
                 .finish_block_var_stmt,
                 .finish_block_reassign_stmt,
+                .finish_var_update_stmt,
+                .finish_var_update_call_expr,
+                .finish_var_update_unbound_target,
+                .finish_var_update_rejected,
                 .finish_block_decl_stmt,
                 .block_while_after_cond,
                 .finish_block_while_stmt,
@@ -17491,6 +19252,7 @@ const ExprKernelWork = struct {
                 .finish_crash,
                 .finish_return,
                 .finish_tuple_access,
+                .finish_incomplete_access,
                 .finish_unary,
                 .finish_suffix_single_question,
                 .finish_bin_op,
@@ -17536,6 +19298,15 @@ const ExprKernelWork = struct {
         try self.targets.append(allocator, target);
         errdefer _ = self.targets.pop();
         try self.work.push(label, allocator, item);
+    }
+
+    /// Pushes work whose result is a child of the work pushed before it,
+    /// whatever target is current.
+    inline fn pushChild(self: *ExprKernelWork, comptime label: ExprKernelLabel, allocator: std.mem.Allocator, item: exprKernelPayload(label)) std.mem.Allocator.Error!void {
+        const outer_target = self.current_target;
+        self.current_target = .scratch;
+        defer self.current_target = outer_target;
+        try self.push(label, allocator, item);
     }
 
     inline fn popLabel(self: *ExprKernelWork) ?ExprKernelLabel {
@@ -17657,7 +19428,7 @@ const BlockStateData = struct {
     stmt_start: u32,
     captures_top: u32,
     bound_vars_top: u32,
-    local_functions_top: u32,
+    local_functions_top: usize,
     block_defs_top: u32,
     free_vars_top: u32,
     result_start: usize,
@@ -17728,9 +19499,8 @@ fn canonicalizePatternInGroup(
                         // Use is_declaration=false so scopeIntroduceInternal can detect var reassignments
                         switch (try self.scopeIntroduceInternal(self.env.gpa, .ident, ident_idx, pattern_idx, false)) {
                             .success => try self.warnAboutBindingName(ident_idx, region, .immutable),
-                            .shadowing_warning => |shadowed_pattern_idx| {
+                            .shadowing_warning => |original_region| {
                                 try self.warnAboutBindingName(ident_idx, region, .immutable);
-                                const original_region = self.env.store.getPatternRegion(shadowed_pattern_idx);
                                 try self.env.pushDiagnostic(Diagnostic{ .shadowing_warning = .{
                                     .ident = ident_idx,
                                     .region = region,
@@ -17893,12 +19663,18 @@ fn canonicalizePatternInGroup(
                     });
                 },
                 .tuple => |e| {
-                    try stacks.push(.tuple_next, frame_allocator, .{
-                        .patterns = e.patterns,
-                        .region = self.parse_ir.tokenizedRegionToRegion(e.region),
-                        .scratch_top = self.env.store.scratchPatternTop(),
-                        .next = 0,
-                    });
+                    const items = self.parse_ir.store.patternSlice(e.patterns);
+                    if (items.len == 1) {
+                        // A single pattern in parentheses is just that pattern.
+                        try stacks.push(.parse, frame_allocator, items[0]);
+                    } else {
+                        try stacks.push(.tuple_next, frame_allocator, .{
+                            .patterns = e.patterns,
+                            .region = self.parse_ir.tokenizedRegionToRegion(e.region),
+                            .scratch_top = self.env.store.scratchPatternTop(),
+                            .next = 0,
+                        });
+                    }
                 },
                 .list => |e| {
                     try stacks.push(.list_next, frame_allocator, .{
@@ -18096,12 +19872,19 @@ fn canonicalizePatternInGroup(
                 });
                 try stacks.push(.parse, frame_allocator, sub_pattern_idx);
             } else {
-                // Simple case: Create the RecordDestruct for this field
-                const duplicate_binder = try self.claimPatternBinder(field_name_ident, field_region);
+                // Simple case: Create the RecordDestruct for this field.
+                // A label spelled like a `var` already has a parse error, and
+                // renaming the binder alone would change which field it reads,
+                // so it gets no further naming diagnostics.
+                const label_is_var_spelled = nameIsVarSpelling(self.env.getIdent(field_name_ident));
+                const duplicate_binder = if (label_is_var_spelled)
+                    try self.claimPatternBinderName(field_name_ident, field_region)
+                else
+                    try self.claimPatternBinder(field_name_ident, field_region);
                 const adopted_binder = if (duplicate_binder == null) try self.adoptForwardBinder(field_name_ident, field_region) else null;
                 const assign_pattern_idx = duplicate_binder orelse adopted_binder orelse
                     try self.env.addPattern(Pattern{ .assign = .{ .ident = field_name_ident } }, field_region);
-                if (adopted_binder != null) {
+                if (adopted_binder != null and !label_is_var_spelled) {
                     try self.warnAboutBindingName(field_name_ident, field_name_region, .immutable);
                 }
 
@@ -18117,14 +19900,21 @@ fn canonicalizePatternInGroup(
                 const destruct_idx = try self.env.addRecordDestruct(record_destruct, field_region);
                 try self.env.store.addScratchRecordDestruct(destruct_idx);
 
+                if (!field.rest and duplicate_binder == null) {
+                    try self.shorthand_record_field_binders.put(assign_pattern_idx, {});
+                }
+
                 // Introduce the identifier into scope (an adopted binder is
                 // already there, and a duplicate binder binds nothing)
                 if (duplicate_binder == null and adopted_binder == null) {
                     switch (try self.scopeIntroduceInternal(self.env.gpa, .ident, field_name_ident, assign_pattern_idx, true)) {
-                        .success => try self.warnAboutBindingName(field_name_ident, field_name_region, .immutable),
-                        .shadowing_warning => |shadowed_pattern_idx| {
+                        .success => if (!label_is_var_spelled) {
                             try self.warnAboutBindingName(field_name_ident, field_name_region, .immutable);
-                            const original_region = self.env.store.getPatternRegion(shadowed_pattern_idx);
+                        },
+                        .shadowing_warning => |original_region| {
+                            if (!label_is_var_spelled) {
+                                try self.warnAboutBindingName(field_name_ident, field_name_region, .immutable);
+                            }
                             try self.env.pushDiagnostic(Diagnostic{ .shadowing_warning = .{
                                 .ident = field_name_ident,
                                 .region = field_region,
@@ -18295,9 +20085,8 @@ fn canonicalizePatternInGroup(
                         } else {
                             switch (try self.scopeIntroduceInternal(self.env.gpa, .ident, ident_idx, assign_idx, true)) {
                                 .success => try self.warnAboutBindingName(ident_idx, name_region, .immutable),
-                                .shadowing_warning => |shadowed_pattern_idx| {
+                                .shadowing_warning => |original_region| {
                                     try self.warnAboutBindingName(ident_idx, name_region, .immutable);
-                                    const original_region = self.env.store.getPatternRegion(shadowed_pattern_idx);
                                     try self.env.pushDiagnostic(Diagnostic{ .shadowing_warning = .{
                                         .ident = ident_idx,
                                         .region = name_region,
@@ -18412,9 +20201,8 @@ fn canonicalizePatternInGroup(
                 } else {
                     switch (try self.scopeIntroduceInternal(self.env.gpa, .ident, ident_idx, pattern_idx, true)) {
                         .success => try self.warnAboutBindingName(ident_idx, name_region, .immutable),
-                        .shadowing_warning => |shadowed_pattern_idx| {
+                        .shadowing_warning => |original_region| {
                             try self.warnAboutBindingName(ident_idx, name_region, .immutable);
-                            const original_region = self.env.store.getPatternRegion(shadowed_pattern_idx);
                             try self.env.pushDiagnostic(Diagnostic{ .shadowing_warning = .{
                                 .ident = ident_idx,
                                 .region = state.region,
@@ -18482,6 +20270,12 @@ fn claimPatternBinder(self: *Self, ident: Ident.Idx, region: Region) std.mem.All
     if (self.var_binder_position != null and self.bindsVar(ident)) {
         return try self.rejectVarBinder(ident, region);
     }
+    return try self.claimPatternBinderName(ident, region);
+}
+
+/// Claims `ident` for the open pattern binder group, reporting only a name
+/// already bound in the group.
+fn claimPatternBinderName(self: *Self, ident: Ident.Idx, region: Region) std.mem.Allocator.Error!?Pattern.Idx {
     for (self.pattern_binders.items[self.pattern_binder_group_start..]) |binder| {
         if (binder.ident.eql(ident)) {
             return try self.env.pushMalformed(Pattern.Idx, Diagnostic{ .duplicate_pattern_binder = .{
@@ -18496,10 +20290,9 @@ fn claimPatternBinder(self: *Self, ident: Ident.Idx, region: Region) std.mem.All
 }
 
 /// Whether a pattern binder named `ident` would bind a `var`: the name is
-/// spelled as one, with the `$` prefix, or it names a `var` in scope.
+/// spelled as one, with the `$` or `_$` prefix, or it names a `var` in scope.
 fn bindsVar(self: *Self, ident: Ident.Idx) bool {
-    const name = self.env.getIdent(ident);
-    if (name.len > 0 and name[0] == '$') return true;
+    if (nameIsVarSpelling(self.env.getIdent(ident))) return true;
     const existing = self.scopeFindBinding(.ident, ident) orelse return false;
     return self.isVarPattern(existing.pattern_idx);
 }
@@ -18516,7 +20309,7 @@ fn rejectVarBinder(self: *Self, ident: Ident.Idx, region: Region) std.mem.Alloca
 
 /// Check if a pattern is a var
 fn isVarPattern(self: *const Self, pattern_idx: Pattern.Idx) bool {
-    return self.env.store.getPattern(pattern_idx) == .var_assign;
+    return self.env.store.patternKind(pattern_idx) == .var_assign;
 }
 
 /// Report a source-binding naming mismatch without allowing spelling to affect
@@ -18527,9 +20320,7 @@ fn warnAboutBindingName(
     region: Region,
     mutability: Diagnostic.BindingMutability,
 ) std.mem.Allocator.Error!void {
-    const name = self.env.getIdent(ident);
-    const starts_with_dollar = std.mem.startsWith(u8, name, "$");
-    if (starts_with_dollar == (mutability == .mutable)) return;
+    if (nameIsVarSpelling(self.env.getIdent(ident)) == (mutability == .mutable)) return;
 
     try self.env.pushDiagnostic(.{ .binding_name_does_not_match_mutability = .{
         .ident = ident,
@@ -18538,13 +20329,23 @@ fn warnAboutBindingName(
     } });
 }
 
+/// Whether a name is spelled as a `var`: `$name`, or `_$name` for an
+/// intentionally unused one.
+fn nameIsVarSpelling(name: []const u8) bool {
+    return std.mem.startsWith(u8, name, "$") or std.mem.startsWith(u8, name, "_$");
+}
+
 /// Type variables are never reassignable, so the `$` prefix that marks `var`
 /// bindings is not allowed on them. Reported once, where the variable is introduced.
 fn warnAboutDollarTypeVar(self: *Self, ident: Ident.Idx, region: Region) std.mem.Allocator.Error!void {
     const name = self.env.getIdent(ident);
-    if (!std.mem.startsWith(u8, name, "$")) return;
+    if (!nameIsVarSpelling(name)) return;
 
-    const suggested_name = try self.env.insertIdent(Ident.for_text(std.mem.trimStart(u8, name, "$")));
+    const suggested_name = if (std.mem.startsWith(u8, name, "_$")) blk: {
+        const unused_name = try std.fmt.allocPrint(self.env.gpa, "_{s}", .{name[2..]});
+        defer self.env.gpa.free(unused_name);
+        break :blk try self.env.insertIdent(Ident.for_text(unused_name));
+    } else try self.env.insertIdent(Ident.for_text(name[1..]));
     try self.env.pushDiagnostic(.{ .type_var_starting_with_dollar = .{
         .name = ident,
         .suggested_name = suggested_name,
@@ -18567,8 +20368,7 @@ fn scopeIntroduceVar(
 
     switch (result) {
         .success => return pattern_idx,
-        .shadowing_warning => |shadowed_pattern_idx| {
-            const original_region = self.env.store.getPatternRegion(shadowed_pattern_idx);
+        .shadowing_warning => |original_region| {
             try self.env.pushDiagnostic(Diagnostic{ .shadowing_warning = .{
                 .ident = ident_idx,
                 .region = region,
@@ -18622,6 +20422,9 @@ const TypeAnnoCtx = struct {
     /// top-level declarations. Only meaningful when `nominal_backing_anno`
     /// is set.
     nominal_decl_is_block_local: bool = false,
+    /// Set when `nominal_backing_anno` is a tag union whose tag list ends
+    /// with `..`, declaring the nominal type non-exhaustive.
+    nominal_backing_non_exhaustive: bool = false,
 
     const TypeAnnoCtxType = enum(u2) {
         /// Regular type declarations - no new type vars can be introduced
@@ -18647,6 +20450,12 @@ const TypeAnnoCtx = struct {
 
     pub fn isTypeDeclAndHasUnderscore(self: TypeAnnoCtx) bool {
         return self.type == .type_decl_anno and self.found_underscore;
+    }
+
+    /// The kind of declaration whose body this annotation is, for diagnostics
+    /// about the body. Only meaningful for `.type_decl_anno`.
+    pub fn declaredBodyKind(self: TypeAnnoCtx) CIR.DeclaredTypeKind {
+        return if (self.nominal_backing_anno != null) .nominal_backing else .alias;
     }
 
     /// Returns true if new type variables can be introduced in this context
@@ -18676,7 +20485,14 @@ const NominalDeclScope = enum { top_level, block_local };
 /// that backing record. Used in place of `canonicalizeTypeAnno(.type_decl_anno)`
 /// for nominal/opaque declarations (aliases keep the plain entry point so they
 /// reject unnamed fields).
-fn canonicalizeNominalBackingAnno(self: *Self, anno_idx: AST.TypeAnno.Idx, decl_scope: NominalDeclScope) std.mem.Allocator.Error!TypeAnno.Idx {
+/// A nominal declaration's canonicalized backing, and whether the backing's
+/// tag list ends with `..`.
+const NominalBacking = struct {
+    anno: TypeAnno.Idx,
+    non_exhaustive: bool,
+};
+
+fn canonicalizeNominalBackingAnno(self: *Self, anno_idx: AST.TypeAnno.Idx, decl_scope: NominalDeclScope) std.mem.Allocator.Error!NominalBacking {
     // The backing record may be wrapped in parentheses (e.g. `Foo := ({ ... })`).
     // The kernel descends through parens and compares each record against the
     // backing AST index, so point the comparison at the unwrapped node it will
@@ -18690,7 +20506,8 @@ fn canonicalizeNominalBackingAnno(self: *Self, anno_idx: AST.TypeAnno.Idx, decl_
         } else break;
     }
     var ctx = TypeAnnoCtx.initNominalBacking(backing_anno, decl_scope);
-    return runTypeAnnoKernel(self, anno_idx, &ctx);
+    const anno = try runTypeAnnoKernel(self, anno_idx, &ctx);
+    return .{ .anno = anno, .non_exhaustive = ctx.nominal_backing_non_exhaustive };
 }
 
 const TypeAnnoKernelLabel = enum {
@@ -18723,6 +20540,10 @@ const TypeAnnoKernelApplyArgsNextWork = struct {
     args: AST.TypeAnno.Span,
     next: usize,
     scratch_top: u32,
+    /// Set when the base names no type constructor, so the application is
+    /// not kept and its arguments are canonicalized only for their
+    /// diagnostics: the type-variable change-log position to forget back to.
+    dropped_args_type_var_top: ?usize,
 };
 const TypeAnnoKernelApplyArgsAfterWork = struct {
     region: Region,
@@ -18730,6 +20551,7 @@ const TypeAnnoKernelApplyArgsAfterWork = struct {
     args: AST.TypeAnno.Span,
     next: usize,
     scratch_top: u32,
+    dropped_args_type_var_top: ?usize,
 };
 const TypeAnnoKernelTupleNextWork = struct {
     region: Region,
@@ -18908,12 +20730,25 @@ fn runTypeAnnoKernel(self: *Self, anno_idx: AST.TypeAnno.Idx, type_anno_ctx: *Ty
                     } orelse continue :typeannokernel_loop .dispatch;
 
                     const scratch_top = self.env.store.scratchTypeAnnoTop();
+                    // A base that is no type constructor lookup (an undeclared
+                    // or otherwise malformed name, or a type variable) leaves
+                    // the base alone as the annotation and drops the arguments.
+                    // They are still canonicalized for their diagnostics, and
+                    // the type variables first written inside them are
+                    // forgotten when they are dropped: a later occurrence
+                    // would otherwise look up an introduction that is part of
+                    // no annotation.
+                    const dropped_args_type_var_top: ?usize = if (self.env.store.typeAnnoAs(base_anno_idx, .lookup) == null)
+                        self.type_var_scopes.changeTop()
+                    else
+                        null;
                     try stacks.push(.apply_args_next, frame_allocator, .{
                         .region = region,
                         .base_anno_idx = base_anno_idx,
                         .args = apply.args,
                         .next = 1,
                         .scratch_top = scratch_top,
+                        .dropped_args_type_var_top = dropped_args_type_var_top,
                     });
                 },
                 .ty_var => |ty_var| {
@@ -18952,7 +20787,7 @@ fn runTypeAnnoKernel(self: *Self, anno_idx: AST.TypeAnno.Idx, type_anno_ctx: *Ty
                     const region = self.parse_ir.tokenizedRegionToRegion(underscore_ty_var.region);
                     if (type_anno_ctx.type == .type_decl_anno) {
                         try self.env.pushDiagnostic(Diagnostic{ .underscore_in_type_declaration = .{
-                            .declared = .alias,
+                            .declared = type_anno_ctx.declaredBodyKind(),
                             .region = region,
                         } });
                     }
@@ -18990,13 +20825,16 @@ fn runTypeAnnoKernel(self: *Self, anno_idx: AST.TypeAnno.Idx, type_anno_ctx: *Ty
                 .underscore => |underscore| {
                     type_anno_ctx.found_underscore = true;
                     const region = self.parse_ir.tokenizedRegionToRegion(underscore.region);
-                    if (type_anno_ctx.type == .type_decl_anno) {
-                        try self.env.pushDiagnostic(Diagnostic{ .underscore_in_type_declaration = .{
-                            .declared = .alias,
+                    last = switch (type_anno_ctx.type) {
+                        // A declaration's body may mention only its formals, so
+                        // an inferred `_` there is an error type rather than a
+                        // fresh variable no formal binds.
+                        .type_decl_anno => try self.env.pushMalformed(TypeAnno.Idx, Diagnostic{ .underscore_in_type_declaration = .{
+                            .declared = type_anno_ctx.declaredBodyKind(),
                             .region = region,
-                        } });
-                    }
-                    last = try self.env.addTypeAnno(.{ .underscore = {} }, region);
+                        } }),
+                        .for_clause_anno, .local_anno => try self.env.addTypeAnno(.{ .underscore = {} }, region),
+                    };
                 },
                 .tuple => |tuple| {
                     const region = self.parse_ir.tokenizedRegionToRegion(tuple.region);
@@ -19014,6 +20852,20 @@ fn runTypeAnnoKernel(self: *Self, anno_idx: AST.TypeAnno.Idx, type_anno_ctx: *Ty
                     }
                 },
                 .record => |record| {
+                    // An open record is rejected outside a local annotation,
+                    // and its fields are dropped before they are canonicalized,
+                    // as an open tag union's tags in a type declaration are:
+                    // a type variable first written in them would otherwise
+                    // stay in scope with no annotation introducing it.
+                    if (record.ext == .open and type_anno_ctx.type != .local_anno) {
+                        const open_tok = record.ext.open;
+                        last = try self.env.pushMalformed(TypeAnno.Idx, Diagnostic{
+                            .open_ext_not_allowed_in_type_decl = .{
+                                .region = self.parse_ir.tokenizedRegionToRegion(.{ .start = open_tok, .end = open_tok + 1 }),
+                            },
+                        });
+                        continue :typeannokernel_loop .dispatch;
+                    }
                     const is_nominal_backing = if (type_anno_ctx.nominal_backing_anno) |backing|
                         backing == current_idx
                     else
@@ -19043,6 +20895,14 @@ fn runTypeAnnoKernel(self: *Self, anno_idx: AST.TypeAnno.Idx, type_anno_ctx: *Ty
                                     } }, open_region);
                                 },
                                 .type_decl_anno => {
+                                    // The `..` ending a nominal declaration's
+                                    // own backing union declares the type
+                                    // non-exhaustive. The backing is then
+                                    // the closed union of the listed tags.
+                                    if (type_anno_ctx.nominal_backing_anno == current_idx) {
+                                        type_anno_ctx.nominal_backing_non_exhaustive = true;
+                                        break :blk null;
+                                    }
                                     last = try self.env.pushMalformed(TypeAnno.Idx, Diagnostic{
                                         .open_ext_not_allowed_in_type_decl = .{
                                             .region = open_region,
@@ -19061,7 +20921,9 @@ fn runTypeAnnoKernel(self: *Self, anno_idx: AST.TypeAnno.Idx, type_anno_ctx: *Ty
                             break :blk null;
                         },
                     };
-                    if (tag_union.ext == .named or (tag_union.ext == .open and type_anno_ctx.type == .type_decl_anno)) {
+                    if (tag_union.ext == .named or
+                        (tag_union.ext == .open and type_anno_ctx.type == .type_decl_anno and type_anno_ctx.nominal_backing_anno != current_idx))
+                    {
                         continue :typeannokernel_loop .dispatch;
                     }
                     try stacks.push(.tag_union_tags_next, frame_allocator, .{
@@ -19110,12 +20972,12 @@ fn runTypeAnnoKernel(self: *Self, anno_idx: AST.TypeAnno.Idx, type_anno_ctx: *Ty
             if (state.next >= args_slice.len) {
                 const args_span = try self.env.store.typeAnnoSpanFrom(state.scratch_top);
                 self.env.store.clearScratchTypeAnnosFrom(state.scratch_top);
-                const base_anno = self.env.store.getTypeAnno(state.base_anno_idx);
-                if (base_anno == .lookup) {
-                    const ty = base_anno.lookup;
+                const base_anno = self.env.store.typeAnnoAs(state.base_anno_idx, .lookup);
+                if (base_anno != null) {
+                    const ty = base_anno.?;
                     if (type_anno_ctx.isTypeDeclAndHasUnderscore()) {
                         try self.env.pushDiagnostic(Diagnostic{ .underscore_in_type_declaration = .{
-                            .declared = .alias,
+                            .declared = type_anno_ctx.declaredBodyKind(),
                             .region = self.env.store.getTypeAnnoRegion(state.base_anno_idx),
                         } });
                     }
@@ -19130,7 +20992,10 @@ fn runTypeAnnoKernel(self: *Self, anno_idx: AST.TypeAnno.Idx, type_anno_ctx: *Ty
                         self.retargetDeferredRefToApply(ty.base.pending.ref, apply_anno_idx);
                     }
                     last = apply_anno_idx;
-                } else last = state.base_anno_idx;
+                } else {
+                    self.type_var_scopes.forgetIntroducedSince(state.dropped_args_type_var_top.?);
+                    last = state.base_anno_idx;
+                }
             } else {
                 try stacks.push(.apply_args_after, frame_allocator, .{
                     .region = state.region,
@@ -19138,6 +21003,7 @@ fn runTypeAnnoKernel(self: *Self, anno_idx: AST.TypeAnno.Idx, type_anno_ctx: *Ty
                     .args = state.args,
                     .next = state.next,
                     .scratch_top = state.scratch_top,
+                    .dropped_args_type_var_top = state.dropped_args_type_var_top,
                 });
                 try stacks.push(.parse, frame_allocator, args_slice[state.next]);
             }
@@ -19154,6 +21020,7 @@ fn runTypeAnnoKernel(self: *Self, anno_idx: AST.TypeAnno.Idx, type_anno_ctx: *Ty
                 .args = state.args,
                 .next = state.next + 1,
                 .scratch_top = state.scratch_top,
+                .dropped_args_type_var_top = state.dropped_args_type_var_top,
             });
 
             continue :typeannokernel_loop .dispatch;
@@ -19211,29 +21078,18 @@ fn runTypeAnnoKernel(self: *Self, anno_idx: AST.TypeAnno.Idx, type_anno_ctx: *Ty
                             .ext = null,
                         } }, state.region);
                     },
-                    .open => |open_tok| {
-                        switch (type_anno_ctx.type) {
-                            .local_anno => {
-                                const ext = try self.env.addTypeAnno(.{ .rigid_var = .{
-                                    .name = self.env.idents.open_ext,
-                                } }, state.region);
-                                self.env.store.clearScratchAnnoRecordFieldsFrom(state.scratch_top);
-                                self.scratch_seen_record_fields.clearFrom(state.scratch_seen_record_fields_top);
-                                last = try self.env.addTypeAnno(.{ .record = .{
-                                    .fields = field_anno_idxs,
-                                    .ext = ext,
-                                } }, state.region);
-                            },
-                            .type_decl_anno, .for_clause_anno => {
-                                self.env.store.clearScratchAnnoRecordFieldsFrom(state.scratch_top);
-                                self.scratch_seen_record_fields.clearFrom(state.scratch_seen_record_fields_top);
-                                last = try self.env.pushMalformed(TypeAnno.Idx, Diagnostic{
-                                    .open_ext_not_allowed_in_type_decl = .{
-                                        .region = self.parse_ir.tokenizedRegionToRegion(.{ .start = open_tok, .end = open_tok + 1 }),
-                                    },
-                                });
-                            },
-                        }
+                    .open => {
+                        // The parse step rejects an open record outside a local annotation.
+                        std.debug.assert(type_anno_ctx.type == .local_anno);
+                        const ext = try self.env.addTypeAnno(.{ .rigid_var = .{
+                            .name = self.env.idents.open_ext,
+                        } }, state.region);
+                        self.env.store.clearScratchAnnoRecordFieldsFrom(state.scratch_top);
+                        self.scratch_seen_record_fields.clearFrom(state.scratch_seen_record_fields_top);
+                        last = try self.env.addTypeAnno(.{ .record = .{
+                            .fields = field_anno_idxs,
+                            .ext = ext,
+                        } }, state.region);
                     },
                     .named => |named| {
                         try stacks.push(.record_after_named_ext, frame_allocator, .{
@@ -19432,6 +21288,28 @@ fn runTypeAnnoKernel(self: *Self, anno_idx: AST.TypeAnno.Idx, type_anno_ctx: *Ty
                     .ext = state.ext,
                 } }, state.region);
             } else {
+                // A duplicate tag is reported and dropped before its payload
+                // is canonicalized, as a duplicate record field is: a type
+                // variable first written in the payload would otherwise stay
+                // in scope with no annotation introducing it.
+                if (try self.astTagHead(tags[state.next])) |head| {
+                    if (try self.scratch_seen_tags.addOrFind(self.env.gpa, state.scratch_seen_tags_top, head.name, head.region)) |original_region| {
+                        try self.env.pushDiagnostic(Diagnostic{ .duplicate_tag = .{
+                            .tag_name = head.name,
+                            .duplicate_region = head.region,
+                            .original_region = original_region,
+                        } });
+                        try stacks.push(.tag_union_tags_next, frame_allocator, .{
+                            .tag_union = state.tag_union,
+                            .region = state.region,
+                            .ext = state.ext,
+                            .next = state.next + 1,
+                            .scratch_top = state.scratch_top,
+                            .scratch_seen_tags_top = state.scratch_seen_tags_top,
+                        });
+                        continue :typeannokernel_loop .dispatch;
+                    }
+                }
                 try stacks.push(.tag_union_tag_after, frame_allocator, .{
                     .tag_union = state.tag_union,
                     .region = state.region,
@@ -19448,23 +21326,7 @@ fn runTypeAnnoKernel(self: *Self, anno_idx: AST.TypeAnno.Idx, type_anno_ctx: *Ty
         .tag_union_tag_after => {
             const state = stacks.take(.tag_union_tag_after);
             const tag_idx = last orelse unreachable; // every .tag_parse item sets `last` before the work pushed beneath it resumes
-            var found_duplicate = false;
-            const tag_anno = self.env.store.getTypeAnno(tag_idx);
-            if (tag_anno == .tag) {
-                const tag = tag_anno.tag;
-                const tag_region = self.env.store.getTypeAnnoRegion(tag_idx);
-                if (try self.scratch_seen_tags.addOrFind(self.env.gpa, state.scratch_seen_tags_top, tag.name, tag_region)) |original_region| {
-                    try self.env.pushDiagnostic(Diagnostic{ .duplicate_tag = .{
-                        .tag_name = tag.name,
-                        .duplicate_region = tag_region,
-                        .original_region = original_region,
-                    } });
-                    found_duplicate = true;
-                }
-            }
-            if (!found_duplicate) {
-                try self.env.store.addScratchTypeAnno(tag_idx);
-            }
+            try self.env.store.addScratchTypeAnno(tag_idx);
             try stacks.push(.tag_union_tags_next, frame_allocator, .{
                 .tag_union = state.tag_union,
                 .region = state.region,
@@ -19479,56 +21341,24 @@ fn runTypeAnnoKernel(self: *Self, anno_idx: AST.TypeAnno.Idx, type_anno_ctx: *Ty
         .tag_parse => {
             const tag_idx = stacks.take(.tag_parse);
             const ast_anno = self.parse_ir.store.getTypeAnno(tag_idx);
+            const head = try self.astTagHead(tag_idx) orelse {
+                last = try self.env.pushMalformed(TypeAnno.Idx, Diagnostic{
+                    .malformed_type_annotation = .{ .region = self.parse_ir.tokenizedRegionToRegion(ast_anno.to_tokenized_region()) },
+                });
+                continue :typeannokernel_loop .dispatch;
+            };
             switch (ast_anno) {
-                .ty => |ty| {
-                    const region = self.parse_ir.tokenizedRegionToRegion(ty.region);
-                    const ident_idx = if (self.parse_ir.tokens.resolveIdentifier(ty.token)) |ident|
-                        ident
-                    else
-                        try self.env.insertIdent(base.Ident.for_text(self.parse_ir.resolve(ty.token)));
-
-                    last = try self.env.addTypeAnno(.{ .tag = .{
-                        .name = ident_idx,
-                        .args = .{ .span = DataSpan.empty() },
-                    } }, region);
-                },
-                .apply => |apply| {
-                    const region = self.parse_ir.tokenizedRegionToRegion(apply.region);
-                    const args_slice = self.parse_ir.store.typeAnnoSlice(apply.args);
-                    if (args_slice.len == 0) {
-                        last = try self.env.pushMalformed(TypeAnno.Idx, Diagnostic{ .malformed_type_annotation = .{ .region = region } });
-                        continue :typeannokernel_loop .dispatch;
-                    }
-                    const base_type = self.parse_ir.store.getTypeAnno(args_slice[0]);
-                    const type_name = switch (base_type) {
-                        .ty => |ty| if (self.parse_ir.tokens.resolveIdentifier(ty.token)) |ident|
-                            ident
-                        else
-                            try self.env.insertIdent(base.Ident.for_text(self.parse_ir.resolve(ty.token))),
-                        .apply,
-                        .ty_var,
-                        .underscore_type_var,
-                        .underscore,
-                        .tag_union,
-                        .tuple,
-                        .record,
-                        .@"fn",
-                        .parens,
-                        .malformed,
-                        => blk: {
-                            last = try self.env.pushMalformed(TypeAnno.Idx, Diagnostic{ .malformed_type_annotation = .{ .region = region } });
-                            break :blk null;
-                        },
-                    } orelse continue :typeannokernel_loop .dispatch;
-
-                    try stacks.push(.tag_args_next, frame_allocator, .{
-                        .region = region,
-                        .name = type_name,
-                        .args = apply.args,
-                        .next = 1,
-                        .scratch_top = self.env.store.scratchTypeAnnoTop(),
-                    });
-                },
+                .apply => |apply| try stacks.push(.tag_args_next, frame_allocator, .{
+                    .region = head.region,
+                    .name = head.name,
+                    .args = apply.args,
+                    .next = 1,
+                    .scratch_top = self.env.store.scratchTypeAnnoTop(),
+                }),
+                .ty => last = try self.env.addTypeAnno(.{ .tag = .{
+                    .name = head.name,
+                    .args = .{ .span = DataSpan.empty() },
+                } }, head.region),
                 .ty_var,
                 .underscore_type_var,
                 .underscore,
@@ -19538,11 +21368,7 @@ fn runTypeAnnoKernel(self: *Self, anno_idx: AST.TypeAnno.Idx, type_anno_ctx: *Ty
                 .@"fn",
                 .parens,
                 .malformed,
-                => {
-                    last = try self.env.pushMalformed(TypeAnno.Idx, Diagnostic{
-                        .malformed_type_annotation = .{ .region = self.parse_ir.tokenizedRegionToRegion(ast_anno.to_tokenized_region()) },
-                    });
-                },
+                => unreachable, // astTagHead returns a head only for a `.ty` or `.apply` tag
             }
 
             continue :typeannokernel_loop .dispatch;
@@ -19640,6 +21466,55 @@ fn runTypeAnnoKernel(self: *Self, anno_idx: AST.TypeAnno.Idx, type_anno_ctx: *Ty
     } });
 }
 
+/// The name and region of a tag written in a tag union annotation.
+const AstTagHead = struct { name: Ident.Idx, region: Region };
+
+/// The head of the tag a tag union annotation writes at `ast_tag_idx`, or
+/// null for a shape that is no tag (canonicalized as malformed). The duplicate
+/// check reads it before canonicalizing the tag, so both agree on its name.
+fn astTagHead(self: *Self, ast_tag_idx: AST.TypeAnno.Idx) std.mem.Allocator.Error!?AstTagHead {
+    const ast_anno = self.parse_ir.store.getTypeAnno(ast_tag_idx);
+    const name_ty = switch (ast_anno) {
+        .ty => |ty| ty,
+        .apply => |apply| blk: {
+            const args_slice = self.parse_ir.store.typeAnnoSlice(apply.args);
+            if (args_slice.len == 0) return null;
+            break :blk switch (self.parse_ir.store.getTypeAnno(args_slice[0])) {
+                .ty => |ty| ty,
+                .apply,
+                .ty_var,
+                .underscore_type_var,
+                .underscore,
+                .tag_union,
+                .tuple,
+                .record,
+                .@"fn",
+                .parens,
+                .malformed,
+                => return null,
+            };
+        },
+        .ty_var,
+        .underscore_type_var,
+        .underscore,
+        .tag_union,
+        .tuple,
+        .record,
+        .@"fn",
+        .parens,
+        .malformed,
+        => return null,
+    };
+    const name = if (self.parse_ir.tokens.resolveIdentifier(name_ty.token)) |ident|
+        ident
+    else
+        try self.env.insertIdent(base.Ident.for_text(self.parse_ir.resolve(name_ty.token)));
+    return .{
+        .name = name,
+        .region = self.parse_ir.tokenizedRegionToRegion(ast_anno.to_tokenized_region()),
+    };
+}
+
 /// Handle basic type lookup (Bool, Str, Num, etc.)
 fn canonicalizeTypeAnnoBasicType(
     self: *Self,
@@ -19703,8 +21578,7 @@ fn resolveTypePath(
                 return .{ .name = type_name_ident, .target = .{ .builtin = builtin_type } };
             }
         }
-        if (try self.scopeLookupOrPrepareTypeBinding(type_name_ident)) |binding_location| {
-            const binding = binding_location.binding.*;
+        if (try self.scopeLookupOrPrepareTypeBinding(type_name_ident)) |binding| {
             return switch (binding) {
                 .local_nominal => |stmt| .{ .name = type_name_ident, .target = .{ .local = stmt } },
                 .local_alias, .local_where_alias => |stmt| .{ .name = type_name_ident, .target = .{ .local = stmt } },
@@ -20352,7 +22226,7 @@ fn recordParserBlockLocalDefs(self: *Self, scope_idx: AST.DeclIndex.ScopeIdx) st
 /// entry and is classified as non-mutual when the outer block runs this pass,
 /// since the inner def is not visible to the outer one.
 fn classifyBlockLocalForwardRefs(self: *Self, block_defs_top: u32) std.mem.Allocator.Error!void {
-    const this_defs = self.scratch_block_local_defs.slice(block_defs_top, self.scratch_block_local_defs.top());
+    const this_defs = self.scratch_block_local_defs.sliceFromStart(block_defs_top);
     for (this_defs) |d| {
         const region = d.fwd_ref_region orelse continue;
         // Mutual recursion only applies between function definitions; a cycle
@@ -20379,23 +22253,6 @@ fn blockLocalIsFn(defs: []const BlockLocalDef, target: Ident.Idx) bool {
     return false;
 }
 
-/// The index in `scratch_block_local_defs` of the definition named `ident` in
-/// the current or an enclosing block body (recorded from parser-owned
-/// declaration inventory),
-/// or null if there is none. A lookup miss on such a name means it is used
-/// before its (sequential) definition. Scans from the end so a name shadowed
-/// across nested blocks resolves to the nearest (innermost) declaration, since
-/// outer entries are appended before inner ones.
-fn blockLocalDefIndex(self: *const Self, ident: Ident.Idx) ?usize {
-    const defs = self.scratch_block_local_defs.items.items;
-    var i: usize = defs.len;
-    while (i > 0) {
-        i -= 1;
-        if (defs[i].ident.eql(ident)) return i;
-    }
-    return null;
-}
-
 const BlockStatementContext = struct {
     captures_top: u32,
     bound_vars_top: u32,
@@ -20408,12 +22265,11 @@ fn addBlockStatement(
 ) std.mem.Allocator.Error!void {
     try self.env.store.addScratchStatement(statement.idx);
 
-    const cir_stmt = self.env.store.getStatement(statement.idx);
-    switch (cir_stmt) {
-        .s_decl => |decl| try self.collectBoundVarsToScratch(decl.pattern),
-        .s_var => |var_stmt| try self.collectBoundVarsToScratch(var_stmt.pattern_idx),
-        .s_var_uninitialized => |var_stmt| try self.collectBoundVarsToScratch(var_stmt.pattern_idx),
-        .s_reassign => |reassign| try self.collectReassignBoundVarsToScratch(reassign.pattern_idx),
+    switch (self.env.store.statementKind(statement.idx)) {
+        .s_decl => try self.collectBoundVarsToScratch(self.env.store.statementView(statement.idx).s_decl.get(.pattern)),
+        .s_var => try self.collectBoundVarsToScratch(self.env.store.statementView(statement.idx).s_var.get(.pattern_idx)),
+        .s_var_uninitialized => try self.collectBoundVarsToScratch(self.env.store.statementView(statement.idx).s_var_uninitialized.get(.pattern_idx)),
+        .s_reassign => try self.collectReassignBoundVarsToScratch(self.env.store.statementView(statement.idx).s_reassign.get(.pattern_idx)),
         .s_crash,
         .s_dbg,
         .s_expr,
@@ -20484,19 +22340,29 @@ const TypeVarScopes = struct {
 
     fn exit(self: *TypeVarScopes, scope_idx: TypeVarScopeIdx) void {
         std.debug.assert(self.depth == scope_idx.depth + 1);
-        std.debug.assert(self.changes.items.len >= scope_idx.change_top);
-
-        while (self.changes.items.len > scope_idx.change_top) {
-            const ident = self.changes.pop().?;
-            const removed = self.active.remove(ident);
-            std.debug.assert(removed);
-        }
-
+        self.forgetIntroducedSince(scope_idx.change_top);
         self.depth = scope_idx.depth;
     }
 
     fn lookup(self: *const TypeVarScopes, ident: Ident.Idx) ?CIR.TypeAnno.Idx {
         return self.active.get(ident);
+    }
+
+    /// The change-log position, for `forgetIntroducedSince`.
+    fn changeTop(self: *const TypeVarScopes) usize {
+        return self.changes.items.len;
+    }
+
+    /// Forget the variables introduced since `change_top` without leaving
+    /// the current scope, for annotation parts canonicalized only for their
+    /// diagnostics and then dropped.
+    fn forgetIntroducedSince(self: *TypeVarScopes, change_top: usize) void {
+        std.debug.assert(self.changes.items.len >= change_top);
+        while (self.changes.items.len > change_top) {
+            const ident = self.changes.pop().?;
+            const removed = self.active.remove(ident);
+            std.debug.assert(removed);
+        }
     }
 
     fn introduce(
@@ -20661,6 +22527,30 @@ const ScopeBindingLookup = struct {
     scope_idx: u32,
 };
 
+/// Where the binding of `ident` that a binding introduced in the current scope
+/// shadows is written, if it shadows one. The nearest enclosing declaration is
+/// preferred over a binding from an outer scope: a declaration of an enclosing
+/// scope that is visible ahead of itself (a top-level value written later in
+/// the file) is shadowed exactly as if it had already been reached, and a
+/// binding of a not-yet-canonicalized declaration's name can be a forward
+/// reference whose region is the reference site. A declaration of the current
+/// scope itself is the binding being introduced, or a duplicate of it.
+fn shadowedValueRegion(self: *Self, ident: Ident.Idx, outer_binding: ?ScopeBindingLookup) std.mem.Allocator.Error!?Region {
+    const current_scope = self.scopes.items.len - 1;
+    if (self.active_decl_values.get(ident)) |entry_idx| {
+        const entry = self.active_decl_value_entries.items[entry_idx];
+        const decl_is_nearest = if (outer_binding) |binding|
+            entry.binding.canonical_scope >= binding.scope_idx
+        else
+            true;
+        if (entry.binding.canonical_scope < current_scope and decl_is_nearest) {
+            return try self.parserValueDeclNameRegion(entry.decl_idx, ident);
+        }
+    }
+    const binding = outer_binding orelse return null;
+    return self.env.store.getPatternRegion(binding.pattern_idx);
+}
+
 /// Find an identifier and report whether reaching its declaration crossed a
 /// function boundary. The scope stack is the single source of truth for both.
 fn scopeFindBinding(
@@ -20669,14 +22559,29 @@ fn scopeFindBinding(
     name: base.Ident.Idx,
 ) ?ScopeBindingLookup {
     const binding = self.scopeBindings(item_kind).innermostBinding(name) orelse return null;
-    const crosses_function_boundary = for (self.scopes.items[binding.scope + 1 ..]) |scope| {
-        if (scope.is_function_boundary) break true;
-    } else false;
     return .{
         .pattern_idx = binding.value,
-        .crosses_function_boundary = crosses_function_boundary,
+        .crosses_function_boundary = self.crossesFunctionBoundary(binding.scope),
         .scope_idx = binding.scope,
     };
+}
+
+/// Whether the current scope is inside a function that scope `scope_idx` is
+/// outside of.
+fn crossesFunctionBoundary(self: *const Self, scope_idx: u32) bool {
+    for (self.scopes.items[scope_idx + 1 ..]) |scope| {
+        if (scope.is_function_boundary) return true;
+    }
+    return false;
+}
+
+/// Whether the current scope is inside a method of a type declared in scope
+/// `scope_idx` or in a scope nested in it.
+fn crossesMethodBoundary(self: *const Self, scope_idx: u32) bool {
+    for (self.scopes.items[scope_idx + 1 ..]) |scope| {
+        if (scope.in_method) return true;
+    }
+    return false;
 }
 
 /// Check if an identifier is in scope.
@@ -20701,14 +22606,13 @@ pub fn scopeLookup(
     return Scope.LookupResult{ .not_found = {} };
 }
 
-/// Returns true when a pattern is globally resolvable. Such patterns are not
-/// closure captures.
-fn isGloballyResolvablePattern(self: *Self, pattern_idx: Pattern.Idx) bool {
-    return self.globally_resolvable_patterns.contains(pattern_idx);
+/// Whether no closure captures `pattern_idx` (`uncaptured_patterns`).
+fn isUncapturedPattern(self: *Self, pattern_idx: Pattern.Idx) bool {
+    return self.uncaptured_patterns.contains(pattern_idx);
 }
 
-fn isLocalFunctionPattern(self: *Self, pattern_idx: Pattern.Idx) bool {
-    return self.scratch_local_function_patterns.contains(pattern_idx);
+fn isLocalFunctionPattern(self: *const Self, pattern_idx: Pattern.Idx) bool {
+    return self.scratch_local_function_patterns.get(pattern_idx) != null;
 }
 
 fn introduceTypeParametersFromHeader(self: *Self, header_idx: CIR.TypeHeader.Idx) std.mem.Allocator.Error!void {
@@ -20716,9 +22620,9 @@ fn introduceTypeParametersFromHeader(self: *Self, header_idx: CIR.TypeHeader.Idx
 
     // Introduce each type parameter into the current scope
     for (self.env.store.sliceTypeAnnos(header.args)) |param_idx| {
-        const param = self.env.store.getTypeAnno(param_idx);
-        if (param == .rigid_var) {
-            _ = try self.scopeIntroduceTypeVar(param.rigid_var.name, param_idx);
+        const param = self.env.store.typeAnnoAs(param_idx, .rigid_var);
+        if (param != null) {
+            _ = try self.scopeIntroduceTypeVar(param.?.name, param_idx);
         }
     }
 }
@@ -20769,7 +22673,17 @@ pub fn scopeIntroduceInternal(
         // Regular shadowing case - produce warning but still introduce
         try self.putScopeBinding(gpa, item_kind, self.scopes.items.len - 1, ident_idx, pattern_idx);
 
-        return Scope.IntroduceResult{ .shadowing_warning = existing };
+        return Scope.IntroduceResult{ .shadowing_warning = switch (item_kind) {
+            .ident => (try self.shadowedValueRegion(ident_idx, existing_binding)).?,
+            .alias => self.env.store.getPatternRegion(existing),
+        } };
+    }
+
+    if (item_kind == .ident) {
+        if (try self.shadowedValueRegion(ident_idx, null)) |shadowed_region| {
+            try self.putScopeBinding(gpa, item_kind, self.scopes.items.len - 1, ident_idx, pattern_idx);
+            return Scope.IntroduceResult{ .shadowing_warning = shadowed_region };
+        }
     }
 
     // No conflicts, introduce successfully
@@ -20802,7 +22716,7 @@ fn checkUsedUnderscoreVariable(
 
 fn checkScopeForUnusedVariables(self: *Self, scope: *const Scope) std.mem.Allocator.Error!void {
     // Define the type for unused variables
-    const UnusedVar = struct { ident: base.Ident.Idx, region: Region };
+    const UnusedVar = struct { ident: base.Ident.Idx, binder: Diagnostic.UnusedBinder, region: Region };
 
     // Collect all unused variables first so we can sort them
     var unused_vars = std.ArrayList(UnusedVar).empty;
@@ -20821,6 +22735,14 @@ fn checkScopeForUnusedVariables(self: *Self, scope: *const Scope) std.mem.Alloca
 
         // Skip if this is an ignored variable (starts with _)
         if (identIsIgnored(ident_idx)) {
+            continue;
+        }
+
+        // A shorthand record field spelled like a `var` already has a parse
+        // error on its label, and no rename of the binder alone is valid.
+        if (self.shorthand_record_field_binders.contains(pattern_idx) and
+            nameIsVarSpelling(self.env.getIdent(ident_idx)))
+        {
             continue;
         }
 
@@ -20853,6 +22775,10 @@ fn checkScopeForUnusedVariables(self: *Self, scope: *const Scope) std.mem.Alloca
         // Collect unused variable for sorting
         try unused_vars.append(self.env.gpa, .{
             .ident = ident_idx,
+            .binder = if (self.shorthand_record_field_binders.contains(pattern_idx))
+                .shorthand_record_field
+            else
+                .variable,
             .region = region,
         });
     }
@@ -20869,6 +22795,7 @@ fn checkScopeForUnusedVariables(self: *Self, scope: *const Scope) std.mem.Alloca
     for (unused_vars.items) |unused| {
         try self.env.pushDiagnostic(Diagnostic{ .unused_variable = .{
             .ident = unused.ident,
+            .binder = unused.binder,
             .region = unused.region,
         } });
     }
@@ -20881,8 +22808,8 @@ pub fn introduceType(
     type_decl_stmt: Statement.Idx,
     region: Region,
 ) std.mem.Allocator.Error!void {
-    const stmt = self.env.store.getStatement(type_decl_stmt);
-    const input: Scope.TypeBindingInput = switch (stmt) {
+    const stmt_kind = self.env.store.statementKind(type_decl_stmt);
+    const input: Scope.TypeBindingInput = switch (stmt_kind) {
         .s_alias_decl => .{ .local_alias = type_decl_stmt },
         .s_nominal_decl => .{ .local_nominal = type_decl_stmt },
         .s_where_alias_decl => .{ .local_where_alias = type_decl_stmt },
@@ -20907,14 +22834,15 @@ pub fn introduceType(
         => base.invariant("introduceType requires a type declaration statement", .{}),
     };
 
+    const scope_idx = self.currentScopeIdx();
     const decision = try Scope.introduceTypeBinding(
         self.env.gpa,
         self.scopes.items,
-        self.scopes.items.len - 1,
+        scope_idx,
         name_ident,
         input,
     );
-    try self.handleTypeBindingDecision(name_ident, region, decision, true);
+    try self.handleTypeBindingDecision(scope_idx, name_ident, region, decision, type_decl_stmt);
 }
 
 /// Look up a type declaration already present in canonical scopes.
@@ -20969,25 +22897,38 @@ fn scopeLookupTypeBinding(self: *Self, ident_idx: Ident.Idx) std.mem.Allocator.E
 }
 
 fn scopeLookupOrPrepareTypeDecl(self: *Self, ident_idx: Ident.Idx) std.mem.Allocator.Error!?Statement.Idx {
-    const binding_location = (try self.scopeLookupOrPrepareTypeBinding(ident_idx)) orelse return null;
-    return typeBindingStatement(binding_location.binding.*);
+    const binding = (try self.scopeLookupOrPrepareTypeBinding(ident_idx)) orelse return null;
+    return typeBindingStatement(binding);
 }
 
-fn scopeLookupOrPrepareTypeBinding(self: *Self, ident_idx: Ident.Idx) std.mem.Allocator.Error!?TypeBindingLocation {
-    if (self.scopeLookupTypeBindingInCanonicalScopes(ident_idx)) |binding| {
-        // An auto-imported builtin yields to a source declaration of the same
-        // name that is visible here but not canonicalized yet.
-        if (!typeBindingIsAutoImportedBuiltin(binding.binding.*)) return binding;
-        if (!self.builtin_type_names_declared_in_source.contains(ident_idx)) return binding;
-        if (try self.ensureParserTypeBinding(ident_idx)) |declared| return declared;
-        return binding;
+/// What the type name `ident_idx` means here. A qualified name selects a nested
+/// type by its path from the type its first segment means. A plain name means
+/// the innermost visible declaration of that name, whether or not
+/// canonicalization has reached it.
+fn scopeLookupOrPrepareTypeBinding(self: *Self, ident_idx: Ident.Idx) std.mem.Allocator.Error!?Scope.TypeBinding {
+    if (try self.parserTypePathForQualifiedIdent(ident_idx)) |path| {
+        if (try self.prepareNestedTypeDeclForPath(path)) |stmt_idx| return .{ .associated_nominal = stmt_idx };
     }
-    if (try self.ensureParserTypeBinding(ident_idx)) |binding| return binding;
+
+    const bound = self.scopeLookupTypeBindingInCanonicalScopes(ident_idx);
+    if (try self.unboundTypeDecl(ident_idx, bound)) |entry| {
+        if (try self.prepareParserTypeDecl(entry.decl_idx)) |stmt_idx| {
+            return try self.bindForwardTypeName(entry, stmt_idx);
+        }
+    }
+    if (bound) |location| {
+        if (!typeBindingIsAutoImportedBuiltin(location.binding.*)) return location.binding.*;
+    }
+    if (self.nestedTypePathOfDefinition(ident_idx)) |path| {
+        if (try self.prepareNestedTypeDeclForPath(path)) |stmt_idx| return .{ .associated_nominal = stmt_idx };
+    }
+    if (bound) |location| return location.binding.*;
 
     // A platform or package header's own signatures may name a module the
     // header exposes, whose selected declaration that name denotes.
     try self.ensureHeaderExposedModule(ident_idx);
-    return self.scopeLookupTypeBindingInCanonicalScopes(ident_idx);
+    const exposed = self.scopeLookupTypeBindingInCanonicalScopes(ident_idx) orelse return null;
+    return exposed.binding.*;
 }
 
 /// Look up a module alias already present in the canonical scope hierarchy.
@@ -21334,7 +23275,6 @@ fn setExternalTypeBinding(
 
     const add_import_mapping = switch (decision) {
         .inserted,
-        .inserted_shadowing_parent,
         .idempotent_current,
         .narrowed_import_alias,
         => true,
@@ -21345,11 +23285,11 @@ fn setExternalTypeBinding(
     };
 
     if (!add_import_mapping) {
-        try self.handleTypeBindingDecision(local_ident, origin_region, decision, true);
+        try self.handleTypeBindingDecision(scope_idx, local_ident, origin_region, decision, null);
         return;
     }
 
-    try self.handleTypeBindingDecision(local_ident, origin_region, decision, true);
+    try self.handleTypeBindingDecision(scope_idx, local_ident, origin_region, decision, null);
 
     // Add to import mapping: qualified_name -> local_name
     // This allows error messages to display the user's preferred name for the type
@@ -21482,8 +23422,8 @@ fn canonicalizeWhereAliasClauses(
     const where_slice = self.parse_ir.store.whereClauseSlice(.{ .span = self.parse_ir.store.getCollection(where_coll).span });
     const where_start = self.env.store.scratchWhereClauseTop();
 
-    const receiver_anno = self.env.store.getTypeAnno(receiver);
-    const receiver_name = if (receiver_anno == .rigid_var) receiver_anno.rigid_var.name else null;
+    const receiver_anno = self.env.store.typeAnnoAs(receiver, .rigid_var);
+    const receiver_name = if (receiver_anno != null) receiver_anno.?.name else null;
     for (where_slice) |where_idx| {
         const canonicalized_where = try self.canonicalizeWhereClause(where_idx, .type_decl_anno);
         try self.env.store.addScratchWhereClause(canonicalized_where);
@@ -21498,8 +23438,8 @@ fn canonicalizeWhereAliasClauses(
                 .w_alias => |alias| alias.var_,
                 .w_malformed => continue,
             };
-            const constrained_anno = self.env.store.getTypeAnno(constrained);
-            const constrained_root = if (constrained_anno == .rigid_var_lookup) constrained_anno.rigid_var_lookup.ref else constrained;
+            const constrained_anno = self.env.store.typeAnnoAs(constrained, .rigid_var_lookup);
+            const constrained_root = if (constrained_anno != null) constrained_anno.?.ref else constrained;
             if (constrained_root != receiver) {
                 try self.env.pushDiagnostic(Diagnostic{ .where_alias_constraint_not_on_receiver = .{
                     .receiver_name = name,
@@ -21771,10 +23711,13 @@ fn injectEchoPlatform(self: *Self) std.mem.Allocator.Error!void {
     try self.env.store.scratch.?.patterns.append(arg_pattern_idx);
     const args_span = try self.env.store.patternSpanFrom(patterns_start);
 
-    // Create e_hosted_lambda expression (sole hosted function)
+    // Create e_hosted_lambda expression (sole hosted function). Its linker
+    // symbol is the one the default platform's header gives `Echo.line!`,
+    // which the default platform's startup object defines.
+    const symbol_ident = try self.env.insertIdent(base.Ident.for_text(builtins.shim_symbols.roc_default_echo_line));
     const expr_idx = try self.env.addExpr(.{
         .e_hosted_lambda = .{
-            .symbol_name = echo_ident,
+            .symbol_name = symbol_ident,
             .args = args_span,
         },
     }, synthetic_region);
@@ -21799,6 +23742,13 @@ fn injectEchoPlatform(self: *Self) std.mem.Allocator.Error!void {
         .annotation = annotation_idx,
         .kind = .let,
     }, synthetic_region);
+
+    // The def is this module's one hosted declaration. Recording it is what
+    // gives the hosted lambda its host symbol and dispatch slot in later
+    // stages.
+    const hosted_defs_start = self.env.store.scratchDefTop();
+    try self.env.store.addScratchDef(def_idx);
+    self.env.hosted_defs = try self.env.store.defSpanFrom(hosted_defs_start);
 
     // Add the def to scratch so it's included in all_defs
     try self.env.store.addScratchDef(def_idx);

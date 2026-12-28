@@ -987,6 +987,117 @@ test "record construction initializes gaps and omitted fields without touching s
     }
 }
 
+test "records and tags hold the exact bytes of a component of any size" {
+    var env = Env.init();
+    defer env.deinit();
+    const ops = env.ops();
+    const byte = desc_mod.scalarDesc(.u8);
+    const wide = desc_mod.scalarDesc(.u64);
+    var bytes: [41]*const TypeDesc = @splat(byte);
+    var source: Slot = .{};
+    for (&source.bytes, 0..) |*at, index| at.* = @truncate(index + 1);
+    const word: Slot = .{ .bytes = @splat(0xc3) };
+    const small: Name = .{ .id = desc_mod.labelId("Small"), .len = 5, .bytes = "Small" };
+    const sized: Name = .{ .id = desc_mod.labelId("Sized"), .len = 5, .bytes = "Sized" };
+    for (0..bytes.len + 1) |size| {
+        const component = env.descs.tuple(bytes[0..size]);
+        try testing.expectEqual(size, component.size);
+
+        for ([_]*const TypeDesc{ env.descs.tuple(&.{ component, wide }), env.descs.args(&.{ component, wide }) }) |record| {
+            var actual: Slot = .{ .bytes = @splat(0xa5) };
+            var expected: Slot = .{ .bytes = @splat(0xa5) };
+            @memset(expected.bytes[0..record.size], 0);
+            @memcpy(expected.bytes[fieldOffset(record, 0)..][0..size], source.bytes[0..size]);
+            @memcpy(expected.bytes[fieldOffset(record, 1)..][0..8], word.bytes[0..8]);
+            compiled.buildRecord(record, actual.ptr(), &.{ &source.bytes, &word.bytes }, ops);
+            try testing.expectEqualSlices(u8, &expected.bytes, &actual.bytes);
+        }
+
+        // Beside a payload of one word, so a small component leaves payload
+        // bytes unused.
+        const choice = env.descs.tagUnion(&.{
+            .{ .name = &sized, .payloads = &.{component} },
+            .{ .name = &small, .payloads = &.{wide} },
+        });
+        for (0..2) |index| {
+            const payload: *const Slot = if (index == 0) &source else &word;
+            const payload_size = if (index == 0) size else 8;
+            var actual: Slot = .{ .bytes = @splat(0xa5) };
+            var expected: Slot = .{ .bytes = @splat(0xa5) };
+            @memset(expected.bytes[0..choice.size], 0);
+            @memcpy(expected.bytes[0..payload_size], payload.bytes[0..payload_size]);
+            expected.bytes[choice.discriminant_offset] = @intCast(index);
+            compiled.buildTag(choice, @intCast(index), actual.ptr(), &.{&payload.bytes}, ops);
+            try testing.expectEqualSlices(u8, &expected.bytes, &actual.bytes);
+        }
+    }
+}
+
+test "a field take releases its recursion box and leaves the moved value owned" {
+    var env = Env.init();
+    defer env.deinit();
+    const ops = env.ops();
+    const boxed = env.descs.recursiveBox(desc_mod.strDesc());
+    const desc = env.descs.nominal(env.descs.args(&.{ desc_mod.strDesc(), boxed }), null, false);
+    const baseline = env.allocations();
+    for ([_]bool{ false, true }) |shared| {
+        const plain = bigStr("a heap string stored directly in its record field", ops);
+        const inside = bigStr("a heap string stored behind a recursion box field", ops);
+        var record: Slot = .{};
+        compiled.buildRecord(desc, record.ptr(), &.{ @ptrCast(&plain), @ptrCast(&inside) }, ops);
+        try testing.expectEqual(baseline + 3, env.allocations());
+        if (shared) walk.incref(desc, record.ptr(), 1, ops);
+
+        // A slot that is the value itself holds nothing once it has moved.
+        const moved_plain: RocStr = @as(*const RocStr, @ptrCast(@alignCast(compiled.fieldAddr(desc, record.ptr(), 0, ops)))).*;
+        compiled.fieldReleaseBox(desc, record.ptr(), 0, ops);
+        try testing.expectEqual(baseline + 3, env.allocations());
+
+        const moved_inside: RocStr = @as(*const RocStr, @ptrCast(@alignCast(compiled.fieldAddr(desc, record.ptr(), 1, ops)))).*;
+        compiled.fieldReleaseBox(desc, record.ptr(), 1, ops);
+        // The last reference frees the box; another holder keeps it.
+        try testing.expectEqual(baseline + @as(usize, if (shared) 3 else 2), env.allocations());
+        try testing.expectEqualStrings("a heap string stored behind a recursion box field", moved_inside.asSlice());
+        moved_inside.decref(ops);
+        if (shared) {
+            // The other holder still reads both values, and releases them.
+            const kept: *const RocStr = @ptrCast(@alignCast(compiled.fieldAddr(desc, record.ptr(), 1, ops)));
+            try testing.expectEqualStrings("a heap string stored behind a recursion box field", kept.asSlice());
+            walk.decref(desc, record.ptr(), ops);
+        }
+        moved_plain.decref(ops);
+        try testing.expectEqual(baseline, env.allocations());
+    }
+}
+
+test "a tag payload take releases its recursion box and leaves the moved value owned" {
+    var env = Env.init();
+    defer env.deinit();
+    const ops = env.ops();
+    const payloads = [_]*const TypeDesc{env.descs.recursiveBox(desc_mod.strDesc())};
+    const desc = env.descs.nominal(env.descs.tagUnion(&.{
+        .{ .name = &name_a, .payloads = &.{} },
+        .{ .name = &name_b, .payloads = &payloads },
+    }), null, false);
+    const baseline = env.allocations();
+    for ([_]bool{ false, true }) |shared| {
+        const text = bigStr("a heap string stored behind a recursion box payload", ops);
+        var value: Slot = .{};
+        compiled.buildTag(desc, 1, value.ptr(), &.{@ptrCast(&text)}, ops);
+        try testing.expectEqual(baseline + 2, env.allocations());
+        if (shared) walk.incref(desc, value.ptr(), 1, ops);
+
+        const moved: RocStr = @as(*const RocStr, @ptrCast(@alignCast(compiled.tagPayloadAddr(desc, value.ptr(), 0, ops)))).*;
+        compiled.tagPayloadReleaseBox(desc, value.ptr(), ops);
+        // The last reference frees the box; another holder keeps it.
+        try testing.expectEqual(baseline + @as(usize, if (shared) 2 else 1), env.allocations());
+        try testing.expectEqualStrings("a heap string stored behind a recursion box payload", moved.asSlice());
+        moved.decref(ops);
+        if (shared) walk.decref(desc, value.ptr(), ops);
+        try testing.expectEqual(baseline, env.allocations());
+    }
+}
+
 test "record construction and updates preserve boxed fields and initialize all padding" {
     var env = Env.init();
     defer env.deinit();
@@ -1148,6 +1259,38 @@ test "list reads, writes, and sets through a descriptor copy each item size exac
                 try testing.expectEqual(list.bytes, out.bytes);
                 try testing.expectEqualSlices(u8, expected.bytes.?[0 .. count * elem.size], out.bytes.?[0 .. count * elem.size]);
             }
+        }
+    }
+}
+
+test "a list map reuses a unique list only between interchangeable item descriptors" {
+    var env = Env.init();
+    defer env.deinit();
+    const ops = env.ops();
+    const unsigned = desc_mod.scalarDesc(.u64);
+    const half = desc_mod.scalarDesc(.u32);
+    const pair = env.descs.tuple(&.{ half, half });
+    const str = desc_mod.strDesc();
+    const three_words = env.descs.tuple(&.{ desc_mod.scalarDesc(.opaque_ptr), desc_mod.scalarDesc(.opaque_ptr), desc_mod.scalarDesc(.opaque_ptr) });
+    for ([_]struct { in: *const TypeDesc, out: *const TypeDesc, reuse: bool }{
+        .{ .in = unsigned, .out = unsigned, .reuse = true },
+        .{ .in = unsigned, .out = desc_mod.scalarDesc(.f64), .reuse = true },
+        // Alignments no larger than a pointer allocate alike.
+        .{ .in = unsigned, .out = pair, .reuse = @sizeOf(usize) == 8 },
+        .{ .in = unsigned, .out = half, .reuse = false },
+        .{ .in = half, .out = unsigned, .reuse = false },
+        // The same size, but only one has refcounted items.
+        .{ .in = three_words, .out = str, .reuse = false },
+        .{ .in = desc_mod.zstDesc(), .out = desc_mod.zstDesc(), .reuse = false },
+    }) |case| {
+        const list = if (case.in.size == 0) RocList.zeroSized(3, 3) else patternList(case.in, 3, 0x10, ops);
+        defer list.decref(case.in.alignment, case.in.size, false, null, &builtins.list.rcNone, ops);
+        for ([_]bool{ false, true }) |shared| {
+            if (shared) list.incref(1, false, ops);
+            defer if (shared) list.decref(case.in.alignment, case.in.size, false, null, &builtins.list.rcNone, ops);
+            var out: u8 = 0xa5;
+            compiled.listOp(&.{ .op = .map_can_reuse, .unique_args = 0, .elem = case.in, .out = @ptrCast(&out), .out_value = null, .ret_desc = case.out, .list = &list, .list2 = null, .element = null, .n = .{ 0, 0, 0 } }, ops);
+            try testing.expectEqual(@intFromBool(case.reuse and !shared), out);
         }
     }
 }

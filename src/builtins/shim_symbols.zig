@@ -61,6 +61,10 @@ pub const in_process_recorder_set = [_][:0]const u8{
     roc_expect_err_region,
     roc_checked_error_reached,
 };
+/// Runs the entrypoint an isolated-effects process was started for. The
+/// compiler defines it; a platform's isolated-effects host calls it once,
+/// between its own setup and teardown.
+pub const roc_isolated_run = "roc_isolated_run";
 /// The default platform's `main` implementation inside the machine-code shim.
 pub const roc_shim_default_main = "roc_shim_default_main";
 /// The default platform's pre-main runtime initialization hook.
@@ -73,10 +77,6 @@ pub const roc_default_start_main = "roc_default_start_main";
 pub const roc_default_exit = "roc_default_exit";
 /// The default platform's line-echo hosted function.
 pub const roc_default_echo_line = "roc_default_echo_line";
-/// Backtrace entry table emitted into default-platform executables.
-pub const roc_default_backtrace_table = "roc_default_backtrace_table";
-/// Number of entries in `roc_default_backtrace_table`.
-pub const roc_default_backtrace_count = "roc_default_backtrace_count";
 /// Synthetic default-platform crash callback with an exact virtual source-frame chain.
 pub const roc_default_crashed_with_frames = "roc_default_crashed_with_frames";
 /// The glue platform's entrypoint resolved by `roc glue`.
@@ -154,6 +154,11 @@ pub const llvm_private_runtime_set = c_memory_set ++ c_math_set ++ [_][:0]const 
     // x64 MinGW.
     "__chkstk",
     "___chkstk_ms",
+    // Code optimized for size shifts a 128-bit integer by a runtime amount
+    // through these.
+    "__ashlti3",
+    "__lshrti3",
+    "__ashrti3",
 };
 
 /// Export the six fixed host callbacks using canonical names. Callback types

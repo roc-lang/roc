@@ -11,7 +11,7 @@ type=file
 0_
 ~~~
 # EXPECTED
-LEADING ZERO - :0:0:0:0
+LEADING ZERO - fuzz_crash_015.md:2:1:2:4
 UNEXPECTED STATEMENT - fuzz_crash_015.md:1:1:1:4
 UNEXPECTED STATEMENT - fuzz_crash_015.md:1:4:1:6
 UNEXPECTED STATEMENT - fuzz_crash_015.md:2:1:2:4
@@ -24,9 +24,11 @@ UNEXPECTED STATEMENT - fuzz_crash_015.md:4:1:4:3
 	(report
 		(severity runtime_error)
 		(title "Leading Zero")
+		(region (start 2 1) (end 2 4))
 		(headline
 			(reflow "Numbers cannot have leading zeros."))
-		(document))
+		(document
+			(source-region (file "fuzz_crash_015.md") (start 2 1) (end 2 4) (annotation error) (line-text "0_0"))))
 	(report
 		(severity runtime_error)
 		(title "Unexpected Statement")
@@ -39,15 +41,11 @@ UNEXPECTED STATEMENT - fuzz_crash_015.md:4:1:4:3
 			(line-break)
 			(text "For example:")
 			(line-break)
+			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "answer = 42")
 			(annotation-end)
-			(line-break)
-			(line-break)
-			(text "I found ")
-			(annotated code "0o0")
-			(text " here.")
 			(line-break)
 			(line-break)
 			(source-region (file "fuzz_crash_015.md") (start 1 1) (end 1 4) (annotation error) (line-text "0o0.0"))))
@@ -63,15 +61,11 @@ UNEXPECTED STATEMENT - fuzz_crash_015.md:4:1:4:3
 			(line-break)
 			(text "For example:")
 			(line-break)
+			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "answer = 42")
 			(annotation-end)
-			(line-break)
-			(line-break)
-			(text "I found ")
-			(annotated code ".0")
-			(text " here.")
 			(line-break)
 			(line-break)
 			(source-region (file "fuzz_crash_015.md") (start 1 4) (end 1 6) (annotation error) (line-text "0o0.0"))))
@@ -87,15 +81,11 @@ UNEXPECTED STATEMENT - fuzz_crash_015.md:4:1:4:3
 			(line-break)
 			(text "For example:")
 			(line-break)
+			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "answer = 42")
 			(annotation-end)
-			(line-break)
-			(line-break)
-			(text "I found ")
-			(annotated code "0_0")
-			(text " here.")
 			(line-break)
 			(line-break)
 			(source-region (file "fuzz_crash_015.md") (start 2 1) (end 2 4) (annotation error) (line-text "0_0"))))
@@ -111,15 +101,11 @@ UNEXPECTED STATEMENT - fuzz_crash_015.md:4:1:4:3
 			(line-break)
 			(text "For example:")
 			(line-break)
+			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "answer = 42")
 			(annotation-end)
-			(line-break)
-			(line-break)
-			(text "I found ")
-			(annotated code "0u8")
-			(text " here.")
 			(line-break)
 			(line-break)
 			(source-region (file "fuzz_crash_015.md") (start 3 1) (end 3 4) (annotation error) (line-text "0u8.0"))))
@@ -135,15 +121,11 @@ UNEXPECTED STATEMENT - fuzz_crash_015.md:4:1:4:3
 			(line-break)
 			(text "For example:")
 			(line-break)
+			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "answer = 42")
 			(annotation-end)
-			(line-break)
-			(line-break)
-			(text "I found ")
-			(annotated code ".0")
-			(text " here.")
 			(line-break)
 			(line-break)
 			(source-region (file "fuzz_crash_015.md") (start 3 4) (end 3 6) (annotation error) (line-text "0u8.0"))))
@@ -159,15 +141,11 @@ UNEXPECTED STATEMENT - fuzz_crash_015.md:4:1:4:3
 			(line-break)
 			(text "For example:")
 			(line-break)
+			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "answer = 42")
 			(annotation-end)
-			(line-break)
-			(line-break)
-			(text "I found ")
-			(annotated code "0_")
-			(text " here.")
 			(line-break)
 			(line-break)
 			(source-region (file "fuzz_crash_015.md") (start 4 1) (end 4 3) (annotation error) (line-text "0_")))))
@@ -177,7 +155,7 @@ UNEXPECTED STATEMENT - fuzz_crash_015.md:4:1:4:3
 Int,NoSpaceDotInt,
 Int,
 Int,NoSpaceDotInt,
-Int,
+MalformedNumberMisplacedSeparator,
 EndOfFile,
 ~~~
 # PARSE

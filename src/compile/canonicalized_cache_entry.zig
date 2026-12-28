@@ -14,10 +14,9 @@
 //! `SafeList.Serialized` lists of fixed-size extern records (diagnostics,
 //! local imports, external imports) plus one byte list every stored name
 //! points into, written with a `CompactWriter`. Reading it is a pointer cast
-//! (`View.init`) followed by bounds checks; nothing is recovered, re-derived, or
-//! re-parsed on a hit. Every stored offset, length and enum value is checked
-//! against the record before it is used, because a corrupt record is a cache
-//! miss, never a compilation failure.
+//! (`View.init`); nothing is recovered, re-derived, or re-parsed on a hit.
+//! Debug builds check every stored offset, length and enum value against the
+//! record before it is used (design.md "Cache storage").
 //!
 //! Location-dependent import normalization is deliberately *not* stored. An
 //! import's package-root-relative module name depends on the importing module's
@@ -41,7 +40,7 @@ const DeclIndex = AST.DeclIndex;
 
 /// Version of the layout below. Folded into the cache entry's version hash,
 /// so a format change invalidates every stored entry.
-pub const format_version: u32 = 5;
+pub const format_version: u32 = 8;
 
 /// A readable source pin was checked against this version. Null means the
 /// caller did not report a recognized release/nightly version, which skips
@@ -95,19 +94,24 @@ pub const LocalImport = struct {
     import_name: []const u8,
     base: DeclIndex.Import.LocalBase,
     parent_count: u16,
+    /// Source span of the import, for reports about it.
+    region: base.Region,
+};
+
+/// A package-qualified import exactly as the parser recorded it.
+pub const ExternalImport = struct {
+    import_name: []const u8,
+    /// Source span of the import, for reports about it.
+    region: base.Region,
 };
 
 /// The parse-stage facts one cache entry carries.
 pub const ParseStageRecord = struct {
     diagnostics: []const AST.ResolvedDiagnostic,
     local_imports: []const LocalImport,
-    external_imports: []const []const u8,
+    external_imports: []const ExternalImport,
     pin_validation: ?PinValidation = null,
 };
-
-/// A stored record is only as trustworthy as its bytes; a corrupt body is a
-/// cache miss, never a compilation failure.
-pub const DecodeError = error{CorruptParseStageRecord};
 
 /// A byte range in a record's `names` list.
 pub const StoredName = extern struct {
@@ -123,6 +127,7 @@ pub const StoredDiagnostic = extern struct {
     _padding: u16 = 0,
     region_start: u32,
     region_end: u32,
+    token_end: u32,
 };
 
 /// One parser-recorded local import.
@@ -130,6 +135,15 @@ pub const StoredLocalImport = extern struct {
     name: StoredName,
     base: u16,
     parent_count: u16,
+    region_start: u32,
+    region_end: u32,
+};
+
+/// One parser-recorded package-qualified import.
+pub const StoredExternalImport = extern struct {
+    name: StoredName,
+    region_start: u32,
+    region_end: u32,
 };
 
 /// Whether the source declared a version pin, and whether the pin was checked
@@ -140,7 +154,7 @@ pub const PinState = enum(u32) { unpinned = 0, pinned_unrecognized = 1, pinned =
 pub const Serialized = extern struct {
     diagnostics: SafeList(StoredDiagnostic).Serialized,
     local_imports: SafeList(StoredLocalImport).Serialized,
-    external_imports: SafeList(StoredName).Serialized,
+    external_imports: SafeList(StoredExternalImport).Serialized,
     names: SafeList(u8).Serialized,
     pin_version: StoredName,
     pin_state: u32,
@@ -174,15 +188,22 @@ pub fn write(record: ParseStageRecord, gpa: Allocator, writer: *CompactWriter) A
         .token_tag = diagnostic.token_tag,
         .region_start = diagnostic.region.start.offset,
         .region_end = diagnostic.region.end.offset,
+        .token_end = diagnostic.token_end,
     });
     var local_imports = try SafeList(StoredLocalImport).initCapacity(gpa, record.local_imports.len);
     for (record.local_imports) |local_import| _ = local_imports.appendAssumeCapacity(.{
         .name = try names.add(gpa, local_import.import_name),
         .base = @backingInt(local_import.base),
         .parent_count = local_import.parent_count,
+        .region_start = local_import.region.start.offset,
+        .region_end = local_import.region.end.offset,
     });
-    var external_imports = try SafeList(StoredName).initCapacity(gpa, record.external_imports.len);
-    for (record.external_imports) |name| _ = external_imports.appendAssumeCapacity(try names.add(gpa, name));
+    var external_imports = try SafeList(StoredExternalImport).initCapacity(gpa, record.external_imports.len);
+    for (record.external_imports) |external_import| _ = external_imports.appendAssumeCapacity(.{
+        .name = try names.add(gpa, external_import.import_name),
+        .region_start = external_import.region.start.offset,
+        .region_end = external_import.region.end.offset,
+    });
 
     var pin_state: PinState = .unpinned;
     var pin_version: StoredName = .{ .start = 0, .len = 0 };
@@ -204,25 +225,26 @@ pub fn write(record: ParseStageRecord, gpa: Allocator, writer: *CompactWriter) A
     header._padding = 0;
 }
 
-/// A validated stored record, read where it sits.
+/// A stored record, read where it sits.
 pub const View = struct {
     diagnostics: []const StoredDiagnostic,
     local_imports: []const StoredLocalImport,
-    external_imports: []const StoredName,
+    external_imports: []const StoredExternalImport,
     names: []const u8,
     pin_validation: ?PinValidation,
 
     /// View the record at the start of `bytes`, which must be aligned to
-    /// `CompactWriter.SERIALIZATION_ALIGNMENT`. The lists are checked to lie
-    /// inside `bytes`; each element is checked as it is read.
-    pub fn init(bytes: []const u8) DecodeError!View {
-        if (bytes.len < @sizeOf(Serialized)) return error.CorruptParseStageRecord;
-        if (@intFromPtr(bytes.ptr) % CompactWriter.SERIALIZATION_ALIGNMENT.toByteUnits() != 0) return error.CorruptParseStageRecord;
+    /// `CompactWriter.SERIALIZATION_ALIGNMENT`. Debug builds check that the
+    /// lists lie inside `bytes`, and each element as it is read.
+    pub fn init(bytes: []const u8) View {
         const header: *const Serialized = @ptrCast(@alignCast(bytes.ptr));
-        header.diagnostics.validateRelocations(bytes.len) catch return error.CorruptParseStageRecord;
-        header.local_imports.validateRelocations(bytes.len) catch return error.CorruptParseStageRecord;
-        header.external_imports.validateRelocations(bytes.len) catch return error.CorruptParseStageRecord;
-        header.names.validateRelocations(bytes.len) catch return error.CorruptParseStageRecord;
+        if (base.checks_cache_contents) {
+            if (bytes.len < @sizeOf(Serialized)) corrupt();
+            header.diagnostics.validateRelocations(bytes.len) catch corrupt();
+            header.local_imports.validateRelocations(bytes.len) catch corrupt();
+            header.external_imports.validateRelocations(bytes.len) catch corrupt();
+            header.names.validateRelocations(bytes.len) catch corrupt();
+        }
         const base_addr = @intFromPtr(bytes.ptr);
         var view = View{
             .diagnostics = header.diagnostics.deserializeInto(base_addr).items(),
@@ -231,75 +253,81 @@ pub const View = struct {
             .names = header.names.deserializeInto(base_addr).items(),
             .pin_validation = null,
         };
-        const pin_state = enumFromIntChecked(PinState, header.pin_state) orelse return error.CorruptParseStageRecord;
-        view.pin_validation = switch (pin_state) {
+        view.pin_validation = switch (storedEnum(PinState, header.pin_state)) {
             .unpinned => null,
             .pinned_unrecognized => .{ .compiler_version = null },
-            .pinned => .{ .compiler_version = try view.name(header.pin_version) },
+            .pinned => .{ .compiler_version = view.name(header.pin_version) },
         };
         return view;
     }
 
     /// The text of a stored name.
-    pub fn name(self: View, stored: StoredName) DecodeError![]const u8 {
-        const end = @as(u64, stored.start) + stored.len;
-        if (end > self.names.len) return error.CorruptParseStageRecord;
+    pub fn name(self: View, stored: StoredName) []const u8 {
+        if (base.checks_cache_contents and @as(u64, stored.start) + stored.len > self.names.len) corrupt();
         return self.names[stored.start..][0..stored.len];
     }
 
-    /// The `index`th diagnostic, with its stage and tags checked.
-    pub fn diagnostic(self: View, index: usize) DecodeError!AST.ResolvedDiagnostic {
+    /// The `index`th diagnostic.
+    pub fn diagnostic(self: View, index: usize) AST.ResolvedDiagnostic {
         const stored = self.diagnostics[index];
-        const stage = enumFromIntChecked(AST.ResolvedDiagnostic.Stage, stored.stage) orelse
-            return error.CorruptParseStageRecord;
-        try validateDiagnosticTags(stage, stored.tag, stored.token_tag);
+        const stage = storedEnum(AST.ResolvedDiagnostic.Stage, stored.stage);
+        if (base.checks_cache_contents) {
+            switch (stage) {
+                .tokenize => _ = storedEnum(parse.tokenize.Diagnostic.Tag, stored.tag),
+                .parse => _ = storedEnum(AST.Diagnostic.Tag, stored.tag),
+            }
+            _ = storedEnum(AST.Token.Tag, stored.token_tag);
+            if (stored.region_start > stored.region_end or
+                stored.token_end < stored.region_start or
+                stored.token_end > stored.region_end) corrupt();
+        }
         return .{
             .stage = stage,
             .tag = stored.tag,
             .token_tag = stored.token_tag,
             .region = .{ .start = .{ .offset = stored.region_start }, .end = .{ .offset = stored.region_end } },
+            .token_end = stored.token_end,
         };
     }
 
     /// The `index`th local import. Its name borrows from the record.
-    pub fn localImport(self: View, index: usize) DecodeError!LocalImport {
+    pub fn localImport(self: View, index: usize) LocalImport {
         const stored = self.local_imports[index];
+        if (base.checks_cache_contents and stored.region_start > stored.region_end) corrupt();
         return .{
-            .import_name = try self.name(stored.name),
-            .base = enumFromIntChecked(DeclIndex.Import.LocalBase, stored.base) orelse
-                return error.CorruptParseStageRecord,
+            .import_name = self.name(stored.name),
+            .base = storedEnum(DeclIndex.Import.LocalBase, stored.base),
             .parent_count = stored.parent_count,
+            .region = .{ .start = .{ .offset = stored.region_start }, .end = .{ .offset = stored.region_end } },
         };
     }
 
-    /// The `index`th package-qualified import name. It borrows from the record.
-    pub fn externalImport(self: View, index: usize) DecodeError![]const u8 {
-        return self.name(self.external_imports[index]);
+    /// The `index`th package-qualified import. Its name borrows from the record.
+    pub fn externalImport(self: View, index: usize) ExternalImport {
+        const stored = self.external_imports[index];
+        if (base.checks_cache_contents and stored.region_start > stored.region_end) corrupt();
+        return .{
+            .import_name = self.name(stored.name),
+            .region = .{ .start = .{ .offset = stored.region_start }, .end = .{ .offset = stored.region_end } },
+        };
     }
 };
 
-fn validateDiagnosticTags(
-    stage: AST.ResolvedDiagnostic.Stage,
-    tag: u16,
-    token_tag: u16,
-) DecodeError!void {
-    switch (stage) {
-        .tokenize => _ = enumFromIntChecked(parse.tokenize.Diagnostic.Tag, tag) orelse
-            return DecodeError.CorruptParseStageRecord,
-        .parse => _ = enumFromIntChecked(AST.Diagnostic.Tag, tag) orelse
-            return DecodeError.CorruptParseStageRecord,
+/// A stored enum value. Debug builds check that it names one of `E`'s values.
+pub fn storedEnum(comptime E: type, value: anytype) E {
+    if (base.checks_cache_contents) {
+        inline for (@typeInfo(E).@"enum".field_names, @typeInfo(E).@"enum".field_values) |field_name, field_value| {
+            if (value == field_value) return @field(E, field_name);
+        }
+        corrupt();
     }
-    _ = enumFromIntChecked(AST.Token.Tag, token_tag) orelse
-        return DecodeError.CorruptParseStageRecord;
+    return @fromBackingInt(@intCast(value));
 }
 
-/// Convert a stored integer into `E` only when it names one of `E`'s values, so
-/// a corrupt entry is rejected instead of producing an out-of-range enum.
-pub fn enumFromIntChecked(comptime E: type, value: anytype) ?E {
-    inline for (@typeInfo(E).@"enum".field_names, @typeInfo(E).@"enum".field_values) |field_name, field_value| {
-        if (value == field_value) return @field(E, field_name);
-    }
-    return null;
+/// A stored record that is not the one its writer recorded, which only a
+/// compiler bug produces once the file's recorded lengths match it.
+fn corrupt() noreturn {
+    base.invariant("a cache entry's parse-stage record is not the one its writer recorded", .{});
 }
 
 /// Write `record` into a fresh aligned buffer, for tests.
@@ -322,19 +350,24 @@ test "parse-stage record round-trips every field" {
             .tag = @backingInt(parse.tokenize.Diagnostic.Tag.UnclosedString),
             .token_tag = @backingInt(AST.Token.Tag.EndOfFile),
             .region = .{ .start = .{ .offset = 3 }, .end = .{ .offset = 9 } },
+            .token_end = 3,
         },
         .{
             .stage = .parse,
             .tag = @backingInt(AST.Diagnostic.Tag.missing_arrow),
             .token_tag = @backingInt(AST.Token.Tag.LowerIdent),
             .region = .{ .start = .{ .offset = 11 }, .end = .{ .offset = 17 } },
+            .token_end = 14,
         },
     };
     const local_imports = [_]LocalImport{
-        .{ .import_name = "Shared/Foo", .base = .importer, .parent_count = 0 },
-        .{ .import_name = "../Up", .base = .parent, .parent_count = 2 },
+        .{ .import_name = "Shared/Foo", .base = .importer, .parent_count = 0, .region = .{ .start = .{ .offset = 0 }, .end = .{ .offset = 17 } } },
+        .{ .import_name = "../Up", .base = .parent, .parent_count = 2, .region = .{ .start = .{ .offset = 18 }, .end = .{ .offset = 30 } } },
     };
-    const external_imports = [_][]const u8{ "pf.Stdout", "json.Json" };
+    const external_imports = [_]ExternalImport{
+        .{ .import_name = "pf.Stdout", .region = .{ .start = .{ .offset = 31 }, .end = .{ .offset = 47 } } },
+        .{ .import_name = "json.Json", .region = .{ .start = .{ .offset = 48 }, .end = .{ .offset = 64 } } },
+    };
 
     const record = ParseStageRecord{
         .diagnostics = &diagnostics,
@@ -345,29 +378,35 @@ test "parse-stage record round-trips every field" {
 
     const bytes = try writeToBuffer(gpa, record);
     defer gpa.free(bytes);
-    const view = try View.init(bytes);
+    const view = View.init(bytes);
 
     try std.testing.expectEqual(diagnostics.len, view.diagnostics.len);
     for (diagnostics, 0..) |expected, i| {
-        const actual = try view.diagnostic(i);
+        const actual = view.diagnostic(i);
         try std.testing.expectEqual(expected.stage, actual.stage);
         try std.testing.expectEqual(expected.tag, actual.tag);
         try std.testing.expectEqual(expected.token_tag, actual.token_tag);
         try std.testing.expectEqual(expected.region.start.offset, actual.region.start.offset);
         try std.testing.expectEqual(expected.region.end.offset, actual.region.end.offset);
+        try std.testing.expectEqual(expected.token_end, actual.token_end);
     }
 
     try std.testing.expectEqual(local_imports.len, view.local_imports.len);
     for (local_imports, 0..) |expected, i| {
-        const actual = try view.localImport(i);
+        const actual = view.localImport(i);
         try std.testing.expectEqualStrings(expected.import_name, actual.import_name);
         try std.testing.expectEqual(expected.base, actual.base);
         try std.testing.expectEqual(expected.parent_count, actual.parent_count);
+        try std.testing.expectEqual(expected.region.start.offset, actual.region.start.offset);
+        try std.testing.expectEqual(expected.region.end.offset, actual.region.end.offset);
     }
 
     try std.testing.expectEqual(external_imports.len, view.external_imports.len);
     for (external_imports, 0..) |expected, i| {
-        try std.testing.expectEqualStrings(expected, try view.externalImport(i));
+        const actual = view.externalImport(i);
+        try std.testing.expectEqualStrings(expected.import_name, actual.import_name);
+        try std.testing.expectEqual(expected.region.start.offset, actual.region.start.offset);
+        try std.testing.expectEqual(expected.region.end.offset, actual.region.end.offset);
     }
 
     try std.testing.expectEqualStrings(record.pin_validation.?.compiler_version.?, view.pin_validation.?.compiler_version.?);
@@ -378,58 +417,21 @@ test "parse-stage record round-trips an unpinned and an unrecognized pin" {
     for ([_]?PinValidation{ null, .{ .compiler_version = null } }) |pin| {
         const bytes = try writeToBuffer(gpa, .{ .diagnostics = &.{}, .local_imports = &.{}, .external_imports = &.{}, .pin_validation = pin });
         defer gpa.free(bytes);
-        const view = try View.init(bytes);
+        const view = View.init(bytes);
         try std.testing.expectEqual(pin == null, view.pin_validation == null);
         if (view.pin_validation) |stamp| try std.testing.expectEqual(@as(?[]const u8, null), stamp.compiler_version);
     }
 }
 
-test "parse-stage record rejects truncated and corrupt bytes" {
-    const gpa = std.testing.allocator;
-
-    const diagnostics = [_]AST.ResolvedDiagnostic{.{
-        .stage = .parse,
-        .tag = @backingInt(AST.Diagnostic.Tag.missing_arrow),
-        .token_tag = @backingInt(AST.Token.Tag.LowerIdent),
-        .region = .{ .start = .{ .offset = 1 }, .end = .{ .offset = 2 } },
-    }};
-    const local_imports = [_]LocalImport{
-        .{ .import_name = "Shared/Foo", .base = .importer, .parent_count = 0 },
-    };
-    const record = ParseStageRecord{
-        .diagnostics = &diagnostics,
-        .local_imports = &local_imports,
-        .external_imports = &.{},
-    };
-
-    const bytes = try writeToBuffer(gpa, record);
-    defer gpa.free(bytes);
-
-    // A truncated body's lists reach past its end.
-    try std.testing.expectError(error.CorruptParseStageRecord, View.init(bytes[0 .. bytes.len - 1]));
-    try std.testing.expectError(error.CorruptParseStageRecord, View.init(bytes[0 .. @sizeOf(Serialized) - 1]));
-
+fn viewRecordWithUnknownPinState() (Allocator.Error || error{BufferTooSmall})!void {
+    const bytes = try writeToBuffer(std.testing.allocator, .{ .diagnostics = &.{}, .local_imports = &.{}, .external_imports = &.{} });
+    defer std.testing.allocator.free(bytes);
     const header: *Serialized = @ptrCast(bytes.ptr);
-
-    // A name that reaches past the names list is rejected, not trusted.
-    {
-        const view = try View.init(bytes);
-        const stored: *StoredLocalImport = @constCast(&view.local_imports[0]);
-        const saved = stored.name;
-        stored.name.len = std.math.maxInt(u32);
-        try std.testing.expectError(error.CorruptParseStageRecord, view.localImport(0));
-        stored.name = saved;
-    }
-
-    // An out-of-range enum value is rejected rather than cast blindly.
-    {
-        const view = try View.init(bytes);
-        const stored: *StoredDiagnostic = @constCast(&view.diagnostics[0]);
-        stored.stage = 99;
-        try std.testing.expectError(error.CorruptParseStageRecord, view.diagnostic(0));
-    }
-
-    // An unknown pin state is rejected.
     header.pin_state = 7;
-    try std.testing.expectError(error.CorruptParseStageRecord, View.init(bytes));
+    _ = View.init(bytes);
+}
+
+test "Debug builds reject a parse-stage record with an unknown pin state" {
+    if (!base.checks_cache_contents) return error.SkipZigTest;
+    try base.death_test.expectPanic("parse-stage record is not the one its writer recorded", viewRecordWithUnknownPinState, .{});
 }

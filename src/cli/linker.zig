@@ -30,11 +30,15 @@ const suppress_linker_warnings = !build_options.linker_warnings;
 /// The embedded LLD entrypoints are only linked into LLVM-enabled CLI builds.
 const llvm_available = if (@import("builtin").is_test) false else @import("config").llvm;
 const binaryen_available = if (@import("builtin").is_test) false else @import("config").binaryen;
+const host_only_targets = if (@import("builtin").is_test) false else @import("config").host_only;
 
 /// The libSystem stub (src/cli/darwin) every Mach-O link without a platform
-/// sysroot links against. Test builds embed an empty file.
-const libsystem_tbd = if (builtin.is_test) "" else @import("embedded_assets").file("darwin/libSystem.tbd");
-const libsystem_tbd_digest = if (builtin.is_test) blk: {
+/// sysroot links against. Test builds and non-macOS host-only builds embed an empty file.
+const libsystem_tbd = if (builtin.is_test or (host_only_targets and builtin.target.os.tag != .macos))
+    ""
+else
+    @import("embedded_assets").file("darwin/libSystem.tbd");
+const libsystem_tbd_digest = if (builtin.is_test or (host_only_targets and builtin.target.os.tag != .macos)) blk: {
     @setEvalBranchQuota(20_000);
     break :blk link_artifacts.Identity.of("").digest;
 } else @import("embedded_digests").darwin_libsystem_tbd_blake3;
@@ -109,11 +113,10 @@ pub const WasmOptimizeMode = enum {
 };
 
 /// Default WASM stack size: 8MB
-pub const DEFAULT_WASM_STACK_SIZE: usize = 8 * 1024 * 1024;
+pub const DEFAULT_WASM_STACK_SIZE: u64 = 8 * 1024 * 1024;
 
-/// WebAssembly linear memory is at most 4 GiB.
-const wasm_memory_limit: u64 = 1 << 32;
-const wasm_page_size: u64 = 64 * 1024;
+const wasm_address_space = roc_target.wasm_memory.address_space;
+const wasm_page_size = roc_target.wasm_memory.page_size;
 
 /// Where a linked wasm module's stack sits relative to its static data.
 pub const WasmStackLayout = union(enum) {
@@ -137,9 +140,20 @@ pub fn wasmStackLayout(global_base: ?u32) WasmStackLayout {
 /// The largest maximum memory a stack-first module may declare. A stack
 /// pointer that wraps below 0 lands at most `stack_size` bytes below 4 GiB, so
 /// memory must never reach those addresses for the first write to trap.
-pub fn stackFirstMaximumMemory(stack_size: usize) usize {
-    const usable = wasm_memory_limit - @min(@as(u64, stack_size), wasm_memory_limit);
-    return @intCast(usable - usable % wasm_page_size);
+pub fn stackFirstMaximumMemory(stack_size: u64) u64 {
+    const usable = wasm_address_space - @min(stack_size, wasm_address_space);
+    return usable - usable % wasm_page_size;
+}
+
+/// The maximum memory a linked wasm module declares: the platform's, or the
+/// largest its layout allows. Every module declares one, so a program that
+/// does not fit is a reported error rather than a 4 GiB memory, whose end no
+/// 32-bit pointer holds.
+pub fn declaredMaximumMemory(stack_layout: WasmStackLayout, configured: ?u64, stack_size: u64) u64 {
+    return configured orelse switch (stack_layout) {
+        .stack_first => stackFirstMaximumMemory(stack_size),
+        .data_first => roc_target.wasm_memory.limit,
+    };
 }
 
 /// The names a linked wasm module exports so its host can tell a stack
@@ -231,14 +245,19 @@ pub const LinkConfig = struct {
     /// Initial memory size for WASM targets (bytes). This is the amount of linear memory
     /// available to the WASM module at runtime. Must be a multiple of 64KB (WASM page size).
     /// Null lets wasm-ld size memory itself from the data segments plus the stack.
-    wasm_initial_memory: ?usize = null,
+    wasm_initial_memory: ?u64 = null,
 
     /// Maximum memory size for WASM targets (bytes), when the runtime contract needs one.
-    wasm_maximum_memory: ?usize = null,
+    wasm_maximum_memory: ?u64 = null,
+
+    /// Where a link that fails because wasm-ld found a configured memory
+    /// size too small for the program says which size and what it needs.
+    /// Such a link fails with `LinkFailed`.
+    wasm_memory_problem: ?*?WasmMemoryProblem = null,
 
     /// Stack size for WASM targets (bytes). This is the amount of memory reserved for the
     /// call stack within the WASM linear memory. Must be a multiple of 16 (stack alignment).
-    wasm_stack_size: usize = DEFAULT_WASM_STACK_SIZE,
+    wasm_stack_size: u64 = DEFAULT_WASM_STACK_SIZE,
 
     /// Whether the final WASM module imports `env.memory` instead of defining memory.
     wasm_import_memory: bool = false,
@@ -430,7 +449,49 @@ test "undefined compiler symbols are read from every LLD frontend's wording and 
     try std.testing.expectEqual(@as(usize, 0), (try undefinedCompilerSymbols(arena.allocator(), "ld.lld: error: cannot open crt1.o\n")).len);
 }
 
-/// Prints the linker's diagnostics and classifies a failed link.
+/// A configured memory size wasm-ld found too small for the program.
+pub const WasmMemoryProblem = struct {
+    what: enum { initial_memory_too_small, maximum_memory_too_small },
+    /// The size the program needs, in bytes.
+    needed: u64,
+};
+
+/// The memory size wasm-ld's diagnostics say the program does not fit, if any.
+///
+/// Only the linker lays the program out, so only it knows the size the
+/// program needs. Reading that size from its diagnostic lets a wasm-ld link
+/// report a memory configuration exactly as a composed link does.
+fn wasmMemoryProblem(diagnostics: []const u8) ?WasmMemoryProblem {
+    var lines = std.mem.splitScalar(u8, diagnostics, '\n');
+    while (lines.next()) |line| {
+        inline for (.{
+            .{ ": error: initial memory too small, ", .initial_memory_too_small },
+            .{ ": error: maximum memory too small, ", .maximum_memory_too_small },
+        }) |wording| {
+            if (std.mem.find(u8, line, wording[0])) |marker_at| {
+                const rest = line[marker_at + wording[0].len ..];
+                const end = std.mem.findScalar(u8, rest, ' ') orelse rest.len;
+                if (std.fmt.parseInt(u64, rest[0..end], 10)) |needed| {
+                    return .{ .what = wording[1], .needed = needed };
+                } else |_| {}
+            }
+        }
+    }
+    return null;
+}
+
+test "wasm-ld's memory diagnostics are read into the size the program needs" {
+    const initial = wasmMemoryProblem("wasm-ld: warning: something else\nwasm-ld: error: initial memory too small, 8388608 bytes needed\n").?;
+    try std.testing.expectEqual(.initial_memory_too_small, initial.what);
+    try std.testing.expectEqual(@as(u64, 8388608), initial.needed);
+    const maximum = wasmMemoryProblem("wasm-ld: error: maximum memory too small, 131072 bytes needed\n").?;
+    try std.testing.expectEqual(.maximum_memory_too_small, maximum.what);
+    try std.testing.expectEqual(@as(u64, 131072), maximum.needed);
+    try std.testing.expectEqual(@as(?WasmMemoryProblem, null), wasmMemoryProblem("wasm-ld: error: roc_app.o: undefined symbol: roc_alloc\n"));
+    try std.testing.expectEqual(@as(?WasmMemoryProblem, null), wasmMemoryProblem(""));
+}
+
+/// Prints the diagnostics of a link `run` made and classifies a failed one.
 ///
 /// A compiler bug is normally caught by a debug-only assertion: release builds
 /// trust the compiler's invariants rather than pay to re-check them. An
@@ -439,9 +500,13 @@ test "undefined compiler symbols are read from every LLD frontend's wording and 
 /// the work of finding and describing it, so one scan of its diagnostics per
 /// link is the entire cost of telling the user whose bug this is and where to
 /// report it. That is worth paying in release builds.
-fn finishLldLink(ctx: *CliCtx, target_format: TargetFormat, outcome: embedded_lld.Outcome) LinkError!void {
+pub fn report(ctx: *CliCtx, target_format: TargetFormat, outcome: embedded_lld.Outcome, wasm_memory_problem: ?*?WasmMemoryProblem) LinkError!void {
     ctx.io.stderr().writeAll(outcome.diagnostics) catch {};
     if (outcome.succeeded) return;
+    if (wasm_memory_problem) |problem| {
+        problem.* = wasmMemoryProblem(outcome.diagnostics);
+        if (problem.* != null) return LinkError.LinkFailed;
+    }
     const symbols = try undefinedCompilerSymbols(ctx.arena, outcome.diagnostics);
     if (symbols.len == 0) return LinkError.LinkFailed;
     ctx.addProblemIgnoreError(.{ .undefined_compiler_symbols = .{
@@ -479,10 +544,13 @@ fn findPlatformSysroot(allocator: std.mem.Allocator, std_io: std.Io, platform_fi
     return sysroot_path;
 }
 
-/// Discover frameworks in a directory and add -framework flags for each.
+/// Discover frameworks in a directory and link the stub of each.
 /// This allows platforms to control their framework dependencies by choosing
 /// which frameworks to bundle in their sysroot.
 /// Only links frameworks that have a .tbd file (skips header-only frameworks).
+/// Each stub is passed by its path rather than by `-framework` and its name:
+/// the name is the platform's directory name, which LLD could read as a
+/// response file or an option, and a path can always be given literally.
 fn discoverAndLinkFrameworks(allocator: std.mem.Allocator, std_io: std.Io, args: *std.array_list.Managed([]const u8), frameworks_dir: []const u8) LinkError!void {
     var dir = std.Io.Dir.cwd().openDir(std_io, frameworks_dir, .{ .iterate = true }) catch {
         // No frameworks directory - that's fine, just skip
@@ -505,13 +573,28 @@ fn discoverAndLinkFrameworks(allocator: std.mem.Allocator, std_io: std.Io, args:
             const tbd_path1 = std.fs.path.join(allocator, &.{ frameworks_dir, entry.name, tbd_name }) catch return LinkError.OutOfMemory;
             const tbd_path2 = std.fs.path.join(allocator, &.{ frameworks_dir, entry.name, "Versions", "Current", tbd_name }) catch return LinkError.OutOfMemory;
 
-            const has_tbd = std.Io.Dir.cwd().access(std_io, tbd_path1, .{}) catch std.Io.Dir.cwd().access(std_io, tbd_path2, .{}) catch null;
-            if (has_tbd == null) continue; // Skip frameworks without TBD files
+            const tbd_path = if (std.Io.Dir.cwd().access(std_io, tbd_path1, .{})) tbd_path1 else |_| if (std.Io.Dir.cwd().access(std_io, tbd_path2, .{})) tbd_path2 else |_| continue; // Skip frameworks without TBD files
 
-            const fw_name_copy = allocator.dupe(u8, fw_name) catch return LinkError.OutOfMemory;
-            try args.append("-framework");
-            try args.append(fw_name_copy);
+            try args.append(try lldPath(allocator, tbd_path));
         }
+    }
+}
+
+/// `path` as an LLD argument that names that file and nothing else. LLD
+/// expands any argument starting with `@` as a response file, wherever it
+/// appears, and reads a positional argument starting with `-` as an option,
+/// so a path starting with either is given relative to `.` instead.
+fn lldPath(arena: std.mem.Allocator, path: []const u8) LinkError![]const u8 {
+    if (path.len == 0 or (path[0] != '@' and path[0] != '-')) return path;
+    return std.fmt.allocPrint(arena, "." ++ std.fs.path.sep_str ++ "{s}", .{path}) catch LinkError.OutOfMemory;
+}
+
+/// Every LLD argument roc builds is one roc means literally: no response
+/// file is ever passed, so none starts with `@`.
+fn assertNoResponseFiles(args: []const []const u8) void {
+    if (!std.debug.runtime_safety) return;
+    for (args) |arg| {
+        if (arg.len != 0 and arg[0] == '@') base.invariant("LLD argument {s} would be expanded as a response file", .{arg});
     }
 }
 
@@ -538,9 +621,9 @@ fn appendPlatformFile(
         try args.append(whole_arg);
     } else if (is_macos and try isStaticArchive(ctx.io.std_io, platform_file)) {
         try args.append("-force_load");
-        try args.append(platform_file);
+        try args.append(try lldPath(ctx.arena, platform_file));
     } else {
-        try args.append(platform_file);
+        try args.append(try lldPath(ctx.arena, platform_file));
     }
 }
 
@@ -567,6 +650,7 @@ pub fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.
     const target_os = config.target_os orelse builtin.target.os.tag;
     const target_arch = config.target_arch orelse builtin.target.cpu.arch;
     const is_shared_lib = config.output_kind == .shared_lib;
+    const output_path = try lldPath(ctx.arena, config.output_path);
     const target_is_elf = switch (roc_target.classifyOs(target_os)) {
         .linux, .freebsd, .openbsd, .netbsd => true,
         .macos, .windows, .other => false,
@@ -587,7 +671,7 @@ pub fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.
 
             // Add output argument
             try args.append("-o");
-            try args.append(config.output_path);
+            try args.append(output_path);
 
             // Suppress LLD warnings
             if (suppress_linker_warnings) {
@@ -627,17 +711,17 @@ pub fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.
             const platform_sysroot = try findPlatformSysroot(ctx.arena, ctx.io.std_io, config.platform_files_dir);
             if (platform_sysroot) |sysroot| {
                 try args.append("-syslibroot");
-                try args.append(sysroot);
+                try args.append(try lldPath(ctx.arena, sysroot));
 
                 // Add framework search path to help linker resolve framework dependencies
                 const fw_path = std.fs.path.join(ctx.arena, &.{ sysroot, "System", "Library", "Frameworks" }) catch return LinkError.OutOfMemory;
                 try args.append("-F");
-                try args.append(fw_path);
+                try args.append(try lldPath(ctx.arena, fw_path));
 
                 // Add library path for libobjc and other usr/lib dependencies
                 const lib_path = std.fs.path.join(ctx.arena, &.{ sysroot, "usr", "lib" }) catch return LinkError.OutOfMemory;
                 try args.append("-L");
-                try args.append(lib_path);
+                try args.append(try lldPath(ctx.arena, lib_path));
 
                 // Auto-discover and link all frameworks bundled in the platform sysroot.
                 // This keeps the compiler generic - platforms explicitly control their
@@ -646,7 +730,7 @@ pub fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.
                 try args.append("-lSystem");
             } else {
                 try args.append("-Z");
-                try args.append(try embeddedLinkInput(ctx, config, libsystem_tbd, libsystem_tbd_digest, "libSystem.tbd"));
+                try args.append(try lldPath(ctx.arena, try embeddedLinkInput(ctx, config, libsystem_tbd, libsystem_tbd_digest, "libSystem.tbd")));
             }
 
             // ELF resolves an undefined weak reference to null; Mach-O needs
@@ -667,7 +751,7 @@ pub fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.
 
             // Add output argument
             try args.append("-o");
-            try args.append(config.output_path);
+            try args.append(output_path);
 
             // Prevent hidden linker behaviour -- only explicit platfor mdependencies
             try args.append("-nostdlib");
@@ -676,6 +760,10 @@ pub fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.
             // Stamp a build id so stripped copies of the binary can be
             // matched back to their debug info.
             try args.append("--build-id");
+            // Index the call frame information (`.eh_frame_hdr`, found by
+            // its `PT_GNU_EH_FRAME` program header), which unwinders walking
+            // the loaded objects look up a return address in.
+            try args.append("--eh-frame-hdr");
             if (elf_pie) {
                 std.debug.assert(!is_shared_lib);
                 try args.append("-pie");
@@ -817,14 +905,14 @@ pub fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.
             // This is needed when linking Zig-compiled code (like platform hosts) that uses
             // the MinGW ABI, which requires ___chkstk_ms for functions with large stack frames.
             if (target_arch == .x86_64) {
-                try args.append(try embeddedLinkInput(ctx, config, &stack_probe.object, stack_probe.digest, "stack_probe.obj"));
+                try args.append(try lldPath(ctx.arena, try embeddedLinkInput(ctx, config, &stack_probe.object, stack_probe.digest, "stack_probe.obj")));
             }
         },
         .freebsd, .openbsd, .netbsd => {
             try args.append("ld.lld");
 
             try args.append("-o");
-            try args.append(config.output_path);
+            try args.append(output_path);
 
             // Prevent hidden linker behaviour -- only explicit platform dependencies
             try args.append("-nostdlib");
@@ -833,6 +921,10 @@ pub fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.
             // Stamp a build id so stripped copies of the binary can be
             // matched back to their debug info.
             try args.append("--build-id");
+            // Index the call frame information (`.eh_frame_hdr`, found by
+            // its `PT_GNU_EH_FRAME` program header), which unwinders walking
+            // the loaded objects look up a return address in.
+            try args.append("--eh-frame-hdr");
             // Match what each BSD's own toolchain produces: relocations
             // resolved eagerly at load and their section mapped read-only
             // afterwards.
@@ -845,6 +937,15 @@ pub fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.
                 try args.append("-pie");
                 try args.append("-z");
                 try args.append("text");
+            }
+            // On CPUs that support it, OpenBSD kills a process whose indirect
+            // call or jump lands anywhere but an `endbr64` (or `bti`)
+            // instruction. Neither Roc's code generators nor the Zig-compiled
+            // objects it links mark their branch targets, so executables opt
+            // out with PT_OPENBSD_NOBTCFI.
+            if (target_os == .openbsd and !is_shared_lib) {
+                try args.append("-z");
+                try args.append("nobtcfi");
             }
             // Suppress linker warnings
             if (suppress_linker_warnings) {
@@ -870,7 +971,7 @@ pub fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.
 
             // Add output argument
             try args.append("-o");
-            try args.append(config.output_path);
+            try args.append(output_path);
 
             // Don't look for _start or _main entry point - we export specific functions
             try args.append("--no-entry");
@@ -906,7 +1007,12 @@ pub fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.
                 try args.append(initial_memory_str);
             }
 
-            switch (wasmStackLayout(config.wasm_global_base)) {
+            const stack_layout = wasmStackLayout(config.wasm_global_base);
+            const maximum_memory = declaredMaximumMemory(stack_layout, config.wasm_maximum_memory, config.wasm_stack_size);
+            const maximum_memory_str = std.fmt.allocPrint(ctx.arena, "--max-memory={d}", .{maximum_memory}) catch return LinkError.OutOfMemory;
+            try args.append(maximum_memory_str);
+
+            switch (stack_layout) {
                 // The stack occupies the lowest addresses and grows down
                 // toward 0, with static data and the heap above it. An
                 // overflow wraps the stack pointer below 0 and the first write
@@ -915,12 +1021,9 @@ pub fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.
                 // wrapped stack pointer reaches outside memory.
                 .stack_first => {
                     try args.append("--stack-first");
-                    const maximum_memory = config.wasm_maximum_memory orelse stackFirstMaximumMemory(config.wasm_stack_size);
                     if (maximum_memory > stackFirstMaximumMemory(config.wasm_stack_size)) {
                         base.invariant("wasm link invariant violated: maximum memory {d} lets a wrapped stack pointer address memory", .{maximum_memory});
                     }
-                    const maximum_memory_str = std.fmt.allocPrint(ctx.arena, "--max-memory={d}", .{maximum_memory}) catch return LinkError.OutOfMemory;
-                    try args.append(maximum_memory_str);
                 },
                 // The host owns every address below the global base, so
                 // static data starts there and the stack sits above it.
@@ -930,10 +1033,6 @@ pub fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.
                     try args.append("--no-stack-first");
                     const global_base_str = std.fmt.allocPrint(ctx.arena, "--global-base={d}", .{global_base}) catch return LinkError.OutOfMemory;
                     try args.append(global_base_str);
-                    if (config.wasm_maximum_memory) |maximum_memory| {
-                        const maximum_memory_str = std.fmt.allocPrint(ctx.arena, "--max-memory={d}", .{maximum_memory}) catch return LinkError.OutOfMemory;
-                        try args.append(maximum_memory_str);
-                    }
                 },
             }
 
@@ -1007,7 +1106,7 @@ pub fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.
 
             // Add output argument
             try args.append("-o");
-            try args.append(config.output_path);
+            try args.append(output_path);
 
             // Suppress LLD warnings
             if (suppress_linker_warnings) {
@@ -1045,7 +1144,7 @@ pub fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.
         }
         for (config.platform_files_pre) |platform_file| {
             if (config.lazy_platform_archives) {
-                try args.append(platform_file);
+                try args.append(try lldPath(ctx.arena, platform_file));
             } else {
                 try appendPlatformFile(ctx, &args, platform_file, is_macos, is_windows);
             }
@@ -1057,7 +1156,7 @@ pub fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.
 
     // Add object files (Roc shim libraries - don't need --whole-archive)
     for (config.object_files) |obj_file| {
-        try args.append(obj_file);
+        try args.append(try lldPath(ctx.arena, obj_file));
     }
 
     // Add platform-provided files that come after object files
@@ -1075,7 +1174,7 @@ pub fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.
         }
         for (config.platform_files_post) |platform_file| {
             if (lazy_post) {
-                try args.append(platform_file);
+                try args.append(try lldPath(ctx.arena, platform_file));
             } else {
                 try appendPlatformFile(ctx, &args, platform_file, is_macos, is_windows);
             }
@@ -1093,8 +1192,30 @@ pub fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.
     return args;
 }
 
-/// Link object files into an executable using LLD
+/// Link object files into an executable using LLD, reporting the linker's
+/// messages.
 pub fn link(ctx: *CliCtx, config: LinkConfig) LinkError!void {
+    const outcome = try run(ctx, config);
+    defer ctx.gpa.free(outcome.diagnostics);
+    try report(ctx, config.target_format, outcome, config.wasm_memory_problem);
+
+    if (config.target_format == .wasm and config.wasm_optimize != .none and !config.disable_output) {
+        const optimize_start = now(ctx.io.std_io);
+        defer if (config.timing) |timing| {
+            timing.finalization_ns += @intCast(now(ctx.io.std_io) - optimize_start);
+        };
+        optimizeWasmOutput(ctx, config) catch |err| {
+            std.log.warn("Failed to optimize wasm output {s}: {}", .{ config.output_path, err });
+            return LinkError.LinkFailed;
+        };
+    }
+}
+
+/// Run LLD and complete the file it wrote, without reporting anything: the
+/// outcome carries the linker's messages for `report`. It reads only the
+/// allocators and the I/O of `ctx`, so a thread with a context of its own
+/// can run it. The caller frees the outcome's diagnostics.
+pub fn run(ctx: *CliCtx, config: LinkConfig) LinkError!embedded_lld.Outcome {
     // Check if LLVM is available at compile time
     if (comptime !llvm_available) {
         return LinkError.LLVMNotAvailable;
@@ -1110,6 +1231,7 @@ pub fn link(ctx: *CliCtx, config: LinkConfig) LinkError!void {
         std.log.debug("  {s}", .{arg});
     }
 
+    assertNoResponseFiles(args.items);
     const lld_start = now(ctx.io.std_io);
     const outcome = try embedded_lld.link(ctx.gpa, config.target_format, args.items, .{
         .can_exit_early = config.can_exit_early,
@@ -1120,39 +1242,32 @@ pub fn link(ctx: *CliCtx, config: LinkConfig) LinkError!void {
     defer if (config.timing) |timing| {
         timing.finalization_ns += @intCast(now(ctx.io.std_io) - finalization_start);
     };
-    defer ctx.gpa.free(outcome.diagnostics);
-    try finishLldLink(ctx, config.target_format, outcome);
+    if (outcome.succeeded and config.target_format == .macho and config.output_kind == .exe) completeMachoExecutable(ctx, config);
+    return outcome;
+}
 
-    if (config.target_format == .wasm and config.wasm_optimize != .none and !config.disable_output) {
-        optimizeWasmOutput(ctx, config) catch |err| {
-            std.log.warn("Failed to optimize wasm output {s}: {}", .{ config.output_path, err });
-            return LinkError.LinkFailed;
+/// On macOS, ld64.lld does not write LC_MAIN.stacksize from a `-stack_size`
+/// arg (zig's own MachO linker does, but we link via the LLVM ld64.lld C
+/// API). Patch it ourselves so the main thread gets 64 MiB instead of the
+/// 8 MiB default. The host's embedded interpreter shim recurses one Zig
+/// frame per Roc call (max_call_depth = 1024), and with Zig 0.16 frame
+/// sizes 1024 frames overflows 8 MiB before the interpreter's depth check
+/// can crash cleanly. Matches /stack:67108864 used for Windows above.
+fn completeMachoExecutable(ctx: *CliCtx, config: LinkConfig) void {
+    patchMachoStackSize(config.output_path, 64 * 1024 * 1024, ctx.io.std_io) catch |err| {
+        std.log.warn("Failed to patch LC_MAIN stacksize for {s}: {}", .{ config.output_path, err });
+    };
+    if (config.macho_dwarf_object) |dwarf_object| {
+        DwarfSplice.spliceDwarf(ctx.gpa, ctx.io.std_io, config.output_path, dwarf_object) catch |err| {
+            std.log.warn("Failed to splice DWARF into {s}: {}", .{ config.output_path, err });
         };
     }
-
-    // On macOS, ld64.lld does not write LC_MAIN.stacksize from a `-stack_size`
-    // arg (zig's own MachO linker does, but we link via the LLVM ld64.lld C
-    // API). Patch it ourselves so the main thread gets 64 MiB instead of the
-    // 8 MiB default. The host's embedded interpreter shim recurses one Zig
-    // frame per Roc call (max_call_depth = 1024), and with Zig 0.16 frame
-    // sizes 1024 frames overflows 8 MiB before the interpreter's depth check
-    // can crash cleanly. Matches /stack:67108864 used for Windows above.
-    if (config.target_format == .macho and config.output_kind == .exe) {
-        patchMachoStackSize(config.output_path, 64 * 1024 * 1024, ctx.io.std_io) catch |err| {
-            std.log.warn("Failed to patch LC_MAIN stacksize for {s}: {}", .{ config.output_path, err });
-        };
-        if (config.macho_dwarf_object) |dwarf_object| {
-            DwarfSplice.spliceDwarf(ctx.gpa, ctx.io.std_io, config.output_path, dwarf_object) catch |err| {
-                std.log.warn("Failed to splice DWARF into {s}: {}", .{ config.output_path, err });
-            };
-        }
-        // Patching invalidated the ad-hoc code signature ld64.lld wrote; on
-        // macOS 14+ the kernel SIGKILLs (137) binaries with bad signatures,
-        // so rewrite the signature in place.
-        AdHocResign.resign(ctx.io.std_io, ctx.gpa, ctx.arena, config.output_path) catch |err| {
-            std.log.warn("Failed to re-sign {s} after stacksize patch: {}", .{ config.output_path, err });
-        };
-    }
+    // Patching invalidated the ad-hoc code signature ld64.lld wrote; on
+    // macOS 14+ the kernel SIGKILLs (137) binaries with bad signatures,
+    // so rewrite the signature in place.
+    AdHocResign.resign(ctx.io.std_io, ctx.gpa, ctx.arena, config.output_path) catch |err| {
+        std.log.warn("Failed to re-sign {s} after stacksize patch: {}", .{ config.output_path, err });
+    };
 }
 
 /// How `linkWasmObjectsRelocatable` composes its inputs.
@@ -1183,17 +1298,19 @@ pub fn linkWasmObjectsRelocatable(
     try args.append("-r");
     if (options.strip_debug) try args.append("--strip-debug");
     try args.append("-o");
-    try args.append(output_path);
+    try args.append(try lldPath(ctx.arena, output_path));
     if (options.whole_archive) try args.append("--whole-archive");
-    try args.appendSlice(input_paths);
+    for (input_paths) |input_path| try args.append(try lldPath(ctx.arena, input_path));
     if (options.whole_archive) try args.append("--no-whole-archive");
+
+    assertNoResponseFiles(args.items);
 
     const outcome = try embedded_lld.link(ctx.gpa, .wasm, args.items, .{
         .can_exit_early = false,
         .disable_output = false,
     });
     defer ctx.gpa.free(outcome.diagnostics);
-    try finishLldLink(ctx, .wasm, outcome);
+    try report(ctx, .wasm, outcome, null);
 }
 
 fn binaryenStatusName(status: c_int) []const u8 {
@@ -1387,6 +1504,37 @@ test "wasm initial memory reaches wasm-ld only when configured" {
     const sized_args = try buildLinkArgs(&ctx, sized_config);
     const idx = findArgWithPrefix(sized_args.items, "--initial-memory=") orelse return error.MissingInitialMemory;
     try std.testing.expectEqualStrings("--initial-memory=1114112", sized_args.items[idx]);
+}
+
+test "every wasm link declares a maximum memory below 4 GiB" {
+    var arena_instance = collections.SingleThreadArena.init(std.testing.allocator);
+    defer arena_instance.deinit();
+
+    var io = Io.create(std.testing.io);
+    var ctx = CliCtx.init(std.testing.allocator, arena_instance.allocator(), &io, .build);
+    ctx.initIo();
+    defer ctx.deinit();
+
+    const cases = [_]struct { global_base: ?u32, maximum: ?u64, expected: []const u8 }{
+        .{ .global_base = null, .maximum = null, .expected = "--max-memory=4286578688" },
+        .{ .global_base = null, .maximum = 16777216, .expected = "--max-memory=16777216" },
+        .{ .global_base = 1024, .maximum = null, .expected = "--max-memory=4294901760" },
+        .{ .global_base = 1024, .maximum = 16777216, .expected = "--max-memory=16777216" },
+    };
+    for (cases) |case| {
+        const args = try buildLinkArgs(&ctx, .{
+            .target_format = .wasm,
+            .target_os = .freestanding,
+            .target_arch = .wasm32,
+            .output_path = "test_output.wasm",
+            .object_files = &.{"app.o"},
+            .wasm_global_base = case.global_base,
+            .wasm_maximum_memory = case.maximum,
+        });
+        const at = findArgWithPrefix(args.items, "--max-memory=") orelse return error.MissingMaximumMemory;
+        try std.testing.expectEqualStrings(case.expected, args.items[at]);
+        try std.testing.expectEqual(@as(?usize, null), findArgWithPrefix(args.items[at + 1 ..], "--max-memory="));
+    }
 }
 
 test "wasm links import undefined functions without ignoring missing exports" {
@@ -1745,6 +1893,54 @@ test "macOS platform archives use scoped force_load" {
     try std.testing.expectEqualStrings(archive_path, args.items[force_idx + 1]);
 }
 
+test "paths starting with @ or - reach LLD as paths" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // A platform sysroot bundling frameworks whose names LLD would otherwise
+    // read as a response file and as an option.
+    for ([_][]const u8{ "@evil", "-evil" }) |name| {
+        var buf: [128]u8 = undefined;
+        const tbd = try std.fmt.bufPrint(&buf, "macos-sysroot/System/Library/Frameworks/{s}.framework/{s}.tbd", .{ name, name });
+        try tmp.dir.createDirPath(std.testing.io, std.fs.path.dirname(tbd).?);
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = tbd, .data = "" });
+    }
+    try tmp.dir.createDirPath(std.testing.io, "macos-sysroot/usr/lib");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "macos-sysroot/usr/lib/libSystem.tbd", .data = "" });
+    const files_dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(files_dir);
+
+    var arena_instance = collections.SingleThreadArena.init(std.testing.allocator);
+    defer arena_instance.deinit();
+
+    var io = Io.create(std.testing.io);
+    var ctx = CliCtx.init(std.testing.allocator, arena_instance.allocator(), &io, .build);
+    ctx.initIo();
+    defer ctx.deinit();
+
+    const args = try buildLinkArgs(&ctx, .{
+        .target_format = .macho,
+        .target_os = .macos,
+        .target_arch = .x86_64,
+        .output_path = "@out",
+        .object_files = &.{"-app.o"},
+        .platform_files_dir = files_dir,
+    });
+
+    for (args.items) |arg| {
+        try std.testing.expect(arg.len == 0 or arg[0] != '@');
+    }
+    try std.testing.expect(findArg(args.items, "-framework") == null);
+    const sep = std.fs.path.sep_str;
+    const out_idx = findArg(args.items, "-o") orelse return error.MissingOutput;
+    try std.testing.expectEqualStrings("." ++ sep ++ "@out", args.items[out_idx + 1]);
+    _ = findArg(args.items, "." ++ sep ++ "-app.o") orelse return error.MissingObject;
+    for ([_][]const u8{ "@evil", "-evil" }) |name| {
+        const tbd = try std.fmt.allocPrint(ctx.arena, "{s}" ++ sep ++ "macos-sysroot" ++ sep ++ "System" ++ sep ++ "Library" ++ sep ++ "Frameworks" ++ sep ++ "{s}.framework" ++ sep ++ "{s}.tbd", .{ files_dir, name, name });
+        _ = findArg(args.items, tbd) orelse return error.MissingFramework;
+    }
+}
+
 test "macOS non-archive platform files are passed directly" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1972,6 +2168,38 @@ test "BSD shared libraries have no program interpreter" {
 
     _ = findArg(args.items, "-shared") orelse return error.MissingSharedFlag;
     try std.testing.expectEqual(@as(?usize, null), findArg(args.items, "-dynamic-linker"));
+}
+
+test "only OpenBSD executables opt out of branch target enforcement" {
+    const cases = [_]struct { os: std.Target.Os.Tag, output_kind: OutputKind, nobtcfi: bool }{
+        .{ .os = .openbsd, .output_kind = .exe, .nobtcfi = true },
+        .{ .os = .openbsd, .output_kind = .shared_lib, .nobtcfi = false },
+        .{ .os = .freebsd, .output_kind = .exe, .nobtcfi = false },
+        .{ .os = .netbsd, .output_kind = .exe, .nobtcfi = false },
+    };
+
+    for (cases) |case| {
+        var arena_instance = collections.SingleThreadArena.init(std.testing.allocator);
+        defer arena_instance.deinit();
+
+        var io = Io.create(std.testing.io);
+        var ctx = CliCtx.init(std.testing.allocator, arena_instance.allocator(), &io, .build);
+        ctx.initIo();
+        defer ctx.deinit();
+
+        const config = LinkConfig{
+            .target_format = .elf,
+            .target_os = case.os,
+            .target_arch = .x86_64,
+            .output_path = "test_output",
+            .output_kind = case.output_kind,
+            .object_files = &.{"libroc_interpreter_shim.a"},
+        };
+
+        const args = try buildLinkArgs(&ctx, config);
+
+        try std.testing.expectEqual(case.nobtcfi, hasArgPair(args.items, "-z", "nobtcfi"));
+    }
 }
 
 test "freestanding BSD executables have no program interpreter" {

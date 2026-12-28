@@ -15,6 +15,7 @@ const base = @import("base");
 const can = @import("can");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
+const compiler_identity = @import("compiler_identity");
 const reporting = @import("reporting");
 const eval = @import("eval");
 const check = @import("check");
@@ -63,6 +64,7 @@ const CacheManager = @import("cache_manager.zig").CacheManager;
 const package_source = @import("package_source.zig");
 const compiler_platforms = @import("compiler_platforms.zig");
 const package_resolution = @import("package_resolution.zig");
+const cache_config = @import("cache_config.zig");
 const package_identity = @import("package_identity.zig");
 const watch_inputs = @import("watch_inputs.zig");
 const module_discovery = @import("module_discovery.zig");
@@ -71,6 +73,7 @@ const module_discovery = @import("module_discovery.zig");
 const boxy_interface = @import("boxy_interface.zig");
 const coordinator_mod = @import("coordinator.zig");
 const Coordinator = coordinator_mod.Coordinator;
+const ExpectDiagramDemand = coordinator_mod.ExpectDiagramDemand;
 const DiscoveredParse = @import("messages.zig").DiscoveredParse;
 const roc_target = @import("roc_target");
 const targets_config_mod = @import("targets_config.zig");
@@ -145,28 +148,21 @@ fn freeConstSlice(gpa: Allocator, s: []const u8) void {
 /// - Linux/macOS: ~/.cache/roc/packages/ (respects XDG_CACHE_HOME if set)
 /// - Windows: %LOCALAPPDATA%\roc\packages\
 pub fn packagesCacheDir(fs: CoreCtx, allocator: Allocator) error{ OutOfMemory, NoCacheDir }![]const u8 {
-    if (try optionalEnvVar(fs, allocator, "XDG_CACHE_HOME")) |xdg_cache| {
+    if (try cache_config.nonEmptyEnvVar(fs, allocator, "XDG_CACHE_HOME")) |xdg_cache| {
         defer allocator.free(xdg_cache);
         return std.fs.path.join(allocator, &.{ xdg_cache, "roc", "packages" });
     }
     if (comptime builtin.os.tag == .windows) {
-        if (try optionalEnvVar(fs, allocator, "LOCALAPPDATA")) |local_app_data| {
+        if (try cache_config.nonEmptyEnvVar(fs, allocator, "LOCALAPPDATA")) |local_app_data| {
             defer allocator.free(local_app_data);
             return std.fs.path.join(allocator, &.{ local_app_data, "roc", "packages" });
         }
     }
-    if (try optionalEnvVar(fs, allocator, "HOME")) |home| {
+    if (try cache_config.nonEmptyEnvVar(fs, allocator, "HOME")) |home| {
         defer allocator.free(home);
         return std.fs.path.join(allocator, &.{ home, ".cache", "roc", "packages" });
     }
     return error.NoCacheDir;
-}
-
-fn optionalEnvVar(fs: CoreCtx, allocator: Allocator, key: []const u8) Allocator.Error!?[]const u8 {
-    return fs.getEnvVar(key, allocator) catch |err| switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.EnvironmentVariableMissing => null,
-    };
 }
 
 // Rooted path + normalization helper
@@ -213,7 +209,7 @@ pub const BuildEnv = struct {
     max_threads: usize,
     target: roc_target.RocTarget,
     /// Cache namespace passed to Coordinator.init; embedders may override it.
-    compiler_version: []const u8 = build_options.compiler_compatibility_id,
+    compiler_version: []const u8,
     /// Human release/nightly version used only for source header pin warnings.
     /// Inspection tools leave it null and do not acquire Git metadata inputs.
     source_pin_version: ?[]const u8 = null,
@@ -235,14 +231,18 @@ pub const BuildEnv = struct {
     /// compile-time roots (`Coordinator.specialization_strategy`).
     specialization_strategy: base.SpecializationStrategy,
     debug_observer: ?eval.CompileTimeFinalization.DebugObserver = null,
-    /// Instrumentation only (`Coordinator.boxy_program_observer`).
-    boxy_program_observer: ?eval.CompileTimeFinalization.BoxyProgramObserver = null,
+    /// Instrumentation only (`Coordinator.compile_time_program_observer`).
+    compile_time_program_observer: ?eval.CompileTimeFinalization.CompileTimeProgramObserver = null,
     /// Instrumentation only; never participates in checked or object identity.
     detailed_monotype_diagnostics: bool = false,
     /// The lowering of the module objects a `.boxy` compile-time evaluation
     /// links against.
     boxy_object_lowering: ?@import("coordinator.zig").BoxyObjectLowering = null,
-    /// Let a caller declare a test plan from prepared artifacts before CTFE.
+    /// `Coordinator.platform_checked_observer`.
+    platform_checked_observer: ?@import("coordinator.zig").PlatformCheckedObserver = null,
+    /// Leave `finishCheckedProgram` to the caller of `compileDiscovered`, so
+    /// it can declare a test plan from prepared artifacts first, or time and
+    /// sample finishing the checked program as a phase of its own.
     defer_post_check: bool = false,
     // Cache manager for compiled modules
     cache_manager: ?*CacheManager = null,
@@ -298,6 +298,13 @@ pub const BuildEnv = struct {
     /// takes ordinary `.checking` validation.
     entry_validation: Can.Validation = .checking,
 
+    /// The modules this build diagrams every top-level `expect` of.
+    expect_diagram_demand: ExpectDiagramDemand = .effectful,
+
+    /// The first of the modules this build started from, when it started
+    /// from the ones it diagrams rather than from its root file.
+    diagram_start: ?struct { package: []const u8, module_id: @import("messages.zig").ModuleId } = null,
+
     /// Whether a separate entry module below an owning `main.roc` is the only
     /// checking root. When set, the owning `main.roc` and the selected
     /// platform contribute only their headers, which dependency discovery
@@ -310,13 +317,17 @@ pub const BuildEnv = struct {
 
     /// Optional source directory used to resolve imports from the root module.
     root_source_dir_override: ?[]const u8 = null,
+    /// The directory the root header's relative package and platform paths
+    /// are resolved against, when it is not the root file's own directory.
+    root_dependency_dir_override: ?[]const u8 = null,
     diagnostic_observer: ?struct {
         context: *anyopaque,
         record: *const fn (*anyopaque, *const reporting.Report) Allocator.Error!void,
     } = null,
 
-    /// Source mapping for a temporary synthetic root created by the CLI for a
-    /// headerless default app. These slices are borrowed from CLI-owned storage
+    /// Source mapping for a root the CLI wrote around the user's text: a
+    /// headerless default app's synthetic root, or a REPL session's program.
+    /// These slices are borrowed from CLI-owned storage
     /// that outlives this BuildEnv.
     synthetic_root_original_path: ?[]const u8 = null,
     synthetic_root_original_source: ?[]const u8 = null,
@@ -340,6 +351,14 @@ pub const BuildEnv = struct {
     /// (see `buildResolvingMain`), since root identity must follow whichever
     /// file actually roots the build.
     main_url: ?package_source.UrlSource = null,
+
+    /// A source root the caller selected for discovery roots that no
+    /// `main.roc` owns, such as an editor's workspace folder. A module file
+    /// inside it that carries no packages and has no owning `main.roc` is
+    /// built as a module of the package whose source root is this directory,
+    /// so its imports resolve exactly as they do from a module this directory
+    /// roots. Null means such a file roots its own directory. Borrowed.
+    workspace_source_root: ?[]const u8 = null,
 
     /// Size limits applied during package version resolution.
     resolution_config: package_resolution.Config = .{},
@@ -421,6 +440,7 @@ pub const BuildEnv = struct {
             .mode = mode,
             .max_threads = max_threads,
             .target = target,
+            .compiler_version = compiler_identity.compatibilityId(),
             .cwd = cwd,
             .workspace_roots = std.array_list.Managed([]const u8).init(gpa),
             .sink = OrderedSink.init(gpa),
@@ -602,12 +622,30 @@ pub const BuildEnv = struct {
         self.entry_validation = validation;
     }
 
+    pub fn setExpectDiagramDemand(self: *BuildEnv, demand: ExpectDiagramDemand) void {
+        self.expect_diagram_demand = demand;
+    }
+
     pub fn setEntryClosureOnly(self: *BuildEnv, enabled: bool) void {
         self.entry_closure_only = enabled;
     }
 
     pub fn setRootSourceDirOverride(self: *BuildEnv, source_dir: []const u8) void {
         self.root_source_dir_override = source_dir;
+    }
+
+    /// Resolve the root header's relative package and platform paths against
+    /// `dependency_dir` instead of the directory holding the root file. The
+    /// build borrows `dependency_dir`.
+    pub fn setRootDependencyDirOverride(self: *BuildEnv, dependency_dir: []const u8) void {
+        self.root_dependency_dir_override = dependency_dir;
+    }
+
+    fn applyRootDependencyDirOverride(self: *BuildEnv, header_info: *HeaderInfo) BuildError!void {
+        const dependency_dir = self.root_dependency_dir_override orelse return;
+        const absolute = try self.makeAbsolute(dependency_dir);
+        self.gpa.free(header_info.resolver_root.root_dir);
+        header_info.resolver_root.root_dir = absolute;
     }
 
     pub fn setSyntheticRootSourceMapping(
@@ -634,6 +672,23 @@ pub const BuildEnv = struct {
     ) void {
         self.setSyntheticRootSourceMapping(original_path, original_source, header_len);
         self.synthetic_root_header_lines = header_lines;
+    }
+
+    /// Report problems in the root's text from byte `shown_offset` on, which
+    /// is `shown_source` and follows `lines_before` lines, under `shown_name`
+    /// with lines counted from there. The root keeps its own package
+    /// identity. The build borrows both slices.
+    pub fn setRootReportSourceMapping(
+        self: *BuildEnv,
+        shown_name: []const u8,
+        shown_source: []const u8,
+        shown_offset: usize,
+        lines_before: u32,
+    ) void {
+        self.synthetic_root_original_path = shown_name;
+        self.synthetic_root_original_source = shown_source;
+        self.synthetic_root_header_len = shown_offset;
+        self.synthetic_root_header_lines = lines_before;
     }
 
     /// How the synthetic root's lines map to the user's file. The staging
@@ -726,7 +781,7 @@ pub const BuildEnv = struct {
             const candidate = try std.fs.path.join(gpa, &.{ current, "main.roc" });
             defer gpa.free(candidate);
 
-            if (filesystem.fileExists(candidate) and try isExactlyMainRoc(gpa, filesystem, current, candidate)) {
+            if (try isMainRocIn(gpa, filesystem, current, candidate)) {
                 const abs = try std.fs.path.resolve(gpa, &.{candidate});
                 gpa.free(current);
                 return abs;
@@ -744,6 +799,12 @@ pub const BuildEnv = struct {
             gpa.free(current);
             current = next;
         }
+    }
+
+    /// Whether `candidate`, the path `dir`/`main.roc`, names a file that
+    /// owns `dir` as its package's `main.roc`.
+    pub fn isMainRocIn(gpa: Allocator, filesystem: CoreCtx, dir: []const u8, candidate: []const u8) Allocator.Error!bool {
+        return filesystem.fileExists(candidate) and try isExactlyMainRoc(gpa, filesystem, dir, candidate);
     }
 
     /// A case-insensitive filesystem also reports `Main.roc` as `main.roc`.
@@ -851,6 +912,17 @@ pub const BuildEnv = struct {
             }
         }
 
+        if (self.workspace_source_root) |workspace_root| {
+            const source_root = try self.makeAbsolute(workspace_root);
+            defer self.gpa.free(source_root);
+            if (try module_discovery.sourceFileLogicalPath(self.gpa, source_root, root_abs)) |logical_path| {
+                self.gpa.free(logical_path);
+                try self.discoverDependenciesInSourceRoot(root_file, takeDiscoveredParse(&root_parse), source_root);
+                try self.setDiscoveredEntryModule(root_file);
+                return;
+            }
+        }
+
         try self.discoverDependenciesParsed(root_file, takeDiscoveredParse(&root_parse));
     }
 
@@ -925,6 +997,7 @@ pub const BuildEnv = struct {
             "Module Outside Package",
             "This module is not inside the source directory of the package that supplies its dependencies.",
             .runtime_error,
+            .build,
         );
         errdefer report.deinit();
         try report.document.addText("Module: ");
@@ -974,10 +1047,12 @@ pub const BuildEnv = struct {
         // This is required for roc build so that hosted functions can be called at runtime
         coord.enable_hosted_transform = true;
         coord.setWatchInputTracking(self.track_watch_inputs);
+        coord.expect_diagram_demand = self.expect_diagram_demand;
         coord.cancel_request = self.cancel_request;
         coord.runtime_lowering = self.runtime_lowering;
         coord.debug_observer = self.debug_observer;
-        coord.boxy_program_observer = self.boxy_program_observer;
+        coord.compile_time_program_observer = self.compile_time_program_observer;
+        coord.platform_checked_observer = self.platform_checked_observer;
         coord.setDetailedLoweringTiming(self.detailed_lowering_timing);
         coord.boxy_object_lowering = self.boxy_object_lowering;
         if (self.detailed_monotype_diagnostics) {
@@ -985,6 +1060,12 @@ pub const BuildEnv = struct {
             coord.detailed_publication_timing = true;
         }
         self.coordinator = coord;
+    }
+
+    /// Show `observer` the platform's root module as soon as it is checked.
+    pub fn observePlatformChecked(self: *BuildEnv, observer: @import("coordinator.zig").PlatformCheckedObserver) void {
+        if (self.coordinator) |coordinator| coordinator.platform_checked_observer = observer;
+        self.platform_checked_observer = observer;
     }
 
     pub fn setRuntimeLowering(self: *BuildEnv, config: RuntimeLoweringConfig) void {
@@ -1046,13 +1127,30 @@ pub const BuildEnv = struct {
     /// `discoverDependencies` for a root that may already be parsed; this
     /// takes ownership of `root_parse`.
     fn discoverDependenciesParsed(self: *BuildEnv, root_file: []const u8, root_parse: ?DiscoveredParse) BuildError!void {
+        try self.discoverDependenciesInSourceRoot(root_file, root_parse, null);
+    }
+
+    /// `discoverDependenciesParsed` whose root package's source root is
+    /// `source_root` (an absolute directory containing `root_file`), or the
+    /// root file's own directory when null.
+    fn discoverDependenciesInSourceRoot(
+        self: *BuildEnv,
+        root_file: []const u8,
+        root_parse: ?DiscoveredParse,
+        source_root: ?[]const u8,
+    ) BuildError!void {
         var unused_root_parse = root_parse;
         defer if (unused_root_parse) |parsed| parsed.deinit();
 
         const root_abs = try self.makeAbsolute(root_file);
         // Store immediately so deinit() frees on any subsequent error
         self.discovered_root_abs = root_abs;
-        const root_dir = if (std.fs.path.dirname(root_abs)) |d| try std.fs.path.resolve(self.gpa, &.{d}) else try self.gpa.dupe(u8, ".");
+        const root_dir = if (source_root) |dir|
+            try std.fs.path.resolve(self.gpa, &.{dir})
+        else if (std.fs.path.dirname(root_abs)) |d|
+            try std.fs.path.resolve(self.gpa, &.{d})
+        else
+            try self.gpa.dupe(u8, ".");
         self.discovered_root_dir = root_dir;
 
         try self.addWorkspaceRoot(root_dir);
@@ -1062,6 +1160,7 @@ pub const BuildEnv = struct {
         else
             try self.parseHeaderDeps(root_abs);
         defer header_info.deinit(self.gpa);
+        try self.applyRootDependencyDirOverride(&header_info);
         replaceDiscoveredParse(&self.discovered_root_parse, takeDiscoveredParse(&header_info.parsed));
 
         // Absolute platform specs are rejected for every command, matching the
@@ -1149,6 +1248,7 @@ pub const BuildEnv = struct {
 
         var header_info = try self.parseHeaderDeps(root_abs);
         defer header_info.deinit(self.gpa);
+        try self.applyRootDependencyDirOverride(&header_info);
 
         try self.ensurePackageCacheDir();
         var ctx_fetcher = self.resolutionFetcher();
@@ -1190,6 +1290,8 @@ pub const BuildEnv = struct {
         if (comptime trace_build) {
             std.debug.print("[BUILD] Creating coordinator packages from {} BuildEnv packages:\n", .{self.packages.count()});
         }
+        var test_owned_packages = try self.collectTestOwnedPackages(self.gpa);
+        defer test_owned_packages.deinit(self.gpa);
         var pkg_it = self.packages.iterator();
         while (pkg_it.next()) |entry| {
             const pkg = entry.value_ptr.*;
@@ -1211,6 +1313,7 @@ pub const BuildEnv = struct {
                 try coord.ensurePackageWithUrl(entry.key_ptr.*, pkg.root_dir, url.view())
             else
                 try coord.ensurePackage(entry.key_ptr.*, pkg.root_dir);
+            coord_pkg.module_role = if (test_owned_packages.contains(entry.key_ptr.*)) .user else .dependency;
             try coord_pkg.setRootFile(self.gpa, pkg.root_file);
             for (pkg.public_surface.modules.items) |public_module| {
                 try coord_pkg.addPublicModule(
@@ -1275,6 +1378,7 @@ pub const BuildEnv = struct {
         // entry module is its package's root, exactly as when it is built
         // without an owning `main.roc`.
         const entry_is_only_root = has_separate_entry and self.entry_closure_only;
+        const diagram_starts = self.diagramStarts(pkg_root_file);
         // Resolve the selected header's slots as their owning modules finish.
         // This neither checks nor adds the platform root to a module test.
         if (self.selected_platform_package_name) |platform_name| {
@@ -1286,10 +1390,16 @@ pub const BuildEnv = struct {
                 if (parsed) |platform| coord.hosted_header = try @import("hosted_header.zig").Plan.init(self.gpa, platform.ast);
             }
         }
-        if (entry_is_only_root) {
+        if (entry_is_only_root or diagram_starts != null) {
             replaceDiscoveredParse(&self.discovered_root_parse, null);
         } else {
-            const module_name = base.module_path.getModuleName(pkg_root_file);
+            // A root whose package source root is not its own directory (see
+            // `workspace_source_root`) was set as the entry with its logical
+            // path, which is its module identity there.
+            const module_name = if (self.entry_module_abs != null and !has_separate_entry)
+                self.entry_module_logical_path.?
+            else
+                base.module_path.getModuleName(pkg_root_file);
             const root_id = try coord_pkg.ensureModule(self.gpa, module_name, pkg_root_file);
             coord_pkg.modules.items[root_id].validation = if (has_separate_entry) .checking else self.entry_validation;
             if (self.root_source_dir_override) |source_dir| {
@@ -1318,8 +1428,10 @@ pub const BuildEnv = struct {
             }
         }
 
+        if (diagram_starts) |modules| try self.enqueueDiagramStarts(coord, modules);
+
         if (self.entry_module_abs) |entry_file| {
-            if (has_separate_entry) {
+            if (has_separate_entry and diagram_starts == null) {
                 const entry_module_name = self.entry_module_logical_path orelse return error.Internal;
                 const entry_id = try coord_pkg.ensureModule(self.gpa, entry_module_name, entry_file);
                 const entry_module = &coord_pkg.modules.items[entry_id];
@@ -1352,7 +1464,7 @@ pub const BuildEnv = struct {
             if (coord.getPackage(platform_name)) |platform_coord_pkg| {
                 // A selected platform that is itself the build root was
                 // already queued above; marking it is sufficient here.
-                if (!entry_is_only_root and !std.mem.eql(u8, platform_name, pkg_name)) {
+                if (!entry_is_only_root and diagram_starts == null and !std.mem.eql(u8, platform_name, pkg_name)) {
                     const plat_module_name = base.module_path.getModuleName(pf_pkg.root_file);
                     const plat_root_id = try platform_coord_pkg.ensureModule(self.gpa, plat_module_name, pf_pkg.root_file);
                     if (platform_coord_pkg.modules.items[plat_root_id].phase == .Parse) {
@@ -1391,6 +1503,43 @@ pub const BuildEnv = struct {
         try self.finishCheckedProgram();
     }
 
+    /// The modules this build starts from in place of its root file: the ones
+    /// it diagrams, unless they include a file the build starts from anyway:
+    /// its root file, which imports the others, or its platform's, which
+    /// needs the root file to supply what it requires. A package whose source
+    /// root the caller chose resolves its imports through its root module, so
+    /// a build of one starts there.
+    fn diagramStarts(self: *const BuildEnv, pkg_root_file: []const u8) ?*const ExpectDiagramDemand.Modules {
+        const modules = switch (self.expect_diagram_demand) {
+            .effectful, .every => return null,
+            .modules => |modules| modules,
+        };
+        if (self.root_source_dir_override != null) return null;
+        if (modules.contains(self.entry_module_abs orelse pkg_root_file)) return null;
+        if (self.selected_platform_package_name) |platform_name| {
+            const platform = self.packages.get(platform_name) orelse
+                base.invariant("build env invariant violated: the selected platform names no package", .{});
+            if (modules.contains(platform.root_file)) return null;
+        }
+        return modules;
+    }
+
+    /// Queue each of `modules` as the build of the root file that reached it
+    /// did: an ordinary module of its package.
+    fn enqueueDiagramStarts(self: *BuildEnv, coord: *Coordinator, modules: *const ExpectDiagramDemand.Modules) CompileDiscoveredError!void {
+        for (modules.keys(), modules.values()) |path, start| {
+            // A package whose definition changed since that build may be gone.
+            const pkg = coord.getPackage(start.package) orelse return error.FileNotFound;
+            const module_id = try pkg.ensureModule(self.gpa, start.name, path);
+            const module = &pkg.modules.items[module_id];
+            module.depth = 0;
+            pkg.remaining_modules += 1;
+            coord.total_remaining += 1;
+            if (self.diagram_start == null) self.diagram_start = .{ .package = pkg.name, .module_id = module_id };
+            try coord.enqueueParseTask(pkg.name, module_id);
+        }
+    }
+
     pub fn finishCheckedProgram(self: *BuildEnv) CompileDiscoveredError!void {
         const coord = self.coordinator orelse
             base.invariant("build env invariant violated: checked program finished before coordinator initialization", .{});
@@ -1405,6 +1554,7 @@ pub const BuildEnv = struct {
         self.executable_artifacts_finalized = coord.hasCheckedProgram();
 
         try self.resolvePlatformTargetConfigConstants();
+        try self.reportEffectfulExpectsWithoutIsolatedHost(coord);
 
         try self.emitCoordinatorReports();
 
@@ -1563,6 +1713,26 @@ pub const BuildEnv = struct {
         header_info.public_surface = .{};
     }
 
+    fn setPackagePublicModules(self: *BuildEnv, pkg: *Package, exposes: package_resolution.Exposes) (Allocator.Error || error{PathOutsideWorkspace})!void {
+        const modules = switch (exposes) {
+            .modules => |modules| modules,
+            .escapes_package_root => return error.PathOutsideWorkspace,
+        };
+        var surface: PublicSurface = .{};
+        errdefer surface.deinit(self.gpa);
+        try surface.modules.ensureTotalCapacityPrecise(self.gpa, modules.len);
+        for (modules) |module| {
+            const name = try self.gpa.dupe(u8, module.name);
+            errdefer self.gpa.free(name);
+            const target = try self.gpa.dupe(u8, module.target);
+            errdefer self.gpa.free(target);
+            const nested_type = if (module.nested_type) |nested| try self.gpa.dupe(u8, nested) else null;
+            surface.modules.appendAssumeCapacity(.{ .name = name, .target = target, .nested_type = nested_type });
+        }
+        self.clearPackagePublicSurface(pkg);
+        pkg.public_surface = surface;
+    }
+
     fn setHeaderPublicSurface(
         self: *BuildEnv,
         info: *HeaderInfo,
@@ -1587,7 +1757,7 @@ pub const BuildEnv = struct {
         const source_read = self.readSourceFile(file_abs) catch |err| {
             const report = blk: switch (err) {
                 error.FileNotFound => {
-                    var report = try Report.initWithPath(self.gpa, "File Not Found", "I could not find the file ", file_abs, ".", .fatal);
+                    var report = try Report.initWithPath(self.gpa, "File Not Found", "I could not find the file ", file_abs, ".", .fatal, .build);
                     try report.document.addText("Make sure the file exists and you do not have any typos in its name or path.");
                     break :blk report;
                 },
@@ -1597,7 +1767,7 @@ pub const BuildEnv = struct {
                 error.OutOfMemory,
                 error.StreamTooLong,
                 => {
-                    var other_report = try Report.initWithPath(self.gpa, "Could Not Read File", "I could not read the file ", file_abs, ".", .fatal);
+                    var other_report = try Report.initWithPath(self.gpa, "Could Not Read File", "I could not read the file ", file_abs, ".", .fatal, .build);
                     try other_report.document.addText("I did get the following error: ");
                     try other_report.addErrorMessage(@errorName(err));
                     try other_report.document.addText("Make sure the file can be read.");
@@ -2027,11 +2197,21 @@ pub const BuildEnv = struct {
         }
 
         // Transfer each dependency package's public-name-to-source-target map.
-        // Platform headers additionally provide target metadata and expose
-        // modules directly to their root application.
+        // Resolution recorded every package's; platform headers additionally
+        // provide target metadata and expose modules directly to their root
+        // application, so each platform is parsed here.
         for (resolved_packages, 0..) |package, i| {
             if (i == package_resolution.Resolved.root_index) continue;
-            if (package.kind != .package and package.kind != .platform) continue;
+            switch (package.kind) {
+                .package => {
+                    const child_pkg = self.packages.getPtr(package_keys.identity(i)) orelse base.invariant("every resolved package was registered above", .{});
+                    const exposes = package.exposes orelse base.invariant("resolution records the exposes of every package dependency", .{});
+                    try self.setPackagePublicModules(child_pkg, exposes);
+                    continue;
+                },
+                .platform => {},
+                .app, .module => continue,
+            }
 
             var child_info = try self.parseHeaderDeps(package.root_file);
             defer child_info.deinit(self.gpa);
@@ -2139,7 +2319,7 @@ pub const BuildEnv = struct {
     }
 
     fn emitWorkspaceReport(self: *BuildEnv, title: []const u8, msg: []const u8) Allocator.Error!void {
-        const rep = try Report.init(self.gpa, title, msg, .runtime_error);
+        const rep = try Report.init(self.gpa, title, msg, .runtime_error, .build);
         // Route through OrderedSink with a stable fully-qualified identity so it participates in ordering.
         // We use "workspace:root" as the fq module identity.
         try self.sink.emitReport("workspace", "root", rep);
@@ -2187,6 +2367,7 @@ pub const BuildEnv = struct {
             "Absolute Platform Path",
             "Absolute paths are not allowed for platform specifications.",
             .runtime_error,
+            .source,
         );
         errdefer report.deinit();
         try report.document.addText("    ");
@@ -2224,6 +2405,27 @@ pub const BuildEnv = struct {
         return error.MissingTargetFile;
     }
 
+    /// Report every file the selected platform's isolated-effects link
+    /// `spec` declares that does not exist.
+    pub fn validateIsolatedTargetFiles(self: *BuildEnv, spec: targets_config_mod.TargetLinkSpec) BuildError!void {
+        const name = self.selected_platform_package_name orelse return;
+        const platform = self.packages.get(name) orelse return;
+        const targets_config = platform.targets_config orelse return;
+        const validation = try targets_config.validateLinkSpecFilesExist(self.gpa, self.filesystem, platform.root_dir, spec);
+        defer validation.deinit(self.gpa);
+        if (!validation.hasErrors()) return;
+
+        for (validation.issues) |issue| {
+            switch (issue) {
+                .missing_inputs_directory => |info| try self.emitMissingTargetInputsDirectoryReport(platform.root_file, info),
+                .missing_target_file => |info| try self.emitMissingTargetFileReport(platform.root_file, info),
+            }
+        }
+        try self.makeWorkspaceReportsDrainable();
+        if (validation.hasMissingInputsDirectory()) return error.MissingFilesDirectory;
+        return error.MissingTargetFile;
+    }
+
     pub fn validateDiscoveredPlatformTargetFilesForCurrentTarget(self: *BuildEnv) BuildError!void {
         var pkg_it = self.packages.iterator();
         while (pkg_it.next()) |entry| {
@@ -2245,7 +2447,7 @@ pub const BuildEnv = struct {
         );
         defer self.gpa.free(headline);
 
-        var report = try Report.init(self.gpa, "Missing Files Directory", headline, .runtime_error);
+        var report = try Report.init(self.gpa, "Missing Files Directory", headline, .runtime_error, .build);
         try report.document.addText("Platform: ");
         try report.document.addAnnotated(platform_source_path, .path);
         try report.document.addLineBreak();
@@ -2269,7 +2471,7 @@ pub const BuildEnv = struct {
         );
         defer self.gpa.free(headline);
 
-        var report = try Report.init(self.gpa, "Missing Target File", headline, .runtime_error);
+        var report = try Report.init(self.gpa, "Missing Target File", headline, .runtime_error, .build);
         try report.document.addText("Platform: ");
         try report.document.addAnnotated(platform_source_path, .path);
         try report.document.addLineBreak();
@@ -2470,21 +2672,15 @@ pub const BuildEnv = struct {
         }
     }
 
-    fn remapSyntheticRootReport(self: *BuildEnv, report: *Report) Allocator.Error!void {
-        if (self.synthetic_root_original_path == null or self.synthetic_root_original_source == null) return;
-
+    /// Point `report` at the synthetic root's original source, whose lines
+    /// start at `original_line_starts`.
+    fn remapSyntheticRootReport(self: *BuildEnv, report: *Report, original_line_starts: []const u32) Allocator.Error!void {
         if (report.file) |file| {
             if (self.syntheticRootDisplayPath(file)) |original_path| try report.setFile(original_path);
         }
 
-        var original_line_starts = try base.RegionInfo.findLineStarts(self.gpa, self.synthetic_root_original_source.?);
-        defer original_line_starts.deinit(self.gpa);
         for (report.document.elements.items) |*element| {
-            try self.remapSyntheticRootDocumentElement(
-                &report.document,
-                element,
-                original_line_starts.items(),
-            );
+            try self.remapSyntheticRootDocumentElement(&report.document, element, original_line_starts);
         }
     }
 
@@ -2499,6 +2695,14 @@ pub const BuildEnv = struct {
 
         var noted_pkgs = std.StringHashMapUnmanaged(void){};
         defer noted_pkgs.deinit(self.gpa);
+
+        // The lines of a synthetic root's original source, which every report
+        // is remapped to.
+        var original_line_starts = if (self.synthetic_root_original_path != null and drained.len != 0)
+            if (self.synthetic_root_original_source) |source| try base.RegionInfo.findLineStarts(self.gpa, source) else null
+        else
+            null;
+        defer if (original_line_starts) |*line_starts| line_starts.deinit(self.gpa);
 
         var out = try self.gpa.alloc(DrainedModuleReports, drained.len);
         var i: usize = 0;
@@ -2528,8 +2732,8 @@ pub const BuildEnv = struct {
                 }
             }
 
-            for (drained[i].reports) |*report| {
-                try self.remapSyntheticRootReport(report);
+            if (original_line_starts) |line_starts| {
+                for (drained[i].reports) |*report| try self.remapSyntheticRootReport(report, line_starts.items());
             }
 
             out[i] = .{
@@ -2750,6 +2954,9 @@ pub const BuildEnv = struct {
                     const module_env = mod.moduleEnv() orelse continue;
                     try self.appendFileDependencyWatchInputStates(&inputs, &seen, mod.canonicalSourceDir(), module_env);
                 }
+                for (pkg.missing_import_sources.items) |path| {
+                    try self.appendWatchInputState(&inputs, &seen, path, .missing);
+                }
             }
         }
 
@@ -2794,6 +3001,7 @@ pub const BuildEnv = struct {
                         try Owned.append(allocator, &inputs, path, state);
                     };
                 }
+                for (pkg.*.missing_import_sources.items) |path| try Owned.append(allocator, &inputs, path, .missing);
             }
         }
         return inputs.toOwnedSlice(allocator);
@@ -2914,6 +3122,18 @@ pub const BuildEnv = struct {
             const pkg = entry.value_ptr.*;
             for (pkg.modules.items) |*mod| {
                 if (std.mem.eql(u8, mod.path, importer_path)) return coord.importedModuleEnv(pkg, mod, import_name);
+            }
+        }
+        return null;
+    }
+
+    /// What the module at `importer_path` imports as `import_name`.
+    pub fn importedTarget(self: *BuildEnv, importer_path: []const u8, import_name: []const u8) ?can.ImportResolution.ResolvedImport.Available {
+        const coord = self.coordinator orelse return null;
+        var packages = coord.packages.valueIterator();
+        while (packages.next()) |pkg| {
+            for (pkg.*.modules.items) |*mod| {
+                if (std.mem.eql(u8, mod.path, importer_path)) return coord.importedTarget(pkg.*, mod, import_name);
             }
         }
         return null;
@@ -3099,6 +3319,76 @@ pub const BuildEnv = struct {
         const keys = try allocator.alloc(check.CheckedArtifact.CheckedModuleArtifactKey, entries.items.len);
         for (entries.items, keys) |entry, *key| key.* = entry.key;
         return keys;
+    }
+
+    /// Report every `expect!` `roc test` would run when the selected platform
+    /// declares no isolated-effects link for any target, since nothing could
+    /// ever run it (design.md "Isolated Effects").
+    fn reportEffectfulExpectsWithoutIsolatedHost(self: *BuildEnv, coord: *Coordinator) Allocator.Error!void {
+        const platform_name = self.selected_platform_package_name orelse return;
+        // The default platform's host is the compiler's own, and the compiler
+        // links it for isolated effects on every target that runs it.
+        if (self.synthetic_root_platform_identity) return;
+        const platform = self.packages.get(platform_name) orelse return;
+        if (platform.targets_config) |config| {
+            if (config.supportsIsolatedEffects()) return;
+        }
+
+        var test_owned_packages = try self.collectTestOwnedPackages(self.gpa);
+        defer test_owned_packages.deinit(self.gpa);
+        var pkg_it = coord.packages.iterator();
+        while (pkg_it.next()) |entry| {
+            if (!test_owned_packages.contains(entry.key_ptr.*)) continue;
+            for (entry.value_ptr.*.modules.items) |*mod| {
+                const artifact = mod.checkedArtifact() orelse continue;
+                const env = artifact.moduleEnv();
+                var effectful_expects = artifact.root_requests.effectfulExpectRequests().iterator();
+                while (effectful_expects.next()) |root| {
+                    const statement = switch (root.source) {
+                        .statement => |statement| statement,
+                        .def, .expr, .required_binding, .hoisted, .literal, .literal_argument => base.invariant(
+                            "build env invariant violated: an expect! root was not published from an expect statement",
+                            .{},
+                        ),
+                    };
+                    var report = try Report.init(
+                        self.gpa,
+                        "Platform Cannot Run Effectful Expects",
+                        "This expect! can never run, because this app's platform has no isolated-effects host.",
+                        .runtime_error,
+                        .source,
+                    );
+                    errdefer report.deinit();
+                    const owned_path = try report.addOwnedString(mod.path);
+                    try report.document.addSourceRegion(
+                        env.calcRegionInfo(env.store.getStatementRegion(statement)),
+                        .error_highlight,
+                        owned_path,
+                        env.getSourceAll(),
+                        env.getLineStartsAll(),
+                    );
+                    try report.document.addLineBreak();
+                    try report.document.addReflowingText("roc test runs each expect! in a process linked with a host the platform builds for that purpose. This platform declares none: its ");
+                    try report.document.addInlineCode("targets");
+                    try report.document.addReflowingText(" section has neither an ");
+                    try report.document.addInlineCode("isolated");
+                    try report.document.addReflowingText(" entry nor a target with ");
+                    try report.document.addInlineCode("isolated_inputs");
+                    try report.document.addReflowingText(".");
+                    try report.document.addLineBreaks(2);
+                    try report.document.addText("Platform: ");
+                    const owned_platform = try report.addOwnedString(platform.root_file);
+                    try report.document.addAnnotated(owned_platform, .path);
+                    report.lacks_isolated_effects_host = .{
+                        .platform_path = owned_platform,
+                        .expect_offset = env.store.getStatementRegion(statement).start.offset,
+                    };
+                    try report.document.addLineBreaks(2);
+                    try report.document.addReflowingText("Use a plain expect for anything that performs no effects, or use a platform that supports isolated effects.");
+                    try mod.reports.append(self.gpa, report);
+                }
+            }
+        }
     }
 
     fn collectTestOwnedPackages(
@@ -3492,11 +3782,16 @@ pub const BuildEnv = struct {
         return root.semanticData();
     }
 
-    /// The checked artifact of the module the command names: its root
-    /// package's root module, whatever kind of module it is.
+    /// The checked artifact of the module the build started from: its root
+    /// package's root module, whatever kind of module it is, or the first of
+    /// the modules it diagrams (`diagram_start`).
     pub fn rootModuleCheckedArtifact(self: *BuildEnv) ?*const check.CheckedArtifact.CheckedModuleArtifact {
         const root_name = self.discovered_pkg_name orelse return null;
         const coord = self.coordinator orelse return null;
+        if (self.diagram_start) |start| {
+            const module = coord.packages.get(start.package).?.getModule(start.module_id) orelse return null;
+            return (module.semanticData() orelse return null).checked_artifact;
+        }
         const pkg = coord.packages.get(root_name) orelse return null;
         const root_id = pkg.root_module_id orelse return null;
         const root = pkg.getModule(root_id) orelse return null;
@@ -3552,6 +3847,12 @@ pub const BuildEnv = struct {
             try artifacts.append(allocator, artifact);
         }
         return artifacts.toOwnedSlice(allocator);
+    }
+
+    /// Register the constant store of every checked module of this build
+    /// with `index` (`Coordinator.registerConstStores`).
+    pub fn registerConstStores(self: *BuildEnv, index: *check.ConstStore.ImageIndex) Allocator.Error!void {
+        try self.builtCoordinator().registerConstStores(index);
     }
 
     /// The digests of every checked module of this build, its link.
@@ -3677,7 +3978,7 @@ pub const BuildEnv = struct {
         region: base.Region,
         config: reporting.ReportingConfig,
     ) Allocator.Error!void {
-        var report = try Report.init(self.gpa, "`dbg` in Optimized Build", "", .warning);
+        var report = try Report.init(self.gpa, "`dbg` in Optimized Build", "", .warning, .source);
         defer report.deinit();
 
         try report.headline.addReflowingText("This optimized build was compiled from a ");
@@ -3786,22 +4087,25 @@ pub const BuildEnv = struct {
         regions: *std.ArrayList(base.Region),
         statement_idx: CIR.Statement.Idx,
     ) Allocator.Error!void {
-        switch (env.store.getStatement(statement_idx)) {
-            inline .s_decl, .s_var, .s_reassign, .s_expr => |stmt| try collectDbgRegionsInExpr(allocator, env, regions, stmt.expr),
+        switch (env.store.statementKind(statement_idx)) {
+            inline .s_decl, .s_var, .s_reassign, .s_expr => |kind| try collectDbgRegionsInExpr(allocator, env, regions, @field(env.store.statementView(statement_idx), @tagName(kind)).get(.expr)),
             .s_expect => {},
-            .s_dbg => |stmt| {
+            .s_dbg => {
+                const stmt = env.store.statementView(statement_idx).s_dbg.decode();
                 try regions.append(allocator, env.store.getStatementRegion(statement_idx));
                 try collectDbgRegionsInExpr(allocator, env, regions, stmt.expr);
             },
-            .s_for => |stmt| {
+            .s_for => {
+                const stmt = env.store.statementView(statement_idx).s_for.decode();
                 try collectDbgRegionsInExpr(allocator, env, regions, stmt.expr);
                 try collectDbgRegionsInExpr(allocator, env, regions, stmt.body);
             },
-            inline .s_while, .s_infinite_loop, .s_breakable_loop => |stmt| {
+            inline .s_while, .s_infinite_loop, .s_breakable_loop => |kind| {
+                const stmt = @field(env.store.statementView(statement_idx), @tagName(kind)).decode();
                 try collectDbgRegionsInExpr(allocator, env, regions, stmt.cond);
                 try collectDbgRegionsInExpr(allocator, env, regions, stmt.body);
             },
-            .s_return => |stmt| try collectDbgRegionsInExpr(allocator, env, regions, stmt.expr),
+            .s_return => try collectDbgRegionsInExpr(allocator, env, regions, env.store.statementView(statement_idx).s_return.get(.expr)),
             .s_crash,
             .s_var_uninitialized,
             .s_break,
@@ -3833,24 +4137,27 @@ pub const BuildEnv = struct {
         regions: *std.ArrayList(base.Region),
         expr_idx: CIR.Expr.Idx,
     ) Allocator.Error!void {
-        switch (env.store.getExpr(expr_idx)) {
-            .e_str => |str| try collectDbgRegionsInExprSpan(allocator, env, regions, str.span),
-            .e_list => |list| try collectDbgRegionsInExprSpan(allocator, env, regions, list.elems),
-            .e_tuple => |tuple| try collectDbgRegionsInExprSpan(allocator, env, regions, tuple.elems),
-            .e_record => |record| {
+        switch (env.store.exprKind(expr_idx)) {
+            .e_str => try collectDbgRegionsInExprSpan(allocator, env, regions, env.store.exprView(expr_idx).e_str.get(.span)),
+            .e_list => try collectDbgRegionsInExprSpan(allocator, env, regions, env.store.exprView(expr_idx).e_list.get(.elems)),
+            .e_tuple => try collectDbgRegionsInExprSpan(allocator, env, regions, env.store.exprView(expr_idx).e_tuple.get(.elems)),
+            .e_record => {
+                const record = env.store.exprView(expr_idx).e_record.decode();
                 if (record.ext) |ext| try collectDbgRegionsInExpr(allocator, env, regions, ext);
                 for (env.store.sliceRecordFields(record.fields)) |field_idx| {
                     try collectDbgRegionsInExpr(allocator, env, regions, env.store.getRecordField(field_idx).value);
                 }
             },
-            .e_block => |block| {
+            .e_block => {
+                const block = env.store.exprView(expr_idx).e_block.decode();
                 var offset: usize = 0;
                 while (offset < block.stmts.span.len) : (offset += 1) {
                     try collectDbgRegionsInStatement(allocator, env, regions, env.store.statementAt(block.stmts, offset));
                 }
                 try collectDbgRegionsInExpr(allocator, env, regions, block.final_expr);
             },
-            .e_if => |if_expr| {
+            .e_if => {
+                const if_expr = env.store.exprView(expr_idx).e_if.decode();
                 for (env.store.sliceIfBranches(if_expr.branches)) |branch_idx| {
                     const branch = env.store.getIfBranch(branch_idx);
                     try collectDbgRegionsInExpr(allocator, env, regions, branch.cond);
@@ -3858,7 +4165,8 @@ pub const BuildEnv = struct {
                 }
                 try collectDbgRegionsInExpr(allocator, env, regions, if_expr.final_else);
             },
-            .e_match => |match_expr| {
+            .e_match => {
+                const match_expr = env.store.exprView(expr_idx).e_match.decode();
                 try collectDbgRegionsInExpr(allocator, env, regions, match_expr.cond);
                 for (env.store.sliceMatchBranches(match_expr.branches)) |branch_idx| {
                     const branch = env.store.getMatchBranch(branch_idx);
@@ -3866,56 +4174,65 @@ pub const BuildEnv = struct {
                     try collectDbgRegionsInExpr(allocator, env, regions, branch.value);
                 }
             },
-            .e_call => |call| {
+            .e_call => {
+                const call = env.store.exprView(expr_idx).e_call.decode();
                 try collectDbgRegionsInExpr(allocator, env, regions, call.func);
                 try collectDbgRegionsInExprSpan(allocator, env, regions, call.args);
             },
-            .e_lambda => |lambda| try collectDbgRegionsInExpr(allocator, env, regions, lambda.body),
-            .e_closure => |closure| try collectDbgRegionsInExpr(allocator, env, regions, closure.lambda_idx),
-            .e_nominal => |nominal| try collectDbgRegionsInExpr(allocator, env, regions, nominal.backing_expr),
-            .e_nominal_external => |nominal| try collectDbgRegionsInExpr(allocator, env, regions, nominal.backing_expr),
-            .e_binop => |binop| {
+            .e_lambda => try collectDbgRegionsInExpr(allocator, env, regions, env.store.exprView(expr_idx).e_lambda.get(.body)),
+            .e_closure => try collectDbgRegionsInExpr(allocator, env, regions, env.store.exprView(expr_idx).e_closure.get(.lambda_idx)),
+            .e_nominal => try collectDbgRegionsInExpr(allocator, env, regions, env.store.exprView(expr_idx).e_nominal.get(.backing_expr)),
+            .e_nominal_external => try collectDbgRegionsInExpr(allocator, env, regions, env.store.exprView(expr_idx).e_nominal_external.get(.backing_expr)),
+            .e_binop => {
+                const binop = env.store.exprView(expr_idx).e_binop.decode();
                 try collectDbgRegionsInExpr(allocator, env, regions, binop.lhs);
                 try collectDbgRegionsInExpr(allocator, env, regions, binop.rhs);
             },
-            .e_unary_minus => |unary| try collectDbgRegionsInExpr(allocator, env, regions, unary.expr),
-            .e_field_access => |field| try collectDbgRegionsInExpr(allocator, env, regions, field.receiver),
-            inline .e_method_call, .e_dispatch_call => |call| {
+            .e_unary_minus => try collectDbgRegionsInExpr(allocator, env, regions, env.store.exprView(expr_idx).e_unary_minus.get(.expr)),
+            .e_field_access => try collectDbgRegionsInExpr(allocator, env, regions, env.store.exprView(expr_idx).e_field_access.get(.receiver)),
+            inline .e_method_call, .e_dispatch_call => |kind| {
+                const call = @field(env.store.exprView(expr_idx), @tagName(kind)).decode();
                 try collectDbgRegionsInExpr(allocator, env, regions, call.receiver);
                 try collectDbgRegionsInExprSpan(allocator, env, regions, call.args);
             },
-            .e_interpolation => |interpolation| {
+            .e_interpolation => {
+                const interpolation = env.store.exprView(expr_idx).e_interpolation.decode();
                 try collectDbgRegionsInExpr(allocator, env, regions, interpolation.first);
                 try collectDbgRegionsInExprSpan(allocator, env, regions, interpolation.parts);
             },
-            .e_structural_eq => |eq| {
+            .e_structural_eq => {
+                const eq = env.store.exprView(expr_idx).e_structural_eq.decode();
                 try collectDbgRegionsInExpr(allocator, env, regions, eq.lhs);
                 try collectDbgRegionsInExpr(allocator, env, regions, eq.rhs);
             },
-            .e_structural_hash => |hash| {
+            .e_structural_hash => {
+                const hash = env.store.exprView(expr_idx).e_structural_hash.decode();
                 try collectDbgRegionsInExpr(allocator, env, regions, hash.value);
                 try collectDbgRegionsInExpr(allocator, env, regions, hash.hasher);
             },
-            .e_method_eq => |eq| {
+            .e_method_eq => {
+                const eq = env.store.exprView(expr_idx).e_method_eq.decode();
                 try collectDbgRegionsInExpr(allocator, env, regions, eq.lhs);
                 try collectDbgRegionsInExpr(allocator, env, regions, eq.rhs);
             },
-            .e_type_method_call => |call| try collectDbgRegionsInExprSpan(allocator, env, regions, call.args),
-            .e_type_dispatch_call => |call| try collectDbgRegionsInExprSpan(allocator, env, regions, call.args),
-            .e_tuple_access => |access| try collectDbgRegionsInExpr(allocator, env, regions, access.tuple),
-            .e_dbg => |dbg| {
+            .e_type_method_call => try collectDbgRegionsInExprSpan(allocator, env, regions, env.store.exprView(expr_idx).e_type_method_call.get(.args)),
+            .e_type_dispatch_call => try collectDbgRegionsInExprSpan(allocator, env, regions, env.store.exprView(expr_idx).e_type_dispatch_call.get(.args)),
+            .e_tuple_access => try collectDbgRegionsInExpr(allocator, env, regions, env.store.exprView(expr_idx).e_tuple_access.get(.tuple)),
+            .e_dbg => {
+                const dbg = env.store.exprView(expr_idx).e_dbg.decode();
                 try regions.append(allocator, env.store.getExprRegion(expr_idx));
                 try collectDbgRegionsInExpr(allocator, env, regions, dbg.expr);
             },
-            .e_expect_err => |expect_err| try collectDbgRegionsInExpr(allocator, env, regions, expect_err.expr),
+            .e_expect_err => try collectDbgRegionsInExpr(allocator, env, regions, env.store.exprView(expr_idx).e_expect_err.get(.expr)),
             .e_expect => {},
-            .e_return => |ret| try collectDbgRegionsInExpr(allocator, env, regions, ret.expr),
-            .e_for => |for_expr| {
+            .e_return => try collectDbgRegionsInExpr(allocator, env, regions, env.store.exprView(expr_idx).e_return.get(.expr)),
+            .e_for => {
+                const for_expr = env.store.exprView(expr_idx).e_for.decode();
                 try collectDbgRegionsInExpr(allocator, env, regions, for_expr.expr);
                 try collectDbgRegionsInExpr(allocator, env, regions, for_expr.body);
             },
-            .e_run_low_level => |run| try collectDbgRegionsInExprSpan(allocator, env, regions, run.args),
-            .e_tag => |tag| try collectDbgRegionsInExprSpan(allocator, env, regions, tag.args),
+            .e_run_low_level => try collectDbgRegionsInExprSpan(allocator, env, regions, env.store.exprView(expr_idx).e_run_low_level.get(.args)),
+            .e_tag => try collectDbgRegionsInExprSpan(allocator, env, regions, env.store.exprView(expr_idx).e_tag.get(.args)),
             .e_num,
             .e_frac_f32,
             .e_frac_f64,
@@ -4137,7 +4454,7 @@ test "BuildEnv collectWatchInputStates resolves file dependencies from module so
         1,
         roc_target.RocTarget.detectNative(),
         env.builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compatibilityId(),
         null,
         env.filesystem,
         .lss,
@@ -4749,4 +5066,21 @@ test "findModuleByQualifiedNameInPackage strictly preserves shorthand identity a
     coord.app_package_name = "app";
     const null_pkg_res = env.findModuleByQualifiedNameInPackage(null, "dep.RealModule");
     try std.testing.expect(null_pkg_res == null);
+}
+
+/// Environment for the empty-variable cache tests: every cache variable is
+/// set but empty, except HOME.
+fn emptyCacheEnvVar(_: ?*anyopaque, _: std.Io, key: []const u8, allocator: Allocator) CoreCtx.GetEnvVarError![]u8 {
+    if (std.mem.eql(u8, key, "HOME")) return allocator.dupe(u8, "/home/user");
+    return allocator.dupe(u8, "");
+}
+
+test "packagesCacheDir treats empty environment variables as unset" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx = CoreCtx.testing(std.testing.allocator, arena.allocator());
+    ctx.vtable.getEnvVar = &emptyCacheEnvVar;
+    const dir = try packagesCacheDir(ctx, arena.allocator());
+    try std.testing.expectEqualStrings("/home/user/.cache/roc/packages", dir);
 }

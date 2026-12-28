@@ -290,7 +290,7 @@ pub const tests = [_]TestCase{
         .expected = .{ .inspect_str = "\"232\"" },
     },
     .{
-        .name = "issue 11992: local value captures itself through a function field",
+        .name = "issue 11992: local value holding a function that refers to it is rejected",
         .source_kind = .module,
         .source =
         \\Thing := { call : {} -> [Again(Thing), Done] }
@@ -298,147 +298,15 @@ pub const tests = [_]TestCase{
         \\    thing : Thing
         \\    thing = { call: |{}| Again(thing) }
         \\    match (thing.call)({}) {
-        \\        Again(next) => match (next.call)({}) {
-        \\            Again(_) => "again twice"
-        \\            Done => "done"
-        \\        }
+        \\        Again(_) => "again"
         \\        Done => "done"
         \\    }
         \\}
         ,
-        .expected = .{ .inspect_str = "\"again twice\"" },
+        .expected = .{ .problem = {} },
     },
     .{
-        .name = "issue 11992: recursive local value also captures runtime values",
-        .source_kind = .module,
-        .source =
-        \\Thing := { call : {} -> [Again(Thing), Done], name : Str }
-        \\walk : Thing, U64, Str -> Str
-        \\walk = |t, n, acc| if n == 0 acc else match (t.call)({}) {
-        \\    Again(next) => walk(next, n - 1, acc.concat(next.name))
-        \\    Done => acc
-        \\}
-        \\make : Str -> Thing
-        \\make = |name| {
-        \\    thing : Thing
-        \\    thing = { call: |{}| Again(thing), name: name.concat("!") }
-        \\    thing
-        \\}
-        \\main = walk(make(Str.repeat("ab", 2)), 3, "")
-        ,
-        .expected = .{ .inspect_str = "\"abab!abab!abab!\"" },
-    },
-    .{
-        .name = "issue 11992: recursive tuple destructure captures a sibling binder",
-        .source_kind = .module,
-        .source =
-        \\make : U64 -> U64
-        \\make = |base| {
-        \\    (f, n) = (|{}| n + 1, base)
-        \\    f({})
-        \\}
-        \\main = make(41)
-        ,
-        .expected = .{ .inspect_str = "42" },
-    },
-    .{
-        .name = "issue 11992: recursive record destructure binds mutually recursive functions",
-        .source_kind = .module,
-        .source =
-        \\parity : U64 -> (Bool, Bool)
-        \\parity = |k| {
-        \\    { even, odd } = {
-        \\        even: |x| if x == 0 Bool.True else odd(x - 1),
-        \\        odd: |x| if x == 0 Bool.False else even(x - 1),
-        \\    }
-        \\    (even(k), odd(k))
-        \\}
-        \\main = parity(7)
-        ,
-        .expected = .{ .inspect_str = "(False, True)" },
-    },
-    .{
-        .name = "issue 11992: recursive destructure with record rest and nested tuple",
-        .source_kind = .module,
-        .source =
-        \\sums : U64 -> (U64, U64)
-        \\sums = |k| {
-        \\    { get, ..rest } = { get: |{}| rest.n + k, n: 5 }
-        \\    (g, (m, z)) = (|{}| m + z, (k, 3))
-        \\    (get({}), g({}))
-        \\}
-        \\main = sums(10)
-        ,
-        .expected = .{ .inspect_str = "(15, 13)" },
-    },
-    .{
-        .name = "issue 11992: recursive value from an if that reassigns a var",
-        .source_kind = .module,
-        .source =
-        \\Thing := { call : {} -> [Again(Thing), Done], n : U64 }
-        \\run : U64 -> (U64, U64)
-        \\run = |k| {
-        \\    var $count = 0
-        \\    thing : Thing
-        \\    thing = if k == 0 {
-        \\        $count = 5
-        \\        { call: |{}| Again(thing), n: 1 }
-        \\    } else {
-        \\        { call: |{}| Done, n: 2 }
-        \\    }
-        \\    match (thing.call)({}) {
-        \\        Again(next) => (next.n, $count)
-        \\        Done => (thing.n, $count)
-        \\    }
-        \\}
-        \\main = (run(0), run(1))
-        ,
-        .expected = .{ .inspect_str = "((1, 5), (2, 0))" },
-    },
-    .{
-        .name = "issue 11992: recursive value from a match that reassigns a var",
-        .source_kind = .module,
-        .source =
-        \\Thing := { call : {} -> [Again(Thing), Done], n : U64 }
-        \\run : U64 -> (U64, U64)
-        \\run = |k| {
-        \\    var $hits = 0
-        \\    thing : Thing
-        \\    thing = match k {
-        \\        10 => {
-        \\            $hits = $hits + 1
-        \\            { call: |{}| Again(thing), n: 7 }
-        \\        }
-        \\        _ => { call: |{}| Done, n: 8 }
-        \\    }
-        \\    match (thing.call)({}) {
-        \\        Again(next) => (next.n, $hits)
-        \\        Done => (thing.n, $hits)
-        \\    }
-        \\}
-        \\main = (run(10), run(3))
-        ,
-        .expected = .{ .inspect_str = "((7, 1), (8, 0))" },
-    },
-    .{
-        .name = "issue 11992: recursive tag destructure of a nominal value",
-        .source_kind = .module,
-        .source =
-        \\Thing := { call : {} -> [Again(Thing), Done], n : U64 }
-        \\run : U64 -> U64
-        \\run = |k| {
-        \\    Wrapped(t) = Wrapped(Thing.{ call: |{}| Again(t), n: k + 3 })
-        \\    match (t.call)({}) {
-        \\        Again(next) => next.n
-        \\        Done => 0
-        \\    }
-        \\}
-        \\main = run(4)
-        ,
-        .expected = .{ .inspect_str = "7" },
-    },
-    .{
-        .name = "issue 11992: unannotated local recursive value reports anonymous recursion",
+        .name = "issue 11992: unannotated local value holding a function that refers to it is rejected",
         .source_kind = .module,
         .source =
         \\main = {
@@ -706,6 +574,48 @@ pub const tests = [_]TestCase{
         .source_kind = .module,
         .source = @import("issue_11626_source.zig").source ++ "\nmain = (run(\"\", stats_page), run(\"\", lead_page), run(\"ok\", stats_page), run(\"ok\", lead_page))\n",
         .expected = .{ .inspect_str = "(Err(NotFound(IndexStats)), Err(NotFound(LeadMissing)), Ok(\"stats\"), Ok(\"lead\"))" },
+    },
+    // A constant whose rows a program's joins widened is stored at its
+    // declared rows, so its image is written at the declared layout, each tag
+    // at its variant of the same name (design.md "Stored Images").
+    .{
+        .name = "issue 11626: a constant of joined rows is stored at its declared rows",
+        .source_kind = .module,
+        .source = @import("issue_11626_source.zig").source ++
+            \\
+            \\pair : (Try(Str, [NotFound([IndexStats])]), Try(Str, [NotFound([LeadMissing])]))
+            \\pair = (stats_page(""), lead_page(""))
+            \\
+            \\main = pair
+            \\
+        ,
+        .expected = .{ .inspect_str = "(Err(NotFound(IndexStats)), Err(NotFound(LeadMissing)))" },
+    },
+    .{
+        .name = "issue 11626: joined rows in a record's list are stored at their declared rows",
+        .source_kind = .module,
+        .source = @import("issue_11626_source.zig").source ++
+            \\
+            \\pages : { results : List(Try(Str, [NotFound([IndexStats])])), lead : Try(Str, [NotFound([LeadMissing])]) }
+            \\pages = { results: [stats_page(""), stats_page("ok"), stats_page("")], lead: lead_page("") }
+            \\
+            \\main = pages
+            \\
+        ,
+        .expected = .{ .inspect_str = "{ lead: Err(NotFound(LeadMissing)), results: [Err(NotFound(IndexStats)), Ok(\"stats\"), Err(NotFound(IndexStats))] }" },
+    },
+    .{
+        .name = "issue 11626: joined rows in a boxed record are stored at their declared rows",
+        .source_kind = .module,
+        .source = @import("issue_11626_source.zig").source ++
+            \\
+            \\boxed : Box({ stats : Try(Str, [NotFound([IndexStats])]), lead : Try(Str, [NotFound([LeadMissing])]) })
+            \\boxed = Box.box({ stats: stats_page(""), lead: lead_page("") })
+            \\
+            \\main = Box.unbox(boxed)
+            \\
+        ,
+        .expected = .{ .inspect_str = "{ lead: Err(NotFound(LeadMissing)), stats: Err(NotFound(IndexStats)) }" },
     },
     .{
         .name = "issue 11626: composed returns carry captured callable payloads",
@@ -1381,7 +1291,7 @@ pub const tests = [_]TestCase{
             \\
             \\    personal_top_three : List(Score) -> List(Score)
             \\    personal_top_three = |scores| {
-            \\        scores->sort_desc().take_first(3)
+            \\        (scores |> sort_desc()).take_first(3)
             \\    }
             \\}
             \\
@@ -1491,7 +1401,7 @@ pub const tests = [_]TestCase{
         \\
         \\is_lowercase = |c| c >= 97
         \\
-        \\main = [100]->uppercase_help
+        \\main = [100] |> uppercase_help
         ,
         .expected = .{ .inspect_str = "[100]" },
     },
@@ -5218,5 +5128,145 @@ pub const tests = [_]TestCase{
         \\}
         ,
         .expected = .{ .inspect_str = "\"x\"" },
+    },
+    .{
+        // A function definition under a non-function annotation whose where
+        // clause constrains an introduced variable generalizes by its
+        // right-hand side, so the rejected binding's scheme quantifies the
+        // requirement-carrying variable; the polymorphic value report retires
+        // the binding instead of publishing a constant root at that scheme.
+        .name = "polymorphic value report retires a lambda binding annotated with a record extension (lss)",
+        .source_kind = .module,
+        .source =
+        \\f : {..a} where [a.g : a -> Str]
+        \\f = |_v| _v
+        \\
+        \\main = f
+        ,
+        .expected = .{ .problem_and_crash = {} },
+        .specialization_strategy = .lss,
+    },
+    .{
+        // A function definition under a non-function annotation whose where
+        // clause constrains an introduced variable generalizes by its
+        // right-hand side, so the rejected binding's scheme quantifies the
+        // requirement-carrying variable; the polymorphic value report retires
+        // the binding instead of publishing a constant root at that scheme.
+        .name = "polymorphic value report retires a lambda binding annotated with a record extension (boxy)",
+        .source_kind = .module,
+        .source =
+        \\f : {..a} where [a.g : a -> Str]
+        \\f = |_v| _v
+        \\
+        \\main = f
+        ,
+        .expected = .{ .problem_and_crash = {} },
+        .specialization_strategy = .boxy,
+        .skip = .{ .wasm = true },
+    },
+    .{
+        // A function definition under a non-function annotation whose where
+        // clause constrains an introduced variable generalizes by its
+        // right-hand side, so the rejected binding's scheme quantifies the
+        // requirement-carrying variable; the polymorphic value report retires
+        // the binding instead of publishing a constant root at that scheme.
+        .name = "polymorphic value report retires a lambda binding annotated with a list item (lss)",
+        .source_kind = .module,
+        .source =
+        \\f : List(a) where [a.g : a -> Str]
+        \\f = |_v| _v
+        \\
+        \\main = f
+        ,
+        .expected = .{ .problem_and_crash = {} },
+        .specialization_strategy = .lss,
+    },
+    .{
+        // A function definition under a non-function annotation whose where
+        // clause constrains an introduced variable generalizes by its
+        // right-hand side, so the rejected binding's scheme quantifies the
+        // requirement-carrying variable; the polymorphic value report retires
+        // the binding instead of publishing a constant root at that scheme.
+        .name = "polymorphic value report retires a lambda binding annotated with a list item (boxy)",
+        .source_kind = .module,
+        .source =
+        \\f : List(a) where [a.g : a -> Str]
+        \\f = |_v| _v
+        \\
+        \\main = f
+        ,
+        .expected = .{ .problem_and_crash = {} },
+        .specialization_strategy = .boxy,
+        .skip = .{ .wasm = true },
+    },
+    .{
+        // A function definition under a non-function annotation whose where
+        // clause constrains an introduced variable generalizes by its
+        // right-hand side, so the rejected binding's scheme quantifies the
+        // requirement-carrying variable; the polymorphic value report retires
+        // the binding instead of publishing a constant root at that scheme.
+        .name = "polymorphic value report retires a lambda binding annotated with a record field (lss)",
+        .source_kind = .module,
+        .source =
+        \\f : { x : a } where [a.g : a -> Str]
+        \\f = |_v| _v
+        \\
+        \\main = f
+        ,
+        .expected = .{ .problem_and_crash = {} },
+        .specialization_strategy = .lss,
+    },
+    .{
+        // A function definition under a non-function annotation whose where
+        // clause constrains an introduced variable generalizes by its
+        // right-hand side, so the rejected binding's scheme quantifies the
+        // requirement-carrying variable; the polymorphic value report retires
+        // the binding instead of publishing a constant root at that scheme.
+        .name = "polymorphic value report retires a lambda binding annotated with a record field (boxy)",
+        .source_kind = .module,
+        .source =
+        \\f : { x : a } where [a.g : a -> Str]
+        \\f = |_v| _v
+        \\
+        \\main = f
+        ,
+        .expected = .{ .problem_and_crash = {} },
+        .specialization_strategy = .boxy,
+        .skip = .{ .wasm = true },
+    },
+    .{
+        // A function definition under a non-function annotation whose where
+        // clause constrains an introduced variable generalizes by its
+        // right-hand side, so the rejected binding's scheme quantifies the
+        // requirement-carrying variable; the polymorphic value report retires
+        // the binding instead of publishing a constant root at that scheme.
+        .name = "polymorphic value report retires a lambda binding annotated with a tag union extension (lss)",
+        .source_kind = .module,
+        .source =
+        \\f : [A, ..a] where [a.g : a -> Str]
+        \\f = |_v| _v
+        \\
+        \\main = f
+        ,
+        .expected = .{ .problem_and_crash = {} },
+        .specialization_strategy = .lss,
+    },
+    .{
+        // A function definition under a non-function annotation whose where
+        // clause constrains an introduced variable generalizes by its
+        // right-hand side, so the rejected binding's scheme quantifies the
+        // requirement-carrying variable; the polymorphic value report retires
+        // the binding instead of publishing a constant root at that scheme.
+        .name = "polymorphic value report retires a lambda binding annotated with a tag union extension (boxy)",
+        .source_kind = .module,
+        .source =
+        \\f : [A, ..a] where [a.g : a -> Str]
+        \\f = |_v| _v
+        \\
+        \\main = f
+        ,
+        .expected = .{ .problem_and_crash = {} },
+        .specialization_strategy = .boxy,
+        .skip = .{ .wasm = true },
     },
 };

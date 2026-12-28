@@ -323,6 +323,34 @@ test "F64 power special cases" {
     try std.testing.expectEqual(negative_infinity, pow(negative_infinity, 3.0));
     try std.testing.expectEqual(@as(u64, 0x8000_0000_0000_0000), @as(u64, @bitCast(pow(negative_infinity, -3.0))));
     try std.testing.expect(std.math.isNan(pow(-1.0, 0.5)));
+    try std.testing.expect(std.math.isNan(pow(-1.0, 2.5)));
+    try std.testing.expectEqual(@as(f64, -1.0), pow(-1.0, 3.0));
+    try std.testing.expectEqual(@as(f64, -1.0), pow(-1.0, 9007199254740991.0));
+    try std.testing.expectEqual(@as(f64, 1.0), pow(-1.0, negative_infinity));
+}
+
+test "F64 power of -1 to an exponent beyond 2^64 is 1" {
+    // Every float of magnitude above 2^53 is an even integer, so these are
+    // exactly 1 even though the kernel treats |exponent| > 2^64 as
+    // overflowing or underflowing.
+    try std.testing.expectEqual(@as(f64, 1.0), pow(-1.0, 1e20));
+    try std.testing.expectEqual(@as(f64, 1.0), pow(-1.0, -1e20));
+    try std.testing.expectEqual(@as(f64, 1.0), pow(-1.0, 1.7976931348623157e308));
+    try std.testing.expectEqual(@as(f64, 1.0), pow(-1.0, -1.7976931348623157e308));
+}
+
+test "F64 power to -0.5 stays within one ULP" {
+    // 1 / sqrt(base) rounds twice and lands one step below these intervals.
+    const Case = struct { base: u64, low: u64 };
+    const cases = [_]Case{
+        .{ .base = 0x3F97_F42F_2784_DEA4, .low = 4619047447777401761 },
+        .{ .base = 0x3A32_FEDA_9BCC_B054, .low = 4813607349255986832 },
+        .{ .base = 0x3A12_5C17_7873_7C88, .low = 4818252864294597822 },
+    };
+    for (cases) |case| {
+        const actual: u64 = @bitCast(pow(@as(f64, @bitCast(case.base)), -0.5));
+        try std.testing.expect(actual >= case.low and actual <= case.low + 1);
+    }
 }
 
 test "F64 power approximations" {

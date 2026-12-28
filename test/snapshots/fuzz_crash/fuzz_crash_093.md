@@ -27,15 +27,11 @@ EMPTY TUPLE NOT ALLOWED - fuzz_crash_093.md:1:7:1:9
 			(line-break)
 			(text "For example:")
 			(line-break)
+			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "(x, y)")
 			(annotation-end)
-			(line-break)
-			(line-break)
-			(text "I found ")
-			(annotated code "|")
-			(text " here.")
 			(line-break)
 			(line-break)
 			(source-region (file "fuzz_crash_093.md") (start 1 5) (end 1 6) (annotation error) (line-text "d=(0||())"))))
@@ -90,7 +86,7 @@ d = (0, || ())
 ~~~clojure
 (inferred-types
 	(defs
-		(patt (type "(Dec, () -> _ret)")))
+		(patt (type "(Dec, (() -> _ret))")))
 	(expressions
-		(expr (type "(Dec, () -> _ret)"))))
+		(expr (type "(Dec, (() -> _ret))"))))
 ~~~

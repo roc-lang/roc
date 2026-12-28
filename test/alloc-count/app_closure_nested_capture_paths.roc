@@ -81,8 +81,8 @@ branchy = |cols0| {
 	)
 }
 
-placeholder : {} -> Step
-placeholder = |_| Step.Step(|_| (placeholder({}), 0))
+placeholder : () -> Step
+placeholder = || Step.Step(|_| (placeholder(), 0))
 
 measure! : Step => (U64, U64)
 measure! = |start| {
@@ -91,7 +91,7 @@ measure! = |start| {
 	before = Host.alloc_count!()
 	var $i = 0
 	while $i < 100 {
-		{ list, prev } = $kids.replace(0, placeholder({})) ?? crash "kid"
+		{ list, prev } = $kids.replace(0, placeholder()) ?? crash "kid"
 		Step.Step(call) = prev
 		(next, v) = call($i)
 		$sum = $sum + v
@@ -107,6 +107,6 @@ show = |(allocs, sum)| "${allocs.to_str()} allocations, sum ${sum.to_str()}"
 run! : Str => Str
 run! = |input| {
 	n = 1_000 + input.count_utf8_bytes()
-	cols = |_| { items: List.repeat(0, n), other: List.repeat(0, n) }
-	"100 calls: deep3 ${show(measure!(deep3(cols({}))))}; deep4 ${show(measure!(deep4(cols({}), [1, 2, 3], "hello")))}; tagged ${show(measure!(tagged(Wrap(cols({})))))}; branchy ${show(measure!(branchy(cols({}))))}"
+	cols = || { items: List.repeat(0, n), other: List.repeat(0, n) }
+	"100 calls: deep3 ${show(measure!(deep3(cols())))}; deep4 ${show(measure!(deep4(cols(), [1, 2, 3], "hello")))}; tagged ${show(measure!(tagged(Wrap(cols()))))}; branchy ${show(measure!(branchy(cols())))}"
 }

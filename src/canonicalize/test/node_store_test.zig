@@ -43,6 +43,28 @@ fn rand_ident_idx() Ident.Idx {
     return @bitCast(rand.random().int(u32));
 }
 
+/// Checks that the kind, view and per-kind readers of a stored node of the
+/// family named `family` ("expr", "pattern", ...) agree with its full decode.
+fn expectReadersAgree(comptime family: []const u8, store: *const NodeStore, idx: anytype, decoded: anytype) error{ TestUnexpectedResult, TestExpectedEqual }!void {
+    const kind = @field(NodeStore, family ++ "Kind")(store, idx);
+    try testing.expectEqual(std.meta.activeTag(decoded), kind);
+    const view = @field(NodeStore, family ++ "View")(store, idx);
+    inline for (comptime std.enums.values(@TypeOf(kind))) |k| {
+        if (kind == k) {
+            const variant = @field(decoded, @tagName(k));
+            const kind_view = @field(view, @tagName(k));
+            try testing.expectEqualDeep(variant, kind_view.decode());
+            try testing.expectEqualDeep(variant, @field(NodeStore, family ++ "As")(store, idx, k).?);
+            const Variant = @TypeOf(variant);
+            if (@typeInfo(Variant) == .@"struct") {
+                inline for (comptime std.meta.fieldNames(Variant)) |name| {
+                    try testing.expectEqualDeep(@field(variant, name), kind_view.get(@field(std.meta.FieldEnum(Variant), name)));
+                }
+            }
+        }
+    }
+}
+
 /// Helper to create a random region.
 fn rand_region() base.Region {
     const start = rand.random().int(u32);
@@ -113,6 +135,7 @@ test "NodeStore round trip - Statements" {
     try statements.append(gpa, CIR.Statement{
         .s_expect = .{
             .body = rand_idx(CIR.Expr.Idx),
+            .kind = .effectful,
         },
     });
 
@@ -182,6 +205,7 @@ test "NodeStore round trip - Statements" {
             .header = rand_idx(CIR.TypeHeader.Idx),
             .anno = rand_idx(CIR.TypeAnno.Idx),
             .is_opaque = false,
+            .is_non_exhaustive = true,
         },
     });
 
@@ -220,6 +244,7 @@ test "NodeStore round trip - Statements" {
         const retrieved = store.getStatement(idx);
 
         try testing.expectEqualDeep(stmt, retrieved);
+        try expectReadersAgree("statement", &store, idx, retrieved);
     }
 
     const actual_test_count = statements.items.len;
@@ -633,6 +658,7 @@ test "NodeStore round trip - Expressions" {
         const retrieved = store.getExpr(idx);
 
         try testing.expectEqualDeep(expr, retrieved);
+        try expectReadersAgree("expr", &store, idx, retrieved);
     }
 
     const actual_test_count = expressions.items.len;
@@ -745,6 +771,7 @@ test "NodeStore round trip - Diagnostics" {
     try diagnostics.append(gpa, CIR.Diagnostic{
         .ident_not_in_scope = .{
             .ident = rand_ident_idx(),
+            .suggestion = rand_ident_idx(),
             .region = rand_region(),
         },
     });
@@ -759,6 +786,14 @@ test "NodeStore round trip - Diagnostics" {
     try diagnostics.append(gpa, CIR.Diagnostic{
         .self_referential_definition = .{
             .ident = rand_ident_idx(),
+            .region = rand_region(),
+        },
+    });
+
+    try diagnostics.append(gpa, CIR.Diagnostic{
+        .recursive_value = .{
+            .ident = rand_ident_idx(),
+            .pattern = rand_idx(CIR.Pattern.Idx),
             .region = rand_region(),
         },
     });
@@ -851,6 +886,40 @@ test "NodeStore round trip - Diagnostics" {
 
     try diagnostics.append(gpa, CIR.Diagnostic{
         .if_expr_without_else = .{
+            .region = rand_region(),
+        },
+    });
+
+    try diagnostics.append(gpa, CIR.Diagnostic{
+        .var_update_call_target_immutable = .{
+            .ident = rand_ident_idx(),
+            .region = rand_region(),
+        },
+    });
+
+    try diagnostics.append(gpa, CIR.Diagnostic{
+        .var_captured_by_function = .{
+            .ident = rand_ident_idx(),
+            .constant = rand_ident_idx(),
+            .region = rand_region(),
+        },
+    });
+
+    try diagnostics.append(gpa, CIR.Diagnostic{
+        .var_captured_by_method = .{
+            .ident = rand_ident_idx(),
+            .region = rand_region(),
+        },
+    });
+
+    try diagnostics.append(gpa, CIR.Diagnostic{
+        .var_update_call_target_field = .{
+            .region = rand_region(),
+        },
+    });
+
+    try diagnostics.append(gpa, CIR.Diagnostic{
+        .var_update_call_target_not_binding = .{
             .region = rand_region(),
         },
     });
@@ -1039,6 +1108,14 @@ test "NodeStore round trip - Diagnostics" {
     try diagnostics.append(gpa, CIR.Diagnostic{
         .unused_variable = .{
             .ident = rand_ident_idx(),
+            .binder = .variable,
+            .region = rand_region(),
+        },
+    });
+    try diagnostics.append(gpa, CIR.Diagnostic{
+        .unused_variable = .{
+            .ident = rand_ident_idx(),
+            .binder = .shorthand_record_field,
             .region = rand_region(),
         },
     });
@@ -1280,6 +1357,12 @@ test "NodeStore round trip - Diagnostics" {
 
     try diagnostics.append(gpa, CIR.Diagnostic{
         .break_outside_loop = .{
+            .region = rand_region(),
+        },
+    });
+
+    try diagnostics.append(gpa, CIR.Diagnostic{
+        .effectful_expect_not_top_level = .{
             .region = rand_region(),
         },
     });
@@ -1544,6 +1627,7 @@ test "NodeStore round trip - TypeAnno" {
         const retrieved = store.getTypeAnno(idx);
 
         try testing.expectEqualDeep(type_anno, retrieved);
+        try expectReadersAgree("typeAnno", &store, idx, retrieved);
     }
 
     // We have extra tests for:
@@ -1725,6 +1809,7 @@ test "NodeStore round trip - Pattern" {
         const retrieved = store.getPattern(idx);
 
         try testing.expectEqualDeep(pattern, retrieved);
+        try expectReadersAgree("pattern", &store, idx, retrieved);
 
         // Also verify the region was stored correctly
         const stored_region = store.getRegionAt(@fromBackingInt(@intCast(@backingInt(idx))));

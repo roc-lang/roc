@@ -5,13 +5,16 @@ import pf.Host
 # Issue 12854's adapter chains under `--specialize=no`: a `for` loop over a
 # chain of iterator adapters steps each adapter's step closure, and an
 # adapter's step builds the next one around its upstream's, so these loops
-# allocate per step. Each chain runs over a small and a large input; the
+# allocate per step unless each step reuses the allocation of the step it
+# replaces. Each chain runs over a small and a large input; the
 # difference in allocations, divided by the difference in elements pulled,
 # is what one element costs. Every chain must cost at most one allocation per
 # element for each stepping stage it has (the source and each adapter), and
 # the CLI test pins each chain's per-element cost, so a step that builds more
 # closures shows up as a larger cost. Every length depends on the hosted
-# input so compile-time evaluation cannot remove the loops.
+# input so compile-time evaluation cannot remove the loops. Each chain is bound
+# to a local first: a loop over a chain built in the loop itself steps no
+# closures.
 run! : Str => Str
 run! = |input| {
     seed = Str.count_utf8_bytes(input)
@@ -53,10 +56,11 @@ per_element = |small, large, stages| {
 
 mapped! : List(U64) => Run
 mapped! = |xs| {
+    chain = xs.iter().map(|n| n * 2).keep_if(|n| n > 1)
     before = Host.alloc_count!()
     var $sum = 0
     var $items = 0
-    for x in xs.iter().map(|n| n * 2).keep_if(|n| n > 1) {
+    for x in chain {
         $sum = $sum + x
         $items = $items + 1
     }
@@ -65,10 +69,11 @@ mapped! = |xs| {
 
 dropped! : List(U64), U64 => Run
 dropped! = |xs, seed| {
+    chain = xs.iter().drop_if(|n| n == 0).map(|n| n + seed)
     before = Host.alloc_count!()
     var $sum = 0
     var $items = 0
-    for x in xs.iter().drop_if(|n| n == 0).map(|n| n + seed) {
+    for x in chain {
         $sum = $sum + x
         $items = $items + 1
     }
@@ -77,10 +82,11 @@ dropped! = |xs, seed| {
 
 windowed! : List(U64), U64 => Run
 windowed! = |xs, seed| {
+    chain = xs.iter().drop_first(seed).take_first(xs.len() // 2)
     before = Host.alloc_count!()
     var $sum = 0
     var $items = 0
-    for x in xs.iter().drop_first(seed).take_first(xs.len() // 2) {
+    for x in chain {
         $sum = $sum + x
         $items = $items + 1
     }
@@ -89,10 +95,11 @@ windowed! = |xs, seed| {
 
 reversed! : List(U64) => Run
 reversed! = |xs| {
+    chain = xs.iter_rev().map(|n| n + 1)
     before = Host.alloc_count!()
     var $sum = 0
     var $items = 0
-    for x in xs.iter_rev().map(|n| n + 1) {
+    for x in chain {
         $sum = $sum + x
         $items = $items + 1
     }
@@ -101,10 +108,11 @@ reversed! = |xs| {
 
 bytes! : Str => Run
 bytes! = |text| {
+    chain = text.iter_utf8()
     before = Host.alloc_count!()
     var $sum = 0
     var $items = 0
-    for byte in text.iter_utf8() {
+    for byte in chain {
         $sum = $sum + byte.to_u64()
         $items = $items + 1
     }

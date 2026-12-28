@@ -1,13 +1,16 @@
 //! What the CPU running this compiler can execute.
 //!
-//! The `roc` binary is built for the architecture baseline so that one release
-//! runs on every CPU of that architecture, which means `builtin.cpu` describes
-//! the floor the binary was compiled to and says nothing about the machine it
-//! ended up on. Code Roc generates to run on that machine—compile-time
-//! execution, in-memory dev runs, and the target a command picks when the user
-//! names none—must be held to what the machine can actually execute, and
-//! only a runtime query answers that: CPUID on x86-64, the OS feature report
-//! on aarch64.
+//! The `roc` binary is built for the architecture baseline, plus the few
+//! features in `compiler_host.requiredCpuFeatures`, so that one release runs on
+//! every CPU the compiler supports. That means `builtin.cpu` describes the floor
+//! the binary was compiled to and says nothing about the machine it ended up on.
+//!
+//! Code Roc generates to run on that machine—compile-time execution, in-memory
+//! dev runs, and the target a command picks when the user names none—must be
+//! held to what the machine can actually execute, and only a runtime query
+//! answers that: CPUID on x86-64, the OS feature report on aarch64. The same
+//! report tells `main` whether the CPU meets the compiler's own floor
+//! (`canRunCompiler`).
 //!
 //! `RocTarget.requiredRuntimeCpuFeatures` defines what the `.default` CPU
 //! level promises. This module only maps those features to runtime CPU queries,
@@ -20,6 +23,7 @@ const builtin = @import("builtin");
 const target_mod = @import("mod.zig");
 
 const CpuLevel = target_mod.CpuLevel;
+const compiler_host = target_mod.compiler_host;
 const RocTarget = target_mod.RocTarget;
 
 /// Where CPUID reports one feature the CPU contract may require.
@@ -159,19 +163,53 @@ pub fn level() CpuLevel {
     return detected;
 }
 
+/// Whether this CPU has the instructions `roc` itself is built to use beyond
+/// the architecture baseline (`compiler_host.requiredCpuFeatures`).
+///
+/// `main` asks before it runs any command, because a CPU without them kills
+/// the process at the first one it reaches.
+pub fn canRunCompiler() bool {
+    const required = comptime compiler_host.requiredCpuFeatures(builtin.cpu.arch);
+    if (comptime required.isEmpty()) return true;
+
+    // The queries below ask about SHA-256 on aarch64 and nothing else.
+    comptime {
+        var queried = std.Target.Cpu.Feature.Set.empty;
+        queried.addFeature(@backingInt(std.Target.aarch64.Feature.sha2));
+        if (builtin.cpu.arch != .aarch64 or !required.eql(queried)) {
+            @compileError("canRunCompiler does not exactly cover compiler_host.requiredCpuFeatures");
+        }
+    }
+
+    return switch (comptime target_mod.classifyOs(builtin.os.tag)) {
+        .linux => hwcapHasSha256(getauxval(std.elf.AT.HWCAP)),
+        .windows => std.os.windows.IsProcessorFeaturePresent(.ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE),
+        // Every Apple Silicon CPU has them.
+        .macos => true,
+        // No compiler is released for these systems.
+        .freebsd, .openbsd, .netbsd, .other => true,
+    };
+}
+
+fn hwcapHasSha256(hwcap: usize) bool {
+    return hwcap & hwcap_sha2 != 0;
+}
+
 /// The native target, spelled for the CPU level this machine executes.
 ///
 /// This is what a command compiles for when the user names no `--target`: the
 /// artifact runs here, so its floor is this machine's.
 pub fn nativeTarget() RocTarget {
-    const native = comptime RocTarget.detectNative();
-    const baseline = comptime native.baselineCpuTarget();
+    return targetAtLevel(comptime RocTarget.detectNative(), level());
+}
 
-    if (baseline) |baseline_target| {
-        if (level() == .v1) return baseline_target;
-    }
-
-    return native;
+/// `native` spelled for a machine that executes `cpu_level`: its `v1` twin
+/// on a baseline machine, when it has one, and itself otherwise.
+pub fn targetAtLevel(native: RocTarget, cpu_level: CpuLevel) RocTarget {
+    return switch (cpu_level) {
+        .v1 => native.baselineCpuTarget() orelse native,
+        .default => native,
+    };
 }
 
 fn detect() CpuLevel {
@@ -331,6 +369,19 @@ test "the native target carries the detected level" {
     try std.testing.expectEqual(level(), native.cpuLevel());
 }
 
+test "a baseline machine's native target is the v1 twin, whose code it executes" {
+    for (std.enums.values(RocTarget)) |target| {
+        try std.testing.expectEqual(target, targetAtLevel(target, .default));
+        const baseline = targetAtLevel(target, .v1);
+        if (target.baselineCpuTarget()) |twin| {
+            try std.testing.expectEqual(twin, baseline);
+            try std.testing.expectEqual(CpuLevel.v1, baseline.cpuLevel());
+        } else {
+            try std.testing.expectEqual(target, baseline);
+        }
+    }
+}
+
 test "detection is cached rather than repeated" {
     const first = level();
     try std.testing.expectEqual(first, level());
@@ -357,4 +408,20 @@ test "CPUID reports every feature this binary was built to use" {
         if (!builtin.cpu.features.isEnabled(@backingInt(required.feature))) continue;
         try std.testing.expect(cpu.reports(required));
     }
+}
+
+test "this machine can run the compiler, because it is running it" {
+    if (comptime !builtin.cpu.features.isSuperSetOf(compiler_host.requiredCpuFeatures(builtin.cpu.arch))) return error.SkipZigTest;
+
+    try std.testing.expect(canRunCompiler());
+}
+
+test "a Raspberry Pi 4 cannot run the compiler and a Raspberry Pi 5 can" {
+    // AT_HWCAP as each kernel reports it: fp, asimd, evtstrm, crc32 and cpuid
+    // on the Cortex-A72, which has no crypto extension, and those plus the
+    // crypto extension and later features on the Cortex-A76.
+    const cortex_a72_without_crypto = 0x887;
+    const cortex_a76 = 0x119fff;
+    try std.testing.expect(!hwcapHasSha256(cortex_a72_without_crypto));
+    try std.testing.expect(hwcapHasSha256(cortex_a76));
 }

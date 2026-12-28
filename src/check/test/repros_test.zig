@@ -303,7 +303,7 @@ test "check - repro - issue 10365 - erroneous captured lambda poisons closure ow
     var test_env = try TestEnv.init("Test", src);
     defer test_env.deinit();
 
-    try test_env.assertOneTypeError("Type Mismatch");
+    try test_env.assertOneTypeError("Effectful Function Annotated As Pure");
 
     var raw_node_idx: u32 = 0;
     while (raw_node_idx < test_env.checker.cir.store.nodes.len()) : (raw_node_idx += 1) {
@@ -847,18 +847,18 @@ test "check - repro - issue 9491 - distinct type param names still unify" {
         \\        delRBTree = |inner| {
         \\            match inner {
         \\                RBTree.Node(Empty) => Empty
-        \\                RBTree.Node(RBTree.Node(x)) => RBTree.Node(x)->delRBTree()
+        \\                RBTree.Node(RBTree.Node(x)) => RBTree.Node(x) |> delRBTree()
         \\                Empty => Empty
         \\            }
         \\        }
         \\        delCurr : RBTree(j) -> RBTree(j)
         \\        delCurr = |t| {
         \\            match t {
-        \\                RBTree.Node(inner) => inner->delRBTree()
+        \\                RBTree.Node(inner) => inner |> delRBTree()
         \\                _ => t
         \\            }
         \\        }
-        \\        tree->delCurr()
+        \\        tree |> delCurr()
         \\    }
         \\}
     ;
@@ -906,20 +906,20 @@ test "check - repro - issue 9491 - nested self-recursive local fns generalize" {
         \\            delRBTree = |inner| {
         \\                match inner {
         \\                    RBTree.Node(Empty) => Empty
-        \\                    RBTree.Node(RBTree.Node(x)) => RBTree.Node(x)->delRBTree()
+        \\                    RBTree.Node(RBTree.Node(x)) => RBTree.Node(x) |> delRBTree()
         \\                    Empty => Empty
         \\                }
         \\            }
         \\            delCurr : RBTree(k) -> RBTree(k)
         \\            delCurr = |t| {
         \\                match t {
-        \\                    RBTree.Node(i2) => i2->delRBTree()
+        \\                    RBTree.Node(i2) => i2 |> delRBTree()
         \\                    _ => t
         \\                }
         \\            }
-        \\            o->delCurr()
+        \\            o |> delCurr()
         \\        }
-        \\        tree->outer()
+        \\        tree |> outer()
         \\    }
         \\}
     ;
@@ -1086,13 +1086,13 @@ test "check - repro - issue 9491 follow-up - top-level mutually recursive parame
         \\
         \\delA : RBMut(k) -> RBMut(k)
         \\delA = |inner| match inner {
-        \\    RBMut.Node(x) => x->delB()
+        \\    RBMut.Node(x) => x |> delB()
         \\    Empty => Empty
         \\}
         \\
         \\delB : RBMut(k) -> RBMut(k)
         \\delB = |t| match t {
-        \\    RBMut.Node(inner) => inner->delA()
+        \\    RBMut.Node(inner) => inner |> delA()
         \\    _ => t
         \\}
     ;
@@ -1606,7 +1606,7 @@ test "check - repro - issue 11940 - pure annotation rejects effectful for_each h
     var test_env = try TestEnv.init("Test", src);
     defer test_env.deinit();
 
-    try test_env.assertOneTypeError("Type Mismatch");
+    try test_env.assertOneTypeError("Effectful Function Annotated As Pure");
 }
 
 test "check - issue 11940 - effectful annotation accepts for_each helper" {
@@ -1687,7 +1687,7 @@ test "check - issue 11940 - imported deferred method helper rejects a pure annot
     , "Helper", &helper);
     defer test_env.deinit();
     try test_env.assertCanErrors(&.{});
-    try test_env.assertOneTypeError("Type Mismatch");
+    try test_env.assertOneTypeError("Effectful Function Annotated As Pure");
 }
 
 test "check - issue 11940 - creating an effectful callback leaves its enclosing function pure" {
@@ -2130,7 +2130,10 @@ test "check - repro - issue 13237 - an Err branch on an all-Ok function's result
     try test_env.assertNoErrors();
 }
 
-test "check - repro - issue 13237 - a top-level value's undecided error payload closes when the module finishes" {
+test "check - repro - issue 13237 - a constant's undecided error payload is quantified" {
+    // The payload variable carries no requirement, so the constant quantifies
+    // it (design.md "Polymorphic Constants"); the `expect` closes its own
+    // copy.
     var test_env = try TestEnv.init("Test",
         \\x : Try(I64, _)
         \\x = Ok(42)
@@ -2138,10 +2141,11 @@ test "check - repro - issue 13237 - a top-level value's undecided error payload 
         \\expect x == Ok(42)
     );
     defer test_env.deinit();
-    try test_env.assertDefType("x", "Try(I64, [])");
+    try test_env.assertNoErrors();
+    try test_env.assertDefType("x", "Try(I64, _a)");
 }
 
-test "check - repro - issue 13237 - a top-level value's payload a use decides is not closed" {
+test "check - repro - issue 13237 - a use deciding a constant's payload decides only its own copy" {
     var test_env = try TestEnv.init("Test",
         \\x : Try(I64, _)
         \\x = Ok(42)
@@ -2150,7 +2154,8 @@ test "check - repro - issue 13237 - a top-level value's payload a use decides is
         \\y = x
     );
     defer test_env.deinit();
-    try test_env.assertDefType("x", "Try(I64, [B])");
+    try test_env.assertNoErrors();
+    try test_env.assertDefType("x", "Try(I64, _a)");
 }
 
 test "check - repro - issue 13237 - a named and an ignored payload variable behave the same" {
@@ -2209,4 +2214,203 @@ test "check - repro - issue 13372 - a construction typed through an alias owns i
             try std.testing.expect(expr == .e_empty_record or expr == .e_record);
         }
     }
+}
+
+test "check - repro - a call of a rigid-typed parameter is rejected without an effect dependency" {
+    // Found by `fuzz-canonicalize`. The rejected call shape leaves the rigid
+    // `a` unpoisoned, so the call must not depend on it as a callee's effect.
+    var env = try TestEnv.init("Test",
+        \\apply : a, b -> b
+        \\apply = |x, y| x(y)
+    );
+    defer env.deinit();
+    try env.assertOneTypeError("Not A Function");
+}
+
+test "check - repro - a type variable first written in an undeclared type's arguments is introduced again" {
+    // The undeclared `Q` leaves its arguments out of the annotation, so the
+    // `a` written in them introduces nothing; the later `a` is the method's
+    // own variable, not one the body-local type takes from its context.
+    var env = try TestEnv.init("Test",
+        \\f = |{}| {
+        \\    T := {}.{
+        \\        m : Q(a) -> a
+        \\        m = |_| 1
+        \\    }
+        \\    1
+        \\}
+    );
+    defer env.deinit();
+
+    const diagnostics = try env.module_env.getDiagnostics();
+    defer std.testing.allocator.free(diagnostics);
+    var undeclared_types: usize = 0;
+    for (diagnostics) |diagnostic| {
+        if (diagnostic == .undeclared_type) {
+            try std.testing.expectEqualStrings("Q", env.module_env.getIdent(diagnostic.undeclared_type.name));
+            undeclared_types += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), undeclared_types);
+}
+
+test "check - repro - a type variable first written in a duplicate tag's payload is introduced again" {
+    // The duplicate `A` is dropped before its payload is canonicalized, so the
+    // `b` written in it introduces nothing; the later `b` is the method's own
+    // variable, not one the body-local type takes from its context.
+    const sources = [_][]const u8{
+        \\f = |{}| {
+        \\    T := {}.{
+        \\        m : [A(a), A(b)] -> b
+        \\        m = |_| 1
+        \\    }
+        \\    1
+        \\}
+        ,
+        \\f = |{}| {
+        \\    T := {}.{
+        \\        m : [A(a), A(List(b))] -> List(b)
+        \\        m = |_| []
+        \\    }
+        \\    1
+        \\}
+    };
+    for (sources) |source| {
+        var env = try TestEnv.init("Test", source);
+        defer env.deinit();
+
+        const diagnostics = try env.module_env.getDiagnostics();
+        defer std.testing.allocator.free(diagnostics);
+        var duplicate_tags: usize = 0;
+        for (diagnostics) |diagnostic| {
+            if (diagnostic == .duplicate_tag) {
+                try std.testing.expectEqualStrings("A", env.module_env.getIdent(diagnostic.duplicate_tag.tag_name));
+                duplicate_tags += 1;
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 1), duplicate_tags);
+    }
+}
+
+test "check - repro - a top-level type variable first written in a dropped annotation part stays rigid" {
+    // Each dropped part (an undeclared type's arguments, a duplicate tag's
+    // payload) introduces nothing, so the later `b` is the annotation's own
+    // rigid variable rather than a lookup of an introduction no annotation has.
+    const cases = [_]struct { source: []const u8, expected: []const u8 }{
+        .{
+            .source =
+            \\m : Q(b) -> List(b)
+            \\m = |_| []
+            ,
+            .expected = "Error -> List(b)",
+        },
+        .{
+            .source =
+            \\m : [A(a), A(b)] -> List(b)
+            \\m = |_| []
+            ,
+            .expected = "[A(a)] -> List(b)",
+        },
+    };
+    for (cases) |case| {
+        var env = try TestEnv.init("Test", case.source);
+        defer env.deinit();
+        try env.assertDefTypeOptions("m", case.expected, .{ .allow_type_errors = false, .allow_can_errors = true });
+    }
+}
+
+test "check - repro - rejecting an effectful top-level value leaves shared concrete types intact" {
+    var env = try TestEnv.init("T100",
+        \\T100 := [A].{
+        \\    f! : { r0 : U64 } => Bool
+        \\    f! = |{ r0: _ }| False
+        \\}
+        \\
+        \\xs : List(Bool)
+        \\xs = []
+        \\
+        \\bad = T100.f!({ r0: 0.U64 })
+    );
+    defer env.deinit();
+
+    try env.assertTypeErrorTitles(&.{"Effectful Top Level Value"});
+    try env.assertDefTypeOptions("xs", "List(Bool)", .{ .allow_type_errors = true });
+}
+
+// https://github.com/roc-lang/roc/issues/13466
+// An unmatchable branch's payload variable that is shared with an outer local
+// or with the `match` result keeps that shared type; only the unmatchable
+// pattern warning is reported.
+test "check - repro - issue 13466 - a local sharing an unmatchable tag's payload keeps its own type" {
+    const src =
+        \\lst : List(I64) -> U64
+        \\lst = |l| List.len(l)
+        \\
+        \\expect {
+        \\    e = []
+        \\    _r = match Link {
+        \\        Link => e
+        \\        Add(k) => [k]
+        \\    }
+        \\    lst(e) == 0
+        \\}
+    ;
+    var test_env = try TestEnv.init("Test", src);
+    defer test_env.deinit();
+    try std.testing.expectEqual(@as(usize, 0), try test_env.typeProblemCount());
+    try test_env.assertHasTypeError("Unmatchable Pattern");
+}
+
+test "check - repro - issue 13466 - a match result sharing an unmatchable tag's payload keeps its own type" {
+    const src =
+        \\checked : I64 -> I64
+        \\checked = |n| n
+        \\
+        \\expect checked(match Link {
+        \\    Link => crash "x"
+        \\    Add(k) => k
+        \\}) == 1
+    ;
+    var test_env = try TestEnv.init("Test", src);
+    defer test_env.deinit();
+    try std.testing.expectEqual(@as(usize, 0), try test_env.typeProblemCount());
+    try test_env.assertHasTypeError("Unmatchable Pattern");
+}
+
+test "check - repro - issue 13466 - an unannotated function's result sharing an unmatchable tag's payload keeps its own type" {
+    const src =
+        \\lst : List(I64) -> U64
+        \\lst = |l| List.len(l)
+        \\
+        \\h = |_x| match Link {
+        \\    Link => []
+        \\    Add(k) => [k]
+        \\}
+        \\
+        \\expect lst(h(1.I64)) == 0
+    ;
+    var test_env = try TestEnv.init("Test", src);
+    defer test_env.deinit();
+    try std.testing.expectEqual(@as(usize, 0), try test_env.typeProblemCount());
+    try test_env.assertHasTypeError("Unmatchable Pattern");
+}
+
+test "check - repro - issue 13466 - a local related to an unmatchable tag's payload inside its branch keeps its own type" {
+    const src =
+        \\lst : List(I64) -> U64
+        \\lst = |l| List.len(l)
+        \\
+        \\expect {
+        \\    e = []
+        \\    _r = match Link {
+        \\        Link => 0
+        \\        Add(k) => List.len(List.append(e, k))
+        \\    }
+        \\    lst(e) == 0
+        \\}
+    ;
+    var test_env = try TestEnv.init("Test", src);
+    defer test_env.deinit();
+    try std.testing.expectEqual(@as(usize, 0), try test_env.typeProblemCount());
+    try test_env.assertHasTypeError("Unmatchable Pattern");
 }

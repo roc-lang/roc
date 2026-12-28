@@ -172,7 +172,7 @@ fn expectSourceRename(text: []const u8, line: u32, col: u32, expected: []const u
     try edited.appendSlice(allocator, text[previous..]);
     try std.testing.expectEqualStrings(expected, edited.items);
 
-    // Speculative validation must not replace the open document's snapshot.
+    // Speculative validation must not replace the open document's build.
     const prepared = (try fixture.checker.prepareRenameAtPosition(fixture.uri, text, line, col)) orelse
         return error.TestUnexpectedResult;
     defer prepared.deinit(allocator);

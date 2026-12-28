@@ -5,13 +5,12 @@
 //!
 //! Note: All aarch64 instructions are 32 bits (4 bytes) and must be 4-byte aligned.
 //!
-//! The Emit function is parameterized by RocTarget to enable full cross-compilation.
-//! Each target variant is specialized at comptime with the correct calling convention.
+//! The Emit function is parameterized by the dev-backend `Abi` it emits code for.
 
 const std = @import("std");
 const invariant = @import("base").invariant;
 const Allocator = std.mem.Allocator;
-const RocTarget = @import("roc_target").RocTarget;
+const Abi = @import("../isa.zig").Abi;
 const Registers = @import("Registers.zig");
 const RegisterWidth = Registers.RegisterWidth;
 const Call = @import("Call.zig");
@@ -19,11 +18,10 @@ const Call = @import("Call.zig");
 const Relocation = @import("../Relocation.zig").Relocation;
 
 /// aarch64 instruction emitter for generating machine code.
-/// Parameterized by target for cross-compilation support.
-pub fn Emit(comptime target: RocTarget) type {
-    // Validate this is an aarch64 target
-    if (target.toCpuArch() != .aarch64) {
-        @compileError("aarch64.Emit requires a little-endian aarch64 target");
+/// Parameterized by the ABI of the code it emits.
+pub fn Emit(comptime machine_abi: Abi) type {
+    if (machine_abi.isa() != .aarch64) {
+        @compileError("aarch64.Emit requires an aarch64 ABI");
     }
 
     return struct {
@@ -33,8 +31,8 @@ pub fn Emit(comptime target: RocTarget) type {
         pub const GeneralReg = Registers.GeneralReg;
         pub const FloatReg = Registers.FloatReg;
 
-        /// The target this Emit was instantiated for
-        pub const roc_target = target;
+        /// The ABI this Emit was instantiated for
+        pub const code_abi = machine_abi;
 
         /// Calling convention constants derived from target (AAPCS64)
         /// Note: aarch64 uses AAPCS64 for all targets, including Windows.
@@ -51,6 +49,33 @@ pub fn Emit(comptime target: RocTarget) type {
             pub const BASE_PTR = Registers.GeneralReg.FP;
             pub const STACK_PTR = Registers.GeneralReg.ZRSP;
             pub const STACK_ALIGNMENT: u32 = 16;
+
+            /// Roc-internal return registers, in order, for results of
+            /// compiled-proc calls; a result of several words fills them from
+            /// the first.
+            pub const ROC_RET_REGS = [_]Registers.GeneralReg{ .X0, .X1, .X2, .X3, .X4, .X5, .X6, .X7, .XR, .X9, .X10, .X11, .X12, .X13, .X14, .X15 };
+            /// Callee-saved register that internal procs receiving stack
+            /// arguments set to the caller's stack-argument base: deferred
+            /// prologues put FP at the bottom of the frame, so incoming
+            /// arguments are not at a fixed FP offset.
+            pub const CALLER_STACK_ARG_BASE_REG = Registers.GeneralReg.X28;
+            /// Offset of the first incoming stack argument from
+            /// `CALLER_STACK_ARG_BASE_REG`.
+            pub const INCOMING_STACK_ARG_BASE_OFFSET: i32 = 0;
+            /// Registers a frame-replacing call hands to the frame teardown:
+            /// the callee's address, and the signed distance from this
+            /// procedure's entry stack pointer to the callee's. Neither carries
+            /// an argument, is callee-saved, or is used by address
+            /// materialization.
+            pub const TAIL_CALL_TARGET_REG = Registers.GeneralReg.IP1;
+            pub const TAIL_CALL_DELTA_REG = Registers.GeneralReg.X15;
+            /// Callee-saved register that holds an entrypoint's result pointer.
+            pub const RESULT_PTR_SAVE_REG = Registers.GeneralReg.X19;
+            /// Callee-saved register that holds the RocOps pointer.
+            pub const ROC_OPS_SAVE_REG = Registers.GeneralReg.X20;
+            /// Register that holds an immediate result while it is stored
+            /// through the hidden return pointer, which `SCRATCH_REG` holds.
+            pub const RET_PTR_COPY_REG = Registers.GeneralReg.X10;
 
             /// Align a stack size to the platform's required alignment.
             pub fn alignStackSize(size: u32) u32 {
@@ -933,6 +958,41 @@ pub fn Emit(comptime target: RocTarget) type {
             try self.addRegRegReg(.w64, dst, base, dst);
         }
 
+        /// LDXR Xt, [Xn]: 64-bit load-exclusive with no ordering semantics.
+        pub fn ldxr(self: *Self, dst: GeneralReg, base: GeneralReg) Allocator.Error!void {
+            try self.emitLoadOrdered(0xC85F7C00, dst, base);
+        }
+
+        /// LDAXR Xt, [Xn]: 64-bit load-acquire exclusive.
+        pub fn ldaxr(self: *Self, dst: GeneralReg, base: GeneralReg) Allocator.Error!void {
+            try self.emitLoadOrdered(0xC85FFC00, dst, base);
+        }
+
+        /// STXR Ws, Xt, [Xn]: 64-bit store-exclusive with no ordering
+        /// semantics. `status` receives 0 on success and 1 when the exclusive
+        /// monitor was lost; it must differ from `src` and `base`.
+        pub fn stxr(self: *Self, status: GeneralReg, src: GeneralReg, base: GeneralReg) Allocator.Error!void {
+            try self.emitStoreExclusive(0xC8007C00, status, src, base);
+        }
+
+        /// STLXR Ws, Xt, [Xn]: 64-bit store-release exclusive. `status` is
+        /// as for `stxr`.
+        pub fn stlxr(self: *Self, status: GeneralReg, src: GeneralReg, base: GeneralReg) Allocator.Error!void {
+            try self.emitStoreExclusive(0xC800FC00, status, src, base);
+        }
+
+        fn emitLoadOrdered(self: *Self, opcode: u32, dst: GeneralReg, base: GeneralReg) Allocator.Error!void {
+            try self.emit32(opcode | (@as(u32, base.enc()) << 5) | dst.enc());
+        }
+
+        fn emitStoreExclusive(self: *Self, opcode: u32, status: GeneralReg, src: GeneralReg, base: GeneralReg) Allocator.Error!void {
+            std.debug.assert(status != src and status != base);
+            try self.emit32(opcode |
+                (@as(u32, status.enc()) << 16) |
+                (@as(u32, base.enc()) << 5) |
+                src.enc());
+        }
+
         /// LDR (load register) with unsigned offset
         pub fn ldrRegMemUoff(self: *Self, width: RegisterWidth, dst: GeneralReg, base: GeneralReg, uoffset: u12) Allocator.Error!void {
             // LDR <Xt>, [<Xn|SP>, #<pimm>]
@@ -1160,6 +1220,15 @@ pub fn Emit(comptime target: RocTarget) type {
             const scratch = addressScratchReg(base, null);
             try self.emitAddressOffset(scratch, base, offset);
             try self.ldurRegMem(width, dst, scratch, 0);
+        }
+
+        /// LDAR <Xt|Wt>, [<Xn|SP>]: load with acquire ordering. Takes no
+        /// offset, so `base` holds the exact address.
+        pub fn ldarRegMem(self: *Self, width: RegisterWidth, dst: GeneralReg, base: GeneralReg) Allocator.Error!void {
+            // size 001000 1 1 0 11111 1 11111 Rn Rt
+            const size: u32 = if (width == .w64) 0b11 else 0b10;
+            const inst: u32 = (size << 30) | 0x08DFFC00 | (@as(u32, base.enc()) << 5) | dst.enc();
+            try self.emit32(inst);
         }
 
         /// STR with signed offset (i32)
@@ -1870,9 +1939,9 @@ pub fn Emit(comptime target: RocTarget) type {
 }
 
 // Target-specific Emit types for cross-platform testing
-const LinuxEmit = Emit(.arm64linux);
-const WinEmit = Emit(.arm64win);
-const MacEmit = Emit(.arm64mac);
+const LinuxEmit = Emit(.aarch64_aapcs);
+const WinEmit = Emit(.aarch64_windows);
+const MacEmit = Emit(.aarch64_apple);
 
 fn testReadInst(buf: []const u8, inst_index: usize) u32 {
     const byte_index = inst_index * 4;
@@ -1898,6 +1967,26 @@ test "mov reg, reg" {
     // 1 01 01010 00 0 00001 000000 11111 00000
     // = 0xAA0103E0
     try std.testing.expectEqualSlices(u8, &[_]u8{ 0xE0, 0x03, 0x01, 0xAA }, asm_buf.buf.items);
+}
+
+test "exclusive loads and stores encode 64-bit accesses" {
+    var asm_buf = LinuxEmit.init(std.testing.allocator);
+    defer asm_buf.deinit();
+
+    // ldxr x1, [x2] = 0xC85F7C41
+    try asm_buf.ldxr(.X1, .X2);
+    // stxr w3, x1, [x2] = 0xC8037C41
+    try asm_buf.stxr(.X3, .X1, .X2);
+    // ldaxr x1, [x2] = 0xC85FFC41
+    try asm_buf.ldaxr(.X1, .X2);
+    // stlxr w3, x1, [x2] = 0xC803FC41
+    try asm_buf.stlxr(.X3, .X1, .X2);
+    try std.testing.expectEqualSlices(u8, &[_]u8{
+        0x41, 0x7C, 0x5F, 0xC8,
+        0x41, 0x7C, 0x03, 0xC8,
+        0x41, 0xFC, 0x5F, 0xC8,
+        0x41, 0xFC, 0x03, 0xC8,
+    }, asm_buf.buf.items);
 }
 
 test "movz" {
@@ -1987,6 +2076,28 @@ test "packed integer scalar lane bridges" {
     // umov w10, v9.h[5]
     try asm_buf.extractVectorLaneUnsigned(.X10, .V9, 16, 5);
     try std.testing.expectEqualSlices(u8, &[_]u8{ 0x2A, 0x3D, 0x16, 0x0E }, asm_buf.buf.items);
+}
+
+test "mul and umulh encode the low and high halves of a 64-bit product" {
+    var asm_buf = LinuxEmit.init(std.testing.allocator);
+    defer asm_buf.deinit();
+
+    // mul x3, x4, x5 = 0x9B057C83; umulh x0, x1, x2 = 0x9BC27C20;
+    // umulh x26, x27, x28 = 0x9BDC7F7A
+    try asm_buf.mulRegRegReg(.w64, .X3, .X4, .X5);
+    try asm_buf.umulhRegRegReg(.X0, .X1, .X2);
+    try asm_buf.umulhRegRegReg(.X26, .X27, .X28);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0x83, 0x7C, 0x05, 0x9B, 0x20, 0x7C, 0xC2, 0x9B, 0x7A, 0x7F, 0xDC, 0x9B }, asm_buf.buf.items);
+}
+
+test "ldar encodes acquire loads" {
+    var asm_buf = LinuxEmit.init(std.testing.allocator);
+    defer asm_buf.deinit();
+
+    // ldar x0, [x1] = 0xC8DFFC20; ldar w2, [x3] = 0x88DFFC62
+    try asm_buf.ldarRegMem(.w64, .X0, .X1);
+    try asm_buf.ldarRegMem(.w32, .X2, .X3);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0x20, 0xFC, 0xDF, 0xC8, 0x62, 0xFC, 0xDF, 0x88 }, asm_buf.buf.items);
 }
 
 test "signed-offset memory helpers use exact byte offsets" {

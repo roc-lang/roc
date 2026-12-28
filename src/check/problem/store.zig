@@ -9,6 +9,7 @@ const can = @import("can");
 
 const checked_ids = @import("../checked_ids.zig");
 const types = @import("types.zig");
+const types_mod = @import("types");
 
 const Allocator = std.mem.Allocator;
 const CheckedExhaustivenessSiteId = checked_ids.CheckedExhaustivenessSiteId;
@@ -45,6 +46,14 @@ pub const Store = struct {
         reported: bool = false,
         region: base.Region,
         problem: Problem,
+
+        /// Whether this is a match that misses tags a non-exhaustive nominal
+        /// type does not list. No value has such a tag, so evaluation never
+        /// decides it: the match is reported however its site is decided.
+        pub fn missesUnlistedTags(self: PendingStaticExhaustiveness) bool {
+            if (self.problem != .non_exhaustive_match) return false;
+            return self.problem.non_exhaustive_match.unlisted_tags_type.count != 0;
+        }
     };
 
     /// Owns every list in the store, so whoever appends a problem, on
@@ -66,6 +75,20 @@ pub const Store = struct {
     /// that module's package-qualified name, which is workspace information
     /// rather than part of the entry's identity.
     unreproducible_reports: bool = false,
+
+    /// Move the lists into allocations that hold exactly their entries. A
+    /// list that grows again afterwards, as compile-time evaluation's reports
+    /// make it, regrows from its length.
+    pub fn releaseUnusedCapacity(self: *Self) Allocator.Error!void {
+        try self.problems.shrinkAndFreePrecise(self.gpa, self.problems.items.len);
+        try self.pending_static_exhaustiveness.shrinkAndFreePrecise(self.gpa, self.pending_static_exhaustiveness.items.len);
+        var strings = self.extra_strings_backing.moveToUnmanaged();
+        defer self.extra_strings_backing = strings.toManaged(self.gpa);
+        try strings.shrinkAndFreePrecise(self.gpa, strings.items.len);
+        var missing = self.missing_patterns_backing.moveToUnmanaged();
+        defer self.missing_patterns_backing = missing.toManaged(self.gpa);
+        try missing.shrinkAndFreePrecise(self.gpa, missing.items.len);
+    }
 
     /// Allocation-free empty store, including after ownership transfer.
     pub fn initEmpty(gpa: Allocator) Self {
@@ -101,6 +124,61 @@ pub const Store = struct {
         self.missing_patterns_backing.deinit();
         self.pending_static_exhaustiveness.deinit(self.gpa);
         self.problems.deinit(self.gpa);
+    }
+
+    /// Hand every type variable a problem holds to `visitor`, as sealing the
+    /// checked module's type store needs them
+    /// (`types.Store.canonicalizeAndSeal`). A problem holds its variables as
+    /// `types.Var` fields, at any depth of its structs, unions, optionals and
+    /// arrays.
+    pub fn visitSealHolders(self: *Self, visitor: anytype) void {
+        for (self.problems.items) |*problem| visitProblemVars(Problem, problem, visitor);
+        for (self.pending_static_exhaustiveness.items) |*pending| visitProblemVars(Problem, &pending.problem, visitor);
+    }
+
+    fn visitProblemVars(comptime T: type, value: *T, visitor: anytype) void {
+        if (T == types_mod.Var) return visitor.typeVar(value);
+        const info = @typeInfo(T);
+        if (info == .@"struct") {
+            if (info.@"struct".layout == .@"packed") {
+                comptime if (containsVar(T)) @compileError("a packed problem field holds a type variable: " ++ @typeName(T));
+                return;
+            }
+            inline for (info.@"struct".field_names) |name| visitProblemVars(@FieldType(T, name), &@field(value, name), visitor);
+        } else if (info == .@"union") {
+            const Tag = info.@"union".tag_type orelse {
+                comptime if (containsVar(T)) @compileError("an untagged problem union holds a type variable: " ++ @typeName(T));
+                return;
+            };
+            inline for (info.@"union".field_names) |name| {
+                if (value.* == @field(Tag, name)) visitProblemVars(@FieldType(T, name), &@field(value.*, name), visitor);
+            }
+        } else if (info == .optional) {
+            if (value.*) |*present| visitProblemVars(info.optional.child, present, visitor);
+        } else if (info == .array) {
+            for (value) |*element| visitProblemVars(info.array.child, element, visitor);
+        } else if (info == .pointer) {
+            comptime if (containsVar(info.pointer.child)) @compileError("a problem refers to type variables it does not hold: " ++ @typeName(T));
+        }
+    }
+
+    fn containsVar(comptime T: type) bool {
+        if (T == types_mod.Var) return true;
+        const info = @typeInfo(T);
+        const children: []const type = if (info == .@"struct")
+            info.@"struct".field_types
+        else if (info == .@"union")
+            info.@"union".field_types
+        else if (info == .optional)
+            &.{info.optional.child}
+        else if (info == .array)
+            &.{info.array.child}
+        else
+            &.{};
+        for (children) |child| {
+            if (containsVar(child)) return true;
+        }
+        return false;
     }
 
     /// Put an extra string in the backing store, returning an "id" (range)
@@ -160,10 +238,33 @@ pub const Store = struct {
         base.invariant("checked artifact invariant violated: empirical exhaustiveness source had no pending diagnostic", .{});
     }
 
+    /// Decide the pending diagnostic a site recorded before its scrutinee's
+    /// type settled: `settled` replaces it when the settled type still leaves
+    /// values uncovered, and `null` withdraws it when it covers every value.
+    /// The site keeps its mode, so a root that runs it still decides it.
+    pub fn settlePendingStaticExhaustiveness(
+        self: *Self,
+        source: ExhaustivenessSiteSource,
+        settled: ?Problem,
+    ) void {
+        for (self.pending_static_exhaustiveness.items, 0..) |*pending, index| {
+            if (!exhaustivenessSourcesEqual(pending.source, source)) continue;
+            if (settled) |problem| {
+                pending.problem = problem;
+            } else {
+                _ = self.pending_static_exhaustiveness.orderedRemove(index);
+            }
+            return;
+        }
+        base.invariant("checked artifact invariant violated: a postponed exhaustiveness site had no pending diagnostic", .{});
+    }
+
+    /// Drop the diagnostics evaluation decides at `site`, keeping a match that
+    /// misses unlisted tags, which no evaluation decides.
     pub fn discardPendingStaticExhaustiveness(self: *Self, site: CheckedExhaustivenessSiteId) void {
         var write: usize = 0;
         for (self.pending_static_exhaustiveness.items) |pending| {
-            if (pending.site != null and pending.site.? == site) continue;
+            if (pending.site != null and pending.site.? == site and !pending.missesUnlistedTags()) continue;
             self.pending_static_exhaustiveness.items[write] = pending;
             write += 1;
         }
@@ -230,6 +331,7 @@ pub const Store = struct {
                     .hosted_unboxed_function,
                     .hosted_function_not_effectful,
                     .hosted_type_variable_not_boxed,
+                    .hosted_type_variable_without_source,
                     .host_boundary_open_row,
                     .host_boundary_optional_field,
                     .polymorphic_provided_function,
@@ -251,6 +353,8 @@ pub const Store = struct {
                     .default_constrains_type_parameter,
                     .recursive_default_value,
                     .circular_value_definition,
+                    .invalid_recursion,
+                    .recursive_value,
                     .literal_defaulted,
                     .redundant_pattern,
                     .unmatchable_pattern,
@@ -260,6 +364,8 @@ pub const Store = struct {
                     .generalization_nesting_too_deep,
                     .derived_parser_error_row,
                     .derived_codec_open_record,
+                    .row_kind_type_argument,
+                    .row_kind_conflict,
                     .associated_item_not_found,
                     .redundant_open_tag_union,
                     => unreachable, // the checker queues only non-exhaustive match and destructure problems as pending exhaustiveness diagnostics
@@ -279,7 +385,8 @@ pub const Store = struct {
     pub fn flushPendingStaticExhaustiveness(self: *Self) std.mem.Allocator.Error!usize {
         var count: usize = 0;
         for (self.pending_static_exhaustiveness.items) |pending| {
-            if (pending.mode != .static or pending.reported) continue;
+            if (pending.reported) continue;
+            if (pending.mode != .static and !pending.missesUnlistedTags()) continue;
             _ = try self.appendProblem(pending.problem);
             count += 1;
         }

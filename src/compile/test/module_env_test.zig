@@ -8,7 +8,6 @@ const types = @import("types");
 
 const CIR = can.CIR;
 const CompactWriter = collections.CompactWriter;
-const Expr = CIR.Expr;
 const Ident = base.Ident;
 const ModuleEnv = can.ModuleEnv;
 const testing = std.testing;
@@ -99,6 +98,7 @@ test "ModuleEnv.Serialized roundtrip" {
     try original.recordBindingSchemeCodecRequirement(@fromBackingInt(@intCast(42)), @fromBackingInt(@intCast(90)), @fromBackingInt(@intCast(12)), 34, false, false);
     original.top_level_value_defs = .{ .span = .{ .start = 17, .len = 2 } };
     original.value_binding_defs = .{ .span = .{ .start = 23, .len = 4 } };
+    _ = try original.bodyless_local_defs.append(gpa, @fromBackingInt(29));
     _ = try original.provided_low_level_defs.append(gpa, .{
         .def_idx = 7,
         .op = .num_int_add_wrap,
@@ -193,6 +193,7 @@ test "ModuleEnv.Serialized roundtrip" {
     try std.testing.expectEqual(@as(usize, 0), env.bindingSchemeCodecRequirementsForNode(@fromBackingInt(@intCast(41))).len);
     try std.testing.expectEqual(original.top_level_value_defs.span, env.top_level_value_defs.span);
     try std.testing.expectEqual(original.value_binding_defs.span, env.value_binding_defs.span);
+    try std.testing.expectEqualSlices(CIR.Def.Idx, &.{@fromBackingInt(29)}, env.bodyless_local_defs.items());
     try std.testing.expectEqual(base.LowLevel.num_int_add_wrap, env.providedLowLevelForDef(@fromBackingInt(@intCast(7))).?);
     try std.testing.expectEqual(base.LowLevel.num_bitwise_xor, env.providedLowLevelForDef(@fromBackingInt(@intCast(11))).?);
     try std.testing.expect(env.providedLowLevelForDef(@fromBackingInt(@intCast(9))) == null);
@@ -375,7 +376,8 @@ test "ModuleEnv pushExprTypesToSExprTree extracts and formats types" {
     const builtin_ident = try env.internModuleIdentity(&(@as([32]u8, @splat(0x66))), Ident.Idx.NONE);
 
     const segment_idx = try env.addExpr(.{ .e_str_segment = .{ .literal = str_literal_idx } }, base.Region.from_raw_offsets(0, 5));
-    const expr_idx = try env.addExpr(.{ .e_str = .{ .span = Expr.Span{ .span = base.DataSpan{ .start = @backingInt(segment_idx), .len = 1 } } } }, base.Region.from_raw_offsets(0, 5));
+    const segments = try env.store.appendExprSpan(&.{segment_idx});
+    const expr_idx = try env.addExpr(.{ .e_str = .{ .span = segments } }, base.Region.from_raw_offsets(0, 5));
 
     // Type variables are indexed by node, and node zero is the store's
     // reserved node.

@@ -18,7 +18,11 @@
 //! for a macOS one, either for a Windows one, so this loads them only on
 //! those hosts (`backend.dev.UnitImageLoader` is `void` elsewhere). A
 //! Windows image's unwind tables are loaded after the stubs and registered
-//! with the process, so the unwinder knows the loaded functions. With the
+//! with the process, so the unwinder knows the loaded functions. Any other
+//! image's call frame information is not loaded: the compiler's process
+//! unwinds with Zig's unwinder, which reads only the executable's own
+//! tables and walks loaded code by its frame pointers, and nothing in it
+//! keeps a registry of loaded code's call frame information. With the
 //! developer diagnostic `ROC_PERF_MAP` set, each loaded image's functions
 //! are appended to the process's perf map (`PerfMap`).
 
@@ -29,7 +33,9 @@ const UnitImage = @import("UnitImage.zig");
 const PerfMap = @import("PerfMap.zig");
 const instruction_cache = @import("instruction_cache.zig");
 
-const page_size = std.heap.page_size_min;
+/// The alignment every mapping is known to have at compile time. Layout uses
+/// `std.heap.pageSize()`, which is larger on 16 KiB or 64 KiB kernels.
+const page_align = std.heap.page_size_min;
 const stub_size: usize = 16;
 const arm64 = builtin.cpu.arch == .aarch64;
 const windows = builtin.os.tag == .windows;
@@ -62,7 +68,56 @@ pub const Binding = struct {
 pub const Resolver = struct {
     context: *anyopaque,
     resolve: *const fn (context: *anyopaque, name: []const u8) ?Binding,
+    /// Where the image's pool imports (`UnitImage.import_pool`) bind; an
+    /// image that names none may be loaded without one.
+    pool: ?*Pool = null,
 };
+
+/// The stored constants' images loaded images name (design.md "Constant
+/// Pool"), each placed in this process once, at the first load naming it,
+/// with its pointer words holding the addresses they point at. Not
+/// thread-safe: its owner serializes loads.
+pub const Pool = struct {
+    gpa: std.mem.Allocator,
+    source: UnitImage.PoolSource,
+    placed: std.AutoHashMapUnmanaged([32]u8, []align(placed_alignment.toByteUnits()) u8) = .empty,
+
+    /// The alignment every placed image gets, at least any stored type's.
+    const placed_alignment: std.mem.Alignment = .@"16";
+
+    pub fn deinit(self: *Pool) void {
+        var blocks = self.placed.valueIterator();
+        while (blocks.next()) |block| self.gpa.free(block.*);
+        self.placed.deinit(self.gpa);
+        self.* = undefined;
+    }
+
+    /// The address of the image the pool import `name` names, placing it
+    /// the first time.
+    fn bind(self: *Pool, name: []const u8) error{OutOfMemory}!Binding {
+        const digest = UnitImage.poolDigestOfName(name) orelse invariant("a pool import names no image digest");
+        const gop = try self.placed.getOrPut(self.gpa, digest);
+        if (!gop.found_existing) {
+            errdefer self.placed.removeByPtr(gop.key_ptr);
+            const image = try self.source.find(self.source.context, digest) orelse invariant("no checked module of the compilation stores an image a unit names");
+            if (builtin.mode == .debug) std.debug.assert(image.alignment <= placed_alignment.toByteUnits());
+            const block = try self.gpa.alignedAlloc(u8, placed_alignment, image.bytes.len);
+            @memcpy(block, image.bytes);
+            const start = @intFromPtr(block.ptr);
+            for (image.pointers) |pointer| {
+                const target = std.mem.readInt(u64, block[pointer..][0..8], .little);
+                std.mem.writeInt(u64, block[pointer..][0..8], start + target, .little);
+            }
+            gop.value_ptr.* = block;
+        }
+        return .{ .address = @intFromPtr(gop.value_ptr.ptr), .function = false };
+    }
+};
+
+fn invariant(comptime message: []const u8) noreturn {
+    if (builtin.mode == .debug) std.debug.panic("unit image loader invariant violated: " ++ message, .{});
+    unreachable; // a compiler invariant: only a compiler bug reaches this, which debug builds report above
+}
 
 /// Why an image could not be loaded.
 pub const LoadError = error{
@@ -87,7 +142,7 @@ pub const Loaded = struct {
     view: UnitImage.View,
     /// The block, its stubs and any unwind tables, then the writable data
     /// and the zero-fill.
-    memory: []align(page_size) u8,
+    memory: []align(page_align) u8,
     data_offset: usize,
     bss_offset: usize,
     unwind_offset: usize,
@@ -104,7 +159,7 @@ pub const Loaded = struct {
             .bss => base + self.bss_offset,
             .pdata => base + self.unwind_offset,
             .xdata => base + self.xdata_offset,
-            .debug_line, .debug_info, .debug_abbrev => unreachable, // debug regions are never loaded, and no allocated site or symbol lives in one
+            .debug_line, .debug_info, .debug_abbrev, .eh_frame => unreachable, // debug regions and call frame information are never loaded, and no symbol or site target lives in one
         };
     }
 
@@ -135,6 +190,9 @@ pub const Loaded = struct {
 pub fn load(gpa: std.mem.Allocator, view: UnitImage.View, resolver: Resolver, diagnostic: *Diagnostic) LoadError!Loaded {
     const imports = view.imports();
     const block_len: usize = view.block().len;
+    // The protection boundary must be a real page boundary, or the data's
+    // first page becomes read-only along with the code.
+    const page_size = std.heap.pageSize();
     const stubs_offset = std.mem.alignForward(usize, block_len, stub_size);
     const unwind_offset = std.mem.alignForward(usize, stubs_offset + imports.len * stub_size, 16);
     const xdata_offset = std.mem.alignForward(usize, unwind_offset + view.pdata().len, 16);
@@ -159,6 +217,11 @@ pub fn load(gpa: std.mem.Allocator, view: UnitImage.View, resolver: Resolver, di
     @memset(stubs, null);
     for (imports, bindings) |import, *binding| {
         const name = view.name(import.name);
+        if (import.flags & UnitImage.import_pool != 0) {
+            const pool = resolver.pool orelse invariant("an image names a pool image and its loader has no pool");
+            binding.* = try pool.bind(name);
+            continue;
+        }
         binding.* = resolver.resolve(resolver.context, name) orelse binding: {
             if (import.flags & UnitImage.symbol_weak == 0) {
                 diagnostic.name = name;
@@ -170,7 +233,7 @@ pub fn load(gpa: std.mem.Allocator, view: UnitImage.View, resolver: Resolver, di
 
     const stubs_address = @intFromPtr(memory.ptr) + stubs_offset;
     const Stubs = struct {
-        memory: []align(page_size) u8,
+        memory: []align(page_align) u8,
         stubs_offset: usize,
         stubs_address: usize,
         stubs: []?usize,
@@ -190,14 +253,14 @@ pub fn load(gpa: std.mem.Allocator, view: UnitImage.View, resolver: Resolver, di
     // the binding is beyond their reach from anywhere in the mapping.
     for (view.sites()) |site| {
         const region: UnitImage.Region = @fromBackingInt(site.region);
-        if (!region.isAllocated()) continue;
+        if (!region.isAllocated() or region == .eh_frame) continue;
         const kind: UnitImage.SiteKind = @fromBackingInt(site.kind);
         const region_offset: usize = switch (region) {
             .block => 0,
             .data => data_offset,
             .pdata => unwind_offset,
             .xdata => xdata_offset,
-            .bss, .debug_line, .debug_info, .debug_abbrev => unreachable, // a site is a field with bytes in an allocated region: the block, the data or the unwind tables
+            .bss, .debug_line, .debug_info, .debug_abbrev, .eh_frame => unreachable, // a site is a field with bytes in an allocated region: the block, the data or the unwind tables
         };
         const field = memory[region_offset + site.offset ..][0..@intCast(UnitImage.kindWidth(kind))];
         const site_address = @intFromPtr(memory.ptr) + region_offset + site.offset;
@@ -268,13 +331,13 @@ pub fn load(gpa: std.mem.Allocator, view: UnitImage.View, resolver: Resolver, di
 
 /// Map `len` bytes of zeroed, writable memory, preferably below this
 /// binary's code (`mappingHint`).
-fn mapMemory(len: usize) error{OutOfMemory}![]align(page_size) u8 {
+fn mapMemory(len: usize) error{OutOfMemory}![]align(page_align) u8 {
     if (windows) {
         const preferred: ?*anyopaque = if (mappingHint()) |hint| @ptrCast(hint) else null;
         const flags = win32.MEM_COMMIT | win32.MEM_RESERVE;
         const address = win32.VirtualAlloc(preferred, len, flags, win32.PAGE_READWRITE) orelse
             win32.VirtualAlloc(null, len, flags, win32.PAGE_READWRITE) orelse return error.OutOfMemory;
-        const start: [*]align(page_size) u8 = @ptrCast(@alignCast(address));
+        const start: [*]align(page_align) u8 = @ptrCast(@alignCast(address));
         return start[0..len];
     }
     return std.posix.mmap(mappingHint(), len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0) catch error.OutOfMemory;
@@ -306,11 +369,11 @@ fn writeStub(bytes: *[stub_size]u8, target: usize) void {
 /// An address below this binary's code, a preference for where the image
 /// lands so its calls into the compiler reach it directly. The kernel may
 /// place the image elsewhere; out-of-reach calls then use stubs.
-fn mappingHint() ?[*]align(page_size) u8 {
+fn mappingHint() ?[*]align(page_align) u8 {
     const anchor = @intFromPtr(&mappingHint);
     if (anchor <= (1 << 30)) return null;
     // Windows allocates at a 64 KiB granularity.
-    return @ptrFromInt(std.mem.alignBackward(usize, anchor - (1 << 28), if (windows) 1 << 16 else page_size));
+    return @ptrFromInt(std.mem.alignBackward(usize, anchor - (1 << 28), if (windows) 1 << 16 else std.heap.pageSize()));
 }
 
 const TestObject = UnitImage.TestObject;
@@ -494,6 +557,9 @@ test "a loaded image runs, calls its imports and resets its zero-fill" {
     var diagnostic: Diagnostic = .{};
     var loaded = try load(allocator, view, .{ .context = &resolver, .resolve = TestResolver.resolve }, &diagnostic);
     defer loaded.unload();
+    // The writable data must start on a page of its own, whatever the
+    // kernel's page size.
+    try std.testing.expect(std.mem.isAligned(loaded.data_offset, std.heap.pageSize()));
     const Fn = *const fn () callconv(.c) i32;
     const answer: Fn = @ptrFromInt(exportAddress(&loaded, "answer"));
     const call_ext: Fn = @ptrFromInt(exportAddress(&loaded, "call_ext"));

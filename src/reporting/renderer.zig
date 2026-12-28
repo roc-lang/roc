@@ -18,6 +18,7 @@ const UnderlineRegion = @import("document.zig").UnderlineRegion;
 const ColorPalette = @import("style.zig").ColorPalette;
 const ColorUtils = @import("style.zig").ColorUtils;
 pub const ReportingConfig = @import("config.zig").ReportingConfig;
+const SourcePathBase = @import("config.zig").SourcePathBase;
 
 /// TODO find a better solution this is temporary to make CI happy
 ///
@@ -39,12 +40,15 @@ pub fn sanitisePathForSnapshots(path: []const u8) []const u8 {
 }
 
 /// Spell a file path the way every report shows it: relative to the caller's
-/// absolute working directory `working_dir`. Relative paths and virtual source
-/// names already have their display spelling.
-pub fn displayPath(gpa: Allocator, path: []const u8, working_dir: ?[]const u8) Allocator.Error![]u8 {
+/// working directory `working_dir`, comparing the canonical spellings of both.
+/// An absolute path that cannot be resolved is shown as given. Relative paths
+/// and virtual source names already have their display spelling.
+pub fn displayPath(gpa: Allocator, path: []const u8, working_dir: ?SourcePathBase) Allocator.Error![]u8 {
     if (working_dir) |base| {
         if (std.fs.path.isAbsolute(path)) {
-            return std.fs.path.relative(gpa, base, null, base, path);
+            const canonical = try base.canonicalize(base.ctx, path, gpa) orelse return gpa.dupe(u8, path);
+            defer gpa.free(canonical);
+            return std.fs.path.relative(gpa, base.dir, null, base.dir, canonical);
         }
         return gpa.dupe(u8, path);
     }
@@ -71,12 +75,12 @@ pub const RenderTarget = enum {
 };
 
 /// In debug builds, enforce that a report's headline reads as a complete
-/// sentence ending in a period. A headline never ends in a colon: it must read
-/// correctly on its own, without relying on the source snippet printed after
-/// it. The headline is the one-sentence summary below the diagnostic header
-/// (or below the title in markdown/HTML, and first in LSP). Compiled out of
-/// release builds. Reports that have not yet been migrated to a headline
-/// (none of the elements carry text) are exempt.
+/// sentence ending in a period, or in a colon when it introduces the source
+/// snippet printed after it. Even then it must read correctly on its own. The
+/// headline is the one-sentence summary below the diagnostic header (or below
+/// the title in markdown/HTML, and first in LSP). Compiled out of release
+/// builds. Reports that have not yet been migrated to a headline (none of the
+/// elements carry text) are exempt.
 fn assertValidHeadline(report: *const Report) void {
     if (builtin.mode != .debug) return;
 
@@ -94,7 +98,7 @@ fn assertValidHeadline(report: *const Report) void {
     }
     // `last` stays 0 when the headline has no text content at all (legacy
     // reports without a headline)—those are exempt.
-    std.debug.assert(last == 0 or last == '.');
+    std.debug.assert(last == 0 or last == '.' or last == ':');
 }
 
 /// The default reporting configuration for a render target.
@@ -253,15 +257,53 @@ const BelowContent = struct {
     highlight_color: []const u8,
     width: usize,
     gpa: Allocator,
+    /// Buffer ranges holding code blocks, in order. Their lines are column
+    /// aligned, so they are emitted as written instead of word-wrapped.
+    code_blocks: std.ArrayList(CodeBlockRange) = .empty,
+    /// Where the code block being buffered started, if one is open.
+    open_code_block: ?usize = null,
+
+    const CodeBlockRange = struct { start: usize, end: usize };
+
+    fn deinit(self: *BelowContent) void {
+        self.code_blocks.deinit(self.gpa);
+    }
+
+    fn openCodeBlock(self: *BelowContent) void {
+        if (self.open_code_block == null) self.open_code_block = self.buffer.written().len;
+    }
+
+    fn closeCodeBlock(self: *BelowContent) Allocator.Error!void {
+        const start = self.open_code_block orelse return;
+        self.open_code_block = null;
+        try self.code_blocks.append(self.gpa, .{ .start = start, .end = self.buffer.written().len });
+    }
 
     /// Emit the buffered prose word-wrapped, after a separating blank line.
-    fn flushText(self: *BelowContent) error{WriteFailed}!void {
-        defer self.buffer.clearRetainingCapacity();
-        const trimmed = std.mem.trim(u8, self.buffer.written(), "\n");
+    fn flushText(self: *BelowContent) (Allocator.Error || error{WriteFailed})!void {
+        // A code block still open continues in the next buffer.
+        const reopen = self.open_code_block != null;
+        try self.closeCodeBlock();
+        defer {
+            self.buffer.clearRetainingCapacity();
+            self.code_blocks.clearRetainingCapacity();
+            if (reopen) self.open_code_block = 0;
+        }
+        const written = self.buffer.written();
+        const trimmed = std.mem.trim(u8, written, "\n");
         if (std.mem.trim(u8, trimmed, " \n\r\t").len == 0) return;
         try self.writer.writeByte('\n');
+        var line_start: usize = @intFromPtr(trimmed.ptr) - @intFromPtr(written.ptr);
+        var next_block: usize = 0;
         var it = std.mem.splitScalar(u8, trimmed, '\n');
-        while (it.next()) |ln| try wrapAndEmitBelowLine(self.writer, ln, 0, self.width);
+        while (it.next()) |ln| : (line_start += ln.len + 1) {
+            while (next_block < self.code_blocks.items.len and self.code_blocks.items[next_block].end <= line_start) next_block += 1;
+            const in_code_block = next_block < self.code_blocks.items.len and self.code_blocks.items[next_block].start <= line_start;
+            if (in_code_block) {
+                try bidi.writeVisible(self.writer, ln);
+                try self.writer.writeByte('\n');
+            } else try wrapAndEmitBelowLine(self.writer, ln, 0, self.width);
+        }
     }
 
     fn writeSource(self: *BelowContent, palette: ColorPalette, layout: source_region.Layout) (Allocator.Error || error{WriteFailed})!void {
@@ -560,6 +602,7 @@ fn renderBelowContent(
     var ann = std.array_list.Managed(Annotation).init(gpa);
     defer ann.deinit();
     var below = BelowContent{ .writer = writer, .buffer = &buf, .highlight_color = highlight_color, .width = width, .gpa = gpa };
+    defer below.deinit();
     var ctx = RenderCtx{ .config = config, .palette = palette, .annotation_stack = &ann, .below_content = &below };
     var idx = @min(below_start, region_idx);
     while (idx < elements.len) : (idx += 1) {
@@ -705,7 +748,10 @@ fn renderReportPlainFallback(report: *const Report, writer: *std.Io.Writer, pale
     const icon_info = getSeverityIcon(report.severity, report.title, palette);
     const path = if (report.file) |file| try displayPath(gpa, file, config.source_path_base) else null;
     defer if (path) |p| gpa.free(p);
-    const location: HeaderLocation = if (path) |p| .{ .file = p } else .none;
+    const location: HeaderLocation = if (path) |p|
+        (if (report.file_position) |position| .{ .position = .{ .path = p, .line = position.line, .column = position.column } } else .{ .file = p })
+    else
+        .none;
     try renderHeaderLine(writer, palette, config, icon_info, report.title, location);
     if (report.headline.elementCount() > 0) {
         try writer.writeByte('\n');
@@ -980,11 +1026,17 @@ fn renderElementAs(comptime target: RenderTarget, element: DocumentElement, writ
             if (ctx.summary != null or ctx.source_selection != null) return;
             try ctx.annotation_stack.append(annotation);
             try S.openRegion(ctx, writer, annotation);
+            if (annotation == .code_block and ctx.depth == 0) {
+                if (ctx.below_content) |below| below.openCodeBlock();
+            }
         },
         .annotation_end => {
             if (ctx.summary != null or ctx.source_selection != null) return;
             if (ctx.annotation_stack.pop()) |popped| {
                 try S.closeRegion(ctx, writer, popped);
+                if (popped == .code_block and ctx.depth == 0 and !hasOpenAnnotation(ctx, .code_block)) {
+                    if (ctx.below_content) |below| try below.closeCodeBlock();
+                }
             }
         },
         .raw => |content| if (ctx.source_selection == null) {
@@ -1562,7 +1614,7 @@ test "report source selection uses only top-level source blocks and explicit foc
 test "issue 13070: focused report location and carets use the pattern inside its context" {
     // https://github.com/roc-lang/roc/issues/13070
     // The excerpt starts at `match`, but the diagnostic belongs to `Gren`.
-    var report = try Report.init(testing.allocator, "Type Mismatch", "These can never match.", .runtime_error);
+    var report = try Report.init(testing.allocator, "Type Mismatch", "These can never match.", .runtime_error, .source);
     defer report.deinit();
     try report.document.addSourceCodeWithUnderlines(.{
         .line_text = "    match color {\n        Red => \"red\"\n        Gren => \"green\"\n    }",
@@ -1616,9 +1668,9 @@ test "terminal source locations are relative to the configured working directory
     };
     inline for (cases) |case| {
         var config = ReportingConfig.initColorTerminal();
-        config.source_path_base = base;
+        config.source_path_base = canonicalTestPathBase(base);
         config.color_preference = .never;
-        var report = try Report.init(gpa, "Type Mismatch", "The types do not match.", .runtime_error);
+        var report = try Report.init(gpa, "Type Mismatch", "The types do not match.", .runtime_error, .source);
         defer report.deinit();
         const region = @import("base").RegionInfo{
             .start_line_idx = 0,
@@ -1662,7 +1714,7 @@ test "focused primary and secondary snippets preserve all underlines and row ind
         \\}
         \\
     ;
-    var report = try Report.init(testing.allocator, "Type Mismatch", "These patterns cannot match.", .runtime_error);
+    var report = try Report.init(testing.allocator, "Type Mismatch", "These patterns cannot match.", .runtime_error, .source);
     defer report.deinit();
     try report.document.addSourceCodeWithUnderlines(display, &underlines);
     try report.document.addText("Another occurrence.");
@@ -1682,9 +1734,9 @@ test "every target shows annotated paths relative to the working directory" {
     const relative = "src" ++ sep ++ "main.roc";
     inline for (.{ ReportingConfig.initColorTerminal(), ReportingConfig.initMarkdown(), ReportingConfig.initHtml(), ReportingConfig.initLsp() }) |initial| {
         var config = initial;
-        config.source_path_base = base;
+        config.source_path_base = canonicalTestPathBase(base);
         config.color_preference = .never;
-        var report = try Report.initWithPath(gpa, "File Not Found", "I could not find the file ", path, ".", .fatal);
+        var report = try Report.initWithPath(gpa, "File Not Found", "I could not find the file ", path, ".", .fatal, .build);
         defer report.deinit();
         try report.document.addText("Searched in ");
         try report.document.addAnnotated(path, .path);
@@ -1695,6 +1747,45 @@ test "every target shows annotated paths relative to the working directory" {
         try renderReportWithConfig(&report, &out.writer, config);
         try testing.expect(std.mem.find(u8, out.written(), base) == null);
         try testing.expectEqual(@as(usize, 3), std.mem.count(u8, out.written(), relative));
+    }
+}
+
+/// A working directory for tests whose absolute paths are already spelled
+/// canonically.
+fn canonicalTestPathBase(dir: []const u8) SourcePathBase {
+    const Identity = struct {
+        const ctx: u8 = 0;
+        fn canonicalize(_: *const anyopaque, path: []const u8, gpa: Allocator) Allocator.Error!?[]const u8 {
+            return try gpa.dupe(u8, path);
+        }
+    };
+    return .{ .dir = dir, .ctx = &Identity.ctx, .canonicalize = Identity.canonicalize };
+}
+
+test "a path spelled through a symlink is shown relative to the canonical working directory" {
+    if (builtin.os.tag == .windows) return;
+    // `/link` is a symlink to `/real/deep/tree`; the working directory is
+    // `/real/deep/tree/app`, spelled canonically.
+    const Resolver = struct {
+        const ctx: u8 = 0;
+        fn canonicalize(_: *const anyopaque, path: []const u8, gpa: Allocator) Allocator.Error!?[]const u8 {
+            const link = "/link/";
+            if (std.mem.startsWith(u8, path, link)) return try std.mem.concat(gpa, u8, &.{ "/real/deep/tree/", path[link.len..] });
+            if (std.mem.startsWith(u8, path, "/missing/")) return null;
+            return try gpa.dupe(u8, path);
+        }
+    };
+    const base: SourcePathBase = .{ .dir = "/real/deep/tree/app", .ctx = &Resolver.ctx, .canonicalize = Resolver.canonicalize };
+    const cases = .{
+        .{ "/link/out/bundle.tar.zst", "../out/bundle.tar.zst" },
+        .{ "/link/app/main.roc", "main.roc" },
+        .{ "/real/deep/tree/out/bundle.tar.zst", "../out/bundle.tar.zst" },
+        .{ "/missing/out/bundle.tar.zst", "/missing/out/bundle.tar.zst" },
+    };
+    inline for (cases) |case| {
+        const displayed = try displayPath(testing.allocator, case[0], base);
+        defer testing.allocator.free(displayed);
+        try testing.expectEqualStrings(case[1], displayed);
     }
 }
 
@@ -1724,7 +1815,7 @@ test "bidi controls are visible in every diagnostic target" {
     for (bidi.controls) |control| {
         const text = try std.mem.concat(gpa, u8, &.{ "before ", control.utf8, " after." });
         defer gpa.free(text);
-        var report = try Report.init(gpa, "Bidi Test", text, .runtime_error);
+        var report = try Report.init(gpa, "Bidi Test", text, .runtime_error, .source);
         defer report.deinit();
         try report.document.addText(text);
         try report.document.addRaw(text);

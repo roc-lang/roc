@@ -4,6 +4,7 @@
 //! initializer procedures using target-width symbolic memory.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const invariant = @import("base").invariant;
 const collections = @import("collections");
 
@@ -21,6 +22,20 @@ const GuardedList = @import("collections").GuardedList;
 pub const StaticDataSymbolId = lir.Program.StaticDataSymbolId;
 pub const StaticDataExport = lir.Program.StaticDataExport;
 pub const StaticDataRelocation = lir.Program.StaticDataRelocation;
+
+/// Debug-only counts of the work static data's walks do, read by the scaling
+/// tests that pin their growth.
+pub const work_counts = struct {
+    /// Frozen nodes whose identity `mergeIdenticalNodes` hashes.
+    pub var merge_node_hashes: u64 = 0;
+    /// Dependencies a static value's evaluation checks for readiness: parts
+    /// children and initializer statements.
+    pub var static_dependency_checks: u64 = 0;
+};
+
+fn countWork(counter: *u64) void {
+    if (builtin.mode == .debug) counter.* += 1;
+}
 
 /// Deterministic cross-object symbol for an atomic generated RC helper.
 pub fn atomicRcHelperSymbolName(allocator: Allocator, layouts: *const layout.Store, helper: layout.RcHelperKey) Allocator.Error![]u8 {
@@ -131,6 +146,8 @@ const SymbolicRelocation = struct {
     const Target = union(enum) {
         allocation: SymbolicAllocationId,
         frozen_symbol: StaticDataSymbolId,
+        /// The block of a stored image (`StaticInitializerMachine.image_blocks`).
+        image_block: u32,
         procedure: lir.LIR.LirProcSpecId,
         rc_helper: layout.RcHelperKey,
     };
@@ -153,10 +170,17 @@ const SymbolicValue = struct {
 };
 
 const SymbolicAllocation = struct {
+    /// Views the payload of `node`.
     payload: SymbolicValue,
     alignment: u32,
     contains_refcounted: bool,
     list_element_count: ?usize,
+    /// The allocation laid out as its frozen node holds it: `data_offset`
+    /// bytes of header, then the payload. Allocated from the machine's child
+    /// allocator, so freezing the allocation moves this buffer into its node
+    /// rather than copying the payload; null once moved.
+    node: ?[]u8,
+    data_offset: u32,
 };
 
 /// One running initializer's locals, indexed by LIR local id. Frames are
@@ -165,6 +189,209 @@ const SymbolicAllocation = struct {
 const InitializerFrame = struct {
     slots: []?*SymbolicValue,
     written: std.ArrayList(lir.LIR.LocalId),
+};
+
+/// A stored image, by its content digest: images with equal digests hold
+/// equal blocks at equal layouts, so they freeze to one block.
+const ImageBlockKey = [32]u8;
+
+/// The layouts images are stored at: each stored type's layout at the
+/// 64-bit width every image is written at, committed from the type alone
+/// through the shared layout graph (design.md "Stored Images"). A reader
+/// whose own layout of a value differs from its image's reads the image's
+/// bytes through these layouts and re-encodes them at its own.
+const ImageLayouts = struct {
+    allocator: Allocator,
+    store: layout.Store,
+    memo: std.AutoHashMapUnmanaged(Key, Committed) = .empty,
+
+    const Key = struct { types: usize, ty: check.ConstStore.ConstTypeId };
+    const Committed = struct { idx: layout.Idx, digest: ?layout.GraphDigest };
+    const TypeStore = check.ConstStore.ConstTypeStore;
+
+    fn init(allocator: Allocator) Allocator.Error!ImageLayouts {
+        return .{ .allocator = allocator, .store = try layout.Store.init(allocator, .u64) };
+    }
+
+    fn deinit(self: *ImageLayouts) void {
+        self.memo.deinit(self.allocator);
+        self.store.deinit();
+    }
+
+    /// The stored type `ty` of `types` past every alias: an alias is its
+    /// backing.
+    fn unaliased(types: *const TypeStore, start: check.ConstStore.ConstTypeId) check.ConstStore.ConstTypeId {
+        var ty = start;
+        while (true) switch (types.get(ty)) {
+            .named => |named| {
+                if (named.kind != .alias) return ty;
+                ty = (named.backing.get() orelse staticDataInvariant("a stored alias has no backing type")).ty;
+            },
+            .primitive, .record, .tuple, .tag_union, .list, .box, .func, .erased, .zst => return ty,
+        };
+    }
+
+    /// The layout image bytes of a value of stored type `ty` of `types` are
+    /// at.
+    fn layoutOf(self: *ImageLayouts, types: *const TypeStore, start: check.ConstStore.ConstTypeId) Allocator.Error!layout.Idx {
+        const ty = unaliased(types, start);
+        const key: Key = .{ .types = @intFromPtr(types), .ty = ty };
+        if (self.memo.get(key)) |committed| return committed.idx;
+        if (try self.directLayout(types, ty)) |idx| return idx;
+
+        var graph = layout.Graph{};
+        defer graph.deinit(self.allocator);
+        var nodes: collections.DenseMapUnmanaged(check.ConstStore.ConstTypeId, layout.GraphNodeId) = .empty;
+        defer nodes.deinit(self.allocator);
+        var order: std.ArrayList(check.ConstStore.ConstTypeId) = .empty;
+        defer order.deinit(self.allocator);
+        const root = try self.input(types, &graph, &nodes, &order, ty);
+        var cursor: usize = 0;
+        while (cursor < order.items.len) : (cursor += 1) {
+            const node_ty = order.items[cursor];
+            graph.setNode(nodes.get(node_ty).?, try self.nodeContent(types, &graph, &nodes, &order, node_ty));
+        }
+        var commit = try self.store.commitGraph(&graph, root);
+        defer commit.deinit(self.allocator);
+        if (layout.graphInputCommitted(root)) |idx| return idx;
+        var it = nodes.iterator();
+        while (it.next()) |entry| {
+            const index = @backingInt(entry.value_ptr.*);
+            try self.memo.put(self.allocator, .{ .types = key.types, .ty = entry.key_ptr.* }, .{
+                .idx = commit.value_layouts[index],
+                .digest = if (commit.digests.len > index) commit.digests[index] else null,
+            });
+        }
+        return self.memo.get(key).?.idx;
+    }
+
+    /// A layout that needs no graph node. A function slot is an erased
+    /// callable: an image's type can name a function its value never holds
+    /// (an empty list of functions, a tag of a union with a function
+    /// payload), and `Box(function)` is the function's erased callable, as
+    /// every strategy lays it out.
+    fn directLayout(self: *ImageLayouts, types: *const TypeStore, ty: check.ConstStore.ConstTypeId) Allocator.Error!?layout.Idx {
+        return switch (types.get(ty)) {
+            .func, .erased => try self.store.insertErasedCallable(),
+            .box => |payload| switch (types.get(unaliased(types, payload))) {
+                .func, .erased => try self.store.insertErasedCallable(),
+                .primitive, .named, .record, .tuple, .tag_union, .list, .box, .zst => null,
+            },
+            .primitive => |primitive| switch (primitive) {
+                inline .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => |tag| @field(layout.Idx, @tagName(tag)),
+            },
+            .zst => .zst,
+            .record => |range| if (range.len == 0) .zst else null,
+            .tuple, .tag_union, .list, .named => null,
+        };
+    }
+
+    fn input(
+        self: *ImageLayouts,
+        types: *const TypeStore,
+        graph: *layout.Graph,
+        nodes: *collections.DenseMapUnmanaged(check.ConstStore.ConstTypeId, layout.GraphNodeId),
+        order: *std.ArrayList(check.ConstStore.ConstTypeId),
+        start: check.ConstStore.ConstTypeId,
+    ) Allocator.Error!layout.GraphInput {
+        const ty = unaliased(types, start);
+        if (nodes.get(ty)) |node| return layout.localGraphInput(node);
+        if (self.memo.get(.{ .types = @intFromPtr(types), .ty = ty })) |committed| {
+            if (committed.digest) |digest| {
+                const node = try graph.addCommitted(self.allocator, committed.idx, digest);
+                try nodes.put(self.allocator, ty, node);
+                return layout.localGraphInput(node);
+            }
+            return layout.committedGraphInput(committed.idx);
+        }
+        if (try self.directLayout(types, ty)) |idx| return layout.committedGraphInput(idx);
+        const node = try graph.reserveNode(self.allocator);
+        try nodes.put(self.allocator, ty, node);
+        try order.append(self.allocator, ty);
+        return layout.localGraphInput(node);
+    }
+
+    fn nodeContent(
+        self: *ImageLayouts,
+        types: *const TypeStore,
+        graph: *layout.Graph,
+        nodes: *collections.DenseMapUnmanaged(check.ConstStore.ConstTypeId, layout.GraphNodeId),
+        order: *std.ArrayList(check.ConstStore.ConstTypeId),
+        ty: check.ConstStore.ConstTypeId,
+    ) Allocator.Error!layout.GraphNode {
+        const a = self.allocator;
+        switch (types.get(ty)) {
+            .list => |elem| return .{ .list = try self.input(types, graph, nodes, order, elem) },
+            .box => |payload| return .{ .box = try self.input(types, graph, nodes, order, payload) },
+            .tuple => |range| {
+                const items = types.typeSpan(range);
+                const fields = try a.alloc(layout.GraphField, items.len);
+                defer a.free(fields);
+                for (items, fields, 0..) |item, *field, index| field.* = .{ .index = @intCast(index), .child = try self.input(types, graph, nodes, order, item) };
+                return .{ .struct_ = try graph.appendFields(a, fields) };
+            },
+            .record => |range| {
+                const record_fields = types.fieldSpan(range);
+                const fields = try a.alloc(layout.GraphField, record_fields.len);
+                defer a.free(fields);
+                for (record_fields, fields, 0..) |record_field, *field, index| field.* = .{ .index = @intCast(index), .child = try self.input(types, graph, nodes, order, record_field.ty) };
+                return .{ .struct_ = try graph.appendFields(a, fields) };
+            },
+            .tag_union => |range| {
+                const tags = types.tagSpan(range);
+                const refs = try a.alloc(layout.GraphInput, tags.len);
+                defer a.free(refs);
+                for (tags, refs) |tag, *ref| {
+                    const payloads = types.typeSpan(tag.payloads);
+                    ref.* = switch (payloads.len) {
+                        0 => layout.committedGraphInput(.zst),
+                        1 => try self.input(types, graph, nodes, order, payloads[0]),
+                        // A tag with several payloads stores their tuple.
+                        else => tuple: {
+                            const fields = try a.alloc(layout.GraphField, payloads.len);
+                            defer a.free(fields);
+                            for (payloads, fields, 0..) |payload, *field, index| field.* = .{ .index = @intCast(index), .child = try self.input(types, graph, nodes, order, payload) };
+                            const node = try graph.reserveNode(a);
+                            graph.setNode(node, .{ .struct_ = try graph.appendFields(a, fields) });
+                            break :tuple layout.localGraphInput(node);
+                        },
+                    };
+                }
+                return .{ .tag_union = try graph.appendRefs(a, refs) };
+            },
+            .named => |named| {
+                const backing = (named.backing.get() orelse staticDataInvariant("an image's opaque type has no backing")).ty;
+                const declared = types.declaredFieldSpan(named.declared_order);
+                if (declared.len == 0) return .{ .nominal = try self.input(types, graph, nodes, order, backing) };
+                // A nominal record with padding lays its fields out in
+                // declaration order: its named fields by their index in the
+                // record, then each padding entry after them.
+                const record_fields = switch (types.get(unaliased(types, backing))) {
+                    .record => |range| types.fieldSpan(range),
+                    .primitive, .named, .tuple, .tag_union, .list, .box, .func, .erased, .zst => staticDataInvariant("a declared field order belongs to a type whose backing is no record"),
+                };
+                const fields = try a.alloc(layout.GraphField, declared.len);
+                defer a.free(fields);
+                var padding_index: u32 = @intCast(record_fields.len);
+                for (declared, fields) |entry, *field| field.* = switch (entry) {
+                    .named => |name| named_field: {
+                        const index = for (record_fields, 0..) |record_field, index| {
+                            if (record_field.name == name) break index;
+                        } else staticDataInvariant("a declared field order names no field of its record");
+                        break :named_field .{ .index = @intCast(index), .child = try self.input(types, graph, nodes, order, record_fields[index].ty) };
+                    },
+                    .padding => |padding| padding_field: {
+                        defer padding_index += 1;
+                        break :padding_field .{ .index = padding_index, .child = try self.input(types, graph, nodes, order, padding), .is_padding = true };
+                    },
+                };
+                const node = try graph.reserveNode(a);
+                graph.setNode(node, .{ .struct_ = graph.declaredOrder(try graph.appendFields(a, fields)) });
+                return .{ .nominal = layout.localGraphInput(node) };
+            },
+            .primitive, .zst, .func, .erased => unreachable, // `directLayout` answers these
+        }
+    }
 };
 
 /// A stored node frozen through a plan at a layout, in one `ConstStore`.
@@ -195,16 +422,29 @@ const StaticInitializerMachine = struct {
     /// stored value lives in the value that holds it, and is written again
     /// for each holder.
     stored_values: std.AutoHashMapUnmanaged(StoredValueKey, *SymbolicValue),
-    /// The packed-data copy plan of each element layout a stored packed list
-    /// is frozen at.
-    packed_plans: std.AutoHashMapUnmanaged(layout.Idx, lir.PackedData.Plan),
     target_usize: @import("base").target.TargetUsize,
     word_size: u32,
     allocations: std.ArrayList(*SymbolicAllocation),
     static_roots: []?*SymbolicValue,
     static_active: []bool,
     frozen_roots: collections.OptionalIndexColumn(StaticDataSymbolId),
+    /// The stored images static values point into, each once: a block
+    /// becomes one node, its pointer words relocated by the node's address.
+    image_blocks: std.ArrayList(check.ConstStore.ConstImageView) = .empty,
+    image_block_index: std.AutoHashMapUnmanaged(ImageBlockKey, u32) = .empty,
+    /// Content digests of this program's layouts, which say whether a read
+    /// of an image is at the image's own layout. Its tables live in the
+    /// machine's arena.
+    layout_digests: ?layout.Digests = null,
+    /// The layouts images are stored at, for reads that re-encode an image
+    /// at another layout. Its tables live in the machine's arena.
+    image_layouts: ?ImageLayouts = null,
+    /// The value frozen from each part of an image that owns an allocation,
+    /// which every reader of that part shares.
+    image_parts: std.AutoHashMapUnmanaged(StaticInitializerMachine.ImagePartKey, *SymbolicValue) = .empty,
+    file_backings: std.AutoHashMapUnmanaged([32]u8, SymbolicAllocationId) = .empty,
     string_backings: std.AutoHashMapUnmanaged(@import("base").StringLiteral.Idx, SymbolicAllocationId),
+    output_backings: ?@import("base").StringLiteral.OutputBackings = null,
     /// Frames for initializers that are running, followed by released frames
     /// kept for reuse. An initializer reading a static value evaluates that
     /// value's initializer in the next frame.
@@ -240,7 +480,6 @@ const StaticInitializerMachine = struct {
             .lowered = lowered,
             .modules = modules,
             .stored_values = .empty,
-            .packed_plans = .empty,
             .target_usize = target_usize,
             .word_size = target_usize.size(),
             .allocations = .empty,
@@ -254,8 +493,9 @@ const StaticInitializerMachine = struct {
     }
 
     fn deinit(self: *StaticInitializerMachine) void {
-        var plans = self.packed_plans.valueIterator();
-        while (plans.next()) |plan| plan.deinit();
+        for (self.allocations.items) |allocation| {
+            if (allocation.node) |node| self.arena.child_allocator.free(node);
+        }
         self.arena.deinit();
     }
 
@@ -354,24 +594,27 @@ const StaticInitializerMachine = struct {
     /// reads, and theirs, from an explicit stack.
     fn evaluateStatic(self: *StaticInitializerMachine, root: lir.LIR.StaticDataId) MaterializationError!*SymbolicValue {
         if (try self.readyStatic(root)) |value| return value;
-        var pending: std.ArrayList(lir.LIR.StaticDataId) = .empty;
+        var pending: std.ArrayList(PendingStatic) = .empty;
         defer pending.deinit(self.allocator());
-        errdefer for (pending.items) |id| {
-            self.static_active[@backingInt(id)] = false;
+        errdefer for (pending.items) |frame| {
+            self.static_active[@backingInt(frame.id)] = false;
         };
         self.static_active[@backingInt(root)] = true;
-        try pending.append(self.allocator(), root);
+        try pending.append(self.allocator(), .{ .id = root });
         while (pending.items.len != 0) {
-            const id = pending.items[pending.items.len - 1];
+            const frame = &pending.items[pending.items.len - 1];
+            const id = frame.id;
             const raw = @backingInt(id);
             const definition = self.lowered.lir_result.static_data_values.items[raw];
             if (definition.parts) |parts| {
-                const dependency = for (parts.children) |child| {
+                const dependency = while (frame.ready_children < parts.children.len) : (frame.ready_children += 1) {
+                    countWork(&work_counts.static_dependency_checks);
+                    const child = parts.children[frame.ready_children];
                     if (try self.readyStatic(child) == null) break child;
                 } else null;
                 if (dependency) |child| {
                     self.static_active[@backingInt(child)] = true;
-                    try pending.append(self.allocator(), child);
+                    try pending.append(self.allocator(), .{ .id = child });
                     continue;
                 }
                 const values = try self.allocator().alloc(*SymbolicValue, parts.children.len);
@@ -400,10 +643,10 @@ const StaticInitializerMachine = struct {
             }
             const initializer = definition.initializer.get() orelse
                 staticDataInvariant("static value has neither frozen data nor an initializer");
-            if (try self.unevaluatedStaticRead(initializer)) |dependency| {
+            if (try self.unevaluatedStaticRead(initializer, &frame.next_stmt)) |dependency| {
                 if (self.static_active[@backingInt(dependency)]) staticDataInvariant("static initializer data dependency graph contained a cycle");
                 self.static_active[@backingInt(dependency)] = true;
-                try pending.append(self.allocator(), dependency);
+                try pending.append(self.allocator(), .{ .id = dependency });
                 continue;
             }
             self.static_roots[raw] = try self.evaluateProc(initializer);
@@ -426,8 +669,7 @@ const StaticInitializerMachine = struct {
             return root;
         }
         if (value.callable.get()) |procedure| {
-            const allocation = try self.erasedCallableAllocation(value.layout_idx, procedure, 0);
-            const root = try self.pointerValue(value.layout_idx, allocation.id, 0);
+            const root = try self.freezeCallable(procedure, null, .none, value.layout_idx);
             self.static_roots[raw] = root;
             return root;
         }
@@ -443,11 +685,31 @@ const StaticInitializerMachine = struct {
         return null;
     }
 
-    /// The first static value an initializer reads whose own initializer has
-    /// not run yet.
-    fn unevaluatedStaticRead(self: *StaticInitializerMachine, proc_id: lir.LIR.LirProcSpecId) MaterializationError!?lir.LIR.StaticDataId {
-        var current = self.store().getProcSpecImmediate(proc_id).body.get() orelse staticDataInvariant("static initializer procedure had no body");
+    /// A static value whose evaluation is waiting on the values it reads.
+    /// Values once ready stay ready, so each frame records how far its
+    /// readiness checks got and the next check resumes there.
+    const PendingStatic = struct {
+        id: lir.LIR.StaticDataId,
+        /// How many leading parts children are ready.
+        ready_children: usize = 0,
+        /// The initializer statement the next check starts at; none for the
+        /// start of its body.
+        next_stmt: ?lir.LIR.CFStmtId = null,
+    };
+
+    /// The first static value an initializer reads, from `next_stmt` on,
+    /// whose own initializer has not run yet. Leaves `next_stmt` at the
+    /// statement that reads it.
+    fn unevaluatedStaticRead(
+        self: *StaticInitializerMachine,
+        proc_id: lir.LIR.LirProcSpecId,
+        next_stmt: *?lir.LIR.CFStmtId,
+    ) MaterializationError!?lir.LIR.StaticDataId {
+        var current = next_stmt.* orelse
+            self.store().getProcSpecImmediate(proc_id).body.get() orelse staticDataInvariant("static initializer procedure had no body");
+        defer next_stmt.* = current;
         while (true) {
+            countWork(&work_counts.static_dependency_checks);
             current = switch (self.store().getCFStmt(current)) {
                 .assign_literal => |assign| blk: {
                     switch (assign.value) {
@@ -513,12 +775,427 @@ const StaticInitializerMachine = struct {
     /// native call depth.
     fn freezeStored(self: *StaticInitializerMachine, stored: lir.Program.StoredStaticValue, value_layout: layout.Idx) MaterializationError!*SymbolicValue {
         const store_ = self.constStoreOf(stored.module);
+        // A 64-bit target reads an image as it is stored when it reads it at
+        // the image's own layout. A read at another layout (a 32-bit
+        // target's, or a tag row an LSS row join widened) re-encodes the
+        // image through the read's plan.
+        if (store_.imageOf(stored.node)) |image| {
+            if (try self.canFreezeBlock(store_.image(image), value_layout)) return try self.freezeImage(store_, image, value_layout);
+            return try self.reencodeImage(stored.module, store_, image, stored.plan, value_layout);
+        }
         const root = try self.newValue(value_layout);
         var pending: std.ArrayList(StoredWrite) = .empty;
         defer pending.deinit(self.allocator());
         try pending.append(self.allocator(), .{ .dest = root, .offset = 0, .request = .{ .node = stored.node, .plan = stored.plan, .layout_idx = value_layout } });
-        while (pending.pop()) |write| try self.writeStored(&pending, store_, write);
+        while (pending.pop()) |write| try self.writeStored(&pending, stored.module, store_, write);
         return root;
+    }
+
+    /// The value of stored image `image_id` at `value_layout`, the layout of
+    /// the type it was stored at: its root's bytes, whose pointer words
+    /// point into the image's block, which is one node of its own.
+    fn freezeImage(self: *StaticInitializerMachine, store_: *const Checked.ConstStore, image_id: check.ConstStore.ConstImageId, value_layout: layout.Idx) MaterializationError!*SymbolicValue {
+        const image = store_.image(image_id);
+        if (self.layouts().layoutSize(self.layoutValue(value_layout)) != image.root_size) staticDataInvariant("a stored image's root differs in size from its layout");
+        const entry = try self.image_block_index.getOrPut(self.allocator(), image.digest);
+        if (!entry.found_existing) {
+            entry.value_ptr.* = @intCast(self.image_blocks.items.len);
+            try self.image_blocks.append(self.allocator(), image);
+        }
+        const value = try self.allocator().create(SymbolicValue);
+        value.* = .{
+            .layout_idx = value_layout,
+            .bytes = try self.allocator().dupe(u8, image.rootBytes()),
+            .relocations = .empty,
+        };
+        for (image.pointers) |offset| {
+            if (offset >= image.root_size) break;
+            std.mem.writeInt(u64, value.bytes[offset..][0..8], 0, .little);
+            try value.relocations.append(self.allocator(), .{
+                .offset = offset,
+                .target = .{ .image_block = entry.value_ptr.* },
+                .addend = @intCast(std.mem.readInt(u64, image.bytes[offset..][0..8], .little)),
+            });
+        }
+        return value;
+    }
+
+    /// Whether this program's layout `value_layout` is the layout whose
+    /// content digest is `digest`.
+    fn sameLayout(self: *StaticInitializerMachine, value_layout: layout.Idx, digest: [32]u8) Allocator.Error!bool {
+        if (self.layout_digests == null) self.layout_digests = layout.Digests.init(self.allocator(), self.layouts());
+        const own = try self.layout_digests.?.get(value_layout);
+        return std.mem.eql(u8, &own, &digest);
+    }
+
+    /// An emitted block can stand alone only when no payload in it belongs
+    /// to a shared file backing. Otherwise materialize its relocations through
+    /// the same layout plan as a cross-width read.
+    fn canFreezeBlock(self: *StaticInitializerMachine, image: check.ConstStore.ConstImageView, value_layout: layout.Idx) Allocator.Error!bool {
+        return image.files.len == 0 and self.word_size == check.ConstStore.image_word_size and try self.sameLayout(value_layout, image.layout_digest);
+    }
+
+    fn fileBacking(self: *StaticInitializerMachine, digest: [32]u8, bytes: []const u8) Allocator.Error!SymbolicAllocationId {
+        const entry = try self.file_backings.getOrPut(self.allocator(), digest);
+        if (!entry.found_existing) {
+            const backing = try self.addAllocation(.u8, bytes.len, self.word_size, false, null);
+            @memcpy(backing.payload.bytes, bytes);
+            entry.value_ptr.* = backing.id;
+        }
+        return entry.value_ptr.*;
+    }
+
+    /// One part of a stored image still to write: where its bytes go, at the
+    /// reader's layout through the reader's plan, and where its bytes are in
+    /// the image, at the image layout of the type it was stored at.
+    const ImageWrite = struct {
+        dest: *SymbolicValue,
+        offset: u32,
+        /// Block offset of the part's bytes.
+        source: u32,
+        /// The part's stored type and its image layout.
+        ty: check.ConstStore.ConstTypeId,
+        source_layout: layout.Idx,
+        plan: lir.Program.ConstPlanId,
+        layout_idx: layout.Idx,
+    };
+
+    /// A part of an image that owns an allocation, frozen through a plan at
+    /// a layout, which every reader of that part shares.
+    const ImagePartKey = struct {
+        store: usize,
+        image: u32,
+        source: u32,
+        plan: u32,
+        layout_idx: u32,
+    };
+
+    /// The value of stored image `image_id` at `value_layout` through
+    /// `plan`, a layout other than the image's own: a 32-bit target's, or a
+    /// tag row an LSS row join widened past the stored one. The image's
+    /// bytes are read at the layout its stored type has at the 64-bit width
+    /// images are written at (`ImageLayouts`), and each part is written at
+    /// the reader's layout of its own type, as `writeStored` writes nodes.
+    fn reencodeImage(
+        self: *StaticInitializerMachine,
+        module: Checked.ModuleId,
+        store_: *const Checked.ConstStore,
+        image_id: check.ConstStore.ConstImageId,
+        plan: lir.Program.ConstPlanId,
+        value_layout: layout.Idx,
+    ) MaterializationError!*SymbolicValue {
+        const image = store_.image(image_id);
+        const image_layouts = try self.imageLayouts();
+        const source_layout = try image_layouts.layoutOf(&store_.type_store, image.root_type);
+        if (builtin.mode == .debug) {
+            const digest = try image_layouts.store.contentDigest(source_layout);
+            if (!std.mem.eql(u8, &digest, &image.layout_digest)) staticDataInvariant("an image's stored type lays out differently from the layout it was written at");
+        }
+        const names = self.namesOf(module);
+        const root = try self.newValue(value_layout);
+        var pending: std.ArrayList(ImageWrite) = .empty;
+        defer pending.deinit(self.allocator());
+        try pending.append(self.allocator(), .{
+            .dest = root,
+            .offset = 0,
+            .source = 0,
+            .ty = image.root_type,
+            .source_layout = source_layout,
+            .plan = plan,
+            .layout_idx = value_layout,
+        });
+        while (pending.pop()) |write| try self.writeImagePart(&pending, store_, image_id, image, names, write);
+        return root;
+    }
+
+    fn imageLayouts(self: *StaticInitializerMachine) Allocator.Error!*ImageLayouts {
+        if (self.image_layouts == null) self.image_layouts = try ImageLayouts.init(self.allocator());
+        return &self.image_layouts.?;
+    }
+
+    fn namesOf(self: *const StaticInitializerMachine, module: Checked.ModuleId) *const check.CanonicalNames.CanonicalNameStore {
+        const root = self.modules.root orelse staticDataInvariant("stored static data had no root checked module");
+        const program: lir.CheckedPipeline.CheckedModuleSet = .{ .root = root, .imports = self.modules.imports };
+        const view = program.moduleByKey(module) orelse
+            staticDataInvariant("stored static data named a checked module outside the lowering input");
+        return view.canonical_names;
+    }
+
+    fn imageWord(bytes: []const u8, offset: u32) u64 {
+        return std.mem.readInt(u64, bytes[offset..][0..check.ConstStore.image_word_size], .little);
+    }
+
+    /// Write one part of an image into its destination, and push its parts
+    /// to be written into theirs.
+    fn writeImagePart(
+        self: *StaticInitializerMachine,
+        pending: *std.ArrayList(ImageWrite),
+        store_: *const Checked.ConstStore,
+        image_id: check.ConstStore.ConstImageId,
+        image: check.ConstStore.ConstImageView,
+        names: *const check.CanonicalNames.CanonicalNameStore,
+        start: ImageWrite,
+    ) MaterializationError!void {
+        const a = self.allocator();
+        const types = &store_.type_store;
+        const image_layouts = &self.image_layouts.?;
+        const source_store = &image_layouts.store;
+        const plans = self.lowered.lir_result.const_plans.items;
+        var write = start;
+        // A named type shares its backing's layout on both sides.
+        while (true) switch (types.get(write.ty)) {
+            .named => |named| write.ty = (named.backing.get() orelse staticDataInvariant("an image's opaque type has no backing")).ty,
+            .primitive, .record, .tuple, .tag_union, .list, .box, .func, .erased, .zst => break,
+        };
+        while (plans[@backingInt(write.plan)] == .named) write.plan = plans[@backingInt(write.plan)].named.backing;
+        const value_layout = self.layoutValue(write.layout_idx);
+        if (value_layout.tag == .zst) return;
+        const size = self.layouts().layoutSize(value_layout);
+        if (write.offset > write.dest.bytes.len or size > write.dest.bytes.len - write.offset) staticDataInvariant("a stored value was written past its destination");
+        // A recursive type's back edge is a box the image layout inserted,
+        // which holds the part's own bytes.
+        var source = write.source;
+        var source_layout = write.source_layout;
+        if (source_store.getLayout(source_layout).tag == .box and types.get(write.ty) != .box) {
+            source = @intCast(imageWord(image.bytes, source));
+            source_layout = source_store.builtinBoxAbi(source_layout).elem_layout_idx orelse .zst;
+        }
+        const key: ImagePartKey = .{
+            .store = @intFromPtr(store_),
+            .image = @backingInt(image_id),
+            .source = source,
+            .plan = @backingInt(write.plan),
+            .layout_idx = @backingInt(write.layout_idx),
+        };
+        if (self.image_parts.get(key)) |existing| return try self.copyInto(write.dest, write.offset, existing, size);
+        switch (types.get(write.ty)) {
+            .named => unreachable, // stepped past above
+            .func, .erased => staticDataInvariant("an image's type holds a function"),
+            .zst => {},
+            .primitive => |primitive| switch (primitive) {
+                .str => {
+                    const bytes = image.strAt(source);
+                    const capacity = image.strCapacityAt(source);
+                    if (capacity < self.word_size * builtins.str.RocStr.word_count) {
+                        if (capacity < bytes.len) staticDataInvariant("stored string capacity was below its length");
+                        const descriptor = write.dest.bytes[write.offset..][0..size];
+                        @memcpy(descriptor[0..bytes.len], bytes);
+                        descriptor[size - 1] = builtins.str.RocStr.smallStrFlagByte(bytes.len);
+                        return;
+                    }
+                    const digest = if (bytes.len == 0) null else image.fileAt(@intCast(@intFromPtr(bytes.ptr) - @intFromPtr(image.bytes.ptr)), bytes.len);
+                    const value = try self.rememberImagePart(key, try self.storedStrWithFile(bytes, capacity, write.layout_idx, digest));
+                    try self.copyInto(write.dest, write.offset, value, size);
+                },
+                // A number is the same bytes at every width.
+                .bool, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => {
+                    if (size != source_store.layoutSize(source_store.getLayout(source_layout))) staticDataInvariant("an image's number differs in size from its reader's");
+                    @memcpy(write.dest.bytes[write.offset..][0..size], image.bytes[source..][0..size]);
+                },
+            },
+            .list => |elem_ty| {
+                const elem_plan = switch (plans[@backingInt(write.plan)]) {
+                    .list => |elem| elem,
+                    .pending, .layout_only, .zst, .scalar, .str, .box, .tuple, .record, .tag_union, .named, .fn_value, .erased_fn, .boxy_fn => staticDataInvariant("stored list had a non-list const plan"),
+                };
+                const word = check.ConstStore.image_word_size;
+                const len: usize = @intCast(imageWord(image.bytes, source + word));
+                const source_abi = source_store.builtinListAbi(source_layout);
+                const capacity = builtins.list.RocList.decodeCapacityForWidth(imageWord(image.bytes, source + 2 * word));
+                const descriptor = try self.storedListValue(write.layout_idx, len, capacity, null);
+                const abi = self.layouts().builtinListAbi(write.layout_idx);
+                if (len != 0 and abi.elem_size != 0) {
+                    const elem_layout = abi.elem_layout_idx orelse staticDataInvariant("non-ZST stored list had no element layout");
+                    const source_elem = source_abi.elem_layout_idx orelse staticDataInvariant("non-ZST image list had no element layout");
+                    const items: u32 = @intCast(imageWord(image.bytes, source));
+                    if (source_abi.elem_size == 1 and abi.elem_size == 1) {
+                        if (image.fileAt(items, len)) |file| {
+                            const backing = try self.fileBacking(file.bytes, image.bytes[items..][0..len]);
+                            try descriptor.relocations.append(a, .{ .offset = 0, .target = .{ .allocation = backing } });
+                            return try self.copyInto(write.dest, write.offset, try self.rememberImagePart(key, descriptor), size);
+                        }
+                    }
+                    const allocation = try self.addAllocation(
+                        elem_layout,
+                        @as(usize, abi.elem_size) * len,
+                        abi.elem_alignment,
+                        abi.contains_refcounted,
+                        if (abi.contains_refcounted) len else null,
+                    );
+                    try descriptor.relocations.append(a, .{ .offset = 0, .target = .{ .allocation = allocation.id } });
+                    try pending.ensureUnusedCapacity(a, len);
+                    var index = len;
+                    while (index > 0) {
+                        index -= 1;
+                        pending.appendAssumeCapacity(.{
+                            .dest = allocation.payload,
+                            .offset = @intCast(index * abi.elem_size),
+                            .source = items + @as(u32, @intCast(index * source_abi.elem_size)),
+                            .ty = elem_ty,
+                            .source_layout = source_elem,
+                            .plan = elem_plan,
+                            .layout_idx = elem_layout,
+                        });
+                    }
+                }
+                try self.copyInto(write.dest, write.offset, try self.rememberImagePart(key, descriptor), size);
+            },
+            .box => |payload_ty| {
+                const payload_plan = switch (plans[@backingInt(write.plan)]) {
+                    .box => |boxed| boxed,
+                    .pending, .layout_only, .zst, .scalar, .str, .list, .tuple, .record, .tag_union, .named, .fn_value, .erased_fn, .boxy_fn => staticDataInvariant("stored box had a non-box const plan"),
+                };
+                if (value_layout.tag == .box_of_zst) {
+                    _ = try self.rememberImagePart(key, try self.newValue(write.layout_idx));
+                    return;
+                }
+                const abi = self.layouts().builtinBoxAbi(write.layout_idx);
+                const payload_layout = abi.elem_layout_idx orelse layout.Idx.zst;
+                const allocation = try self.addAllocation(payload_layout, abi.elem_size, abi.elem_alignment, abi.contains_refcounted, null);
+                const value = try self.rememberImagePart(key, try self.pointerValue(write.layout_idx, allocation.id, 0));
+                try self.copyInto(write.dest, write.offset, value, size);
+                const source_payload = source_store.builtinBoxAbi(source_layout).elem_layout_idx orelse layout.Idx.zst;
+                try pending.append(a, .{
+                    .dest = allocation.payload,
+                    .offset = 0,
+                    .source = @intCast(imageWord(image.bytes, source)),
+                    .ty = payload_ty,
+                    .source_layout = source_payload,
+                    .plan = payload_plan,
+                    .layout_idx = payload_layout,
+                });
+            },
+            .tuple, .record => {
+                const item_plans = switch (plans[@backingInt(write.plan)]) {
+                    .tuple, .record => |item_plans| item_plans,
+                    .pending, .layout_only, .zst, .scalar, .str, .list, .box, .tag_union, .named, .fn_value, .erased_fn, .boxy_fn => staticDataInvariant("stored product had a non-product const plan"),
+                };
+                const item_types = try self.productTypes(types, write.ty);
+                if (item_plans.len != item_types.len) staticDataInvariant("stored product arity differed from its const plan");
+                const base = try self.imageBase(write, key, size);
+                try self.pushImageFields(pending, base, source, source_layout, item_types, item_plans);
+            },
+            .tag_union => |range| {
+                const variants = switch (plans[@backingInt(write.plan)]) {
+                    .tag_union => |variants| variants,
+                    .pending, .layout_only, .zst, .scalar, .str, .list, .box, .tuple, .record, .named, .fn_value, .erased_fn, .boxy_fn => staticDataInvariant("stored tag had a non-tag-union const plan"),
+                };
+                const tags = types.tagSpan(range);
+                const source_value = source_store.getLayout(source_layout);
+                const index: u32 = switch (source_value.tag) {
+                    .tag_union => source_store.getTagUnionData(source_value.getTagUnion().idx).readDiscriminant(image.bytes.ptr + source, .u64),
+                    // A union of one tag stores its payload alone.
+                    .hole, .dynamic, .scalar, .box, .box_of_zst, .list, .list_of_zst, .struct_, .closure, .erased_callable, .ptr, .zst => 0,
+                };
+                if (index >= tags.len) staticDataInvariant("an image's discriminant names no tag of its type");
+                const tag = tags[index];
+                const tag_name = names.tagLabelText(tag.name);
+                const variant = for (variants) |candidate| {
+                    if (std.mem.eql(u8, candidate.name, tag_name)) break candidate;
+                } else staticDataInvariant("stored tag named a variant its const plan lacks");
+                const payload_types = types.typeSpan(tag.payloads);
+                if (variant.payloads.len != payload_types.len) staticDataInvariant("stored tag payload count differed from its const plan");
+                const payload_layout = self.tagPayloadLayout(write.layout_idx, variant.discriminant);
+                const base = try self.imageBase(write, key, size);
+                const base_layout = self.layoutValue(base.layout_idx);
+                if (base_layout.tag == .tag_union) {
+                    const tag_data = self.layouts().getTagUnionData(base_layout.getTagUnion().idx);
+                    tag_data.writeDiscriminant(base.dest.bytes.ptr + base.offset, variant.discriminant, self.target_usize);
+                } else if (variant.discriminant != 0 and self.layouts().layoutSize(base_layout) == 0) {
+                    staticDataInvariant("nonzero stored tag discriminant had a ZST layout");
+                }
+                const payload_base = self.layoutValue(payload_layout);
+                if (payload_types.len == 0 or self.layouts().layoutSize(payload_base) == 0) return;
+                const source_payload: layout.Idx = switch (source_value.tag) {
+                    .tag_union => source_store.getTagUnionVariants(source_store.getTagUnionData(source_value.getTagUnion().idx)).get(index).payload_layout,
+                    .hole, .dynamic, .scalar, .box, .box_of_zst, .list, .list_of_zst, .struct_, .closure, .erased_callable, .ptr, .zst => source_layout,
+                };
+                if (payload_types.len == 1) {
+                    return try pending.append(a, .{
+                        .dest = base.dest,
+                        .offset = base.offset,
+                        .source = source,
+                        .ty = payload_types[0],
+                        .source_layout = source_payload,
+                        .plan = variant.payloads[0],
+                        .layout_idx = payload_layout,
+                    });
+                }
+                if (payload_base.tag != .struct_) staticDataInvariant("multi-payload stored tag did not use a struct payload layout");
+                try self.pushImageFields(pending, .{ .dest = base.dest, .offset = base.offset, .layout_idx = payload_layout }, source, source_payload, payload_types, variant.payloads);
+            },
+        }
+    }
+
+    /// The stored types of the components of product `ty`, by index.
+    fn productTypes(self: *StaticInitializerMachine, types: *const check.ConstStore.ConstTypeStore, ty: check.ConstStore.ConstTypeId) Allocator.Error![]const check.ConstStore.ConstTypeId {
+        return switch (types.get(ty)) {
+            .tuple => |range| types.typeSpan(range),
+            .record => |range| record: {
+                const fields = types.fieldSpan(range);
+                const items = try self.allocator().alloc(check.ConstStore.ConstTypeId, fields.len);
+                for (fields, items) |field, *item| item.* = field.ty;
+                break :record items;
+            },
+            .primitive, .named, .tag_union, .list, .box, .func, .erased, .zst => staticDataInvariant("a stored product's type is no product"),
+        };
+    }
+
+    fn rememberImagePart(self: *StaticInitializerMachine, key: ImagePartKey, value: *SymbolicValue) Allocator.Error!*SymbolicValue {
+        try self.image_parts.put(self.allocator(), key, value);
+        return value;
+    }
+
+    /// Where the bytes of an image's product or tag go at the reader's
+    /// layout: behind a recursive type's box, in an allocation of its own.
+    fn imageBase(self: *StaticInitializerMachine, write: ImageWrite, key: ImagePartKey, size: u32) MaterializationError!StoredBase {
+        if (self.layoutValue(write.layout_idx).tag != .box) return .{ .dest = write.dest, .offset = write.offset, .layout_idx = write.layout_idx };
+        const abi = self.layouts().builtinBoxAbi(write.layout_idx);
+        const elem_layout = abi.elem_layout_idx orelse layout.Idx.zst;
+        const allocation = try self.addAllocation(elem_layout, abi.elem_size, abi.elem_alignment, abi.contains_refcounted, null);
+        const pointer = try self.rememberImagePart(key, try self.pointerValue(write.layout_idx, allocation.id, 0));
+        try self.copyInto(write.dest, write.offset, pointer, size);
+        return .{ .dest = allocation.payload, .offset = 0, .layout_idx = elem_layout };
+    }
+
+    /// Push the components of an image's struct at block offset `source`,
+    /// each to be written at the reader's struct `base`, first on top.
+    fn pushImageFields(
+        self: *StaticInitializerMachine,
+        pending: *std.ArrayList(ImageWrite),
+        base: StoredBase,
+        source: u32,
+        source_layout: layout.Idx,
+        item_types: []const check.ConstStore.ConstTypeId,
+        item_plans: []const lir.Program.ConstPlanId,
+    ) Allocator.Error!void {
+        const base_layout = self.layoutValue(base.layout_idx);
+        switch (base_layout.tag) {
+            .struct_ => {},
+            .zst, .box_of_zst => return,
+            .hole, .dynamic, .scalar, .box, .list, .list_of_zst, .closure, .erased_callable, .ptr, .tag_union => staticDataInvariant("stored product had a non-struct layout"),
+        }
+        const source_store = &self.image_layouts.?.store;
+        const source_value = source_store.getLayout(source_layout);
+        if (source_value.tag != .struct_) staticDataInvariant("an image's product had a non-struct layout");
+        const source_struct = source_value.getStruct().idx;
+        const struct_idx = base_layout.getStruct().idx;
+        try pending.ensureUnusedCapacity(self.allocator(), item_types.len);
+        var index = item_types.len;
+        while (index > 0) {
+            index -= 1;
+            const field_layout = self.layouts().getStructFieldLayoutByOriginalIndex(struct_idx, @intCast(index));
+            if (self.layouts().layoutSize(self.layoutValue(field_layout)) == 0) continue;
+            pending.appendAssumeCapacity(.{
+                .dest = base.dest,
+                .offset = base.offset + self.layouts().getStructFieldOffsetByOriginalIndex(struct_idx, @intCast(index)),
+                .source = source + source_store.getStructFieldOffsetByOriginalIndex(source_struct, @intCast(index)),
+                .ty = item_types[index],
+                .source_layout = source_store.getStructFieldLayoutByOriginalIndex(source_struct, @intCast(index)),
+                .plan = item_plans[index],
+                .layout_idx = field_layout,
+            });
+        }
     }
 
     const StoredRequest = struct {
@@ -555,7 +1232,18 @@ const StaticInitializerMachine = struct {
     /// written into theirs. A node that owns an allocation (`sharesStored`)
     /// is frozen once: its descriptor is remembered when its allocation is
     /// made, and every later reader copies that descriptor.
-    fn writeStored(self: *StaticInitializerMachine, pending: *std.ArrayList(StoredWrite), store_: *const Checked.ConstStore, write: StoredWrite) MaterializationError!void {
+    fn writeStored(self: *StaticInitializerMachine, pending: *std.ArrayList(StoredWrite), module: Checked.ModuleId, store_: *const Checked.ConstStore, write: StoredWrite) MaterializationError!void {
+        // A part holding no function is stored as an image of its own,
+        // frozen as a root's image is (`freezeStored`).
+        if (store_.imageOf(write.request.node)) |image| {
+            const value_layout = self.layoutValue(write.request.layout_idx);
+            if (value_layout.tag == .zst) return;
+            const value = if (try self.canFreezeBlock(store_.image(image), write.request.layout_idx))
+                try self.freezeImage(store_, image, write.request.layout_idx)
+            else
+                try self.reencodeImage(module, store_, image, write.request.plan, write.request.layout_idx);
+            return try self.copyInto(write.dest, write.offset, value, self.layouts().layoutSize(value_layout));
+        }
         const request = self.unwrapStoredNominal(store_, write.request);
         const value_layout = self.layoutValue(request.layout_idx);
         if (value_layout.tag == .zst) return;
@@ -569,60 +1257,38 @@ const StaticInitializerMachine = struct {
         const plans = self.lowered.lir_result.const_plans.items;
         switch (node) {
             .pending => staticDataInvariant("stored static data reached a pending ConstStore node"),
-            .fn_value, .boxy_fn, .crash, .checked_error => staticDataInvariant("stored static data reached a node that is not data"),
+            .image, .fn_value, .boxy_fn, .crash, .checked_error => staticDataInvariant("stored static data reached a node that is not data"),
             .nominal => unreachable, // unwrapStoredNominal stepped past every nominal layer
-            .zst => {},
-            .scalar => |scalar| {
-                if (size > 16) staticDataInvariant("stored scalar layout was wider than any scalar");
-                var encoded: [16]u8 = undefined;
-                std.mem.writeInt(u128, &encoded, scalarBits(scalar), .little);
-                @memcpy(write.dest.bytes[write.offset..][0..size], encoded[0..size]);
-            },
-            .str => |str| {
-                const bytes = store_.strBytes(str.bytes);
-                if (!shared) {
-                    if (str.capacity < bytes.len) staticDataInvariant("stored string capacity was below its length");
-                    const descriptor = write.dest.bytes[write.offset..][0..size];
-                    @memcpy(descriptor[0..bytes.len], bytes);
-                    descriptor[size - 1] = builtins.str.RocStr.smallStrFlagByte(bytes.len);
-                    return;
-                }
-                const value = try self.rememberStored(key, try self.storedStr(bytes, str.capacity, request.layout_idx));
-                try self.copyInto(write.dest, write.offset, value, size);
-            },
             .list => |list| {
                 const elem_plan = switch (plans[@backingInt(request.plan)]) {
                     .list => |elem| elem,
                     .pending, .layout_only, .zst, .scalar, .str, .box, .tuple, .record, .tag_union, .named, .fn_value, .erased_fn, .boxy_fn => staticDataInvariant("stored list had a non-list const plan"),
                 };
-                const value = switch (list.items) {
-                    .empty => try self.storedListValue(request.layout_idx, 0, list.capacity, null),
-                    .packed_bytes => |packed_list| try self.storedPackedList(store_, packed_list, list.capacity, request.layout_idx),
-                    .nodes => |items| nodes: {
-                        const descriptor = try self.storedListValue(request.layout_idx, items.len, list.capacity, null);
-                        const abi = self.layouts().builtinListAbi(request.layout_idx);
-                        if (items.len == 0 or abi.elem_size == 0) break :nodes descriptor;
-                        const elem_layout = abi.elem_layout_idx orelse staticDataInvariant("non-ZST stored list had no element layout");
-                        const allocation = try self.addAllocation(
-                            elem_layout,
-                            @as(usize, abi.elem_size) * items.len,
-                            abi.elem_alignment,
-                            abi.contains_refcounted,
-                            if (abi.contains_refcounted) items.len else null,
-                        );
-                        try descriptor.relocations.append(a, .{ .offset = 0, .target = .{ .allocation = allocation.id } });
-                        try pending.ensureUnusedCapacity(a, items.len);
-                        var index = items.len;
-                        while (index > 0) {
-                            index -= 1;
-                            pending.appendAssumeCapacity(.{
-                                .dest = allocation.payload,
-                                .offset = @intCast(index * abi.elem_size),
-                                .request = .{ .node = items[index], .plan = elem_plan, .layout_idx = elem_layout },
-                            });
-                        }
-                        break :nodes descriptor;
-                    },
+                const value = value: {
+                    const items = list.items;
+                    const descriptor = try self.storedListValue(request.layout_idx, items.len, list.capacity, null);
+                    const abi = self.layouts().builtinListAbi(request.layout_idx);
+                    if (items.len == 0 or abi.elem_size == 0) break :value descriptor;
+                    const elem_layout = abi.elem_layout_idx orelse staticDataInvariant("non-ZST stored list had no element layout");
+                    const allocation = try self.addAllocation(
+                        elem_layout,
+                        @as(usize, abi.elem_size) * items.len,
+                        abi.elem_alignment,
+                        abi.contains_refcounted,
+                        if (abi.contains_refcounted) items.len else null,
+                    );
+                    try descriptor.relocations.append(a, .{ .offset = 0, .target = .{ .allocation = allocation.id } });
+                    try pending.ensureUnusedCapacity(a, items.len);
+                    var index = items.len;
+                    while (index > 0) {
+                        index -= 1;
+                        pending.appendAssumeCapacity(.{
+                            .dest = allocation.payload,
+                            .offset = @intCast(index * abi.elem_size),
+                            .request = .{ .node = items[index], .plan = elem_plan, .layout_idx = elem_layout },
+                        });
+                    }
+                    break :value descriptor;
                 };
                 try self.copyInto(write.dest, write.offset, try self.rememberStored(key, value), size);
             },
@@ -739,7 +1405,7 @@ const StaticInitializerMachine = struct {
                     request.node = nominal.backing;
                     changed = true;
                 },
-                .pending, .zst, .scalar, .str, .list, .box, .tuple, .record, .crash, .checked_error, .tag, .fn_value, .boxy_fn => {},
+                .image, .pending, .list, .box, .tuple, .record, .crash, .checked_error, .tag, .fn_value, .boxy_fn => {},
             }
             switch (self.lowered.lir_result.const_plans.items[@backingInt(request.plan)]) {
                 .named => |named| {
@@ -760,8 +1426,7 @@ const StaticInitializerMachine = struct {
     fn sharesStored(self: *const StaticInitializerMachine, node: check.ConstStore.ConstValue, layout_idx: layout.Idx) bool {
         return switch (node) {
             .list, .box => true,
-            .str => |str| str.capacity >= self.word_size * builtins.str.RocStr.word_count,
-            .pending, .zst, .scalar, .tuple, .record, .crash, .checked_error, .tag, .nominal, .fn_value, .boxy_fn => self.layoutValue(layout_idx).tag == .box,
+            .image, .pending, .tuple, .record, .crash, .checked_error, .tag, .nominal, .fn_value, .boxy_fn => self.layoutValue(layout_idx).tag == .box,
         };
     }
 
@@ -841,23 +1506,16 @@ const StaticInitializerMachine = struct {
         return value;
     }
 
-    /// The bits of a stored scalar, low byte first in a little-endian word.
-    fn scalarBits(scalar: check.ConstStore.ConstScalar) u128 {
-        return switch (scalar) {
-            inline .i8, .i16, .i32, .i64, .i128 => |int| @bitCast(@as(i128, int)),
-            inline .u8, .u16, .u32, .u64, .u128 => |int| int,
-            .f32_bits => |bits| bits,
-            .f64_bits => |bits| bits,
-            .dec_bits => |bits| @bitCast(bits),
-        };
-    }
-
     /// A string holding `bytes` with room for `capacity`: in its descriptor
     /// when the capacity fits there, else in an allocation of its own. The
     /// allocation holds the bytes alone: the descriptor records the capacity,
     /// which the first copy of the string allocates
     /// (`builtins.str.RocStr.copyCapacity`).
     fn storedStr(self: *StaticInitializerMachine, bytes: []const u8, capacity: u64, layout_idx: layout.Idx) Allocator.Error!*SymbolicValue {
+        return self.storedStrWithFile(bytes, capacity, layout_idx, null);
+    }
+
+    fn storedStrWithFile(self: *StaticInitializerMachine, bytes: []const u8, capacity: u64, layout_idx: layout.Idx, file: ?@import("base").SourceDigest) Allocator.Error!*SymbolicValue {
         if (capacity < bytes.len) staticDataInvariant("stored string capacity was below its length");
         const result = try self.newValue(layout_idx);
         const roc_str_size = self.word_size * builtins.str.RocStr.word_count;
@@ -870,11 +1528,14 @@ const StaticInitializerMachine = struct {
         if (encoded > self.targetWordMax() or builtins.str.RocStr.decodeCapacityForWidth(encoded) != capacity) return error.OutOfMemory;
         // A string with no bytes still points into an allocation, whose
         // static refcount is what keeps the runtime from writing through it.
-        const allocation = try self.addAllocation(.u8, bytes.len, self.word_size, false, null);
-        @memcpy(allocation.payload.bytes, bytes);
+        const backing = if (file) |digest| try self.fileBacking(digest.bytes, bytes) else blk: {
+            const allocation = try self.addAllocation(.u8, bytes.len, self.word_size, false, null);
+            @memcpy(allocation.payload.bytes, bytes);
+            break :blk allocation.id;
+        };
         try result.relocations.append(self.allocator(), .{
             .offset = 0,
-            .target = .{ .allocation = allocation.id },
+            .target = .{ .allocation = backing },
         });
         self.writeTargetWord(result.bytes, self.word_size, encoded);
         self.writeTargetWord(result.bytes, self.word_size * 2, bytes.len);
@@ -890,12 +1551,13 @@ const StaticInitializerMachine = struct {
         const len: usize = @intCast(self.readTargetWord(value.bytes, self.word_size * 2));
         for (value.relocations.items) |relocation| {
             if (relocation.offset != 0) continue;
-            const allocation = switch (relocation.target) {
-                .allocation => |id| self.allocations.items[@backingInt(id)],
+            const backing = switch (relocation.target) {
+                .allocation => |id| self.allocations.items[@backingInt(id)].payload.bytes,
+                .image_block => |block| self.image_blocks.items[block].bytes,
                 .frozen_symbol, .procedure, .rc_helper => staticDataInvariant("a static string did not point into an allocation"),
             };
             const start: usize = @intCast(relocation.addend);
-            return allocation.payload.bytes[start..][0..len];
+            return backing[start..][0..len];
         }
         staticDataInvariant("a static big string had no bytes pointer");
     }
@@ -974,7 +1636,8 @@ const StaticInitializerMachine = struct {
         const source = items orelse staticDataInvariant("a static list view had no items pointer");
         const source_allocation = switch (source.target) {
             .allocation => |id| self.allocations.items[@backingInt(id)],
-            .frozen_symbol, .procedure, .rc_helper => staticDataInvariant("a static list view did not point into an allocation"),
+            // An image's lists record their capacity and are never views.
+            .image_block, .frozen_symbol, .procedure, .rc_helper => staticDataInvariant("a static list view did not point into an allocation"),
         };
         if (abi.contains_refcounted) staticDataInvariant("a static list view held refcounted items");
         const elem_layout = abi.elem_layout_idx orelse staticDataInvariant("non-ZST static list had no element layout");
@@ -1002,26 +1665,6 @@ const StaticInitializerMachine = struct {
     }
 
     /// A packed list: its canonical item bytes laid out at the element layout.
-    fn storedPackedList(self: *StaticInitializerMachine, store_: *const Checked.ConstStore, packed_list: check.ConstStore.ConstPackedList, capacity: u64, layout_idx: layout.Idx) Allocator.Error!*SymbolicValue {
-        const len: usize = packed_list.len;
-        const result = try self.storedListValue(layout_idx, len, capacity, null);
-        const abi = self.layouts().builtinListAbi(layout_idx);
-        if (len == 0 or abi.elem_size == 0) return result;
-        const elem_layout = abi.elem_layout_idx orelse staticDataInvariant("non-ZST stored packed list had no element layout");
-        const entry = try self.packed_plans.getOrPut(self.allocator(), elem_layout);
-        if (!entry.found_existing) entry.value_ptr.* = try lir.PackedData.Plan.init(self.lowered.lir_result.store.allocator, self.layouts(), elem_layout);
-        const plan = entry.value_ptr;
-        const canonical = store_.strBytes(packed_list.bytes);
-        if (canonical.len != len * plan.packed_width or plan.memory_width != abi.elem_size) staticDataInvariant("stored packed list disagreed with its element layout");
-        const allocation = try self.addAllocation(elem_layout, abi.elem_size * len, abi.elem_alignment, false, null);
-        plan.decode(allocation.payload.bytes, canonical, len);
-        try result.relocations.append(self.allocator(), .{
-            .offset = 0,
-            .target = .{ .allocation = allocation.id },
-        });
-        return result;
-    }
-
     fn readFrozenValue(self: *StaticInitializerMachine, symbol: StaticDataSymbolId, value_layout: layout.Idx) MaterializationError!*SymbolicValue {
         const source = self.lowered.frozen_static_data.?.exports[@backingInt(symbol)];
         return self.readFrozenRange(symbol, value_layout, source.symbol_offset, self.layouts().layoutSize(self.layoutValue(value_layout)));
@@ -1278,23 +1921,25 @@ const StaticInitializerMachine = struct {
         contains_refcounted: bool,
         list_element_count: ?usize,
     ) Allocator.Error!NewAllocation {
-        const payload = try self.allocator().create(SymbolicValue);
-        const bytes = try self.allocator().alloc(u8, payload_size);
-        @memset(bytes, 0);
-        payload.* = .{
-            .layout_idx = payload_layout,
-            .bytes = bytes,
-            .relocations = .empty,
-        };
         const allocation = try self.allocator().create(SymbolicAllocation);
+        try self.allocations.ensureUnusedCapacity(self.allocator(), 1);
+        const data_offset = staticDataPtrOffset(self.word_size, alignment, contains_refcounted);
+        const node = try self.arena.child_allocator.alloc(u8, data_offset + payload_size);
+        @memset(node, 0);
         allocation.* = .{
-            .payload = payload.*,
+            .payload = .{
+                .layout_idx = payload_layout,
+                .bytes = node[data_offset..],
+                .relocations = .empty,
+            },
             .alignment = alignment,
             .contains_refcounted = contains_refcounted,
             .list_element_count = list_element_count,
+            .node = node,
+            .data_offset = data_offset,
         };
         const id: SymbolicAllocationId = @fromBackingInt(@intCast(@as(u32, @intCast(self.allocations.items.len))));
-        try self.allocations.append(self.allocator(), allocation);
+        self.allocations.appendAssumeCapacity(allocation);
         return .{ .id = id, .payload = &allocation.payload };
     }
 
@@ -1320,16 +1965,18 @@ const StaticInitializerMachine = struct {
         self: *StaticInitializerMachine,
         backing_id: @import("base").StringLiteral.Idx,
     ) Allocator.Error!SymbolicAllocationId {
-        if (self.string_backings.get(backing_id)) |id| return id;
+        if (self.output_backings == null) self.output_backings = try @import("base").StringLiteral.OutputBackings.init(self.allocator(), &self.store().strings, &self.store().string_builder);
+        const literal = self.output_backings.?.resolve(&self.store().strings, backing_id);
+        if (self.string_backings.get(literal.id)) |id| return id;
         const backing = self.store().getString(backing_id);
         // A shared blob holds a packed scalar list as well as text, so its
         // elements may need more than a word's alignment (Dec, I128, U128).
         // The allocation's header is padded to it (`staticDataPtrOffset`), as
         // the dev backend's StaticStringData.build pads its own.
-        const alignment = @max(self.word_size, self.store().strings.alignment(backing_id));
+        const alignment = @max(self.word_size, literal.alignment);
         const allocation = try self.addAllocation(.u8, backing.len, alignment, false, null);
         @memcpy(allocation.payload.bytes, backing);
-        try self.string_backings.put(self.allocator(), backing_id, allocation.id);
+        try self.string_backings.put(self.allocator(), literal.id, allocation.id);
         return allocation.id;
     }
 
@@ -1721,40 +2368,6 @@ const StaticInitializerMachine = struct {
         if (capture) |value| try self.copyInto(allocation.payload, capture_offset, value, @intCast(capture_size));
         return try self.pointerValue(target_layout, allocation.id, 0);
     }
-
-    /// Where an erased callable's capture bytes start in its payload.
-    fn erasedCaptureOffset(self: *const StaticInitializerMachine) u32 {
-        return builtins.erased_callable.capture_offset + self.lowered.lir_result.erased_capture_prefix;
-    }
-
-    /// The allocation of an erased callable of `procedure` with `capture_size`
-    /// capture bytes: its function pointer written, its `on_drop` and capture
-    /// bytes left zeroed.
-    fn erasedCallableAllocation(
-        self: *StaticInitializerMachine,
-        target_layout: layout.Idx,
-        procedure: lir.LIR.LirProcSpecId,
-        capture_size: usize,
-    ) Allocator.Error!NewAllocation {
-        // The program's erased callables reserve its capture prefix before
-        // their captures, as the code packing one does; the prefix stays
-        // zeroed, since a static value is never dropped and nothing reads it.
-        const prefix: u32 = self.lowered.lir_result.erased_capture_prefix;
-        const allocation = try self.addAllocation(
-            target_layout,
-            builtins.erased_callable.payloadSize(prefix + capture_size),
-            builtins.erased_callable.payload_alignment,
-            builtins.erased_callable.allocation_has_refcounted_children,
-            null,
-        );
-        try allocation.payload.relocations.append(self.allocator(), .{
-            .offset = 0,
-            .target = .{ .procedure = procedure },
-            .kind = .function_pointer,
-            .callable_capture_offset = self.erasedCaptureOffset(),
-        });
-        return allocation;
-    }
 };
 
 /// Selects which closed LIR initializers are frozen into static-data exports.
@@ -1890,51 +2503,21 @@ fn deinitRelocationSlice(allocator: Allocator, relocations: []const StaticDataRe
 /// `exports` and returns the compacted image; on failure the image is freed.
 pub fn mergeIdenticalNodes(allocator: Allocator, exports: []StaticDataExport) Allocator.Error![]StaticDataExport {
     errdefer deinitStaticData(allocator, exports);
-    const canonical = try allocator.alloc(u32, exports.len);
-    defer allocator.free(canonical);
-    for (canonical, 0..) |*kept, index| kept.* = @intCast(index);
-    const hashes = try allocator.alloc(u64, exports.len);
-    defer allocator.free(hashes);
-    // Each pass compares a node only with the earlier kept nodes that share
-    // its hash, so a pass costs time proportional to the image rather than
-    // to the square of its node count.
-    var buckets: std.AutoHashMapUnmanaged(u64, std.ArrayList(u32)) = .empty;
-    defer {
-        var values = buckets.valueIterator();
-        while (values.next()) |bucket| bucket.deinit(allocator);
-        buckets.deinit(allocator);
-    }
+    var merge = try NodeMerge.init(allocator, exports);
+    defer merge.deinit();
+    try merge.run();
+    const canonical = merge.canonical;
 
-    var merged_any = true;
-    while (merged_any) {
-        merged_any = false;
-        for (exports, hashes) |item, *hash| hash.* = nodeContentHash(item);
-        var values = buckets.valueIterator();
-        while (values.next()) |bucket| bucket.clearRetainingCapacity();
-        for (exports, 0..) |item, index| {
-            if (canonical[index] != index or !isMergeableNode(item)) continue;
-            const bucket = try buckets.getOrPut(allocator, hashes[index]);
-            if (!bucket.found_existing) bucket.value_ptr.* = .empty;
-            const merged_into = for (bucket.value_ptr.items) |candidate| {
-                if (nodesIdentical(item, exports[candidate], canonical)) break candidate;
-            } else null;
-            if (merged_into) |candidate| {
-                canonical[index] = candidate;
-                merged_any = true;
-            } else try bucket.value_ptr.append(allocator, @intCast(index));
-        }
-        if (!merged_any) break;
-        for (exports) |*item| for (@constCast(item.relocations)) |*relocation| {
-            if (relocation.target != .data_symbol) continue;
-            const target = @backingInt(relocation.target.data_symbol);
-            const kept = resolveCanonical(canonical, target);
-            if (kept == target) continue;
-            relocation.target.data_symbol = @fromBackingInt(@intCast(kept));
-            if (relocation.owns_target_symbol_name) allocator.free(relocation.target_symbol_name);
-            relocation.target_symbol_name = exports[kept].symbol_name;
-            relocation.owns_target_symbol_name = false;
-        };
-    }
+    for (exports) |*item| for (@constCast(item.relocations)) |*relocation| {
+        if (relocation.target != .data_symbol) continue;
+        const target = @backingInt(relocation.target.data_symbol);
+        const kept = findKept(canonical, target);
+        if (kept == target) continue;
+        relocation.target.data_symbol = @fromBackingInt(@intCast(kept));
+        if (relocation.owns_target_symbol_name) allocator.free(relocation.target_symbol_name);
+        relocation.target_symbol_name = exports[kept].symbol_name;
+        relocation.owns_target_symbol_name = false;
+    };
 
     const dense = try allocator.alloc(u32, exports.len);
     defer allocator.free(dense);
@@ -1955,7 +2538,7 @@ pub fn mergeIdenticalNodes(allocator: Allocator, exports: []StaticDataExport) Al
         }
         for (@constCast(item.relocations)) |*relocation| {
             if (relocation.target != .data_symbol) continue;
-            relocation.target.data_symbol = @fromBackingInt(@intCast(dense[resolveCanonical(canonical, @backingInt(relocation.target.data_symbol))]));
+            relocation.target.data_symbol = @fromBackingInt(@intCast(dense[@backingInt(relocation.target.data_symbol)]));
         }
         result[written] = item;
         written += 1;
@@ -1964,22 +2547,183 @@ pub fn mergeIdenticalNodes(allocator: Allocator, exports: []StaticDataExport) Al
     return result;
 }
 
+/// The state of `mergeIdenticalNodes`. Every kept mergeable node is listed
+/// in the bucket of its current hash, and no two listed nodes are identical.
+/// A merge can make only the parents of the dropped node identical to
+/// something new, so only they are hashed and compared again: each node's
+/// bytes are hashed once, and each merge costs time in proportion to the
+/// parents it touches rather than to the whole image.
+const NodeMerge = struct {
+    const no_edge = std.math.maxInt(u32);
+
+    allocator: Allocator,
+    exports: []const StaticDataExport,
+    /// The node each node merged into, itself while it is kept. The kept
+    /// node of a group of identical nodes is the first of them.
+    canonical: []u32,
+    /// Each mergeable node's hash over the parts of it no merge changes.
+    content_hashes: []u64,
+    /// Each kept mergeable node's hash with its relocation targets resolved
+    /// to the nodes they are kept as: the key it is listed under.
+    hashes: []u64,
+    /// The mergeable nodes naming each node, as linked lists of edges, so a
+    /// dropped node's parents join its kept node's in constant time.
+    first_edge: []u32,
+    last_edge: []u32,
+    edge_parent: std.ArrayList(u32) = .empty,
+    edge_next: std.ArrayList(u32) = .empty,
+    /// A bucket also holds nodes that merged or were hashed again since they
+    /// were listed; `isListed` skips them.
+    buckets: std.AutoHashMapUnmanaged(u64, std.ArrayList(u32)) = .empty,
+    /// Kept nodes whose relocation targets merged, to hash and compare again.
+    dirty: std.ArrayList(u32) = .empty,
+    is_dirty: []bool,
+
+    fn init(allocator: Allocator, exports: []const StaticDataExport) Allocator.Error!NodeMerge {
+        const count = exports.len;
+        var self: NodeMerge = .{
+            .allocator = allocator,
+            .exports = exports,
+            .canonical = try allocator.alloc(u32, count),
+            .content_hashes = &.{},
+            .hashes = &.{},
+            .first_edge = &.{},
+            .last_edge = &.{},
+            .is_dirty = &.{},
+        };
+        errdefer self.deinit();
+        self.content_hashes = try allocator.alloc(u64, count);
+        self.hashes = try allocator.alloc(u64, count);
+        self.first_edge = try allocator.alloc(u32, count);
+        self.last_edge = try allocator.alloc(u32, count);
+        self.is_dirty = try allocator.alloc(bool, count);
+        for (self.canonical, 0..) |*kept, index| kept.* = @intCast(index);
+        @memset(self.first_edge, no_edge);
+        @memset(self.last_edge, no_edge);
+        @memset(self.is_dirty, false);
+        for (exports, 0..) |item, parent| {
+            if (!isMergeableNode(item)) continue;
+            for (item.relocations) |relocation| {
+                if (relocation.target != .data_symbol) continue;
+                const target = @backingInt(relocation.target.data_symbol);
+                const edge: u32 = @intCast(self.edge_parent.items.len);
+                try self.edge_parent.append(allocator, @intCast(parent));
+                try self.edge_next.append(allocator, no_edge);
+                if (self.last_edge[target] == no_edge) self.first_edge[target] = edge else self.edge_next.items[self.last_edge[target]] = edge;
+                self.last_edge[target] = edge;
+            }
+        }
+        return self;
+    }
+
+    fn deinit(self: *NodeMerge) void {
+        const allocator = self.allocator;
+        allocator.free(self.canonical);
+        allocator.free(self.content_hashes);
+        allocator.free(self.hashes);
+        allocator.free(self.first_edge);
+        allocator.free(self.last_edge);
+        allocator.free(self.is_dirty);
+        self.edge_parent.deinit(allocator);
+        self.edge_next.deinit(allocator);
+        var values = self.buckets.valueIterator();
+        while (values.next()) |bucket| bucket.deinit(allocator);
+        self.buckets.deinit(allocator);
+        self.dirty.deinit(allocator);
+    }
+
+    fn run(self: *NodeMerge) Allocator.Error!void {
+        for (self.exports, 0..) |item, index| {
+            if (!isMergeableNode(item)) continue;
+            self.content_hashes[index] = nodeContentHash(item);
+            self.hashes[index] = self.resolvedHash(@intCast(index));
+            try self.place(@intCast(index), false);
+        }
+        while (self.dirty.pop()) |index| {
+            self.is_dirty[index] = false;
+            if (self.canonical[index] != index) continue;
+            const hash = self.resolvedHash(index);
+            const listed = hash == self.hashes[index];
+            self.hashes[index] = hash;
+            try self.place(index, listed);
+        }
+    }
+
+    fn resolvedHash(self: *NodeMerge, index: u32) u64 {
+        countWork(&work_counts.merge_node_hashes);
+        var hasher = std.hash.Wyhash.init(self.content_hashes[index]);
+        for (self.exports[index].relocations) |relocation| {
+            if (relocation.target != .data_symbol) continue;
+            const kept = findKept(self.canonical, @backingInt(relocation.target.data_symbol));
+            hasher.update(std.mem.asBytes(&kept));
+        }
+        return hasher.final();
+    }
+
+    fn isListed(self: *const NodeMerge, index: u32, hash: u64) bool {
+        return self.canonical[index] == index and self.hashes[index] == hash;
+    }
+
+    /// Merge `index` with a listed node identical to it, or else list it,
+    /// unless `listed` says it already is.
+    fn place(self: *NodeMerge, index: u32, listed: bool) Allocator.Error!void {
+        const hash = self.hashes[index];
+        const bucket = try self.buckets.getOrPut(self.allocator, hash);
+        if (!bucket.found_existing) bucket.value_ptr.* = .empty;
+        for (bucket.value_ptr.items) |candidate| {
+            if (candidate == index or !self.isListed(candidate, hash)) continue;
+            if (!nodesIdentical(self.exports[index], self.exports[candidate], self.canonical)) continue;
+            if (candidate < index) {
+                try self.mergeInto(index, candidate);
+                return;
+            }
+            try self.mergeInto(candidate, index);
+            break;
+        }
+        if (!listed) try self.buckets.getPtr(hash).?.append(self.allocator, index);
+    }
+
+    fn mergeInto(self: *NodeMerge, dropped: u32, kept: u32) Allocator.Error!void {
+        self.canonical[dropped] = kept;
+        var edge = self.first_edge[dropped];
+        while (edge != no_edge) : (edge = self.edge_next.items[edge]) {
+            const parent = self.edge_parent.items[edge];
+            if (self.is_dirty[parent] or self.canonical[parent] != parent) continue;
+            self.is_dirty[parent] = true;
+            try self.dirty.append(self.allocator, parent);
+        }
+        if (self.first_edge[dropped] == no_edge) return;
+        if (self.last_edge[kept] == no_edge) self.first_edge[kept] = self.first_edge[dropped] else self.edge_next.items[self.last_edge[kept]] = self.first_edge[dropped];
+        self.last_edge[kept] = self.last_edge[dropped];
+        self.first_edge[dropped] = no_edge;
+        self.last_edge[dropped] = no_edge;
+    }
+};
+
 /// Whether a symbol is a node the merge may drop: not a root, whose slot
 /// addresses it, and not host-visible, whose name is part of the ABI.
 fn isMergeableNode(item: StaticDataExport) bool {
     return item.value_id == null and !item.is_exported;
 }
 
-fn resolveCanonical(canonical: []const u32, index: u32) u32 {
+/// The node `index` is kept as, shortening the path there for later lookups.
+fn findKept(canonical: []u32, index: u32) u32 {
+    var kept = index;
+    while (canonical[kept] != kept) kept = canonical[kept];
     var current = index;
-    while (canonical[current] != current) current = canonical[current];
-    return current;
+    while (canonical[current] != kept) {
+        const next = canonical[current];
+        canonical[current] = kept;
+        current = next;
+    }
+    return kept;
 }
 
-/// A hash of what `nodesIdentical` compares, relocation targets included as
-/// the symbols they name; a merge pass recomputes it after relocations are
-/// redirected to the nodes they resolve to.
+/// A hash of what `nodesIdentical` compares that no merge changes: every
+/// relocation target but the nodes it names, which `NodeMerge` hashes on top
+/// as the nodes they are kept as.
 fn nodeContentHash(item: StaticDataExport) u64 {
+    countWork(&work_counts.merge_node_hashes);
     var hasher = std.hash.Wyhash.init(0);
     hasher.update(item.bytes);
     hasher.update(std.mem.asBytes(&item.alignment));
@@ -1989,16 +2733,13 @@ fn nodeContentHash(item: StaticDataExport) u64 {
         hasher.update(std.mem.asBytes(&relocation.addend));
         switch (relocation.target) {
             .named => hasher.update(relocation.target_symbol_name),
-            .data_symbol => |symbol| {
-                const index: u32 = @backingInt(symbol);
-                hasher.update(std.mem.asBytes(&index));
-            },
+            .data_symbol => hasher.update(&.{0}),
         }
     }
     return hasher.final();
 }
 
-fn nodesIdentical(a: StaticDataExport, b: StaticDataExport, canonical: []const u32) bool {
+fn nodesIdentical(a: StaticDataExport, b: StaticDataExport, canonical: []u32) bool {
     if (a.alignment != b.alignment or a.symbol_offset != b.symbol_offset or a.is_global != b.is_global) return false;
     if (!std.mem.eql(u8, a.bytes, b.bytes)) return false;
     if (a.relocations.len != b.relocations.len) return false;
@@ -2009,7 +2750,7 @@ fn nodesIdentical(a: StaticDataExport, b: StaticDataExport, canonical: []const u
         if (std.meta.activeTag(x.target) != std.meta.activeTag(y.target)) return false;
         switch (x.target) {
             .named => if (!std.mem.eql(u8, x.target_symbol_name, y.target_symbol_name)) return false,
-            .data_symbol => |symbol| if (resolveCanonical(canonical, @backingInt(symbol)) != resolveCanonical(canonical, @backingInt(y.target.data_symbol))) return false,
+            .data_symbol => |symbol| if (findKept(canonical, @backingInt(symbol)) != findKept(canonical, @backingInt(y.target.data_symbol))) return false,
         }
     }
     return true;
@@ -2106,6 +2847,157 @@ test "merging a large image keeps distinct nodes and folds every copy into its f
     }
 }
 
+/// Whether three counts measured at sizes growing by the same factor twice
+/// grow no faster than the size: the second increase is at most the factor
+/// times the first, plus the count at the smallest size for fixed costs.
+fn expectGrowsLinearly(name: []const u8, sizes: [3]usize, counts: [3]u64) error{TestUnexpectedResult}!void {
+    const first_increase = counts[1] -| counts[0];
+    const second_increase = counts[2] -| counts[1];
+    const factor = (sizes[2] - sizes[1]) / (sizes[1] - sizes[0]);
+    if (second_increase > factor * first_increase + counts[0]) {
+        std.debug.print("{s} at sizes {any}: {any}\n", .{ name, sizes, counts });
+        return error.TestUnexpectedResult;
+    }
+}
+
+fn emptyLoweredProgramForTest(width: @import("base").target.TargetUsize) Allocator.Error!lir.CheckedPipeline.LoweredProgram {
+    return .{
+        .lir_result = try lir.Program.Result.init(std.testing.allocator, width),
+        .main_proc = null,
+        .target_usize = width,
+        .runtime_value_schemas = lir.CheckedPipeline.RuntimeValueSchemaStore.init(std.testing.allocator),
+    };
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13531
+test "evaluating a list of unevaluated parts checks each part a constant number of times" {
+    if (builtin.mode != .debug) return;
+    const allocator = std.testing.allocator;
+    const lengths = [_]usize{ 16, 32, 64 };
+    var checks: [lengths.len]u64 = undefined;
+    for (lengths, &checks) |length, *count| {
+        var lowered = try emptyLoweredProgramForTest(.u64);
+        defer lowered.deinit();
+        const program = &lowered.lir_result;
+        const list_layout = try program.layouts.insertList(.opaque_ptr);
+        var words: [64]lir.LIR.StaticDataId = undefined;
+        for (words[0..length], 0..) |*word, i| word.* = try addCompletedValueForTest(program, .opaque_ptr, .{ .word = i }, &.{});
+        const list = try addCompletedValueForTest(program, list_layout, .{ .list = length }, words[0..length]);
+
+        var machine = try StaticInitializerMachine.init(allocator, &lowered, .{}, .u64);
+        defer machine.deinit();
+        const before = work_counts.static_dependency_checks;
+        _ = try machine.evaluateStatic(list);
+        count.* = work_counts.static_dependency_checks - before;
+        for (words[0..length]) |word| try std.testing.expect(machine.static_roots[@backingInt(word)] != null);
+    }
+    try expectGrowsLinearly("static dependency checks of list parts", lengths, checks);
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13531
+test "evaluating an initializer that reads unevaluated values walks each statement a constant number of times" {
+    if (builtin.mode != .debug) return;
+    const allocator = std.testing.allocator;
+    const reads = [_]usize{ 16, 32, 64 };
+    var checks: [reads.len]u64 = undefined;
+    for (reads, &checks) |read_count, *count| {
+        var lowered = try emptyLoweredProgramForTest(.u64);
+        defer lowered.deinit();
+        const program = &lowered.lir_result;
+
+        // The initializer reads `read_count` word values in turn, each one
+        // evaluated only when the initializer first needs it, and returns
+        // the last.
+        var words: [64]lir.LIR.StaticDataId = undefined;
+        var locals: [64]lir.LIR.LocalId = undefined;
+        for (0..read_count) |i| {
+            words[i] = try addCompletedValueForTest(program, .opaque_ptr, .{ .word = i }, &.{});
+            locals[i] = try program.store.addLocal(.{ .layout_idx = .opaque_ptr });
+        }
+        var body = try program.store.addCFStmt(.{ .ret = .{ .value = locals[read_count - 1] } }, .test_fixture);
+        var i = read_count;
+        while (i > 0) {
+            i -= 1;
+            body = try program.store.addCFStmt(.{ .assign_literal = .{
+                .target = locals[i],
+                .value = .{ .static_data = .{ .id = words[i] } },
+                .next = body,
+            } }, .test_fixture);
+        }
+        const initializer = try program.store.addProcSpec(.{
+            .identity = lir.LIR.ProcIdentity.forTest(0),
+            .name = program.store.freshSyntheticSymbol(),
+            .args = .empty(),
+            .frame_locals = try program.store.addLocalSpan(locals[0..read_count]),
+            .join_points = .empty(),
+            .body = .some(body),
+            .ret_layout = .opaque_ptr,
+            .abi = .roc,
+            .is_static_initializer = true,
+        }, .none);
+        const root: lir.LIR.StaticDataId = @fromBackingInt(@intCast(program.static_data_values.items.len));
+        try program.static_data_values.append(allocator, .{
+            .initializer = .some(initializer),
+            .layout_idx = .opaque_ptr,
+        });
+
+        var machine = try StaticInitializerMachine.init(allocator, &lowered, .{}, .u64);
+        defer machine.deinit();
+        const before = work_counts.static_dependency_checks;
+        _ = try machine.evaluateStatic(root);
+        count.* = work_counts.static_dependency_checks - before;
+        for (words[0..read_count]) |word| try std.testing.expect(machine.static_roots[@backingInt(word)] != null);
+    }
+    try expectGrowsLinearly("static dependency checks of initializer statements", reads, checks);
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13531
+test "merging two identical chains hashes each node a constant number of times" {
+    if (builtin.mode != .debug) return;
+    const allocator = std.testing.allocator;
+    const depths = [_]usize{ 16, 32, 64 };
+    var hashes: [depths.len]u64 = undefined;
+    for (depths, &hashes) |depth, *count| {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const nodes_per_chain = depth + 2;
+        const nodes = try arena.allocator().alloc(StaticDataExport, 2 * nodes_per_chain);
+        // Each chain is a root naming its top node, which names the next one
+        // down, ending in a leaf; the two chains are copies of each other.
+        for (0..2) |chain| {
+            const first = chain * nodes_per_chain;
+            for (0..nodes_per_chain) |position| {
+                const index = first + position;
+                const is_leaf = position == nodes_per_chain - 1;
+                const relocations: []const StaticDataRelocation = if (is_leaf) &.{} else blk: {
+                    const relocation = try arena.allocator().alloc(StaticDataRelocation, 1);
+                    relocation[0] = .{ .offset = 0, .target_symbol_name = "next", .target = .{ .data_symbol = @fromBackingInt(@intCast(index + 1)) } };
+                    break :blk relocation;
+                };
+                nodes[index] = .{
+                    .symbol_name = try std.fmt.allocPrint(arena.allocator(), "chain_{d}_{d}", .{ chain, position }),
+                    .bytes = if (is_leaf) "leaf" else &.{ 0, 0, 0, 0, 0, 0, 0, 0 },
+                    .alignment = 8,
+                    .is_exported = false,
+                    .relocations = relocations,
+                };
+            }
+            nodes[first].value_id = @fromBackingInt(@intCast(chain));
+        }
+        const owned = try cloneStaticData(allocator, nodes);
+        const before = work_counts.merge_node_hashes;
+        const merged = try mergeIdenticalNodes(allocator, owned);
+        defer deinitStaticData(allocator, merged);
+        count.* = work_counts.merge_node_hashes - before;
+
+        // The two roots stay, and both name the first chain's top node.
+        try std.testing.expectEqual(nodes_per_chain + 1, merged.len);
+        try std.testing.expectEqual(@as(u32, 1), @backingInt(merged[0].relocations[0].target.data_symbol));
+        try std.testing.expectEqual(@as(u32, 1), @backingInt(merged[nodes_per_chain].relocations[0].target.data_symbol));
+    }
+    try expectGrowsLinearly("merge node hashes", depths, hashes);
+}
+
 const StaticDataBuilder = struct {
     allocator: Allocator,
     root: Checked.LoweringModuleView,
@@ -2115,6 +3007,9 @@ const StaticDataBuilder = struct {
     nodes: std.ArrayList(StaticDataExport),
     initializer_machine: StaticInitializerMachine,
     frozen_allocations: collections.DenseMap(SymbolicAllocationId, PointerTarget),
+    /// The node of each image block (`StaticInitializerMachine.image_blocks`)
+    /// already emitted.
+    frozen_image_blocks: std.AutoHashMapUnmanaged(u32, PointerTarget) = .empty,
     /// The value whose allocations are being frozen, which names them: a
     /// static-data slot, or past the slots a requested value and then a
     /// provided value (design.md, "Object Symbol Names").
@@ -2157,6 +3052,7 @@ const StaticDataBuilder = struct {
     fn deinitScratch(self: *StaticDataBuilder) void {
         self.initializer_machine.deinit();
         self.frozen_allocations.deinit();
+        self.frozen_image_blocks.deinit(self.allocator);
         // The first relocation to each function owns its cached name.
         self.procedure_names.deinit();
         self.helper_names.deinit();
@@ -2403,6 +3299,18 @@ const StaticDataBuilder = struct {
                 };
                 return null;
             },
+            .image_block => |block| {
+                const target = self.frozen_image_blocks.get(block) orelse try self.emitImageBlock(block);
+                dest.* = .{
+                    .offset = source.offset,
+                    .target_symbol_name = target.symbol_name,
+                    .target = .{ .data_symbol = target.symbol },
+                    .addend = target.addend + source.addend,
+                    .kind = source.kind,
+                    .callable_capture_offset = .of(source.callable_capture_offset),
+                };
+                return null;
+            },
             .allocation => |allocation| {
                 var reserved: ?ReservedAllocation = null;
                 const target = self.frozen_allocations.get(allocation) orelse blk: {
@@ -2454,6 +3362,45 @@ const StaticDataBuilder = struct {
         }
     }
 
+    /// Emit image block `block` as one node named by the image's digest
+    /// (`lir.Program.poolImageSymbolName`): its bytes, with every pointer
+    /// word relocated to the node itself at the offset the word holds. Its
+    /// allocations' static headers are already in the block.
+    fn emitImageBlock(self: *StaticDataBuilder, block: u32) MaterializationError!PointerTarget {
+        const image = self.initializer_machine.image_blocks.items[block];
+        const symbol_name = try lir.Program.poolImageSymbolName(self.allocator, image.digest);
+        var node_appended = false;
+        errdefer if (!node_appended) self.allocator.free(symbol_name);
+        const bytes = try self.allocator.dupe(u8, image.bytes);
+        errdefer if (!node_appended) self.allocator.free(bytes);
+        const relocations = try self.allocator.alloc(StaticDataRelocation, image.pointers.len);
+        errdefer if (!node_appended) self.allocator.free(relocations);
+        const node_index = self.nodes.items.len;
+        for (image.pointers, relocations) |offset, *relocation| {
+            const addend = std.mem.readInt(u64, bytes[offset..][0..8], .little);
+            std.mem.writeInt(u64, bytes[offset..][0..8], 0, .little);
+            relocation.* = .{
+                .offset = offset,
+                .target_symbol_name = symbol_name,
+                .target = .{ .data_symbol = @fromBackingInt(@intCast(node_index)) },
+                .addend = @intCast(addend),
+            };
+        }
+        try self.nodes.append(self.allocator, .{
+            .symbol_name = symbol_name,
+            .bytes = bytes,
+            .alignment = @max(image.alignment, self.word_size),
+            .is_global = false,
+            .is_exported = false,
+            .pool_image = true,
+            .relocations = relocations,
+        });
+        node_appended = true;
+        const target = PointerTarget{ .symbol = @fromBackingInt(@intCast(node_index)), .symbol_name = symbol_name, .addend = 0 };
+        try self.frozen_image_blocks.put(self.allocator, block, target);
+        return target;
+    }
+
     /// Reserve an allocation's node and symbol before its relocations are
     /// frozen, so the target-memory graph can represent recursive
     /// allocation cycles without reconstructing or breaking them.
@@ -2471,11 +3418,14 @@ const StaticDataBuilder = struct {
         var node_appended = false;
         errdefer if (!node_appended) self.allocator.free(symbol_name);
         self.owner_node += 1;
-        const data_offset = staticDataPtrOffset(self.word_size, allocation.alignment, allocation.contains_refcounted);
-        const bytes = try self.allocator.alloc(u8, data_offset + allocation.payload.bytes.len);
+        const data_offset = allocation.data_offset;
+        if (builtin.mode == .debug) std.debug.assert(data_offset == staticDataPtrOffset(self.word_size, allocation.alignment, allocation.contains_refcounted));
+        // The node takes the allocation's buffer, whose header bytes are
+        // still zero; the payload is frozen where it was computed.
+        const bytes = allocation.node orelse staticDataInvariant("a static allocation was frozen twice");
+        if (builtin.mode == .debug) std.debug.assert(self.allocator.ptr == self.initializer_machine.arena.child_allocator.ptr);
+        allocation.node = null;
         errdefer if (!node_appended) self.allocator.free(bytes);
-        @memset(bytes, 0);
-        @memcpy(bytes[data_offset..][0..allocation.payload.bytes.len], allocation.payload.bytes);
         if (allocation.contains_refcounted) {
             self.writeTargetWord(
                 bytes,
@@ -2683,5 +3633,50 @@ test "completed value parts encode a field's explicit box in immutable storage" 
         const backing = machine.allocations.items[@backingInt(value.relocations.items[0].target.allocation)].payload;
         try std.testing.expectEqual(@as(u8, 23), backing.bytes[0]);
         try std.testing.expectEqual(@as(usize, width.size()), backing.bytes.len);
+    }
+}
+
+// A capture-free static callable is laid out for the target's word size:
+// its header is four target words, so on a 32-bit target its payload is
+// 16 bytes and its capture offset is 16, not the 64-bit host's 32.
+test "capture-free static callable uses the target word size at both target widths" {
+    const allocator = std.testing.allocator;
+    for ([_]@import("base").target.TargetUsize{ .u32, .u64 }) |width| {
+        var lowered = lir.CheckedPipeline.LoweredProgram{
+            .lir_result = try lir.Program.Result.init(allocator, width),
+            .main_proc = null,
+            .target_usize = width,
+            .runtime_value_schemas = lir.CheckedPipeline.RuntimeValueSchemaStore.init(allocator),
+        };
+        defer lowered.deinit();
+        const program = &lowered.lir_result;
+        const callable_layout = try program.layouts.insertErasedCallable();
+        const local_id = try program.store.addLocal(.{ .layout_idx = .zst });
+        const ret = try program.store.addCFStmt(.{ .ret = .{ .value = local_id } }, .test_fixture);
+        const proc = try program.store.addProcSpec(.{
+            .identity = lir.LIR.ProcIdentity.forTest(0),
+            .name = program.store.freshSyntheticSymbol(),
+            .args = .empty(),
+            .frame_locals = try program.store.addLocalSpan(&.{local_id}),
+            .join_points = .empty(),
+            .body = .some(ret),
+            .ret_layout = .zst,
+            .abi = .roc,
+        }, .none);
+        const callable_id: lir.LIR.StaticDataId = @fromBackingInt(@intCast(program.static_data_values.items.len));
+        try program.static_data_values.append(allocator, .{
+            .initializer = .none,
+            .layout_idx = callable_layout,
+            .callable = .some(proc),
+        });
+        var machine = try StaticInitializerMachine.init(allocator, &lowered, .{}, width);
+        defer machine.deinit();
+        const callable = try machine.evaluateStatic(callable_id);
+        try std.testing.expectEqual(@as(usize, 1), machine.allocations.items.len);
+        const payload = machine.allocations.items[@backingInt(callable.relocations.items[0].target.allocation)].payload;
+        const prefix = program.erased_capture_prefix;
+        try std.testing.expectEqual(proc, payload.relocations.items[0].target.procedure);
+        try std.testing.expectEqual(@as(?u32, builtins.erased_callable.captureOffset(width.size()) + prefix), payload.relocations.items[0].callable_capture_offset);
+        try std.testing.expectEqual(builtins.erased_callable.payloadSizeFor(width.size(), prefix), payload.bytes.len);
     }
 }

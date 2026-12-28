@@ -23,7 +23,7 @@ const Allocator = std.mem.Allocator;
 /// Encapsulates URI conversion, BuildEnv setup, building, and module lookup.
 pub const BuildSession = struct {
     /// Errors that can occur while starting a build session.
-    pub const InitError = Allocator.Error || std.Io.Dir.RealPathFileAllocError;
+    pub const InitError = uri_util.UriToPathError || std.Io.Dir.RealPathFileAllocError;
 
     allocator: Allocator,
     /// Borrowed pointer to the BuildEnv for this build. Ownership stays with the
@@ -74,12 +74,18 @@ pub const BuildSession = struct {
             env.filesystem = saved_io;
         };
 
-        const preferred_main = try preferredMainFromWorkspace(allocator, std_io, env.filesystem, workspace_root);
-        defer if (preferred_main) |main_path| allocator.free(main_path);
+        const workspace = try WorkspaceRoot.init(allocator, std_io, env.filesystem, workspace_root);
+        defer workspace.deinit(allocator);
+
+        // The workspace folder is the source root of every module in it that
+        // no `main.roc` owns, just as its own `main.roc` would make it.
+        const saved_workspace_source_root = env.workspace_source_root;
+        env.workspace_source_root = workspace.source_root;
+        defer env.workspace_source_root = saved_workspace_source_root;
 
         // Build. A canceled build has no result to report.
         const build_succeeded = blk: {
-            env.buildResolvingMain(absolute_path, preferred_main) catch |err| switch (err) {
+            env.buildResolvingMain(absolute_path, workspace.main) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
                 else => break :blk false,
             };
@@ -104,27 +110,48 @@ pub const BuildSession = struct {
         };
     }
 
-    /// If the LSP workspace root contains `main.roc`, prefer it as the package-alias root.
-    /// The workspace directory is resolved the same way as the checked file's
-    /// own path, so a checked file inside a symlinked workspace directory is
-    /// inside that package. The final `main.roc` component is kept as written:
-    /// the package's source root is the workspace directory even when
-    /// `main.roc` itself links to a file elsewhere.
-    fn preferredMainFromWorkspace(
-        allocator: Allocator,
-        std_io: std.Io,
-        filesystem: CoreCtx,
-        workspace_root: ?[]const u8,
-    ) InitError!?[]const u8 {
-        const root = workspace_root orelse return null;
-        const candidate = try std.fs.path.join(allocator, &.{ root, "main.roc" });
-        defer allocator.free(candidate);
-        if (!filesystem.fileExists(candidate)) return null;
+    /// The LSP workspace folder as the build sees it. The folder is resolved
+    /// the same way as the checked file's own path, so a checked file inside
+    /// a symlinked workspace folder is inside it.
+    const WorkspaceRoot = struct {
+        /// The resolved workspace folder, or null without a workspace.
+        source_root: ?[:0]const u8,
+        /// The folder's `main.roc`, preferred as the package-alias root. The
+        /// final `main.roc` component is kept as written: the package's
+        /// source root is the workspace folder even when `main.roc` itself
+        /// links to a file elsewhere.
+        main: ?[]const u8,
 
-        const resolved_root = try std.Io.Dir.cwd().realPathFileAlloc(std_io, root, allocator);
-        defer allocator.free(resolved_root);
-        return try std.fs.path.join(allocator, &.{ resolved_root, "main.roc" });
-    }
+        const none: WorkspaceRoot = .{ .source_root = null, .main = null };
+
+        fn init(
+            allocator: Allocator,
+            std_io: std.Io,
+            filesystem: CoreCtx,
+            workspace_root: ?[]const u8,
+        ) InitError!WorkspaceRoot {
+            const root = workspace_root orelse return none;
+            // A workspace folder that is gone or is not a directory roots nothing.
+            const resolved_root = std.Io.Dir.cwd().realPathFileAlloc(std_io, root, allocator) catch |err| switch (err) {
+                error.FileNotFound, error.NotDir => return none,
+                else => |e| return e,
+            };
+            errdefer allocator.free(resolved_root);
+
+            const candidate = try std.fs.path.join(allocator, &.{ root, "main.roc" });
+            defer allocator.free(candidate);
+            const main = if (try BuildEnv.isMainRocIn(allocator, filesystem, root, candidate))
+                try std.fs.path.join(allocator, &.{ resolved_root, "main.roc" })
+            else
+                null;
+            return .{ .source_root = resolved_root, .main = main };
+        }
+
+        fn deinit(self: WorkspaceRoot, allocator: Allocator) void {
+            if (self.source_root) |root| allocator.free(root);
+            if (self.main) |main| allocator.free(main);
+        }
+    };
 
     /// Clean up the build session and free allocated memory.
     pub fn deinit(self: *BuildSession) void {

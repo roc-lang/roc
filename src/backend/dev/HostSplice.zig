@@ -46,6 +46,8 @@ pub const HostSplice = struct {
     data: std.ArrayList(CodeExcerpt.DataItem) = .empty,
     /// Each carried data item's index in `data`, by name.
     data_names: std.StringHashMap(u32),
+    /// Counts carried data items examined to resolve relocation targets.
+    test_target_reads: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
     /// Each data item's offset in the mapping once `link` has laid it out.
     data_offsets: std.StringHashMap(usize),
     /// Hosted functions spliced code calls, by name, with the stub's code
@@ -86,6 +88,11 @@ pub const HostSplice = struct {
         };
     }
 
+    fn targetItem(self: *HostSplice, index: usize) *const CodeExcerpt.DataItem {
+        if (builtin.is_test) self.test_target_reads += 1;
+        return &self.data.items[index];
+    }
+
     /// Reserve the program's static data at the end of the mapping, laid
     /// out by `layout`, which must outlive `link`. Reserve it before
     /// generating hosted stubs, which no static data needs. The caller places
@@ -122,6 +129,16 @@ pub const HostSplice = struct {
             gop.value_ptr.* = @intCast(self.data.items.len);
             try self.data.append(self.allocator, item);
         }
+    }
+
+    /// Forget the carried data `link` copied into the image. Its records,
+    /// names, and bytes borrow their excerpts, which the caller may free
+    /// once this returns; a spliced image whose excerpts are extracted
+    /// later keeps both instead.
+    pub fn releaseCarriedData(self: *HostSplice) void {
+        self.data.clearAndFree(self.allocator);
+        self.data_names.clearAndFree();
+        self.data_offsets.clearAndFree();
     }
 
     /// Symbolic references which this program does not define itself. These
@@ -278,8 +295,9 @@ pub const HostSplice = struct {
             total += @max(item.bytes.len, 1);
         }
         // Static data starts on its own page, so it stays writable while
-        // everything before it becomes executable.
-        const executable_len = std.mem.alignForward(usize, total, std.heap.page_size_min);
+        // everything before it becomes executable. That is the kernel's page,
+        // which can be larger than `page_size_min` (16 KiB on arm64 Linux).
+        const executable_len = std.mem.alignForward(usize, total, std.heap.pageSize());
         if (self.static_data) |layout| {
             self.static_data_offset = executable_len;
             binder.static_data_start = executable_len;
@@ -377,7 +395,7 @@ const Binder = struct {
         if (self.code_symbols.get(name)) |offset| return self.image_base + offset;
         if (self.splice.data_offsets.get(name)) |offset| {
             const index = self.splice.data_names.get(name) orelse unreachable; // link keys data_offsets by data items, and addDataItems names every data item in data_names
-            return self.image_base + offset + self.splice.data.items[index].symbol_offset;
+            return self.image_base + offset + self.splice.targetItem(index).symbol_offset;
         }
         if (self.externalFunction(name)) |target| {
             const index = self.stub_targets.getIndex(target) orelse return null;
@@ -637,9 +655,59 @@ test "static data is placed in the mapping and stays writable" {
     try std.testing.expectEqual(@as(usize, 0), std.mem.readInt(usize, splice.data.items[0].bytes[0..@sizeOf(usize)], .little));
 }
 
+test "a linked image outlives its released carried data" {
+    if (comptime host_isa == null) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var store = lir.LirStore.init(allocator);
+    defer store.deinit();
+    var layouts = try @import("layout").Store.init(allocator, @import("base").target.TargetUsize.native);
+    defer layouts.deinit();
+    var codegen = try HostLirCodeGen.init(allocator, &store, &layouts, .{}, .default);
+    defer codegen.deinit();
+    _ = try codegen.generateHostedStub("test_unused_entry");
+
+    // The carried item's storage stands in for the excerpts that own it.
+    const name = try allocator.dupe(u8, "test_carried_pointer");
+    var name_live = true;
+    defer if (name_live) allocator.free(name);
+    const bytes = try allocator.alloc(u8, 2 * @sizeOf(usize));
+    var bytes_live = true;
+    defer if (bytes_live) allocator.free(bytes);
+    @memset(bytes[0..@sizeOf(usize)], 0x5a);
+    @memset(bytes[@sizeOf(usize)..], 0);
+    const relocations = try allocator.dupe(CodeExcerpt.DataRelocation, &.{.{ .offset = @sizeOf(usize), .name = name, .addend = 0, .function = false }});
+    var relocations_live = true;
+    defer if (relocations_live) allocator.free(relocations);
+
+    var splice = HostSplice.init(allocator);
+    defer splice.deinit();
+    try splice.addDataItems(&.{.{ .name = name, .bytes = bytes, .alignment = 8, .symbol_offset = 0, .relocations = relocations }});
+    try splice.generateHostedStubs(&codegen);
+    try codegen.finishImage();
+    var executable = try splice.link(&codegen);
+    defer executable.deinit();
+    const offset = splice.data_offsets.get(name).?;
+
+    splice.releaseCarriedData();
+    try std.testing.expectEqual(@as(usize, 0), splice.data.items.len);
+    try std.testing.expectEqual(@as(u32, 0), splice.data_names.count());
+    try std.testing.expectEqual(@as(u32, 0), splice.data_offsets.count());
+    @memset(bytes, 0xa5);
+    allocator.free(relocations);
+    relocations_live = false;
+    allocator.free(bytes);
+    bytes_live = false;
+    allocator.free(name);
+    name_live = false;
+
+    // The image holds its own copy of the item, pointing at itself.
+    const placed = executable.memory[offset..][0 .. 2 * @sizeOf(usize)];
+    try std.testing.expectEqualSlices(u8, &@as([@sizeOf(usize)]u8, @splat(0x5a)), placed[0..@sizeOf(usize)]);
+    try std.testing.expectEqual(@intFromPtr(executable.memory.ptr) + offset, std.mem.readInt(usize, placed[@sizeOf(usize)..][0..@sizeOf(usize)], .little));
+}
+
 test "linking many data items resolves each pointer through its target's own symbol offset" {
-    // Every item points at the next one. Finding a target by scanning all
-    // items makes linking quadratic, which at this count runs for minutes.
+    // Every item points at the next one, including the last back to the first.
     if (comptime host_isa == null) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var store = lir.LirStore.init(allocator);
@@ -652,7 +720,7 @@ test "linking many data items resolves each pointer through its target's own sym
 
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    const count = 100_000;
+    const count = 256;
     const items = try arena.allocator().alloc(CodeExcerpt.DataItem, count);
     const names = try arena.allocator().alloc([]const u8, count);
     for (names, 0..) |*name, index| name.* = try std.fmt.allocPrint(arena.allocator(), "test_item_{d}", .{index});
@@ -676,6 +744,7 @@ test "linking many data items resolves each pointer through its target's own sym
     try codegen.finishImage();
     var executable = try splice.link(&codegen);
     defer executable.deinit();
+    try std.testing.expectEqual(count, splice.test_target_reads);
     const base_address = @intFromPtr(executable.memory.ptr);
     for (names, 0..) |name, index| {
         const offset = splice.data_offsets.get(name).?;

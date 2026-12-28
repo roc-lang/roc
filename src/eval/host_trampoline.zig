@@ -41,9 +41,10 @@ const Call = extern struct {
     res_sse: *[max_result_sse]u128,
 };
 
-const supported = builtin.cpu.arch == .aarch64 or
-    builtin.cpu.arch == .aarch64_be or
-    builtin.cpu.arch == .x86_64;
+/// Little-endian only: the register images below hold each argument piece in
+/// the low-order bytes of its register, which is where a little-endian load
+/// of the piece's memory bytes puts it.
+const supported = builtin.cpu.arch == .aarch64 or builtin.cpu.arch == .x86_64;
 
 /// Whether the host trampoline supports the architecture this compiler is running on.
 pub const available = supported;
@@ -71,7 +72,7 @@ pub fn call(
 ) Error!void {
     if (!supported) return Error.UnsupportedArch;
 
-    const target_abi: layout.abi.Target = if (builtin.cpu.arch == .aarch64 or builtin.cpu.arch == .aarch64_be)
+    const target_abi: layout.abi.Target = if (builtin.cpu.arch == .aarch64)
         layout.abi.aarch64Target(builtin.os.tag)
     else if (builtin.cpu.arch == .x86_64)
         if (builtin.os.tag == .windows) .x86_64_windows else .x86_64_sysv
@@ -211,7 +212,7 @@ fn writeUnaligned(dst: [*]u8, bytes: []const u8) void {
 }
 
 fn invoke(ctl: *const Call) void {
-    if (builtin.cpu.arch == .aarch64 or builtin.cpu.arch == .aarch64_be or builtin.cpu.arch == .x86_64) {
+    if (supported) {
         rocCallTrampoline(ctl);
     } else unreachable; // call returns UnsupportedArch before reaching invoke on every other architecture
 }

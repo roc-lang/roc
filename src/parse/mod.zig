@@ -34,6 +34,9 @@ pub const NumericLiteral = @import("NumericLiteral.zig");
 /// Represents the intermediate representation or Abstract Syntax Tree (AST) of a parsed Roc file.
 pub const AST = @import("AST.zig");
 
+/// A name for a REPL-synthesized definition that the session's source never mentions.
+pub const ReplRootName = @import("ReplRootName.zig");
+
 /// Internal parsing implementation.
 fn runTokenDispatch(gpa: Allocator, env: *CommonEnv, parserCall: *const fn (*Parser) Allocator.Error!u32) Allocator.Error!*AST {
     const trace = tracy.trace(@src());
@@ -59,7 +62,7 @@ fn runTokenDispatch(gpa: Allocator, env: *CommonEnv, parserCall: *const fn (*Par
     var tokenize_diagnostics = std.ArrayList(tokenize.Diagnostic).fromOwnedSlice(tokenize_diagnostics_slice);
     errdefer tokenize_diagnostics.deinit(gpa);
     if (result.extra_messages_dropped != 0) {
-        try tokenize_diagnostics.append(gpa, .{ .tag = .TooManyTokenizationErrors, .region = base.Region.from_raw_offsets(0, 0) });
+        try tokenize_diagnostics.append(gpa, .{ .tag = .TooManyTokenizationErrors, .region = result.first_dropped_region });
     }
 
     // Heap-allocate AST for unified ownership model
@@ -79,7 +82,7 @@ fn runTokenDispatch(gpa: Allocator, env: *CommonEnv, parserCall: *const fn (*Par
         .parse_diagnostics = parser.diagnostics,
     };
 
-    ast.redundant_returns = try ast.store.collectRedundantReturns();
+    ast.redundant_returns = try ast.store.collectRedundantReturns(&ast.tokens);
     return ast;
 }
 
@@ -188,6 +191,7 @@ test {
     // Import test files to run their tests
     _ = @import("HTML.zig");
     _ = @import("test/ast_node_store_test.zig");
+    _ = @import("test/fuzz_dict_test.zig");
 }
 
 test "package S-expression emits each dependency once" {
@@ -854,27 +858,35 @@ test "deep mixed field access chains stay flat and source-ordered" {
     try std.testing.expectEqual(.ident, std.meta.activeTag(ast.store.getExpr(path.receiver)));
     try std.testing.expectEqual(@as(usize, 3), ast.store.nodeCount());
 }
-test "dollar-prefixed record field names parse without mutability diagnostics" {
+test "dollar-prefixed record field and dot names are rejected with a single diagnostic" {
     const gpa = std.testing.allocator;
 
     const Case = struct {
         source: []const u8,
         parse: *const fn (Allocator, *CommonEnv) Allocator.Error!*AST,
+        tag: AST.Diagnostic.Tag = .record_field_name_cannot_be_var,
     };
 
     for ([_]Case{
-        .{
-            .source = "match value { { $field } => \"matched\" }",
-            .parse = expr,
-        },
-        .{
-            .source = "app [main!] { $pf: platform \"./platform/main.roc\" }",
-            .parse = header,
-        },
-        .{
-            .source = "package [Foo] { $dep: \"../dep/main.roc\" }",
-            .parse = header,
-        },
+        .{ .source = "{ $field : \"value\" }", .parse = expr },
+        .{ .source = "{ _$field : \"value\" }", .parse = expr },
+        .{ .source = "{ $field, other }", .parse = expr },
+        .{ .source = "{ ..base, $field: 1 }", .parse = expr },
+        .{ .source = "value : { $field : Str }", .parse = statement },
+        .{ .source = "value : { _$field : Str }", .parse = statement },
+        .{ .source = "match value { { $field } => \"matched\" }", .parse = expr },
+        .{ .source = "match value { { _$field: x } => x }", .parse = expr },
+        .{ .source = "record.$field", .parse = expr },
+        .{ .source = "record._$field", .parse = expr },
+        .{ .source = "record.?$field", .parse = expr },
+        .{ .source = "app [main!] { $pf: platform \"./platform/main.roc\" }", .parse = header },
+        .{ .source = "package [Foo] { $dep: \"../dep/main.roc\" }", .parse = header },
+        .{ .source = "package [Foo] { _$dep: \"../dep/main.roc\" }", .parse = header },
+        .{ .source = "platform \"pf\" requires {} exposes [] packages { $dep: \"../dep/main.roc\" } provides {} targets: {}", .parse = header },
+        .{ .source = "record.$method()", .parse = expr, .tag = .dot_name_cannot_be_var },
+        .{ .source = "record._$method(1)", .parse = expr, .tag = .dot_name_cannot_be_var },
+        .{ .source = "Foo.$value", .parse = expr, .tag = .dot_name_cannot_be_var },
+        .{ .source = "f : a -> a where [a.$method : a -> a]", .parse = statement, .tag = .dot_name_cannot_be_var },
     }) |case| {
         var env = try CommonEnv.init(gpa, case.source);
         defer env.deinit(gpa);
@@ -883,7 +895,8 @@ test "dollar-prefixed record field names parse without mutability diagnostics" {
         defer ast.deinit();
 
         try std.testing.expectEqual(@as(usize, 0), ast.tokenize_diagnostics.items.len);
-        try std.testing.expectEqual(@as(usize, 0), ast.parse_diagnostics.items.len);
+        try std.testing.expectEqual(@as(usize, 1), ast.parse_diagnostics.items.len);
+        try std.testing.expectEqual(case.tag, ast.parse_diagnostics.items[0].tag);
     }
 }
 
@@ -999,7 +1012,7 @@ test "parse diagnostic report handles malformed dollar-prefixed identifier" {
         \\    test_fn = |l| {
         \\        var $total = 0
         \\        for e in l {
-        \\            var _$temp = [e]
+        \\            var $_temp = [e]
         \\            $total = $total + e
         \\        }
         \\        $total
@@ -1336,6 +1349,10 @@ test "bidi source rejection and omitted diagnostics survive the parser boundary"
     try std.testing.expectEqual(@as(usize, 129), ast.tokenize_diagnostics.items.len);
     try std.testing.expectEqual(tokenize.Diagnostic.Tag.BidiControlInSource, ast.tokenize_diagnostics.items[0].tag);
     try std.testing.expectEqual(tokenize.Diagnostic.Tag.TooManyTokenizationErrors, ast.tokenize_diagnostics.items[128].tag);
+    // The omission marker points at the first diagnostic it stands for.
+    const first_omitted_offset: u32 = "# ".len + 128 * "\u{202e}".len;
+    try std.testing.expectEqual(first_omitted_offset, ast.tokenize_diagnostics.items[128].region.start.offset);
+    try std.testing.expectEqual(first_omitted_offset + "\u{202e}".len, ast.tokenize_diagnostics.items[128].region.end.offset);
     var report = try ast.tokenizeDiagnosticToReport(ast.tokenize_diagnostics.items[0], gpa, "Probe.roc");
     defer report.deinit();
 }
@@ -1697,5 +1714,392 @@ test "a header that fails at end of file spans its tokens, so tokenizer errors i
         try std.testing.expect(file_header == .malformed);
         try std.testing.expect(ast.tokenize_diagnostics.items[0].region.start.offset < ast.headerEndOffset(file_header));
         try std.testing.expect(ast.headerHasTokenizeErrors(file_header));
+    }
+}
+
+test "a return whose removal would join its value to a multiline string is not redundant" {
+    const gpa = std.testing.allocator;
+    // Whether each return is redundant, in the source order of the keywords.
+    const cases = [_]struct { source: []const u8, redundant: []const bool }{
+        .{ .source = "f = || {\n\ty = \\\\a\n\treturn \\\\b\n}", .redundant = &.{false} },
+        .{ .source = "f = || {\n\ty = \\\\a\n\t# c\n\treturn \\\\b + 1\n}", .redundant = &.{false} },
+        .{ .source = "f = || {\n\ty = \\\\a\n\treturn return \\\\b\n}", .redundant = &.{ true, false } },
+        .{ .source = "f = || {\n\tdbg 1\n\treturn return \\\\b\n}", .redundant = &.{ true, true } },
+        .{ .source = "f = || {\n\texpect \\\\a\n\treturn 5\n}", .redundant = &.{true} },
+        .{ .source = "f = || {\n\ty = 1\n\treturn \\\\b\n}", .redundant = &.{true} },
+        .{ .source = "f = || {\n\ty = \"a\"\n\treturn \\\\b\n}", .redundant = &.{true} },
+    };
+    for (cases) |case| {
+        var env = try CommonEnv.init(gpa, case.source);
+        defer env.deinit(gpa);
+        const ast = try file(gpa, &env);
+        defer ast.deinit();
+        try std.testing.expectEqual(@as(usize, 0), ast.parse_diagnostics.items.len);
+
+        var found: usize = 0;
+        for (ast.tokens.tokens.items(.tag), 0..) |token_tag, token| {
+            if (token_tag != .KwReturn) continue;
+            const tags = ast.store.nodes.field(.tag);
+            const node = for (tags, ast.store.nodes.field(.region), 0..) |tag, region, i| {
+                if ((tag == .@"return" or tag == .return_expr) and region.start == token) break i;
+            } else return error.TestUnexpectedResult;
+            try std.testing.expectEqual(case.redundant[found], ast.redundant_returns.isSet(node));
+            found += 1;
+        }
+        try std.testing.expectEqual(case.redundant.len, found);
+    }
+}
+
+test "issue 13604: call argument end diagnostic spaces its example and omits the found-token sentence" {
+    // Repro for https://github.com/roc-lang/roc/issues/13604: the "expected call
+    // argument end" diagnostic puts a blank line between "For example:" and its
+    // code example, and does not end with an "I found ... here." sentence.
+    const reporting = @import("reporting");
+    const gpa = std.testing.allocator;
+    const source =
+        \\x = Sparkline.bars(prices 100.0, 28.0, color)
+    ;
+
+    var env = try CommonEnv.init(gpa, source);
+    defer env.deinit(gpa);
+
+    const ast = try file(gpa, &env);
+    defer ast.deinit();
+
+    try std.testing.expectEqual(@as(usize, 1), ast.parse_diagnostics.items.len);
+    try std.testing.expectEqual(AST.Diagnostic.Tag.expected_expr_apply_close_round, ast.parse_diagnostics.items[0].tag);
+
+    var report = try ast.parseDiagnosticToReport(&env, ast.parse_diagnostics.items[0], gpa, "main.roc");
+    defer report.deinit();
+
+    var writer = std.Io.Writer.Allocating.init(gpa);
+    defer writer.deinit();
+    try reporting.renderReportToPlain(&report, &writer.writer, .{
+        .color_preference = .never,
+        .is_tty = false,
+        .render_target = .color_terminal,
+        .max_line_width = 80,
+    });
+    const rendered = writer.written();
+
+    try std.testing.expect(std.mem.find(u8, rendered, "For example:\n\n    add(1, 2)") != null);
+    try std.testing.expect(std.mem.find(u8, rendered, "I found") == null);
+}
+
+test "issue 13892: header-only keywords are plain identifiers outside the module header" {
+    // Words that are keywords only in a module header (`targets`, `platform`, `app`,
+    // `package`, `module`, ...) parse as ordinary identifiers in defs, lambda
+    // arguments, pattern bindings, record fields and field accessors.
+    const gpa = std.testing.allocator;
+    const sources = [_][]const u8{
+        \\main = {
+        \\    targets = [1, 2, 3]
+        \\    platform = "windows"
+        \\    rec = { app: 1, package: 2 }
+        \\    rec.package
+        \\}
+        ,
+        \\app [main] { pf: platform "../basic-cli/main.roc" }
+        \\
+        \\module = |exposes, requires| exposes + requires
+        \\
+        \\main = match { provides: 1, packages: 2 } {
+        \\    { provides, packages } => module(provides, packages)
+        \\}
+        ,
+    };
+    for (sources) |source| {
+        var env = try CommonEnv.init(gpa, source);
+        defer env.deinit(gpa);
+        const ast = try file(gpa, &env);
+        defer ast.deinit();
+        try std.testing.expectEqual(@as(usize, 0), ast.tokenize_diagnostics.items.len);
+        try std.testing.expectEqual(@as(usize, 0), ast.parse_diagnostics.items.len);
+    }
+}
+
+test "issue 13892: only header occurrences of header words get keyword tokens" {
+    const gpa = std.testing.allocator;
+    const source =
+        \\platform ""
+        \\    requires { main : I64 }
+        \\    exposes []
+        \\    packages {}
+        \\    provides { "roc_main": main_for_host }
+        \\    hosted {}
+        \\    targets: { inputs_dir: "targets/", x64glibc: { inputs: [app] } }
+        \\
+        \\main_for_host = { platform: requires, exposes: packages, provides: hosted, targets: app }
+    ;
+    var env = try CommonEnv.init(gpa, source);
+    defer env.deinit(gpa);
+    const ast = try file(gpa, &env);
+    defer ast.deinit();
+    try std.testing.expectEqual(@as(usize, 0), ast.tokenize_diagnostics.items.len);
+    try std.testing.expectEqual(@as(usize, 0), ast.parse_diagnostics.items.len);
+
+    const body_start = std.mem.find(u8, source, "main_for_host =").?;
+    var header_keywords: usize = 0;
+    for (ast.tokens.tokens.items(.tag), 0..) |tag, index| {
+        const region = ast.tokens.resolve(@intCast(index));
+        const text = source[region.start.offset..region.end.offset];
+        const header_keyword = tokenize.Token.header_keywords.get(text) orelse continue;
+        if (region.start.offset < body_start and !std.mem.eql(u8, text, "app")) {
+            try std.testing.expectEqual(header_keyword, tag);
+            header_keywords += 1;
+        } else {
+            try std.testing.expectEqual(tokenize.Token.Tag.LowerIdent, tag);
+        }
+    }
+    // platform, requires, exposes, packages, provides, hosted, targets
+    try std.testing.expectEqual(@as(usize, 7), header_keywords);
+}
+
+test "issue 13892: a headerless file may start with a definition named after a header keyword" {
+    const gpa = std.testing.allocator;
+    const sources = [_][]const u8{
+        "platform = \"windows\"\n",
+        "module : Str\nmodule = \"English Lesson\"\n",
+        "app = 1\n",
+    };
+    for (sources) |source| {
+        var env = try CommonEnv.init(gpa, source);
+        defer env.deinit(gpa);
+        const ast = try file(gpa, &env);
+        defer ast.deinit();
+        try std.testing.expectEqual(@as(usize, 0), ast.parse_diagnostics.items.len);
+        const file_header = ast.store.getHeader(ast.store.getFile().header);
+        try std.testing.expect(file_header == .type_module);
+    }
+}
+
+test "issue 14065: toSExprStr handles 10,000 nested unary operators without stack overflow" {
+    const gpa = std.testing.allocator;
+    const depth = 10_000;
+
+    // 10,000 nested unary minus expressions: x = -(-(...-(y)...))
+    {
+        var source: std.ArrayList(u8) = .empty;
+        defer source.deinit(gpa);
+        try source.appendSlice(gpa, "x = ");
+        for (0..depth) |_| try source.appendSlice(gpa, "-(");
+        try source.append(gpa, 'y');
+        for (0..depth) |_| try source.append(gpa, ')');
+
+        var env = try CommonEnv.init(gpa, source.items);
+        defer env.deinit(gpa);
+
+        var ast = try file(gpa, &env);
+        defer ast.deinit();
+
+        try std.testing.expectEqual(@as(usize, 0), ast.tokenize_diagnostics.items.len);
+        try std.testing.expectEqual(@as(usize, 0), ast.parse_diagnostics.items.len);
+
+        var output: std.Io.Writer.Allocating = .init(gpa);
+        defer output.deinit();
+        try ast.toSExprStr(gpa, &env, &output.writer);
+        try std.testing.expectEqual(depth, std.mem.count(u8, output.written(), "(unary \"-\""));
+    }
+
+    // 10,000 consecutive unary ! expressions: x = !!!!...True
+    {
+        const prefix = "x = ";
+        const suffix = "True";
+        const source = try gpa.alloc(u8, prefix.len + depth + suffix.len);
+        defer gpa.free(source);
+        @memcpy(source[0..prefix.len], prefix);
+        @memset(source[prefix.len .. prefix.len + depth], '!');
+        @memcpy(source[prefix.len + depth ..], suffix);
+
+        var env = try CommonEnv.init(gpa, source);
+        defer env.deinit(gpa);
+
+        var ast = try file(gpa, &env);
+        defer ast.deinit();
+
+        try std.testing.expectEqual(@as(usize, 0), ast.tokenize_diagnostics.items.len);
+        try std.testing.expectEqual(@as(usize, 0), ast.parse_diagnostics.items.len);
+
+        var output: std.Io.Writer.Allocating = .init(gpa);
+        defer output.deinit();
+        try ast.toSExprStr(gpa, &env, &output.writer);
+        try std.testing.expectEqual(depth, std.mem.count(u8, output.written(), "(unary \"!\""));
+    }
+
+    // Raw #14065 reproducer (`----...1` tokenizes as binary minuses + recovery nodes):
+    // ensure toSExprStr still completes without stack overflow.
+    {
+        const prefix = "x = ";
+        const source = try gpa.alloc(u8, prefix.len + depth + 1);
+        defer gpa.free(source);
+        @memcpy(source[0..prefix.len], prefix);
+        @memset(source[prefix.len .. prefix.len + depth], '-');
+        source[prefix.len + depth] = '1';
+
+        var env = try CommonEnv.init(gpa, source);
+        defer env.deinit(gpa);
+
+        var ast = try file(gpa, &env);
+        defer ast.deinit();
+
+        var output: std.Io.Writer.Allocating = .init(gpa);
+        defer output.deinit();
+        try ast.toSExprStr(gpa, &env, &output.writer);
+        try std.testing.expect(output.written().len > 0);
+    }
+}
+
+test "issue 14065: toSExprStr handles deeply nested apply, patterns, and types without stack overflow" {
+    const gpa = std.testing.allocator;
+    const depth = 4_000;
+
+    // Deeply nested apply expressions: x = f(f(...(1)...))
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(gpa);
+        try buf.appendSlice(gpa, "x = ");
+        for (0..depth) |_| try buf.appendSlice(gpa, "f(");
+        try buf.append(gpa, '1');
+        for (0..depth) |_| try buf.append(gpa, ')');
+
+        var env = try CommonEnv.init(gpa, buf.items);
+        defer env.deinit(gpa);
+        var ast = try file(gpa, &env);
+        defer ast.deinit();
+        try std.testing.expectEqual(@as(usize, 0), ast.parse_diagnostics.items.len);
+
+        var output: std.Io.Writer.Allocating = .init(gpa);
+        defer output.deinit();
+        try ast.toSExprStr(gpa, &env, &output.writer);
+        try std.testing.expectEqual(depth, std.mem.count(u8, output.written(), "(e-apply"));
+    }
+
+    // Deeply nested list patterns: x = |[[[...y...]]]| 1
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(gpa);
+        try buf.appendSlice(gpa, "x = |");
+        for (0..depth) |_| try buf.append(gpa, '[');
+        try buf.append(gpa, 'y');
+        for (0..depth) |_| try buf.append(gpa, ']');
+        try buf.appendSlice(gpa, "| 1");
+
+        var env = try CommonEnv.init(gpa, buf.items);
+        defer env.deinit(gpa);
+        var ast = try file(gpa, &env);
+        defer ast.deinit();
+        try std.testing.expectEqual(@as(usize, 0), ast.parse_diagnostics.items.len);
+
+        var output: std.Io.Writer.Allocating = .init(gpa);
+        defer output.deinit();
+        try ast.toSExprStr(gpa, &env, &output.writer);
+        try std.testing.expectEqual(depth, std.mem.count(u8, output.written(), "(p-list"));
+    }
+
+    // Deeply nested type annotations: x : F(F(...(A)...))
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(gpa);
+        try buf.appendSlice(gpa, "x : ");
+        for (0..depth) |_| try buf.appendSlice(gpa, "F(");
+        try buf.append(gpa, 'A');
+        for (0..depth) |_| try buf.append(gpa, ')');
+
+        var env = try CommonEnv.init(gpa, buf.items);
+        defer env.deinit(gpa);
+        var ast = try file(gpa, &env);
+        defer ast.deinit();
+        try std.testing.expectEqual(@as(usize, 0), ast.parse_diagnostics.items.len);
+
+        var output: std.Io.Writer.Allocating = .init(gpa);
+        defer output.deinit();
+        try ast.toSExprStr(gpa, &env, &output.writer);
+        try std.testing.expectEqual(depth, std.mem.count(u8, output.written(), "(ty-apply"));
+    }
+}
+
+test "issue 14063: list rest pattern '.. as' without identifier emits pattern_unexpected_token" {
+    const gpa = std.testing.allocator;
+
+    const invalid_cases = [_][]const u8{
+        "x = |[.. as]| 1",
+        "x = |[a, .. as]| 1",
+        "x = |[.. as, b]| 1",
+        "x = |[.. as 1]| 1",
+        "x = |[.. as 1, b]| 1",
+    };
+    for (invalid_cases) |source| {
+        errdefer std.debug.print("\nsource: {s}\n", .{source});
+        var env = try CommonEnv.init(gpa, source);
+        defer env.deinit(gpa);
+        const ast = try file(gpa, &env);
+        defer ast.deinit();
+
+        try std.testing.expect(ast.hasErrors());
+        try std.testing.expectEqual(@as(usize, 1), ast.parse_diagnostics.items.len);
+        try std.testing.expectEqual(AST.Diagnostic.Tag.pattern_unexpected_token, ast.parse_diagnostics.items[0].tag);
+    }
+
+    // Verify recovery preserves subsequent elements and closing bracket in `[.. as, b]`.
+    {
+        const source = "x = |[.. as, b]| 1";
+        var env = try CommonEnv.init(gpa, source);
+        defer env.deinit(gpa);
+        const ast = try file(gpa, &env);
+        defer ast.deinit();
+
+        const stmts = ast.store.statementSlice(ast.store.getFile().statements);
+        try std.testing.expectEqual(@as(usize, 1), stmts.len);
+        const decl = ast.store.getStatement(stmts[0]).decl;
+        const lambda = ast.store.getExpr(decl.body).lambda;
+        const args = ast.store.patternSlice(lambda.args);
+        try std.testing.expectEqual(@as(usize, 1), args.len);
+        const list_pat = ast.store.getPattern(args[0]).list;
+        const items = ast.store.patternSlice(list_pat.patterns);
+        try std.testing.expectEqual(@as(usize, 2), items.len);
+        try std.testing.expectEqual(.malformed, std.meta.activeTag(ast.store.getPattern(items[0])));
+        try std.testing.expectEqual(.ident, std.meta.activeTag(ast.store.getPattern(items[1])));
+    }
+
+    const valid_cases = [_][]const u8{
+        "x = |[.. as rest]| 1",
+        "x = |[.. as _rest]| 1",
+        "x = |[..]| 1",
+        "x = |[.., a]| 1",
+    };
+    for (valid_cases) |source| {
+        errdefer std.debug.print("\nsource: {s}\n", .{source});
+        var env = try CommonEnv.init(gpa, source);
+        defer env.deinit(gpa);
+        const ast = try file(gpa, &env);
+        defer ast.deinit();
+
+        try std.testing.expect(!ast.hasErrors());
+    }
+}
+
+test "issue 13771: regionIsMultiline checks CR only after comment opener in inter-token trivia gaps" {
+    const gpa = std.testing.allocator;
+
+    const cases = [_]struct {
+        source: []const u8,
+        expected: bool,
+    }{
+        .{ .source = "(x\r.y())", .expected = false },
+        .{ .source = "x\r.y()", .expected = false },
+        .{ .source = "(\"#\"\r.len())", .expected = false },
+        .{ .source = "(x # c\r)", .expected = true },
+        .{ .source = "(x\n.y())", .expected = true },
+    };
+
+    for (cases) |case| {
+        errdefer std.debug.print("\nsource: {s}\n", .{case.source});
+        var env = try CommonEnv.init(gpa, case.source);
+        defer env.deinit(gpa);
+        const ast = try expr(gpa, &env);
+        defer ast.deinit();
+
+        const root = ast.store.getExpr(@fromBackingInt(@intCast(ast.root_node_idx)));
+        try std.testing.expectEqual(case.expected, ast.regionIsMultiline(root.to_tokenized_region()));
     }
 }

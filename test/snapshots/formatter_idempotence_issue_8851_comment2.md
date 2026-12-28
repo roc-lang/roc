@@ -8,36 +8,35 @@ type=snippet
 a=()->b()()()
 ~~~
 # EXPECTED
-EMPTY TUPLE NOT ALLOWED - formatter_idempotence_issue_8851_comment2.md:1:3:1:5
-NAME NOT IN SCOPE - formatter_idempotence_issue_8851_comment2.md:1:7:1:8
+VAR UPDATE CALL CANNOT BE CONTINUED - formatter_idempotence_issue_8851_comment2.md:1:10:1:14
 # PROBLEMS
 ~~~clojure
 (reports
 	(report
 		(severity runtime_error)
-		(title "Empty Tuple Not Allowed")
-		(region (start 1 3) (end 1 5))
+		(title "Var Update Call Cannot Be Continued")
+		(region (start 1 10) (end 1 14))
 		(headline
-			(reflow "I am part way through parsing this tuple, but it is empty."))
+			(reflow "I was parsing a var update call, and I found more syntax attached after its method call."))
 		(document
-			(source-region (file "formatter_idempotence_issue_8851_comment2.md") (start 1 3) (end 1 5) (annotation error) (line-text "a=()->b()()()"))
-			(line-break)
-			(reflow "If you want to represent nothing, try using an empty record: ")
-			(annotated code "{}")
-			(reflow ".")))
-	(report
-		(severity runtime_error)
-		(title "Name Not In Scope")
-		(region (start 1 7) (end 1 8))
-		(headline
-			(reflow "Nothing is named ")
-			(annotated symbol-unqualified "b")
-			(reflow " in this scope."))
-		(document
-			(reflow "Is it misspelled, or is there an import missing?")
+			(reflow "A var update call covers exactly one method call, optionally followed by ")
+			(annotated code "?")
+			(reflow ". Give its result a name first, and then continue from that name.")
 			(line-break)
 			(line-break)
-			(source-region (file "formatter_idempotence_issue_8851_comment2.md") (start 1 7) (end 1 8) (annotation error) (line-text "a=()->b()()()")))))
+			(text "For example:")
+			(line-break)
+			(line-break)
+			(annotation-start code-block)
+			(indent 1)
+			(text "byte = $seed->u8()")
+			(line-break)
+			(indent 1)
+			(text "byte.to_str()")
+			(annotation-end)
+			(line-break)
+			(line-break)
+			(source-region (file "formatter_idempotence_issue_8851_comment2.md") (start 1 10) (end 1 14) (annotation error) (line-text "a=()->b()()()")))))
 ~~~
 # TOKENS
 ~~~zig
@@ -51,25 +50,18 @@ EndOfFile,
 	(statements
 		(s-decl
 			(p-ident (raw "a"))
-			(e-arrow-call
-				(e-tuple)
-				(e-apply
-					(e-apply
-						(e-apply
-							(e-ident (raw "b")))))))))
+			(e-malformed (reason "expr_var_update_call_suffix")))))
 ~~~
 # FORMATTED
 ~~~roc
-a = () |> b()()()
+a =
 ~~~
 # CANONICALIZE
 ~~~clojure
 (can-ir
 	(d-let
 		(p-assign (ident "a"))
-		(e-runtime-error (tag "erroneous_value_expr")
-			(e-runtime-error (tag "erroneous_value_expr")
-				(e-runtime-error (tag "erroneous_value_expr"))))))
+		(e-runtime-error (tag "expr_syntax_error"))))
 ~~~
 # TYPES
 ~~~clojure

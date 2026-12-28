@@ -8,7 +8,7 @@ type=file
 ||1
 ~~~
 # EXPECTED
-ASCII CONTROL CHARACTER - :0:0:0:0
+ASCII CONTROL CHARACTER - fuzz_crash_008.md:1:2:1:3
 UNEXPECTED STATEMENT - fuzz_crash_008.md:1:1:1:2
 UNEXPECTED STATEMENT - fuzz_crash_008.md:1:3:1:4
 UNEXPECTED STATEMENT - fuzz_crash_008.md:1:4:1:5
@@ -18,9 +18,11 @@ UNEXPECTED STATEMENT - fuzz_crash_008.md:1:4:1:5
 	(report
 		(severity runtime_error)
 		(title "ASCII Control Character")
+		(region (start 1 2) (end 1 3))
 		(headline
 			(reflow "ASCII control characters are not allowed in Roc source code."))
-		(document))
+		(document
+			(source-region (file "fuzz_crash_008.md") (start 1 2) (end 1 3) (annotation error) (line-text "|\u{0f}|1"))))
 	(report
 		(severity runtime_error)
 		(title "Unexpected Statement")
@@ -33,15 +35,11 @@ UNEXPECTED STATEMENT - fuzz_crash_008.md:1:4:1:5
 			(line-break)
 			(text "For example:")
 			(line-break)
+			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "answer = 42")
 			(annotation-end)
-			(line-break)
-			(line-break)
-			(text "I found ")
-			(annotated code "|")
-			(text " here.")
 			(line-break)
 			(line-break)
 			(source-region (file "fuzz_crash_008.md") (start 1 1) (end 1 2) (annotation error) (line-text "|\u{0f}|1"))))
@@ -57,15 +55,11 @@ UNEXPECTED STATEMENT - fuzz_crash_008.md:1:4:1:5
 			(line-break)
 			(text "For example:")
 			(line-break)
+			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "answer = 42")
 			(annotation-end)
-			(line-break)
-			(line-break)
-			(text "I found ")
-			(annotated code "|")
-			(text " here.")
 			(line-break)
 			(line-break)
 			(source-region (file "fuzz_crash_008.md") (start 1 3) (end 1 4) (annotation error) (line-text "|\u{0f}|1"))))
@@ -81,15 +75,11 @@ UNEXPECTED STATEMENT - fuzz_crash_008.md:1:4:1:5
 			(line-break)
 			(text "For example:")
 			(line-break)
+			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "answer = 42")
 			(annotation-end)
-			(line-break)
-			(line-break)
-			(text "I found ")
-			(annotated code "1")
-			(text " here.")
 			(line-break)
 			(line-break)
 			(source-region (file "fuzz_crash_008.md") (start 1 4) (end 1 5) (annotation error) (line-text "|\u{0f}|1")))))

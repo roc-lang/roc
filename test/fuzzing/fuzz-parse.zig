@@ -31,7 +31,11 @@ pub fn zig_fuzz_test_inner(buf: [*]u8, len: isize, debug: bool) void {
 
     const input = buf[0..@intCast(len)];
 
-    const result = fmt.moduleFmtsStable(gpa, input, debug) catch |err|
+    // The formatter refuses input with tokenizer errors other than misplaced
+    // carriage returns, and input with parse errors (`error.ParsingFailed`,
+    // `error.ParseFailed`), rather than rewriting it from a lossy recovery
+    // tree. Everything it does format must keep its meaning.
+    const result = fmt.moduleFmtsStablePreservingAst(gpa, input, debug) catch |err|
         switch (err) {
             error.ParseFailed, error.ParsingFailed => {
                 // No issue. Just bad input we couldn't parse, or that the
@@ -46,6 +50,18 @@ pub fn zig_fuzz_test_inner(buf: [*]u8, len: isize, debug: bool) void {
             },
             error.CommentsNotPreserved => {
                 @panic("Formatting did not preserve comments");
+            },
+            error.AstChanged => {
+                @panic("Formatting changed the parse tree");
+            },
+            error.StringContentChanged => {
+                @panic("Formatting changed string literal content");
+            },
+            error.TrailingWhitespace => {
+                @panic("Formatting left trailing whitespace outside a multiline string");
+            },
+            error.GroupingsDeepened => {
+                @panic("Formatting nested grouping parentheses more deeply than the input");
             },
             else => {
                 std.debug.panic("Unexpected error: {any}", .{err});

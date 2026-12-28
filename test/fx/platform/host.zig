@@ -1392,6 +1392,63 @@ fn hostedHostBoxedDropReport() callconv(.c) RocStr {
     return RocStr.fromSlice(report, ops);
 }
 
+/// Where `roc_main` returns to in `main`: the walk `unwind_check!` makes
+/// from inside Roc code ends here when every frame on the way has call
+/// frame information.
+var roc_main_caller_return: usize = 0;
+
+noinline fn callRocMain() void {
+    roc_main_caller_return = @returnAddress();
+    roc_main();
+}
+
+fn hostedHostUnwindCheck() callconv(.c) RocStr {
+    const ops = g_roc_ops.?;
+    var buf: [256]u8 = undefined;
+    return RocStr.fromSlice(unwindToRocMainCaller(&buf), ops);
+}
+
+/// Walk the stack from here with the process's unwinder, `_Unwind_Backtrace`
+/// (LLVM's libunwind, which the platform links on Linux, or libSystem's on
+/// macOS), until it reaches `main`'s call of `roc_main`. The unwinder steps
+/// only by unwind entries, never by frame pointers: a frame without one ends
+/// the walk early.
+noinline fn unwindToRocMainCaller(buf: []u8) []const u8 {
+    if (comptime !unwinder.available) return "unwinding is unsupported on this target";
+    var walk: unwinder.Walk = .{};
+    _ = unwinder._Unwind_Backtrace(unwinder.Walk.step, &walk);
+    if (walk.reached) return "unwound through Roc to the host";
+    return std.fmt.bufPrint(buf, "the walk ended at 0x{x} after {d} frames", .{ walk.last_pc, walk.frames }) catch "the walk ended early";
+}
+
+const unwinder = struct {
+    const available = builtin.os.tag == .linux or builtin.os.tag == .macos;
+
+    const _URC_NO_REASON: c_int = 0;
+    const _URC_NORMAL_STOP: c_int = 4;
+
+    extern fn _Unwind_Backtrace(callback: *const fn (?*anyopaque, ?*anyopaque) callconv(.c) c_int, state: ?*anyopaque) c_int;
+    extern fn _Unwind_GetIP(context: ?*anyopaque) usize;
+
+    const Walk = struct {
+        frames: usize = 0,
+        last_pc: usize = 0,
+        reached: bool = false,
+
+        fn step(context: ?*anyopaque, state: ?*anyopaque) callconv(.c) c_int {
+            const walk: *Walk = @ptrCast(@alignCast(state.?));
+            const pc = _Unwind_GetIP(context);
+            walk.frames += 1;
+            walk.last_pc = pc;
+            if (pc == roc_main_caller_return) {
+                walk.reached = true;
+                return _URC_NORMAL_STOP;
+            }
+            return _URC_NO_REASON;
+        }
+    };
+};
+
 fn hostedHostResetBoxedDropReport() callconv(.c) void {
     const ops = g_roc_ops.?;
     if (stored_boxed_callable) |boxed| {
@@ -1450,6 +1507,7 @@ comptime {
     @export(&hostedHostTakeSeed, .{ .name = "roc_host_take_seed", .visibility = .hidden });
     @export(&hostedHostStoredBoxedCall, .{ .name = "roc_host_stored_boxed_call", .visibility = .hidden });
     @export(&hostedHostSumStrBytes, .{ .name = "roc_host_sum_str_bytes", .visibility = .hidden });
+    @export(&hostedHostUnwindCheck, .{ .name = "roc_host_unwind_check", .visibility = .hidden });
     @export(&hostedHostHandleNew, .{ .name = "roc_proc_handle_new", .visibility = .hidden });
     @export(&hostedHostHandlePoll, .{ .name = "roc_proc_handle_poll", .visibility = .hidden });
     @export(&hostedHostHandleClose, .{ .name = "roc_proc_handle_close", .visibility = .hidden });
@@ -1572,7 +1630,7 @@ fn platform_main(test_spec: ?[]const u8, test_verbose: bool) (Allocator.Error ||
     g_roc_ops = &roc_ops;
 
     // Call the app's main! entrypoint with its natural C ABI.
-    roc_main();
+    callRocMain();
 
     // Check test results if in test mode
     if (host_env.test_state.enabled) {

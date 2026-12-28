@@ -26,8 +26,8 @@ RocName := { raw : Str }.{
 		var $result = ""
 		for part in parts {
 			capitalized = part
-				->replace_all("!", "")
-				->capitalize_first()
+				|> replace_all("!", "")
+				|> capitalize_first()
 			$result = Str.concat($result, capitalized)
 		}
 
@@ -47,9 +47,9 @@ RocName := { raw : Str }.{
 		for part in parts {
 			for subpart in Str.split_on(part, "_") {
 				cleaned = subpart
-					->replace_all("!", "")
-					->replace_all("-", "")
-					->replace_all(" ", "")
+					|> replace_all("!", "")
+					|> replace_all("-", "")
+					|> replace_all(" ", "")
 
 				if cleaned != "" {
 					$result = Str.concat($result, capitalize_first(cleaned))
@@ -86,53 +86,53 @@ RocName := { raw : Str }.{
 	to_lower_snake : RocName -> Str
 	to_lower_snake = |name|
 		name.raw
-			->replace_all(".", "_")
-			->replace_all("!", "")
-			->lower_snake_ascii()
+			|> replace_all(".", "_")
+			|> replace_all("!", "")
+			|> lower_snake_ascii()
 
 	to_screaming_snake : RocName -> Str
 	to_screaming_snake = |name|
 		name.raw
-			->replace_all(".", "_")
-			->replace_all("!", "")
-			->screaming_snake_ascii()
+			|> replace_all(".", "_")
+			|> replace_all("!", "")
+			|> screaming_snake_ascii()
 
 	## C/Rust identifier cleanup for function/index names where !, -, spaces, and
 	## module dots all become identifier separators.
 	to_lower_snake_identifier : RocName -> Str
 	to_lower_snake_identifier = |name|
 		name.raw
-			->replace_all(".", "_")
-			->replace_all("!", "")
-			->replace_all("-", "_")
-			->replace_all(" ", "_")
-			->lower_snake_ascii()
+			|> replace_all(".", "_")
+			|> replace_all("!", "")
+			|> replace_all("-", "_")
+			|> replace_all(" ", "_")
+			|> lower_snake_ascii()
 
 	to_screaming_snake_identifier : RocName -> Str
 	to_screaming_snake_identifier = |name|
 		name.raw
-			->replace_all(".", "_")
-			->replace_all("!", "")
-			->replace_all("-", "_")
-			->replace_all(" ", "_")
-			->screaming_snake_ascii()
+			|> replace_all(".", "_")
+			|> replace_all("!", "")
+			|> replace_all("-", "_")
+			|> replace_all(" ", "_")
+			|> screaming_snake_ascii()
 
 	## Field identifier cleanup for C/Rust. Bangs are spelled out so `init!` and
 	## `init` do not collide before target-specific reserved-word escaping.
 	to_bang_snake_identifier : RocName -> Str
 	to_bang_snake_identifier = |name|
 		name.raw
-			->replace_all("!", "_bang")
-			->replace_all("-", "_")
-			->replace_all(".", "_")
-			->replace_all(" ", "_")
-			->lower_snake_ascii()
+			|> replace_all("!", "_bang")
+			|> replace_all("-", "_")
+			|> replace_all(".", "_")
+			|> replace_all(" ", "_")
+			|> lower_snake_ascii()
 
 	to_field_name : RocName -> Str
 	to_field_name = |name|
 		name.raw
-			->replace_all(".", "_")
-			->replace_all("!", "")
+			|> replace_all(".", "_")
+			|> replace_all("!", "")
 
 	capitalize_first : Str -> Str
 	capitalize_first = |s| {

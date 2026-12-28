@@ -100,7 +100,7 @@ pub const ExportOptions = struct {
     /// Runs before each exported `roc_alloc`/`roc_realloc` call (allocation
     /// counting). Host-internal builtins-helper calls go through the vtable
     /// directly and deliberately bypass this hook.
-    on_alloc: ?fn () void = null,
+    on_alloc: ?fn (requested_bytes: usize) void = null,
 };
 
 /// The six runtime-symbol implementations, typed directly from
@@ -128,7 +128,7 @@ pub fn exportRuntimeFns(comptime fns: RuntimeFns) void {
 pub fn exportRuntimeSymbols(comptime getOps: fn () *RocOps, comptime options: ExportOptions) void {
     const wrappers = struct {
         fn hostAlloc(length: usize, alignment: usize) callconv(.c) *anyopaque {
-            if (options.on_alloc) |on_alloc| on_alloc();
+            if (options.on_alloc) |on_alloc| on_alloc(length);
             const ops = getOps();
             return ops.roc_alloc(ops, length, alignment);
         }
@@ -139,7 +139,7 @@ pub fn exportRuntimeSymbols(comptime getOps: fn () *RocOps, comptime options: Ex
         }
 
         fn hostRealloc(ptr: *anyopaque, new_length: usize, alignment: usize) callconv(.c) *anyopaque {
-            if (options.on_alloc) |on_alloc| on_alloc();
+            if (options.on_alloc) |on_alloc| on_alloc(new_length);
             const ops = getOps();
             return ops.roc_realloc(ops, ptr, new_length, alignment);
         }
@@ -199,8 +199,27 @@ test "small alignments still keep the size prefix aligned" {
     dealloc(backing, ptr, 1);
 }
 
+// A length so large that adding the size prefix overflows `usize` cannot be
+// satisfied, so the allocation reports OOM (null) instead of wrapping to a
+// tiny allocation.
+test "alloc of a length whose size prefix overflows usize returns null" {
+    const backing = std.testing.allocator;
+
+    try std.testing.expectEqual(@as(?*anyopaque, null), alloc(backing, std.math.maxInt(usize) - 8, 16));
+}
+
+test "realloc to a length whose size prefix overflows usize returns null and keeps the allocation" {
+    const backing = std.testing.allocator;
+
+    const ptr = alloc(backing, 8, 16).?;
+    try std.testing.expectEqual(@as(?*anyopaque, null), realloc(backing, ptr, std.math.maxInt(usize) - 8, 16));
+    try std.testing.expectEqual(@as(usize, 8 + 16), storedTotalSize(ptr));
+    dealloc(backing, ptr, 16);
+}
+
 const AccountingTestHost = struct {
     count: usize = 0,
+    requested_bytes: usize = 0,
     var env: @This() = .{};
     var ops: RocOps = undefined;
 
@@ -210,8 +229,9 @@ const AccountingTestHost = struct {
     fn getOps() *RocOps {
         return &ops;
     }
-    fn countAlloc() void {
+    fn countAlloc(bytes: usize) void {
         env.count += 1;
+        env.requested_bytes += bytes;
     }
 };
 
@@ -245,6 +265,7 @@ test "alloc-count counts exported alloc and realloc but not private callbacks or
     try std.testing.expectEqual(@as(usize, 3), Host.env.count);
     exported.roc_dealloc(shrunk, 8);
     try std.testing.expectEqual(@as(usize, 3), Host.env.count);
+    try std.testing.expectEqual(@as(usize, 20 + 40 + 5), Host.env.requested_bytes);
 }
 
 test "realloc failure preserves the live allocation and its bytes" {

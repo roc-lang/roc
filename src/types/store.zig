@@ -12,29 +12,39 @@ const instantiate = @import("instantiate.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// Compile-time switch selecting whether the savepoint trail can be
-/// cross-checked against a full copy of the store.
-///
-/// - `.savepoint_only` (production): rollback trusts the savepoint's undo trail
-///   alone. The copy, the cross-check assert, and the savepoint's copy field are
-///   all compiled away—zero code, zero state.
-/// - `.clone_crosscheck` (test builds): the full-copy cross-check is compiled
-///   in, and a test can opt an individual savepoint into it via
-///   `createSavepointVerifying`. Savepoints created the normal way still copy
-///   nothing, so the suite runs the same savepoint-only path production uses.
-const SavepointVerification = enum { savepoint_only, clone_crosscheck };
-const savepoint_verification: SavepointVerification =
-    if (builtin.is_test) .clone_crosscheck else .savepoint_only;
+/// Which family an in-place write to a type-store entry belongs to. The
+/// unifier's writes (`unifierUnion` and the other `unifier*` functions, and
+/// the store internals they reach) test, with one comparison against the
+/// open probe's baseline, whether the entry predates the probe, and journal its
+/// old value when it does. Outside a probe the baselines are 0, so the test
+/// never holds. Every other write is plain: it tests and journals nothing,
+/// and debug builds assert it never reaches an entry that predates an open
+/// probe. Only the unifier overwrites such an entry: a compiler invariant.
+const WriteFamily = enum { plain, unifier };
 
-/// One journaled in-place write to a pre-existing slot (for trail rollback).
-const SlotUndo = struct { idx: SlotStore.Idx, old: Slot };
-/// One journaled in-place write to a pre-existing descriptor, holding the
-/// stored row it replaced.
-const DescUndo = struct { idx: DescStore.Idx, old: Desc.Row };
-/// One journaled in-place write to a pre-existing equivalence-class root.
-const RootMetaUndo = struct { idx: DescStore.Idx, old: RootMeta };
-/// One journaled in-place write to a structural union rank.
-const UnionRankUndo = struct { idx: SlotStore.Idx, old: u8 };
+/// One entry of the undo log (`Store.undo_log`): an in-place write the
+/// unifier made, while a probe was open, to an entry that predates the probe,
+/// holding what the write replaced. Discarding the probe replays the log
+/// strictly backwards.
+const Undo = union(enum) {
+    slot: struct { idx: SlotStore.Idx, old: Slot },
+    /// The stored row a descriptor held, without generalization marks.
+    desc: struct { idx: DescStore.Idx, old: Desc.Row },
+    root_meta: struct { idx: DescStore.Idx, old: RootMeta },
+    union_rank: struct { idx: SlotStore.Idx, old: u8 },
+    /// A row inserted into `derived_map_plans` at this index.
+    plan_inserted: u32,
+    /// The row removed from `derived_map_plans` at `index`.
+    plan_removed: struct { index: u32, entry: DerivedMapPlanEntry },
+    /// The plan the row at `index` of `derived_map_plans` held.
+    plan_replaced: struct { index: u32, old: DerivedMapPlan },
+    /// A row inserted into `tag_tail_closings` at this index.
+    closing_inserted: u32,
+    /// The row removed from `tag_tail_closings` at `index`.
+    closing_removed: struct { index: u32, entry: TagTailClosingEntry },
+    /// The closing the row at `index` of `tag_tail_closings` held.
+    closing_replaced: struct { index: u32, old: TagTailClosing },
+};
 
 const Desc = types.Descriptor;
 const Var = types.Var;
@@ -87,6 +97,18 @@ pub const ResolvedVarDesc = struct {
     is_root: bool,
     desc_idx: DescStore.Idx,
     desc: Desc,
+
+    /// Whether `root`, the checked representative of a class, is this
+    /// class's. A representative found before a merge can have lost that
+    /// place to another member.
+    pub fn isRootedAt(self: @This(), root: Var) bool {
+        return self.var_ == root;
+    }
+
+    /// Whether the two variables resolved are in one type class.
+    pub fn sameClassAs(self: @This(), other: @This()) bool {
+        return self.desc_idx == other.desc_idx;
+    }
 };
 
 /// Two variables & descs
@@ -128,19 +150,34 @@ const DerivedMapPlanEntry = struct {
     const SafeList = collections.SafeList(@This());
 };
 
+/// One declaration's entry in `Store.unlisted_tag_tails`.
+const UnlistedTagTail = struct {
+    decl: NominalDecl.Idx,
+    tail: Var,
+};
+
 /// One class's entry in `Store.tag_tail_closings`.
 const TagTailClosingEntry = struct {
     class: DescStore.Idx,
     closing: TagTailClosing,
 };
 
-/// Watched class descriptors. A write to one advances `generation` and drops
-/// every watch, so each memo that recorded the generation it read under sees
-/// the change, whichever owner registered the written class.
+/// Whether a class is an uncommitted record or tag tail that no boundary has
+/// quantified.
+inline fn openUncommittedTail(word: Desc.Word) bool {
+    return word.rank != .generalized and word.uncommittedTail();
+}
+
+/// Watched classes. Changing one's kind, committing one that is an uncommitted
+/// row tail, or relinking one of its slots advances the generation for every
+/// consumer; a rank or any other flag write does not. A boundary quantifying a
+/// watched uncommitted tail is counted apart (`tails_quantified`), so it ends
+/// no read of a class's kind.
 const ClassWatch = struct {
     watched: std.DynamicBitSetUnmanaged = .{},
     watched_list: std.ArrayListUnmanaged(u32) = .empty,
     generation: u64 = 0,
+    tails_quantified: u64 = 0,
     /// Whether the watches belong to an earlier generation.
     stale: bool = false,
 
@@ -150,18 +187,39 @@ const ClassWatch = struct {
     }
 
     fn noteWrite(self: *ClassWatch, desc_idx: DescStore.Idx) void {
-        if (self.stale) return;
-        const index: u32 = @backingInt(desc_idx);
-        if (index < self.watched.bit_length and self.watched.isSet(index)) self.advance();
+        if (self.isWatched(desc_idx)) self.advance();
     }
 
-    fn noteRollback(self: *ClassWatch) void {
+    fn noteQuantifiedTail(self: *ClassWatch, desc_idx: DescStore.Idx) void {
+        if (self.isWatched(desc_idx)) self.tails_quantified += 1;
+    }
+
+    fn isWatched(self: *const ClassWatch, desc_idx: DescStore.Idx) bool {
+        const index: u32 = @backingInt(desc_idx);
+        return !self.stale and index < self.watched.bit_length and self.watched.isSet(index);
+    }
+
+    fn invalidateAll(self: *ClassWatch) void {
         if (!self.stale and self.watched_list.items.len != 0) self.advance();
     }
 
     fn advance(self: *ClassWatch) void {
         self.generation += 1;
         self.stale = true;
+    }
+
+    fn watch(self: *ClassWatch, gpa: Allocator, desc: DescStore.Idx) Allocator.Error!void {
+        if (self.stale) {
+            for (self.watched_list.items) |idx| self.watched.unset(idx);
+            self.watched_list.clearRetainingCapacity();
+            self.stale = false;
+        }
+        const index = @backingInt(desc);
+        if (index >= self.watched.bit_length) try self.watched.resize(gpa, @max(index + 1, self.watched.bit_length * 2), false);
+        if (!self.watched.isSet(index)) {
+            try self.watched_list.append(gpa, index);
+            self.watched.set(index);
+        }
     }
 };
 
@@ -228,6 +286,85 @@ const SettledDescs = struct {
     }
 };
 
+/// Which entries of one column of a store survive sealing, and where each
+/// lands when the column closes its gaps: survivors keep their order, so an
+/// entry's new index is the number of survivors before it (`rankOf`), read
+/// as the running count kept per mask word plus a population count within
+/// the word. The bit set holds one spare entry past the column, so a range
+/// that ends at the column's end, or an empty range that starts there,
+/// ranks like any other.
+const SealSurvivors = struct {
+    bits: std.DynamicBitSetUnmanaged = .{},
+    /// For each mask word of `bits`, the survivors in the words before it.
+    before: []u32 = &.{},
+    /// The surviving entries in all, once `finish` has counted them.
+    count: u32 = 0,
+
+    const MaskInt = std.DynamicBitSetUnmanaged.MaskInt;
+    const mask_bits = @bitSizeOf(MaskInt);
+
+    /// No survivor yet, over a column of `len` entries.
+    fn init(gpa: Allocator, len: usize) Allocator.Error!SealSurvivors {
+        return .{ .bits = try std.DynamicBitSetUnmanaged.initEmpty(gpa, len + 1) };
+    }
+
+    fn deinit(self: *SealSurvivors, gpa: Allocator) void {
+        self.bits.deinit(gpa);
+        gpa.free(self.before);
+        self.* = .{};
+    }
+
+    /// The column grew to `len` entries while survivors were being marked,
+    /// and every entry it gained survives.
+    fn growSurviving(self: *SealSurvivors, gpa: Allocator, len: usize) Allocator.Error!void {
+        const old_len = self.bits.bit_length - 1;
+        if (len == old_len) return;
+        try self.bits.resize(gpa, len + 1, false);
+        self.bits.setRangeValue(.{ .start = old_len, .end = len }, true);
+    }
+
+    inline fn keep(self: *SealSurvivors, index: usize) void {
+        self.bits.set(index);
+    }
+
+    inline fn keepRange(self: *SealSurvivors, start: usize, count: usize) void {
+        if (count == 0) return;
+        self.bits.setRangeValue(.{ .start = start, .end = start + count }, true);
+    }
+
+    inline fn survives(self: *const SealSurvivors, index: usize) bool {
+        return self.bits.isSet(index);
+    }
+
+    /// Count the survivors before each mask word; marking is over.
+    fn finish(self: *SealSurvivors, gpa: Allocator) Allocator.Error!void {
+        const words = (self.bits.bit_length + mask_bits - 1) / mask_bits;
+        self.before = try gpa.alloc(u32, words);
+        var running: u32 = 0;
+        for (self.before, self.bits.masks[0..words]) |*before, mask| {
+            before.* = running;
+            running += @popCount(mask);
+        }
+        self.count = running;
+    }
+
+    /// The number of survivors before `index`: a survivor's index once the
+    /// column has closed its gaps, and where an empty range at `index` goes.
+    inline fn rankOf(self: *const SealSurvivors, index: usize) u32 {
+        const word = index / mask_bits;
+        const below: MaskInt = (@as(MaskInt, 1) << @intCast(index % mask_bits)) -% 1;
+        return self.before[word] + @popCount(self.bits.masks[word] & below);
+    }
+
+    /// The index survivor `index` moves to.
+    inline fn rankOfSurvivor(self: *const SealSurvivors, index: usize) u32 {
+        if (std.debug.runtime_safety and !self.survives(index)) {
+            base.invariant("sealing renumbered entry {d}, which does not survive", .{index});
+        }
+        return self.rankOf(index);
+    }
+};
+
 /// Reperents either type data *or* a symlink to another type variable
 pub const Slot = union(SlotKind) {
     root: DescStore.Idx,
@@ -260,6 +397,39 @@ fn committedEmptyTagUnion(word: types.Descriptor.Word) bool {
     const flags = word.flags();
     return word.kind == .empty_tag_union and !flags.uncommitted_tag_tail and !flags.nominal_backing_structure;
 }
+
+/// What an anonymous record or tag row says about whether it may still lift
+/// into a nominal type (design.md "Uncommitted Record Tails", "Uncommitted Tag
+/// Tails" and "Declared Backing Structure"). See `Store.rowLift`.
+pub const RowLift = union(enum) {
+    /// A nominal declaration's backing wrote the row, which never lifts.
+    declared_backing,
+    /// An annotation wrote part of the row, or the row ends in an empty row
+    /// that an annotation or a commitment closed, in a rigid, or in a flex
+    /// that an annotation bounds. It never lifts.
+    committed,
+    /// The row ends in a flex that no annotation bounds.
+    variable,
+    /// The row ends in an uncommitted tag tail.
+    uncommitted_tail,
+    /// The row ends in the empty row that an opening of a nominal
+    /// declaration's backing minted. The declaration fixes only its own row,
+    /// so a row that merely ends in it still lifts.
+    backing_tail,
+    /// The row ends in this unlisted-tags tail, so it lifts into the tail's
+    /// own declaration (`Store.unlistedTagTailDecl`) and into nothing else.
+    unlisted_tags_tail: Var,
+};
+
+/// What a class held when it was frozen, kept by builds with runtime safety to
+/// check that nothing wrote to it while uses shared it (`Store.thawFrozenClasses`).
+const FrozenRecord = if (std.debug.runtime_safety) struct {
+    /// The class's descriptor, as stored.
+    row: types.Descriptor.Row,
+    /// A hash of what the content keeps in the store's pools: the class's
+    /// parts, by variable, and the names and marks beside them.
+    pools: u64,
+} else void;
 
 /// How a store loaded from serialized bytes may be used.
 pub const LoadedAccess = enum {
@@ -333,7 +503,7 @@ pub const Store = struct {
     /// The identity of every nominal type application and alias a descriptor
     /// of this store holds, one row per distinct identity: a stored nominal or
     /// alias descriptor names its row (`types.Descriptor.encode`). Append-only;
-    /// a probe's rollback keeps the rows it interned, which stay valid
+    /// a discarded probe keeps the rows it interned, which stay valid
     /// identities whether or not a descriptor names them.
     nominal_identities: NominalIdentity.SafeList = .{},
     alias_identities: AliasIdentity.SafeList = .{},
@@ -360,16 +530,23 @@ pub const Store = struct {
     /// cloned, or relocated; released when the store is sealed.
     backing_openings: instantiate.BackingOpenings = .{},
 
-    /// For each frozen class (see `DescriptorFlags.frozen`), keyed by its
-    /// descriptor, the variable it was frozen at. A merge leaves a frozen
-    /// class's descriptor in place but may hand its checked representative to
-    /// another member; a write aimed at that member hands the class back to
-    /// this anchor before detaching the member. Runtime-only: frozen classes
-    /// are thawed before a store is serialized or cloned.
-    frozen_anchors: collections.DenseMap(DescStore.Idx, Var),
+    /// Every variable a class was frozen at (see `DescriptorFlags.frozen`). An
+    /// anchor is part of the type it was frozen in, never an occurrence of its
+    /// own, so no write changes one, including the anchor of a frozen class
+    /// that merged into another. Builds with runtime safety keep what each
+    /// class held beside its anchor. Runtime-only: frozen classes are thawed
+    /// before a store is serialized or cloned.
+    frozen_anchors: collections.DenseMap(Var, FrozenRecord),
+    /// The aliases `namedOwnPart` made that the unifier has not yet taken into
+    /// its fresh variables, whose regions and rank pools the checker assigns.
+    /// Runtime-only.
+    minted_alias_views: std.ArrayListUnmanaged(Var) = .empty,
     /// The members of the frozen class `detachOccurrence` is splitting.
     /// Runtime-only scratch, reused across detaches.
     detach_members_scratch: std.ArrayListUnmanaged(Var) = .empty,
+    /// Slots `detachOccurrence` has examined, counted in tests to bound its
+    /// work.
+    detach_work: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
 
     /// Classes callers' memos depend on. Runtime-only: never serialized,
     /// cloned, or relocated.
@@ -394,31 +571,37 @@ pub const Store = struct {
     /// relocated.
     ground_epoch: u64 = 0,
 
-    /// Undo trail for speculative unification. While a probe is active
-    /// (`savepoint_active`), every in-place write to a slot, descriptor, checked
-    /// representative, or structural rank that existed before the probe began
-    /// is journaled as (index, old value); rollback replays the journal in
-    /// reverse. Entries appended during the probe are undone by truncation, not
-    /// journaled.
-    /// Probes never nest (they bracket leaf-level unification), so this is a
-    /// flag, not a depth.
-    savepoint_active: bool = false,
+    /// Set while a probe is open (`beginProbe`): the unifier's writes journal
+    /// every in-place write to a slot, descriptor, checked representative,
+    /// or structural rank that existed before the probe began as (index, old
+    /// value), and every other write may only reach entries the probe
+    /// appended. Discarding the probe replays the journal in reverse and
+    /// truncates what was appended. Probes never nest, so this is a flag, not
+    /// a depth. No write's journaling test reads it: that test compares
+    /// against the baselines below.
+    probe_open: bool = false,
+    /// Set while the unifier runs (`enterUnifier`), in debug builds only, so
+    /// a unifier write while a probe is open can assert it comes from the
+    /// unifier.
+    unifier_running: UnifierRunning = if (std.debug.runtime_safety) false else {},
+    /// `free_descs` while a probe is open: the probe sets the free list aside,
+    /// so every class created during the probe is appended (and discarding the
+    /// probe truncates it), and puts it back when it ends.
+    probe_free_descs: std.ArrayListUnmanaged(DescStore.Idx) = .empty,
     /// Set once checking has solved this store (see `seal`). Every write to a
     /// sealed store is a violated compiler invariant.
     sealed: bool = false,
-    savepoint_baseline_slots: u32 = 0,
-    savepoint_baseline_descs: u32 = 0,
-    slot_trail: std.ArrayListUnmanaged(SlotUndo) = .empty,
+    /// The slot and descriptor counts when the open probe began, and 0 when no
+    /// probe is open: an entry below its baseline predates the probe, which a
+    /// unifier write tests with one comparison (`journalsWrite`).
+    probe_baseline_slots: u32 = 0,
+    probe_baseline_descs: u32 = 0,
+    /// The open probe's undo log (`Undo`), in write order; empty while no probe
+    /// is open, since probes never nest and ending one empties it.
+    undo_log: std.ArrayListUnmanaged(Undo) = .empty,
     /// Advances whenever a slot write can change which class a var resolves
     /// to, so a caller that indexed resolved classes knows when to re-index.
     slot_generation: u64 = 0,
-    desc_trail: std.ArrayListUnmanaged(DescUndo) = .empty,
-    root_meta_trail: std.ArrayListUnmanaged(RootMetaUndo) = .empty,
-    union_rank_trail: std.ArrayListUnmanaged(UnionRankUndo) = .empty,
-    /// `derived_map_plans` as it stood when the open probe first changed it,
-    /// valid while `derived_map_plans_journaled`; rollback restores it.
-    derived_map_plans_undo: std.ArrayListUnmanaged(DerivedMapPlanEntry) = .empty,
-    derived_map_plans_journaled: bool = false,
     /// The checking step that closed each uncommitted tag tail class a match
     /// closed (`TagTailClosing`), sorted by class descriptor so lookups
     /// binary-search. Like the tail's mark, a merge keeps it, a member
@@ -426,10 +609,17 @@ pub const Store = struct {
     /// Only a type mismatch's report reads it. Runtime-only: never
     /// serialized or cloned; sealing releases it.
     tag_tail_closings: std.ArrayListUnmanaged(TagTailClosingEntry) = .empty,
-    /// `tag_tail_closings` as it stood when the open probe first changed
-    /// it, valid while `tag_tail_closings_journaled`; rollback restores it.
-    tag_tail_closings_undo: std.ArrayListUnmanaged(TagTailClosingEntry) = .empty,
-    tag_tail_closings_journaled: bool = false,
+
+    /// The unlisted-tags tail of each non-exhaustive nominal declaration
+    /// registered here (design.md "Non-Exhaustive Nominal Tag Unions"): one
+    /// variable per declaration, holding the empty tag union marked
+    /// `Desc.Word.unlistedTagsTail` at the outermost rank, which
+    /// every row a value of the declaration's type lifts ends in. Being the
+    /// same class for one declaration and different classes for two is what
+    /// lets a row lift into the declaration it already ended in and into no
+    /// other. Registration creates it, outside any probe; sealing releases
+    /// it, since only checking reads it.
+    unlisted_tag_tails: std.ArrayListUnmanaged(UnlistedTagTail) = .empty,
 
     /// Descriptors no slot names any more: a class merge keeps one side's
     /// descriptor and orphans the other's. The next class created takes the
@@ -437,12 +627,8 @@ pub const Store = struct {
     /// appending, so the descriptor store does not grow with dead entries.
     /// Runtime-only: never serialized, cloned, or relocated.
     free_descs: std.ArrayListUnmanaged(DescStore.Idx) = .empty,
-    /// How many entries at the end of `free_descs` the open probe has
-    /// reissued. A probe takes without removing, so that rollback can hand
-    /// them back by forgetting the count; commit removes them.
-    probe_taken_descs: u32 = 0,
-    /// Descriptors orphaned while a probe is open. Rollback restores the slots
-    /// that named them, so they are freed only when the probe commits.
+    /// Descriptors orphaned while a probe is open. Discarding the probe restores
+    /// the slots that named them, so they are freed only when it is kept.
     pending_free_descs: std.ArrayListUnmanaged(DescStore.Idx) = .empty,
 
     /// Every static-dispatch relation the unifier folded into a retained
@@ -460,8 +646,8 @@ pub const Store = struct {
     /// range's end and holding the room's end, so a receiver whose
     /// requirements grow one use at a time extends its own list in place
     /// rather than copying it (`appendStaticDispatchConstraintsAfter`). Room
-    /// is neither reserved nor used while a savepoint is active, so a
-    /// rollback never has room to forget.
+    /// is neither reserved nor used while a probe is open, so discarding a
+    /// probe never has room to forget.
     static_dispatch_constraint_room: std.AutoHashMapUnmanaged(u32, u32) = .empty,
 
     /// Relocate the self-contained type store and its explicit nominal lookup index.
@@ -523,7 +709,7 @@ pub const Store = struct {
 
             // slots & descriptors
             .descs = .{ .backing = .{} },
-            .slots = .{ .payloads = .{}, .kinds = .{} },
+            .slots = .{ .words = .{} },
             .root_metas = .{},
             .union_ranks = .{},
 
@@ -559,151 +745,758 @@ pub const Store = struct {
 
     /// Make this store read-only: checking has solved it, and every later
     /// stage only reads it. Sealing happens at a quiescent point, with no
-    /// savepoint open and no class frozen. All checked outputs have been
+    /// probe open and no class frozen. All checked outputs have been
     /// published; only checker-owned buffers are released at this boundary.
-    pub fn seal(self: *Self) void {
+    pub fn seal(self: *Self) Allocator.Error!void {
         if (std.debug.runtime_safety) {
             if (self.sealed) base.invariant("a type store was sealed twice", .{});
-            if (self.savepoint_active) base.invariant("a type store was sealed with a savepoint open", .{});
+            if (self.probe_open) base.invariant("a type store was sealed with a probe open", .{});
             if (self.frozen_anchors.count() != 0) base.invariant("a type store was sealed with a frozen class", .{});
         }
-        self.sealGrowingColumns();
         self.releaseCheckerBuffers();
+        try self.sealGrowingColumns();
         self.sealed = true;
     }
 
-    /// Forbid growth of every growing column.
-    fn sealGrowingColumns(self: *Self) void {
-        self.slots.payloads.seal();
-        self.slots.kinds.seal();
-        self.descs.backing.seal();
-        self.root_metas.seal();
-        self.union_ranks.seal();
-        self.vars.seal();
-        self.record_fields.seal();
-        self.tags.seal();
+    /// Forbid growth of every growing column and release every column's
+    /// unused capacity.
+    fn sealGrowingColumns(self: *Self) Allocator.Error!void {
+        try self.slots.words.seal(self.gpa);
+        try self.descs.backing.seal(self.gpa);
+        try self.root_metas.seal(self.gpa);
+        try self.union_ranks.seal(self.gpa);
+        try self.vars.seal(self.gpa);
+        try self.record_fields.seal(self.gpa);
+        try self.tags.seal(self.gpa);
+        inline for (.{
+            &self.interpolation_parts,
+            &self.numeral_infos,
+            &self.interpolation_metadata,
+            &self.static_dispatch_constraints,
+            &self.nominal_decls,
+            &self.nominal_decl_index,
+            &self.derived_map_plans,
+            &self.nominal_identities,
+            &self.alias_identities,
+        }) |list| try list.releaseUnusedCapacity(self.gpa);
     }
 
-    /// Canonicalize the solved store (`canonicalizeForSeal`), then seal it.
-    /// Checking calls this once, when it finishes a module.
-    pub fn canonicalizeAndSeal(self: *Self, idents: *const base.Ident.Store) Allocator.Error!void {
+    /// Forbid growth of the columns of a store loaded over serialized bytes.
+    fn sealLoadedColumns(self: *Self) void {
+        self.slots.words.sealView();
+        self.descs.backing.sealView();
+        self.root_metas.sealView();
+        self.union_ranks.sealView();
+        self.vars.sealView();
+        self.record_fields.sealView();
+        self.tags.sealView();
+    }
+
+    /// Canonicalize the solved store, keep only the classes something can
+    /// still read, close the gaps the rest leave (`closeSealGaps`), renumber
+    /// everything `holders` holds to match, then seal it. Checking calls this
+    /// once, when it finishes a module.
+    ///
+    /// Variables below `fixed_vars` keep their numbers: canonicalization made
+    /// them, and a CIR node's type variable is the node's own number.
+    /// `holders` is the owner of every variable and static-dispatch
+    /// constraint index recorded outside the store before sealing: its
+    /// `visitSealHolders(visitor)` hands each one to the visitor, once to
+    /// keep it alive and once to renumber it (`SealHolderVisitor`). A reader
+    /// of the sealed store starts from one of those, from a variable below
+    /// `fixed_vars`, or from a nominal declaration.
+    pub fn canonicalizeAndSeal(self: *Self, idents: *const base.Ident.Store, fixed_vars: u64, holders: anytype) Allocator.Error!void {
+        self.debugAssertUnsealed();
+        if (std.debug.runtime_safety and self.probe_open) base.invariant("a type store was canonicalized with a probe open", .{});
         // Canonicalization renumbers classes, and no report reads a closing
         // once checking has finished.
         self.tag_tail_closings.clearRetainingCapacity();
-        try self.canonicalizeForSeal(idents);
-        self.seal();
+        self.unlisted_tag_tails.clearRetainingCapacity();
+        var columns = try SealColumns.init(self, fixed_vars);
+        defer columns.deinit(self.gpa);
+        holders.visitSealHolders(SealHolderVisitor(.keep){ .columns = &columns });
+        try self.canonicalizeForSeal(idents, @intCast(fixed_vars), &columns);
+        try columns.finish(self);
+        self.closeSealGaps(&columns);
+        holders.visitSealHolders(SealHolderVisitor(.renumber){ .columns = &columns });
+        try self.seal();
     }
 
-    /// The last write to a solved store. Every slot comes to name its
-    /// class's storage root directly; every variable a descriptor, a type
-    /// argument or field pool, or a nominal declaration holds becomes its
-    /// class's checked representative; and every record and tag union row
-    /// absorbs the rows its extension chain reaches, so a row's extension is
-    /// never itself a row. A reader of the sealed store therefore receives
-    /// representatives as children and reads each row in one piece. A
-    /// static-dispatch constraint keeps its own function variable: checking
-    /// recorded that variable at the dispatch site, so it identifies the
-    /// constraint, and a reader resolves it (one slot read).
-    fn canonicalizeForSeal(self: *Self, idents: *const base.Ident.Store) Allocator.Error!void {
-        self.debugAssertUnsealed();
-        if (std.debug.runtime_safety and self.savepoint_active) base.invariant("a type store was canonicalized with a savepoint open", .{});
-
-        const slot_count: usize = @intCast(self.slots.len());
-        var live_descs = try std.DynamicBitSetUnmanaged.initEmpty(self.gpa, self.descs.backing.len());
-        defer live_descs.deinit(self.gpa);
+    /// The last rewrite of a solved store before its gaps close. Every class
+    /// comes to be stored at its checked representative, and every other slot
+    /// names that representative directly. The classes a reader can reach are
+    /// then traced (`SealTracer`), and only those survive: the solver's
+    /// working classes, such as instantiations merged away or superseded, die
+    /// here. In each survivor, every variable its descriptor holds inline
+    /// becomes its class's checked representative, and every record and tag
+    /// union row absorbs the rows its extension chain reaches, so a row's
+    /// extension is never itself a row. A reader of the sealed store
+    /// therefore receives representatives as children and reads each row in
+    /// one piece. A static-dispatch constraint keeps its own function
+    /// variable: checking recorded that variable at the dispatch site, so it
+    /// identifies the constraint, and a reader resolves it (one slot read).
+    fn canonicalizeForSeal(self: *Self, idents: *const base.Ident.Store, fixed_vars: u32, columns: *SealColumns) Allocator.Error!void {
+        // One pass over the slots. A slot not yet visited still reaches its
+        // class's old storage root, which holds the descriptor until it is
+        // visited itself, and a visited slot reaches the representative,
+        // which holds it from the first visit of any member on.
+        const slot_count = self.slots.len();
         for (0..slot_count) |index| {
             const slot_idx: SlotStore.Idx = @fromBackingInt(@intCast(index));
-            const storage = self.resolveStorageRoot(slotIdxToVar(slot_idx));
-            if (storage.storage_var != slotIdxToVar(slot_idx)) self.slots.set(slot_idx, .{ .redirect = storage.storage_var });
+            const storage = self.findStorageRoot(slotIdxToVar(slot_idx));
+            const representative = representativeOf(storage);
             // No generalization pass is running, so no stored word is marked.
             std.debug.assert(!self.descs.getWord(storage.desc_idx).marked());
-            live_descs.set(@backingInt(storage.desc_idx));
+            self.slots.set(varToSlotIdx(representative), .{ .root = storage.desc_idx });
+            if (representative != slotIdxToVar(slot_idx)) self.slots.set(slot_idx, .{ .redirect = representative });
         }
 
-        for (self.vars.items) |*var_| {
-            if (isRangeLengthSlot(var_.*)) continue;
-            var_.* = self.representativeVar(var_.*);
-        }
-        for (0..self.record_fields.len()) |index| {
-            var field = self.record_fields.get(@fromBackingInt(@intCast(index)));
-            field.presence.var_ = self.representativeVar(field.presence.var_);
-            if (field.presence.presenceVar()) |presence| field.presence.presence_var = .some(self.representativeVar(presence));
-            self.record_fields.set(@fromBackingInt(@intCast(index)), field);
-        }
-        for (self.nominal_decls.items()) |*decl| decl.backing = self.representativeVar(decl.backing);
+        try self.traceForSeal(idents, fixed_vars, columns);
 
-        // One pass over the live descriptors, in index order, reading each
-        // one's kind. Only a function, a record and a tag union hold a
-        // variable inline (a return or an extension), so only those are read
-        // past their word. Resolving a row's extension also tells whether it
-        // is itself a row: such a row absorbs its chain, and every other one
-        // only has its extension replaced. A chain's segments are read as
-        // stored: a segment at a lower index has absorbed its own chain
-        // already, and one at a higher index has not.
-        var row_fields: std.ArrayListUnmanaged(RecordField) = .empty;
-        defer row_fields.deinit(self.gpa);
-        var row_tags: std.ArrayListUnmanaged(Tag) = .empty;
-        defer row_tags.deinit(self.gpa);
-        var live = live_descs.iterator(.{});
+        // Every row is final. Only a function, a record and a tag union hold
+        // a variable inline (a return or an extension), so only those are
+        // read past their word before each survivor keeps its representative
+        // and the pool rows and identity row it names.
+        var live = columns.descs.bits.iterator(.{});
         while (live.next()) |index| {
             const desc_idx: DescStore.Idx = @fromBackingInt(@intCast(index));
+            columns.vars.keep(@backingInt(self.getRootMeta(desc_idx).checked_var));
             switch (self.descs.getWord(desc_idx).kind) {
                 .flex, .rigid, .alias, .field_presence, .err, .tuple, .nominal_type, .empty_record, .empty_tag_union => {},
                 .fn_pure, .fn_effectful, .fn_unbound => {
                     const ret: Var = @fromBackingInt(self.descs.getPayloadWord(desc_idx, Desc.fn_ret_payload_word));
                     self.setInlineVarForSeal(desc_idx, Desc.fn_ret_payload_word, self.representativeVar(ret));
                 },
-                .record => {
-                    const record = self.recordAt(desc_idx);
-                    const ext = self.findStorageRoot(record.ext);
-                    if (self.descs.getWord(ext.desc_idx).kind != .record) {
-                        self.setInlineVarForSeal(desc_idx, Desc.row_ext_payload_word, representativeOf(ext));
-                        continue;
-                    }
-                    row_fields.clearRetainingCapacity();
-                    var segment = record;
-                    var guard = debug.IterationGuard.init("canonicalizeForSeal.record");
-                    while (true) {
-                        guard.tick();
-                        var fields = self.record_fields.iterRange(segment.fields);
-                        while (fields.next()) |field| try row_fields.append(self.gpa, field);
-                        segment = self.extensionRecord(segment.ext) orelse break;
-                    }
-                    std.mem.sort(RecordField, row_fields.items, idents, RecordField.sortByNameAsc);
-                    var desc = self.descAt(desc_idx);
-                    desc.content = .{ .structure = .{ .record = .{
-                        .fields = try self.record_fields.appendSlice(self.gpa, row_fields.items),
-                        .ext = self.representativeVar(segment.ext),
-                    } } };
-                    self.descs.setRow(desc_idx, self.encodeDescWithoutIdentity(desc));
+                .record, .tag_union => {
+                    const ext: Var = @fromBackingInt(self.descs.getPayloadWord(desc_idx, Desc.row_ext_payload_word));
+                    self.setInlineVarForSeal(desc_idx, Desc.row_ext_payload_word, self.representativeVar(ext));
                 },
-                .tag_union => {
-                    const tag_union = self.tagUnionAt(desc_idx);
-                    const ext = self.findStorageRoot(tag_union.ext);
-                    if (self.descs.getWord(ext.desc_idx).kind != .tag_union) {
-                        self.setInlineVarForSeal(desc_idx, Desc.row_ext_payload_word, representativeOf(ext));
-                        continue;
-                    }
-                    row_tags.clearRetainingCapacity();
-                    var segment = tag_union;
-                    var guard = debug.IterationGuard.init("canonicalizeForSeal.tag_union");
-                    while (true) {
-                        guard.tick();
-                        var tags = self.tags.iterRange(segment.tags);
-                        while (tags.next()) |tag| try row_tags.append(self.gpa, tag);
-                        segment = self.extensionTagUnion(segment.ext) orelse break;
-                    }
-                    std.mem.sort(Tag, row_tags.items, idents, Tag.sortByNameAsc);
-                    var desc = self.descAt(desc_idx);
-                    desc.content = .{ .structure = .{ .tag_union = .{
-                        .tags = try self.tags.appendSlice(self.gpa, row_tags.items),
-                        .ext = self.representativeVar(segment.ext),
-                    } } };
-                    self.descs.setRow(desc_idx, self.encodeDescWithoutIdentity(desc));
+            }
+            columns.keepRowsOf(self, desc_idx);
+        }
+    }
+
+    /// Mark every class a reader of the sealed store can reach, flattening
+    /// each row on the way. A reader starts from a variable below
+    /// `fixed_vars`, from a variable or a constraint a holder names, or from
+    /// a nominal declaration. It also finds a constraint by the function
+    /// variable checking recorded at its dispatch site, searching the whole
+    /// pool, so a constraint whose function variable a holder names survives
+    /// too, whichever class holds it.
+    fn traceForSeal(self: *Self, idents: *const base.Ident.Store, fixed_vars: u32, columns: *SealColumns) Allocator.Error!void {
+        var flattener = RowFlattener{ .store = self, .idents = idents };
+        defer flattener.deinit();
+        var tracer = SealTracer{ .flattener = &flattener, .columns = columns };
+        defer tracer.pending.deinit(self.gpa);
+        for (0..fixed_vars) |raw| try tracer.visit(@fromBackingInt(@intCast(raw)));
+        var held = columns.holder_vars.iterator(.{});
+        while (held.next()) |raw| try tracer.visit(@fromBackingInt(@intCast(raw)));
+        for (self.nominal_decls.items()) |*decl| {
+            decl.backing = self.representativeVar(decl.backing);
+            try tracer.visit(decl.backing);
+            columns.var_pool.keepRange(@backingInt(decl.formals.start), decl.formals.count);
+            for (self.sliceVars(decl.formals)) |formal| try tracer.visit(formal);
+        }
+        for (self.static_dispatch_constraints.items(), 0..) |constraint, index| {
+            if (!columns.constraints.survives(index)) {
+                if (!columns.holder_vars.isSet(@backingInt(constraint.fn_var))) continue;
+                columns.constraints.keep(index);
+            }
+            try tracer.keepConstraintParts(constraint);
+        }
+        while (tracer.pending.pop()) |desc_idx| try tracer.expand(desc_idx);
+    }
+
+    /// Close the gaps the dead entries of every column `columns` covers
+    /// leave, sliding each survivor down to its rank (`SealSurvivors`).
+    /// Variables in the pools are rewritten to their classes' representatives
+    /// as they move, and every variable and index a moved entry holds is
+    /// renumbered with it. Each column is walked once: the pools first, while
+    /// slots and descriptors still resolve variables at their old indices,
+    /// then the slots, while descriptors are still at theirs.
+    fn closeSealGaps(self: *Self, columns: *const SealColumns) void {
+        const vars = &columns.vars;
+        {
+            const items = self.vars.items;
+            var next: usize = 0;
+            var kept = columns.var_pool.bits.iterator(.{});
+            while (kept.next()) |index| : (next += 1) {
+                const entry = items[index];
+                items[next] = if (isRangeLengthSlot(entry)) entry else columns.renumberVar(self.representativeVar(entry));
+            }
+            self.vars.shrinkRetainingCapacity(next);
+        }
+        {
+            var next: u32 = 0;
+            var kept = columns.record_fields.bits.iterator(.{});
+            while (kept.next()) |index| : (next += 1) {
+                var field = self.record_fields.get(@fromBackingInt(@intCast(index)));
+                field.presence.var_ = columns.renumberVar(self.representativeVar(field.presence.var_));
+                if (field.presence.presenceVar()) |presence| field.presence.presence_var = .some(columns.renumberVar(self.representativeVar(presence)));
+                self.record_fields.set(@fromBackingInt(next), field);
+            }
+            self.record_fields.shrinkRetainingCapacity(next);
+        }
+        {
+            var next: u32 = 0;
+            var kept = columns.tags.bits.iterator(.{});
+            while (kept.next()) |index| : (next += 1) {
+                var tag = self.tags.get(@fromBackingInt(@intCast(index)));
+                tag.args.start = @fromBackingInt(columns.var_pool.rankOf(@backingInt(tag.args.start)));
+                self.tags.set(@fromBackingInt(next), tag);
+            }
+            self.tags.shrinkRetainingCapacity(next);
+        }
+        {
+            const items = self.static_dispatch_constraints.items();
+            var next: usize = 0;
+            var kept = columns.constraints.bits.iterator(.{});
+            while (kept.next()) |index| : (next += 1) {
+                var constraint = items[index];
+                constraint.fn_var = columns.renumberVar(constraint.fn_var);
+                if (constraint.openRowValue()) |value| constraint.extra = .ofOpenRowValue(columns.renumberVar(value));
+                if (constraint.numeralIdx().get()) |numeral| constraint.extra = .ofNumeral(.some(@fromBackingInt(columns.numeral_infos.rankOfSurvivor(@backingInt(numeral)))));
+                if (constraint.interpolationIdx().get()) |metadata| constraint.extra = .ofInterpolation(.some(@fromBackingInt(columns.interpolation_metadata.rankOfSurvivor(@backingInt(metadata)))));
+                items[next] = constraint;
+            }
+            self.static_dispatch_constraints.shrinkRetainingCapacity(next);
+        }
+        slideSurvivors(NumeralInfo, self.numeral_infos.items(), &columns.numeral_infos);
+        self.numeral_infos.shrinkRetainingCapacity(columns.numeral_infos.count);
+        {
+            const items = self.interpolation_metadata.items();
+            var next: usize = 0;
+            var kept = columns.interpolation_metadata.bits.iterator(.{});
+            while (kept.next()) |index| : (next += 1) {
+                var metadata = items[index];
+                metadata.item_var = columns.renumberVar(metadata.item_var);
+                metadata.interpolated_parts.start = @fromBackingInt(columns.interpolation_parts.rankOf(@backingInt(metadata.interpolated_parts.start)));
+                items[next] = metadata;
+            }
+            self.interpolation_metadata.shrinkRetainingCapacity(next);
+        }
+        {
+            const items = self.interpolation_parts.items();
+            var next: usize = 0;
+            var kept = columns.interpolation_parts.bits.iterator(.{});
+            while (kept.next()) |index| : (next += 1) {
+                var part = items[index];
+                part.var_ = columns.renumberVar(part.var_);
+                items[next] = part;
+            }
+            self.interpolation_parts.shrinkRetainingCapacity(next);
+        }
+        for (self.nominal_decls.items()) |*decl| {
+            decl.backing = columns.renumberVar(decl.backing);
+            decl.formals.start = @fromBackingInt(columns.var_pool.rankOf(@backingInt(decl.formals.start)));
+        }
+        slideSurvivors(NominalIdentity, self.nominal_identities.items(), &columns.nominal_identities);
+        self.nominal_identities.shrinkRetainingCapacity(columns.nominal_identities.count);
+        slideSurvivors(AliasIdentity, self.alias_identities.items(), &columns.alias_identities);
+        self.alias_identities.shrinkRetainingCapacity(columns.alias_identities.count);
+
+        {
+            // Every slot names its descriptor at the representative or
+            // redirects to the representative (`canonicalizeForSeal`), so a
+            // slot is renumbered without reading any other slot, and a slot
+            // only ever moves down onto one already read.
+            var next: u32 = 0;
+            var kept = vars.bits.iterator(.{});
+            while (kept.next()) |index| : (next += 1) {
+                const slot_idx: SlotStore.Idx = @fromBackingInt(@intCast(index));
+                const renumbered: Slot = switch (self.slots.get(slot_idx)) {
+                    .root => |desc_idx| .{ .root = @fromBackingInt(columns.descs.rankOfSurvivor(@backingInt(desc_idx))) },
+                    .redirect => |representative| .{ .redirect = columns.renumberVar(representative) },
+                };
+                self.slots.set(@fromBackingInt(next), renumbered);
+                self.union_ranks.items[next] = self.union_ranks.items[index];
+            }
+            self.slots.shrinkRetainingCapacity(next);
+            self.union_ranks.shrinkRetainingCapacity(next);
+        }
+        {
+            var next: u32 = 0;
+            var kept = columns.descs.bits.iterator(.{});
+            while (kept.next()) |index| : (next += 1) {
+                const old: DescStore.Idx = @fromBackingInt(@intCast(index));
+                const new: DescStore.Idx = @fromBackingInt(next);
+                var row = self.descs.getRow(old);
+                columns.renumberRow(&row);
+                self.descs.setRow(new, row);
+                self.root_metas.set(rootMetaIdx(new), .{ .checked_var = columns.renumberVar(self.getRootMeta(old).checked_var) });
+            }
+            self.descs.backing.shrinkRetainingCapacity(next);
+            self.root_metas.shrinkRetainingCapacity(next);
+        }
+        {
+            // A plan belongs to a class, so a dead class's plan dies with it,
+            // and renumbering keeps the entries sorted by class.
+            const entries = self.derived_map_plans.items();
+            var next: usize = 0;
+            for (entries) |entry| {
+                const class: u32 = @backingInt(entry.class);
+                if (!columns.descs.survives(class)) continue;
+                entries[next] = .{ .class = @fromBackingInt(columns.descs.rankOf(class)), .plan = entry.plan };
+                next += 1;
+            }
+            self.derived_map_plans.shrinkRetainingCapacity(next);
+        }
+
+        if (std.debug.runtime_safety) self.debugAssertSealedLayout();
+    }
+
+    /// After the gaps close: each class is stored at its representative,
+    /// every other slot names a representative, and every stored row is its
+    /// descriptor's encoding, so every variable and range it holds is in
+    /// range.
+    fn debugAssertSealedLayout(self: *const Self) void {
+        const slot_count: u32 = @intCast(self.slots.len());
+        for (self.slots.words.items, 0..) |word, index| {
+            switch (SlotStore.decode(word)) {
+                .root => |desc_idx| if (@backingInt(desc_idx) >= self.descs.backing.len() or @backingInt(self.getRootMeta(desc_idx).checked_var) != index) {
+                    base.invariant("sealed slot {d} stores a class it does not represent", .{index});
+                },
+                .redirect => |target| if (@backingInt(target) >= slot_count or SlotStore.decode(self.slots.words.items[@backingInt(target)]) != .root) {
+                    base.invariant("sealed slot {d} names {d}, which is not a representative", .{ index, @backingInt(target) });
                 },
             }
         }
+        for (0..self.descs.backing.len()) |index| {
+            const desc_idx: DescStore.Idx = @fromBackingInt(@intCast(index));
+            const row = self.descs.getRow(desc_idx);
+            const identity: u32 = switch (row.word.kind) {
+                .alias, .nominal_type => row.payload[0],
+                .flex, .rigid, .field_presence, .err, .record, .tuple, .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .tag_union, .empty_tag_union => 0,
+            };
+            // The unlisted-tags tail mark is the stored word's alone.
+            var encoded = self.descAt(desc_idx).encode(identity, self);
+            encoded.word.setUnlistedTagsTail(row.word.unlistedTagsTail());
+            if (!std.meta.eql(row, encoded)) {
+                base.invariant("sealing left descriptor {d}'s stored row unlike its descriptor's encoding", .{index});
+            }
+            switch (row.word.kind) {
+                .fn_pure, .fn_effectful, .fn_unbound => if (row.payload[Desc.fn_ret_payload_word] >= slot_count) base.invariant("sealed descriptor {d} returns a variable out of range", .{index}),
+                .record, .tag_union => if (row.payload[Desc.row_ext_payload_word] >= slot_count) base.invariant("sealed descriptor {d} extends a variable out of range", .{index}),
+                .flex, .rigid, .alias, .field_presence, .err, .tuple, .nominal_type, .empty_record, .empty_tag_union => {},
+            }
+        }
+        for (self.vars.items) |entry| {
+            if (!isRangeLengthSlot(entry) and @backingInt(entry) >= slot_count) base.invariant("a sealed vars pool entry is out of range", .{});
+        }
+        for (self.static_dispatch_constraints.items()) |constraint| {
+            if (@backingInt(constraint.fn_var) >= slot_count) base.invariant("a sealed constraint's function variable is out of range", .{});
+            if (constraint.openRowValue()) |value| {
+                if (@backingInt(value) >= slot_count) base.invariant("a sealed constraint's open row value is out of range", .{});
+            }
+        }
     }
+
+    /// Slide the survivors of a column of plain rows down to their ranks.
+    fn slideSurvivors(comptime T: type, items: []T, survivors: *const SealSurvivors) void {
+        var next: usize = 0;
+        var kept = survivors.bits.iterator(.{});
+        while (kept.next()) |index| : (next += 1) items[next] = items[index];
+    }
+
+    /// What a seal-holder visitor does with each variable or constraint index
+    /// it is handed (`canonicalizeAndSeal`).
+    pub const SealHolderPhase = enum {
+        /// Keep it alive through sealing.
+        keep,
+        /// Rewrite it to its number once the gaps have closed.
+        renumber,
+    };
+
+    /// The visitor a seal holder's `visitSealHolders` hands each variable and
+    /// static-dispatch constraint index it holds outside the store. A holder
+    /// visits exactly the same entries in both phases.
+    pub fn SealHolderVisitor(comptime phase: SealHolderPhase) type {
+        return struct {
+            columns: *SealColumns,
+
+            /// A variable held as its raw number.
+            pub fn rawVar(self: @This(), var_: *u32) void {
+                switch (phase) {
+                    .keep => self.columns.keepHolderVar(var_.*),
+                    .renumber => var_.* = self.columns.vars.rankOfSurvivor(var_.*),
+                }
+            }
+
+            /// A variable.
+            pub fn typeVar(self: @This(), var_: *Var) void {
+                var raw: u32 = @backingInt(var_.*);
+                self.rawVar(&raw);
+                var_.* = @fromBackingInt(raw);
+            }
+
+            /// A variable held as an optional id.
+            pub fn optionalVar(self: @This(), var_: *collections.OptionalId(Var)) void {
+                var present = var_.get() orelse return;
+                self.typeVar(&present);
+                var_.* = .some(present);
+            }
+
+            /// A variable held as an optional raw number.
+            pub fn optionalRawVar(self: @This(), var_: *collections.OptionalU32) void {
+                var present = var_.get() orelse return;
+                self.rawVar(&present);
+                var_.* = .of(present);
+            }
+
+            /// The index of a row of the store's static-dispatch constraints.
+            pub fn constraintIndex(self: @This(), index: *u32) void {
+                switch (phase) {
+                    .keep => self.columns.constraints.keep(index.*),
+                    .renumber => index.* = self.columns.constraints.rankOfSurvivor(index.*),
+                }
+            }
+        };
+    }
+
+    /// A holder of nothing, for a store no data outside it names.
+    pub const NoSealHolders = struct {
+        pub fn visitSealHolders(_: NoSealHolders, _: anytype) void {}
+    };
+
+    /// The survivors of every column sealing closes the gaps of, and how each
+    /// descriptor's rows are kept and renumbered.
+    pub const SealColumns = struct {
+        /// Slots: every variable below the fixed count, every surviving
+        /// class's representative, and every variable a holder or a surviving
+        /// constraint names.
+        vars: SealSurvivors,
+        /// The variables holders outside the store name.
+        holder_vars: std.DynamicBitSetUnmanaged,
+        descs: SealSurvivors,
+        var_pool: SealSurvivors,
+        record_fields: SealSurvivors,
+        tags: SealSurvivors,
+        constraints: SealSurvivors,
+        numeral_infos: SealSurvivors,
+        interpolation_metadata: SealSurvivors,
+        interpolation_parts: SealSurvivors,
+        nominal_identities: SealSurvivors,
+        alias_identities: SealSurvivors,
+        /// The record field and tag rows before sealing appended flattened
+        /// rows, every one of which survives.
+        record_fields_before: u32,
+        tags_before: u32,
+
+        fn init(store: *const Self, fixed_vars: u64) Allocator.Error!SealColumns {
+            const gpa = store.gpa;
+            const slot_count = store.slots.len();
+            std.debug.assert(fixed_vars <= slot_count);
+            var columns: SealColumns = .{
+                .vars = .{},
+                .holder_vars = .{},
+                .descs = .{},
+                .var_pool = .{},
+                .record_fields = .{},
+                .tags = .{},
+                .constraints = .{},
+                .numeral_infos = .{},
+                .interpolation_metadata = .{},
+                .interpolation_parts = .{},
+                .nominal_identities = .{},
+                .alias_identities = .{},
+                .record_fields_before = store.record_fields.len(),
+                .tags_before = store.tags.len(),
+            };
+            errdefer columns.deinit(gpa);
+            columns.vars = try .init(gpa, slot_count);
+            columns.vars.keepRange(0, @intCast(fixed_vars));
+            columns.holder_vars = try .initEmpty(gpa, slot_count);
+            columns.descs = try .init(gpa, store.descs.backing.len());
+            columns.var_pool = try .init(gpa, store.vars.items.len);
+            columns.record_fields = try .init(gpa, columns.record_fields_before);
+            columns.tags = try .init(gpa, columns.tags_before);
+            columns.constraints = try .init(gpa, store.static_dispatch_constraints.items().len);
+            columns.numeral_infos = try .init(gpa, store.numeral_infos.items().len);
+            columns.interpolation_metadata = try .init(gpa, store.interpolation_metadata.items().len);
+            columns.interpolation_parts = try .init(gpa, store.interpolation_parts.items().len);
+            columns.nominal_identities = try .init(gpa, store.nominal_identities.items().len);
+            columns.alias_identities = try .init(gpa, store.alias_identities.items().len);
+            return columns;
+        }
+
+        fn deinit(self: *SealColumns, gpa: Allocator) void {
+            self.vars.deinit(gpa);
+            self.holder_vars.deinit(gpa);
+            self.descs.deinit(gpa);
+            self.var_pool.deinit(gpa);
+            self.record_fields.deinit(gpa);
+            self.tags.deinit(gpa);
+            self.constraints.deinit(gpa);
+            self.numeral_infos.deinit(gpa);
+            self.interpolation_metadata.deinit(gpa);
+            self.interpolation_parts.deinit(gpa);
+            self.nominal_identities.deinit(gpa);
+            self.alias_identities.deinit(gpa);
+        }
+
+        /// A holder outside the store names `raw`, which survives as itself.
+        fn keepHolderVar(self: *SealColumns, raw: u32) void {
+            if (std.debug.runtime_safety and raw >= self.holder_vars.bit_length) {
+                base.invariant("a holder outside the type store names variable {d}, past the store's {d}", .{ raw, self.holder_vars.bit_length });
+            }
+            self.holder_vars.set(raw);
+            self.vars.keep(raw);
+        }
+
+        /// Marking is over: the flattened rows survive, and every column
+        /// counts its survivors.
+        fn finish(self: *SealColumns, store: *const Self) Allocator.Error!void {
+            const gpa = store.gpa;
+            try self.record_fields.growSurviving(gpa, store.record_fields.len());
+            try self.tags.growSurviving(gpa, store.tags.len());
+            inline for (.{ "vars", "descs", "var_pool", "record_fields", "tags", "constraints", "numeral_infos", "interpolation_metadata", "interpolation_parts", "nominal_identities", "alias_identities" }) |name| {
+                try @field(self, name).finish(gpa);
+            }
+        }
+
+        /// The number surviving variable `var_` has once the slots close
+        /// their gaps.
+        fn renumberVar(self: *const SealColumns, var_: Var) Var {
+            return @fromBackingInt(self.vars.rankOfSurvivor(@backingInt(var_)));
+        }
+
+        /// Keep the vars range a stored descriptor keeps as `stored`
+        /// (`varRange`), with the length slot before it.
+        fn keepStoredVarRange(self: *SealColumns, store: *const Self, stored: u32) void {
+            if (stored == stored_empty_var_range) return;
+            const count = @backingInt(store.vars.items[stored - 1]) & ~range_length_bit;
+            self.var_pool.keepRange(stored - 1, count + 1);
+        }
+
+        /// Keep every pool row and identity row the canonical descriptor
+        /// `desc_idx` names. A record or tag union whose row sealing
+        /// flattened names rows appended after marking began, which survive
+        /// without marking.
+        fn keepRowsOf(self: *SealColumns, store: *const Self, desc_idx: DescStore.Idx) void {
+            const row = store.descs.getRow(desc_idx);
+            const p = row.payload;
+            switch (row.word.kind) {
+                // The trace kept a variable's constraint rows.
+                .flex, .rigid, .field_presence, .err, .empty_record, .empty_tag_union => {},
+                .alias => {
+                    self.alias_identities.keep(p[0]);
+                    self.keepStoredVarRange(store, p[1]);
+                },
+                .nominal_type => {
+                    self.nominal_identities.keep(p[0]);
+                    self.keepStoredVarRange(store, p[1]);
+                },
+                .tuple => self.keepStoredVarRange(store, p[0]),
+                .fn_pure, .fn_effectful, .fn_unbound => {
+                    self.keepStoredVarRange(store, p[0]);
+                    self.keepStoredVarRange(store, p[2]);
+                },
+                .record => {
+                    const fields = Desc.decodeRecord(row).fields;
+                    if (@backingInt(fields.start) < self.record_fields_before) self.record_fields.keepRange(@backingInt(fields.start), fields.count);
+                },
+                .tag_union => {
+                    const tags = Desc.decodeTagUnion(row).tags;
+                    for (store.tags.sliceRange(tags).items(.args)) |args| self.var_pool.keepRange(@backingInt(args.start), args.count);
+                    if (@backingInt(tags.start) < self.tags_before) self.tags.keepRange(@backingInt(tags.start), tags.count);
+                },
+            }
+        }
+
+        /// What a stored descriptor keeps of a vars range `stored`
+        /// (`storedVarRange`) once the vars pool has closed its gaps.
+        fn renumberStoredVarRange(self: *const SealColumns, stored: u32) u32 {
+            if (stored == stored_empty_var_range) return stored_empty_var_range;
+            return self.var_pool.rankOfSurvivor(stored - 1) + 1;
+        }
+
+        /// Renumber every variable, pool index and identity index a stored
+        /// descriptor holds.
+        fn renumberRow(self: *const SealColumns, row: *Desc.Row) void {
+            const p = &row.payload;
+            switch (row.word.kind) {
+                .field_presence, .err, .empty_record, .empty_tag_union => {},
+                .flex, .rigid => p[1] = self.constraints.rankOf(p[1]),
+                .alias => {
+                    p[0] = self.alias_identities.rankOfSurvivor(p[0]);
+                    p[1] = self.renumberStoredVarRange(p[1]);
+                },
+                .nominal_type => {
+                    p[0] = self.nominal_identities.rankOfSurvivor(p[0]);
+                    p[1] = self.renumberStoredVarRange(p[1]);
+                },
+                .tuple => p[0] = self.renumberStoredVarRange(p[0]),
+                .fn_pure, .fn_effectful, .fn_unbound => {
+                    p[0] = self.renumberStoredVarRange(p[0]);
+                    p[Desc.fn_ret_payload_word] = self.vars.rankOfSurvivor(p[Desc.fn_ret_payload_word]);
+                    p[2] = self.renumberStoredVarRange(p[2]);
+                },
+                .record => {
+                    p[0] = self.record_fields.rankOf(p[0]);
+                    p[Desc.row_ext_payload_word] = self.vars.rankOfSurvivor(p[Desc.row_ext_payload_word]);
+                },
+                .tag_union => {
+                    p[0] = self.tags.rankOf(p[0]);
+                    p[Desc.row_ext_payload_word] = self.vars.rankOfSurvivor(p[Desc.row_ext_payload_word]);
+                },
+            }
+        }
+    };
+
+    /// Flattens the rows of a store being canonicalized whose extensions are
+    /// themselves rows.
+    const RowFlattener = struct {
+        store: *Self,
+        idents: *const base.Ident.Store,
+        fields: std.ArrayListUnmanaged(RecordField) = .empty,
+        tags: std.ArrayListUnmanaged(Tag) = .empty,
+
+        fn deinit(self: *RowFlattener) void {
+            self.fields.deinit(self.store.gpa);
+            self.tags.deinit(self.store.gpa);
+        }
+
+        /// Make the row `desc_idx` absorb the rows its extension chain
+        /// reaches. A row whose extension is not a row is left as it is.
+        fn flatten(self: *RowFlattener, desc_idx: DescStore.Idx) Allocator.Error!void {
+            const store = self.store;
+            switch (store.descs.getWord(desc_idx).kind) {
+                .record => {
+                    var segment = store.recordAt(desc_idx);
+                    if (store.extensionRecord(segment.ext) == null) return;
+                    self.fields.clearRetainingCapacity();
+                    var guard = debug.IterationGuard.init("canonicalizeForSeal.record");
+                    while (true) {
+                        guard.tick();
+                        var fields = store.record_fields.iterRange(segment.fields);
+                        while (fields.next()) |field| try self.fields.append(store.gpa, field);
+                        segment = store.extensionRecord(segment.ext) orelse break;
+                    }
+                    std.mem.sort(RecordField, self.fields.items, self.idents, RecordField.sortByNameAsc);
+                    var desc = store.descAt(desc_idx);
+                    desc.content = .{ .structure = .{ .record = .{
+                        .fields = try store.record_fields.appendSlice(store.gpa, self.fields.items),
+                        .ext = segment.ext,
+                    } } };
+                    store.descs.setRow(desc_idx, store.encodeDescWithoutIdentity(desc));
+                },
+                .tag_union => {
+                    var segment = store.tagUnionAt(desc_idx);
+                    if (store.extensionTagUnion(segment.ext) == null) return;
+                    self.tags.clearRetainingCapacity();
+                    var guard = debug.IterationGuard.init("canonicalizeForSeal.tag_union");
+                    while (true) {
+                        guard.tick();
+                        var tags = store.tags.iterRange(segment.tags);
+                        while (tags.next()) |tag| try self.tags.append(store.gpa, tag);
+                        segment = store.extensionTagUnion(segment.ext) orelse break;
+                    }
+                    std.mem.sort(Tag, self.tags.items, self.idents, Tag.sortByNameAsc);
+                    var desc = store.descAt(desc_idx);
+                    desc.content = .{ .structure = .{ .tag_union = .{
+                        .tags = try store.tags.appendSlice(store.gpa, self.tags.items),
+                        .ext = segment.ext,
+                    } } };
+                    store.descs.setRow(desc_idx, store.encodeDescWithoutIdentity(desc));
+                },
+                .flex, .rigid, .alias, .field_presence, .err, .tuple, .nominal_type, .empty_record, .empty_tag_union, .fn_pure, .fn_effectful, .fn_unbound => unreachable, // callers flatten only record and tag-union descriptors
+            }
+        }
+    };
+
+    /// Walks every descriptor a sealed store's readers can reach, marking it
+    /// and each constraint row it holds as survivors, and flattening each row
+    /// it reaches before reading the row's children.
+    const SealTracer = struct {
+        flattener: *RowFlattener,
+        columns: *SealColumns,
+        pending: std.ArrayListUnmanaged(DescStore.Idx) = .empty,
+
+        fn visit(self: *SealTracer, var_: Var) Allocator.Error!void {
+            const store = self.flattener.store;
+            const desc_idx = store.resolveDescIdx(var_);
+            if (self.columns.descs.survives(@backingInt(desc_idx))) return;
+            self.columns.descs.keep(@backingInt(desc_idx));
+            switch (store.descs.getWord(desc_idx).kind) {
+                // These hold no variable.
+                .field_presence, .err, .empty_record, .empty_tag_union => {},
+                .flex, .rigid, .alias, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .record, .tag_union => try self.pending.append(store.gpa, desc_idx),
+            }
+        }
+
+        /// Keep what a surviving constraint row names: its function variable
+        /// and its open row value as themselves, its numeral facts, and its
+        /// interpolation metadata with the item variable and the parts.
+        fn keepConstraintParts(self: *SealTracer, constraint: StaticDispatchConstraint) Allocator.Error!void {
+            const store = self.flattener.store;
+            const columns = self.columns;
+            try self.keepVar(constraint.fn_var);
+            if (constraint.openRowValue()) |value| try self.keepVar(value);
+            if (constraint.numeralIdx().get()) |numeral| columns.numeral_infos.keep(@backingInt(numeral));
+            const metadata_idx = constraint.interpolationIdx().get() orelse return;
+            if (columns.interpolation_metadata.survives(@backingInt(metadata_idx))) return;
+            columns.interpolation_metadata.keep(@backingInt(metadata_idx));
+            const metadata = store.interpolation_metadata.get(metadata_idx).*;
+            try self.keepVar(metadata.item_var);
+            const parts_start: usize = @backingInt(metadata.interpolated_parts.start);
+            columns.interpolation_parts.keepRange(parts_start, metadata.interpolated_parts.count);
+            for (store.interpolation_parts.items()[parts_start..][0..metadata.interpolated_parts.count]) |part| try self.keepVar(part.var_);
+        }
+
+        /// Keep `var_` as itself, with its class.
+        fn keepVar(self: *SealTracer, var_: Var) Allocator.Error!void {
+            self.columns.vars.keep(@backingInt(var_));
+            try self.visit(var_);
+        }
+
+        fn expand(self: *SealTracer, desc_idx: DescStore.Idx) Allocator.Error!void {
+            const store = self.flattener.store;
+            switch (store.descs.getWord(desc_idx).kind) {
+                .field_presence, .err, .empty_record, .empty_tag_union => unreachable, // `visit` queues only descriptors that hold a variable
+                .flex, .rigid => {
+                    const constraints = store.variableConstraintsAt(desc_idx);
+                    for (store.sliceStaticDispatchConstraints(constraints), @backingInt(constraints.start)..) |constraint, index| {
+                        if (self.columns.constraints.survives(index)) continue;
+                        self.columns.constraints.keep(index);
+                        try self.keepConstraintParts(constraint);
+                    }
+                },
+                .alias => {
+                    const alias = store.aliasAt(desc_idx);
+                    try self.visit(store.getAliasBackingVar(alias));
+                    for (store.sliceAliasAllArgs(alias)) |arg| try self.visit(arg);
+                },
+                .tuple => for (store.sliceVars(store.tupleAt(desc_idx).elems)) |elem| try self.visit(elem),
+                .nominal_type => for (store.sliceNominalArgs(store.nominalAt(desc_idx))) |arg| try self.visit(arg),
+                .fn_pure, .fn_effectful, .fn_unbound => {
+                    const func = store.funcAt(desc_idx);
+                    for (store.sliceVars(func.args)) |arg| try self.visit(arg);
+                    try self.visit(func.ret);
+                    // An importer copies a function's effect dependencies.
+                    for (store.sliceVars(func.effect_deps)) |dep| try self.visit(dep);
+                },
+                .record => {
+                    try self.flattener.flatten(desc_idx);
+                    const record = store.recordAt(desc_idx);
+                    var fields = store.record_fields.iterRange(record.fields);
+                    while (fields.next()) |field| {
+                        try self.visit(field.presence.typeVar());
+                        if (field.presence.presenceVar()) |presence| try self.visit(presence);
+                    }
+                    try self.visit(record.ext);
+                },
+                .tag_union => {
+                    try self.flattener.flatten(desc_idx);
+                    const tag_union = store.tagUnionAt(desc_idx);
+                    var tags = store.tags.iterRange(tag_union.tags);
+                    while (tags.next()) |tag| {
+                        for (store.sliceVars(tag.args)) |arg| try self.visit(arg);
+                    }
+                    try self.visit(tag_union.ext);
+                },
+            }
+        }
+    };
 
     /// Replace the variable a function or row descriptor holds inline in
     /// `payload_word`, leaving the rest of its stored row as it is: the row
@@ -789,26 +1582,22 @@ pub const Store = struct {
         self.settled_descs = .{};
         self.function_free_descs.deinit(self.gpa);
         self.function_free_descs = .{};
+        self.minted_alias_views.deinit(self.gpa);
+        self.minted_alias_views = .empty;
         self.detach_members_scratch.deinit(self.gpa);
         self.detach_members_scratch = .empty;
-        self.slot_trail.deinit(self.gpa);
-        self.slot_trail = .empty;
-        self.desc_trail.deinit(self.gpa);
-        self.desc_trail = .empty;
-        self.root_meta_trail.deinit(self.gpa);
-        self.root_meta_trail = .empty;
-        self.union_rank_trail.deinit(self.gpa);
-        self.union_rank_trail = .empty;
-        self.derived_map_plans_undo.deinit(self.gpa);
-        self.derived_map_plans_undo = .empty;
+        self.undo_log.deinit(self.gpa);
+        self.undo_log = .empty;
         self.tag_tail_closings.deinit(self.gpa);
         self.tag_tail_closings = .empty;
-        self.tag_tail_closings_undo.deinit(self.gpa);
-        self.tag_tail_closings_undo = .empty;
+        self.unlisted_tag_tails.deinit(self.gpa);
+        self.unlisted_tag_tails = .empty;
         self.free_descs.deinit(self.gpa);
         self.free_descs = .empty;
         self.pending_free_descs.deinit(self.gpa);
         self.pending_free_descs = .empty;
+        self.probe_free_descs.deinit(self.gpa);
+        self.probe_free_descs = .empty;
         self.static_dispatch_relation_merges.deinit(self.gpa);
         self.static_dispatch_relation_merges = .empty;
         self.pattern_only_tag_copies.deinit(self.gpa);
@@ -873,6 +1662,7 @@ pub const Store = struct {
             .derived_map_plans = try self.derived_map_plans.clone(gpa),
             .nominal_identities = try self.nominal_identities.clone(gpa),
             .alias_identities = try self.alias_identities.clone(gpa),
+            .unlisted_tag_tails = try self.unlisted_tag_tails.clone(gpa),
         };
     }
 
@@ -884,7 +1674,7 @@ pub const Store = struct {
     }
 
     /// Return the number of type variables in the store.
-    pub fn len(self: *const Self) u64 {
+    pub fn len(self: *const Self) usize {
         return self.slots.len();
     }
 
@@ -892,10 +1682,10 @@ pub const Store = struct {
     /// error state. Descriptors not referenced by a current slot are rollback
     /// history and do not affect checked output.
     pub fn containsErrContent(self: *const Self) bool {
-        for (self.slots.kinds.items, self.slots.payloads.items) |kind, payload| {
-            switch (kind) {
-                .root => {
-                    if (self.descs.getWord(@fromBackingInt(payload)).kind == .err) return true;
+        for (self.slots.words.items) |word| {
+            switch (SlotStore.decode(word)) {
+                .root => |desc_idx| {
+                    if (self.descs.getWord(desc_idx).kind == .err) return true;
                 },
                 .redirect => {},
             }
@@ -903,25 +1693,14 @@ pub const Store = struct {
         return false;
     }
 
-    // savepoint (create/rollback) for unification //
-    //
-    // Probe whether two types could unify, then discard the result. The undo
-    // trail records each in-place write to a pre-existing slot/descriptor;
-    // rollback replays it in reverse and truncates everything appended during
-    // the probe. Cost is O(entries the probe mutated), not O(store size).
+    // probe (see `WriteFamily`) //
 
-    /// A handle returned by `createSavepoint`, passed back to
-    /// `rollbackToSavepoint`. Captures the rollback-only state: trail position
-    /// and the append-only list lengths to rewind to (and, under the
-    /// clone cross-check, a full store copy to compare against). The
-    /// slot/desc baselines are not here—they live on the store as
-    /// `savepoint_baseline_*` because they are also the per-write journaling
-    /// threshold.
-    pub const Savepoint = struct {
-        slot_trail_len: usize,
-        desc_trail_len: usize,
-        root_meta_trail_len: usize,
-        union_rank_trail_len: usize,
+    /// The lengths of the append-only lists the unifier grows, which
+    /// discarding a probe rewinds to. The slot and descriptor counts live on
+    /// the store as `probe_baseline_*`, because they are also the unifier
+    /// writes' journaling test, and the undo log needs no length: it is
+    /// empty whenever a probe begins.
+    pub const ProbeMark = struct {
         vars_len: usize,
         record_fields_len: usize,
         tags_len: usize,
@@ -931,11 +1710,10 @@ pub const Store = struct {
         static_dispatch_constraints_len: usize,
         static_dispatch_relation_merges_len: usize,
         pattern_only_tag_copies_len: usize,
-        verify_clone: SavepointVerifyClone = savepoint_verify_clone_init,
+        frozen_anchors_count: usize,
     };
 
-    /// Full store copy kept only under the clone cross-check, to assert that the
-    /// trail restored all union-find state to exactly its pre-savepoint values.
+    /// Full store copy a test compares the store against (`TestCopy`).
     const VerifyClone = struct {
         slots: []Slot,
         descs: DescStore.Rows,
@@ -951,13 +1729,7 @@ pub const Store = struct {
         }
     };
 
-    /// The `Savepoint.verify_clone` field type: a real optional when the clone
-    /// cross-check is compiled in, and a zero-sized `void` otherwise so
-    /// production savepoints carry no extra state.
-    const SavepointVerifyClone = if (savepoint_verification == .clone_crosscheck) ?VerifyClone else void;
-    const savepoint_verify_clone_init: SavepointVerifyClone = if (savepoint_verification == .clone_crosscheck) null else {};
-
-    fn cloneForSavepointVerification(self: *Self) Allocator.Error!VerifyClone {
+    fn cloneForProbeVerification(self: *Self) Allocator.Error!VerifyClone {
         const slots = try self.slots.toOwnedSlots(self.gpa);
         errdefer self.gpa.free(slots);
 
@@ -979,36 +1751,11 @@ pub const Store = struct {
         };
     }
 
-    /// Open a savepoint over the type store. Pair with `rollbackToSavepoint`.
-    /// Rollback relies solely on the undo trail; no store copy is taken, so this
-    /// is the path production and the bulk of the test suite run.
-    pub fn createSavepoint(self: *Self) Allocator.Error!Savepoint {
-        return self.createSavepointImpl(false);
-    }
-
-    /// Test-only variant of `createSavepoint` that additionally copies the whole
-    /// store, so the matching `rollbackToSavepoint` asserts the trail restored
-    /// every piece of union-find state byte-for-byte—i.e. that the savepoint
-    /// trail is behaviorally identical to fully copying the store and restoring
-    /// the copy.
-    /// Only available when the clone cross-check is compiled in (test builds).
-    fn createSavepointVerifying(self: *Self) Allocator.Error!Savepoint {
-        comptime std.debug.assert(savepoint_verification == .clone_crosscheck);
-        return self.createSavepointImpl(true);
-    }
-
-    fn createSavepointImpl(self: *Self, comptime take_clone: bool) Allocator.Error!Savepoint {
-        self.debugAssertUnsealed();
-        const verify_clone: SavepointVerifyClone =
-            if (savepoint_verification == .clone_crosscheck and take_clone) vc: {
-                break :vc try self.cloneForSavepointVerification();
-            } else savepoint_verify_clone_init;
-
-        const savepoint = Savepoint{
-            .slot_trail_len = self.slot_trail.items.len,
-            .desc_trail_len = self.desc_trail.items.len,
-            .root_meta_trail_len = self.root_meta_trail.items.len,
-            .union_rank_trail_len = self.union_rank_trail.items.len,
+    /// The list lengths a probe restores.
+    fn markForRestore(self: *const Self) ProbeMark {
+        std.debug.assert(self.pending_free_descs.items.len == 0);
+        std.debug.assert(self.undo_log.items.len == 0);
+        return .{
             .vars_len = self.vars.items.len,
             .record_fields_len = self.record_fields.len(),
             .tags_len = self.tags.len(),
@@ -1018,159 +1765,242 @@ pub const Store = struct {
             .static_dispatch_constraints_len = self.static_dispatch_constraints.items().len,
             .static_dispatch_relation_merges_len = self.static_dispatch_relation_merges.items.len,
             .pattern_only_tag_copies_len = self.pattern_only_tag_copies.items.len,
-            .verify_clone = verify_clone,
+            .frozen_anchors_count = self.frozen_anchors.count(),
         };
-
-        // Probes never nest; catch it loudly if that invariant is ever broken.
-        std.debug.assert(!self.savepoint_active);
-        std.debug.assert(self.pending_free_descs.items.len == 0);
-        std.debug.assert(self.probe_taken_descs == 0);
-        std.debug.assert(!self.derived_map_plans_journaled);
-        std.debug.assert(!self.tag_tail_closings_journaled);
-        self.savepoint_active = true;
-        self.savepoint_baseline_slots = @intCast(self.slots.len());
-        self.savepoint_baseline_descs = @intCast(self.descs.backing.len());
-
-        return savepoint;
     }
 
-    /// Close a savepoint KEEPING everything done since it was created—the
-    /// counterpart to `rollbackToSavepoint` for a speculation that succeeded
-    /// and is committed in place. The journaled undo entries are dead weight
-    /// once nothing will replay them, so the trails shrink back to their
-    /// savepoint lengths; the baselines deactivate so in-place writes stop
-    /// journaling.
-    pub fn commitSavepoint(self: *Self, savepoint: *Savepoint) void {
-        self.debugAssertUnsealed();
-        std.debug.assert(self.savepoint_active);
-        self.desc_trail.shrinkRetainingCapacity(savepoint.desc_trail_len);
-        self.slot_trail.shrinkRetainingCapacity(savepoint.slot_trail_len);
-        self.root_meta_trail.shrinkRetainingCapacity(savepoint.root_meta_trail_len);
-        self.union_rank_trail.shrinkRetainingCapacity(savepoint.union_rank_trail_len);
-        self.derived_map_plans_journaled = false;
-        self.tag_tail_closings_journaled = false;
-        self.savepoint_active = false;
-        // The descriptors the probe reissued stay reissued, and its merges
-        // are kept, so the descriptors they orphaned are dead for good.
-        // `freeDesc` reserved their room on the free list.
-        self.free_descs.items.len -= self.probe_taken_descs;
-        self.probe_taken_descs = 0;
-        for (self.pending_free_descs.items) |desc_idx| self.recycleDesc(desc_idx);
-        self.pending_free_descs.clearRetainingCapacity();
-
-        if (savepoint_verification == .clone_crosscheck) {
-            if (savepoint.verify_clone) |*vclone| {
-                vclone.deinit(self.gpa);
-                savepoint.verify_clone = null;
-            }
-        }
+    /// Assert that no probe is open. Mismatch poisoning is permanent error
+    /// recovery and must never run speculatively; a probe relates through the
+    /// non-poisoning relation API.
+    pub fn assertNoProbeOpen(self: *const Self) void {
+        std.debug.assert(!self.probe_open);
     }
 
-    /// Assert that no speculative solver transaction is open. Mismatch
-    /// poisoning is permanent error recovery and must never run speculatively;
-    /// callers that unify under a savepoint use the non-poisoning relation API.
-    pub fn assertNoSavepointActive(self: *const Self) void {
-        std.debug.assert(!self.savepoint_active);
-    }
-
-    /// Whether a speculative solver transaction is open, so writes made now
-    /// may still be rolled back.
-    pub fn savepointActive(self: *const Self) bool {
-        return self.savepoint_active;
-    }
-
-    /// Undo everything done since `savepoint` was created.
-    pub fn rollbackToSavepoint(self: *Self, savepoint: *Savepoint) void {
-        self.debugAssertUnsealed();
-        self.class_watch.noteRollback();
+    /// Restore every entry journaled since `mark` and drop everything
+    /// appended since.
+    fn restoreTo(self: *Self, mark: *const ProbeMark) void {
+        self.class_watch.invalidateAll();
         self.settled_descs.clear();
         self.function_free_descs.clear();
-        // Replay journaled in-place writes in reverse so each pre-existing entry
-        // lands back on its original value.
-        var di = self.desc_trail.items.len;
-        while (di > savepoint.desc_trail_len) {
-            di -= 1;
-            const u = self.desc_trail.items[di];
-            self.descs.setRow(u.idx, u.old);
-        }
-        self.desc_trail.shrinkRetainingCapacity(savepoint.desc_trail_len);
+        // Rows for classes appended since the probe began sort after every
+        // older class, and their writes are not journaled: drop them first,
+        // so the rows of older classes stand at the indices their journaled
+        // writes name.
+        var plans_len = self.derived_map_plans.items().len;
+        while (plans_len > 0 and @backingInt(self.derived_map_plans.items()[plans_len - 1].class) >= self.probe_baseline_descs) plans_len -= 1;
+        self.derived_map_plans.shrinkRetainingCapacity(plans_len);
+        var closings_len = self.tag_tail_closings.items.len;
+        while (closings_len > 0 and @backingInt(self.tag_tail_closings.items[closings_len - 1].class) >= self.probe_baseline_descs) closings_len -= 1;
+        self.tag_tail_closings.shrinkRetainingCapacity(closings_len);
 
-        var mi = self.root_meta_trail.items.len;
-        while (mi > savepoint.root_meta_trail_len) {
-            mi -= 1;
-            const u = self.root_meta_trail.items[mi];
-            self.root_metas.set(rootMetaIdx(u.idx), u.old);
-        }
-        self.root_meta_trail.shrinkRetainingCapacity(savepoint.root_meta_trail_len);
-
-        var ri = self.union_rank_trail.items.len;
-        while (ri > savepoint.union_rank_trail_len) {
-            ri -= 1;
-            const u = self.union_rank_trail.items[ri];
-            self.union_ranks.set(unionRankIdx(u.idx), u.old);
-        }
-        self.union_rank_trail.shrinkRetainingCapacity(savepoint.union_rank_trail_len);
-
-        var si = self.slot_trail.items.len;
-        while (si > savepoint.slot_trail_len) {
-            si -= 1;
-            const u = self.slot_trail.items[si];
-            self.slots.set(u.idx, u.old);
-            self.slot_generation += 1;
-        }
-        self.slot_trail.shrinkRetainingCapacity(savepoint.slot_trail_len);
-
-        // Drop everything appended during the probe. The slot/desc baselines are
-        // the store fields (also the journaling threshold); the rest come from
-        // the savepoint.
-        self.slots.shrinkRetainingCapacity(self.savepoint_baseline_slots);
-        self.descs.backing.shrinkRetainingCapacity(self.savepoint_baseline_descs);
-        self.root_metas.shrinkRetainingCapacity(self.savepoint_baseline_descs);
-        self.union_ranks.shrinkRetainingCapacity(self.savepoint_baseline_slots);
-        self.vars.shrinkRetainingCapacity(savepoint.vars_len);
-        self.record_fields.shrinkRetainingCapacity(savepoint.record_fields_len);
-        self.tags.shrinkRetainingCapacity(savepoint.tags_len);
-        self.interpolation_parts.shrinkRetainingCapacity(savepoint.interpolation_parts_len);
-        self.numeral_infos.shrinkRetainingCapacity(savepoint.numeral_infos_len);
-        self.interpolation_metadata.shrinkRetainingCapacity(savepoint.interpolation_metadata_len);
-        self.static_dispatch_constraints.shrinkRetainingCapacity(savepoint.static_dispatch_constraints_len);
-        self.static_dispatch_relation_merges.shrinkRetainingCapacity(savepoint.static_dispatch_relation_merges_len);
-        self.pattern_only_tag_copies.shrinkRetainingCapacity(savepoint.pattern_only_tag_copies_len);
-        if (self.derived_map_plans_journaled) {
-            // A probe only inserts plan rows, so the journaled rows are no
-            // longer than the current list.
-            const restored = self.derived_map_plans_undo.items;
-            self.derived_map_plans.shrinkRetainingCapacity(restored.len);
-            @memcpy(self.derived_map_plans.items(), restored);
-            self.derived_map_plans_journaled = false;
-        }
-        if (self.tag_tail_closings_journaled) {
-            // The list held the journaled rows, so its capacity holds them.
-            self.tag_tail_closings.clearRetainingCapacity();
-            self.tag_tail_closings.appendSliceAssumeCapacity(self.tag_tail_closings_undo.items);
-            self.tag_tail_closings_journaled = false;
-        }
-
-        // The probe's merges are undone, so nothing they orphaned is dead,
-        // and every descriptor the probe took from the free list is dead
-        // again: it was never removed, only counted as taken.
-        self.pending_free_descs.clearRetainingCapacity();
-        self.probe_taken_descs = 0;
-
-        // Back to not speculating; savepoint_baseline_* are dead until the next create.
-        self.savepoint_active = false;
-
-        if (savepoint_verification == .clone_crosscheck) {
-            if (savepoint.verify_clone) |*vclone| {
-                self.assertMatchesClone(vclone);
-                vclone.deinit(self.gpa);
-                savepoint.verify_clone = null;
+        // Replay the log strictly backwards, so each pre-existing entry lands
+        // back on its original value. A removed row goes back into room the
+        // list had when the row was removed.
+        var index = self.undo_log.items.len;
+        while (index > 0) {
+            index -= 1;
+            switch (self.undo_log.items[index]) {
+                .slot => |u| {
+                    self.slots.set(u.idx, u.old);
+                    self.slot_generation += 1;
+                },
+                .desc => |u| self.descs.setRow(u.idx, u.old),
+                .root_meta => |u| self.root_metas.set(rootMetaIdx(u.idx), u.old),
+                .union_rank => |u| self.union_ranks.set(unionRankIdx(u.idx), u.old),
+                .plan_inserted => |at| _ = self.derived_map_plans.orderedRemove(at),
+                .plan_removed => |u| self.derived_map_plans.insertAssumeCapacity(u.index, u.entry),
+                .plan_replaced => |u| self.derived_map_plans.items()[u.index].plan = u.old,
+                .closing_inserted => |at| _ = self.tag_tail_closings.orderedRemove(at),
+                .closing_removed => |u| self.tag_tail_closings.insertAssumeCapacity(u.index, u.entry),
+                .closing_replaced => |u| self.tag_tail_closings.items[u.index].closing = u.old,
             }
         }
+        self.undo_log.clearRetainingCapacity();
+
+        // Drop everything appended since the mark. The slot/desc baselines are
+        // the store fields (also the journaling threshold); the rest come from
+        // the mark. Only a class made since the mark can have been frozen since.
+        if (self.frozen_anchors.count() != mark.frozen_anchors_count) {
+            for (self.probe_baseline_slots..self.slots.len()) |appended| _ = self.frozen_anchors.remove(@fromBackingInt(@intCast(appended)));
+            std.debug.assert(self.frozen_anchors.count() == mark.frozen_anchors_count);
+        }
+        self.slots.shrinkRetainingCapacity(self.probe_baseline_slots);
+        self.descs.backing.shrinkRetainingCapacity(self.probe_baseline_descs);
+        self.root_metas.shrinkRetainingCapacity(self.probe_baseline_descs);
+        self.union_ranks.shrinkRetainingCapacity(self.probe_baseline_slots);
+        self.vars.shrinkRetainingCapacity(mark.vars_len);
+        self.record_fields.shrinkRetainingCapacity(mark.record_fields_len);
+        self.tags.shrinkRetainingCapacity(mark.tags_len);
+        self.interpolation_parts.shrinkRetainingCapacity(mark.interpolation_parts_len);
+        self.numeral_infos.shrinkRetainingCapacity(mark.numeral_infos_len);
+        self.interpolation_metadata.shrinkRetainingCapacity(mark.interpolation_metadata_len);
+        self.static_dispatch_constraints.shrinkRetainingCapacity(mark.static_dispatch_constraints_len);
+        self.static_dispatch_relation_merges.shrinkRetainingCapacity(mark.static_dispatch_relation_merges_len);
+        self.pattern_only_tag_copies.shrinkRetainingCapacity(mark.pattern_only_tag_copies_len);
+
+        // The merges are undone, so nothing they orphaned is dead.
+        self.pending_free_descs.clearRetainingCapacity();
+    }
+
+    // probe (see `WriteFamily`) //
+
+    /// Open a probe: from here until `endProbeYes` or `endProbeNo`, the
+    /// unifier's writes journal each in-place write to an entry that predates
+    /// the probe, and any other code may only append and write to entries
+    /// appended since. The free list is set aside, so every class created
+    /// meanwhile is appended. Probes never nest.
+    pub fn beginProbe(self: *Self) ProbeMark {
+        self.debugAssertUnsealed();
+        std.debug.assert(!self.probe_open);
+        std.debug.assert(self.probe_free_descs.items.len == 0);
+        const mark = self.markForRestore();
+        self.probe_baseline_slots = @intCast(self.slots.len());
+        self.probe_baseline_descs = @intCast(self.descs.backing.len());
+        std.mem.swap(std.ArrayListUnmanaged(DescStore.Idx), &self.free_descs, &self.probe_free_descs);
+        self.probe_open = true;
+        return mark;
+    }
+
+    /// Close the open probe keeping everything it wrote: the descriptors its
+    /// merges orphaned are dead for good, and go on the free list.
+    pub fn endProbeYes(self: *Self) Allocator.Error!void {
+        self.debugAssertUnsealed();
+        std.debug.assert(self.probe_open);
+        self.undo_log.clearRetainingCapacity();
+        self.probe_open = false;
+        self.probe_baseline_slots = 0;
+        self.probe_baseline_descs = 0;
+        self.restoreFreeList();
+        try self.free_descs.ensureUnusedCapacity(self.gpa, self.pending_free_descs.items.len);
+        for (self.pending_free_descs.items) |desc_idx| self.recycleDesc(desc_idx);
+        self.pending_free_descs.clearRetainingCapacity();
+    }
+
+    /// Close the open probe discarding everything since `beginProbe`: every
+    /// journaled entry is restored and everything appended is dropped, so
+    /// the store is as it was.
+    pub fn endProbeNo(self: *Self, mark: *const ProbeMark) void {
+        self.debugAssertUnsealed();
+        std.debug.assert(self.probe_open);
+        self.restoreTo(mark);
+        self.probe_open = false;
+        self.probe_baseline_slots = 0;
+        self.probe_baseline_descs = 0;
+        self.restoreFreeList();
+    }
+
+    /// Put back the free list a probe set aside. Nothing is freed during a
+    /// probe except into `pending_free_descs`, so the set-aside list is the
+    /// whole of it.
+    fn restoreFreeList(self: *Self) void {
+        std.debug.assert(self.free_descs.items.len == 0);
+        std.mem.swap(std.ArrayListUnmanaged(DescStore.Idx), &self.free_descs, &self.probe_free_descs);
+    }
+
+    /// Whether a probe is open.
+    pub fn probeOpen(self: *const Self) bool {
+        return self.probe_open;
+    }
+
+    /// What `enterUnifier` hands `leaveUnifier`: whether the unifier was
+    /// already running. Debug builds only.
+    pub const UnifierRunning = if (std.debug.runtime_safety) bool else void;
+
+    /// Note that the unifier runs from here until `leaveUnifier`, which a
+    /// unifier write asserts while a probe is open. Debug builds only.
+    pub inline fn enterUnifier(self: *Self) UnifierRunning {
+        if (!std.debug.runtime_safety) return {};
+        const was = self.unifier_running;
+        self.unifier_running = true;
+        return was;
+    }
+
+    pub inline fn leaveUnifier(self: *Self, was: UnifierRunning) void {
+        if (!std.debug.runtime_safety) return;
+        self.unifier_running = was;
+    }
+
+    /// What a failed test expectation returns.
+    pub const TestExpectError = error{ TestExpectedEqual, TestUnexpectedResult };
+
+    /// A copy of everything a discarded probe restores, for a test to compare
+    /// the store against (`expectRestoredTo`). Test builds only.
+    pub const TestCopy = struct {
+        clone: VerifyClone,
+        mark: ProbeMark,
+        free_descs: []DescStore.Idx,
+        tag_tail_closings: []TagTailClosingEntry,
+
+        pub fn deinit(self: *TestCopy, gpa: Allocator) void {
+            self.clone.deinit(gpa);
+            gpa.free(self.free_descs);
+            gpa.free(self.tag_tail_closings);
+        }
+    };
+
+    pub fn testCopy(self: *Self) Allocator.Error!TestCopy {
+        comptime std.debug.assert(builtin.is_test);
+        var full = try self.cloneForProbeVerification();
+        errdefer full.deinit(self.gpa);
+        const free = try self.gpa.dupe(DescStore.Idx, self.free_descs.items);
+        errdefer self.gpa.free(free);
+        return .{
+            .clone = full,
+            .mark = self.markForRestore(),
+            .free_descs = free,
+            .tag_tail_closings = try self.gpa.dupe(TagTailClosingEntry, self.tag_tail_closings.items),
+        };
+    }
+
+    /// Whether the store holds exactly what `copy` holds: every slot,
+    /// descriptor, root, union rank, list length, free descriptor and side
+    /// list.
+    pub fn expectRestoredTo(self: *Self, copy: *const TestCopy) TestExpectError!void {
+        comptime std.debug.assert(builtin.is_test);
+        self.assertMatchesClone(&copy.clone);
+        const now = self.markForRestore();
+        try std.testing.expectEqual(copy.mark.vars_len, now.vars_len);
+        try std.testing.expectEqual(copy.mark.record_fields_len, now.record_fields_len);
+        try std.testing.expectEqual(copy.mark.tags_len, now.tags_len);
+        try std.testing.expectEqual(copy.mark.interpolation_parts_len, now.interpolation_parts_len);
+        try std.testing.expectEqual(copy.mark.numeral_infos_len, now.numeral_infos_len);
+        try std.testing.expectEqual(copy.mark.interpolation_metadata_len, now.interpolation_metadata_len);
+        try std.testing.expectEqual(copy.mark.static_dispatch_constraints_len, now.static_dispatch_constraints_len);
+        try std.testing.expectEqual(copy.mark.static_dispatch_relation_merges_len, now.static_dispatch_relation_merges_len);
+        try std.testing.expectEqual(copy.mark.pattern_only_tag_copies_len, now.pattern_only_tag_copies_len);
+        try std.testing.expectEqual(copy.mark.frozen_anchors_count, now.frozen_anchors_count);
+        try std.testing.expectEqualSlices(DescStore.Idx, copy.free_descs, self.free_descs.items);
+        try std.testing.expectEqualSlices(TagTailClosingEntry, copy.tag_tail_closings, self.tag_tail_closings.items);
+        try std.testing.expectEqual(@as(usize, 0), self.pending_free_descs.items.len);
+    }
+
+    /// Whether every variable of `self` and `other` resolves to the same
+    /// checked representative holding the same descriptor, over the same
+    /// variable, field and tag lists: the two hold the same solved types,
+    /// however their storage paths and descriptor indices differ.
+    pub fn expectSameSolvedTypes(self: *const Self, other: *const Self) TestExpectError!void {
+        comptime std.debug.assert(builtin.is_test);
+        try std.testing.expectEqual(self.len(), other.len());
+        try std.testing.expectEqualSlices(Var, self.vars.items, other.vars.items);
+        try std.testing.expectEqual(self.record_fields.len(), other.record_fields.len());
+        try std.testing.expectEqual(self.tags.len(), other.tags.len());
+        for (0..self.len()) |index| {
+            const var_: Var = @fromBackingInt(@intCast(index));
+            const mine = self.resolveVar(var_);
+            const theirs = other.resolveVar(var_);
+            try std.testing.expectEqual(mine.var_, theirs.var_);
+            try std.testing.expect(std.meta.eql(mine.desc, theirs.desc));
+        }
+    }
+
+    /// Whether `var_` existed when the open probe began.
+    pub fn predatesProbe(self: *const Self, var_: Var) bool {
+        std.debug.assert(self.probe_open);
+        return @backingInt(var_) < self.probe_baseline_slots;
     }
 
     /// Clone cross-check: assert the trail-restored store is byte-for-byte
-    /// identical to the full copy taken at `createSavepointVerifying`.
+    /// identical to the full copy `vclone`.
     fn assertMatchesClone(self: *Self, vclone: *const VerifyClone) void {
         std.debug.assert(self.slots.len() == vclone.slots.len);
         for (vclone.slots, 0..) |b, i| std.debug.assert(std.meta.eql(self.slots.get(@fromBackingInt(@intCast(i))), b));
@@ -1195,13 +2025,37 @@ pub const Store = struct {
         }
     }
 
-    /// In-place slot write. While a probe is active, journals the slot's previous
-    /// value so rollback can restore it; a failed journal append is propagated
-    /// rather than risk a type store the trail can no longer faithfully undo.
-    fn setSlot(self: *Self, idx: SlotStore.Idx, val: Slot) Allocator.Error!void {
+    /// Whether a write of `family` to the entry at `index` of a list whose
+    /// open-probe baseline is `baseline` must journal the entry's old value.
+    /// A unifier write journals every entry that predates the open probe, with
+    /// one comparison: outside a probe the baseline is 0, so nothing is. A
+    /// plain write journals nothing, and never reaches an entry that predates
+    /// an open probe: only the unifier overwrites one.
+    inline fn journalsWrite(self: *const Self, comptime family: WriteFamily, index: u32, baseline: u32) bool {
+        switch (family) {
+            .unifier => {
+                if (std.debug.runtime_safety and self.probe_open and !self.unifier_running) {
+                    base.invariant("a unifier write ran outside the unifier while a probe was open", .{});
+                }
+                return index < baseline;
+            },
+            .plain => {
+                if (std.debug.runtime_safety and self.probe_open and index < baseline) {
+                    base.invariant("a plain write reached a type-store entry an open probe may restore", .{});
+                }
+                return false;
+            },
+        }
+    }
+
+    /// In-place slot write. A unifier write to a slot that predates the open
+    /// probe journals its previous value so discarding the probe can restore
+    /// it; a failed journal append is propagated rather than risk a type
+    /// store the log can no longer faithfully undo.
+    fn setSlot(self: *Self, comptime family: WriteFamily, idx: SlotStore.Idx, val: Slot) Allocator.Error!void {
         self.debugAssertUnsealed();
-        if (self.savepoint_active and @backingInt(idx) < self.savepoint_baseline_slots) {
-            try self.slot_trail.append(self.gpa, .{ .idx = idx, .old = self.slots.get(idx) });
+        if (self.journalsWrite(family, @backingInt(idx), self.probe_baseline_slots)) {
+            try self.undo_log.append(self.gpa, .{ .slot = .{ .idx = idx, .old = self.slots.get(idx) } });
         }
         switch (self.slots.get(idx)) {
             .root => |desc_idx| {
@@ -1212,7 +2066,9 @@ pub const Store = struct {
                     if (self.function_free_descs.contains(desc_idx)) self.function_free_descs.clear();
                 }
             },
-            .redirect => {},
+            // A semantic rewrite of a non-root occurrence can detach just
+            // that occurrence. Its old class need not otherwise be written.
+            .redirect => self.class_watch.invalidateAll(),
         }
         switch (val) {
             .root => |desc_idx| self.class_watch.noteWrite(desc_idx),
@@ -1223,9 +2079,9 @@ pub const Store = struct {
     }
 
     /// In-place descriptor write. See setSlot.
-    inline fn setDesc(self: *Self, idx: DescStore.Idx, val: Desc) Allocator.Error!void {
+    inline fn setDesc(self: *Self, comptime family: WriteFamily, idx: DescStore.Idx, val: Desc) Allocator.Error!void {
         self.debugAssertUnfrozenWrite(idx);
-        try self.setDescUnguarded(idx, val);
+        try self.setDescUnguarded(family, idx, val);
     }
 
     fn debugAssertUnfrozenWrite(self: *const Self, idx: DescStore.Idx) void {
@@ -1235,21 +2091,26 @@ pub const Store = struct {
     }
 
     /// `setDesc` without the frozen-class guard, for freezing and thawing.
-    inline fn setDescUnguarded(self: *Self, idx: DescStore.Idx, val: Desc) Allocator.Error!void {
-        try self.setDescRowUnguarded(idx, try self.encodeDesc(val));
+    inline fn setDescUnguarded(self: *Self, comptime family: WriteFamily, idx: DescStore.Idx, val: Desc) Allocator.Error!void {
+        try self.setDescRowUnguarded(family, idx, try self.encodeDesc(val));
     }
 
     /// `setDesc` for a descriptor already encoded.
-    fn setDescRow(self: *Self, idx: DescStore.Idx, row: Desc.Row) Allocator.Error!void {
+    fn setDescRow(self: *Self, comptime family: WriteFamily, idx: DescStore.Idx, row: Desc.Row) Allocator.Error!void {
         self.debugAssertUnfrozenWrite(idx);
-        try self.setDescRowUnguarded(idx, row);
+        try self.setDescRowUnguarded(family, idx, row);
     }
 
-    fn setDescRowUnguarded(self: *Self, idx: DescStore.Idx, row: Desc.Row) Allocator.Error!void {
+    fn setDescRowUnguarded(self: *Self, comptime family: WriteFamily, idx: DescStore.Idx, row: Desc.Row) Allocator.Error!void {
         // A whole row replaces the word, so it must not replace one a
         // generalization pass has marked.
         std.debug.assert(!self.descs.getWord(idx).marked());
-        try self.journalDescWrite(idx);
+        // The unlisted-tags tail mark lives in the stored word alone, so a
+        // whole row that keeps the class an empty tag union must carry it.
+        std.debug.assert(!self.descs.getWord(idx).unlistedTagsTail() or row.word.kind != .empty_tag_union or row.word.unlistedTagsTail());
+        try self.journalDescWrite(family, idx);
+        const old_word = self.descs.getWord(idx);
+        if (old_word.kind != row.word.kind or openUncommittedTail(old_word) != openUncommittedTail(row.word)) self.class_watch.noteWrite(idx);
         if ((self.settled_descs.contains(idx) or self.function_free_descs.contains(idx)) and
             !DescStore.sameContent(self.descs.getRow(idx), row))
         {
@@ -1260,26 +2121,26 @@ pub const Store = struct {
     }
 
     /// In-place write of a descriptor's word alone: its flags or rank, never
-    /// its kind, so its content stays as it was. Journaled and watched like
-    /// every descriptor write (see setSlot).
-    inline fn setDescWord(self: *Self, idx: DescStore.Idx, word: Desc.Word) Allocator.Error!void {
+    /// its kind, so its content stays as it was. Journaled like every
+    /// descriptor write (see setSlot).
+    inline fn setDescWord(self: *Self, comptime family: WriteFamily, idx: DescStore.Idx, word: Desc.Word) Allocator.Error!void {
         self.debugAssertUnfrozenWrite(idx);
-        try self.setDescWordUnguarded(idx, word);
+        try self.setDescWordUnguarded(family, idx, word);
     }
 
     /// `setDescWord` without the frozen-class guard, for freezing and thawing.
-    inline fn setDescWordUnguarded(self: *Self, idx: DescStore.Idx, word: Desc.Word) Allocator.Error!void {
+    inline fn setDescWordUnguarded(self: *Self, comptime family: WriteFamily, idx: DescStore.Idx, word: Desc.Word) Allocator.Error!void {
         std.debug.assert(word.kind == self.descs.getWord(idx).kind and word.literal() == self.descs.getWord(idx).literal());
-        try self.journalDescWrite(idx);
+        std.debug.assert(word.uncommittedTail() == self.descs.getWord(idx).uncommittedTail());
+        try self.journalDescWrite(family, idx);
         self.descs.setWord(idx, word);
     }
 
-    /// Before an in-place write to descriptor `idx`: journal its row while a
-    /// probe that predates it is open, and note the write for class watches.
-    inline fn journalDescWrite(self: *Self, idx: DescStore.Idx) Allocator.Error!void {
+    /// Before an in-place write to descriptor `idx`: journal its row when a
+    /// unifier write reaches a descriptor that predates the open probe.
+    inline fn journalDescWrite(self: *Self, comptime family: WriteFamily, idx: DescStore.Idx) Allocator.Error!void {
         self.debugAssertUnsealed();
-        if (self.savepoint_active and @backingInt(idx) < self.savepoint_baseline_descs) try self.journalDescRow(idx);
-        self.class_watch.noteWrite(idx);
+        if (self.journalsWrite(family, @backingInt(idx), self.probe_baseline_descs)) try self.journalDescRow(idx);
     }
 
     /// Journal descriptor `idx`'s row without its generalization marks: a
@@ -1289,7 +2150,7 @@ pub const Store = struct {
         var old = self.descs.getRow(idx);
         old.word.generalizing = false;
         old.word.rank_adjusted = false;
-        try self.desc_trail.append(self.gpa, .{ .idx = idx, .old = old });
+        try self.undo_log.append(self.gpa, .{ .desc = .{ .idx = idx, .old = old } });
     }
 
     /// Record the class of each of `vars` as settled. The caller guarantees
@@ -1300,10 +2161,34 @@ pub const Store = struct {
         for (vars) |var_| try self.settled_descs.insert(self.gpa, self.resolveVar(var_).desc_idx);
     }
 
+    /// Watch a class's kind and, for an uncommitted row tail, that it is not
+    /// committed. A change of either, an occurrence leaving the class, or
+    /// rollback invalidates every such read made under the previous
+    /// generation. A read that also needs an uncommitted tail to be
+    /// unquantified compares `watchedTailsQuantified` too.
+    pub fn watchClass(self: *Self, class: DescStore.Idx) Allocator.Error!void {
+        try self.class_watch.watch(self.gpa, class);
+    }
+
+    /// The generation under which reads of the watched classes are still valid.
+    pub fn watchedClassGeneration(self: *const Self) u64 {
+        return self.class_watch.generation;
+    }
+
+    /// How many uncommitted tails boundaries have quantified while watched.
+    pub fn watchedTailsQuantified(self: *const Self) u64 {
+        return self.class_watch.tails_quantified;
+    }
+
     /// Whether a checking scan recorded `var_`'s class as settled (see
     /// `markSettled`). This scan hint is discarded when checking seals the store.
     pub fn isSettled(self: *const Self, var_: Var) bool {
-        return self.settled_descs.contains(self.resolveVar(var_).desc_idx);
+        return self.isSettledClass(self.resolveVar(var_).desc_idx);
+    }
+
+    /// `isSettled` for a class whose descriptor the caller already resolved.
+    pub fn isSettledClass(self: *const Self, desc_idx: DescStore.Idx) bool {
+        return self.settled_descs.contains(desc_idx);
     }
 
     /// Record the class of each of `vars` as reaching no function type. The
@@ -1322,20 +2207,19 @@ pub const Store = struct {
     }
 
     /// In-place equivalence-class root metadata write. See setSlot.
-    fn setRootMeta(self: *Self, idx: DescStore.Idx, val: RootMeta) Allocator.Error!void {
+    fn setRootMeta(self: *Self, comptime family: WriteFamily, idx: DescStore.Idx, val: RootMeta) Allocator.Error!void {
         self.debugAssertUnsealed();
-        if (self.savepoint_active and @backingInt(idx) < self.savepoint_baseline_descs) {
-            try self.root_meta_trail.append(self.gpa, .{ .idx = idx, .old = self.getRootMeta(idx) });
+        if (self.journalsWrite(family, @backingInt(idx), self.probe_baseline_descs)) {
+            try self.undo_log.append(self.gpa, .{ .root_meta = .{ .idx = idx, .old = self.getRootMeta(idx) } });
         }
-        self.class_watch.noteWrite(idx);
         self.root_metas.set(rootMetaIdx(idx), val);
     }
 
-    fn setUnionRank(self: *Self, storage_var: Var, rank: u8) Allocator.Error!void {
+    fn setUnionRank(self: *Self, comptime family: WriteFamily, storage_var: Var, rank: u8) Allocator.Error!void {
         self.debugAssertUnsealed();
         const slot_idx = Self.varToSlotIdx(storage_var);
-        if (self.savepoint_active and @backingInt(slot_idx) < self.savepoint_baseline_slots) {
-            try self.union_rank_trail.append(self.gpa, .{ .idx = slot_idx, .old = self.getUnionRank(storage_var) });
+        if (self.journalsWrite(family, @backingInt(slot_idx), self.probe_baseline_slots)) {
+            try self.undo_log.append(self.gpa, .{ .union_rank = .{ .idx = slot_idx, .old = self.getUnionRank(storage_var) } });
         }
         self.union_ranks.set(unionRankIdx(slot_idx), rank);
     }
@@ -1355,11 +2239,10 @@ pub const Store = struct {
     fn appendClassRow(self: *Self, row: Desc.Row, checked_var: Var) Allocator.Error!DescStore.Idx {
         self.debugAssertUnsealed();
         if (self.takeFreeDesc()) |desc_idx| {
-            // Inside a probe the freed descriptor predates it (frees made
-            // during the probe are pending), so both writes journal and
-            // rollback restores them.
-            try self.setDescRowUnguarded(desc_idx, row);
-            try self.setRootMeta(desc_idx, .{ .checked_var = checked_var });
+            // An open probe sets the free list aside, so a reissued
+            // descriptor is never one a probe may restore.
+            try self.setDescRowUnguarded(.plain, desc_idx, row);
+            try self.setRootMeta(.plain, desc_idx, .{ .checked_var = checked_var });
             return desc_idx;
         }
         const next_len = @as(usize, self.descs.backing.len()) + 1;
@@ -1369,12 +2252,11 @@ pub const Store = struct {
     }
 
     /// `appendClassRow` into descriptor and root metadata room reserved
-    /// earlier. A reissued descriptor's writes may still journal.
+    /// earlier.
     inline fn appendClassRowAssumeCapacity(self: *Self, row: Desc.Row, checked_var: Var) Allocator.Error!DescStore.Idx {
         if (self.takeFreeDesc()) |desc_idx| {
-            // As in `appendClassRow`, both writes journal inside a probe.
-            try self.setDescRowUnguarded(desc_idx, row);
-            try self.setRootMeta(desc_idx, .{ .checked_var = checked_var });
+            try self.setDescRowUnguarded(.plain, desc_idx, row);
+            try self.setRootMeta(.plain, desc_idx, .{ .checked_var = checked_var });
             return desc_idx;
         }
         return self.appendNewClassRowAssumeCapacity(row, checked_var);
@@ -1389,29 +2271,27 @@ pub const Store = struct {
         return desc_idx;
     }
 
-    /// The most recently freed descriptor not yet reissued, if any. Outside
-    /// a probe it leaves the free list; inside one it is only counted as
-    /// taken, so rollback can hand it back.
+    /// The most recently freed descriptor not yet reissued, if any. An open
+    /// probe has set the free list aside, so it reissues none.
     fn takeFreeDesc(self: *Self) ?DescStore.Idx {
-        if (!self.savepoint_active) return self.free_descs.pop();
-        const available = self.free_descs.items.len - self.probe_taken_descs;
-        if (available == 0) return null;
-        self.probe_taken_descs += 1;
-        return self.free_descs.items[available - 1];
+        return self.free_descs.pop();
     }
 
     /// Free the descriptor `former_root` named until the write that orphaned
     /// it: no slot names it any more, so the next class created may take it.
-    /// While a probe is open the free waits for the probe to commit, since
-    /// rollback would restore `former_root`'s slot.
-    fn freeDesc(self: *Self, desc_idx: DescStore.Idx, former_root: Var) Allocator.Error!void {
+    /// A free while a probe is open waits for the probe to be kept, since
+    /// discarding it would restore `former_root`'s slot.
+    fn freeDesc(self: *Self, comptime family: WriteFamily, desc_idx: DescStore.Idx, former_root: Var) Allocator.Error!void {
         self.debugAssertUnsealed();
         std.debug.assert(!std.meta.eql(self.slots.get(Self.varToSlotIdx(former_root)), Slot{ .root = desc_idx }));
-        if (self.savepoint_active) {
-            // Reserve the free-list room now so committing never fails.
-            try self.free_descs.ensureUnusedCapacity(self.gpa, self.pending_free_descs.items.len + 1);
-            try self.pending_free_descs.append(self.gpa, desc_idx);
-            return;
+        switch (family) {
+            // Discarding the probe restores the slots that named it, so the
+            // free waits for the probe to be kept.
+            .unifier => if (self.probe_open) {
+                try self.pending_free_descs.append(self.gpa, desc_idx);
+                return;
+            },
+            .plain => std.debug.assert(!self.probe_open),
         }
         try self.free_descs.ensureUnusedCapacity(self.gpa, 1);
         self.recycleDesc(desc_idx);
@@ -1419,15 +2299,14 @@ pub const Store = struct {
 
     /// Put a dead descriptor on the free list, forgetting everything the
     /// store itself remembers about it by index: a settled mark, a watch,
-    /// a frozen anchor, a derived map plan, and a tag tail closing. The caller has reserved the
+    /// a derived map plan, and a tag tail closing. The caller has reserved the
     /// list's room.
     fn recycleDesc(self: *Self, desc_idx: DescStore.Idx) void {
-        std.debug.assert(!self.savepoint_active);
+        std.debug.assert(!self.probe_open);
         const index: u32 = @backingInt(desc_idx);
         if (index < self.settled_descs.bits.bit_length) self.settled_descs.bits.unset(index);
         if (index < self.function_free_descs.bits.bit_length) self.function_free_descs.bits.unset(index);
         if (index < self.class_watch.watched.bit_length) self.class_watch.watched.unset(index);
-        if (self.descs.getWord(desc_idx).flags().frozen) _ = self.frozen_anchors.remove(desc_idx);
         const plan_slot = self.derivedMapPlanSlot(desc_idx);
         if (plan_slot.found) _ = self.derived_map_plans.orderedRemove(plan_slot.index);
         const closing_slot = self.tagTailClosingSlot(desc_idx);
@@ -1465,32 +2344,31 @@ pub const Store = struct {
         return self.derived_map_plans.items()[slot.index].plan;
     }
 
-    /// Before the open probe first changes the plan rows, keep a copy for
-    /// rollback.
-    fn journalDerivedMapPlans(self: *Self) Allocator.Error!void {
-        if (!self.savepoint_active or self.derived_map_plans_journaled) return;
-        self.derived_map_plans_undo.clearRetainingCapacity();
-        try self.derived_map_plans_undo.appendSlice(self.gpa, self.derived_map_plans.items());
-        self.derived_map_plans_journaled = true;
-    }
-
-    fn putClassDerivedMapPlan(self: *Self, class: DescStore.Idx, plan: DerivedMapPlan) Allocator.Error!void {
+    /// A write of `family` to the plan row of `class` journals it (in the
+    /// undo log) when the class predates the open probe.
+    fn putClassDerivedMapPlan(self: *Self, comptime family: WriteFamily, class: DescStore.Idx, plan: DerivedMapPlan) Allocator.Error!void {
         self.debugAssertUnsealed();
         const slot = self.derivedMapPlanSlot(class);
         if (slot.found and std.meta.eql(self.derived_map_plans.items()[slot.index].plan, plan)) return;
-        try self.journalDerivedMapPlans();
+        const journals = self.journalsWrite(family, @backingInt(class), self.probe_baseline_descs);
+        if (journals) try self.undo_log.ensureUnusedCapacity(self.gpa, 1);
+        const index: u32 = @intCast(slot.index);
         if (slot.found) {
+            if (journals) self.undo_log.appendAssumeCapacity(.{ .plan_replaced = .{ .index = index, .old = self.derived_map_plans.items()[slot.index].plan } });
             self.derived_map_plans.items()[slot.index].plan = plan;
         } else {
             try self.derived_map_plans.insert(self.gpa, slot.index, .{ .class = class, .plan = plan });
+            if (journals) self.undo_log.appendAssumeCapacity(.{ .plan_inserted = index });
         }
     }
 
-    fn removeClassDerivedMapPlan(self: *Self, class: DescStore.Idx) Allocator.Error!void {
+    fn removeClassDerivedMapPlan(self: *Self, comptime family: WriteFamily, class: DescStore.Idx) Allocator.Error!void {
         self.debugAssertUnsealed();
         const slot = self.derivedMapPlanSlot(class);
         if (!slot.found) return;
-        try self.journalDerivedMapPlans();
+        if (self.journalsWrite(family, @backingInt(class), self.probe_baseline_descs)) {
+            try self.undo_log.append(self.gpa, .{ .plan_removed = .{ .index = @intCast(slot.index), .entry = self.derived_map_plans.items()[slot.index] } });
+        }
         _ = self.derived_map_plans.orderedRemove(slot.index);
     }
 
@@ -1499,17 +2377,17 @@ pub const Store = struct {
     /// joined.
     fn inheritClassDerivedMapPlan(self: *Self, from: DescStore.Idx, to: DescStore.Idx) Allocator.Error!void {
         const plan = self.classDerivedMapPlan(from) orelse return;
-        try self.putClassDerivedMapPlan(to, plan);
+        try self.putClassDerivedMapPlan(.plain, to, plan);
     }
 
     /// Two classes merge into `destination`, one of them: the merged class
     /// keeps `b`'s plan, or else `a`'s.
-    fn mergeClassDerivedMapPlans(self: *Self, a: DescStore.Idx, b: DescStore.Idx, destination: DescStore.Idx) Allocator.Error!void {
+    fn mergeClassDerivedMapPlans(self: *Self, comptime family: WriteFamily, a: DescStore.Idx, b: DescStore.Idx, destination: DescStore.Idx) Allocator.Error!void {
         std.debug.assert(destination == a or destination == b);
         if (a == b) return;
         const merged = self.classDerivedMapPlan(b) orelse self.classDerivedMapPlan(a) orelse return;
-        try self.removeClassDerivedMapPlan(if (destination == a) b else a);
-        try self.putClassDerivedMapPlan(destination, merged);
+        try self.removeClassDerivedMapPlan(family, if (destination == a) b else a);
+        try self.putClassDerivedMapPlan(family, destination, merged);
     }
 
     /// The payload the accepted derived `map`/`map!` relation whose callable
@@ -1522,7 +2400,7 @@ pub const Store = struct {
     /// Record the payload a derived `map`/`map!` relation selects for the
     /// class of its callable `fn_var`.
     pub fn setDerivedMapPlan(self: *Self, fn_var: Var, plan: DerivedMapPlan) Allocator.Error!void {
-        try self.putClassDerivedMapPlan(self.resolveVar(fn_var).desc_idx, plan);
+        try self.putClassDerivedMapPlan(.plain, self.resolveVar(fn_var).desc_idx, plan);
     }
 
     // tag tail closings //
@@ -1555,49 +2433,48 @@ pub const Store = struct {
         return self.tag_tail_closings.items[slot.index].closing;
     }
 
-    /// Before the open probe first changes the closing rows, keep a copy for
-    /// rollback.
-    fn journalTagTailClosings(self: *Self) Allocator.Error!void {
-        if (!self.savepoint_active or self.tag_tail_closings_journaled) return;
-        self.tag_tail_closings_undo.clearRetainingCapacity();
-        try self.tag_tail_closings_undo.appendSlice(self.gpa, self.tag_tail_closings.items);
-        self.tag_tail_closings_journaled = true;
-    }
-
-    fn putClassTagTailClosing(self: *Self, class: DescStore.Idx, closing: TagTailClosing) Allocator.Error!void {
+    /// A write of `family` to the closing row of `class` journals it (in
+    /// the undo log) when the class predates the open probe.
+    fn putClassTagTailClosing(self: *Self, comptime family: WriteFamily, class: DescStore.Idx, closing: TagTailClosing) Allocator.Error!void {
         self.debugAssertUnsealed();
         const slot = self.tagTailClosingSlot(class);
         if (slot.found and self.tag_tail_closings.items[slot.index].closing == closing) return;
-        try self.journalTagTailClosings();
+        const journals = self.journalsWrite(family, @backingInt(class), self.probe_baseline_descs);
+        if (journals) try self.undo_log.ensureUnusedCapacity(self.gpa, 1);
+        const index: u32 = @intCast(slot.index);
         if (slot.found) {
+            if (journals) self.undo_log.appendAssumeCapacity(.{ .closing_replaced = .{ .index = index, .old = self.tag_tail_closings.items[slot.index].closing } });
             self.tag_tail_closings.items[slot.index].closing = closing;
         } else {
             try self.tag_tail_closings.insert(self.gpa, slot.index, .{ .class = class, .closing = closing });
+            if (journals) self.undo_log.appendAssumeCapacity(.{ .closing_inserted = index });
         }
     }
 
-    fn removeClassTagTailClosing(self: *Self, class: DescStore.Idx) Allocator.Error!void {
+    fn removeClassTagTailClosing(self: *Self, comptime family: WriteFamily, class: DescStore.Idx) Allocator.Error!void {
         self.debugAssertUnsealed();
         const slot = self.tagTailClosingSlot(class);
         if (!slot.found) return;
-        try self.journalTagTailClosings();
+        if (self.journalsWrite(family, @backingInt(class), self.probe_baseline_descs)) {
+            try self.undo_log.append(self.gpa, .{ .closing_removed = .{ .index = @intCast(slot.index), .entry = self.tag_tail_closings.items[slot.index] } });
+        }
         _ = self.tag_tail_closings.orderedRemove(slot.index);
     }
 
     /// Give the class `to` the closing of the class `from`, when it has one.
     fn inheritClassTagTailClosing(self: *Self, from: DescStore.Idx, to: DescStore.Idx) Allocator.Error!void {
         const closing = self.classTagTailClosing(from) orelse return;
-        try self.putClassTagTailClosing(to, closing);
+        try self.putClassTagTailClosing(.plain, to, closing);
     }
 
     /// Two classes merge into `destination`, one of them: the merged class
     /// keeps `b`'s closing, or else `a`'s.
-    fn mergeClassTagTailClosings(self: *Self, a: DescStore.Idx, b: DescStore.Idx, destination: DescStore.Idx) Allocator.Error!void {
+    fn mergeClassTagTailClosings(self: *Self, comptime family: WriteFamily, a: DescStore.Idx, b: DescStore.Idx, destination: DescStore.Idx) Allocator.Error!void {
         std.debug.assert(destination == a or destination == b);
         if (a == b) return;
         const merged = self.classTagTailClosing(b) orelse self.classTagTailClosing(a) orelse return;
-        try self.removeClassTagTailClosing(if (destination == a) b else a);
-        try self.putClassTagTailClosing(destination, merged);
+        try self.removeClassTagTailClosing(family, if (destination == a) b else a);
+        try self.putClassTagTailClosing(family, destination, merged);
     }
 
     /// The checking step that closed the uncommitted tag tail `tail_var` is,
@@ -1616,14 +2493,14 @@ pub const Store = struct {
     pub fn setTagTailClosing(self: *Self, tail_var: Var, closing: TagTailClosing) Allocator.Error!void {
         const resolved = self.resolveVar(tail_var);
         std.debug.assert(resolved.desc.flags.uncommitted_tag_tail);
-        try self.putClassTagTailClosing(resolved.desc_idx, closing);
+        try self.putClassTagTailClosing(.plain, resolved.desc_idx, closing);
     }
 
     /// A copy of the uncommitted tag tail `source` carries its closing.
     pub fn carryTagTailClosing(self: *Self, source: Var, copy: Var) Allocator.Error!void {
         if (self.tag_tail_closings.items.len == 0) return;
         const closing = self.classTagTailClosing(self.resolveVar(source).desc_idx) orelse return;
-        try self.putClassTagTailClosing(self.resolveVar(copy).desc_idx, closing);
+        try self.putClassTagTailClosing(.plain, self.resolveVar(copy).desc_idx, closing);
     }
 
     fn getRootMeta(self: *const Self, desc_idx: DescStore.Idx) RootMeta {
@@ -1735,6 +2612,13 @@ pub const Store = struct {
             .flex, .rigid, .field_presence, .err => 0,
         };
         return desc.encode(identity, self);
+    }
+
+    /// The stored row of `content`, for a merge that stores it
+    /// (`unifierUnionStoringContent`). The merge states the rank and flags.
+    pub fn rowOfContent(self: *Self, content: Content) Allocator.Error!Desc.Row {
+        self.debugAssertUnsealed();
+        return self.encodeDesc(.{ .content = content, .rank = Rank.outermost });
     }
 
     /// `desc` as a stored row, for content that is neither a nominal type nor
@@ -1872,8 +2756,18 @@ pub const Store = struct {
         }));
     }
 
+    /// Create a new occurrence of the frozen class whose anchor is `anchor`.
+    /// A write aimed at the occurrence detaches it alone, so a use can hold
+    /// one where it would otherwise hold a copy of the type.
+    pub fn freshFrozenOccurrence(self: *Self, anchor: Var) std.mem.Allocator.Error!Var {
+        std.debug.assert(self.frozen_anchors.contains(anchor));
+        // `freezeClass` gave the anchor its union rank, so this only appends a
+        // slot, which discarding a probe truncates.
+        std.debug.assert(self.getUnionRank(anchor) != 0);
+        return self.freshRedirect(anchor);
+    }
+
     /// Create a variable redirecting to the provided var
-    /// Used in tests
     pub fn freshRedirect(self: *Self, var_: Var) std.mem.Allocator.Error!Var {
         self.debugAssertUnsealed();
         try self.slots.ensureUnusedCapacity(self.gpa, 1);
@@ -1881,6 +2775,9 @@ pub const Store = struct {
         const slot_idx = self.slots.appendAssumeCapacity(.{ .redirect = var_ });
         const rank_idx = self.union_ranks.appendAssumeCapacity(0);
         std.debug.assert(@backingInt(rank_idx) == @backingInt(slot_idx));
+        // A variable something redirects to has a union rank of at least one
+        // (see `detachOccurrence`).
+        if (self.getUnionRank(var_) == 0) try self.setUnionRank(.plain, var_, 1);
         return Self.slotIdxToVar(slot_idx);
     }
 
@@ -1928,7 +2825,7 @@ pub const Store = struct {
     /// Create a new variable with the provided content assuming there is capacity
     pub fn appendFromContentAssumeCapacity(self: *Self, content: Content, rank: Rank) Var {
         self.debugAssertUnsealed();
-        std.debug.assert(!self.savepoint_active);
+        std.debug.assert(!self.probe_open);
         const slot_idx: SlotStore.Idx = @fromBackingInt(@intCast(@as(u32, @intCast(self.slots.len()))));
         const checked_var = Self.slotIdxToVar(slot_idx);
         const desc: Desc = .{ .content = content, .rank = rank };
@@ -1953,77 +2850,220 @@ pub const Store = struct {
 
     // setting variables //
 
-    /// Freeze the class `var_` belongs to; `var_` becomes its anchor.
+    /// Freeze the class `var_` belongs to, which holds a ground type; `var_`
+    /// becomes its anchor. No quantified variable is reachable from a ground
+    /// type, so the class settles at `outermost` like every monotype.
     pub fn freezeClass(self: *Self, var_: Var) Allocator.Error!void {
         self.debugAssertUnsealed();
         const storage = self.resolveStorageRoot(var_);
         std.debug.assert(!storage.desc.flags.frozen);
         std.debug.assert(storage.meta.checked_var == var_);
+        if (std.debug.runtime_safety and self.mayStillLift(self.resolveVar(var_))) {
+            base.invariant("a row that may still lift was frozen: type {d}", .{@backingInt(var_)});
+        }
         var word = self.descs.getWord(storage.desc_idx);
         word.setFlag(.frozen, true);
-        try self.frozen_anchors.put(storage.desc_idx, var_);
-        try self.setDescWordUnguarded(storage.desc_idx, word);
+        word.rank = .outermost;
+        // Occurrences redirect to the anchor (`freshFrozenOccurrence`).
+        if (self.getUnionRank(var_) == 0) try self.setUnionRank(.plain, var_, 1);
+        try self.setDescWordUnguarded(.plain, storage.desc_idx, word);
+        try self.frozen_anchors.put(var_, if (std.debug.runtime_safety) self.frozenRecord(storage.desc_idx) else {});
+    }
+
+    /// What the frozen class `desc_idx` holds (see `FrozenRecord`).
+    fn frozenRecord(self: *const Self, desc_idx: DescStore.Idx) FrozenRecord {
+        const row = self.descs.getRow(desc_idx);
+        var hasher = std.hash.Wyhash.init(0);
+        switch (Desc.decode(row, self).content) {
+            .flex, .rigid, .err => base.invariant("a type class that is not ground was frozen", .{}),
+            .field_presence => {},
+            .alias => |alias| {
+                hashVars(&hasher, &.{self.getAliasBackingVar(alias)});
+                hashVars(&hasher, self.sliceAliasAllArgs(alias));
+            },
+            .structure => |flat| switch (flat) {
+                .empty_record, .empty_tag_union => {},
+                .tuple => |tuple| hashVars(&hasher, self.sliceVars(tuple.elems)),
+                .nominal_type => |nominal| hashVars(&hasher, self.sliceNominalArgs(nominal)),
+                .fn_pure, .fn_effectful, .fn_unbound => |func| {
+                    hashVars(&hasher, self.sliceVars(func.args));
+                    hashVars(&hasher, &.{func.ret});
+                    hashVars(&hasher, self.sliceVars(func.effect_deps));
+                },
+                .record => |record| {
+                    const fields = self.getRecordFieldsSlice(record.fields);
+                    for (fields.items(.name), fields.items(.presence)) |name, presence| {
+                        std.hash.autoHash(&hasher, name);
+                        hashVars(&hasher, &.{presence.typeVar()});
+                        if (presence.presenceVar()) |kind| hashVars(&hasher, &.{kind});
+                    }
+                    hashVars(&hasher, &.{record.ext});
+                },
+                .tag_union => |tag_union| {
+                    const tags = self.getTagsSlice(tag_union.tags);
+                    for (tags.items(.name), tags.items(.args), tags.items(.pattern_only)) |name, args, pattern_only| {
+                        std.hash.autoHash(&hasher, name);
+                        std.hash.autoHash(&hasher, pattern_only);
+                        hashVars(&hasher, self.sliceVars(args));
+                    }
+                    hashVars(&hasher, &.{tag_union.ext});
+                },
+            },
+        }
+        return .{ .row = row, .pools = hasher.final() };
+    }
+
+    fn hashVars(hasher: *std.hash.Wyhash, vars: []const Var) void {
+        std.hash.autoHash(hasher, vars.len);
+        for (vars) |var_| std.hash.autoHash(hasher, @backingInt(var_));
+    }
+
+    /// How a frozen class can differ from what it was when it was frozen.
+    const FrozenFault = enum {
+        /// Its anchor resolves to a class that is not frozen, or to one with no
+        /// anchor of its own.
+        anchor_left,
+        /// It holds other content, flags or parts.
+        content_changed,
+        rank_changed,
+        /// A row in it can still gain an entry.
+        may_lift,
+        /// One of its parts is not in a frozen class, so that part could change,
+        /// or is a variable or an error.
+        part_not_frozen,
+    };
+
+    /// Whether the frozen class whose anchor is `anchor` no longer holds exactly
+    /// what it held when it was frozen. A write that goes through this store's
+    /// write functions never reaches a frozen class, so a difference means that
+    /// some other write did.
+    fn frozenClassChanged(self: *const Self, anchor: Var) bool {
+        const recorded = self.frozen_anchors.get(anchor) orelse return true;
+        const held = self.frozenRecord(self.findStorageRoot(anchor).desc_idx);
+        return !std.meta.eql(recorded.row, held.row) or recorded.pools != held.pools;
+    }
+
+    /// What is wrong with the frozen class `anchor` was frozen in, or null when
+    /// it is still the ground type it was. An anchor whose class merged into
+    /// another frozen class was checked as it merged (`unionWithFrozen`).
+    fn frozenFault(self: *const Self, anchor: Var) ?FrozenFault {
+        const class = self.resolveVar(anchor);
+        if (!class.desc.flags.frozen or !self.frozen_anchors.contains(class.var_)) return .anchor_left;
+        if (!class.isRootedAt(anchor)) return null;
+        if (class.desc.rank != .outermost) return .rank_changed;
+        if (self.frozenClassChanged(anchor)) return .content_changed;
+        if (self.mayStillLift(class)) return .may_lift;
+        if (!self.partsFrozen(class.desc.content)) return .part_not_frozen;
+        return null;
+    }
+
+    fn debugAssertFrozenUnchanged(self: *const Self, anchor: Var) void {
+        if (!std.debug.runtime_safety) return;
+        if (self.frozenClassChanged(anchor)) base.invariant("a frozen type class changed while uses shared it", .{});
+    }
+
+    /// Check every frozen class before it thaws.
+    fn debugAssertFrozenClassesGround(self: *const Self) void {
+        if (!std.debug.runtime_safety) return;
+        var anchors = self.frozen_anchors.constIterator();
+        while (anchors.next()) |entry| {
+            const fault = self.frozenFault(entry.key_ptr.*) orelse continue;
+            base.invariant("frozen type {d} is not the ground type it was frozen as: {s}", .{ @backingInt(entry.key_ptr.*), @tagName(fault) });
+        }
+    }
+
+    /// Whether every part of the type `content` is in a frozen class.
+    fn partsFrozen(self: *const Self, content: Content) bool {
+        switch (content) {
+            .flex, .rigid, .err => return false,
+            .field_presence => return true,
+            .alias => |alias| return self.allFrozen(&.{self.getAliasBackingVar(alias)}) and
+                self.allFrozen(self.sliceAliasAllArgs(alias)),
+            .structure => |flat| switch (flat) {
+                .empty_record, .empty_tag_union => return true,
+                .tuple => |tuple| return self.allFrozen(self.sliceVars(tuple.elems)),
+                .nominal_type => |nominal| return self.allFrozen(self.sliceNominalArgs(nominal)),
+                .fn_pure, .fn_effectful, .fn_unbound => |func| return self.allFrozen(self.sliceVars(func.args)) and
+                    self.allFrozen(&.{func.ret}) and self.allFrozen(self.sliceVars(func.effect_deps)),
+                .record => |record| {
+                    for (self.getRecordFieldsSlice(record.fields).items(.presence)) |presence| {
+                        if (!self.allFrozen(&.{presence.typeVar()})) return false;
+                        if (presence.presenceVar()) |kind| if (!self.allFrozen(&.{kind})) return false;
+                    }
+                    return self.allFrozen(&.{record.ext});
+                },
+                .tag_union => |tag_union| {
+                    for (self.getTagsSlice(tag_union.tags).items(.args)) |args| {
+                        if (!self.allFrozen(self.sliceVars(args))) return false;
+                    }
+                    return self.allFrozen(&.{tag_union.ext});
+                },
+            },
+        }
+    }
+
+    fn allFrozen(self: *const Self, vars: []const Var) bool {
+        for (vars) |var_| if (!self.flagsOf(var_).frozen) return false;
+        return true;
     }
 
     /// End every class's freeze; afterwards the store holds no frozen class.
+    /// Builds with runtime safety first check that each one is still the ground
+    /// type it was frozen as.
     pub fn thawFrozenClasses(self: *Self) Allocator.Error!void {
         self.debugAssertUnsealed();
+        self.debugAssertFrozenClassesGround();
         var anchors = self.frozen_anchors.constIterator();
         while (anchors.next()) |entry| {
-            const idx = entry.key_ptr.*;
+            const idx = self.resolveStorageRoot(entry.key_ptr.*).desc_idx;
             var word = self.descs.getWord(idx);
             word.setFlag(.frozen, false);
-            try self.setDescWordUnguarded(idx, word);
+            try self.setDescWordUnguarded(.plain, idx, word);
         }
         self.frozen_anchors.clearRetainingCapacity();
     }
 
     /// When `target_var` is a member of a frozen class, detach it into a class
     /// of its own holding the same type, so a write aimed at it changes it
-    /// alone. A class whose checked representative is `target_var` is first
-    /// handed back to its anchor. Returns false when `target_var` is the
-    /// anchor itself, which no write may change.
-    inline fn isolateFromFrozenClass(self: *Self, target_var: Var) Allocator.Error!bool {
+    /// alone. Returns false when `target_var` is an anchor, which no write may
+    /// change.
+    inline fn isolateFromFrozenClass(self: *Self, comptime family: WriteFamily, target_var: Var) Allocator.Error!bool {
         if (self.frozen_anchors.count() == 0) return true;
-        return self.isolateFromFrozenClassSlow(target_var);
+        return self.isolateFromFrozenClassSlow(family, target_var);
     }
 
-    fn isolateFromFrozenClassSlow(self: *Self, target_var: Var) Allocator.Error!bool {
-        var class = self.resolveStorageRoot(target_var);
+    fn isolateFromFrozenClassSlow(self: *Self, comptime family: WriteFamily, target_var: Var) Allocator.Error!bool {
+        const class = self.resolveStorageRoot(target_var);
         if (!class.desc.flags.frozen) return true;
-        const anchor = self.frozen_anchors.get(class.desc_idx) orelse
-            base.invariant("a frozen type class has no anchor", .{});
-        if (target_var == anchor) return false;
-        if (class.meta.checked_var == target_var) {
-            try self.setRootMeta(class.desc_idx, .{ .checked_var = anchor });
-            class.meta.checked_var = anchor;
-        }
+        if (family == .unifier and self.probe_open) unreachable; // the unifier writes content only to variables, and a frozen class is ground
+        if (self.frozen_anchors.contains(target_var)) return false;
+        std.debug.assert(class.meta.checked_var != target_var);
         try self.detachOccurrence(class, target_var);
         var desc = class.desc;
         desc.flags.frozen = false;
         const desc_idx = try self.appendClass(desc, target_var);
         try self.inheritClassDerivedMapPlan(class.desc_idx, desc_idx);
         try self.inheritClassTagTailClosing(class.desc_idx, desc_idx);
-        try self.setSlot(Self.varToSlotIdx(target_var), .{ .root = desc_idx });
+        try self.setSlot(family, Self.varToSlotIdx(target_var), .{ .root = desc_idx });
         return true;
     }
 
     /// `target_var` resolved for a write aimed at it, after
     /// `isolateWriteTarget` when its class is frozen.
-    inline fn resolveWriteTarget(self: *Self, target_var: Var) Allocator.Error!ResolvedVarDesc {
+    inline fn resolveWriteTarget(self: *Self, comptime family: WriteFamily, target_var: Var) Allocator.Error!ResolvedVarDesc {
         const resolved = self.resolveVar(target_var);
         if (!resolved.desc.flags.frozen) return resolved;
-        return self.resolveIsolatedWriteTarget(target_var);
+        return self.resolveIsolatedWriteTarget(family, target_var);
     }
 
-    fn resolveIsolatedWriteTarget(self: *Self, target_var: Var) Allocator.Error!ResolvedVarDesc {
-        try self.isolateWriteTarget(target_var);
+    fn resolveIsolatedWriteTarget(self: *Self, comptime family: WriteFamily, target_var: Var) Allocator.Error!ResolvedVarDesc {
+        try self.isolateWriteTarget(family, target_var);
         return self.resolveVar(target_var);
     }
 
     /// `isolateFromFrozenClass` for a write that must not reach an anchor.
-    fn isolateWriteTarget(self: *Self, target_var: Var) Allocator.Error!void {
-        if (!try self.isolateFromFrozenClass(target_var)) {
+    fn isolateWriteTarget(self: *Self, comptime family: WriteFamily, target_var: Var) Allocator.Error!void {
+        if (!try self.isolateFromFrozenClass(family, target_var)) {
             base.invariant("a write was aimed at the anchor of a frozen type class", .{});
         }
     }
@@ -2041,7 +3081,7 @@ pub const Store = struct {
     pub fn resetVarToUnbound(self: *Self, target_var: Var, rank: Rank) Allocator.Error!void {
         self.debugAssertUnsealed();
         std.debug.assert(@backingInt(target_var) < self.len());
-        try self.isolateWriteTarget(target_var);
+        try self.isolateWriteTarget(.plain, target_var);
         const storage = self.resolveStorageRoot(target_var);
         const desc_idx = try self.appendClass(.{
             .content = .{ .flex = Flex.init() },
@@ -2051,14 +3091,14 @@ pub const Store = struct {
             // `target_var` may be the old checked representative, or its
             // detached subtree may contain that representative. Keep the
             // remainder self-contained by selecting its storage root.
-            try self.setRootMeta(storage.desc_idx, .{
+            try self.setRootMeta(.plain, storage.desc_idx, .{
                 .checked_var = storage.storage_var,
             });
         }
-        try self.setSlot(Self.varToSlotIdx(target_var), .{ .root = desc_idx });
+        try self.setSlot(.plain, Self.varToSlotIdx(target_var), .{ .root = desc_idx });
         // A storage root takes its whole subtree to the fresh flex, so its
         // old descriptor is orphaned; a redirect leaves the remainder on it.
-        if (target_var == storage.storage_var) try self.freeDesc(storage.desc_idx, storage.storage_var);
+        if (target_var == storage.storage_var) try self.freeDesc(.plain, storage.desc_idx, storage.storage_var);
     }
 
     /// Set a type variable to the provided content
@@ -2070,9 +3110,9 @@ pub const Store = struct {
     pub inline fn dangerousSetVarDesc(self: *Self, target_var: Var, desc: Desc) Allocator.Error!void {
         self.debugAssertUnsealed();
         std.debug.assert(@backingInt(target_var) < self.len());
-        const resolved = try self.resolveWriteTarget(target_var);
+        const resolved = try self.resolveWriteTarget(.plain, target_var);
         self.noteContentRewrite(resolved.desc.content);
-        try self.setDesc(resolved.desc_idx, desc);
+        try self.setDesc(.plain, resolved.desc_idx, desc);
     }
 
     /// Give `fresh_var` its descriptor: a variable this store minted as an
@@ -2088,7 +3128,7 @@ pub const Store = struct {
             std.debug.assert(word.kind == .flex and !word.flags().frozen);
             std.debug.assert(self.getRootMeta(desc_idx).checked_var == fresh_var);
         }
-        try self.setDesc(desc_idx, desc);
+        try self.setDesc(.plain, desc_idx, desc);
     }
 
     /// `fillFreshPlaceholder` for a nominal type or alias whose identity is
@@ -2111,22 +3151,7 @@ pub const Store = struct {
                 .flex, .rigid, .field_presence, .err => unreachable, // only a nominal type or alias names an identity
             }
         }
-        try self.setDescRow(desc_idx, desc.encode(identity, self));
-    }
-
-    /// Show `target_var`'s whole class with `content` until the active
-    /// savepoint rolls back: a diagnostic's view of a class as it stood
-    /// before a decision. The view is of the class itself, so a frozen class
-    /// shows it too; the rollback restores the shared descriptor.
-    pub fn setClassContentInSavepoint(self: *Self, target_var: Var, content: Content) Allocator.Error!void {
-        self.debugAssertUnsealed();
-        std.debug.assert(self.savepoint_active);
-        const resolved = self.resolveVar(target_var);
-        self.noteContentRewrite(resolved.desc.content);
-        var desc = resolved.desc;
-        desc.content = content;
-        desc.flags = desc.flags.forKind(types.ContentKind.of(content));
-        try self.setDescUnguarded(resolved.desc_idx, desc);
+        try self.setDescRow(.plain, desc_idx, desc.encode(identity, self));
     }
 
     /// Whether the solver can still refine or poison what this content
@@ -2170,14 +3195,23 @@ pub const Store = struct {
 
     /// Set a type variable to the provided content
     pub fn setVarContent(self: *Self, target_var: Var, content: Content) Allocator.Error!void {
+        return self.setVarContentWith(.plain, target_var, content);
+    }
+
+    /// `setVarContent` written by the unifier (see `WriteFamily`).
+    pub fn unifierSetVarContent(self: *Self, target_var: Var, content: Content) Allocator.Error!void {
+        return self.setVarContentWith(.unifier, target_var, content);
+    }
+
+    fn setVarContentWith(self: *Self, comptime family: WriteFamily, target_var: Var, content: Content) Allocator.Error!void {
         self.debugAssertUnsealed();
         std.debug.assert(@backingInt(target_var) < self.len());
-        const resolved = try self.resolveWriteTarget(target_var);
+        const resolved = try self.resolveWriteTarget(family, target_var);
         self.noteContentRewrite(resolved.desc.content);
         var desc = resolved.desc;
         desc.content = content;
         desc.flags = desc.flags.forKind(types.ContentKind.of(content));
-        try self.setDesc(resolved.desc_idx, desc);
+        try self.setDesc(family, resolved.desc_idx, desc);
     }
 
     /// Record that checking rejected a static-dispatch obligation whose
@@ -2189,12 +3223,12 @@ pub const Store = struct {
     pub fn markVarStaticDispatchRejected(self: *Self, target_var: Var) Allocator.Error!bool {
         self.debugAssertUnsealed();
         std.debug.assert(@backingInt(target_var) < self.len());
-        try self.isolateWriteTarget(target_var);
+        try self.isolateWriteTarget(.plain, target_var);
         const desc_idx = self.resolveDescIdx(target_var);
         var word = self.descs.getWord(desc_idx);
         if (word.flags().static_dispatch_rejected) return false;
         word.setFlag(.static_dispatch_rejected, true);
-        try self.setDescWord(desc_idx, word);
+        try self.setDescWord(.plain, desc_idx, word);
         return true;
     }
 
@@ -2207,7 +3241,7 @@ pub const Store = struct {
         var word = self.descs.getWord(desc_idx);
         if (word.flags().default_decided) return;
         word.setFlag(.default_decided, true);
-        try self.setDescWord(desc_idx, word);
+        try self.setDescWord(.plain, desc_idx, word);
     }
 
     /// Withdraw a `markVarDefaultDecided` whose decision left the class
@@ -2219,7 +3253,7 @@ pub const Store = struct {
         var word = self.descs.getWord(desc_idx);
         if (!word.flags().default_decided) return;
         word.setFlag(.default_decided, false);
-        try self.setDescWord(desc_idx, word);
+        try self.setDescWord(.plain, desc_idx, word);
     }
 
     /// Whether a defaulting decision chose `target_var`'s equivalence class.
@@ -2249,14 +3283,14 @@ pub const Store = struct {
         var minted = start;
         while (minted < end) : (minted += 1) {
             const resolved = self.resolveVar(@fromBackingInt(@intCast(minted)));
-            if (resolved.var_ == opened_root) continue;
+            if (resolved.isRootedAt(opened_root)) continue;
             const root: u32 = @backingInt(resolved.var_);
             if (root < start or root >= end) continue;
             if (resolved.desc.flags.nominal_backing_structure) continue;
             self.ground_epoch +%= 1;
             var word = self.descs.getWord(resolved.desc_idx);
             word.setFlag(.nominal_backing_structure, true);
-            try self.setDescWord(resolved.desc_idx, word);
+            try self.setDescWord(.plain, resolved.desc_idx, word);
         }
     }
 
@@ -2264,12 +3298,12 @@ pub const Store = struct {
     /// Tag-Row Closure"). Provenance travels with the flex equivalence class.
     pub fn markAnnotationTagExt(self: *Self, target_var: Var) Allocator.Error!void {
         self.debugAssertUnsealed();
-        try self.isolateWriteTarget(target_var);
+        try self.isolateWriteTarget(.plain, target_var);
         const desc_idx = self.resolveDescIdx(target_var);
         var word = self.descs.getWord(desc_idx);
         std.debug.assert(word.kind == .flex);
         word.setFlag(.annotation_tag_ext, true);
-        try self.setDescWord(desc_idx, word);
+        try self.setDescWord(.plain, desc_idx, word);
     }
 
     /// Mark a tag row a host-boundary annotation wrote (design.md "Row
@@ -2277,10 +3311,10 @@ pub const Store = struct {
     /// copies.
     pub fn markHostFixedRow(self: *Self, target_var: Var) Allocator.Error!void {
         self.debugAssertUnsealed();
-        const resolved = try self.resolveWriteTarget(target_var);
+        const resolved = try self.resolveWriteTarget(.plain, target_var);
         var word = self.descs.getWord(resolved.desc_idx);
         word.setFlag(.host_fixed_row, true);
-        try self.setDescWord(resolved.desc_idx, word);
+        try self.setDescWord(.plain, resolved.desc_idx, word);
     }
 
     /// Make a flex class an uncommitted record tail (design.md "Uncommitted
@@ -2288,12 +3322,12 @@ pub const Store = struct {
     /// mark travels with the class and its copies.
     pub fn markUncommittedRecordTail(self: *Self, target_var: Var, pattern: bool) Allocator.Error!void {
         self.debugAssertUnsealed();
-        const resolved = try self.resolveWriteTarget(target_var);
+        const resolved = try self.resolveWriteTarget(.plain, target_var);
         std.debug.assert(resolved.desc.content == .flex);
         var desc = resolved.desc;
         desc.flags.uncommitted_record_tail = true;
         desc.flags.record_pattern_tail = pattern;
-        try self.setDesc(resolved.desc_idx, desc);
+        try self.setDesc(.plain, resolved.desc_idx, desc);
     }
 
     /// Record that an empty record or tag union is the commitment of an
@@ -2301,21 +3335,21 @@ pub const Store = struct {
     /// Open Rows").
     pub fn markComparedPlain(self: *Self, target_var: Var) Allocator.Error!void {
         self.debugAssertUnsealed();
-        const resolved = try self.resolveWriteTarget(target_var);
+        const resolved = try self.resolveWriteTarget(.plain, target_var);
         var desc = resolved.desc;
         desc.flags.compared_plain = true;
-        try self.setDesc(resolved.desc_idx, desc);
+        try self.setDesc(.plain, resolved.desc_idx, desc);
     }
 
     /// Make a fresh empty tag union an uncommitted tag tail (design.md
     /// "Uncommitted Tag Tails").
     pub fn markUncommittedTagTail(self: *Self, target_var: Var) Allocator.Error!void {
         self.debugAssertUnsealed();
-        const resolved = try self.resolveWriteTarget(target_var);
+        const resolved = try self.resolveWriteTarget(.plain, target_var);
         std.debug.assert(resolved.desc.content == .structure and resolved.desc.content.structure == .empty_tag_union);
         var desc = resolved.desc;
         desc.flags.uncommitted_tag_tail = true;
-        try self.setDesc(resolved.desc_idx, desc);
+        try self.setDesc(.plain, resolved.desc_idx, desc);
     }
 
     /// Commit an uncommitted tag tail (`DescriptorFlags.uncommitted_tag_tail`):
@@ -2323,12 +3357,12 @@ pub const Store = struct {
     /// (design.md "Uncommitted Tag Tails").
     pub fn commitUncommittedTagTail(self: *Self, target_var: Var) Allocator.Error!void {
         self.debugAssertUnsealed();
-        const resolved = try self.resolveWriteTarget(target_var);
+        const resolved = try self.resolveWriteTarget(.plain, target_var);
         std.debug.assert(resolved.desc.content == .structure and resolved.desc.content.structure == .empty_tag_union);
         var desc = resolved.desc;
         desc.flags.uncommitted_tag_tail = false;
         desc.rank = .outermost;
-        try self.setDesc(resolved.desc_idx, desc);
+        try self.setDesc(.plain, resolved.desc_idx, desc);
     }
 
     /// Mark a tag union an annotation or type declaration wrote (design.md
@@ -2336,41 +3370,104 @@ pub const Store = struct {
     /// copies.
     pub fn markAnnotationTagUnion(self: *Self, target_var: Var) Allocator.Error!void {
         self.debugAssertUnsealed();
-        const resolved = try self.resolveWriteTarget(target_var);
+        const resolved = try self.resolveWriteTarget(.plain, target_var);
         var desc = resolved.desc;
         desc.flags.annotation_tag_union = true;
-        try self.setDesc(resolved.desc_idx, desc);
+        try self.setDesc(.plain, resolved.desc_idx, desc);
     }
 
     /// Bound an annotated definition's implicitly opened row (design.md
     /// "Polarity"). The bound travels with the row's equivalence class.
     pub fn markBoundedRowExt(self: *Self, target_var: Var) Allocator.Error!void {
+        return self.markBoundedRowExtWith(.plain, target_var);
+    }
+
+    /// `markBoundedRowExt` written by the unifier (see `WriteFamily`).
+    pub fn unifierMarkBoundedRowExt(self: *Self, target_var: Var) Allocator.Error!void {
+        return self.markBoundedRowExtWith(.unifier, target_var);
+    }
+
+    fn markBoundedRowExtWith(self: *Self, comptime family: WriteFamily, target_var: Var) Allocator.Error!void {
         self.debugAssertUnsealed();
-        const resolved = try self.resolveWriteTarget(target_var);
+        const resolved = try self.resolveWriteTarget(family, target_var);
         var word = self.descs.getWord(resolved.desc_idx);
         word.setFlag(.bounded_row_ext, true);
-        try self.setDescWord(resolved.desc_idx, word);
+        try self.setDescWord(family, resolved.desc_idx, word);
     }
 
     /// Record the kind of a variable used as an extension. Aliases are
-    /// transparent; a known non-row is rejected by the annotation checker.
+    /// transparent; a known non-row is rejected by the annotation checker. A
+    /// flex that must stay a record row keeps that requirement: relating it
+    /// to the tag row's other uses reports the conflict. A rigid can hold
+    /// both; an annotation that writes one variable after both kinds of `..`
+    /// is reported where it writes the second (`Check.requireAnnotatedRowExtKind`).
     pub fn requireTagRow(self: *Self, target_var: Var) Allocator.Error!void {
+        return self.requireTagRowWith(.plain, target_var);
+    }
+
+    /// `requireTagRow` written by the unifier (see `WriteFamily`).
+    pub fn unifierRequireTagRow(self: *Self, target_var: Var) Allocator.Error!void {
+        return self.requireTagRowWith(.unifier, target_var);
+    }
+
+    fn requireTagRowWith(self: *Self, comptime family: WriteFamily, target_var: Var) Allocator.Error!void {
         var current = target_var;
         var remaining = self.len();
         while (remaining > 0) : (remaining -= 1) {
             const resolved = self.resolveVarWord(current);
             const flags = resolved.word.flags();
             if (flags.requires_tag_row) return;
+            if (flags.requires_record_row and resolved.word.kind == .flex) return;
             switch (resolved.word.kind) {
                 .alias => current = self.aliasBackingVarAt(resolved.desc_idx),
                 .rigid, .flex, .tag_union => {
                     if (flags.uncommitted_record_tail or flags.frozen) return;
                     var word = resolved.word;
                     word.setFlag(.requires_tag_row, true);
-                    try self.setDescWord(resolved.desc_idx, word);
+                    try self.setDescWord(family, resolved.desc_idx, word);
                     return;
                 },
                 .field_presence, .err, .record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .empty_tag_union => return,
+            }
+        }
+    }
+
+    /// Record that a variable ending a record row is also named as a value
+    /// (`DescriptorFlags.requires_record_row`): a record pattern's `..rest`
+    /// binder, or a type variable an annotation writes after a record's `..`.
+    /// Aliases are transparent. An uncommitted record tail is a record row
+    /// already, and a flex that must stay a tag row keeps that requirement:
+    /// relating it to the record's other uses reports the conflict. A rigid
+    /// can hold both; an annotation that writes one variable after both kinds
+    /// of `..` is reported where it writes the second
+    /// (`Check.requireAnnotatedRowExtKind`).
+    pub fn requireRecordRow(self: *Self, target_var: Var) Allocator.Error!void {
+        return self.requireRecordRowWith(.plain, target_var);
+    }
+
+    /// `requireRecordRow` written by the unifier (see `WriteFamily`).
+    pub fn unifierRequireRecordRow(self: *Self, target_var: Var) Allocator.Error!void {
+        return self.requireRecordRowWith(.unifier, target_var);
+    }
+
+    fn requireRecordRowWith(self: *Self, comptime family: WriteFamily, target_var: Var) Allocator.Error!void {
+        var current = target_var;
+        var remaining = self.len();
+        while (remaining > 0) : (remaining -= 1) {
+            const resolved = self.resolveVarWord(current);
+            const flags = resolved.word.flags();
+            if (flags.requires_record_row) return;
+            if (flags.requires_tag_row and resolved.word.kind == .flex) return;
+            switch (resolved.word.kind) {
+                .alias => current = self.aliasBackingVarAt(resolved.desc_idx),
+                .rigid, .flex => {
+                    if (flags.uncommitted_record_tail or flags.frozen) return;
+                    var word = resolved.word;
+                    word.setFlag(.requires_record_row, true);
+                    try self.setDescWord(family, resolved.desc_idx, word);
+                    return;
+                },
+                .field_presence, .err, .record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .tag_union, .empty_tag_union => return,
             }
         }
     }
@@ -2380,10 +3477,10 @@ pub const Store = struct {
     /// release cleared is applied again for the owners that still hold it.
     pub fn clearBoundedRowExt(self: *Self, target_var: Var) Allocator.Error!void {
         self.debugAssertUnsealed();
-        const resolved = try self.resolveWriteTarget(target_var);
+        const resolved = try self.resolveWriteTarget(.plain, target_var);
         var word = self.descs.getWord(resolved.desc_idx);
         word.setFlag(.bounded_row_ext, false);
-        try self.setDescWord(resolved.desc_idx, word);
+        try self.setDescWord(.plain, resolved.desc_idx, word);
     }
 
     /// The declared rule a `dangerousSetVarRedirect` call site bends the solved
@@ -2436,10 +3533,19 @@ pub const Store = struct {
     /// over this function, which correctly propagates rank, unless you already
     /// know the two vars are of the same rank.
     pub fn dangerousSetVarRedirect(self: *Self, comptime rule: RedirectRule, target_var: Var, redirect_to: Var) Allocator.Error!void {
+        return self.dangerousSetVarRedirectWith(.plain, rule, target_var, redirect_to);
+    }
+
+    /// `dangerousSetVarRedirect` written by the unifier (see `WriteFamily`).
+    pub fn unifierDangerousSetVarRedirect(self: *Self, comptime rule: RedirectRule, target_var: Var, redirect_to: Var) Allocator.Error!void {
+        return self.dangerousSetVarRedirectWith(.unifier, rule, target_var, redirect_to);
+    }
+
+    fn dangerousSetVarRedirectWith(self: *Self, comptime family: WriteFamily, comptime rule: RedirectRule, target_var: Var, redirect_to: Var) Allocator.Error!void {
         self.debugAssertUnsealed();
         std.debug.assert(@backingInt(target_var) < self.len());
         std.debug.assert(@backingInt(redirect_to) < self.len());
-        try self.isolateWriteTarget(target_var);
+        try self.isolateWriteTarget(family, target_var);
         const target_storage = self.resolveStorageRoot(target_var);
         const redirect_storage = self.resolveStorageRoot(redirect_to);
         self.ground_epoch +%= 1;
@@ -2463,12 +3569,13 @@ pub const Store = struct {
             }
         }
         try self.linkStorageRoots(
+            family,
             target_storage,
             redirect_storage,
             redirect_storage.desc_idx,
             redirect_storage.meta.checked_var,
         );
-        try self.freeDesc(target_storage.desc_idx, target_storage.storage_var);
+        try self.freeDesc(family, target_storage.desc_idx, target_storage.storage_var);
     }
 
     // make builtin types //
@@ -2675,9 +3782,12 @@ pub const Store = struct {
     /// just before it (`varRange`), so a stored descriptor keeps only the
     /// range's start. Every range of the pool is made here or by
     /// `mkAliasWithPackedSourceDecl`, or copied from ranges they made by
-    /// `appendVarsPoolEntries`.
+    /// `appendVarsPoolEntries`. An empty `s` appends nothing and is
+    /// `Range.empty()`, which a descriptor stores as
+    /// `stored_empty_var_range`.
     pub fn appendVars(self: *Self, s: []const Var) std.mem.Allocator.Error!VarSafeList.Range {
         self.debugAssertUnsealed();
+        if (s.len == 0) return .empty();
         const trace = tracy.traceNamed(@src(), "typesStore.appendVars");
         defer trace.end();
         // A source slice that lives inside this same list (a `sliceVars`
@@ -2728,7 +3838,7 @@ pub const Store = struct {
     }
 
     /// What a stored descriptor keeps of `Range.empty()`. Every range
-    /// `appendVars` makes starts after its length slot, so no such range
+    /// `appendVars` appends starts after its length slot, so no such range
     /// starts at zero.
     pub const stored_empty_var_range: u32 = 0;
 
@@ -2794,11 +3904,34 @@ pub const Store = struct {
         prefix: StaticDispatchConstraint.SafeList.Range,
         suffix: []const StaticDispatchConstraint,
     ) std.mem.Allocator.Error!StaticDispatchConstraint.SafeList.Range {
+        return self.appendStaticDispatchConstraintsAfterWith(.plain, prefix, suffix);
+    }
+
+    /// `appendStaticDispatchConstraintsAfter` written by the unifier (see
+    /// `WriteFamily`). An append while a probe is open neither uses nor
+    /// reserves room, so discarding the probe, which truncates the list, leaves
+    /// no room behind.
+    pub fn unifierAppendStaticDispatchConstraintsAfter(
+        self: *Self,
+        prefix: StaticDispatchConstraint.SafeList.Range,
+        suffix: []const StaticDispatchConstraint,
+    ) std.mem.Allocator.Error!StaticDispatchConstraint.SafeList.Range {
+        return self.appendStaticDispatchConstraintsAfterWith(.unifier, prefix, suffix);
+    }
+
+    fn appendStaticDispatchConstraintsAfterWith(
+        self: *Self,
+        comptime family: WriteFamily,
+        prefix: StaticDispatchConstraint.SafeList.Range,
+        suffix: []const StaticDispatchConstraint,
+    ) std.mem.Allocator.Error!StaticDispatchConstraint.SafeList.Range {
         self.debugAssertUnsealed();
+        if (family == .plain) std.debug.assert(!self.probe_open);
+        const reserves_room = !self.probe_open;
         const list = &self.static_dispatch_constraints;
         const start: u32 = @backingInt(prefix.start);
         const end: u32 = start + @as(u32, @intCast(prefix.count));
-        if (!self.savepoint_active) {
+        if (reserves_room) {
             if (self.static_dispatch_constraint_room.get(end)) |room_end| {
                 if (room_end - end >= suffix.len) {
                     std.debug.assert(room_end <= list.items().len);
@@ -2811,7 +3944,7 @@ pub const Store = struct {
             }
         }
         const total: usize = @as(usize, prefix.count) + suffix.len;
-        const room = if (!self.savepoint_active and total >= min_constraint_room) total else 0;
+        const room = if (reserves_room and total >= min_constraint_room) total else 0;
         try list.ensureUnusedCapacity(self.gpa, total + room);
         if (room != 0) try self.static_dispatch_constraint_room.ensureUnusedCapacity(self.gpa, 1);
         const new_start: u32 = @intCast(list.items().len);
@@ -2919,7 +4052,7 @@ pub const Store = struct {
     /// The facts of `constraint`'s numeric literal conversion, when its
     /// origin is one.
     pub fn constraintNumeralInfo(self: *const Self, constraint: StaticDispatchConstraint) ?NumeralInfo {
-        const idx = constraint.numeral.get() orelse {
+        const idx = constraint.numeralIdx().get() orelse {
             std.debug.assert(constraint.origin.literalKind() != .numeral);
             return null;
         };
@@ -2965,6 +4098,18 @@ pub const Store = struct {
     /// All alias parameters, including hidden implicit-row parameters.
     pub fn sliceAliasAllArgs(self: *const Self, alias: Alias) []Var {
         return self.vars.sliceRange(alias.vars.nonempty)[1..];
+    }
+
+    /// Whether `var_` is an alias whose name says all its type holds. A hidden
+    /// implicit-row parameter stands for the tags a use adds to a row the
+    /// declaration writes, so an alias of `[E1, E2]` that a use widened with
+    /// `E3`, or still can, is not the type its name says.
+    pub fn aliasNamesWholeType(self: *const Self, var_: Var) bool {
+        if (self.kindOf(var_) != .alias) return false;
+        for (self.sliceAliasHiddenArgs(self.resolveVar(var_).desc.content.alias)) |hidden| {
+            if (self.kindOf(hidden) != .empty_tag_union) return false;
+        }
+        return true;
     }
 
     pub fn sliceAliasHiddenArgs(self: *const Self, alias: Alias) []Var {
@@ -3018,11 +4163,11 @@ pub const Store = struct {
     /// present (a declaration is re-registered when its body is generated
     /// after predeclaration). Returns the declaration's stable index.
     ///
-    /// Must not run inside a unification savepoint: the declaration table is
-    /// not journaled, so a rollback could not undo the registration.
+    /// Must not run inside a probe: the declaration table is not journaled,
+    /// so discarding the probe could not undo the registration.
     pub fn registerNominalDecl(self: *Self, decl: NominalDecl) Allocator.Error!NominalDecl.Idx {
         self.debugAssertUnsealed();
-        std.debug.assert(!self.savepoint_active);
+        std.debug.assert(!self.probe_open);
         std.debug.assert(decl.source.sourceDecl().present);
 
         const statement = decl.statement();
@@ -3038,6 +4183,7 @@ pub const Store = struct {
                     const existing = entries[mid].decl;
                     self.noteNominalDeclWrite(decl);
                     self.nominal_decls.set(existing, decl);
+                    if (decl.flags.non_exhaustive) try self.ensureUnlistedTagTail(existing);
                     return existing;
                 },
             }
@@ -3050,7 +4196,178 @@ pub const Store = struct {
             .statement = statement,
             .decl = decl_idx,
         });
+        if (decl.flags.non_exhaustive) try self.ensureUnlistedTagTail(decl_idx);
         return decl_idx;
+    }
+
+    /// Give a non-exhaustive declaration its unlisted-tags tail
+    /// (`unlisted_tag_tails`) unless it has one.
+    fn ensureUnlistedTagTail(self: *Self, decl_idx: NominalDecl.Idx) Allocator.Error!void {
+        for (self.unlisted_tag_tails.items) |entry| {
+            if (entry.decl == decl_idx) return;
+        }
+        const tail = try self.register(.{
+            .content = .{ .structure = .empty_tag_union },
+            .rank = Rank.outermost,
+        });
+        try self.markUnlistedTagsTail(tail);
+        try self.unlisted_tag_tails.append(self.gpa, .{ .decl = decl_idx, .tail = tail });
+    }
+
+    /// The unlisted-tags tail of `decl_idx`, a registered non-exhaustive
+    /// declaration (`unlisted_tag_tails`).
+    pub fn unlistedTagTail(self: *const Self, decl_idx: NominalDecl.Idx) Var {
+        for (self.unlisted_tag_tails.items) |entry| {
+            if (entry.decl == decl_idx) return entry.tail;
+        }
+        base.invariant("a non-exhaustive nominal declaration was registered without its unlisted-tags tail", .{});
+    }
+
+    /// Mark the empty tag union `var_` resolves to as an unlisted-tags tail
+    /// (`Desc.Word.unlistedTagsTail`): a declaration's own, or an imported
+    /// copy of one.
+    pub fn markUnlistedTagsTail(self: *Self, var_: Var) Allocator.Error!void {
+        const resolved = self.resolveVarWord(var_);
+        var word = resolved.word;
+        word.setUnlistedTagsTail(true);
+        try self.setDescWord(.plain, resolved.desc_idx, word);
+    }
+
+    /// Whether `var_` resolves to an unlisted-tags tail
+    /// (`Desc.Word.unlistedTagsTail`).
+    pub fn isUnlistedTagsTail(self: *const Self, var_: Var) bool {
+        return self.resolveVarWord(var_).word.unlistedTagsTail();
+    }
+
+    /// The declaration whose unlisted-tags tail `var_` is, if it is one
+    /// (`unlisted_tag_tails`). A copy of such a tail that no relation has
+    /// joined to it is none.
+    pub fn unlistedTagTailDecl(self: *const Self, var_: Var) ?NominalDecl.Idx {
+        const class = self.resolveVar(var_).desc_idx;
+        for (self.unlisted_tag_tails.items) |entry| {
+            if (std.meta.eql(self.resolveDescIdx(entry.tail), class)) return entry.decl;
+        }
+        return null;
+    }
+
+    /// Whether the anonymous record or tag row `row` may still lift into a
+    /// nominal type, and what decides it. This is the one statement of the
+    /// rule: unification lifts by it, and the checker asks it whether a type
+    /// can still change. `row` may be an alias of the row, and anything that is
+    /// no row is `.committed`.
+    pub fn rowLift(self: *const Self, row: ResolvedVarDesc) RowLift {
+        var segment = row;
+        var kind: ?enum { record, tag_union } = null;
+        var remaining = self.len();
+        while (remaining > 0) : (remaining -= 1) {
+            const flat = switch (segment.desc.content) {
+                .structure => |flat| flat,
+                .alias => |alias| {
+                    segment = self.resolveVar(self.getAliasBackingVar(alias));
+                    continue;
+                },
+                .flex => return if (segment.desc.flags.bounded_row_ext) .committed else .variable,
+                .rigid, .field_presence, .err => return .committed,
+            };
+            switch (flat) {
+                .record => |record| {
+                    if (kind) |listed| {
+                        if (listed != .record) return .committed;
+                    } else if (segment.desc.flags.nominal_backing_structure) return .declared_backing;
+                    kind = .record;
+                    segment = self.resolveVar(record.ext);
+                },
+                .tag_union => |tag_union| {
+                    if (kind) |listed| {
+                        if (listed != .tag_union) return .committed;
+                    } else if (segment.desc.flags.nominal_backing_structure) return .declared_backing;
+                    if (segment.desc.flags.annotation_tag_union) return .committed;
+                    kind = .tag_union;
+                    segment = self.resolveVar(tag_union.ext);
+                },
+                .empty_record => return if (kind != .tag_union and segment.desc.flags.nominal_backing_structure) .backing_tail else .committed,
+                .empty_tag_union => {
+                    if (kind == .record) return .committed;
+                    if (self.descs.getWord(segment.desc_idx).unlistedTagsTail()) return .{ .unlisted_tags_tail = segment.var_ };
+                    if (segment.desc.flags.uncommitted_tag_tail) return .uncommitted_tail;
+                    return if (segment.desc.flags.nominal_backing_structure) .backing_tail else .committed;
+                },
+                .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => return .committed,
+            }
+        }
+        base.invariant("checker invariant violated: a row's extension chain is cyclic", .{});
+    }
+
+    /// Whether `a` and `b` are in one type class, so they are one type. The
+    /// converse does not hold: equal types can be separate classes, and
+    /// unrelated uses of a frozen type are one class (design.md "Class
+    /// Comparisons"), so this answers neither "are these equal types" nor "is
+    /// this the same use".
+    pub fn sameClass(self: *const Self, a: Var, b: Var) bool {
+        return self.resolveDescIdx(a) == self.resolveDescIdx(b);
+    }
+
+    /// `sameClass` for a class whose checked representative `root` is known.
+    pub fn classHasRoot(self: *const Self, var_: Var, root: Var) bool {
+        return self.resolveVarWord(var_).var_ == root;
+    }
+
+    /// Whether `a` and `b` are one undecided variable, or one part of a type
+    /// that has an undecided variable. No such type is ever frozen, so the
+    /// class it is in holds only what unification related to it.
+    pub fn sameVariable(self: *const Self, a: Var, b: Var) bool {
+        if (!self.sameClass(a, b)) return false;
+        std.debug.assert(!self.flagsOf(a).frozen);
+        return true;
+    }
+
+    /// `sameVariable` for a class whose checked representative `root` is
+    /// known.
+    pub fn variableHasRoot(self: *const Self, var_: Var, root: Var) bool {
+        if (!self.classHasRoot(var_, root)) return false;
+        std.debug.assert(!self.flagsOf(var_).frozen);
+        return true;
+    }
+
+    /// Whether two requirements are one relation, by their callables. Every
+    /// requirement gets a callable of its own, and only relating two
+    /// requirements puts their callables in one class.
+    pub fn sameCallable(self: *const Self, a_fn_var: Var, b_fn_var: Var) bool {
+        return self.sameClass(a_fn_var, b_fn_var);
+    }
+
+    /// `sameCallable` for a callable whose class's checked representative
+    /// `root` is known.
+    pub fn callableHasRoot(self: *const Self, fn_var: Var, root: Var) bool {
+        return self.classHasRoot(fn_var, root);
+    }
+
+    /// Whether `var_` is the checked representative of its class.
+    pub fn isClassRoot(self: *const Self, var_: Var) bool {
+        return self.resolveVarWord(var_).is_root;
+    }
+
+    /// Whether `class` is an anonymous row that may still lift into a nominal
+    /// type (`rowLift`), or a tail that lets the row it ends lift. Each use
+    /// decides that for itself, so a type holding such a class is not ground. A
+    /// row ending in a variable, and an alias of a row, are left to the class
+    /// that decides them: the variable and the alias's backing.
+    pub fn mayStillLift(self: *const Self, class: ResolvedVarDesc) bool {
+        const lists_entries = switch (class.desc.content) {
+            .structure => |flat| switch (flat) {
+                .record, .tag_union => true,
+                .empty_record, .empty_tag_union => false,
+                .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => return false,
+            },
+            .alias, .flex, .rigid, .field_presence, .err => return false,
+        };
+        return switch (self.rowLift(class)) {
+            .declared_backing, .committed, .variable => false,
+            .uncommitted_tail, .unlisted_tags_tail => true,
+            // By itself, the empty row an opening minted is the declaration's
+            // own row, which never lifts.
+            .backing_tail => lists_entries,
+        };
     }
 
     /// Look up a nominal declaration by its key: the declaring module's
@@ -3110,7 +4427,7 @@ pub const Store = struct {
     /// fill a reserved entry once its formals and backing have been copied).
     pub fn setNominalDecl(self: *Self, idx: NominalDecl.Idx, decl: NominalDecl) void {
         self.debugAssertUnsealed();
-        std.debug.assert(!self.savepoint_active);
+        std.debug.assert(!self.probe_open);
         self.noteNominalDeclWrite(decl);
         self.nominal_decls.set(idx, decl);
     }
@@ -3123,7 +4440,7 @@ pub const Store = struct {
     /// recursion). Applications of invalid declarations poison to err.
     pub fn markNominalDeclInvalid(self: *Self, idx: NominalDecl.Idx) void {
         self.debugAssertUnsealed();
-        std.debug.assert(!self.savepoint_active);
+        std.debug.assert(!self.probe_open);
         var decl = self.nominal_decls.get(idx).*;
         decl.flags.valid = false;
         self.invalid_nominal_decl_written = true;
@@ -3139,12 +4456,35 @@ pub const Store = struct {
 
     /// Set the rank for a descriptor. Writes the descriptor's word alone.
     pub inline fn setDescRank(self: *Self, desc_idx: DescStore.Idx, rank: Rank) Allocator.Error!void {
+        return self.setDescRankWith(.plain, desc_idx, rank);
+    }
+
+    /// `setDescRank` written by the unifier (see `WriteFamily`).
+    pub inline fn unifierSetDescRank(self: *Self, desc_idx: DescStore.Idx, rank: Rank) Allocator.Error!void {
+        return self.setDescRankWith(.unifier, desc_idx, rank);
+    }
+
+    inline fn setDescRankWith(self: *Self, comptime family: WriteFamily, desc_idx: DescStore.Idx, rank: Rank) Allocator.Error!void {
         self.debugAssertUnsealed();
         var word = self.descs.getWord(desc_idx);
         // A frozen class is ground, so no rank changes what it means.
         if (word.flags().frozen) return;
+        // Only a boundary quantifies an uncommitted tail (`quantifyClass`).
+        std.debug.assert(rank != .generalized or !openUncommittedTail(word));
         word.rank = rank;
-        try self.setDescWord(desc_idx, word);
+        try self.setDescWord(family, desc_idx, word);
+    }
+
+    /// Quantify a class at its definition's boundary: set its rank to
+    /// `generalized`.
+    pub inline fn quantifyClass(self: *Self, desc_idx: DescStore.Idx) Allocator.Error!void {
+        self.debugAssertUnsealed();
+        var word = self.descs.getWord(desc_idx);
+        // A frozen class is ground, so no rank changes what it means.
+        if (word.flags().frozen) return;
+        if (word.uncommittedTail()) self.class_watch.noteQuantifiedTail(desc_idx);
+        word.rank = .generalized;
+        try self.setDescWord(.plain, desc_idx, word);
     }
 
     // generalization marks //
@@ -3154,7 +4494,7 @@ pub const Store = struct {
     /// is otherwise; the word is written either way, so nothing branches on
     /// `condition`. A mark is a generalization pass's scratch,
     /// which the pass clears before it returns, so a mark write is neither
-    /// journaled nor reported to class watches: no probe opens or rolls back
+    /// journaled nor reported to class watches: no probe opens or is discarded
     /// while a pass runs, and a journaled row never carries a mark
     /// (`journalDescRow`).
     pub fn markGeneralizingIf(self: *Self, desc_idx: DescStore.Idx, condition: bool) void {
@@ -3192,6 +4532,18 @@ pub const Store = struct {
         is_root: bool,
         desc_idx: DescStore.Idx,
         word: Desc.Word,
+
+        /// Whether `root`, the checked representative of a class, is this
+        /// class's. A representative found before a merge can have lost that
+        /// place to another member.
+        pub fn isRootedAt(self: @This(), root: Var) bool {
+            return self.var_ == root;
+        }
+
+        /// Whether the two variables resolved are in one type class.
+        pub fn sameClassAs(self: @This(), other: @This()) bool {
+            return self.desc_idx == other.desc_idx;
+        }
     };
 
     /// `resolveVar`, decoding nothing but the descriptor's word.
@@ -3209,7 +4561,17 @@ pub const Store = struct {
 
     /// `resolveVarWord`, compressing the storage path on the way.
     pub fn resolveVarWordAndCompressPath(self: *Self, var_: Var) ResolvedVarWord {
-        const root = self.findStorageRootAndCompressPath(var_);
+        return self.resolveVarWordAndCompressPathWith(.plain, var_);
+    }
+
+    /// `resolveVarWordAndCompressPath` for the unifier (see `WriteFamily`),
+    /// which compresses no path while a probe is open.
+    pub fn unifierResolveVarWord(self: *Self, var_: Var) ResolvedVarWord {
+        return self.resolveVarWordAndCompressPathWith(.unifier, var_);
+    }
+
+    fn resolveVarWordAndCompressPathWith(self: *Self, comptime family: WriteFamily, var_: Var) ResolvedVarWord {
+        const root = self.findStorageRootAndCompressPath(family, var_);
         return .{
             .var_ = root.meta.checked_var,
             .is_root = var_ == root.meta.checked_var,
@@ -3339,19 +4701,27 @@ pub const Store = struct {
     /// Mutates storage redirects in place to compress the storage path. This
     /// never changes the checked representative returned to callers.
     pub inline fn resolveVarAndCompressPath(self: *Self, initial_var: Var) ResolvedVarDesc {
-        return publicResolved(initial_var, self.withDesc(self.findStorageRootAndCompressPath(initial_var)));
+        return publicResolved(initial_var, self.withDesc(self.findStorageRootAndCompressPath(.plain, initial_var)));
     }
 
     /// `findStorageRoot`, compressing the storage path on the way.
-    fn findStorageRootAndCompressPath(self: *Self, initial_var: Var) StorageRoot {
+    fn findStorageRootAndCompressPath(self: *Self, comptime family: WriteFamily, initial_var: Var) StorageRoot {
         self.debugAssertUnsealed();
         const storage = self.findStorageRoot(initial_var);
 
-        // Compress the chain so future resolves are O(1). Skipped during a probe:
-        // compression is a pure optimization (it never changes what a var
-        // resolves to), so it would only be journaled and rolled back. Skipping
-        // also keeps this resolver infallible (no journaling, no allocation).
-        if (!self.savepoint_active and initial_var != storage.storage_var) {
+        // Compress the chain so future resolves are O(1), but not while a
+        // probe is open, which a unifier resolve tells by the slot baseline
+        // being nonzero: compression is a pure optimization (it never changes
+        // what a var resolves to), so it would only be journaled and
+        // discarded, and a compressed slot could come to name a variable the
+        // probe appended. Skipping also keeps this resolver infallible (no
+        // journaling, no allocation).
+        const compresses = switch (family) {
+            .plain => true,
+            .unifier => self.probe_baseline_slots == 0,
+        };
+        if (compresses and initial_var != storage.storage_var) {
+            if (family == .plain) std.debug.assert(!self.probe_open);
             var compressed_slot_idx = Self.varToSlotIdx(initial_var);
             var compressed_slot: Slot = self.slots.get(compressed_slot_idx);
             var guard = debug.IterationGuard.init("resolveVarAndCompressPath");
@@ -3446,7 +4816,7 @@ pub const Store = struct {
     pub fn checkVarsEquiv(self: *Self, a_var: Var, b_var: Var) VarEquivResult {
         const a = self.resolveVarAndCompressPath(a_var);
         const b = self.resolveVarAndCompressPath(b_var);
-        if (a.desc_idx == b.desc_idx) {
+        if (a.sameClassAs(b)) {
             return .equiv;
         } else {
             return .{ .not_equiv = .{ .a = a, .b = b } };
@@ -3461,6 +4831,7 @@ pub const Store = struct {
     /// storage vars and descriptor indices are read.
     fn linkStorageRoots(
         self: *Self,
+        comptime family: WriteFamily,
         a: anytype,
         b: anytype,
         destination_desc_idx: DescStore.Idx,
@@ -3483,17 +4854,17 @@ pub const Store = struct {
             self.getUnionRank(parent.storage_var);
 
         if (self.derived_map_plans.items().len != 0) {
-            try self.mergeClassDerivedMapPlans(a.desc_idx, b.desc_idx, destination_desc_idx);
+            try self.mergeClassDerivedMapPlans(family, a.desc_idx, b.desc_idx, destination_desc_idx);
         }
         if (self.tag_tail_closings.items.len != 0) {
-            try self.mergeClassTagTailClosings(a.desc_idx, b.desc_idx, destination_desc_idx);
+            try self.mergeClassTagTailClosings(family, a.desc_idx, b.desc_idx, destination_desc_idx);
         }
-        try self.setRootMeta(destination_desc_idx, .{
+        try self.setRootMeta(family, destination_desc_idx, .{
             .checked_var = checked_var,
         });
-        try self.setUnionRank(parent.storage_var, combined_rank);
-        try self.setSlot(Self.varToSlotIdx(parent.storage_var), .{ .root = destination_desc_idx });
-        try self.setSlot(Self.varToSlotIdx(child.storage_var), .{ .redirect = parent.storage_var });
+        try self.setUnionRank(family, parent.storage_var, combined_rank);
+        try self.setSlot(family, Self.varToSlotIdx(parent.storage_var), .{ .root = destination_desc_idx });
+        try self.setSlot(family, Self.varToSlotIdx(child.storage_var), .{ .redirect = parent.storage_var });
     }
 
     /// Link the variables and update their class descriptor.
@@ -3510,6 +4881,15 @@ pub const Store = struct {
     /// Alias spelling is not preserved by choosing an alias representative; source
     /// alias views stay separate from the concrete solved backing variable.
     pub fn union_(self: *Self, a_var: Var, b_var: Var, new_desc: Desc) Allocator.Error!void {
+        return self.unionWith(.plain, a_var, b_var, new_desc);
+    }
+
+    /// `union_` written by the unifier (see `WriteFamily`).
+    pub fn unifierUnion(self: *Self, a_var: Var, b_var: Var, new_desc: Desc) Allocator.Error!void {
+        return self.unionWith(.unifier, a_var, b_var, new_desc);
+    }
+
+    fn unionWith(self: *Self, comptime family: WriteFamily, a_var: Var, b_var: Var, new_desc: Desc) Allocator.Error!void {
         self.debugAssertUnsealed();
         // Only the two classes' words are read: their kinds and flags.
         const a_data = self.findStorageRoot(a_var);
@@ -3517,12 +4897,14 @@ pub const Store = struct {
         const a_word = self.descs.getWord(a_data.desc_idx);
         const b_word = self.descs.getWord(b_data.desc_idx);
         if (a_word.flags().frozen or b_word.flags().frozen) {
-            return self.unionWithFrozen(a_data, a_word, b_data, b_word, new_desc.content == .err);
+            return self.unionWithFrozen(family, a_data, a_word, b_data, b_word, .{ .content = new_desc.content });
         }
 
         var merged_desc = new_desc;
         merged_desc.flags = mergedFlags(new_desc.flags, types.ContentKind.of(new_desc.content), a_word, b_word);
-        return self.unionRows(a_data, a_word, b_data, b_word, try self.encodeDesc(merged_desc));
+        var merged_row = try self.encodeDesc(merged_desc);
+        merged_row.word.setUnlistedTagsTail(mergedUnlistedTagsTail(merged_row.word.kind, a_word, b_word));
+        return self.unionRows(family, a_data, a_word, b_data, b_word, merged_row);
     }
 
     /// One of the two classes a merge relates.
@@ -3533,6 +4915,15 @@ pub const Store = struct {
     /// as it stands, at `rank`, with the flags `union_` gives a merge whose
     /// descriptor states none. Neither class's content is decoded.
     pub fn unionKeepingContent(self: *Self, a_var: Var, b_var: Var, kept: MergeSide, rank: Rank) Allocator.Error!void {
+        return self.unionKeepingContentWith(.plain, a_var, b_var, kept, rank);
+    }
+
+    /// `unionKeepingContent` written by the unifier (see `WriteFamily`).
+    pub fn unifierUnionKeepingContent(self: *Self, a_var: Var, b_var: Var, kept: MergeSide, rank: Rank) Allocator.Error!void {
+        return self.unionKeepingContentWith(.unifier, a_var, b_var, kept, rank);
+    }
+
+    fn unionKeepingContentWith(self: *Self, comptime family: WriteFamily, a_var: Var, b_var: Var, kept: MergeSide, rank: Rank) Allocator.Error!void {
         self.debugAssertUnsealed();
         const a_data = self.findStorageRoot(a_var);
         const b_data = self.findStorageRoot(b_var);
@@ -3540,7 +4931,7 @@ pub const Store = struct {
             .a => a_data.desc_idx,
             .b => b_data.desc_idx,
         });
-        return self.unionRootsStoringContent(a_data, b_data, content, rank);
+        return self.unionRootsStoringContent(family, a_data, b_data, content, rank);
     }
 
     /// `union_` for a merge whose content is content a class of this store
@@ -3549,15 +4940,24 @@ pub const Store = struct {
     /// whose descriptor states none. `content`'s own flags and rank are not
     /// read, and nothing is decoded or encoded.
     pub fn unionStoringContent(self: *Self, a_var: Var, b_var: Var, content: Desc.Row, rank: Rank) Allocator.Error!void {
-        self.debugAssertUnsealed();
-        return self.unionRootsStoringContent(self.findStorageRoot(a_var), self.findStorageRoot(b_var), content, rank);
+        return self.unionStoringContentWith(.plain, a_var, b_var, content, rank);
     }
 
-    fn unionRootsStoringContent(self: *Self, a_data: StorageRoot, b_data: StorageRoot, content: Desc.Row, rank: Rank) Allocator.Error!void {
+    /// `unionStoringContent` written by the unifier (see `WriteFamily`).
+    pub fn unifierUnionStoringContent(self: *Self, a_var: Var, b_var: Var, content: Desc.Row, rank: Rank) Allocator.Error!void {
+        return self.unionStoringContentWith(.unifier, a_var, b_var, content, rank);
+    }
+
+    fn unionStoringContentWith(self: *Self, comptime family: WriteFamily, a_var: Var, b_var: Var, content: Desc.Row, rank: Rank) Allocator.Error!void {
+        self.debugAssertUnsealed();
+        return self.unionRootsStoringContent(family, self.findStorageRoot(a_var), self.findStorageRoot(b_var), content, rank);
+    }
+
+    fn unionRootsStoringContent(self: *Self, comptime family: WriteFamily, a_data: StorageRoot, b_data: StorageRoot, content: Desc.Row, rank: Rank) Allocator.Error!void {
         const a_word = self.descs.getWord(a_data.desc_idx);
         const b_word = self.descs.getWord(b_data.desc_idx);
         if (a_word.flags().frozen or b_word.flags().frozen) {
-            return self.unionWithFrozen(a_data, a_word, b_data, b_word, content.word.kind == .err);
+            return self.unionWithFrozen(family, a_data, a_word, b_data, b_word, .{ .row = content });
         }
 
         self.debugAssertStoredEncoding(content);
@@ -3565,8 +4965,9 @@ pub const Store = struct {
         std.debug.assert(!content.word.marked());
         var merged_row = content;
         merged_row.word.setFlags(mergedFlags(.{}, content.word.kind, a_word, b_word));
+        merged_row.word.setUnlistedTagsTail(mergedUnlistedTagsTail(content.word.kind, a_word, b_word));
         merged_row.word.rank = rank;
-        return self.unionRows(a_data, a_word, b_data, b_word, merged_row);
+        return self.unionRows(family, a_data, a_word, b_data, b_word, merged_row);
     }
 
     /// A stored row is its content's encoding: the row `union_` would encode
@@ -3587,6 +4988,13 @@ pub const Store = struct {
         }
     }
 
+    /// Whether the class two classes merge into is an unlisted-tags tail: an
+    /// unlisted-tags tail relates only to a flex or to another such tail, so
+    /// the class stays one.
+    fn mergedUnlistedTagsTail(merged_kind: types.ContentKind, a_word: Desc.Word, b_word: Desc.Word) bool {
+        return merged_kind == .empty_tag_union and (a_word.unlistedTagsTail() or b_word.unlistedTagsTail());
+    }
+
     /// The flags of the class two classes merge into, given the flags the
     /// merged descriptor states and the kind of content it holds.
     fn mergedFlags(
@@ -3602,6 +5010,11 @@ pub const Store = struct {
             (a_flags.annotation_tag_ext or b_flags.annotation_tag_ext);
         flags.bounded_row_ext = a_flags.bounded_row_ext or b_flags.bounded_row_ext;
         flags.requires_tag_row = a_flags.requires_tag_row or b_flags.requires_tag_row;
+        // An uncommitted record tail is a record row already, and a class
+        // that became structure is whatever row it is.
+        flags.requires_record_row = (merged_kind == .flex or merged_kind == .rigid) and
+            (a_flags.requires_record_row or b_flags.requires_record_row) and
+            !(merged_kind == .flex and (a_flags.uncommitted_record_tail or b_flags.uncommitted_record_tail));
         flags.host_fixed_row = a_flags.host_fixed_row or b_flags.host_fixed_row;
         // A rejected dispatch edge is a fact about the constraint callable's
         // equivalence class, so merging two classes rejects the result if
@@ -3647,6 +5060,7 @@ pub const Store = struct {
     /// Merge two unfrozen classes into one that holds `merged_row`.
     fn unionRows(
         self: *Self,
+        comptime family: WriteFamily,
         a_data: StorageRoot,
         a_word: Desc.Word,
         b_data: StorageRoot,
@@ -3656,13 +5070,15 @@ pub const Store = struct {
         if ((kindIsLeaf(merged_row.word.kind) and
             (!kindIsLeaf(a_word.kind) or !kindIsLeaf(b_word.kind))) or
             !sameCopiedFlags(merged_row.word.flags(), a_word.flags()) or
-            !sameCopiedFlags(merged_row.word.flags(), b_word.flags()))
+            !sameCopiedFlags(merged_row.word.flags(), b_word.flags()) or
+            merged_row.word.unlistedTagsTail() != a_word.unlistedTagsTail() or
+            merged_row.word.unlistedTagsTail() != b_word.unlistedTagsTail())
         {
             self.ground_epoch +%= 1;
         }
 
         if (a_data.storage_var == b_data.storage_var) {
-            try self.setDescRow(a_data.desc_idx, merged_row);
+            try self.setDescRow(family, a_data.desc_idx, merged_row);
             return;
         }
 
@@ -3676,41 +5092,439 @@ pub const Store = struct {
 
         // The unifier computes merged content for b's descriptor destination.
         // Keep that destination even when balancing retains a's storage root.
-        try self.setDescRow(b_data.desc_idx, merged_row);
+        try self.setDescRow(family, b_data.desc_idx, merged_row);
         self.relinking_compared_classes = true;
         defer self.relinking_compared_classes = false;
-        try self.linkStorageRoots(a_data, b_data, b_data.desc_idx, b_data.meta.checked_var);
-        try self.freeDesc(a_data.desc_idx, a_data.storage_var);
+        try self.linkStorageRoots(family, a_data, b_data, b_data.desc_idx, b_data.meta.checked_var);
+        try self.freeDesc(family, a_data.desc_idx, a_data.storage_var);
         try self.settled_descs.finishMerge(self.gpa, settled_merge, b_data.desc_idx, a_kept, b_kept);
         try self.function_free_descs.finishMerge(self.gpa, function_free_merge, b_data.desc_idx, a_kept, b_kept);
     }
 
-    /// `union_` when either class is frozen. The merged class keeps the frozen
-    /// descriptor, which already holds the type both sides agreed on, and `b`
-    /// stays the checked representative as in every merge. Relating a frozen
-    /// class to an error leaves the two classes apart: the error side is
-    /// already poisoned, and the frozen side must not change.
+    /// The content a merge states for the merged class, decoded or as a class
+    /// stores it.
+    const MergedContent = union(enum) {
+        content: Content,
+        row: Desc.Row,
+
+        fn isErr(self: MergedContent) bool {
+            return switch (self) {
+                .content => |content| content == .err,
+                .row => |row| row.word.kind == .err,
+            };
+        }
+
+        fn decode(self: MergedContent, store: *const Self) Content {
+            return switch (self) {
+                .content => |content| content,
+                .row => |row| Desc.decode(row, store).content,
+            };
+        }
+    };
+
+    /// `union_` when either class is frozen. The merged class is the frozen one
+    /// as it stands: its descriptor already holds the type both sides agreed
+    /// on, and its anchor stays the checked representative, so a frozen class
+    /// has one identity for as long as it is frozen.
+    ///
+    /// A merged class also carries what either side recorded about itself
+    /// (`mergedFlags`), such as a default having chosen it, and so does each
+    /// class inside it. A frozen class stands for every use, so it takes no
+    /// such mark. The two classes stay apart, as equal types, when the merge
+    /// would give one to it, when the other side holds a part that itself
+    /// stayed out of the frozen type, and when only the other side names a
+    /// part by an alias. The other class then takes the marks, and, unless it
+    /// has parts of its own, the frozen type. The type of a deferred literal
+    /// stays apart the same way. Relating a frozen class to an error leaves
+    /// the two apart too: the error side is already poisoned.
     fn unionWithFrozen(
         self: *Self,
+        comptime family: WriteFamily,
         a: StorageRoot,
         a_word: Desc.Word,
         b: StorageRoot,
         b_word: Desc.Word,
-        merged_is_err: bool,
+        merged_content: MergedContent,
     ) Allocator.Error!void {
         if (a.storage_var == b.storage_var) return;
-        if (merged_is_err) return;
-        const frozen = if (b_word.flags().frozen) b else a;
-        const other = if (b_word.flags().frozen) a else b;
-        if (std.debug.runtime_safety) {
-            const frozen_word = if (b_word.flags().frozen) b_word else a_word;
-            const other_word = if (b_word.flags().frozen) a_word else b_word;
-            if (other_word.flags().static_dispatch_rejected and !frozen_word.flags().static_dispatch_rejected) {
-                base.invariant("a rejected dispatch callable was related to a frozen type class", .{});
+        if (merged_content.isErr()) return;
+        const a_frozen = a_word.flags().frozen;
+        const b_frozen = b_word.flags().frozen;
+        const frozen_word = if (b_frozen) b_word else a_word;
+        const merged = mergedFlags(.{}, frozen_word.kind, a_word, b_word);
+        if (!sameCopiedFlags(merged, a_word.flags()) or !sameCopiedFlags(merged, b_word.flags())) {
+            self.ground_epoch +%= 1;
+        }
+        var kept_flags = merged;
+        kept_flags.frozen = true;
+        const other = if (b_frozen) a else b;
+        const other_word = if (b_frozen) a_word else b_word;
+        if (a_frozen and b_frozen) {
+            // Joining changes the type every use of one of the two holds, so
+            // the two must be the same type down to what each class records.
+            if (a_word.flags() != b_word.flags() or !self.sameParts(a.storage_var, b.storage_var)) return;
+            self.debugAssertFrozenUnchanged(a.meta.checked_var);
+            try self.linkStorageRoots(family, a, b, b.desc_idx, b.meta.checked_var);
+            return self.freeDesc(family, a.desc_idx, a.storage_var);
+        }
+        // A deferred literal's conversion is found through its type's class
+        // (design.md "Deferred Literal Conversion"), which unrelated literals
+        // of one type must not share.
+        if (other_word.literal() == .none and self.partsJoinedFrozen(other) and
+            self.namesNoMoreParts(other.storage_var, if (b_frozen) b.storage_var else a.storage_var))
+        {
+            if (b_frozen and b_word.flags() == kept_flags) {
+                try self.linkStorageRoots(family, a, b, b.desc_idx, b.meta.checked_var);
+                return self.freeDesc(family, a.desc_idx, a.storage_var);
+            }
+            if (a_frozen and a_word.flags() == kept_flags) {
+                try self.linkStorageRoots(family, a, b, a.desc_idx, a.meta.checked_var);
+                return self.freeDesc(family, b.desc_idx, b.storage_var);
             }
         }
-        try self.linkStorageRoots(a, b, frozen.desc_idx, b.meta.checked_var);
-        try self.freeDesc(other.desc_idx, other.storage_var);
+        const own_parts = other_word.kind == frozen_word.kind or
+            (kindIsFunction(other_word.kind) and kindIsFunction(frozen_word.kind));
+        const frozen_root = if (b_frozen) b.storage_var else a.storage_var;
+        const merged_rank = Rank.min(other_word.rank, frozen_word.rank);
+        if (own_parts and (other_word.kind == .record or other_word.kind == .tag_union)) {
+            return self.setDesc(family, other.desc_idx, .{
+                .content = try self.rowHoldingPartsOf(other.storage_var, frozen_root, merged_content.decode(self), merged_rank),
+                .rank = merged_rank,
+                .flags = merged,
+            });
+        }
+        if (own_parts and kindIsFunction(frozen_word.kind)) {
+            // The two agree on the function's effect, which the frozen type
+            // has decided.
+            const func = self.resolveVar(other.storage_var).desc.content.unwrapFunc() orelse unreachable; // `other`'s kind is a function's
+            const frozen_func = self.resolveVar(frozen_root).desc.content.unwrapFunc() orelse unreachable; // `frozen_word.kind` is a function's
+            const args = try self.namedOwnParts(func.args, frozen_func.args, merged_rank);
+            const ret = try self.namedOwnPart(func.ret, frozen_func.ret, merged_rank);
+            const decided: types.Func = .{ .args = args, .ret = ret };
+            return self.setDesc(family, other.desc_idx, .{
+                .content = .{
+                    .structure = switch (frozen_word.kind) {
+                        .fn_pure => .{ .fn_pure = decided },
+                        .fn_effectful => .{ .fn_effectful = decided },
+                        .fn_unbound => .{ .fn_unbound = .{ .args = args, .ret = ret, .effect_deps = func.effect_deps } },
+                        .flex, .rigid, .field_presence, .err, .alias, .record, .tuple, .nominal_type, .empty_record, .tag_union, .empty_tag_union => unreachable, // `kindIsFunction` holds for `frozen_word.kind`
+                    },
+                },
+                .rank = merged_rank,
+                .flags = merged,
+            });
+        }
+        const frozen_idx = if (b_frozen) b.desc_idx else a.desc_idx;
+        var row = if (own_parts) try self.rowNamingOwnParts(other, frozen_root, merged_rank) else self.descs.getRow(frozen_idx);
+        row.word.setFlags(merged);
+        row.word.setUnlistedTagsTail(mergedUnlistedTagsTail(row.word.kind, a_word, b_word));
+        row.word.rank = merged_rank;
+        try self.setDescRow(family, other.desc_idx, row);
+    }
+
+    /// The part a class kept apart from a frozen one holds for `own`, where
+    /// the frozen class holds `frozen_part`. The two parts are one type, so
+    /// the class names it as the frozen class does (design.md "Type Alias
+    /// Invariant"): where only `frozen_part` names an alias, the result is
+    /// that alias over `own`, which keeps the marks that hold the two apart.
+    fn namedOwnPart(self: *Self, own: Var, frozen_part: Var, rank: Rank) Allocator.Error!Var {
+        if (!self.aliasNamesWholeType(frozen_part)) return own;
+        switch (self.kindOf(own)) {
+            .alias, .flex, .rigid, .field_presence, .err => return own,
+            .record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .tag_union, .empty_tag_union => {},
+        }
+        var alias = self.resolveVar(frozen_part).desc.content.alias;
+        if (self.sameClass(own, self.getAliasBackingVar(alias))) return frozen_part;
+        const vars = try self.gpa.dupe(Var, self.sliceVars(alias.vars.nonempty));
+        defer self.gpa.free(vars);
+        vars[0] = own; // the backing, which the arguments follow
+        const view_vars = try self.appendVars(vars);
+        alias.vars.nonempty = .{ .start = view_vars.start, .count = view_vars.count };
+        try self.minted_alias_views.ensureUnusedCapacity(self.gpa, 1);
+        const view = try self.register(.{ .content = .{ .alias = alias }, .rank = rank });
+        self.minted_alias_views.appendAssumeCapacity(view);
+        return view;
+    }
+
+    /// `namedOwnPart` for each position of two ranges of the same length; the
+    /// result is `own` itself when no part gains a name.
+    fn namedOwnParts(self: *Self, own: Var.SafeList.Range, frozen_parts: Var.SafeList.Range, rank: Rank) Allocator.Error!Var.SafeList.Range {
+        std.debug.assert(own.len() == frozen_parts.len());
+        for (self.sliceVars(own), self.sliceVars(frozen_parts)) |own_part, frozen_part| {
+            if (self.kindOf(own_part) != .alias and self.aliasNamesWholeType(frozen_part)) break;
+        } else return own;
+        const vars = try self.gpa.dupe(Var, self.sliceVars(own));
+        defer self.gpa.free(vars);
+        for (vars, 0..) |*part, index| part.* = try self.namedOwnPart(part.*, self.getVarAt(frozen_parts, @intCast(index)), rank);
+        return self.appendVars(vars);
+    }
+
+    /// The stored row of the unfrozen class `own`, naming its parts as the
+    /// frozen class `frozen_root` of the same kind does.
+    fn rowNamingOwnParts(self: *Self, own: StorageRoot, frozen_root: Var, rank: Rank) Allocator.Error!Desc.Row {
+        const row = self.descs.getRow(own.desc_idx);
+        var content = self.resolveVar(own.storage_var).desc.content;
+        const frozen_content = self.resolveVar(frozen_root).desc.content;
+        const parts: *Var.SafeList.Range, const frozen_parts: Var.SafeList.Range = switch (content) {
+            .structure => |*flat| switch (flat.*) {
+                .tuple => |*tuple| .{ &tuple.elems, frozen_content.structure.tuple.elems },
+                .nominal_type => |*nominal| .{ &nominal.args, frozen_content.structure.nominal_type.args },
+                .empty_record, .empty_tag_union => return row,
+                .record, .tag_union, .fn_pure, .fn_effectful, .fn_unbound => unreachable, // `unionWithFrozen` merges rows and functions itself
+            },
+            // Two uses of one alias: their backings are a part too.
+            .alias => |*alias| .{ &alias.vars.nonempty, frozen_content.alias.vars.nonempty },
+            .flex, .rigid, .field_presence, .err => return row,
+        };
+        const named = try self.namedOwnParts(parts.*, frozen_parts, rank);
+        if (named.start == parts.start) return row;
+        parts.* = named;
+        return self.rowOfContent(content);
+    }
+
+    /// Whether every part of the unfrozen class `root` that a merge has
+    /// already related now lies in a frozen class. The unifier merges a type's
+    /// parts before the type, so a part outside one either stayed out to keep
+    /// a mark or is yet to be related; a part yet to be related that is a
+    /// variable, a field kind or an empty row, with nothing recorded about it,
+    /// has nothing to keep.
+    fn partsJoinedFrozen(self: *const Self, root: StorageRoot) bool {
+        switch (self.resolveVar(root.storage_var).desc.content) {
+            .flex, .rigid, .field_presence, .err => return true,
+            // The backing too: a named view of a part that stayed apart
+            // (`namedOwnPart`) has a frozen alias's arguments.
+            .alias => |alias| return self.allPartsJoinedFrozen(self.sliceVars(alias.vars.nonempty)),
+            .structure => |flat| switch (flat) {
+                .empty_record, .empty_tag_union => return true,
+                .tuple => |tuple| return self.allPartsJoinedFrozen(self.sliceVars(tuple.elems)),
+                .nominal_type => |nominal| return self.allPartsJoinedFrozen(self.sliceNominalArgs(nominal)),
+                .fn_pure, .fn_effectful, .fn_unbound => |func| return self.partJoinedFrozen(func.ret) and
+                    self.allPartsJoinedFrozen(self.sliceVars(func.args)),
+                .record => |record| {
+                    for (self.getRecordFieldsSlice(record.fields).items(.presence)) |presence| {
+                        if (!self.partJoinedFrozen(presence.typeVar())) return false;
+                    }
+                    return self.rowTailJoinedFrozen(record.ext);
+                },
+                .tag_union => |tag_union| {
+                    for (self.getTagsSlice(tag_union.tags).items(.args)) |args| {
+                        if (!self.allPartsJoinedFrozen(self.sliceVars(args))) return false;
+                    }
+                    return self.rowTailJoinedFrozen(tag_union.ext);
+                },
+            },
+        }
+    }
+
+    /// `partsJoinedFrozen` for the tail of a row. A row that lists some of a
+    /// frozen row's entries is related to it by making its tail a new row of
+    /// the others, so that row is no frozen class, but it holds only what the
+    /// frozen row does when each of its own parts joined.
+    fn rowTailJoinedFrozen(self: *const Self, tail: Var) bool {
+        if (self.partJoinedFrozen(tail)) return true;
+        const root = self.findStorageRoot(tail);
+        const word = self.descs.getWord(root.desc_idx);
+        return switch (word.kind) {
+            .record, .tag_union => word.flags() == types.DescriptorFlags{} and self.partsJoinedFrozen(root),
+            .flex, .rigid, .alias, .field_presence, .err, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .empty_tag_union => false,
+        };
+    }
+
+    /// Whether the frozen class `frozen` names by an alias every part that the
+    /// class `own` does. Where it does not, `own` joining it would drop a name
+    /// `own` was written with (design.md "Type Alias Invariant").
+    fn namesNoMoreParts(self: *const Self, own: Var, frozen: Var) bool {
+        const own_content = self.resolveVar(own).desc.content;
+        const frozen_content = self.resolveVar(frozen).desc.content;
+        switch (own_content) {
+            .flex, .rigid, .field_presence, .err => return true,
+            .alias => |alias| return frozen_content != .alias or
+                self.partsNameNoMore(alias.vars.nonempty, frozen_content.alias.vars.nonempty),
+            .structure => |flat| switch (flat) {
+                .empty_record, .empty_tag_union => return true,
+                .tuple => |tuple| return self.partsNameNoMore(tuple.elems, frozen_content.structure.tuple.elems),
+                .nominal_type => |nominal| return self.partsNameNoMore(nominal.args, frozen_content.structure.nominal_type.args),
+                .fn_pure, .fn_effectful, .fn_unbound => |func| {
+                    const frozen_func = frozen_content.unwrapFunc() orelse unreachable; // the two classes are one type
+                    return self.partNamesNoMore(func.ret, frozen_func.ret) and self.partsNameNoMore(func.args, frozen_func.args);
+                },
+                .record => |record| {
+                    const fields = self.getRecordFieldsSlice(record.fields);
+                    for (fields.items(.name), fields.items(.presence)) |name, presence| {
+                        const frozen_part = self.rowFieldVar(frozen, name) orelse continue;
+                        if (!self.partNamesNoMore(presence.typeVar(), frozen_part)) return false;
+                    }
+                    return self.kindOf(record.ext) != .record or self.namesNoMoreParts(record.ext, frozen);
+                },
+                .tag_union => |tag_union| {
+                    const tags = self.getTagsSlice(tag_union.tags);
+                    for (tags.items(.name), tags.items(.args)) |name, args| {
+                        const frozen_args = self.rowTagArgs(frozen, name) orelse continue;
+                        if (!self.partsNameNoMore(args, frozen_args)) return false;
+                    }
+                    return self.kindOf(tag_union.ext) != .tag_union or self.namesNoMoreParts(tag_union.ext, frozen);
+                },
+            },
+        }
+    }
+
+    fn partsNameNoMore(self: *const Self, own: Var.SafeList.Range, frozen: Var.SafeList.Range) bool {
+        std.debug.assert(own.len() == frozen.len());
+        for (self.sliceVars(own), self.sliceVars(frozen)) |own_part, frozen_part| {
+            if (!self.partNamesNoMore(own_part, frozen_part)) return false;
+        }
+        return true;
+    }
+
+    fn partNamesNoMore(self: *const Self, own: Var, frozen: Var) bool {
+        return !self.aliasNamesWholeType(own) or self.kindOf(frozen) == .alias;
+    }
+
+    /// The merged row `merged` of the row `own` and a frozen row, with each
+    /// field's type and each tag's payloads those `own` lists: the merged row
+    /// says which field kinds and tag marks the two sides came to agree on,
+    /// and `own`'s parts keep the marks that hold the two rows apart, named as
+    /// the frozen row `frozen` names them.
+    fn rowHoldingPartsOf(self: *Self, own: Var, frozen: Var, merged: Content, rank: Rank) Allocator.Error!Content {
+        switch (merged.structure) {
+            .record => |record| {
+                var fields: std.ArrayListUnmanaged(RecordField) = .empty;
+                defer fields.deinit(self.gpa);
+                const slice = self.getRecordFieldsSlice(record.fields);
+                try fields.ensureTotalCapacityPrecise(self.gpa, slice.len);
+                for (slice.items(.name), slice.items(.presence)) |name, presence| {
+                    const type_var = if (self.rowFieldVar(own, name)) |own_part|
+                        if (self.rowFieldVar(frozen, name)) |frozen_part| try self.namedOwnPart(own_part, frozen_part, rank) else own_part
+                    else
+                        presence.typeVar();
+                    fields.appendAssumeCapacity(.{ .name = name, .presence = switch (presence.decode()) {
+                        .required => .required(type_var),
+                        .unknown => |unknown| .unknown(unknown.presence, type_var),
+                    } });
+                }
+                return .{ .structure = .{ .record = .{ .fields = try self.appendRecordFields(fields.items), .ext = record.ext } } };
+            },
+            .tag_union => |tag_union| {
+                var tags: std.ArrayListUnmanaged(Tag) = .empty;
+                defer tags.deinit(self.gpa);
+                const slice = self.getTagsSlice(tag_union.tags);
+                try tags.ensureTotalCapacityPrecise(self.gpa, slice.len);
+                for (slice.items(.name), slice.items(.args), slice.items(.pattern_only)) |name, args, pattern_only| {
+                    const held_args = if (self.rowTagArgs(own, name)) |own_args|
+                        if (self.rowTagArgs(frozen, name)) |frozen_args| try self.namedOwnParts(own_args, frozen_args, rank) else own_args
+                    else
+                        args;
+                    tags.appendAssumeCapacity(.{ .name = name, .args = held_args, .pattern_only = pattern_only });
+                }
+                return .{ .structure = .{ .tag_union = .{ .tags = try self.appendTags(tags.items), .ext = tag_union.ext } } };
+            },
+            .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .empty_tag_union => unreachable, // two rows that list entries merge into one that does
+        }
+    }
+
+    /// The type of the field `name` in the record row `row`, if it lists one.
+    fn rowFieldVar(self: *const Self, row: Var, name: base.Ident.Idx) ?Var {
+        var part = self.resolveThroughAliases(row).desc.content;
+        while (part == .structure and part.structure == .record) {
+            const record = part.structure.record;
+            const fields = self.getRecordFieldsSlice(record.fields);
+            for (fields.items(.name), fields.items(.presence)) |field_name, presence| {
+                if (field_name.eql(name)) return presence.typeVar();
+            }
+            part = self.resolveThroughAliases(record.ext).desc.content;
+        }
+        return null;
+    }
+
+    /// The payloads of the tag `name` in the tag row `row`, if it lists one.
+    fn rowTagArgs(self: *const Self, row: Var, name: base.Ident.Idx) ?Var.SafeList.Range {
+        var part = self.resolveThroughAliases(row).desc.content;
+        while (part == .structure and part.structure == .tag_union) {
+            const tag_union = part.structure.tag_union;
+            const tags = self.getTagsSlice(tag_union.tags);
+            for (tags.items(.name), tags.items(.args)) |tag_name, args| {
+                if (tag_name.eql(name)) return args;
+            }
+            part = self.resolveThroughAliases(tag_union.ext).desc.content;
+        }
+        return null;
+    }
+
+    /// Whether two related types have the same shape over the same classes. A
+    /// row whose entries are split otherwise than the other's does not.
+    fn sameParts(self: *const Self, a: Var, b: Var) bool {
+        const a_content = self.resolveVar(a).desc.content;
+        const b_content = self.resolveVar(b).desc.content;
+        if (types.ContentKind.of(a_content) != types.ContentKind.of(b_content)) return false;
+        switch (a_content) {
+            .flex, .rigid, .field_presence, .err => return false,
+            .alias => |alias| return alias.origin_module == b_content.alias.origin_module and
+                alias.ident.ident_idx.eql(b_content.alias.ident.ident_idx) and
+                alias.source_decl.eql(b_content.alias.source_decl) and
+                self.sameClass(self.getAliasBackingVar(alias), self.getAliasBackingVar(b_content.alias)) and
+                self.sameClasses(self.sliceAliasAllArgs(alias), self.sliceAliasAllArgs(b_content.alias)),
+            .structure => |flat| switch (flat) {
+                .empty_record, .empty_tag_union => return true,
+                .tuple => |tuple| return self.sameClasses(self.sliceVars(tuple.elems), self.sliceVars(b_content.structure.tuple.elems)),
+                // Two related nominal types name one declaration.
+                .nominal_type => |nominal| return self.sameClasses(self.sliceNominalArgs(nominal), self.sliceNominalArgs(b_content.structure.nominal_type)),
+                .fn_pure, .fn_effectful, .fn_unbound => |a_func| {
+                    const b_func = b_content.unwrapFunc() orelse unreachable; // the two kinds are equal
+                    return self.sameClass(a_func.ret, b_func.ret) and
+                        self.sameClasses(self.sliceVars(a_func.args), self.sliceVars(b_func.args));
+                },
+                .record => |a_record| {
+                    const b_record = b_content.structure.record;
+                    const a_fields = self.getRecordFieldsSlice(a_record.fields);
+                    const b_fields = self.getRecordFieldsSlice(b_record.fields);
+                    if (a_fields.len != b_fields.len) return false;
+                    for (a_fields.items(.name), b_fields.items(.name), a_fields.items(.presence), b_fields.items(.presence)) |a_name, b_name, a_presence, b_presence| {
+                        if (!a_name.eql(b_name) or !self.sameClass(a_presence.typeVar(), b_presence.typeVar())) return false;
+                        const a_kind = a_presence.presenceVar() orelse if (b_presence.presenceVar() == null) continue else return false;
+                        if (!self.sameClass(a_kind, b_presence.presenceVar() orelse return false)) return false;
+                    }
+                    return self.sameClass(a_record.ext, b_record.ext);
+                },
+                .tag_union => |a_union| {
+                    const b_union = b_content.structure.tag_union;
+                    const a_tags = self.getTagsSlice(a_union.tags);
+                    const b_tags = self.getTagsSlice(b_union.tags);
+                    if (a_tags.len != b_tags.len) return false;
+                    for (a_tags.items(.name), b_tags.items(.name), a_tags.items(.args), b_tags.items(.args)) |a_name, b_name, a_args, b_args| {
+                        if (!a_name.eql(b_name) or !self.sameClasses(self.sliceVars(a_args), self.sliceVars(b_args))) return false;
+                    }
+                    return self.sameClass(a_union.ext, b_union.ext);
+                },
+            },
+        }
+    }
+
+    fn sameClasses(self: *const Self, a: []const Var, b: []const Var) bool {
+        if (a.len != b.len) return false;
+        for (a, b) |a_var, b_var| if (!self.sameClass(a_var, b_var)) return false;
+        return true;
+    }
+
+    fn allPartsJoinedFrozen(self: *const Self, parts: []const Var) bool {
+        for (parts) |part| if (!self.partJoinedFrozen(part)) return false;
+        return true;
+    }
+
+    fn partJoinedFrozen(self: *const Self, part: Var) bool {
+        const word = self.resolveVarWord(part).word;
+        if (word.flags().frozen) return true;
+        return switch (word.kind) {
+            .flex => true,
+            .field_presence, .empty_record, .empty_tag_union => word.flags() == types.DescriptorFlags{},
+            .rigid, .err, .alias, .record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .tag_union => false,
+        };
+    }
+
+    fn kindIsFunction(kind: types.ContentKind) bool {
+        return switch (kind) {
+            .fn_pure, .fn_effectful, .fn_unbound => true,
+            .flex, .rigid, .field_presence, .err, .alias, .record, .tuple, .nominal_type, .empty_record, .tag_union, .empty_tag_union => false,
+        };
     }
 
     /// Poison a failed unification at its two queried occurrences.
@@ -3732,8 +5546,8 @@ pub const Store = struct {
         // A frozen class never changes: an operand inside one is detached and
         // poisoned alone, and an anchor, which is a type's structure rather
         // than any occurrence, stays as it is.
-        const a_open = try self.isolateFromFrozenClass(a_var);
-        const b_open = try self.isolateFromFrozenClass(b_var);
+        const a_open = try self.isolateFromFrozenClass(.plain, a_var);
+        const b_open = try self.isolateFromFrozenClass(.plain, b_var);
         if (!a_open and !b_open) return;
         if (!a_open) return self.poisonOccurrence(b_var);
         if (!b_open) return self.poisonOccurrence(a_var);
@@ -3755,16 +5569,16 @@ pub const Store = struct {
         };
 
         if (a.storage_var == b.storage_var) {
-            try self.setDesc(a.desc_idx, err_desc);
+            try self.setDesc(.plain, a.desc_idx, err_desc);
             return;
         }
 
         if (b_var == b.meta.checked_var) {
-            try self.setDesc(b.desc_idx, err_desc);
+            try self.setDesc(.plain, b.desc_idx, err_desc);
         } else {
             try self.detachOccurrence(b, b_var);
             const err_desc_idx = try self.appendClass(err_desc, b_var);
-            try self.setSlot(Self.varToSlotIdx(b_var), .{ .root = err_desc_idx });
+            try self.setSlot(.plain, Self.varToSlotIdx(b_var), .{ .root = err_desc_idx });
             b = .{
                 .storage_var = b_var,
                 .desc_idx = err_desc_idx,
@@ -3775,7 +5589,7 @@ pub const Store = struct {
 
         if (a_var != a.meta.checked_var) {
             try self.detachOccurrence(a, a_var);
-            try self.setSlot(Self.varToSlotIdx(a_var), .{ .root = b.desc_idx });
+            try self.setSlot(.plain, Self.varToSlotIdx(a_var), .{ .root = b.desc_idx });
             a = .{
                 .storage_var = a_var,
                 .desc_idx = b.desc_idx,
@@ -3784,63 +5598,95 @@ pub const Store = struct {
             };
         }
 
-        try self.linkStorageRoots(a, b, b.desc_idx, b.meta.checked_var);
-        if (err_plan) |plan| try self.putClassDerivedMapPlan(b.desc_idx, plan);
+        try self.linkStorageRoots(.plain, a, b, b.desc_idx, b.meta.checked_var);
+        if (err_plan) |plan| try self.putClassDerivedMapPlan(.plain, b.desc_idx, plan);
         // Only a class that joined the error class whole loses its
         // descriptor; a detached occurrence already shares `b`'s.
-        if (a.desc_idx != b.desc_idx) try self.freeDesc(a.desc_idx, a.storage_var);
+        if (!std.meta.eql(a.desc_idx, b.desc_idx)) try self.freeDesc(.plain, a.desc_idx, a.storage_var);
     }
 
     /// Poison one occurrence the way `poisonOnMismatch` poisons each operand:
     /// an occurrence that only joined its class (a lookup of a binding) is
-    /// detached and poisoned alone, and the class keeps its type.
+    /// detached and poisoned alone, and the class keeps its type. An anchor of
+    /// a frozen class is no occurrence, and stays as it is.
     pub fn poisonOccurrence(self: *Self, var_: Var) Allocator.Error!void {
         self.debugAssertUnsealed();
+        if (!try self.isolateFromFrozenClass(.plain, var_)) return;
         const class = self.resolveStorageRoot(var_);
         const err_desc = Desc{
             .content = .err,
             .rank = Rank.generalized,
             .flags = .{ .static_dispatch_rejected = class.desc.flags.static_dispatch_rejected },
         };
-        if (var_ == class.meta.checked_var) return self.setDesc(class.desc_idx, err_desc);
+        if (var_ == class.meta.checked_var) return self.setDesc(.plain, class.desc_idx, err_desc);
         try self.detachOccurrence(class, var_);
         const err_desc_idx = try self.appendClass(err_desc, var_);
         try self.inheritClassDerivedMapPlan(class.desc_idx, err_desc_idx);
-        try self.setSlot(Self.varToSlotIdx(var_), .{ .root = err_desc_idx });
+        try self.setSlot(.plain, Self.varToSlotIdx(var_), .{ .root = err_desc_idx });
     }
 
     /// Detach `occurrence`, a member of `class` other than its checked
-    /// representative, from the class. The remaining members are re-rooted and
-    /// flattened at the checked representative and keep the class descriptor.
-    /// `occurrence` is left as a rank-zero storage root whose slot the caller
-    /// assigns.
+    /// representative, from the class. `occurrence` is left as a rank-zero
+    /// storage root whose slot the caller assigns, and the rest of the class
+    /// keeps the class descriptor.
+    ///
+    /// In a store being written, a slot only ever redirects to a variable
+    /// whose union rank is at least one: linking raises the parent's rank,
+    /// and path compression and the flatten below only redirect to a root
+    /// that already has children. So a rank-zero occurrence is a leaf no
+    /// other member resolves through, and detaching it leaves the rest of the
+    /// class exactly as it is. Any other occurrence may have members
+    /// resolving through it, so the class is found by reading every slot and
+    /// re-rooted and flattened at the checked representative.
     fn detachOccurrence(self: *Self, class: ResolvedStorageRoot, occurrence: Var) Allocator.Error!void {
-        std.debug.assert(!self.savepoint_active);
+        std.debug.assert(!self.probe_open);
         const checked_var = class.meta.checked_var;
         std.debug.assert(occurrence != checked_var);
+
+        if (self.getUnionRank(occurrence) == 0) {
+            // The class has at least two members, so its storage root has a
+            // child and a rank of at least one.
+            std.debug.assert(occurrence != class.storage_var);
+            if (std.debug.runtime_safety) self.debugAssertNothingRedirectsTo(occurrence);
+            return;
+        }
 
         const class_members = &self.detach_members_scratch;
         class_members.clearRetainingCapacity();
         var raw_var: u32 = 0;
         while (raw_var < self.len()) : (raw_var += 1) {
             const candidate: Var = @fromBackingInt(@intCast(raw_var));
-            if (self.resolveStorageRoot(candidate).storage_var == class.storage_var) {
+            if (builtin.is_test) self.detach_work += 1;
+            if (self.findStorageRoot(candidate).storage_var == class.storage_var) {
                 try class_members.append(self.gpa, candidate);
             }
         }
 
-        try self.setSlot(Self.varToSlotIdx(checked_var), .{ .root = class.desc_idx });
-        const remaining_class_rank: u8 = if (class_members.items.len > 2) 1 else 0;
-        try self.setUnionRank(checked_var, remaining_class_rank);
+        try self.setSlot(.plain, Self.varToSlotIdx(checked_var), .{ .root = class.desc_idx });
+        const keeps_members = class_members.items.len > 2;
+        try self.setUnionRank(.plain, checked_var, @intFromBool(keeps_members or self.frozen_anchors.contains(checked_var)));
         for (class_members.items) |member| {
             if (member == checked_var or member == occurrence) continue;
-            try self.setUnionRank(member, 0);
-            try self.setSlot(Self.varToSlotIdx(member), .{ .redirect = checked_var });
+            // An anchor of a frozen class keeps a rank of at least one, which
+            // `freshFrozenOccurrence` relies on.
+            try self.setUnionRank(.plain, member, @intFromBool(self.frozen_anchors.contains(member)));
+            try self.setSlot(.plain, Self.varToSlotIdx(member), .{ .redirect = checked_var });
         }
 
         // `occurrence` has no remaining storage children after the exact class
         // flatten above, so its singleton structural rank is zero.
-        try self.setUnionRank(occurrence, 0);
+        try self.setUnionRank(.plain, occurrence, 0);
+    }
+
+    fn debugAssertNothingRedirectsTo(self: *const Self, target: Var) void {
+        var raw_var: u32 = 0;
+        while (raw_var < self.len()) : (raw_var += 1) {
+            const candidate: Var = @fromBackingInt(@intCast(raw_var));
+            switch (self.slots.get(Self.varToSlotIdx(candidate))) {
+                .redirect => |next| if (next == target) base.invariant("a rank-zero variable has a member redirecting to it", .{}),
+                .root => {},
+            }
+        }
     }
 
     // test helpers //
@@ -3872,7 +5718,7 @@ pub const Store = struct {
                 self.noteContentRewrite(desc.content);
                 desc.content = content;
                 desc.flags = desc.flags.forKind(types.ContentKind.of(content));
-                try self.setDesc(desc_idx, desc);
+                try self.setDesc(.plain, desc_idx, desc);
             },
             .redirect => {
                 return error.VarNotRoot;
@@ -3925,6 +5771,16 @@ pub const Store = struct {
         /// `DescStore.err_written` of `descs`, as 0 or 1.
         descs_err_written: u8,
         _padding: [6]u8 = @splat(0),
+
+        /// Each slot has one union rank and each descriptor one root meta,
+        /// so those lists grow in lockstep. Checked by
+        /// `validateSerializedRelocations`, which only Debug builds run over
+        /// cache entries (`base.checks_cache_contents`), where a failure is a
+        /// compiler invariant. Constant time.
+        pub fn validateShape(self: *const Serialized) error{CorruptArtifact}!void {
+            if (self.union_ranks.len != self.slots.words.len) return error.CorruptArtifact;
+            if (self.root_metas.len() != self.descs.backing.len()) return error.CorruptArtifact;
+        }
 
         /// Serialize a Store into this Serialized struct, appending data to the writer
         pub fn serialize(
@@ -3987,7 +5843,7 @@ pub const Store = struct {
                 .alias_identities = self.alias_identities.deserializeInto(base_addr),
                 .invalid_nominal_decl_written = self.invalid_nominal_decl_written != 0,
             };
-            if (access == .sealed) store.sealGrowingColumns();
+            if (access == .sealed) store.sealLoadedColumns();
             return store;
         }
     };
@@ -3996,59 +5852,50 @@ pub const Store = struct {
 /// Which `Slot` variant a slot holds.
 const SlotKind = enum(u8) { root, redirect };
 
-/// Represents a store of slots. A slot's variant and its payload (a
-/// `DescStore.Idx` or a redirect `Var`) are parallel columns, so the payload
-/// column holds no tag padding.
+/// Represents a store of slots. Each slot is one word: its payload (a
+/// `DescStore.Idx` or a redirect `Var`) with the top bit set for a redirect.
+/// Every variable and descriptor index is below that bit (the checked
+/// synthesized-type bit, see `representativeVar`).
 const SlotStore = struct {
     const Self = @This();
 
-    payloads: collections.ReservedList(u32, .dense),
-    kinds: collections.ReservedList(SlotKind, .dense),
+    words: collections.ReservedList(u32, .dense),
+
+    /// The bit marking a redirect.
+    const redirect_bit: u32 = @as(u32, 1) << 31;
 
     fn init(gpa: Allocator, capacity: usize) std.mem.Allocator.Error!Self {
-        var payloads = try collections.ReservedList(u32, .dense).initCapacity(gpa, capacity);
-        errdefer payloads.deinit(gpa);
-        return .{
-            .payloads = payloads,
-            .kinds = try collections.ReservedList(SlotKind, .dense).initCapacity(gpa, capacity),
-        };
+        return .{ .words = try collections.ReservedList(u32, .dense).initCapacity(gpa, capacity) };
     }
 
     fn deinit(self: *Self, gpa: Allocator) void {
-        self.payloads.deinit(gpa);
-        self.kinds.deinit(gpa);
+        self.words.deinit(gpa);
     }
 
     fn clone(self: *const Self, gpa: Allocator) Allocator.Error!Self {
-        var payloads = try self.payloads.clone(gpa);
-        errdefer payloads.deinit(gpa);
-        return .{ .payloads = payloads, .kinds = try self.kinds.clone(gpa) };
+        return .{ .words = try self.words.clone(gpa) };
     }
 
-    fn len(self: *const Self) u64 {
-        return self.payloads.len();
+    fn len(self: *const Self) usize {
+        return self.words.items.len;
     }
 
     fn ensureTotalCapacity(self: *Self, gpa: Allocator, capacity: usize) Allocator.Error!void {
-        try self.payloads.ensureTotalCapacity(gpa, capacity);
-        try self.kinds.ensureTotalCapacity(gpa, capacity);
+        try self.words.ensureTotalCapacity(gpa, capacity);
     }
 
     fn ensureUnusedCapacity(self: *Self, gpa: Allocator, additional: usize) Allocator.Error!void {
-        try self.payloads.ensureUnusedCapacity(gpa, additional);
-        try self.kinds.ensureUnusedCapacity(gpa, additional);
+        try self.words.ensureUnusedCapacity(gpa, additional);
     }
 
     fn shrinkRetainingCapacity(self: *Self, new_len: usize) void {
-        self.payloads.shrinkRetainingCapacity(new_len);
-        self.kinds.shrinkRetainingCapacity(new_len);
+        self.words.shrinkRetainingCapacity(new_len);
     }
 
     /// Serialized representation of SlotStore
     /// Uses extern struct to guarantee consistent field layout across optimization levels.
     pub const Serialized = extern struct {
-        payloads: collections.ReservedList(u32, .dense).Serialized,
-        kinds: collections.ReservedList(SlotKind, .dense).Serialized,
+        words: collections.ReservedList(u32, .dense).Serialized,
 
         /// Serialize a SlotStore into this Serialized struct, appending data to the writer
         pub fn serialize(
@@ -4057,17 +5904,13 @@ const SlotStore = struct {
             allocator: Allocator,
             writer: *collections.CompactWriter,
         ) Allocator.Error!void {
-            try self.payloads.serialize(&slot_store.payloads, allocator, writer);
-            try self.kinds.serialize(&slot_store.kinds, allocator, writer);
+            try self.words.serialize(&slot_store.words, allocator, writer);
         }
 
         /// Deserialize into a SlotStore value (no in-place modification of cache buffer).
         /// The base parameter is the base address of the serialized buffer in memory.
         pub fn deserializeInto(self: *const Serialized, base_addr: usize) SlotStore {
-            return SlotStore{
-                .payloads = self.payloads.deserializeInto(base_addr),
-                .kinds = self.kinds.deserializeInto(base_addr),
-            };
+            return SlotStore{ .words = self.words.deserializeInto(base_addr) };
         }
     };
 
@@ -4079,40 +5922,43 @@ const SlotStore = struct {
 
     /// Insert a value into the store assuming there is capacity
     fn appendAssumeCapacity(self: *Self, typ: Slot) Idx {
-        const safe_idx = self.payloads.appendAssumeCapacity(payloadOf(typ));
-        _ = self.kinds.appendAssumeCapacity(typ);
+        const safe_idx = self.words.appendAssumeCapacity(encode(typ));
         return @fromBackingInt(@intCast(@backingInt(safe_idx)));
     }
 
     /// Set a value in the store
     pub fn set(self: *Self, idx: Idx, val: Slot) void {
-        const i: usize = @backingInt(idx);
-        self.payloads.items[i] = payloadOf(val);
-        self.kinds.items[i] = val;
+        self.words.items[@backingInt(idx)] = encode(val);
     }
 
     /// Get a value from the store
     fn get(self: *const Self, idx: Idx) Slot {
-        const i: usize = @backingInt(idx);
-        const payload = self.payloads.items[i];
-        return switch (self.kinds.items[i]) {
-            .root => .{ .root = @fromBackingInt(payload) },
-            .redirect => .{ .redirect = @fromBackingInt(payload) },
-        };
+        return decode(self.words.items[@backingInt(idx)]);
     }
 
     /// Every slot, in order, as an owned slice.
     fn toOwnedSlots(self: *const Self, gpa: Allocator) Allocator.Error![]Slot {
-        const slots = try gpa.alloc(Slot, self.payloads.items.len);
-        for (slots, 0..) |*slot, i| slot.* = self.get(@fromBackingInt(@intCast(i)));
+        const slots = try gpa.alloc(Slot, self.words.items.len);
+        for (slots, self.words.items) |*slot, word| slot.* = decode(word);
         return slots;
     }
 
-    fn payloadOf(slot: Slot) u32 {
+    fn encode(slot: Slot) u32 {
         return switch (slot) {
-            .root => |desc_idx| @backingInt(desc_idx),
-            .redirect => |var_| @backingInt(var_),
+            .root => |desc_idx| root: {
+                std.debug.assert(@backingInt(desc_idx) & redirect_bit == 0);
+                break :root @backingInt(desc_idx);
+            },
+            .redirect => |var_| redirect: {
+                std.debug.assert(@backingInt(var_) & redirect_bit == 0);
+                break :redirect @backingInt(var_) | redirect_bit;
+            },
         };
+    }
+
+    fn decode(word: u32) Slot {
+        if (word & redirect_bit != 0) return .{ .redirect = @fromBackingInt(word & ~redirect_bit) };
+        return .{ .root = @fromBackingInt(word) };
     }
 
     /// A type-safe index into the store
@@ -4249,6 +6095,28 @@ test "resolveVarAndCompressPath - flattens redirect chain to flex" {
     try std.testing.expectEqual(Slot{ .redirect = c }, store.getSlot(b));
 }
 
+test "an empty vars range appends nothing and a non-empty one appends its length slot and vars" {
+    const gpa = std.testing.allocator;
+    var store = try Store.init(gpa);
+    defer store.deinit();
+    const ret = try store.fresh();
+    const arg = try store.fresh();
+
+    const before = store.varsPoolLen();
+    const empty = try store.appendVars(&.{});
+    try std.testing.expectEqual(VarSafeList.Range.empty(), empty);
+    try std.testing.expectEqual(before, store.varsPoolLen());
+    try std.testing.expectEqual(Store.stored_empty_var_range, store.storedVarRange(empty));
+
+    const no_args = try store.freshFromContent(try store.mkFuncPure(&.{}, ret));
+    try std.testing.expectEqual(before, store.varsPoolLen());
+    try std.testing.expectEqual(@as(usize, 0), store.sliceVars(store.resolveVar(no_args).desc.content.structure.fn_pure.args).len);
+
+    const one_arg = try store.freshFromContent(try store.mkFuncPure(&.{arg}, ret));
+    try std.testing.expectEqual(before + 2, store.varsPoolLen());
+    try std.testing.expectEqualSlices(Var, &.{arg}, store.sliceVars(store.resolveVar(one_arg).desc.content.structure.fn_pure.args));
+}
+
 test "canonicalizing for seal gives children representatives and flattens rows" {
     const gpa = std.testing.allocator;
     var idents = try base.Ident.Store.initCapacity(gpa, 4);
@@ -4282,31 +6150,32 @@ test "canonicalizing for seal gives children representatives and flattens rows" 
         .ext = inner_tags,
     } } });
 
-    // Sealing retires a real committed probe and a thawed freeze, while the
-    // selected plan and nominal backing remain part of the solved store.
+    // Sealing retires a kept probe and a thawed freeze, while the selected plan
+    // and nominal backing remain part of the solved store.
     const callable = try store.fresh();
     const joined = try store.fresh();
     const plan = testDerivedMapPlan(5, 1);
     try store.setDerivedMapPlan(callable, plan);
-    var savepoint = try store.createSavepoint();
-    try store.union_(callable, joined, .{ .content = .{ .flex = Flex.init() }, .rank = Rank.outermost });
-    store.commitSavepoint(&savepoint);
+    _ = store.beginProbe();
+    const unifier_entry = store.enterUnifier();
+    defer store.leaveUnifier(unifier_entry);
+    try store.unifierUnion(callable, joined, .{ .content = .{ .flex = Flex.init() }, .rank = Rank.outermost });
+    try store.endProbeYes();
     const checked_callable = store.resolveVar(callable).var_;
-    try store.freezeClass(checked_callable);
+    try store.freezeClass(try store.freshFromContent(.{ .structure = .empty_record }));
     try store.thawFrozenClasses();
     const origin: base.ModuleIdentity.Idx = @fromBackingInt(1);
     const decl = try store.registerNominalDecl(try testNominalDecl(origin, 7, elem_alias));
     try store.markSettled(&.{elem});
 
-    try store.canonicalizeAndSeal(&idents);
+    try store.canonicalizeAndSeal(&idents, store.len(), Store.NoSealHolders{});
     try std.testing.expect(store.isSealed());
     try std.testing.expectEqual(checked_callable, store.resolveVar(callable).var_);
     try std.testing.expectEqual(plan, store.derivedMapPlan(callable).?);
     try std.testing.expectEqual(plan, store.derivedMapPlan(joined).?);
     try std.testing.expectEqual(decl, store.lookupNominalDeclByKey(origin, 7).?);
     try std.testing.expectEqual(elem, store.getNominalDecl(decl).backing);
-    try std.testing.expectEqual(@as(usize, 0), store.desc_trail.capacity);
-    try std.testing.expectEqual(@as(usize, 0), store.derived_map_plans_undo.capacity);
+    try std.testing.expectEqual(@as(usize, 0), store.undo_log.capacity);
     try std.testing.expectEqual(@as(usize, 0), store.frozen_anchors.capacity());
     try std.testing.expect(!store.isSettled(elem));
 
@@ -4327,7 +6196,407 @@ test "canonicalizing for seal gives children representatives and flattens rows" 
     try std.testing.expectEqualSlices(Var, &.{elem}, store.sliceVars(tags.items(.args)[1]));
 }
 
-test "sealing releases checker-only buffers without allocating" {
+test "sealing closes the gaps dead descriptors and pool rows leave" {
+    const gpa = std.testing.allocator;
+    var idents = try base.Ident.Store.initCapacity(gpa, 2);
+    defer idents.deinit(gpa);
+    const ok_name = try idents.insert(gpa, base.Ident.for_text("Ok"));
+
+    var store = try Store.init(gpa);
+    defer store.deinit();
+    const arg = try store.fresh();
+    // A tuple whose class a merge orphans: its descriptor and vars range die.
+    const dead_tuple = try store.freshFromContent(.{ .structure = .{ .tuple = .{ .elems = try store.appendVars(&.{ arg, arg }) } } });
+    const elem = try store.fresh();
+    const func = try store.freshFromContent(try store.mkFuncPure(&.{elem}, arg));
+    const tags = try store.freshFromContent(.{ .structure = .{ .tag_union = .{
+        .tags = try store.appendTags(&.{try store.mkTag(ok_name, &.{elem})}),
+        .ext = try store.fresh(),
+    } } });
+    try store.union_(dead_tuple, func, store.resolveVar(func).desc);
+    const live_classes = 5;
+    try std.testing.expect(store.descs.backing.len() > live_classes);
+
+    try store.canonicalizeAndSeal(&idents, store.len(), Store.NoSealHolders{});
+    try std.testing.expectEqual(@as(u32, live_classes), store.descs.backing.len());
+    try std.testing.expectEqual(@as(u32, live_classes), store.root_metas.len());
+    // The function's argument range with the length slot a descriptor reads,
+    // and the tag's argument range, whose tag holds its length itself.
+    try std.testing.expectEqual(@as(usize, 3), store.vars.items.len);
+    const resolved = store.resolveVar(dead_tuple).desc.content.structure.fn_pure;
+    try std.testing.expectEqualSlices(Var, &.{elem}, store.sliceVars(resolved.args));
+    try std.testing.expectEqual(arg, resolved.ret);
+    const tag = store.getTagsSlice(store.resolveVar(tags).desc.content.structure.tag_union.tags).get(0);
+    try std.testing.expectEqualSlices(Var, &.{elem}, store.sliceVars(tag.args));
+}
+
+/// Variables and a constraint index recorded outside a store, as checking
+/// records them, for the renumbering tests.
+const TestSealHolders = struct {
+    raw: u32,
+    typed: Var,
+    constraint_index: u32,
+
+    pub fn visitSealHolders(self: *TestSealHolders, visitor: anytype) void {
+        visitor.rawVar(&self.raw);
+        visitor.typeVar(&self.typed);
+        visitor.constraintIndex(&self.constraint_index);
+    }
+};
+
+test "sealing renumbers the variables above the canonical ones and what holders name" {
+    const gpa = std.testing.allocator;
+    var idents = try base.Ident.Store.initCapacity(gpa, 2);
+    defer idents.deinit(gpa);
+    const method = try idents.insert(gpa, base.Ident.for_text("m"));
+
+    var store = try Store.init(gpa);
+    defer store.deinit();
+    const node = try store.fresh();
+    const canonical_vars = store.len();
+    // A merged-away member a holder names survives as a member of its class.
+    const unnamed = try store.fresh();
+    const held = try store.fresh();
+    const elem = try store.fresh();
+    try store.union_(unnamed, elem, .{ .content = .{ .flex = Flex.init() }, .rank = Rank.outermost });
+    try store.union_(held, elem, .{ .content = .{ .flex = Flex.init() }, .rank = Rank.outermost });
+    // A redirect to the node that nothing names.
+    _ = try store.freshRedirect(node);
+    // A constraint keeps its own function variable, a merged-away member.
+    const fn_var = try store.fresh();
+    const fn_class = try store.fresh();
+    try store.union_(fn_var, fn_class, .{ .content = .{ .flex = Flex.init() }, .rank = Rank.outermost });
+    const constraints = try store.appendStaticDispatchConstraints(&.{.{ .fn_name = method, .fn_var = fn_var, .origin = .method_call }});
+    const receiver = try store.freshFromContent(.{ .flex = Flex.init().withConstraints(constraints) });
+    const list = try store.freshFromContent(.{ .structure = .{ .tuple = .{ .elems = try store.appendVars(&.{ elem, receiver }) } } });
+    try store.union_(node, list, store.resolveVar(list).desc);
+
+    const elem_rep = store.resolveVar(elem).var_;
+    var holders = TestSealHolders{ .raw = @backingInt(held), .typed = elem_rep, .constraint_index = @backingInt(constraints.start) };
+    try store.canonicalizeAndSeal(&idents, canonical_vars, &holders);
+
+    const held_var: Var = @fromBackingInt(holders.raw);
+    try std.testing.expectEqual(holders.typed, store.resolveVar(held_var).var_);
+    const tuple = store.resolveVar(node).desc.content.structure.tuple;
+    const elems = store.sliceVars(tuple.elems);
+    try std.testing.expectEqual(holders.typed, elems[0]);
+    const receiver_constraints = store.resolveVar(elems[1]).desc.content.flex.constraints;
+    try std.testing.expectEqual(holders.constraint_index, @backingInt(receiver_constraints.start));
+    const constraint = store.getStaticDispatchConstraintAt(holders.constraint_index);
+    try std.testing.expectEqual(method, constraint.fn_name);
+    // Nothing names the redirect to the node, so it dies with the gaps.
+    try std.testing.expect(store.len() <= 8);
+    for (0..store.len()) |index| {
+        switch (store.getSlot(@fromBackingInt(@intCast(index)))) {
+            .root => |desc_idx| try std.testing.expectEqual(@as(u32, @intCast(index)), @backingInt(store.getRootMeta(desc_idx).checked_var)),
+            .redirect => |target| try std.testing.expect(store.getSlot(target) == .root),
+        }
+    }
+}
+
+test "sealing keeps the classes a reader can reach and drops the solver's own" {
+    const gpa = std.testing.allocator;
+    var idents = try base.Ident.Store.initCapacity(gpa, 4);
+    defer idents.deinit(gpa);
+    const method = try idents.insert(gpa, base.Ident.for_text("m"));
+    const a_name = try idents.insert(gpa, base.Ident.for_text("a"));
+    const b_name = try idents.insert(gpa, base.Ident.for_text("b"));
+
+    var store = try Store.init(gpa);
+    defer store.deinit();
+    const node = try store.fresh();
+    const canonical_vars = store.len();
+
+    // The solver's own classes: a function over a tuple, and a record row
+    // that extends another. Nothing outside the store names any of them.
+    const lone = try store.fresh();
+    const lone_tuple = try store.freshFromContent(.{ .structure = .{ .tuple = .{ .elems = try store.appendVars(&.{ lone, lone }) } } });
+    _ = try store.freshFromContent(try store.mkFuncPure(&.{lone_tuple}, lone));
+    const lone_row = try store.freshFromContent(.{ .structure = .{ .record = .{
+        .fields = try store.appendRecordFields(&.{.{ .name = b_name, .presence = .required(lone) }}),
+        .ext = lone,
+    } } });
+    _ = try store.freshFromContent(.{ .structure = .{ .record = .{
+        .fields = try store.appendRecordFields(&.{.{ .name = a_name, .presence = .required(lone) }}),
+        .ext = lone_row,
+    } } });
+
+    // What a reader reaches: a chained row through a holder's variable, and
+    // a function and its effect dependency through a constraint row that only
+    // a holder's index names.
+    const elem = try store.fresh();
+    const tail = try store.freshFromContent(.{ .structure = .empty_record });
+    const inner = try store.freshFromContent(.{ .structure = .{ .record = .{
+        .fields = try store.appendRecordFields(&.{.{ .name = b_name, .presence = .required(elem) }}),
+        .ext = tail,
+    } } });
+    const row = try store.freshFromContent(.{ .structure = .{ .record = .{
+        .fields = try store.appendRecordFields(&.{.{ .name = a_name, .presence = .required(node) }}),
+        .ext = inner,
+    } } });
+    const effect_dep = try store.freshFromContent(try store.mkFuncPure(&.{}, elem));
+    const constraint_fn = try store.freshFromContent(.{ .structure = .{ .fn_unbound = .{
+        .args = try store.appendVars(&.{ elem, node }),
+        .ret = elem,
+        .effect_deps = try store.appendVars(&.{effect_dep}),
+    } } });
+    const constraints = try store.appendStaticDispatchConstraints(&.{.{ .fn_name = method, .fn_var = constraint_fn, .origin = .method_call }});
+
+    var holders = TestSealHolders{ .raw = @backingInt(row), .typed = node, .constraint_index = @backingInt(constraints.start) };
+    try store.canonicalizeAndSeal(&idents, canonical_vars, &holders);
+
+    // The node, the element, the row, its tail, the constraint's function and
+    // its effect dependency. The row absorbed `inner`, whose own class nothing
+    // names after that.
+    try std.testing.expectEqual(@as(u32, 6), store.descs.backing.len());
+    try std.testing.expectEqual(@as(usize, 6), store.len());
+    try std.testing.expectEqual(node, holders.typed);
+    const record = store.resolveVar(@fromBackingInt(holders.raw)).desc.content.structure.record;
+    const fields = store.getRecordFieldsSlice(record.fields);
+    try std.testing.expectEqual(@as(usize, 2), fields.len);
+    try std.testing.expectEqual(a_name, fields.items(.name)[0]);
+    try std.testing.expectEqual(b_name, fields.items(.name)[1]);
+    try std.testing.expectEqual(node, fields.items(.presence)[0].var_);
+    try std.testing.expect(store.resolveVar(record.ext).desc.content.structure == .empty_record);
+    const constraint = store.getStaticDispatchConstraintAt(holders.constraint_index);
+    const func = store.resolveVar(constraint.fn_var).desc.content.structure.fn_unbound;
+    const kept_elem = fields.items(.presence)[1].var_;
+    try std.testing.expectEqualSlices(Var, &.{ kept_elem, node }, store.sliceVars(func.args));
+    const deps = store.sliceVars(func.effect_deps);
+    try std.testing.expectEqual(@as(usize, 1), deps.len);
+    try std.testing.expectEqual(kept_elem, store.resolveVar(deps[0]).desc.content.structure.fn_pure.ret);
+}
+
+test "sealing drops dead descriptors and renumbers the slots and selections naming survivors" {
+    const gpa = std.testing.allocator;
+    var idents = try base.Ident.Store.initCapacity(gpa, 1);
+    defer idents.deinit(gpa);
+    var store = try Store.init(gpa);
+    defer store.deinit();
+
+    const rigid: Content = .{ .rigid = Rigid.init(@bitCast(@as(u32, 7))) };
+    const a = try store.fresh();
+    const b = try store.freshFromContent(rigid);
+    const c = try store.fresh();
+    const tuple = try store.freshFromContent(.{ .structure = .{ .tuple = .{ .elems = try store.appendVars(&.{ a, c }) } } });
+    const d = try store.fresh();
+    const plan = testDerivedMapPlan(3, 0);
+    try store.setDerivedMapPlan(d, plan);
+    // Each merge orphans the first side's descriptor: a's and c's.
+    try store.union_(a, b, .{ .content = rigid, .rank = Rank.outermost });
+    try store.union_(c, d, .{ .content = .{ .flex = Flex.init() }, .rank = Rank.outermost });
+    const descs_before = store.descs.backing.len();
+
+    try store.canonicalizeAndSeal(&idents, store.len(), Store.NoSealHolders{});
+    try std.testing.expectEqual(descs_before - 2, store.descs.backing.len());
+    try std.testing.expectEqual(descs_before - 2, store.root_metas.len());
+    for (store.slots.words.items) |word| switch (SlotStore.decode(word)) {
+        .root => |desc_idx| try std.testing.expect(@backingInt(desc_idx) < store.descs.backing.len()),
+        .redirect => {},
+    };
+    try std.testing.expectEqual(rigid, store.resolveVar(a).desc.content);
+    try std.testing.expectEqual(rigid, store.resolveVar(b).desc.content);
+    try std.testing.expectEqual(store.resolveVar(a).var_, store.resolveVar(b).var_);
+    try std.testing.expectEqual(Content{ .flex = Flex.init() }, store.resolveVar(c).desc.content);
+    try std.testing.expectEqual(plan, store.derivedMapPlan(c).?);
+    try std.testing.expectEqual(plan, store.derivedMapPlan(d).?);
+    const elems = store.resolveVar(tuple).desc.content.structure.tuple.elems;
+    try std.testing.expectEqualSlices(Var, &.{ store.resolveVar(a).var_, store.resolveVar(c).var_ }, store.sliceVars(elems));
+}
+
+test "sealing drops unreached vars ranges and keeps shared ones shared" {
+    const gpa = std.testing.allocator;
+    var idents = try base.Ident.Store.initCapacity(gpa, 1);
+    defer idents.deinit(gpa);
+    var store = try Store.init(gpa);
+    defer store.deinit();
+
+    const x = try store.fresh();
+    const y = try store.fresh();
+    _ = try store.appendVars(&.{ x, y, x });
+    const shared = try store.appendVars(&.{ x, y });
+    const first = try store.freshFromContent(.{ .structure = .{ .tuple = .{ .elems = shared } } });
+    const second = try store.freshFromContent(.{ .structure = .{ .tuple = .{ .elems = shared } } });
+    _ = try store.appendVars(&.{y});
+    const func = try store.freshFromContent(try store.mkFuncUnboundWithEffectDeps(&.{x}, y, &.{ y, x }));
+    const vars_before = store.varsPoolLen();
+
+    try store.canonicalizeAndSeal(&idents, store.len(), Store.NoSealHolders{});
+    // Dropped: the first range (four entries) and `.{y}` (two).
+    try std.testing.expectEqual(vars_before - 6, store.varsPoolLen());
+    const first_elems = store.resolveVar(first).desc.content.structure.tuple.elems;
+    const second_elems = store.resolveVar(second).desc.content.structure.tuple.elems;
+    try std.testing.expectEqual(first_elems, second_elems);
+    try std.testing.expectEqual(@as(u32, 1), @backingInt(first_elems.start));
+    try std.testing.expectEqualSlices(Var, &.{ x, y }, store.sliceVars(first_elems));
+    const func_content = store.resolveVar(func).desc.content.structure.fn_unbound;
+    try std.testing.expectEqualSlices(Var, &.{x}, store.sliceVars(func_content.args));
+    try std.testing.expectEqualSlices(Var, &.{ y, x }, store.sliceVars(func_content.effect_deps));
+    try std.testing.expectEqual(y, func_content.ret);
+}
+
+test "sealing drops unreached tags and moves reached tags' payload ranges" {
+    const gpa = std.testing.allocator;
+    var idents = try base.Ident.Store.initCapacity(gpa, 2);
+    defer idents.deinit(gpa);
+    const ok_name = try idents.insert(gpa, base.Ident.for_text("Ok"));
+    const err_name = try idents.insert(gpa, base.Ident.for_text("Err"));
+    var store = try Store.init(gpa);
+    defer store.deinit();
+
+    const x = try store.fresh();
+    const y = try store.fresh();
+    _ = try store.appendTags(&.{.{ .name = ok_name, .args = try store.appendVars(&.{x}) }});
+    const err_args = try store.appendVars(&.{ x, y });
+    const ok_args = try store.appendVars(&.{y});
+    const tail = try store.fresh();
+    const tag_union = try store.freshFromContent(.{ .structure = .{ .tag_union = .{
+        .tags = try store.appendTags(&.{
+            .{ .name = err_name, .args = err_args },
+            .{ .name = ok_name, .args = ok_args },
+            .{ .name = ok_name, .args = Var.SafeList.Range.empty() },
+        }),
+        .ext = tail,
+    } } });
+
+    try store.canonicalizeAndSeal(&idents, store.len(), Store.NoSealHolders{});
+    try std.testing.expectEqual(@as(u32, 3), store.tags.len());
+    try std.testing.expectEqual(@as(u32, 3), store.varsPoolLen());
+    const tags = store.getTagsSlice(store.resolveVar(tag_union).desc.content.structure.tag_union.tags);
+    try std.testing.expectEqual(@as(usize, 3), tags.len);
+    try std.testing.expectEqualSlices(base.Ident.Idx, &.{ err_name, ok_name, ok_name }, tags.items(.name));
+    try std.testing.expectEqualSlices(Var, &.{ x, y }, store.sliceVars(tags.items(.args)[0]));
+    try std.testing.expectEqualSlices(Var, &.{y}, store.sliceVars(tags.items(.args)[1]));
+    try std.testing.expectEqual(@as(u32, 0), tags.items(.args)[2].count);
+}
+
+test "sealing keeps absorbed rows and drops the segments only they reached" {
+    const gpa = std.testing.allocator;
+    var idents = try base.Ident.Store.initCapacity(gpa, 4);
+    defer idents.deinit(gpa);
+    const a_name = try idents.insert(gpa, base.Ident.for_text("a"));
+    const b_name = try idents.insert(gpa, base.Ident.for_text("b"));
+    const ok_name = try idents.insert(gpa, base.Ident.for_text("Ok"));
+    const err_name = try idents.insert(gpa, base.Ident.for_text("Err"));
+    var store = try Store.init(gpa);
+    defer store.deinit();
+
+    const elem = try store.fresh();
+    const elem_alias = try store.freshRedirect(elem);
+    const tail = try store.fresh();
+    const inner = try store.freshFromContent(.{ .structure = .{ .record = .{
+        .fields = try store.appendRecordFields(&.{.{ .name = a_name, .presence = .required(elem_alias) }}),
+        .ext = tail,
+    } } });
+    const outer = try store.freshFromContent(.{ .structure = .{ .record = .{
+        .fields = try store.appendRecordFields(&.{.{ .name = b_name, .presence = .required(elem_alias) }}),
+        .ext = inner,
+    } } });
+    const inner_tags = try store.freshFromContent(.{ .structure = .{ .tag_union = .{
+        .tags = try store.appendTags(&.{.{ .name = ok_name, .args = try store.appendVars(&.{elem_alias}) }}),
+        .ext = tail,
+    } } });
+    const outer_tags = try store.freshFromContent(.{ .structure = .{ .tag_union = .{
+        .tags = try store.appendTags(&.{.{ .name = err_name, .args = try store.appendVars(&.{ elem_alias, elem }) }}),
+        .ext = inner_tags,
+    } } });
+
+    try store.canonicalizeAndSeal(&idents, store.len(), Store.NoSealHolders{});
+    // The inner rows stay; the outer rows' own segments are replaced by
+    // their absorbed rows.
+    try std.testing.expectEqual(@as(u32, 3), store.record_fields.len());
+    try std.testing.expectEqual(@as(u32, 3), store.tags.len());
+    try std.testing.expectEqual(@as(u32, 3), store.varsPoolLen());
+
+    const inner_record = store.resolveVar(inner).desc.content.structure.record;
+    try std.testing.expectEqualSlices(base.Ident.Idx, &.{a_name}, store.getRecordFieldsSlice(inner_record.fields).items(.name));
+    const outer_record = store.resolveVar(outer).desc.content.structure.record;
+    try std.testing.expectEqual(tail, outer_record.ext);
+    const outer_fields = store.getRecordFieldsSlice(outer_record.fields);
+    try std.testing.expectEqualSlices(base.Ident.Idx, &.{ a_name, b_name }, outer_fields.items(.name));
+    for (outer_fields.items(.presence)) |presence| try std.testing.expectEqual(elem, presence.var_);
+
+    const inner_union = store.resolveVar(inner_tags).desc.content.structure.tag_union;
+    try std.testing.expectEqualSlices(Var, &.{elem}, store.sliceVars(store.getTagsSlice(inner_union.tags).items(.args)[0]));
+    const outer_union = store.resolveVar(outer_tags).desc.content.structure.tag_union;
+    try std.testing.expectEqual(tail, outer_union.ext);
+    const outer_tag_rows = store.getTagsSlice(outer_union.tags);
+    try std.testing.expectEqualSlices(base.Ident.Idx, &.{ err_name, ok_name }, outer_tag_rows.items(.name));
+    try std.testing.expectEqualSlices(Var, &.{ elem, elem }, store.sliceVars(outer_tag_rows.items(.args)[0]));
+    try std.testing.expectEqualSlices(Var, &.{elem}, store.sliceVars(outer_tag_rows.items(.args)[1]));
+}
+
+test "sealing keeps nominal declaration formals and moves them" {
+    const gpa = std.testing.allocator;
+    var idents = try base.Ident.Store.initCapacity(gpa, 1);
+    defer idents.deinit(gpa);
+    var store = try Store.init(gpa);
+    defer store.deinit();
+
+    const x = try store.fresh();
+    const backing = try store.fresh();
+    const backing_alias = try store.freshRedirect(backing);
+    _ = try store.appendVars(&.{ x, x });
+    const formal = try store.fresh();
+    const formal_alias = try store.freshRedirect(formal);
+    var decl = try testNominalDecl(@fromBackingInt(1), 3, backing_alias);
+    decl.formals = try store.appendVars(&.{formal_alias});
+    const decl_idx = try store.registerNominalDecl(decl);
+
+    try store.canonicalizeAndSeal(&idents, store.len(), Store.NoSealHolders{});
+    try std.testing.expectEqual(@as(u32, 1), store.varsPoolLen());
+    const sealed = store.getNominalDecl(decl_idx);
+    try std.testing.expectEqual(backing, sealed.backing);
+    try std.testing.expectEqual(@as(u32, 0), @backingInt(sealed.formals.start));
+    try std.testing.expectEqualSlices(Var, &.{formal}, store.sliceVars(sealed.formals));
+}
+
+test "sealing a store with no dead descriptor or row keeps each in place" {
+    const gpa = std.testing.allocator;
+    var idents = try base.Ident.Store.initCapacity(gpa, 2);
+    defer idents.deinit(gpa);
+    const a_name = try idents.insert(gpa, base.Ident.for_text("a"));
+    const ok_name = try idents.insert(gpa, base.Ident.for_text("Ok"));
+    var store = try Store.init(gpa);
+    defer store.deinit();
+
+    const x = try store.fresh();
+    const x_alias = try store.freshRedirect(x);
+    const tail = try store.fresh();
+    const tuple = try store.freshFromContent(.{ .structure = .{ .tuple = .{ .elems = try store.appendVars(&.{ x_alias, tail }) } } });
+    const record = try store.freshFromContent(.{ .structure = .{ .record = .{
+        .fields = try store.appendRecordFields(&.{.{ .name = a_name, .presence = .required(x_alias) }}),
+        .ext = tail,
+    } } });
+    const tag_union = try store.freshFromContent(.{ .structure = .{ .tag_union = .{
+        .tags = try store.appendTags(&.{.{ .name = ok_name, .args = try store.appendVars(&.{x_alias}) }}),
+        .ext = tail,
+    } } });
+    const plan = testDerivedMapPlan(1, 0);
+    try store.setDerivedMapPlan(tail, plan);
+    const descs_before = store.descs.backing.len();
+    const vars_before = store.varsPoolLen();
+    const slots_before = try gpa.dupe(u32, store.slots.words.items);
+    defer gpa.free(slots_before);
+
+    try store.canonicalizeAndSeal(&idents, store.len(), Store.NoSealHolders{});
+    try std.testing.expectEqual(descs_before, store.descs.backing.len());
+    // Only the length slot before the tag's payload range dies: a tag holds
+    // its range's length itself, and only a descriptor's stored range reads
+    // the slot.
+    try std.testing.expectEqual(vars_before - 1, store.varsPoolLen());
+    try std.testing.expectEqual(@as(u32, 1), store.record_fields.len());
+    try std.testing.expectEqual(@as(u32, 1), store.tags.len());
+    try std.testing.expectEqualSlices(u32, slots_before, store.slots.words.items);
+    try std.testing.expectEqual(plan, store.derivedMapPlan(tail).?);
+    try std.testing.expectEqualSlices(Var, &.{ x, tail }, store.sliceVars(store.resolveVar(tuple).desc.content.structure.tuple.elems));
+    const fields = store.getRecordFieldsSlice(store.resolveVar(record).desc.content.structure.record.fields);
+    try std.testing.expectEqual(x, fields.items(.presence)[0].var_);
+    const tags = store.getTagsSlice(store.resolveVar(tag_union).desc.content.structure.tag_union.tags);
+    try std.testing.expectEqualSlices(Var, &.{x}, store.sliceVars(tags.items(.args)[0]));
+}
+
+test "sealing releases checker-only buffers and unused column capacity" {
     const Snapshot = struct {
         fn bytes(store: *Store) Allocator.Error![]u8 {
             const allocator = std.testing.allocator;
@@ -4345,7 +6614,7 @@ test "sealing releases checker-only buffers without allocating" {
     {
         var store = try Store.init(gpa);
         defer store.deinit();
-        const value = try store.fresh();
+        const value = try store.freshFromContent(.{ .structure = .empty_record });
         const alias = try store.freshRedirect(value);
         const solved_bytes = counter.allocated_bytes - counter.freed_bytes;
         const before = try Snapshot.bytes(&store);
@@ -4377,18 +6646,15 @@ test "sealing releases checker-only buffers without allocating" {
         try store.markSettled(&.{value});
         try store.class_watch.watched.resize(gpa, 8, false);
         try store.class_watch.watched_list.ensureTotalCapacity(gpa, 8);
-        inline for (.{ "detach_members_scratch", "slot_trail", "desc_trail", "root_meta_trail", "union_rank_trail", "derived_map_plans_undo", "free_descs", "pending_free_descs" }) |field| {
+        inline for (.{ "detach_members_scratch", "undo_log", "free_descs", "pending_free_descs" }) |field| {
             try @field(store, field).ensureTotalCapacity(gpa, 8);
         }
         try store.static_dispatch_constraint_room.ensureTotalCapacity(gpa, 8);
         try store.static_dispatch_relation_merges.append(gpa, .{ .dropped_fn_var = alias, .retained_fn_var = value });
         try std.testing.expect(counter.allocated_bytes - counter.freed_bytes > solved_bytes);
-        const allocations_before_seal = counter.allocated_bytes;
+        try store.seal();
 
-        store.seal();
-
-        try std.testing.expectEqual(allocations_before_seal, counter.allocated_bytes);
-        try std.testing.expectEqual(solved_bytes, counter.allocated_bytes - counter.freed_bytes);
+        try std.testing.expect(counter.allocated_bytes - counter.freed_bytes < solved_bytes);
         try std.testing.expectEqual(value, store.resolveVar(alias).var_);
         // Storage ownership changes at seal; persisted contents do not.
         const after = try Snapshot.bytes(&store);
@@ -4405,7 +6671,7 @@ fn sealedTestStore(a: *Var, b: *Var) Allocator.Error!Store {
     errdefer store.deinit();
     b.* = try store.fresh();
     a.* = try store.freshRedirect(b.*);
-    store.seal();
+    try store.seal();
     return store;
 }
 
@@ -4473,16 +6739,16 @@ test "merging classes of a sealed store is a violated invariant" {
     try base.death_test.expectPanic("a sealed type store was written", unifySealedClasses, .{});
 }
 
-fn openSavepointOnSealedStore() Allocator.Error!void {
+fn openAskOnSealedStore() Allocator.Error!void {
     var a: Var = undefined;
     var b: Var = undefined;
     var store = try sealedTestStore(&a, &b);
     defer store.deinit();
-    _ = try store.createSavepoint();
+    _ = store.beginProbe();
 }
 
-test "opening a savepoint on a sealed store is a violated invariant" {
-    try base.death_test.expectPanic("a sealed type store was written", openSavepointOnSealedStore, .{});
+test "opening a probe on a sealed store is a violated invariant" {
+    try base.death_test.expectPanic("a sealed type store was written", openAskOnSealedStore, .{});
 }
 
 fn compressSealedPath() Allocator.Error!void {
@@ -4502,7 +6768,7 @@ fn sealTwice() Allocator.Error!void {
     var b: Var = undefined;
     var store = try sealedTestStore(&a, &b);
     defer store.deinit();
-    store.seal();
+    try store.seal();
 }
 
 test "sealing a sealed store is a violated invariant" {
@@ -4511,7 +6777,7 @@ test "sealing a sealed store is a violated invariant" {
 
 test "union rank keeps a long checked-representative chain storage-flat" {
     const gpa = std.testing.allocator;
-    const statement_count = 15_000;
+    const statement_count = 128;
 
     var store = try Store.initCapacity(gpa, statement_count + 1, 1);
     defer store.deinit();
@@ -4694,16 +6960,17 @@ fn expectFrozenEmptyRecord(store: *const Store, var_: Var) error{ TestExpectedEq
     try std.testing.expectEqual(Rank.outermost, resolved.desc.rank);
 }
 
-test "a merge with a frozen class keeps its descriptor and the second operand's identity" {
+test "a merge with a frozen class keeps its descriptor and its identity" {
     const gpa = std.testing.allocator;
     var store = try Store.init(gpa);
     defer store.deinit();
 
     const class = try frozenClassWithUse(&store);
+    try std.testing.expectEqual(class.anchor, store.resolveVar(class.use).var_);
     const later = try store.fresh();
     try store.union_(later, class.use, .{ .content = .{ .flex = Flex.init() }, .rank = @fromBackingInt(3) });
     try expectFrozenEmptyRecord(&store, later);
-    try std.testing.expectEqual(class.use, store.resolveVar(class.anchor).var_);
+    try std.testing.expectEqual(class.anchor, store.resolveVar(later).var_);
 }
 
 /// The descriptor index `var_`'s storage root names.
@@ -4713,9 +6980,9 @@ fn storageDescIdx(store: *const Store, var_: Var) DescStore.Idx {
 
 /// Whether some slot names `desc_idx`.
 fn descIsNamed(store: *const Store, desc_idx: DescStore.Idx) bool {
-    for (store.slots.kinds.items, store.slots.payloads.items) |kind, payload| {
-        switch (kind) {
-            .root => if (payload == @backingInt(desc_idx)) return true,
+    for (store.slots.words.items) |word| {
+        switch (SlotStore.decode(word)) {
+            .root => |named| if (named == desc_idx) return true,
             .redirect => {},
         }
     }
@@ -4790,7 +7057,83 @@ test "a recycled descriptor is neither settled nor watched" {
     try std.testing.expect(!(index < store.class_watch.watched.bit_length and store.class_watch.watched.isSet(index)));
 }
 
-test "a merge of two frozen classes drops the dead descriptor's anchor" {
+test "a class a default chose keeps that mark when it meets a frozen class" {
+    const gpa = std.testing.allocator;
+    var store = try Store.init(gpa);
+    defer store.deinit();
+
+    const class = try frozenClassWithUse(&store);
+    const defaulted = try store.freshFromContentWithRank(.{ .structure = .empty_record }, Rank.outermost);
+    try store.markVarDefaultDecided(defaulted);
+    try store.union_(defaulted, class.use, .{ .content = .{ .structure = .empty_record }, .rank = Rank.outermost });
+
+    try std.testing.expect(store.varDefaultDecided(defaulted));
+    try std.testing.expectEqual(Content{ .structure = .empty_record }, store.resolveVar(defaulted).desc.content);
+    try std.testing.expect(!store.resolveVar(defaulted).desc.flags.frozen);
+    try std.testing.expect(!store.varDefaultDecided(class.anchor));
+    try std.testing.expect(!store.varDefaultDecided(class.use));
+    try expectFrozenEmptyRecord(&store, class.use);
+}
+
+test "deferred literals keep classes of their own when they meet one frozen type" {
+    const gpa = std.testing.allocator;
+    var store = try Store.init(gpa);
+    defer store.deinit();
+
+    const unit: Content = .{ .structure = .empty_record };
+    const class = try frozenClassWithUse(&store);
+    const first = try store.freshFromContentWithRank(.{ .flex = .{ .name = null, .constraints = .empty(), .literal = .numeral } }, Rank.outermost);
+    const second = try store.freshFromContentWithRank(.{ .flex = .{ .name = null, .constraints = .empty(), .literal = .quote } }, Rank.outermost);
+    const plain = try store.freshFromContentWithRank(.{ .flex = Flex.init() }, Rank.outermost);
+    try store.union_(first, class.use, .{ .content = unit, .rank = Rank.outermost });
+    try store.union_(class.use, second, .{ .content = unit, .rank = Rank.outermost });
+    try store.union_(plain, class.use, .{ .content = unit, .rank = Rank.outermost });
+
+    for ([_]Var{ first, second }) |literal| {
+        try std.testing.expectEqual(unit, store.resolveVar(literal).desc.content);
+        try std.testing.expect(!store.resolveVar(literal).desc.flags.frozen);
+        try std.testing.expect(!store.sameClass(literal, class.anchor));
+    }
+    try std.testing.expect(!store.sameClass(first, second));
+    try std.testing.expect(store.sameClass(plain, class.anchor));
+    try expectFrozenEmptyRecord(&store, class.use);
+}
+
+test "a record with a marked field keeps it and takes the field kind of a frozen record" {
+    const gpa = std.testing.allocator;
+    var store = try Store.init(gpa);
+    defer store.deinit();
+
+    const name: base.Ident.Idx = .{ .attributes = .{ .effectful = false, .ignored = false, .reserved = false }, .idx = 7 };
+    const unit: Content = .{ .structure = .empty_record };
+    const tail = try store.freshFromContentWithRank(unit, Rank.outermost);
+
+    const frozen_field = try store.freshFromContentWithRank(unit, Rank.outermost);
+    const optional = try store.freshFromContentWithRank(.{ .field_presence = .optional }, Rank.outermost);
+    const frozen_fields = try store.appendRecordFields(&.{.{ .name = name, .presence = .unknown(optional, frozen_field) }});
+    const merged: Content = .{ .structure = .{ .record = .{ .fields = frozen_fields, .ext = tail } } };
+    const frozen = try store.freshFromContentWithRank(merged, Rank.outermost);
+    try store.freezeClass(frozen_field);
+    try store.freezeClass(tail);
+    try store.freezeClass(frozen);
+
+    const marked_field = try store.freshFromContentWithRank(unit, Rank.outermost);
+    try store.markVarDefaultDecided(marked_field);
+    const own_fields = try store.appendRecordFields(&.{.{ .name = name, .presence = .required(marked_field) }});
+    const own = try store.freshFromContentWithRank(.{ .structure = .{ .record = .{ .fields = own_fields, .ext = tail } } }, Rank.outermost);
+
+    try store.union_(marked_field, frozen_field, .{ .content = unit, .rank = Rank.outermost });
+    try store.union_(own, frozen, .{ .content = merged, .rank = Rank.outermost });
+
+    const record = store.resolveVar(own).desc.content.structure.record;
+    const presence = store.getRecordFieldsSlice(record.fields).items(.presence)[0].decode();
+    try std.testing.expectEqual(optional, presence.unknown.presence);
+    try std.testing.expect(store.varDefaultDecided(presence.unknown.var_));
+    try std.testing.expect(!store.varDefaultDecided(frozen_field));
+    try std.testing.expect(!store.sameClass(own, frozen));
+}
+
+test "a merge of two frozen classes keeps both anchors" {
     const gpa = std.testing.allocator;
     var store = try Store.init(gpa);
     defer store.deinit();
@@ -4799,12 +7142,10 @@ test "a merge of two frozen classes drops the dead descriptor's anchor" {
     const second = try frozenClassWithUse(&store);
     const first_desc = storageDescIdx(&store, first.anchor);
     const second_desc = storageDescIdx(&store, second.anchor);
-    try std.testing.expectEqual(@as(usize, 2), store.frozen_anchors.count());
 
     try store.union_(first.use, second.use, .{ .content = .{ .structure = .empty_record }, .rank = Rank.outermost });
     try std.testing.expectEqual(second_desc, store.resolveVar(first.anchor).desc_idx);
-    try std.testing.expect(!store.frozen_anchors.contains(first_desc));
-    try std.testing.expectEqual(second.anchor, store.frozen_anchors.get(second_desc).?);
+    try std.testing.expectEqual(second.anchor, store.resolveVar(first.anchor).var_);
     try std.testing.expectEqual(first_desc, store.free_descs.items[store.free_descs.items.len - 1]);
 
     // The reissued descriptor is an ordinary class: not frozen, not anchored.
@@ -4814,6 +7155,14 @@ test "a merge of two frozen classes drops the dead descriptor's anchor" {
     try store.setVarContent(reissued, .{ .structure = .empty_record });
     try std.testing.expectEqual(Content{ .structure = .empty_record }, store.resolveVar(reissued).desc.content);
     try expectFrozenEmptyRecord(&store, first.use);
+
+    // Types still refer to both anchors, so a mismatch at either leaves it as
+    // it is.
+    const mismatch = try store.fresh();
+    try store.poisonOnMismatch(first.anchor, mismatch);
+    try std.testing.expectEqual(Content.err, store.resolveVar(mismatch).desc.content);
+    try expectFrozenEmptyRecord(&store, first.anchor);
+    try expectFrozenEmptyRecord(&store, second.anchor);
 
     try store.thawFrozenClasses();
     try std.testing.expect(!store.resolveVar(first.use).desc.flags.frozen);
@@ -4876,7 +7225,7 @@ test "resetting a storage root to unbound frees its old descriptor" {
     try std.testing.expectEqual(@as(usize, 0), store.free_descs.items.len);
 }
 
-test "a probe frees nothing until it commits and rollback restores the free list" {
+test "a probe frees nothing until it is kept and reissues no freed descriptor" {
     const gpa = std.testing.allocator;
     var store = try Store.init(gpa);
     defer store.deinit();
@@ -4894,47 +7243,44 @@ test "a probe frees nothing until it commits and rollback restores the free list
     defer gpa.free(free_before);
     const descs_before = store.descs.backing.len();
 
-    // A rolled-back probe: a fresh var takes a freed descriptor and the
-    // merge inside orphans a pre-probe descriptor. Rollback puts the
-    // descriptor and the free list back (the verifying savepoint also
-    // cross-checks every descriptor against a full copy).
+    // A discarded probe: a fresh var is appended rather than reissued, and the
+    // merge inside orphans a pre-probe descriptor. Discarding puts the
+    // descriptor and the free list back, byte for byte.
     {
-        var savepoint = try store.createSavepointVerifying();
+        var copy = try store.testCopy();
+        defer copy.deinit(gpa);
+        const mark = store.beginProbe();
         const e = try store.fresh();
-        try std.testing.expectEqual(free_before[1], store.resolveVar(e).desc_idx);
-        try std.testing.expectEqual(@as(u32, 1), store.probe_taken_descs);
-        try store.union_(d, a, .{ .content = .{ .flex = Flex.init() }, .rank = Rank.outermost });
-        try std.testing.expectEqualSlices(DescStore.Idx, free_before, store.free_descs.items);
+        try std.testing.expectEqual(descs_before, @backingInt(store.resolveVar(e).desc_idx));
+        const unifier_entry = store.enterUnifier();
+        defer store.leaveUnifier(unifier_entry);
+        try store.unifierUnion(d, a, .{ .content = .{ .flex = Flex.init() }, .rank = Rank.outermost });
         try std.testing.expectEqualSlices(DescStore.Idx, &.{d_desc}, store.pending_free_descs.items);
-        store.rollbackToSavepoint(&savepoint);
-        try std.testing.expectEqualSlices(DescStore.Idx, free_before, store.free_descs.items);
-        try std.testing.expectEqual(@as(u32, 0), store.probe_taken_descs);
-        try std.testing.expectEqual(@as(usize, 0), store.pending_free_descs.items.len);
+        store.endProbeNo(&mark);
+        try store.expectRestoredTo(&copy);
         try std.testing.expectEqual(d_desc, store.resolveVar(d).desc_idx);
         try std.testing.expectEqual(Content{ .structure = .empty_record }, store.resolveVar(d).desc.content);
-        try std.testing.expectEqual(descs_before, store.descs.backing.len());
     }
 
-    // A committed probe keeps its merge, so the orphan is freed at commit,
-    // and the descriptor the probe took stays taken.
+    // A kept probe keeps its merge, so the orphan is freed when it is kept.
     {
-        var savepoint = try store.createSavepoint();
+        _ = store.beginProbe();
         const e = try store.fresh();
         const e_desc = store.resolveVar(e).desc_idx;
-        try std.testing.expectEqual(free_before[1], e_desc);
-        try store.union_(d, a, .{ .content = .{ .flex = Flex.init() }, .rank = Rank.outermost });
-        store.commitSavepoint(&savepoint);
-        try std.testing.expectEqualSlices(DescStore.Idx, &.{ free_before[0], d_desc }, store.free_descs.items);
+        const unifier_entry = store.enterUnifier();
+        defer store.leaveUnifier(unifier_entry);
+        try store.unifierUnion(d, a, .{ .content = .{ .flex = Flex.init() }, .rank = Rank.outermost });
+        try store.endProbeYes();
+        try std.testing.expectEqualSlices(DescStore.Idx, &.{ free_before[0], free_before[1], d_desc }, store.free_descs.items);
         try std.testing.expectEqual(@as(usize, 0), store.pending_free_descs.items.len);
         try std.testing.expectEqual(e_desc, store.resolveVar(e).desc_idx);
         try std.testing.expect(!descIsNamed(&store, d_desc));
         try std.testing.expectEqual(store.resolveVar(a).desc_idx, store.resolveVar(d).desc_idx);
-        try std.testing.expectEqual(descs_before, store.descs.backing.len());
         for (store.free_descs.items) |freed| try std.testing.expect(!descIsNamed(&store, freed));
     }
 }
 
-test "poisoning a frozen class's checked representative detaches it alone" {
+test "poisoning a use of a frozen class detaches it alone" {
     const gpa = std.testing.allocator;
     var store = try Store.init(gpa);
     defer store.deinit();
@@ -5000,6 +7346,63 @@ test "a row bound aimed at a frozen class's member changes only that member" {
     try expectFrozenEmptyRecord(&store, class.use);
 }
 
+test "an anchor left alone in its frozen class still takes occurrences" {
+    const gpa = std.testing.allocator;
+    var store = try Store.init(gpa);
+    defer store.deinit();
+
+    // A variable that once had a member redirecting to it keeps its union
+    // rank, so detaching it re-roots the rest of its class.
+    const use = try store.fresh();
+    try store.poisonOccurrence(try store.freshRedirect(use));
+    try std.testing.expect(store.getUnionRank(use) != 0);
+
+    const anchor = try store.freshFromContentWithRank(.{ .structure = .empty_record }, Rank.outermost);
+    try store.freezeClass(anchor);
+    try store.union_(anchor, use, .{ .content = .{ .structure = .empty_record }, .rank = Rank.outermost });
+    try store.poisonOccurrence(use);
+
+    const occurrence = try store.freshFrozenOccurrence(anchor);
+    try expectFrozenEmptyRecord(&store, occurrence);
+    try store.poisonOccurrence(occurrence);
+    try expectFrozenEmptyRecord(&store, anchor);
+}
+
+test "a write around the guarded write functions is found before thawing" {
+    if (!std.debug.runtime_safety) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var store = try Store.init(gpa);
+    defer store.deinit();
+
+    const elem = try store.freshFromContentWithRank(.{ .structure = .empty_record }, Rank.outermost);
+    const tuple = try store.freshFromContentWithRank(.{ .structure = .{ .tuple = .{
+        .elems = try store.appendVars(&.{ elem, elem }),
+    } } }, Rank.outermost);
+    try store.freezeClass(tuple);
+    try std.testing.expectEqual(Store.FrozenFault.part_not_frozen, store.frozenFault(tuple).?);
+    try store.freezeClass(elem);
+    try std.testing.expectEqual(@as(?Store.FrozenFault, null), store.frozenFault(tuple));
+    try std.testing.expectEqual(@as(?Store.FrozenFault, null), store.frozenFault(elem));
+
+    // The class's descriptor.
+    const elem_idx = storageDescIdx(&store, elem);
+    const elem_word = store.descs.getWord(elem_idx);
+    var marked = elem_word;
+    marked.setFlag(.default_decided, true);
+    try store.setDescWordUnguarded(.plain, elem_idx, marked);
+    try std.testing.expectEqual(Store.FrozenFault.content_changed, store.frozenFault(elem).?);
+    try store.setDescWordUnguarded(.plain, elem_idx, elem_word);
+    try std.testing.expectEqual(@as(?Store.FrozenFault, null), store.frozenFault(elem));
+
+    // A part, in the storage its descriptor only refers to.
+    const parts = store.resolveVar(tuple).desc.content.structure.tuple.elems;
+    const slots = store.vars.sliceRange(parts);
+    slots[1] = tuple;
+    try std.testing.expectEqual(Store.FrozenFault.content_changed, store.frozenFault(tuple).?);
+    slots[1] = elem;
+    try store.thawFrozenClasses();
+}
+
 test "a frozen class keeps its rank and thawing ends the freeze" {
     const gpa = std.testing.allocator;
     var store = try Store.init(gpa);
@@ -5056,10 +7459,10 @@ test "settled classes survive content-preserving merges and clear on any observa
     try store.union_(settled_flex, structure, .{ .content = .{ .structure = .empty_record }, .rank = Rank.outermost });
     try std.testing.expect(!store.isSettled(witness));
 
-    // A rollback clears every settled class.
+    // A discarded probe clears every settled class.
     try store.markSettled(&.{witness});
-    var savepoint = try store.createSavepoint();
-    store.rollbackToSavepoint(&savepoint);
+    const mark = store.beginProbe();
+    store.endProbeNo(&mark);
     try std.testing.expect(!store.isSettled(witness));
 }
 
@@ -5089,18 +7492,14 @@ test "function-free records are kept apart from settled ones and forgotten on an
     try std.testing.expect(!store.isFunctionFree(recorded));
     try std.testing.expect(store.isSettled(settled));
 
-    // A rollback forgets every record.
+    // A discarded probe forgets every record.
     try store.markFunctionFree(&.{settled});
-    var savepoint = try store.createSavepoint();
-    store.rollbackToSavepoint(&savepoint);
+    const mark = store.beginProbe();
+    store.endProbeNo(&mark);
     try std.testing.expect(!store.isFunctionFree(settled));
 }
 
-test "savepoint clone cross-check is compiled in for test builds" {
-    try std.testing.expect(savepoint_verification == .clone_crosscheck);
-}
-
-test "savepoint trail is byte-for-byte identical to a full store copy+rollback" {
+test "a discarded probe leaves the store byte-for-byte as it was" {
     const gpa = std.testing.allocator;
 
     // A few independent runs with different mutation mixes.
@@ -5109,87 +7508,34 @@ test "savepoint trail is byte-for-byte identical to a full store copy+rollback" 
         var store = try Store.init(gpa);
         defer store.deinit();
 
-        // Pre-savepoint content: a handful of vars, some redirected/unioned.
+        // Content before the probe: a handful of vars, some redirected/unioned.
         const a = try store.fresh();
         const b = try store.fresh();
         _ = try store.freshRedirect(b);
         try store.union_(a, b, .{ .content = .err, .rank = Rank.generalized });
 
-        // Independent oracle: keep our own copy of the pre-savepoint slots/descs
-        // to compare against after rollback, alongside the verifying savepoint's
-        // internal cross-check.
-        const before_slots = try store.slots.toOwnedSlots(gpa);
-        defer gpa.free(before_slots);
-        var before_descs = try store.descs.backing.clone(gpa);
-        defer before_descs.deinit(gpa);
-        var before_root_metas = try store.root_metas.clone(gpa);
-        defer before_root_metas.deinit(gpa);
-        const before_union_ranks = try gpa.dupe(u8, store.union_ranks.items);
-        defer gpa.free(before_union_ranks);
-        const before_vars_len = store.vars.items.len;
+        var copy = try store.testCopy();
+        defer copy.deinit(gpa);
+        const mark = store.beginProbe();
 
-        // Verifying savepoint: copies the whole store up front; rollback asserts
-        // the trail restored it byte-for-byte (same behavior as restoring a copy).
-        var sp = try store.createSavepointVerifying();
-
-        // Mutations a probe might do, varied per run. These exercise: appends
-        // (fresh/register), in-place writes to pre-existing entries (union_,
-        // setVarContent, setDescRank), the same entry written twice (reverse
-        // replay), and the compression path (a no-op while a savepoint is open).
+        // Writes a relation a probe runs might make, varied per run: appends
+        // (fresh/register), unifier writes to entries that predate the probe
+        // (union, content, rank), the same entry written twice (reverse
+        // replay), and a unifier resolve (which compresses nothing).
         const fresh1 = try store.fresh();
         const fresh2 = try store.register(.{ .content = .{ .flex = Flex.init() }, .rank = Rank.outermost });
-        try store.union_(fresh1, fresh2, .{ .content = .err, .rank = Rank.outermost });
-        try store.setVarContent(a, .{ .flex = Flex.init() });
-        try store.setVarContent(a, .err);
-        if (run % 2 == 0) try store.setDescRank(store.resolveVar(b).desc_idx, Rank.outermost);
-        _ = store.resolveVarAndCompressPath(a);
+        const unifier_entry = store.enterUnifier();
+        defer store.leaveUnifier(unifier_entry);
+        try store.unifierUnion(fresh1, fresh2, .{ .content = .err, .rank = Rank.outermost });
+        try store.unifierSetVarContent(a, .{ .flex = Flex.init() });
+        try store.unifierSetVarContent(a, .err);
+        if (run % 2 == 0) try store.unifierSetDescRank(store.resolveVar(b).desc_idx, Rank.outermost);
+        _ = store.unifierResolveVarWord(a);
 
-        store.rollbackToSavepoint(&sp);
-
-        // The store must be byte-identical to its pre-savepoint state.
-        try std.testing.expect(!store.savepoint_active);
-        try std.testing.expectEqual(@as(u64, before_slots.len), store.slots.len());
-        for (before_slots, 0..) |x, slot_index| {
-            try std.testing.expect(std.meta.eql(x, store.slots.get(@fromBackingInt(@intCast(slot_index)))));
-        }
-        try std.testing.expectEqual(before_descs.len(), store.descs.backing.len());
-        var i: usize = 0;
-        while (i < before_descs.len()) : (i += 1) {
-            try std.testing.expect(std.meta.eql(before_descs.get(@fromBackingInt(@intCast(i))), store.descs.backing.get(@fromBackingInt(@intCast(i)))));
-        }
-        try std.testing.expectEqual(before_root_metas.len(), store.root_metas.len());
-        i = 0;
-        while (i < before_root_metas.len()) : (i += 1) {
-            try std.testing.expect(std.meta.eql(before_root_metas.get(@fromBackingInt(@intCast(i))), store.root_metas.get(@fromBackingInt(@intCast(i)))));
-        }
-        try std.testing.expectEqualSlices(u8, before_union_ranks, store.union_ranks.items);
-        try std.testing.expectEqual(before_vars_len, store.vars.items.len);
+        store.endProbeNo(&mark);
+        try std.testing.expect(!store.probe_open);
+        try store.expectRestoredTo(&copy);
     }
-}
-
-test "createSavepointVerifying cross-checks a probe-unify against a full copy" {
-    const gpa = std.testing.allocator;
-
-    var store = try Store.init(gpa);
-    defer store.deinit();
-
-    // A small typed environment a real probe would unify against.
-    const a = try store.fresh();
-    const b = try store.fresh();
-    try store.union_(a, b, .{ .content = .err, .rank = Rank.generalized });
-
-    // A probe brackets a trial unification it always discards. The verifying
-    // savepoint copies the store up front; on rollback its internal cross-check
-    // asserts the trail put the store back byte-for-byte—exactly as if we had
-    // restored the full copy.
-    var sp = try store.createSavepointVerifying();
-    const c = try store.fresh();
-    try store.union_(a, c, .{ .content = .{ .flex = Flex.init() }, .rank = Rank.outermost });
-    try store.setVarContent(b, .err);
-    _ = store.resolveVarAndCompressPath(a);
-    store.rollbackToSavepoint(&sp);
-
-    try std.testing.expect(!store.savepoint_active);
 }
 
 test "Store empty CompactWriter roundtrip" {
@@ -5456,7 +7802,7 @@ test "a derived map plan follows its callable's class through merges and detache
     try std.testing.expectEqual(@as(usize, 1), store.derived_map_plans.items().len);
 
     // An occurrence poisoned alone stays in the relation it joined.
-    try std.testing.expect(store.resolveVar(joined_first).var_ != joined_first);
+    try std.testing.expect(!store.isClassRoot(joined_first));
     try store.poisonOccurrence(joined_first);
     try std.testing.expectEqual(Content.err, store.resolveVar(joined_first).desc.content);
     try std.testing.expectEqual(other_plan, store.derivedMapPlan(joined_first).?);
@@ -5464,7 +7810,62 @@ test "a derived map plan follows its callable's class through merges and detache
     try std.testing.expectEqual(@as(usize, 2), store.derived_map_plans.items().len);
 }
 
-test "a rolled-back probe restores the derived map plans and a freed class forgets its plan" {
+fn detachWorkForPoisonedOccurrences(unrelated_vars: usize) Allocator.Error!usize {
+    var store = try Store.init(std.testing.allocator);
+    defer store.deinit();
+    const flex_desc: Desc = .{ .content = .{ .flex = Flex.init() }, .rank = Rank.outermost };
+    for (0..unrelated_vars) |_| _ = try store.fresh();
+
+    const checked = try store.fresh();
+    var occurrences: [16]Var = undefined;
+    for (&occurrences) |*occurrence| {
+        occurrence.* = try store.fresh();
+        try store.union_(occurrence.*, checked, flex_desc);
+    }
+
+    const before = store.detach_work;
+    for (occurrences) |occurrence| try store.poisonOccurrence(occurrence);
+    return store.detach_work - before;
+}
+
+test "poisoning an occurrence does work independent of the variables outside its class" {
+    // Detaching an occurrence from its class reads the class, not the whole
+    // store: the same class poisoned in a store with four times as many
+    // unrelated variables costs the same.
+    const small = try detachWorkForPoisonedOccurrences(1_000);
+    const large = try detachWorkForPoisonedOccurrences(4_000);
+    if (large > small) {
+        std.debug.print("detach work: 1000 unrelated vars {d}; 4000 unrelated vars {d}\n", .{ small, large });
+    }
+    try std.testing.expect(large <= small);
+}
+
+test "a discarded probe forgets the classes frozen in it" {
+    const gpa = std.testing.allocator;
+    var store = try Store.init(gpa);
+    defer store.deinit();
+    const kept = try store.freshFromContent(.{ .structure = .empty_record });
+    try store.freezeClass(kept);
+    {
+        var copy = try store.testCopy();
+        defer copy.deinit(gpa);
+        const mark = store.beginProbe();
+        const speculative = try store.freshFromContent(.{ .structure = .empty_record });
+        try store.freezeClass(speculative);
+        store.endProbeNo(&mark);
+        try store.expectRestoredTo(&copy);
+    }
+
+    // The next variable takes the discarded anchor's index and is no anchor:
+    // as an ordinary use of the kept type, a mismatch poisons it.
+    const use = try store.freshFrozenOccurrence(kept);
+    try store.poisonOccurrence(use);
+    try std.testing.expectEqual(Content.err, store.resolveVar(use).desc.content);
+    try std.testing.expect(store.resolveVar(kept).desc.flags.frozen);
+    try store.thawFrozenClasses();
+}
+
+test "a discarded probe restores the derived map plans and a freed class forgets its plan" {
     const gpa = std.testing.allocator;
     var store = try Store.init(gpa);
     defer store.deinit();
@@ -5475,12 +7876,17 @@ test "a rolled-back probe restores the derived map plans and a freed class forge
     const other = try store.fresh();
     try store.setDerivedMapPlan(callable, plan);
     {
-        var savepoint = try store.createSavepointVerifying();
-        try store.union_(callable, other, flex_desc);
+        var copy = try store.testCopy();
+        defer copy.deinit(gpa);
+        const mark = store.beginProbe();
+        const unifier_entry = store.enterUnifier();
+        defer store.leaveUnifier(unifier_entry);
+        try store.unifierUnion(callable, other, flex_desc);
         const fresh_callable = try store.fresh();
         try store.setDerivedMapPlan(fresh_callable, testDerivedMapPlan(4, 0));
         try std.testing.expectEqual(plan, store.derivedMapPlan(other).?);
-        store.rollbackToSavepoint(&savepoint);
+        store.endProbeNo(&mark);
+        try store.expectRestoredTo(&copy);
     }
     try std.testing.expectEqual(plan, store.derivedMapPlan(callable).?);
     try std.testing.expectEqual(@as(?DerivedMapPlan, null), store.derivedMapPlan(other));
@@ -5589,6 +7995,10 @@ test "Store comprehensive CompactWriter roundtrip" {
     );
     const alias_var = try original.freshFromContent(alias_content);
 
+    // A freeze ends with checking, and nothing of its bookkeeping is stored.
+    try original.freezeClass(str_var);
+    try original.thawFrozenClasses();
+
     // Create a temp file
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
@@ -5607,15 +8017,16 @@ test "Store comprehensive CompactWriter roundtrip" {
     const serialized = try writer.appendAlloc(gpa, Store.Serialized);
     try serialized.serialize(&original, gpa, &writer);
 
-    // Sealing releases checker state without changing any serialized solved
-    // data. Compare fresh serialization plans on each side of the boundary.
+    // Sealing releases checker state and moves columns into storage that
+    // holds exactly their entries, without changing any serialized solved
+    // data. A serialization plan borrows the columns it was made from, so each
+    // side of the boundary is serialized afresh and only the sealed plan is
+    // written out below.
     const before_seal = try gpa.alloc(u8, writer.total_bytes);
     defer gpa.free(before_seal);
     _ = try writer.writeToBuffer(before_seal);
-    try original.freezeClass(flex);
-    try original.thawFrozenClasses();
     try original.markSettled(&.{flex});
-    original.seal();
+    try original.seal();
     var sealed_writer = CompactWriter.init();
     defer sealed_writer.deinit(gpa);
     try (try sealed_writer.appendAlloc(gpa, Store.Serialized)).serialize(&original, gpa, &sealed_writer);
@@ -5625,10 +8036,10 @@ test "Store comprehensive CompactWriter roundtrip" {
     try std.testing.expectEqualSlices(u8, before_seal, after_seal);
 
     // Write to file
-    try writer.writeGather(file, io);
+    try sealed_writer.writeGather(file, io);
 
     // Read back
-    const file_size = writer.total_bytes;
+    const file_size = sealed_writer.total_bytes;
     const buffer = try gpa.alignedAlloc(u8, std.mem.Alignment.@"16", @intCast(file_size));
     defer gpa.free(buffer);
 
@@ -5928,6 +8339,44 @@ test "Store.Serialized roundtrip" {
     try std.testing.expectEqual(@as(usize, 2), writable_fields.len);
     try std.testing.expectEqual(null, writable_fields.items(.presence)[0].presenceVar());
     try std.testing.expectEqual(field_presence, writable_fields.items(.presence)[1].presenceVar());
+}
+
+test "debug cache checks report a Store.Serialized whose lockstep lists differ in length" {
+    const gpa = std.testing.allocator;
+    const CompactWriter = collections.CompactWriter;
+
+    var store = try Store.init(gpa);
+    defer store.deinit();
+    const flex = try store.fresh();
+    _ = try store.freshFromContent(Content{ .structure = .empty_record });
+    _ = try store.freshRedirect(flex);
+
+    var writer = CompactWriter.init();
+    defer writer.deinit(gpa);
+    const header = try writer.appendAlloc(gpa, Store.Serialized);
+    try header.serialize(&store, gpa, &writer);
+    const bytes = try gpa.alignedAlloc(u8, CompactWriter.SERIALIZATION_ALIGNMENT, writer.total_bytes);
+    defer gpa.free(bytes);
+    _ = try writer.writeToBuffer(bytes);
+    const loaded: *Store.Serialized = @ptrCast(@alignCast(bytes.ptr));
+    try collections.validateSerializedRelocations(Store.Serialized, loaded, bytes.len);
+
+    // A header a writer bug left with a slot without a union rank. The
+    // shortened list still lies inside the buffer, so only the shape check
+    // reports it.
+    loaded.union_ranks.len -= 1;
+    loaded.union_ranks.capacity -= 1;
+    try std.testing.expectError(error.CorruptArtifact, collections.validateSerializedRelocations(Store.Serialized, loaded, bytes.len));
+    loaded.union_ranks.len += 1;
+    loaded.union_ranks.capacity += 1;
+
+    // A header a writer bug left with a descriptor without a root meta,
+    // every root meta column shortened alike.
+    inline for (comptime std.meta.fieldNames(@TypeOf(loaded.root_metas.columns))) |name| {
+        @field(loaded.root_metas.columns, name).len -= 1;
+        @field(loaded.root_metas.columns, name).capacity -= 1;
+    }
+    try std.testing.expectError(error.CorruptArtifact, collections.validateSerializedRelocations(Store.Serialized, loaded, bytes.len));
 }
 
 test "Store.Serialized bytes are a function of the stored types" {

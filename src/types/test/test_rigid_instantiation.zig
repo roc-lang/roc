@@ -492,7 +492,7 @@ test "instantiate - multiple instantiations are independent" {
     const original = try env.types.freshFromContentWithRank(func_content, .generalized);
 
     // First instantiation
-    var var_map1 = @import("collections").DenseMap(Var, Var).init(gpa);
+    var var_map1 = @import("collections").EpochMap(Var, Var).init(gpa);
     defer var_map1.deinit();
 
     var instantiator1 = Instantiator{
@@ -506,7 +506,7 @@ test "instantiate - multiple instantiations are independent" {
     const inst1 = try instantiator1.instantiateVar(original);
 
     // Second instantiation
-    var var_map2 = @import("collections").DenseMap(Var, Var).init(gpa);
+    var var_map2 = @import("collections").EpochMap(Var, Var).init(gpa);
     defer var_map2.deinit();
 
     var instantiator2 = Instantiator{
@@ -542,14 +542,14 @@ const TestEnv = struct {
     gpa: std.mem.Allocator,
     types: Store,
     idents: Ident.Store,
-    var_map: @import("collections").DenseMap(Var, Var),
+    var_map: @import("collections").EpochMap(Var, Var),
 
     fn init(gpa: std.mem.Allocator) std.mem.Allocator.Error!Self {
         return .{
             .gpa = gpa,
             .types = try Store.initCapacity(gpa, 16, 8),
             .idents = try Ident.Store.initCapacity(gpa, 16),
-            .var_map = @import("collections").DenseMap(Var, Var).init(gpa),
+            .var_map = @import("collections").EpochMap(Var, Var).init(gpa),
         };
     }
 
@@ -788,13 +788,13 @@ test "instantiate - markers in interpolation metadata get their own choices" {
     const constraints = try env.types.appendStaticDispatchConstraints(&.{.{
         .fn_name = try env.idents.insert(gpa, Ident.for_text("from_interpolation")),
         .fn_var = method,
-        .origin = .method_call,
-        .interpolation = try env.types.appendInterpolationMetadata(.{
+        .origin = .{ .from_literal = .interpolation },
+        .extra = .ofInterpolation(try env.types.appendInterpolationMetadata(.{
             .expr_region = .some(region),
             .item_var = item_union,
             .interpolated_parts = parts,
             .regions = .this_module,
-        }),
+        })),
     }});
     const source = try env.types.freshFromContentWithRank(.{ .flex = .{ .name = null, .constraints = constraints } }, .generalized);
 
@@ -810,7 +810,7 @@ test "instantiate - markers in interpolation metadata get their own choices" {
     const copy = try instantiator.instantiateVar(source);
     const copied_constraints = env.types.resolveVar(copy).desc.content.flex.constraints;
     try std.testing.expectEqual(@as(usize, 1), copied_constraints.len());
-    const metadata = env.types.getInterpolationMetadata(env.types.static_dispatch_constraints.items()[@backingInt(copied_constraints.start)].interpolation);
+    const metadata = env.types.getInterpolationMetadata(env.types.static_dispatch_constraints.items()[@backingInt(copied_constraints.start)].interpolationIdx());
     try std.testing.expect(metadata.isPresent());
     const copied_part = env.types.resolveVar(env.types.getInterpolationPartAt(metadata.interpolated_parts, 0).var_).desc.content.structure.tag_union;
     const copied_item = env.types.resolveVar(metadata.item_var).desc.content.structure.tag_union;

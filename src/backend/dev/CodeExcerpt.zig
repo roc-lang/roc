@@ -25,11 +25,14 @@ const std = @import("std");
 const collections = @import("collections");
 const base = @import("base");
 const Sha256 = base.Sha256;
+const recursive_digest = base.recursive_digest;
 const lir = @import("lir");
 const layout = @import("layout");
 const RelocationMod = @import("Relocation.zig");
 const LirCodeGenMod = @import("LirCodeGen.zig");
+const abiOf = @import("isa.zig").abiOf;
 const SymbolTable = @import("SymbolTable.zig");
+const eh_frame = @import("object/eh_frame.zig");
 
 /// Whether a symbol's name means the same thing in every program.
 pub const SymbolScope = SymbolTable.Scope;
@@ -109,6 +112,25 @@ pub const Frame = struct {
     callee_saved_mask: u32,
     epilogue_offset: u32,
     uses_frame_pointer: bool,
+    /// Frame-state changes at instruction boundaries, by offset from the
+    /// function's first byte, in increasing offset order.
+    marks: []const eh_frame.FrameMark,
+
+    /// Whether two frames describe the same frame metadata, comparing their
+    /// marks by content.
+    pub fn eql(self: Frame, other: Frame) bool {
+        if (self.prologue_size != other.prologue_size or
+            self.stack_alloc != other.stack_alloc or
+            self.frame_size != other.frame_size or
+            self.callee_saved_mask != other.callee_saved_mask or
+            self.epilogue_offset != other.epilogue_offset or
+            self.uses_frame_pointer != other.uses_frame_pointer or
+            self.marks.len != other.marks.len) return false;
+        for (self.marks, other.marks) |left, right| {
+            if (!std.meta.eql(left, right)) return false;
+        }
+        return true;
+    }
 };
 
 /// What an excerpt holds. Procedures and helpers are named by
@@ -133,6 +155,11 @@ pub const DataItem = struct {
     /// Immutable backing retained by every set carrying this datum. Null for
     /// data owned directly by a set or borrowed from an external producer.
     owner: ?*DataOwner = null,
+    /// The catalog whose lifetime keeps `bytes` alive. A copy of the item's
+    /// metadata shares the bytes and retains this owner rather than copying
+    /// them. Null when `bytes` belong to whoever holds the item, so a copy
+    /// takes bytes of its own.
+    payload_owner: ?*DataOwner = null,
     name: []const u8,
     bytes: []const u8,
     alignment: u32,
@@ -145,25 +172,76 @@ pub const DataItem = struct {
     /// can give to a different constant. A pack names such a datum by
     /// content instead; see `ContentNames`.
     program_local_name: bool = false,
+    /// A stored constant's image, named by its digest
+    /// (`lir.Program.StaticDataExport.pool_image`): a unit image leaves it to
+    /// the constant pool and imports it (design.md "Constant Pool").
+    pool_image: bool = false,
+    /// The datum's address identifies it among its program's constants
+    /// (`lir.Program.StaticDataExport.distinct`), so its content name digests
+    /// that identity too.
+    distinct: ?lir.Program.DistinctConstantId = null,
 };
+
+/// The content name a unit's data has a `distinct` constant under.
+pub const DistinctDatum = struct { id: lir.Program.DistinctConstantId, name: []const u8 };
 
 /// Immutable catalog storage, shared by worker fragments and assembled sets.
 /// Only the reference count changes after the catalog is published.
-const DataOwner = struct {
+pub const DataOwner = struct {
     allocator: Allocator,
     arena: collections.SingleThreadArena,
     references: std.atomic.Value(usize) = .init(1),
+    /// The other owners whose storage holds payload bytes this catalog's
+    /// items share, each retained once while this catalog lives.
+    payload_owners: []const *DataOwner = &.{},
+    /// Storage outside the arena that this owner keeps alive, released with
+    /// it: the exports a keeper (`initKeeper`) holds for catalogs that
+    /// borrow their payload bytes.
+    kept: ?Kept = null,
+
+    pub const Kept = struct {
+        context: *anyopaque,
+        release: *const fn (context: *anyopaque) void,
+    };
+
+    /// An owner holding nothing but `kept`, which it releases with its last
+    /// reference. The caller holds the first reference.
+    pub fn initKeeper(allocator: Allocator, kept: Kept) Allocator.Error!*DataOwner {
+        const owner = try allocator.create(DataOwner);
+        owner.* = .{ .allocator = allocator, .arena = collections.SingleThreadArena.init(allocator), .kept = kept };
+        return owner;
+    }
 
     fn retain(self: *DataOwner) void {
         _ = self.references.fetchAdd(1, .monotonic);
     }
 
-    fn release(self: *DataOwner) void {
+    pub fn release(self: *DataOwner) void {
         if (self.references.fetchSub(1, .acq_rel) != 1) return;
+        // The list lives in the arena, so it is released first.
+        for (self.payload_owners) |owner| owner.release();
         self.arena.deinit();
+        if (self.kept) |kept| kept.release(kept.context);
         self.allocator.destroy(self);
     }
 };
+
+/// The distinct payload owners `items` share, and `also` when given, each
+/// retained once for the caller, which releases them with `releaseOwners`.
+pub fn retainPayloadOwners(a: Allocator, items: []const DataItem, also: ?*DataOwner) Allocator.Error![]const *DataOwner {
+    var owners = std.AutoArrayHashMapUnmanaged(*DataOwner, void).empty;
+    defer owners.deinit(a);
+    if (also) |owner| try owners.put(a, owner, {});
+    for (items) |item| if (item.payload_owner) |owner| try owners.put(a, owner, {});
+    const retained = try a.dupe(*DataOwner, owners.keys());
+    for (retained) |owner| owner.retain();
+    return retained;
+}
+
+/// Release owners `retainPayloadOwners` retained.
+pub fn releaseOwners(owners: []const *DataOwner) void {
+    for (owners) |owner| owner.release();
+}
 
 /// One pointer-sized relocation inside a data item.
 pub const DataRelocation = struct {
@@ -220,7 +298,10 @@ pub const Set = struct {
         defer owners.deinit();
         for (excerpts) |excerpt| {
             if (excerpt.data_graph) |graph| try owners.put(graph.graph.owner, {});
-            for (excerpt.data) |item| if (item.owner) |owner| try owners.put(owner, {});
+            for (excerpt.data) |item| {
+                if (item.owner) |owner| try owners.put(owner, {});
+                if (item.payload_owner) |owner| try owners.put(owner, {});
+            }
         }
         const retained = try a.alloc(*DataOwner, owners.count());
         var it = owners.keyIterator();
@@ -305,7 +386,7 @@ fn captureFragment(
     string_exports: []const lir.Program.StaticDataExport,
     constant_exports: []const lir.Program.StaticDataExport,
 ) ExtractError!Fragment {
-    var prepared = try PreparedData.init(allocator, string_exports, constant_exports, &.{});
+    var prepared = try PreparedData.init(allocator, string_exports, constant_exports, .copy, &.{});
     defer prepared.deinit();
     return captureFragmentPrepared(CG, allocator, codegen, proc_specs, layout_store, &prepared);
 }
@@ -363,18 +444,37 @@ fn cloneData(a: Allocator, item: DataItem) Allocator.Error!DataItem {
     return copyData(a, item);
 }
 
-/// Sever ownership when constructing a new immutable catalog.
+/// Sever metadata ownership when constructing a new immutable catalog. The
+/// payload bytes stay shared with their `payload_owner`, which the holder of
+/// the copy retains; bytes with no payload owner are copied.
 fn copyData(a: Allocator, item: DataItem) Allocator.Error!DataItem {
     const relocations = try a.dupe(DataRelocation, item.relocations);
     var copier = NameCopier{};
     for (relocations) |*relocation| relocation.name = try copier.copy(a, relocation.name);
     return .{
+        .payload_owner = item.payload_owner,
         .name = try a.dupe(u8, item.name),
-        .bytes = try a.dupe(u8, item.bytes),
+        .bytes = try payloadFor(a, item),
         .alignment = item.alignment,
         .symbol_offset = item.symbol_offset,
         .relocations = relocations,
         .program_local_name = item.program_local_name,
+        .pool_image = item.pool_image,
+        .distinct = item.distinct,
+    };
+}
+
+/// The payload bytes a copy of `item` made in `a` holds: the item's own
+/// bytes when a payload owner keeps them alive, else a copy in `a`.
+fn payloadFor(a: Allocator, item: DataItem) Allocator.Error![]const u8 {
+    if (item.payload_owner != null) return item.bytes;
+    return try a.dupe(u8, item.bytes);
+}
+
+fn exportPayloadBytes(a: Allocator, payload: PreparedData.ExportPayload, bytes: []const u8) Allocator.Error![]const u8 {
+    return switch (payload) {
+        .copy => try a.dupe(u8, bytes),
+        .borrow => bytes,
     };
 }
 
@@ -424,16 +524,50 @@ pub fn combine(allocator: Allocator, sets: []const *const Set) Allocator.Error!S
 /// dropped, and references to it resolve to the first copy. The sets share
 /// one source-file table, as programs of one Solved program do.
 pub fn combineDistinct(allocator: Allocator, sets: []const *const Set) Allocator.Error!Set {
-    return combineDistinctNamed(allocator, sets, true);
+    return combineDistinctNamed(allocator, sets, true, null);
 }
+
+/// `combineDistinct` for the one set of a unit's excerpts, reporting the
+/// content name of each `distinct` constant they carry.
+pub fn combineUnit(allocator: Allocator, set: *const Set, distinct_data: *DistinctData) Allocator.Error!Set {
+    return combineDistinctNamed(allocator, &.{set}, true, distinct_data);
+}
+
+/// Collects the names of a unit's `distinct` constants, each once.
+pub const DistinctData = struct {
+    /// Owns the collected names.
+    arena: Allocator,
+    names: collections.DenseMapUnmanaged(lir.Program.DistinctConstantId, []const u8) = .empty,
+
+    /// Collect the `distinct` constants `names` gave content names.
+    pub fn collect(self: *DistinctData, names: *const ContentNames) Allocator.Error!void {
+        var items = names.items.valueIterator();
+        while (items.next()) |item| {
+            const id = item.distinct orelse continue;
+            if (self.names.contains(id)) continue;
+            try self.names.put(self.arena, id, try self.arena.dupe(u8, names.of(item.name)));
+        }
+    }
+
+    /// The collected names, owned by `arena`.
+    pub fn toOwnedSlice(self: *const DistinctData) Allocator.Error![]const DistinctDatum {
+        const data = try self.arena.alloc(DistinctDatum, self.names.count());
+        var names = self.names.constIterator();
+        for (data) |*datum| {
+            const entry = names.next() orelse unreachable; // `data` has the map's count
+            datum.* = .{ .id = entry.key_ptr.*, .name = entry.value_ptr.* };
+        }
+        return data;
+    }
+};
 
 /// `combineDistinct` for sets whose constants are already named by content:
 /// one definition per procedure and helper, with no renaming.
 pub fn distinct(allocator: Allocator, set: *const Set) Allocator.Error!Set {
-    return combineDistinctNamed(allocator, &.{set}, false);
+    return combineDistinctNamed(allocator, &.{set}, false, null);
 }
 
-fn combineDistinctNamed(allocator: Allocator, sets: []const *const Set, rename: bool) Allocator.Error!Set {
+fn combineDistinctNamed(allocator: Allocator, sets: []const *const Set, rename: bool, distinct_data: ?*DistinctData) Allocator.Error!Set {
     const source_files: []const [32]u8 = if (sets.len == 0) &.{} else sets[0].source_files;
     if (@import("builtin").mode == .debug) for (sets) |set| {
         if (set.source_files.len != source_files.len) base.invariant("{s}", .{"combined excerpt sets index different source-file tables"});
@@ -522,6 +656,7 @@ fn combineDistinctNamed(allocator: Allocator, sets: []const *const Set, rename: 
         // before the sets meet.
         var names = try ContentNames.init(allocator, set);
         defer names.deinit();
+        if (distinct_data) |data| try data.collect(&names);
         const shared = rename and for (set.excerpts) |excerpt| {
             if (excerpt.data_graph != null) break true;
         } else false;
@@ -530,7 +665,7 @@ fn combineDistinctNamed(allocator: Allocator, sets: []const *const Set, rename: 
             defer items.deinit(allocator);
             var iterator = names.items.valueIterator();
             while (iterator.next()) |item| try items.append(allocator, try renamedData(a, item.*, &names));
-            renamed_graphs.appendAssumeCapacity(try PreparedData.init(allocator, &.{}, &.{}, items.items));
+            renamed_graphs.appendAssumeCapacity(try PreparedData.init(allocator, &.{}, &.{}, .copy, items.items));
             break :graph &renamed_graphs.items[renamed_graphs.items.len - 1];
         } else null;
         for (set.excerpts, flags) |source, keep| {
@@ -603,6 +738,7 @@ fn copyExcerpts(a: Allocator, excerpts: *std.ArrayList(Excerpt), set: *const Set
             .proc, .message_pool_run, .branch_island => source.kind,
         };
         excerpt.code = try a.dupe(u8, source.code);
+        excerpt.frame = try cloneFrame(a, source.frame);
         const refs = try a.dupe(Reference, source.refs);
         for (refs) |*ref| ref.target += first;
         excerpt.refs = refs;
@@ -634,6 +770,13 @@ fn copyExcerpts(a: Allocator, excerpts: *std.ArrayList(Excerpt), set: *const Set
     }
 }
 
+/// `frame` with its marks owned by `a`.
+fn cloneFrame(a: Allocator, frame: ?Frame) Allocator.Error!?Frame {
+    var owned = frame orelse return null;
+    owned.marks = try a.dupe(eh_frame.FrameMark, owned.marks);
+    return owned;
+}
+
 /// `loc` with its file index carried from one source-file domain to another
 /// through `file_map`, indexed by the source domain's file index.
 pub fn rebindLoc(loc: base.SourceLoc, file_map: []const u32) base.SourceLoc {
@@ -662,12 +805,14 @@ pub const ExtractError = Allocator.Error || error{
 /// helpers. Two programs that hold the same constant must name it the same
 /// way in their packs, and two programs that give one program-local name to
 /// different constants must not, so every carried item with a
-/// `program_local_name` is named by the digest of its own rendering: bytes,
+/// `program_local_name` is named by a digest of its content: bytes,
 /// alignment, symbol offset, and relocations, with program-local targets by
-/// digest and every other target by its name. A constant can point back at
-/// itself through a cycle; the walk writes a back-reference by relative
-/// stack depth, as the procedure identity renderer does, and remembers every
-/// node whose rendering refers to nothing above its own frame.
+/// digest and every other target by its name. A `distinct` constant's
+/// content holds that identity as well, so two of them keep two names and
+/// two addresses even when their bytes are the same. Constants can point at
+/// one another in a cycle, as the descriptors of recursive types do; the
+/// shared reduction (`base.recursive_digest`) digests each cycle once,
+/// whichever graph a program drew for it.
 pub const ContentNames = struct {
     allocator: Allocator,
     arena: collections.SingleThreadArena,
@@ -675,16 +820,8 @@ pub const ContentNames = struct {
     items: std.StringHashMapUnmanaged(DataItem) = .empty,
     /// Content name of each program-local item.
     names: std.StringHashMapUnmanaged([]const u8) = .empty,
-    digests: std.StringHashMapUnmanaged([32]u8) = .empty,
-    active: std.StringHashMapUnmanaged(u32) = .empty,
-    depth: u32 = 0,
 
-    const domain = "roc.static.data.v2";
-
-    /// The `Rendered.low` of a rendering that referred back to no active
-    /// stack depth: deeper than every depth, so `@min` with it keeps the
-    /// other operand and it is never below a depth.
-    const no_back_reference: u32 = std.math.maxInt(u32);
+    const domain = "roc.static.data.v3";
 
     pub fn init(allocator: Allocator, set: *const Set) Allocator.Error!ContentNames {
         var self = ContentNames{ .allocator = allocator, .arena = collections.SingleThreadArena.init(allocator) };
@@ -692,8 +829,7 @@ pub const ContentNames = struct {
         var collector = DataCollector{ .allocator = allocator };
         defer collector.deinit();
         for (set.excerpts) |excerpt| try collector.add(excerpt);
-        for (collector.items.items) |item| try self.items.put(allocator, item.name, item);
-        for (collector.items.items) |item| try self.nameItem(item);
+        try self.nameItems(collector.items.items);
         return self;
     }
 
@@ -702,8 +838,7 @@ pub const ContentNames = struct {
     pub fn initItems(allocator: Allocator, items: []const DataItem) Allocator.Error!ContentNames {
         var self = ContentNames{ .allocator = allocator, .arena = collections.SingleThreadArena.init(allocator) };
         errdefer self.deinit();
-        for (items) |item| try self.items.put(allocator, item.name, item);
-        for (items) |item| try self.nameItem(item);
+        try self.nameItems(items);
         return self;
     }
 
@@ -712,7 +847,9 @@ pub const ContentNames = struct {
     /// can place a weak symbol inside a datum, so each constant is the datum
     /// whose symbol marks its first byte: one whose symbol sits
     /// `symbol_offset` bytes in is named with that offset folded into every
-    /// reference to it, and its code addresses it the same way.
+    /// reference to it, and its code addresses it the same way. Nothing reads
+    /// a pack's constants by address, so a `distinct` one is named by its
+    /// content alone.
     pub fn initObjectData(allocator: Allocator, exports: []const lir.Program.StaticDataExport) Allocator.Error!ContentNames {
         var self = ContentNames{ .allocator = allocator, .arena = collections.SingleThreadArena.init(allocator) };
         errdefer self.deinit();
@@ -741,27 +878,99 @@ pub const ContentNames = struct {
                 .alignment = data_export.alignment,
                 .symbol_offset = 0,
                 .relocations = relocations,
-                .program_local_name = !data_export.is_exported,
+                .program_local_name = !data_export.is_exported and !data_export.pool_image,
+                .pool_image = data_export.pool_image,
             };
         }
-        for (items) |item| try self.items.put(allocator, item.name, item);
-        for (items) |item| try self.nameItem(item);
+        try self.nameItems(items);
         return self;
     }
 
-    /// Give `item` its content name, when its program named it for itself.
-    fn nameItem(self: *ContentNames, item: DataItem) Allocator.Error!void {
-        if (!item.program_local_name or self.names.contains(item.name)) return;
+    /// Index `items`, and give each one its program named for itself its
+    /// content name.
+    fn nameItems(self: *ContentNames, items: []const DataItem) Allocator.Error!void {
+        const allocator = self.allocator;
+        try self.items.ensureTotalCapacity(allocator, @intCast(items.len));
+        for (items) |item| self.items.putAssumeCapacity(item.name, item);
+
+        var graph = recursive_digest.Graph.init(allocator);
+        defer graph.deinit();
+        // The items to name, by graph node, and the node of each by its name.
+        var locals = std.ArrayList(DataItem).empty;
+        defer locals.deinit(allocator);
+        var nodes = std.StringHashMapUnmanaged(u32).empty;
+        defer nodes.deinit(allocator);
+        for (items) |item| {
+            if (!item.program_local_name) continue;
+            const entry = try nodes.getOrPut(allocator, item.name);
+            if (entry.found_existing) continue;
+            entry.value_ptr.* = try graph.addNode();
+            try locals.append(allocator, item);
+        }
+        for (locals.items, 0..) |item, node| try self.describeItem(&graph, &nodes, @intCast(node), item);
+
+        var settled = recursive_digest.Settled.init(allocator, domain);
+        defer settled.deinit();
+        try graph.resolve(&settled, null);
+        try self.names.ensureTotalCapacity(allocator, @intCast(locals.items.len));
+        for (locals.items, 0..) |item, node| {
+            const digest = graph.digest(@intCast(node));
+            const content_name = try std.fmt.allocPrint(self.arena.allocator(), content_data_prefix ++ "{s}", .{&std.fmt.bytesToHex(digest[0..16].*, .lower)});
+            self.names.putAssumeCapacityNoClobber(item.name, content_name);
+        }
+    }
+
+    /// Describe `item` to the reduction: its bytes, placement and relocations
+    /// as content, with each program-local target a child.
+    fn describeItem(self: *ContentNames, graph: *recursive_digest.Graph, nodes: *const std.StringHashMapUnmanaged(u32), node: u32, item: DataItem) Allocator.Error!void {
+        graph.beginNode(node);
         var hasher = Sha256.init(.{});
-        _ = try self.write(&hasher, item);
-        const digest = self.digests.get(item.name) orelse unreachable; // a top-level write has no enclosing active item, so it records the item's digest
-        const content_name = try std.fmt.allocPrint(self.arena.allocator(), content_data_prefix ++ "{s}", .{&std.fmt.bytesToHex(digest[0..16].*, .lower)});
-        try self.names.put(self.allocator, item.name, content_name);
+        writeWord(&hasher, @intCast(item.bytes.len));
+        hasher.update(item.bytes);
+        writeWord(&hasher, item.alignment);
+        writeWord(&hasher, item.symbol_offset);
+        if (item.distinct) |id| {
+            hasher.update("distinct");
+            writeWord(&hasher, @backingInt(id));
+        }
+        // Relocations are described in offset order; ones already in that
+        // order are read in place.
+        const in_order = std.sort.isSorted(DataRelocation, item.relocations, {}, relocationOffsetBefore);
+        const relocations = if (in_order) item.relocations else blk: {
+            const sorted = try self.allocator.dupe(DataRelocation, item.relocations);
+            std.mem.sort(DataRelocation, sorted, {}, relocationOffsetBefore);
+            break :blk sorted;
+        };
+        defer if (!in_order) self.allocator.free(relocations);
+        writeWord(&hasher, @intCast(relocations.len));
+        // A list of copies of one value names it once per item, so a
+        // relocation naming the same symbol, the same way, as the one before
+        // it takes that one's target.
+        var previous: ?struct { name: []const u8, code: bool, target: ?u32 } = null;
+        for (relocations) |relocation| {
+            writeWord(&hasher, relocation.offset);
+            writeWide(&hasher, @bitCast(relocation.addend));
+            hasher.update(&.{ @intFromBool(relocation.function), @intFromBool(relocation.external) });
+            const code = relocation.function or relocation.external;
+            const repeated = if (previous) |last| last.code == code and std.mem.eql(u8, last.name, relocation.name) else false;
+            if (!repeated) previous = .{
+                .name = relocation.name,
+                .code = code,
+                .target = if (code) null else nodes.get(relocation.name),
+            };
+            if (previous.?.target) |target| {
+                hasher.update("data");
+                try graph.putChild(.{ .node = target });
+            } else {
+                hasher.update("named");
+                writeWord(&hasher, @intCast(relocation.name.len));
+                hasher.update(relocation.name);
+            }
+        }
+        graph.endNode(node, hasher.finalResult());
     }
 
     pub fn deinit(self: *ContentNames) void {
-        self.active.deinit(self.allocator);
-        self.digests.deinit(self.allocator);
         self.names.deinit(self.allocator);
         self.items.deinit(self.allocator);
         self.arena.deinit();
@@ -775,106 +984,6 @@ pub const ContentNames = struct {
     /// Whether the pack names `name` by content instead.
     pub fn renames(self: *const ContentNames, name: []const u8) bool {
         return self.names.contains(name);
-    }
-
-    /// Writes the digest of `item`'s rendering and returns the shallowest
-    /// stack depth that rendering referred back to, or `no_back_reference`.
-    fn write(self: *ContentNames, hasher: *Sha256, item: DataItem) Allocator.Error!u32 {
-        const rendered = try self.render(item);
-        writeNaming(hasher, rendered.naming);
-        return rendered.low;
-    }
-
-    /// How a rendering names a program-local constant: by the stack depth it
-    /// is active at, or by its digest.
-    const Naming = union(enum) {
-        cycle: u32,
-        data: [32]u8,
-    };
-
-    const Rendered = struct {
-        naming: Naming,
-        /// The shallowest stack depth the rendering referred back to, or
-        /// `no_back_reference`.
-        low: u32,
-    };
-
-    fn writeNaming(hasher: *Sha256, naming: Naming) void {
-        switch (naming) {
-            .cycle => |distance| {
-                hasher.update("cycle");
-                writeWord(hasher, distance);
-            },
-            .data => |digest| {
-                hasher.update("data");
-                hasher.update(&digest);
-            },
-        }
-    }
-
-    /// How `item` is named where a rendering refers to it.
-    fn render(self: *ContentNames, item: DataItem) Allocator.Error!Rendered {
-        if (self.active.get(item.name)) |depth| return .{ .naming = .{ .cycle = self.depth - depth }, .low = depth };
-        if (self.digests.get(item.name)) |digest| return .{ .naming = .{ .data = digest }, .low = no_back_reference };
-        const depth = self.depth;
-        try self.active.putNoClobber(self.allocator, item.name, depth);
-        self.depth += 1;
-        defer {
-            _ = self.active.remove(item.name);
-            self.depth -= 1;
-        }
-
-        var sub = Sha256.init(.{});
-        sub.update(domain);
-        writeWord(&sub, @intCast(item.bytes.len));
-        sub.update(item.bytes);
-        writeWord(&sub, item.alignment);
-        writeWord(&sub, item.symbol_offset);
-        var low: u32 = no_back_reference;
-        // Relocations are rendered in offset order; ones already in that
-        // order are read in place.
-        const in_order = std.sort.isSorted(DataRelocation, item.relocations, {}, relocationOffsetBefore);
-        const relocations = if (in_order) item.relocations else blk: {
-            const sorted = try self.allocator.dupe(DataRelocation, item.relocations);
-            std.mem.sort(DataRelocation, sorted, {}, relocationOffsetBefore);
-            break :blk sorted;
-        };
-        defer if (!in_order) self.allocator.free(relocations);
-        writeWord(&sub, @intCast(relocations.len));
-        // A relocation naming the same symbol, the same way, as the one before
-        // it renders the same reference: rendering a target leaves the active
-        // stack as it found it, and one already rendered renders again as it
-        // did. A list of copies of one value names it once per item.
-        var previous: ?struct { name: []const u8, code: bool, target: ?Rendered } = null;
-        for (relocations) |relocation| {
-            writeWord(&sub, relocation.offset);
-            writeWide(&sub, @bitCast(relocation.addend));
-            sub.update(&.{ @intFromBool(relocation.function), @intFromBool(relocation.external) });
-            const code = relocation.function or relocation.external;
-            const repeated = if (previous) |last| last.code == code and std.mem.eql(u8, last.name, relocation.name) else false;
-            if (!repeated) {
-                const target = if (code) null else self.items.get(relocation.name);
-                previous = .{
-                    .name = relocation.name,
-                    .code = code,
-                    .target = if (target != null and target.?.program_local_name) try self.render(target.?) else null,
-                };
-            }
-            if (previous.?.target) |rendered| {
-                writeNaming(&sub, rendered.naming);
-                low = @min(low, rendered.low);
-            } else {
-                sub.update("named");
-                writeWord(&sub, @intCast(relocation.name.len));
-                sub.update(relocation.name);
-            }
-        }
-        const digest = sub.finalResult();
-        if (low >= depth) {
-            try self.digests.put(self.allocator, item.name, digest);
-            return .{ .naming = .{ .data = digest }, .low = no_back_reference };
-        }
-        return .{ .naming = .{ .data = digest }, .low = low };
     }
 
     fn relocationOffsetBefore(_: void, a: DataRelocation, b: DataRelocation) bool {
@@ -1017,10 +1126,20 @@ pub const PreparedData = struct {
 
     const Targets = struct { data: []const []const u8, all: []const []const u8 };
 
+    /// Where a catalog's items built from exports keep their payload bytes.
+    pub const ExportPayload = union(enum) {
+        /// In the catalog's own storage, so the exports may go away first.
+        copy,
+        /// In the exports themselves, which this keeper (`DataOwner.initKeeper`)
+        /// keeps alive. The catalog retains it.
+        borrow: *DataOwner,
+    };
+
     pub fn init(
         allocator: Allocator,
         string_exports: []const lir.Program.StaticDataExport,
         constant_exports: []const lir.Program.StaticDataExport,
+        export_payload: ExportPayload,
         spliced_data: []const DataItem,
     ) Allocator.Error!PreparedData {
         const owner = try allocator.create(DataOwner);
@@ -1029,12 +1148,12 @@ pub const PreparedData = struct {
         const a = owner.arena.allocator();
         var items = std.StringArrayHashMapUnmanaged(Entry){};
         for (string_exports) |string_export| {
-            const item = try copyData(a, .{
-                .name = string_export.symbol_name,
-                .bytes = string_export.bytes,
+            const item = DataItem{
+                .name = try a.dupe(u8, string_export.symbol_name),
+                .bytes = try exportPayloadBytes(a, export_payload, string_export.bytes),
                 .alignment = string_export.alignment,
                 .symbol_offset = string_export.symbol_offset,
-            });
+            };
             try items.put(a, item.name, .{ .item = item });
         }
         for (constant_exports) |constant| {
@@ -1057,11 +1176,13 @@ pub const PreparedData = struct {
             }
             const item = DataItem{
                 .name = try a.dupe(u8, constant.symbol_name),
-                .bytes = try a.dupe(u8, constant.bytes),
+                .bytes = try exportPayloadBytes(a, export_payload, constant.bytes),
                 .alignment = constant.alignment,
                 .symbol_offset = constant.symbol_offset,
                 .relocations = relocations,
-                .program_local_name = !constant.is_exported,
+                .program_local_name = !constant.is_exported and !constant.pool_image,
+                .pool_image = constant.pool_image,
+                .distinct = constant.distinct,
             };
             try items.put(a, item.name, .{ .item = item });
         }
@@ -1070,6 +1191,16 @@ pub const PreparedData = struct {
             try items.put(a, owned.name, .{ .item = owned });
         }
         if (std.math.cast(u32, items.count()) == null) return error.OutOfMemory;
+        // Spliced items keep sharing their payload owners' bytes, and items
+        // of borrowed exports share the exports' bytes, so this catalog
+        // retains those owners; every other item's bytes are this catalog's.
+        owner.payload_owners = try retainPayloadOwners(a, spliced_data, switch (export_payload) {
+            .copy => null,
+            .borrow => |keeper| keeper,
+        });
+        for (items.values()) |*entry| {
+            if (entry.item.payload_owner == null) entry.item.payload_owner = owner;
+        }
         var iterator = items.iterator();
         var data = std.ArrayList([]const u8).empty;
         defer data.deinit(allocator);
@@ -1153,7 +1284,7 @@ pub fn extract(
     constant_exports: []const lir.Program.StaticDataExport,
     spliced_data: []const DataItem,
 ) ExtractError!Set {
-    var prepared = try PreparedData.init(allocator, string_exports, constant_exports, spliced_data);
+    var prepared = try PreparedData.init(allocator, string_exports, constant_exports, .copy, spliced_data);
     defer prepared.deinit();
     return try extractCataloged(CG, allocator, codegen, proc_specs, layout_store, &prepared);
 }
@@ -1215,6 +1346,7 @@ pub fn extractPrepared(
     if (covered != code.len) return error.UncoveredCode;
 
     const unwind = codegen.getUnwindFunctions();
+    const unwind_marks = codegen.getUnwindMarks();
     const relocations = try codegen.excerptRelocations(allocator);
     defer allocator.free(relocations);
     // Each symbol's name, copied into the set once however many relocations
@@ -1277,6 +1409,7 @@ pub fn extractPrepared(
                 .callee_saved_mask = function.callee_saved_mask,
                 .epilogue_offset = function.epilogue_offset,
                 .uses_frame_pointer = function.uses_frame_pointer,
+                .marks = try arena_allocator.dupe(eh_frame.FrameMark, unwind_marks[function.marks_start..][0..function.marks_len]),
             };
         } else null;
 
@@ -1770,6 +1903,7 @@ pub fn retainReachable(allocator: Allocator, set: *const Set, catalog: *const Pr
             .proc, .message_pool_run, .branch_island => source.kind,
         };
         excerpt.code = try a.dupe(u8, source.code);
+        excerpt.frame = try cloneFrame(a, source.frame);
         const refs = try a.dupe(Reference, source.refs);
         for (refs) |*ref| ref.target = new_index[ref.target];
         excerpt.refs = refs;
@@ -1921,7 +2055,7 @@ pub fn arrange(allocator: Allocator, set: *const Set, host_visible: []const Data
     var graph_items = std.ArrayList(DataItem).empty;
     defer graph_items.deinit(allocator);
     for (all_items.items) |item| try graph_items.append(allocator, renamed_items.get(item.name).?);
-    var renamed_graph: ?PreparedData = if (collector.visited.count() != 0) try PreparedData.init(allocator, &.{}, &.{}, graph_items.items) else null;
+    var renamed_graph: ?PreparedData = if (collector.visited.count() != 0) try PreparedData.init(allocator, &.{}, &.{}, .copy, graph_items.items) else null;
     defer if (renamed_graph) |*graph| graph.deinit();
     const excerpts = try a.alloc(Excerpt, set.excerpts.len);
     for (order.items, excerpts) |old, *out| {
@@ -1933,6 +2067,7 @@ pub fn arrange(allocator: Allocator, set: *const Set, host_visible: []const Data
             .proc, .message_pool_run, .branch_island => source.kind,
         };
         out.code = try a.dupe(u8, source.code);
+        out.frame = try cloneFrame(a, source.frame);
         const refs = try a.dupe(Reference, source.refs);
         for (refs) |*ref| ref.target = position[ref.target];
         out.refs = refs;
@@ -1985,7 +2120,8 @@ pub fn arrange(allocator: Allocator, set: *const Set, host_visible: []const Data
 }
 
 /// `item` under its content name, with its relocations renamed the same
-/// way, owned by `a`.
+/// way, its metadata owned by `a`. Its payload bytes stay shared with the
+/// item's `payload_owner`, which the holder of the result retains.
 pub fn renamedData(a: Allocator, item: DataItem, names: *const ContentNames) Allocator.Error!DataItem {
     const relocations = try a.dupe(DataRelocation, item.relocations);
     var copier = NameCopier{};
@@ -2000,12 +2136,14 @@ pub fn renamedData(a: Allocator, item: DataItem, names: *const ContentNames) All
         relocation.name = try copier.copy(a, renamed);
     }
     return .{
+        .payload_owner = item.payload_owner,
         .name = try a.dupe(u8, names.of(item.name)),
-        .bytes = try a.dupe(u8, item.bytes),
+        .bytes = try payloadFor(a, item),
         .alignment = item.alignment,
         .symbol_offset = item.symbol_offset,
         .relocations = relocations,
         .program_local_name = false,
+        .pool_image = item.pool_image,
     };
 }
 
@@ -2326,7 +2464,7 @@ pub fn verifyRoundTrip(
         std.debug.print("ROUNDTRIP relocation mismatch: original {d}, fresh {d}\n", .{ original.getRelocations().len, fresh.getRelocations().len });
         return error.RoundTripMismatch;
     }
-    if (!unwindMatches(original.getUnwindFunctions(), fresh.getUnwindFunctions())) {
+    if (!unwindFunctionsMatch(original, fresh)) {
         std.debug.print("ROUNDTRIP unwind mismatch: original {d}, fresh {d}\n", .{ original.getUnwindFunctions().len, fresh.getUnwindFunctions().len });
         return error.RoundTripMismatch;
     }
@@ -2376,6 +2514,25 @@ fn relocationEql(comptime CG: type, original: *CG, fresh: *CG, lhs: IndexedReloc
             std.mem.eql(u8, original.symbolName(data.symbol), fresh.symbolName(rhs.linked_data.symbol)),
         .local_data, .retired => false,
     };
+}
+
+/// Whether two programs recorded the same functions with the same frame
+/// marks, wherever in their mark lists the marks sit.
+fn unwindFunctionsMatch(original: anytype, fresh: @TypeOf(original)) bool {
+    const original_functions = original.getUnwindFunctions();
+    const fresh_functions = fresh.getUnwindFunctions();
+    if (original_functions.len != fresh_functions.len) return false;
+    for (original_functions, fresh_functions) |lhs, rhs| {
+        var lhs_shape = lhs;
+        var rhs_shape = rhs;
+        lhs_shape.marks_start = 0;
+        rhs_shape.marks_start = 0;
+        if (!std.meta.eql(lhs_shape, rhs_shape)) return false;
+        const lhs_marks = original.getUnwindMarks()[lhs.marks_start..][0..lhs.marks_len];
+        const rhs_marks = fresh.getUnwindMarks()[rhs.marks_start..][0..rhs.marks_len];
+        if (!unwindMatches(lhs_marks, rhs_marks)) return false;
+    }
+    return true;
 }
 
 fn unwindMatches(original: anytype, fresh: @TypeOf(original)) bool {
@@ -2653,7 +2810,7 @@ pub fn splice(
 test "independent message pools preserve their targets across repeated excerpt assembly" {
     const allocator = std.testing.allocator;
     inline for (.{ @import("roc_target").RocTarget.x64linux, @import("roc_target").RocTarget.arm64linux }) |target| {
-        const CG = LirCodeGenMod.LirCodeGen(target);
+        const CG = LirCodeGenMod.LirCodeGen(abiOf(target));
         var store = lir.LirStore.init(allocator);
         defer store.deinit();
         var layouts = try layout.Store.init(allocator, .u64);
@@ -2695,7 +2852,7 @@ test "independent message pools preserve their targets across repeated excerpt a
 
 test "excerpt local calls reserve veneers before later regions exceed reach" {
     const allocator = std.testing.allocator;
-    const CG = LirCodeGenMod.LirCodeGen(.arm64linux);
+    const CG = LirCodeGenMod.LirCodeGen(abiOf(.arm64linux));
     var store = lir.LirStore.init(allocator);
     defer store.deinit();
     var layouts = try layout.Store.init(allocator, .u64);
@@ -2743,13 +2900,53 @@ test "excerpt prepared data captures only the reached closure" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, testPreparedData, .{});
 }
 
+test "a catalog borrowing its exports shares their bytes and keeps them until its last holder goes" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, testBorrowedCatalog, .{});
+}
+
+fn testBorrowedCatalog(allocator: Allocator) (ExtractError || error{ TestExpectedEqual, TestUnexpectedResult })!void {
+    const Kept = struct {
+        released: bool = false,
+        fn release(context: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.released = true;
+        }
+    };
+    var kept = Kept{};
+    const constant = testExport("roc__d0", "constant payload bytes", &.{}, false);
+    const keeper = try DataOwner.initKeeper(allocator, .{ .context = &kept, .release = Kept.release });
+    var keeper_live = true;
+    defer if (keeper_live) keeper.release();
+    var prepared = try PreparedData.init(allocator, &.{}, &.{constant}, .{ .borrow = keeper }, &.{});
+    var prepared_live = true;
+    defer if (prepared_live) prepared.deinit();
+    keeper.release();
+    keeper_live = false;
+    // The catalog's item is the export's bytes, which the catalog keeps.
+    try std.testing.expectEqual(constant.bytes.ptr, prepared.items.get("roc__d0").?.item.bytes.ptr);
+    try std.testing.expect(!kept.released);
+    var arena = collections.SingleThreadArena.init(allocator);
+    defer arena.deinit();
+    const refs = [_]NamedRelocation{.{ .offset = 0, .name = "roc__d0", .scope = .program, .kind = .{ .data = .rel32 } }};
+    const items = try captureData(allocator, arena.allocator(), &refs, &prepared);
+    // A copy of the item's metadata still shares its bytes.
+    const renamed = try copyData(arena.allocator(), items[0]);
+    try std.testing.expectEqual(constant.bytes.ptr, renamed.bytes.ptr);
+    const owners = try retainPayloadOwners(arena.allocator(), &.{renamed}, null);
+    prepared.deinit();
+    prepared_live = false;
+    try std.testing.expect(!kept.released);
+    releaseOwners(owners);
+    try std.testing.expect(kept.released);
+}
+
 fn testPreparedData(allocator: Allocator) (ExtractError || error{ TestExpectedEqual, TestUnexpectedResult })!void {
     var prepared = try PreparedData.init(allocator, &.{
         testExport("literal", "owned string", &.{}, false),
         testExport("unreferenced", "must not be carried", &.{}, false),
     }, &.{
         testExport("roc__d0", "placeholder", &.{}, false),
-    }, &.{});
+    }, .copy, &.{});
     var prepared_live = true;
     defer if (prepared_live) prepared.deinit();
     var arena = collections.SingleThreadArena.init(allocator);
@@ -2905,6 +3102,32 @@ fn testExport(name: []const u8, bytes: []const u8, relocations: []const lir.Prog
     };
 }
 
+test "distinct constants of equal content keep their own names, and so do the constants naming them" {
+    const allocator = std.testing.allocator;
+    const to_first = [_]DataRelocation{.{ .offset = 0, .name = "roc__d1_1", .addend = 0, .function = false }};
+    const to_second = [_]DataRelocation{.{ .offset = 0, .name = "roc__d2_1", .addend = 0, .function = false }};
+    for ([_]bool{ false, true }) |distinct_nodes| {
+        var first = testItem("roc__d1_1", "contents", &.{}, true);
+        first.distinct = if (distinct_nodes) @fromBackingInt(1) else null;
+        var second = testItem("roc__d2_1", "contents", &.{}, true);
+        second.distinct = if (distinct_nodes) @fromBackingInt(2) else null;
+        const items = [_]DataItem{ first, second, testItem("roc__d1", "pointer!", &to_first, true), testItem("roc__d2", "pointer!", &to_second, true) };
+        var names = try ContentNames.initItems(allocator, &items);
+        defer names.deinit();
+        try std.testing.expectEqual(!distinct_nodes, std.mem.eql(u8, names.of("roc__d1_1"), names.of("roc__d2_1")));
+        try std.testing.expectEqual(!distinct_nodes, std.mem.eql(u8, names.of("roc__d1"), names.of("roc__d2")));
+
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        var collected = DistinctData{ .arena = arena.allocator() };
+        try collected.collect(&names);
+        try collected.collect(&names);
+        const data = try collected.toOwnedSlice();
+        try std.testing.expectEqual(@as(usize, if (distinct_nodes) 2 else 0), data.len);
+        for (data) |datum| try std.testing.expectEqualStrings(names.of(if (@backingInt(datum.id) == 1) "roc__d1_1" else "roc__d2_1"), datum.name);
+    }
+}
+
 fn testItem(name: []const u8, bytes: []const u8, relocations: []const DataRelocation, program_local_name: bool) DataItem {
     return .{ .name = name, .bytes = bytes, .alignment = 8, .symbol_offset = 0, .relocations = relocations, .program_local_name = program_local_name };
 }
@@ -2972,6 +3195,60 @@ test "constants are named by content across programs, through cycles, and never 
     // The leaf's program-local name is the same in both programs, and its
     // content name is not.
     try testing.expect(!std.mem.eql(u8, one_leaf, names_three.of("roc__d0_2")));
+}
+
+test "a cycle names its constants the same however many copies of it a program holds" {
+    const testing = std.testing;
+    const blank = &@as([8]u8, @splat('\x00'));
+
+    // One program ties the cycle between two constants. Another holds a third
+    // that leads into the cycle and is a copy of one of its members.
+    const tied = [_]DataItem{
+        testItem("roc__d0", "a" ++ blank, &.{testReloc(1, "roc__d1", 0)}, true),
+        testItem("roc__d1", "b" ++ blank, &.{testReloc(1, "roc__d0", 0)}, true),
+    };
+    const rolled_out = [_]DataItem{
+        testItem("roc__d2", "a" ++ blank, &.{testReloc(1, "roc__d1", 0)}, true),
+        testItem("roc__d1", "b" ++ blank, &.{testReloc(1, "roc__d0", 0)}, true),
+        testItem("roc__d0", "a" ++ blank, &.{testReloc(1, "roc__d1", 0)}, true),
+    };
+    var tied_names = try ContentNames.initItems(testing.allocator, &tied);
+    defer tied_names.deinit();
+    var rolled_out_names = try ContentNames.initItems(testing.allocator, &rolled_out);
+    defer rolled_out_names.deinit();
+
+    try testing.expect(!std.mem.eql(u8, tied_names.of("roc__d0"), tied_names.of("roc__d1")));
+    try testing.expectEqualStrings(tied_names.of("roc__d0"), rolled_out_names.of("roc__d0"));
+    try testing.expectEqualStrings(tied_names.of("roc__d0"), rolled_out_names.of("roc__d2"));
+    try testing.expectEqualStrings(tied_names.of("roc__d1"), rolled_out_names.of("roc__d1"));
+}
+
+test "naming constants that all point at one another visits each a fixed number of times" {
+    const testing = std.testing;
+    // Unfolding this cycle from any one constant doubles at every step, so
+    // naming finishes only if each constant is described once.
+    const count = 64;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const items = try a.alloc(DataItem, count);
+    const names = try a.alloc([]const u8, count);
+    for (names, 0..) |*name, index| name.* = try std.fmt.allocPrint(a, "roc__d{d}", .{index});
+    for (items, 0..) |*item, index| {
+        const bytes = try a.alloc(u8, 17);
+        @memset(bytes, 0);
+        bytes[16] = @intCast(index);
+        const relocations = try a.alloc(DataRelocation, 2);
+        relocations[0] = testReloc(0, names[(index + 1) % count], 0);
+        relocations[1] = testReloc(8, names[(index + 2) % count], 0);
+        item.* = testItem(names[index], bytes, relocations, true);
+    }
+    var content = try ContentNames.initItems(testing.allocator, items);
+    defer content.deinit();
+    var content_names = std.StringHashMap(void).init(testing.allocator);
+    defer content_names.deinit();
+    for (names) |name| try content_names.put(content.of(name), {});
+    try testing.expectEqual(@as(usize, count), content_names.count());
 }
 
 test "combined sets keep the program-local constants of each set apart" {
@@ -3060,7 +3337,7 @@ fn testProc(id: u8, code: []const u8, refs: []const Reference, symbolic_refs: []
         .kind = .{ .proc = lir.ProcIdentity.forTest(id) },
         .code = code,
         .entry = 0,
-        .frame = .{ .prologue_size = 1, .stack_alloc = 0, .frame_size = 0, .callee_saved_mask = 0, .epilogue_offset = 1, .uses_frame_pointer = true },
+        .frame = .{ .prologue_size = 1, .stack_alloc = 0, .frame_size = 0, .callee_saved_mask = 0, .epilogue_offset = 1, .uses_frame_pointer = true, .marks = &.{} },
         .refs = refs,
         .symbolic_refs = symbolic_refs,
         .relocations = relocations,
@@ -3162,7 +3439,7 @@ test "an image keeps only the code its roots reach" {
     const pointer = [_]DataRelocation{.{ .offset = 0, .name = pointed, .addend = 0, .function = true }};
     const constant = [_]DataItem{.{ .name = "roc__d1", .bytes = &@as([8]u8, @splat('\x00')), .alignment = 8, .symbol_offset = 0, .relocations = &pointer, .program_local_name = true }};
     const root_relocations = [_]NamedRelocation{.{ .offset = 1, .name = "roc__d1", .scope = .program, .kind = .{ .data = .rel32 } }};
-    var catalog = try PreparedData.init(allocator, &.{}, &.{}, &constant);
+    var catalog = try PreparedData.init(allocator, &.{}, &.{}, .copy, &constant);
     defer catalog.deinit();
     const set = Set{
         .arena = collections.SingleThreadArena.init(allocator),
@@ -3239,7 +3516,7 @@ fn testSharedCatalog(allocator: Allocator) (ExtractError || error{ TestExpectedE
         .{ .offset = 24, .name = "leaf", .addend = 0, .function = false },
         .{ .offset = 32, .name = "roc__d0", .addend = 0, .function = false },
     };
-    var prepared = try PreparedData.init(allocator, &.{}, &.{}, &.{
+    var prepared = try PreparedData.init(allocator, &.{}, &.{}, .copy, &.{
         .{ .name = "roc__d0", .bytes = "0123456701234567012345670123456701234567", .alignment = 8, .symbol_offset = 0, .relocations = &relocations, .program_local_name = true },
         .{ .name = "leaf", .bytes = "leaf value", .alignment = 1, .symbol_offset = 0 },
         .{ .name = "unreferenced", .bytes = "not reached", .alignment = 1, .symbol_offset = 0 },
@@ -3294,8 +3571,11 @@ fn testSharedCatalog(allocator: Allocator) (ExtractError || error{ TestExpectedE
     try std.testing.expectEqualStrings("roc__d0", source.excerpts[0].data[0].name);
     try std.testing.expectEqualStrings("roc__d0", source.excerpts[0].data[0].relocations[4].name);
     try std.testing.expect(std.mem.startsWith(u8, renamed.excerpts[0].data[0].name, content_data_prefix));
+    // Renaming gives the items new metadata over the same payload bytes.
+    try std.testing.expectEqual(source.excerpts[0].data[0].bytes.ptr, renamed.excerpts[0].data[0].bytes.ptr);
     source.deinit();
     source_live = false;
+    try std.testing.expectEqualStrings("0123456701234567012345670123456701234567", renamed.excerpts[0].data[0].bytes);
     try std.testing.expectEqualStrings("leaf value", reachable.excerpts[0].data[1].bytes);
     var arranged = try arrange(allocator, &reachable, &.{});
     defer arranged.deinit();
@@ -3314,7 +3594,7 @@ fn testSharedGraphs(allocator: Allocator) (Allocator.Error || error{ TestExpecte
         .{ .offset = 0, .name = "roc__d1", .addend = 0, .function = false },
         .{ .offset = 8, .name = "roc__d0", .addend = 0, .function = false },
     };
-    var catalog = try PreparedData.init(allocator, &.{}, &.{}, &.{
+    var catalog = try PreparedData.init(allocator, &.{}, &.{}, .copy, &.{
         testItem("roc__d0", &@as([16]u8, @splat(0)), &edges, true),
         testItem("roc__d1", "leaf", &.{}, true),
         testItem("roc__d2", "unreachable", &.{}, true),
@@ -3363,7 +3643,7 @@ test "shared graphs publish transitive code pointer eligibility through cycles" 
         .{ .offset = 0, .name = "root", .addend = 0, .function = false },
         .{ .offset = 8, .name = "code", .addend = 0, .function = true },
     };
-    var prepared = try PreparedData.init(allocator, &.{}, &.{}, &.{
+    var prepared = try PreparedData.init(allocator, &.{}, &.{}, .copy, &.{
         testItem("root", "00000000", &root_edges, false),
         testItem("leaf", "0000000000000000", &leaf_edges, false),
         testItem("plain", "plain", &.{}, false),

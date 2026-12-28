@@ -422,7 +422,7 @@ export fn clearDebugLog() void {
     debug_log_oom = false;
 }
 
-fn getCachedBuiltinModule() (Allocator.Error || error{ CorruptEmbeddedBuiltins, Internal })!*LoadedBuiltinModule {
+fn getCachedBuiltinModule() (Allocator.Error || error{Internal})!*LoadedBuiltinModule {
     if (cached_builtin_module == null) {
         logDebug("compileSource: Creating Builtin module view\n", .{});
         cached_builtin_module = try eval.builtin_static.moduleView(
@@ -954,9 +954,8 @@ const ReplCompiledModule = struct {
 fn findDefByName(module_env: *const ModuleEnv, name: []const u8) ?can.CIR.Def.Idx {
     for (module_env.store.sliceDefs(module_env.all_defs)) |def_idx| {
         const def = module_env.store.getDef(def_idx);
-        const pattern = module_env.store.getPattern(def.pattern);
-        const ident = switch (pattern) {
-            inline .assign, .var_assign, .as => |assign| assign.ident,
+        const ident = switch (module_env.store.patternKind(def.pattern)) {
+            inline .assign, .var_assign, .as => |kind| @field(module_env.store.patternView(def.pattern), @tagName(kind)).get(.ident),
             .applied_tag,
             .nominal,
             .nominal_external,
@@ -981,7 +980,8 @@ fn findDefByName(module_env: *const ModuleEnv, name: []const u8) ?can.CIR.Def.Id
     return null;
 }
 
-fn compileReplInspectedModule(source: []const u8) PlaygroundCompileError!ReplCompiledModule {
+/// Compile `source` for running its zero-argument definition `root_name`.
+fn compileReplInspectedModule(source: []const u8, root_name: []const u8) PlaygroundCompileError!ReplCompiledModule {
     var checked_module = try compileCheckedReplModuleSource(source);
     errdefer checked_module.deinit();
 
@@ -1021,10 +1021,10 @@ fn compileReplInspectedModule(source: []const u8) PlaygroundCompileError!ReplCom
         .view = check.CheckedArtifact.importedView(&builtin_artifact),
     }};
 
-    const main_def = findDefByName(checked_module.module_env, "main") orelse return error.TypeCheckError;
+    const root_def = findDefByName(checked_module.module_env, root_name) orelse return error.TypeCheckError;
     var explicit_roots = [_]check.CheckedArtifact.ExplicitRootRequestInput{.{
         .kind = .dev_expr,
-        .source = .{ .def = main_def },
+        .source = .{ .def = root_def },
         .abi = .roc,
         .exposure = .private,
     }};
@@ -1036,7 +1036,7 @@ fn compileReplInspectedModule(source: []const u8) PlaygroundCompileError!ReplCom
         .{
             .module_env_storage = .{ .checked_source = checked_module.module_env },
             .builtin_artifact = .{ .imported = builtin_artifact.key.digest() },
-            .hoisted_roots = .none,
+            .hoisted_roots = .top_level,
             .io = @as(std.Io, undefined),
             .imports = &publish_imports,
             .explicit_roots = &explicit_roots,
@@ -1150,24 +1150,20 @@ fn runReplExpression(
     input: []const u8,
     response_buffer: []u8,
 ) ResponseWriteError!void {
-    const main_source = std.fmt.allocPrint(allocator, "main = || Str.inspect(({s}))", .{input}) catch |err| {
+    const definitions = buildReplModuleSource(session, null, null, null) catch |err| {
         try writeReplStaticError(response_buffer, @errorName(err), .runtime);
         return;
     };
-    defer allocator.free(main_source);
+    defer allocator.free(definitions);
 
-    const source = buildReplModuleSource(
-        session,
-        .{ .kind = .value, .name = "main" },
-        main_source,
-        null,
-    ) catch |err| {
+    const root_name = parse.ReplRootName.fresh(&.{ definitions, input });
+    const source = std.fmt.allocPrint(allocator, "{s}{s} = || Str.inspect(({s}))\n", .{ definitions, root_name.slice(), input }) catch |err| {
         try writeReplStaticError(response_buffer, @errorName(err), .runtime);
         return;
     };
     defer allocator.free(source);
 
-    var compiled = compileReplInspectedModule(source) catch |err| {
+    var compiled = compileReplInspectedModule(source, root_name.slice()) catch |err| {
         try writeReplStaticError(response_buffer, @errorName(err), .typecheck);
         return;
     };
@@ -2043,10 +2039,9 @@ fn findHoverInfoAtPosition(data: CompilerStageData, byte_offset: u32, identifier
         const pattern_region = cir.store.getPatternRegion(def.pattern);
 
         if (byte_offset >= pattern_region.start.offset and byte_offset < pattern_region.end.offset) {
-            const pattern = cir.store.getPattern(def.pattern);
-            const ident = switch (pattern) {
-                .assign => |assign| assign.ident,
-                .var_assign => |var_assign| var_assign.ident,
+            const ident = switch (cir.store.patternKind(def.pattern)) {
+                .assign => cir.store.patternView(def.pattern).assign.get(.ident),
+                .var_assign => cir.store.patternView(def.pattern).var_assign.get(.ident),
                 .as,
                 .applied_tag,
                 .nominal,
