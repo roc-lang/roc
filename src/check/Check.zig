@@ -67181,8 +67181,8 @@ test "a method call on an undecided tag union waits until what it waits for chan
         const entry = env.deferred_static_dispatch_constraints.items()[0];
         const parked: usize, const waits = switch (change) {
             .none, .unrelated, .unrelated_elem, .join_same_parts => .{ 1, true },
-            // A visit has use work to do, and then finds the same wait.
-            .own_callable => .{ 0, true },
+            // A callable that gains a use owner gives its entry use work to do.
+            .own_callable => .{ 0, false },
             .join_other_parts, .quantify_tail, .commit_tail, .fill_tail, .end_receiver, .decide, .decide_inner => .{ 0, false },
         };
         try std.testing.expectEqual(parked, checker.unchangedParkedPrefix(&env));
