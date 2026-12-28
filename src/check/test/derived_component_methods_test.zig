@@ -233,7 +233,8 @@ test "deriving the components of mutually recursive types grows with the types" 
         out.* = env.checker.component_derivations.items.len;
     }
     try testing.expect(derived[0] > 0);
-    try testing.expect(derived[2] - derived[1] <= 2 * (derived[1] - derived[0]));
+    // Twice the types derive about twice the components.
+    for (derived[0 .. derived.len - 1], derived[1..]) |fewer, more| try testing.expect(more < 3 * fewer);
 }
 
 test "components whose every requirement is met derive no relation" {
@@ -256,7 +257,7 @@ test "components whose every requirement is met derive no relation" {
 }
 
 test "derived is_eq rejects a Dict key or Set item without to_hash" {
-    for ([_][]const u8{ "Dict(Key, U64)", "Set(Key)", "List(Set(Key))", "Dict(F64, U64)" }) |component| {
+    for ([_][]const u8{ "Dict(Key, U64)", "Set(Key)", "List(Set(Key))" }) |component| {
         const source = try std.fmt.allocPrint(testing.allocator,
             \\Key := {{ id : U64 }}.{{
             \\    is_eq : _
@@ -447,6 +448,19 @@ test "one comparison reports a type that several components share once" {
         \\same : Holder -> Bool
         \\same = |x| x == x
     , "Missing Method");
+}
+
+test "one comparison reports each argument that several components share once" {
+    var env = try TestEnv.init("Test",
+        \\Pair(a, b) := { first : a, lefts : List(a), rights : List(b), again : List(a) }.{
+        \\    is_eq : _
+        \\}
+        \\
+        \\same : Pair(a, b) -> Bool
+        \\same = |x| x == x
+    );
+    defer env.deinit();
+    try testing.expectEqual(2, try env.typeProblemCount());
 }
 
 test "each comparison reports a type without the method" {

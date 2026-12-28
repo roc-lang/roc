@@ -12108,7 +12108,8 @@ evidence, and no later stage selects its method again.
   no relation.
   A component that fails is reported at the comparison or hash that needs it,
   which reports each type lacking a method once, however many of its components
-  have that type.
+  have that type. Each call in the body of a component's own method is a mistake
+  of its own, as it is when that component is compared directly.
   A component whose type is a nominal without arguments is recorded only when
   checking recorded an instantiation of its method, which it does for every
   method of the module being checked and for an imported one whose scheme has

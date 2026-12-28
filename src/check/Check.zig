@@ -1642,10 +1642,10 @@ derived_backing_dispatches: std.AutoHashMapUnmanaged(struct { decl: types_mod.No
 /// (`dispatchDerivationRoot`).
 derived_applications: std.ArrayListUnmanaged(DerivedApplication) = .empty,
 last_derived_application: collections.DenseMapUnmanaged(Var, u32) = .empty,
-/// The components reported to lack a method, and the last one each comparison
-/// or hash reported for the method (`componentFailureAlreadyReported`).
+/// The components reported to lack a method, and the last one reported at each
+/// site (`componentFailureAlreadyReported`).
 reported_component_failures: std.ArrayListUnmanaged(ReportedComponentFailure) = .empty,
-last_reported_component_failure: std.AutoHashMapUnmanaged(struct { root: Var, method_name: Ident.Idx }, u32) = .empty,
+last_reported_component_failure: std.AutoHashMapUnmanaged(ComponentFailureSite, u32) = .empty,
 /// The scheme that created each dispatch relation, keyed by the relation's
 /// constraint callable: the innermost prospective scheme root active where
 /// the relation was minted or copied, or null outside every scheme. Resolving
@@ -3423,8 +3423,19 @@ const DerivedApplication = struct {
     previous: collections.OptionalU32,
 };
 
-/// A component a comparison or hash reported to lack a method, and the one it
-/// reported for that method before (`reported_component_failures`).
+/// What requires a method of a structural comparison or hash's components.
+const ComponentFailureSite = struct {
+    /// The comparison or hash.
+    root: Var,
+    method_name: Ident.Idx,
+    /// The call in the body of a component's method that requires it, each a
+    /// site of its own, or none when the comparison or hash itself or a
+    /// `where` clause does.
+    intro_expr: StaticDispatchConstraint.Provenance.OptExprIdx,
+};
+
+/// A component reported to lack a method, and the one reported before it at
+/// the same site (`reported_component_failures`).
 const ReportedComponentFailure = struct {
     component: Var,
     previous: collections.OptionalU32,
@@ -76993,12 +77004,22 @@ fn constraintErrorAlreadyReported(
 
 /// Record that `constraint` fails on `dispatcher_var` in the structural
 /// comparison or hash it is derived from, returning whether that comparison or
-/// hash already reported the same type for the same method.
+/// hash already reported the same type for the same requirement.
 fn componentFailureAlreadyReported(self: *Self, dispatcher_var: Var, constraint: StaticDispatchConstraint) Allocator.Error!bool {
     if (!self.derivesFromComponent(constraint.fn_var)) return false;
+    // A component relation's provenance is that of the relation it is a
+    // component of.
+    var stated = constraint.fn_var;
+    var guard = types_mod.debug.IterationGuard.init("componentFailureAlreadyReported");
+    while (self.component_derivation_by_child_fn_var.get(stated)) |parent| {
+        guard.tick();
+        stated = parent;
+    }
+    const root = self.dispatchDerivationRoot(stated);
     const last = try self.last_reported_component_failure.getOrPut(self.gpa, .{
-        .root = self.dispatchDerivationRoot(constraint.fn_var),
+        .root = root,
         .method_name = constraint.fn_name,
+        .intro_expr = if (stated == root) .none else constraint.provenance.intro_expr,
     });
     const previous: collections.OptionalU32 = if (last.found_existing) .some(last.value_ptr.*) else .none;
     var index = previous.get();
