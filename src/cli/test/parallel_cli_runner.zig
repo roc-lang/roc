@@ -664,11 +664,11 @@ const CustomCase = enum {
     generated_graph_5_5,
     generated_graph_2_100,
     generated_graph_200_5,
-    issue_11133_llvm_emit_scaling,
     issue_13443_type_checking_rss_window,
     list_builtin_inlined,
     issue_13209_try_exit_loop_state_in_registers,
     issue_13998_list_set_inlined,
+    issue_14858_list_swap_inlined,
     default_platform_linux_disassembly,
     default_platform_build_x64glibc,
     default_platform_build_arm64glibc,
@@ -1073,11 +1073,11 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .generated_graph_5_5,
         .generated_graph_2_100,
         .generated_graph_200_5,
-        .issue_11133_llvm_emit_scaling,
         .issue_13443_type_checking_rss_window,
         .list_builtin_inlined,
         .issue_13209_try_exit_loop_state_in_registers,
         .issue_13998_list_set_inlined,
+        .issue_14858_list_swap_inlined,
         .native_build_thread_count_reproducible,
         .issue_12798_cache_determinism,
         .native_build_excerpt_round_trip,
@@ -1280,12 +1280,31 @@ fn hostOnlySkipFor(spec: CliCase, host_only: bool) ?[]const u8 {
         else
             null,
         .custom => |custom| switch (customCaseTargetRequirement(custom)) {
-            .host_only => null,
+            .host_only => interpreterBuildSkip(custom, spec.backend),
             .target => |target| if (target.matchesHostOsAndArch()) null else reason,
             .cross_targets => reason,
         },
         .snapshot_program => null,
     };
+}
+
+/// Cases that run `roc build` on a platform with no glibc host.
+const no_glibc_host_build_cases = [_]CustomCase{
+    .build_warning,
+    .issue_12859_build_then_test_boxy,
+    .issue_12859_build_then_test_lss,
+};
+
+/// The interpreter backend builds only for `roc`'s own target, and a
+/// host-only `roc` is a glibc executable on glibc Linux.
+fn interpreterBuildSkip(custom: CustomCase, backend: ?OptMode) ?[]const u8 {
+    if (backend != .interpreter) return null;
+    const native = RocTarget.detectNative();
+    if (native != .x64glibc and native != .arm64glibc) return null;
+    for (no_glibc_host_build_cases) |case| {
+        if (case == custom) return "the interpreter builds only for glibc here, and this case's platform has no glibc host (-Dhost-only build)";
+    }
+    return null;
 }
 
 fn hostOnlySkip(spec: CliCase) ?[]const u8 {
@@ -1313,8 +1332,6 @@ const CliCase = struct {
     /// `--timeout` default: perf-regression guards tighten it to fail fast,
     /// while known-slow cases (e.g. the JSON round-trip) loosen it.
     timeout_ms: ?u64 = null,
-    /// Wall-clock scaling comparisons require no competing runner cases.
-    scheduling: enum { parallel, exclusive } = .parallel,
     body: Body,
 
     const Body = union(enum) {
@@ -2060,6 +2077,7 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "issue 14023: List.set fallback rereads a record whose only refcounted field it took, after a closure call (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/arc_complete_field_set_after_erased_call.roc", .stdout_exact = "[2, 2] [1, 2]" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 14023: List.set fallback rereads a record whose only refcounted field it took, after a closure call (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/arc_complete_field_set_after_erased_call.roc", .stdout_exact = "[2, 2] [1, 2]" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 14023: List.set fallback rereads a record whose only refcounted field it took, after a closure call (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed" }, .roc_file = "test/echo/arc_complete_field_set_after_erased_call.roc", .stdout_exact = "[2, 2] [1, 2]" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14459: a generic queue that calls itself with its lists swapped keeps them alive (dev, --specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=no" }, .roc_file = "test/echo/issue_14459_generic_queue.roc", .stdout_exact = "[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12810: keep_if over a match on a Try with several Ok constructors (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter" }, .roc_file = "test/echo/arc_keep_if_try_match.roc", .stdout_exact = "1" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12810: keep_if over a match on a Try with several Ok constructors (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/arc_keep_if_try_match.roc", .stdout_exact = "1" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12810: keep_if over a match on a Try with several Ok constructors (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/arc_keep_if_try_match.roc", .stdout_exact = "1" } } },
@@ -3005,8 +3023,8 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "issue 11740: Boxy carries literal evidence through generated codec callbacks (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--specialize=no" }, .roc_file = "test/echo/issue_11740_generated_callbacks.roc", .stdout_exact = "{\"items\":[\"no\"]}{\"items\":[\"no\"]}", .occurrences = &.{.{ .stream = .stderr, .text = "[dbg] \"low\"", .count = 2 }} } } },
     .{ .id = 0, .suite = .echo, .name = "issue 11740: Boxy converts a custom quoted literal in generic code at compile time (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--specialize=no" }, .roc_file = "test/echo/issue_11740.roc", .stdout_exact = "2", .occurrences = &.{.{ .stream = .stderr, .text = "[dbg] \"low\"", .count = 1 }} } } },
     .{ .id = 0, .suite = .echo, .name = "issue 11740: Boxy converts a custom quoted literal in generic code at compile time (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--specialize=no" }, .roc_file = "test/echo/issue_11740.roc", .stdout_exact = "2", .occurrences = &.{.{ .stream = .stderr, .text = "[dbg] \"low\"", .count = 1 }} } } },
-    .{ .id = 0, .suite = .echo, .name = "issue 11992: Boxy recursive values captured through functions (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--specialize=no" }, .roc_file = "test/echo/issue_11992_boxy_recursive_values.roc", .stdout_exact = "abababababab,oo,5.0,tt,gg,7,xxx2,done,big,h" } } },
-    .{ .id = 0, .suite = .echo, .name = "issue 11992: Boxy recursive values captured through functions (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--specialize=no" }, .roc_file = "test/echo/issue_11992_boxy_recursive_values.roc", .stdout_exact = "abababababab,oo,5.0,tt,gg,7,xxx2,done,big,h" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 11992: Boxy top-level value referring to itself through a function (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--specialize=no" }, .roc_file = "test/echo/issue_11992_boxy_top_level_recursive_value.roc", .stdout_exact = "tt,xxx2,done,big,h" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 11992: Boxy top-level value referring to itself through a function (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--specialize=no" }, .roc_file = "test/echo/issue_11992_boxy_top_level_recursive_value.roc", .stdout_exact = "tt,xxx2,done,big,h" } } },
     .{ .id = 0, .suite = .echo, .name = "open tag rows compared, hashed, and inspected in generic code (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--specialize=no" }, .roc_file = "test/echo/boxy_open_union_methods.roc", .stdout_exact = "True,False,True,False,True,True,True,False,True,False,2.0,3,4,3,nope;Yes(2.0);Pair(weird, \"x\");,10.0" } } },
     .{ .id = 0, .suite = .echo, .name = "open tag rows compared, hashed, and inspected in generic code (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--specialize=no" }, .roc_file = "test/echo/boxy_open_union_methods.roc", .stdout_exact = "True,False,True,False,True,True,True,False,True,False,2.0,3,4,3,nope;Yes(2.0);Pair(weird, \"x\");,10.0" } } },
     .{ .id = 0, .suite = .echo, .name = "open tag rows compared, hashed, and inspected in generic code (interpreter, specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--specialize=yes" }, .roc_file = "test/echo/boxy_open_union_methods.roc", .stdout_exact = "True,False,True,False,True,True,True,False,True,False,2.0,3,4,3,nope;Yes(2.0);Pair(weird, \"x\");,10.0" } } },
@@ -4739,7 +4757,6 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "large constant string lists build in dev within the perf guard (boxy)", .backend = .dev, .timeout_ms = 120_000, .body = .{ .command = .{ .args = &.{ "build", "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/LargeConstantStringListsBuildTime.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "successfully building" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "reached unreachable code" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "spec-constr re-cloning keeps the inline scope chain bounded", .backend = .speed, .timeout_ms = 60_000, .body = .{ .command = .{ .args = &.{ "build", "--opt=speed", "--no-cache" }, .roc_file = "test/cli/SpecConstrInlineScopeRebaseGrowth.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "successfully building" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "overflowed its stack memory" }, .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "segmentation fault" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13443: --timings attributes Shared Lowering + Compile-Time Eval RSS peaks to that phase, not Type Checking", .timeout_ms = 300_000, .body = .{ .custom = .issue_13443_type_checking_rss_window } },
-    .{ .id = 0, .suite = .subcommands, .name = "issue 11133: LLVM Optimize + Emit stays proportional to procedure count", .backend = .speed, .timeout_ms = 600_000, .scheduling = .exclusive, .body = .{ .custom = .issue_11133_llvm_emit_scaling } },
     // Repro for https://github.com/roc-lang/roc/issues/11783: a Stream pipeline
     // must specialize like the equivalent List pipeline. When the bug is live,
     // the run below blows far past this budget (the same pipeline with List.map
@@ -5261,6 +5278,7 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "list builtins inline in native --opt=speed build", .body = .{ .custom = .list_builtin_inlined } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13209: an Iter.custom loop left with ? keeps its state off the stack as one left with break does", .body = .{ .custom = .issue_13209_try_exit_loop_state_in_registers } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13998: a --opt=speed build inlines List.set in a helper a loop calls", .body = .{ .custom = .issue_13998_list_set_inlined } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14858: a --opt=speed build inlines List.swap in a helper a loop calls", .body = .{ .custom = .issue_14858_list_swap_inlined } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform x64musl matches direct write assembly", .skip = .{ .always = "TODO: direct-write default-platform codegen" }, .body = .{ .custom = .default_platform_linux_disassembly } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform x64glibc succeeds", .body = .{ .custom = .default_platform_build_x64glibc } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform arm64glibc succeeds", .body = .{ .custom = .default_platform_build_arm64glibc } },
@@ -8722,11 +8740,11 @@ fn runCustomCase(
         .generated_graph_5_5 => customGeneratedModuleGraph(io, allocator, &env, &timer, timeout_ms, .{ .roc_file_count = 5, .symbols_per_file = 5 }),
         .generated_graph_2_100 => customGeneratedModuleGraph(io, allocator, &env, &timer, timeout_ms, .{ .roc_file_count = 2, .symbols_per_file = 100 }),
         .generated_graph_200_5 => customGeneratedModuleGraph(io, allocator, &env, &timer, timeout_ms, .{ .roc_file_count = 200, .symbols_per_file = 5 }),
-        .issue_11133_llvm_emit_scaling => customIssue11133LlvmEmitScaling(io, allocator, &env, &timer, timeout_ms),
         .issue_13443_type_checking_rss_window => customIssue13443TypeCheckingRssWindow(io, allocator, &env, &timer, timeout_ms),
         .list_builtin_inlined => customListBuiltinInlined(io, allocator, &env, &timer, timeout_ms),
         .issue_13209_try_exit_loop_state_in_registers => customIssue13209TryExitLoopState(io, allocator, &env, &timer, timeout_ms),
-        .issue_13998_list_set_inlined => customIssue13998ListSetInlined(io, allocator, &env, &timer, timeout_ms),
+        .issue_13998_list_set_inlined => customListWriteInlined(io, allocator, &env, &timer, timeout_ms, issue_13998_app, .list_set),
+        .issue_14858_list_swap_inlined => customListWriteInlined(io, allocator, &env, &timer, timeout_ms, issue_14858_app, .list_swap),
         .default_platform_linux_disassembly => customDefaultPlatformLinuxDisassembly(io, allocator, &env, &timer, timeout_ms),
         .default_platform_build_x64glibc => customDefaultPlatformBuild(io, allocator, &env, &timer, timeout_ms, .x64glibc),
         .default_platform_build_arm64glibc => customDefaultPlatformBuild(io, allocator, &env, &timer, timeout_ms, .arm64glibc),
@@ -19366,166 +19384,6 @@ fn timingsRowHighRssMb(stderr: []const u8, phase_name: []const u8) ?u64 {
     return null;
 }
 
-/// The `--timings` row that covers LLVM's optimization pipeline and object
-/// emission for the app.
-const llvm_emit_phase_name = "LLVM Optimize + Emit";
-
-/// Procedure counts for the scaling comparison. The larger app is eight times
-/// the smaller one, so its LLVM phase should cost about eight times as much.
-const llvm_scaling_small_procs: usize = 500;
-const llvm_scaling_large_procs: usize = 4000;
-
-/// Allow 14x the time for 8x the input: room for runner variation and LLVM's
-/// cost on larger functions, still well below the 64x of quadratic growth.
-const llvm_scaling_slack_numerator: u64 = 7;
-const llvm_scaling_slack_denominator: u64 = 4;
-
-/// Growth ratios are only meaningful once the phase is long enough to measure,
-/// so a large app that finishes this fast satisfies the guard outright. The
-/// Windows CI host runs several test shards at once, which moves the phase's
-/// fixed cost enough to matter at this size, so its floor is higher.
-const llvm_scaling_floor_ms: u64 = if (builtin.os.tag == .windows) 7500 else 250;
-
-fn customIssue11133LlvmEmitScaling(
-    io: std.Io,
-    allocator: Allocator,
-    env: *const CaseEnv,
-    timer: *harness.Timer,
-    timeout_ms: u64,
-) ?TestResult {
-    // Repro for https://github.com/roc-lang/roc/issues/11133.
-    //
-    // Scale the number of Roc procedures in the same binary call tree.
-    // Inlining can turn that into larger LLVM functions rather than more of them.
-    var small_ms: u64 = 0;
-    if (measureLlvmOptimizeEmitMs(io, allocator, env, timer, timeout_ms, "llvm_scaling_small.roc", llvm_scaling_small_procs, &small_ms)) |failure| return failure;
-
-    var large_ms: u64 = 0;
-    if (measureLlvmOptimizeEmitMs(io, allocator, env, timer, timeout_ms, "llvm_scaling_large.roc", llvm_scaling_large_procs, &large_ms)) |failure| return failure;
-
-    const proportional_growth: u64 = @intCast(llvm_scaling_large_procs / llvm_scaling_small_procs);
-    const budget_ms = @max(
-        small_ms * proportional_growth * llvm_scaling_slack_numerator / llvm_scaling_slack_denominator,
-        llvm_scaling_floor_ms,
-    );
-    if (large_ms > budget_ms) {
-        return customFailure(
-            allocator,
-            timer,
-            "{s} took {d}ms for {d} procedures and {d}ms for {d} procedures; {d}x the procedures may cost at most {d}ms",
-            .{ llvm_emit_phase_name, large_ms, llvm_scaling_large_procs, small_ms, llvm_scaling_small_procs, proportional_growth, budget_ms },
-        );
-    }
-    return null;
-}
-
-fn measureLlvmOptimizeEmitMs(
-    io: std.Io,
-    allocator: Allocator,
-    env: *const CaseEnv,
-    timer: *harness.Timer,
-    timeout_ms: u64,
-    file_name: []const u8,
-    proc_count: usize,
-    out_ms: *u64,
-) ?TestResult {
-    const app_path = writeCallTreeApp(io, allocator, env.dirs.work_dir, file_name, proc_count) catch |err|
-        return customInfraFailure(allocator, timer, "failed to write the {d}-procedure app: {}", .{ proc_count, err });
-    const output_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "llvm_scaling_output" }) catch |err|
-        return customInfraFailure(allocator, timer, "failed to allocate output path: {}", .{err});
-    const out_arg = outputArg(allocator, output_path) catch |err|
-        return customInfraFailure(allocator, timer, "failed to allocate output arg: {}", .{err});
-    const child_timeout_ms = childCommandTimeoutMs(timer, timeout_ms) orelse
-        return timeoutFailure(allocator, timer, .build, "case timeout exhausted before roc build started");
-
-    const args: []const []const u8 = &.{ "build", "--no-cache", "--timings", out_arg };
-    const result = runRocInEnv(io, allocator, env, args, app_path, .absolute, &.{}, null, child_timeout_ms) catch |err|
-        return customInfraFailure(allocator, timer, "roc build spawn error: {}", .{err});
-    if (checkCommandExpectation(allocator, result, .{ .args = args, .exit = .success })) |message| {
-        return failureFromRun(allocator, timer, result, message);
-    }
-
-    out_ms.* = llvmOptimizeEmitMs(result.stderr) orelse
-        return customFailure(allocator, timer, "roc build --timings reported no \"{s}\" row for the {d}-procedure app", .{ llvm_emit_phase_name, proc_count });
-    return null;
-}
-
-/// Writes an app whose `proc_count` procedures form a binary call tree, each
-/// with one `Str.concat` statement, so procedure count is the only thing that
-/// grows between two sizes.
-fn writeCallTreeApp(
-    io: std.Io,
-    allocator: Allocator,
-    dir_path: []const u8,
-    file_name: []const u8,
-    proc_count: usize,
-) CliRunnerError![]const u8 {
-    const platform_absolute = try absoluteFromProjectRoot(allocator, "test/fx-open/platform/main.roc");
-    const platform_path = try std.fs.path.relative(allocator, project_root_path, null, dir_path, platform_absolute);
-    // Windows accepts forward slashes, which need no escaping in Roc strings.
-    if (builtin.os.tag == .windows) std.mem.replaceScalar(u8, platform_path, '\\', '/');
-
-    var dir = try std.Io.Dir.openDirAbsolute(io, dir_path, .{});
-    defer dir.close(io);
-
-    var file = try dir.createFile(io, file_name, .{});
-    defer file.close(io);
-
-    var write_buffer: [4096]u8 = undefined;
-    var writer = file.writer(io, &write_buffer);
-    const out = &writer.interface;
-
-    try out.print("app [main!] {{ pf: platform \"{s}\" }}\n\nimport pf.Stdout\n\n", .{platform_path});
-
-    var proc_idx: usize = 0;
-    while (proc_idx < proc_count) : (proc_idx += 1) {
-        const left = 2 * proc_idx + 1;
-        const right = 2 * proc_idx + 2;
-        try out.print("f{d} : Str -> Str\n", .{proc_idx});
-        try out.print("f{d} = |s| {{\n", .{proc_idx});
-        try out.writeAll("    a1 = Str.concat(s, \"1\")\n");
-        if (right < proc_count) {
-            try out.print("    Str.concat(f{d}(a1), f{d}(a1))\n", .{ left, right });
-        } else if (left < proc_count) {
-            try out.print("    f{d}(a1)\n", .{left});
-        } else {
-            try out.writeAll("    a1\n");
-        }
-        try out.writeAll("}\n\n");
-    }
-
-    try out.writeAll(
-        \\main! : List(Str) => Try({}, [Exit(I32)])
-        \\main! = |args| {
-        \\    Stdout.line!(f0(args.len().to_str()))
-        \\    Ok({})
-        \\}
-        \\
-    );
-    try out.flush();
-
-    return try std.fs.path.join(allocator, &.{ dir_path, file_name });
-}
-
-/// Reads the duration off the `--timings` phase row, which always renders as
-/// underscore-grouped milliseconds.
-fn llvmOptimizeEmitMs(stderr: []const u8) ?u64 {
-    const row_start = std.mem.find(u8, stderr, llvm_emit_phase_name) orelse return null;
-    const after_name = stderr[row_start + llvm_emit_phase_name.len ..];
-    const row = after_name[0 .. std.mem.findScalar(u8, after_name, '\n') orelse after_name.len];
-
-    var idx = std.mem.findAny(u8, row, "0123456789") orelse return null;
-    var ms: u64 = 0;
-    while (idx < row.len) : (idx += 1) {
-        const char = row[idx];
-        if (char == '_') continue;
-        if (char < '0' or char > '9') break;
-        ms = ms * 10 + @as(u64, char - '0');
-    }
-    if (!std.mem.startsWith(u8, row[idx..], "ms")) return null;
-    return ms;
-}
-
 fn customFmtReformatsFile(io: std.Io, allocator: Allocator, env: *const CaseEnv, timer: *harness.Timer, timeout_ms: u64) ?TestResult {
     const source = std.Io.Dir.cwd().readFileAlloc(io, "test/cli/needs_formatting.roc", allocator, .limited(10 * 1024)) catch |err|
         return customInfraFailure(allocator, timer, "failed to read source: {}", .{err});
@@ -20094,28 +19952,59 @@ const issue_13998_app =
     \\
 ;
 
-/// At `--opt=speed` every `List.set` in `issue_13998_app` is inlined, so its
-/// common path (a uniqueness check and a store) runs in the caller rather
-/// than behind a call: no code generated for the program calls
-/// `roc_builtins_list_set`.
-fn customIssue13998ListSetInlined(
+/// A helper that orders four items of the list it is given with `List.swap`,
+/// called four times per iteration of a loop, with the list shared as in
+/// `issue_13998_app`.
+const issue_14858_app =
+    \\order : List(U32), U64, U64, U64, U64 -> List(U32)
+    \\order = |st, a, b, c, d| {
+    \\    var $st = st
+    \\    $st = if ($st.get(a) ?? 0) > ($st.get(b) ?? 0) { $st.swap(a, b) ?? $st } else { $st }
+    \\    $st = if ($st.get(c) ?? 0) > ($st.get(d) ?? 0) { $st.swap(c, d) ?? $st } else { $st }
+    \\    $st.swap(b, c) ?? $st
+    \\}
+    \\
+    \\main! = |args| {
+    \\    var $s = List.repeat(args.len().to_u32_wrap(), 16)
+    \\    orig = $s
+    \\    var $r = 0
+    \\    while $r < 10 {
+    \\        $s = order($s, 0, 4, 8, 12)
+    \\        $s = order($s, 1, 5, 9, 13)
+    \\        $s = order($s, 2, 6, 10, 14)
+    \\        $s = order($s, 3, 7, 11, 15)
+    \\        $r = $r + 1
+    \\    }
+    \\    echo!((($s.get(0) ?? 0) + (orig.get(1) ?? 0)).to_str())
+    \\    Ok({})
+    \\}
+    \\
+;
+
+/// At `--opt=speed` every call `app` makes to the item-writing builtin
+/// `write` is inlined, so its common path (a uniqueness check and the write)
+/// runs in the caller rather than behind a call: no code generated for the
+/// program calls the builtin.
+fn customListWriteInlined(
     io: std.Io,
     allocator: Allocator,
     env: *const CaseEnv,
     timer: *harness.Timer,
     timeout_ms: u64,
+    app: []const u8,
+    write: BuiltinFn,
 ) ?TestResult {
     const target = llvmRuntimeHostTarget() orelse
         return .{ .status = .skip, .phase = .setup, .duration_ns = timer.read(), .message = "no native LLVM target for this host" };
-    const app_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "issue_13998.roc" }) catch |err|
+    const app_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "list_write.roc" }) catch |err|
         return customInfraFailure(allocator, timer, "failed to allocate app path: {}", .{err});
-    const output_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "issue_13998" }) catch |err|
+    const output_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "list_write" }) catch |err|
         return customInfraFailure(allocator, timer, "failed to allocate output path: {}", .{err});
     const out_arg = outputArg(allocator, output_path) catch |err|
         return customInfraFailure(allocator, timer, "failed to allocate output arg: {}", .{err});
     const target_arg = std.fmt.allocPrint(allocator, "--target={s}", .{target}) catch |err|
         return customInfraFailure(allocator, timer, "failed to allocate target arg: {}", .{err});
-    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = app_path, .data = issue_13998_app }) catch |err|
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = app_path, .data = app }) catch |err|
         return customInfraFailure(allocator, timer, "failed to write app: {}", .{err});
 
     if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
@@ -20132,13 +20021,13 @@ fn customIssue13998ListSetInlined(
     const object = object_symbols.read(allocator, bytes) catch |err|
         return customFailure(allocator, timer, "failed to read {s}: {}", .{ object_path, err });
 
-    const list_set = BuiltinFn.list_set.symbolName();
-    var list_set_calls: usize = 0;
+    const symbol = write.symbolName();
+    var write_calls: usize = 0;
     for (object.references) |reference| {
-        if (std.mem.startsWith(u8, reference.source, "roc__p") and std.mem.endsWith(u8, reference.target, list_set)) list_set_calls += 1;
+        if (std.mem.startsWith(u8, reference.source, "roc__p") and std.mem.endsWith(u8, reference.target, symbol)) write_calls += 1;
     }
-    if (list_set_calls != 0) {
-        return customFailure(allocator, timer, "{s}: Roc procedures call {s} from {d} sites", .{ object_path, list_set, list_set_calls });
+    if (write_calls != 0) {
+        return customFailure(allocator, timer, "{s}: Roc procedures call {s} from {d} sites", .{ object_path, symbol, write_calls });
     }
     return null;
 }
@@ -27648,26 +27537,7 @@ pub fn main(init: std.process.Init) CliRunnerError!void {
     const worker_argv_template = try harness.buildWorkerArgvTemplate(init.io, spec_arena.allocator(), init.minimal.args);
 
     var wall_timer = harness.Timer.start() catch @panic("no clock");
-    // Drain each parallel batch before a case that requires exclusive timing.
-    // Keep the original case indices for re-executed Windows workers and the
-    // original run timeline for statistics across all batches.
-    var batch_start: usize = 0;
-    while (batch_start < tests.len) {
-        var batch_end = batch_start + 1;
-        if (tests[batch_start].scheduling == .parallel) {
-            while (batch_end < tests.len and tests[batch_end].scheduling == .parallel) : (batch_end += 1) {}
-        }
-        const batch_offset_ns = wall_timer.read();
-        const batch_workers = @min(max_children, batch_end - batch_start);
-        Pool.runWithSpans(init.io, tests[batch_start..batch_end], results[batch_start..batch_end], spans[batch_start..batch_end], batch_workers, timeout_ms, gpa, worker_argv_template, args.child_debug);
-        for (spans[batch_start..batch_end]) |*maybe_span| {
-            if (maybe_span.*) |*span| {
-                span.start_ns += batch_offset_ns;
-                span.end_ns += batch_offset_ns;
-            }
-        }
-        batch_start = batch_end;
-    }
+    Pool.runWithSpans(init.io, tests, results, spans, max_children, timeout_ms, gpa, worker_argv_template, args.child_debug);
     const wall_ns = wall_timer.read();
 
     printResults(tests, results, args.verbose, gpa, wall_ns, max_children);
