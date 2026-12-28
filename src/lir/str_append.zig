@@ -153,15 +153,19 @@ const AppendRewriter = struct {
     /// first join onto the accumulator is this rewriter's, the second is the
     /// source's own.
     fn cloneJoinReturn(self: *AppendRewriter, cloner: anytype, s: anytype, origin: LIR.StmtOrigin) ResourceError!CFStmtId {
+        // Read both operands before cloning anything: the clone appends to
+        // `local_ids`, which `args` borrows.
         const args = cloner.store.getLocalSpan(s.args);
         if (args.len != 2) return try self.cloneRet(cloner, s.target, origin);
+        const left = GuardedList.at(args, 0);
+        const right = GuardedList.at(args, 1);
 
         const fused = fuseOrigin(origin);
         const first_append = try cloner.addTemp(.str);
         const final = try cloner.mapLocal(s.target);
         const ret_stmt = try cloner.store.addCFStmt(.{ .ret = .{ .value = final } }, fused);
-        const second = try joinInto(cloner, final, s.op, first_append, try cloner.mapLocal(GuardedList.at(args, 1)), fused, ret_stmt);
-        return try joinInto(cloner, first_append, self.op, self.accumulator, try cloner.mapLocal(GuardedList.at(args, 0)), fused, second);
+        const second = try joinInto(cloner, final, s.op, first_append, try cloner.mapLocal(right), fused, ret_stmt);
+        return try joinInto(cloner, first_append, self.op, self.accumulator, try cloner.mapLocal(left), fused, second);
     }
 
     fn joinInto(cloner: anytype, target: LocalId, op: LowLevelOp, left: LocalId, right: LocalId, origin: LIR.StmtOrigin, next: CFStmtId) ResourceError!CFStmtId {
@@ -512,62 +516,78 @@ test "str append fuses a str_append consumer with a variant that appends with st
 
 test "str append keeps the source's own join when rooting a direct join return" {
     const allocator = std.testing.allocator;
-    var store = LirStore.init(allocator);
-    defer store.deinit();
+    // Rooting the join appends to `local_ids` while the source join's operands
+    // are still being read, so run it with `local_ids` at every fill level
+    // around a capacity boundary.
+    var padding: usize = 0;
+    while (padding < 64) : (padding += 1) {
+        var store = LirStore.init(allocator);
+        defer store.deinit();
 
-    // `callee = |left, right| Str.concat(left, right)`
-    const left = try testStrLocal(&store);
-    const right = try testStrLocal(&store);
-    const joined = try testStrLocal(&store);
-    const callee_ret = try store.addCFStmt(.{ .ret = .{ .value = joined } }, .test_fixture);
-    const callee_join = try testConcat(&store, joined, &.{ left, right }, callee_ret);
-    const callee = try store.addProcSpec(.{
-        .name = store.freshSyntheticSymbol(),
-        .identity = LIR.ProcIdentity.forTest(7),
-        .args = try store.addLocalSpan(&.{ left, right }),
-        .frame_locals = try store.addLocalSpan(&.{ left, right, joined }),
-        .body = .some(callee_join),
-        .ret_layout = .str,
-    }, .none);
+        const filler = try testStrLocal(&store);
+        for (0..padding) |_| _ = try store.addLocalSpan(&.{filler});
 
-    // `out = str_append(acc, callee(a, b))`, a generated rendering's join.
-    const acc = try testStrLocal(&store);
-    const a = try testStrLocal(&store);
-    const b = try testStrLocal(&store);
-    const result = try testStrLocal(&store);
-    const out = try testStrLocal(&store);
-    const ret = try store.addCFStmt(.{ .ret = .{ .value = out } }, .test_fixture);
-    const append = try testJoin(&store, .str_append, out, &.{ acc, result }, ret);
-    const call = try store.addCFStmt(.{ .assign_call = .{
-        .target = result,
-        .proc = callee,
-        .args = try store.addLocalSpan(&.{ a, b }),
-        .next = append,
-    } }, .test_fixture);
-    _ = try store.addProcSpec(.{
-        .name = store.freshSyntheticSymbol(),
-        .identity = LIR.ProcIdentity.forTest(8),
-        .args = try store.addLocalSpan(&.{ acc, a, b }),
-        .frame_locals = try store.addLocalSpan(&.{ acc, a, b, result, out }),
-        .body = .some(call),
-        .ret_layout = .str,
-    }, .none);
+        // `callee = |left, right| Str.concat(left, right)`
+        const left = try testStrLocal(&store);
+        const right = try testStrLocal(&store);
+        const joined = try testStrLocal(&store);
+        const callee_ret = try store.addCFStmt(.{ .ret = .{ .value = joined } }, .test_fixture);
+        const callee_join = try testConcat(&store, joined, &.{ left, right }, callee_ret);
+        const callee = try store.addProcSpec(.{
+            .name = store.freshSyntheticSymbol(),
+            .identity = LIR.ProcIdentity.forTest(7),
+            .args = try store.addLocalSpan(&.{ left, right }),
+            .frame_locals = try store.addLocalSpan(&.{ left, right, joined }),
+            .body = .some(callee_join),
+            .ret_layout = .str,
+        }, .none);
 
-    var layouts = try layout_mod.Store.init(allocator, @import("base").target.TargetUsize.native);
-    defer layouts.deinit();
-    try run(&store, &layouts);
+        // `out = str_append(acc, callee(a, b))`, a generated rendering's join.
+        const acc = try testStrLocal(&store);
+        const a = try testStrLocal(&store);
+        const b = try testStrLocal(&store);
+        const result = try testStrLocal(&store);
+        const out = try testStrLocal(&store);
+        const ret = try store.addCFStmt(.{ .ret = .{ .value = out } }, .test_fixture);
+        const append = try testJoin(&store, .str_append, out, &.{ acc, result }, ret);
+        const call = try store.addCFStmt(.{ .assign_call = .{
+            .target = result,
+            .proc = callee,
+            .args = try store.addLocalSpan(&.{ a, b }),
+            .next = append,
+        } }, .test_fixture);
+        _ = try store.addProcSpec(.{
+            .name = store.freshSyntheticSymbol(),
+            .identity = LIR.ProcIdentity.forTest(8),
+            .args = try store.addLocalSpan(&.{ acc, a, b }),
+            .frame_locals = try store.addLocalSpan(&.{ acc, a, b, result, out }),
+            .body = .some(call),
+            .ret_layout = .str,
+        }, .none);
 
-    const rewritten = store.getCFStmtImmediate(call).assign_call;
-    try std.testing.expect(rewritten.proc != callee);
+        var layouts = try layout_mod.Store.init(allocator, @import("base").target.TargetUsize.native);
+        defer layouts.deinit();
+        try run(&store, &layouts);
 
-    // `ret str_concat(str_append(acc, left), right)`: the join onto the
-    // accumulator is the consumer's, the source's own join stays spelled.
-    var ops: [4]LowLevelOp = undefined;
-    const variant_ops = try testLowLevelOps(&store, store.getProcSpec(rewritten.proc).body.get().?, &ops);
-    try std.testing.expectEqualSlices(LowLevelOp, &.{ .str_append, .str_concat }, variant_ops);
-    const variant_body = store.getCFStmtImmediate(store.getProcSpecImmediate(rewritten.proc).body.get().?).assign_low_level;
-    const variant_args = store.getLocalSpan(store.getProcSpec(rewritten.proc).args);
-    try std.testing.expectEqual(GuardedList.at(variant_args, 0), GuardedList.at(store.getLocalSpan(variant_body.args), 0));
+        const rewritten = store.getCFStmtImmediate(call).assign_call;
+        try std.testing.expect(rewritten.proc != callee);
+
+        // `ret str_concat(str_append(acc', left'), right')` over the variant's
+        // params `(acc', left', right')`: the join onto the accumulator is the
+        // consumer's, the source's own join stays spelled.
+        var ops: [4]LowLevelOp = undefined;
+        const variant_body = store.getProcSpec(rewritten.proc).body.get().?;
+        try std.testing.expectEqualSlices(LowLevelOp, &.{ .str_append, .str_concat }, try testLowLevelOps(&store, variant_body, &ops));
+        const variant_args = store.getLocalSpan(store.getProcSpec(rewritten.proc).args);
+        try std.testing.expectEqual(@as(usize, 3), variant_args.len);
+        const first_join = store.getCFStmtImmediate(variant_body).assign_low_level;
+        const first_args = store.getLocalSpan(first_join.args);
+        try std.testing.expectEqual(GuardedList.at(variant_args, 0), GuardedList.at(first_args, 0));
+        try std.testing.expectEqual(GuardedList.at(variant_args, 1), GuardedList.at(first_args, 1));
+        const second_args = store.getLocalSpan(store.getCFStmtImmediate(first_join.next).assign_low_level.args);
+        try std.testing.expectEqual(first_join.target, GuardedList.at(second_args, 0));
+        try std.testing.expectEqual(GuardedList.at(variant_args, 2), GuardedList.at(second_args, 1));
+    }
 }
 
 test "str append makes one variant per source and join" {
@@ -622,4 +642,125 @@ test "str append makes one variant per source and join" {
     var ops: [4]LowLevelOp = undefined;
     try std.testing.expectEqualSlices(LowLevelOp, &.{.str_concat}, try testLowLevelOps(&store, store.getProcSpec(first.proc).body.get().?, &ops));
     try std.testing.expectEqualSlices(LowLevelOp, &.{.str_append}, try testLowLevelOps(&store, store.getProcSpec(second.proc).body.get().?, &ops));
+}
+
+/// Wraps an allocator and sums every byte it hands out, including growth from
+/// `resize` and `remap`, so a test can measure the memory a pass churns.
+const ByteCountingAllocator = struct {
+    child: Allocator,
+    bytes: u64 = 0,
+
+    fn allocator(self: *ByteCountingAllocator) Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = alloc,
+            .resize = resize,
+            .remap = remap,
+            .free = free,
+        } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *ByteCountingAllocator = @ptrCast(@alignCast(ctx));
+        const result = self.child.rawAlloc(len, alignment, ret_addr);
+        if (result != null) self.bytes += len;
+        return result;
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *ByteCountingAllocator = @ptrCast(@alignCast(ctx));
+        const ok = self.child.rawResize(memory, alignment, new_len, ret_addr);
+        if (ok and new_len > memory.len) self.bytes += new_len - memory.len;
+        return ok;
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *ByteCountingAllocator = @ptrCast(@alignCast(ctx));
+        const result = self.child.rawRemap(memory, alignment, new_len, ret_addr);
+        if (result != null and new_len > memory.len) self.bytes += new_len - memory.len;
+        return result;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *ByteCountingAllocator = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+/// Bytes the pass allocates while rewriting one procedure made of
+/// `site_count` sequential `s = Str.concat(s, render(x))` statements, every
+/// one of which fuses.
+fn sequentialConcatFusionBytes(site_count: usize) (Allocator.Error || error{ TestExpectedEqual, TestUnexpectedResult })!u64 {
+    var counting: ByteCountingAllocator = .{ .child = std.testing.allocator };
+    const allocator = counting.allocator();
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var layouts = try layout_mod.Store.init(allocator, @import("base").target.TargetUsize.native);
+    defer layouts.deinit();
+
+    const callee = try testStrCallee(&store);
+    const x = try testStrLocal(&store);
+    const seed = try testStrLocal(&store);
+
+    var frame_locals = std.ArrayList(LocalId).empty;
+    defer frame_locals.deinit(std.testing.allocator);
+    try frame_locals.appendSlice(std.testing.allocator, &.{ x, seed });
+
+    const results = try std.testing.allocator.alloc(LocalId, site_count);
+    defer std.testing.allocator.free(results);
+    const accs = try std.testing.allocator.alloc(LocalId, site_count);
+    defer std.testing.allocator.free(accs);
+    for (results, accs) |*result, *acc| {
+        result.* = try testStrLocal(&store);
+        acc.* = try testStrLocal(&store);
+        try frame_locals.appendSlice(std.testing.allocator, &.{ result.*, acc.* });
+    }
+
+    var current = try store.addCFStmt(.{ .ret = .{ .value = accs[site_count - 1] } }, .test_fixture);
+    var index = site_count;
+    while (index > 0) {
+        index -= 1;
+        const previous = if (index == 0) seed else accs[index - 1];
+        current = try testConcat(&store, accs[index], &.{ previous, results[index] }, current);
+        current = try store.addCFStmt(.{ .assign_call = .{
+            .target = results[index],
+            .proc = callee,
+            .args = try store.addLocalSpan(&.{x}),
+            .next = current,
+        } }, .test_fixture);
+    }
+    const body = current;
+    _ = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(2),
+        .args = try store.addLocalSpan(&.{ x, seed }),
+        .frame_locals = try store.addLocalSpan(frame_locals.items),
+        .body = .some(body),
+        .ret_layout = .str,
+    }, .none);
+
+    const before = counting.bytes;
+    try run(&store, &layouts);
+    const bytes = counting.bytes - before;
+
+    // Every site fused into the one shared append variant.
+    const first = store.getCFStmtImmediate(body).assign_call;
+    try std.testing.expect(first.proc != callee);
+    try std.testing.expectEqual(accs[0], first.target);
+    return bytes;
+}
+
+test "str append work grows linearly with the fused call sites in one procedure" {
+    // repro for https://github.com/roc-lang/roc/issues/13441
+    // Each fusion's single-use check must not rescan the whole procedure:
+    // doubling the fused sites must stay near double the pass's allocation,
+    // where a per-site whole-procedure read count grows it quadratically.
+    const small = try sequentialConcatFusionBytes(100);
+    const large = try sequentialConcatFusionBytes(200);
+    if (large > small * 3) {
+        std.debug.print(
+            "str append allocation grew nonlinearly: {d} bytes at 100 sites, {d} at 200\n",
+            .{ small, large },
+        );
+    }
+    try std.testing.expect(large <= small * 3);
 }

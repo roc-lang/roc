@@ -235,6 +235,7 @@ function getTokenClass(tokenKind) {
     "MalformedNumberUnicodeSuffix",
     "MalformedNumberNoDigits",
     "MalformedNumberNoExponentDigits",
+    "MalformedNumberMisplacedSeparator",
   ];
   const operators = [
     "OpPlus",

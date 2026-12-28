@@ -41,6 +41,14 @@ fn boxyRuntimeSymbol(name: []const u8) ?usize {
     return null;
 }
 
+pub const Parsed = relocatable_loader.Parsed;
+pub const parse = relocatable_loader.parse;
+
+/// Load an object `parse` already read against this compiler's host.
+pub fn loadParsed(gpa: Allocator, parsed: Parsed) LoadError!Image {
+    return Image.loadParsed(gpa, parsed, .{ .resolve = resolveHostSymbol });
+}
+
 test "the host resolver covers the runtime and libcall symbols" {
     try std.testing.expect(resolveHostSymbol(null, "roc_alloc") != null);
     try std.testing.expect(resolveHostSymbol(null, "roc_expect_err_region") != null);

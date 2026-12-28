@@ -45,8 +45,9 @@ pub const IntrinsicId = enum(u8) {
     };
 
     /// Arity for intrinsics whose implementation is emitted at each checked
-    /// call site. Null identifies wrappers lowered through another explicit
-    /// checked protocol.
+    /// call site, and as the body of the wrapper procedure a use of the
+    /// intrinsic as a function value specializes. Null identifies wrappers
+    /// lowered through another explicit checked protocol.
     pub fn callsiteArity(self: IntrinsicId) ?u8 {
         return switch (self) {
             .str_inspect, .structural_eq => null,
@@ -86,6 +87,69 @@ pub fn intrinsicAnnotation(env: *const ModuleEnv, ident: base.Ident.Idx) ?Intrin
     for (entries) |entry| {
         if (env.common.findIdent(entry.name)) |intrinsic_ident| {
             if (ident.eql(intrinsic_ident)) return entry.intrinsic;
+        }
+    }
+    return null;
+}
+
+/// A Builtin procedure that produces or adapts an `Iter` and whose steps a
+/// `.boxy` `for` loop reproduces itself (design.md "Iterator `for`").
+pub const IteratorProducer = enum(u8) {
+    /// `Iter.iter`, which returns its iterator.
+    iter_identity,
+    list_iter,
+    list_iter_rev,
+    str_iter_utf8,
+    /// `Range.iter`.
+    range_iter,
+    /// An integer type's `range_exclusive_to`, which `lower..<upper` calls.
+    range_exclusive_to,
+    /// An integer type's `range_inclusive_to`, which `lower..=upper` calls.
+    range_inclusive_to,
+    map,
+    keep_if,
+    drop_if,
+    with_index,
+    take_first,
+    drop_first,
+};
+
+/// The integer types whose ranges step by one through `range_iter_standard`.
+const range_producer_integer_names = [_][]const u8{ "U8", "I8", "U16", "I16", "U32", "I32", "U64", "I64", "U128", "I128" };
+
+const IteratorProducerName = struct { name: []const u8, producer: IteratorProducer };
+
+/// Every Builtin definition that is an `IteratorProducer`, by its qualified
+/// name in the Builtin module.
+pub const iterator_producer_names = blk: {
+    const fixed = [_]IteratorProducerName{
+        .{ .name = "Builtin.Iter.iter", .producer = .iter_identity },
+        .{ .name = "Builtin.List.iter", .producer = .list_iter },
+        .{ .name = "Builtin.List.iter_rev", .producer = .list_iter_rev },
+        .{ .name = "Builtin.Str.iter_utf8", .producer = .str_iter_utf8 },
+        .{ .name = "Builtin.Num.Range.iter", .producer = .range_iter },
+        .{ .name = "Builtin.Iter.map", .producer = .map },
+        .{ .name = "Builtin.Iter.keep_if", .producer = .keep_if },
+        .{ .name = "Builtin.Iter.drop_if", .producer = .drop_if },
+        .{ .name = "Builtin.Iter.with_index", .producer = .with_index },
+        .{ .name = "Builtin.Iter.take_first", .producer = .take_first },
+        .{ .name = "Builtin.Iter.drop_first", .producer = .drop_first },
+    };
+    var entries: [fixed.len + 2 * range_producer_integer_names.len]IteratorProducerName = undefined;
+    for (fixed, 0..) |entry, index| entries[index] = entry;
+    for (range_producer_integer_names, 0..) |integer, index| {
+        entries[fixed.len + 2 * index] = .{ .name = "Builtin.Num." ++ integer ++ ".range_exclusive_to", .producer = .range_exclusive_to };
+        entries[fixed.len + 2 * index + 1] = .{ .name = "Builtin.Num." ++ integer ++ ".range_inclusive_to", .producer = .range_inclusive_to };
+    }
+    break :blk entries;
+};
+
+/// Producer-owned identity for a Builtin definition that is an iterator
+/// producer.
+pub fn iteratorProducerAnnotation(env: *const ModuleEnv, ident: base.Ident.Idx) ?IteratorProducer {
+    for (iterator_producer_names) |entry| {
+        if (env.common.findIdent(entry.name)) |producer_ident| {
+            if (ident.eql(producer_ident)) return entry.producer;
         }
     }
     return null;
@@ -234,6 +298,7 @@ fn replaceProvidedByCompilerLowLevels(env: *ModuleEnv) (Allocator.Error || error
         .{ "u8_list_reserve_for_append", .list_reserve_for_append },
         .{ "list_release_excess_capacity", .list_release_excess_capacity },
         .{ "list_clear", .list_clear },
+        .{ "list_reverse", .list_reverse },
         .{ "Builtin.List.drop_at", .list_drop_at },
         .{ "Builtin.List.sublist", .list_sublist },
         .{ "Builtin.List.prepend", .list_prepend },
@@ -247,6 +312,7 @@ fn replaceProvidedByCompilerLowLevels(env: *ModuleEnv) (Allocator.Error || error
         .{ "list_map_write_unsafe", .list_map_write_unsafe },
         .{ "list_move_out_unsafe", .list_move_out_unsafe },
         .{ "list_move_in_unsafe", .list_map_write_unsafe },
+        .{ "list_set_len_unsafe", .list_set_len_unsafe },
         .{ "list_owned_unique", .list_owned_unique },
         .{ "list_item_size_at_most", .list_item_size_at_most },
         .{ "plus_infallible", .num_int_add_proven_cannot_overflow },
@@ -277,6 +343,7 @@ fn replaceProvidedByCompilerLowLevels(env: *ModuleEnv) (Allocator.Error || error
         .{ "crypto_blake3_hasher_empty", .crypto_blake3_hasher_empty },
         .{ "crypto_blake3_hasher_write", .crypto_blake3_hasher_write },
         .{ "crypto_blake3_hasher_finish", .crypto_blake3_hasher_finish },
+        .{ "crypto_digest_is_eq", .crypto_digest_is_eq },
     }) |entry| {
         try putLowLevel(&low_level_map, env, entry[0], entry[1]);
     }

@@ -239,15 +239,16 @@ fn diffModule(
                 defer gpa.free(new_canonical);
 
                 if (!std.mem.eql(u8, old_canonical, new_canonical)) {
+                    const change_magnitude: Magnitude = if (try old.keepsNonExhaustiveTags(gpa, old_items[old_i], new, new_items[new_i])) .minor else .major;
                     try changes.append(alloc, .{
-                        .magnitude = .major,
+                        .magnitude = change_magnitude,
                         .kind = .item_changed,
                         .module = module_name,
                         .path = try alloc.dupe(u8, new_items[new_i].path),
                         .old_rendered = try renderItem(gpa, alloc, old, old_items[old_i]),
                         .new_rendered = try renderItem(gpa, alloc, new, new_items[new_i]),
                     });
-                    magnitude = magnitude.combine(.major);
+                    magnitude = magnitude.combine(change_magnitude);
                 }
                 old_i += 1;
                 new_i += 1;

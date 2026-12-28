@@ -16,6 +16,7 @@ const GuardedList = lir.LirStore.GuardedList;
 const TargetUsize = @import("base").target.TargetUsize;
 const shim_host_abi = @import("shim_host_abi");
 const shim_io = @import("shim_io");
+const stack_probe = @import("shim_stack_probe");
 
 /// Route std.debug.print / std.debug.panic through the minimal shim_io vtable so
 /// the shim archive does not pull in `std.Io.Threaded`.
@@ -323,6 +324,9 @@ fn shimEntrypoint(
     ret_ptr: ?*anyopaque,
     arg_ptr: ?*anyopaque,
 ) callconv(.c) void {
+    // Keeps the shim's own stack probe, which code generation calls after
+    // source reachability is settled, bound inside the shim.
+    stack_probe.retain();
     evaluateEntrypoint(entry_idx, ops, ret_ptr, arg_ptr);
 }
 
@@ -334,6 +338,9 @@ fn shimEntrypointFromImage(
     image_base: ?*anyopaque,
     image_len: usize,
 ) callconv(.c) void {
+    // Keeps the shim's own stack probe, which code generation calls after
+    // source reachability is settled, bound inside the shim.
+    stack_probe.retain();
     const base = image_base orelse {
         ops.crash("LIR shim received no embedded LIR image");
     };

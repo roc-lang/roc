@@ -26,7 +26,7 @@ const CIR = can.CIR;
 const CompactWriter = collections.CompactWriter;
 const CheckedModuleArtifact = check.CheckedArtifact.CheckedModuleArtifact;
 
-const max_builtin_bytes = 1024 * 1024;
+const max_builtin_bytes = 2 * 1024 * 1024;
 
 // Stderr writer for diagnostic reporting
 var stderr_buffer: [4096]u8 = undefined;
@@ -41,7 +41,7 @@ fn flushStderr() void {
 
 fn stderrWriter(io: std.Io) *std.Io.Writer {
     if (!stderr_initialized) {
-        stderr_writer = std.Io.File.stderr().writer(io, &stderr_buffer);
+        stderr_writer = std.Io.File.stderr().writerStreaming(io, &stderr_buffer);
         stderr_initialized = true;
     }
     return &stderr_writer.interface;
@@ -138,7 +138,7 @@ pub fn main(process_init: std.process.Init) !void {
 
     // Validate that BuiltinIndices contains all type declarations under Builtin
     // before emitting the typed static data consumed by the compiler executable.
-    try builtin_static.validateBuiltinIndices(builtin_env, builtin_indices);
+    if (!builtin_static.builtinIndicesMatch(builtin_env, builtin_indices)) return error.BuiltinIndicesMismatch;
 
     try writeBuiltinIndicesZig(io, builtin_indices, builtin_indices_zig_path);
 }
@@ -191,9 +191,9 @@ fn serializeBuiltinArtifact(
     try writer.writeGather(file, io);
 
     // Append the layout-version hash as a trailer after the serialized region.
-    // `CheckedModuleArtifact.splitVersionTrailer` validates and strips it before
-    // the runtime creates a static view, rejecting a blob whose layout differs
-    // from the running compiler's instead of reading into a mismatched struct.
+    // `CheckedModuleArtifact.viewStaticBuiltin` strips it before creating a
+    // static view, and Debug compilers check it there, so a blob baked with
+    // another layout is caught as a compiler invariant.
     try file.writePositionalAll(io, &CheckedModuleArtifact.SERIALIZED_VERSION_HASH, writer.total_bytes);
 }
 
@@ -232,6 +232,15 @@ const ModuleDep = struct {
     name: []const u8,
     env: *const ModuleEnv,
 };
+
+/// Whether a report about the builtin source leaves it valid to compile.
+///
+/// The builtin types' names are the paths programs write. A name such as
+/// `Crypto.Sha256.Hasher` can end with another builtin type's name, so a nested
+/// type that shadows an outer one is accepted here.
+fn isAcceptedDiagnostic(diagnostic: CIR.Diagnostic) bool {
+    return diagnostic == .type_shadowed_warning;
+}
 
 fn compileModule(
     gpa: Allocator,
@@ -324,12 +333,16 @@ fn compileModule(
     // Check for canonicalization errors
     const can_diagnostics = try module_env.getDiagnostics();
     defer gpa.free(can_diagnostics);
-    if (can_diagnostics.len > 0) {
+    const has_rejected_diagnostic = for (can_diagnostics) |diag| {
+        if (!isAcceptedDiagnostic(diag)) break true;
+    } else false;
+    if (has_rejected_diagnostic) {
         const stderr = stderrWriter(io);
         const palette = reporting.ColorUtils.getPaletteForConfig(reporting.ReportingConfig.initColorTerminal());
         const config = reporting.ReportingConfig.initColorTerminal();
 
         for (can_diagnostics) |diag| {
+            if (isAcceptedDiagnostic(diag)) continue;
             var report = module_env.diagnosticToReport(diag, gpa, source_path) catch |err| {
                 std.debug.print("Error creating canonicalization diagnostic report: {}\n", .{err});
                 continue;

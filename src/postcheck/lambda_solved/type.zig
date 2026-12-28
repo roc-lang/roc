@@ -177,6 +177,17 @@ pub const Content = union(enum) {
         /// its own.
         ctx: collections.OptionalU32 = .none,
     },
+    /// Delayed image: this var's type is the scheme node `node` read through
+    /// the instantiation `inst` (design.md "Lambda Set Generalization"). The
+    /// solver expands an image one level the first time unification or a
+    /// shape read touches it. An image whose instantiation lives in a
+    /// generalized group's types is never expanded once that group is
+    /// generalized: every later reader reads it through a further
+    /// instantiation, which extends the chain instead.
+    image: struct {
+        inst: InstId,
+        node: TypeVarId,
+    },
 };
 
 /// Payload stored by `Content.named`.
@@ -220,6 +231,7 @@ pub const StoredNode = union(enum(u8)) {
     zst,
     hole,
     mono: @FieldType(Content, "mono"),
+    image: @FieldType(Content, "image"),
 };
 
 /// The content `node` stores, reading its payload from the side lists.
@@ -240,6 +252,7 @@ fn contentOf(node: StoredNode, named_payloads: []const NamedContent, erased_payl
         .zst => .zst,
         .hole => .hole,
         .mono => |leaf| .{ .mono = leaf },
+        .image => |image| .{ .image = image },
     };
 }
 
@@ -284,6 +297,10 @@ pub const Store = struct {
     /// than it that a link joined to a class it owns (`escapes`).
     escape_watch: ?Owner = null,
     escapes: std.ArrayList(TypeVarId) = .empty,
+    /// Every variable written with `.box` in write order, so finishing a
+    /// binding group scans boxes materialized in place into older variables
+    /// as well as newly allocated ones.
+    boxes: std.ArrayList(TypeVarId) = .empty,
     /// Advances on every write that can change a variable's meaning, so a
     /// result derived from the store can tell whether it is still current.
     mutation_epoch: u64 = 0,
@@ -307,6 +324,7 @@ pub const Store = struct {
     }
 
     pub fn deinit(self: *Store) void {
+        self.boxes.deinit(self.allocator);
         self.escapes.deinit(self.allocator);
         self.owners.deinit(self.allocator);
         self.declared_fields.deinit(self.allocator);
@@ -358,6 +376,7 @@ pub const Store = struct {
             .zst => .zst,
             .hole => .hole,
             .mono => |leaf| .{ .mono = leaf },
+            .image => |image| .{ .image = image },
         };
     }
 
@@ -374,19 +393,23 @@ pub const Store = struct {
         try self.analysis_changes.ensureUnusedCapacity(self.allocator, 1);
         try self.owned_named_backings.ensureUnusedCapacity(self.allocator, 1);
         try self.owners.ensureUnusedCapacity(self.allocator, 1);
+        if (content == .box) try self.boxes.ensureUnusedCapacity(self.allocator, 1);
         self.vars.appendAssumeCapacity(try self.storeNode(content, null));
         self.owned_named_backings.appendAssumeCapacity(false);
         self.owners.appendAssumeCapacity(self.current_owner);
         self.analysis_changes.appendAssumeCapacity();
+        if (content == .box) self.boxes.appendAssumeCapacity(id);
         return id;
     }
 
     pub fn set(self: *Store, id: TypeVarId, content: Content) std.mem.Allocator.Error!void {
         if (content == .link) return try self.setLink(id, content.link);
+        if (content == .box) try self.boxes.ensureUnusedCapacity(self.allocator, 1);
         const node = try self.storeNode(content, self.vars.items[@backingInt(id)]);
         self.mutation_epoch +%= 1;
         self.analysis_changes.mark(id);
         self.vars.items[@backingInt(id)] = node;
+        if (content == .box) self.boxes.appendAssumeCapacity(id);
     }
 
     /// Link `id` to `target`, carrying an owned named backing and the older
@@ -444,7 +467,7 @@ pub const Store = struct {
         while (true) {
             switch (self.vars.items[@backingInt(current)]) {
                 .link => |target| current = target,
-                .unbound, .primitive, .named, .record, .tuple, .tag_union, .list, .box, .func, .lambda_set, .erased, .zst, .hole, .mono => return current,
+                .unbound, .primitive, .named, .record, .tuple, .tag_union, .list, .box, .func, .lambda_set, .erased, .zst, .hole, .mono, .image => return current,
             }
         }
     }
@@ -461,7 +484,7 @@ pub const Store = struct {
         while (current != root_id) {
             const next = switch (self.vars.items[@backingInt(current)]) {
                 .link => |target| target,
-                .unbound, .primitive, .named, .record, .tuple, .tag_union, .list, .box, .func, .lambda_set, .erased, .zst, .hole, .mono => break,
+                .unbound, .primitive, .named, .record, .tuple, .tag_union, .list, .box, .func, .lambda_set, .erased, .zst, .hole, .mono, .image => break,
             };
             // Existing links already transferred backing ownership. Compression
             // only shortens that exact path, without changing any dependency.
@@ -599,7 +622,7 @@ pub const Store = struct {
             while (true) {
                 switch (self.vars[@backingInt(current)]) {
                     .link => |target| current = target,
-                    .unbound, .primitive, .named, .record, .tuple, .tag_union, .list, .box, .func, .lambda_set, .erased, .zst, .hole, .mono => return current,
+                    .unbound, .primitive, .named, .record, .tuple, .tag_union, .list, .box, .func, .lambda_set, .erased, .zst, .hole, .mono, .image => return current,
                 }
             }
         }

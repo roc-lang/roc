@@ -1,245 +1,276 @@
 //! Completion context detection module.
 //!
-//! This module provides pure text analysis functions to determine
-//! what kind of completion is needed at a given cursor position.
+//! This module determines what kind of name belongs at a cursor position. A
+//! dot right before the name is read from the text. Everywhere else, the
+//! parser decides whether the name is part of an expression or of a type.
 
 const std = @import("std");
+const base = @import("base");
+const parse = @import("parse");
+const position = @import("../position.zig");
+
+const Allocator = std.mem.Allocator;
+const AST = parse.AST;
+const TokenTag = parse.tokenize.Token.Tag;
 
 /// Completion context types
 pub const CompletionContext = union(enum) {
-    /// After a dot with a module prefix: "Str." or "List."
+    /// After a dot that follows one uppercase name: `Str.` or `List.`
     after_module_dot: []const u8,
-    /// After `myVal.`, before following syntax has selected field access or a method call.
+    /// After a dot that follows a dotted path of uppercase names:
+    /// `MyType.Sub.`. The payload is the path before the dot.
+    after_namespace_dot: []const u8,
+    /// After the dot of an access on a value: `my_val.`, `f(x).`,
+    /// `Mod.value.`, `my_val.na`, `my_val.?na`. The receiver is whatever
+    /// expression the document's build has before that dot.
     after_value_dot: struct {
-        /// The full dotted access chain before the dot (e.g., "myrec.subrec")
-        access_chain: []const u8,
-        /// Byte offset of the start of the chain
-        chain_start: u32,
-        /// Byte offset of the start of the segment before the dot
-        receiver_segment_start: u32,
-
-        dot_offset: u32,
-    },
-    /// After a dot whose receiver is not a plain identifier (e.g. `func().`).
-    after_receiver_dot: struct {
         /// Byte offset of the dot character
         dot_offset: u32,
-        /// The identifier chain before the parenthesized call, if any.
-        /// For `Record2.SubVal("hi").` this is "Record2.SubVal".
-        /// For `testFunc("hi").` this is "testFunc".
-        call_chain: ?[]const u8 = null,
-        /// Byte offset of the start of the call chain
-        chain_start: u32 = 0,
+        /// Whether the access is written `.?`, which reads an optional field
+        optional: bool,
     },
-    /// After a colon (type annotation context)
-    after_colon,
+    /// Where a type goes: `x : `, `x : List(`, `x : Str -> S`
+    type_name,
+    /// Where a tag union type declares a tag: `x : [Red, Gr`
+    tag_declaration,
     /// General expression context
-    expression,
+    expression: struct {
+        /// Byte offset whose scope the name is looked up in
+        scope_offset: u32,
+    },
 };
 
-/// Detect completion context from source text at the given position.
-/// Analyzes the source text to determine what kind of completion is appropriate
-/// based on what precedes the cursor position.
-pub fn detectCompletionContext(source: []const u8, line: u32, character: u32) CompletionContext {
-    const cursor_offset = computeOffset(source, line, character);
-
-    if (cursor_offset == 0 or cursor_offset > source.len) {
-        return .expression;
-    }
-
-    // Look backwards from cursor to find context
-    var pos = cursor_offset;
-
+/// Detect completion context from source text with the cursor at the byte
+/// offset `cursor_offset`.
+pub fn detectCompletionContext(allocator: Allocator, source: []const u8, cursor_offset: u32) Allocator.Error!CompletionContext {
     // Skip any partial identifier being typed
-    while (pos > 0 and (std.ascii.isAlphanumeric(source[pos - 1]) or source[pos - 1] == '_')) {
-        pos -= 1;
+    var word_start = cursor_offset;
+    while (word_start > 0 and (std.ascii.isAlphanumeric(source[word_start - 1]) or source[word_start - 1] == '_')) {
+        word_start -= 1;
     }
 
-    // Check for dot immediately (no whitespace skip). Roc value-dot syntax
-    // does not allow whitespace between receiver and dot (`record.field`, not
-    // `record .field`), so we only recognize a dot that is directly adjacent.
-    if (pos > 0 and source[pos - 1] == '.') {
-        return detectDotContext(source, pos);
+    // Roc's access syntax does not allow whitespace between the dot and the
+    // name (`record.field`, not `record. field`), so only an adjacent dot
+    // makes the name a member.
+    const before = source[0..word_start];
+    const optional = std.mem.endsWith(u8, before, ".?");
+    const access = if (optional) before[0 .. before.len - 1] else before;
+    // `..` spreads the expression or the type that follows it.
+    if (std.mem.endsWith(u8, access, ".") and !std.mem.endsWith(u8, access, "..")) {
+        return detectDotContext(source, @intCast(access.len - 1), optional);
     }
 
-    // For non-dot contexts, skip whitespace to find the context character.
-    // This handles `x : Str` where there is a space between colon and type.
-    while (pos > 0 and (source[pos - 1] == ' ' or source[pos - 1] == '\t')) {
-        pos -= 1;
-    }
-
-    if (pos > 0 and source[pos - 1] == ':') {
-        return .after_colon;
-    }
-
-    return .expression;
+    return detectNameContext(allocator, source, word_start);
 }
 
-/// Detect the specific dot context once we know source[pos-1] == '.'.
-fn detectDotContext(source: []const u8, pos: anytype) CompletionContext {
-    // After a dot - could be module access, record field access, or the
-    // incomplete prefix of a method call.
-    // Look for identifier before the dot
-    const ident_end = pos - 1;
-    var ident_start = ident_end;
+/// Decide from the parse of `source` what kind of name starts at `word_start`,
+/// which is where the name being typed starts, or the cursor when no name has
+/// been typed yet.
+fn detectNameContext(allocator: Allocator, source: []const u8, word_start: u32) Allocator.Error!CompletionContext {
+    var env = try base.CommonEnv.init(allocator, source);
+    defer env.deinit(allocator);
+    const ast = try parse.file(allocator, &env);
+    defer ast.deinit();
 
-    while (ident_start > 0 and (std.ascii.isAlphanumeric(source[ident_start - 1]) or source[ident_start - 1] == '_')) {
-        ident_start -= 1;
+    // The token the name is, or the one that follows the cursor when no name
+    // has been typed yet. The parser read that token where the name belongs.
+    const tags = ast.tokens.tokens.items(.tag);
+    const regions = ast.tokens.tokens.items(.region);
+    const following = std.sort.upperBound(base.Region, regions, word_start, endOrder);
+    const token: u32 = @intCast(@min(following, regions.len - 1));
+
+    if (namesType(ast, tags, token)) {
+        return if (declaresTag(tags, token)) .tag_declaration else .type_name;
     }
-
-    if (ident_start < ident_end) {
-        const ident_name = source[ident_start..ident_end];
-        if (ident_name.len > 0) {
-            var chain_start = ident_start;
-            while (chain_start > 0) {
-                const c = source[chain_start - 1];
-                if (std.ascii.isAlphanumeric(c) or c == '_' or c == '.') {
-                    chain_start -= 1;
-                } else {
-                    break;
-                }
-            }
-
-            const access_chain = source[chain_start..ident_end];
-
-            if (std.ascii.isUpper(ident_name[0]) and std.mem.findScalar(u8, access_chain, '.') == null) {
-                // Uppercase without dots - module access (e.g., "Str.")
-                return .{ .after_module_dot = ident_name };
-            } else {
-                // Lowercase or dotted chain - value/record field access (e.g., "myRecord.")
-                return .{ .after_value_dot = .{
-                    .access_chain = access_chain,
-                    .chain_start = @intCast(chain_start),
-                    .dot_offset = @intCast(pos - 1),
-                    .receiver_segment_start = @intCast(ident_start),
-                } };
-            }
-        }
-    }
-
-    // No identifier before the dot; treat as a receiver dot (e.g., call chaining).
-    // Try to extract the call chain by matching parentheses backwards.
-    const dot_off: u32 = @intCast(pos - 1);
-    var result: CompletionContext = .{ .after_receiver_dot = .{ .dot_offset = dot_off } };
-
-    if (ident_end > 0 and source[ident_end - 1] == ')') {
-        // Walk backwards to find the matching '('
-        var paren_depth: u32 = 1;
-        var scan = ident_end - 1; // position of ')'
-        while (scan > 0) {
-            scan -= 1;
-            if (source[scan] == ')') {
-                paren_depth += 1;
-            } else if (source[scan] == '(') {
-                paren_depth -= 1;
-                if (paren_depth == 0) break;
-            }
-        }
-        // scan now points to '(' (if matched)
-        if (paren_depth == 0 and scan > 0) {
-            // Extract the identifier chain before '('
-            const chain_end = scan;
-            var chain_start = chain_end;
-            while (chain_start > 0) {
-                const c = source[chain_start - 1];
-                if (std.ascii.isAlphanumeric(c) or c == '_' or c == '.') {
-                    chain_start -= 1;
-                } else {
-                    break;
-                }
-            }
-            if (chain_start < chain_end) {
-                result.after_receiver_dot.call_chain = source[chain_start..chain_end];
-                result.after_receiver_dot.chain_start = @intCast(chain_start);
-            }
-        }
-    }
-
-    return result;
+    return .{ .expression = .{ .scope_offset = @max(word_start, regions[token].start.offset) } };
 }
 
-/// Compute byte offset from line and character position in source text.
-/// Converts LSP-style line/character coordinates to a byte offset.
-pub fn computeOffset(source: []const u8, line: u32, character: u32) u32 {
-    var current_line: u32 = 0;
-    var line_start: usize = 0;
+fn endOrder(offset: u32, region: base.Region) std.math.Order {
+    return std.math.order(offset, region.end.offset);
+}
 
-    for (source, 0..) |c, i| {
-        if (current_line == line) {
-            line_start = i;
+/// Whether the parser read a type at `token`, or expected one there.
+fn namesType(ast: *const AST, tags: []const TokenTag, token: u32) bool {
+    for (ast.parse_diagnostics.items) |diagnostic| {
+        if (diagnostic.tag == .ty_anno_unexpected_token and diagnostic.region.start == token) return true;
+    }
+
+    // In `List(` and `List(Str, ` the token is the bracket that ends the list
+    // the next type goes in.
+    const ends_list = (tags[token] == .CloseRound or tags[token] == .CloseSquare) and
+        token > 0 and (tags[token - 1] == .Comma or isOpenBracket(tags[token - 1]));
+
+    for (ast.store.nodes.field(.tag), ast.store.nodes.field(.region)) |tag, region| {
+        if (!parse.NodeStore.isTypeAnnoTag(tag)) continue;
+        if (region.start == token or (ends_list and region.end == token + 1)) return true;
+    }
+    return false;
+}
+
+/// Whether the type at `token` stands directly between the brackets of a tag
+/// union, where a name declares a tag.
+fn declaresTag(tags: []const TokenTag, token: u32) bool {
+    if (token == 0) return false;
+    if (tags[token - 1] != .OpenSquare and tags[token - 1] != .Comma) return false;
+
+    var nested: u32 = 0;
+    var index = token;
+    while (index > 0) {
+        index -= 1;
+        if (isCloseBracket(tags[index])) {
+            nested += 1;
+        } else if (isOpenBracket(tags[index])) {
+            if (nested > 0) {
+                nested -= 1;
+                continue;
+            }
+            // The brackets of a `where` clause list constraints, not tags.
+            return tags[index] == .OpenSquare and (index == 0 or tags[index - 1] != .KwWhere);
+        }
+    }
+    return false;
+}
+
+fn isOpenBracket(tag: TokenTag) bool {
+    return tag == .OpenRound or tag == .NoSpaceOpenRound or tag == .OpenSquare or tag == .OpenCurly;
+}
+
+fn isCloseBracket(tag: TokenTag) bool {
+    return tag == .CloseRound or tag == .CloseSquare or tag == .CloseCurly;
+}
+
+/// Detect the specific dot context of the access whose dot is at `dot_offset`.
+///
+/// A path of uppercase names before the dot names a module, a type or a
+/// nested type, none of which is a value with a type of its own, so its
+/// members are looked up by that name. Every other dot is an access on a
+/// value.
+fn detectDotContext(source: []const u8, dot_offset: u32, optional: bool) CompletionContext {
+    var path_start = dot_offset;
+    while (path_start > 0) {
+        const c = source[path_start - 1];
+        if (std.ascii.isAlphanumeric(c) or c == '_' or c == '.') {
+            path_start -= 1;
+        } else {
             break;
         }
-        if (c == '\n') {
-            current_line += 1;
-        }
     }
+    // A path starts after the `..` that spreads it.
+    if (std.mem.findLast(u8, source[path_start..dot_offset], "..")) |spread| path_start += @intCast(spread + 2);
 
-    const offset = line_start + character;
-    return @intCast(@min(offset, source.len));
+    const path = source[path_start..dot_offset];
+    if (isUppercasePath(path)) {
+        if (std.mem.findScalar(u8, path, '.') == null) return .{ .after_module_dot = path };
+        return .{ .after_namespace_dot = path };
+    }
+    return .{ .after_value_dot = .{ .dot_offset = dot_offset, .optional = optional } };
+}
+
+/// Whether `path` is one or more dot-separated names that each start with an
+/// uppercase letter.
+fn isUppercasePath(path: []const u8) bool {
+    if (path.len == 0) return false;
+    var names = std.mem.splitScalar(u8, path, '.');
+    while (names.next()) |name| {
+        if (name.len == 0 or !std.ascii.isUpper(name[0])) return false;
+    }
+    return true;
+}
+
+/// The byte offset in `source` of an LSP line/character position.
+///
+/// `character` counts UTF-16 code units, as the protocol specifies; a
+/// `character` past the end of its line means the end of that line, and a
+/// line past the last one means the end of the source.
+pub fn computeOffset(source: []const u8, line: u32, character: u32) u32 {
+    var line_start: usize = 0;
+    var current_line: u32 = 0;
+    while (current_line < line) : (current_line += 1) {
+        const newline = std.mem.findScalarPos(u8, source, line_start, '\n') orelse return @intCast(source.len);
+        line_start = newline + 1;
+    }
+    const line_end = std.mem.findScalarPos(u8, source, line_start, '\n') orelse source.len;
+    const text = position.trimEol(source[line_start..line_end]);
+    const column = position.utf16ColumnToByteOffset(text, character, .nearest) orelse text.len;
+    return @intCast(line_start + column);
 }
 
 // Tests
 
-test "detectCompletionContext: after module dot" {
-    const source = "Str.";
-    const ctx = detectCompletionContext(source, 0, 4);
-    try std.testing.expect(ctx == .after_module_dot);
-    try std.testing.expectEqualStrings("Str", ctx.after_module_dot);
+/// The context with the cursor at the `@` in `marked`, and the source without it.
+fn expectContext(expected: CompletionContext, comptime marked: []const u8) (Allocator.Error || error{ TestExpectedEqual, TestUnexpectedResult })!void {
+    const cursor = comptime std.mem.findScalar(u8, marked, '@').?;
+    const source = marked[0..cursor] ++ marked[cursor + 1 ..];
+    errdefer std.debug.print("\nin `{s}`\n", .{marked});
+    try std.testing.expectEqualDeep(expected, try detectCompletionContext(std.testing.allocator, source, cursor));
 }
 
-test "detectCompletionContext: after record dot" {
-    const source = "myRecord.";
-    const ctx = detectCompletionContext(source, 0, 9);
-    try std.testing.expect(ctx == .after_value_dot);
-    try std.testing.expectEqualStrings("myRecord", ctx.after_value_dot.access_chain);
+fn valueDot(dot_offset: u32) CompletionContext {
+    return .{ .after_value_dot = .{ .dot_offset = dot_offset, .optional = false } };
 }
 
-test "detectCompletionContext: after nested record dot" {
-    const source = "myrec.subrec.";
-    const ctx = detectCompletionContext(source, 0, 13);
-    try std.testing.expect(ctx == .after_value_dot);
-    try std.testing.expectEqualStrings("myrec.subrec", ctx.after_value_dot.access_chain);
-    try std.testing.expectEqual(@as(u32, 0), ctx.after_value_dot.chain_start);
-    try std.testing.expectEqual(@as(u32, 6), ctx.after_value_dot.receiver_segment_start);
+fn expressionAt(scope_offset: u32) CompletionContext {
+    return .{ .expression = .{ .scope_offset = scope_offset } };
 }
 
-test "detectCompletionContext: after receiver dot" {
-    const source = "val.func().";
-    const ctx = detectCompletionContext(source, 0, 11);
-    try std.testing.expect(ctx == .after_receiver_dot);
-    try std.testing.expectEqual(@as(u32, 10), ctx.after_receiver_dot.dot_offset);
-    try std.testing.expectEqualStrings("val.func", ctx.after_receiver_dot.call_chain.?);
-    try std.testing.expectEqual(@as(u32, 0), ctx.after_receiver_dot.chain_start);
+test "detectCompletionContext: after a dot" {
+    try expectContext(.{ .after_module_dot = "Str" }, "x = Str.@");
+    try expectContext(.{ .after_module_dot = "Str" }, "x = { ..Str.@ }");
+    try expectContext(.{ .after_namespace_dot = "MyType.Sub" }, "x = MyType.Sub.@");
+    try expectContext(valueDot(8), "myRecord.@");
+    try expectContext(valueDot(12), "myrec.subrec.@");
+    try expectContext(valueDot(5), "myrec.sub@");
+    try expectContext(valueDot(10), "val.func().@");
+    try expectContext(valueDot(20), "Greeting.make(input).@");
+    try expectContext(valueDot(9), "Basic.rec.@");
+    try expectContext(valueDot(9), "x = { ..p.@ }");
 }
 
-test "detectCompletionContext: after receiver dot with nominal constructor" {
-    const source = "Record2.SubVal(\"hi\").";
-    const ctx = detectCompletionContext(source, 0, 21);
-    try std.testing.expect(ctx == .after_receiver_dot);
-    try std.testing.expectEqual(@as(u32, 20), ctx.after_receiver_dot.dot_offset);
-    try std.testing.expectEqualStrings("Record2.SubVal", ctx.after_receiver_dot.call_chain.?);
-    try std.testing.expectEqual(@as(u32, 0), ctx.after_receiver_dot.chain_start);
+test "detectCompletionContext: after an optional access" {
+    const access: CompletionContext = .{ .after_value_dot = .{ .dot_offset = 5, .optional = true } };
+    try expectContext(access, "x = p.?@");
+    try expectContext(access, "x = p.?s@");
 }
 
-test "detectCompletionContext: after receiver dot with simple function" {
-    const source = "testFunc(\"hi\").";
-    const ctx = detectCompletionContext(source, 0, 15);
-    try std.testing.expect(ctx == .after_receiver_dot);
-    try std.testing.expectEqual(@as(u32, 14), ctx.after_receiver_dot.dot_offset);
-    try std.testing.expectEqualStrings("testFunc", ctx.after_receiver_dot.call_chain.?);
-    try std.testing.expectEqual(@as(u32, 0), ctx.after_receiver_dot.chain_start);
+test "detectCompletionContext: types" {
+    try expectContext(.type_name, "x :@");
+    try expectContext(.type_name, "x : @");
+    try expectContext(.type_name, "x : @\ny = 1");
+    try expectContext(.type_name, "x : S@");
+    try expectContext(.type_name, "x : { title : N@ }");
+    try expectContext(.type_name, "x : { title : @ }");
+    try expectContext(.type_name, "x : { title : N@");
+    try expectContext(.type_name, "x : Str -> @");
+    try expectContext(.type_name, "x : Str -> S@");
+    try expectContext(.type_name, "x : Str, S@ -> Str");
+    try expectContext(.type_name, "x : List(@)");
+    try expectContext(.type_name, "x : List(S@");
+    try expectContext(.type_name, "x : Dict(Str, @)");
+    try expectContext(.type_name, "x : [Red(S@)]");
+    try expectContext(.type_name, "x : a -> a where [a.f : a, S@ -> a]");
+    try expectContext(.type_name, "Name : S@");
+    try expectContext(.type_name, "Name := S@");
+    try expectContext(.type_name, "x = {\n    y : S@\n    y = 1\n    y\n}");
 }
 
-test "detectCompletionContext: after colon" {
-    const source = "x :";
-    const ctx = detectCompletionContext(source, 0, 3);
-    try std.testing.expectEqual(CompletionContext.after_colon, ctx);
+test "detectCompletionContext: tags a union declares" {
+    try expectContext(.tag_declaration, "x : [R@]");
+    try expectContext(.tag_declaration, "x : [Red, G@]");
+    try expectContext(.tag_declaration, "x : [Red(Str), G@");
+    try expectContext(.tag_declaration, "Color := [Red, @]");
 }
 
-test "detectCompletionContext: expression context" {
-    const source = "x = ";
-    const ctx = detectCompletionContext(source, 0, 4);
-    try std.testing.expectEqual(CompletionContext.expression, ctx);
+test "detectCompletionContext: expressions" {
+    try expectContext(expressionAt(0), "@");
+    try expectContext(expressionAt(4), "x = @");
+    try expectContext(expressionAt(4), "x = val@");
+    try expectContext(expressionAt(13), "x = { title: n@ }");
+    try expectContext(expressionAt(14), "x = { title: @ }");
+    try expectContext(expressionAt(13), "x = { title: n@");
+    try expectContext(expressionAt(8), "x = { ..p@, x: 1 }");
+    try expectContext(expressionAt(9), "x = { .. p@, x: 1 }");
+    try expectContext(expressionAt(8), "x = [1, a@]");
+    try expectContext(expressionAt(22), "X := { a : U8 ?? f(1, b@) }");
 }
 
 test "computeOffset: first line" {

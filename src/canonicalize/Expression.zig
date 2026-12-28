@@ -751,6 +751,13 @@ pub const Expr = union(enum) {
         /// `lhs or rhs`: the branch condition is `lhs` and the final else is
         /// `rhs`.
         short_circuit_or,
+        /// The body of a diagrammed top-level `expect` (design.md "Expect
+        /// Failure Diagrams"): the branch condition is the body as written,
+        /// the branch body is `True`, and the final else is the capture
+        /// report, which fails the expect. The `if` stands for the body, so
+        /// its type is the condition's and the `expect` statement owns the
+        /// requirement that it is a `Bool`.
+        expect_capture,
     };
 
     pub const IfBranch = struct {
@@ -1085,14 +1092,16 @@ pub const Expr = union(enum) {
                 try tree.pushStringPair("source", ir.getIdent(e.source_ident));
                 const module_name = ir.moduleIdentityDisplayText(e.module_identity);
                 // Use the same builtin display marker as external lookups.
+                // A builtin's node and def numbers shift with every edit to
+                // the builtin module, so only other modules' are shown.
                 if (std.mem.eql(u8, module_name, "Builtin") or CIR.Import.isCompilerBuiltinImportName(module_name)) {
                     const field_begin = try tree.beginNamedNode("builtin");
                     try tree.endNodeWithoutChildren(field_begin);
                 } else {
                     try tree.pushStringPair("target-module", module_name);
+                    try tree.pushStringPairFmt("target-node", "{d}", .{e.target_node_idx});
+                    try tree.pushStringPairFmt("target-def", "{d}", .{@backingInt(e.target_def_idx)});
                 }
-                try tree.pushStringPairFmt("target-node", "{d}", .{e.target_node_idx});
-                try tree.pushStringPairFmt("target-def", "{d}", .{@backingInt(e.target_def_idx)});
                 try tree.endNodeWithoutChildren(begin);
             },
             .e_lookup_required => |e| {

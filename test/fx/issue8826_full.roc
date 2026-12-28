@@ -264,7 +264,7 @@ format_error = |code, result, index, possibilities| {
     expected = match possibilities {
         [one] => ": ${one}"
         _ => {
-            expected_str = possibilities.map(|e| "- ${e}")->Str.join_with("\n")
+            expected_str = possibilities.map(|e| "- ${e}") |> Str.join_with("\n")
             " either:\n${expected_str}"
         }
     }

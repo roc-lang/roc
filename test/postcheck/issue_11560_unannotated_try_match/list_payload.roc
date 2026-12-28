@@ -9,7 +9,7 @@ app [main!] { pf: platform "./platform/main.roc" }
 # strategy already does; running it must then produce the correct result
 # (`h(Ok([1, 2])) == [1, 2]`, so `main!` returns `Ok({})`).
 
-h = |t| match t {
+h = |value| match value {
     Ok(x) => x
     _ => []
 }

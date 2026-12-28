@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const base = @import("base");
-const build_options = @import("build_options");
+const compiler_identity = @import("compiler_identity");
 const eval = @import("eval");
 const lir = @import("lir");
 const roc_target = @import("roc_target");
@@ -87,7 +87,7 @@ test "issue 11418: shared LIR generation leaves runtime-only procedures to the r
         1,
         roc_target.RocTarget.detectNative(),
         &builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         null,
         CoreCtx.os(allocator, allocator, io),
         .lss,

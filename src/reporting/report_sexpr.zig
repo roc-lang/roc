@@ -231,7 +231,7 @@ fn treeToString(allocator: Allocator, tree: *const SExprTree) error{ OutOfMemory
 test "canonical S-expression covers every document element variant" {
     const gpa = std.testing.allocator;
 
-    var report = try Report.init(gpa, "Test Report", "Something went wrong here.", .runtime_error);
+    var report = try Report.init(gpa, "Test Report", "Something went wrong here.", .runtime_error, .source);
     defer report.deinit();
 
     const doc = &report.document;
@@ -360,7 +360,7 @@ test "canonical S-expression covers every document element variant" {
 test "string escaping is deterministic and keeps UTF-8 readable" {
     const gpa = std.testing.allocator;
 
-    var report = try Report.init(gpa, "Escape Test", "", .warning);
+    var report = try Report.init(gpa, "Escape Test", "", .warning, .source);
     defer report.deinit();
     try report.document.addText("quote:\" backslash:\\ newline:\n tab:\t cr:\r ctrl:\x01 del:\x7f unicode:héllo 🐢");
 
@@ -396,7 +396,7 @@ test "empty report list serializes as (reports)" {
 test "serialization is deterministic across runs" {
     const gpa = std.testing.allocator;
 
-    var report = try Report.init(gpa, "Determinism Test", "Same input gives same output.", .warning);
+    var report = try Report.init(gpa, "Determinism Test", "Same input gives same output.", .warning, .source);
     defer report.deinit();
     try report.document.addReflowingText("body text");
 

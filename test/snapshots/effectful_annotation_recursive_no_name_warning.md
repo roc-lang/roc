@@ -32,9 +32,22 @@ EFFECTFUL FUNCTION NAME - effectful_annotation_recursive_no_name_warning.md:11:1
 		(title "Effectful Function Name")
 		(region (start 11 1) (end 11 7))
 		(headline
-			(reflow "This function performs an effect, so its name must end in `!`."))
+			(reflow "This function")
+			(reflow " ")
+			(reflow "calls an effectful function")
+			(reflow ",")
+			(reflow " so there must be a")
+			(reflow " ")
+			(annotated code "!")
+			(reflow " ")
+			(reflow "at the end of its name."))
 		(document
 			(source-region (file "effectful_annotation_recursive_no_name_warning.md") (start 11 1) (end 11 7) (annotation warning) (line-text "caller = |n| recurse(n)"))
+			(line-break)
+			(line-break)
+			(reflow "It calls an effectful function here:")
+			(line-break)
+			(source-region (file "effectful_annotation_recursive_no_name_warning.md") (start 11 14) (end 11 24) (annotation warning) (line-text "caller = |n| recurse(n)"))
 			(line-break)
 			(line-break)
 			(reflow "Add a trailing")
@@ -166,7 +179,7 @@ main! = |_| {
 (can-ir
 	(d-let
 		(p-assign (ident "echo!"))
-		(e-hosted-lambda (symbol "echo!")
+		(e-hosted-lambda (symbol "roc_default_echo_line")
 			(args
 				(p-assign (ident "_echo_arg"))))
 		(annotation
@@ -178,14 +191,14 @@ main! = |_| {
 		(e-lambda
 			(args
 				(p-assign (ident "n")))
-			(e-dispatch-call (method "plus") (constraint-fn-var 309)
+			(e-dispatch-call (method "plus") (constraint-fn-var 293)
 				(receiver
 					(e-num (value "1")))
 				(args
-					(e-call (constraint-fn-var 311)
+					(e-call (constraint-fn-var 295)
 						(e-lookup-local
 							(p-assign (ident "recurse")))
-						(e-dispatch-call (method "plus") (constraint-fn-var 309)
+						(e-dispatch-call (method "plus") (constraint-fn-var 293)
 							(receiver
 								(e-lookup-local
 									(p-assign (ident "n"))))
@@ -211,10 +224,10 @@ main! = |_| {
 								(e-num (value "0"))))
 						(e-num (value "1"))))
 				(if-else
-					(e-call (constraint-fn-var 318)
+					(e-call (constraint-fn-var 302)
 						(e-lookup-local
 							(p-assign (ident "pongIt")))
-						(e-dispatch-call (method "minus") (constraint-fn-var 316)
+						(e-dispatch-call (method "minus") (constraint-fn-var 300)
 							(receiver
 								(e-lookup-local
 									(p-assign (ident "n"))))
@@ -240,10 +253,10 @@ main! = |_| {
 								(e-num (value "0"))))
 						(e-num (value "2"))))
 				(if-else
-					(e-call (constraint-fn-var 320)
+					(e-call (constraint-fn-var 304)
 						(e-lookup-local
 							(p-assign (ident "pingIt")))
-						(e-dispatch-call (method "minus") (constraint-fn-var 316)
+						(e-dispatch-call (method "minus") (constraint-fn-var 300)
 							(receiver
 								(e-lookup-local
 									(p-assign (ident "n"))))
@@ -258,7 +271,7 @@ main! = |_| {
 		(e-lambda
 			(args
 				(p-assign (ident "n")))
-			(e-call (constraint-fn-var 323)
+			(e-call (constraint-fn-var 307)
 				(e-lookup-local
 					(p-assign (ident "recurse")))
 				(e-lookup-local
@@ -271,7 +284,7 @@ main! = |_| {
 			(e-block
 				(s-let
 					(p-underscore)
-					(e-call (constraint-fn-var 326)
+					(e-call (constraint-fn-var 310)
 						(e-lookup-local
 							(p-assign (ident "caller")))
 						(e-num (value "0"))))

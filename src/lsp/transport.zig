@@ -60,6 +60,8 @@ pub fn Transport(comptime ReaderType: type, comptime WriterType: type) type {
                 const value = std.mem.trim(u8, line[(colon_index + 1)..], " \t");
 
                 if (std.ascii.eqlIgnoreCase(name, "content-length")) {
+                    // A second length would leave the message's end ambiguous.
+                    if (content_length != null) return error.InvalidHeader;
                     const parsed = std.fmt.parseInt(usize, value, 10) catch return error.InvalidHeader;
                     if (parsed > max_payload_size) {
                         return error.PayloadTooLarge;

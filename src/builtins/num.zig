@@ -446,6 +446,11 @@ pub fn exportSubWithOverflow(comptime T: type, comptime name: []const u8) void {
 pub fn mulWithOverflow(comptime T: type, self: T, other: T) WithOverflow(T) {
     if (@typeInfo(T) == .int) {
         if (T == i128) {
+            // Operands that fit in 64 bits multiply exactly: the product's
+            // magnitude is at most 2^126.
+            if (std.math.cast(i64, self) != null and std.math.cast(i64, other) != null) {
+                return .{ .value = self * other, .has_overflowed = false };
+            }
             const is_answer_negative = (self < 0) != (other < 0);
             const max = std.math.maxInt(i128);
             const min = std.math.minInt(i128);
@@ -494,6 +499,11 @@ pub fn mulWithOverflow(comptime T: type, self: T, other: T) WithOverflow(T) {
                 }
             }
         } else if (T == u128) {
+            // Operands that fit in 64 bits multiply exactly: the product is
+            // below 2^128.
+            if (std.math.cast(u64, self) != null and std.math.cast(u64, other) != null) {
+                return .{ .value = self * other, .has_overflowed = false };
+            }
             const answer256: U256 = mul_u128(self, other);
             if (answer256.hi != 0) {
                 return .{ .value = std.math.maxInt(u128), .has_overflowed = true };
@@ -624,6 +634,15 @@ fn expectMulWithOverflowOracle(comptime T: type, lhs: T, rhs: T) NumTestHelperEr
     try std.testing.expectEqual(expected[1] == 1, actual.has_overflowed);
 }
 
+/// The 128-bit multiply returns the saturated bound on overflow rather than
+/// the wrapped product, so only the overflow flag is compared then.
+fn expectWideMulWithOverflowOracle(comptime T: type, lhs: T, rhs: T) NumTestHelperError!void {
+    const expected = @mulWithOverflow(lhs, rhs);
+    const actual = mulWithOverflow(T, lhs, rhs);
+    try std.testing.expectEqual(expected[1] == 1, actual.has_overflowed);
+    if (expected[1] == 0) try std.testing.expectEqual(expected[0], actual.value);
+}
+
 fn expectParseFloatBits(comptime T: type, text: []const u8, expected_bits: @Int(.unsigned, @bitSizeOf(T)), roc_ops: *RocOps) NumTestHelperError!void {
     const roc_str = @import("str.zig").RocStr.fromSlice(text, roc_ops);
     defer roc_str.decref(roc_ops);
@@ -751,6 +770,15 @@ test "integer overflow helpers match Zig overflow intrinsics across widths" {
     const u128_overflow = mulWithOverflow(u128, std.math.maxInt(u128), 2);
     try std.testing.expectEqual(std.math.maxInt(u128), u128_overflow.value);
     try std.testing.expect(u128_overflow.has_overflowed);
+
+    const i64_edges = [_]i128{ 0, 1, -1, 2, -2, std.math.maxInt(i64), std.math.minInt(i64), @as(i128, std.math.maxInt(i64)) + 1, @as(i128, std.math.minInt(i64)) - 1, std.math.maxInt(i128), std.math.minInt(i128), 1 << 126, -(1 << 126) };
+    for (i64_edges) |lhs| {
+        for (i64_edges) |rhs| try expectWideMulWithOverflowOracle(i128, lhs, rhs);
+    }
+    const u64_edges = [_]u128{ 0, 1, 2, std.math.maxInt(u64), @as(u128, std.math.maxInt(u64)) + 1, std.math.maxInt(u128), 1 << 127 };
+    for (u64_edges) |lhs| {
+        for (u64_edges) |rhs| try expectWideMulWithOverflowOracle(u128, lhs, rhs);
+    }
 
     const u128_no_overflow = mulWithOverflow(u128, std.math.maxInt(u128), 1);
     try std.testing.expectEqual(std.math.maxInt(u128), u128_no_overflow.value);

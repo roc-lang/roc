@@ -23,7 +23,7 @@ digits = |items| {
 take! : () => State
 take! = || {
 	taken : Box(State)
-	taken = Host.take_seed!()
+	taken = Host.take_seed!(Host.SeedType.SeedType)
 	Box.unbox(taken)
 }
 
@@ -378,7 +378,7 @@ take_holders! = || {
 	_state = take!()
 	Host.store_seed!(Box.box([Holder.{ it: [1.U8, 2].iter() }]))
 	taken : Box(List(Holder))
-	taken = Host.take_seed!()
+	taken = Host.take_seed!(Host.SeedType.SeedType)
 	Box.unbox(taken)
 }
 
@@ -387,7 +387,7 @@ nominal_match! = |use| {
 	_state = take!()
 	Host.store_seed!(Box.box([Holder.{ it: [1.U8, 2].iter() }]))
 	taken : Box(List(Holder))
-	taken = Host.take_seed!()
+	taken = Host.take_seed!(Host.SeedType.SeedType)
 	joined = match Box.unbox(taken) {
 		[first, ..] if use => first
 		_ => Holder.{ it: [9.U8].iter() }
@@ -400,7 +400,7 @@ nominal_nested! = |use| {
 	_state = take!()
 	Host.store_seed!(Box.box([Holder.{ it: [1.U8, 2].iter() }]))
 	taken : Box(List(Holder))
-	taken = Host.take_seed!()
+	taken = Host.take_seed!(Host.SeedType.SeedType)
 	joined = match Box.unbox(taken) {
 		[] => Holder.{ it: [9.U8].iter() }
 		[first, ..] => if use {
@@ -417,7 +417,7 @@ nominal_early_return! = |use| {
 	_state = take!()
 	Host.store_seed!(Box.box([Holder.{ it: [1.U8, 2].iter() }]))
 	taken : Box(List(Holder))
-	taken = Host.take_seed!()
+	taken = Host.take_seed!(Host.SeedType.SeedType)
 	pick = |holders| {
 		for holder in holders {
 			if use {
@@ -434,7 +434,7 @@ nominal_list_items! = |use| {
 	_state = take!()
 	Host.store_seed!(Box.box([Holder.{ it: [1.U8, 2].iter() }]))
 	taken : Box(List(Holder))
-	taken = Host.take_seed!()
+	taken = Host.take_seed!(Host.SeedType.SeedType)
 	var $total = 0.U64
 	match Box.unbox(taken) {
 		[first, ..] if use => {

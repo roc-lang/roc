@@ -7,9 +7,12 @@
 //! the rest. A host that brings its own compiler-rt helpers, such as Rust's
 //! `compiler_builtins`, would otherwise load both helper sets, whose weak
 //! definitions `lld-link` rejects as duplicates.
+//!
+//! The implementations live in `src/fast_mem.zig`, built without builtin
+//! recognition so their loops never become calls to themselves.
 
-export fn memcpy(noalias dest: ?[*]u8, noalias src: ?[*]const u8, len: usize) callconv(.c) ?[*]u8 {
-    @disableIntrinsics();
-    for (0..len) |i| dest.?[i] = src.?[i];
-    return dest;
+const fast_mem = @import("fast_mem");
+
+comptime {
+    @export(&fast_mem.memcpy, .{ .name = "memcpy", .linkage = .strong });
 }

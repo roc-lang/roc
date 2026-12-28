@@ -1,7 +1,7 @@
 //! Regression test for issue #10571.
 
 const std = @import("std");
-const build_options = @import("build_options");
+const compiler_identity = @import("compiler_identity");
 const collections = @import("collections");
 const eval = @import("eval");
 const roc_target = @import("roc_target");
@@ -70,7 +70,7 @@ test "issue 10571: repeated failed dispatch on the same receiver reports type mi
         1,
         roc_target.RocTarget.detectNative(),
         &builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         null,
         CoreCtx.default(gpa, arena, io),
         .lss,

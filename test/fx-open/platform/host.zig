@@ -44,9 +44,20 @@ fn rocCrashedFn(ops: *builtins.host_abi.RocOps, bytes: [*]const u8, len: usize) 
     std.process.exit(1);
 }
 
+/// Whether this archive is the platform's isolated-effects host, which
+/// `roc test` links to run a top-level `expect!` in a process of its own.
+/// `host_isolated.zig` is that archive's root and declares it.
+const isolated_effects = @hasDecl(@import("root"), "isolated_effects");
+
 // The app's entrypoint, exported under its provides symbol with its natural
 // C ABI: main_for_host! takes List(Str) and returns I32.
 extern fn roc_main(args: RocList) callconv(.c) i32;
+
+// Defined by the compiler in an isolated-effects link. It runs the one
+// `expect!` this process was started for, and returns whether the Roc code
+// ran to its end. When it crashed instead, the compiler has recorded the
+// crash and the memory the Roc code held was never released.
+extern fn roc_isolated_run() callconv(.c) bool;
 
 // OS-specific entry point handling
 comptime {
@@ -215,13 +226,16 @@ fn platform_main(argc: c_int, argv: [*][*:0]u8) Allocator.Error!c_int {
         .gpa = std.heap.DebugAllocator(.{ .thread_safe = false, .stack_trace_frames = build_options.debug_gpa_stack_trace_frames }){},
         .std_io = shim_io.io(),
     };
-    defer {
+    var roc_code_finished = true;
+    // Roc code that crashed abandoned whatever it had allocated, so only a
+    // run that finished is checked for leaks.
+    defer if (roc_code_finished) {
         const leaked = host_env.gpa.deinit();
         if (leaked == .leak) {
             std.log.err("\x1b[33mMemory leak detected!\x1b[0m", .{});
             std.debug.print("{s}", .{build_options.debug_gpa_leak_hint});
         }
-    }
+    };
 
     // The host's private RocOps for using builtins helpers (RocStr/RocList
     // allocation, decref). Not part of the ABI.
@@ -236,6 +250,13 @@ fn platform_main(argc: c_int, argv: [*][*:0]u8) Allocator.Error!c_int {
         .hosted_fns = .{ .count = 0, .fns = undefined },
     };
     g_roc_ops = &roc_ops;
+
+    if (isolated_effects) {
+        // There is no app entrypoint to call: the host has set up what its
+        // hosted functions need, and tears it down once the expect returns.
+        roc_code_finished = roc_isolated_run();
+        return 0;
+    }
 
     // Build the args list; ownership transfers to the entrypoint.
     const args = buildArgsList(&roc_ops, argc, argv);

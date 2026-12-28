@@ -17,6 +17,9 @@ const Call = @import("Call.zig");
 
 const Relocation = @import("../Relocation.zig").Relocation;
 
+/// The encoding of `BTI c` (`HINT #34`).
+pub const bti_c_instruction: u32 = 0xd503245f;
+
 /// aarch64 instruction emitter for generating machine code.
 /// Parameterized by the ABI of the code it emits.
 pub fn Emit(comptime machine_abi: Abi) type {
@@ -62,13 +65,6 @@ pub fn Emit(comptime machine_abi: Abi) type {
             /// Offset of the first incoming stack argument from
             /// `CALLER_STACK_ARG_BASE_REG`.
             pub const INCOMING_STACK_ARG_BASE_OFFSET: i32 = 0;
-            /// Registers a frame-replacing call hands to the frame teardown:
-            /// the callee's address, and the signed distance from this
-            /// procedure's entry stack pointer to the callee's. Neither carries
-            /// an argument, is callee-saved, or is used by address
-            /// materialization.
-            pub const TAIL_CALL_TARGET_REG = Registers.GeneralReg.IP1;
-            pub const TAIL_CALL_DELTA_REG = Registers.GeneralReg.X15;
             /// Callee-saved register that holds an entrypoint's result pointer.
             pub const RESULT_PTR_SAVE_REG = Registers.GeneralReg.X19;
             /// Callee-saved register that holds the RocOps pointer.
@@ -101,7 +97,7 @@ pub fn Emit(comptime machine_abi: Abi) type {
         }
 
         /// Emit a 32-bit instruction (little-endian)
-        fn emit32(self: *Self, inst: u32) Allocator.Error!void {
+        pub fn emit32(self: *Self, inst: u32) Allocator.Error!void {
             try self.buf.appendSlice(self.allocator, &@as([4]u8, @bitCast(inst)));
         }
 
@@ -795,6 +791,18 @@ pub fn Emit(comptime machine_abi: Abi) type {
             try self.emit32(encodeAddSubRegRegReg64(dst, dst, scratch, subtract));
         }
 
+        /// The encoding of `BR Xn`.
+        pub fn encodeBr(rn: GeneralReg) u32 {
+            return 0xD61F0000 | (@as(u32, rn.enc()) << 5);
+        }
+
+        /// The encoding of `RET Xn`: a branch to the address in a register
+        /// that Branch Target Identification never checks, so it may land
+        /// where there is no landing pad.
+        pub fn encodeRetReg(rn: GeneralReg) u32 {
+            return 0xD65F0000 | (@as(u32, rn.enc()) << 5);
+        }
+
         /// BR Xn (branch to the address in a register)
         pub fn brReg(self: *Self, reg: GeneralReg) Allocator.Error!void {
             // BR <Xn>
@@ -806,6 +814,13 @@ pub fn Emit(comptime machine_abi: Abi) type {
                 (@as(u32, reg.enc()) << 5) |
                 0b00000;
             try self.emit32(inst);
+        }
+
+        /// BTI c: the landing pad an indirect call (BLR, or BR through X16
+        /// or X17) may enter a BTI-guarded page at. It sits in the hint
+        /// space, so a CPU without BTI runs it as a NOP.
+        pub fn btiC(self: *Self) Allocator.Error!void {
+            try self.emit32(bti_c_instruction);
         }
 
         /// BLR Xn (branch with link to register - call to address in register)
@@ -956,6 +971,41 @@ pub fn Emit(comptime machine_abi: Abi) type {
             std.debug.assert(dst != base);
             try self.movRegImm64(dst, @bitCast(@as(i64, offset)));
             try self.addRegRegReg(.w64, dst, base, dst);
+        }
+
+        /// LDXR Xt, [Xn]: 64-bit load-exclusive with no ordering semantics.
+        pub fn ldxr(self: *Self, dst: GeneralReg, base: GeneralReg) Allocator.Error!void {
+            try self.emitLoadOrdered(0xC85F7C00, dst, base);
+        }
+
+        /// LDAXR Xt, [Xn]: 64-bit load-acquire exclusive.
+        pub fn ldaxr(self: *Self, dst: GeneralReg, base: GeneralReg) Allocator.Error!void {
+            try self.emitLoadOrdered(0xC85FFC00, dst, base);
+        }
+
+        /// STXR Ws, Xt, [Xn]: 64-bit store-exclusive with no ordering
+        /// semantics. `status` receives 0 on success and 1 when the exclusive
+        /// monitor was lost; it must differ from `src` and `base`.
+        pub fn stxr(self: *Self, status: GeneralReg, src: GeneralReg, base: GeneralReg) Allocator.Error!void {
+            try self.emitStoreExclusive(0xC8007C00, status, src, base);
+        }
+
+        /// STLXR Ws, Xt, [Xn]: 64-bit store-release exclusive. `status` is
+        /// as for `stxr`.
+        pub fn stlxr(self: *Self, status: GeneralReg, src: GeneralReg, base: GeneralReg) Allocator.Error!void {
+            try self.emitStoreExclusive(0xC800FC00, status, src, base);
+        }
+
+        fn emitLoadOrdered(self: *Self, opcode: u32, dst: GeneralReg, base: GeneralReg) Allocator.Error!void {
+            try self.emit32(opcode | (@as(u32, base.enc()) << 5) | dst.enc());
+        }
+
+        fn emitStoreExclusive(self: *Self, opcode: u32, status: GeneralReg, src: GeneralReg, base: GeneralReg) Allocator.Error!void {
+            std.debug.assert(status != src and status != base);
+            try self.emit32(opcode |
+                (@as(u32, status.enc()) << 16) |
+                (@as(u32, base.enc()) << 5) |
+                src.enc());
         }
 
         /// LDR (load register) with unsigned offset
@@ -1185,6 +1235,15 @@ pub fn Emit(comptime machine_abi: Abi) type {
             const scratch = addressScratchReg(base, null);
             try self.emitAddressOffset(scratch, base, offset);
             try self.ldurRegMem(width, dst, scratch, 0);
+        }
+
+        /// LDAR <Xt|Wt>, [<Xn|SP>]: load with acquire ordering. Takes no
+        /// offset, so `base` holds the exact address.
+        pub fn ldarRegMem(self: *Self, width: RegisterWidth, dst: GeneralReg, base: GeneralReg) Allocator.Error!void {
+            // size 001000 1 1 0 11111 1 11111 Rn Rt
+            const size: u32 = if (width == .w64) 0b11 else 0b10;
+            const inst: u32 = (size << 30) | 0x08DFFC00 | (@as(u32, base.enc()) << 5) | dst.enc();
+            try self.emit32(inst);
         }
 
         /// STR with signed offset (i32)
@@ -1925,6 +1984,26 @@ test "mov reg, reg" {
     try std.testing.expectEqualSlices(u8, &[_]u8{ 0xE0, 0x03, 0x01, 0xAA }, asm_buf.buf.items);
 }
 
+test "exclusive loads and stores encode 64-bit accesses" {
+    var asm_buf = LinuxEmit.init(std.testing.allocator);
+    defer asm_buf.deinit();
+
+    // ldxr x1, [x2] = 0xC85F7C41
+    try asm_buf.ldxr(.X1, .X2);
+    // stxr w3, x1, [x2] = 0xC8037C41
+    try asm_buf.stxr(.X3, .X1, .X2);
+    // ldaxr x1, [x2] = 0xC85FFC41
+    try asm_buf.ldaxr(.X1, .X2);
+    // stlxr w3, x1, [x2] = 0xC803FC41
+    try asm_buf.stlxr(.X3, .X1, .X2);
+    try std.testing.expectEqualSlices(u8, &[_]u8{
+        0x41, 0x7C, 0x5F, 0xC8,
+        0x41, 0x7C, 0x03, 0xC8,
+        0x41, 0xFC, 0x5F, 0xC8,
+        0x41, 0xFC, 0x03, 0xC8,
+    }, asm_buf.buf.items);
+}
+
 test "movz" {
     var asm_buf = LinuxEmit.init(std.testing.allocator);
     defer asm_buf.deinit();
@@ -2012,6 +2091,28 @@ test "packed integer scalar lane bridges" {
     // umov w10, v9.h[5]
     try asm_buf.extractVectorLaneUnsigned(.X10, .V9, 16, 5);
     try std.testing.expectEqualSlices(u8, &[_]u8{ 0x2A, 0x3D, 0x16, 0x0E }, asm_buf.buf.items);
+}
+
+test "mul and umulh encode the low and high halves of a 64-bit product" {
+    var asm_buf = LinuxEmit.init(std.testing.allocator);
+    defer asm_buf.deinit();
+
+    // mul x3, x4, x5 = 0x9B057C83; umulh x0, x1, x2 = 0x9BC27C20;
+    // umulh x26, x27, x28 = 0x9BDC7F7A
+    try asm_buf.mulRegRegReg(.w64, .X3, .X4, .X5);
+    try asm_buf.umulhRegRegReg(.X0, .X1, .X2);
+    try asm_buf.umulhRegRegReg(.X26, .X27, .X28);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0x83, 0x7C, 0x05, 0x9B, 0x20, 0x7C, 0xC2, 0x9B, 0x7A, 0x7F, 0xDC, 0x9B }, asm_buf.buf.items);
+}
+
+test "ldar encodes acquire loads" {
+    var asm_buf = LinuxEmit.init(std.testing.allocator);
+    defer asm_buf.deinit();
+
+    // ldar x0, [x1] = 0xC8DFFC20; ldar w2, [x3] = 0x88DFFC62
+    try asm_buf.ldarRegMem(.w64, .X0, .X1);
+    try asm_buf.ldarRegMem(.w32, .X2, .X3);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0x20, 0xFC, 0xDF, 0xC8, 0x62, 0xFC, 0xDF, 0x88 }, asm_buf.buf.items);
 }
 
 test "signed-offset memory helpers use exact byte offsets" {

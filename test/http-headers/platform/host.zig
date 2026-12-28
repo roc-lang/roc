@@ -261,7 +261,7 @@ fn cMain(argc: c_int, argv: [*][*:0]u8) callconv(.c) c_int {
 
 fn linuxStartMain(argc: usize, argv: [*][*:0]u8) callconv(.c) c_int {
     @disableInstrumentation();
-    builtins.linux_static_pie.relocate(argc, argv);
+    builtins.static_pie.relocate(argc, argv);
     return serverMain();
 }
 

@@ -1,12 +1,12 @@
 # META
 ~~~ini
-description=Pipe and legacy arrow postfix precedence
+description=Pipe postfix precedence
 type=expr
 ~~~
 # SOURCE
 ~~~roc
 (foo |> bar(baz).blah(), foo |> bar(baz)
-    .blah(), foo->bar(baz).blah(), value |> (|x| x))
+    .blah(), value |> (|x| x))
 ~~~
 # EXPECTED
 NIL
@@ -15,7 +15,7 @@ NIL
 # TOKENS
 ~~~zig
 OpenRound,LowerIdent,OpPizza,LowerIdent,NoSpaceOpenRound,LowerIdent,CloseRound,NoSpaceDotLowerIdent,NoSpaceOpenRound,CloseRound,Comma,LowerIdent,OpPizza,LowerIdent,NoSpaceOpenRound,LowerIdent,CloseRound,
-DotLowerIdent,NoSpaceOpenRound,CloseRound,Comma,LowerIdent,OpArrow,LowerIdent,NoSpaceOpenRound,LowerIdent,CloseRound,NoSpaceDotLowerIdent,NoSpaceOpenRound,CloseRound,Comma,LowerIdent,OpPizza,OpenRound,OpBar,LowerIdent,OpBar,LowerIdent,CloseRound,CloseRound,
+DotLowerIdent,NoSpaceOpenRound,CloseRound,Comma,LowerIdent,OpPizza,OpenRound,OpBar,LowerIdent,OpBar,LowerIdent,CloseRound,CloseRound,
 EndOfFile,
 ~~~
 # PARSE
@@ -37,14 +37,6 @@ EndOfFile,
 					(e-ident (raw "bar"))
 					(e-ident (raw "baz")))))
 		(args))
-	(e-method-call (method ".blah")
-		(receiver
-			(e-arrow-call
-				(e-ident (raw "foo"))
-				(e-apply
-					(e-ident (raw "bar"))
-					(e-ident (raw "baz")))))
-		(args))
 	(e-arrow-call
 		(e-ident (raw "value"))
 		(e-lambda
@@ -58,7 +50,6 @@ EndOfFile,
 	foo |> bar(baz).blah(),
 	foo |> bar(baz)
 		.blah(),
-	(foo |> bar(baz)).blah(),
 	value |> (|x| x),
 )
 ~~~
@@ -80,13 +71,6 @@ EndOfFile,
 					(e-runtime-error (tag "ident_not_in_scope"))
 					(e-runtime-error (tag "ident_not_in_scope"))))
 			(args))
-		(e-method-call (method "blah")
-			(receiver
-				(e-call
-					(e-runtime-error (tag "ident_not_in_scope"))
-					(e-runtime-error (tag "ident_not_in_scope"))
-					(e-runtime-error (tag "ident_not_in_scope"))))
-			(args))
 		(e-call
 			(e-lambda
 				(args
@@ -97,5 +81,5 @@ EndOfFile,
 ~~~
 # TYPES
 ~~~clojure
-(expr (type "(Error, Error, Error, Error)"))
+(expr (type "(Error, Error, Error)"))
 ~~~

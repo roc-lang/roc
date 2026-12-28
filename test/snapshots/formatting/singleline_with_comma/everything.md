@@ -95,9 +95,9 @@ NON EXHAUSTIVE MATCH - everything.md:23:2:23:7
 			(annotated symbol-unqualified "b")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_b")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "everything.md") (start 24 10) (end 24 11) (annotation error) (line-text "\t\tZ1((a, b,)) => a"))))
 	(report
@@ -109,9 +109,9 @@ NON EXHAUSTIVE MATCH - everything.md:23:2:23:7
 			(annotated symbol-unqualified "b")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_b")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "everything.md") (start 25 9) (end 25 10) (annotation error) (line-text "\t\tZ2(a, b,) => a"))))
 	(report
@@ -123,9 +123,9 @@ NON EXHAUSTIVE MATCH - everything.md:23:2:23:7
 			(annotated symbol-unqualified "b")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
-			(annotated symbol-unqualified "_b")
-			(reflow " to suppress this warning.")
+			(reflow "If this field's value is intentionally unused, write the field as ")
+			(annotated code "b: _b")
+			(reflow ".")
 			(line-break)
 			(source-region (file "everything.md") (start 26 11) (end 26 12) (annotation error) (line-text "\t\tZ3({ a, b, }) => a"))))
 	(report
@@ -137,9 +137,9 @@ NON EXHAUSTIVE MATCH - everything.md:23:2:23:7
 			(annotated symbol-unqualified "b")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_b")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "everything.md") (start 27 10) (end 27 11) (annotation error) (line-text "\t\tZ4([a, b,]) => a"))))
 	(report
@@ -151,9 +151,9 @@ NON EXHAUSTIVE MATCH - everything.md:23:2:23:7
 			(annotated symbol-unqualified "h1")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_h1")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "everything.md") (start 17 2) (end 17 4) (annotation error) (line-text "\th1 = { h11: x, h12: x, h13: { h131: x, h132: y, }, }"))))
 	(report
@@ -165,9 +165,9 @@ NON EXHAUSTIVE MATCH - everything.md:23:2:23:7
 			(annotated symbol-unqualified "h2")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_h2")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "everything.md") (start 18 2) (end 18 4) (annotation error) (line-text "\th2 = h(x, y,)"))))
 	(report
@@ -179,9 +179,9 @@ NON EXHAUSTIVE MATCH - everything.md:23:2:23:7
 			(annotated symbol-unqualified "h3")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_h3")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "everything.md") (start 19 2) (end 19 4) (annotation error) (line-text "\th3 = A(x, y,)"))))
 	(report
@@ -193,9 +193,9 @@ NON EXHAUSTIVE MATCH - everything.md:23:2:23:7
 			(annotated symbol-unqualified "h4")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_h4")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "everything.md") (start 20 2) (end 20 4) (annotation error) (line-text "\th4 = [x, y,]"))))
 	(report
@@ -207,9 +207,9 @@ NON EXHAUSTIVE MATCH - everything.md:23:2:23:7
 			(annotated symbol-unqualified "h5")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_h5")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "everything.md") (start 21 2) (end 21 4) (annotation error) (line-text "\th5 = (x, y,)"))))
 	(report
@@ -640,7 +640,7 @@ h = |
 (can-ir
 	(d-let
 		(p-assign (ident "g"))
-		(e-runtime-error (tag "erroneous_value_expr"))
+		(e-anno-only)
 		(annotation
 			(ty-fn (effectful false)
 				(ty-rigid-var (name "e"))
@@ -680,7 +680,7 @@ h = |
 												(p-assign (ident "y"))))))))))
 				(s-let
 					(p-assign (ident "h2"))
-					(e-call (constraint-fn-var 364)
+					(e-call (constraint-fn-var 356)
 						(e-lookup-local
 							(p-assign (ident "h")))
 						(e-lookup-local

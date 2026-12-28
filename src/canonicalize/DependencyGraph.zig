@@ -139,9 +139,9 @@ pub const ResolvedDispatchTarget = struct {
     /// The dispatch this one was derived for (a component of a derived
     /// method, comparison, or hash), whose demand includes this one's.
     parent_fn_var: collections.OptionalId(Var),
-    /// The expression that introduced the dispatch. A structural comparison
-    /// or hash carries no callable variable of its own, so its component
-    /// dispatches are found through the expression they serve.
+    /// The expression that introduced the dispatch. A derived comparison or
+    /// hash selects no method of its own, so its component dispatches are
+    /// found through the expression they serve.
     intro_expr: collections.OptionalId(CIR.Expr.Idx),
     target: Target,
 
@@ -435,9 +435,13 @@ const DemandAnalyzer = struct {
     graph_def_set: collections.DenseMap(CIR.Def.Idx, void),
     pattern_to_def: collections.DenseMap(CIR.Pattern.Idx, CIR.Def.Idx),
     resolved_dispatch: std.AutoHashMapUnmanaged(Var, DispatchResolution) = .{},
-    /// Dispatch roots by the expression that introduced them, for the
-    /// structural comparisons and hashes whose nodes carry no callable.
+    /// Dispatch roots by the expression that introduced them, for the derived
+    /// comparisons and hashes.
     dispatch_by_intro: std.AutoHashMapUnmanaged(CIR.Expr.Idx, std.ArrayListUnmanaged(Var)) = .{},
+    /// The callable roots of the derived comparisons and hashes whose nodes
+    /// stay dispatches because their components have evidence
+    /// (`ModuleEnv.structural_components`).
+    derived_comparisons: collections.DenseMap(Var, void),
     /// Present once checking has run: function values then demand their
     /// bodies whenever their holder can invoke them (design.md "Function
     /// Values In Strict Demand"). Before checking, nothing is known of what
@@ -496,6 +500,7 @@ const DemandAnalyzer = struct {
             .graph_def_set = .init(allocator),
             .pattern_to_def = .init(allocator),
             .foreign = foreign,
+            .derived_comparisons = .init(allocator),
             .scheme_use_by_node = .init(allocator),
             .summaries = .init(allocator),
             .active_lambdas = .init(allocator),
@@ -552,13 +557,17 @@ const DemandAnalyzer = struct {
             }
         }
 
+        for (cir.structural_components.items()) |component| {
+            try analyzer.derived_comparisons.put(cir.types.resolveVar(@fromBackingInt(@intCast(component.parent_fn_var))).var_, {});
+        }
+
         for (cir.scheme_uses.items(), 0..) |record, record_index| {
             switch (@as(ModuleEnv.SchemeUseRecord.Slot, @fromBackingInt(@intCast(record.slot_kind)))) {
                 .value_use, .shared_value_use => {
                     const entry = try analyzer.scheme_use_by_node.getOrPut(@fromBackingInt(@intCast(record.node_idx)));
                     if (!entry.found_existing) entry.value_ptr.* = @intCast(record_index);
                 },
-                .nested_function_use, .dispatch_target, .recursive_dispatch_target, .recursive_reference, .recursive_value_reference, .where_method_use, .platform_requirement => {},
+                .nested_function_use, .dispatch_target, .recursive_dispatch_target, .recursive_reference, .where_method_use, .platform_requirement => {},
             }
         }
 
@@ -583,6 +592,7 @@ const DemandAnalyzer = struct {
         self.graph_def_set.deinit();
         var resolved_iter = self.resolved_dispatch.valueIterator();
         while (resolved_iter.next()) |resolution| resolution.deinit(self.allocator);
+        self.derived_comparisons.deinit();
         self.resolved_dispatch.deinit(self.allocator);
         var intro_iter = self.dispatch_by_intro.valueIterator();
         while (intro_iter.next()) |roots| roots.deinit(self.allocator);
@@ -788,48 +798,78 @@ const DemandAnalyzer = struct {
     /// when it can invoke a function value it does not name. A call through
     /// a binder that no call site's argument resolved is such an invocation.
     fn expandDeps(self: *DemandAnalyzer, demand: *DemandSummary) std.mem.Allocator.Error!void {
-        var visited = collections.DenseMap(CIR.Expr.Idx, void).init(self.allocator);
-        defer visited.deinit();
-        var pending = std.ArrayList(CIR.Expr.Idx).empty;
-        defer pending.deinit(self.allocator);
+        var expansion = Expansion.init(self.allocator);
+        defer expansion.deinit(self.allocator);
+        try self.startExpansion(demand, &expansion);
+        try self.drainExpansion(demand, &expansion, null);
+    }
+
+    /// The lambdas one demand's expansion has visited and has yet to visit.
+    /// Kept across calls, it lets function values that join the demand
+    /// later be expanded without revisiting what was already expanded.
+    const Expansion = struct {
+        visited: collections.DenseMap(CIR.Expr.Idx, void),
+        pending: std.ArrayList(CIR.Expr.Idx) = .empty,
+
+        fn init(allocator: std.mem.Allocator) Expansion {
+            return .{ .visited = .init(allocator) };
+        }
+
+        fn deinit(expansion: *Expansion, allocator: std.mem.Allocator) void {
+            expansion.visited.deinit();
+            expansion.pending.deinit(allocator);
+        }
+    };
+
+    /// Queue a demand's own roots: the lambdas it reaches through
+    /// `deps_from`, and the function values it holds when it invokes.
+    fn startExpansion(self: *DemandAnalyzer, demand: *DemandSummary, expansion: *Expansion) std.mem.Allocator.Error!void {
         var roots = demand.deps_from.keyIterator();
-        while (roots.next()) |lambda_idx| try pending.append(self.allocator, lambda_idx.*);
+        while (roots.next()) |lambda_idx| try expansion.pending.append(self.allocator, lambda_idx.*);
         if (self.foreign != null and demand.called_patterns.count() != 0) demand.invokes = true;
-        while (true) {
-            while (pending.pop()) |lambda_idx| {
-                if ((try visited.getOrPut(lambda_idx)).found_existing) continue;
-                const summary = self.summaries.getPtr(lambda_idx) orelse continue;
-                var deps = summary.deps.keyIterator();
-                while (deps.next()) |def_idx| _ = try demand.addDep(self.allocator, def_idx.*);
-                var callees = summary.deps_from.keyIterator();
-                while (callees.next()) |callee| try pending.append(self.allocator, callee.*);
-                if (self.foreign == null) continue;
-                var values = summary.fn_values.keyIterator();
-                while (values.next()) |value| _ = try demand.addFnValue(self.allocator, value.*);
-                if (summary.invokes) demand.invokes = true;
+        if (demand.invokes) try self.queueFnValues(demand, expansion);
+    }
+
+    /// Expand every queued lambda into `demand`, queueing each function
+    /// value that joins it while it invokes. `new_deps`, when given, records
+    /// each graph dep newly added.
+    fn drainExpansion(
+        self: *DemandAnalyzer,
+        demand: *DemandSummary,
+        expansion: *Expansion,
+        new_deps: ?*std.ArrayList(CIR.Def.Idx),
+    ) std.mem.Allocator.Error!void {
+        while (expansion.pending.pop()) |lambda_idx| {
+            if ((try expansion.visited.getOrPut(lambda_idx)).found_existing) continue;
+            const summary = self.summaries.getPtr(lambda_idx) orelse continue;
+            var deps = summary.deps.keyIterator();
+            while (deps.next()) |def_idx| {
+                if (!try demand.addDep(self.allocator, def_idx.*)) continue;
+                if (new_deps) |added| try added.append(self.allocator, def_idx.*);
             }
-            if (!try self.invokeFnValues(demand, &visited, &pending)) return;
+            var callees = summary.deps_from.keyIterator();
+            while (callees.next()) |callee| try expansion.pending.append(self.allocator, callee.*);
+            if (self.foreign == null) continue;
+            var values = summary.fn_values.keyIterator();
+            while (values.next()) |value| {
+                if (!try demand.addFnValue(self.allocator, value.*)) continue;
+                if (demand.invokes) try expansion.pending.append(self.allocator, value.*);
+            }
+            if (summary.invokes and !demand.invokes) {
+                demand.invokes = true;
+                try self.queueFnValues(demand, expansion);
+            }
         }
     }
 
-    /// When `demand` can invoke a function value it does not name, queue
-    /// every function value it reaches that `visited` has not expanded; true
-    /// when any was queued.
-    fn invokeFnValues(
-        self: *DemandAnalyzer,
-        demand: *const DemandSummary,
-        visited: *const collections.DenseMap(CIR.Expr.Idx, void),
-        pending: *std.ArrayList(CIR.Expr.Idx),
-    ) std.mem.Allocator.Error!bool {
-        if (!demand.invokes) return false;
-        var queued = false;
+    /// Queue every function value `demand` holds that `expansion` has not
+    /// visited.
+    fn queueFnValues(self: *DemandAnalyzer, demand: *const DemandSummary, expansion: *Expansion) std.mem.Allocator.Error!void {
         var values = demand.fn_values.keyIterator();
         while (values.next()) |value| {
-            if (visited.contains(value.*)) continue;
-            try pending.append(self.allocator, value.*);
-            queued = true;
+            if (expansion.visited.contains(value.*)) continue;
+            try expansion.pending.append(self.allocator, value.*);
         }
-        return queued;
     }
 
     fn addGraphDep(self: *DemandAnalyzer, out: *DemandSummary, def_idx: CIR.Def.Idx) std.mem.Allocator.Error!void {
@@ -1027,8 +1067,8 @@ const DemandAnalyzer = struct {
         /// the called lambda's demand summary, or record an unresolved
         /// called pattern.
         apply_call_target: struct { func: CIR.Expr.Idx, args: CIR.Expr.Span },
-        /// The summary-application half of a called-pattern argument (the
-        /// argument's construction visit is pushed separately).
+        /// Apply the summary of the value a call passes for a parameter the
+        /// callee calls. The call's operands were already visited.
         apply_called_value: CIR.Expr.Idx,
         /// Apply one selected dispatch target's demand summary to the frame
         /// whose dispatch selected it. A target whose summary job has not run
@@ -1246,8 +1286,8 @@ const DemandAnalyzer = struct {
         var called_iter = summary.called_patterns.keyIterator();
         while (called_iter.next()) |pattern_idx| {
             if (self.callArgForPattern(lambda_idx, call_args, pattern_idx.*)) |arg_expr| {
+                // The call visited its arguments before applying its target.
                 try walk.push(self.allocator, .{ .apply_called_value = arg_expr });
-                try walk.push(self.allocator, .{ .visit = arg_expr });
             } else {
                 _ = try into.addCalledPattern(self.allocator, pattern_idx.*);
             }
@@ -1500,7 +1540,7 @@ const DemandAnalyzer = struct {
             },
             .e_dispatch_call => {
                 const call = self.cir.store.exprView(expr_idx).e_dispatch_call.decode();
-                try self.applyDispatchRequirement(walk, current, call.constraint_fn_var, null);
+                try self.applyExprDispatch(walk, current, expr_idx, call.constraint_fn_var);
                 try self.pushExprSpanReversed(walk, call.args);
                 try walk.push(self.allocator, .{ .visit = call.receiver });
             },
@@ -1525,7 +1565,7 @@ const DemandAnalyzer = struct {
             },
             .e_method_eq => {
                 const eq = self.cir.store.exprView(expr_idx).e_method_eq.decode();
-                try self.applyDispatchRequirement(walk, current, eq.constraint_fn_var, null);
+                try self.applyExprDispatch(walk, current, expr_idx, eq.constraint_fn_var);
                 try walk.push(self.allocator, .{ .visit = eq.lhs });
                 try walk.push(self.allocator, .{ .visit = eq.rhs });
             },
@@ -1541,7 +1581,7 @@ const DemandAnalyzer = struct {
             },
             .e_type_dispatch_call => {
                 const call = self.cir.store.exprView(expr_idx).e_type_dispatch_call.decode();
-                try self.applyDispatchRequirement(walk, current, call.constraint_fn_var, null);
+                try self.applyExprDispatch(walk, current, expr_idx, call.constraint_fn_var);
                 try self.pushExprSpanReversed(walk, call.args);
             },
             .e_tuple_access => try walk.push(self.allocator, .{ .visit = self.cir.store.exprView(expr_idx).e_tuple_access.get(.tuple) }),
@@ -1750,8 +1790,23 @@ const DemandAnalyzer = struct {
         try self.beginApplyLambdaSummary(walk, current, lambda_idx, no_source_args, null, retry);
     }
 
-    /// Apply every dispatch derived for a structural comparison or hash: the
-    /// node itself has no callable, so its components are found through the
+    /// Apply the dispatch an expression makes. A derived comparison or hash
+    /// evaluates its components' dispatches.
+    fn applyExprDispatch(
+        self: *DemandAnalyzer,
+        walk: *Walk,
+        current: *DemandSummary,
+        expr_idx: CIR.Expr.Idx,
+        fn_var: Var,
+    ) std.mem.Allocator.Error!void {
+        try self.applyDispatchRequirement(walk, current, fn_var, null);
+        if (self.derived_comparisons.count() == 0) return;
+        if (!self.derived_comparisons.contains(self.cir.types.resolveVar(fn_var).var_)) return;
+        try self.applyIntroducedDispatches(walk, current, expr_idx);
+    }
+
+    /// Apply every dispatch derived for a derived comparison or hash, which
+    /// selects no method of its own: its components are found through the
     /// expression they serve.
     fn applyIntroducedDispatches(
         self: *DemandAnalyzer,
@@ -2039,6 +2094,16 @@ pub fn buildUncheckedGroupDependencyGraph(
     return graph;
 }
 
+/// A value definition whose demand can invoke a function value it does not
+/// name, with the expansion of its demand kept to continue.
+const Invoker = struct {
+    index: u32,
+    expansion: DemandAnalyzer.Expansion,
+};
+
+/// `read_by` for a definition no invoker has read yet.
+const no_reader = std.math.maxInt(u32);
+
 /// Build the strict-demand graph after checking. This is the same demand
 /// analysis `buildUncheckedGroupDependencyGraph` runs, over every definition
 /// and with checker-produced inputs: the selected
@@ -2074,35 +2139,61 @@ pub fn buildCheckedDependencyGraph(
     }
     var position = std.AutoHashMapUnmanaged(CIR.Def.Idx, u32).empty;
     defer position.deinit(allocator);
-    for (defs_slice, demands, 0..) |def_idx, *demand, index| {
-        try position.put(allocator, def_idx, @intCast(index));
+    try position.ensureTotalCapacity(allocator, @intCast(defs_slice.len));
+    for (defs_slice, 0..) |def_idx, index| position.putAssumeCapacity(def_idx, @intCast(index));
+    const is_value = try allocator.alloc(bool, defs_slice.len);
+    defer allocator.free(is_value);
+    var invokers = std.ArrayList(Invoker).empty;
+    defer {
+        for (invokers.items) |*invoker| invoker.expansion.deinit(allocator);
+        invokers.deinit(allocator);
+    }
+    for (defs_slice, demands, is_value, 0..) |def_idx, *demand, *value, index| {
         try analyzer.collectDefDependencies(def_idx, demand);
-        try analyzer.expandDeps(demand);
+        value.* = analyzer.lambdaFromDef(def_idx) == null;
+        var expansion = DemandAnalyzer.Expansion.init(allocator);
+        var kept = false;
+        defer if (!kept) expansion.deinit(allocator);
+        try analyzer.startExpansion(demand, &expansion);
+        try analyzer.drainExpansion(demand, &expansion, null);
+        if (value.* and demand.invokes) {
+            try invokers.append(allocator, .{ .index = @intCast(index), .expansion = expansion });
+            kept = true;
+        }
     }
 
     // A value read by another value hands it every function value it holds,
     // and a value that can invoke a function value it does not name reaches
-    // the bodies of all it holds. Both only grow, so iterate to the fixpoint.
-    var reads = std.ArrayList(CIR.Def.Idx).empty;
-    defer reads.deinit(allocator);
-    var changed = true;
-    while (changed) {
-        changed = false;
-        for (defs_slice, demands) |def_idx, *demand| {
-            if (analyzer.lambdaFromDef(def_idx) != null) continue;
-            const before = .{ demand.deps.count(), demand.fn_values.count(), demand.invokes };
-            reads.clearRetainingCapacity();
-            var dep_iter = demand.deps.keyIterator();
-            while (dep_iter.next()) |dep| try reads.append(allocator, dep.*);
-            for (reads.items) |dep| {
-                if (dep == def_idx or analyzer.lambdaFromDef(dep) != null) continue;
-                const read = &demands[position.get(dep).?];
-                var values = read.fn_values.keyIterator();
-                while (values.next()) |value| _ = try demand.addFnValue(allocator, value.*);
+    // the bodies of all it holds. Only those bodies' demands become edges,
+    // so only a value that invokes gathers what it holds: everything held by
+    // the values it reads, directly or through other values, and by the
+    // bodies it then reaches.
+    const read_by = try allocator.alloc(u32, defs_slice.len);
+    defer allocator.free(read_by);
+    @memset(read_by, no_reader);
+    var pending_reads = std.ArrayList(u32).empty;
+    defer pending_reads.deinit(allocator);
+    var new_deps = std.ArrayList(CIR.Def.Idx).empty;
+    defer new_deps.deinit(allocator);
+    for (invokers.items) |*invoker| {
+        const demand = &demands[invoker.index];
+        read_by[invoker.index] = invoker.index;
+        var dep_iter = demand.deps.keyIterator();
+        while (dep_iter.next()) |dep| try pending_reads.append(allocator, position.get(dep.*).?);
+        while (pending_reads.items.len != 0) {
+            while (pending_reads.pop()) |read| {
+                if (!is_value[read] or read_by[read] == invoker.index) continue;
+                read_by[read] = invoker.index;
+                var values = demands[read].fn_values.keyIterator();
+                while (values.next()) |fn_value| {
+                    if (try demand.addFnValue(allocator, fn_value.*)) try invoker.expansion.pending.append(allocator, fn_value.*);
+                }
+                var read_deps = demands[read].deps.keyIterator();
+                while (read_deps.next()) |dep| try pending_reads.append(allocator, position.get(dep.*).?);
             }
-            try analyzer.expandDeps(demand);
-            const after = .{ demand.deps.count(), demand.fn_values.count(), demand.invokes };
-            if (!std.meta.eql(before, after)) changed = true;
+            new_deps.clearRetainingCapacity();
+            try analyzer.drainExpansion(demand, &invoker.expansion, &new_deps);
+            for (new_deps.items) |dep| try pending_reads.append(allocator, position.get(dep).?);
         }
     }
 

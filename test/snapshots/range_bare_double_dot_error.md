@@ -28,6 +28,7 @@ NOT A RANGE OPERATOR - range_bare_double_dot_error.md:1:8:1:9
 			(line-break)
 			(text "For example:")
 			(line-break)
+			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "1..<10")

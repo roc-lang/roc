@@ -30,15 +30,11 @@ INVALID NUMBER - fuzz_crash_103.md:2:4:2:12
 			(line-break)
 			(text "For example:")
 			(line-break)
+			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "(x, y)")
 			(annotation-end)
-			(line-break)
-			(line-break)
-			(text "I found ")
-			(annotated code "1E483647")
-			(text " here.")
 			(line-break)
 			(line-break)
 			(source-region (file "fuzz_crash_103.md") (start 2 4) (end 2 12) (annotation error) (line-text "({}1E483647)}"))))
@@ -47,9 +43,22 @@ INVALID NUMBER - fuzz_crash_103.md:2:4:2:12
 		(title "Effectful Function Name")
 		(region (start 1 1) (end 1 9))
 		(headline
-			(reflow "This function performs an effect, so its name must end in `!`."))
+			(reflow "This function")
+			(reflow " ")
+			(reflow "calls an effectful function")
+			(reflow ",")
+			(reflow " so there must be a")
+			(reflow " ")
+			(annotated code "!")
+			(reflow " ")
+			(reflow "at the end of its name."))
 		(document
 			(source-region (file "fuzz_crash_103.md") (start 1 1) (end 1 9) (annotation warning) (line-text "topThunk=||echo!(\"\")main!=|_|{thunk=||echo!(\"\")thunk()topThunk()"))
+			(line-break)
+			(line-break)
+			(reflow "It calls an effectful function here:")
+			(line-break)
+			(source-region (file "fuzz_crash_103.md") (start 1 12) (end 1 21) (annotation warning) (line-text "topThunk=||echo!(\"\")main!=|_|{thunk=||echo!(\"\")thunk()topThunk()"))
 			(line-break)
 			(line-break)
 			(reflow "Add a trailing")
@@ -62,9 +71,22 @@ INVALID NUMBER - fuzz_crash_103.md:2:4:2:12
 		(title "Effectful Function Name")
 		(region (start 1 31) (end 1 36))
 		(headline
-			(reflow "This function performs an effect, so its name must end in `!`."))
+			(reflow "This function")
+			(reflow " ")
+			(reflow "calls an effectful function")
+			(reflow ",")
+			(reflow " so there must be a")
+			(reflow " ")
+			(annotated code "!")
+			(reflow " ")
+			(reflow "at the end of its name."))
 		(document
 			(source-region (file "fuzz_crash_103.md") (start 1 31) (end 1 36) (annotation warning) (line-text "topThunk=||echo!(\"\")main!=|_|{thunk=||echo!(\"\")thunk()topThunk()"))
+			(line-break)
+			(line-break)
+			(reflow "It calls an effectful function here:")
+			(line-break)
+			(source-region (file "fuzz_crash_103.md") (start 1 39) (end 1 48) (annotation warning) (line-text "topThunk=||echo!(\"\")main!=|_|{thunk=||echo!(\"\")thunk()topThunk()"))
 			(line-break)
 			(line-break)
 			(reflow "Add a trailing")
@@ -147,7 +169,7 @@ main! = |_| {
 (can-ir
 	(d-let
 		(p-assign (ident "echo!"))
-		(e-hosted-lambda (symbol "echo!")
+		(e-hosted-lambda (symbol "roc_default_echo_line")
 			(args
 				(p-assign (ident "_echo_arg"))))
 		(annotation
@@ -158,7 +180,7 @@ main! = |_| {
 		(p-assign (ident "topThunk"))
 		(e-lambda
 			(args)
-			(e-call (constraint-fn-var 260)
+			(e-call (constraint-fn-var 247)
 				(e-lookup-local
 					(p-assign (ident "echo!")))
 				(e-string
@@ -173,17 +195,17 @@ main! = |_| {
 					(p-assign (ident "thunk"))
 					(e-lambda
 						(args)
-						(e-call (constraint-fn-var 263)
+						(e-call (constraint-fn-var 250)
 							(e-lookup-local
 								(p-assign (ident "echo!")))
 							(e-string
 								(e-literal (string ""))))))
 				(s-expr
-					(e-call (constraint-fn-var 264)
+					(e-call (constraint-fn-var 251)
 						(e-lookup-local
 							(p-assign (ident "thunk")))))
 				(s-expr
-					(e-call (constraint-fn-var 268)
+					(e-call (constraint-fn-var 255)
 						(e-lookup-local
 							(p-assign (ident "topThunk")))))
 				(e-tuple

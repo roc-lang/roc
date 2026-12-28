@@ -85,6 +85,9 @@ is_function_boundary: bool,
 /// The type name associated with this scope (if this scope is for an associated block)
 /// null for regular scopes, set for scopes created by processAssociatedBlock
 associated_type_name: ?Ident.Idx,
+/// Whether this scope is for an associated block and the item of it being
+/// canonicalized is a method, one whose body is a lambda.
+in_method: bool,
 
 /// Initialize the scope
 pub fn init(is_function_boundary: bool) Scope {
@@ -99,6 +102,7 @@ pub fn init(is_function_boundary: bool) Scope {
         .imported_modules = std.AutoHashMapUnmanaged(Ident.Idx, CIR.Import.Idx){},
         .is_function_boundary = is_function_boundary,
         .associated_type_name = null,
+        .in_method = false,
     };
 }
 
@@ -174,7 +178,8 @@ pub const ExposedItemLookupResult = union(enum) {
 /// Result of introducing an identifier
 pub const IntroduceResult = union(enum) {
     success: void,
-    shadowing_warning: CIR.Pattern.Idx, // The pattern that was shadowed
+    /// The region of the binding that was shadowed.
+    shadowing_warning: Region,
     top_level_var_error: void,
     var_across_function_boundary: CIR.Pattern.Idx,
     /// Reassigning a var declared outside the `expect` whose body is being
@@ -195,7 +200,6 @@ pub const TypeBindingInput = union(enum) {
 /// The outcome of applying type-name binding policy to a scope.
 pub const TypeBindingDecision = union(enum) {
     inserted,
-    inserted_shadowing_parent: TypeBinding,
     replaced_current_external: ExternalTypeBinding,
     /// An `exposing [...]` item replaced the binding the same import's own
     /// alias made. Both name the same import, so this is not a collision.
@@ -466,7 +470,6 @@ pub fn introduceTypeBinding(
                 try scope.type_bindings.put(gpa, name, incoming_binding);
             },
             .inserted,
-            .inserted_shadowing_parent,
             .idempotent_current,
             .rejected_current_conflict,
             .redeclared_current,
@@ -475,20 +478,7 @@ pub fn introduceTypeBinding(
         return decision;
     }
 
-    var shadowed_parent: ?TypeBinding = null;
-    var parent_idx = scope_idx;
-    while (parent_idx > 0) {
-        parent_idx -= 1;
-        if (scopes[parent_idx].type_bindings.get(name)) |parent_binding| {
-            shadowed_parent = parent_binding;
-            break;
-        }
-    }
-
     try scope.type_bindings.put(gpa, name, incoming_binding);
-    if (shadowed_parent) |binding| {
-        return TypeBindingDecision{ .inserted_shadowing_parent = binding };
-    }
     return .inserted;
 }
 

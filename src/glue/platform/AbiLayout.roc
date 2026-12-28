@@ -78,6 +78,15 @@ AbiLayout := {
 			}
 		}
 
+	## Whether a struct holding a C union of the payloads followed by the
+	## discriminant puts the discriminant at its committed offset. A C, Zig or
+	## Rust union pads its size to a multiple of its alignment, so that holds
+	## exactly when the discriminant offset is a multiple of the tag union's
+	## alignment. When it does not, the discriminant sits inside the payload's
+	## alignment padding, and the payload is declared as aligned bytes instead.
+	payload_union_fits : AbiLayout, AbiWidth -> Bool
+	payload_union_fits = |layout, width| layout.discriminant_offset(width) % layout.alignment(width) == 0
+
 	discriminant_size : AbiLayout -> U64
 	discriminant_size = |layout|
 		match layout.details {
