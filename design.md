@@ -8669,7 +8669,7 @@ class the requirement reaches:
   uncommitted tail (the rule below).
 
 Of what waits, the boundary reads only what began to wait inside the constant's
-scope (`Check.BeforeConstant`, `Env.before_constant`). Every class an earlier
+scope (`Check.Env.ScopeStart`). Every class an earlier
 requirement reached belonged to an enclosing scope when the constant's scope
 began, so it has nothing of the constant's to pin. Where the constant's own
 types have since joined such a class, either the class is among the scope's

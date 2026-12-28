@@ -511,6 +511,47 @@ const Rejected = enum {
 /// What the checker's passes over open method choices, and over the literals,
 /// requirements and schemes that wait for them, have looked at, and what its
 /// failures looked up.
+/// Kinds of program whose method calls are on records and tag unions of
+/// top-level constants, each of which waits until the module's end to be
+/// decided.
+const OuterRecord = enum {
+    /// Constants that each compare one shared record.
+    compared,
+    /// Functions that each compare one shared record.
+    compared_in_functions,
+    /// Constants that each compare one shared list of records.
+    compared_in_list,
+    /// Constants that each compare one shared tag union.
+    compared_tags,
+    /// Constants that each encode a record of their own.
+    encoded_own,
+    /// Constants that each encode one shared record.
+    encoded,
+    /// Functions that each encode one shared record.
+    encoded_in_functions,
+    /// Constants that each call a missing method on one shared record.
+    missing_method,
+
+    fn write(self: OuterRecord, w: *std.Io.Writer, count: usize) std.Io.Writer.Error!void {
+        try w.writeAll(switch (self) {
+            .compared, .compared_in_functions, .encoded, .encoded_in_functions, .missing_method => "y = { z: 2.U8 }\n\n",
+            .compared_in_list => "y = [{ z: 2.U8 }]\n\n",
+            .compared_tags => "y = [A(2.U8), B]\n\n",
+            .encoded_own => "",
+        });
+        for (0..count) |i| switch (self) {
+            .compared => try w.print("x{d} = y == {{ z: 3.U8 }}\n\n", .{i}),
+            .compared_in_functions => try w.print("f{d} = |n| y == {{ z: n }}\n\n", .{i}),
+            .compared_in_list => try w.print("x{d} = y == [{{ z: 3.U8 }}]\n\n", .{i}),
+            .compared_tags => try w.print("x{d} = y == [B]\n\n", .{i}),
+            .encoded_own => try w.print("x{d} = Json.to_str({{ z: 2.U8 }})\n\n", .{i}),
+            .encoded => try w.print("x{d} = Json.to_str(y)\n\n", .{i}),
+            .encoded_in_functions => try w.print("f{d} = |s| if s == \"\" s else Json.to_str(y)\n\n", .{i}),
+            .missing_method => try w.print("x{d} = y.nope()\n\n", .{i}),
+        };
+    }
+};
+
 const Work = struct {
     choices: usize,
     waiting: usize,
@@ -647,6 +688,18 @@ fn rejectedWorkOf(shape: Rejected, count: usize) TestEnv.TestEnvError!Work {
     return workIn(&env.checker);
 }
 
+/// The work of checking a program with `count` method calls on records of
+/// top-level constants.
+fn outerRecordWorkOf(shape: OuterRecord, count: usize) TestEnv.TestEnvError!Work {
+    var source = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer source.deinit();
+    try shape.write(&source.writer, count);
+    var env = try TestEnv.init("Test", source.written());
+    defer env.deinit();
+    if (shape != .missing_method) try env.assertNoErrors();
+    return workIn(&env.checker);
+}
+
 fn workIn(checker: *const Check) Work {
     return .{
         .choices = checker.pending_choices.test_work,
@@ -721,6 +774,15 @@ test "issue 14123: rejected calls take linear work" {
     var linear = true;
     for (std.enums.values(Rejected)) |shape| {
         const works = [_]Work{ try rejectedWorkOf(shape, 32), try rejectedWorkOf(shape, 64), try rejectedWorkOf(shape, 128) };
+        if (!growsLinearly(@tagName(shape), works, 0)) linear = false;
+    }
+    try std.testing.expect(linear);
+}
+
+test "issue 14123: method calls on shared records and tag unions take linear work" {
+    var linear = true;
+    for (std.enums.values(OuterRecord)) |shape| {
+        const works = [_]Work{ try outerRecordWorkOf(shape, 32), try outerRecordWorkOf(shape, 64), try outerRecordWorkOf(shape, 128) };
         if (!growsLinearly(@tagName(shape), works, 0)) linear = false;
     }
     try std.testing.expect(linear);

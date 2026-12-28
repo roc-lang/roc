@@ -210,6 +210,7 @@ const ClassObservers = struct {
     fn deinit(self: *ClassObservers, gpa: Allocator) void {
         self.observed.deinit(gpa);
         self.watch.list.deinit(gpa);
+        self.watch.rejoined.deinit(gpa);
         for (&self.events) |*events| events.deinit(gpa);
     }
 
@@ -253,12 +254,14 @@ const ClassObservers = struct {
         if (watched_for == .itself) observed.watched_itself = true;
     }
 
-    /// The variables of `class` are about to belong to another class: stop
-    /// watching it when a consumer watches it only for being a type variable.
-    fn release(self: *ClassObservers, class: DescStore.Idx) bool {
-        if (!self.isWatched(class) or self.of(class).watched_itself) return false;
-        self.observed.items[@backingInt(class)].watched = false;
-        return true;
+    /// The variables of the watched `class` are about to belong to another
+    /// class: stop watching it, and tell what it was watched for.
+    fn release(self: *ClassObservers, class: DescStore.Idx) WatchedFor {
+        const observed = &self.observed.items[@backingInt(class)];
+        const watched_for: WatchedFor = if (observed.watched_itself) .itself else .variable;
+        observed.watched = false;
+        observed.watched_itself = false;
+        return watched_for;
     }
 
     /// `class` holds other content than it did.
@@ -341,20 +344,35 @@ const ClassObservers = struct {
 /// no read of a class's kind. Two type variables that join are one type
 /// variable, so a class watched only for being one (`WatchedFor.variable`)
 /// advances nothing when it joins another: the joined class is watched instead.
+/// So is the class that one watched for `itself` joins, when it is of the same
+/// kind. Its variables then see the parts of either class, and once the
+/// unification that joined them has related those, they are the parts the
+/// watched class held or the generation advances (`Store.settleRejoined`).
 const ClassWatch = struct {
     list: std.ArrayListUnmanaged(u32) = .empty,
+    /// The classes watched for `itself` that joined another since the
+    /// generation was last read.
+    rejoined: std.ArrayListUnmanaged(Rejoined) = .empty,
     generation: u64 = 0,
     tails_quantified: u64 = 0,
     /// Whether the watches belong to an earlier generation.
     stale: bool = false,
 
+    /// What a watched class held, and a variable that was in it.
+    const Rejoined = struct { held: Desc.Row, var_: Var };
+
+    fn active(self: *const ClassWatch) bool {
+        return !self.stale and self.list.items.len != 0;
+    }
+
     fn invalidateAll(self: *ClassWatch) void {
-        if (!self.stale and self.list.items.len != 0) self.advance();
+        if (self.active()) self.advance();
     }
 
     fn advance(self: *ClassWatch) void {
         self.generation += 1;
         self.stale = true;
+        self.rejoined.clearRetainingCapacity();
     }
 };
 
@@ -362,7 +380,7 @@ const ClassWatch = struct {
 pub const WatchedFor = enum {
     /// Its variables are type variables, whatever other ones join them.
     variable,
-    /// Its variables see this class.
+    /// Its variables see this class, or one of the same kind and parts.
     itself,
 };
 
@@ -2349,16 +2367,38 @@ pub const Store = struct {
 
     /// Watch a class's kind and, for an uncommitted row tail, that it is not
     /// committed. A change of either, an occurrence leaving the class, rollback
-    /// or, when it is watched for `itself`, a merge invalidates every such read
-    /// made under the previous generation. A read that also needs an uncommitted tail to be
-    /// unquantified compares `watchedTailsQuantified` too.
+    /// or, when it is watched for `itself`, a merge that leaves it other parts
+    /// invalidates every such read made under the previous generation. A read
+    /// that also needs an uncommitted tail to be unquantified compares
+    /// `watchedTailsQuantified` too.
     pub fn watchClass(self: *Self, class: DescStore.Idx, watched_for: WatchedFor) Allocator.Error!void {
+        self.settleRejoined();
         try self.class_observers.watchClass(self.gpa, class, watched_for);
     }
 
     /// The generation under which reads of the watched classes are still valid.
-    pub fn watchedClassGeneration(self: *const Self) u64 {
+    pub fn watchedClassGeneration(self: *Self) u64 {
+        self.settleRejoined();
         return self.class_observers.watch.generation;
+    }
+
+    /// Advance the generation if a class watched for `itself` joined another
+    /// and its variables see other parts than it held. While a unification is
+    /// still relating the parts of the two, they may differ for now, which
+    /// advances the generation where nothing needed it to.
+    fn settleRejoined(self: *Self) void {
+        const watch = &self.class_observers.watch;
+        if (watch.rejoined.items.len == 0) return;
+        for (watch.rejoined.items) |joined| {
+            const sees = self.resolveVar(joined.var_).desc.content;
+            switch (sees) {
+                // Its kind is all a class without parts tells.
+                .flex, .rigid, .field_presence, .err => continue,
+                .alias, .structure => if (self.sameContentParts(Desc.decode(joined.held, self).content, sees)) continue,
+            }
+            return watch.advance();
+        }
+        watch.rejoined.clearRetainingCapacity();
     }
 
     /// How many uncommitted tails boundaries have quantified while watched.
@@ -5315,14 +5355,21 @@ pub const Store = struct {
         const settled_merge = self.settled_descs.beginMerge(a_data.desc_idx, b_data.desc_idx, a_kept);
         const function_free_merge = self.function_free_descs.beginMerge(a_data.desc_idx, b_data.desc_idx, a_kept);
 
-        // A type variable that joins another is still one.
-        var joined_watch = false;
-        if (a_word.kind == .flex and b_word.kind == .flex and merged_row.word.kind == .flex and
-            (self.class_observers.isWatched(a_data.desc_idx) or self.class_observers.isWatched(b_data.desc_idx)) and
-            !openUncommittedTail(a_word) and !openUncommittedTail(b_word) and !openUncommittedTail(merged_row.word))
-        {
-            for ([_]DescStore.Idx{ a_data.desc_idx, b_data.desc_idx }) |joining| {
-                if (self.class_observers.release(joining)) joined_watch = true;
+        // A watched class that joins one of its own kind goes on being watched
+        // as the class both become (`ClassWatch`).
+        var joined_watch: ?WatchedFor = null;
+        if (self.class_observers.watch.active()) {
+            for ([_]StorageRoot{ a_data, b_data }, [_]Desc.Word{ a_word, b_word }) |side, word| {
+                if (!self.class_observers.isWatched(side.desc_idx) or
+                    word.kind != merged_row.word.kind or
+                    openUncommittedTail(word) != openUncommittedTail(merged_row.word)) continue;
+                switch (self.class_observers.release(side.desc_idx)) {
+                    .variable => joined_watch = joined_watch orelse .variable,
+                    .itself => {
+                        try self.class_observers.watch.rejoined.append(self.gpa, .{ .held = self.descs.getRow(side.desc_idx), .var_ = side.storage_var });
+                        joined_watch = .itself;
+                    },
+                }
             }
         }
 
@@ -5335,7 +5382,7 @@ pub const Store = struct {
         try self.freeDesc(family, a_data.desc_idx, a_data.storage_var);
         try self.settled_descs.finishMerge(self.gpa, settled_merge, b_data.desc_idx, a_kept, b_kept);
         try self.function_free_descs.finishMerge(self.gpa, function_free_merge, b_data.desc_idx, a_kept, b_kept);
-        if (joined_watch) try self.class_observers.watchClass(self.gpa, b_data.desc_idx, .variable);
+        if (joined_watch) |watched_for| try self.class_observers.watchClass(self.gpa, b_data.desc_idx, watched_for);
     }
 
     /// The content a merge states for the merged class, decoded or as a class
@@ -5690,8 +5737,11 @@ pub const Store = struct {
     /// Whether two related types have the same shape over the same classes. A
     /// row whose entries are split otherwise than the other's does not.
     fn sameParts(self: *const Self, a: Var, b: Var) bool {
-        const a_content = self.resolveVar(a).desc.content;
-        const b_content = self.resolveVar(b).desc.content;
+        return self.sameContentParts(self.resolveVar(a).desc.content, self.resolveVar(b).desc.content);
+    }
+
+    /// `sameParts` for the contents themselves.
+    fn sameContentParts(self: *const Self, a_content: Content, b_content: Content) bool {
         if (types.ContentKind.of(a_content) != types.ContentKind.of(b_content)) return false;
         switch (a_content) {
             .flex, .rigid, .field_presence, .err => return false,
