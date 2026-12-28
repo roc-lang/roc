@@ -791,6 +791,14 @@ test "NodeStore round trip - Diagnostics" {
     });
 
     try diagnostics.append(gpa, CIR.Diagnostic{
+        .recursive_value = .{
+            .ident = rand_ident_idx(),
+            .pattern = rand_idx(CIR.Pattern.Idx),
+            .region = rand_region(),
+        },
+    });
+
+    try diagnostics.append(gpa, CIR.Diagnostic{
         .circular_value_definition = .{
             .ident = rand_ident_idx(),
             .region = rand_region(),
@@ -884,6 +892,21 @@ test "NodeStore round trip - Diagnostics" {
 
     try diagnostics.append(gpa, CIR.Diagnostic{
         .var_update_call_target_immutable = .{
+            .ident = rand_ident_idx(),
+            .region = rand_region(),
+        },
+    });
+
+    try diagnostics.append(gpa, CIR.Diagnostic{
+        .var_captured_by_function = .{
+            .ident = rand_ident_idx(),
+            .constant = rand_ident_idx(),
+            .region = rand_region(),
+        },
+    });
+
+    try diagnostics.append(gpa, CIR.Diagnostic{
+        .var_captured_by_method = .{
             .ident = rand_ident_idx(),
             .region = rand_region(),
         },

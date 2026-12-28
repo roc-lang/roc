@@ -72,9 +72,6 @@ pub fn Emit(comptime machine_abi: Abi) type {
             /// the callee's address. It carries no argument, is not
             /// callee-saved, and is not used by address materialization.
             pub const TAIL_CALL_TARGET_REG = Registers.GeneralReg.R11;
-            /// The stack-pointer distance to the callee's frame. x86_64's
-            /// tail calls do not use it; R10 is free for it like R11.
-            pub const TAIL_CALL_DELTA_REG = Registers.GeneralReg.R10;
             /// Callee-saved register that holds an entrypoint's result pointer.
             pub const RESULT_PTR_SAVE_REG = Registers.GeneralReg.RBX;
             /// Callee-saved register that holds the RocOps pointer.
@@ -1569,6 +1566,17 @@ test "imul reg64, reg64 - all combinations" {
             try std.testing.expect(found_0f);
         }
     }
+}
+
+test "mul r64 encodes the widening unsigned multiply" {
+    var emit = LinuxEmit.init(std.testing.allocator);
+    defer emit.deinit();
+
+    // mul rcx = 48 F7 E1; mul r9 = 49 F7 E1; mul rsi = 48 F7 E6
+    try emit.mulReg(.w64, .RCX);
+    try emit.mulReg(.w64, .R9);
+    try emit.mulReg(.w64, .RSI);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0x48, 0xF7, 0xE1, 0x49, 0xF7, 0xE1, 0x48, 0xF7, 0xE6 }, emit.buf.items);
 }
 
 test "cmp reg64, reg64 - all combinations" {

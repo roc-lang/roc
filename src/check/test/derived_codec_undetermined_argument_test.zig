@@ -142,3 +142,104 @@ test "derived codecs accept an argument a generic definition's uses determine" {
 
     try test_env.assertNoErrors();
 }
+
+test "derived parser rejects an argument a function generalizes without publishing it" {
+    var test_env = try TestEnv.init("Test", my_try ++
+        \\read = |s| {
+        \\    parsed : Try(MyTry(U64, _), _)
+        \\    parsed = Json.parse(s)
+        \\    match parsed {
+        \\        Ok(MyTry.Ok(n)) => n
+        \\        _ => 0
+        \\    }
+        \\}
+    );
+    defer test_env.deinit();
+
+    try test_env.assertOneTypeProblemMsgContains("Missing Method", "never resolved to a concrete type");
+}
+
+test "derived parser rejects a use whose unpublished argument sits beside one it determines" {
+    var test_env = try TestEnv.init("Test", my_try ++
+        \\read = |s, fallback| {
+        \\    parsed : Try((_, MyTry(U64, _)), _)
+        \\    parsed = Json.parse(s)
+        \\    match parsed {
+        \\        Ok((v, _)) => v
+        \\        Err(_) => fallback
+        \\    }
+        \\}
+        \\
+        \\used = read("[1,{\"Ok\":2}]", 5.U64)
+    );
+    defer test_env.deinit();
+
+    try test_env.assertOneTypeProblemMsgContains("Missing Method", "never resolved to a concrete type");
+}
+
+test "derived parser leaves an unpublished argument beside a published one to each use" {
+    var test_env = try TestEnv.init("Test", my_try ++
+        \\through_tuple = |s, fallback| match Json.parse(s) {
+        \\    Ok({ m: (v, _) }) => v
+        \\    _ => fallback
+        \\}
+        \\
+        \\through_nominal = |s, fallback| match Json.parse(s) {
+        \\    Ok({ m: MyTry.Ok(v) }) => v
+        \\    _ => fallback
+        \\}
+    );
+    defer test_env.deinit();
+
+    try test_env.assertNoErrors();
+}
+
+test "derived codecs accept an argument a function publishes only in its result or parameter" {
+    var test_env = try TestEnv.init("Test", my_try ++
+        \\read = |s, fallback| {
+        \\    parsed : Try(MyTry(U64, _), _)
+        \\    parsed = Json.parse(s)
+        \\    match parsed {
+        \\        Ok(MyTry.Err(e)) => e
+        \\        _ => fallback
+        \\    }
+        \\}
+        \\
+        \\text = read("{\"Err\":\"x\"}", "none")
+        \\
+        \\number = read("{\"Err\":1}", 2.U64)
+    );
+    defer test_env.deinit();
+
+    try test_env.assertNoErrors();
+}
+
+test "derived encoder accepts a nullable payload each use determines" {
+    var test_env = try TestEnv.init("Test",
+        \\show = |value| {
+        \\    nullable : Try(_, [Null])
+        \\    nullable = Ok(value)
+        \\    Json.to_str(nullable)
+        \\}
+        \\
+        \\text = show("s")
+        \\
+        \\number = show(1.U64)
+    );
+    defer test_env.deinit();
+
+    try test_env.assertNoErrors();
+}
+
+test "derived encoder rejects a nullable payload that is never determined" {
+    var test_env = try TestEnv.init("Test",
+        \\out = {
+        \\    nullable : Try(_, [Null])
+        \\    nullable = Err(Null)
+        \\    Json.to_str(nullable)
+        \\}
+    );
+    defer test_env.deinit();
+
+    try test_env.assertOneTypeError("Missing Method");
+}
