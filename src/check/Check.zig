@@ -3473,11 +3473,15 @@ const SettledApplications = struct {
 
     const Context = struct {
         pub fn hash(_: Context, key: []const u32) u64 {
-            return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(key));
+            var hasher = std.hash.Wyhash.init(0);
+            std.hash.autoHashStrat(&hasher, key, .Deep);
+            return hasher.final();
         }
 
         pub fn eql(_: Context, a: []const u32, b: []const u32) bool {
-            return std.mem.eql(u32, a, b);
+            if (a.len != b.len) return false;
+            for (a, b) |a_index, b_index| if (a_index != b_index) return false;
+            return true;
         }
     };
 

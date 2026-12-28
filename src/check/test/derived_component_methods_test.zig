@@ -212,6 +212,15 @@ test "a recursive type with an incomparable component is rejected once" {
     try env.assertOneTypeError("Type Does Not Support Equality");
 }
 
+/// How many component relations checking `env` dispatched.
+fn componentDispatches(env: *const TestEnv) usize {
+    var count: usize = 0;
+    for (env.checker.component_derivations.items) |derivation| {
+        if (derivation.kind == .dispatch) count += 1;
+    }
+    return count;
+}
+
 test "a comparison derives each mutually recursive type's components once" {
     // Every type holds a list of every other, so a walk that only stops at
     // its own ancestors visits every path through the types.
@@ -229,16 +238,13 @@ test "a comparison derives each mutually recursive type's components once" {
         var env = try TestEnv.init("Test", source.items);
         defer env.deinit();
         try env.assertNoErrors();
-        out.* = 0;
-        for (env.checker.component_derivations.items) |derivation| {
-            if (derivation.kind == .dispatch) out.* += 1;
-        }
+        out.* = componentDispatches(&env);
     }
     for (counts, derived) |count, components| try testing.expectEqual(3 * count, components);
 }
 
 /// How many component relations checking `types` with `count` comparisons,
-/// each in its own function, derives.
+/// each in its own function, dispatches.
 fn componentsDerived(types: []const u8, comparison_type: []const u8, count: usize) TestEnv.TestEnvError!usize {
     var source: std.ArrayList(u8) = .empty;
     defer source.deinit(testing.allocator);
@@ -249,7 +255,7 @@ fn componentsDerived(types: []const u8, comparison_type: []const u8, count: usiz
     var env = try TestEnv.init("Test", source.items);
     defer env.deinit();
     try env.assertNoErrors();
-    return env.checker.component_derivations.items.len;
+    return componentDispatches(&env);
 }
 
 test "comparisons of a type whose components are known to succeed derive them once" {
@@ -320,7 +326,7 @@ test "each comparison that selects an imported method with requirements derives 
         var env = try TestEnv.initWithImport("Test", source, "Shown", &shown);
         defer env.deinit();
         try env.assertNoErrors();
-        count.* = env.checker.component_derivations.items.len;
+        count.* = componentDispatches(&env);
     }
     try testing.expect(counts[0] > 0);
     try testing.expectEqual(2 * counts[0], counts[1]);
