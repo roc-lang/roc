@@ -49972,7 +49972,7 @@ const Probe = struct {
 /// Every other checker list's length when a probe began, which a discarded
 /// probe leaves unchanged. Debug builds only.
 const ProbeSideLists = if (std.debug.runtime_safety) [probe_side_list_count]usize else void;
-const probe_side_list_count = 39;
+const probe_side_list_count = 40;
 
 fn probeSideLists(self: *Self) ProbeSideLists {
     if (!std.debug.runtime_safety) return {};
@@ -50014,6 +50014,7 @@ fn probeSideLists(self: *Self) ProbeSideLists {
         self.derived_comparison_exprs.items.len,
         self.component_derived_relations.items.len,
         self.derived_applications.items.len,
+        self.reported_component_failures.items.len,
         self.dispatch_relation_owner_log.items.len,
         self.problems.len(),
     };
