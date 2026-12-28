@@ -554,15 +554,24 @@ const OuterRecord = enum {
     encoded,
     /// Functions that each encode one shared record.
     encoded_in_functions,
+    /// Functions that each compare one shared record, and a record of their own
+    /// whose field's type is settled there.
+    compared_with_own,
+    /// Constants that each compare a record of their own, whose types are all
+    /// decided afterwards, in the same order.
+    compared_then_decided,
+    /// Calls that each compare one shared record through a function.
+    compared_by_calls,
     /// Constants that each call a missing method on one shared record.
     missing_method,
 
     fn write(self: OuterRecord, w: *std.Io.Writer, count: usize) std.Io.Writer.Error!void {
         try w.writeAll(switch (self) {
-            .compared, .compared_in_functions, .encoded, .encoded_in_functions, .missing_method => "y = { z: 2.U8 }\n\n",
+            .compared, .compared_in_functions, .encoded, .encoded_in_functions, .compared_with_own, .missing_method => "y = { z: 2.U8 }\n\n",
+            .compared_by_calls => "y = { z: 2.U8 }\n\nsame = |a, b| a == b\n\n",
             .compared_in_list => "y = [{ z: 2.U8 }]\n\n",
             .compared_tags => "y = [A(2.U8), B]\n\n",
-            .encoded_own => "",
+            .encoded_own, .compared_then_decided => "",
         });
         for (0..count) |i| switch (self) {
             .compared => try w.print("x{d} = y == {{ z: 3.U8 }}\n\n", .{i}),
@@ -572,8 +581,14 @@ const OuterRecord = enum {
             .encoded_own => try w.print("x{d} = Json.to_str({{ z: 2.U8 }})\n\n", .{i}),
             .encoded => try w.print("x{d} = Json.to_str(y)\n\n", .{i}),
             .encoded_in_functions => try w.print("f{d} = |s| if s == \"\" s else Json.to_str(y)\n\n", .{i}),
+            .compared_with_own => try w.print("f{d} = |s| {{\n\tr = {{ a: s }}\n\tr == {{ a: \"x\" }} and y == {{ z: 3.U8 }}\n}}\n\n", .{i}),
+            .compared_then_decided => try w.print("y{d} = {{ z: 2.U8 }}\n\nx{d} = y{d} == {{ z: 3.U8 }}\n\n", .{ i, i, i }),
+            .compared_by_calls => try w.print("f{d} = |s| same(s, \"x\") and same(y, {{ z: 3.U8 }})\n\n", .{i}),
             .missing_method => try w.print("x{d} = y.nope()\n\n", .{i}),
         };
+        if (self == .compared_then_decided) {
+            for (0..count) |i| try w.print("w{d} : {{ z : U8 }}\nw{d} = y{d}\n\n", .{ i, i, i });
+        }
     }
 };
 
@@ -808,7 +823,10 @@ test "issue 14123: method calls on shared records and tag unions take linear wor
     var linear = true;
     for (std.enums.values(OuterRecord)) |shape| {
         const works = [_]Work{ try outerRecordWorkOf(shape, 32), try outerRecordWorkOf(shape, 64), try outerRecordWorkOf(shape, 128) };
-        if (!growsLinearly(@tagName(shape), works, 0)) linear = false;
+        // The queue is made whole each time half of its places are empty, which
+        // rounds how many entries that visits.
+        const offset: usize = if (shape == .compared_then_decided) 4 else 0;
+        if (!growsLinearly(@tagName(shape), works, offset)) linear = false;
     }
     try std.testing.expect(linear);
 }

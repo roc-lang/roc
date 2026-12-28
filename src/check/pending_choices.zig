@@ -858,12 +858,21 @@ fn takeWaiting(self: *PendingChoices, gpa: Allocator, store: *Store, env: anytyp
         env.asked.shrinkRetainingCapacity(env.asked_len);
         self.forgetAnswers();
     }
+    if (env.asked_closed.items.len != 0) {
+        for (env.asked_closed.items) |waiting| {
+            self.work();
+            self.waitingAt(waiting).open = false;
+        }
+        env.asked_closed.clearRetainingCapacity();
+        self.forgetAnswers();
+    }
     for (env.deferred_static_dispatch_constraints.items()[env.asked_len..@max(env.asked_len, env.parked_len)]) |entry| {
         self.work();
         const waiting: WaitingIdx = @fromBackingInt(@intCast(self.waiting.items.len));
-        try self.waiting.append(gpa, .{ .env = env.asked_id, .receiver = entry.var_ });
+        try self.waiting.append(gpa, .{ .env = env.asked_id, .receiver = entry.var_, .open = !entry.moved });
         try env.asked.append(gpa, waiting);
         env.asked_len += 1;
+        if (entry.moved) continue;
         _ = try self.addChoice(gpa, entry.var_, .{ .waiting_receiver = waiting });
         for (store.sliceStaticDispatchConstraints(entry.constraints)) |constraint| {
             _ = try self.addChoice(gpa, constraint.fn_var, .{ .waiting = waiting });
@@ -894,6 +903,7 @@ pub fn ask(self: *PendingChoices, checker: anytype, scope: Scope, env: anytype, 
     self.parts.clearRetainingCapacity();
     for (env.deferred_static_dispatch_constraints.items()[env.asked_len..]) |waiting| {
         self.work();
+        if (waiting.moved) continue;
         switch (scope) {
             .any => try self.parts.append(gpa, waiting.var_),
             .enclosing => {

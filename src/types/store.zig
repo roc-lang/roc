@@ -184,12 +184,11 @@ const ClassObservers = struct {
     events: [class_readers.len]std.ArrayListUnmanaged(ClassEvent) = @splat(.empty),
 
     const Observed = packed struct(u8) {
+        /// Some read depends on the class (`Store.watchClass`).
         watched: bool = false,
-        /// Some consumer watches the class for more than being a type variable.
-        watched_itself: bool = false,
         /// The readers that track the class (`Store.trackClass`), by number.
         tracked_by: Readers = 0,
-        _unused: @Int(.unsigned, 6 - class_readers.len) = 0,
+        _unused: @Int(.unsigned, 7 - class_readers.len) = 0,
 
         const Readers = @Int(.unsigned, class_readers.len);
 
@@ -209,8 +208,7 @@ const ClassObservers = struct {
 
     fn deinit(self: *ClassObservers, gpa: Allocator) void {
         self.observed.deinit(gpa);
-        self.watch.list.deinit(gpa);
-        self.watch.rejoined.deinit(gpa);
+        self.watch.deinit(gpa);
         for (&self.events) |*events| events.deinit(gpa);
     }
 
@@ -226,42 +224,52 @@ const ClassObservers = struct {
     }
 
     inline fn isWatched(self: *const ClassObservers, class: DescStore.Idx) bool {
-        return self.of(class).watched and !self.watch.stale;
+        return self.of(class).watched;
     }
 
-    inline fn noteWrite(self: *ClassObservers, class: DescStore.Idx) void {
-        if (self.isWatched(class)) self.watch.advance();
+    /// `class` changes, which ends every read of it.
+    inline fn noteWrite(self: *ClassObservers, gpa: Allocator, class: DescStore.Idx) Allocator.Error!void {
+        if (!self.isWatched(class)) return;
+        const watch = try self.unwatch(gpa, class);
+        self.watch.endLinked(watch.first, watch.last, .variable);
     }
 
     fn noteQuantifiedTail(self: *ClassObservers, class: DescStore.Idx) void {
-        if (self.isWatched(class)) self.watch.tails_quantified += 1;
+        if (!self.isWatched(class)) return;
+        const watch = self.watch.by_class.get(class).?;
+        self.watch.endLinked(watch.first, watch.last, .itself);
     }
 
-    fn watchClass(self: *ClassObservers, gpa: Allocator, class: DescStore.Idx, watched_for: WatchedFor) Allocator.Error!void {
-        if (self.watch.stale) {
-            for (self.watch.list.items) |idx| {
-                self.observed.items[idx].watched = false;
-                self.observed.items[idx].watched_itself = false;
-            }
-            self.watch.list.clearRetainingCapacity();
-            self.watch.stale = false;
-        }
+    /// Have the reads of `watch` depend on `class` too, which may have others.
+    fn watchClass(self: *ClassObservers, gpa: Allocator, class: DescStore.Idx, watch: ClassWatch.Watch) Allocator.Error!void {
         const observed = try self.observe(gpa, class);
-        if (!observed.watched) {
-            try self.watch.list.append(gpa, @backingInt(class));
-            observed.watched = true;
-        }
-        if (watched_for == .itself) observed.watched_itself = true;
+        const before = if (observed.watched) self.watch.by_class.get(class).? else null;
+        try self.watch.journal(gpa, class, before);
+        try self.watch.by_class.put(gpa, class, if (before) |others| self.watch.joined(watch, others) else watch);
+        observed.watched = true;
     }
 
-    /// The variables of the watched `class` are about to belong to another
-    /// class: stop watching it, and tell what it was watched for.
-    fn release(self: *ClassObservers, class: DescStore.Idx) WatchedFor {
-        const observed = &self.observed.items[@backingInt(class)];
-        const watched_for: WatchedFor = if (observed.watched_itself) .itself else .variable;
-        observed.watched = false;
-        observed.watched_itself = false;
-        return watched_for;
+    /// Stop watching the watched `class`, and tell what depended on it.
+    fn unwatch(self: *ClassObservers, gpa: Allocator, class: DescStore.Idx) Allocator.Error!ClassWatch.Watch {
+        const watch = self.watch.by_class.get(class).?;
+        try self.watch.journal(gpa, class, watch);
+        self.observed.items[@backingInt(class)].watched = false;
+        _ = self.watch.by_class.remove(class);
+        return watch;
+    }
+
+    /// Put back every watch, and every read, as it was when the probe began.
+    fn discardProbe(self: *ClassObservers) void {
+        while (self.watch.journaled.pop()) |step| {
+            self.observed.items[@backingInt(step.class)].watched = step.before != null;
+            if (step.before) |watch| {
+                self.watch.links.items[watch.last].next = .none;
+                self.watch.by_class.putInReservedPage(step.class, watch);
+            } else {
+                _ = self.watch.by_class.remove(step.class);
+            }
+        }
+        self.watch.discardProbe();
     }
 
     /// `class` holds other content than it did.
@@ -279,6 +287,7 @@ const ClassObservers = struct {
     /// `occurrence`, or without one, any number of variables, are about to
     /// leave `class`.
     fn noteLeft(self: *ClassObservers, gpa: Allocator, class: DescStore.Idx, occurrence: ?Var) Allocator.Error!void {
+        try self.noteWrite(gpa, class);
         const observed = self.of(class);
         for (&self.events, 0..) |*events, reader| {
             if (observed.isTrackedBy(reader)) try events.append(gpa, .{ .left = .{ .class = class, .occurrence = occurrence } });
@@ -318,6 +327,7 @@ const ClassObservers = struct {
         for (&self.events, 0..) |*events, reader| {
             if (observed.isTrackedBy(reader)) events.appendAssumeCapacity(.{ .freed = class });
         }
+        if (observed.watched) _ = self.watch.by_class.remove(class);
         self.observed.items[@backingInt(class)] = .{};
     }
 
@@ -337,50 +347,139 @@ const ClassObservers = struct {
     }
 };
 
-/// Watched classes. Changing one's kind, committing one that is an uncommitted
-/// row tail, or relinking one of its slots advances the generation for every
-/// consumer; a rank or any other flag write does not. A boundary quantifying a
-/// watched uncommitted tail is counted apart (`tails_quantified`), so it ends
-/// no read of a class's kind. Two type variables that join are one type
-/// variable, so a class watched only for being one (`WatchedFor.variable`)
-/// advances nothing when it joins another: the joined class is watched instead.
-/// So is the class that one watched for `itself` joins, when it is of the same
-/// kind. Its variables then see the parts of either class, and once the
-/// unification that joined them has related those, they are the parts the
-/// watched class held or the generation advances (`Store.settleRejoined`).
+/// Which reads depend on which classes. Changing a class's kind, committing one
+/// that is an uncommitted row tail, or a variable leaving one ends every read
+/// that depends on it; a rank or any other flag write ends none. A boundary
+/// quantifying an uncommitted tail ends the reads that depend on more than its
+/// class's kind (`WatchedFor.itself`). Two type variables that join are one type
+/// variable, so a read that depends only on a class being one
+/// (`WatchedFor.variable`) stands when that class joins another, and depends on
+/// the class both became. So does any other read, when the class it depends on
+/// joins one of the same kind. The variables then see the parts of either class,
+/// and once the unification that joined them has related those, they are the
+/// parts the read saw or it ends (`Store.settleRejoined`).
 const ClassWatch = struct {
-    list: std.ArrayListUnmanaged(u32) = .empty,
-    /// The classes watched for `itself` that joined another since the
-    /// generation was last read.
+    /// The reads that depend on each class.
+    by_class: collections.DenseMapUnmanaged(DescStore.Idx, Watch) = .empty,
+    links: std.ArrayListUnmanaged(Link) = .empty,
+    /// The classes that joined another since `Store.settleRejoined` last ran and
+    /// that a read depended on for more than being a type variable.
     rejoined: std.ArrayListUnmanaged(Rejoined) = .empty,
-    generation: u64 = 0,
-    tails_quantified: u64 = 0,
-    /// Whether the watches belong to an earlier generation.
-    stale: bool = false,
+    /// How many reads were begun.
+    reads: u32 = 0,
+    /// The reads that ended, in order. It has room for every read.
+    ended: std.ArrayListUnmanaged(WatchedRead) = .empty,
+    has_ended: std.DynamicBitSetUnmanaged = .{},
+    probe: ?Probe = null,
+    /// What each class that gained or lost a watch in the open probe had before.
+    journaled: std.ArrayListUnmanaged(Journaled) = .empty,
+    /// The reads ended in the open probe by something it does not take back.
+    ended_for_good: std.ArrayListUnmanaged(WatchedRead) = .empty,
 
-    /// What a watched class held, and a variable that was in it.
-    const Rejoined = struct { held: Desc.Row, var_: Var };
+    /// A nonempty list of links.
+    const Watch = struct {
+        first: u32,
+        last: u32,
+        /// Whether some read depends on more than the class being a variable.
+        itself: bool,
+    };
 
-    fn active(self: *const ClassWatch) bool {
-        return !self.stale and self.list.items.len != 0;
+    const Link = struct {
+        read: packed struct(u32) { index: u31, itself: bool },
+        next: collections.OptionalU32,
+    };
+
+    /// What a class held, a variable that was in it, and the reads that
+    /// depended on it.
+    const Rejoined = struct { held: Desc.Row, var_: Var, first: u32, last: u32 };
+
+    const Journaled = struct { class: DescStore.Idx, before: ?Watch };
+
+    const Probe = struct { links_len: usize, ended_len: usize, reads: u32 };
+
+    fn deinit(self: *ClassWatch, gpa: Allocator) void {
+        self.by_class.deinit(gpa);
+        self.links.deinit(gpa);
+        self.rejoined.deinit(gpa);
+        self.ended.deinit(gpa);
+        self.has_ended.deinit(gpa);
+        self.journaled.deinit(gpa);
+        self.ended_for_good.deinit(gpa);
     }
 
-    fn invalidateAll(self: *ClassWatch) void {
-        if (self.active()) self.advance();
+    fn beginRead(self: *ClassWatch, gpa: Allocator) Allocator.Error!WatchedRead {
+        const index = self.reads;
+        try self.ended.ensureTotalCapacity(gpa, index + 1);
+        if (index >= self.has_ended.bit_length) try self.has_ended.resize(gpa, @max(64, 2 * self.has_ended.bit_length), false);
+        self.reads += 1;
+        return @fromBackingInt(index);
     }
 
-    fn advance(self: *ClassWatch) void {
-        self.generation += 1;
-        self.stale = true;
+    fn end(self: *ClassWatch, read: WatchedRead) void {
+        const index = @backingInt(read);
+        if (self.has_ended.isSet(index)) return;
+        self.has_ended.set(index);
+        self.ended.appendAssumeCapacity(read);
+    }
+
+    /// End the reads the links from `first` to `last` tell, or with
+    /// `.itself`, those that depend on more than a class being a variable.
+    fn endLinked(self: *ClassWatch, first: u32, last: u32, watched_for: WatchedFor) void {
+        var index = first;
+        while (true) {
+            const link = self.links.items[index];
+            if (link.read.itself or watched_for == .variable) self.end(@fromBackingInt(link.read.index));
+            if (index == last) return;
+            index = link.next.get().?;
+        }
+    }
+
+    /// The links of `watch`, then those of `others`.
+    fn joined(self: *ClassWatch, watch: Watch, others: Watch) Watch {
+        self.links.items[watch.last].next = .some(others.first);
+        return .{ .first = watch.first, .last = others.last, .itself = watch.itself or others.itself };
+    }
+
+    fn journal(self: *ClassWatch, gpa: Allocator, class: DescStore.Idx, before: ?Watch) Allocator.Error!void {
+        if (self.probe != null) try self.journaled.append(gpa, .{ .class = class, .before = before });
+    }
+
+    fn beginProbe(self: *ClassWatch) void {
+        std.debug.assert(self.rejoined.items.len == 0);
+        self.probe = .{ .links_len = self.links.items.len, .ended_len = self.ended.items.len, .reads = self.reads };
+    }
+
+    fn keepProbe(self: *ClassWatch) void {
+        self.probe = null;
+        self.journaled.clearRetainingCapacity();
+        self.ended_for_good.clearRetainingCapacity();
+    }
+
+    /// Nothing the probe changed did change, so the reads it ended stand, and
+    /// those made during it do not.
+    fn discardProbe(self: *ClassWatch) void {
+        const probe = self.probe.?;
+        self.probe = null;
         self.rejoined.clearRetainingCapacity();
+        self.links.shrinkRetainingCapacity(probe.links_len);
+        for (self.ended.items[probe.ended_len..]) |read| self.has_ended.unset(@backingInt(read));
+        self.ended.shrinkRetainingCapacity(probe.ended_len);
+        for (self.ended_for_good.items) |read| self.end(read);
+        self.ended_for_good.clearRetainingCapacity();
+        for (probe.reads..self.reads) |index| self.end(@fromBackingInt(@intCast(index)));
     }
 };
 
-/// Why a consumer watches a class (`Store.watchClass`).
+/// A read of some classes that stands until one of them changes
+/// (`Store.watchClass`).
+pub const WatchedRead = enum(u32) { _ };
+
+/// What a read depends on a class for (`Store.watchClass`).
 pub const WatchedFor = enum {
     /// Its variables are type variables, whatever other ones join them.
     variable,
-    /// Its variables see this class, or one of the same kind and parts.
+    /// Its variables see this class, or one of the same kind and parts, and no
+    /// boundary has quantified the uncommitted tail it is.
     itself,
 };
 
@@ -1966,7 +2065,7 @@ pub const Store = struct {
     /// Restore every entry journaled since `mark` and drop everything
     /// appended since.
     fn restoreTo(self: *Self, mark: *const ProbeMark) void {
-        self.class_observers.watch.invalidateAll();
+        self.class_observers.discardProbe();
         for (mark.class_events_len, 0..) |events_len, reader| self.class_observers.undoTo(reader, events_len);
         self.settled_descs.clear();
         self.function_free_descs.clear();
@@ -2047,6 +2146,8 @@ pub const Store = struct {
         std.debug.assert(!self.probe_open);
         std.debug.assert(self.probe_free_descs.items.len == 0);
         const mark = self.markForRestore();
+        self.settleRejoined();
+        self.class_observers.watch.beginProbe();
         self.probe_baseline_slots = @intCast(self.slots.len());
         self.probe_baseline_descs = @intCast(self.descs.backing.len());
         std.mem.swap(std.ArrayListUnmanaged(DescStore.Idx), &self.free_descs, &self.probe_free_descs);
@@ -2060,6 +2161,8 @@ pub const Store = struct {
         self.debugAssertUnsealed();
         std.debug.assert(self.probe_open);
         self.undo_log.clearRetainingCapacity();
+        self.settleRejoined();
+        self.class_observers.watch.keepProbe();
         self.probe_open = false;
         self.probe_baseline_slots = 0;
         self.probe_baseline_descs = 0;
@@ -2252,19 +2355,18 @@ pub const Store = struct {
         }
         switch (self.slots.get(idx)) {
             .root => |desc_idx| {
-                self.class_observers.noteWrite(desc_idx);
+                try self.class_observers.noteWrite(self.gpa, desc_idx);
                 // The slot's vars stop resolving to a settled descriptor.
                 if (!self.relinking_compared_classes and !std.meta.eql(val, Slot{ .root = desc_idx })) {
                     if (self.settled_descs.contains(desc_idx)) self.settled_descs.clear();
                     if (self.function_free_descs.contains(desc_idx)) self.function_free_descs.clear();
                 }
             },
-            // A semantic rewrite of a non-root occurrence can detach just
-            // that occurrence. Its old class need not otherwise be written.
-            .redirect => self.class_observers.watch.invalidateAll(),
+            // An occurrence that leaves its class is noted where it is detached.
+            .redirect => {},
         }
         switch (val) {
-            .root => |desc_idx| self.class_observers.noteWrite(desc_idx),
+            .root => |desc_idx| try self.class_observers.noteWrite(self.gpa, desc_idx),
             .redirect => {},
         }
         self.slots.set(idx, val);
@@ -2305,7 +2407,7 @@ pub const Store = struct {
         const old_word = self.descs.getWord(idx);
         const observed = self.class_observers.of(idx);
         if (observed.any()) {
-            if (observed.watched and (old_word.kind != row.word.kind or openUncommittedTail(old_word) != openUncommittedTail(row.word))) self.class_observers.noteWrite(idx);
+            if (observed.watched and (old_word.kind != row.word.kind or openUncommittedTail(old_word) != openUncommittedTail(row.word))) try self.class_observers.noteWrite(self.gpa, idx);
             if (observed.tracked_by != 0 and !DescStore.sameContent(self.descs.getRow(idx), row)) try self.class_observers.noteChanged(self.gpa, idx);
         }
         if ((self.settled_descs.contains(idx) or self.function_free_descs.contains(idx)) and
@@ -2365,27 +2467,46 @@ pub const Store = struct {
         for (vars) |var_| try self.settled_descs.insert(self.gpa, self.resolveVar(var_).desc_idx);
     }
 
-    /// Watch a class's kind and, for an uncommitted row tail, that it is not
-    /// committed. A change of either, an occurrence leaving the class, rollback
-    /// or, when it is watched for `itself`, a merge that leaves it other parts
-    /// invalidates every such read made under the previous generation. A read
-    /// that also needs an uncommitted tail to be unquantified compares
-    /// `watchedTailsQuantified` too.
-    pub fn watchClass(self: *Self, class: DescStore.Idx, watched_for: WatchedFor) Allocator.Error!void {
-        self.settleRejoined();
-        try self.class_observers.watchClass(self.gpa, class, watched_for);
+    /// Begin a read that depends on nothing yet.
+    pub fn beginWatchedRead(self: *Self) Allocator.Error!WatchedRead {
+        return self.class_observers.watch.beginRead(self.gpa);
     }
 
-    /// The generation under which reads of the watched classes are still valid.
-    pub fn watchedClassGeneration(self: *Self) u64 {
-        self.settleRejoined();
-        return self.class_observers.watch.generation;
+    /// Have `read` end when the kind of `class` changes, when it is an
+    /// uncommitted row tail that is committed, or when an occurrence leaves it.
+    /// A read for `.itself` also ends when a merge leaves the class other parts,
+    /// and when a boundary quantifies the uncommitted tail it is.
+    pub fn watchClass(self: *Self, class: DescStore.Idx, watched_for: WatchedFor, read: WatchedRead) Allocator.Error!void {
+        const watch = &self.class_observers.watch;
+        const link: u32 = @intCast(watch.links.items.len);
+        try watch.links.append(self.gpa, .{ .read = .{ .index = @intCast(@backingInt(read)), .itself = watched_for == .itself }, .next = .none });
+        try self.class_observers.watchClass(self.gpa, class, .{ .first = link, .last = link, .itself = watched_for == .itself });
     }
 
-    /// Advance the generation if a class watched for `itself` joined another
-    /// and its variables see other parts than it held. While a unification is
-    /// still relating the parts of the two, they may differ for now, which
-    /// advances the generation where nothing needed it to.
+    /// End `read` because something other than a class that it depended on
+    /// changed.
+    pub fn endWatchedRead(self: *Self, read: WatchedRead) Allocator.Error!void {
+        const watch = &self.class_observers.watch;
+        if (watch.probe != null) try watch.ended_for_good.append(self.gpa, read);
+        watch.end(read);
+    }
+
+    /// Whether everything `read` depended on is as it was.
+    pub fn watchedReadStands(self: *Self, read: WatchedRead) bool {
+        self.settleRejoined();
+        return !self.class_observers.watch.has_ended.isSet(@backingInt(read));
+    }
+
+    /// Every read that ended, in order.
+    pub fn endedWatchedReads(self: *Self) []const WatchedRead {
+        self.settleRejoined();
+        return self.class_observers.watch.ended.items;
+    }
+
+    /// End the reads that depended on a class that joined another and whose
+    /// variables see other parts than it held. While a unification is still
+    /// relating the parts of the two, they may differ for now, which ends reads
+    /// that nothing needed to end.
     fn settleRejoined(self: *Self) void {
         const watch = &self.class_observers.watch;
         if (watch.rejoined.items.len == 0) return;
@@ -2393,17 +2514,11 @@ pub const Store = struct {
             const sees = self.resolveVar(joined.var_).desc.content;
             switch (sees) {
                 // Its kind is all a class without parts tells.
-                .flex, .rigid, .field_presence, .err => continue,
-                .alias, .structure => if (self.sameContentParts(Desc.decode(joined.held, self).content, sees)) continue,
+                .flex, .rigid, .field_presence, .err => {},
+                .alias, .structure => if (!self.sameContentParts(Desc.decode(joined.held, self).content, sees)) watch.endLinked(joined.first, joined.last, .itself),
             }
-            return watch.advance();
         }
         watch.rejoined.clearRetainingCapacity();
-    }
-
-    /// How many uncommitted tails boundaries have quantified while watched.
-    pub fn watchedTailsQuantified(self: *const Self) u64 {
-        return self.class_observers.watch.tails_quantified;
     }
 
     /// Record every change of `class` for `reader`: a change of its content, a
@@ -5357,19 +5472,17 @@ pub const Store = struct {
 
         // A watched class that joins one of its own kind goes on being watched
         // as the class both become (`ClassWatch`).
-        var joined_watch: ?WatchedFor = null;
-        if (self.class_observers.watch.active()) {
+        var joined_watch: ?ClassWatch.Watch = null;
+        if (self.class_observers.watch.by_class.count() != 0) {
             for ([_]StorageRoot{ a_data, b_data }, [_]Desc.Word{ a_word, b_word }) |side, word| {
                 if (!self.class_observers.isWatched(side.desc_idx) or
                     word.kind != merged_row.word.kind or
                     openUncommittedTail(word) != openUncommittedTail(merged_row.word)) continue;
-                switch (self.class_observers.release(side.desc_idx)) {
-                    .variable => joined_watch = joined_watch orelse .variable,
-                    .itself => {
-                        try self.class_observers.watch.rejoined.append(self.gpa, .{ .held = self.descs.getRow(side.desc_idx), .var_ = side.storage_var });
-                        joined_watch = .itself;
-                    },
+                const watch = try self.class_observers.unwatch(self.gpa, side.desc_idx);
+                if (watch.itself) {
+                    try self.class_observers.watch.rejoined.append(self.gpa, .{ .held = self.descs.getRow(side.desc_idx), .var_ = side.storage_var, .first = watch.first, .last = watch.last });
                 }
+                joined_watch = if (joined_watch) |other| self.class_observers.watch.joined(other, watch) else watch;
             }
         }
 
@@ -5382,7 +5495,7 @@ pub const Store = struct {
         try self.freeDesc(family, a_data.desc_idx, a_data.storage_var);
         try self.settled_descs.finishMerge(self.gpa, settled_merge, b_data.desc_idx, a_kept, b_kept);
         try self.function_free_descs.finishMerge(self.gpa, function_free_merge, b_data.desc_idx, a_kept, b_kept);
-        if (joined_watch) |watched_for| try self.class_observers.watchClass(self.gpa, b_data.desc_idx, watched_for);
+        if (joined_watch) |watch| try self.class_observers.watchClass(self.gpa, b_data.desc_idx, watch);
     }
 
     /// The content a merge states for the merged class, decoded or as a class
@@ -6936,7 +7049,7 @@ test "sealing releases checker-only buffers and unused column capacity" {
         try store.thawFrozenClasses();
         try store.markSettled(&.{value});
         try store.class_observers.observed.ensureTotalCapacity(gpa, 8);
-        try store.class_observers.watch.list.ensureTotalCapacity(gpa, 8);
+        try store.class_observers.watch.rejoined.ensureTotalCapacity(gpa, 8);
         for (&store.class_observers.events) |*events| try events.ensureTotalCapacity(gpa, 8);
         inline for (.{ "detach_members_scratch", "undo_log", "free_descs", "pending_free_descs" }) |field| {
             try @field(store, field).ensureTotalCapacity(gpa, 8);

@@ -5988,6 +5988,13 @@ pub const DeferredConstraintCheck = struct {
     /// in a formal parameter a call in progress has not yet related to its
     /// argument.
     waiting_on_call_argument: bool = false,
+    /// How many generalization scopes the checker had entered when the
+    /// obligation, or the one whose resolution queued it, was first queued
+    /// (`Check.scopes_entered`).
+    scope: u32 = 0,
+    /// The obligation has moved to a later place in the queue, and this one,
+    /// which now holds no constraint, is left.
+    moved: bool = false,
     /// The checker relation that queued this obligation; the problems its
     /// resolution records belong to that relation (`problem.RelationOwner`).
     relation_owner: problem_mod.RelationOwner = .none,
@@ -6001,12 +6008,8 @@ pub const DeferredConstraintCheck = struct {
 
     /// What a wait for a plain decision was read under.
     pub const PlainWait = struct {
-        /// The watch generation (`types.Store.watchedClassGeneration`) of the
-        /// types it was read from.
-        generation: u64,
-        /// How many watched tails had been quantified
-        /// (`types.Store.watchedTailsQuantified`).
-        tails_quantified: u64,
+        /// The read of the types it depends on (`types.Store.watchClass`).
+        read: types_mod.store.WatchedRead,
         /// The checker's bound on the ranks of undecided tails
         /// (`Check.plainDecisionBound`). The wait holds under any higher one.
         bound: u32,

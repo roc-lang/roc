@@ -20830,11 +20830,24 @@ a watched class joins another of its own kind, as each use of a shared record
 does by comparing it, the joined class is watched instead. Once the unification
 that joined them is done, the proofs hold if that class has the parts the
 watched one had (`Store.settleRejoined`), so many uses of one record cost each
-waiting call nothing. A watched class changing kind or parts or losing an
-occurrence, a watched tail being committed, a rollback, a callable gaining or changing its use owner, or a newly
-settled callable invalidates every proof. A boundary quantifying a watched tail
-invalidates only the proofs of plain waits, since whether a flex receiver is
+waiting call nothing. A proof ends when a class it read changes kind or parts,
+loses an occurrence, or is a tail that is committed, and when a callable of its
+entry settles, gains a use owner or changes it. A boundary quantifying a watched
+tail ends only proofs of plain waits, since whether a flex receiver is
 quantified does not matter to an entry waiting for it to resolve.
+
+Each class keeps the reads that depend on it (`Store.watchClass`), so a change
+ends exactly those. Before a drain visits the queue it moves the parked entries
+whose reads ended behind the ones that still wait
+(`Check.moveEndedParkedEntries`), in their order, and visits them there with the
+entries queued since. One change therefore costs what depends on it, however
+many entries wait and wherever in the queue it falls: a function whose own types
+settle while it is checked leaves the entries from before it in place, and so
+does the first of many constants to get its type. An entry that moved leaves an
+empty place behind (`DeferredConstraintCheck.moved`), and once half of the
+parked places are empty the next drain visits every entry and drops them.
+Discarding a probe puts back every dependency it changed, and the proofs from
+before the probe stand.
 
 An entry waiting for a plain decision also keeps what its proof holds under, so
 a drain that visits it, because an entry before it could not park, retains it
@@ -21239,7 +21252,10 @@ Other solved-graph mutations:
   that waited when the boundary's scope began reaches only rows an enclosing
   scope owns, those the scope's own expressions have joined to them included, so
   that scope's boundary closes them: a nested function that compares a record
-  its enclosing function encoded leaves the record open to be lifted there. A row
+  its enclosing function encoded leaves the record open to be lifted there. Each
+  queued relation keeps the scope it, or the relation whose resolution queued
+  it, was queued in (`DeferredConstraintCheck.scope`), wherever it moves in the
+  queue. A row
   whose extension an interface reaches is rejected instead
   (`reportDerivedCodecOpenRecord`), never closed. Each undetermined field
   kind of those records that the boundary owns, no boundary interface
