@@ -216,3 +216,52 @@ test "issue 14366: a capturing helper passes its enclosing function an open reco
 test "issue 14366: a capturing helper passes its enclosing function an open record, boxy" {
     try expectAppRuns(capturing_open_record, .boxy);
 }
+
+// `outer` calls one method of its argument twice, and the method needs an
+// encoder, so a use of `inner` states what each call's callable requires.
+const method_called_twice =
+    \\Shower(a) := { item : a }.{
+    \\    show = |shower, value| Json.to_str((shower.item, value))
+    \\}
+    \\
+    \\outer = |v, n| {
+    \\    inner = |x, m| outer(x, m)
+    \\    if n == 0.U64 { "${v.show(1.U8)} ${v.show(2.U8)}" } else { inner(v, n - 1) }
+    \\}
+    \\
+    \\main! = |_args| {
+    \\    if outer(Shower.{ item: "s" }, 2) == "[\"s\",1] [\"s\",2]" { Ok({}) } else { Err(Exit(1)) }
+    \\}
+;
+
+test "issue 14366: a local helper's enclosing function calls a method twice, specialized" {
+    try expectAppRuns(method_called_twice, .lss);
+}
+
+test "issue 14366: a local helper's enclosing function calls a method twice, boxy" {
+    try expectAppRuns(method_called_twice, .boxy);
+}
+
+const capturing_method_called_twice =
+    \\Shower(a) := { item : a }.{
+    \\    show = |shower, value| Json.to_str((shower.item, value))
+    \\}
+    \\
+    \\outer = |v, n| {
+    \\    k = n
+    \\    inner = |x| outer(x, k - 1)
+    \\    if n == 0.U64 { "${v.show(1.U8)} ${v.show(2.U8)}" } else { inner(v) }
+    \\}
+    \\
+    \\main! = |_args| {
+    \\    if outer(Shower.{ item: "s" }, 2) == "[\"s\",1] [\"s\",2]" { Ok({}) } else { Err(Exit(1)) }
+    \\}
+;
+
+test "issue 14366: a capturing helper's enclosing function calls a method twice, specialized" {
+    try expectAppRuns(capturing_method_called_twice, .lss);
+}
+
+test "issue 14366: a capturing helper's enclosing function calls a method twice, boxy" {
+    try expectAppRuns(capturing_method_called_twice, .boxy);
+}
