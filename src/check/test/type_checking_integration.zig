@@ -17284,9 +17284,9 @@ const NestedComparisonWork = struct {
         }
     }
 
-    /// Doubling the depth added less than three times what the doubling
-    /// before it did. Linear growth adds twice as much, and quadratic growth
-    /// four times.
+    /// Doubling the depth added at most two and a quarter times what the
+    /// doubling before it did. Linear growth adds twice as much, and any part
+    /// that grows with the square of the depth adds four times.
     fn expectLinear(shape: Shape) (std.mem.Allocator.Error || error{ TestUnexpectedResult, TestExpectedEqual })!void {
         const shallow = try of(shape, 16);
         const middle = try of(shape, 32);
@@ -17295,7 +17295,7 @@ const NestedComparisonWork = struct {
             const first = @field(middle, field) -| @field(shallow, field);
             const second = @field(deep, field) -| @field(middle, field);
             errdefer std.debug.print("{s} at depth 16, 32, 64: {d} {d} {d}\n", .{ field, @field(shallow, field), @field(middle, field), @field(deep, field) });
-            try testing.expect(second <= 3 * first);
+            try testing.expect(4 * second <= 9 * first);
         }
     }
 };

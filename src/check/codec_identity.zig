@@ -2,6 +2,7 @@
 //! intact for lowering; only equivalent contracts share specialization identity.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const checked = @import("checked_artifact.zig");
 const dispatch = @import("static_dispatch_registry.zig");
 const Allocator = std.mem.Allocator;
@@ -20,6 +21,13 @@ const type_roles = .{ "source_constructor_ty", "source_runtime_ty", "source_shap
 /// nested chain of contracts or types again. `keys` records exact variable
 /// facts (`CheckedTypeKeys.initExact`).
 pub fn intern(allocator: Allocator, keys: *checked.CheckedTypeKeys, components: *const Components, table: *dispatch.StaticDispatchPlanTable) Allocator.Error!void {
+    var comparer = Comparer{ .allocator = allocator, .types = .{ .exact = keys }, .table = table };
+    defer comparer.deinit();
+    try internWith(&comparer, keys, components, table);
+}
+
+fn internWith(comparer: *Comparer, keys: *checked.CheckedTypeKeys, components: *const Components, table: *dispatch.StaticDispatchPlanTable) Allocator.Error!void {
+    const allocator = comparer.allocator;
     const derivations = table.generated_codec_derivations.items();
     const types = keys.store.view();
     var buckets = std.AutoHashMap(u64, u32).init(allocator);
@@ -28,8 +36,8 @@ pub fn intern(allocator: Allocator, keys: *checked.CheckedTypeKeys, components: 
     defer allocator.free(next);
     var interned = try std.DynamicBitSetUnmanaged.initEmpty(allocator, derivations.len);
     defer interned.deinit(allocator);
-    var comparer = Comparer{ .allocator = allocator, .types = .{ .exact = keys }, .table = table, .interned = &interned };
-    defer comparer.deinit();
+    comparer.interned = &interned;
+    defer comparer.interned = null;
     for (components.order) |raw| {
         if (interned.isSet(raw)) continue;
         const derivation = &derivations[raw];
@@ -564,6 +572,8 @@ const Comparer = struct {
     seen: std.AutoHashMapUnmanaged(Pair, void) = .empty,
     left_types: std.ArrayList(TypeId) = .empty,
     right_types: std.ArrayList(TypeId) = .empty,
+    /// How many pairs of contracts every comparison looked at, in tests.
+    compared: if (builtin.is_test) u64 else void = if (builtin.is_test) 0 else {},
 
     fn deinit(self: *Comparer) void {
         self.work.deinit(self.allocator);
@@ -662,6 +672,7 @@ const Comparer = struct {
             if (visited.found_existing) continue;
             switch (pair.kind) {
                 .codec => {
+                    if (builtin.is_test) self.compared += 1;
                     const a = self.table.generated_codec_derivations.items()[pair.left];
                     const b = self.table.generated_codec_derivations.items()[pair.right];
                     if (a.kind != b.kind or a.calls.len != b.calls.len) return false;
@@ -803,66 +814,105 @@ fn testEncoder(ty: TypeId, call: u32) dispatch.GeneratedCodecDerivation {
     return derivation;
 }
 
-/// How much key work interning two copies of a chain of `levels` contracts
-/// takes per level. Each level's type holds the type inside it, a variable
-/// every level holds, and one of its own. The table lists each copy from its
-/// outermost level in or from its innermost out. Expects the copies to pair up.
-fn internTestChains(levels: u32, outermost_first: bool) (Allocator.Error || error{TestExpectedEqual})!u64 {
-    const gpa = std.testing.allocator;
-    var types = checked.CheckedTypeStore{};
-    defer types.deinit(gpa);
-    types.attachSynthesizedKeys(try checked.SynthesizedTypeKeys.create(gpa, std.testing.io, 0));
-    var names = canonical.CanonicalNameStore.init(gpa);
-    defer names.deinit();
-    types.key_names = &names;
-    const method = try names.internMethodName("to_encoder");
-    const derivations = try gpa.alloc(dispatch.GeneratedCodecDerivation, 2 * levels);
-    defer gpa.free(derivations);
-    const calls = try gpa.alloc(dispatch.GeneratedCodecCall, 2 * levels);
-    defer gpa.free(calls);
-    for (0..2) |copy| {
-        var fresh: [2]TypeId = undefined;
-        for (&fresh) |*variable| {
-            variable.* = try types.reserveSyntheticTypeRoot(gpa);
-            try types.fillSyntheticTypeRoot(gpa, variable.*, .{ .flex = .{} });
-        }
-        const shared, var inner = fresh;
-        for (0..levels) |level| {
-            const own = try types.reserveSyntheticTypeRoot(gpa);
-            try types.fillSyntheticTypeRoot(gpa, own, .{ .flex = .{} });
-            inner = try types.appendSyntheticFunctionRoot(gpa, .pure, &.{ shared, inner }, own);
-            const start: u32 = @intCast(copy * levels);
-            const index = start + if (outermost_first) levels - 1 - @as(u32, @intCast(level)) else @as(u32, @intCast(level));
-            const nested = if (outermost_first) index + 1 else index -% 1;
-            derivations[index] = testEncoder(inner, index);
-            calls[index] = .{
-                .method = method,
-                .method_role = 0,
-                .dispatcher_ty = inner,
-                .callable_ty = inner,
-                .resolution = if (level == 0) .checked_error else .{ .structural = @fromBackingInt(nested) },
-            };
-        }
-    }
-    var table = dispatch.StaticDispatchPlanTable{
-        .generated_codec_derivations = .fromBorrowedSlice(derivations),
-        .generated_codec_calls = .fromBorrowedSlice(calls),
-    };
-    var keys = checked.CheckedTypeKeys.initExact(gpa, &names, &types);
-    defer keys.deinit();
-    var components = try Components.init(gpa, &table);
-    defer components.deinit(gpa);
-    try intern(gpa, &keys, &components, &table);
-    for (derivations, 0..) |derivation, index| {
-        try std.testing.expectEqual(@as(u32, @intCast(index % levels)), @backingInt(derivation.identity));
-    }
-    return keys.digester.engine.work / levels;
-}
+/// Two copies of a chain of contracts to intern. Each level's type holds the
+/// type inside it, a variable every level holds, and one of its own.
+const TestChains = struct {
+    levels: u32,
+    /// Whether the table lists each copy from its outermost level in.
+    outermost_first: bool = false,
+    /// Whether the innermost contract of each copy nests the copy's outermost.
+    cyclic: bool = false,
+    /// Whether the copies differ in their innermost contract alone.
+    distinct: bool = false,
 
-test "interning a repeated chain of contracts costs the same for each level of it" {
-    // Eight times the levels make the maps of variables three levels deeper.
+    /// The work of keying types for each level, and the pairs of contracts
+    /// compared in all.
+    const Work = struct { keying: u64, compared: u64 };
+
+    /// Expects the copies to pair up unless they differ.
+    fn intern(self: TestChains) (Allocator.Error || error{TestExpectedEqual})!Work {
+        const gpa = std.testing.allocator;
+        const levels = self.levels;
+        var types = checked.CheckedTypeStore{};
+        defer types.deinit(gpa);
+        types.attachSynthesizedKeys(try checked.SynthesizedTypeKeys.create(gpa, std.testing.io, 0));
+        var names = canonical.CanonicalNameStore.init(gpa);
+        defer names.deinit();
+        types.key_names = &names;
+        const method = try names.internMethodName("to_encoder");
+        const derivations = try gpa.alloc(dispatch.GeneratedCodecDerivation, 2 * levels);
+        defer gpa.free(derivations);
+        const calls = try gpa.alloc(dispatch.GeneratedCodecCall, 2 * levels);
+        defer gpa.free(calls);
+        for (0..2) |copy| {
+            var fresh: [2]TypeId = undefined;
+            for (&fresh) |*variable| {
+                variable.* = try types.reserveSyntheticTypeRoot(gpa);
+                try types.fillSyntheticTypeRoot(gpa, variable.*, .{ .flex = .{} });
+            }
+            const shared, var inner = fresh;
+            for (0..levels) |level| {
+                const own = try types.reserveSyntheticTypeRoot(gpa);
+                try types.fillSyntheticTypeRoot(gpa, own, .{ .flex = .{} });
+                inner = try types.appendSyntheticFunctionRoot(gpa, .pure, &.{ shared, inner }, own);
+                const index = self.indexOf(copy, level);
+                derivations[index] = testEncoder(inner, index);
+                calls[index] = .{
+                    .method = method,
+                    .method_role = 0,
+                    .dispatcher_ty = inner,
+                    .callable_ty = inner,
+                    .dict_key_route = if (self.distinct and level == 0 and copy == 1) .scalar_key else .none,
+                    .resolution = if (level > 0)
+                        .{ .structural = @fromBackingInt(self.indexOf(copy, level - 1)) }
+                    else if (self.cyclic)
+                        .{ .structural = @fromBackingInt(self.indexOf(copy, levels - 1)) }
+                    else
+                        .checked_error,
+                };
+            }
+        }
+        var table = dispatch.StaticDispatchPlanTable{
+            .generated_codec_derivations = .fromBorrowedSlice(derivations),
+            .generated_codec_calls = .fromBorrowedSlice(calls),
+        };
+        var keys = checked.CheckedTypeKeys.initExact(gpa, &names, &types);
+        defer keys.deinit();
+        var components = try Components.init(gpa, &table);
+        defer components.deinit(gpa);
+        var comparer = Comparer{ .allocator = gpa, .types = .{ .exact = &keys }, .table = &table };
+        defer comparer.deinit();
+        try internWith(&comparer, &keys, &components, &table);
+        for (derivations, 0..) |derivation, index| {
+            const first = if (self.distinct) index else index % levels;
+            try std.testing.expectEqual(@as(u32, @intCast(first)), @backingInt(derivation.identity));
+        }
+        return .{ .keying = keys.digester.engine.work / levels, .compared = comparer.compared };
+    }
+
+    fn indexOf(self: TestChains, copy: usize, level: usize) u32 {
+        return @intCast(copy * self.levels + if (self.outermost_first) self.levels - 1 - level else level);
+    }
+};
+
+test "interning two chains or cycles of contracts costs the same for each level of them" {
     for ([_]bool{ false, true }) |outermost_first| {
-        try std.testing.expect(try internTestChains(512, outermost_first) < 4 * try internTestChains(64, outermost_first));
+        for ([_]TestChains{ .{ .levels = 0 }, .{ .levels = 0, .distinct = true }, .{ .levels = 0, .cyclic = true } }) |chains| {
+            var few = chains;
+            few.outermost_first = outermost_first;
+            few.levels = 64;
+            var many = few;
+            many.levels = 512;
+            const shallow = try few.intern();
+            const deep = try many.intern();
+            errdefer std.debug.print("{any}: {any}, then {any}\n", .{ few, shallow, deep });
+            // Eight times the levels make the maps of variables three levels
+            // deeper.
+            try std.testing.expect(deep.keying <= 4 * shallow.keying);
+            // One comparison for each contract of the second copy.
+            try std.testing.expectEqual(@as(u64, few.levels), shallow.compared);
+            try std.testing.expectEqual(@as(u64, many.levels), deep.compared);
+        }
     }
 }
 
