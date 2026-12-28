@@ -22850,10 +22850,15 @@ the body's own scope holds, a literal requirement at a type naming one takes
 the literal argument that scope has for the literal at that type, when it has
 one: a literal and a type name one literal requirement of a scheme. An
 instantiation that restates one whose edge checking recorded in the scope
-always finds it. A recursive dispatch (`inner.depth()` in an unannotated
-method `depth` of `Chain`) reuses the instance of the edge it repeats, which
-forwarded each of its literal requirements at an open type to the scheme
-around it, a polymorphic constant's instance included.
+always finds it. The recursive dispatch `inner.items()` in an unannotated
+method `items` returning the polymorphic constant `empty = []` is one: a
+constant's instance adds no evidence, so the method's type determines the
+dispatch's node, whose dictionaries derive from its callable (Recursive
+Dispatch Evidence), and the edge it repeats forwarded the constant's instance
+to the scheme around it. A recursive dispatch whose method returns a number
+literal instead passes on a conversion requirement of that scheme, so its type
+does not determine it, and it reads the literal arguments of the edge it
+repeats.
 
 Any other literal requirement takes a *literal thunk* worker
 (`WorkerKey.literal_thunk`, keyed by the worker, the types its scheme takes,
