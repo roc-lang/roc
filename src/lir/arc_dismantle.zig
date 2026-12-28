@@ -6289,9 +6289,8 @@ fn computeInto(
                         for (forest.items) |borrower| forest_mark[borrower] = false;
                     }
                     // A tag-union view that dismantles through a payload view
-                    // is held so that view's reads can take its fields. A
-                    // container whose takes are owned-only gives the view no
-                    // unit in every emission, so it stays a borrowed view.
+                    // is held so that view's reads can take its fields, in the
+                    // emissions this container's takes apply to.
                     if (!no_hold[@backingInt(read.target)] and !demanded and read.view and solution.isBorrowed(read.target)) {
                         demanded = analysis.heldUnionPayload(@backingInt(read.target)) != null;
                     }
@@ -6352,17 +6351,24 @@ fn computeInto(
                 // it; without one, every whole move counts as read again.
                 // A container that holds its unit in every emission can also
                 // release a field nothing observes any more while it is still
-                // read, which needs those scalar reads observed too. Views,
-                // tag-union payload views, and projected containers keep
-                // their ordinary releases.
+                // read, which needs those scalar reads observed too. A
+                // projected container holds the unit its root gives it, so it
+                // qualifies where its root is owned. Views and tag-union
+                // payload views keep their ordinary releases.
                 const holding_root: LIR.LocalId = if (materialized_as_alias)
                     local
                 else if (analysis.projected_root[@backingInt(local)].get()) |root|
                     @fromBackingInt(root)
                 else
                     local;
+                // A borrowed parameter holds its unit only in the owned variant,
+                // which gains from an early release where a read that keeps
+                // what it read is a field's last.
+                const binds_owned_read = is_param[candidate_index] and for (candidate.reads.items) |read| {
+                    if (rc_local[@backingInt(read.target)] and !solution.isBorrowed(read.target)) break true;
+                } else false;
                 const death_eligible = union_root == null and !entry.view and
-                    (!solution.isBorrowed(local) or !solution.isBorrowed(holding_root)) and pieces.items.len < 64;
+                    (!solution.isBorrowed(local) or !solution.isBorrowed(holding_root) or binds_owned_read) and pieces.items.len < 64;
                 const shell_bit: u64 = if ((whole_move_sites.items.len != 0 or death_eligible) and pieces.items.len < 64) @as(u64, 1) << 63 else 0;
                 var ret_must: u64 = ~@as(u64, 0);
                 var saw_ret = false;
@@ -6938,6 +6944,15 @@ fn computeInto(
                 var whole_move_mask: u64 = 0;
                 for (whole_move_sites.items) |site| whole_move_mask |= site.mask;
                 if (taken_mask == 0 and whole_move_mask == 0 and death_sites.items.len == 0) continue;
+                // A field that dies at a read whose binding keeps it leaves
+                // that binding the field's only unit.
+                var kept_death_mask: u64 = 0;
+                for (candidate.reads.items, read_masks.items) |read, bit| {
+                    if (!rc_local[@backingInt(read.target)] or solution.isBorrowed(read.target)) continue;
+                    for (death_sites.items) |site| {
+                        if (site.point.stmt == read.stmt and site.point.edge == .after) kept_death_mask |= site.mask & bit;
+                    }
+                }
 
                 // Accepted. The committed field-place domain is the layout's
                 // refcounted slots. ARC owns the path-sensitive residual mask
@@ -6967,11 +6982,12 @@ fn computeInto(
                 else
                     solution.isBorrowed(local) and solution.isBorrowed(activation_root) and union_root == null;
                 // A container nothing takes from dismantles for its whole
-                // moves alone only when it holds its unit in every emission
-                // or one of those moves feeds a callee's take: a borrowed
-                // parameter would otherwise gain an owned variant whose one
-                // difference is where a retained unit is released.
-                if (taken_mask == 0 and owned_only and feeding_move_mask == 0) continue;
+                // moves or field deaths alone only when it holds its unit in
+                // every emission, one of those moves feeds a callee's take, or
+                // a field dies at a read that keeps it: a borrowed parameter
+                // would otherwise gain an owned variant whose one difference
+                // is where a retained unit is released.
+                if (taken_mask == 0 and owned_only and feeding_move_mask == 0 and kept_death_mask == 0) continue;
                 // A parameter whose every stored unit is taken on every
                 // returning path: borrowing it saves no caller any work.
                 if (owned_only and !entry.view and !projected and is_param[candidate_index] and
@@ -7140,7 +7156,7 @@ fn computeInto(
                 }
                 if (is_param[candidate_index] and !entry.view and !projected and union_root == null) {
                     if (param_info.get(candidate_index)) |info| if (!info.ambiguous) {
-                        const benefit_mask = taken_mask | feeding_move_mask;
+                        const benefit_mask = taken_mask | feeding_move_mask | kept_death_mask;
                         benefit_ranges.clearRetainingCapacity();
                         for (pieces.items, 0..) |piece, index| {
                             if ((benefit_mask & (@as(u64, 1) << @intCast(index))) != 0) try benefit_ranges.append(gpa, piece);

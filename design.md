@@ -31839,6 +31839,25 @@ generates constraints per statement:
   demand moves its readers out of the lender's place, so these demands, with
   the slice demands above, settle to a fixpoint; like those they stop at a
   lender that is already owned and never reach a parameter signature.
+  A borrowed call result that lends a part of its argument is demanded where
+  lending would keep the argument's other parts shared (`demandLentParts`).
+  `kept = get_ys(s)` lends one list of the record `s`, but the caller sees only
+  that the result borrows from `s`, so every unit `s` holds would stay until
+  `kept`'s last read, and `s.xs.append(i)` in between would copy `xs`. The
+  result is demanded, at the cost of one retain of the part, when the container
+  (the binding whose unit keeps the result live) holds at least two refcounted
+  slots and either
+  - something is given out of it before the result's last read: a demanded
+    binding read out of it or built from it, or an argument at a position its
+    callee owns or could take a part from; or
+  - the container is owned and the result outlives every other read of it, so
+    the rest of the container would be released only at the result's last use.
+  A result whose callee returns its parameter whole lends every part, and
+  retaining it would share them all, so it is not demanded. A borrowed
+  parameter counts as a container where an owned variant of its procedure could
+  take something from it, unless the procedure's own borrowed return lends it.
+  These demands settle to a fixpoint with the two above and, like them, never
+  reach a parameter signature.
   Every post-ARC statement therefore contains
   the exact concrete operation and effect the backend executes. The variant
   mapping is static low-level-op data, and only ARC may select from it.
@@ -33639,6 +33658,17 @@ result by a take. A residual release reads a struct field whose slots are
 only partly residual as a view marked with its absent slots and releases the
 residual slots through it.
 
+A record that holds every refcounted slot of the record it is read out of
+(`s.lists` where `s : { lists : Lists, n : U64 }`) could also be an
+ownership-complete projection, which carries its root's whole unit. It is a
+view when every record read of that root is borrowed: the root's fields then
+leave it one at a time, so in
+`{ ..s, lists: { ..s.lists, xs: push(s) } }` the root gives `push` the one list
+it takes and keeps the others for the reads after the call. When some record
+read of the root binds a unit of its own, that binding receives the root's unit
+whole and the later reads of the same record are its aliases, so all of them are
+projections (`dropRecordViews`).
+
 A payload struct read out of a tag union is no view of the container the union
 sits in, but as an ownership-complete projection it holds exactly the
 refcounted slots that container holds. An alias of it carries the container's
@@ -33727,11 +33757,8 @@ or in a caller it was inlined into, passes the whole dictionary on.
 
 A held tag-union view qualifies the same way. A borrowed tag union read out of
 a container (or out of a view the container holds) is solved as a take of its
-one slot at its definition when all of the following hold:
+one slot at its definition when both of the following hold:
 
-- the container's takes apply to every emission, so the view holds the
-  union's unit wherever its take is committed. A container whose takes are
-  owned-only leaves the view borrowed
 - every occurrence of the view and of its borrowed pure aliases is a
   discriminant read or exactly one borrowed `tag_payload_struct` view that
   owns every refcounted byte of the union. A second payload view, a second
@@ -33741,6 +33768,13 @@ one slot at its definition when all of the following hold:
   none of the container's slots
 - at least one refcounted field read through that payload view binds an owned
   target, so holding the union can spare a retain
+
+The take, the union's own takes and its residual release apply in the emissions
+the container's takes apply to. Where those are owned-only, as in a function
+that matches on a tag union inside its borrowed record parameter, the union's
+are too: they are recorded against the view's binding, which only an owned
+emission of the parameter overrides, and the base emission reads the union
+through the borrowed view.
 
 Once the container's flow commits that take, the view's binding holds the
 union's unit and is bound once by its field read, so it is a union root: its
@@ -34303,9 +34337,10 @@ afterwards still gives up every stored field, and a container whose pieces fill
 the mask treats every site as read again. Sites are solved for struct
 containers, held views and projected containers alike. A tag union's payload
 view has none. A container nothing takes from commits a plan for its sites
-alone only when it holds its unit in every emission, or when one of its sites
-feeds a take: a borrowed parameter would otherwise earn an owned variant whose
-one difference is where a retained unit is released. The sites of an owned-only
+alone only when it holds its unit in every emission, when one of its sites
+feeds a take, or when one of its fields dies at a read that keeps it (below): a
+borrowed parameter would otherwise earn an owned variant whose one difference
+is where a retained unit is released. The sites of an owned-only
 container apply only in the emissions that bind its root owned; in any other
 the operand keeps its ordinary whole retain, or its borrow at a borrowed
 position, as the container keeps its whole release. Each parameter position
@@ -34402,12 +34437,19 @@ emitted for those fields, moved to where each field's lifetime ends, and join
 normalization settles a field one path released and another did not exactly
 as it settles a take. Points are solved for struct containers that hold
 their unit in every emission and have no view holding slots and no outcome
-receipt; held views, tag-union payload views, projected containers and
-containers with an outcome receipt keep their ordinary release, since a
-receipt's restoring edges hide observations that only a committed take
-makes right. A container whose only plan is its field-death points still
-commits its field domain, so its eventual death dismantles whatever residual
-remains.
+receipt. A projected container holds its unit in every emission when its root
+is solved owned. Points are also solved for a borrowed parameter that some read
+with an owned binding reads: a field that dies at such a read leaves the
+binding the field's only unit, so it earns the parameter an owned variant as a
+take does, and its points apply only in the emissions that own the parameter.
+Held views, tag-union payload views and containers with an
+outcome receipt keep their ordinary release, since a receipt's restoring edges
+hide observations that only a committed take makes right. Where the
+container's definition retains the value it reads, a field that dies right
+there is not raised at all: the definition raises only the fields something
+reads, one by one (`retainBoundTarget`). A container whose only plan is its
+field-death points still commits its field domain, so its eventual death
+dismantles whatever residual remains.
 
 Emission changes in exactly four places. A take emits no retain at its read or
 operand: the value's unit is the container's stored unit for that field,

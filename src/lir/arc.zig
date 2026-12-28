@@ -3372,11 +3372,12 @@ const Inserter = struct {
 
     fn unraisedTargetFields(self: *const Inserter, step: *const ArcPlanStep, stmt: LIR.CFStmt, post_release: []const ReleaseDecision) ?UnraisedFields {
         if (!step.retain_assign_ref_target or post_release.len == 0) return null;
-        const target = switch (stmt) {
-            .assign_ref => |assign| assign.target,
-            .dyn => |dyn_stmt| dyn_stmt.target orelse return null,
-            else => return null,
-        };
+        const target = if (stmt == .assign_ref)
+            stmt.assign_ref.target
+        else if (stmt == .dyn)
+            stmt.dyn.target orelse return null
+        else
+            return null;
         for (post_release, 0..) |release, index| {
             if (release != .residual or release.residual.value != target or release.residual.extent != .fields) continue;
             const container = self.dismantleFor(target) orelse arcInvariant("ARC field death had no committed container");
@@ -10096,6 +10097,255 @@ test "RC owned consumed parameters: a procedure owns what it consumes from and b
         try testing.expectEqual(@as(u64, if (own_consumed_params) 0 else 1), f.store.getProcSpecImmediate(change).rc_borrowed_params);
         try testing.expectEqual(@as(u64, 1), f.store.getProcSpecImmediate(measure).rc_borrowed_params);
         try testing.expectEqual(own_consumed_params, f.store.getProcSpecImmediate(choose).rc_borrowed_params & 2 == 0);
+    }
+}
+
+/// The shape of a record whose list a call updates while its caller still
+/// reads the record's other list.
+const UpdatedBeside = enum {
+    /// The caller reads the record holding both lists before the call.
+    nested_read_before,
+    /// The caller reads that record after the call.
+    nested_read_after,
+};
+
+/// `s = { pair, 1 }; r = update(s)` reads the other list out of `s.pair`,
+/// whose record holds every list of `s`, where `update(s)` appends to the
+/// first list of `s.pair`. Returns the fields of the pair the caller raises
+/// before the call.
+fn fieldsRaisedBesideUpdate(shape: UpdatedBeside, specialize: bool) (Allocator.Error || error{ MissingProcBody, TestUnexpectedResult })!u64 {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const state_layout = try f.layouts.putStructFields(&.{
+        .{ .index = 0, .layout = f.pair_list },
+        .{ .index = 1, .layout = .i64 },
+    });
+    const updated = try f.local(state_layout);
+    const updated_pair = try f.local(f.pair_list);
+    const updated_list = try f.local(f.list_i64);
+    const appended = try f.local(f.list_i64);
+    const update = try f.addProc(&.{updated}, try f.assignRefField(updated_pair, updated, 0, try f.assignRefField(updated_list, updated_pair, 0, try f.assignLowLevel(
+        appended,
+        &.{updated_list},
+        LIR.LowLevel.RcEffect.runtimeUniqueness(1),
+        try f.ret(appended),
+    ))), f.list_i64);
+
+    const first = try f.local(f.list_i64);
+    const second = try f.local(f.list_i64);
+    const pair = try f.local(f.pair_list);
+    const one = try f.local(.i64);
+    const state = try f.local(state_layout);
+    const read_pair = try f.local(f.pair_list);
+    const other = try f.local(f.list_i64);
+    const result = try f.local(f.list_i64);
+    const next_pair = try f.local(f.pair_list);
+    const read_other = try f.assignRefField(other, read_pair, 1, try f.assignStruct(next_pair, &.{ result, other }, try f.ret(next_pair)));
+    const rest = switch (shape) {
+        .nested_read_before => read_other,
+        .nested_read_after => try f.assignRefField(read_pair, state, 0, read_other),
+    };
+    const call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = result,
+        .proc = update,
+        .args = try f.span(&.{state}),
+        .next = rest,
+    } }, .test_fixture);
+    const before = switch (shape) {
+        .nested_read_before => try f.assignRefField(read_pair, state, 0, call),
+        .nested_read_after => call,
+    };
+    const built = try f.assignStruct(pair, &.{ first, second }, try f.assignI64(one, 1, try f.assignStruct(state, &.{ pair, one }, before)));
+    const caller = try f.addProc(&.{}, try f.assignList(first, &.{}, try f.assignList(second, &.{}, built)), f.pair_list);
+
+    _ = try insert(&f.store, &f.layouts, .{ .specialize = specialize });
+    return try listFieldsRaisedBeforeCall(&f, caller);
+}
+
+/// The fields holding lists that `proc` raises before its first call. Fails if
+/// it raises a whole record there.
+fn listFieldsRaisedBeforeCall(f: *const ArcTest, proc: LIR.LirProcSpecId) error{ MissingProcBody, TestUnexpectedResult }!u64 {
+    var raised: u64 = 0;
+    var cursor = f.store.getProcSpecImmediate(proc).body.get() orelse return error.MissingProcBody;
+    while (true) {
+        const stmt = f.store.getCFStmt(cursor);
+        if (stmt == .assign_call) return raised;
+        if (stmt == .assign_ref) {
+            const assign = stmt.assign_ref;
+            const kind = f.store.stmtRowOrDefault(assign.extra).take_kind;
+            if (kind == .supply and f.store.getLocal(assign.target).layout_idx == f.list_i64) raised |= @as(u64, 1) << @intCast(assign.op.index);
+        }
+        // Only a field's own temporary is raised, never the record.
+        if (stmt == .incref) try testing.expect(f.store.getLocal(stmt.incref.value).layout_idx == f.list_i64);
+        cursor = body_clone.linearNextOrNull(stmt) orelse return error.TestUnexpectedResult;
+    }
+}
+
+test "RC a record holding every list of its container raises only the list read beside an update of the other" {
+    for (std.enums.values(UpdatedBeside)) |shape| {
+        for ([_]bool{ false, true }) |specialize| {
+            try testing.expectEqual(@as(u64, 0b10), try fieldsRaisedBesideUpdate(shape, specialize));
+        }
+    }
+}
+
+test "RC a function that packs a nested record and reads one of its lists later raises that list alone for a caller done with the record" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const state_layout = try f.layouts.putStructFields(&.{
+        .{ .index = 0, .layout = f.pair_list },
+        .{ .index = 1, .layout = f.list_i64 },
+    });
+    const packed_layout = try f.layouts.putStructFields(&.{
+        .{ .index = 0, .layout = f.pair_list },
+        .{ .index = 1, .layout = .i64 },
+    });
+    // update(p) = append(p.0.0)
+    const updated = try f.local(packed_layout);
+    const updated_pair = try f.local(f.pair_list);
+    const updated_list = try f.local(f.list_i64);
+    const appended = try f.local(f.list_i64);
+    const update = try f.addProc(&.{updated}, try f.assignRefField(updated_pair, updated, 0, try f.assignRefField(updated_list, updated_pair, 0, try f.assignLowLevel(
+        appended,
+        &.{updated_list},
+        LIR.LowLevel.RcEffect.runtimeUniqueness(1),
+        try f.ret(appended),
+    ))), f.list_i64);
+
+    // pack(s) = { r = update({ s.0, 1 }); { r, s.0.1 } }
+    const packing = try f.local(state_layout);
+    const whole = try f.local(f.pair_list);
+    const one = try f.local(.i64);
+    const pack_arg = try f.local(packed_layout);
+    const result = try f.local(f.list_i64);
+    const read_pair = try f.local(f.pair_list);
+    const other = try f.local(f.list_i64);
+    const next_pair = try f.local(f.pair_list);
+    const call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = result,
+        .proc = update,
+        .args = try f.span(&.{pack_arg}),
+        .next = try f.assignRefField(read_pair, packing, 0, try f.assignRefField(other, read_pair, 1, try f.assignStruct(next_pair, &.{ result, other }, try f.ret(next_pair)))),
+    } }, .test_fixture);
+    const pack = try f.addProc(&.{packing}, try f.assignRefField(whole, packing, 0, try f.assignI64(one, 1, try f.assignStruct(pack_arg, &.{ whole, one }, call))), f.pair_list);
+
+    const first = try f.local(f.list_i64);
+    const second = try f.local(f.list_i64);
+    const beside = try f.local(f.list_i64);
+    const pair = try f.local(f.pair_list);
+    const state = try f.local(state_layout);
+    const packed_result = try f.local(f.pair_list);
+    const pack_call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = packed_result,
+        .proc = pack,
+        .args = try f.span(&.{state}),
+        .next = try f.ret(packed_result),
+    } }, .test_fixture);
+    const built = try f.assignStruct(pair, &.{ first, second }, try f.assignStruct(state, &.{ pair, beside }, pack_call));
+    const caller = try f.addProc(&.{}, try f.assignList(first, &.{}, try f.assignList(second, &.{}, try f.assignList(beside, &.{}, built))), f.pair_list);
+
+    _ = try insert(&f.store, &f.layouts, .{});
+
+    try testing.expectEqual(@as(u64, 1), f.store.getProcSpecImmediate(pack).rc_borrowed_params);
+    const target = f.walkToDirectCall(f.store.getProcSpecImmediate(caller).body.get().?).proc;
+    try testing.expect(target != pack);
+    try testing.expectEqual(@as(u64, 0), f.store.getProcSpecImmediate(target).rc_borrowed_params);
+    try testing.expectEqual(@as(u64, 0b10), try listFieldsRaisedBeforeCall(&f, target));
+}
+
+test "RC a list lent by a call out of a record leaves the record's other list unique" {
+    for ([_]bool{ false, true }) |specialize| {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
+        // get(p) = p.1
+        const lending = try f.local(f.pair_list);
+        const part = try f.local(f.list_i64);
+        const get = try f.addProc(&.{lending}, try f.assignRefField(part, lending, 1, try f.ret(part)), f.list_i64);
+
+        // pair = { first, second }; kept = get(pair); updated = append(pair.0);
+        // len = read(kept); ret updated
+        const first = try f.local(f.list_i64);
+        const second = try f.local(f.list_i64);
+        const pair = try f.local(f.pair_list);
+        const kept = try f.local(f.list_i64);
+        const list = try f.local(f.list_i64);
+        const updated = try f.local(f.list_i64);
+        const read_kept = try f.readFirstElement(kept, try f.ret(updated));
+        const update = try f.assignRefField(list, pair, 0, try f.assignLowLevel(updated, &.{list}, LIR.LowLevel.RcEffect.runtimeUniqueness(1), read_kept));
+        const call = try f.store.addCFStmt(.{ .assign_call = .{
+            .target = kept,
+            .proc = get,
+            .args = try f.span(&.{pair}),
+            .next = update,
+        } }, .test_fixture);
+        _ = try f.addProc(&.{}, try f.assignList(first, &.{}, try f.assignList(second, &.{}, try f.assignStruct(pair, &.{ first, second }, call))), f.list_i64);
+
+        _ = try insert(&f.store, &f.layouts, .{ .specialize = specialize });
+
+        try testing.expectEqual(@as(u64, 1), f.store.getProcSpecImmediate(get).rc_borrowed_params);
+        // The caller owns `kept`, and `list` leaves the pair without a retain.
+        try testing.expectEqual(@as(usize, 1), f.countRc(kept, .incref));
+        try testing.expectEqual(@as(usize, 1), f.countRc(kept, .decref));
+        try testing.expectEqual(@as(usize, 0), f.countRc(list, .incref));
+        try testing.expectEqual(@as(usize, 0), f.countRc(pair, .incref));
+    }
+}
+
+test "RC a function that matches a tag union inside its record takes a list out of it for a caller done with the record" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const tag_layout = try f.layouts.putTagUnion(&[_]layout_mod.Idx{ .zst, f.pair_list });
+    const state_layout = try f.layouts.putStructFields(&.{
+        .{ .index = 0, .layout = tag_layout },
+        .{ .index = 1, .layout = f.list_i64 },
+    });
+    // update(s) = { tag = s.0; pair = tag's payload; append(pair.0) }
+    const updated = try f.local(state_layout);
+    const tag = try f.local(tag_layout);
+    const payload = try f.local(f.pair_list);
+    const list = try f.local(f.list_i64);
+    const appended = try f.local(f.list_i64);
+    const update = try f.addProc(&.{updated}, try f.assignRefField(tag, updated, 0, try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = payload,
+        .op = .tagPayloadStruct(tag, 1, 1),
+        .next = try f.assignRefField(list, payload, 0, try f.assignLowLevel(
+            appended,
+            &.{list},
+            LIR.LowLevel.RcEffect.runtimeUniqueness(1),
+            try f.ret(appended),
+        )),
+    } }, .test_fixture)), f.list_i64);
+
+    const pair = try f.local(f.pair_list);
+    const made = try f.local(tag_layout);
+    const beside = try f.local(f.list_i64);
+    const state = try f.local(state_layout);
+    const result = try f.local(f.list_i64);
+    const call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = result,
+        .proc = update,
+        .args = try f.span(&.{state}),
+        .next = try f.ret(result),
+    } }, .test_fixture);
+    const first = try f.local(f.list_i64);
+    const second = try f.local(f.list_i64);
+    const built = try f.assignStruct(pair, &.{ first, second }, try f.assignTag(made, 1, pair, try f.assignList(beside, &.{}, try f.assignStruct(state, &.{ made, beside }, call))));
+    const caller = try f.addProc(&.{}, try f.assignList(first, &.{}, try f.assignList(second, &.{}, built)), f.list_i64);
+
+    _ = try insert(&f.store, &f.layouts, .{});
+
+    // The base borrows the record and retains the list, and the caller calls
+    // a variant that owns the record.
+    try testing.expectEqual(@as(u64, 1), f.store.getProcSpecImmediate(update).rc_borrowed_params);
+    const target = f.walkToDirectCall(f.store.getProcSpecImmediate(caller).body.get().?).proc;
+    try testing.expect(target != update);
+    try testing.expectEqual(@as(u64, 0), f.store.getProcSpecImmediate(target).rc_borrowed_params);
+    var cursor = f.store.getProcSpecImmediate(target).body.get().?;
+    while (true) {
+        const stmt = f.store.getCFStmt(cursor);
+        if (stmt == .ret) break;
+        try testing.expect(stmt != .incref);
+        cursor = body_clone.linearNextOrNull(stmt) orelse return error.TestUnexpectedResult;
     }
 }
 
