@@ -17084,11 +17084,13 @@ test "issue 14379 - rows that no longer reach each other are not decided togethe
     }
 }
 
-test "issue 14379 - a rejected comparison shows the types its literals take" {
+test "issue 14379 - a rejected comparison shows what its literals' defaults determine" {
     inline for (.{ "check = |_| {", "expect {" }) |header| {
         inline for (.{
-            .{ "R(1, |x| x) == R(1, |x| x)", "[R(Dec, " },
-            .{ "R(Ok({ id: 1, f: |x| x })) == R(Ok({ id: 1, f: |x| x }))", ", id: Dec })])]" },
+            .{ "R(1.to_str(), |x| x) == R(1.to_str(), |x| x)", "[R(Str, " },
+            // A default itself is shown as the program wrote the literal.
+            .{ "R(1, |x| x) == R(1, |x| x)", "[R(a, b -> b)] where [a.from_numeral" },
+            .{ "R(Ok({ id: 1, f: |x| x })) == R(Ok({ id: 1, f: |x| x }))", "[R([Ok({ f: a -> a, id: b })])]" },
             .{ "same(R(\"a\", |x| x), R(\"a\", |x| x))", "[R(Str, " },
         }) |case| {
             var test_env = try TestEnv.init("Test", "same = |l, r| l == r\n\n" ++ header ++ "\n    " ++ case[0] ++ "\n}");
