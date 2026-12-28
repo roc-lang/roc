@@ -12530,43 +12530,50 @@ analysis and use-site enumeration consume the same explicit root
 classification.
 
 Completed generated codec proof graphs also carry a producer-proven identity
-for specialization reuse. Type-role keys and call metadata select candidates; equality
-compares all source and frozen roles, every method selection, and nested
-evidence and substitutions. One alpha-equivalence bijection
-covers all type roots, including cross-root sharing. Cycles are compared as
-finite proof graphs. Contracts intern in table order, and a nested contract
-that already holds its identity is compared by that identity rather than by
-walking its proof graph again, so interning a chain of nested contracts costs
-one comparison per contract rather than one per contract below it. Source contracts remain intact for replay; specialization
-equality uses the shared identity rather than the per-use derivation index.
-Boxy selects a generated codec worker by the same identity, so every use of
-equivalent contracts shares one worker.
+for specialization reuse. Type-role keys and call metadata select candidates;
+equality compares all source and frozen roles, every method selection, and
+nested evidence and substitutions. One alpha-equivalence bijection covers all
+type roots, including cross-root sharing. Cycles are compared as finite proof
+graphs. Contracts intern in table order, and a nested contract that already
+holds its identity is compared by that identity rather than by walking its
+proof graph again, so interning a chain of nested contracts costs one
+comparison per contract rather than one per contract below it. Types compare by
+their encodings: each type root encodes as a reference after the roots before
+it in its own contract (`Engine.reference`), so equal encodings mean equal
+types with the same variables shared, and comparing two copies of a chain walks
+no type once per contract around it. This encoding records more about a
+variable than a type key does: the defaults it takes, what kind of row tail it
+is, and everything its method requirements record except where a literal stands
+in the source, which only reports read. Contracts that differ in any of these
+keep identities and content digests of their own. Source contracts remain
+intact for replay; specialization equality uses the shared identity rather than
+the per-use derivation index. Boxy selects a generated codec worker by the same
+identity, so every use of equivalent contracts shares one worker.
 
 That interned identity is local to one checked module, so each class also
 carries a content digest that is its identity across modules. The digest is a
-SHA-256 of a fixed-order depth-first encoding of the class's first member's proof
-graph. Contracts and evidence nodes are numbered by first visit, so shared and
-cyclic references encode as back-references. A nested contract outside the
-encoded contract's strongly connected component of nested-contract references
-encodes as its own digest, so digests are computed one component at a time,
-each after every component it reaches, and a chain of nested contracts encodes
-each contract once rather than once per contract above it. Each type encodes as its type
-key followed by where its variables were defined, as a key refers to a subtree
-after the types before it (`Engine.reference`), so cross-root sharing is part of
-the digest. A contract's component types are parts of its own type, so each
-contract of a chain costs the same however many variables the contracts below it
-hold. Methods encode by name. A procedure
-target encodes by its owning checked module's refs, a local procedure target by
-its lexical site within its declaring checked module together with the recording
-checked module, whose uses build its function value, and a structural target by
-its kind, which with the edge's dispatcher fixes its implementation. A target's
-definition index and callable type are relative to whichever checked module
-registered it, so the encoding writes neither of them.
-Structural evidence that names a contract identifies it by this digest instead
-of by the module that recorded the edge. A generic codec function that callers
-in several modules use at one record type is therefore one specialization. A
-caller that passes a nominal with its own encoder still records a different
-contract, so it keeps a separate specialization.
+SHA-256 of a fixed-order depth-first encoding of the class's first member's
+proof graph. Contracts and evidence nodes are numbered by first visit, so
+shared and cyclic references encode as back-references. A nested contract
+outside the encoded contract's strongly connected component of nested-contract
+references encodes as its own digest, so digests are computed one component at
+a time, each after every component it reaches, and a chain of nested contracts
+encodes each contract once rather than once per contract above it. Each type
+encodes as interning compares it, so cross-root sharing is part of the digest.
+A contract's component types are parts of its own type, so each contract of a
+chain costs the same however many variables the contracts below it hold.
+Methods encode by name. A procedure target encodes by its owning checked
+module's refs, a local procedure target by its lexical site within its
+declaring checked module together with the recording checked module, whose uses
+build its function value, and a structural target by its kind, which with the
+edge's dispatcher fixes its implementation. A target's definition index and
+callable type are relative to whichever checked module registered it, so the
+encoding writes neither of them. Structural evidence that names a contract
+identifies it by this digest instead of by the module that recorded the edge. A
+generic codec function that callers in several modules use at one record type
+is therefore one specialization. A caller that passes a nominal with its own
+encoder still records a different contract, so it keeps a separate
+specialization.
 
 That specialization's evidence keeps the edge of whichever module requested it
 first, and another module that reuses it need not import that one. A function

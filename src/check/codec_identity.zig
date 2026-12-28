@@ -13,15 +13,18 @@ const TypeDigestHasher = @import("base").TypeDigestHasher;
 const type_roles = .{ "source_constructor_ty", "source_runtime_ty", "source_shape_ty", "source_body_shape_ty", "source_encoding_ty", "source_state_ty", "source_error_ty", "constructor_ty", "runtime_ty", "shape_ty", "body_shape_ty", "encoding_ty", "state_ty", "error_ty" };
 
 /// Intern each completed contract once, in table order. Type and call keys
-/// select candidates; exact comparison of the proof graph is the equality
-/// authority. A nested contract interned earlier in the order is reached
-/// through its identity, so a comparison never walks a nested chain again.
-pub fn intern(allocator: Allocator, types: *const checked.CheckedTypeStoreView, table: *dispatch.StaticDispatchPlanTable) Allocator.Error!void {
+/// select candidates; comparison of the proof graph is the equality authority.
+/// A nested contract interned earlier in the order is reached through its
+/// identity, and a type through its encoding in `keys`, so a comparison never
+/// walks a nested chain of contracts or types again. `keys` records exact
+/// variable facts (`CheckedTypeKeys.initExact`).
+pub fn intern(allocator: Allocator, keys: *checked.CheckedTypeKeys, table: *dispatch.StaticDispatchPlanTable) Allocator.Error!void {
+    const types = keys.store.view();
     var buckets = std.AutoHashMap(u64, u32).init(allocator);
     defer buckets.deinit();
     const next = try allocator.alloc(?u32, table.generated_codec_derivations.items().len);
     defer allocator.free(next);
-    var comparer = Comparer{ .allocator = allocator, .types = types, .table = table, .type_scratch = .init(allocator) };
+    var comparer = Comparer{ .allocator = allocator, .types = .{ .exact = keys }, .table = table };
     defer comparer.deinit();
     for (table.generated_codec_derivations.items(), 0..) |*derivation, index| {
         const raw: u32 = @intCast(index);
@@ -57,11 +60,12 @@ pub fn intern(allocator: Allocator, types: *const checked.CheckedTypeStoreView, 
 
 /// Give each contract the content digest of its proof graph. Contracts that
 /// `intern` placed in one class share the digest of the class's first member.
-/// `owner` is the artifact recording the table. Must run after `intern`.
+/// `owner` is the artifact recording the table, and `keys` the ones `intern`
+/// compared with. Must run after `intern`.
 pub fn digestContents(
     allocator: Allocator,
     owner: checked.ModuleId,
-    store: *const checked.CheckedTypeStore,
+    keys: *checked.CheckedTypeKeys,
     names: *const canonical.CanonicalNameStore,
     table: *dispatch.StaticDispatchPlanTable,
 ) Allocator.Error!void {
@@ -74,10 +78,9 @@ pub fn digestContents(
     var digester = ContentDigester{
         .allocator = allocator,
         .owner = owner,
-        .store = store,
         .names = names,
         .table = table,
-        .keys = checked.CheckedTypeKeys.init(allocator, names, store),
+        .keys = keys,
         .own = own,
         .component = component,
     };
@@ -103,10 +106,9 @@ const unassigned: u32 = 0;
 const ContentDigester = struct {
     allocator: Allocator,
     owner: checked.ModuleId,
-    store: *const checked.CheckedTypeStore,
     names: *const canonical.CanonicalNameStore,
     table: *const dispatch.StaticDispatchPlanTable,
-    keys: checked.CheckedTypeKeys,
+    keys: *checked.CheckedTypeKeys,
     /// Each contract's digest as the root of its own encoding.
     own: []dispatch.GeneratedCodecContentDigest,
     /// Each contract's strongly connected component, numbered in the order
@@ -136,7 +138,6 @@ const ContentDigester = struct {
     const ComponentFrame = struct { codec: u32, next: usize, end: usize };
 
     fn deinit(self: *ContentDigester) void {
-        self.keys.deinit();
         self.codec_ordinals.deinit(self.allocator);
         self.evidence_ordinals.deinit(self.allocator);
         self.tasks.deinit(self.allocator);
@@ -248,7 +249,7 @@ const ContentDigester = struct {
 
     fn digest(self: *ContentDigester, root: u32) Allocator.Error!dispatch.GeneratedCodecContentDigest {
         self.hasher = TypeDigestHasher.init();
-        self.hasher.update("roc.generated_codec.content.v3");
+        self.hasher.update("roc.generated_codec.content.v4");
         self.codec_ordinals.clearRetainingCapacity();
         self.evidence_ordinals.clearRetainingCapacity();
         self.variables = .{};
@@ -465,7 +466,7 @@ pub fn callsEquivalent(
     left: dispatch.GeneratedCodecCall,
     right: dispatch.GeneratedCodecCall,
 ) Allocator.Error!bool {
-    var comparer = Comparer{ .allocator = allocator, .types = types, .table = table, .types_eql = .alias_transparent, .type_scratch = .init(allocator) };
+    var comparer = Comparer{ .allocator = allocator, .types = .{ .alias_transparent = types }, .table = table };
     defer comparer.deinit();
     if (left.method != right.method or
         left.dict_key_route != right.dict_key_route or
@@ -486,11 +487,13 @@ pub fn callsEquivalent(
 const Pair = struct { kind: enum { codec, evidence }, left: u32, right: u32 };
 const Comparer = struct {
     allocator: Allocator,
-    types: *const checked.CheckedTypeStoreView,
-    table: *const dispatch.StaticDispatchPlanTable,
     /// Specialization identity is exact; agreement between repeated
     /// occurrences of one role is modulo transparent aliases, like the role.
-    types_eql: enum { exact, alias_transparent } = .exact,
+    types: union(enum) {
+        exact: *checked.CheckedTypeKeys,
+        alias_transparent: *const checked.CheckedTypeStoreView,
+    },
+    table: *const dispatch.StaticDispatchPlanTable,
     /// While interning, how many contracts at the front of the table already
     /// hold their identity. Two of them are equal exactly when their
     /// identities are.
@@ -499,10 +502,10 @@ const Comparer = struct {
     seen: std.AutoHashMapUnmanaged(Pair, void) = .empty,
     left_types: std.ArrayList(TypeId) = .empty,
     right_types: std.ArrayList(TypeId) = .empty,
-    type_scratch: checked.CheckedTypeStoreView.EqualityScratch,
+    encoded: std.ArrayList(u8) = .empty,
 
     fn deinit(self: *Comparer) void {
-        self.type_scratch.deinit();
+        self.encoded.deinit(self.allocator);
         self.work.deinit(self.allocator);
         self.seen.deinit(self.allocator);
         self.left_types.deinit(self.allocator);
@@ -648,10 +651,28 @@ const Comparer = struct {
         }
         // One bijection covers all roots, including sharing across nested
         // evidence and source/frozen roles. Individual root equality is weaker.
-        return switch (self.types_eql) {
-            .exact => self.types.rootsAlphaExactEql(&self.type_scratch, self.left_types.items, self.right_types.items),
-            .alias_transparent => self.types.rootsAliasTransparentAlphaEql(&self.type_scratch, self.left_types.items, self.right_types.items),
-        };
+        switch (self.types) {
+            .exact => |keys| return try self.encodingsEqual(keys),
+            .alias_transparent => |types| {
+                var scratch = checked.CheckedTypeStoreView.EqualityScratch.init(self.allocator);
+                defer scratch.deinit();
+                return try types.rootsAliasTransparentAlphaEql(&scratch, self.left_types.items, self.right_types.items);
+            },
+        }
+    }
+
+    /// Whether the two root lists are equal up to one renaming of their
+    /// variables: each root encodes as a reference after the roots before it
+    /// in its own list, which says where every variable was defined.
+    fn encodingsEqual(self: *Comparer, keys: *checked.CheckedTypeKeys) Allocator.Error!bool {
+        var left_state: checked.CheckedTypeKeys.WalkState = .{};
+        var right_state: checked.CheckedTypeKeys.WalkState = .{};
+        for (self.left_types.items, self.right_types.items) |left, right| {
+            self.encoded.clearRetainingCapacity();
+            try self.encoded.appendSlice(self.allocator, try keys.reference(&left_state, left));
+            if (!std.mem.eql(u8, self.encoded.items, try keys.reference(&right_state, right))) return false;
+        }
+        return true;
     }
 };
 
@@ -707,9 +728,119 @@ test "codec identity preserves cross-root sharing, method roles, and recursive s
         .generated_codec_derivations = .fromBorrowedSlice(&derivations),
         .generated_codec_calls = .fromBorrowedSlice(&calls),
     };
-    try intern(gpa, &types.view(), &table);
+    var keys = checked.CheckedTypeKeys.initExact(gpa, &names, &types);
+    defer keys.deinit();
+    try intern(gpa, &keys, &table);
     try std.testing.expectEqual(derivations[0].identity, derivations[1].identity);
     for (derivations[2..], 2..) |derivation, i| try std.testing.expectEqual(@as(CodecId, @fromBackingInt(@intCast(@as(u32, @intCast(i))))), derivation.identity);
+}
+
+/// An encoder contract whose every role is `ty`, making the call at `call`.
+fn testEncoder(ty: TypeId, call: u32) dispatch.GeneratedCodecDerivation {
+    var derivation: dispatch.GeneratedCodecDerivation = undefined;
+    derivation.identity = @fromBackingInt(call);
+    derivation.kind = .encoder;
+    inline for (type_roles) |role| @field(derivation, role) = ty;
+    derivation.calls = .{ .start = call, .len = 1 };
+    return derivation;
+}
+
+/// How much key work interning two copies of a chain of `levels` contracts
+/// takes per level. Each level's type holds the type inside it, a variable
+/// every level holds, and one of its own. Expects the copies to pair up.
+fn internTestChains(levels: u32) (Allocator.Error || error{TestExpectedEqual})!u64 {
+    const gpa = std.testing.allocator;
+    var types = checked.CheckedTypeStore{};
+    defer types.deinit(gpa);
+    types.attachSynthesizedKeys(try checked.SynthesizedTypeKeys.create(gpa, std.testing.io, 0));
+    var names = canonical.CanonicalNameStore.init(gpa);
+    defer names.deinit();
+    types.key_names = &names;
+    const method = try names.internMethodName("to_encoder");
+    const derivations = try gpa.alloc(dispatch.GeneratedCodecDerivation, 2 * levels);
+    defer gpa.free(derivations);
+    const calls = try gpa.alloc(dispatch.GeneratedCodecCall, 2 * levels);
+    defer gpa.free(calls);
+    for (0..2) |copy| {
+        var fresh: [2]TypeId = undefined;
+        for (&fresh) |*variable| {
+            variable.* = try types.reserveSyntheticTypeRoot(gpa);
+            try types.fillSyntheticTypeRoot(gpa, variable.*, .{ .flex = .{} });
+        }
+        const shared, var inner = fresh;
+        for (0..levels) |level| {
+            const own = try types.reserveSyntheticTypeRoot(gpa);
+            try types.fillSyntheticTypeRoot(gpa, own, .{ .flex = .{} });
+            inner = try types.appendSyntheticFunctionRoot(gpa, .pure, &.{ shared, inner }, own);
+            const index: u32 = @intCast(copy * levels + level);
+            derivations[index] = testEncoder(inner, index);
+            calls[index] = .{
+                .method = method,
+                .method_role = 0,
+                .dispatcher_ty = inner,
+                .callable_ty = inner,
+                .resolution = if (level == 0) .checked_error else .{ .structural = @fromBackingInt(index - 1) },
+            };
+        }
+    }
+    var table = dispatch.StaticDispatchPlanTable{
+        .generated_codec_derivations = .fromBorrowedSlice(derivations),
+        .generated_codec_calls = .fromBorrowedSlice(calls),
+    };
+    var keys = checked.CheckedTypeKeys.initExact(gpa, &names, &types);
+    defer keys.deinit();
+    try intern(gpa, &keys, &table);
+    for (derivations, 0..) |derivation, index| {
+        try std.testing.expectEqual(@as(u32, @intCast(index % levels)), @backingInt(derivation.identity));
+    }
+    return keys.digester.engine.work / levels;
+}
+
+test "interning a repeated chain of contracts costs the same for each level of it" {
+    // Eight times the levels make the maps of variables three levels deeper.
+    try std.testing.expect(try internTestChains(512) < 4 * try internTestChains(64));
+}
+
+test "contracts whose variables take different defaults have identities and contents of their own" {
+    const gpa = std.testing.allocator;
+    var types = checked.CheckedTypeStore{};
+    defer types.deinit(gpa);
+    types.attachSynthesizedKeys(try checked.SynthesizedTypeKeys.create(gpa, std.testing.io, 0));
+    var names = canonical.CanonicalNameStore.init(gpa);
+    defer names.deinit();
+    types.key_names = &names;
+    const method = try names.internMethodName("to_encoder");
+    const variables = [_]checked.CheckedTypeVariableBuild{
+        .{},
+        .{ .numeric_default_phase = .mono_specialization },
+        .{ .numeric_default_phase = .mono_specialization_str },
+        .{ .row_default = .empty_tag_union },
+        .{ .row_default = .empty_tag_union, .row_tail = .bounded },
+        .{ .row_default = .empty_tag_union, .row_tail = .bounded },
+    };
+    var derivations: [variables.len]dispatch.GeneratedCodecDerivation = undefined;
+    var calls: [variables.len]dispatch.GeneratedCodecCall = undefined;
+    for (variables, &derivations, &calls, 0..) |variable, *derivation, *call, index| {
+        const ty = try types.reserveSyntheticTypeRoot(gpa);
+        try types.fillSyntheticTypeRoot(gpa, ty, .{ .flex = variable });
+        derivation.* = testEncoder(ty, @intCast(index));
+        call.* = .{ .method = method, .method_role = 0, .dispatcher_ty = ty, .callable_ty = ty, .resolution = .checked_error };
+    }
+    var table = dispatch.StaticDispatchPlanTable{
+        .generated_codec_derivations = .fromBorrowedSlice(&derivations),
+        .generated_codec_calls = .fromBorrowedSlice(&calls),
+    };
+    var keys = checked.CheckedTypeKeys.initExact(gpa, &names, &types);
+    defer keys.deinit();
+    try intern(gpa, &keys, &table);
+    try digestContents(gpa, .{}, &keys, &names, &table);
+    // Only the last two are alike.
+    for (derivations, 0..) |derivation, index| {
+        try std.testing.expectEqual(@as(u32, @intCast(@min(index, variables.len - 2))), @backingInt(derivation.identity));
+        for (derivations[0..index]) |other| {
+            try std.testing.expectEqual(derivation.identity == other.identity, std.meta.eql(derivation.content, other.content));
+        }
+    }
 }
 
 /// One encoder contract over two fresh variables, after `padding` unrelated
@@ -765,8 +896,10 @@ fn digestTestContract(padding: usize, shared: bool) (Allocator.Error || error{No
         .generated_codec_derivations = .fromBorrowedSlice(&derivations),
         .generated_codec_calls = .fromBorrowedSlice(&calls),
     };
-    try intern(gpa, &types.view(), &table);
-    try digestContents(gpa, .{}, &types, &names, &table);
+    var keys = checked.CheckedTypeKeys.initExact(gpa, &names, &types);
+    defer keys.deinit();
+    try intern(gpa, &keys, &table);
+    try digestContents(gpa, .{}, &keys, &names, &table);
     return derivations[0].content;
 }
 
@@ -836,7 +969,9 @@ fn digestTestChain(order: []const u32, comptime method: []const u8, cyclic: bool
         .generated_codec_derivations = .fromBorrowedSlice(&derivations),
         .generated_codec_calls = .fromBorrowedSlice(&calls),
     };
-    try digestContents(gpa, .{}, &types, &names, &table);
+    var keys = checked.CheckedTypeKeys.initExact(gpa, &names, &types);
+    defer keys.deinit();
+    try digestContents(gpa, .{}, &keys, &names, &table);
     return derivations[order[0]].content;
 }
 

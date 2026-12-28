@@ -9339,6 +9339,14 @@ pub const CheckedTypeKeys = struct {
         return .{ .store = store, .digester = CheckedTypeKeyDigester.init(allocator, names, &store.view()) };
     }
 
+    /// Keys that also tell apart variables whose requirements a consumer of
+    /// checked types can treat differently (`CheckedTypeKeyAdapter.VariableFacts`).
+    pub fn initExact(allocator: Allocator, names: *const canonical.CanonicalNameStore, store: *const CheckedTypeStore) CheckedTypeKeys {
+        var keys = init(allocator, names, store);
+        keys.digester.adapter.variable_facts = .exact;
+        return keys;
+    }
+
     pub fn deinit(self: *CheckedTypeKeys) void {
         self.digester.deinit();
     }
@@ -9747,6 +9755,17 @@ const CheckedTypeKeyAdapter = struct {
     field_sort_scratch: std.ArrayList(RecordFieldForKey) = .empty,
     tag_sort_scratch: std.ArrayList(TagForKey) = .empty,
     row_seen: collections.DenseMap(CheckedTypeId, void),
+    variable_facts: VariableFacts = .canonical,
+
+    /// What an encoding records about a variable.
+    const VariableFacts = enum {
+        /// The canonical type key's facts: its name and its requirements.
+        canonical,
+        /// Also its defaults, its row tail, and everything its requirements
+        /// record except where a literal stands in the source, which only
+        /// reports read.
+        exact,
+    };
 
     const Sink = type_key_engine.Sink;
     const KeyTag = canonical_type_keys.KeyTag;
@@ -9935,6 +9954,23 @@ const CheckedTypeKeyAdapter = struct {
             const maybe_num_literal = constraint.numeralInfo();
             try sink.boolean(maybe_num_literal != null);
             if (maybe_num_literal) |num_literal| try sink.bytes(&num_literal.keyBytes());
+            if (self.variable_facts == .exact) {
+                switch (constraint.origin) {
+                    .where_clause => |where_clause| try sink.boolean(where_clause.body_required),
+                    .from_literal => |literal| try sink.byte(@backingInt(literal)),
+                    .desugared_binop, .desugared_unaryop, .method_call => {},
+                }
+                if (maybe_num_literal) |num_literal| {
+                    try sink.boolean(num_literal.explicit_suffix);
+                    try sink.boolean(num_literal.can_materialize_numeral);
+                }
+            }
+        }
+        if (self.variable_facts == .exact) {
+            try sink.byte(if (variable.numeric_default_phase) |phase| 1 + @as(u8, @backingInt(phase)) else 0);
+            try sink.byte(if (variable.row_default) |row_default| 1 + @as(u8, @backingInt(row_default)) else 0);
+            try sink.boolean(variable.row_default_discharges_constraints);
+            try sink.byte(@backingInt(variable.row_tail));
         }
         return .identity;
     }
@@ -16034,8 +16070,13 @@ const EvidencePass = struct {
         self.plan_table.site_substitutions = .fromOwnedSlice(try self.site_substitutions.toOwnedSlice(self.allocator));
         self.plan_table.destructured_uses = .fromOwnedSlice(try self.destructured_uses.toOwnedSlice(self.allocator));
         self.plan_table.template_root_evidence = .fromOwnedSlice(try self.allocator.dupe(?artifact_serialize.Span, self.template_root_evidence));
-        try @import("codec_identity.zig").intern(self.allocator, &self.checked_types.store.view(), self.plan_table);
-        try @import("codec_identity.zig").digestContents(self.allocator, self.import_views.current_owner, &self.checked_types.store, self.names, self.plan_table);
+        {
+            const codec_identity = @import("codec_identity.zig");
+            var keys = CheckedTypeKeys.initExact(self.allocator, self.names, &self.checked_types.store);
+            defer keys.deinit();
+            try codec_identity.intern(self.allocator, &keys, self.plan_table);
+            try codec_identity.digestContents(self.allocator, self.import_views.current_owner, &keys, self.names, self.plan_table);
+        }
         if (builtin.mode == .debug) try self.debugVerifyGeneratedCodecRoleAgreement();
     }
 
