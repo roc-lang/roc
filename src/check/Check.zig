@@ -67920,6 +67920,7 @@ fn findDerivedApplication(self: *Self, nominal: types_mod.NominalType, derivatio
     };
     var index: ?u32 = self.derived_applications_by_key.get(key);
     while (index) |i| {
+        if (builtin.is_test) self.test_comparison_walk_visits += 1;
         const earlier = self.derived_applications.items[i];
         index = earlier.previous_same_key.get();
         if (!std.meta.eql(earlier.group, group)) continue;
@@ -67985,6 +67986,7 @@ fn indexDerivedApplications(self: *Self, list: *DerivedApplicationList, env: *En
         try added.append(self.gpa, i);
     }
     while (added.pop()) |i| {
+        if (builtin.is_test) self.test_comparison_walk_visits += 1;
         const application = &self.derived_applications.items[i];
         const key = try self.derivedApplicationKey(application.group, application.nominal, env) orelse return false;
         const entry = try self.derived_applications_by_key.getOrPut(self.gpa, key);

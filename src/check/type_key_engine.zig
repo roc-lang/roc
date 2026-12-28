@@ -587,8 +587,9 @@ pub fn Engine(comptime Adapter: type) type {
         /// Who was described from what, kept only for a graph that changes
         /// between requests (`confirm`).
         dependents: ?Dependents = null,
-        /// Steps every walk has taken: items written and variable-map entries
-        /// visited. A deterministic measure of keying cost for tests.
+        /// Nodes described, and the steps every walk has taken: items written
+        /// and variable-map entries visited. A deterministic measure of keying
+        /// cost for tests.
         work: u64 = 0,
         /// Advances whenever a node may get another class than it had. While
         /// it is unchanged, every classified node keeps its class.
@@ -936,6 +937,7 @@ pub fn Engine(comptime Adapter: type) type {
             // Describing never touches `node_info`, but an error must not
             // leave a node without its description.
             errdefer _ = self.node_info.remove(node);
+            self.work += 1;
             const desc = try describe(Adapter, adapter, self.gpa, &self.store, node, true);
             if (tracks_dependents and self.dependents != null) try self.noteDependent(adapter, node, desc);
             return desc;
