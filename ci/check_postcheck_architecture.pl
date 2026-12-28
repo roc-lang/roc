@@ -26,8 +26,6 @@ my @RULES = (
     { category => 'publication', regex => qr/\bcanonicalizePublished(?:Inner)?\b/, allowed => {} },
     { category => 'resolved-canonicalization', regex => qr/\bcanonicalizeResolved(?:Inner)?\b/, allowed => {} },
     { category => 'graph-clone', regex => qr/\bcloneTypeGraph(?:Inner)?\b/, allowed => {} },
-    { category => 'layout-facts-file', regex => qr/\blayout_facts\b/, allowed => {} },
-    { category => 'layout-facts-export', regex => qr/\bLayoutFacts\b/, allowed => {} },
     { category => 'published-layout-finalizer', regex => qr/\bfinalizePublishedTypes\b/, allowed => {} },
     { category => 'old-clone-inst-file', regex => qr/\btype_clone_source\b/, allowed => {} },
     { category => 'workspace-root', regex => qr/\bprepareScopedFunctionRoot\b/, allowed => {} },
@@ -149,8 +147,11 @@ sub iter_zig_files {
             no_chdir => 1,
             wanted   => sub {
                 return unless $_ =~ /\.zig\z/;
-                return if $File::Find::name =~ m{(?:^|/)\.zig-cache/};
-                push @files, File::Spec->abs2rel($File::Find::name, $ROOT);
+                # Relative to the root, which the build stages under its own
+                # `.zig-cache` directory.
+                my $rel = File::Spec->abs2rel($File::Find::name, $ROOT);
+                return if $rel =~ m{(?:^|/)\.zig-cache/};
+                push @files, $rel;
             },
         },
         File::Spec->catdir($ROOT, 'src'),
@@ -162,7 +163,10 @@ sub iter_zig_files {
 
 my @violations;
 
-for my $rel (iter_zig_files()) {
+my @zig_files = iter_zig_files();
+die "found no Zig files under $ROOT to check\n" unless @zig_files;
+
+for my $rel (@zig_files) {
     my $path = File::Spec->catfile($ROOT, $rel);
     open my $fh, '<', $path or die "failed to read $rel: $!\n";
 

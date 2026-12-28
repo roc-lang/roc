@@ -9364,6 +9364,16 @@ pub const CheckedTypeKeys = struct {
         self.digester.adapter.view = self.store.view();
         return try self.digester.engine.reference(&self.digester.adapter, state, CheckedTypeKeyAdapter.nodeOf(ty));
     }
+
+    /// Whether a reference to `left` after the types in `left_state` reads the
+    /// same as one to `right` after those in `right_state`
+    /// (`type_key_engine.Engine.referencesEqual`).
+    pub fn referencesEqual(self: *CheckedTypeKeys, left_state: *WalkState, left: CheckedTypeId, right_state: *WalkState, right: CheckedTypeId) Allocator.Error!bool {
+        // A failed request can leave partial classes behind.
+        errdefer self.digester.engine.reset();
+        self.digester.adapter.view = self.store.view();
+        return try self.digester.engine.referencesEqual(&self.digester.adapter, left_state, CheckedTypeKeyAdapter.nodeOf(left), right_state, CheckedTypeKeyAdapter.nodeOf(right));
+    }
 };
 
 /// The key slots of one store's synthesized types. Each synthesized root

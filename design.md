@@ -12539,7 +12539,7 @@ holds its identity is compared by that identity rather than by walking its
 proof graph again, so interning a chain of nested contracts costs one
 comparison per contract rather than one per contract below it. Types compare by
 their encodings: each type root encodes as a reference after the roots before
-it in its own contract (`Engine.reference`), so equal encodings mean equal
+it in its own contract (`Engine.referencesEqual`), so equal encodings mean equal
 types with the same variables shared, and comparing two copies of a chain walks
 no type once per contract around it. This encoding records more about a
 variable than a type key does: the defaults it takes, what kind of row tail it

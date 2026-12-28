@@ -502,10 +502,8 @@ const Comparer = struct {
     seen: std.AutoHashMapUnmanaged(Pair, void) = .empty,
     left_types: std.ArrayList(TypeId) = .empty,
     right_types: std.ArrayList(TypeId) = .empty,
-    encoded: std.ArrayList(u8) = .empty,
 
     fn deinit(self: *Comparer) void {
-        self.encoded.deinit(self.allocator);
         self.work.deinit(self.allocator);
         self.seen.deinit(self.allocator);
         self.left_types.deinit(self.allocator);
@@ -652,27 +650,23 @@ const Comparer = struct {
         // One bijection covers all roots, including sharing across nested
         // evidence and source/frozen roles. Individual root equality is weaker.
         switch (self.types) {
-            .exact => |keys| return try self.encodingsEqual(keys),
+            .exact => |keys| {
+                // Each root encodes as a reference after the roots before it
+                // in its own list, which says where every variable was
+                // defined.
+                var left_state: checked.CheckedTypeKeys.WalkState = .{};
+                var right_state: checked.CheckedTypeKeys.WalkState = .{};
+                for (self.left_types.items, self.right_types.items) |left, right| {
+                    if (!try keys.referencesEqual(&left_state, left, &right_state, right)) return false;
+                }
+                return true;
+            },
             .alias_transparent => |types| {
                 var scratch = checked.CheckedTypeStoreView.EqualityScratch.init(self.allocator);
                 defer scratch.deinit();
                 return try types.rootsAliasTransparentAlphaEql(&scratch, self.left_types.items, self.right_types.items);
             },
         }
-    }
-
-    /// Whether the two root lists are equal up to one renaming of their
-    /// variables: each root encodes as a reference after the roots before it
-    /// in its own list, which says where every variable was defined.
-    fn encodingsEqual(self: *Comparer, keys: *checked.CheckedTypeKeys) Allocator.Error!bool {
-        var left_state: checked.CheckedTypeKeys.WalkState = .{};
-        var right_state: checked.CheckedTypeKeys.WalkState = .{};
-        for (self.left_types.items, self.right_types.items) |left, right| {
-            self.encoded.clearRetainingCapacity();
-            try self.encoded.appendSlice(self.allocator, try keys.reference(&left_state, left));
-            if (!std.mem.eql(u8, self.encoded.items, try keys.reference(&right_state, right))) return false;
-        }
-        return true;
     }
 };
 

@@ -838,6 +838,21 @@ pub fn Engine(comptime Adapter: type) type {
             return self.buf.items;
         }
 
+        /// Whether a reference to `left` from an encoding that has defined the
+        /// variables in `left_state` reads the same as one to `right` from
+        /// `right_state`. Both states then have their root's variables too. Two
+        /// lists of roots that agree at every position, each list over a state
+        /// of its own, are equal up to one renaming of their variables.
+        pub fn referencesEqual(self: *Self, adapter: *Adapter, left_state: *WalkState, left: u32, right_state: *WalkState, right: u32) Allocator.Error!bool {
+            _ = try self.summarize(adapter, left);
+            _ = try self.summarize(adapter, right);
+            self.buf.clearRetainingCapacity();
+            try self.writeReference(left_state, self.nodeClass(adapter.resolve(left)));
+            const left_len = self.buf.items.len;
+            try self.writeReference(right_state, self.nodeClass(adapter.resolve(right)));
+            return sliceEql(u8, self.buf.items[0..left_len], self.buf.items[left_len..]);
+        }
+
         /// Take into account that the adapter's graph changed at `node`, in an
         /// engine that tracks dependents. A class is what a tree denotes, so it
         /// and its key stand whatever changes; only which class a node has can
