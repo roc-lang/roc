@@ -67068,7 +67068,7 @@ test "issue 13308: a retained flex dispatch wakes for its own receiver or callab
 
 test "a method call on an undecided tag union waits until what it waits for changes" {
     const TestEnv = @import("test/TestEnv.zig");
-    const Change = enum { none, unrelated, unrelated_elem, quantify_tail, commit_tail, fill_tail, end_receiver, own_callable, decide, decide_inner };
+    const Change = enum { none, unrelated, unrelated_elem, join_same_parts, join_other_parts, quantify_tail, commit_tail, fill_tail, end_receiver, own_callable, decide, decide_inner };
     for (std.enums.values(Change)) |change| {
         var module = try TestEnv.initOpen("Parked", "value = {}");
         defer module.deinit();
@@ -67112,6 +67112,12 @@ test "a method call on an undecided tag union waits until what it waits for chan
             .none => {},
             .unrelated => try checker.types.setVarContent(unrelated, .{ .structure = .empty_record }),
             .unrelated_elem => try checker.types.setVarContent(elem, .{ .structure = .empty_record }),
+            .join_same_parts, .join_other_parts => {
+                const other_row = if (change == .join_same_parts) row else try checker.fresh(&env, Region.zero());
+                const content: Content = .{ .structure = .{ .tuple = .{ .elems = try checker.types.appendVars(&.{ elem, other_row }) } } };
+                const other = try checker.freshFromContent(content, &env, Region.zero());
+                try checker.types.union_(receiver, other, .{ .content = content, .rank = env.rank() });
+            },
             .quantify_tail => try checker.types.quantifyClass(checker.types.resolveDescIdx(tail)),
             .commit_tail => try checker.types.commitUncommittedTagTail(tail),
             .fill_tail => try checker.types.setVarContent(tail, .{ .structure = .empty_record }),
@@ -67122,10 +67128,10 @@ test "a method call on an undecided tag union waits until what it waits for chan
         }
         const entry = env.deferred_static_dispatch_constraints.items()[0];
         const parked: usize, const waits = switch (change) {
-            .none, .unrelated, .unrelated_elem => .{ 1, true },
+            .none, .unrelated, .unrelated_elem, .join_same_parts => .{ 1, true },
             // A visit has use work to do, and then finds the same wait.
             .own_callable => .{ 0, true },
-            .quantify_tail, .commit_tail, .fill_tail, .end_receiver, .decide, .decide_inner => .{ 0, false },
+            .join_other_parts, .quantify_tail, .commit_tail, .fill_tail, .end_receiver, .decide, .decide_inner => .{ 0, false },
         };
         try std.testing.expectEqual(parked, checker.unchangedParkedPrefix(&env));
         try std.testing.expectEqual(waits, checker.plainWaitUnchanged(entry));

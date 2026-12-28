@@ -317,6 +317,31 @@ test "issue 14123: method called on a matched result of a top-level string's met
 
 // `a` and `b` have one result type, which the method `b` calls decides, so a
 // use of `a` needs that method's requirement as much as a use of `b` does.
+// The record inside the list belongs to `f`, so the boundary of the nested
+// function that compares it leaves it open to become a `Counter`, as it is when
+// `f` compares it itself.
+test "issue 15162: nested function compares a record its enclosing function encoded" {
+    var test_env = try TestEnv.init("Test",
+        \\Counter := { k : Str }.{
+        \\    is_eq : _
+        \\    encoder_for : _
+        \\}
+        \\
+        \\f = |s| {
+        \\    r = { z: [] }
+        \\    e = Json.to_str(r)
+        \\    g = |b| r == { z: [{ k: b }] }
+        \\    c = g(s)
+        \\    t : List(Counter)
+        \\    t = r.z
+        \\    (e, c, t.len())
+        \\}
+    );
+    defer test_env.deinit();
+    try test_env.assertNoErrors();
+    try test_env.assertDefType("f", "Str -> (Str, Bool, U64)");
+}
+
 test "issue 14123: recursive function whose peer calls a top-level string's method" {
     var test_env = try TestEnv.init("Test",
         \\str = "12"

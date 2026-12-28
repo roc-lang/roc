@@ -8669,14 +8669,16 @@ class the requirement reaches:
   uncommitted tail (the rule below).
 
 Of what waits, the boundary reads only what began to wait inside the constant's
-scope (`Check.Env.ScopeStart`). Every class an earlier
-requirement reached belonged to an enclosing scope when the constant's scope
-began, so it has nothing of the constant's to pin. Where the constant's own
+scope (`Env.ScopeStart`). Every class an earlier requirement reached belonged to
+an enclosing scope when the constant's scope began, so it has nothing of the
+constant's to pin. Where the constant's own
 types have since joined such a class, either the class is among the scope's
 variables, which the boundary reads, or the rank adjustment lowers what it
 holds to its rank. A module of constants that each leave a method call waiting,
 such as `x = { z: 2.U8 } == { z: 3.U8 }`, therefore reads each waiting call at
-its own constant's boundary alone.
+its own constant's boundary alone. Closing the records a derived codec reads
+(`settleBoundaryLocalDerivedCodecRecords`) passes over earlier calls at every
+boundary for the same reason.
 
 **A record literal's uncommitted tail and undetermined field kinds are not
 open rows.** Neither is a variable the program can write: the record has
@@ -20823,9 +20825,13 @@ Skipping a visit requires that it would neither link nor settle a use, neither
 consume a settled callable nor resolve a receiver, and that an entry waiting
 for a plain decision would find the same undecided tail. The classes that
 proof reads are watched: the receiver, and for a plain decision also the end
-of the receiver's row and the classes leading from the receiver to the tail. A
-watched class changing kind or losing an occurrence, a watched tail being
-committed, a rollback, a callable gaining or changing its use owner, or a newly
+of the receiver's row and the classes leading from the receiver to the tail. When
+a watched class joins another of its own kind, as each use of a shared record
+does by comparing it, the joined class is watched instead. Once the unification
+that joined them is done, the proofs hold if that class has the parts the
+watched one had (`Store.settleRejoined`), so many uses of one record cost each
+waiting call nothing. A watched class changing kind or parts or losing an
+occurrence, a watched tail being committed, a rollback, a callable gaining or changing its use owner, or a newly
 settled callable invalidates every proof. A boundary quantifying a watched tail
 invalidates only the proofs of plain waits, since whether a flex receiver is
 quantified does not matter to an entry waiting for it to resolve.
@@ -21229,12 +21235,18 @@ Other solved-graph mutations:
   Codec Record-Row Closure (above). At a generalization boundary, each record
   row in a pending derived codec relation's value shape whose flexible
   extension the boundary owns and no boundary interface reaches closes to the
-  empty record through ordinary unification before scheme capture. A row
+  empty record through ordinary unification before scheme capture. A relation
+  that waited when the boundary's scope began reaches only rows an enclosing
+  scope owns, those the scope's own expressions have joined to them included, so
+  that scope's boundary closes them: a nested function that compares a record
+  its enclosing function encoded leaves the record open to be lifted there. A row
   whose extension an interface reaches is rejected instead
   (`reportDerivedCodecOpenRecord`), never closed. Each undetermined field
   kind of those records that the boundary owns, no boundary interface
   reaches, and no pending `.?` judgment waits on is unified with `required`
-  before scheme capture.
+  before scheme capture. The nested function is pinned by `issue 15162: nested
+  function compares a record its enclosing function encoded` in
+  `issue_14123_test.zig`.
 - `closeValueRowTailsCarryingDerivations`—policy: Derived Equality And
   Hashing Over Open Rows (above). After the module solves, a walk over each
   non-function top-level value's data positions collects open row tails; one
