@@ -60776,10 +60776,10 @@ fn structureWalkFinds(self: *Self, roots: []const Var, comptime sought: SoughtSt
     try stack.appendSlice(self.gpa, roots);
     while (stack.pop()) |var_| {
         const resolved = self.types.resolveVar(var_);
-        const met_before = switch (@TypeOf(seen)) {
-            *collections.EpochBitSet(Var, .unlisted) => try seen.testAndInsert(resolved.var_),
-            else => (try seen.getOrPut(self.gpa, resolved.var_)).found_existing,
-        };
+        const met_before = if (@TypeOf(seen) == *collections.EpochBitSet(Var, .unlisted))
+            try seen.testAndInsert(resolved.var_)
+        else
+            (try seen.getOrPut(self.gpa, resolved.var_)).found_existing;
         if (met_before) continue;
         if (builtin.is_test and sought == .repeated_label) self.test_comparison_walk_visits += 1;
         if (sought == .deduplication_work and self.types.isSettledClass(resolved.desc_idx)) continue;
