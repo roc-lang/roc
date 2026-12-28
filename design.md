@@ -7621,6 +7621,11 @@ graph that contains a flow is a recursion, and it is rejected when
 - a flow inside it grows, or
 - it contains two variables of one definition.
 
+The check makes each type a node as well, with an edge from each part of a
+type to the type and from a type to the variables it was given to, so a type
+inside many others is visited once. A flow is then a path between two
+variables through types, and it grows when it passes through one.
+
 Nothing else is rejected. A use at a type that mentions none of the using
 definition's variables makes no flow, so a recursive use at a closed type
 (`restart(count - 1, 5.U64)` inside `restart : U64, a -> U64`) is accepted:

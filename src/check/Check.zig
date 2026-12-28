@@ -1523,6 +1523,7 @@ scratch_use_owned: std.ArrayListUnmanaged(Var) = .empty,
 /// appends above that suffix and truncates back before it returns.
 instantiated_requirements_stack: std.ArrayListUnmanaged(InstantiatedSchemeDispatchRequirement) = .empty,
 scratch_ground_vars: std.ArrayListUnmanaged(Var) = .empty,
+scratch_ground_classes: std.ArrayListUnmanaged(types_mod.DescStoreIdx) = .empty,
 /// The visited roots of one closed walk over the type graph: a walk that
 /// reads (or marks) the store and calls nothing that walks types itself, such
 /// as `typeHasGeneralizedVar`, `varIsGround`, `varReachesError`, the
@@ -1664,12 +1665,19 @@ component_derived_relation_set: std.AutoHashMapUnmanaged(Var, void) = .empty,
 /// components of its backing at each application's own arguments
 /// (`derivedBackingDispatches`). A declaration's answer never changes.
 derived_backing_dispatches: std.AutoHashMapUnmanaged(struct { decl: types_mod.NominalDecl.Idx, derivation: EqHashDerivation }, bool) = .empty,
-/// The applications of such declarations whose components one comparison or
-/// hash derived, in derivation order, and the last one of each comparison or
-/// hash, keyed by the root of its derivation lineage
-/// (`dispatchDerivationRoot`).
+/// The applications of such declarations whose components a comparison or
+/// hash derived, in derivation order, and what is known of each group of them.
 derived_applications: std.ArrayListUnmanaged(DerivedApplication) = .empty,
-last_derived_application: collections.DenseMapUnmanaged(Var, u32) = .empty,
+derived_application_groups: std.AutoHashMapUnmanaged(DerivedApplicationGroup, DerivedApplicationList) = .empty,
+/// The last indexed application of each group and argument size
+/// (`derivedApplicationSizeKey`), whose `previous_same_size` leads to the
+/// others.
+derived_applications_by_size: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+/// The `receiver_size_generation` whose sizes that index holds.
+derived_application_index_sizes: u64 = 0,
+/// Advances whenever that index is emptied.
+derived_application_index_epoch: u64 = 0,
+scratch_derived_applications: std.ArrayListUnmanaged(u32) = .empty,
 /// The scheme that created each dispatch relation, keyed by the relation's
 /// constraint callable: the innermost prospective scheme root active where
 /// the relation was minted or copied, or null outside every scheme. Resolving
@@ -1790,6 +1798,9 @@ scratch_size_memo: std.AutoHashMapUnmanaged(Var, DispatchSizeState) = .empty,
 /// What `scratch_size_memo` takes into account of the class log, and the
 /// classes its rows were read through without a measure of their own.
 size_memo_log: types_mod.store.ClassLogReader = .{},
+/// Advances whenever `refreshDispatchReceiverSizes` forgets every measure:
+/// while it is unchanged, each measured type still measures the same.
+receiver_size_generation: u64 = 0,
 size_memo_row_parts: collections.EpochBitSet(Var, .unlisted),
 /// Reusable stacks and row buffers of one receiver-size walk, cleared as
 /// each walk and each row begins.
@@ -2504,6 +2515,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .scratch_use_owned = .scratch,
     .instantiated_requirements_stack = .scratch,
     .scratch_ground_vars = .scratch,
+    .scratch_ground_classes = .scratch,
     .closed_walk_seen = .scratch,
     .scratch_replay_sources = .scratch,
     .scratch_replay_pairs = .scratch,
@@ -2547,7 +2559,11 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .component_derived_relation_set = .keyed,
     .derived_backing_dispatches = .keyed,
     .derived_applications = .keyed,
-    .last_derived_application = .keyed,
+    .derived_application_groups = .keyed,
+    .derived_applications_by_size = .keyed,
+    .derived_application_index_sizes = .keyed,
+    .derived_application_index_epoch = .keyed,
+    .scratch_derived_applications = .scratch,
     .dispatch_relation_owners = .keyed,
     .dispatch_relation_owner_log = .keyed,
     .scheme_owner_parents = .keyed,
@@ -2593,6 +2609,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .scratch_embed_cut_count = .scratch,
     .scratch_size_memo = .scratch,
     .size_memo_log = .scratch,
+    .receiver_size_generation = .scratch,
     .size_memo_row_parts = .scratch,
     .scratch_size_work = .scratch,
     .scratch_size_measures = .scratch,
@@ -3517,15 +3534,37 @@ const ComponentDerivation = struct {
 /// or hash derived (`derived_applications`).
 const DerivedApplication = struct {
     nominal: types_mod.NominalType,
-    derivation: EqHashDerivation,
-    /// The scheme that owns the components' relations.
-    owner: collections.OptionalId(Var),
+    group: DerivedApplicationGroup,
     /// The relation the components belong to.
     fn_var: Var,
-    /// The root of the comparison's or hash's lineage, and the application
-    /// it derived before this one.
-    lineage: Var,
+    /// The application its group derived before this one.
     previous: collections.OptionalU32,
+    /// The application indexed before this one under the same key of
+    /// `derived_applications_by_size`, once this one is indexed.
+    previous_same_size: collections.OptionalU32 = .none,
+};
+
+/// What two derived applications share when only their arguments can tell
+/// them apart.
+const DerivedApplicationGroup = struct {
+    /// The root of the comparison's or hash's lineage
+    /// (`dispatchDerivationRoot`).
+    lineage: Var,
+    /// The scheme that owns the components' relations.
+    owner: collections.OptionalId(Var),
+    derivation: EqHashDerivation,
+    origin_module: @FieldType(types_mod.NominalType, "origin_module"),
+    source: @FieldType(types_mod.NominalType, "source"),
+};
+
+/// The derived applications of one group.
+const DerivedApplicationList = struct {
+    last: u32,
+    /// The last one `derived_applications_by_size` held when
+    /// `derived_application_index_epoch` was `epoch`. It then held every
+    /// earlier one too.
+    indexed: collections.OptionalU32 = .none,
+    epoch: u64 = 0,
 };
 
 /// One gathered literal's method signatures reaching another
@@ -7332,7 +7371,11 @@ fn linkToParent(self: *const Self, parent: Var, use: ?u32) DerivationLink {
 /// are logged, the answers for one level serve the next (`ProvenClasses`,
 /// `refreshDispatchReceiverSizes`, `TypeWriter.dispatchStateKey`).
 fn logNestedDispatch(self: *Self, depth: u32) void {
-    if (depth <= nested_dispatch_log_depth or self.nested_dispatch_log_open or self.types.probe_open) return;
+    if (depth > nested_dispatch_log_depth) self.openNestedDispatchLog();
+}
+
+fn openNestedDispatchLog(self: *Self) void {
+    if (self.nested_dispatch_log_open or self.types.probe_open) return;
     _ = self.types.beginClassLog();
     self.nested_dispatch_log_open = true;
     self.targets_by_edge.clearRetainingCapacity();
@@ -13497,22 +13540,41 @@ const RejectedCycleChildReach = struct {
     }
 };
 
-/// One type variable flowing into another through a recorded scheme use
-/// (`rejectPolymorphicRecursion`): the use gave the scheme variable `to` a
-/// type that mentions the variable `from`.
-const TypeVariableFlow = struct {
-    from: u32,
+/// One recorded scheme use giving a scheme variable a type
+/// (`rejectPolymorphicRecursion`). Both are nodes of the graph.
+const GivenType = struct {
+    given: u32,
     to: u32,
-    /// The index of the scheme-use record that made the flow.
+    /// The index of the scheme-use record.
     record: u32,
-    /// Whether `to`'s type is more than `from` itself, so each trip around a
-    /// cycle through this flow builds a larger type.
-    grows: bool,
+};
 
-    fn lessThan(_: void, a: TypeVariableFlow, b: TypeVariableFlow) bool {
-        if (a.from != b.from) return a.from < b.from;
-        if (a.record != b.record) return a.record < b.record;
-        return a.to < b.to;
+/// The graph `rejectPolymorphicRecursion` decides over. Its first nodes are
+/// the scheme variables, and the rest are types, in the order of `types`.
+const TypeFlowGraph = struct {
+    gpa: Allocator,
+    variables: *const collections.DenseMap(Var, u32),
+    types_by_root: collections.DenseMap(Var, u32),
+    types: std.ArrayListUnmanaged(Var) = .empty,
+    /// Each node's targets.
+    edges: collections.CsrGroups(u32).Builder,
+
+    fn deinit(self: *TypeFlowGraph) void {
+        self.types_by_root.deinit();
+        self.types.deinit(self.gpa);
+        self.edges.deinit(self.gpa);
+    }
+
+    /// The node of the class with root `root`, added if it has none.
+    fn nodeOf(self: *TypeFlowGraph, root: Var) Allocator.Error!u32 {
+        if (self.variables.get(root)) |node| return node;
+        const entry = try self.types_by_root.getOrPut(root);
+        if (!entry.found_existing) {
+            entry.value_ptr.* = @intCast(self.edges.key_count);
+            try self.types.append(self.gpa, root);
+            self.edges.key_count += 1;
+        }
+        return entry.value_ptr.*;
     }
 };
 
@@ -13575,6 +13637,11 @@ fn schemeUseExpr(self: *const Self, record_index: u32) CIR.Expr.Idx {
 /// when the cycle joins two variables of one definition (a trip permutes
 /// them).
 ///
+/// The types given are nodes of the graph too: each part of a type leads to
+/// the type, and a type leads to the variables it was given to. A flow is a
+/// path from one variable to the next through the types between them, so
+/// types that share parts cost no more than the parts.
+///
 /// This runs once on the settled state, where every use's types are final.
 /// Each offending use is reported and retired like any other rejected use.
 fn rejectPolymorphicRecursion(self: *Self) std.mem.Allocator.Error!void {
@@ -13604,8 +13671,6 @@ fn rejectPolymorphicRecursion(self: *Self) std.mem.Allocator.Error!void {
     // the scheme that quantifies it.
     var variable_nodes = collections.DenseMap(Var, u32).init(self.gpa);
     defer variable_nodes.deinit();
-    var node_variables: std.ArrayListUnmanaged(Var) = .empty;
-    defer node_variables.deinit(self.gpa);
     var node_schemes: std.ArrayListUnmanaged(Var) = .empty;
     defer node_schemes.deinit(self.gpa);
     for (local_uses.items) |record_index| {
@@ -13616,26 +13681,17 @@ fn rejectPolymorphicRecursion(self: *Self) std.mem.Allocator.Error!void {
             if (!canonical_type_keys.isIdentityVariable(quantified.desc)) continue;
             const entry = try variable_nodes.getOrPut(quantified.var_);
             if (entry.found_existing) continue;
-            entry.value_ptr.* = @intCast(node_variables.items.len);
-            try node_variables.append(self.gpa, quantified.var_);
+            entry.value_ptr.* = @intCast(node_schemes.items.len);
             try node_schemes.append(self.gpa, scheme);
         }
     }
-    const node_count: u32 = @intCast(node_variables.items.len);
+    const node_count: u32 = @intCast(node_schemes.items.len);
     if (node_count == 0) return;
 
-    var flows: std.ArrayListUnmanaged(TypeVariableFlow) = .empty;
-    defer flows.deinit(self.gpa);
-    // Many uses give a variable the same type, so each type's mentioned
-    // scheme variables are found once: `mentions_by_type` maps a type's root
-    // to its run in `mention_nodes`. A node there whose variable is the root
-    // itself is the type being exactly that variable.
-    var mentions_by_type = collections.DenseMap(Var, VarRange).init(self.gpa);
-    defer mentions_by_type.deinit();
-    var mention_nodes: std.ArrayListUnmanaged(u32) = .empty;
-    defer mention_nodes.deinit(self.gpa);
-    var mentioned: std.ArrayListUnmanaged(Var) = .empty;
-    defer mentioned.deinit(self.gpa);
+    var flow: TypeFlowGraph = .{ .gpa = self.gpa, .variables = &variable_nodes, .types_by_root = .init(self.gpa), .edges = .init(node_count) };
+    defer flow.deinit();
+    var given_types: std.ArrayListUnmanaged(GivenType) = .empty;
+    defer given_types.deinit(self.gpa);
     for (local_uses.items) |record_index| {
         const record = records[record_index];
         for (pairs[record.pairs_start..][0..record.pairs_len]) |pair| {
@@ -13646,56 +13702,44 @@ fn rejectPolymorphicRecursion(self: *Self) std.mem.Allocator.Error!void {
             // is a use at `a`, and one at `Phantom(a)`, where
             // `Phantom(x) : U64`, mentions no variable at all.
             const given_root = self.types.resolveThroughAliases(@fromBackingInt(pair.fresh_var)).var_;
-            const mentions = try mentions_by_type.getOrPut(given_root);
-            if (!mentions.found_existing) {
-                mentioned.clearRetainingCapacity();
-                try self.appendRuntimeTypeVars(given_root, &mentioned);
-                const start: u32 = @intCast(mention_nodes.items.len);
-                for (mentioned.items) |mentioned_var| {
-                    const node = variable_nodes.get(self.types.resolveVar(mentioned_var).var_) orelse continue;
-                    try mention_nodes.append(self.gpa, node);
-                }
-                mentions.value_ptr.* = .{ .start = start, .len = @intCast(mention_nodes.items.len - start) };
-            }
-            const range = mentions.value_ptr.*;
-            for (mention_nodes.items[range.start..][0..range.len]) |from| {
-                try flows.append(self.gpa, .{
-                    .from = from,
-                    .to = to,
-                    .record = record_index,
-                    .grows = !self.types.classHasRoot(node_variables.items[from], given_root),
-                });
-            }
+            const given = try flow.nodeOf(given_root);
+            try flow.edges.add(self.gpa, given, to);
+            try given_types.append(self.gpa, .{ .given = given, .to = to, .record = record_index });
         }
     }
-    if (flows.items.len == 0) return;
-    std.mem.sort(TypeVariableFlow, flows.items, {}, TypeVariableFlow.lessThan);
-
-    // Node `n`'s flows are the run `flow_starts[n]..flow_starts[n + 1]`.
-    const flow_starts = try self.gpa.alloc(u32, node_count + 1);
-    defer self.gpa.free(flow_starts);
-    {
-        var next: u32 = 0;
-        for (flow_starts, 0..) |*start, node| {
-            while (next < flows.items.len and flows.items[next].from < node) next += 1;
-            start.* = next;
+    var any_flow = for (given_types.items) |given| {
+        if (given.given < node_count) break true;
+    } else false;
+    var parts: std.ArrayListUnmanaged(Var) = .empty;
+    defer parts.deinit(self.gpa);
+    var walked: usize = 0;
+    while (walked < flow.types.items.len) : (walked += 1) {
+        if (builtin.is_test) self.test_comparison_walk_visits += 1;
+        parts.clearRetainingCapacity();
+        try self.appendRuntimeTypeParts(flow.types.items[walked], &parts);
+        for (parts.items) |part| {
+            const node = try flow.nodeOf(self.types.resolveVar(part).var_);
+            if (node < node_count) any_flow = true;
+            try flow.edges.add(self.gpa, node, @intCast(node_count + walked));
         }
     }
+    if (!any_flow) return;
 
     // `components[n]` names the strongly connected component of node `n`.
     var graph_arena = std.heap.ArenaAllocator.init(self.gpa);
     defer graph_arena.deinit();
     const graph_allocator = graph_arena.allocator();
-    const flow_targets = try graph_allocator.alloc(u32, flows.items.len);
-    for (flow_targets, flows.items) |*target, flow| target.* = flow.to;
-    const flow_sources = try collections.csr.transpose(graph_allocator, flow_starts, flow_targets);
-    const found_components = try collections.scc.compute(graph_allocator, flow_starts, flow_targets, flow_sources.starts, flow_sources.targets);
+    const graph = try flow.edges.build(graph_allocator);
+    const reversed = try collections.csr.transpose(graph_allocator, graph.starts, graph.items);
+    const found_components = try collections.scc.compute(graph_allocator, graph.starts, graph.items, reversed.starts, reversed.targets);
     const components = found_components.component_of;
     const component_count = found_components.count();
 
-    // A component is a recursion when a flow stays inside it. The uses to
-    // reject are the ones whose flow grows there, or goes from one variable
-    // of a scheme to another variable of the same scheme.
+    // A component is a recursion when a use's type and the variable it was
+    // given to are both inside it: some variable of the component then flows
+    // through the type into that variable. The uses to reject are the ones
+    // whose type there is more than a variable, or is another variable of the
+    // same scheme.
     const rejected = try self.gpa.alloc(bool, records.len);
     defer self.gpa.free(rejected);
     @memset(rejected, false);
@@ -13704,19 +13748,20 @@ fn rejectPolymorphicRecursion(self: *Self) std.mem.Allocator.Error!void {
     defer self.gpa.free(verdicts);
     @memset(verdicts, .accepted);
     var any_rejected = false;
-    for (flows.items) |flow| {
-        if (components[flow.from] != components[flow.to]) continue;
-        const permutes = flow.from != flow.to and node_schemes.items[flow.from] == node_schemes.items[flow.to];
-        if (!flow.grows and !permutes) continue;
-        rejected[flow.record] = true;
-        verdicts[components[flow.from]] = .rejected;
+    for (given_types.items) |given| {
+        if (components[given.given] != components[given.to]) continue;
+        const grows = given.given >= node_count;
+        const permutes = !grows and given.given != given.to and node_schemes.items[given.given] == node_schemes.items[given.to];
+        if (!grows and !permutes) continue;
+        rejected[given.record] = true;
+        verdicts[components[given.to]] = .rejected;
         any_rejected = true;
     }
 
     // A component can also join two variables of one scheme only by way of
     // other schemes' variables, with no single flow between the two. Ordering
-    // the nodes by component and then scheme puts such a pair side by side,
-    // and the component's first flow stands for the recursion.
+    // the variables by component and then scheme puts such a pair side by
+    // side, and the component's first flow stands for the recursion.
     {
         const order = try self.gpa.alloc(u32, node_count);
         defer self.gpa.free(order);
@@ -13748,12 +13793,12 @@ fn rejectPolymorphicRecursion(self: *Self) std.mem.Allocator.Error!void {
             any_joined = true;
         }
         if (any_joined) {
-            for (flows.items) |flow| {
-                const component = components[flow.from];
-                if (component != components[flow.to]) continue;
+            for (given_types.items) |given| {
+                const component = components[given.to];
+                if (component != components[given.given]) continue;
                 if (!joined.isSet(component)) continue;
                 const first = &first_records[component];
-                first.* = .some(if (first.get()) |record| @min(record, flow.record) else flow.record);
+                first.* = .some(if (first.get()) |record| @min(record, given.record) else given.record);
             }
             var joined_components = joined.iterator(.{});
             while (joined_components.next()) |component| {
@@ -13793,49 +13838,37 @@ fn rejectPolymorphicRecursion(self: *Self) std.mem.Allocator.Error!void {
     }
 }
 
-/// Append every variable `root` reaches as a runtime type: through
-/// structure, nominal arguments, and alias backings, but not through an
-/// alias's arguments, which only spell the alias (design.md "Type Alias
-/// Invariant"). Type variables are leaves: their method requirements are not
-/// followed.
-fn appendRuntimeTypeVars(self: *Self, root: Var, out: *std.ArrayListUnmanaged(Var)) std.mem.Allocator.Error!void {
-    const stack = &self.type_visit_stack;
-    const stack_base = stack.items.len;
-    defer stack.items.len = stack_base;
-    self.closed_walk_seen.beginTraversal();
-    defer self.closed_walk_seen.endTraversal();
-    try stack.append(self.gpa, root);
-    while (stack.items.len > stack_base) {
-        const resolved = self.types.resolveVar(stack.pop().?);
-        if (try self.closed_walk_seen.testAndInsert(resolved.var_)) continue;
-        try out.append(self.gpa, resolved.var_);
-        switch (resolved.desc.content) {
-            .flex, .rigid, .field_presence, .err => {},
-            .alias => |alias| try stack.append(self.gpa, self.types.getAliasBackingVar(alias)),
-            .structure => |flat| switch (flat) {
-                .nominal_type => |nominal| try stack.appendSlice(self.gpa, self.types.sliceNominalArgs(nominal)),
-                .tuple => |tuple| try stack.appendSlice(self.gpa, self.types.sliceVars(tuple.elems)),
-                .fn_pure, .fn_effectful, .fn_unbound => |func| {
-                    try stack.appendSlice(self.gpa, self.types.sliceVars(func.args));
-                    try stack.append(self.gpa, func.ret);
-                    try stack.appendSlice(self.gpa, self.types.sliceVars(func.effect_deps));
-                },
-                .record => |record| {
-                    for (self.types.getRecordFieldsSlice(record.fields).items(.presence)) |presence| {
-                        try stack.append(self.gpa, presence.typeVar());
-                        if (presence.presenceVar()) |presence_var| try stack.append(self.gpa, presence_var);
-                    }
-                    try stack.append(self.gpa, record.ext);
-                },
-                .tag_union => |tag_union| {
-                    for (self.types.getTagsSlice(tag_union.tags).items(.args)) |tag_args| {
-                        try stack.appendSlice(self.gpa, self.types.sliceVars(tag_args));
-                    }
-                    try stack.append(self.gpa, tag_union.ext);
-                },
-                .empty_record, .empty_tag_union => {},
+/// Append the parts of `var_`'s runtime type: what its structure holds, a
+/// nominal type's arguments, and an alias's backing, but not an alias's
+/// arguments, which only spell the alias (design.md "Type Alias Invariant").
+/// A type variable has no parts: its method requirements are not among them.
+fn appendRuntimeTypeParts(self: *Self, var_: Var, out: *std.ArrayListUnmanaged(Var)) std.mem.Allocator.Error!void {
+    switch (self.types.resolveVar(var_).desc.content) {
+        .flex, .rigid, .field_presence, .err => {},
+        .alias => |alias| try out.append(self.gpa, self.types.getAliasBackingVar(alias)),
+        .structure => |flat| switch (flat) {
+            .nominal_type => |nominal| try out.appendSlice(self.gpa, self.types.sliceNominalArgs(nominal)),
+            .tuple => |tuple| try out.appendSlice(self.gpa, self.types.sliceVars(tuple.elems)),
+            .fn_pure, .fn_effectful, .fn_unbound => |func| {
+                try out.appendSlice(self.gpa, self.types.sliceVars(func.args));
+                try out.append(self.gpa, func.ret);
+                try out.appendSlice(self.gpa, self.types.sliceVars(func.effect_deps));
             },
-        }
+            .record => |record| {
+                for (self.types.getRecordFieldsSlice(record.fields).items(.presence)) |presence| {
+                    try out.append(self.gpa, presence.typeVar());
+                    if (presence.presenceVar()) |presence_var| try out.append(self.gpa, presence_var);
+                }
+                try out.append(self.gpa, record.ext);
+            },
+            .tag_union => |tag_union| {
+                for (self.types.getTagsSlice(tag_union.tags).items(.args)) |tag_args| {
+                    try out.appendSlice(self.gpa, self.types.sliceVars(tag_args));
+                }
+                try out.append(self.gpa, tag_union.ext);
+            },
+            .empty_record, .empty_tag_union => {},
+        },
     }
 }
 
@@ -60564,12 +60597,14 @@ fn shrinkComponentDerivationsTo(self: *Self, new_len: usize) void {
 }
 
 fn shrinkDerivedApplicationsTo(self: *Self, new_len: usize) void {
+    if (self.derived_applications.items.len <= new_len) return;
+    self.emptyDerivedApplicationIndex();
     while (self.derived_applications.items.len > new_len) {
         const application = self.derived_applications.pop().?;
         if (application.previous.get()) |previous| {
-            self.last_derived_application.getPtr(application.lineage).?.* = previous;
+            self.derived_application_groups.getPtr(application.group).?.last = previous;
         } else {
-            const did_remove = self.last_derived_application.remove(application.lineage);
+            const did_remove = self.derived_application_groups.remove(application.group);
             std.debug.assert(did_remove);
         }
     }
@@ -62167,6 +62202,7 @@ fn refreshDispatchReceiverSizes(self: *Self) Allocator.Error!void {
         return;
     }
     self.scratch_size_memo.clearRetainingCapacity();
+    self.receiver_size_generation += 1;
     self.size_memo_row_parts.clearRetainingCapacity();
     if (self.smallest_lineage_receivers.count() != 0) self.smallest_lineage_receivers.clearRetainingCapacity();
     // Measures taken while nothing logs, or inside a probe, serve no later
@@ -62848,8 +62884,7 @@ fn findDispatchReplaySource(self: *const Self, hash: u64, shape: []const u8) ?u3
 /// Whether `var_`'s type contains no variable of any kind, so no later
 /// relation can refine it: no flex or rigid, no unbound effect (a later
 /// relation can still fix it), no row that may still lift
-/// (`Store.mayStillLift`), no error, and no invalid declaration. The roots it
-/// visits stay in `closed_walk_seen` until the next walk.
+/// (`Store.mayStillLift`), no error, and no invalid declaration.
 fn varIsReplayGround(self: *Self, var_: Var) Allocator.Error!bool {
     return self.varIsGroundWith(var_, .ground);
 }
@@ -62878,15 +62913,37 @@ fn useRootSettledGround(self: *Self, root: Var) Allocator.Error!bool {
     return self.varIsGroundWith(root, .ground);
 }
 
+/// Whether `var_`'s type is ground, or ground but for the effects
+/// `functions` admits. The classes of a ground type are remembered
+/// (`Store.markGround`), so asking about each of many nested types visits each
+/// class once.
 fn varIsGroundWith(self: *Self, var_: Var, functions: FreezeFunctions) Allocator.Error!bool {
+    const ground = try self.varIsGroundWalk(var_, functions, .skip);
+    if (builtin.mode == .debug) {
+        const counted = self.test_comparison_walk_visits;
+        defer self.test_comparison_walk_visits = counted;
+        std.debug.assert(ground == try self.varIsGroundWalk(var_, functions, .revisit));
+    }
+    if (ground and functions == .ground) try self.types.markGround(self.scratch_ground_classes.items);
+    return ground;
+}
+
+/// Decide `varIsGroundWith`, leaving the classes visited in
+/// `scratch_ground_classes`. `known` says whether to skip the classes already
+/// known to be ground.
+fn varIsGroundWalk(self: *Self, var_: Var, functions: FreezeFunctions, known: enum { skip, revisit }) Allocator.Error!bool {
+    self.scratch_ground_classes.clearRetainingCapacity();
     self.scratch_ground_vars.clearRetainingCapacity();
     self.closed_walk_seen.beginTraversal();
     defer self.closed_walk_seen.endTraversal();
     try self.scratch_ground_vars.append(self.gpa, var_);
     while (self.scratch_ground_vars.pop()) |next| {
         const resolved = self.types.resolveVar(next);
+        if (known == .skip and self.types.isGroundClass(resolved.desc_idx)) continue;
         if (try self.closed_walk_seen.testAndInsert(resolved.var_)) continue;
+        if (builtin.is_test) self.test_comparison_walk_visits += 1;
         if (self.types.mayStillLift(resolved)) return false;
+        try self.scratch_ground_classes.append(self.gpa, resolved.desc_idx);
         switch (resolved.desc.content) {
             .flex, .rigid, .err => return false,
             .field_presence => {},
@@ -67840,73 +67897,125 @@ fn dispatchingApplication(self: *Self, var_: Var, derivation: EqHashDerivation) 
     return if (try self.derivedBackingDispatches(nominal, derivation)) nominal else null;
 }
 
+fn derivedApplicationGroup(self: *const Self, nominal: types_mod.NominalType, derivation: EqHashDerivation, fn_var: Var) DerivedApplicationGroup {
+    return .{
+        .lineage = self.dispatchDerivationRoot(fn_var),
+        .owner = .of(self.active_scheme_root),
+        .derivation = derivation,
+        .origin_module = nominal.origin_module,
+        .source = nominal.source,
+    };
+}
+
 /// The relation of the lineage of `fn_var` that already holds the components
 /// of `nominal`, or null.
 fn findDerivedApplication(self: *Self, nominal: types_mod.NominalType, derivation: EqHashDerivation, fn_var: Var) Allocator.Error!?Var {
-    const owner: collections.OptionalId(Var) = .of(self.active_scheme_root);
+    const group = self.derivedApplicationGroup(nominal, derivation, fn_var);
+    const list = self.derived_application_groups.getPtr(group) orelse return null;
+    const last = self.derived_applications.items[list.last];
+    if (self.sameArgumentClasses(nominal, last.nominal)) return last.fn_var;
+
     // Identical types measure the same, and a measure is kept for every type
-    // inside one, so nested applications are told apart without walking down
-    // each pair of them.
-    var measures_current = false;
-    var index: ?u32 = self.last_derived_application.get(self.dispatchDerivationRoot(fn_var));
-    next: while (index) |i| {
+    // inside one, so nested applications are told apart by their sizes
+    // without walking down each pair of them.
+    self.openNestedDispatchLog();
+    try self.refreshDispatchReceiverSizes();
+    try self.indexDerivedApplications(list);
+    var index: ?u32 = self.derived_applications_by_size.get(try self.derivedApplicationSizeKey(group, nominal));
+    while (index) |i| {
         const earlier = self.derived_applications.items[i];
-        index = earlier.previous.get();
-        if (earlier.derivation != derivation or earlier.owner != owner or
-            earlier.nominal.origin_module != nominal.origin_module or
-            !std.meta.eql(earlier.nominal.source, nominal.source)) continue;
-        const args = types_mod.Store.getNominalArgsRange(nominal);
-        const earlier_args = types_mod.Store.getNominalArgsRange(earlier.nominal);
-        std.debug.assert(args.count == earlier_args.count);
-        for (0..args.count) |offset| {
-            const arg = self.types.getVarAt(args, @intCast(offset));
-            const earlier_arg = self.types.getVarAt(earlier_args, @intCast(offset));
-            if (self.types.resolveVar(arg).sameClassAs(self.types.resolveVar(earlier_arg))) continue;
-            if (!measures_current) {
-                try self.refreshDispatchReceiverSizes();
-                measures_current = true;
-            }
-            if (!try self.measuresMatch(arg, earlier_arg)) {
-                if (builtin.mode == .debug) {
-                    const counted = self.test_comparison_walk_visits;
-                    defer self.test_comparison_walk_visits = counted;
-                    std.debug.assert(!try self.typesIdentical(.structure, arg, earlier_arg));
-                }
-                continue :next;
-            }
-            if (!try self.typesIdentical(.structure, arg, earlier_arg)) continue :next;
+        index = earlier.previous_same_size.get();
+        if (!std.meta.eql(earlier.group, group)) continue;
+        if (try self.argumentsIdentical(nominal, earlier.nominal)) return earlier.fn_var;
+    }
+    if (builtin.mode == .debug) {
+        const counted = self.test_comparison_walk_visits;
+        defer self.test_comparison_walk_visits = counted;
+        index = list.last;
+        while (index) |i| {
+            const earlier = self.derived_applications.items[i];
+            index = earlier.previous.get();
+            std.debug.assert(!try self.argumentsIdentical(nominal, earlier.nominal));
         }
-        return earlier.fn_var;
     }
     return null;
 }
 
-/// Whether nothing `dispatchReceiverSize` measures tells the two types apart.
-fn measuresMatch(self: *Self, left: Var, right: Var) Allocator.Error!bool {
-    const left_measure = switch (try self.dispatchReceiverSize(left)) {
-        .acyclic => |measure| measure,
-        .cyclic => return true,
-    };
-    return switch (try self.dispatchReceiverSize(right)) {
-        .acyclic => |measure| std.meta.eql(left_measure, measure),
-        .cyclic => true,
-    };
+/// Whether two applications of one declaration have the same classes as
+/// arguments.
+fn sameArgumentClasses(self: *const Self, left: types_mod.NominalType, right: types_mod.NominalType) bool {
+    for (self.types.sliceNominalArgs(left), self.types.sliceNominalArgs(right)) |left_arg, right_arg| {
+        if (!self.types.resolveVar(left_arg).sameClassAs(self.types.resolveVar(right_arg))) return false;
+    }
+    return true;
+}
+
+/// Whether two applications of one declaration have identical arguments.
+fn argumentsIdentical(self: *Self, left: types_mod.NominalType, right: types_mod.NominalType) Allocator.Error!bool {
+    for (self.types.sliceNominalArgs(left), self.types.sliceNominalArgs(right)) |left_arg, right_arg| {
+        if (!try self.typesIdentical(.structure, left_arg, right_arg)) return false;
+    }
+    return true;
+}
+
+/// Index the applications of `list` by the size of their arguments, which
+/// `refreshDispatchReceiverSizes` has just brought up to date.
+fn indexDerivedApplications(self: *Self, list: *DerivedApplicationList) Allocator.Error!void {
+    if (self.derived_application_index_sizes != self.receiver_size_generation) {
+        self.emptyDerivedApplicationIndex();
+        self.derived_application_index_sizes = self.receiver_size_generation;
+    }
+    if (list.epoch != self.derived_application_index_epoch) {
+        list.indexed = .none;
+        list.epoch = self.derived_application_index_epoch;
+    }
+    // A later application comes before an earlier one of the same size.
+    const added = &self.scratch_derived_applications;
+    added.clearRetainingCapacity();
+    var next: ?u32 = list.last;
+    while (next) |i| : (next = self.derived_applications.items[i].previous.get()) {
+        if (list.indexed.get() == i) break;
+        try added.append(self.gpa, i);
+    }
+    while (added.pop()) |i| {
+        const application = &self.derived_applications.items[i];
+        const entry = try self.derived_applications_by_size.getOrPut(self.gpa, try self.derivedApplicationSizeKey(application.group, application.nominal));
+        application.previous_same_size = if (entry.found_existing) .some(entry.value_ptr.*) else .none;
+        entry.value_ptr.* = i;
+        list.indexed = .some(i);
+    }
+}
+
+fn emptyDerivedApplicationIndex(self: *Self) void {
+    if (self.derived_applications_by_size.count() != 0) self.derived_applications_by_size.clearRetainingCapacity();
+    self.derived_application_index_epoch += 1;
+}
+
+/// The key `derived_applications_by_size` holds an application under: its
+/// group and what `dispatchReceiverSize` measures of each argument. A cyclic
+/// argument has no measure, and is identical to no acyclic one.
+fn derivedApplicationSizeKey(self: *Self, group: DerivedApplicationGroup, nominal: types_mod.NominalType) Allocator.Error!u64 {
+    var hasher = std.hash.Wyhash.init(0);
+    std.hash.autoHash(&hasher, group);
+    const args = types_mod.Store.getNominalArgsRange(nominal);
+    for (0..args.count) |offset| {
+        std.hash.autoHash(&hasher, try self.dispatchReceiverSize(self.types.getVarAt(args, @intCast(offset))));
+    }
+    return hasher.final();
 }
 
 fn recordDerivedApplication(self: *Self, nominal: types_mod.NominalType, derivation: EqHashDerivation, fn_var: Var) Allocator.Error!void {
-    const lineage = self.dispatchDerivationRoot(fn_var);
+    const group = self.derivedApplicationGroup(nominal, derivation, fn_var);
     try self.derived_applications.ensureUnusedCapacity(self.gpa, 1);
-    const last = try self.last_derived_application.getOrPut(self.gpa, lineage);
+    const list = try self.derived_application_groups.getOrPut(self.gpa, group);
     const index: u32 = @intCast(self.derived_applications.items.len);
     self.derived_applications.appendAssumeCapacity(.{
         .nominal = nominal,
-        .derivation = derivation,
-        .owner = .of(self.active_scheme_root),
+        .group = group,
         .fn_var = fn_var,
-        .lineage = lineage,
-        .previous = if (last.found_existing) .some(last.value_ptr.*) else .none,
+        .previous = if (list.found_existing) .some(list.value_ptr.last) else .none,
     });
-    last.value_ptr.* = index;
+    if (list.found_existing) list.value_ptr.last = index else list.value_ptr.* = .{ .last = index };
 }
 
 /// Derive the components of `source` for the relation `parent_constraint`,

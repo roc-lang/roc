@@ -17216,6 +17216,9 @@ const NestedComparisonWork = struct {
         opening: []const u8,
         closing: []const u8,
         leaf: []const u8 = "\"x\"",
+        /// A second value to compare in the same comparison, nested alike
+        /// around this leaf.
+        second_leaf: ?[]const u8 = null,
         /// Whether each level opens with a tag of its own.
         tagged: bool = true,
     };
@@ -17224,16 +17227,13 @@ const NestedComparisonWork = struct {
         const gpa = testing.allocator;
         var value: std.ArrayListUnmanaged(u8) = .empty;
         defer value.deinit(gpa);
-        for (0..depth) |level| {
-            if (shape.tagged) {
-                const tag = try std.fmt.allocPrint(gpa, "T{d}", .{level});
-                defer gpa.free(tag);
-                try value.appendSlice(gpa, tag);
-            }
-            try appendAtLevel(&value, shape.opening, level);
-        }
-        try value.appendSlice(gpa, shape.leaf);
-        for (0..depth) |_| try value.appendSlice(gpa, shape.closing);
+        if (shape.second_leaf) |second| {
+            try value.append(gpa, '(');
+            try appendNested(&value, shape, depth, shape.leaf);
+            try value.appendSlice(gpa, ", ");
+            try appendNested(&value, shape, depth, second);
+            try value.append(gpa, ')');
+        } else try appendNested(&value, shape, depth, shape.leaf);
         var before: std.ArrayListUnmanaged(u8) = .empty;
         defer before.deinit(gpa);
         var after: std.ArrayListUnmanaged(u8) = .empty;
@@ -17263,6 +17263,15 @@ const NestedComparisonWork = struct {
                 test_env.checker.canonical_key_writer.mode_digester.engine.work,
             .vars = test_env.checker.types.len(),
         };
+    }
+
+    fn appendNested(out: *std.ArrayListUnmanaged(u8), shape: Shape, depth: usize, leaf: []const u8) std.mem.Allocator.Error!void {
+        for (0..depth) |level| {
+            if (shape.tagged) try out.print(testing.allocator, "T{d}", .{level});
+            try appendAtLevel(out, shape.opening, level);
+        }
+        try out.appendSlice(testing.allocator, leaf);
+        for (0..depth) |_| try out.appendSlice(testing.allocator, shape.closing);
     }
 
     fn appendAtLevel(out: *std.ArrayListUnmanaged(u8), text: []const u8, level: usize) std.mem.Allocator.Error!void {
@@ -17417,6 +17426,46 @@ test "comparing nested applications of a derived nominal checks work linear in t
             });
         }
     }
+}
+
+/// `L` and `K` dispatch the components of their backings, so each nested
+/// application is looked up among the ones already derived. `K`'s argument
+/// must be made the same type as another by a method of its own.
+const nested_dispatching_applications =
+    \\P(a) := [Q(U64)].{
+    \\    is_eq : P(a), P(a) -> Bool
+    \\    is_eq = |_, _| True
+    \\}
+    \\L(a) := [V(List(a))].{
+    \\    is_eq : _
+    \\}
+    \\K(a) := [V(a, P(a))].{
+    \\    is_eq : _
+    \\}
+;
+
+test "comparing nested applications whose components dispatch checks work linear in their depth" {
+    inline for (.{ .{ "(L.V([", "]))" }, .{ "(K.V(", ", P.Q(1)))" }, .{ "(K.V((x, ", "), P.Q(1)))" } }) |level| {
+        inline for (.{ true, false }) |tagged| {
+            try NestedComparisonWork.expectLinear(.{
+                .declarations = nested_dispatching_applications,
+                .opening = level[0],
+                .closing = level[1],
+                .tagged = tagged,
+            });
+        }
+    }
+}
+
+test "comparing two chains of nested applications that differ only at the bottom checks work linear in their depth" {
+    try NestedComparisonWork.expectLinear(.{
+        .declarations = nested_dispatching_applications,
+        .opening = "L.V([",
+        .closing = "])",
+        .leaf = "\"x\"",
+        .second_leaf = "1.U8",
+        .tagged = false,
+    });
 }
 
 test "comparing nested tags of a type parameter checks work linear in their depth" {
