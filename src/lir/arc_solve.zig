@@ -1273,8 +1273,11 @@ const Solver = struct {
     /// Lender lists of `DefKind.borrow_many` definitions.
     many_sources: std.ArrayList(u32) = .empty,
     /// The statement binding each ARC local: its first definition, or for a
-    /// join parameter the join that binds it for the body.
+    /// join parameter the join that binds it for the body, wherever its
+    /// entry value is written. A parameter several joins bind lists the
+    /// others in `extra_param_joins`.
     def_stmt: []OptionalU32 = &.{},
+    extra_param_joins: std.AutoHashMapUnmanaged(u32, std.ArrayList(u32)) = .empty,
     /// The innermost join whose body or remainder holds each statement on
     /// the first path that reaches it. A statement shared between paths
     /// inside different joins lists its other innermost joins in
@@ -1407,6 +1410,9 @@ pub fn solveWithOptions(
         allocator.free(solver.join_def_offsets);
         solver.many_sources.deinit(allocator);
         allocator.free(solver.def_stmt);
+        var param_joins = solver.extra_param_joins.valueIterator();
+        while (param_joins.next()) |joins| joins.deinit(allocator);
+        solver.extra_param_joins.deinit(allocator);
         allocator.free(solver.enclosing_join);
         var extra_joins = solver.extra_enclosing_joins.valueIterator();
         while (extra_joins.next()) |joins| joins.deinit(allocator);
@@ -1924,7 +1930,11 @@ const OutcomeBitAccum = struct {
 /// Whether RC statements may lie between a call and the switch that refines
 /// its outcome. Insertion and field dismantling read the program before ARC
 /// places any; certification reads it after, where RC bookkeeping may sit
-/// anywhere on the way and changes nothing about which switch refines.
+/// anywhere on the way and changes nothing about which switch refines. The
+/// release of a partly taken container is such bookkeeping: it reads the
+/// remaining fields to release each, and for a tag union it first dispatches
+/// on the union's own discriminant, with arms that rejoin at the dispatch's
+/// continuation.
 pub const RefinementRcStatements = enum { absent, skipped };
 
 /// The switch that refines a direct call's outcome, when the result-control
@@ -1965,11 +1975,19 @@ pub fn findOutcomeRefinement(
                 },
                 .discriminant => {
                     if (discriminant != null) return null;
-                    if (std.mem.findScalar(LIR.LocalId, aliases.items, assign.op.source) == null) return null;
-                    discriminant = assign.target;
+                    if (std.mem.findScalar(LIR.LocalId, aliases.items, assign.op.source) != null) {
+                        discriminant = assign.target;
+                    } else if (rc_statements == .absent or std.mem.findScalar(LIR.LocalId, aliases.items, assign.target) != null) {
+                        return null;
+                    }
                     cursor = assign.next;
                 },
-                .field, .tag_payload, .tag_payload_struct, .list_reinterpret, .nominal => return null,
+                .field => {
+                    if (rc_statements == .absent or discriminant != null) return null;
+                    if (std.mem.findScalar(LIR.LocalId, aliases.items, assign.target) != null) return null;
+                    cursor = assign.next;
+                },
+                .tag_payload, .tag_payload_struct, .list_reinterpret, .nominal => return null,
             },
             .dyn => |dyn_stmt| switch (store.stmtRow(dyn_stmt.data)) {
                 // A result known by its descriptor reads its discriminant
@@ -1994,8 +2012,6 @@ pub fn findOutcomeRefinement(
                 .tag,
                 .list,
                 .box,
-                .slot_alloc,
-                .slot_store,
                 .eq,
                 .hash,
                 .inspect,
@@ -2013,7 +2029,11 @@ pub fn findOutcomeRefinement(
                 cursor = join.remainder;
             },
             .switch_stmt => |switch_stmt| {
-                const refined = discriminant orelse return null;
+                const refined = discriminant orelse {
+                    if (rc_statements == .absent) return null;
+                    cursor = switch_stmt.continuation orelse return null;
+                    continue;
+                };
                 return if (switch_stmt.cond == refined) cursor else null;
             },
             inline .incref, .decref, .decref_if_initialized, .free => |rc| switch (rc_statements) {
@@ -3014,14 +3034,30 @@ fn anchorCapable(solver: *const Solver, index: u32) bool {
     return leaderIsInitializedJoinParam(solver, index) or solver.defs[index].boundOnce();
 }
 
-/// Whether the owned `anchor` is bound outside the join that binds the
-/// join parameter `param`: its binding statement is neither that join nor
-/// inside the join's body or remainder. A procedure parameter is bound
-/// before every statement.
-fn anchorBoundOutsideJoin(solver: *const Solver, anchor: u32, param: u32) bool {
+/// Whether the owned `anchor` is bound outside every join that binds the
+/// join parameter `param`: no statement binding it is one of those joins or
+/// inside one's body or remainder. A procedure parameter is bound before
+/// every statement.
+fn anchorBoundOutsideJoins(solver: *const Solver, anchor: u32, param: u32) bool {
     const join = solver.def_stmt[param].get() orelse solveInvariant("ARC join parameter had no binding join");
-    const bound = solver.def_stmt[anchor].get() orelse return true;
-    return !stmtInsideJoin(solver, bound, join);
+    if (boundInsideJoin(solver, anchor, join)) return false;
+    const extra = solver.extra_param_joins.get(param) orelse return true;
+    for (extra.items) |extra_join| {
+        if (boundInsideJoin(solver, anchor, extra_join)) return false;
+    }
+    return true;
+}
+
+/// Whether a statement binding `anchor` is `join` or inside its body or
+/// remainder.
+fn boundInsideJoin(solver: *const Solver, anchor: u32, join: u32) bool {
+    const bound = solver.def_stmt[anchor].get() orelse return false;
+    if (stmtInsideJoin(solver, bound, join)) return true;
+    const extra = solver.extra_param_joins.get(anchor) orelse return false;
+    for (extra.items) |extra_join| {
+        if (stmtInsideJoin(solver, extra_join, join)) return true;
+    }
+    return false;
 }
 
 /// Whether some path reaches `stmt` as `join` itself or inside its body or
@@ -3434,7 +3470,7 @@ fn solveBindingRegion(
             if (!solver.join_param.isSet(param) or !borrowed.isSet(param)) continue;
             var single: [1]u32 = undefined;
             for (sets.members(anchors.by_slot[param_slot], &single)) |anchor| {
-                if (paramIsBorrowed(solver, anchor) or anchorBoundOutsideJoin(solver, anchor, param)) continue;
+                if (paramIsBorrowed(solver, anchor) or anchorBoundOutsideJoins(solver, anchor, param)) continue;
                 borrowed.unset(param);
                 owned_any = true;
                 break;
@@ -5583,6 +5619,20 @@ fn noteDefStmt(solver: *Solver, local: LIR.LocalId) void {
     if (solver.def_stmt[index] == .none) solver.def_stmt[index] = .some(solver.current_def_stmt);
 }
 
+/// Records `join` as binding its parameter `param`, in place of any
+/// statement before the join that writes the parameter's entry value.
+fn noteParamJoin(solver: *Solver, param: u32, join: LIR.CFStmtId) SolveError!void {
+    if (solver.def_stmt[param].get()) |bound| {
+        if (bound != @backingInt(join) and solver.store.getCFStmtImmediate(@fromBackingInt(bound)).* == .join) {
+            const entry = try solver.extra_param_joins.getOrPut(solver.allocator, param);
+            if (!entry.found_existing) entry.value_ptr.* = .empty;
+            try entry.value_ptr.append(solver.allocator, @backingInt(join));
+            return;
+        }
+    }
+    solver.def_stmt[param] = .some(@backingInt(join));
+}
+
 fn liftSharedStmtFacts(solver: *Solver, proc_index: u32, current: LIR.CFStmtId) SolveError!void {
     const store = solver.store;
     const allocator = solver.allocator;
@@ -5933,7 +5983,10 @@ fn liftSharedStmtFacts(solver: *Solver, proc_index: u32, current: LIR.CFStmtId) 
             const params = store.getLocalSpan(join_stmt.params);
             for (0..GuardedList.borrowLen(params)) |param_index| {
                 const param = GuardedList.at(params, param_index);
-                if (solver.domain.indexOf(param)) |arc_index| solver.join_param.set(arc_index);
+                if (solver.domain.indexOf(param)) |arc_index| {
+                    try noteParamJoin(solver, arc_index, current);
+                    solver.join_param.set(arc_index);
+                }
                 try solver.unique_facts.append(allocator, .{ .join_target = param });
             }
             const join_extra = store.stmtRowOrDefault(join_stmt.extra);
@@ -9889,6 +9942,85 @@ test "binding: a borrow chain from a twice-bound local anchors on its first link
     try testing.expect(!solution.isBorrowed(view));
     try testing.expect(solution.isBorrowed(result));
     try testing.expectEqual(view, solution.leaderOf(result));
+}
+
+/// A loop over the parameter `state` whose body reads `state` and either
+/// returns or, when `rebinds`, continues with a list made in the body.
+fn listLoop(f: *UniquenessTest, flag: LIR.LocalId, state: LIR.LocalId, rebinds: bool, id: u32, entry: ?LIR.LocalId) SolveError!LIR.CFStmtId {
+    const join_id: LIR.JoinPointId = @fromBackingInt(id);
+    const jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    var body = try f.ret(flag);
+    if (rebinds) {
+        const fresh = try f.local(f.list);
+        const rebind = try f.store.addCFStmt(.{ .set_local = .{ .target = state, .value = fresh, .mode = .initialize_join_param, .next = jump } }, .test_fixture);
+        const make = try f.store.addCFStmt(.{ .assign_list = .{ .target = fresh, .elems = LIR.LocalSpan.empty(), .next = rebind } }, .test_fixture);
+        body = try listSwitch(f, flag, body, make);
+    }
+    return f.store.addCFStmt(.{ .join = .{
+        .id = join_id,
+        .params = try f.store.addLocalSpan(&.{state}),
+        .body = try f.store.addCFStmt(.{ .expect = .{ .condition = state, .next = body } }, .test_fixture),
+        .remainder = if (entry) |value|
+            try f.store.addCFStmt(.{ .set_local = .{ .target = state, .value = value, .mode = .initialize_join_param, .next = jump } }, .test_fixture)
+        else
+            jump,
+    } }, .test_fixture);
+}
+
+fn listSwitch(f: *UniquenessTest, cond: LIR.LocalId, one: LIR.CFStmtId, other: LIR.CFStmtId) SolveError!LIR.CFStmtId {
+    return f.store.addCFStmt(.{ .switch_stmt = .{
+        .cond = cond,
+        .branches = try f.store.addCFSwitchBranches(&[_]LIR.CFSwitchBranch{.{ .value = 1, .body = one }}),
+        .default_branch = other,
+        .default_is_cold = false,
+        .continuation = null,
+    } }, .test_fixture);
+}
+
+/// Whether `state` solves borrowed in a procedure over `flag` and `list`.
+fn solvesBorrowed(f: *UniquenessTest, flag: LIR.LocalId, list: LIR.LocalId, body: LIR.CFStmtId, state: LIR.LocalId) SolveError!bool {
+    const allocator = std.testing.allocator;
+    const root = try f.proc(&.{ flag, list }, body, .u64);
+    const rc_local = try allocator.alloc(bool, f.store.localCount());
+    defer allocator.free(rc_local);
+    @memset(rc_local, true);
+    rc_local[@backingInt(flag)] = false;
+    var solution = try solve(allocator, &f.store, &f.layouts, rc_local, &.{root}, true);
+    defer solution.deinit();
+    return solution.isBorrowed(state);
+}
+
+test "binding: a loop parameter copied from a procedure parameter before the loop owns the lists its body makes" {
+    for ([_]bool{ false, true }) |rebinds| {
+        var f = try UniquenessTest.init();
+        defer f.deinit();
+        const flag = try f.local(.u64);
+        const list = try f.local(f.list);
+        const state = try f.local(f.list);
+        const body = try f.store.addCFStmt(.{ .assign_ref = .{
+            .target = state,
+            .op = .local(list),
+            .next = try listLoop(&f, flag, state, rebinds, 0, null),
+        } }, .test_fixture);
+        try std.testing.expectEqual(!rebinds, try solvesBorrowed(&f, flag, list, body, state));
+    }
+}
+
+test "binding: a parameter two separate loops share owns the lists either loop's body makes" {
+    for ([_][2]bool{ .{ false, false }, .{ false, true }, .{ true, false } }) |rebinds| {
+        var f = try UniquenessTest.init();
+        defer f.deinit();
+        const flag = try f.local(.u64);
+        const list = try f.local(f.list);
+        const state = try f.local(f.list);
+        const body = try listSwitch(
+            &f,
+            flag,
+            try listLoop(&f, flag, state, rebinds[0], 0, list),
+            try listLoop(&f, flag, state, rebinds[1], 1, list),
+        );
+        try std.testing.expectEqual(!rebinds[0] and !rebinds[1], try solvesBorrowed(&f, flag, list, body, state));
+    }
 }
 
 /// Solves a procedure that wraps a list in `depth` nested one-field

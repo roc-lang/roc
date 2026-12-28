@@ -202,6 +202,20 @@ pub const Context = union(enum) {
         };
     };
 
+    /// What a rejected `if` or `match` branch was compared with.
+    pub const BranchComparison = enum {
+        /// The type the whole `if` or `match` is expected to have.
+        expected_type,
+        /// The type every earlier branch results in.
+        previous_branches,
+        /// The type of the only earlier branch that fits the expected type.
+        /// The others already have reports of their own.
+        previous_fitting_branch,
+        /// The type of the earlier branches that fit the expected type. The
+        /// others already have reports of their own.
+        previous_fitting_branches,
+    };
+
     /// Context for if branch type errors
     pub const IfBranchContext = struct {
         /// 0-based index of the branch
@@ -214,6 +228,8 @@ pub const Context = union(enum) {
         parent_if_expr: CIR.Expr.Idx,
         /// The last if branch before the problem (for comparison display)
         last_if_branch: CIR.Expr.IfBranch.Idx,
+        /// What the branch was compared with
+        compared_with: BranchComparison,
     };
 
     /// Context for match pattern type errors
@@ -257,6 +273,8 @@ pub const Context = union(enum) {
         num_branches: u32,
         /// The match expression (for source highlighting)
         match_expr: CIR.Expr.Idx,
+        /// What the branch was compared with
+        compared_with: BranchComparison,
     };
 
     /// Context for binary operator type errors
