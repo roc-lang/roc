@@ -25,6 +25,7 @@ const LowLevelBuiltins = Base.LowLevelBuiltins;
 const numeric_conversion = Base.numeric_conversion;
 const builtins = @import("builtins");
 const shim_symbols = builtins.shim_symbols;
+const proc_record = @import("proc_record");
 const layout = @import("layout");
 const lir = @import("lir");
 const GuardedList = lir.LirStore.GuardedList;
@@ -247,6 +248,19 @@ const max_wrapper_inline_stmts: usize = 32;
 /// Statement budget for a loop-free, call-free leaf proc to be inlined
 /// everywhere.
 const max_leaf_inline_stmts: usize = 400;
+
+/// What one inlined copy of a pinned builtin adds to a proc, in LIR
+/// statements: the LLVM instructions of the builtin's body with the constant
+/// arguments codegen passes folded in, over the 2.3 instructions an LIR
+/// statement emits on average.
+const InlinedBuiltinStmts = struct {
+    /// 14 to 16 instructions.
+    const uniqueness_probe: usize = 7;
+    /// 53 to 57 instructions.
+    const element_write: usize = 25;
+    /// 95 instructions.
+    const element_swap: usize = 41;
+};
 
 /// The longest literal a string equality compares inline against constants,
 /// which reads every byte of a string of the literal's length. A longer
@@ -540,9 +554,6 @@ pub const MonoLlvmCodeGen = struct {
     /// Build-only default-platform Linux executables link a small runtime
     /// object that owns process startup diagnostics and signal handling.
     enable_default_platform_runtime: bool = false,
-    /// Synthetic default-platform apps lower the default echo host call to
-    /// direct platform writes instead of calling an external host function.
-    enable_default_platform_hosted_calls: bool = false,
     /// Synthetic default-platform apps preserve source proc names and local
     /// debug locations for crash and stack-overflow diagnostics.
     enable_default_platform_diagnostics: bool = false,
@@ -1241,10 +1252,6 @@ pub const MonoLlvmCodeGen = struct {
 
         try self.emitPluginStamp();
 
-        if (self.enable_default_platform_runtime) {
-            try self.emitDefaultPlatformBacktraceTable();
-        }
-
         if (!builder.strip) {
             const empty_tuple = builder.metadataTuple(&.{}) catch return error.OutOfMemory;
             builder.resolveDebugForwardReference(self.debug_enums_fwd_ref.unwrap().?, empty_tuple);
@@ -1338,75 +1345,54 @@ pub const MonoLlvmCodeGen = struct {
         builder.finishModuleAsm(&aw) catch return error.OutOfMemory;
     }
 
-    fn emitDefaultPlatformBacktraceTable(self: *MonoLlvmCodeGen) Error!void {
+    /// Attach the record (`proc_record`) that names `func`, one of
+    /// `proc_id`'s functions, in the Linux default platform's backtraces. A
+    /// procedure the compiler made, with neither a name nor a location in the
+    /// source, gets none: its frame would tell the reader nothing.
+    fn attachProcRecord(self: *MonoLlvmCodeGen, func: LlvmBuilder.Function.Index, proc_id: LirProcSpecId, role: proc_record.Role) Error!void {
+        if (!self.enable_default_platform_runtime or self.target.os.tag != .linux) return;
         const builder = self.builder orelse return error.CompilationFailed;
-        const ptr_ty = builder.ptrType(.default) catch return error.OutOfMemory;
-        const usize_ty = self.ptrSizedIntType();
-        const entry_ty = builder.structType(.normal, &.{ usize_ty, usize_ty, ptr_ty, usize_ty, ptr_ty, usize_ty, .i32, .i32 }) catch return error.OutOfMemory;
+        const loc = self.store.procLoc(proc_id);
+        const file = if (loc.file.get()) |file_index| (if (file_index >= self.store.sourceFileCount())
+            ""
+        else
+            self.store.sourceFileName(file_index)) else "";
+        const source_name = self.store.procDebugName(proc_id);
+        if (source_name == null and file.len == 0) return;
+        var symbol_name: [lir.ProcIdentity.symbol_name_len]u8 = undefined;
+        const name = source_name orelse
+            self.store.getProcSpec(proc_id).identity.writeSymbolName(&symbol_name);
 
-        var entries = std.ArrayList(LlvmBuilder.Constant).empty;
-        defer entries.deinit(self.allocator);
-        try entries.ensureTotalCapacity(self.allocator, @max(self.proc_registry.count(), 1));
-
-        var proc_iter = self.proc_registry.iterator();
-        while (proc_iter.next()) |entry| {
-            const proc_id: LirProcSpecId = @fromBackingInt(@intCast(entry.key_ptr.*));
-            const proc = self.store.getProcSpec(proc_id);
-            const loc = self.store.procLoc(proc_id);
-            var allocated_name: ?[]u8 = null;
-            defer if (allocated_name) |name| self.allocator.free(name);
-            const name = self.store.procDebugName(proc_id) orelse blk: {
-                const symbol_name = try proc.identity.symbolName(self.allocator);
-                allocated_name = symbol_name;
-                break :blk symbol_name;
-            };
-            const file = if (loc.file.get()) |file_index| (if (file_index >= self.store.sourceFileCount())
-                ""
-            else
-                self.store.sourceFileName(file_index)) else "";
-
-            const name_ptr = (try self.staticBytes(name)).toConst().?;
-            const file_ptr = (try self.staticBytes(file)).toConst().?;
-            const start_addr = builder.castConst(.ptrtoint, entry.value_ptr.*.toConst(builder), usize_ty) catch return error.OutOfMemory;
-
-            entries.appendAssumeCapacity(builder.structConst(entry_ty, &.{
-                start_addr,
-                builder.intConst(usize_ty, 0) catch return error.OutOfMemory,
-                name_ptr,
-                builder.intConst(usize_ty, name.len) catch return error.OutOfMemory,
-                file_ptr,
-                builder.intConst(usize_ty, file.len) catch return error.OutOfMemory,
-                builder.intConst(.i32, loc.line) catch return error.OutOfMemory,
-                builder.intConst(.i32, loc.column) catch return error.OutOfMemory,
-            }) catch return error.OutOfMemory);
+        const fields: proc_record.Fields = .{
+            .proc = @backingInt(proc_id),
+            .role = role,
+            .line = loc.line,
+            .column = loc.column,
+            .name_len = @intCast(name.len),
+            .file_len = @intCast(file.len),
+        };
+        const field_names = @typeInfo(proc_record.Fields).@"struct".field_names;
+        var data: [field_names.len + 2]LlvmBuilder.Metadata = undefined;
+        var data_len: usize = 0;
+        inline for (field_names) |field_name| {
+            const field = @field(fields, field_name);
+            const value: u32 = if (@TypeOf(field) == proc_record.Role) @backingInt(field) else field;
+            const constant = builder.intConst(.i32, value) catch return error.OutOfMemory;
+            data[data_len] = builder.metadataConstant(constant) catch return error.OutOfMemory;
+            data_len += 1;
         }
-
-        if (entries.items.len == 0) {
-            entries.appendAssumeCapacity(builder.structConst(entry_ty, &.{
-                builder.intConst(usize_ty, 0) catch return error.OutOfMemory,
-                builder.intConst(usize_ty, 0) catch return error.OutOfMemory,
-                builder.nullConst(ptr_ty) catch return error.OutOfMemory,
-                builder.intConst(usize_ty, 0) catch return error.OutOfMemory,
-                builder.nullConst(ptr_ty) catch return error.OutOfMemory,
-                builder.intConst(usize_ty, 0) catch return error.OutOfMemory,
-                builder.intConst(.i32, 0) catch return error.OutOfMemory,
-                builder.intConst(.i32, 0) catch return error.OutOfMemory,
-            }) catch return error.OutOfMemory);
+        for ([_][]const u8{ name, file }) |text| {
+            if (text.len == 0) continue;
+            const string = builder.string(text) catch return error.OutOfMemory;
+            const constant = builder.stringConst(string) catch return error.OutOfMemory;
+            data[data_len] = builder.metadataConstant(constant) catch return error.OutOfMemory;
+            data_len += 1;
         }
-
-        const table_ty = builder.arrayType(entries.items.len, entry_ty) catch return error.OutOfMemory;
-        const table_data = builder.addVariable(builder.strtabString("roc_default_backtrace_table_data") catch return error.OutOfMemory, table_ty, .default) catch return error.OutOfMemory;
-        table_data.ptrConst(builder).global.setLinkage(.internal, builder);
-        table_data.setMutability(.constant, builder);
-        table_data.setInitializer(builder.arrayConst(table_ty, entries.items) catch return error.OutOfMemory, builder) catch return error.OutOfMemory;
-
-        const table_var = builder.addVariable(builder.strtabString(shim_symbols.roc_default_backtrace_table) catch return error.OutOfMemory, ptr_ty, .default) catch return error.OutOfMemory;
-        table_var.setMutability(.constant, builder);
-        table_var.setInitializer(table_data.toConst(builder), builder) catch return error.OutOfMemory;
-
-        const count_var = builder.addVariable(builder.strtabString(shim_symbols.roc_default_backtrace_count) catch return error.OutOfMemory, usize_ty, .default) catch return error.OutOfMemory;
-        count_var.setMutability(.constant, builder);
-        count_var.setInitializer(builder.intConst(usize_ty, self.proc_registry.count()) catch return error.OutOfMemory, builder) catch return error.OutOfMemory;
+        const section = builder.metadataString(proc_record.section_name) catch return error.OutOfMemory;
+        func.setPcSections(builder.metadataTuple(&.{
+            section.toMetadata(),
+            builder.metadataTuple(data[0..data_len]) catch return error.OutOfMemory,
+        }) catch return error.OutOfMemory, builder);
     }
 
     /// DIFile metadata for one source file table entry (interned by the
@@ -1429,7 +1415,6 @@ pub const MonoLlvmCodeGen = struct {
     fn beginGeneratedFunctionDebugInfo(
         self: *MonoLlvmCodeGen,
         name: LlvmBuilder.Metadata.String,
-        linkage_name: LlvmBuilder.Metadata.String,
         loc: SourceLoc,
     ) Error!void {
         const builder, const wip = try self.builderAndWip();
@@ -1440,7 +1425,7 @@ pub const MonoLlvmCodeGen = struct {
         const subprogram = builder.debugSubprogram(
             try self.debugFileFor(builder, loc.file),
             name,
-            linkage_name,
+            null,
             line,
             line,
             builder.debugSubroutineType(null) catch return error.OutOfMemory,
@@ -1466,9 +1451,13 @@ pub const MonoLlvmCodeGen = struct {
         const builder = self.builder orelse return error.CompilationFailed;
         if (builder.strip) return;
         const name = builder.metadataString(symbol_name) catch return error.OutOfMemory;
-        try self.beginGeneratedFunctionDebugInfo(name, name, self.store.procLoc(entry_proc));
+        try self.beginGeneratedFunctionDebugInfo(name, self.store.procLoc(entry_proc));
     }
 
+    /// The name debug info gives a procedure's subprogram: its source name,
+    /// or its symbol when it has none. A subprogram has no linkage name,
+    /// because debuggers show one in place of the name (design.md "Procedure
+    /// Source Names").
     fn procDebugName(
         self: *MonoLlvmCodeGen,
         builder: *LlvmBuilder,
@@ -1478,15 +1467,6 @@ pub const MonoLlvmCodeGen = struct {
         if (self.store.procDebugName(proc_id)) |name| {
             return builder.metadataString(name) catch return error.OutOfMemory;
         }
-        return try self.procSymbolDebugName(builder, proc_id, proc);
-    }
-
-    fn procSymbolDebugName(
-        self: *MonoLlvmCodeGen,
-        builder: *LlvmBuilder,
-        proc_id: LirProcSpecId,
-        proc: LirProcSpec,
-    ) Error!LlvmBuilder.Metadata.String {
         return switch (self.proc_symbol_mode) {
             .local_index => builder.metadataStringFmt("roc_proc_{d}", .{@backingInt(proc_id)}) catch return error.OutOfMemory,
             .lir_symbol => builder.metadataStringFmt("{s}{s}", .{ lir.ProcIdentity.symbol_name_prefix, &proc.identity.symbolHex() }) catch return error.OutOfMemory,
@@ -2068,19 +2048,11 @@ pub const MonoLlvmCodeGen = struct {
             try attrs_wip.addParamAttr(ret_param_index + 1, .readonly, builder);
             try attrs_wip.addParamAttr(ret_param_index + 1, .nocapture, builder);
         }
-        if (self.enable_default_platform_runtime or self.enable_default_platform_diagnostics) {
-            if (self.enable_default_platform_runtime) {
-                try attrs_wip.addFnAttr(.{ .string = .{
-                    .kind = builder.string("frame-pointer") catch return error.OutOfMemory,
-                    .value = builder.string("all") catch return error.OutOfMemory,
-                } }, builder);
-            }
-            if (self.enable_default_platform_diagnostics) {
-                try attrs_wip.addFnAttr(.{ .string = .{
-                    .kind = builder.string("disable-tail-calls") catch return error.OutOfMemory,
-                    .value = builder.string("true") catch return error.OutOfMemory,
-                } }, builder);
-            }
+        if (self.enable_default_platform_diagnostics) {
+            try attrs_wip.addFnAttr(.{ .string = .{
+                .kind = builder.string("disable-tail-calls") catch return error.OutOfMemory,
+                .value = builder.string("true") catch return error.OutOfMemory,
+            } }, builder);
         }
         func.setAttributes(attrs_wip.finish(builder) catch return error.OutOfMemory, builder);
         try self.proc_registry.put(@backingInt(proc_id), func);
@@ -2424,7 +2396,7 @@ pub const MonoLlvmCodeGen = struct {
         self.wip = &wip;
         if (!builder.strip) {
             const name = builder.metadataString(driver.function.name(builder).slice(builder).?) catch return error.OutOfMemory;
-            try self.beginGeneratedFunctionDebugInfo(name, name, .none);
+            try self.beginGeneratedFunctionDebugInfo(name, .none);
         }
         const ptr_ty = try self.ptrType();
         const pending_ptr = self.tail_pending_ptr.?;
@@ -2717,12 +2689,6 @@ pub const MonoLlvmCodeGen = struct {
         func.setCallConv(self.fastCallConv(proc), builder);
         try self.addGeneratedFunctionAttrs(&attrs_wip);
         try self.addInliningAttrs(&attrs_wip, proc_id);
-        if (self.enable_default_platform_runtime) {
-            try attrs_wip.addFnAttr(.{ .string = .{
-                .kind = builder.string("frame-pointer") catch return error.OutOfMemory,
-                .value = builder.string("all") catch return error.OutOfMemory,
-            } }, builder);
-        }
         if (self.enable_default_platform_diagnostics) {
             try attrs_wip.addFnAttr(.{ .string = .{
                 .kind = builder.string("disable-tail-calls") catch return error.OutOfMemory,
@@ -2800,6 +2766,7 @@ pub const MonoLlvmCodeGen = struct {
         const builder = self.builder orelse return error.CompilationFailed;
         const packed_fn = self.proc_registry.get(@backingInt(proc_id)) orelse return error.CompilationFailed;
         const fast = self.fast_registry.get(@backingInt(proc_id)) orelse return error.CompilationFailed;
+        try self.attachProcRecord(packed_fn, proc_id, .adapter);
 
         const outer_wip = self.wip;
         defer self.wip = outer_wip;
@@ -2808,7 +2775,6 @@ pub const MonoLlvmCodeGen = struct {
         self.wip = &wip;
         if (!builder.strip) try self.beginGeneratedFunctionDebugInfo(
             try self.procDebugName(builder, proc_id, proc),
-            try self.procSymbolDebugName(builder, proc_id, proc),
             self.store.procLoc(proc_id),
         );
         const entry = wip.block(0, "entry") catch return error.OutOfMemory;
@@ -2958,6 +2924,7 @@ pub const MonoLlvmCodeGen = struct {
         const fast_func: ?LlvmBuilder.Function.Index = if (fastAbiEligible(proc)) self.fast_registry.get(@backingInt(proc_id)) else null;
         const func = fast_func orelse self.proc_registry.get(@backingInt(proc_id)) orelse return error.CompilationFailed;
         const fast_sig: ?*const FastSignature = if (fast_func != null) self.fastSignatureOf(proc_id) else null;
+        try self.attachProcRecord(func, proc_id, .body);
 
         const outer_wip = self.wip;
         const outer_rc_scratch = self.rc_arg_scratch;
@@ -3018,16 +2985,11 @@ pub const MonoLlvmCodeGen = struct {
         if (!builder.strip) {
             const proc_loc = self.store.procLoc(proc_id);
             const file = try self.debugFileFor(builder, proc_loc.file);
-            // The debug name is the procedure's source name and the linkage
-            // name is its symbol, so a debugger shows the Roc function and
-            // still finds the code. A compiler-generated procedure has only
-            // its symbol.
             const name_str = try self.procDebugName(builder, proc_id, proc);
-            const linkage_name_str = try self.procSymbolDebugName(builder, proc_id, proc);
             const subprogram = builder.debugSubprogram(
                 file,
                 name_str,
-                linkage_name_str,
+                null,
                 proc_loc.line,
                 proc_loc.line,
                 builder.debugSubroutineType(null) catch return error.OutOfMemory,
@@ -4296,6 +4258,9 @@ pub const MonoLlvmCodeGen = struct {
         /// low-level operations, allocating list literals, erased and
         /// dynamic calls, closure packing, and diagnostic calls.
         operations: usize = 0,
+        /// Statements the pinned builtins this body runs add to it once
+        /// inlined (`LowLevelExpansion.inlined`).
+        inlined_builtin_stmts: usize = 0,
         application_entry: bool = false,
         callees: std.ArrayList(LirProcSpecId) = .empty,
     };
@@ -4336,7 +4301,8 @@ pub const MonoLlvmCodeGen = struct {
     /// than its LIR is. Two shapes are inlined everywhere, because their
     /// per-call cost in their callers' loops exceeds the work they do: a
     /// wrapper (no loop, few statements, at most one call other than
-    /// refcount helpers) and a leaf (moderate size, no loop, no calls).
+    /// refcount helpers) and a leaf (moderate size, no loop, no calls on its
+    /// common path).
     /// Larger, looping, or runtime-calling bodies remain ordinary
     /// calls, so LLVM can simplify them before deciding whether to duplicate
     /// them into their callers. That is a speed policy: a size build selects
@@ -4353,9 +4319,15 @@ pub const MonoLlvmCodeGen = struct {
     /// neither it nor any always-inline callee contains a loop. A leaf calls
     /// nothing only when it emits no runtime, builtin, RC, erased, dynamic,
     /// or diagnostic calls and every proc it calls is inlined everywhere and
-    /// calls nothing itself. A helper is a leaf whether an earlier stage
-    /// inlined its callees into it or this selection does. A proc on a cycle
-    /// of direct calls always keeps a call, so it is never a leaf.
+    /// calls nothing itself. A builtin that is itself inlined at every call,
+    /// like an element write that only calls out to copy a shared list, is
+    /// no call to a leaf: it counts as the statements it adds. LLVM's cost
+    /// model cannot make that distinction, because it charges the copy's
+    /// call at full price although it is never on the common path. To a
+    /// wrapper it is the one operation wrapped, like any other builtin. A
+    /// helper is a leaf whether an earlier stage inlined its callees into it
+    /// or this selection does. A proc on a cycle of direct calls always keeps
+    /// a call, so it is never a leaf.
     fn computeInlineEverywhere(self: *MonoLlvmCodeGen, procs: []const LirProcSpec, entrypoints: []const Entrypoint) Error!void {
         self.inline_everywhere.clearRetainingCapacity();
         try self.inline_everywhere.appendNTimes(self.allocator, false, procs.len);
@@ -4379,6 +4351,9 @@ pub const MonoLlvmCodeGen = struct {
             /// Statements once every always-inline callee is expanded,
             /// saturating.
             size: usize = 0,
+            /// Statements the pinned builtins in that body add to it,
+            /// saturating.
+            inlined_builtin_stmts: usize = 0,
             /// Whether a call remains once every always-inline callee is
             /// expanded.
             calls: bool = false,
@@ -4401,6 +4376,7 @@ pub const MonoLlvmCodeGen = struct {
             expansions[root] = .{
                 .state = .active,
                 .size = shapes[root].count,
+                .inlined_builtin_stmts = shapes[root].inlined_builtin_stmts,
                 .calls = shapes[root].opaque_call,
                 .has_loop = shapes[root].has_loop,
                 .operations = shapes[root].operations,
@@ -4423,6 +4399,7 @@ pub const MonoLlvmCodeGen = struct {
                             expansions[callee] = .{
                                 .state = .active,
                                 .size = shapes[callee].count,
+                                .inlined_builtin_stmts = shapes[callee].inlined_builtin_stmts,
                                 .calls = shapes[callee].opaque_call,
                                 .has_loop = shapes[callee].has_loop,
                                 .operations = shapes[callee].operations,
@@ -4439,6 +4416,7 @@ pub const MonoLlvmCodeGen = struct {
                         .done => {
                             if (self.inline_everywhere.items[callee]) {
                                 expansions[frame.proc].size +|= expansions[callee].size;
+                                expansions[frame.proc].inlined_builtin_stmts +|= expansions[callee].inlined_builtin_stmts;
                                 expansions[frame.proc].calls = expansions[frame.proc].calls or expansions[callee].calls;
                                 expansions[frame.proc].has_loop = expansions[frame.proc].has_loop or expansions[callee].has_loop;
                                 expansions[frame.proc].operations +|= expansions[callee].operations;
@@ -4467,7 +4445,7 @@ pub const MonoLlvmCodeGen = struct {
                 // it after simplification. Forcing transitive leaves in early
                 // pessimizes that code; retain the original direct-leaf rule.
                 const eligible_leaf = !shape.application_entry or shape.callees.items.len == 0;
-                const leaf = eligible_leaf and expansion.size <= max_leaf_inline_stmts and !expansion.calls and !expansion.has_loop;
+                const leaf = eligible_leaf and expansion.size +| expansion.inlined_builtin_stmts <= max_leaf_inline_stmts and !expansion.calls and !expansion.has_loop;
                 self.inline_everywhere.items[finished] = wrapper or leaf;
             }
         }
@@ -4594,7 +4572,7 @@ pub const MonoLlvmCodeGen = struct {
                     // A dictionary's entry is called through the address
                     // its composition takes.
                     .dyn => |dyn_stmt| switch (self.store.stmtRow(dyn_stmt.data)) {
-                        .frame_alloc, .erased_slot, .table_entry, .copy, .field_addr, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record, .record_update, .tag, .list, .box, .slot_alloc, .slot_store, .eq, .hash, .inspect, .call_erased, .closure, .view, .adapt => {},
+                        .frame_alloc, .erased_slot, .table_entry, .copy, .field_addr, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record, .record_update, .tag, .list, .box, .eq, .hash, .inspect, .call_erased, .closure, .view, .adapt => {},
                     },
                     .init_uninitialized, .assign_ref, .assign_call_erased, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => {},
                 }
@@ -4615,16 +4593,43 @@ pub const MonoLlvmCodeGen = struct {
         }
     }
 
-    /// Whether `emitLowLevel` lowers a `LowLevel` op to a runtime/builtin call.
+    /// How `emitLowLevel` lowers a `LowLevel` op, for the always-inline
+    /// decision (`lowLevelExpansion`).
     const LowLevelCallKind = enum {
         inline_only,
         runtime_call,
         int128_mul_overflow,
         dec_or_int128_div_rem,
         dec_sqrt,
+        list_slack_unique,
         list_owned_unique,
+        list_set,
+        list_replace,
+        list_swap,
         list_map_can_reuse,
     };
+
+    /// What a low-level op leaves in the body that runs it.
+    const LowLevelExpansion = union(enum) {
+        /// Instructions alone.
+        instructions,
+        /// A builtin inlined at every call (`BuiltinFn.inlinePin`) whose
+        /// common path calls nothing and does not loop, with the statements
+        /// it adds.
+        inlined: usize,
+        /// A runtime or builtin call.
+        call,
+    };
+
+    comptime {
+        for ([_]BuiltinSymbol{
+            LowLevelBuiltins.listOp(.list_slack_unique),
+            LowLevelBuiltins.listOp(.list_owned_unique),
+            LowLevelBuiltins.listOp(.list_set),
+            LowLevelBuiltins.listOp(.list_replace_unsafe),
+            LowLevelBuiltins.listOp(.list_swap),
+        }) |inlined| std.debug.assert(inlined.inlinePin() != .none);
+    }
 
     fn conversionCallKind(comptime spec: numeric_conversion.Conversion) LowLevelCallKind {
         return switch (spec.src.class()) {
@@ -4723,16 +4728,16 @@ pub const MonoLlvmCodeGen = struct {
         .list_append_sublist = .runtime_call,
         .list_append_le_bytes = .runtime_call,
         .list_append_le_bytes_unsafe = .inline_only,
-        .list_slack_unique = .runtime_call,
+        .list_slack_unique = .list_slack_unique,
         .list_owned_unique = .list_owned_unique,
-        .list_set_in_place_unsafe = .runtime_call,
+        .list_set_in_place_unsafe = .list_set,
         .list_with_capacity = .runtime_call,
         .list_drop_at = .runtime_call,
         .list_sublist = .runtime_call,
         .list_sublist_borrowed = .runtime_call,
-        .list_set = .runtime_call,
-        .list_replace_unsafe = .runtime_call,
-        .list_swap = .runtime_call,
+        .list_set = .list_set,
+        .list_replace_unsafe = .list_replace,
+        .list_swap = .list_swap,
         .list_prepend = .runtime_call,
         .list_reverse = .runtime_call,
         .list_reserve = .runtime_call,
@@ -4984,10 +4989,10 @@ pub const MonoLlvmCodeGen = struct {
         break :blk table;
     };
 
-    fn lowLevelEmitsCall(self: *const MonoLlvmCodeGen, assign: @FieldType(lir.LIR.CFStmt, "assign_low_level")) bool {
+    fn lowLevelExpansion(self: *const MonoLlvmCodeGen, assign: @FieldType(lir.LIR.CFStmt, "assign_low_level")) LowLevelExpansion {
         const extra = self.store.stmtRowOrDefault(assign.extra);
-        if (extra.dyn_elem_desc or self.localDyn(assign.target) != null) return true;
-        return switch (low_level_call_kind[@backingInt(assign.op)]) {
+        if (extra.dyn_elem_desc or self.localDyn(assign.target) != null) return .call;
+        const emits_call = switch (low_level_call_kind[@backingInt(assign.op)]) {
             .inline_only => false,
             .runtime_call => true,
             .int128_mul_overflow => blk: {
@@ -5000,12 +5005,37 @@ pub const MonoLlvmCodeGen = struct {
                 break :blk target_layout == .dec or target_layout == .i128 or target_layout == .u128;
             },
             .dec_sqrt => self.store.getLocal(assign.target).layout_idx == .dec,
-            .list_owned_unique => (extra.unique_args & 1) == 0,
+            .list_slack_unique => return .{ .inlined = InlinedBuiltinStmts.uniqueness_probe },
+            // A list ARC proved unique answers with a constant.
+            .list_owned_unique => return if ((extra.unique_args & 1) != 0)
+                .instructions
+            else
+                .{ .inlined = InlinedBuiltinStmts.uniqueness_probe },
+            // Overwriting a refcounted element releases it, which is a call
+            // on every write. A replacement hands the element back instead.
+            .list_set => return if (self.lowLevelListAbi(assign)) |abi|
+                if (abi.contains_refcounted) .call else .{ .inlined = InlinedBuiltinStmts.element_write }
+            else
+                .call,
+            .list_replace => return .{ .inlined = InlinedBuiltinStmts.element_write },
+            // A swap of wide elements loops.
+            .list_swap => return if (self.lowLevelListAbi(assign)) |abi|
+                if (abi.elem_size > builtins.list.max_single_step_swap_width) .call else .{ .inlined = InlinedBuiltinStmts.element_swap }
+            else
+                .call,
             .list_map_can_reuse => if (self.layout_store) |layout_store|
                 extra.interchangeable.get(layout_store.targetUsize())
             else
                 true,
         };
+        return if (emits_call) .call else .instructions;
+    }
+
+    /// The element ABI of the list a list operation's first argument holds.
+    fn lowLevelListAbi(self: *const MonoLlvmCodeGen, assign: @FieldType(lir.LIR.CFStmt, "assign_low_level")) ?layout.Store.BuiltinListAbi {
+        const layout_store = self.layout_store orelse return null;
+        const list = GuardedList.at(self.store.getLocalSpan(assign.args), 0);
+        return layout_store.builtinListAbi(self.store.getLocal(list).layout_idx);
     }
 
     fn assignListEmitsCall(self: *const MonoLlvmCodeGen, list: @FieldType(lir.LIR.CFStmt, "assign_list")) bool {
@@ -5045,9 +5075,16 @@ pub const MonoLlvmCodeGen = struct {
                 .decref_if_initialized,
                 .free,
                 => shape.opaque_call = true,
-                .assign_low_level => |assign| if (self.lowLevelEmitsCall(assign)) {
-                    shape.opaque_call = true;
-                    shape.operations += 1;
+                .assign_low_level => |assign| switch (self.lowLevelExpansion(assign)) {
+                    .instructions => {},
+                    .inlined => |stmts| {
+                        shape.inlined_builtin_stmts += stmts;
+                        shape.operations += 1;
+                    },
+                    .call => {
+                        shape.opaque_call = true;
+                        shape.operations += 1;
+                    },
                 },
                 .assign_list => |list| if (self.assignListEmitsCall(list)) {
                     shape.opaque_call = true;
@@ -5211,18 +5248,15 @@ pub const MonoLlvmCodeGen = struct {
 
         const builder = self.builder orelse return error.CompilationFailed;
         const scope = self.store.inlineScope(id);
-        const linkage_name = linkage: {
-            var symbol_name: [lir.ProcIdentity.symbol_name_len]u8 = undefined;
-            break :linkage builder.metadataString(scope.source_identity.writeSymbolName(&symbol_name)) catch return error.OutOfMemory;
-        };
-        const name = if (scope.source_name.isNone())
-            linkage_name
+        var symbol_name: [lir.ProcIdentity.symbol_name_len]u8 = undefined;
+        const name = builder.metadataString(if (scope.source_name.isNone())
+            scope.source_identity.writeSymbolName(&symbol_name)
         else
-            builder.metadataString(self.store.getString(scope.source_name)) catch return error.OutOfMemory;
+            self.store.getString(scope.source_name)) catch return error.OutOfMemory;
         const subprogram = builder.debugSubprogram(
             try self.debugFileFor(builder, scope.source_loc.file),
             name,
-            linkage_name,
+            null,
             scope.source_loc.line,
             scope.source_loc.line,
             builder.debugSubroutineType(null) catch return error.OutOfMemory,
@@ -13696,16 +13730,6 @@ pub const MonoLlvmCodeGen = struct {
                     elems,
                 });
             },
-            .slot_alloc => |s| _ = try self.callBoxyRuntime("roc_desc_slot_alloc", .void, &.{ ptr_ty, ptr_ty }, &.{
-                try self.wordValue(s.desc),
-                try self.targetAddress(target),
-            }),
-            .slot_store => |s| _ = try self.callBoxyRuntime("roc_desc_slot_store", .void, &.{ ptr_ty, ptr_ty, ptr_ty, ptr_ty }, &.{
-                try self.wordValue(s.desc),
-                try self.bytesAddress(s.slot),
-                try self.bytesAddress(s.value),
-                try self.targetAddress(target),
-            }),
             .box => |b| _ = try self.callBoxyRuntime("roc_desc_build_box", .void, &.{ ptr_ty, ptr_ty, ptr_ty }, &.{
                 try self.wordValue(b.desc),
                 try self.targetAddress(target),
@@ -15946,131 +15970,6 @@ pub const MonoLlvmCodeGen = struct {
         return self.abiTarget() == .x86_64_sysv;
     }
 
-    fn emitDefaultPlatformHostedCall(
-        self: *MonoLlvmCodeGen,
-        hosted: lir.LIR.HostedProc,
-        arg_ptrs: []const LlvmBuilder.Value,
-        arg_layouts: []const layout.Idx,
-        ret_layout: layout.Idx,
-    ) Error!bool {
-        if (!self.enable_default_platform_hosted_calls) return false;
-        if (!std.mem.eql(u8, self.store.getString(hosted.symbol), shim_symbols.roc_default_echo_line)) return false;
-
-        switch (self.target.os.tag) {
-            .linux, .freebsd, .netbsd => {},
-            // Without a system call ABI to inline (OpenBSD only lets libc make
-            // system calls), the line goes through the `roc_default_echo_line`
-            // the default platform's runtime exports.
-            .macos, .windows, .openbsd => return false,
-            .freestanding, .wiiu, .@"switch", .gba, .psx, .tios, .ashetos, .other, .contiki, .fuchsia, .hermit, .managarm, .haiku, .hurd, .illumos, .plan9, .rtems, .serenity, .dragonfly, .driverkit, .ios, .maccatalyst, .tvos, .visionos, .watchos, .uefi, .@"3ds", .ps3, .ps4, .ps5, .psp, .vita, .emscripten, .wasi, .amdhsa, .amdpal, .cuda, .mesa3d, .nvcl, .opencl, .opengl, .vulkan => return error.CompilationFailed,
-        }
-        if (arg_ptrs.len != 1 or arg_layouts.len != 1 or arg_layouts[0] != .str or ret_layout != .zst) {
-            return error.CompilationFailed;
-        }
-
-        try self.emitDefaultPlatformWrite(arg_ptrs[0]);
-
-        return true;
-    }
-
-    fn emitDefaultPlatformWrite(self: *MonoLlvmCodeGen, str_ptr: LlvmBuilder.Value) Error!void {
-        const builder, const wip = try self.builderAndWip();
-        const usize_ty = self.ptrSizedIntType();
-
-        const raw_len = try self.loadUsize(try self.offsetPtr(str_ptr, self.rocStrLenOffset()));
-        const is_small = try self.emitRocStrLenIsSmall(raw_len);
-        const small_block = wip.block(0, "echo_small_str") catch return error.OutOfMemory;
-        const heap_block = wip.block(0, "echo_heap_str") catch return error.OutOfMemory;
-        const after = wip.block(0, "echo_after") catch return error.OutOfMemory;
-        _ = wip.brCond(is_small, small_block, heap_block, .then_likely) catch return error.OutOfMemory;
-
-        wip.cursor = .{ .block = small_block };
-        const last_byte = wip.load(.normal, .i8, try self.offsetPtr(str_ptr, self.rocStrFlagByteOffset()), LlvmBuilder.Alignment.fromByteUnits(1), "") catch return error.OutOfMemory;
-        const small_len_byte = wip.bin(.@"and", last_byte, builder.intValue(.i8, RocStr.small_str_len_mask) catch return error.OutOfMemory, "") catch return error.OutOfMemory;
-        const small_len = try self.coerceScalar(small_len_byte, usize_ty, false);
-        try self.emitDefaultPlatformWriteStdout(str_ptr, small_len);
-        _ = wip.br(after) catch return error.OutOfMemory;
-
-        wip.cursor = .{ .block = heap_block };
-        const big_ptr = try self.loadPointer(str_ptr);
-        try self.emitDefaultPlatformWriteStdout(big_ptr, raw_len);
-        _ = wip.br(after) catch return error.OutOfMemory;
-
-        wip.cursor = .{ .block = after };
-    }
-
-    fn emitDefaultPlatformWriteStdout(self: *MonoLlvmCodeGen, ptr: LlvmBuilder.Value, len: LlvmBuilder.Value) Error!void {
-        switch (self.target.os.tag) {
-            .linux => try self.emitLinuxWriteStdout(ptr, len),
-            .freebsd, .netbsd => try self.emitX86_64WriteStdout(ptr, len, 4),
-            .macos, .windows, .openbsd => unreachable, // emitDefaultPlatformHostedCall leaves these to the hosted call
-            .freestanding, .wiiu, .@"switch", .gba, .psx, .tios, .ashetos, .other, .contiki, .fuchsia, .hermit, .managarm, .haiku, .hurd, .illumos, .plan9, .rtems, .serenity, .dragonfly, .driverkit, .ios, .maccatalyst, .tvos, .visionos, .watchos, .uefi, .@"3ds", .ps3, .ps4, .ps5, .psp, .vita, .emscripten, .wasi, .amdhsa, .amdpal, .cuda, .mesa3d, .nvcl, .opencl, .opengl, .vulkan => return error.CompilationFailed,
-        }
-    }
-
-    fn emitLinuxWriteStdout(self: *MonoLlvmCodeGen, ptr: LlvmBuilder.Value, len: LlvmBuilder.Value) Error!void {
-        if (self.target.cpu.arch == .x86_64) {
-            try self.emitX86_64WriteStdout(ptr, len, 1);
-        } else if (self.target.cpu.arch == .aarch64) {
-            try self.emitAarch64LinuxWriteStdout(ptr, len);
-        } else {
-            return error.CompilationFailed;
-        }
-    }
-
-    /// Write to stdout with the x86-64 `syscall` instruction; `write_syscall`
-    /// is the target OS's `write` syscall number.
-    ///
-    /// The constraints cover what any of the kernels changes across the
-    /// instruction. Linux changes only `%rcx` and `%r11`. FreeBSD also zeroes
-    /// `%r8`-`%r10`, NetBSD returns a second value in `%rdx`, and both set
-    /// the carry flag on failure. `%rdx` also carries the length, so it is an
-    /// output as well as an input.
-    fn emitX86_64WriteStdout(self: *MonoLlvmCodeGen, ptr: LlvmBuilder.Value, len: LlvmBuilder.Value, write_syscall: u64) Error!void {
-        if (self.target.cpu.arch != .x86_64) return error.CompilationFailed;
-
-        const builder, const wip = try self.builderAndWip();
-        const usize_ty = self.ptrSizedIntType();
-        const ret_ty = builder.structType(.normal, &.{ .i64, .i64 }) catch return error.OutOfMemory;
-        const fn_ty = builder.fnType(ret_ty, &.{ .i64, .i64, try self.ptrType(), usize_ty }, .normal) catch return error.OutOfMemory;
-
-        _ = wip.callAsm(
-            .none,
-            fn_ty,
-            .{ .sideeffect = true },
-            builder.string("syscall") catch return error.OutOfMemory,
-            builder.string("={rax},={rdx},{rax},{rdi},{rsi},{rdx},~{rcx},~{r8},~{r9},~{r10},~{r11},~{dirflag},~{fpsr},~{flags},~{memory}") catch return error.OutOfMemory,
-            &.{
-                builder.intValue(.i64, write_syscall) catch return error.OutOfMemory,
-                builder.intValue(.i64, 1) catch return error.OutOfMemory,
-                ptr,
-                len,
-            },
-            "",
-        ) catch return error.OutOfMemory;
-    }
-
-    fn emitAarch64LinuxWriteStdout(self: *MonoLlvmCodeGen, ptr: LlvmBuilder.Value, len: LlvmBuilder.Value) Error!void {
-        const builder, const wip = try self.builderAndWip();
-        const usize_ty = self.ptrSizedIntType();
-        const fn_ty = builder.fnType(usize_ty, &.{ usize_ty, usize_ty, try self.ptrType(), usize_ty }, .normal) catch return error.OutOfMemory;
-
-        _ = wip.callAsm(
-            .none,
-            fn_ty,
-            .{ .sideeffect = true },
-            builder.string("svc #0") catch return error.OutOfMemory,
-            builder.string("={x0},{x8},{x0},{x1},{x2},~{memory}") catch return error.OutOfMemory,
-            &.{
-                builder.intValue(usize_ty, 64) catch return error.OutOfMemory,
-                builder.intValue(usize_ty, 1) catch return error.OutOfMemory,
-                ptr,
-                len,
-            },
-            "",
-        ) catch return error.OutOfMemory;
-    }
-
     /// Emit a hosted-function call using the platform C ABI: small arguments and the return
     /// travel in registers per `abi.lower`, with `*RocOps` threaded only when the signature
     /// touches Roc-managed memory. `arg_ptrs` point at each argument's value bytes; the result
@@ -16083,10 +15982,6 @@ pub const MonoLlvmCodeGen = struct {
         ret_ptr: LlvmBuilder.Value,
         ret_layout: layout.Idx,
     ) Error!void {
-        if (try self.emitDefaultPlatformHostedCall(hosted, arg_ptrs, arg_layouts, ret_layout)) {
-            return;
-        }
-
         const builder, const wip = try self.builderAndWip();
         const ptr_ty = try self.ptrType();
 
@@ -17149,17 +17044,13 @@ test "issue 12943: debug info names a procedure by its source name on every plat
     defer ir.deinit();
     try builder.print(&ir.writer);
 
-    var named_symbol: [lir.ProcIdentity.symbol_name_len]u8 = undefined;
-    _ = store.getProcSpec(named).identity.writeSymbolName(&named_symbol);
     var generated_symbol: [lir.ProcIdentity.symbol_name_len]u8 = undefined;
     _ = store.getProcSpec(generated).identity.writeSymbolName(&generated_symbol);
+    try std.testing.expect(std.mem.find(u8, ir.written(), "!DISubprogram(name: \"App.answer\"") != null);
+    // A procedure with no source name is shown by its symbol.
     var expected: std.Io.Writer.Allocating = .init(allocator);
     defer expected.deinit();
-    try expected.writer.print("name: \"App.answer\", linkageName: \"{s}\"", .{named_symbol});
-    try std.testing.expect(std.mem.find(u8, ir.written(), expected.written()) != null);
-    // A procedure with no source name is shown by its symbol.
-    expected.clearRetainingCapacity();
-    try expected.writer.print("name: \"{s}\", linkageName: \"{s}\"", .{ generated_symbol, generated_symbol });
+    try expected.writer.print("!DISubprogram(name: \"{s}\"", .{generated_symbol});
     try std.testing.expect(std.mem.find(u8, ir.written(), expected.written()) != null);
 }
 
@@ -17369,6 +17260,78 @@ fn printedMetadataDef(ir: []const u8, id: []const u8) ?[]const u8 {
     const needle = std.fmt.bufPrint(&needle_buf, "\n{s} = ", .{id}) catch return null;
     const def = ir[(std.mem.find(u8, ir, needle) orelse return null) + 1 ..];
     return def[0 .. std.mem.findScalar(u8, def, '\n') orelse def.len];
+}
+
+// repro for https://github.com/roc-lang/roc/issues/14423
+//
+// GDB and addr2line show a subprogram's linkage name in place of its source
+// name, so a procedure with a source name is described by that name alone,
+// whether it is a function of its own or inlined into another.
+test "issue 14423: a subprogram with a source name has no linkage name" {
+    const gpa = std.testing.allocator;
+    var store = lir.LirStore.init(gpa);
+    defer store.deinit();
+    var layouts = try layout.Store.init(gpa, .u64);
+    defer layouts.deinit();
+    try store.setSourceFiles(&.{.{ .name = "main", .qualified_name = "main", .module_identity = @splat(0) }});
+    const inlined_scope = try store.addInlineScope(.{
+        .source_identity = lir.LIR.ProcIdentity.forTest(2),
+        .copies_site_code = false,
+        .source_name = try store.insertString("inlined"),
+        .source_loc = .{ .file = .some(0), .line = 20, .column = 1 },
+        .call_site = .{ .file = .some(0), .line = 9, .column = 5 },
+        .parent = .none,
+    });
+    const arg = try store.addLocal(.{ .layout_idx = .i64 });
+    const sum = try store.addLocal(.{ .layout_idx = .i64 });
+    const ret = try store.addCFStmt(.{ .ret = .{ .value = sum } }, .test_fixture);
+    const body = try store.addLowLevelStmt(sum, .num_int_add_wrap, &.{ arg, arg }, ret, .{
+        .loc = .{ .file = .some(0), .line = 21, .column = 2 },
+        .region = Base.Region.zero(),
+        .inline_scope = inlined_scope,
+        .kind = .source,
+    });
+    const proc = try store.addProcSpec(.{
+        .name = .fromRaw(1),
+        .identity = lir.LIR.ProcIdentity.forTest(1),
+        .args = try store.addLocalSpan(&.{arg}),
+        .frame_locals = try store.addLocalSpan(&.{sum}),
+        .body = .some(body),
+        .ret_layout = .i64,
+    }, .{ .file = .some(0), .line = 8, .column = 1 });
+    try store.setProcDebugName(proc, "outer");
+
+    const target = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .x86_64, .os_tag = .linux });
+    var codegen = MonoLlvmCodeGen.initForLinkedObject(gpa, &store, target);
+    defer codegen.deinit();
+    codegen.layout_store = &layouts;
+    codegen.emit_debug_info = true;
+    var ir: std.Io.Writer.Allocating = .init(gpa);
+    defer ir.deinit();
+    try codegen.printEntrypointModule("issue_14423", &.{.{
+        .symbol_name = "roc_main",
+        .proc = proc,
+        .arg_layouts = &.{.i64},
+        .ret_layout = .i64,
+    }}, &ir.writer);
+
+    for ([_][]const u8{ "outer", "inlined" }) |name| {
+        var key_buf: [32]u8 = undefined;
+        const key = try std.fmt.bufPrint(&key_buf, "name: \"{s}\"", .{name});
+        var found: usize = 0;
+        var lines = std.mem.splitScalar(u8, ir.written(), '\n');
+        while (lines.next()) |line| {
+            if (std.mem.find(u8, line, "!DISubprogram(") == null) continue;
+            if (std.mem.find(u8, line, key) == null) continue;
+            found += 1;
+            // LLVM emits no DW_AT_linkage_name for an empty linkage name.
+            const linkage_key = "linkageName: \"";
+            const at = std.mem.find(u8, line, linkage_key) orelse continue;
+            const value = line[at + linkage_key.len ..];
+            try std.testing.expectEqualStrings("", value[0 .. std.mem.findScalar(u8, value, '"') orelse value.len]);
+        }
+        try std.testing.expect(found > 0);
+    }
 }
 
 test "issue 13125: generated functions that call procs have debug subprograms" {
@@ -18094,6 +18057,38 @@ test "only loop-free, call-free helpers qualify as always-inline leaves" {
             return self.procWithLayout(arg, .str, ll_stmt, &.{res});
         }
 
+        /// `|list| { list' = op(list, 0, ..); ..; list' }`: `writes` element
+        /// writes to a list of `elem`, with a `decref` too if `has_decref`.
+        fn elementWrites(self: *@This(), layouts_: *layout.Store, elem: layout.Idx, op: lir.LowLevel, writes: usize, has_decref: bool) Allocator.Error!LirProcSpecId {
+            const list_layout = try layouts_.insertList(elem);
+            var locals: std.ArrayList(LocalId) = .empty;
+            defer locals.deinit(self.gpa);
+            const arg = try self.store.addLocal(.{ .layout_idx = list_layout });
+            const index = try self.store.addLocal(.{ .layout_idx = .u64 });
+            const item = try self.store.addLocal(.{ .layout_idx = elem });
+            const result = try self.store.addLocal(.{ .layout_idx = list_layout });
+            try locals.appendSlice(self.gpa, &.{ index, item, result });
+            const operands = if (op == .list_swap) [_]LocalId{ arg, index, index } else [_]LocalId{ arg, index, item };
+            const rc_effect = try self.store.addRcEffect(op.rcEffect());
+            var body = try self.store.addCFStmt(.{ .ret = .{ .value = result } }, .test_fixture);
+            for (0..writes) |_| {
+                body = try self.store.addCFStmt(.{ .assign_low_level = .{
+                    .target = result,
+                    .op = op,
+                    .rc_effect = rc_effect,
+                    .args = try self.store.addLocalSpan(&operands),
+                    .next = body,
+                } }, .test_fixture);
+            }
+            if (has_decref) {
+                const str_local = try self.store.addLocal(.{ .layout_idx = .str });
+                try locals.append(self.gpa, str_local);
+                const rc = try self.store.addRcHelperRef(.{ .concrete = .{ .op = .decref, .layout_idx = .str } });
+                body = try self.store.addCFStmt(.{ .decref = .{ .value = str_local, .rc = rc, .next = body } }, .test_fixture);
+            }
+            return self.procWithLayout(arg, list_layout, body, locals.items);
+        }
+
         /// `|s| { _ = callee(s); callee(s) }`, with `str` argument and result:
         /// a few statements of its own that expand to two copies of `callee`.
         fn callsTwice(self: *@This(), callee: LirProcSpecId) Allocator.Error!LirProcSpecId {
@@ -18271,11 +18266,34 @@ test "only loop-free, call-free helpers qualify as always-inline leaves" {
         level.* = try fixture.callsTwice(below);
     }
 
+    // Element writes of a pinned builtin are statements to a leaf, up to its
+    // budget, and calls where the write itself calls or loops.
+    const wide = try layouts.putRecord(&@as([5]layout.Layout, @splat(layouts.getLayout(.dec))));
+    const sets = try fixture.elementWrites(&layouts, .u32, .list_set, 4, false);
+    const swaps = try fixture.elementWrites(&layouts, .u32, .list_swap, 4, false);
+    const sets_past_budget = try fixture.elementWrites(&layouts, .u32, .list_set, max_leaf_inline_stmts / InlinedBuiltinStmts.element_write, false);
+    const sets_and_decref = try fixture.elementWrites(&layouts, .u32, .list_set, 4, true);
+    const refcounted_sets = try fixture.elementWrites(&layouts, .str, .list_set, 4, false);
+    const refcounted_swaps = try fixture.elementWrites(&layouts, .str, .list_swap, 4, false);
+    const wide_sets = try fixture.elementWrites(&layouts, wide, .list_set, 4, false);
+    const wide_swaps = try fixture.elementWrites(&layouts, wide, .list_swap, 4, false);
+    // To a wrapper a pinned builtin is the one operation it may wrap.
+    const one_set_and_decref = try fixture.elementWrites(&layouts, .u32, .list_set, 1, true);
+
     var codegen = MonoLlvmCodeGen.init(gpa, &store);
     defer codegen.deinit();
     codegen.layout_store = &layouts;
     try codegen.computeInlineEverywhere(store.getProcSpecs(), &.{});
 
+    try std.testing.expect(codegen.inlineEverywhere(sets));
+    try std.testing.expect(codegen.inlineEverywhere(swaps));
+    try std.testing.expect(!codegen.inlineEverywhere(sets_past_budget));
+    try std.testing.expect(!codegen.inlineEverywhere(sets_and_decref));
+    try std.testing.expect(!codegen.inlineEverywhere(refcounted_sets));
+    try std.testing.expect(codegen.inlineEverywhere(refcounted_swaps));
+    try std.testing.expect(codegen.inlineEverywhere(wide_sets));
+    try std.testing.expect(!codegen.inlineEverywhere(wide_swaps));
+    try std.testing.expect(codegen.inlineEverywhere(one_set_and_decref));
     try std.testing.expect(codegen.inlineEverywhere(wrapper));
     try std.testing.expect(codegen.inlineEverywhere(direct_leaf));
     try std.testing.expect(codegen.inlineEverywhere(over_wrapper));

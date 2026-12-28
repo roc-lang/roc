@@ -865,7 +865,8 @@ fn readonlySection(target: RocTarget, object_bytes: []const u8) error{ Unsupport
     };
 }
 
-fn elfSectionData(bytes: []const u8, wanted_name: []const u8) error{ InvalidObjectFile, UnsupportedTarget, SectionNotFound }![]const u8 {
+/// The contents of the named section of a 64-bit ELF object.
+pub fn elfSectionData(bytes: []const u8, wanted_name: []const u8) error{ InvalidObjectFile, UnsupportedTarget, SectionNotFound }![]const u8 {
     if (bytes.len < 64) return error.InvalidObjectFile;
     if (!std.mem.eql(u8, bytes[0..4], "\x7fELF")) return error.InvalidObjectFile;
     if (bytes[4] != 2) return error.UnsupportedTarget;
