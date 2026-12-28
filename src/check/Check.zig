@@ -1523,7 +1523,7 @@ scratch_use_owned: std.ArrayListUnmanaged(Var) = .empty,
 /// appends above that suffix and truncates back before it returns.
 instantiated_requirements_stack: std.ArrayListUnmanaged(InstantiatedSchemeDispatchRequirement) = .empty,
 scratch_ground_vars: std.ArrayListUnmanaged(Var) = .empty,
-scratch_ground_classes: std.ArrayListUnmanaged(types_mod.DescStoreIdx) = .empty,
+scratch_ground_walk: std.ArrayListUnmanaged(FreezeStep) = .empty,
 /// The visited roots of one closed walk over the type graph: a walk that
 /// reads (or marks) the store and calls nothing that walks types itself, such
 /// as `typeHasGeneralizedVar`, `varIsGround`, `varReachesError`, the
@@ -1903,6 +1903,10 @@ plain_wait_reaching: PlainWaitReaching,
 /// The classes proved to hold nothing that keeps them from supporting
 /// `is_eq`, and `to_hash` (`firstStructuralDeriveBlocker`).
 derive_proven: DeriveProven,
+/// What `varIsGround` learned.
+ground_answers: GroundAnswers,
+/// What `dispatchStateRepeatsRowLabel` proved.
+unrepeated_labels: UnrepeatedLabels,
 /// The variables `collectReachableVarsExcluding` has yet to visit.
 reachable_pending: std.ArrayListUnmanaged(Var) = .empty,
 /// Reachable-variable sets lent to one query at a time
@@ -2512,7 +2516,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .scratch_use_owned = .scratch,
     .instantiated_requirements_stack = .scratch,
     .scratch_ground_vars = .scratch,
-    .scratch_ground_classes = .scratch,
+    .scratch_ground_walk = .scratch,
     .closed_walk_seen = .scratch,
     .scratch_replay_sources = .scratch,
     .scratch_replay_pairs = .scratch,
@@ -2637,6 +2641,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .plain_wait_proven = .scratch,
     .plain_wait_reaching = .scratch,
     .derive_proven = .scratch,
+    .ground_answers = .scratch,
+    .unrepeated_labels = .scratch,
     .reachable_pending = .scratch,
     .reach_sets = .scratch,
     .reach_marks = .scratch,
@@ -5838,6 +5844,8 @@ fn initAssumePrepared(
         .plain_wait_proven = .{ .open = .init(gpa), .deciding = .init(gpa) },
         .plain_wait_reaching = .{ .open = .init(gpa), .deciding = .init(gpa) },
         .derive_proven = .{ .equality = .init(gpa), .hash = .init(gpa) },
+        .ground_answers = .{ .ground = .init(gpa), .blocked = .init(gpa) },
+        .unrepeated_labels = .{ .proven = .init(gpa), .row_parts = .init(gpa) },
         .reported_dispatch_vars = collections.DenseMap(Var, void).init(gpa),
         .ambiguity_verdict_vars = collections.DenseMap(Var, void).init(gpa),
         .external_pinnable = collections.EpochBitSet(Var, .insertion).init(gpa),
@@ -10338,6 +10346,46 @@ const DeriveProven = struct {
     pub fn deinit(self: *DeriveProven) void {
         self.equality.deinit();
         self.hash.deinit();
+    }
+};
+
+/// The classes known to hold no variable of any kind, and the ones known to
+/// hold one, kept from one question to the next while the type store logs what
+/// writes change. Asking about each of many nested types in turn costs what
+/// changed between the questions.
+const GroundAnswers = struct {
+    /// Everything one of these reaches is among them.
+    ground: collections.EpochBitSet(Var, .unlisted),
+    /// Each of these reaches the class it maps to, which kept it from being
+    /// ground. It answers for them until it no longer does.
+    blocked: collections.DenseMap(Var, Var),
+    log: types_mod.store.ClassLogReader = .{},
+
+    pub fn deinit(self: *GroundAnswers) void {
+        self.ground.deinit();
+        self.blocked.deinit();
+    }
+
+    fn clear(self: *GroundAnswers) void {
+        self.ground.clearRetainingCapacity();
+        self.blocked.clearRetainingCapacity();
+    }
+};
+
+/// The classes proven to reach no row that repeats a label.
+const UnrepeatedLabels = struct {
+    proven: ProvenClasses,
+    /// What the rows among them go on into, whose labels are theirs too.
+    row_parts: collections.EpochBitSet(Var, .unlisted),
+
+    pub fn deinit(self: *UnrepeatedLabels) void {
+        self.proven.deinit();
+        self.row_parts.deinit();
+    }
+
+    fn restart(self: *UnrepeatedLabels, types: *const types_mod.Store) void {
+        self.proven.restart(types);
+        self.row_parts.clearRetainingCapacity();
     }
 };
 
@@ -53408,7 +53456,7 @@ fn generalizedSchemeHasDeduplicationWork(self: *Self, scheme_var: Var) Allocator
     if (self.typeSchemeIndexForRoot(scheme_var)) |scheme_idx| {
         if (self.type_schemes.items[scheme_idx].dispatch_requirements.items.len > 1) return true;
     }
-    if (try self.structureWalkFinds(&.{scheme_var}, .deduplication_work)) return true;
+    if (try self.freshWalkFinds(&.{scheme_var}, .deduplication_work)) return true;
     var reached = self.scratch_row_label_seen.keyIterator();
     while (reached.next()) |class| try self.types.markSettled(&.{class.*});
     return false;
@@ -60665,9 +60713,54 @@ fn normalizeDispatchStateRows(
 /// (it never follows a type variable's constraints) and tests every row it
 /// reaches the same way, so it answers true whenever that walk would report
 /// a row.
+///
+/// While changes are logged, the classes proven to reach no such row are kept
+/// from one state to the next.
 fn dispatchStateRepeatsRowLabel(self: *Self, dispatcher_var: Var, constraint_fn_var: Var) Allocator.Error!bool {
-    return try self.structureWalkFinds(&.{ dispatcher_var, constraint_fn_var }, .repeated_label);
+    const roots = [_]Var{ dispatcher_var, constraint_fn_var };
+    if (!self.types.classLogReadable()) return self.freshWalkFinds(&roots, .repeated_label);
+    const labels = &self.unrepeated_labels;
+    errdefer labels.restart(self.types);
+    while (labels.proven.takeChanged(self.types)) |changed| {
+        // A row that goes on has the labels of what it goes on into, and a
+        // proven class may reach the one that no longer qualifies.
+        if (try self.rowPartWentOn(changed) or try self.structureWalkFinds(&.{changed}, .repeated_label, &labels.proven.classes)) {
+            labels.restart(self.types);
+        }
+    }
+    const repeats = try self.structureWalkFinds(&roots, .repeated_label, &labels.proven.classes);
+    if (repeats) labels.restart(self.types);
+    if (builtin.mode == .debug) {
+        const counted = self.test_comparison_walk_visits;
+        defer self.test_comparison_walk_visits = counted;
+        std.debug.assert(repeats == try self.freshWalkFinds(&roots, .repeated_label));
+    }
+    return repeats;
 }
+
+/// Whether `changed` is what a proven row goes on into and now has labels.
+fn rowPartWentOn(self: *Self, changed: Var) Allocator.Error!bool {
+    const parts = &self.unrepeated_labels.row_parts;
+    if (!parts.contains(changed)) return false;
+    const part = self.types.resolveVar(changed);
+    switch (part.desc.content) {
+        .flex, .rigid => {},
+        .structure, .alias, .field_presence, .err => return !self.types.endsRow(changed),
+    }
+    // The class it joined is the tail now.
+    try parts.insert(part.var_);
+    return false;
+}
+
+/// `structureWalkFinds` from nothing known.
+fn freshWalkFinds(self: *Self, roots: []const Var, comptime sought: SoughtStructure) Allocator.Error!bool {
+    const seen = &self.scratch_row_label_seen;
+    seen.clearRetainingCapacity();
+    return self.structureWalkFinds(roots, sought, seen);
+}
+
+/// What `structureWalkFinds` looks for.
+const SoughtStructure = enum { repeated_label, deduplication_work };
 
 /// Whether the ordinary structure of `roots` (never a type variable's
 /// constraints) holds what `sought` names. A `repeated_label` is a row
@@ -60675,17 +60768,20 @@ fn dispatchStateRepeatsRowLabel(self: *Self, dispatcher_var: Var, constraint_fn_
 /// identity with more than one constraint, and leaves out every class the
 /// store records as settled, which holds and reaches neither.
 ///
-/// After an answer of false, `scratch_row_label_seen` holds every class the
-/// walk reached.
-fn structureWalkFinds(self: *Self, roots: []const Var, comptime sought: enum { repeated_label, deduplication_work }) Allocator.Error!bool {
+/// The walk leaves out the classes in `seen`, which hold and reach neither.
+/// After an answer of false, `seen` holds every class the walk reached.
+fn structureWalkFinds(self: *Self, roots: []const Var, comptime sought: SoughtStructure, seen: anytype) Allocator.Error!bool {
     const stack = &self.scratch_row_label_stack;
-    const seen = &self.scratch_row_label_seen;
     stack.clearRetainingCapacity();
-    seen.clearRetainingCapacity();
     try stack.appendSlice(self.gpa, roots);
     while (stack.pop()) |var_| {
         const resolved = self.types.resolveVar(var_);
-        if ((try seen.getOrPut(self.gpa, resolved.var_)).found_existing) continue;
+        const met_before = switch (@TypeOf(seen)) {
+            *collections.EpochBitSet(Var, .unlisted) => try seen.testAndInsert(resolved.var_),
+            else => (try seen.getOrPut(self.gpa, resolved.var_)).found_existing,
+        };
+        if (met_before) continue;
+        if (builtin.is_test and sought == .repeated_label) self.test_comparison_walk_visits += 1;
         if (sought == .deduplication_work and self.types.isSettledClass(resolved.desc_idx)) continue;
         switch (resolved.desc.content) {
             .flex => |flex| if (sought == .deduplication_work and flex.constraints.len() > 1) return true,
@@ -60758,6 +60854,9 @@ fn rowChainRepeatsLabel(self: *Self, row: Var, comptime kind: enum { record, tag
                 .empty_tag_union, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .record, .empty_record => break,
             },
         }
+    }
+    if (self.types.classLogReadable()) {
+        for (chain_seen.items[1..]) |part| try self.unrepeated_labels.row_parts.insert(part);
     }
     // Two identifiers of one store have equal text exactly when they share
     // an index.
@@ -62908,83 +63007,151 @@ fn useRootSettledGround(self: *Self, root: Var) Allocator.Error!bool {
 }
 
 /// Whether `var_`'s type is ground, or ground but for the effects
-/// `functions` admits. The classes of a ground type are remembered
-/// (`Store.markGround`), so asking about each of many nested types visits each
-/// class once.
+/// `functions` admits.
 fn varIsGroundWith(self: *Self, var_: Var, functions: FreezeFunctions) Allocator.Error!bool {
-    const ground = try self.varIsGroundWalk(var_, functions, .skip);
+    if (functions != .ground or !self.types.classLogReadable()) return self.varIsGroundWalk(var_, functions);
+    try self.refreshGroundAnswers();
+    const ground = try self.answerGround(var_);
     if (builtin.mode == .debug) {
         const counted = self.test_comparison_walk_visits;
         defer self.test_comparison_walk_visits = counted;
-        std.debug.assert(ground == try self.varIsGroundWalk(var_, functions, .revisit));
+        std.debug.assert(ground == try self.varIsGroundWalk(var_, functions));
     }
-    if (ground and functions == .ground) try self.types.markGround(self.scratch_ground_classes.items);
     return ground;
 }
 
-/// Decide `varIsGroundWith`, leaving the classes visited in
-/// `scratch_ground_classes`. `known` says whether to skip the classes already
-/// known to be ground.
-fn varIsGroundWalk(self: *Self, var_: Var, functions: FreezeFunctions, known: enum { skip, revisit }) Allocator.Error!bool {
-    self.scratch_ground_classes.clearRetainingCapacity();
-    self.scratch_ground_vars.clearRetainingCapacity();
+fn varIsGroundWalk(self: *Self, var_: Var, functions: FreezeFunctions) Allocator.Error!bool {
+    const pending = &self.scratch_ground_vars;
+    pending.clearRetainingCapacity();
     self.closed_walk_seen.beginTraversal();
     defer self.closed_walk_seen.endTraversal();
-    try self.scratch_ground_vars.append(self.gpa, var_);
-    while (self.scratch_ground_vars.pop()) |next| {
+    try pending.append(self.gpa, var_);
+    while (pending.pop()) |next| {
         const resolved = self.types.resolveVar(next);
-        if (known == .skip and self.types.isGroundClass(resolved.desc_idx)) continue;
         if (try self.closed_walk_seen.testAndInsert(resolved.var_)) continue;
         if (builtin.is_test) self.test_comparison_walk_visits += 1;
-        if (self.types.mayStillLift(resolved)) return false;
-        try self.scratch_ground_classes.append(self.gpa, resolved.desc_idx);
-        switch (resolved.desc.content) {
-            .flex, .rigid, .err => return false,
-            .field_presence => {},
-            .alias => |alias| {
-                try self.scratch_ground_vars.appendSlice(self.gpa, self.types.sliceAliasAllArgs(alias));
-                try self.scratch_ground_vars.append(self.gpa, self.types.getAliasBackingVar(alias));
-            },
-            .structure => |flat| switch (flat) {
-                .empty_record, .empty_tag_union => {},
-                .fn_unbound => |func| {
-                    switch (functions) {
-                        .ground => return false,
-                        .unbound_effects => {},
-                    }
-                    try self.scratch_ground_vars.appendSlice(self.gpa, self.types.sliceVars(func.args));
-                    try self.scratch_ground_vars.append(self.gpa, func.ret);
-                    try self.scratch_ground_vars.appendSlice(self.gpa, self.types.sliceVars(func.effect_deps));
-                },
-                .fn_pure, .fn_effectful => |func| {
-                    try self.scratch_ground_vars.appendSlice(self.gpa, self.types.sliceVars(func.args));
-                    try self.scratch_ground_vars.append(self.gpa, func.ret);
-                },
-                .tuple => |tuple| try self.scratch_ground_vars.appendSlice(self.gpa, self.types.sliceVars(tuple.elems)),
-                .record => |record| {
-                    const fields = self.types.getRecordFieldsSlice(record.fields);
-                    for (fields.items(.presence)) |presence| switch (presence.decode()) {
-                        .required => |field_var| try self.scratch_ground_vars.append(self.gpa, field_var),
-                        .unknown => |unknown| {
-                            try self.scratch_ground_vars.append(self.gpa, unknown.presence);
-                            try self.scratch_ground_vars.append(self.gpa, unknown.var_);
-                        },
-                    };
-                    try self.scratch_ground_vars.append(self.gpa, record.ext);
-                },
-                .tag_union => |tag_union| {
-                    const tags = self.types.getTagsSlice(tag_union.tags);
-                    for (tags.items(.args)) |tag_args| try self.scratch_ground_vars.appendSlice(self.gpa, self.types.sliceVars(tag_args));
-                    try self.scratch_ground_vars.append(self.gpa, tag_union.ext);
-                },
-                .nominal_type => |nominal| {
-                    if (self.types.nominalDeclIsInvalid(nominal)) return false;
-                    try self.scratch_ground_vars.appendSlice(self.gpa, self.types.sliceNominalArgs(nominal));
-                },
-            },
-        }
+        if (self.keepsFromGround(resolved, functions)) return false;
+        try self.appendGroundParts(resolved, pending);
     }
     return true;
+}
+
+/// Bring `ground_answers` up to date with the types. A class that changed is
+/// asked about again: when its answer is the same, so is every answer that
+/// counts on it, and otherwise every answer is forgotten.
+fn refreshGroundAnswers(self: *Self) Allocator.Error!void {
+    const answers = &self.ground_answers;
+    errdefer answers.clear();
+    while (true) switch (answers.log.next(self.types)) {
+        .current => return,
+        .stale => return answers.clear(),
+        .changed => |changed| {
+            const was_ground = answers.ground.contains(changed);
+            if (!was_ground and !answers.blocked.contains(changed)) continue;
+            if (was_ground) answers.ground.remove(changed) else _ = answers.blocked.remove(changed);
+            if (try self.answerGround(changed) == was_ground) continue;
+            answers.log.catchUp(self.types);
+            return answers.clear();
+        },
+    };
+}
+
+/// Decide whether `var_`'s type is ground from the answers known so far, and
+/// keep the ones found on the way.
+fn answerGround(self: *Self, var_: Var) Allocator.Error!bool {
+    const answers = &self.ground_answers;
+    const walk = &self.scratch_ground_walk;
+    const parts = &self.scratch_ground_vars;
+    walk.clearRetainingCapacity();
+    self.closed_walk_seen.beginTraversal();
+    defer self.closed_walk_seen.endTraversal();
+    // A class met again before it is known to be ground is on the walk's
+    // path, so what leads to it is not known to be ground either.
+    var cyclic = false;
+    try walk.append(self.gpa, .{ .var_ = var_, .leave = false });
+    const blocker = while (walk.pop()) |step| {
+        if (step.leave) {
+            if (!cyclic) try answers.ground.insert(step.var_);
+            continue;
+        }
+        const resolved = self.types.resolveVar(step.var_);
+        if (answers.ground.contains(resolved.var_)) continue;
+        if (builtin.is_test) self.test_comparison_walk_visits += 1;
+        if (answers.blocked.get(resolved.var_)) |blocker| {
+            const blocking = self.types.resolveVar(blocker);
+            if (self.keepsFromGround(blocking, .ground)) break blocking.var_;
+            _ = answers.blocked.remove(resolved.var_);
+        }
+        if (try self.closed_walk_seen.testAndInsert(resolved.var_)) {
+            cyclic = true;
+            continue;
+        }
+        if (self.keepsFromGround(resolved, .ground)) break resolved.var_;
+        try walk.append(self.gpa, .{ .var_ = resolved.var_, .leave = true });
+        parts.clearRetainingCapacity();
+        try self.appendGroundParts(resolved, parts);
+        for (parts.items) |part| try walk.append(self.gpa, .{ .var_ = part, .leave = false });
+    } else return true;
+    // The classes the walk had not left are the ones that lead there.
+    for (walk.items) |step| if (step.leave) try answers.blocked.put(step.var_, blocker);
+    return false;
+}
+
+/// Whether a class is itself a reason for a type that reaches it not to be
+/// ground, whatever its parts are.
+fn keepsFromGround(self: *const Self, resolved: types_mod.ResolvedVarDesc, functions: FreezeFunctions) bool {
+    if (self.types.mayStillLift(resolved)) return true;
+    return switch (resolved.desc.content) {
+        .flex, .rigid, .err => true,
+        .field_presence, .alias => false,
+        .structure => |flat| switch (flat) {
+            .fn_unbound => switch (functions) {
+                .ground => true,
+                .unbound_effects => false,
+            },
+            .nominal_type => |nominal| self.types.nominalDeclIsInvalid(nominal),
+            .empty_record, .empty_tag_union, .fn_pure, .fn_effectful, .tuple, .record, .tag_union => false,
+        },
+    };
+}
+
+/// Append the parts of a class that have to be ground for its type to be.
+fn appendGroundParts(self: *Self, resolved: types_mod.ResolvedVarDesc, out: *std.ArrayListUnmanaged(Var)) Allocator.Error!void {
+    switch (resolved.desc.content) {
+        .flex, .rigid, .err, .field_presence => {},
+        .alias => |alias| {
+            try out.appendSlice(self.gpa, self.types.sliceAliasAllArgs(alias));
+            try out.append(self.gpa, self.types.getAliasBackingVar(alias));
+        },
+        .structure => |flat| switch (flat) {
+            .empty_record, .empty_tag_union => {},
+            .fn_unbound => |func| {
+                try out.appendSlice(self.gpa, self.types.sliceVars(func.args));
+                try out.append(self.gpa, func.ret);
+                try out.appendSlice(self.gpa, self.types.sliceVars(func.effect_deps));
+            },
+            .fn_pure, .fn_effectful => |func| {
+                try out.appendSlice(self.gpa, self.types.sliceVars(func.args));
+                try out.append(self.gpa, func.ret);
+            },
+            .tuple => |tuple| try out.appendSlice(self.gpa, self.types.sliceVars(tuple.elems)),
+            .record => |record| {
+                for (self.types.getRecordFieldsSlice(record.fields).items(.presence)) |presence| switch (presence.decode()) {
+                    .required => |field_var| try out.append(self.gpa, field_var),
+                    .unknown => |unknown| {
+                        try out.append(self.gpa, unknown.presence);
+                        try out.append(self.gpa, unknown.var_);
+                    },
+                };
+                try out.append(self.gpa, record.ext);
+            },
+            .tag_union => |tag_union| {
+                for (self.types.getTagsSlice(tag_union.tags).items(.args)) |tag_args| try out.appendSlice(self.gpa, self.types.sliceVars(tag_args));
+                try out.append(self.gpa, tag_union.ext);
+            },
+            .nominal_type => |nominal| try out.appendSlice(self.gpa, self.types.sliceNominalArgs(nominal)),
+        },
+    }
 }
 
 /// Record a settled root edge whose target instance resolved nested

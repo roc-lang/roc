@@ -678,9 +678,6 @@ pub const Store = struct {
     /// Descriptors a scan recorded as settled (see `SettledDescs`).
     /// Runtime-only: never serialized, cloned, or relocated.
     settled_descs: SettledDescs = .{},
-    /// Descriptors a scan found to hold no variable of any kind (see
-    /// `markGround`), kept and emptied as `settled_descs` is.
-    ground_descs: SettledDescs = .{},
     /// Descriptors a scan found to reach no function type (see
     /// `markFunctionFree`). Runtime-only: never serialized, cloned, or
     /// relocated.
@@ -1710,8 +1707,6 @@ pub const Store = struct {
         self.merged_ranks = .empty;
         self.settled_descs.deinit(self.gpa);
         self.settled_descs = .{};
-        self.ground_descs.deinit(self.gpa);
-        self.ground_descs = .{};
         self.function_free_descs.deinit(self.gpa);
         self.function_free_descs = .{};
         self.minted_alias_views.deinit(self.gpa);
@@ -1917,7 +1912,6 @@ pub const Store = struct {
     fn restoreTo(self: *Self, mark: *const ProbeMark) void {
         self.class_watch.invalidateAll();
         self.settled_descs.clear();
-        self.ground_descs.clear();
         self.function_free_descs.clear();
         // Rows for classes appended since the probe began sort after every
         // older class, and their writes are not journaled: drop them first,
@@ -2202,7 +2196,6 @@ pub const Store = struct {
                 // The slot's vars stop resolving to a settled descriptor.
                 if (!self.relinking_compared_classes and !std.meta.eql(val, Slot{ .root = desc_idx })) {
                     if (self.settled_descs.contains(desc_idx)) self.settled_descs.clear();
-                    if (self.ground_descs.contains(desc_idx)) self.ground_descs.clear();
                     // They resolve to other content, which may hold a function.
                     if (self.function_free_descs.descs.contains(desc_idx)) {
                         try self.function_free_descs.unproven.append(self.gpa, Self.slotIdxToVar(idx));
@@ -2352,11 +2345,10 @@ pub const Store = struct {
         try self.journalDescWrite(family, idx);
         const old_word = self.descs.getWord(idx);
         if (old_word.kind != row.word.kind or openUncommittedTail(old_word) != openUncommittedTail(row.word)) try self.noteClassWrite(idx);
-        if ((self.settled_descs.contains(idx) or self.ground_descs.contains(idx) or self.function_free_descs.descs.contains(idx)) and
+        if ((self.settled_descs.contains(idx) or self.function_free_descs.descs.contains(idx)) and
             !DescStore.sameContent(self.descs.getRow(idx), row))
         {
             if (self.settled_descs.contains(idx)) self.settled_descs.clear();
-            if (self.ground_descs.contains(idx)) self.ground_descs.clear();
             if (self.function_free_descs.descs.contains(idx)) {
                 try self.function_free_descs.unproven.append(self.gpa, self.getRootMeta(idx).checked_var);
                 self.function_free_descs.descs.bits.unset(@backingInt(idx));
@@ -2436,19 +2428,6 @@ pub const Store = struct {
     pub fn endsRow(self: *const Self, var_: Var) bool {
         const kind = self.resolveVarWord(var_).word.kind;
         return kind == .empty_record or kind == .empty_tag_union;
-    }
-
-    /// Record that the type of each of `classes` holds no variable of any
-    /// kind. The caller guarantees that everything a recorded class reaches is
-    /// recorded.
-    pub fn markGround(self: *Self, classes: []const DescStore.Idx) Allocator.Error!void {
-        self.debugAssertUnsealed();
-        for (classes) |class| try self.ground_descs.insert(self.gpa, class);
-    }
-
-    /// Whether a scan recorded the class as ground (see `markGround`).
-    pub fn isGroundClass(self: *const Self, class: DescStore.Idx) bool {
-        return self.ground_descs.contains(class);
     }
 
     /// Whether a checking scan recorded `var_`'s class as settled (see
@@ -2603,7 +2582,6 @@ pub const Store = struct {
         std.debug.assert(!self.probe_open);
         const index: u32 = @backingInt(desc_idx);
         if (index < self.settled_descs.bits.bit_length) self.settled_descs.bits.unset(index);
-        if (index < self.ground_descs.bits.bit_length) self.ground_descs.bits.unset(index);
         if (index < self.function_free_descs.descs.bits.bit_length) self.function_free_descs.descs.bits.unset(index);
         if (index < self.class_watch.watched.bit_length) self.class_watch.watched.unset(index);
         const plan_slot = self.derivedMapPlanSlot(desc_idx);
@@ -4745,8 +4723,8 @@ pub const Store = struct {
         decl.flags.valid = false;
         self.invalid_nominal_decl_written = true;
         self.nominal_decls.set(idx, decl);
-        // A type of an invalid declaration is not ground.
-        self.ground_descs.clear();
+        // The types of the declaration changed, and no class says which.
+        if (self.class_watch.logs_open != 0) self.class_log_detachments += 1;
     }
 
     /// The number of registered nominal declarations.
@@ -5395,16 +5373,12 @@ pub const Store = struct {
         // content stays.
         const a_settled = self.settled_descs.contains(a_data.desc_idx);
         const b_settled = self.settled_descs.contains(b_data.desc_idx);
-        const a_ground = self.ground_descs.contains(a_data.desc_idx);
-        const b_ground = self.ground_descs.contains(b_data.desc_idx);
         const a_function_free = self.function_free_descs.descs.contains(a_data.desc_idx);
         const b_function_free = self.function_free_descs.descs.contains(b_data.desc_idx);
-        const a_kept = (a_settled or a_ground or a_function_free) and DescStore.sameContent(self.descs.getRow(a_data.desc_idx), merged_row);
-        const b_kept = (b_settled or b_ground or b_function_free) and DescStore.sameContent(self.descs.getRow(b_data.desc_idx), merged_row);
+        const a_kept = (a_settled or a_function_free) and DescStore.sameContent(self.descs.getRow(a_data.desc_idx), merged_row);
+        const b_kept = (b_settled or b_function_free) and DescStore.sameContent(self.descs.getRow(b_data.desc_idx), merged_row);
         if (a_settled and !a_kept) self.settled_descs.clear();
         const settled_before = self.settled_descs.list.items.len;
-        if (a_ground and !a_kept) self.ground_descs.clear();
-        const ground_before = self.ground_descs.list.items.len;
 
         // The unifier computes merged content for b's descriptor destination.
         // Keep that destination even when balancing retains a's storage root.
@@ -5422,11 +5396,6 @@ pub const Store = struct {
             settled_before != 0 and self.settled_descs.list.items.len == settled_before)
         {
             try self.settled_descs.insert(self.gpa, b_data.desc_idx);
-        }
-        if (((a_ground and a_kept) or (b_ground and b_kept)) and
-            ground_before != 0 and self.ground_descs.list.items.len == ground_before)
-        {
-            try self.ground_descs.insert(self.gpa, b_data.desc_idx);
         }
         if ((a_function_free and a_kept) or (b_function_free and b_kept)) {
             try self.function_free_descs.descs.insert(self.gpa, b_data.desc_idx);
@@ -7826,34 +7795,6 @@ test "dangerousSetVarRedirect requires a declared rule by signature" {
     try std.testing.expectEqual(4, fn_info.param_types.len);
     try std.testing.expectEqual(Store.RedirectRule, fn_info.param_types[1].?);
     comptime std.debug.assert(@typeInfo(Store.RedirectRule).@"enum".mode == .exhaustive);
-}
-
-test "ground classes survive merges that keep their content and clear when one is poisoned or a declaration is invalid" {
-    const gpa = std.testing.allocator;
-    var store = try Store.init(gpa);
-    defer store.deinit();
-
-    const ground = try store.freshFromContent(.{ .structure = .empty_record });
-    const other = try store.freshFromContent(.{ .structure = .empty_record });
-    const classes = [_]DescStore.Idx{ store.resolveVar(ground).desc_idx, store.resolveVar(other).desc_idx };
-    try store.markGround(&classes);
-    const joining = try store.fresh();
-    try store.union_(joining, ground, .{ .content = .{ .structure = .empty_record }, .rank = Rank.outermost });
-    try std.testing.expect(store.isGroundClass(store.resolveVar(ground).desc_idx));
-    try std.testing.expect(store.isGroundClass(store.resolveVar(joining).desc_idx));
-    try std.testing.expect(store.isGroundClass(store.resolveVar(other).desc_idx));
-
-    // A type that reaches a poisoned one is not ground, and nothing says
-    // which types those are.
-    try store.setVarContent(ground, .err);
-    try std.testing.expect(!store.isGroundClass(store.resolveVar(ground).desc_idx));
-    try std.testing.expect(!store.isGroundClass(store.resolveVar(other).desc_idx));
-
-    try store.markGround(&.{store.resolveVar(other).desc_idx});
-    const decl = try store.registerNominalDecl(try testNominalDecl(@fromBackingInt(@intCast(1)), 3, try store.fresh()));
-    try std.testing.expect(store.isGroundClass(store.resolveVar(other).desc_idx));
-    store.markNominalDeclInvalid(decl);
-    try std.testing.expect(!store.isGroundClass(store.resolveVar(other).desc_idx));
 }
 
 test "settled classes survive content-preserving merges and clear on any observable change" {
