@@ -1669,12 +1669,12 @@ derived_backing_dispatches: std.AutoHashMapUnmanaged(struct { decl: types_mod.No
 /// hash derived, in derivation order, and what is known of each group of them.
 derived_applications: std.ArrayListUnmanaged(DerivedApplication) = .empty,
 derived_application_groups: std.AutoHashMapUnmanaged(DerivedApplicationGroup, DerivedApplicationList) = .empty,
-/// The last indexed application of each group and argument size
-/// (`derivedApplicationSizeKey`), whose `previous_same_size` leads to the
-/// others.
-derived_applications_by_size: std.AutoHashMapUnmanaged(u64, u32) = .empty,
-/// The `receiver_size_generation` whose sizes that index holds.
-derived_application_index_sizes: u64 = 0,
+/// The last indexed application of each group and argument classes
+/// (`derivedApplicationKey`), whose `previous_same_key` leads to the others.
+derived_applications_by_key: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+/// The revision of the classes that index holds
+/// (`TypeWriter.refreshStateClasses`).
+derived_application_index_revision: u64 = 0,
 /// Advances whenever that index is emptied.
 derived_application_index_epoch: u64 = 0,
 scratch_derived_applications: std.ArrayListUnmanaged(u32) = .empty,
@@ -1798,9 +1798,6 @@ scratch_size_memo: std.AutoHashMapUnmanaged(Var, DispatchSizeState) = .empty,
 /// What `scratch_size_memo` takes into account of the class log, and the
 /// classes its rows were read through without a measure of their own.
 size_memo_log: types_mod.store.ClassLogReader = .{},
-/// Advances whenever `refreshDispatchReceiverSizes` forgets every measure:
-/// while it is unchanged, each measured type still measures the same.
-receiver_size_generation: u64 = 0,
 size_memo_row_parts: collections.EpochBitSet(Var, .unlisted),
 /// Reusable stacks and row buffers of one receiver-size walk, cleared as
 /// each walk and each row begins.
@@ -2560,8 +2557,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .derived_backing_dispatches = .keyed,
     .derived_applications = .keyed,
     .derived_application_groups = .keyed,
-    .derived_applications_by_size = .keyed,
-    .derived_application_index_sizes = .keyed,
+    .derived_applications_by_key = .keyed,
+    .derived_application_index_revision = .keyed,
     .derived_application_index_epoch = .keyed,
     .scratch_derived_applications = .scratch,
     .dispatch_relation_owners = .keyed,
@@ -2609,7 +2606,6 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .scratch_embed_cut_count = .scratch,
     .scratch_size_memo = .scratch,
     .size_memo_log = .scratch,
-    .receiver_size_generation = .scratch,
     .size_memo_row_parts = .scratch,
     .scratch_size_work = .scratch,
     .scratch_size_measures = .scratch,
@@ -3540,8 +3536,8 @@ const DerivedApplication = struct {
     /// The application its group derived before this one.
     previous: collections.OptionalU32,
     /// The application indexed before this one under the same key of
-    /// `derived_applications_by_size`, once this one is indexed.
-    previous_same_size: collections.OptionalU32 = .none,
+    /// `derived_applications_by_key`, once this one is indexed.
+    previous_same_key: collections.OptionalU32 = .none,
 };
 
 /// What two derived applications share when only their arguments can tell
@@ -3560,7 +3556,7 @@ const DerivedApplicationGroup = struct {
 /// The derived applications of one group.
 const DerivedApplicationList = struct {
     last: u32,
-    /// The last one `derived_applications_by_size` held when
+    /// The last one `derived_applications_by_key` held when
     /// `derived_application_index_epoch` was `epoch`. It then held every
     /// earlier one too.
     indexed: collections.OptionalU32 = .none,
@@ -16016,7 +16012,6 @@ fn typesIdentical(self: *Self, comptime identity: TypeIdentity, left: Var, right
         const l = self.types.resolveVar(pair.left);
         const r = self.types.resolveVar(pair.right);
         if ((try seen.getOrPut(self.gpa, .{ .left = l.var_, .right = r.var_ })).found_existing) continue;
-        if (builtin.is_test and identity == .structure) self.test_comparison_walk_visits += 1;
         switch (identity) {
             .ground_copy => {
                 if (l.desc.flags.copied() != r.desc.flags.copied()) return false;
@@ -62202,7 +62197,6 @@ fn refreshDispatchReceiverSizes(self: *Self) Allocator.Error!void {
         return;
     }
     self.scratch_size_memo.clearRetainingCapacity();
-    self.receiver_size_generation += 1;
     self.size_memo_row_parts.clearRetainingCapacity();
     if (self.smallest_lineage_receivers.count() != 0) self.smallest_lineage_receivers.clearRetainingCapacity();
     // Measures taken while nothing logs, or inside a probe, serve no later
@@ -67859,7 +67853,7 @@ fn varDeriveComponentObligations(
     // The relation holds the components of its own receiver, unless the
     // lineage already has them.
     if (try self.dispatchingApplication(root, derivation)) |nominal| {
-        if (try self.findDerivedApplication(nominal, derivation, root_constraint.fn_var)) |earlier| {
+        if (try self.findDerivedApplication(nominal, derivation, root_constraint.fn_var, env)) |earlier| {
             try self.component_derivations.append(self.gpa, .{ .child_fn_var = earlier, .parent_fn_var = root_constraint.fn_var, .derivation = derivation, .kind = .repeated_application });
             return;
         }
@@ -67909,28 +67903,29 @@ fn derivedApplicationGroup(self: *const Self, nominal: types_mod.NominalType, de
 
 /// The relation of the lineage of `fn_var` that already holds the components
 /// of `nominal`, or null.
-fn findDerivedApplication(self: *Self, nominal: types_mod.NominalType, derivation: EqHashDerivation, fn_var: Var) Allocator.Error!?Var {
+fn findDerivedApplication(self: *Self, nominal: types_mod.NominalType, derivation: EqHashDerivation, fn_var: Var, env: *Env) Allocator.Error!?Var {
     const group = self.derivedApplicationGroup(nominal, derivation, fn_var);
     const list = self.derived_application_groups.getPtr(group) orelse return null;
     const last = self.derived_applications.items[list.last];
     if (self.sameArgumentClasses(nominal, last.nominal)) return last.fn_var;
 
-    // Identical types measure the same, and a measure is kept for every type
-    // inside one, so nested applications are told apart by their sizes
-    // without walking down each pair of them.
+    // While changes are logged, looking up each of many nested applications
+    // classifies each type inside them once, and compares none of them.
     self.openNestedDispatchLog();
-    try self.refreshDispatchReceiverSizes();
-    try self.indexDerivedApplications(list);
-    var index: ?u32 = self.derived_applications_by_size.get(try self.derivedApplicationSizeKey(group, nominal));
+    self.canonical_key_writer.setReportDuplicateRows(true);
+    defer self.canonical_key_writer.setReportDuplicateRows(false);
+    const key = while (true) {
+        if (!try self.indexDerivedApplications(list, env)) continue;
+        break try self.derivedApplicationKey(group, nominal, env) orelse continue;
+    };
+    var index: ?u32 = self.derived_applications_by_key.get(key);
     while (index) |i| {
         const earlier = self.derived_applications.items[i];
-        index = earlier.previous_same_size.get();
+        index = earlier.previous_same_key.get();
         if (!std.meta.eql(earlier.group, group)) continue;
-        if (try self.argumentsIdentical(nominal, earlier.nominal)) return earlier.fn_var;
+        if (try self.sameStateClasses(nominal, earlier.nominal)) return earlier.fn_var;
     }
     if (builtin.mode == .debug) {
-        const counted = self.test_comparison_walk_visits;
-        defer self.test_comparison_walk_visits = counted;
         index = list.last;
         while (index) |i| {
             const earlier = self.derived_applications.items[i];
@@ -67941,16 +67936,26 @@ fn findDerivedApplication(self: *Self, nominal: types_mod.NominalType, derivatio
     return null;
 }
 
-/// Whether two applications of one declaration have the same classes as
+/// Whether two applications of one declaration have the same variables as
 /// arguments.
 fn sameArgumentClasses(self: *const Self, left: types_mod.NominalType, right: types_mod.NominalType) bool {
     for (self.types.sliceNominalArgs(left), self.types.sliceNominalArgs(right)) |left_arg, right_arg| {
-        if (!self.types.resolveVar(left_arg).sameClassAs(self.types.resolveVar(right_arg))) return false;
+        if (!self.types.sameClass(left_arg, right_arg)) return false;
     }
     return true;
 }
 
-/// Whether two applications of one declaration have identical arguments.
+/// Whether two applications of one declaration have the same types as
+/// arguments (`TypeWriter.stateClass`).
+fn sameStateClasses(self: *Self, left: types_mod.NominalType, right: types_mod.NominalType) Allocator.Error!bool {
+    for (self.types.sliceNominalArgs(left), self.types.sliceNominalArgs(right)) |left_arg, right_arg| {
+        if (try self.canonical_key_writer.stateClass(left_arg) != try self.canonical_key_writer.stateClass(right_arg)) return false;
+    }
+    return true;
+}
+
+/// Whether two applications of one declaration have identical arguments,
+/// compared node by node.
 fn argumentsIdentical(self: *Self, left: types_mod.NominalType, right: types_mod.NominalType) Allocator.Error!bool {
     for (self.types.sliceNominalArgs(left), self.types.sliceNominalArgs(right)) |left_arg, right_arg| {
         if (!try self.typesIdentical(.structure, left_arg, right_arg)) return false;
@@ -67958,18 +67963,20 @@ fn argumentsIdentical(self: *Self, left: types_mod.NominalType, right: types_mod
     return true;
 }
 
-/// Index the applications of `list` by the size of their arguments, which
-/// `refreshDispatchReceiverSizes` has just brought up to date.
-fn indexDerivedApplications(self: *Self, list: *DerivedApplicationList) Allocator.Error!void {
-    if (self.derived_application_index_sizes != self.receiver_size_generation) {
+/// Index every application of `list` by the classes its arguments have now.
+/// Returns false when a row had to be normalized first, and the caller must
+/// ask again.
+fn indexDerivedApplications(self: *Self, list: *DerivedApplicationList, env: *Env) Allocator.Error!bool {
+    const revision = try self.canonical_key_writer.refreshStateClasses();
+    if (self.derived_application_index_revision != revision) {
         self.emptyDerivedApplicationIndex();
-        self.derived_application_index_sizes = self.receiver_size_generation;
+        self.derived_application_index_revision = revision;
     }
     if (list.epoch != self.derived_application_index_epoch) {
         list.indexed = .none;
         list.epoch = self.derived_application_index_epoch;
     }
-    // A later application comes before an earlier one of the same size.
+    // A later application comes before an earlier one of the same key.
     const added = &self.scratch_derived_applications;
     added.clearRetainingCapacity();
     var next: ?u32 = list.last;
@@ -67979,28 +67986,30 @@ fn indexDerivedApplications(self: *Self, list: *DerivedApplicationList) Allocato
     }
     while (added.pop()) |i| {
         const application = &self.derived_applications.items[i];
-        const entry = try self.derived_applications_by_size.getOrPut(self.gpa, try self.derivedApplicationSizeKey(application.group, application.nominal));
-        application.previous_same_size = if (entry.found_existing) .some(entry.value_ptr.*) else .none;
+        const key = try self.derivedApplicationKey(application.group, application.nominal, env) orelse return false;
+        const entry = try self.derived_applications_by_key.getOrPut(self.gpa, key);
+        application.previous_same_key = if (entry.found_existing) .some(entry.value_ptr.*) else .none;
         entry.value_ptr.* = i;
         list.indexed = .some(i);
     }
+    return true;
 }
 
 fn emptyDerivedApplicationIndex(self: *Self) void {
-    if (self.derived_applications_by_size.count() != 0) self.derived_applications_by_size.clearRetainingCapacity();
+    if (self.derived_applications_by_key.count() != 0) self.derived_applications_by_key.clearRetainingCapacity();
     self.derived_application_index_epoch += 1;
 }
 
-/// The key `derived_applications_by_size` holds an application under: its
-/// group and what `dispatchReceiverSize` measures of each argument. A cyclic
-/// argument has no measure, and is identical to no acyclic one.
-fn derivedApplicationSizeKey(self: *Self, group: DerivedApplicationGroup, nominal: types_mod.NominalType) Allocator.Error!u64 {
+/// The key `derived_applications_by_key` holds an application under: its group
+/// and the class of each argument. Null when a row had to be normalized first,
+/// which changes classes.
+fn derivedApplicationKey(self: *Self, group: DerivedApplicationGroup, nominal: types_mod.NominalType, env: *Env) Allocator.Error!?u64 {
     var hasher = std.hash.Wyhash.init(0);
     std.hash.autoHash(&hasher, group);
-    const args = types_mod.Store.getNominalArgsRange(nominal);
-    for (0..args.count) |offset| {
-        std.hash.autoHash(&hasher, try self.dispatchReceiverSize(self.types.getVarAt(args, @intCast(offset))));
+    for (self.types.sliceNominalArgs(nominal)) |arg| {
+        std.hash.autoHash(&hasher, try self.canonical_key_writer.stateClass(arg));
     }
+    if (try self.normalizeReportedDuplicateRow(null, env)) return null;
     return hasher.final();
 }
 
@@ -68129,7 +68138,7 @@ fn deriveComponentsWithin(
                     if (self.nominalIsBuiltinDecl(nominal, .box)) break :blk;
                     if (try self.derivedBackingDispatches(nominal, derivation)) {
                         std.debug.assert(!admit_rigids);
-                        if (try self.findDerivedApplication(nominal, derivation, parent_constraint.fn_var)) |earlier| {
+                        if (try self.findDerivedApplication(nominal, derivation, parent_constraint.fn_var, env)) |earlier| {
                             try self.component_derivations.append(self.gpa, .{ .child_fn_var = earlier, .parent_fn_var = parent_constraint.fn_var, .derivation = derivation, .kind = .repeated_application });
                             break :blk;
                         }

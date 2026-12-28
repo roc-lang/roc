@@ -590,6 +590,9 @@ pub fn Engine(comptime Adapter: type) type {
         /// Steps every walk has taken: items written and variable-map entries
         /// visited. A deterministic measure of keying cost for tests.
         work: u64 = 0,
+        /// Advances whenever a node may get another class than it had. While
+        /// it is unchanged, every classified node keeps its class.
+        revision: u64 = 0,
 
         // Request scratch.
         pending: std.ArrayListUnmanaged(u32) = .empty,
@@ -804,6 +807,7 @@ pub fn Engine(comptime Adapter: type) type {
         /// adapter's graph may have changed since the last request, unless
         /// every changed node is confirmed (`confirm`).
         pub fn reset(self: *Self) void {
+            self.revision += 1;
             if (self.dependents) |*dependents| dependents.clearRetainingCapacity();
             self.store.clearRetainingCapacity();
             self.node_info.clearRetainingCapacity();
@@ -825,6 +829,14 @@ pub fn Engine(comptime Adapter: type) type {
             const class = self.nodeClass(node);
             try self.summarizeClass(class);
             return self.summaries.items[self.classes.items[class].summary.get().?];
+        }
+
+        /// The class of `root`: two nodes classified in one `revision` share
+        /// one exactly when they denote the same tree over the same variables.
+        pub fn classFor(self: *Self, adapter: *Adapter, root: u32) Allocator.Error!u32 {
+            const node = adapter.resolve(root);
+            try self.classify(adapter, node);
+            return self.nodeClass(node);
         }
 
         /// The encoding of a reference to `root` from an encoding that has
@@ -899,6 +911,7 @@ pub fn Engine(comptime Adapter: type) type {
         /// others. Returns false when one's class lies on a cycle, and the
         /// caller must `reset`.
         pub fn forgetDependents(self: *Self, node: u32) Allocator.Error!bool {
+            self.revision += 1;
             const dependents = &self.dependents.?;
             self.pending.clearRetainingCapacity();
             try dependents.take(self.gpa, node, &self.pending);

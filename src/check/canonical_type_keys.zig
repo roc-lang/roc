@@ -359,11 +359,7 @@ pub const TypeWriter = struct {
     /// request a duplicate row cut short is asked again.
     pub fn dispatchStateKey(self: *TypeWriter, var_: Var) Allocator.Error!canonical.CanonicalTypeKey {
         if (!self.state_digester.adapter.store.classLogReadable()) return try self.freshDispatchStateKey(var_);
-        if (!try self.confirmStateKeys()) {
-            self.state_digester.engine.reset();
-            self.state_digester.adapter.parts_read.?.known.clearRetainingCapacity();
-            self.state_log.catchUp(self.state_digester.adapter.store);
-        }
+        if (!try self.confirmStateKeys()) self.forgetStateKeys();
         const key = (try self.state_digester.info(var_)).key;
         if (builtin.mode == .debug and self.state_digester.adapter.duplicate_row == null) {
             const counted = self.mode_digester.engine.work;
@@ -372,6 +368,33 @@ pub const TypeWriter = struct {
             std.debug.assert(self.mode_digester.adapter.duplicate_row == null and std.meta.eql(key, fresh));
         }
         return key;
+    }
+
+    /// Bring the classes `stateClass` answers from up to date with the types,
+    /// and return their revision: while it is unchanged, so is every class it
+    /// gave. The classes of types that did not change outlast a call while the
+    /// type store logs what writes change.
+    pub fn refreshStateClasses(self: *TypeWriter) Allocator.Error!u64 {
+        if (!self.state_digester.adapter.store.classLogReadable() or !try self.confirmStateKeys()) self.forgetStateKeys();
+        return self.state_digester.engine.revision;
+    }
+
+    /// The class of `var_`'s type, which it shares with exactly the types that
+    /// are the same tree over the same variables, whatever is required of
+    /// those. The types have not changed since `refreshStateClasses`. A request
+    /// a duplicate row cut short is asked again after another refresh.
+    pub fn stateClass(self: *TypeWriter, var_: Var) Allocator.Error!u32 {
+        errdefer self.state_digester.engine.reset();
+        return self.state_digester.engine.classFor(&self.state_digester.adapter, @backingInt(var_));
+    }
+
+    /// Forget every class and state key. The log says what changes from here
+    /// on, if it can be read.
+    fn forgetStateKeys(self: *TypeWriter) void {
+        const adapter = &self.state_digester.adapter;
+        self.state_digester.engine.reset();
+        adapter.parts_read.?.known.clearRetainingCapacity();
+        if (adapter.store.classLogReadable()) self.state_log.catchUp(adapter.store) else self.state_log = .{};
     }
 
     /// Take the logged changes into account, forgetting the nodes whose state
@@ -1891,6 +1914,50 @@ test "dispatch state keys kept while changes are logged are those of a fresh wal
     // The variable comes to hold the pair around it.
     try store.setVarContent(element, .{ .structure = .{ .tuple = .{ .elems = try store.appendVars(&.{ pair, pair }) } } });
     try Expect.fresh(&writer, &store, &env, &all);
+}
+
+test "types share a state class exactly when they are the same tree over the same variables" {
+    const allocator = std.testing.allocator;
+    var env = try ModuleEnv.init(allocator, "");
+    defer env.deinit();
+    var store = try TypeStore.initCapacity(allocator, 32, 16);
+    defer store.deinit();
+    const x = try store.fresh();
+    const y = try store.fresh();
+    var pairs: [3]Var = undefined;
+    for (&pairs, [_]Var{ x, x, y }) |*pair, second| {
+        const parts = try store.appendVars(&.{ x, second });
+        pair.* = try store.freshFromContent(.{ .structure = .{ .tuple = .{ .elems = parts } } });
+    }
+    var writer = TypeWriter.init(allocator, &store, &env);
+    defer writer.deinit();
+
+    const Expect = struct {
+        fn classes(w: *TypeWriter, vars: [3]Var, third_differs: bool) error{ OutOfMemory, TestExpectedEqual }!void {
+            const first = try w.stateClass(vars[0]);
+            try std.testing.expectEqual(first, try w.stateClass(vars[1]));
+            try std.testing.expectEqual(third_differs, first != try w.stateClass(vars[2]));
+        }
+    };
+    // Without a log every refresh starts over.
+    const unlogged = try writer.refreshStateClasses();
+    try Expect.classes(&writer, pairs, true);
+    try std.testing.expect(unlogged != try writer.refreshStateClasses());
+    try Expect.classes(&writer, pairs, true);
+
+    _ = store.beginClassLog();
+    defer store.endClassLog();
+    _ = try writer.refreshStateClasses();
+    try Expect.classes(&writer, pairs, true);
+    // A change to a type no class was asked about changes none.
+    const logged = try writer.refreshStateClasses();
+    try store.setVarContent(try store.fresh(), .{ .structure = .empty_record });
+    try std.testing.expectEqual(logged, try writer.refreshStateClasses());
+    try Expect.classes(&writer, pairs, true);
+    // The two variables become one, so all three pairs are the same type.
+    try store.union_(x, y, .{ .content = .{ .flex = types.Flex.init() }, .rank = types.Rank.outermost });
+    try std.testing.expect(logged != try writer.refreshStateClasses());
+    try Expect.classes(&writer, pairs, false);
 }
 
 test "a logged change forgets only the state keys built on the changed type" {
