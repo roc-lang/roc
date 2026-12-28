@@ -179,6 +179,74 @@ test "methods may use their own parameters and locals, top-level values, sibling
     try std.testing.expectEqual(@as(usize, 3), test_env.checker.promotedLocalProcedures().len);
 }
 
+test "a method and a local function it calls read local names for functions and constants" {
+    var test_env = try TestEnv.init("Test",
+        \\helper = |x| x
+        \\limit = 5.U64
+        \\
+        \\make = |n| {
+        \\    again = helper
+        \\    chained = again
+        \\    most = limit
+        \\    call = |x| chained(x)
+        \\    Counter := { count : U64 }.{
+        \\        value = |counter| later(call(again(counter.count + most)))
+        \\        later = chained
+        \\    }
+        \\    Counter.{ count: n }
+        \\}
+        \\main = make(1).value()
+    );
+    defer test_env.deinit();
+
+    try test_env.assertNoErrors();
+    try test_env.assertDefType("main", "U64");
+    try std.testing.expectEqual(@as(usize, 2), test_env.checker.promotedLocalProcedures().len);
+}
+
+test "a local name's annotation holds where a method reads the name" {
+    var test_env = try TestEnv.init("Test",
+        \\helper = |x| x
+        \\
+        \\make = |n| {
+        \\    again : U8 -> U8
+        \\    again = helper
+        \\    renamed = again
+        \\    Counter := { count : U64 }.{
+        \\        early = |_counter| (again(0), later(1))
+        \\        later : U16 -> U16
+        \\        later = helper
+        \\        value = |counter| (renamed(2), helper(counter.count))
+        \\    }
+        \\    Counter.{ count: n }
+        \\}
+        \\main = (make(1).early(), make(1).value())
+    );
+    defer test_env.deinit();
+
+    try test_env.assertNoErrors();
+    try test_env.assertDefType("main", "((U8, U16), (U8, U64))");
+}
+
+test "a method using a local name against its annotation is a type mismatch" {
+    var test_env = try TestEnv.init("Test",
+        \\helper = |x| x
+        \\
+        \\make = |n| {
+        \\    again : U8 -> U8
+        \\    again = helper
+        \\    Counter := { count : U64 }.{
+        \\        value : Counter -> U8
+        \\        value = |counter| again(counter.count)
+        \\    }
+        \\    Counter.{ count: n }
+        \\}
+    );
+    defer test_env.deinit();
+
+    try test_env.assertOneTypeError("Type Mismatch");
+}
+
 test "method naming an enclosing type variable captures nothing" {
     var test_env = try TestEnv.init("Test",
         \\wrap : a -> List(a)
