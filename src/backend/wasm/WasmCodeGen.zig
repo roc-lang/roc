@@ -1373,7 +1373,7 @@ fn addRcHelperFunctionSymbol(
     helper_key: RcHelperKey,
     atomicity: RcAtomicity,
 ) Allocator.Error!SymbolIndex {
-    const name = layout.rc_helper.symbolName(self.allocator, self.layout_store, helper_key, if (atomicity == .atomic) .atomic else .single_thread) catch return error.OutOfMemory;
+    const name = layout.rc_helper.symbolName(self.allocator, self.layout_store, helper_key, if (atomicity == .atomic) .atomic else .single_thread, .any) catch return error.OutOfMemory;
     errdefer self.allocator.free(name);
     try self.function_symbol_names.append(self.allocator, name);
     return try self.addTrackedDefinedFunctionSymbol(
@@ -3668,8 +3668,6 @@ const WasmPlanExtra = struct {
                 .tag,
                 .list,
                 .box,
-                .slot_alloc,
-                .slot_store,
                 .eq,
                 .hash,
                 .inspect,
@@ -10175,22 +10173,6 @@ fn generateDyn(self: *Self, target_or_null: ?ProcLocalId, op: LIR.DynOp) Allocat
             try self.emitI32Const(@intCast(self.store.getLocalSpan(l.elems).len));
             try self.emitLocalGet(elems);
             try self.emitBoxyRuntimeCall(.build_list);
-            try self.finishTarget(dst, t);
-        },
-        .slot_alloc => |s| {
-            const t = try self.dynTarget(dst);
-            try self.emitProcLocal(s.desc);
-            try self.emitTargetAddress(t);
-            try self.emitBoxyRuntimeCall(.slot_alloc);
-            try self.finishTarget(dst, t);
-        },
-        .slot_store => |s| {
-            const t = try self.dynTarget(dst);
-            try self.emitProcLocal(s.desc);
-            try self.emitBytesAddress(s.slot);
-            try self.emitBytesAddress(s.value);
-            try self.emitTargetAddress(t);
-            try self.emitBoxyRuntimeCall(.slot_store);
             try self.finishTarget(dst, t);
         },
         .box => |b| {
