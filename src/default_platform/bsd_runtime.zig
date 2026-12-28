@@ -1,7 +1,8 @@
 //! Freestanding FreeBSD and NetBSD runtime for the build-only default app platform.
 //!
-//! The runtime owns process startup and reaches the kernel directly, so default
-//! apps for these targets can be cross-linked without a BSD libc or sysroot.
+//! The runtime owns process startup, relocating the static PIE itself, and
+//! reaches the kernel directly, so default apps for these targets can be
+//! cross-linked without a BSD libc or sysroot.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -9,26 +10,17 @@ const default_platform_options = @import("default_platform_options");
 
 const RocStr = @import("roc_str_view").RocStr;
 const RocList = @import("roc_str_view").RocList;
-const raw_pages = @import("raw_pages");
 const roc_args = @import("roc_args");
 const shim_symbols = @import("shim_symbols");
+const static_pie = @import("static_pie");
+const page_heap = @import("page_heap.zig");
 const runtime_shared = @import("runtime_shared.zig");
 const SourceFrame = runtime_shared.SourceFrame;
-const normalizedAlignment = runtime_shared.normalizedAlignment;
-const alignForward = runtime_shared.alignForward;
-const defaultTrunc = runtime_shared.defaultTrunc;
-const defaultMemcpy = runtime_shared.defaultMemcpy;
-const defaultMemmove = runtime_shared.defaultMemmove;
-const defaultMemset = runtime_shared.defaultMemset;
 
 pub const panic = std.debug.no_panic;
 
 const stdout_fd: usize = 1;
 const stderr_fd: usize = 2;
-/// Every Roc allocation is preceded by two words: the distance back to the
-/// start of its heap block, and the heap block's length.
-const allocation_header_words = 2;
-const allocation_header_size = allocation_header_words * @sizeOf(usize);
 
 const BsdOs = enum { freebsd, netbsd };
 const bsd_os: BsdOs = if (builtin.os.tag == .freebsd)
@@ -53,11 +45,6 @@ const roc_default_start_main: *const fn (RocList) callconv(.c) i32 =
     @extern(*const fn (RocList) callconv(.c) i32, .{ .name = shim_symbols.roc_default_start_main });
 
 comptime {
-    @export(&defaultMemcpy, .{ .name = "memcpy", .linkage = .weak });
-    @export(&defaultMemmove, .{ .name = "memmove", .linkage = .weak });
-    @export(&defaultMemset, .{ .name = "memset", .linkage = .weak });
-    @export(&defaultTrunc, .{ .name = "trunc", .linkage = .weak });
-
     @export(&runtimeInit, .{ .name = shim_symbols.roc_default_runtime_init });
     @export(&rocDbg, .{ .name = shim_symbols.roc_dbg });
     @export(&rocExpectFailed, .{ .name = shim_symbols.roc_expect_failed });
@@ -108,7 +95,16 @@ comptime {
 /// into 1, matching the other default-platform runtimes.
 var inline_expect_failed: bool = false;
 
+fn bsdRelocate(argc: usize, argv: [*][*:0]u8) callconv(.c) void {
+    @disableInstrumentation();
+    static_pie.relocate(argc, argv);
+}
+
 fn bsdStartMain(argc: usize, argv: [*][*:0]u8) callconv(.c) noreturn {
+    @disableInstrumentation();
+    // No program interpreter applies the executable's relative relocations,
+    // so they must be applied before anything reads a stored pointer.
+    bsdRelocate(argc, argv);
     runtimeInit();
     const args = roc_args.fromPosixArgv(argc, argv, &rocAlloc) orelse {
         writeLiteral(stderr_fd, "Unable to allocate command-line arguments\n");
@@ -119,14 +115,23 @@ fn bsdStartMain(argc: usize, argv: [*][*:0]u8) callconv(.c) noreturn {
     rawExit(@intCast(status));
 }
 
+/// The register holding the address of the kernel's initial process stack
+/// (argc, then the argv, envp and auxiliary vectors) at process entry.
+/// FreeBSD passes that address in %rdi and sets %rsp to
+/// `((stack - 8) & ~0xF) + 8`, which is 8 bytes below argc whenever the
+/// stack address is a multiple of 16. NetBSD passes it in %rsp.
+const initial_stack_register = switch (bsd_os) {
+    .freebsd => "rdi",
+    .netbsd => "rsp",
+};
+
 fn bsdStartX86_64() callconv(.naked) noreturn {
-    asm volatile (
-        \\movq %%rsp, %%rbx
-        \\andq $-16, %%rsp
-        \\movq (%%rbx), %%rdi
-        \\leaq 8(%%rbx), %%rsi
-        \\call roc_default_bsd_start_main
-        \\ud2
+    asm volatile ("movq %%" ++ initial_stack_register ++ ", %%rbx\n" ++
+            \\andq $-16, %%rsp
+            \\movq (%%rbx), %%rdi
+            \\leaq 8(%%rbx), %%rsi
+            \\call roc_default_bsd_start_main
+            \\ud2
     );
 }
 
@@ -205,103 +210,21 @@ fn outOfMemory() noreturn {
 }
 
 fn rocAlloc(length: usize, alignment: usize) callconv(.c) *anyopaque {
-    const byte_alignment = normalizedAlignment(alignment);
-    const prefix = alignForward(allocation_header_size, byte_alignment);
-    const raw_len = prefix + length;
-    const raw = heapAlloc(raw_len) orelse outOfMemory();
-    const user = raw + prefix;
-    storeAllocationHeader(user, prefix, raw_len);
-    return @ptrCast(user);
+    return @ptrCast(page_heap.alloc(length, alignment) orelse outOfMemory());
 }
 
 fn rocRealloc(ptr: *anyopaque, new_length: usize, alignment: usize) callconv(.c) *anyopaque {
-    const old_user: [*]u8 = @ptrCast(ptr);
-    const prefix = allocationHeaderValue(old_user, 0);
-    const old_raw_len = allocationHeaderValue(old_user, 1);
-    const new_raw_len = prefix + new_length;
-    if (heapResizeInPlace(old_raw_len, new_raw_len)) {
-        allocationHeaderPtr(old_user, 1).* = new_raw_len;
-        return ptr;
-    }
-
-    const new_ptr = rocAlloc(new_length, alignment);
-    const new_user: [*]u8 = @ptrCast(new_ptr);
-    const copy_len = @min(old_raw_len - prefix, new_length);
-    var i: usize = 0;
-    while (i < copy_len) : (i += 1) new_user[i] = old_user[i];
-    rocDealloc(ptr, alignment);
-    return new_ptr;
+    return @ptrCast(page_heap.realloc(@ptrCast(ptr), new_length, alignment) orelse outOfMemory());
 }
 
 fn rocDealloc(ptr: *anyopaque, _: usize) callconv(.c) void {
-    const user: [*]u8 = @ptrCast(ptr);
-    const prefix = allocationHeaderValue(user, 0);
-    const raw_len = allocationHeaderValue(user, 1);
-    heapFree(user - prefix, raw_len);
+    page_heap.free(@ptrCast(ptr));
 }
 
-// Heap blocks up to `max_slot_size` bytes come from power-of-two slots carved
-// out of `heap_chunk_size` chunks, and each slot size keeps a free list so a
-// freed slot is reused without a syscall. Chunks are page-aligned and every
-// slot sits at a multiple of its own size within its chunk, so a slot is
-// aligned to its size up to the page size; a block's length already covers its
-// alignment, so the slot that holds it is aligned enough. Larger blocks map
-// their own pages.
-const heap_chunk_size: usize = 64 * 1024;
-const min_slot_shift = 4;
-const max_slot_shift = 15;
-const max_slot_size: usize = 1 << max_slot_shift;
-const slot_class_count = max_slot_shift - min_slot_shift + 1;
-
-var slot_free_lists: [slot_class_count]?[*]u8 = @splat(null);
-var slot_bump_next: [slot_class_count]usize = @splat(0);
-var slot_bump_end: [slot_class_count]usize = @splat(0);
-
-fn slotClass(raw_len: usize) usize {
-    const shift = @max(min_slot_shift, std.math.log2_int_ceil(usize, raw_len));
-    return shift - min_slot_shift;
-}
-
-fn slotSize(class: usize) usize {
-    return @as(usize, 1) << @intCast(class + min_slot_shift);
-}
-
-fn slotFreeListNext(slot: [*]u8) *?[*]u8 {
-    return @ptrCast(@alignCast(slot));
-}
-
-fn heapAlloc(raw_len: usize) ?[*]u8 {
-    if (raw_len > max_slot_size) return raw_pages.map(raw_len);
-    const class = slotClass(raw_len);
-    if (slot_free_lists[class]) |slot| {
-        slot_free_lists[class] = slotFreeListNext(slot).*;
-        return slot;
-    }
-    if (slot_bump_next[class] == slot_bump_end[class]) {
-        const chunk = raw_pages.map(heap_chunk_size) orelse return null;
-        slot_bump_next[class] = @intFromPtr(chunk);
-        slot_bump_end[class] = @intFromPtr(chunk) + heap_chunk_size;
-    }
-    const slot: [*]u8 = @ptrFromInt(slot_bump_next[class]);
-    slot_bump_next[class] += slotSize(class);
-    return slot;
-}
-
-fn heapResizeInPlace(old_raw_len: usize, new_raw_len: usize) bool {
-    if (old_raw_len > max_slot_size or new_raw_len > max_slot_size) return false;
-    return slotClass(old_raw_len) == slotClass(new_raw_len);
-}
-
-fn heapFree(raw: [*]u8, raw_len: usize) void {
-    if (raw_len > max_slot_size) {
-        raw_pages.unmap(raw, raw_len);
-        return;
-    }
-    const class = slotClass(raw_len);
-    slotFreeListNext(raw).* = slot_free_lists[class];
-    slot_free_lists[class] = raw;
-}
-
+// Besides `%rax`, an x86-64 `syscall` changes `%rcx` and `%r11`, and on
+// FreeBSD it zeroes `%r8`-`%r10` while on NetBSD it returns a second value in
+// `%rdx`. Both report failure in the carry flag, which Zig's inline assembly
+// always clobbers.
 fn rawSyscall1(number: usize, arg1: usize) usize {
     return asm volatile (
         \\syscall
@@ -311,21 +234,24 @@ fn rawSyscall1(number: usize, arg1: usize) usize {
         : [ret] "={rax}" (-> usize),
         : [number] "{rax}" (number),
           [arg1] "{rdi}" (arg1),
-        : .{ .rcx = true, .r11 = true, .memory = true });
+        : .{ .rcx = true, .rdx = true, .r8 = true, .r9 = true, .r10 = true, .r11 = true, .memory = true });
 }
 
 fn rawSyscall3(number: usize, arg1: usize, arg2: usize, arg3: usize) usize {
-    return asm volatile (
+    var rdx: usize = undefined;
+    const ret = asm volatile (
         \\syscall
         \\jnc 1f
         \\negq %%rax
         \\1:
         : [ret] "={rax}" (-> usize),
+          [rdx] "={rdx}" (rdx),
         : [number] "{rax}" (number),
           [arg1] "{rdi}" (arg1),
           [arg2] "{rsi}" (arg2),
           [arg3] "{rdx}" (arg3),
-        : .{ .rcx = true, .r11 = true, .memory = true });
+        : .{ .rcx = true, .r8 = true, .r9 = true, .r10 = true, .r11 = true, .memory = true });
+    return ret;
 }
 
 fn rawExit(code: usize) noreturn {
@@ -357,18 +283,4 @@ fn writeUnsigned(fd: usize, value: anytype) void {
 
 fn exitFailure() noreturn {
     rawExit(1);
-}
-
-fn storeAllocationHeader(user: [*]u8, prefix: usize, raw_len: usize) void {
-    allocationHeaderPtr(user, 0).* = prefix;
-    allocationHeaderPtr(user, 1).* = raw_len;
-}
-
-fn allocationHeaderValue(user: [*]u8, index: usize) usize {
-    return allocationHeaderPtr(user, index).*;
-}
-
-fn allocationHeaderPtr(user: [*]u8, index: usize) *usize {
-    const byte_offset = (allocation_header_words - index) * @sizeOf(usize);
-    return @ptrCast(@alignCast(user - byte_offset));
 }

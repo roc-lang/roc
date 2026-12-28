@@ -644,11 +644,11 @@ static inline RocStr ProcHandleCloseResult_payload_err(const ProcHandleCloseResu
 
 // Platform Type Aliases
 
-typedef HostTree HostTreeNode;
+typedef HostTree* HostTreeNode;
 typedef ProcHandlePollResult ProcHandleReadExactlyResult;
-typedef Iter HostReleaseBoxedIterArg0;
+typedef Iter* HostReleaseBoxedIterArg0;
 typedef TryType20 IterLenIfKnownResult;
-typedef Stream HostReleaseBoxedStreamArg0;
+typedef Stream* HostReleaseBoxedStreamArg0;
 typedef TryType20 StreamLenIfKnownResult;
 
 // Hosted Function Infrastructure
@@ -660,7 +660,7 @@ typedef void (*HostedFn)(void);
 
 // Hosted Function Count
 
-#define HOSTED_FUNCTION_COUNT 32
+#define HOSTED_FUNCTION_COUNT 33
 
 
 #define HOSTED_IDX_BUILDER_PRINT_VALUE 0
@@ -695,6 +695,7 @@ typedef void (*HostedFn)(void);
 #define HOSTED_IDX_STDOUT_LINE 29
 #define HOSTED_IDX_HOST_RELEASE_BOXED_ITER 30
 #define HOSTED_IDX_HOST_RELEASE_BOXED_STREAM 31
+#define HOSTED_IDX_HOST_UNWIND_CHECK 32
 
 // Argument Structures
 
@@ -1105,7 +1106,7 @@ extern void roc_host_store_boxed(RocErasedCallable arg0);
 /* Host.store_seed!: Box(rigid) => {} */
 extern void roc_host_store_seed(RocBox arg0);
 
-/* Host.take_seed!: {} => Box(rigid) */
+/* Host.take_seed!: Host.SeedType(rigid) => Box(rigid) */
 extern RocBox roc_host_take_seed(void);
 
 /* Host.stored_boxed_call!: I64 => I64 */
@@ -1156,6 +1157,9 @@ extern void roc_host_release_boxed_iter(Iter* arg0);
 /* Host.release_boxed_stream!: Box(Stream(U8)) => {} */
 extern void roc_host_release_boxed_stream(Stream* arg0);
 
+/* Host.unwind_check!: {} => Str */
+extern RocStr roc_host_unwind_check(void);
+
 
 // Provided Symbols
 
@@ -1202,6 +1206,7 @@ typedef struct {
     HostedFn stdout_line_bang;  /* index 29, C name: stdout_line */
     HostedFn host_release_boxed_iter_bang;  /* index 30, C name: host_release_boxed_iter */
     HostedFn host_release_boxed_stream_bang;  /* index 31, C name: host_release_boxed_stream */
+    HostedFn host_unwind_check_bang;  /* index 32, C name: host_unwind_check */
 } HostedFunctions;
 
 

@@ -44,7 +44,7 @@ MISSING METHOD - statement_while_condition_requirement.md:13:8:13:12
 			(line-break)
 			(source-region (file "statement_while_condition_requirement.md") (start 2 14) (end 2 15) (annotation error) (line-text "\tg = |a| a + 0"))
 			(line-break)
-			(reflow "The type was determined to be:")
+			(reflow "Other code expects this to have the type:")
 			(line-break)
 			(line-break)
 			(annotation-start code-block)
@@ -110,7 +110,7 @@ MISSING METHOD - statement_while_condition_requirement.md:13:8:13:12
 			(line-break)
 			(source-region (file "statement_while_condition_requirement.md") (start 12 14) (end 12 15) (annotation error) (line-text "\tg = |a| a + 0"))
 			(line-break)
-			(reflow "The type was determined to be:")
+			(reflow "Other code expects this to have the type:")
 			(line-break)
 			(line-break)
 			(annotation-start code-block)
@@ -259,7 +259,7 @@ NO CHANGE
 					(e-lambda
 						(args
 							(p-assign (ident "a")))
-						(e-dispatch-call (method "plus") (constraint-fn-var 255)
+						(e-dispatch-call (method "plus") (constraint-fn-var 252)
 							(receiver
 								(e-lookup-local
 									(p-assign (ident "a"))))
@@ -289,7 +289,7 @@ NO CHANGE
 					(e-lambda
 						(args
 							(p-assign (ident "a")))
-						(e-dispatch-call (method "plus") (constraint-fn-var 305)
+						(e-dispatch-call (method "plus") (constraint-fn-var 298)
 							(receiver
 								(e-lookup-local
 									(p-assign (ident "a"))))

@@ -5,7 +5,7 @@ can have different types. Tuples are useful when you want to group a few values 
 giving each one a name (like you would in a [record](records)) would be more trouble than it's
 worth.
 
-## [Tuple Literals](#tuple-literals) {#tuple-literals}
+## Tuple Literals {#tuple-literals}
 
 Tuple literals are written with parentheses and comma-separated values:
 
@@ -21,7 +21,7 @@ Tuples have at least two elements. A single value in parentheses is just that va
 x = (42)  # This is just 42, not a tuple
 ```
 
-## [Accessing Tuple Elements](#accessing-tuple-elements) {#accessing-tuple-elements}
+## Accessing Tuple Elements {#accessing-tuple-elements}
 
 Tuple elements are accessed using dot notation with a zero-based numeric index:
 
@@ -54,7 +54,7 @@ needs to know which element you're accessing in order to know what type you get 
 means there's no such thing as an out-of-bounds tuple access at runtime; using an index that's
 too big is a compile-time error.)
 
-## [Tuple Types](#tuple-types) {#tuple-types}
+## Tuple Types {#tuple-types}
 
 Tuple types are written with parentheses containing comma-separated types:
 
@@ -68,7 +68,7 @@ mixed = ("hello", 42, True)
 
 Each position in a tuple can have a different type, and the type of each position is part of the tuple's type.
 
-## [Destructuring Tuples](#destructuring-tuples) {#destructuring-tuples}
+## Destructuring Tuples {#destructuring-tuples}
 
 Tuples can be destructured in assignments and pattern matching:
 
@@ -89,7 +89,7 @@ describe_point = |point|
     }
 ```
 
-## [Tuples vs Records](#tuples-vs-records) {#tuples-vs-records}
+## Tuples vs Records {#tuples-vs-records}
 
 Tuples and [records](records) are very similar. Both group a fixed number of values together,
 the values can have different types, and neither one involves a heap allocation. The difference is

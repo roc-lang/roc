@@ -228,6 +228,20 @@ fn assertValidTitleAndDescription(title: []const u8, description: []const u8) vo
 
 /// A structured report containing error information and formatted content.
 pub const Report = struct {
+    /// What a report is about, set where the report is created. Commands that
+    /// draw conclusions from a failed compilation read this rather than a
+    /// report's title or text.
+    pub const Cause = enum {
+        /// The compiler rejected a module's source text: a syntax, naming,
+        /// import, type or compile-time evaluation problem.
+        source,
+        /// Anything other than a rejection of source text: a missing or
+        /// unreadable file, a package that could not be resolved or fetched,
+        /// an invalid invocation or configuration, a feature the compiler
+        /// does not implement yet, or an internal failure.
+        build,
+    };
+
     title: []const u8,
     /// One-sentence summary shown below the terminal header, below the title
     /// in markdown/HTML, or first in LSP. Rich content preserves inline code,
@@ -235,20 +249,45 @@ pub const Report = struct {
     /// that need inline styling pass `""` and add to this document directly.
     headline: Document,
     severity: Severity,
+    cause: Cause,
     document: Document,
     /// The file a report is about as a whole, for a report that has no source
     /// region because nothing in the file's text is the problem (for example,
     /// a definition the file lacks). Renderers name it in place of a position.
     /// Owned by `owned_strings`.
     file: ?[]const u8,
+    /// The 1-based position in `file` the report is about, for a report that
+    /// shows the source there itself instead of through a source region.
+    file_position: ?FilePosition = null,
+    /// Whether the report says that a top-level `expect` performs effects.
+    /// Set where the report is created. `roc repl` holds each input in an
+    /// `expect` and runs the input in an `expect!` instead when this is all
+    /// that checking found wrong with it.
+    expect_performs_effects: bool = false,
+    /// Set when the report says that an `expect!` cannot run because its
+    /// platform has no isolated-effects host. Set where the report is
+    /// created; `roc repl` says the same of the input it held in that
+    /// `expect!`.
+    lacks_isolated_effects_host: ?IsolatedEffectsHostLack = null,
     allocator: Allocator,
 
-    pub fn init(allocator: Allocator, title: []const u8, headline: []const u8, severity: Severity) Allocator.Error!Report {
+    /// What `lacks_isolated_effects_host` records.
+    pub const IsolatedEffectsHostLack = struct {
+        /// The platform's root file. Owned by `owned_strings`.
+        platform_path: []const u8,
+        /// Where in its module's source the `expect!` begins.
+        expect_offset: u32,
+    };
+
+    pub const FilePosition = struct { line: u32, column: u32 };
+
+    pub fn init(allocator: Allocator, title: []const u8, headline: []const u8, severity: Severity, cause: Cause) Allocator.Error!Report {
         assertValidTitleAndDescription(title, headline);
         var report = Report{
             .title = title,
             .headline = Document.init(allocator),
             .severity = severity,
+            .cause = cause,
             .document = Document.init(allocator),
             .file = null,
             .allocator = allocator,
@@ -268,8 +307,9 @@ pub const Report = struct {
         path: []const u8,
         after: []const u8,
         severity: Severity,
+        cause: Cause,
     ) Allocator.Error!Report {
-        var report = try init(allocator, title, "", severity);
+        var report = try init(allocator, title, "", severity, cause);
         errdefer report.deinit();
         try report.headline.addReflowingText(before);
         try report.headline.addAnnotated(path, .path);
@@ -293,6 +333,13 @@ pub const Report = struct {
     /// source region already names its file there, so it never has one.
     pub fn setFile(self: *Report, path: []const u8) Allocator.Error!void {
         self.file = try self.addOwnedString(path);
+    }
+
+    /// Mark the report as being about one position in `path`, whose source
+    /// the report's own content shows.
+    pub fn setFilePosition(self: *Report, path: []const u8, position: FilePosition) Allocator.Error!void {
+        try self.setFile(path);
+        self.file_position = position;
     }
 
     /// Render the report to the specified writer and target format.
@@ -373,40 +420,55 @@ pub const Report = struct {
         try self.document.addLineBreak();
     }
 
+    /// Where a report's diagnostic location is.
+    pub const Location = struct {
+        /// The highlighted region, in 1-based display coordinates.
+        region: RegionInfo,
+        /// The file the region is in, or null for source that has no name.
+        filename: ?[]const u8,
+    };
+
     /// Extract region information from the document elements.
     /// Returns the first highlighted region in 1-based display coordinates,
     /// or null if none exists. Context surrounding an underline is not part
     /// of the diagnostic location.
     pub fn getRegionInfo(self: *const Report) ?RegionInfo {
+        const location = self.getLocation() orelse return null;
+        return location.region;
+    }
+
+    /// The region `getRegionInfo` returns, and the file it is in: a report
+    /// about one module can highlight the source of another.
+    pub fn getLocation(self: *const Report) ?Location {
         for (self.document.elements.items) |element| {
             switch (element) {
                 .source_code_region => |region_data| {
-                    return RegionInfo{
+                    return .{ .filename = region_data.filename, .region = .{
                         .start_line_idx = region_data.start_line,
                         .start_col_idx = region_data.start_column,
                         .end_line_idx = region_data.end_line,
                         .end_col_idx = region_data.end_column,
-                    };
+                    } };
                 },
                 .source_code_with_underlines => |underlines_data| {
                     if (underlines_data.underline_regions.len == 0) continue;
                     const region = underlines_data.underline_regions[0];
-                    return RegionInfo{
+                    return .{ .filename = underlines_data.display_region.filename, .region = .{
                         .start_line_idx = region.start_line,
                         .start_col_idx = region.start_column,
                         .end_line_idx = region.end_line,
                         .end_col_idx = region.end_column,
-                    };
+                    } };
                 },
                 .source_code_multi_region => |multi| {
                     if (multi.regions.len == 0) continue;
                     const region = multi.regions[0];
-                    return RegionInfo{
+                    return .{ .filename = multi.filename, .region = .{
                         .start_line_idx = region.start_line,
                         .start_col_idx = region.start_column,
                         .end_line_idx = region.end_line,
                         .end_col_idx = region.end_column,
-                    };
+                    } };
                 },
                 .text,
                 .annotated,
@@ -468,7 +530,7 @@ test "Report description validation checks trimming" {
 }
 
 test "Report basic functionality" {
-    var report = try Report.init(testing.allocator, "Test Error", "Something went wrong in the test.", .runtime_error);
+    var report = try Report.init(testing.allocator, "Test Error", "Something went wrong in the test.", .runtime_error, .source);
     defer report.deinit();
 
     try report.document.addText("This is a test error message.");
@@ -478,7 +540,7 @@ test "Report basic functionality" {
 }
 
 test "Report diagnostic location uses the underline rather than its context" {
-    var report = try Report.init(testing.allocator, "Type Mismatch", "", .runtime_error);
+    var report = try Report.init(testing.allocator, "Type Mismatch", "", .runtime_error, .source);
     defer report.deinit();
     try report.document.addSourceCodeWithUnderlines(.{
         .line_text = "match value {\n    A(_) => 1\n}",

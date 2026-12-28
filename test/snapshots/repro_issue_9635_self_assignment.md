@@ -75,7 +75,7 @@ main! = |_args| Ok({})
 (can-ir
 	(d-let
 		(p-assign (ident "echo!"))
-		(e-hosted-lambda (symbol "echo!")
+		(e-hosted-lambda (symbol "roc_default_echo_line")
 			(args
 				(p-assign (ident "_echo_arg"))))
 		(annotation
@@ -89,9 +89,9 @@ main! = |_args| Ok({})
 			(e-block
 				(s-let
 					(p-assign (ident "total"))
-					(e-dispatch-call (method "plus") (constraint-fn-var 251)
+					(e-dispatch-call (method "plus") (constraint-fn-var 238)
 						(receiver
-							(e-dispatch-call (method "plus") (constraint-fn-var 250)
+							(e-dispatch-call (method "plus") (constraint-fn-var 237)
 								(receiver
 									(e-lookup-local
 										(p-assign (ident "base"))))

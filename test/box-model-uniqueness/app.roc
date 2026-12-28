@@ -8,13 +8,13 @@ Model : {
 }
 
 main = {
-    init: |{}| {
+    init: || {
         points: List.repeat(0.0.F32, 4096),
         trail: List.reserve(List.repeat(0.0.F32, 32), 16),
         cursor: 0,
         pattern: Set,
     },
-    init_append: |{}| {
+    init_append: || {
         points: List.reserve(List.repeat(0.0.F32, 4096), 16),
         trail: List.reserve(List.repeat(0.0.F32, 32), 16),
         cursor: 0,

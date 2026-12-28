@@ -1,0 +1,30 @@
+Iter.append elemsIterPipeline
+Iter.collect elemsIterPipeline
+Iter.concat elemsIterPipeline
+Iter.custom elemsIterPipeline,iterCustom
+Iter.drop_first elemsIterPipeline
+Iter.drop_if elemsIterPipeline
+Iter.empty elemsIterPipeline
+Iter.first elemsIterPipeline
+Iter.fold elemsIterPipeline
+Iter.iter elemsIterPipeline
+Iter.join_map elemsIterPipeline
+Iter.keep_errs elemsIterPipeline
+Iter.keep_if elemsIterPipeline
+Iter.keep_oks elemsIterPipeline
+Iter.len_if_known elemsIterPipeline,iterCustom
+Iter.map elemsIterPipeline,iterCustom
+Iter.max elemsIterPipeline
+Iter.min elemsIterPipeline
+Iter.next elemsIterPipeline,iterCustom
+Iter.prepended elemsIterPipeline
+Iter.product elemsIterPipeline
+Iter.single elemsIterPipeline
+# Iter.step is a field of the opaque `Iter` record (`Iter(item) :: {...}`),
+# not a function, so it needs no entry. User code reaches it only through
+# Iter.next, covered by elemsIterPipeline.
+Iter.step_by elemsIterPipeline
+Iter.stream elemsIterPipeline
+Iter.sum elemsIterPipeline
+Iter.take_first elemsIterPipeline
+Iter.with_index elemsIterPipeline

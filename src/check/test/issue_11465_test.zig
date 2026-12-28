@@ -48,7 +48,7 @@ test "issue 11465: record-builder suffix uses the innermost type of that name, e
     ;
     var test_env = try TestEnv.init("Test", source);
     defer test_env.deinit();
-    try test_env.assertNoErrors();
+    try test_env.assertOnlyTypesShadowed(&.{.{ .name = "Inner", .line = 7, .original_line = 1 }});
 }
 
 test "issue 11465: record-builder suffix naming a type variable alias is reported as not implemented" {

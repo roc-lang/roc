@@ -24,7 +24,7 @@ const max_text_file_size = 4 * MiB;
 const binary_extensions: []const []const u8 = &.{
     ".ico",  ".png",   ".webp", ".jpg",  ".jpeg",  ".gif", ".bin",
     ".o",    ".obj",   ".bc",   ".a",    ".lib",   ".dll", ".so",
-    ".so.6", ".dylib", ".wasm", ".rlib", ".rmeta",
+    ".so.6", ".dylib", ".wasm", ".rlib", ".rmeta", ".zst",
 };
 
 const TermColor = struct {
@@ -956,6 +956,7 @@ fn tidyBannedCoreCtxCreation(file: SourceFile, errors: *Errors) void {
         "src/lsp/syntax.zig",
         "src/ctx/CoreCtx.zig",
         "test/downstream-compiler/main.zig",
+        "test/fuzzing/ground_sharing_differential.zig",
     };
 
     // Don't ban ourselves (this file contains the banned strings as literals)

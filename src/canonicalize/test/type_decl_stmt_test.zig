@@ -798,7 +798,7 @@ test "introduceType records every declaration kind before completing its body" {
         const header = try env.addTypeHeader(.{ .name = name, .relative_name = name, .args = CIR.TypeAnno.Span{ .span = base.DataSpan.empty() } }, base.Region.zero());
         const statement: Statement = switch (kind) {
             .alias => .{ .s_alias_decl = .{ .header = header, .anno = .placeholder } },
-            .nominal, .@"opaque" => .{ .s_nominal_decl = .{ .header = header, .anno = .placeholder, .is_opaque = kind == .@"opaque" } },
+            .nominal, .@"opaque" => .{ .s_nominal_decl = .{ .header = header, .anno = .placeholder, .is_opaque = kind == .@"opaque", .is_non_exhaustive = false } },
             .where_alias => .{ .s_where_alias_decl = .{ .header = header, .receiver = .placeholder, .where = CIR.WhereClause.Span.empty } },
         };
         const stmt_idx = try env.addStatement(statement, base.Region.zero());
@@ -869,7 +869,26 @@ test "forward-referenced declarations bind their exact declaration kind" {
     try testing.expect(opq_stmt.s_nominal_decl.anno != .placeholder);
 }
 
-test "open ext not allowed in type decl" {
+fn countOpenExtDiagnostics(diagnostics: []const CIR.Diagnostic) usize {
+    var count: usize = 0;
+    for (diagnostics) |diagnostic| {
+        if (diagnostic == .open_ext_not_allowed_in_type_decl) count += 1;
+    }
+    return count;
+}
+
+/// The nominal declaration statement named `name` in `env`.
+fn nominalDeclNamed(env: *const ModuleEnv, name: []const u8) ?std.meta.fieldInfo(Statement, .s_nominal_decl).type {
+    for (env.store.sliceStatements(env.all_statements)) |stmt_idx| {
+        const stmt = env.store.getStatement(stmt_idx);
+        if (stmt != .s_nominal_decl) continue;
+        const header = env.store.getTypeHeader(stmt.s_nominal_decl.header);
+        if (std.mem.eql(u8, env.getIdentText(header.relative_name), name)) return stmt.s_nominal_decl;
+    }
+    return null;
+}
+
+test "open ext ending a block-local nominal declaration's tags declares it non-exhaustive" {
     const source =
         \\|_| {
         \\    Counter := [A, B, ..]
@@ -885,11 +904,68 @@ test "open ext not allowed in type decl" {
     const diagnostics = try test_env.getDiagnostics();
     defer testing.allocator.free(diagnostics);
 
-    var diag_count: usize = 0;
-    for (diagnostics) |diag| {
-        if (diag == .open_ext_not_allowed_in_type_decl) diag_count += 1;
-    }
-    try testing.expectEqual(@as(usize, 1), diag_count);
+    try testing.expectEqual(@as(usize, 0), countOpenExtDiagnostics(diagnostics));
+}
+
+test "open ext not allowed in a block-local type alias" {
+    const source =
+        \\|_| {
+        \\    Counter : [A, B, ..]
+        \\    42
+        \\}
+    ;
+
+    var test_env = try TestEnv.init(source);
+    defer test_env.deinit();
+
+    _ = try test_env.canonicalizeExpr();
+
+    const diagnostics = try test_env.getDiagnostics();
+    defer testing.allocator.free(diagnostics);
+
+    try testing.expectEqual(@as(usize, 1), countOpenExtDiagnostics(diagnostics));
+}
+
+test "open ext ending a nominal declaration's own tags declares it non-exhaustive" {
+    const source =
+        \\Nom := [A, B, ..]
+        \\Opq :: [A(U64), ..]
+        \\Paren := ([A, ..])
+        \\NoTags := [..]
+        \\Plain := [A, B]
+    ;
+    try canonicalizeModuleAndCheck(source, struct {
+        fn check(env: *ModuleEnv, diagnostics: []const CIR.Diagnostic) TypeDeclTestError!void {
+            try testing.expectEqual(@as(usize, 0), countOpenExtDiagnostics(diagnostics));
+            for ([_][]const u8{ "Nom", "Opq", "Paren", "NoTags" }) |name| {
+                const decl = nominalDeclNamed(env, name).?;
+                try testing.expect(decl.is_non_exhaustive);
+                // The backing is the closed union of the listed tags.
+                var anno = decl.anno;
+                while (env.store.typeAnnoKind(anno) == .parens) anno = env.store.typeAnnoView(anno).parens.get(.anno);
+                try testing.expectEqual(CIR.TypeAnno.Kind.tag_union, env.store.typeAnnoKind(anno));
+                try testing.expect(env.store.typeAnnoView(anno).tag_union.decode().ext == null);
+            }
+            try testing.expect(!nominalDeclNamed(env, "Plain").?.is_non_exhaustive);
+        }
+    }.check);
+}
+
+test "open ext stays rejected outside a nominal declaration's own tags" {
+    const source =
+        \\Alias : [A, B, ..]
+        \\Nested := [A([B, ..]), ..]
+        \\Field := { a : [X, ..] }
+        \\Payload := [Wrap([Y, ..])]
+    ;
+    try canonicalizeModuleAndCheck(source, struct {
+        fn check(env: *ModuleEnv, diagnostics: []const CIR.Diagnostic) TypeDeclTestError!void {
+            try testing.expectEqual(@as(usize, 4), countOpenExtDiagnostics(diagnostics));
+            try testing.expect(nominalDeclNamed(env, "Nested").?.is_non_exhaustive);
+            try testing.expect(!nominalDeclNamed(env, "Field").?.is_non_exhaustive);
+            try testing.expect(!nominalDeclNamed(env, "Payload").?.is_non_exhaustive);
+        }
+    }.check);
 }
 
 test "local type scoping - not visible after exiting block" {

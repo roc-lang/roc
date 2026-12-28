@@ -26,6 +26,7 @@ INVALID ROC VERSION - app_header__roc_version_invalid.md:1:43:1:67
 			(line-break)
 			(text "For example:")
 			(line-break)
+			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "roc: \"nightly-2026-08-05-24f0b47\"")

@@ -38,6 +38,25 @@ Resolution** for `block` and `closures`, and **Root Graph** for `constants`.
 Run each size serially, repeat in reversed compiler order, and compare with
 ordinary modules as well: faster stress cases alone do not imply faster builds.
 
+### Type checking only
+
+`check_bench` parses, canonicalizes and type-checks a module and nothing
+else, so it builds without LLVM or any backend and is much quicker to rebuild
+while iterating on the checker:
+
+```sh
+zig build build-bench-check -Doptimize=ReleaseFast
+zig-out/bin/check_bench --iters 7 gen:params:1000 gen:params:2000 path/to/Module.roc
+```
+
+Each argument is a `.roc` file or `gen:NAME:SIZE`, a stress program generated
+in memory (see `Generator` in `src/check_bench/main.zig` for the list). A file
+is checked as the module its file name names, against Builtin only, so it
+can't import other modules. The tool prints the number of parse and
+canonicalization diagnostics, the number of type problems, then the minimum
+and median of the check phase alone and of the whole parse→check pipeline. Copy the binary aside
+before rebuilding to compare two checkers, and alternate their runs.
+
 ## Some Nice Tools
 
 These are tools I recommend for profiling that help get a solid picture.

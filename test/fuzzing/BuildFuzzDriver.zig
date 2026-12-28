@@ -79,13 +79,31 @@ pub fn run(buf: [*]u8, len: isize, debug: bool, mode: Mode) void {
     if (debug) {
         for (type_error_sites) |site| {
             switch (site.err) {
-                .wrong_type => |wrong| std.debug.print("Wrote a {s} construct where {s} is required", .{ @tagName(wrong.written), @tagName(wrong.expected) }),
+                .wrong_type => |wrong| {
+                    var written_buf: std.ArrayList(u8) = .empty;
+                    defer written_buf.deinit(gpa);
+                    var expected_buf: std.ArrayList(u8) = .empty;
+                    defer expected_buf.deinit(gpa);
+                    module_generator.writeTypeTo(&written_buf, gpa, wrong.written) catch {};
+                    module_generator.writeTypeTo(&expected_buf, gpa, wrong.expected) catch {};
+                    std.debug.print("Wrote a {s} construct where {s} is required", .{ written_buf.items, expected_buf.items });
+                },
                 .optional_access_of_required_field,
                 .required_access_of_optional_field,
                 .unset_of_required_field,
                 .effectful_top_level_value,
                 .self_import,
                 .import_cycle,
+                .undeclared_value,
+                .undeclared_type,
+                .missing_method,
+                .wrong_arity,
+                .missing_or_extra_field,
+                .unknown_nominal_tag,
+                .mutual_top_level_values,
+                .wrong_type_interpolation,
+                .bare_optional_access,
+                .open_row_mismatch,
                 => std.debug.print("Wrote a rejected construct: {s}", .{@tagName(site.err)}),
             }
             std.debug.print(", at {s} byte {d}\n", .{ module_generator.moduleFileName(site.module), site.output_offset });
@@ -98,6 +116,7 @@ pub fn run(buf: [*]u8, len: isize, debug: bool, mode: Mode) void {
         .type_errors => "/tmp/roc-fuzz-build-errors",
     };
     const abs_paths = FuzzHarness.writeGeneratedFiles(gpa, fuzz_io, tmp_root, generated_files) catch @panic("failed to write generated build fuzz source");
+    defer FuzzHarness.cleanGeneratedDirs(fuzz_io, tmp_root);
     defer FuzzHarness.freeGeneratedPaths(gpa, abs_paths);
 
     const cwd = std.Io.Dir.cwd().realPathFileAlloc(fuzz_io, ".", gpa) catch @panic("failed to resolve cwd");
@@ -144,7 +163,7 @@ pub fn run(buf: [*]u8, len: isize, debug: bool, mode: Mode) void {
     // As `lowerCheckedSourceToLir` does for every command: the platform
     // entrypoints, taken from the checked program's retained session.
     const root_checked = build_env.executableRootCheckedArtifact();
-    const lir_roots = lir.CheckedPipeline.selectPlatformEntrypointRoots(gpa, root_checked.root_requests.runtime_requests.items()) catch |err| switch (err) {
+    const lir_roots = lir.CheckedPipeline.selectPlatformEntrypointRoots(gpa, root_checked.root_requests.runtimeRequests()) catch |err| switch (err) {
         error.OutOfMemory => @panic("OOM while selecting LIR roots"),
     };
     defer gpa.free(lir_roots);

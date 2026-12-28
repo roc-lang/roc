@@ -99,9 +99,9 @@ DOES NOT EXIST - qualified_type_canonicalization.md:36:25:36:38
 			(annotated symbol-unqualified "color")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_color")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "qualified_type_canonicalization.md") (start 28 17) (end 28 22) (annotation error) (line-text "processColor = |color|"))))
 	(report
@@ -123,9 +123,9 @@ DOES NOT EXIST - qualified_type_canonicalization.md:36:25:36:38
 			(annotated symbol-unqualified "err")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_err")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "qualified_type_canonicalization.md") (start 36 17) (end 36 20) (annotation error) (line-text "        Try.Err(err) => TypeC.default"))))
 	(report

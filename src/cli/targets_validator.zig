@@ -128,7 +128,13 @@ pub fn validateTargetFilesExist(
     targets_config: TargetsConfig,
     platform_dir: std.Io.Dir,
 ) Allocator.Error!ValidationResult {
-    const files_dir_path = targets_config.inputs_dir orelse return .{ .valid = {} };
+    for (targets_config.targets) |spec| {
+        if (spec.hasDeclaredTargetFiles()) break;
+        if (spec.isolated()) |isolated_spec| {
+            if (isolated_spec.hasDeclaredTargetFiles()) break;
+        }
+    } else return .{ .valid = {} };
+    const files_dir_path = targets_config.inputsDir();
 
     // Check if files directory exists
     var files_dir = platform_dir.openDir(std_io, files_dir_path, .{}) catch {
@@ -140,8 +146,15 @@ pub fn validateTargetFilesExist(
     defer files_dir.close(std_io);
 
     for (targets_config.targets) |spec| {
-        if (try validateTargetSpec(allocator, std_io, spec, files_dir)) |result| {
+        if (try validateTargetSpec(allocator, std_io, spec, files_dir_path, files_dir)) |result| {
             return result;
+        }
+        // A platform ships its isolated-effects host with the rest of the
+        // target's files.
+        if (spec.isolated()) |isolated_spec| {
+            if (try validateTargetSpec(allocator, std_io, isolated_spec, files_dir_path, files_dir)) |result| {
+                return result;
+            }
         }
     }
 
@@ -152,6 +165,7 @@ fn validateTargetSpec(
     allocator: Allocator,
     std_io: std.Io,
     spec: TargetLinkSpec,
+    files_dir_path: []const u8,
     files_dir: std.Io.Dir,
 ) Allocator.Error!?ValidationResult {
     // Get target subdirectory name
@@ -160,18 +174,8 @@ fn validateTargetSpec(
     // Open target subdirectory
     var target_dir = files_dir.openDir(std_io, target_subdir, .{}) catch {
         // Target directory doesn't exist - this might be okay if there are no file items
-        var has_files = false;
-        for (spec.items) |item| {
-            switch (item) {
-                .file_path => {
-                    has_files = true;
-                    break;
-                },
-                .app, .win_gui => {},
-            }
-        }
-        if (has_files) {
-            const expected_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ "targets", target_subdir });
+        if (spec.hasDeclaredTargetFiles()) {
+            const expected_path = try target_mod.joinHeaderPaths(allocator, "", &.{ files_dir_path, target_subdir });
             return .{ .missing_target_file = .{
                 .target = spec.target,
                 .output = spec.output,
@@ -189,7 +193,7 @@ fn validateTargetSpec(
             .file_path => |path| {
                 // Check if file exists
                 target_dir.access(std_io, path, .{}) catch {
-                    const expected_path = try std.fmt.allocPrint(allocator, "{s}/{s}/{s}", .{ "targets", target_subdir, path });
+                    const expected_path = try target_mod.joinHeaderPaths(allocator, "", &.{ files_dir_path, target_subdir, path });
                     return .{ .missing_target_file = .{
                         .target = spec.target,
                         .output = spec.output,
@@ -230,7 +234,7 @@ pub fn createValidationReport(
         .valid => unreachable, // Should not create report for valid result
 
         .missing_targets_section => |info| {
-            var report = try Report.init(allocator, "Missing Targets Section", "Platform headers must include a targets section that specifies which targets this platform supports and what files to link.", .runtime_error);
+            var report = try Report.init(allocator, "Missing Targets Section", "Platform headers must include a targets section that specifies which targets this platform supports and what files to link.", .runtime_error, .build);
 
             try report.document.addText("In ");
             try report.document.addAnnotated(info.platform_path, .path);
@@ -255,7 +259,7 @@ pub fn createValidationReport(
         .missing_files_directory => |info| {
             const headline = try std.fmt.allocPrint(allocator, "The targets section specifies files directory {s} but this directory doesn't exist.", .{info.files_dir});
             defer allocator.free(headline);
-            var report = try Report.init(allocator, "Missing Files Directory", headline, .runtime_error);
+            var report = try Report.init(allocator, "Missing Files Directory", headline, .runtime_error, .build);
 
             try report.document.addText("Create the directory structure:");
             try report.document.addLineBreak();
@@ -271,7 +275,7 @@ pub fn createValidationReport(
         .missing_target_file => |info| {
             const headline = try std.fmt.allocPrint(allocator, "The targets section declares file {s} for target {s} but this file doesn't exist.", .{ info.file_path, @tagName(info.target) });
             defer allocator.free(headline);
-            var report = try Report.init(allocator, "Missing Target File", headline, .runtime_error);
+            var report = try Report.init(allocator, "Missing Target File", headline, .runtime_error, .build);
 
             try report.document.addText("Expected file at: ");
             try report.document.addAnnotated(info.expected_full_path, .path);
@@ -286,7 +290,7 @@ pub fn createValidationReport(
         .extra_file => |info| {
             const headline = try std.fmt.allocPrint(allocator, "Found file {s} in target directory for {s} but this file isn't declared in the targets section.", .{ info.file_path, @tagName(info.target) });
             defer allocator.free(headline);
-            var report = try Report.init(allocator, "Extra File In Targets", headline, .warning);
+            var report = try Report.init(allocator, "Extra File In Targets", headline, .warning, .build);
 
             try report.document.addText("This file will not be included in the bundle.");
             try report.document.addLineBreak();
@@ -297,7 +301,7 @@ pub fn createValidationReport(
         },
 
         .empty_targets => |info| {
-            var report = try Report.initWithPath(allocator, "Empty Targets Section", "The targets section in ", info.platform_path, " is empty, so this platform does not declare any compiler-built targets.", .runtime_error);
+            var report = try Report.initWithPath(allocator, "Empty Targets Section", "The targets section in ", info.platform_path, " is empty, so this platform does not declare any compiler-built targets.", .runtime_error, .build);
 
             try report.document.addText("An empty targets section is only valid for tools that supply their own host, such as `roc glue`.");
             try report.document.addLineBreak();
@@ -310,7 +314,7 @@ pub fn createValidationReport(
         .unsupported_target => |info| {
             const after = try std.fmt.allocPrint(allocator, " does not support the {s} target.", .{@tagName(info.requested_target)});
             defer allocator.free(after);
-            var report = try Report.initWithPath(allocator, "Unsupported Target", "The platform at ", info.platform_path, after, .runtime_error);
+            var report = try Report.initWithPath(allocator, "Unsupported Target", "The platform at ", info.platform_path, after, .runtime_error, .build);
 
             if (info.supported_targets.len > 0) {
                 try report.document.addText("Supported targets:");
@@ -377,7 +381,7 @@ pub fn createValidationReport(
         .missing_cross_compile_host => |info| {
             const headline = try std.fmt.allocPrint(allocator, "Cannot cross-compile for {s}: the platform doesn't provide a pre-built host library for this target.", .{@tagName(info.target)});
             defer allocator.free(headline);
-            var report = try Report.init(allocator, "Missing Host Library For Cross Compilation", headline, .runtime_error);
+            var report = try Report.init(allocator, "Missing Host Library For Cross Compilation", headline, .runtime_error, .build);
 
             try report.document.addText("Expected host library at:");
             try report.document.addLineBreak();
@@ -402,7 +406,7 @@ pub fn createValidationReport(
         .unsupported_glibc_cross => |info| {
             const headline = try std.fmt.allocPrint(allocator, "Cross-compilation to glibc targets ({s}) is not supported on {s}.", .{ @tagName(info.target), info.host_os });
             defer allocator.free(headline);
-            var report = try Report.init(allocator, "GLIBC Cross Compilation Not Supported", headline, .runtime_error);
+            var report = try Report.init(allocator, "GLIBC Cross Compilation Not Supported", headline, .runtime_error, .build);
 
             try report.document.addText("glibc targets require dynamic linking with libc symbols that");
             try report.document.addLineBreak();
@@ -421,7 +425,7 @@ pub fn createValidationReport(
         },
 
         .no_platform_found => |info| {
-            var report = try Report.initWithPath(allocator, "No Platform Found", "The file ", info.app_path, " doesn't have a platform.", .runtime_error);
+            var report = try Report.initWithPath(allocator, "No Platform Found", "The file ", info.app_path, " doesn't have a platform.", .runtime_error, .build);
 
             try report.document.addText("Every Roc application needs a platform. Add a platform declaration:");
             try report.document.addLineBreaks(2);
@@ -437,7 +441,7 @@ pub fn createValidationReport(
         .invalid_target => |info| {
             const headline = try std.fmt.allocPrint(allocator, "The target {s} is not a valid build target.", .{info.target_str});
             defer allocator.free(headline);
-            var report = try Report.init(allocator, "Invalid Target", headline, .runtime_error);
+            var report = try Report.init(allocator, "Invalid Target", headline, .runtime_error, .build);
 
             try report.document.addText("Valid targets are:");
             for (RocTarget.roster) |line| {
@@ -462,7 +466,7 @@ pub fn createValidationReport(
         .linker_failed => |info| {
             const headline = try std.fmt.allocPrint(allocator, "Failed to create executable: {s}.", .{info.reason});
             defer allocator.free(headline);
-            var report = try Report.init(allocator, "Linker Failed", headline, .runtime_error);
+            var report = try Report.init(allocator, "Linker Failed", headline, .runtime_error, .build);
 
             try report.document.addText("This may indicate:");
             try report.document.addLineBreak();
@@ -477,7 +481,7 @@ pub fn createValidationReport(
         },
 
         .linker_not_available => {
-            var report = try Report.init(allocator, "Linker Not Available", "The LLD linker is not available.", .runtime_error);
+            var report = try Report.init(allocator, "Linker Not Available", "The LLD linker is not available.", .runtime_error, .build);
 
             try report.document.addText("This typically occurs when running a test executable");
             try report.document.addLineBreak();
@@ -496,7 +500,7 @@ pub fn createValidationReport(
             else
                 try std.fmt.allocPrint(allocator, "The program crashed with exception code: 0x{X}.", .{info.exit_code});
             defer allocator.free(headline);
-            var report = try Report.init(allocator, "Process Crashed", headline, .runtime_error);
+            var report = try Report.init(allocator, "Process Crashed", headline, .runtime_error, .build);
 
             try report.document.addText("This is likely a bug in the Roc compiler.");
             try report.document.addLineBreaks(2);
@@ -526,7 +530,7 @@ pub fn createValidationReport(
 
             const headline = try std.fmt.allocPrint(allocator, "The program was killed by signal {d}: {s}.", .{ info.signal, signal_name });
             defer allocator.free(headline);
-            var report = try Report.init(allocator, "Process Killed By Signal", headline, .runtime_error);
+            var report = try Report.init(allocator, "Process Killed By Signal", headline, .runtime_error, .build);
 
             try report.document.addText("This is likely a bug in the Roc compiler.");
             try report.document.addLineBreaks(2);
@@ -715,9 +719,56 @@ test "validateTargetFilesExist reports missing target file with valid path" {
     const info = result.missing_target_file;
     // The expected_full_path should be a valid string, not garbage
     // If it's garbage due to use-after-free, this will likely fail or crash
-    try std.testing.expectEqualStrings("targets/x64mac", info.expected_full_path);
+    try std.testing.expectEqualStrings("targets" ++ std.fs.path.sep_str ++ "x64mac", info.expected_full_path);
     // Also check that it's still accessible after the function returns
     try std.testing.expect(info.expected_full_path.len > 0);
     // Clean up the allocated path
     allocator.free(info.expected_full_path);
+}
+
+test "validateTargetFilesExist checks the default inputs directory and reports paths under the declared one" {
+    const allocator = std.testing.allocator;
+
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    const items: []const LinkItem = &.{ .{ .file_path = "host.o" }, .app };
+    const exe_specs: []const TargetLinkSpec = &.{
+        .{ .target = .x64mac, .output = .exe, .items = items },
+    };
+
+    const default_config = TargetsConfig{ .inputs_dir = null, .targets = exe_specs };
+    const missing_default = try validateTargetFilesExist(allocator, std.testing.io, default_config, tmp_dir.dir);
+    try std.testing.expect(missing_default == .missing_files_directory);
+    try std.testing.expectEqualStrings("targets", missing_default.missing_files_directory.files_dir);
+
+    try tmp_dir.dir.createDirPath(std.testing.io, "inputs" ++ std.fs.path.sep_str ++ "x64mac");
+    const declared_config = TargetsConfig{ .inputs_dir = "inputs/", .targets = exe_specs };
+    const missing_file = try validateTargetFilesExist(allocator, std.testing.io, declared_config, tmp_dir.dir);
+    try std.testing.expect(missing_file == .missing_target_file);
+    defer allocator.free(missing_file.missing_target_file.expected_full_path);
+    const sep = std.fs.path.sep_str;
+    try std.testing.expectEqualStrings("inputs" ++ sep ++ "x64mac" ++ sep ++ "host.o", missing_file.missing_target_file.expected_full_path);
+}
+
+test "validateTargetFilesExist checks a target whose only input files are for its isolated-effects link" {
+    const allocator = std.testing.allocator;
+
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    const specs: []const TargetLinkSpec = &.{
+        .{ .target = .x64mac, .output = .exe, .items = &.{.app}, .isolated_items = &.{ .{ .file_path = "isolated.o" }, .app } },
+    };
+    const config = TargetsConfig{ .inputs_dir = "inputs/", .targets = specs };
+
+    const missing_dir = try validateTargetFilesExist(allocator, std.testing.io, config, tmp_dir.dir);
+    try std.testing.expect(missing_dir == .missing_files_directory);
+
+    const sep = std.fs.path.sep_str;
+    try tmp_dir.dir.createDirPath(std.testing.io, "inputs" ++ sep ++ "x64mac");
+    const missing_file = try validateTargetFilesExist(allocator, std.testing.io, config, tmp_dir.dir);
+    try std.testing.expect(missing_file == .missing_target_file);
+    defer allocator.free(missing_file.missing_target_file.expected_full_path);
+    try std.testing.expectEqualStrings("inputs" ++ sep ++ "x64mac" ++ sep ++ "isolated.o", missing_file.missing_target_file.expected_full_path);
 }

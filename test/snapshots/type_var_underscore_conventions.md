@@ -49,9 +49,9 @@ TYPE MISMATCH - type_var_underscore_conventions.md:9:26:9:35
 			(annotated symbol-unqualified "x")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_x")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "type_var_underscore_conventions.md") (start 5 15) (end 5 16) (annotation error) (line-text "single_use = |x| \"hello\""))))
 	(report
@@ -83,9 +83,9 @@ TYPE MISMATCH - type_var_underscore_conventions.md:9:26:9:35
 			(annotated symbol-unqualified "list")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_list")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "type_var_underscore_conventions.md") (start 9 20) (end 9 24) (annotation error) (line-text "starting_dollar = |list| \"default\""))))
 	(report
@@ -117,9 +117,9 @@ TYPE MISMATCH - type_var_underscore_conventions.md:9:26:9:35
 			(annotated symbol-unqualified "x")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_x")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "type_var_underscore_conventions.md") (start 13 17) (end 13 18) (annotation error) (line-text "combo_single = |x| \"combo\""))))
 	(report
@@ -131,9 +131,9 @@ TYPE MISMATCH - type_var_underscore_conventions.md:9:26:9:35
 			(annotated symbol-unqualified "x")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_x")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "type_var_underscore_conventions.md") (start 17 17) (end 17 18) (annotation error) (line-text "valid_single = |x| \"valid\""))))
 	(report
@@ -145,9 +145,9 @@ TYPE MISMATCH - type_var_underscore_conventions.md:9:26:9:35
 			(annotated symbol-unqualified "x")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_x")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "type_var_underscore_conventions.md") (start 22 9) (end 22 10) (annotation error) (line-text "main = |x| \"done\""))))
 	(report
@@ -159,13 +159,23 @@ TYPE MISMATCH - type_var_underscore_conventions.md:9:26:9:35
 		(document
 			(source-region (file "type_var_underscore_conventions.md") (start 9 26) (end 9 35) (annotation error) (line-text "starting_dollar = |list| \"default\""))
 			(line-break)
-			(reflow "The type was determined to be:")
+			(reflow "Other code expects this to have the type:")
 			(line-break)
 			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "$elem")
-			(annotation-end))))
+			(annotation-end)
+			(line-break)
+			(line-break)
+			(reflow "String literals can only have the type")
+			(reflow " ")
+			(annotated code "Str")
+			(reflow ", or another type with a")
+			(reflow " ")
+			(annotated code "from_quote")
+			(reflow " ")
+			(reflow "method."))))
 ~~~
 # TOKENS
 ~~~zig

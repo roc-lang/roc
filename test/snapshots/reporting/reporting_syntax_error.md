@@ -26,6 +26,7 @@ EXPECTED TUPLE SEPARATOR - reporting_syntax_error.md:2:1:2:1
 			(line-break)
 			(text "For example:")
 			(line-break)
+			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "(x, y)")
@@ -50,6 +51,7 @@ Separate tuple elements with commas and close the tuple or parenthesized
 expression with ).
 
 For example:
+
     (x, y)
 
 I reached the end of the file before this construct was complete.
@@ -62,6 +64,7 @@ I was parsing a parenthesized expression or tuple, and I expected `,` or `)`.
 Separate tuple elements with commas and close the tuple or parenthesized expression with `)`.
 
 For example:
+
     (x, y)
 
 I reached the end of the file before this construct was complete.
@@ -82,6 +85,7 @@ I was parsing a parenthesized expression or tuple, and I expected `,` or `)`.<br
 Separate tuple elements with commas and close the tuple or parenthesized expression with <code class="code">)</code>.<br>
 <br>
 For example:<br>
+<br>
 <pre class="code-block">&nbsp;&nbsp;&nbsp;&nbsp;(x, y)</pre><br>
 <br>
 I reached the end of the file before this construct was complete.<br>
@@ -97,6 +101,7 @@ I was parsing a parenthesized expression or tuple, and I expected `,` or `)`.
 Separate tuple elements with commas and close the tuple or parenthesized expression with ).
 
 For example:
+
   (x, y)
 
 I reached the end of the file before this construct was complete.

@@ -132,7 +132,7 @@ TYPE MISMATCH - lowercase_number_type_suffix.md:6:6:6:7
 		(document
 			(source-region (file "lowercase_number_type_suffix.md") (start 6 6) (end 6 7) (annotation error) (line-text "\tn = 5"))
 			(line-break)
-			(reflow "The type was determined to be non-numeric here:")
+			(reflow "It gets that type from here:")
 			(line-break)
 			(source-region (file "lowercase_number_type_suffix.md") (start 7 2) (end 7 3) (annotation error) (line-text "\tn.u64"))
 			(line-break)

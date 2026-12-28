@@ -424,7 +424,6 @@ const FnSpecContext = struct {
 const FnEntry = struct {
     spec: FnSpec,
     symbol: Common.Symbol,
-    source: ?Mono.FnTemplate,
     args: Type.Span,
     ret: Type.TypeId,
     capture_arg_ty: collections.OptionalId(Type.TypeId),
@@ -440,7 +439,7 @@ const FnEntry = struct {
 };
 
 comptime {
-    std.debug.assert(@sizeOf(FnEntry) == 552);
+    std.debug.assert(@sizeOf(FnEntry) == 84);
 }
 
 const LoweredFnBody = struct {
@@ -523,9 +522,34 @@ comptime {
     if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(LayoutRequest) == 68);
 }
 
+/// A static-data candidate demanded at one lowered type and layout. The
+/// same candidate is demanded at a different type under each instance whose
+/// representation of it differs (a lambda set's members, for one), and a
+/// recursive type is laid out differently at a nested occurrence than at its
+/// root, so both are part of the demand.
 const StaticInitializerRequest = struct {
     static_data: Common.StaticDataId,
+    ty: Type.TypeId,
     layout_idx: layout.Idx,
+};
+
+/// Bucket key for a static-data candidate's slots. Representation-equivalent
+/// types share a `RepresentationShape`, so a slot that can serve a demand is
+/// in the demand's bucket; `representationTypesEquivalent` decides which one
+/// does. One layout can serve distinct representations, such as two lambda
+/// sets of the same size whose members differ, so a layout alone cannot
+/// decide.
+const StaticInitializerKey = struct {
+    static_data: Common.StaticDataId,
+    layout_idx: layout.Idx,
+    shape: Lowerer.RepresentationShape,
+};
+
+/// The slot holding one static-data candidate at one representation, and
+/// the type it was committed at.
+const StaticInitializerSlot = struct {
+    ty: Type.TypeId,
+    slot: LIR.StaticDataId,
 };
 
 const ComptimeValueRequest = struct {
@@ -929,6 +953,9 @@ const Lowerer = struct {
     const_mono_type_map: collections.DenseMap(MonoType.TypeId, const_store.ConstTypeId),
     callable_source_fn_map: collections.DenseMap(Type.TypeId, Ref),
     static_initializer_map: std.AutoHashMap(StaticInitializerRequest, LIR.StaticDataId),
+    /// The slots holding each static-data candidate, one per layout and
+    /// representation it is demanded at.
+    static_initializer_slots: std.AutoHashMap(StaticInitializerKey, std.ArrayList(StaticInitializerSlot)),
     /// The static-data slot holding each capture-free erased callable, by
     /// its procedure: one slot per procedure in the program.
     static_callable_map: collections.DenseMap(LIR.LirProcSpecId, LIR.StaticDataId),
@@ -1251,20 +1278,26 @@ const Lowerer = struct {
         target: LIR.LocalId,
     };
 
-    /// The join a value form's branches write `target` and jump to. `declared`
-    /// is true when an enclosing value-position join already declares it, and
-    /// false when the form must declare it around its own branches.
-    const ValueJoin = struct {
-        id: LIR.JoinPointId,
-        declared: bool,
+    /// Where a value form's branches deliver `target`.
+    const ValueJoin = union(enum) {
+        /// A join the form declares around its own branches, which write
+        /// `target` and jump to it.
+        own: LIR.JoinPointId,
+        /// A join an enclosing value-position form already declares for the
+        /// same target, which the branches write and jump to.
+        enclosing: LIR.JoinPointId,
+        /// The form's continuation returns `target`, so each branch writes
+        /// `target` and returns it, as an early `return` would. No join
+        /// stands between a branch and the procedure's caller.
+        returns,
     };
 
     /// The destination of a `return` inside an inlined call's body: the
-    /// call's result local and the value join its continuation sits behind.
+    /// call's result local and where the call's continuation receives it.
     const InlineReturn = struct {
         target: LIR.LocalId,
         ty: Type.TypeId,
-        join_id: LIR.JoinPointId,
+        done: ValueJoin,
         /// Whether the call's result was the enclosing procedure's return
         /// target when the call was entered.
         forwards_return: bool,
@@ -1384,6 +1417,7 @@ const Lowerer = struct {
             .const_mono_type_map = collections.DenseMap(MonoType.TypeId, const_store.ConstTypeId).init(allocator),
             .callable_source_fn_map = collections.DenseMap(Type.TypeId, Ref).init(allocator),
             .static_initializer_map = std.AutoHashMap(StaticInitializerRequest, LIR.StaticDataId).init(allocator),
+            .static_initializer_slots = std.AutoHashMap(StaticInitializerKey, std.ArrayList(StaticInitializerSlot)).init(allocator),
             .static_callable_map = collections.DenseMap(LIR.LirProcSpecId, LIR.StaticDataId).init(allocator),
             .comptime_value_map = std.AutoHashMap(ComptimeValueRequest, LIR.StaticDataId).init(allocator),
             .comptime_root_slots = std.AutoHashMap(ComptimeRootKey, ComptimeRootSlot).init(allocator),
@@ -1524,6 +1558,7 @@ const Lowerer = struct {
         self.deinitPackedPlans();
         self.static_initializer_queue.deinit(self.allocator);
         self.static_initializer_map.deinit();
+        self.deinitStaticInitializerSlots();
         self.static_callable_map.deinit();
         self.comptime_value_map.deinit();
         self.comptime_read_shares_root.deinit(self.allocator);
@@ -1670,6 +1705,7 @@ const Lowerer = struct {
         self.packed_plans = collections.DenseMap(layout.Idx, lir_core.PackedData.Plan).init(self.allocator);
         self.packed_literals = std.AutoHashMap(PackedLiteralKey, LIR.ListLiteral).init(self.allocator);
         self.static_initializer_map = std.AutoHashMap(StaticInitializerRequest, LIR.StaticDataId).init(self.allocator);
+        self.static_initializer_slots = std.AutoHashMap(StaticInitializerKey, std.ArrayList(StaticInitializerSlot)).init(self.allocator);
         self.static_callable_map = collections.DenseMap(LIR.LirProcSpecId, LIR.StaticDataId).init(self.allocator);
         self.comptime_value_map = std.AutoHashMap(ComptimeValueRequest, LIR.StaticDataId).init(self.allocator);
         self.comptime_read_shares_root = .empty;
@@ -1831,7 +1867,7 @@ const Lowerer = struct {
 
     /// Whether an inline scope's lifted function names its template by site.
     fn inlineSourceIsSite(self: *const Lowerer, source_symbol: Common.Symbol) bool {
-        const template = self.solved.lifted.getFn(self.sourceFnForSymbol(source_symbol)).source orelse return false;
+        const template = self.solved.lifted.fnSource(self.sourceFnForSymbol(source_symbol)) orelse return false;
         return template.site_identity != null;
     }
 
@@ -1884,14 +1920,14 @@ const Lowerer = struct {
     fn addKnownCallInlineScope(
         self: *Lowerer,
         where: LowerSite,
+        source_fn_id: Lifted.FnId,
         source_fn: Lifted.Fn,
-        body_expr: Lifted.ExprId,
     ) Common.LowerError!LIR.InlineScopeId {
         return try self.result.store.addInlineScope(.{
             .source_identity = self.inlineSourceIdentity(source_fn.symbol),
             .copies_site_code = self.inlineSourceIsSite(source_fn.symbol),
             .source_name = try self.lowerInlineScopeSourceName(source_fn.symbol),
-            .source_loc = self.solved.lifted.exprLoc(body_expr),
+            .source_loc = self.solved.lifted.fnIdentity(source_fn_id).decl_loc,
             .call_site = where.loc,
             .parent = where.inline_scope,
         });
@@ -1956,39 +1992,19 @@ const Lowerer = struct {
     ) std.mem.Allocator.Error!void {
         for (lifted.stmtsView()) |stmt| {
             if (stmt == .let_ and stmt.let_.recursive) {
-                try Lowerer.collectRecursiveValueLocal(lifted, stmt.let_.pat, locals, capture_ids);
+                const local = recursiveLetLocal(lifted, stmt.let_.pat);
+                try locals.put(local, {});
+                if (lifted.getLocal(local).identity.captureId()) |capture_id| try capture_ids.put(capture_id, {});
             }
         }
     }
 
-    fn collectRecursiveValueLocal(
-        lifted: *const Lifted.Program,
-        pat_id: Lifted.PatId,
-        locals: *collections.DenseMap(Lifted.LocalId, void),
-        capture_ids: *collections.DenseMap(check.CheckedModule.CaptureId, void),
-    ) std.mem.Allocator.Error!void {
-        switch (lifted.getPat(pat_id).data) {
-            .bind => |local| try collectRecursiveValueBind(lifted, local, locals, capture_ids),
-            .tuple => |items| {
-                const item_pats = lifted.patSpan(items);
-                for (0..item_pats.len) |index| {
-                    const item = lifted.getPat(GuardedList.at(item_pats, index));
-                    if (item.data != .bind) Common.invariant("recursive Monotype let tuple must bind each item to one local directly");
-                    try collectRecursiveValueBind(lifted, item.data.bind, locals, capture_ids);
-                }
-            },
-            .wildcard, .as, .record, .list, .tag, .nominal, .int_lit, .dec_lit, .frac_f32_lit, .frac_f64_lit, .str_lit, .str_pattern => Common.invariant("recursive Monotype let statement must bind one local or a tuple of locals directly"),
-        }
-    }
-
-    fn collectRecursiveValueBind(
-        lifted: *const Lifted.Program,
-        local: Lifted.LocalId,
-        locals: *collections.DenseMap(Lifted.LocalId, void),
-        capture_ids: *collections.DenseMap(check.CheckedModule.CaptureId, void),
-    ) std.mem.Allocator.Error!void {
-        try locals.put(local, {});
-        if (lifted.getLocal(local).identity.captureId()) |capture_id| try capture_ids.put(capture_id, {});
+    /// The local a recursive let statement binds.
+    fn recursiveLetLocal(lifted: *const Lifted.Program, pat_id: Lifted.PatId) Lifted.LocalId {
+        return switch (lifted.getPat(pat_id).data) {
+            .bind => |local| local,
+            .wildcard, .as, .record, .tuple, .list, .tag, .nominal, .int_lit, .dec_lit, .frac_f32_lit, .frac_f64_lit, .str_lit, .str_pattern => Common.invariant("recursive Monotype let statement must bind one local directly"),
+        };
     }
 
     fn initFnBodyWorker(
@@ -3234,7 +3250,8 @@ const Lowerer = struct {
         if (arg_tys.len != lifted_args.len) Common.invariant("direct Lambda Mono function arity changed after Lambda Solved");
 
         const identity = try self.procIdentity(spec, entry);
-        const code_key = if (self.site_code_keys) procCodeKey(source_fn.source, identity) else null;
+        const source_template = self.solved.lifted.fnSource(spec.source);
+        const code_key = if (self.site_code_keys) procCodeKey(source_template, identity) else null;
         if (self.procs_by_identity.get(identity)) |owner| {
             // Another specialization interned this procedure. Share its proc;
             // the owner's reach-queue entry lowers the body once, whether the
@@ -3272,7 +3289,7 @@ const Lowerer = struct {
         }
 
         const proc_loc: base.SourceLoc = switch (source_fn.body) {
-            .roc => |body_id| self.solved.lifted.exprLoc(body_id),
+            .roc => self.solved.lifted.fnIdentity(spec.source).decl_loc,
             .hosted => base.SourceLoc.none,
         };
         const args_span = try self.result.store.addLocalSpan(arg_locals);
@@ -3297,7 +3314,7 @@ const Lowerer = struct {
             .ret_layout = ret_layout,
             .erased_capture_arg = if (spec.abi == .erased) .some(arg_locals[lifted_args.len]) else .none,
             .abi = if (spec.abi == .erased) .erased_callable else .roc,
-            .hosted = .of(try self.hostedProcForSource(source_fn.source)),
+            .hosted = .of(try self.hostedProcForSource(source_template)),
             .code_key = code_key,
             .stack_probe = self.stackProbeForProc(args_span, LIR.LocalSpan.empty(), ret_layout),
         }, proc_loc);
@@ -3889,6 +3906,7 @@ const Lowerer = struct {
                     .link => Common.invariant("direct Lambda Mono type lowering saw an unresolved Lambda Solved link"),
                     .unbound => Common.invariant("direct Lambda Mono type lowering saw an unresolved Lambda Solved type"),
                     .mono => Common.invariant("direct Lambda Mono type lowering saw an unfinalized lazy Monotype leaf"),
+                    .image => Common.invariant("direct Lambda Mono type lowering saw an unexpanded delayed image"),
                     .primitive => |primitive| return try self.finishTypeVar(task, .{ .primitive = primitive }),
                     .zst => return try self.finishTypeVar(task, .zst),
                     .hole => return try self.finishTypeVar(task, .hole),
@@ -3923,7 +3941,7 @@ const Lowerer = struct {
                         .members = members,
                     } },
                     .lambda_set => .{ .callable = members },
-                    .link, .unbound, .primitive, .named, .record, .tuple, .tag_union, .list, .box, .zst, .hole, .mono => unreachable, // TypeVarCursor.callable is set only for func, erased, and lambda_set contents
+                    .link, .unbound, .primitive, .named, .record, .tuple, .tag_union, .list, .box, .zst, .hole, .mono, .image => unreachable, // TypeVarCursor.callable is set only for func, erased, and lambda_set contents
                 });
             },
             TypeVarCursor.children => try self.acceptTypeChild(frame, task, input.?.ty),
@@ -3984,7 +4002,7 @@ const Lowerer = struct {
                 frame.index += 1;
             },
             .tag_union => try task.tys.append(self.allocator, lowered),
-            .link, .unbound, .primitive, .func, .lambda_set, .erased, .zst, .hole, .mono => unreachable, // TypeVarCursor.children is set only for list, box, tuple, record, tag_union, and named contents
+            .link, .unbound, .primitive, .func, .lambda_set, .erased, .zst, .hole, .mono, .image => unreachable, // TypeVarCursor.children is set only for list, box, tuple, record, tag_union, and named contents
         }
     }
 
@@ -4079,7 +4097,7 @@ const Lowerer = struct {
                 frame.cursor = @backingInt(TypeVarCursor.named_declared_order);
                 return .{ .call = .{ .declared_order = .{ .span = named.declared_order, .env = env } } };
             },
-            .link, .unbound, .primitive, .func, .lambda_set, .erased, .zst, .hole, .mono => unreachable, // cursor start returns for every content without children
+            .link, .unbound, .primitive, .func, .lambda_set, .erased, .zst, .hole, .mono, .image => unreachable, // cursor start returns for every content without children
         }
     }
 
@@ -4101,11 +4119,9 @@ const Lowerer = struct {
                     .finite => task.spec.capture_ty.get(),
                     .erased => try self.erasedCapturePtrType(),
                 };
-                const source_fn = self.solved.lifted.getFn(task.source);
                 self.fn_entries.items[@backingInt(task.fn_id)] = .{
                     .spec = task.spec,
                     .symbol = task.symbol,
-                    .source = source_fn.source,
                     .args = try self.types.addSpan(task.arg_tys.items),
                     .ret = ret_ty,
                     .capture_arg_ty = .of(capture_arg_ty),
@@ -5874,16 +5890,21 @@ const Lowerer = struct {
     /// Identity of a static-initializer procedure. These procedures exist only
     /// so target static-data materialization can run a value's construction;
     /// they are never emitted by a runtime backend, so their identity names
-    /// the value's layout and static-data slot within this program.
-    fn staticInitializerIdentity(self: *Lowerer, request: StaticInitializerRequest) std.mem.Allocator.Error!LIR.ProcIdentity {
+    /// the value's layout and the static-data slot it fills in this program.
+    fn staticInitializerIdentity(self: *Lowerer, slot_id: LIR.StaticDataId, layout_idx: layout.Idx) std.mem.Allocator.Error!LIR.ProcIdentity {
         var hasher = base.TypeDigestHasher.init();
-        hasher.update("roc.proc.static-initializer.v1");
-        hasher.update(&try self.result.layouts.contentDigest(request.layout_idx));
-        const slot: u32 = @backingInt(request.static_data);
+        hasher.update("roc.proc.static-initializer.v2");
+        hasher.update(&try self.result.layouts.contentDigest(layout_idx));
+        const slot: u32 = @backingInt(slot_id);
         hasher.update(&[_]u8{ @truncate(slot), @truncate(slot >> 8), @truncate(slot >> 16), @truncate(slot >> 24) });
         return .{ .bytes = hasher.finalResult() };
     }
 
+    /// The slot holding `candidate` at `ty` in `layout_idx`, created on its
+    /// first demand there. A value's bytes follow its layout and its type's
+    /// representation, callable members included, so two demands share a slot
+    /// exactly when their layouts are the same and their types are equivalent
+    /// as representations.
     fn lirStaticDataFor(
         self: *Lowerer,
         candidate: Mono.StaticDataCandidate,
@@ -5892,14 +5913,33 @@ const Lowerer = struct {
     ) Common.LowerError!LIR.StaticDataId {
         const request = StaticInitializerRequest{
             .static_data = candidate.static_data,
+            .ty = ty,
             .layout_idx = layout_idx,
         };
         if (self.worker_callback) {
             return self.static_initializer_map.get(request) orelse
                 self.missingWorkerPreparation("Solved-LIR worker referenced unprepared static data");
         }
-        const gop = try self.static_initializer_map.getOrPut(request);
-        if (gop.found_existing) return gop.value_ptr.*;
+        if (self.static_initializer_map.get(request)) |existing| return existing;
+        const bucket = try self.static_initializer_slots.getOrPut(.{
+            .static_data = candidate.static_data,
+            .layout_idx = layout_idx,
+            .shape = try self.representationShape(ty),
+        });
+        if (!bucket.found_existing) bucket.value_ptr.* = .empty;
+        if (bucket.value_ptr.items.len > 0) {
+            var visited = std.AutoHashMap(u64, void).init(self.allocator);
+            defer visited.deinit();
+            for (bucket.value_ptr.items) |existing| {
+                visited.clearRetainingCapacity();
+                if (!try self.representationTypesEquivalent(ty, existing.ty, &visited)) continue;
+                try self.static_initializer_map.put(request, existing.slot);
+                return existing.slot;
+            }
+        }
+        const result_id: LIR.StaticDataId = @fromBackingInt(@intCast(@as(u32, @intCast(self.result.static_data_values.items.len))));
+        try bucket.value_ptr.append(self.allocator, .{ .ty = ty, .slot = result_id });
+        try self.static_initializer_map.put(request, result_id);
         const runtime_expr = switch (candidate.value) {
             .runtime => |runtime| runtime,
             .stored => {
@@ -5911,31 +5951,31 @@ const Lowerer = struct {
                     .stored_image => |image| .{ image.module, image.node },
                     .inline_literal => Common.invariant("a stored list's static data request named a value-form expression"),
                 };
-                const result_id: LIR.StaticDataId = @fromBackingInt(@intCast(@as(u32, @intCast(self.result.static_data_values.items.len))));
+                const plan = try self.constPlanOfType(ty);
+                std.debug.assert(self.result.static_data_values.items.len == @backingInt(result_id));
                 try self.result.static_data_values.append(self.allocator, .{
                     .initializer = .none,
                     .layout_idx = layout_idx,
                     .stored = .{
                         .module = module,
                         .node = node,
-                        .plan = try self.constPlanOfType(ty),
+                        .plan = plan,
                     },
                 });
-                gop.value_ptr.* = result_id;
                 return result_id;
             },
         };
 
         const proc = try self.result.store.addProcSpec(.{
             .name = lirSymbol(self.symbols.fresh()),
-            .identity = try self.staticInitializerIdentity(request),
+            .identity = try self.staticInitializerIdentity(result_id, layout_idx),
             .args = LIR.LocalSpan.empty(),
             .body = .none,
             .ret_layout = layout_idx,
             .abi = .roc,
             .is_static_initializer = true,
         }, self.solved.lifted.exprLoc(runtime_expr));
-        const result_id: LIR.StaticDataId = @fromBackingInt(@intCast(@as(u32, @intCast(self.result.static_data_values.items.len))));
+        std.debug.assert(self.result.static_data_values.items.len == @backingInt(result_id));
         try self.result.static_data_values.append(self.allocator, .{
             .initializer = .some(proc),
             .layout_idx = layout_idx,
@@ -5946,7 +5986,6 @@ const Lowerer = struct {
             .ty = ty,
             .proc = proc,
         });
-        gop.value_ptr.* = result_id;
         return result_id;
     }
 
@@ -6106,7 +6145,7 @@ const Lowerer = struct {
     fn fnTemplateForFn(self: *Lowerer, fn_id: Type.FnId) Mono.FnTemplate {
         const raw = @backingInt(fn_id);
         if (raw >= self.fn_entries.items.len) Common.invariant("function result referenced a missing function");
-        return self.fn_entries.items[raw].source orelse
+        return self.solved.lifted.fnSource(self.fn_entries.items[raw].spec.source) orelse
             Common.invariant("function result referenced a generated function without checked source identity");
     }
 
@@ -6565,7 +6604,8 @@ const Lowerer = struct {
         pat: Lifted.PatId,
         value: Lifted.ExprId,
         next: LIR.CFStmtId,
-        slots: []RecursiveLetSlot = &.{},
+        /// Reserved when the task starts.
+        slot: RecursiveLetSlot = undefined,
     };
 
     const DirectCallTask = struct {
@@ -6873,23 +6913,28 @@ const Lowerer = struct {
         return .{ .expr = .{ .parent = parent, .target = target, .expr = expr, .ty = ty, .next = next } };
     }
 
-    /// Lowers one branch of an `if`/`match` value join whose parameter is
-    /// `target`; `jump` is the branch's jump to that join. A struct result
-    /// holding refcounted fields is computed into a branch-local and written
-    /// to the parameter by an explicit `initialize_join_param`, the definition
-    /// form that lets ARC take the fields of the dying joined record instead
-    /// of retaining each one and releasing the record whole.
-    fn valueJoinBranchTask(
+    /// Where a branch computes its value, and the statement that follows
+    /// that computation.
+    const BranchWrite = struct { target: LIR.LocalId, next: LIR.CFStmtId };
+
+    /// Where one branch of a value join whose parameter is `target` computes
+    /// its value, and the statement that follows that computation; `jump` is
+    /// the branch's jump to the join. A struct result holding refcounted
+    /// fields is computed into a branch-local and written to the parameter by
+    /// an explicit `initialize_join_param`, the definition form that lets ARC
+    /// take the fields of the dying joined record instead of retaining each
+    /// one and releasing the record whole. Any other result is computed
+    /// straight into the parameter.
+    fn valueJoinBranchWrite(
         self: *Lowerer,
         where: LowerSite,
         target: LIR.LocalId,
-        body: Lifted.ExprId,
         result_ty: Type.TypeId,
         jump: LIR.CFStmtId,
-    ) Common.LowerError!LowerTask {
+    ) Common.LowerError!BranchWrite {
         const target_layout = self.result.layouts.getLayout(self.result.store.getLocal(target).layout_idx);
         if (target_layout.tag != .struct_ or !self.result.layouts.layoutContainsRefcounted(target_layout)) {
-            return exprTask(where, target, body, result_ty, jump);
+            return .{ .target = target, .next = jump };
         }
         const branch_value = try self.addTemp(result_ty);
         self.noteErasedOwnerDefinition(target, null);
@@ -6899,7 +6944,7 @@ const Lowerer = struct {
             .mode = .initialize_join_param,
             .next = jump,
         } }, where.glue());
-        return exprTask(where, branch_value, body, result_ty, initialize);
+        return .{ .target = branch_value, .next = initialize };
     }
 
     /// Lowers one branch of an `if`/`match` whose result goes to `target`.
@@ -6915,21 +6960,68 @@ const Lowerer = struct {
         body: Lifted.ExprId,
         result_ty: Type.TypeId,
         joined: bool,
-        done: LIR.JoinPointId,
+        done: ValueJoin,
         next: LIR.CFStmtId,
     ) Common.LowerError!LowerTask {
         if (try self.exprDiverges(body)) return exprTask(where, target, body, result_ty, next);
         if (!joined) Common.invariant("a value join branch fell through to a join its lowering did not declare");
-        return try self.valueJoinBranchTask(where, target, body, result_ty, try self.joinJump(where, done));
+        return try self.valueDeliveryTask(where, target, body, result_ty, done);
     }
 
-    /// The join a value form delivers `target` through when its continuation
-    /// is `next`. A continuation that jumps to the consumer of a value-position
-    /// join for the same target already is that form's join, so the form's
-    /// branches arrive at the consumer themselves. Any other form declares its
-    /// own join.
+    /// Lowers `body` into `target` and delivers it through `done`: a jump to
+    /// its join, or a return of `target` when the continuation returns it.
+    fn valueDeliveryTask(
+        self: *Lowerer,
+        where: LowerSite,
+        target: LIR.LocalId,
+        body: Lifted.ExprId,
+        result_ty: Type.TypeId,
+        done: ValueJoin,
+    ) Common.LowerError!LowerTask {
+        const branch = try self.valueDeliveryWrite(where, target, result_ty, done);
+        return exprTask(where, branch.target, body, result_ty, branch.next);
+    }
+
+    /// Where a branch delivering through `done` computes its value, and the
+    /// statement that follows that computation: the branch's write of the
+    /// join parameter `target` (see `valueJoinBranchWrite`), or a return of
+    /// `target` when the continuation returns it.
+    fn valueDeliveryWrite(
+        self: *Lowerer,
+        where: LowerSite,
+        target: LIR.LocalId,
+        result_ty: Type.TypeId,
+        done: ValueJoin,
+    ) Common.LowerError!BranchWrite {
+        return switch (done) {
+            .own, .enclosing => |id| try self.valueJoinBranchWrite(where, target, result_ty, try self.joinJump(where, id)),
+            .returns => .{ .target = target, .next = try self.returnOf(where, target) },
+        };
+    }
+
+    /// The statement a branch of a form delivering through `done` ends with
+    /// after writing `target`.
+    fn valueArrival(self: *Lowerer, where: LowerSite, done: ValueJoin, target: LIR.LocalId) Common.LowerError!LIR.CFStmtId {
+        return switch (done) {
+            .own, .enclosing => |id| try self.joinJump(where, id),
+            .returns => try self.returnOf(where, target),
+        };
+    }
+
+    fn returnOf(self: *Lowerer, where: LowerSite, target: LIR.LocalId) Common.LowerError!LIR.CFStmtId {
+        return try self.result.store.addCFStmt(.{ .ret = .{ .value = target } }, where.glue());
+    }
+
+    /// Where a value form delivers `target` when its continuation is `next`.
+    /// A continuation that returns `target` makes each branch return it, so
+    /// no branch's value is copied through a join before it is returned. A
+    /// continuation that jumps to the consumer of a value-position join for
+    /// the same target already is that form's join, so the form's branches
+    /// arrive at the consumer themselves. Any other form declares its own
+    /// join.
     fn valueJoinFor(self: *Lowerer, next: LIR.CFStmtId, target: LIR.LocalId) ValueJoin {
         const stmt = self.result.store.getCFStmtImmediate(next);
+        if (stmt.* == .ret and stmt.ret.value == target) return .returns;
         if (stmt.* == .jump) {
             // Each consumer's join is minted after every consumer below it was
             // pushed, so the stack ascends by join id.
@@ -6942,16 +7034,16 @@ const Lowerer = struct {
                 const found = @backingInt(consumers[mid].join_id);
                 if (found == wanted) {
                     if (consumers[mid].target != target) break;
-                    return .{ .id = consumers[mid].join_id, .declared = true };
+                    return .{ .enclosing = consumers[mid].join_id };
                 }
                 if (found < wanted) low = mid + 1 else high = mid;
             }
         }
-        return .{ .id = self.freshJoinPointId(), .declared = false };
+        return .{ .own = self.freshJoinPointId() };
     }
 
-    /// Wrap `remainder` in the value join a form delivers through, unless an
-    /// enclosing value-position join has already declared it.
+    /// Wrap `remainder` in the value join a form delivers through, when the
+    /// form declares its own.
     fn declareValueJoin(
         self: *Lowerer,
         where: LowerSite,
@@ -6960,9 +7052,12 @@ const Lowerer = struct {
         next: LIR.CFStmtId,
         remainder: LIR.CFStmtId,
     ) Common.LowerError!LIR.CFStmtId {
-        if (done.declared) return remainder;
+        const id = switch (done) {
+            .own => |id| id,
+            .enclosing, .returns => return remainder,
+        };
         return try self.result.store.addCFStmt(.{ .join = .{
-            .id = done.id,
+            .id = id,
             .params = try self.result.store.addLocalSpan(&[_]LIR.LocalId{target}),
             .body = next,
             .remainder = remainder,
@@ -6971,10 +7066,14 @@ const Lowerer = struct {
 
     /// Make the join a value form declares the consumer its branches see, so a
     /// form that ends a branch arrives at it too. Returns whether the join was
-    /// pushed; a join an enclosing form declared is already on the stack.
+    /// pushed; a join an enclosing form declared is already on the stack, and
+    /// a form whose branches return has no join.
     fn enterValueJoin(self: *Lowerer, done: ValueJoin, target: LIR.LocalId) Common.LowerError!bool {
-        if (done.declared) return false;
-        try self.pushValueConsumer(.{ .join_id = done.id, .target = target });
+        const id = switch (done) {
+            .own => |id| id,
+            .enclosing, .returns => return false,
+        };
+        try self.pushValueConsumer(.{ .join_id = id, .target = target });
         return true;
     }
 
@@ -7228,10 +7327,7 @@ const Lowerer = struct {
             .loop_ => |*task| self.leaveLoop(task),
             .join_point => |*task| self.leaveJoinPoint(task),
             .callable_variant => |*task| task.call = null,
-            .recursive_let => |*task| {
-                self.allocator.free(task.slots);
-                task.slots = &.{};
-            },
+            .recursive_let,
             .expr,
             .stmt,
             .payload_switch,
@@ -7267,13 +7363,7 @@ const Lowerer = struct {
                     frame.cursor = 1;
                     return self.recursiveLetStart(task);
                 }
-                var current = input.?;
-                var index = task.slots.len;
-                while (index > 0) {
-                    index -= 1;
-                    current = try self.allocateRecursiveLetSlot(task.where, task.slots[index], current);
-                }
-                return .{ .ret = current };
+                return .{ .ret = try self.allocateRecursiveLetSlot(task.where, task.slot, input.?) };
             },
             .direct_call => |*task| self.stepDirectCall(frame, task, input),
             .known_call => |*task| self.stepKnownCall(frame, task, input),
@@ -8221,43 +8311,11 @@ const Lowerer = struct {
     }
 
     fn recursiveLetStart(self: *Lowerer, task: *RecursiveLetTask) Common.LowerError!LowerStep {
-        const where = task.where;
-        const pattern = self.solved.lifted.getPat(task.pat);
         const value_ty = try self.lowerPatTy(task.pat);
         const value = try self.addTemp(value_ty);
-        var current = task.next;
-        switch (pattern.data) {
-            .bind => |local| {
-                task.slots = try self.allocator.alloc(RecursiveLetSlot, 1);
-                task.slots[0] = try self.reserveRecursiveLetSlot(local, value_ty);
-                current = try self.storeRecursiveLetSlot(where, task.slots[0], value, current);
-            },
-            .tuple => |items| {
-                const item_pats = self.solved.lifted.patSpan(items);
-                task.slots = try self.allocator.alloc(RecursiveLetSlot, item_pats.len);
-                for (0..item_pats.len) |index| {
-                    const item_pat = GuardedList.at(item_pats, index);
-                    const item = self.solved.lifted.getPat(item_pat);
-                    if (item.data != .bind) Common.invariant("recursive Monotype let tuple must bind each item to one local directly");
-                    task.slots[index] = try self.reserveRecursiveLetSlot(item.data.bind, try self.lowerPatTy(item_pat));
-                }
-                const item_tys = self.tupleItemTypes(self.storageTypeOfLocalOr(value, value_ty));
-                if (item_tys.len != task.slots.len) Common.invariant("recursive tuple pattern arity differed from its value's tuple type");
-                var index = task.slots.len;
-                while (index > 0) {
-                    index -= 1;
-                    const item_ty = GuardedList.at(item_tys, index);
-                    const item_local = try self.addTemp(item_ty);
-                    current = try self.storeRecursiveLetSlot(where, task.slots[index], item_local, current);
-                    if (!self.isZstLocal(item_local)) {
-                        const field_index: u16 = @intCast(index);
-                        current = try self.assignTypedRefRead(where, item_local, item_ty, item_ty, self.localFieldLayout(value, field_index), LIR.RefOp.field(value, field_index), current);
-                    }
-                }
-            },
-            .wildcard, .as, .record, .list, .tag, .nominal, .int_lit, .dec_lit, .frac_f32_lit, .frac_f64_lit, .str_lit, .str_pattern => Common.invariant("recursive Monotype let statement must bind one local or a tuple of locals directly"),
-        }
-        return .{ .call = exprTask(where, value, task.value, value_ty, current) };
+        task.slot = try self.reserveRecursiveLetSlot(recursiveLetLocal(&self.solved.lifted, task.pat), value_ty);
+        const store = try self.storeRecursiveLetSlot(task.where, task.slot, value, task.next);
+        return .{ .call = exprTask(task.where, value, task.value, value_ty, store) };
     }
 
     fn fnRefStep(
@@ -8833,7 +8891,7 @@ const Lowerer = struct {
         // The callee body's lifted inline scopes are rebased under the known
         // call's scope, whose call site is this call.
         var callee_parent = task.where;
-        callee_parent.outer = try self.addKnownCallInlineScope(task.where, source_fn, task.body_expr);
+        callee_parent.outer = try self.addKnownCallInlineScope(task.where, spec.source, source_fn);
         callee_parent.owner = callee_spec_fn;
         // The callee's body reads its types under the callee's instance.
         task.saved_env = self.type_env;
@@ -8854,11 +8912,11 @@ const Lowerer = struct {
         self.inline_return = .{
             .target = task.target,
             .ty = ret_ty,
-            .join_id = done.id,
+            .done = done,
             .forwards_return = self.current_return_target == task.target,
             .repeatable_depth = self.return_forwarding_repeatable_depth,
         };
-        return .{ .call = try self.valueBranchTask(callee_parent, task.target, task.body_expr, ret_ty, true, done.id, task.next) };
+        return .{ .call = try self.valueBranchTask(callee_parent, task.target, task.body_expr, ret_ty, true, done, task.next) };
     }
 
     /// No binding created while emitting the callee escapes its body.
@@ -8998,8 +9056,10 @@ const Lowerer = struct {
             frame.index -= 1;
             const variant = task.variants[frame.index];
             const variant_index: layout.VariantIndex = @intCast(frame.index);
-            const branch_done = try self.joinJump(task.where, task.done.id);
-            return .{ .call = try self.callableVariantCallTask(task.where, task.target, task.result_ty, task.callee, variant, variant_index, task.args, task.prelowered, branch_done) };
+            // Each variant's call is a branch delivering through the call's
+            // value join, or returning when the call's continuation returns.
+            const branch = try self.valueDeliveryWrite(task.where, task.target, task.result_ty, task.done);
+            return .{ .call = try self.callableVariantCallTask(task.where, branch.target, task.result_ty, task.callee, variant, variant_index, task.args, task.prelowered, branch.next) };
         }
         frame.cursor = 2;
         const dispatch = try self.callableVariantDispatch(task.where, task.callee, task.bodies);
@@ -9510,7 +9570,7 @@ const Lowerer = struct {
             };
         }
         const built = try MT.build(arena, ctx, scrutinee_ty, mt_branches);
-        const emitter = try MT.Emitter.begin(arena, ctx, built, scrutinee_local, done.id);
+        const emitter = try MT.Emitter.begin(arena, ctx, built, scrutinee_local);
         const consumer_pushed = joined and try self.enterValueJoin(done, target);
         return .{ .tail = .{ .match_ = .{
             .where = where,
@@ -9533,7 +9593,7 @@ const Lowerer = struct {
             // Emitting the decision tree; `input` answers its request.
             0 => switch (try task.emitter.advance(input)) {
                 .request => |request| switch (request) {
-                    .body => |body| return .{ .call = try self.valueBranchTask(task.where, task.target, body.body, task.result_ty, task.joined, body.done, task.next) },
+                    .body => |body| return .{ .call = try self.valueBranchTask(task.where, task.target, body, task.result_ty, task.joined, task.done, task.next) },
                     .bindings => |bindings| {
                         const stmts = self.solved.lifted.stmtSpan(bindings.bindings);
                         const items = try self.allocator.alloc(ChainItem, stmts.len);
@@ -9572,7 +9632,7 @@ const Lowerer = struct {
                 frame.index = GuardedList.borrowLen(branches);
                 frame.cursor = 1;
                 if (task.joined) task.consumer_pushed = try self.enterValueJoin(task.done, task.target);
-                return .{ .call = try self.valueBranchTask(task.where, task.target, task.final_else, task.result_ty, task.joined, task.done.id, task.next) };
+                return .{ .call = try self.valueBranchTask(task.where, task.target, task.final_else, task.result_ty, task.joined, task.done, task.next) };
             },
             // A lowered branch body; lower its condition before the switch.
             2 => {
@@ -9589,7 +9649,7 @@ const Lowerer = struct {
             frame.index -= 1;
             const branch = GuardedList.at(self.solved.lifted.ifBranchSpan(task.branches), frame.index);
             frame.cursor = 2;
-            return .{ .call = try self.valueBranchTask(task.where, task.target, branch.body, task.result_ty, task.joined, task.done.id, task.next) };
+            return .{ .call = try self.valueBranchTask(task.where, task.target, branch.body, task.result_ty, task.joined, task.done, task.next) };
         }
         self.leaveValueJoin(&task.consumer_pushed);
         if (!task.joined) return .{ .ret = task.current };
@@ -9603,7 +9663,7 @@ const Lowerer = struct {
             0 => {
                 self.noteErasedOwnerAmbiguous(task.target);
                 task.done = self.valueJoinFor(task.next, task.target);
-                task.branch_done = try self.joinJump(task.where, task.done.id);
+                task.branch_done = try self.valueArrival(task.where, task.done, task.target);
                 frame.cursor = 1;
                 return .{ .call = exprTask(task.where, task.target, payload_switch.initialized, null, task.branch_done) };
             },
@@ -9836,7 +9896,7 @@ const Lowerer = struct {
                 destination.target
             else
                 null;
-            const delivered = try self.valueJoinBranchTask(where, destination.target, ret.value, destination.ty, try self.joinJump(where, destination.join_id));
+            const delivered = try self.valueDeliveryTask(where, destination.target, ret.value, destination.ty, destination.done);
             return .{ .tail = .{ .scoped = .{
                 .saved_return_target = saved_return_target,
                 .child = delivered.expr,
@@ -10050,10 +10110,7 @@ const Lowerer = struct {
                 if (!(try self.exprDiverges(join_point.body)) or !(try self.exprDiverges(join_point.remainder))) {
                     const consumer = self.valueJoinFor(task.next, task.target);
                     task.consumer = consumer;
-                    if (!consumer.declared) {
-                        try self.pushValueConsumer(.{ .join_id = consumer.id, .target = task.target });
-                        task.consumer_pushed = true;
-                    }
+                    task.consumer_pushed = try self.enterValueJoin(consumer, task.target);
                 }
                 return .{ .call = try self.joinPointArrivalTask(task, join_point.body) };
             },
@@ -10099,7 +10156,7 @@ const Lowerer = struct {
     fn joinPointArrivalTask(self: *Lowerer, task: *const JoinPointTask, expr: Lifted.ExprId) Common.LowerError!LowerTask {
         if (try self.exprDiverges(expr)) return exprTask(task.where, task.target, expr, task.result_ty, task.next);
         const consumer = task.consumer orelse Common.invariant("a value-position join delivered a value it declared no consumer for");
-        return try self.valueJoinBranchTask(task.where, task.target, expr, task.result_ty, try self.joinJump(task.where, consumer.id));
+        return try self.valueDeliveryTask(task.where, task.target, expr, task.result_ty, consumer);
     }
 
     /// Remove the join point's lowerer state. Idempotent.
@@ -10997,7 +11054,7 @@ const Lowerer = struct {
     /// for the width it is building.
     fn listMapLayoutsInterchangeable(self: *Lowerer, args: anytype, output_layout: ?*?layout.Idx) Common.LowerError!layout.WidthValues(bool) {
         const none = layout.WidthValues(bool).both(false, false);
-        if (args.len != 3) Common.invariant("list_map_can_reuse reached LIR lowering with the wrong arity");
+        if (args.len != 2) Common.invariant("list_map_can_reuse reached LIR lowering with the wrong arity");
         if (!self.list_in_place_map) return none;
 
         const list_layout_idx = try self.layoutOfType(try self.lowerExprTy(GuardedList.at(args, 0)));
@@ -11005,9 +11062,8 @@ const Lowerer = struct {
         if (list_layout.tag != .list) return none;
         const in_elem_idx = self.result.layouts.runtimeRepresentationLayoutIdx(list_layout.getIdx());
 
-        // The type-only output list's item, not the transform's result: see
-        // design.md "Lambda Solving".
-        const output_list = self.result.layouts.getLayout(try self.layoutOfType(try self.lowerExprTy(GuardedList.at(args, 2))));
+        // The type-only output list's item: see design.md "Lambda Solving".
+        const output_list = self.result.layouts.getLayout(try self.layoutOfType(try self.lowerExprTy(GuardedList.at(args, 1))));
         if (output_list.tag != .list) return none;
         const out_elem_idx = self.result.layouts.runtimeRepresentationLayoutIdx(output_list.getIdx());
         if (output_layout) |out| out.* = out_elem_idx;
@@ -11671,7 +11727,7 @@ const Lowerer = struct {
             return try self.l.patternMatchFailed(self.where);
         }
 
-        pub fn lirLocalForOcc(self: *const MatchTreeCtx, _: match_tree.Step, ty: Type.TypeId, _: ?LIR.LocalId) Common.LowerError!LIR.LocalId {
+        pub fn lirLocalForOcc(self: *const MatchTreeCtx, _: match_tree.Step, ty: Type.TypeId) Common.LowerError!LIR.LocalId {
             return try self.l.addTemp(ty);
         }
 
@@ -13879,6 +13935,15 @@ const Lowerer = struct {
                     .tag_union, .callable, .callable_to_erased => unreachable, // fields boundaries are built only for record, tuple, and capture_record kinds
                 };
                 if (task.kind == .tuple and target_len != self.types.span(task.source_span).len) Common.invariant("tuple boundary saw different arities");
+                // A record or tuple whose fields are all zero-sized has a
+                // zero-sized layout, and so does any source converting into
+                // it: there is no field to convert.
+                if (self.isZstLocal(task.target)) {
+                    if (!self.isZstLocal(task.source)) {
+                        Common.invariant("fields boundary tried to store non-zero-sized source into zero-sized target");
+                    }
+                    return .{ .ret = try self.assignZst(where, task.target, task.next) };
+                }
                 frame.locals = try self.allocator.alloc(LIR.LocalId, target_len);
                 for (frame.locals, 0..) |*local, i| local.* = try self.addLocalForLayout(self.localFieldLayout(task.target, @intCast(i)));
                 frame.current = try self.result.store.addCFStmt(.{ .assign_struct = .{
@@ -14581,6 +14646,12 @@ const Lowerer = struct {
 
     fn knownLayoutForType(self: *Lowerer, ty: Type.TypeId) ?layout.Idx {
         return self.type_layouts.get(ty);
+    }
+
+    fn deinitStaticInitializerSlots(self: *Lowerer) void {
+        var buckets = self.static_initializer_slots.valueIterator();
+        while (buckets.next()) |bucket| bucket.deinit(self.allocator);
+        self.static_initializer_slots.deinit();
     }
 
     fn deinitNamedLayoutIndex(self: *Lowerer) void {
@@ -15895,7 +15966,6 @@ fn constFnTemplateForFn(self: *Lowerer, fn_id: Type.FnId) std.mem.Allocator.Erro
     const evidence_frames = try self.allocator.dupe(check.ConstStore.ConstFnEvidenceFrame, lifted.const_fn_evidence_frames[template.const_evidence_frames.start..][0..template.const_evidence_frames.len]);
     return .{
         .frozen_fn = .of(if (template.frozen_fn.get()) |id| @backingInt(id) else null),
-        .frozen_worker = template.frozen_worker,
         .frozen_context = .{
             .abi = switch (spec.abi) {
                 .finite => .finite,
@@ -16030,7 +16100,6 @@ test "shared procedure scheduling preserves exact specialization demand" {
                     .return_reuse = .none,
                 },
                 .symbol = lowerer.symbols.fresh(),
-                .source = null,
                 .args = .empty(),
                 .ret = direct_ty,
                 .capture_arg_ty = .none,

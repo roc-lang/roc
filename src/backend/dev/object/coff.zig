@@ -183,6 +183,10 @@ pub const FunctionInfo = struct {
     callee_saved_mask: u32 = 0, // AArch64 callee-saved register mask
     epilogue_offset: u32 = 0, // AArch64 epilogue offset from function start
     has_epilogue: bool = true, // Whether `epilogue_offset` names an epilogue inside this range
+    // The function's run of frame marks (`eh_frame.FrameMark`, offsets from
+    // `start_offset`) in the table these entries come with.
+    marks_start: u32 = 0,
+    marks_len: u32 = 0,
 };
 
 fn functionRangeLessThan(_: void, lhs: FunctionInfo, rhs: FunctionInfo) bool {

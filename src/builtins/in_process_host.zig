@@ -112,11 +112,39 @@ pub fn takeExpectErrRegion() ?ExpectErrRegion {
     return region;
 }
 
-/// The in-process recorder compiled code calls with a `?` region. A platform
-/// never reads the region back, so it has no recorder.
+/// The recorder compiled code calls with a `?` region: the in-process one,
+/// or in a platform the one `redirectSymbolDiagnostics` installed. A platform
+/// that installed none never reads the region back, so it has no recorder.
 pub fn expectErrRegionRecorder() ?ExpectErrRegionRecorder {
-    if (host_abi.host_role == .platform) return null;
+    if (host_abi.host_role == .platform) return platform_expect_err_region;
     return &rocExpectErrRegion;
+}
+
+/// Where a platform-role process sends what its Roc code reports, in place
+/// of the host's runtime symbols.
+pub const SymbolDiagnostics = extern struct {
+    dbg: *const fn (*RocOps, [*]const u8, usize) callconv(.c) void,
+    expect_failed: *const fn (*RocOps, [*]const u8, usize) callconv(.c) void,
+    crashed: *const fn (*RocOps, [*]const u8, usize) callconv(.c) void,
+    expect_err_region: ExpectErrRegionRecorder,
+    checked_error: CheckedErrorRecorder,
+};
+
+var platform_expect_err_region: ?ExpectErrRegionRecorder = null;
+var platform_checked_error: ?CheckedErrorRecorder = null;
+
+/// Send every `dbg`, failed `expect`, crash and `?` region that builtins
+/// report in this platform-role process to `diagnostics`. An isolated-effects
+/// process calls this once, before any Roc code runs, so the compiler command
+/// that started it can report them (design.md "Isolated Effects").
+pub fn redirectSymbolDiagnostics(diagnostics: SymbolDiagnostics) void {
+    // Only a platform-role process starts as an isolated-effects process.
+    std.debug.assert(host_abi.host_role == .platform);
+    symbol_backed_ops.roc_dbg = diagnostics.dbg;
+    symbol_backed_ops.roc_expect_failed = diagnostics.expect_failed;
+    symbol_backed_ops.roc_crashed = diagnostics.crashed;
+    platform_expect_err_region = diagnostics.expect_err_region;
+    platform_checked_error = diagnostics.checked_error;
 }
 
 /// Return and clear whether the most recent crash on this thread was at code
@@ -129,10 +157,12 @@ pub fn takeCheckedErrorReached() bool {
     return reached;
 }
 
-/// The in-process recorder compiled code calls before crashing at code
-/// checking rejected. A platform never reads it back, so it has no recorder.
+/// The recorder compiled code calls before crashing at code checking
+/// rejected: the in-process one, or in a platform the one
+/// `redirectSymbolDiagnostics` installed. A platform that installed none
+/// never reads it back, so it has no recorder.
 pub fn checkedErrorRecorder() ?CheckedErrorRecorder {
-    if (host_abi.host_role == .platform) return null;
+    if (host_abi.host_role == .platform) return platform_checked_error;
     return &rocCheckedErrorReached;
 }
 

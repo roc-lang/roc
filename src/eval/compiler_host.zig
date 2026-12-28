@@ -144,7 +144,9 @@ fn allocateBlock(self: *CompilerHost, size: usize, alignment: usize) ?*Header {
         1, 2, 4, 8, 16 => {},
         else => base.invariant("{s}", .{"unsupported compiler RocOps allocation alignment"}),
     }
-    const block = self.allocator.alignedAlloc(u8, Header.block_alignment, Header.payload_offset + size) catch return null;
+    // `size` is Roc-controlled and can be anywhere up to `maxInt(usize)`.
+    const block_len = std.math.add(usize, Header.payload_offset, size) catch return null;
+    const block = self.allocator.alignedAlloc(u8, Header.block_alignment, block_len) catch return null;
     const header: *Header = @ptrCast(@alignCast(block.ptr));
     header.* = .{ .prev = null, .next = self.live_blocks, .size = size, .alignment = alignment };
     if (self.live_blocks) |next| next.prev = header;
@@ -201,4 +203,17 @@ fn freeRemainingAllocations(self: *CompilerHost) void {
 
 test "compiler host declarations are referenced" {
     std.testing.refAllDecls(@This());
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13534
+// A payload size within a header's length of maxInt(usize) cannot be
+// allocated, so allocateBlock must report allocation failure (null) rather
+// than wrapping the header-plus-payload length to a tiny block.
+test "compiler host reports allocation failure when header plus size overflows usize" {
+    var host = CompilerHost.init(std.testing.allocator);
+    defer host.deinit();
+
+    const size = std.math.maxInt(usize) - 17;
+    try std.testing.expect(host.allocateBlock(size, 8) == null);
+    try std.testing.expect(host.live_blocks == null);
 }

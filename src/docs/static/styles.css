@@ -201,7 +201,9 @@ table tr td {
 }
 
 .entry-name-link,
-.entry-name-link:visited {
+.entry-name-link:visited,
+.heading-link,
+.heading-link:visited {
   color: inherit;
   text-decoration: none;
 }

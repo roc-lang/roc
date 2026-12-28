@@ -85,9 +85,9 @@ DUPLICATE DEFINITION - pattern_duplicate_binder.md:32:6:32:11
 			(annotated symbol-unqualified "from")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_from")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "pattern_duplicate_binder.md") (start 2 6) (end 2 10) (annotation error) (line-text "    (from, from) => True"))))
 	(report
@@ -208,9 +208,9 @@ DUPLICATE DEFINITION - pattern_duplicate_binder.md:32:6:32:11
 			(annotated symbol-unqualified "n")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_n")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "pattern_duplicate_binder.md") (start 25 18) (end 25 19) (annotation error) (line-text "nested_shadow = |n| |n| n"))))
 	(report

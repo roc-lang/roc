@@ -37,9 +37,9 @@ test "issue 11943: method called directly on a qualified tag" {
     try test_env.assertDefType("hex", "Str");
 }
 
-test "issue 11943: method on a qualified tag as an arrow target" {
+test "issue 11943: method on a qualified tag as a pipe target" {
     const source = color_decl ++
-        \\suffixed = "!"->Color.Green.with_suffix()
+        \\suffixed = "!" |> Color.Green.with_suffix()
     ;
     var test_env = try TestEnv.init("Test", source);
     defer test_env.deinit();

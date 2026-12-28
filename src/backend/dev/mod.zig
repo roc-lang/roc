@@ -89,6 +89,9 @@ pub const StaticDataImageFunctionResolver = @import("StaticDataImage.zig").Funct
 pub const StaticDataImageError = @import("StaticDataImage.zig").Error;
 pub const StaticStringData = @import("StaticStringData.zig");
 pub const RunImage = @import("RunImage.zig");
+/// Registration of loaded code's call frame information with the process's
+/// DWARF unwinder, for the machine-code shim.
+pub const FrameRegistration = @import("FrameRegistration.zig");
 pub const procSymbolName = @import("StaticDataExport.zig").procSymbolName;
 pub const atomicRcHelperSymbolName = @import("StaticDataExport.zig").atomicRcHelperSymbolName;
 pub const collectRequiredRcHelpers = @import("StaticDataExport.zig").collectRequiredRcHelpers;

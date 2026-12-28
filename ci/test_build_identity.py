@@ -26,9 +26,8 @@ def git_head():
 
 def identity(label):
     result = subprocess.run(
-        [ZIG, "build", "run-test-zig-minici", "--verbose", "--summary", "all",
-         "--cache-poison=disallowed", *BUILD_OPTIONS, "--",
-         "--test-filter=__build_identity_probe_no_tests__"],
+        [ZIG, "build", "build-compiler-identity", "--verbose", "--summary", "all",
+         "--cache-poison=disallowed", *BUILD_OPTIONS],
         cwd=ROOT, capture_output=True, text=True,
     )
     if result.returncode:
@@ -42,7 +41,7 @@ def identity(label):
         path = Path(argument.split("=", 1)[1])
         if not path.is_absolute():
             path = ROOT / path
-        match = re.search(r'compiler_compatibility_id = "([0-9a-f]{64})"', path.read_text())
+        match = re.search(r'compiler_artifact_id = "([0-9a-f]{64})"', path.read_text())
         if match:
             print(f"{label}: {match.group(1)}")
             return match.group(1)

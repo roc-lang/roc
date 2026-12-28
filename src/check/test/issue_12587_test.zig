@@ -126,7 +126,7 @@ test "issue 12587: a cycle reachable only through a method requirement is an inf
         \\```roc
         \\g = |x| x.m(|v| v(v))
         \\```
-        \\^^^^^^^^^^^^^^^^^^^^^
+        \\^
         \\
         \\Here is my best effort at writing down the type. You will see `<RecursiveType>` for parts of the type that repeat infinitely.
         \\

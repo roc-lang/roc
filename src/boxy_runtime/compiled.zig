@@ -63,6 +63,50 @@ pub fn componentAddr(desc: *const TypeDesc, slot: [*]u8) [*]u8 {
     return boxPayloadAddr(desc.child.?, @ptrCast(@alignCast(slot)));
 }
 
+/// The most bytes `copySmall` copies.
+const max_small_copy = 32;
+
+/// Copy `size` bytes, at most `max_small_copy`, with loads and stores alone.
+/// Every byte is loaded before any is stored. A word, by far the most common
+/// component, takes one comparison.
+inline fn copySmall(dst: [*]u8, src: [*]const u8, size: u32) void {
+    std.debug.assert(size <= max_small_copy);
+    if (size == 8) return copyEnds(u64, dst, src, 8);
+    if (size > 16) return copyEnds(u128, dst, src, size);
+    if (size > 8) return copyEnds(u64, dst, src, size);
+    if (size >= 4) return copyEnds(u32, dst, src, size);
+    if (size >= 2) return copyEnds(u16, dst, src, size);
+    if (size == 1) dst[0] = src[0];
+}
+
+/// Copy `len` bytes, between one and two `T`s, by their first and last `T`.
+inline fn copyEnds(comptime T: type, dst: [*]u8, src: [*]const u8, len: u32) void {
+    const last = len - @sizeOf(T);
+    const head = @as(*align(1) const T, @ptrCast(src)).*;
+    const tail = @as(*align(1) const T, @ptrCast(src + last)).*;
+    @as(*align(1) T, @ptrCast(dst)).* = head;
+    @as(*align(1) T, @ptrCast(dst + last)).* = tail;
+}
+
+/// The most bytes `clearSmall` clears.
+const max_small_clear = 16;
+
+/// Zero `len` bytes, at most `max_small_clear`, with stores alone.
+inline fn clearSmall(dst: [*]u8, len: u32) void {
+    std.debug.assert(len <= max_small_clear);
+    if (len == 0) return;
+    if (len >= 8) return clearEnds(u64, dst, len);
+    if (len >= 4) return clearEnds(u32, dst, len);
+    if (len >= 2) return clearEnds(u16, dst, len);
+    dst[0] = 0;
+}
+
+/// Zero `len` bytes, between one and two `T`s, by their first and last `T`.
+inline fn clearEnds(comptime T: type, dst: [*]u8, len: u32) void {
+    @as(*align(1) T, @ptrCast(dst)).* = 0;
+    @as(*align(1) T, @ptrCast(dst + len - @sizeOf(T))).* = 0;
+}
+
 /// Move the value at `src` into the component slot `desc` describes,
 /// boxing it when the slot is a recursive type's box.
 fn writeComponent(desc: *const TypeDesc, slot: [*]u8, src: [*]const u8, ops: *RocOps) void {
@@ -168,6 +212,32 @@ pub fn boxPayloadAddr(desc: *const TypeDesc, box: *const usize) [*]u8 {
 pub fn buildRecord(desc: *const TypeDesc, dst: [*]u8, fields: []const [*]const u8, ops: *RocOps) void {
     const record = recordOf(desc, ops);
     if (fields.len > record.count) invariant(ops, "a record built from more fields than its descriptor has");
+    if (!buildSmallRecord(record, dst, fields)) @call(.never_inline, buildAnyRecord, .{ record, dst, fields, ops });
+}
+
+/// `buildRecord` for a record without recursion boxes that is given all its
+/// fields, each of them small, without a call. Returns false for any other
+/// record, whose bytes are then unspecified. No field's value has moved or
+/// been boxed by then, so the caller builds it from the start.
+inline fn buildSmallRecord(record: *const TypeDesc, dst: [*]u8, fields: []const [*]const u8) bool {
+    if (fields.len != record.count) return false;
+    var initialized_size: u32 = 0;
+    for (record.fields()) |*field| {
+        const size = field.desc.size;
+        if (size > max_small_copy or field.desc.kind == .recursive_box) return false;
+        copySmall(dst + field.offset, fields[field.field_index], size);
+        initialized_size += size;
+    }
+    const gap = record.size - initialized_size;
+    if (gap == 0) return true;
+    // Structural order sorts fields by descending alignment, so its only
+    // unwritten bytes are the ones after the last field.
+    if (record.flags.declared_order or gap > max_small_clear) return false;
+    clearSmall(dst + initialized_size, gap);
+    return true;
+}
+
+fn buildAnyRecord(record: *const TypeDesc, dst: [*]u8, fields: []const [*]const u8, ops: *RocOps) void {
     var initialized_size: u32 = 0;
     for (fields, 0..) |src, index| {
         const field = record.fieldBySemanticIndex(@intCast(index));
@@ -185,6 +255,26 @@ pub fn buildRecord(desc: *const TypeDesc, dst: [*]u8, fields: []const [*]const u
         end = field.offset + field.desc.size;
     }
     if (end != record.size) @memset(dst[end..record.size], 0);
+}
+
+/// Write to the component slot `to` describes, at `dst`, a value of its own
+/// sharing the value in the component slot `from` describes, at `src`. A
+/// record's descriptor stores a field in a recursion box where the record
+/// is on a size cycle, so the two slots can disagree on boxing: the value
+/// then leaves or enters a box, and a box written here is its own.
+fn shareComponent(from: *const TypeDesc, src: [*]u8, to: *const TypeDesc, dst: [*]u8, ops: *RocOps) void {
+    const from_boxed = from.kind == .recursive_box;
+    const to_boxed = to.kind == .recursive_box;
+    if (from_boxed == to_boxed) {
+        walk.copyBytes(dst, src, to.size);
+        walk.incref(to, dst, 1, ops);
+    } else if (from_boxed) {
+        walk.copyBytes(dst, componentAddr(from, src), to.size);
+        walk.incref(to, dst, 1, ops);
+    } else {
+        writeComponent(to, dst, src, ops);
+        walk.incref(to.child.?, componentAddr(to, dst), 1, ops);
+    }
 }
 
 /// Build the record `desc` describes at `dst` from the record `base`
@@ -208,9 +298,7 @@ pub fn updateRecord(base_desc: *const TypeDesc, base: [*]u8, desc: *const TypeDe
             continue;
         }
         if (entry >= base_fields.len) invariant(ops, "an update plan names a field past its base's fields");
-        const source = &base_fields[entry];
-        walk.copyBytes(dst + field.offset, base + source.offset, field.desc.size);
-        walk.incref(field.desc, dst + field.offset, 1, ops);
+        shareComponent(base_fields[entry].desc, base + base_fields[entry].offset, field.desc, dst + field.offset, ops);
     }
     if (end != record.size) @memset(dst[end..record.size], 0);
     walk.decref(base_desc, base, ops);
@@ -223,6 +311,31 @@ pub fn buildTag(desc: *const TypeDesc, discriminant: u32, dst: [*]u8, payloads: 
     if (discriminant >= union_desc.count) invariant(ops, "a tag's discriminant is past its union's variants");
     const variant = &union_desc.variants()[discriminant];
     if (payloads.len != variant.payload_count) invariant(ops, "a tag built with a different number of arguments than its descriptor has");
+    if (!buildSmallTag(union_desc, variant, dst, payloads)) @call(.never_inline, buildAnyTag, .{ union_desc, variant, dst, payloads, ops });
+}
+
+/// `buildTag` for a variant with at most one payload, a small one outside a
+/// recursion box that leaves few bytes unused, without a call.
+/// Returns false, having written nothing, for any other tag.
+inline fn buildSmallTag(union_desc: *const TypeDesc, variant: *const Variant, dst: [*]u8, payloads: []const [*]const u8) bool {
+    if (payloads.len > 1) return false;
+    if (payloads.len == 1 and variant.payload.kind == .recursive_box) return false;
+    const payload_size = if (payloads.len == 1) variant.payload.size else 0;
+    const unused = union_desc.size - payload_size;
+    if (unused > max_small_clear or payload_size > max_small_copy) return false;
+    if (payloads.len == 1) {
+        copySmall(dst, payloads[0], payload_size);
+    }
+    clearSmall(dst + payload_size, unused);
+    if (union_desc.discriminant_size == 1) {
+        dst[union_desc.discriminant_offset] = @intCast(variant.discriminant);
+    } else {
+        @call(.never_inline, writeDiscriminant, .{ union_desc, dst, variant.discriminant });
+    }
+    return true;
+}
+
+fn buildAnyTag(union_desc: *const TypeDesc, variant: *const Variant, dst: [*]u8, payloads: []const [*]const u8, ops: *RocOps) void {
     if (payloads.len == 1) {
         // A single payload starts at zero and writeComponent initializes
         // its entire slot, including a recursive box's pointer. Preserve
@@ -245,7 +358,7 @@ pub fn buildList(elem: *const TypeDesc, dst: *RocList, elems: []const [*]const u
         dst.* = zstList(elems.len);
         return;
     }
-    const data = utils.allocateWithRefcount(elem.size * elems.len, elem.alignment, elem.flags.contains_refcounted, ops);
+    const data = utils.allocateWithRefcount(utils.checkedByteCount(elems.len, elem.size, ops), elem.alignment, elem.flags.contains_refcounted, ops);
     for (elems, 0..) |src, index| {
         walk.copyBytes(data + index * elem.size, src, elem.size);
     }
@@ -269,27 +382,6 @@ pub fn buildBox(desc: *const TypeDesc, dst: *usize, payload: [*]const u8, ops: *
     dst.* = @intFromPtr(data);
 }
 
-/// A box at `dst` whose payload `desc` describes, zeroed.
-pub fn allocSlot(desc: *const TypeDesc, dst: *usize, ops: *RocOps) void {
-    if (desc.size == 0) {
-        dst.* = 0;
-        return;
-    }
-    const data = utils.allocateWithRefcount(desc.size, desc.alignment, desc.flags.contains_refcounted, ops);
-    @memset(data[0..desc.size], 0);
-    dst.* = @intFromPtr(data);
-}
-
-/// Move the value at `value` into the zeroed payload of the box `slot`
-/// holds, and write that box to `dst`.
-pub fn storeSlot(desc: *const TypeDesc, slot: *const usize, value: [*]const u8, dst: *usize) void {
-    if (desc.size != 0) {
-        const data: [*]u8 = @ptrFromInt(slot.*);
-        walk.copyBytes(data, value, desc.size);
-    }
-    dst.* = slot.*;
-}
-
 // Representation adaptation.
 
 /// One value of an adaptation: the source bytes rebuilt at `dst` by `plan`.
@@ -300,8 +392,9 @@ const AdaptWork = struct { plan: *const AdaptPlan, src: [*]const u8, dst: [*]u8 
 /// pair of descriptors the coercion converts between: record fields move by
 /// offset, variants re-tag by discriminant, and presence slots wrap or
 /// unwrap, a `#Missing` slot crashing where its destination requires the
-/// field. Lists and boxes whose contents change storage are rebuilt;
-/// everything else is copied and retained.
+/// field. Lists and boxes whose contents change storage are rebuilt, and a
+/// value moves out of or into a recursion box where only one side stores it
+/// in one; everything else is copied and retained.
 pub fn adapt(plan: *const AdaptPlan, dst: [*]u8, src: [*]const u8, ops: *RocOps) void {
     var stack: walk.Stack(AdaptWork, 16) = undefined;
     stack.init();
@@ -352,7 +445,7 @@ pub fn adapt(plan: *const AdaptPlan, dst: [*]u8, src: [*]const u8, ops: *RocOps)
                     target.* = zstList(len);
                     continue;
                 }
-                const data = utils.allocateWithRefcount(to_elem.size * len, to_elem.alignment, to_elem.flags.contains_refcounted, ops);
+                const data = utils.allocateWithRefcount(utils.checkedByteCount(len, to_elem.size, ops), to_elem.alignment, to_elem.flags.contains_refcounted, ops);
                 target.* = .{ .bytes = data, .length = len, .capacity_or_alloc_ptr = RocList.encodeCapacity(len) };
                 // A list of zero-sized elements has no bytes (`zstList`):
                 // each element reads none, so any address stands for it.
@@ -371,12 +464,33 @@ pub fn adapt(plan: *const AdaptPlan, dst: [*]u8, src: [*]const u8, ops: *RocOps)
                     target.* = 0;
                     continue;
                 }
+                // The source box holds an allocation. A box whose payload
+                // stores nothing holds the word 0, but no conversion turns
+                // such a payload into one that stores bytes: a box's payload
+                // is outside every row conversion's reach (design.md "Sealed
+                // Result Rows"), so its tag rows are the same on both sides,
+                // and a record field's storage is fixed at an instantiation,
+                // so a field gains its presence slot where the record is
+                // built, before it is boxed.
                 const word = @as(*const usize, @ptrCast(@alignCast(work.src))).* & ~utils.DATA_PTR_TAG_MASK;
+                if (word == 0) invariant(ops, "a box whose payload stores nothing was adapted into a box whose payload stores bytes");
                 const data = utils.allocateWithRefcount(payload_to.size, payload_to.alignment, payload_to.flags.contains_refcounted, ops);
                 target.* = @intFromPtr(data);
                 stack.push(.{ .plan = node.child.?, .src = @ptrFromInt(word), .dst = data }, ops);
             },
             .mismatch => invariant(ops, "adapted descriptors describe different kinds of value"),
+            .unbox => stack.push(.{ .plan = node.child.?, .src = boxPayloadAddr(node.from.?.child.?, @ptrCast(@alignCast(work.src))), .dst = work.dst }, ops),
+            .rebox => {
+                const payload_to = node.to.?.child.?;
+                const target: *usize = @ptrCast(@alignCast(work.dst));
+                if (payload_to.size == 0) {
+                    target.* = 0;
+                    continue;
+                }
+                const data = utils.allocateWithRefcount(payload_to.size, payload_to.alignment, payload_to.flags.contains_refcounted, ops);
+                target.* = @intFromPtr(data);
+                stack.push(.{ .plan = node.child.?, .src = work.src, .dst = data }, ops);
+            },
         }
     }
 }
@@ -406,6 +520,7 @@ pub const ListOp = enum(u32) {
     map_cast_unsafe,
     map_extract_unsafe,
     map_write_unsafe,
+    set_len_unsafe,
     sublist,
     sublist_borrowed,
     drop_at,
@@ -432,8 +547,9 @@ pub const ListOpRequest = extern struct {
     /// `replace_unsafe` only: its value field, when its result record has a
     /// static layout.
     out_value: ?[*]u8,
-    /// `replace_unsafe` only: the descriptor of its result record when that
-    /// record is dynamic; `out` is then the record's bytes.
+    /// For `replace_unsafe`, the descriptor of its result record when that
+    /// record is dynamic; `out` is then the record's bytes. For
+    /// `map_can_reuse`, the output list's element descriptor.
     ret_desc: ?*const TypeDesc,
     list: ?*const RocList,
     /// `concat`'s second list, `append_sublist`'s source.
@@ -503,28 +619,26 @@ pub fn listOp(req: *const ListOpRequest, ops: *RocOps) void {
             walk.copyBytes(req.out, at, e.width);
         },
         .append_unsafe => writeList(req.out, if (e.width == 0)
-            a.zeroSizedKeeping(a.len() + 1)
+            a.zeroSizedKeeping(RocList.checkedZeroSizedLen(@as(u64, a.len()) + 1, ops))
         else
             list.listAppendUnsafe(a, req.element, e.width, &walk.elemCopy)),
         .concat => {
             const b = req.list2.?.*;
             writeList(req.out, if (e.width == 0)
-                a.zeroSizedKeeping(a.len() + b.len())
+                a.zeroSizedKeeping(RocList.checkedZeroSizedLen(@as(u64, a.len()) + b.len(), ops))
             else
                 list.listConcat(a, b, e.alignment, e.width, e.rc, e.context, e.inc, e.context, e.dec, m0, mode(req.unique_args, 1), ops));
         },
         .append_range_within => {
             const count = req.n[1];
             writeList(req.out, if (e.width == 0)
-                a.zeroSizedKeeping(a.len() + @as(usize, @intCast(count)))
-            else if (count == 0)
-                a
+                a.zeroSizedKeeping(RocList.checkedZeroSizedLen(@as(u64, a.len()) +| count, ops))
             else
                 list.listAppendRangeWithin(a, req.n[0], count, e.alignment, e.width, e.rc, e.context, e.inc, e.context, e.dec, m0, ops));
         },
         .copy_range_within => {
             const count = req.n[2];
-            writeList(req.out, if (e.width == 0 or count == 0)
+            writeList(req.out, if (e.width == 0)
                 a
             else
                 list.listCopyRangeWithin(a, req.n[0], req.n[1], count, e.alignment, e.width, e.rc, e.context, e.inc, e.context, e.dec, ops));
@@ -532,7 +646,7 @@ pub fn listOp(req: *const ListOpRequest, ops: *RocOps) void {
         .append_range_within_unsafe => {
             const count = req.n[1];
             writeList(req.out, if (e.width == 0)
-                a.zeroSizedKeeping(a.len() + @as(usize, @intCast(count)))
+                a.zeroSizedKeeping(RocList.checkedZeroSizedLen(@as(u64, a.len()) +| count, ops))
             else if (count == 0)
                 a
             else
@@ -541,19 +655,19 @@ pub fn listOp(req: *const ListOpRequest, ops: *RocOps) void {
         .append_sublist => {
             const count = req.n[1];
             writeList(req.out, if (e.width == 0)
-                a.zeroSizedKeeping(a.len() + @as(usize, @intCast(count)))
+                a.zeroSizedKeeping(RocList.checkedZeroSizedLen(@as(u64, a.len()) +| count, ops))
             else
                 list.listAppendSublist(a, req.list2.?.*, req.n[0], count, e.alignment, e.width, e.rc, e.context, e.inc, e.context, e.dec, m0, ops));
         },
         .prepend => writeList(req.out, if (e.width == 0)
-            a.zeroSizedKeeping(a.len() + 1)
+            a.zeroSizedKeeping(RocList.checkedZeroSizedLen(@as(u64, a.len()) + 1, ops))
         else
             list.listPrepend(a, e.alignment, req.element, e.width, e.rc, e.context, e.inc, e.context, e.dec, m0, &walk.elemCopy, ops)),
         .swap => writeList(req.out, if (e.width == 0)
             a
         else
             list.listSwap(a, e.alignment, e.width, req.n[0], req.n[1], e.rc, e.context, e.inc, e.context, e.dec, m0, &walk.elemCopy, ops)),
-        .map_can_reuse => req.out[0] = @intFromBool(list.listMapCanReuse(a, ops)),
+        .map_can_reuse => req.out[0] = @intFromBool(req.elem.listItemsInterchangeable(req.ret_desc.?) and list.listMapCanReuse(a, ops)),
         .item_size_at_most => req.out[0] = @intFromBool(e.width <= req.n[0]),
         .map_cast_unsafe => writeList(req.out, a),
         .map_write_unsafe => {
@@ -562,6 +676,11 @@ pub fn listOp(req: *const ListOpRequest, ops: *RocOps) void {
                 walk.copyBytes(at, req.element.?, e.width);
             }
             writeList(req.out, a);
+        },
+        .set_len_unsafe => {
+            var out = a;
+            out.length = @intCast(req.n[0]);
+            writeList(req.out, out);
         },
         .clear => writeList(req.out, if (e.width == 0)
             a.zeroSizedKeeping(0)
@@ -604,7 +723,7 @@ pub fn listOp(req: *const ListOpRequest, ops: *RocOps) void {
                 value_out = req.out_value.?;
             }
             writeList(list_out, if (m0 == .InPlace)
-                list.listReplaceInPlace(a, req.n[0], req.element, e.width, value_out, &walk.elemCopy)
+                list.listReplaceInPlace(a, req.n[0], req.element, e.width, value_out, &walk.elemCopy, ops)
             else
                 list.listReplace(a, e.alignment, req.n[0], req.element, e.width, e.rc, e.context, e.inc, e.context, e.dec, value_out, &walk.elemCopy, ops));
         },

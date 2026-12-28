@@ -374,7 +374,7 @@ pub const Generalizer = struct {
         if (!std.debug.runtime_safety) return;
         for (self.tmp_vars.items) |ranked| {
             const resolved = self.store.resolveVarWord(ranked.var_);
-            std.debug.assert(ranked.is_root and resolved.is_root and resolved.desc_idx == ranked.desc_idx);
+            std.debug.assert(ranked.is_root and resolved.is_root and std.meta.eql(resolved.desc_idx, ranked.desc_idx));
         }
     }
 
@@ -434,7 +434,7 @@ pub const Generalizer = struct {
                 try var_pool.addVarToRank(ranked.var_, word.rank);
             } else {
                 // Safe to generalize
-                try self.store.setDescRank(ranked.desc_idx, Rank.generalized);
+                try self.store.quantifyClass(ranked.desc_idx);
             }
         }
 
@@ -851,7 +851,7 @@ pub const VarPool = struct {
     /// the `popRank` that pairs with its push, before any scope with a rank.
     declined_scopes: u32 = 0,
     /// The deepest rank a scope gets. Always `Rank.deepest` outside tests,
-    /// which lower it to reach the limit without nesting 16,382 scopes.
+    /// which lower it to reach the limit without nesting 8,190 scopes.
     deepest_rank: Rank = .deepest,
 
     pub fn init(allocator: std.mem.Allocator) std.mem.Allocator.Error!Self {

@@ -208,6 +208,9 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
         data_virtual_size += view.bssSize();
     }
     const data_index = try addSection(gpa, &sections, data_section_name, data_rva, data_virtual_size, data_size, IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE);
+    // The image's addresses are relative to its base, so its code and data
+    // lie within the span from address 0.
+    if (sections.items[data_index].end() > jump_window.maxSpan(arm64)) return error.ProgramTooLarge;
     // The exception directory: the host's entries, each placed image's
     // entries, then the unwind information the entries name.
     const unwind_rva = sections.items[data_index].end();
@@ -289,6 +292,7 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
                 .block, .data, .pdata, .xdata => {},
                 // Debug words are not loaded.
                 .bss, .debug_line, .debug_info, .debug_abbrev => continue,
+                .eh_frame => unreachable, // a COFF image carries no DWARF call frame information
             }
             try fixups.append(gpa, place.base(region) + site.offset);
         }
@@ -416,8 +420,8 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
             continue;
         }
         const offset = host_strtab.len + app_strings + long_names.items.len;
-        section.header_name[0] = '/';
-        _ = std.fmt.printInt(section.header_name[1..], offset, 10, .lower, .{});
+        if (offset > HostPrelink.max_long_section_name_offset) return error.ProgramTooLarge;
+        HostPrelink.writeLongSectionName(&section.header_name, offset);
         try long_names.appendSlice(gpa, section.name);
         try long_names.append(gpa, 0);
     }
@@ -551,7 +555,7 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
                 },
                 // Zero-fill: the window is already zero.
                 .bss => {},
-                .debug_line, .debug_info, .debug_abbrev, .pdata, .xdata => unreachable, // image symbols live only in the block, the data and the zero-fill
+                .debug_line, .debug_info, .debug_abbrev, .pdata, .xdata, .eh_frame => unreachable, // image symbols live only in the block, the data and the zero-fill
             },
         }
     }
@@ -584,7 +588,7 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     build_id.update(&host.trailer.host_digest);
     for (order.items) |image| build_id.update(&images.items[image].view.header.digest);
     const digest = build_id.finalResult();
-    writeBuildId(mapped, host, exe, file_shift, digest[0..16]);
+    writeDebugDirectory(mapped, host, exe, file_shift, digest[0..16]);
     writeHeaders(mapped, exe, .{
         .host_section_headers = host.host()[exe.section_headers_offset..][0 .. exe.sections.len * section_header_size],
         .file_shift = file_shift,
@@ -642,6 +646,7 @@ const Place = struct {
             .bss => self.bss,
             .pdata => self.pdata,
             .xdata => self.xdata,
+            .eh_frame => unreachable, // a COFF image carries no DWARF call frame information
             .debug_abbrev => self.debug[0],
             .debug_info => self.debug[1],
             .debug_line => self.debug[2],
@@ -750,19 +755,28 @@ fn encodeRelocations(gpa: Allocator, out: *std.ArrayList(u8), rvas: []const u64)
     }
 }
 
-/// Write the link's build id into the host's CodeView debug entry, whose
-/// signature identifies the executable.
-fn writeBuildId(out: []u8, host: HostPrelink.View, exe: HostPrelink.Executable, file_shift: u64, id: *const [16]u8) void {
+/// Bring the host's debug directory along with the host's section contents:
+/// each entry's file pointer moves `file_shift` down the file with the data
+/// it points at, and the CodeView entry's record gets the link's build id,
+/// whose signature identifies the executable.
+fn writeDebugDirectory(out: []u8, host: HostPrelink.View, exe: HostPrelink.Executable, file_shift: u64, id: *const [16]u8) void {
     const directory = exe.directories[HostPrelink.Executable.debug_directory];
     const entries = hostDirectory(host, exe, directory);
+    if (entries.len == 0) return;
+    const entries_offset = @intFromPtr(entries.ptr) - @intFromPtr(host.host().ptr);
+    const out_entries = out[@intCast(entries_offset + file_shift)..][0..entries.len];
     var at: usize = 0;
     while (at + debug_entry_size <= entries.len) : (at += debug_entry_size) {
         const entry = entries[at..][0..debug_entry_size];
-        if (std.mem.readInt(u32, entry[12..16], .little) != IMAGE_DEBUG_TYPE_CODEVIEW) continue;
         const size = std.mem.readInt(u32, entry[16..20], .little);
         const offset = std.mem.readInt(u32, entry[24..28], .little);
+        // Only section contents move; an entry whose data is not in the
+        // file points at 0.
+        const moved: u64 = if (offset >= exe.size_of_headers) offset + file_shift else offset;
+        std.mem.writeInt(u32, out_entries[at..][24..28], @intCast(moved), .little);
+        if (std.mem.readInt(u32, entry[12..16], .little) != IMAGE_DEBUG_TYPE_CODEVIEW) continue;
         if (size < 24 or @as(u64, offset) + size > host.trailer.sections_end) continue;
-        const record = out[@intCast(offset + file_shift)..][0..size];
+        const record = out[@intCast(moved)..][0..size];
         if (!std.mem.eql(u8, record[0..4], "RSDS")) continue;
         @memcpy(record[4..20], id);
     }
@@ -879,6 +893,7 @@ const Context = struct {
         return switch (region) {
             .block, .data, .pdata, .xdata => self.out[@intCast(self.fileOffsetOf(place.base(region)))..][0..len],
             .bss => &.{},
+            .eh_frame => unreachable, // a COFF image carries no DWARF call frame information
             .debug_abbrev, .debug_info, .debug_line => self.out[@intCast(self.sections[self.debug_index[debugSlot(region)].?].raw_offset + place.base(region))..][0..len],
         };
     }
@@ -889,7 +904,7 @@ fn debugSlot(region: UnitImage.Region) usize {
         .debug_abbrev => 0,
         .debug_info => 1,
         .debug_line => 2,
-        .block, .data, .bss, .pdata, .xdata => unreachable, // only debug regions have fragment slots
+        .block, .data, .bss, .pdata, .xdata, .eh_frame => unreachable, // only debug regions have fragment slots
     };
 }
 
@@ -949,7 +964,7 @@ const Task = struct {
                 .block => 0,
                 .data, .bss => 1,
                 .pdata, .xdata => 2,
-                .debug_line, .debug_info, .debug_abbrev => unreachable, // image symbols live only in allocated regions
+                .debug_line, .debug_info, .debug_abbrev, .eh_frame => unreachable, // image symbols live only in the block, the data, the zero-fill and the unwind tables
             };
             const section = context.sections[
                 switch (section_slot) {
@@ -1102,4 +1117,42 @@ test "PE headers omit empty regions and retain zero-fill-only sections" {
     try std.testing.expectEqual(@as(u32, 0x3000), std.mem.readInt(u32, optional[112 + HostPrelink.Executable.exception_directory * 8 ..][0..4], .little));
     try std.testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, optional[112 + HostPrelink.Executable.base_relocation_directory * 8 ..][0..4], .little));
     try std.testing.expectEqual(@as(u32, 16), std.mem.readInt(u32, optional[12..16], .little));
+}
+
+test "a host's debug directory follows its sections down the file" {
+    const allocator = std.testing.allocator;
+    // `.rdata` holds a CodeView debug entry and the RSDS record it points at.
+    const rdata_rva: u32 = 2 * page_size;
+    var rdata: [debug_entry_size + 24]u8 = @splat(0);
+    std.mem.writeInt(u32, rdata[12..16], IMAGE_DEBUG_TYPE_CODEVIEW, .little);
+    std.mem.writeInt(u32, rdata[16..20], 24, .little);
+    std.mem.writeInt(u32, rdata[20..24], rdata_rva + debug_entry_size, .little);
+    std.mem.writeInt(u32, rdata[24..28], rdata_rva + debug_entry_size, .little);
+    @memcpy(rdata[debug_entry_size..][0..4], "RSDS");
+    const exe_bytes = try HostPrelink.TestExecutable.encode(allocator, &.{
+        .{ .name = ".text", .bytes = &@as([16]u8, @splat(0x90)), .characteristics = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ },
+        .{ .name = ".rdata", .bytes = &rdata, .characteristics = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ },
+    }, &.{});
+    defer allocator.free(exe_bytes);
+    const directory = exe_bytes[0x80 + 4 + 20 + 112 + HostPrelink.Executable.debug_directory * 8 ..][0..8];
+    std.mem.writeInt(u32, directory[0..4], rdata_rva, .little);
+    std.mem.writeInt(u32, directory[4..8], debug_entry_size, .little);
+    const record = try HostPrelink.finish(allocator, exe_bytes, &.{}, &.{});
+    defer allocator.free(record);
+    const host = try HostPrelink.View.init(record);
+    var parsed: HostPrelink.Executable.Parsed = undefined;
+    const exe = try parsed.parse(host.host());
+
+    // The headers grew a page, so the section contents lie a page further.
+    const out = try allocator.alloc(u8, host.host().len + page_size);
+    defer allocator.free(out);
+    @memset(out, 0);
+    @memcpy(out[exe.size_of_headers + page_size ..][0 .. host.host().len - exe.size_of_headers], host.host()[exe.size_of_headers..]);
+    const id: [16]u8 = @splat(0xab);
+    writeDebugDirectory(out, host, exe, page_size, &id);
+    const entry = out[rdata_rva + page_size ..][0..debug_entry_size];
+    const pointer = std.mem.readInt(u32, entry[24..28], .little);
+    try std.testing.expectEqual(@as(u32, rdata_rva + page_size + debug_entry_size), pointer);
+    try std.testing.expectEqualStrings("RSDS", out[pointer..][0..4]);
+    try std.testing.expectEqualSlices(u8, &id, out[pointer + 4 ..][0..16]);
 }

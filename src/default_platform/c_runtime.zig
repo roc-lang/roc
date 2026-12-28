@@ -384,7 +384,9 @@ fn outOfMemory() noreturn {
 
 fn rocAlloc(length: usize, alignment: usize) callconv(.c) *anyopaque {
     const byte_alignment = normalizedAlignment(alignment);
-    const total = length + byte_alignment + @sizeOf(AllocationHeader);
+    // A length whose header and alignment slack overflow `usize` cannot be
+    // allocated.
+    const total = std.math.add(usize, length, byte_alignment + @sizeOf(AllocationHeader)) catch outOfMemory();
     const raw_any = c.malloc(total) orelse outOfMemory();
     const raw: [*]u8 = @ptrCast(raw_any);
     const user_addr = alignForward(@intFromPtr(raw) + @sizeOf(AllocationHeader), byte_alignment);
@@ -400,10 +402,7 @@ fn rocRealloc(ptr: *anyopaque, new_length: usize, alignment: usize) callconv(.c)
     const new_user: [*]u8 = @ptrCast(new_ptr);
 
     const copy_len = @min(old_header.len, new_length);
-    var i: usize = 0;
-    while (i < copy_len) : (i += 1) {
-        new_user[i] = old_user[i];
-    }
+    @memcpy(new_user[0..copy_len], old_user[0..copy_len]);
     rocDealloc(ptr, alignment);
     return new_ptr;
 }

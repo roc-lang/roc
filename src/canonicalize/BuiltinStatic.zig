@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const base = @import("base");
 const collections = @import("collections");
 
 const ModuleEnv = @import("ModuleEnv.zig");
@@ -22,37 +23,29 @@ pub const BuiltinModuleView = struct {
     }
 };
 
-/// Validation failures for compiler-embedded builtin data.
-pub const BuiltinValidationError = error{
-    StaleEmbeddedBuiltins,
-    CorruptEmbeddedBuiltins,
-};
-
-/// Errors that can occur while making a ModuleEnv view over static serialized bytes.
-pub const StaticViewError = Allocator.Error || error{CorruptEmbeddedBuiltins};
-
-/// Build a ModuleEnv view over aligned static Builtin.bin bytes without copying the backing data.
+/// Build a ModuleEnv view over aligned static Builtin.bin bytes without copying
+/// the backing data. The bytes are data the build wrote into the compiler, so
+/// they are checked only in Debug builds (design.md "Cache storage").
 pub fn moduleView(
     gpa: Allocator,
     backing: []align(CompactWriter.SERIALIZATION_ALIGNMENT.toByteUnits()) const u8,
     module_name: []const u8,
     source: []const u8,
-) StaticViewError!BuiltinModuleView {
-    if (backing.len < @sizeOf(ModuleEnv.Serialized)) return error.CorruptEmbeddedBuiltins;
+) Allocator.Error!BuiltinModuleView {
+    if (base.checks_cache_contents and backing.len < @sizeOf(ModuleEnv.Serialized)) {
+        base.invariant("the embedded Builtin module is shorter than its header", .{});
+    }
 
     const serialized: *const ModuleEnv.Serialized = @ptrCast(@alignCast(backing.ptr));
     const env = try gpa.create(ModuleEnv);
     errdefer gpa.destroy(env);
 
-    env.* = serialized.viewStatic(
+    env.* = try serialized.viewStatic(
         backing,
         gpa,
         source,
         module_name,
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.CorruptSerializedModuleEnv => return error.CorruptEmbeddedBuiltins,
-    };
+    );
     errdefer env.deinit();
 
     // Checked publication can request many keys from this frozen source view.
@@ -66,25 +59,24 @@ pub fn moduleView(
     };
 }
 
-/// Validate that generated builtin metadata matches the compiler's current builtin registry.
-pub fn validateBuiltinManifest(registry_hash: u64, indices_layout_hash: u64) error{StaleEmbeddedBuiltins}!void {
-    if (registry_hash != CIR.BUILTIN_TYPE_REGISTRY_HASH) return error.StaleEmbeddedBuiltins;
-    if (indices_layout_hash != CIR.BUILTIN_INDICES_LAYOUT_HASH) return error.StaleEmbeddedBuiltins;
+/// Whether generated builtin metadata matches the compiler's current builtin registry.
+pub fn builtinManifestMatches(registry_hash: u64, indices_layout_hash: u64) bool {
+    return registry_hash == CIR.BUILTIN_TYPE_REGISTRY_HASH and indices_layout_hash == CIR.BUILTIN_INDICES_LAYOUT_HASH;
 }
 
-/// Validate that generated builtin indices point at the expected declarations in the static module.
-pub fn validateBuiltinIndices(env: *const ModuleEnv, indices: CIR.BuiltinIndices) BuiltinValidationError!void {
+/// Whether generated builtin indices point at the expected declarations in the static module.
+pub fn builtinIndicesMatch(env: *const ModuleEnv, indices: CIR.BuiltinIndices) bool {
     inline for (CIR.builtin_type_specs) |spec| {
         const stmt_idx = @field(indices, spec.type_field);
-        const stmt_name = statementQualifiedName(env, stmt_idx) orelse return error.CorruptEmbeddedBuiltins;
-        if (!std.mem.eql(u8, stmt_name, spec.qualified_name)) return error.CorruptEmbeddedBuiltins;
+        const stmt_name = statementQualifiedName(env, stmt_idx) orelse return false;
+        if (!std.mem.eql(u8, stmt_name, spec.qualified_name)) return false;
 
         const ident = @field(indices, spec.ident_field);
-        if (!std.mem.eql(u8, env.getIdentText(ident), spec.qualified_name)) return error.CorruptEmbeddedBuiltins;
+        if (!std.mem.eql(u8, env.getIdentText(ident), spec.qualified_name)) return false;
     }
 
-    if (!std.mem.eql(u8, env.getIdentText(indices.ok_ident), "Ok")) return error.CorruptEmbeddedBuiltins;
-    if (!std.mem.eql(u8, env.getIdentText(indices.err_ident), "Err")) return error.CorruptEmbeddedBuiltins;
+    if (!std.mem.eql(u8, env.getIdentText(indices.ok_ident), "Ok")) return false;
+    if (!std.mem.eql(u8, env.getIdentText(indices.err_ident), "Err")) return false;
 
     const all_stmts = env.store.sliceStatements(env.all_statements);
     for (all_stmts) |stmt_idx| {
@@ -96,8 +88,9 @@ pub fn validateBuiltinIndices(env: *const ModuleEnv, indices: CIR.BuiltinIndices
         // The registry lists the types the Builtin type's block declares.
         // A type declared beside it is private to the module.
         if (!std.mem.startsWith(u8, name, "Builtin.")) continue;
-        if (!indicesContainStatement(indices, stmt_idx)) return error.CorruptEmbeddedBuiltins;
+        if (!indicesContainStatement(indices, stmt_idx)) return false;
     }
+    return true;
 }
 
 fn statementQualifiedName(env: *const ModuleEnv, stmt_idx: CIR.Statement.Idx) ?[]const u8 {

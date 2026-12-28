@@ -1,14 +1,16 @@
 //! Reference-counted wrapper for BuildEnv used by the LSP.
 //!
 //! This is a small ownership layer that ensures a BuildEnv is only deinitialized
-//! once all logical owners (build_env, previous_build_env, snapshot) have
-//! released it. Debug tracking records who retains/releases to catch mismatches.
+//! once all logical owners (the syntax checker's current build and any request
+//! still reading it) have released it. Debug tracking records who
+//! retains/releases to catch mismatches.
 
 const std = @import("std");
 const compile = @import("compile");
 const can = @import("can");
 const scope_map = @import("scope_map.zig");
 const source_symbols = @import("source_symbols.zig");
+const TypeNames = @import("type_names.zig").TypeNames;
 
 const Allocator = std.mem.Allocator;
 const BuildEnv = compile.BuildEnv;
@@ -24,13 +26,16 @@ pub const BuildEnvHandle = struct {
     owners: std.StringHashMapUnmanaged(usize) = .{},
     document_path: ?[]const u8 = null,
     document_hash: ?[32]u8 = null,
-    document_has_reports: bool = true,
+    /// The errors checking reported in the source document.
+    document_errors: []const source_symbols.ErrorSite = &.{},
     /// Scope maps of this env's modules, built on first request. A module's
     /// CIR does not change once its build env holds it, so each map stays
     /// valid until the env is freed.
     scope_maps: std.ArrayList(ScopeMapEntry) = .empty,
     /// Refactoring indexes are LSP-only and allocated on the first query.
     symbol_indexes: std.ArrayList(source_symbols.Index) = .empty,
+    /// How this env's documents name types, built on first request.
+    type_names: std.ArrayList(*TypeNames) = .empty,
 
     const ScopeMapEntry = struct {
         module_env: *const ModuleEnv,
@@ -60,14 +65,13 @@ pub const BuildEnvHandle = struct {
     }
 
     /// Record the source document used for this build environment.
-    pub fn setDocumentContent(self: *BuildEnvHandle, path: []const u8, hash: [32]u8, has_reports: bool) Allocator.Error!void {
+    pub fn setDocumentContent(self: *BuildEnvHandle, path: []const u8, hash: [32]u8) Allocator.Error!void {
         const owned_path = try self.allocator.dupe(u8, path);
         if (self.document_path) |old_path| {
             self.allocator.free(old_path);
         }
         self.document_path = owned_path;
         self.document_hash = hash;
-        self.document_has_reports = has_reports;
     }
 
     pub fn matchesDocumentContent(self: *const BuildEnvHandle, path: []const u8, hash: [32]u8) bool {
@@ -76,8 +80,11 @@ pub const BuildEnvHandle = struct {
         return std.mem.eql(u8, stored_path, path) and std.mem.eql(u8, &stored_hash, &hash);
     }
 
-    pub fn hasDocumentReports(self: *const BuildEnvHandle) bool {
-        return self.document_has_reports;
+    /// Record the errors reported in the source document. Takes ownership of
+    /// `errors`, which this handle's allocator allocated.
+    pub fn setDocumentErrors(self: *BuildEnvHandle, errors: []const source_symbols.ErrorSite) void {
+        self.allocator.free(self.document_errors);
+        self.document_errors = errors;
     }
 
     /// The scope bindings of `module_env`, which must be a module of this
@@ -103,6 +110,18 @@ pub const BuildEnvHandle = struct {
         errdefer index.deinit();
         try self.symbol_indexes.append(self.allocator, index);
         return &self.symbol_indexes.items[self.symbol_indexes.items.len - 1];
+    }
+
+    /// How the document at `document_path`, checked as `module_env`, names
+    /// types. The result stays valid until the handle is freed.
+    pub fn typeNames(self: *BuildEnvHandle, module_env: *ModuleEnv, document_path: []const u8) Allocator.Error!*TypeNames {
+        for (self.type_names.items) |names| {
+            if (names.env == module_env) return names;
+        }
+        try self.type_names.ensureUnusedCapacity(self.allocator, 1);
+        const names = try TypeNames.create(self.allocator, self.envPtr(), module_env, document_path);
+        self.type_names.appendAssumeCapacity(names);
+        return names;
     }
 
     /// Retain the handle for an additional owner.
@@ -132,11 +151,14 @@ pub const BuildEnvHandle = struct {
             if (self.document_path) |path| {
                 self.allocator.free(path);
             }
+            self.allocator.free(self.document_errors);
             self.owners.deinit(self.allocator);
             for (self.scope_maps.items) |*entry| entry.scope_map.deinit();
             self.scope_maps.deinit(self.allocator);
             for (self.symbol_indexes.items) |*index| index.deinit();
             self.symbol_indexes.deinit(self.allocator);
+            for (self.type_names.items) |names| names.destroy(self.allocator);
+            self.type_names.deinit(self.allocator);
             self.env.deinit();
             self.allocator.free(self.cwd);
             self.allocator.destroy(self);

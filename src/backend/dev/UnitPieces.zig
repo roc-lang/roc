@@ -20,11 +20,12 @@ const collections = @import("collections");
 const lir = @import("lir");
 const CodeExcerpt = @import("CodeExcerpt.zig");
 const RelocationMod = @import("Relocation.zig");
+const eh_frame = @import("object/eh_frame.zig");
 const Allocator = std.mem.Allocator;
 
 const magic = "RUPC";
 /// Format version; bump whenever the encoding or its contents change.
-pub const format_version: u32 = 8;
+pub const format_version: u32 = 9;
 
 /// One source file the pieces' lines name, in the order the set indexes them.
 pub const SourceFile = struct {
@@ -61,6 +62,10 @@ pub const Pieces = struct {
     /// retained once.
     data_owners: []const *CodeExcerpt.DataOwner = &.{},
     helper_aliases: []const HelperAlias,
+    /// The content name of each `distinct` constant the pieces the backend
+    /// produced hold, which naming what the unit's image holds reads. Empty
+    /// for decoded pieces, whose image is already described.
+    distinct_data: []const CodeExcerpt.DistinctDatum = &.{},
 
     pub fn deinit(self: *Pieces) void {
         self.set.deinit();
@@ -142,6 +147,8 @@ pub fn encode(allocator: Allocator, pieces: *const Pieces) Allocator.Error![]u8 
             try writer.word(frame.callee_saved_mask);
             try writer.word(frame.epilogue_offset);
             try writer.byte(@intFromBool(frame.uses_frame_pointer));
+            try writer.word(@intCast(frame.marks.len));
+            for (frame.marks) |frame_mark| try writeFrameMark(&writer, frame_mark);
         } else {
             try writer.byte(0);
         }
@@ -220,24 +227,40 @@ pub fn encode(allocator: Allocator, pieces: *const Pieces) Allocator.Error![]u8 
     return try bytes.toOwnedSlice(allocator);
 }
 
-/// Decode `bytes`. The result owns copies of everything it holds.
+/// Whether decoding checks that the bytes are pieces this compiler wrote:
+/// Debug builds only (design.md "Cache storage").
+const checks = base.checks_cache_contents;
+
+/// A stored enum value, which Debug builds check names one of `T`'s values.
+fn storedEnum(comptime T: type, raw: anytype) ReadError!T {
+    if (!checks) return @fromBackingInt(@intCast(raw));
+    return std.enums.fromInt(T, raw) orelse error.MalformedPieces;
+}
+
+/// Decode `bytes`, which only this compiler writes. The result owns copies
+/// of everything it holds.
 pub fn decode(allocator: Allocator, bytes: []const u8) ReadError!Pieces {
     var arena = collections.SingleThreadArena.init(allocator);
     errdefer arena.deinit();
     const a = arena.allocator();
     var reader = Reader{ .bytes = bytes };
     const header = try reader.raw(magic.len);
-    if (!std.mem.eql(u8, header, magic)) return error.MalformedPieces;
-    if (try reader.word() != format_version) return error.UnsupportedPiecesVersion;
+    if (checks and !std.mem.eql(u8, header, magic)) return error.MalformedPieces;
+    const version = try reader.word();
+    if (checks and version != format_version) return error.UnsupportedPiecesVersion;
     const erased_capture_prefix = try reader.word();
-    const source_files = try a.alloc(SourceFile, try reader.word());
-    for (source_files) |*file| {
-        file.* = .{
-            .name = try a.dupe(u8, try reader.str()),
-            .qualified_name = try a.dupe(u8, try reader.str()),
-            .identity = (try reader.raw(32))[0..32].*,
-        };
+    var source_files_list = std.ArrayList(SourceFile).empty;
+    for (0..try reader.word()) |_| {
+        const name = try reader.str();
+        const qualified_name = try reader.str();
+        const identity = (try reader.raw(32))[0..32].*;
+        try source_files_list.append(a, .{
+            .name = try a.dupe(u8, name),
+            .qualified_name = try a.dupe(u8, qualified_name),
+            .identity = identity,
+        });
     }
+    const source_files = source_files_list.items;
     var set_arena = collections.SingleThreadArena.init(allocator);
     errdefer set_arena.deinit();
     const sa = set_arena.allocator();
@@ -249,15 +272,15 @@ pub fn decode(allocator: Allocator, bytes: []const u8) ReadError!Pieces {
     var graph = try CodeExcerpt.PreparedData.init(allocator, &.{}, &.{}, .copy, table);
     errdefer graph.deinit();
     const excerpt_count = try reader.word();
-    const excerpts = try sa.alloc(CodeExcerpt.Excerpt, excerpt_count);
-    for (excerpts) |*excerpt| {
+    var excerpts_list = std.ArrayList(CodeExcerpt.Excerpt).empty;
+    for (0..excerpt_count) |_| {
         const kind: CodeExcerpt.Kind = switch (try reader.byte()) {
             0 => .{ .proc = .{ .bytes = (try reader.raw(32))[0..32].* } },
             1 => .{ .rc_helper = try sa.dupe(u8, try reader.str()) },
             2 => .{ .entrypoint = try sa.dupe(u8, try reader.str()) },
             3 => .message_pool_run,
             4 => .branch_island,
-            else => return error.MalformedPieces,
+            else => if (checks) return error.MalformedPieces else unreachable, // only this compiler writes these bytes, which only Debug builds check
         };
         const entry = try reader.word();
         const frame: ?CodeExcerpt.Frame = switch (try reader.byte()) {
@@ -269,23 +292,29 @@ pub fn decode(allocator: Allocator, bytes: []const u8) ReadError!Pieces {
                 .callee_saved_mask = try reader.word(),
                 .epilogue_offset = try reader.word(),
                 .uses_frame_pointer = try reader.flag(),
+                .marks = marks: {
+                    const marks = try sa.alloc(eh_frame.FrameMark, try reader.word());
+                    for (marks) |*frame_mark| frame_mark.* = try readFrameMark(&reader);
+                    break :marks marks;
+                },
             },
-            else => return error.MalformedPieces,
+            else => if (checks) return error.MalformedPieces else unreachable, // only this compiler writes these bytes, which only Debug builds check
         };
         const code = try sa.dupe(u8, try reader.str());
-        const refs = try sa.alloc(CodeExcerpt.Reference, try reader.word());
-        for (refs) |*ref| {
-            ref.* = .{
+        var refs_list = std.ArrayList(CodeExcerpt.Reference).empty;
+        for (0..try reader.word()) |_| {
+            const ref: CodeExcerpt.Reference = .{
                 .site = try reader.word(),
                 .form = try readForm(&reader),
                 .target = try reader.word(),
                 .delta = try reader.word(),
                 .veneer = optionalWord(try reader.word()),
             };
-            if (ref.target >= excerpt_count) return error.MalformedPieces;
+            if (checks and ref.target >= excerpt_count) return error.MalformedPieces;
+            try refs_list.append(sa, ref);
         }
-        const symbolic_refs = try sa.alloc(CodeExcerpt.SymbolicReference, try reader.word());
-        for (symbolic_refs) |*ref| {
+        var symbolic_refs_list = std.ArrayList(CodeExcerpt.SymbolicReference).empty;
+        for (0..try reader.word()) |_| {
             const site = try reader.word();
             const form = try readForm(&reader);
             const veneer = optionalWord(try reader.word()).get();
@@ -294,77 +323,88 @@ pub fn decode(allocator: Allocator, bytes: []const u8) ReadError!Pieces {
                 1 => .absent,
                 2 => binding: {
                     const index = try reader.word();
-                    if (index >= excerpt_count) return error.MalformedPieces;
+                    if (checks and index >= excerpt_count) return error.MalformedPieces;
                     break :binding .{ .local = index };
                 },
-                else => return error.MalformedPieces,
+                else => if (checks) return error.MalformedPieces else unreachable, // only this compiler writes these bytes, which only Debug builds check
             };
             const target: @FieldType(CodeExcerpt.SymbolicReference, "target") = switch (try reader.byte()) {
                 0 => .{ .proc = .{ .bytes = (try reader.raw(32))[0..32].* } },
                 1 => .{ .rc_helper = try sa.dupe(u8, try reader.str()) },
-                else => return error.MalformedPieces,
+                else => if (checks) return error.MalformedPieces else unreachable, // only this compiler writes these bytes, which only Debug builds check
             };
-            ref.* = .{ .site = site, .form = form, .veneer = veneer, .binding = binding, .target = target };
+            try symbolic_refs_list.append(sa, .{ .site = site, .form = form, .veneer = veneer, .binding = binding, .target = target });
         }
         const loc = try readLoc(&reader, source_files.len);
         const source_name = try sa.dupe(u8, try reader.str());
-        const lines = try sa.alloc(CodeExcerpt.LineEntry, try reader.word());
-        for (lines) |*line| {
-            line.* = .{
-                .offset = try reader.word(),
-                .loc = try readLoc(&reader, source_files.len),
-                .region = base.Region.from_raw_offsets(try reader.word(), try reader.word()),
-            };
+        var lines_list = std.ArrayList(CodeExcerpt.LineEntry).empty;
+        for (0..try reader.word()) |_| {
+            const offset = try reader.word();
+            const line_loc = try readLoc(&reader, source_files.len);
+            const start = try reader.word();
+            const end = try reader.word();
+            if (checks and start > end) return error.MalformedPieces;
+            try lines_list.append(sa, .{
+                .offset = offset,
+                .loc = line_loc,
+                .region = base.Region.from_raw_offsets(start, end),
+            });
         }
-        const failure_sites = try sa.alloc(CodeExcerpt.FailureSite, try reader.word());
-        for (failure_sites) |*site| {
-            site.* = .{ .offset = try reader.word(), .meaning = try readFailureMeaning(&reader) };
+        var failure_sites_list = std.ArrayList(CodeExcerpt.FailureSite).empty;
+        for (0..try reader.word()) |_| {
+            try failure_sites_list.append(sa, .{ .offset = try reader.word(), .meaning = try readFailureMeaning(&reader) });
         }
-        const relocations = try sa.alloc(CodeExcerpt.NamedRelocation, try reader.word());
-        for (relocations) |*relocation| {
+        var relocations_list = std.ArrayList(CodeExcerpt.NamedRelocation).empty;
+        for (0..try reader.word()) |_| {
             const offset = try reader.word();
             const kind_tag = try reader.byte();
             const encoding_raw = try reader.byte();
             const name = try sa.dupe(u8, try reader.str());
-            const scope = std.enums.fromInt(CodeExcerpt.SymbolScope, try reader.byte()) orelse return error.MalformedPieces;
-            relocation.* = .{
+            const scope = try storedEnum(CodeExcerpt.SymbolScope, try reader.byte());
+            try relocations_list.append(sa, .{
                 .offset = offset,
                 .name = name,
                 .scope = scope,
                 .kind = switch (kind_tag) {
-                    0 => .{ .function = std.enums.fromInt(RelocationMod.FunctionRelocationKind, encoding_raw) orelse return error.MalformedPieces },
-                    1 => .{ .data = std.enums.fromInt(RelocationMod.DataRelocationKind, encoding_raw) orelse return error.MalformedPieces },
-                    else => return error.MalformedPieces,
+                    0 => .{ .function = try storedEnum(RelocationMod.FunctionRelocationKind, encoding_raw) },
+                    1 => .{ .data = try storedEnum(RelocationMod.DataRelocationKind, encoding_raw) },
+                    else => if (checks) return error.MalformedPieces else unreachable, // only this compiler writes these bytes, which only Debug builds check
                 },
-            };
+            });
         }
-        const roots = try sa.alloc(u32, try reader.word());
-        for (roots) |*index| {
-            index.* = try reader.word();
-            if (index.* >= table.len) return error.MalformedPieces;
+        var roots_list = std.ArrayList(u32).empty;
+        for (0..try reader.word()) |_| {
+            const index = try reader.word();
+            if (checks and index >= table.len) return error.MalformedPieces;
+            try roots_list.append(sa, index);
         }
-        excerpt.* = .{
+        const roots = roots_list.items;
+        try excerpts_list.append(sa, .{
             .kind = kind,
             .code = code,
             .entry = entry,
             .frame = frame,
-            .refs = refs,
-            .symbolic_refs = symbolic_refs,
-            .lines = lines,
-            .failure_sites = failure_sites,
-            .relocations = relocations,
+            .refs = refs_list.items,
+            .symbolic_refs = symbolic_refs_list.items,
+            .lines = lines_list.items,
+            .failure_sites = failure_sites_list.items,
+            .relocations = relocations_list.items,
             .data = &.{},
             .data_graph = if (roots.len == 0) null else .{ .graph = graph.graph, .roots = roots },
             .loc = loc,
             .name = source_name,
-        };
+        });
     }
+    const excerpts = excerpts_list.items;
     const exported_data = try readData(a, &reader, .owned);
-    const helper_aliases = try a.alloc(HelperAlias, try reader.word());
-    for (helper_aliases) |*alias| {
-        alias.* = .{ .helper = try a.dupe(u8, try reader.str()), .alias = try a.dupe(u8, try reader.str()) };
+    var helper_aliases_list = std.ArrayList(HelperAlias).empty;
+    for (0..try reader.word()) |_| {
+        const helper = try reader.str();
+        const alias = try reader.str();
+        try helper_aliases_list.append(a, .{ .helper = try a.dupe(u8, helper), .alias = try a.dupe(u8, alias) });
     }
-    if (reader.at != bytes.len) return error.MalformedPieces;
+    const helper_aliases = helper_aliases_list.items;
+    if (checks and reader.at != bytes.len) return error.MalformedPieces;
     const owners = try CodeExcerpt.Set.retainOwners(sa, excerpts);
     return .{
         .arena = arena,
@@ -390,7 +430,7 @@ fn readForm(reader: *Reader) ReadError!CodeExcerpt.Form {
         0 => .call,
         1 => .addr,
         2 => .inline_call,
-        else => error.MalformedPieces,
+        else => if (checks) error.MalformedPieces else unreachable, // only this compiler writes these bytes, which only Debug builds check
     };
 }
 
@@ -407,7 +447,7 @@ fn writeLoc(writer: *Writer, loc: base.SourceLoc) Allocator.Error!void {
 
 fn readLoc(reader: *Reader, file_count: usize) ReadError!base.SourceLoc {
     const loc: base.SourceLoc = .{ .file = @fromBackingInt(try reader.word()), .line = try reader.word(), .column = try reader.word() };
-    if (loc.hasLocation() and loc.fileIndex() >= file_count) return error.MalformedPieces;
+    if (checks and loc.hasLocation() and loc.fileIndex() >= file_count) return error.MalformedPieces;
     return loc;
 }
 
@@ -453,25 +493,29 @@ fn readFailureMeaning(reader: *Reader) ReadError!lir.LIR.FailureMeaning {
         1 => .{ .literal_rejection = .{
             .module = (try reader.raw(32))[0..32].*,
             .node = try reader.word(),
-            .kind = std.enums.fromInt(lir.LIR.LiteralRejectionKind, try reader.byte()) orelse return error.MalformedPieces,
+            .kind = try storedEnum(lir.LIR.LiteralRejectionKind, try reader.byte()),
         } },
-        2 => .{ .exhaustiveness = .{
-            .module = (try reader.raw(32))[0..32].*,
-            .checked_site = switch (try reader.byte()) {
-                0 => null,
-                1 => @fromBackingInt(try reader.word()),
-                else => return error.MalformedPieces,
+        2 => .{
+            .exhaustiveness = .{
+                .module = (try reader.raw(32))[0..32].*,
+                .checked_site = switch (try reader.byte()) {
+                    0 => null,
+                    1 => @fromBackingInt(try reader.word()),
+                    else => if (checks) return error.MalformedPieces else unreachable, // only this compiler writes these bytes, which only Debug builds check
+                },
             },
-        } },
-        3 => .{ .failed_value = .{
-            .module = (try reader.raw(32))[0..32].*,
-            .producer = switch (try reader.byte()) {
-                0 => .{ .checked = @fromBackingInt(try reader.word()) },
-                1 => .{ .literal = @fromBackingInt(try reader.word()) },
-                else => return error.MalformedPieces,
+        },
+        3 => .{
+            .failed_value = .{
+                .module = (try reader.raw(32))[0..32].*,
+                .producer = switch (try reader.byte()) {
+                    0 => .{ .checked = @fromBackingInt(try reader.word()) },
+                    1 => .{ .literal = @fromBackingInt(try reader.word()) },
+                    else => if (checks) return error.MalformedPieces else unreachable, // only this compiler writes these bytes, which only Debug builds check
+                },
             },
-        } },
-        else => error.MalformedPieces,
+        },
+        else => if (checks) error.MalformedPieces else unreachable, // only this compiler writes these bytes, which only Debug builds check
     };
 }
 
@@ -505,39 +549,39 @@ const DataText = enum {
 };
 
 fn readData(a: Allocator, reader: *Reader, text: DataText) ReadError![]CodeExcerpt.DataItem {
-    const data = try a.alloc(CodeExcerpt.DataItem, try reader.word());
-    for (data) |*item| {
+    var data_list = std.ArrayList(CodeExcerpt.DataItem).empty;
+    for (0..try reader.word()) |_| {
         const name = try readText(a, reader, text);
         const item_bytes = try readText(a, reader, text);
         const alignment = try reader.word();
         const symbol_offset = try reader.word();
         const program_local_name = try reader.flag();
         const pool_image = try reader.flag();
-        const relocations = try a.alloc(CodeExcerpt.DataRelocation, try reader.word());
-        for (relocations) |*relocation| {
+        var relocations_list = std.ArrayList(CodeExcerpt.DataRelocation).empty;
+        for (0..try reader.word()) |_| {
             const offset = try reader.word();
             const addend: i64 = @bitCast(try reader.wide());
             const function = try reader.flag();
             const external = try reader.flag();
-            relocation.* = .{
+            try relocations_list.append(a, .{
                 .offset = offset,
                 .name = try readText(a, reader, text),
                 .addend = addend,
                 .function = function,
                 .external = external,
-            };
+            });
         }
-        item.* = .{
+        try data_list.append(a, .{
             .name = name,
             .bytes = item_bytes,
             .alignment = alignment,
             .symbol_offset = symbol_offset,
             .program_local_name = program_local_name,
             .pool_image = pool_image,
-            .relocations = relocations,
-        };
+            .relocations = relocations_list.items,
+        });
     }
-    return data;
+    return data_list.items;
 }
 
 fn readText(a: Allocator, reader: *Reader, text: DataText) ReadError![]const u8 {
@@ -574,12 +618,60 @@ const Writer = struct {
     }
 };
 
+fn writeRule(writer: *Writer, rule: eh_frame.Rule) Allocator.Error!void {
+    switch (rule) {
+        .same => try writer.byte(0),
+        .at_cfa => |offset| {
+            try writer.byte(1);
+            try writer.word(@bitCast(offset));
+        },
+        .reg => |reg| {
+            try writer.byte(2);
+            try writer.byte(reg);
+        },
+    }
+}
+
+fn writeFrameMark(writer: *Writer, frame_mark: eh_frame.FrameMark) Allocator.Error!void {
+    try writer.word(frame_mark.offset);
+    try writer.byte(@backingInt(frame_mark.state.cfa_base));
+    try writer.word(@bitCast(frame_mark.state.cfa_offset));
+    try writeRule(writer, frame_mark.state.fp);
+    try writeRule(writer, frame_mark.state.ra);
+    try writer.byte(@intFromBool(frame_mark.state.callee_saved));
+}
+
+fn readRule(reader: *Reader) ReadError!eh_frame.Rule {
+    return switch (try reader.byte()) {
+        0 => .same,
+        1 => .{ .at_cfa = @bitCast(try reader.word()) },
+        2 => .{ .reg = try reader.byte() },
+        else => if (checks) error.MalformedPieces else unreachable, // only this compiler writes these bytes, which only Debug builds check
+    };
+}
+
+fn readFrameMark(reader: *Reader) ReadError!eh_frame.FrameMark {
+    const offset = try reader.word();
+    const cfa_base: eh_frame.CfaBase = switch (try reader.byte()) {
+        0 => .sp,
+        1 => .fp,
+        else => if (checks) return error.MalformedPieces else unreachable, // only this compiler writes these bytes, which only Debug builds check
+    };
+    return .{ .offset = offset, .state = .{
+        .cfa_base = cfa_base,
+        .cfa_offset = @bitCast(try reader.word()),
+        .fp = try readRule(reader),
+        .ra = try readRule(reader),
+        .callee_saved = try reader.flag(),
+    } };
+}
+
 const Reader = struct {
     bytes: []const u8,
     at: usize = 0,
 
     fn raw(self: *Reader, len: usize) ReadError![]const u8 {
-        if (self.bytes.len - self.at < len) return error.MalformedPieces;
+        if (checks and self.bytes.len - self.at < len) return error.MalformedPieces;
         const slice = self.bytes[self.at..][0..len];
         self.at += len;
         return slice;
@@ -591,7 +683,7 @@ const Reader = struct {
         return switch (try self.byte()) {
             0 => false,
             1 => true,
-            else => error.MalformedPieces,
+            else => if (checks) error.MalformedPieces else unreachable, // only this compiler writes these bytes, which only Debug builds check
         };
     }
     fn word(self: *Reader) ReadError!u32 {
@@ -617,7 +709,7 @@ test "pieces round-trip through their encoding" {
         .kind = .{ .proc = identity },
         .code = try sa.dupe(u8, "\x01\x02\x03\x04"),
         .entry = 0,
-        .frame = .{ .prologue_size = 4, .stack_alloc = 16, .frame_size = 32, .callee_saved_mask = 3, .epilogue_offset = 2, .uses_frame_pointer = true },
+        .frame = .{ .prologue_size = 4, .stack_alloc = 16, .frame_size = 32, .callee_saved_mask = 3, .epilogue_offset = 2, .uses_frame_pointer = true, .marks = &.{} },
         .refs = try sa.dupe(CodeExcerpt.Reference, &.{.{ .site = 0, .form = .call, .target = 1, .delta = 0, .veneer = .none }}),
         .symbolic_refs = try sa.dupe(CodeExcerpt.SymbolicReference, &.{.{ .site = 2, .form = .addr, .target = .{ .rc_helper = try sa.dupe(u8, "roc__helper") } }}),
         .lines = try sa.dupe(CodeExcerpt.LineEntry, &.{.{ .offset = 0, .loc = .{ .file = .some(0), .line = 3, .column = 1 }, .region = base.Region.from_raw_offsets(5, 9) }}),
@@ -669,5 +761,57 @@ test "pieces round-trip through their encoding" {
     try std.testing.expectEqualStrings("roc__hcafe", carried[0].name);
     try std.testing.expectEqualStrings("constant", carried[0].bytes);
     try std.testing.expectEqualStrings("roc__helper_static", decoded.helper_aliases[0].alias);
-    try std.testing.expectError(error.MalformedPieces, decode(allocator, bytes[0 .. bytes.len - 1]));
+    if (checks) try std.testing.expectError(error.MalformedPieces, decode(allocator, bytes[0 .. bytes.len - 1]));
+}
+
+test "Debug builds reject pieces with a huge section count before allocating" {
+    if (!checks) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var malformed: [16]u8 = undefined;
+    @memcpy(malformed[0..4], magic);
+    std.mem.writeInt(u32, malformed[4..8], format_version, .little);
+    std.mem.writeInt(u32, malformed[8..12], 0, .little); // erased_capture_prefix
+    std.mem.writeInt(u32, malformed[12..16], std.math.maxInt(u32), .little); // bogus source_files count
+    try std.testing.expectError(error.MalformedPieces, decode(allocator, &malformed));
+}
+
+test "Debug builds reject pieces with inverted line region offsets" {
+    if (!checks) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(allocator);
+    try bytes.appendSlice(allocator, magic);
+    var word_buf: [4]u8 = undefined;
+    const appendWord = struct {
+        fn call(alloc: std.mem.Allocator, list: *std.ArrayList(u8), buf: *[4]u8, v: u32) std.mem.Allocator.Error!void {
+            std.mem.writeInt(u32, buf, v, .little);
+            try list.appendSlice(alloc, buf);
+        }
+    }.call;
+    try appendWord(allocator, &bytes, &word_buf, format_version);
+    try appendWord(allocator, &bytes, &word_buf, 0); // erased_capture_prefix
+    try appendWord(allocator, &bytes, &word_buf, 0); // source_files len
+    try appendWord(allocator, &bytes, &word_buf, 0); // data graph nodes len
+    try appendWord(allocator, &bytes, &word_buf, 1); // excerpt_count
+    try bytes.append(allocator, 0); // kind = procedure
+    try bytes.appendSlice(allocator, &@as([32]u8, @splat(0))); // proc identity
+    try appendWord(allocator, &bytes, &word_buf, 0); // code len
+    try appendWord(allocator, &bytes, &word_buf, 0); // entry
+    try appendWord(allocator, &bytes, &word_buf, 0); // frame
+    try appendWord(allocator, &bytes, &word_buf, 0); // refs len
+    try appendWord(allocator, &bytes, &word_buf, 0); // symbolic_refs len
+    // excerpt loc (file=none, line=0, col=0)
+    try appendWord(allocator, &bytes, &word_buf, std.math.maxInt(u32));
+    try appendWord(allocator, &bytes, &word_buf, 0);
+    try appendWord(allocator, &bytes, &word_buf, 0);
+    try appendWord(allocator, &bytes, &word_buf, 0); // source_name len
+    try appendWord(allocator, &bytes, &word_buf, 1); // lines len
+    try appendWord(allocator, &bytes, &word_buf, 0); // line offset
+    // line loc (file=none, line=0, col=0)
+    try appendWord(allocator, &bytes, &word_buf, std.math.maxInt(u32));
+    try appendWord(allocator, &bytes, &word_buf, 0);
+    try appendWord(allocator, &bytes, &word_buf, 0);
+    try appendWord(allocator, &bytes, &word_buf, 20); // region start > end!
+    try appendWord(allocator, &bytes, &word_buf, 10); // region end
+    try std.testing.expectError(error.MalformedPieces, decode(allocator, bytes.items));
 }
