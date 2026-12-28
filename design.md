@@ -31846,12 +31846,15 @@ generates constraints per statement:
   `kept`'s last read, and `s.xs.append(i)` in between would copy `xs`. The
   result is demanded, at the cost of one retain of the part, when the container
   (the binding whose unit keeps the result live) holds at least two refcounted
-  slots and either
+  slots and
   - something is given out of it before the result's last read: a demanded
     binding read out of it or built from it, or an argument at a position its
-    callee owns or could take a part from; or
+    callee owns or could take a part from;
   - the container is owned and the result outlives every other read of it, so
-    the rest of the container would be released only at the result's last use.
+    the rest of the container would be released only at the result's last use; or
+  - the container is a borrowed parameter and the result is itself given away.
+    Its consumer retains it anyway. An owned variant of the procedure releases
+    the part right after the call, which leaves the result its only unit.
   A result whose callee returns its parameter whole lends every part, and
   retaining it would share them all, so it is not demanded. A borrowed
   parameter counts as a container where an owned variant of its procedure could
@@ -33667,7 +33670,9 @@ leave it one at a time, so in
 it takes and keeps the others for the reads after the call. When some record
 read of the root binds a unit of its own, that binding receives the root's unit
 whole and the later reads of the same record are its aliases, so all of them are
-projections (`dropRecordViews`).
+projections (`dropRecordViews`). A record that stores a single unit is always a
+projection: it has nothing to divide, and as a projection its unit still moves
+whole through whatever the record holds, such as one tag union inside another.
 
 A payload struct read out of a tag union is no view of the container the union
 sits in, but as an ownership-complete projection it holds exactly the
@@ -34438,13 +34443,14 @@ normalization settles a field one path released and another did not exactly
 as it settles a take. Points are solved for struct containers that hold
 their unit in every emission and have no view holding slots and no outcome
 receipt. A projected container holds its unit in every emission when its root
-is solved owned. Points are also solved for a borrowed parameter that some read
-with an owned binding reads: a field that dies at such a read leaves the
+is solved owned. Points are also solved for a borrowed parameter where a read
+of it binds an owned value: a field read, or a call that lends an owned result
+out of it (`collectKeepingReads`). A field that dies at such a read leaves the
 binding the field's only unit, so it earns the parameter an owned variant as a
 take does, and its points apply only in the emissions that own the parameter.
-Held views, tag-union payload views and containers with an
-outcome receipt keep their ordinary release, since a receipt's restoring edges
-hide observations that only a committed take makes right. Where the
+Held views, tag-union payload views and containers with an outcome receipt keep
+their ordinary release, since a receipt's restoring edges hide observations
+that only a committed take makes right. Where the
 container's definition retains the value it reads, a field that dies right
 there is not raised at all: the definition raises only the fields something
 reads, one by one (`retainBoundTarget`). A container whose only plan is its

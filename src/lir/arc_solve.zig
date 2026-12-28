@@ -5989,12 +5989,16 @@ fn demandMutationCrossingBorrows(solver: *Solver, updates: *BindingUpdates, bind
 /// a record. The record's units of its other parts then have to stay as well,
 /// and whoever holds one of those values next finds it shared, so an update
 /// copies it. A result that lends a part is demanded, so it retains that part
-/// and leaves the rest of the container free, in two cases:
+/// and leaves the rest of the container free, in three cases:
 ///
 /// - the container is given away, in part or whole, before the result's last
 ///   read (`GivenAway`);
 /// - the result outlives every other read of an owned container, which its
-///   last use would otherwise release.
+///   last use would otherwise release;
+/// - the result is itself given away and the container is a borrowed
+///   parameter. The consumer retains the result anyway, and an owned variant
+///   of the procedure can release the part it lends right after the call,
+///   which leaves the result that part's only unit.
 ///
 /// Returns whether any result was demanded.
 fn demandLentParts(solver: *Solver, updates: *BindingUpdates, binding: *BindingResult) SolveError!bool {
@@ -6006,6 +6010,7 @@ fn demandLentParts(solver: *Solver, updates: *BindingUpdates, binding: *BindingR
     for (solver.direct_calls.items) |call| {
         const part = try LentPart.of(solver, binding, &call) orelse continue;
         containers.set(part.container);
+        if (binding.borrowed.isSet(part.container)) containers.set(solver.domain.indexOf(call.target).?);
         try lent.append(allocator, part);
     }
     if (lent.items.len == 0) return false;
@@ -6021,9 +6026,11 @@ fn demandLentParts(solver: *Solver, updates: *BindingUpdates, binding: *BindingR
     for (lent.items) |part| {
         const result = solver.domain.indexOf(part.borrow.flow.target).?;
         if (solver.demand[result]) continue;
-        const outlives = !binding.borrowed.isSet(part.container) and
+        const frees = if (binding.borrowed.isSet(part.container))
+            given.stmtsOf(result).len != 0
+        else
             try places.borrowOutlivesLender(part.borrow, part.container, result);
-        if (!outlives and !try places.readAfterAny(part.borrow.proc, result, given.stmtsOf(part.container))) continue;
+        if (!frees and !try places.readAfterAny(part.borrow.proc, result, given.stmtsOf(part.container))) continue;
         solver.demand[result] = true;
         try demanded.append(allocator, result);
     }

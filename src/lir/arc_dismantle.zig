@@ -2181,6 +2181,57 @@ fn dynamicPrologueTail(store: *const LirStore, start: LIR.CFStmtId, local: LIR.L
     return tail;
 }
 
+/// Appends the statements that bind an owned value read out of the container
+/// `local`, which raises its own unit of what it reads: the `reads` whose
+/// targets own, and each call that lends its owned result out of `local` or
+/// out of the target of one of them.
+fn collectKeepingReads(
+    gpa: Allocator,
+    store: *const LirStore,
+    solution: *const arc_solve.Solution,
+    analysis: *const Analysis,
+    rc_local: []const bool,
+    local: LIR.LocalId,
+    reads: []const Read,
+    keeping: *std.ArrayList(LIR.CFStmtId),
+) Error!void {
+    try appendLendingCalls(gpa, store, solution, analysis, rc_local, local, keeping);
+    for (reads) |read| {
+        if (!rc_local[@backingInt(read.target)]) continue;
+        if (solution.isBorrowed(read.target)) {
+            try appendLendingCalls(gpa, store, solution, analysis, rc_local, read.target, keeping);
+        } else {
+            try keeping.append(gpa, read.stmt);
+        }
+    }
+}
+
+/// Appends the calls whose owned results `lender` lends.
+fn appendLendingCalls(
+    gpa: Allocator,
+    store: *const LirStore,
+    solution: *const arc_solve.Solution,
+    analysis: *const Analysis,
+    rc_local: []const bool,
+    lender: LIR.LocalId,
+    keeping: *std.ArrayList(LIR.CFStmtId),
+) Error!void {
+    for (analysis.mentions.group(@backingInt(lender))) |mention| {
+        const stmt_id: LIR.CFStmtId = @fromBackingInt(mention);
+        const stmt = store.getCFStmtImmediate(stmt_id);
+        if (stmt.* != .assign_call) continue;
+        const call = stmt.assign_call;
+        const sig = solution.sigOf(call.proc);
+        if (sig.ret_mode != .borrowed or !rc_local[@backingInt(call.target)] or solution.isBorrowed(call.target)) continue;
+        const args = store.getLocalSpan(call.args);
+        for (0..@min(GuardedList.borrowLen(args), arc_sig.tracked_param_count)) |position| {
+            if (GuardedList.at(args, position) != lender or (sig.ret_lenders & arc_sig.paramBit(position).?) == 0) continue;
+            try keeping.append(gpa, stmt_id);
+            break;
+        }
+    }
+}
+
 /// The points where fields of the container `local` die before the container
 /// does, from its solved future field observations. A field that no path
 /// observes past a point holds a stored unit nothing will read again, so it
@@ -4513,12 +4564,33 @@ const ProjectionEdge = struct {
     in_box: bool,
 };
 
-/// Whether `assign` reads a record out of a record field. Such a read can be
-/// a view of the record's slots.
+/// Whether `assign` reads a record that stores several units out of a record
+/// field. Such a read can be a view of the record's slots. A record storing
+/// one unit has nothing to divide, so its unit is the whole read's.
 fn isRecordField(store: *const LirStore, layouts: *const layout_mod.Store, assign: anytype) bool {
     return assign.op.kind == .field and
         layouts.getLayout(store.getLocal(assign.op.source).layout_idx).tag == .struct_ and
-        layouts.getLayout(store.getLocal(assign.target).layout_idx).tag == .struct_;
+        storesSeveralUnits(layouts, store.getLocal(assign.target).layout_idx);
+}
+
+/// Whether a struct layout stores more than one refcounted unit, counting the
+/// ones inside its nested structs.
+fn storesSeveralUnits(layouts: *const layout_mod.Store, layout_idx: layout_mod.Idx) bool {
+    var current = layouts.getLayout(layout_idx);
+    while (current.tag == .struct_) {
+        const info = layouts.getStructInfo(current);
+        var only: ?layout_mod.Layout = null;
+        for (0..info.fields.len) |index| {
+            const field = info.fields.get(@intCast(index));
+            if (field.is_padding) continue;
+            const field_layout = layouts.getLayout(field.layout);
+            if (!layouts.layoutContainsRefcounted(field_layout)) continue;
+            if (only != null) return true;
+            only = field_layout;
+        }
+        current = only orelse return false;
+    }
+    return false;
 }
 
 fn projectionEdgeOf(
@@ -5657,6 +5729,8 @@ fn computeInto(
     defer whole_move_sites.deinit(gpa);
     var death_sites = std.ArrayList(FieldDeathSite).empty;
     defer death_sites.deinit(gpa);
+    var keeping_reads = std.ArrayList(LIR.CFStmtId).empty;
+    defer keeping_reads.deinit(gpa);
     // Per read of the container being solved: whether it defines a view whose
     // borrow forest has a consuming operand (see `operandSiteUse`).
     var view_demand = std.ArrayList(bool).empty;
@@ -6364,11 +6438,10 @@ fn computeInto(
                 // A borrowed parameter holds its unit only in the owned variant,
                 // which gains from an early release where a read that keeps
                 // what it read is a field's last.
-                const binds_owned_read = is_param[candidate_index] and for (candidate.reads.items) |read| {
-                    if (rc_local[@backingInt(read.target)] and !solution.isBorrowed(read.target)) break true;
-                } else false;
+                keeping_reads.clearRetainingCapacity();
+                if (is_param[candidate_index]) try collectKeepingReads(gpa, store, solution, &analysis, rc_local, local, candidate.reads.items, &keeping_reads);
                 const death_eligible = union_root == null and !entry.view and
-                    (!solution.isBorrowed(local) or !solution.isBorrowed(holding_root) or binds_owned_read) and pieces.items.len < 64;
+                    (!solution.isBorrowed(local) or !solution.isBorrowed(holding_root) or keeping_reads.items.len != 0) and pieces.items.len < 64;
                 const shell_bit: u64 = if ((whole_move_sites.items.len != 0 or death_eligible) and pieces.items.len < 64) @as(u64, 1) << 63 else 0;
                 var ret_must: u64 = ~@as(u64, 0);
                 var saw_ret = false;
@@ -6947,10 +7020,10 @@ fn computeInto(
                 // A field that dies at a read whose binding keeps it leaves
                 // that binding the field's only unit.
                 var kept_death_mask: u64 = 0;
-                for (candidate.reads.items, read_masks.items) |read, bit| {
-                    if (!rc_local[@backingInt(read.target)] or solution.isBorrowed(read.target)) continue;
+                for (keeping_reads.items) |keeping| {
+                    const kind = read_kinds.get(keeping) orelse continue;
                     for (death_sites.items) |site| {
-                        if (site.point.stmt == read.stmt and site.point.edge == .after) kept_death_mask |= site.mask & bit;
+                        if (site.point.stmt == keeping and site.point.edge == .after) kept_death_mask |= site.mask & kind.bit;
                     }
                 }
 

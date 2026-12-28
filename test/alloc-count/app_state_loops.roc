@@ -17,6 +17,9 @@ Named : { lists : Lists, name : Str }
 # A new record holding one record of the state as it is.
 Packed : { lists : Lists, k : U64 }
 
+# One list behind two tag unions, two records deep.
+Wrapped : { k : U64, inner : { k : U64, lists : [Has([Has(List(U64)), Gone]), Gone] } }
+
 Tagged : { name : Str, inner : { name : Str, lists : [Has(Lists), Gone] } }
 
 # Recursive, so no optimization level inlines these.
@@ -28,6 +31,12 @@ push_named = |s, k| if k == 0 s.lists.xs.append(7) else push_named(s, k - 1)
 
 push_packed : Packed, U64 -> List(U64)
 push_packed = |s, k| if k == 0 s.lists.xs.append(s.k) else push_packed(s, k - 1)
+
+push_wrapped : Wrapped, U64 -> List(U64)
+push_wrapped = |s, k| if k == 0 (match s.inner.lists { Has(Has(xs)) => xs.append(s.k), _ => [] }) else push_wrapped(s, k - 1)
+
+push_list : List(U64), U64 -> List(U64)
+push_list = |xs, k| if k == 0 xs.append(7) else push_list(xs, k - 1)
 
 push_tagged : Tagged, U64 -> List(U64)
 push_tagged = |s, k| if k == 0 (match s.inner.lists { Has(l) => if List.len(l.ys) > 900 [] else l.xs.append(7), Gone => [] }) else push_tagged(s, k - 1)
@@ -129,6 +138,21 @@ packed! = |s| {
 	report("packed", before, after, { xs, ys: s.lists.ys }, 0)
 }
 
+handed! : Named => Str
+handed! = |s| {
+	before = Host.alloc_count!()
+	ys = push_list(get_ys(s.lists, 1), 2)
+	after = Host.alloc_count!()
+	report("handed", before, after, { xs: s.lists.xs, ys }, 0)
+}
+
+wrapped! : Wrapped => Str
+wrapped! = |s| {
+	before = Host.alloc_count!()
+	xs = push_wrapped(s, 2)
+	report("wrapped", before, Host.alloc_count!(), { xs, ys: [] }, 0)
+}
+
 tagged! : Tagged => Str
 tagged! = |s| {
 	before = Host.alloc_count!()
@@ -148,6 +172,8 @@ run! = |input| {
 		lent!(lists(n)),
 		stepped!(lists(n)),
 		packed!({ lists: lists(n), name }),
+		handed!({ lists: lists(n), name }),
+		wrapped!({ k: n, inner: { k: n, lists: Has(Has(list(n))) } }),
 		tagged!({ name, inner: { name, lists: Has(lists(n)) } }),
 	]
 	Str.join_with(cases, ", ")

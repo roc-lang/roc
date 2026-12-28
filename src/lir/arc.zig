@@ -10253,6 +10253,78 @@ test "RC a function that packs a nested record and reads one of its lists later 
     try testing.expectEqual(@as(u64, 0b10), try listFieldsRaisedBeforeCall(&f, target));
 }
 
+test "RC a call's result lent out of a parameter is the caller's only unit in a variant that owns the parameter" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const state_layout = try f.layouts.putStructFields(&.{
+        .{ .index = 0, .layout = f.pair_list },
+        .{ .index = 1, .layout = f.list_i64 },
+    });
+    // get(p) = p.1
+    const lending = try f.local(f.pair_list);
+    const part = try f.local(f.list_i64);
+    const get = try f.addProc(&.{lending}, try f.assignRefField(part, lending, 1, try f.ret(part)), f.list_i64);
+
+    // change(s) = { r = append(get(s.0)); { s.0.0, r } }
+    const changing = try f.local(state_layout);
+    const pair = try f.local(f.pair_list);
+    const kept = try f.local(f.list_i64);
+    const updated = try f.local(f.list_i64);
+    const read_pair = try f.local(f.pair_list);
+    const other = try f.local(f.list_i64);
+    const next_pair = try f.local(f.pair_list);
+    const call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = kept,
+        .proc = get,
+        .args = try f.span(&.{pair}),
+        .next = try f.assignLowLevel(
+            updated,
+            &.{kept},
+            LIR.LowLevel.RcEffect.runtimeUniqueness(1),
+            try f.assignRefField(read_pair, changing, 0, try f.assignRefField(other, read_pair, 0, try f.assignStruct(next_pair, &.{ other, updated }, try f.ret(next_pair)))),
+        ),
+    } }, .test_fixture);
+    const change = try f.addProc(&.{changing}, try f.assignRefField(pair, changing, 0, call), f.pair_list);
+
+    const first = try f.local(f.list_i64);
+    const second = try f.local(f.list_i64);
+    const beside = try f.local(f.list_i64);
+    const made = try f.local(f.pair_list);
+    const state = try f.local(state_layout);
+    const result = try f.local(f.pair_list);
+    const change_call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = result,
+        .proc = change,
+        .args = try f.span(&.{state}),
+        .next = try f.ret(result),
+    } }, .test_fixture);
+    const built = try f.assignStruct(made, &.{ first, second }, try f.assignStruct(state, &.{ made, beside }, change_call));
+    const caller = try f.addProc(&.{}, try f.assignList(first, &.{}, try f.assignList(second, &.{}, try f.assignList(beside, &.{}, built))), f.pair_list);
+
+    _ = try insert(&f.store, &f.layouts, .{});
+
+    try testing.expectEqual(@as(u64, 1), f.store.getProcSpecImmediate(change).rc_borrowed_params);
+    const target = f.walkToDirectCall(f.store.getProcSpecImmediate(caller).body.get().?).proc;
+    try testing.expect(target != change);
+    try testing.expectEqual(@as(u64, 0), f.store.getProcSpecImmediate(target).rc_borrowed_params);
+
+    // The variant raises the lent list and releases the record's own unit of
+    // it before the update runs.
+    var releases: usize = 0;
+    var raises: usize = 0;
+    var cursor = f.store.getProcSpecImmediate(target).body.get().?;
+    while (true) {
+        const stmt = f.store.getCFStmt(cursor);
+        if (stmt == .assign_low_level) break;
+        if (stmt == .incref) raises += 1;
+        if (stmt == .decref and f.store.getLocal(stmt.decref.value).layout_idx == f.list_i64) releases += 1;
+        cursor = body_clone.linearNextOrNull(stmt) orelse return error.TestUnexpectedResult;
+    }
+    try testing.expectEqual(@as(usize, 1), raises);
+    // One is the unread list beside the pair.
+    try testing.expectEqual(@as(usize, 2), releases);
+}
+
 test "RC a list lent by a call out of a record leaves the record's other list unique" {
     for ([_]bool{ false, true }) |specialize| {
         var f = try ArcTest.init(testing.allocator);
