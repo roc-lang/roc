@@ -330,6 +330,41 @@ test "a comparison is rejected after another comparison of its components succee
     try testing.expectEqual(1, try env.typeProblemCount());
 }
 
+test "a comparison is decided the same way whichever related type is compared first" {
+    // `Top` and `Middle` reach the function through each other, and `Leaf`,
+    // which both hold, does not.
+    const types =
+        \\Leaf := { id : U64, others : List(Leaf) }.{
+        \\    is_eq : _
+        \\}
+        \\
+        \\Middle := { leaf : Leaf, tops : List(Top) }.{
+        \\    is_eq : _
+        \\}
+        \\
+        \\Top := { run : List(U64 -> U64), middles : List(Middle), leaves : List(Leaf), leaf : Leaf }.{
+        \\    is_eq : _
+        \\}
+        \\
+    ;
+    const names = [_][]const u8{ "Leaf", "Middle", "Top" };
+    for ([_][3]usize{ .{ 0, 1, 2 }, .{ 0, 2, 1 }, .{ 1, 0, 2 }, .{ 1, 2, 0 }, .{ 2, 0, 1 }, .{ 2, 1, 0 } }) |order| {
+        var source: std.ArrayList(u8) = .empty;
+        defer source.deinit(testing.allocator);
+        try source.appendSlice(testing.allocator, types);
+        for (order, 0..) |name, i| try source.print(testing.allocator, "\nsame{d} : {s} -> Bool\nsame{d} = |x| x == x\n", .{ i, names[name], i });
+        var env = try TestEnv.init("Test", source.items);
+        defer env.deinit();
+        try testing.expectEqual(2, try env.typeProblemCount());
+        for (order, 0..) |name, i| {
+            var buffer: [8]u8 = undefined;
+            const store = &env.module_env.store;
+            const lambda = store.getExpr(try env.defExpr(try std.fmt.bufPrint(&buffer, "same{d}", .{i})));
+            try testing.expectEqual(name != 0, store.getExpr(lambda.e_lambda.body) == .e_runtime_error);
+        }
+    }
+}
+
 test "every expect that compares a component whose is_eq performs effects is reported" {
     var noisy = try TestEnv.init("Noisy",
         \\Noisy := { s : Str }.{

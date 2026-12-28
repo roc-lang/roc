@@ -1635,7 +1635,7 @@ component_derived_relation_set: std.AutoHashMapUnmanaged(Var, void) = .empty,
 /// Whether a derived `is_eq` or `to_hash` of a nominal declaration dispatches
 /// components of its backing at each application's own arguments
 /// (`derivedBackingDispatches`). A declaration's answer never changes.
-derived_backing_dispatches: std.AutoHashMapUnmanaged(struct { decl: types_mod.NominalDecl.Idx, derivation: EqHashDerivation }, bool) = .empty,
+derived_backing_dispatches: std.AutoHashMapUnmanaged(DerivedBacking, bool) = .empty,
 /// The applications of such declarations whose components one comparison or
 /// hash derived, in derivation order, and the last one of each comparison or
 /// hash, keyed by the root of its derivation lineage
@@ -3421,6 +3421,16 @@ const DerivedApplication = struct {
     /// it derived before this one.
     lineage: Var,
     previous: collections.OptionalU32,
+};
+
+/// A derived-marker declaration's backing, as one method reaches it
+/// (`derived_backing_dispatches`).
+const DerivedBacking = struct {
+    decl: types_mod.NominalDecl.Idx,
+    derivation: EqHashDerivation,
+    /// Whether a builtin container's method requires the declaration's method,
+    /// rather than the derived method comparing or hashing the type itself.
+    required: bool,
 };
 
 /// What requires a method of a structural comparison or hash's components.
@@ -66834,99 +66844,133 @@ fn deriveStructuralEqHashComponentObligations(
 /// requirement is met the same way at every application.
 fn derivedBackingDispatches(self: *Self, nominal: types_mod.NominalType, derivation: EqHashDerivation) Allocator.Error!bool {
     const decl_idx = self.types.lookupNominalDecl(nominal) orelse return false;
-    if (self.derived_backing_dispatches.get(.{ .decl = decl_idx, .derivation = derivation })) |known| return known;
+    const root: DerivedBacking = .{ .decl = decl_idx, .derivation = derivation, .required = false };
+    if (self.derived_backing_dispatches.get(root)) |known| return known;
     const backing = self.nominalDeclBackingTemplate(nominal) orelse return false;
 
+    const Position = enum {
+        /// The derived method compares or hashes the type itself, so the
+        /// boolean walk already rejected it if it lacks the method.
+        component,
+        /// A builtin container's method requires the type's method.
+        required,
+        /// In the backing of a derived-marker nominal a container's method
+        /// requires, whose formals stand for arguments walked as `required`.
+        required_backing,
+    };
     const Item = struct {
         var_: Var,
         /// The method the type must have.
         derivation: EqHashDerivation,
-        position: enum {
-            /// The derived method compares or hashes the type itself, so the
-            /// boolean walk already rejected it if it lacks the method.
-            component,
-            /// A builtin container's method requires the type's method.
-            required,
-            /// In the backing of a derived-marker nominal a container's
-            /// method requires, whose formals stand for arguments walked as
-            /// `required`.
-            required_backing,
-        },
+        position: Position,
+        /// The backing the type is in, an index into `walked`.
+        within: u32,
     };
     var pending: std.ArrayList(Item) = .empty;
     defer pending.deinit(self.gpa);
-    var visited: std.AutoHashMapUnmanaged(Item, void) = .empty;
-    defer visited.deinit(self.gpa);
+    // The backings this walk entered, each with the one that led to it, so
+    // that one walk answers for every declaration it settles.
+    var walked: std.ArrayList(struct { backing: DerivedBacking, within: collections.OptionalU32 }) = .empty;
+    defer walked.deinit(self.gpa);
+    const Visited = collections.EpochBitSetPool(Var, .unlisted).Set;
+    var visited: std.EnumArray(EqHashDerivation, std.EnumArray(Position, ?Visited)) = .initFill(.initFill(null));
+    defer for (&visited.values) |*by_position| {
+        for (&by_position.values) |*set| if (set.*) |*acquired| self.reach_marks.release(acquired);
+    };
 
-    try pending.append(self.gpa, .{ .var_ = backing, .derivation = derivation, .position = .component });
-    const dispatches = while (pending.pop()) |item| {
+    try walked.append(self.gpa, .{ .backing = root, .within = .none });
+    try pending.append(self.gpa, .{ .var_ = backing, .derivation = derivation, .position = .component, .within = 0 });
+    const dispatches_within: ?u32 = while (pending.pop()) |item| {
         const resolved = self.types.resolveVar(item.var_);
-        const seen = try visited.getOrPut(self.gpa, .{ .var_ = resolved.var_, .derivation = item.derivation, .position = item.position });
-        if (seen.found_existing) continue;
+        const seen = visited.getPtr(item.derivation).getPtr(item.position);
+        if (seen.* == null) seen.* = self.reach_marks.acquire();
+        if (try seen.*.?.testAndInsert(resolved.var_)) continue;
         switch (resolved.desc.content) {
-            .flex, .rigid => if (item.position == .required) break true,
+            .flex, .rigid => if (item.position == .required) break item.within,
             .err, .field_presence => {},
-            .alias => |alias| try pending.append(self.gpa, .{ .var_ = self.types.getAliasBackingVar(alias), .derivation = item.derivation, .position = item.position }),
+            .alias => |alias| try pending.append(self.gpa, .{ .var_ = self.types.getAliasBackingVar(alias), .derivation = item.derivation, .position = item.position, .within = item.within }),
             .structure => |flat_type| switch (flat_type) {
-                .fn_pure, .fn_effectful, .fn_unbound => if (item.position != .component) break true,
+                .fn_pure, .fn_effectful, .fn_unbound => if (item.position != .component) break item.within,
                 .empty_record, .empty_tag_union => {},
                 .record => |record| {
                     for (self.types.getRecordFieldsSlice(record.fields).items(.presence)) |presence| {
-                        try pending.append(self.gpa, .{ .var_ = presence.typeVar(), .derivation = item.derivation, .position = item.position });
+                        try pending.append(self.gpa, .{ .var_ = presence.typeVar(), .derivation = item.derivation, .position = item.position, .within = item.within });
                     }
-                    try pending.append(self.gpa, .{ .var_ = record.ext, .derivation = item.derivation, .position = item.position });
+                    try pending.append(self.gpa, .{ .var_ = record.ext, .derivation = item.derivation, .position = item.position, .within = item.within });
                 },
                 .tag_union => |tag_union| {
                     for (self.types.getTagsSlice(tag_union.tags).items(.args)) |args| {
                         for (self.types.sliceVars(args)) |arg| {
-                            try pending.append(self.gpa, .{ .var_ = arg, .derivation = item.derivation, .position = item.position });
+                            try pending.append(self.gpa, .{ .var_ = arg, .derivation = item.derivation, .position = item.position, .within = item.within });
                         }
                     }
-                    try pending.append(self.gpa, .{ .var_ = tag_union.ext, .derivation = item.derivation, .position = item.position });
+                    try pending.append(self.gpa, .{ .var_ = tag_union.ext, .derivation = item.derivation, .position = item.position, .within = item.within });
                 },
                 .tuple => |tuple| for (self.types.sliceVars(tuple.elems)) |elem| {
-                    try pending.append(self.gpa, .{ .var_ = elem, .derivation = item.derivation, .position = item.position });
+                    try pending.append(self.gpa, .{ .var_ = elem, .derivation = item.derivation, .position = item.position, .within = item.within });
                 },
                 .nominal_type => |component| {
                     const method_lookup = self.nominalEqHashMethod(component, item.derivation) orelse {
-                        if (item.position != .component) break true;
+                        if (item.position != .component) break item.within;
                         continue;
                     };
                     if (self.methodUse(method_lookup) != .derived_method) {
                         // A signature this module declares may not be checked
                         // yet, Builtin's own included.
-                        if (!component.originIsBuiltin() or method_lookup.env == self.cir) break true;
+                        if (!component.originIsBuiltin() or method_lookup.env == self.cir) break item.within;
                         const args = self.types.sliceNominalArgs(component);
                         for (args, 0..) |arg, index| {
                             const required = builtinMethodRequires(method_lookup, index) orelse break;
                             var derivations = required.iterator();
                             while (derivations.next()) |required_derivation| {
-                                try pending.append(self.gpa, .{ .var_ = arg, .derivation = required_derivation, .position = .required });
+                                try pending.append(self.gpa, .{ .var_ = arg, .derivation = required_derivation, .position = .required, .within = item.within });
                             }
                         } else continue;
-                        break true;
+                        break item.within;
                     }
                     if (self.nominalIsBuiltinDecl(component, .box)) {
-                        if (item.position != .component) break true;
+                        if (item.position != .component) break item.within;
                         continue;
                     }
                     for (self.types.sliceNominalArgs(component)) |arg| {
-                        try pending.append(self.gpa, .{ .var_ = arg, .derivation = item.derivation, .position = item.position });
+                        try pending.append(self.gpa, .{ .var_ = arg, .derivation = item.derivation, .position = item.position, .within = item.within });
                     }
                     // A formal of the component's declaration stands for an
                     // argument walked above.
-                    if (self.nominalDeclBackingTemplate(component)) |template| {
-                        try pending.append(self.gpa, .{ .var_ = template, .derivation = item.derivation, .position = switch (item.position) {
-                            .component => .component,
-                            .required, .required_backing => .required_backing,
-                        } });
+                    const template = self.nominalDeclBackingTemplate(component) orelse continue;
+                    const inner: DerivedBacking = .{
+                        .decl = self.types.lookupNominalDecl(component).?,
+                        .derivation = item.derivation,
+                        .required = item.position != .component,
+                    };
+                    if (self.derived_backing_dispatches.get(inner)) |known| {
+                        if (known) break item.within;
+                        continue;
                     }
+                    try pending.append(self.gpa, .{
+                        .var_ = template,
+                        .derivation = item.derivation,
+                        .position = if (inner.required) .required_backing else .component,
+                        .within = @intCast(walked.items.len),
+                    });
+                    try walked.append(self.gpa, .{ .backing = inner, .within = .some(item.within) });
                 },
             },
         }
-    } else false;
-    try self.derived_backing_dispatches.put(self.gpa, .{ .decl = decl_idx, .derivation = derivation }, dispatches);
-    return dispatches;
+    } else null;
+    if (dispatches_within) |innermost| {
+        // Every backing on the way to the one found dispatches too. The walk
+        // did not finish the others.
+        var within: collections.OptionalU32 = .some(innermost);
+        while (within.get()) |index| {
+            const entered = walked.items[index];
+            try self.derived_backing_dispatches.put(self.gpa, entered.backing, true);
+            within = entered.within;
+        }
+    } else for (walked.items) |entered| {
+        try self.derived_backing_dispatches.put(self.gpa, entered.backing, false);
+    }
+    return dispatches_within != null;
 }
 
 /// Which of `is_eq` and `to_hash` the `where` clause of a Builtin type's method
