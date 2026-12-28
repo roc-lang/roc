@@ -12106,6 +12106,9 @@ evidence, and no later stage selects its method again.
   keys. So `{ handlers : List(U64 -> U64) }` is no more comparable inside a
   nominal than on its own, and a container whose every requirement is met needs
   no relation.
+  A component that fails is reported at the comparison or hash that needs it,
+  which reports each type lacking a method once, however many of its components
+  have that type.
   A component whose type is a nominal without arguments is recorded only when
   checking recorded an instantiation of its method, which it does for every
   method of the module being checked and for an imported one whose scheme has

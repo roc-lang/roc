@@ -1642,6 +1642,10 @@ derived_backing_dispatches: std.AutoHashMapUnmanaged(struct { decl: types_mod.No
 /// (`dispatchDerivationRoot`).
 derived_applications: std.ArrayListUnmanaged(DerivedApplication) = .empty,
 last_derived_application: collections.DenseMapUnmanaged(Var, u32) = .empty,
+/// The components reported to lack a method, and the last one each comparison
+/// or hash reported for the method (`componentFailureAlreadyReported`).
+reported_component_failures: std.ArrayListUnmanaged(ReportedComponentFailure) = .empty,
+last_reported_component_failure: std.AutoHashMapUnmanaged(struct { root: Var, method_name: Ident.Idx }, u32) = .empty,
 /// The scheme that created each dispatch relation, keyed by the relation's
 /// constraint callable: the innermost prospective scheme root active where
 /// the relation was minted or copied, or null outside every scheme. Resolving
@@ -2496,6 +2500,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .derived_backing_dispatches = .keyed,
     .derived_applications = .keyed,
     .last_derived_application = .keyed,
+    .reported_component_failures = .keyed,
+    .last_reported_component_failure = .keyed,
     .dispatch_relation_owners = .keyed,
     .dispatch_relation_owner_log = .keyed,
     .scheme_owner_parents = .keyed,
@@ -3414,6 +3420,13 @@ const DerivedApplication = struct {
     /// The root of the comparison's or hash's lineage, and the application
     /// it derived before this one.
     lineage: Var,
+    previous: collections.OptionalU32,
+};
+
+/// A component a comparison or hash reported to lack a method, and the one it
+/// reported for that method before (`reported_component_failures`).
+const ReportedComponentFailure = struct {
+    component: Var,
     previous: collections.OptionalU32,
 };
 
@@ -10552,7 +10565,8 @@ fn appendTypeMismatch(
 
 /// A method's type that does not match a dispatch obligation is reported as
 /// the method conflict when relating two requirements of one method deferred
-/// the obligation (`relateSameMethodRequirements`), and at the use when the
+/// the obligation (`relateSameMethodRequirements`), at the comparison or hash
+/// when the obligation is one of its components', and at the use when the
 /// obligation is a copy a use made out of another definition's type. Only
 /// failures ask.
 fn refineMethodTypeMismatch(self: *Self, problem_idx: problem.Problem.Idx) Allocator.Error!void {
@@ -10562,6 +10576,12 @@ fn refineMethodTypeMismatch(self: *Self, problem_idx: problem.Problem.Idx) Alloc
     if (self.merged_method_obligations.get(requirement_fn_var)) |merged| {
         self.problems.problems.items[@backingInt(problem_idx)] = try self.methodConflictProblem(merged.conflict, merged.first_fn_var, merged.use_var, requirement_fn_var);
         return;
+    }
+    // A component's own variable is where its type was written, which names no
+    // comparison; the obligation's owner is the comparison that needs it.
+    if (self.derivesFromComponent(requirement_fn_var)) {
+        self.problems.problems.items[@backingInt(problem_idx)].type_mismatch.context.method_type.source_region =
+            self.constraintOwnerRegion(ctx.method_type.owner_expr);
     }
     const requirement = self.instantiatedDispatchCopy(requirement_fn_var) orelse return;
     const failure = try self.copiedRequirementFailure(requirement, ctx.method_type.owner_expr) orelse return;
@@ -76947,8 +76967,10 @@ fn reportConstraintErrorAt(
 /// a method the receiver lacks is a mistake of its own. The platform's use of
 /// a definition copies each requirement twice (`rejectedInPlatformUse`), and a
 /// use of an enclosing function reports what fixes that function's variables
-/// (`contextUseReportsRequirement`). When this requirement was already reported,
-/// poison this replay's failure site and return true so
+/// (`contextUseReportsRequirement`). A comparison or hash reports each type
+/// that lacks a method once, however many of its components have that type
+/// (`componentFailureAlreadyReported`). When this requirement was already
+/// reported, poison this replay's failure site and return true so
 /// the caller reports nothing new.
 fn constraintErrorAlreadyReported(
     self: *Self,
@@ -76959,11 +76981,45 @@ fn constraintErrorAlreadyReported(
 ) Allocator.Error!bool {
     if (!self.types.varStaticDispatchRejected(constraint.fn_var)) {
         if (!self.literalTypeComesFromReportedExpr(dispatcher_var, constraint) and !self.rejectedInPlatformUse(constraint) and
-            !self.contextUseReportsRequirement(constraint.fn_var)) return false;
+            !self.contextUseReportsRequirement(constraint.fn_var) and
+            !try self.componentFailureAlreadyReported(dispatcher_var, constraint)) return false;
         try self.markStaticDispatchRejected(constraint);
     }
 
     try self.poisonConstraintFailure(dispatcher_var, constraint, env, explicit_error_expr);
+    return true;
+}
+
+/// Record that `constraint` fails on `dispatcher_var` in the structural
+/// comparison or hash it is derived from, returning whether that comparison or
+/// hash already reported the same type for the same method.
+fn componentFailureAlreadyReported(self: *Self, dispatcher_var: Var, constraint: StaticDispatchConstraint) Allocator.Error!bool {
+    if (!self.derivesFromComponent(constraint.fn_var)) return false;
+    const last = try self.last_reported_component_failure.getOrPut(self.gpa, .{
+        .root = self.dispatchDerivationRoot(constraint.fn_var),
+        .method_name = constraint.fn_name,
+    });
+    const previous: collections.OptionalU32 = if (last.found_existing) .some(last.value_ptr.*) else .none;
+    var index = previous.get();
+    while (index) |i| {
+        const earlier = self.reported_component_failures.items[i];
+        if (try self.typesIdentical(.structure, dispatcher_var, earlier.component)) return true;
+        index = earlier.previous.get();
+    }
+    last.value_ptr.* = @intCast(self.reported_component_failures.items.len);
+    try self.reported_component_failures.append(self.gpa, .{ .component = dispatcher_var, .previous = previous });
+    return false;
+}
+
+/// Whether `fn_var` is the relation of a component of a structural comparison
+/// or hash, or descends from one.
+fn derivesFromComponent(self: *const Self, fn_var: Var) bool {
+    var current = fn_var;
+    var guard = types_mod.debug.IterationGuard.init("derivesFromComponent");
+    while (!self.component_derivation_by_child_fn_var.contains(current)) {
+        guard.tick();
+        current = self.dispatchDerivationParent(current) orelse return false;
+    }
     return true;
 }
 
