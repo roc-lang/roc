@@ -21,15 +21,15 @@ TagType := [Some(_), None]
 ~~~
 # EXPECTED
 UNDERSCORE IN TYPE ALIAS - underscore_in_type_alias.md:1:10:1:11
-UNDERSCORE IN TYPE ALIAS - underscore_in_type_alias.md:3:14:3:15
-UNDERSCORE IN TYPE ALIAS - underscore_in_type_alias.md:5:21:5:22
-UNDERSCORE IN TYPE ALIAS - underscore_in_type_alias.md:5:16:5:20
-UNDERSCORE IN TYPE ALIAS - underscore_in_type_alias.md:7:24:7:25
-UNDERSCORE IN TYPE ALIAS - underscore_in_type_alias.md:9:17:9:18
-UNDERSCORE IN TYPE ALIAS - underscore_in_type_alias.md:9:22:9:23
-UNDERSCORE IN TYPE ALIAS - underscore_in_type_alias.md:11:15:11:16
-UNDERSCORE IN TYPE ALIAS - underscore_in_type_alias.md:11:23:11:24
-UNDERSCORE IN TYPE ALIAS - underscore_in_type_alias.md:13:18:13:19
+UNDERSCORE IN NOMINAL TYPE - underscore_in_type_alias.md:3:14:3:15
+UNDERSCORE IN NOMINAL TYPE - underscore_in_type_alias.md:5:21:5:22
+UNDERSCORE IN NOMINAL TYPE - underscore_in_type_alias.md:5:16:5:20
+UNDERSCORE IN NOMINAL TYPE - underscore_in_type_alias.md:7:24:7:25
+UNDERSCORE IN NOMINAL TYPE - underscore_in_type_alias.md:9:17:9:18
+UNDERSCORE IN NOMINAL TYPE - underscore_in_type_alias.md:9:22:9:23
+UNDERSCORE IN NOMINAL TYPE - underscore_in_type_alias.md:11:15:11:16
+UNDERSCORE IN NOMINAL TYPE - underscore_in_type_alias.md:11:23:11:24
+UNDERSCORE IN NOMINAL TYPE - underscore_in_type_alias.md:13:18:13:19
 # PROBLEMS
 ~~~clojure
 (reports
@@ -45,90 +45,90 @@ UNDERSCORE IN TYPE ALIAS - underscore_in_type_alias.md:13:18:13:19
 			(reflow "Underscores in type annotations mean \"I don't care about this type\", which doesn't make sense when declaring a type. If you need a placeholder type variable, use a named type variable like `a` instead.")))
 	(report
 		(severity runtime_error)
-		(title "Underscore In Type Alias")
+		(title "Underscore In Nominal Type")
 		(region (start 3 14) (end 3 15))
 		(headline
-			(reflow "Underscores are not allowed in type alias declarations."))
+			(reflow "Underscores are not allowed in nominal type declarations."))
 		(document
 			(source-region (file "underscore_in_type_alias.md") (start 3 14) (end 3 15) (annotation error) (line-text "OtherType := _"))
 			(line-break)
 			(reflow "Underscores in type annotations mean \"I don't care about this type\", which doesn't make sense when declaring a type. If you need a placeholder type variable, use a named type variable like `a` instead.")))
 	(report
 		(severity runtime_error)
-		(title "Underscore In Type Alias")
+		(title "Underscore In Nominal Type")
 		(region (start 5 21) (end 5 22))
 		(headline
-			(reflow "Underscores are not allowed in type alias declarations."))
+			(reflow "Underscores are not allowed in nominal type declarations."))
 		(document
 			(source-region (file "underscore_in_type_alias.md") (start 5 21) (end 5 22) (annotation error) (line-text "ComplexType := List(_)"))
 			(line-break)
 			(reflow "Underscores in type annotations mean \"I don't care about this type\", which doesn't make sense when declaring a type. If you need a placeholder type variable, use a named type variable like `a` instead.")))
 	(report
 		(severity runtime_error)
-		(title "Underscore In Type Alias")
+		(title "Underscore In Nominal Type")
 		(region (start 5 16) (end 5 20))
 		(headline
-			(reflow "Underscores are not allowed in type alias declarations."))
+			(reflow "Underscores are not allowed in nominal type declarations."))
 		(document
 			(source-region (file "underscore_in_type_alias.md") (start 5 16) (end 5 20) (annotation error) (line-text "ComplexType := List(_)"))
 			(line-break)
 			(reflow "Underscores in type annotations mean \"I don't care about this type\", which doesn't make sense when declaring a type. If you need a placeholder type variable, use a named type variable like `a` instead.")))
 	(report
 		(severity runtime_error)
-		(title "Underscore In Type Alias")
+		(title "Underscore In Nominal Type")
 		(region (start 7 24) (end 7 25))
 		(headline
-			(reflow "Underscores are not allowed in type alias declarations."))
+			(reflow "Underscores are not allowed in nominal type declarations."))
 		(document
 			(source-region (file "underscore_in_type_alias.md") (start 7 24) (end 7 25) (annotation error) (line-text "RecordType := { field: _, other: U32 }"))
 			(line-break)
 			(reflow "Underscores in type annotations mean \"I don't care about this type\", which doesn't make sense when declaring a type. If you need a placeholder type variable, use a named type variable like `a` instead.")))
 	(report
 		(severity runtime_error)
-		(title "Underscore In Type Alias")
+		(title "Underscore In Nominal Type")
 		(region (start 9 17) (end 9 18))
 		(headline
-			(reflow "Underscores are not allowed in type alias declarations."))
+			(reflow "Underscores are not allowed in nominal type declarations."))
 		(document
 			(source-region (file "underscore_in_type_alias.md") (start 9 17) (end 9 18) (annotation error) (line-text "FunctionType := _ -> _"))
 			(line-break)
 			(reflow "Underscores in type annotations mean \"I don't care about this type\", which doesn't make sense when declaring a type. If you need a placeholder type variable, use a named type variable like `a` instead.")))
 	(report
 		(severity runtime_error)
-		(title "Underscore In Type Alias")
+		(title "Underscore In Nominal Type")
 		(region (start 9 22) (end 9 23))
 		(headline
-			(reflow "Underscores are not allowed in type alias declarations."))
+			(reflow "Underscores are not allowed in nominal type declarations."))
 		(document
 			(source-region (file "underscore_in_type_alias.md") (start 9 22) (end 9 23) (annotation error) (line-text "FunctionType := _ -> _"))
 			(line-break)
 			(reflow "Underscores in type annotations mean \"I don't care about this type\", which doesn't make sense when declaring a type. If you need a placeholder type variable, use a named type variable like `a` instead.")))
 	(report
 		(severity runtime_error)
-		(title "Underscore In Type Alias")
+		(title "Underscore In Nominal Type")
 		(region (start 11 15) (end 11 16))
 		(headline
-			(reflow "Underscores are not allowed in type alias declarations."))
+			(reflow "Underscores are not allowed in nominal type declarations."))
 		(document
 			(source-region (file "underscore_in_type_alias.md") (start 11 15) (end 11 16) (annotation error) (line-text "TupleType := (_, U32, _)"))
 			(line-break)
 			(reflow "Underscores in type annotations mean \"I don't care about this type\", which doesn't make sense when declaring a type. If you need a placeholder type variable, use a named type variable like `a` instead.")))
 	(report
 		(severity runtime_error)
-		(title "Underscore In Type Alias")
+		(title "Underscore In Nominal Type")
 		(region (start 11 23) (end 11 24))
 		(headline
-			(reflow "Underscores are not allowed in type alias declarations."))
+			(reflow "Underscores are not allowed in nominal type declarations."))
 		(document
 			(source-region (file "underscore_in_type_alias.md") (start 11 23) (end 11 24) (annotation error) (line-text "TupleType := (_, U32, _)"))
 			(line-break)
 			(reflow "Underscores in type annotations mean \"I don't care about this type\", which doesn't make sense when declaring a type. If you need a placeholder type variable, use a named type variable like `a` instead.")))
 	(report
 		(severity runtime_error)
-		(title "Underscore In Type Alias")
+		(title "Underscore In Nominal Type")
 		(region (start 13 18) (end 13 19))
 		(headline
-			(reflow "Underscores are not allowed in type alias declarations."))
+			(reflow "Underscores are not allowed in nominal type declarations."))
 		(document
 			(source-region (file "underscore_in_type_alias.md") (start 13 18) (end 13 19) (annotation error) (line-text "TagType := [Some(_), None]"))
 			(line-break)
@@ -216,37 +216,37 @@ TagType := [Some(_), None]
 (can-ir
 	(s-alias-decl
 		(ty-header (name "MyType"))
-		(ty-underscore))
+		(ty-malformed))
 	(s-nominal-decl
 		(ty-header (name "OtherType"))
-		(ty-underscore))
+		(ty-malformed))
 	(s-nominal-decl
 		(ty-header (name "ComplexType"))
 		(ty-apply (name "List") (builtin)
-			(ty-underscore)))
+			(ty-malformed)))
 	(s-nominal-decl
 		(ty-header (name "RecordType"))
 		(ty-record
 			(field (field "field")
-				(ty-underscore))
+				(ty-malformed))
 			(field (field "other")
 				(ty-lookup (name "U32") (builtin)))))
 	(s-nominal-decl
 		(ty-header (name "FunctionType"))
 		(ty-fn (effectful false)
-			(ty-underscore)
-			(ty-underscore)))
+			(ty-malformed)
+			(ty-malformed)))
 	(s-nominal-decl
 		(ty-header (name "TupleType"))
 		(ty-tuple
-			(ty-underscore)
+			(ty-malformed)
 			(ty-lookup (name "U32") (builtin))
-			(ty-underscore)))
+			(ty-malformed)))
 	(s-nominal-decl
 		(ty-header (name "TagType"))
 		(ty-tag-union
 			(ty-tag-name (name "Some")
-				(ty-underscore))
+				(ty-malformed))
 			(ty-tag-name (name "None")))))
 ~~~
 # TYPES
@@ -254,19 +254,19 @@ TagType := [Some(_), None]
 (inferred-types
 	(defs)
 	(type_decls
-		(alias (type "MyType")
+		(alias (type "Error")
 			(ty-header (name "MyType")))
-		(nominal (type "OtherType")
+		(nominal (type "Error")
 			(ty-header (name "OtherType")))
-		(nominal (type "ComplexType")
+		(nominal (type "Error")
 			(ty-header (name "ComplexType")))
-		(nominal (type "RecordType")
+		(nominal (type "Error")
 			(ty-header (name "RecordType")))
-		(nominal (type "FunctionType")
+		(nominal (type "Error")
 			(ty-header (name "FunctionType")))
-		(nominal (type "TupleType")
+		(nominal (type "Error")
 			(ty-header (name "TupleType")))
-		(nominal (type "TagType")
+		(nominal (type "Error")
 			(ty-header (name "TagType"))))
 	(expressions))
 ~~~

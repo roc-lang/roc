@@ -867,6 +867,10 @@ looping over inputs that get evaluated at runtime (as opposed to compile-time, a
 type annotations, effectfulness, and so on. Once the learner has gotten the desired amount of experience,
 the tutorial can introduce the `app` module header and move on to a more featureful platform.
 
+By design, `echo!` doesn't handle writes that fail, because it's meant to have as little overhead as
+possible. If stdout is broken, closed, full, or non-blocking, some of the output can be lost without
+your program finding out. When you need reliable output, choose a platform that provides it.
+
 The Echo Platform is explicitly intended to be too bare-bones for production use cases. The reason for this
 is partly to avoid excessive favoritism in platforms (reputation alone creates plenty of bias towards some
 platforms over others; not even having to separately download certain blessed platforms would discourage

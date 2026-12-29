@@ -2291,12 +2291,12 @@ pub fn collectAlternativePayloadBlockers(
         for (union_info.alternatives) |alt| {
             const alt_name = ctorNameIdent(alt.name) orelse continue;
             const alt_excluded = for (excluded) |excluded_tag| {
-                if (excluded_tag.name.eql(alt_name) and source_store.resolveVar(excluded_tag.union_var).var_ == union_root) break true;
+                if (excluded_tag.name.eql(alt_name) and source_store.classHasRoot(excluded_tag.union_var, union_root)) break true;
             } else false;
             if (alt_excluded) continue;
             if (constructed_root) |root| {
                 const is_root = for (root.union_vars) |root_var| {
-                    if (source_store.resolveVar(root_var).var_ == union_root) break true;
+                    if (source_store.classHasRoot(root_var, union_root)) break true;
                 } else false;
                 if (is_root and ctorNeverConstructed(root.tags, union_info, alt)) continue;
             }

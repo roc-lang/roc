@@ -817,6 +817,7 @@ pub const Session = struct {
     built_memo: std.AutoHashMapUnmanaged(BuiltKey, BuiltEntry) = .empty,
     /// Built passes, kept for the session's life.
     built_arena: collections.SingleThreadArena,
+    reads_memo: std.AutoHashMapUnmanaged(ReadsKey, bool) = .empty,
     walk: Walk,
 
     /// Start a session over `index` reading `program`.
@@ -837,6 +838,7 @@ pub const Session = struct {
         self.suffix_memo.deinit(self.gpa);
         self.built_memo.deinit(self.gpa);
         self.built_arena.deinit();
+        self.reads_memo.deinit(self.gpa);
         self.walk.arena.deinit();
     }
 
@@ -1111,6 +1113,18 @@ pub const Session = struct {
         }
     }
 
+    /// Whether every path through `fn_id` that returns reads the part at `part`
+    /// of the parameter or capture at `slot`, where `part` steps through
+    /// record fields and tuple items only. A direct call reads an operand when
+    /// its callee does; a call within the body's own call cycle counts as no
+    /// read, so the answer never depends on which function was asked about
+    /// first.
+    pub fn readsOnEveryPath(self: *Session, fn_id: Ast.FnId, slot: Slot, part: []const Step) Allocator.Error!bool {
+        var query: PathReads = .{ .session = self };
+        defer query.deinit();
+        return query.run(.{ .fn_id = fn_id, .slot = slot, .part = try self.pathOf(part) });
+    }
+
     /// Whether a known part of the value passed at `slot` meets an argument
     /// consumer inside `callee`'s extent.
     pub fn calleeConsumes(self: *Session, oracle: Oracle, callee: Ast.FnId, slot: Slot) Allocator.Error!bool {
@@ -1151,6 +1165,381 @@ pub const Session = struct {
         }
         try self.walk.addConfig(root, .{ .kind = .expr, .id = @backingInt(call_expr), .aux = 0 }, .root, 0);
         return self.walk.run();
+    }
+};
+
+const ReadsKey = struct { fn_id: Ast.FnId, slot: Slot, part: PathId };
+
+/// The evaluation of one `Session.readsOnEveryPath` query: an and-or tree over
+/// the body, walked on an explicit stack. Code that runs in sequence reads the
+/// part when any piece of it does, alternatives read it when each of them
+/// does, and code that never returns satisfies every query.
+const PathReads = struct {
+    session: *Session,
+    nodes: std.ArrayList(Node) = .empty,
+    groups: std.ArrayList(Group) = .empty,
+    /// The locals that hold the part, and where it lies in each.
+    holders: std.AutoHashMapUnmanaged(Holder, PathId) = .empty,
+    children: std.ArrayList(Ast.ExprChild) = .empty,
+    steps: std.ArrayList(Step) = .empty,
+    walks: u32 = 0,
+
+    const Holder = struct { walk: u32, local: Ast.LocalId };
+
+    const Node = union(enum) {
+        expr: Ast.ExprId,
+        stmt: Ast.StmtId,
+        /// The branches of a match, one of which runs.
+        match_arms: Ast.ExprId,
+        match_arm: struct { match: Ast.ExprId, index: u32 },
+        /// An `if` from condition `index` on.
+        if_from: struct { if_: Ast.ExprId, index: u32 },
+        /// Body `index` of an `if`, or everything after it.
+        if_split: struct { if_: Ast.ExprId, index: u32 },
+        /// Two expressions, one of which runs.
+        either: [2]Ast.ExprId,
+        /// A value holding the part, passed to a direct call.
+        passed: ReadsKey,
+    };
+
+    /// The body a node lies in, and the walk of it the node belongs to.
+    const Site = struct { body: Ast.FnId, walk: u32 };
+
+    const Group = struct {
+        /// Whether every child must read the part, rather than any.
+        every: bool,
+        first: u32,
+        next: u32,
+        site: Site,
+        /// The query this group answers, if it is a whole body.
+        answers: ?ReadsKey = null,
+    };
+
+    /// What an expression that only names a value or reads a part of it has to do with
+    /// the part.
+    const View = union(enum) {
+        /// Not a local that holds the part, nor a field or item read from one.
+        unrelated,
+        /// The value holds the part, at this path.
+        holds: PathId,
+        /// The value lies inside the part.
+        inside,
+        /// The value was taken from beside the part.
+        beside,
+    };
+
+    fn deinit(self: *PathReads) void {
+        const gpa = self.session.gpa;
+        self.nodes.deinit(gpa);
+        self.groups.deinit(gpa);
+        self.holders.deinit(gpa);
+        self.children.deinit(gpa);
+        self.steps.deinit(gpa);
+    }
+
+    fn run(self: *PathReads, key: ReadsKey) Allocator.Error!bool {
+        var answer = try self.enterBody(key);
+        while (self.groups.items.len != 0) {
+            const group = &self.groups.items[self.groups.items.len - 1];
+            // A sequence settles at its first read, alternatives at the first
+            // one without a read.
+            const settled = if (answer) |value| value != group.every else false;
+            if (!settled and group.next < self.nodes.items.len) {
+                const node = self.nodes.items[group.next];
+                group.next += 1;
+                answer = try self.enter(group.site, node);
+                continue;
+            }
+            const value = if (settled) !group.every else group.every;
+            if (group.answers) |answered| try self.session.reads_memo.put(self.session.gpa, answered, value);
+            self.nodes.shrinkRetainingCapacity(group.first);
+            _ = self.groups.pop();
+            answer = value;
+        }
+        return answer.?;
+    }
+
+    /// Answer `key` at once, or push the group that will.
+    fn enterBody(self: *PathReads, key: ReadsKey) Allocator.Error!?bool {
+        const index = self.session.index;
+        // A body this index does not hold may read anything it is passed.
+        if (!index.isOriginal(key.fn_id)) return true;
+        const body = index.bodies[@backingInt(key.fn_id)] orelse return true;
+        if (self.session.reads_memo.get(key)) |value| return value;
+        const p = self.session.program;
+        const f = p.getFn(key.fn_id);
+        const local = GuardedList.at(p.typedLocalSpan(switch (key.slot.kind) {
+            .arg => f.args,
+            .capture => f.captures,
+        }), key.slot.index).local;
+        const site: Site = .{ .body = key.fn_id, .walk = self.walks };
+        self.walks += 1;
+        try self.holders.put(self.session.gpa, .{ .walk = site.walk, .local = local }, key.part);
+        try self.push(site, false, &.{.{ .expr = body }});
+        self.groups.items[self.groups.items.len - 1].answers = key;
+        return null;
+    }
+
+    fn push(self: *PathReads, site: Site, every: bool, nodes: []const Node) Allocator.Error!void {
+        const first: u32 = @intCast(self.nodes.items.len);
+        try self.nodes.appendSlice(self.session.gpa, nodes);
+        try self.groups.append(self.session.gpa, .{ .every = every, .first = first, .next = first, .site = site });
+    }
+
+    fn addNode(self: *PathReads, node: Node) Allocator.Error!void {
+        try self.nodes.append(self.session.gpa, node);
+    }
+
+    /// Push a sequence of everything directly beneath an expression.
+    fn pushChildren(self: *PathReads, site: Site, expr: Ast.ExprId) Allocator.Error!void {
+        self.children.clearRetainingCapacity();
+        try Ast.appendChildren(self.session.gpa, self.session.program, expr, &self.children);
+        try self.push(site, false, &.{});
+        for (self.children.items) |child| try self.addNode(switch (child) {
+            .expr => |id| .{ .expr = id },
+            .stmt => |id| .{ .stmt = id },
+        });
+    }
+
+    fn view(self: *PathReads, site: Site, expr: Ast.ExprId) Allocator.Error!View {
+        const p = self.session.program;
+        // The field and item reads around the local, outermost first.
+        self.steps.clearRetainingCapacity();
+        var current = expr;
+        var path = while (true) {
+            const data = p.getExpr(current).data;
+            if (data == .local) {
+                break self.holders.get(.{ .walk = site.walk, .local = data.local }) orelse return .unrelated;
+            } else if (data == .field_access) {
+                const segments = p.fieldAccessSegmentSpan(data.field_access.segments);
+                var index = segments.len;
+                while (index > 0) {
+                    index -= 1;
+                    try self.steps.append(self.session.gpa, Step.field(GuardedList.at(segments, index).field));
+                }
+                current = data.field_access.receiver;
+            } else if (data == .tuple_access) {
+                try self.steps.append(self.session.gpa, Step.item(data.tuple_access.elem_index));
+                current = data.tuple_access.tuple;
+            } else if (data == .typed_boundary) {
+                current = data.typed_boundary.value;
+            } else if (data == .row_widen) {
+                current = data.row_widen.value;
+            } else if (data == .nominal) {
+                current = data.nominal;
+            } else return .unrelated;
+        };
+        while (self.steps.pop()) |step| {
+            const next = self.session.firstStep(path) orelse return .inside;
+            if (!next.eql(step)) return .beside;
+            path = try self.session.suffix(path);
+        }
+        return .{ .holds = path };
+    }
+
+    /// Bind a value holding the part at `path` to `pattern`: note the local
+    /// that now holds the part, if any, and return whether the pattern itself
+    /// reads the part.
+    fn bind(self: *PathReads, site: Site, pattern: Ast.PatId, path: PathId) Allocator.Error!bool {
+        const p = self.session.program;
+        var current = pattern;
+        var rest = path;
+        while (true) switch (p.getPat(current).data) {
+            .bind => |local| {
+                try self.holders.put(self.session.gpa, .{ .walk = site.walk, .local = local }, rest);
+                return false;
+            },
+            .as => |as_| {
+                try self.holders.put(self.session.gpa, .{ .walk = site.walk, .local = as_.local }, rest);
+                current = as_.pattern;
+            },
+            .nominal => |inner| current = inner,
+            .wildcard => return false,
+            .record => |span| {
+                const step = self.session.firstStep(rest) orelse return true;
+                const destructs = p.recordDestructSpan(span);
+                current = for (0..destructs.len) |index| {
+                    const destruct = GuardedList.at(destructs, index);
+                    if (step.isField(destruct.name)) break destruct.pattern;
+                } else return false;
+                rest = try self.session.suffix(rest);
+            },
+            .tuple => |span| {
+                const step = self.session.firstStep(rest) orelse return true;
+                const items = p.patSpan(span);
+                current = for (0..items.len) |index| {
+                    if (step.isItem(@intCast(index))) break GuardedList.at(items, index);
+                } else return false;
+                rest = try self.session.suffix(rest);
+            },
+            .tag, .list, .int_lit, .dec_lit, .frac_f32_lit, .frac_f64_lit, .str_lit, .str_pattern => return true,
+        };
+    }
+
+    /// What binding `value` to `pattern` answers, or null when `value` is
+    /// evaluated like any other expression.
+    fn bindValue(self: *PathReads, site: Site, pattern: Ast.PatId, value: Ast.ExprId) Allocator.Error!?bool {
+        return switch (try self.view(site, value)) {
+            .unrelated => null,
+            .holds => |path| try self.bind(site, pattern, path),
+            .inside => true,
+            .beside => false,
+        };
+    }
+
+    /// Answer `node` at once, or push the group that will.
+    fn enter(self: *PathReads, site: Site, node: Node) Allocator.Error!?bool {
+        const p = self.session.program;
+        switch (node) {
+            .passed => |key| {
+                if (self.session.index.sameScc(site.body, key.fn_id)) return false;
+                return self.enterBody(key);
+            },
+            .match_arms => |match| {
+                const count = p.branchSpan(p.getExpr(match).data.match_.branches).len;
+                try self.push(site, true, &.{});
+                for (0..count) |index| try self.addNode(.{ .match_arm = .{ .match = match, .index = @intCast(index) } });
+            },
+            .match_arm => |arm| {
+                const branch = GuardedList.at(p.branchSpan(p.getExpr(arm.match).data.match_.branches), arm.index);
+                try self.push(site, false, &.{});
+                const bindings = p.stmtSpan(branch.bindings);
+                for (0..bindings.len) |index| try self.addNode(.{ .stmt = GuardedList.at(bindings, index) });
+                if (branch.guard.get()) |guard| try self.addNode(.{ .expr = guard });
+                try self.addNode(.{ .expr = branch.body });
+            },
+            .if_from => |from| {
+                const if_ = p.getExpr(from.if_).data.if_;
+                const branches = p.ifBranchSpan(if_.branches);
+                if (from.index == branches.len) return self.enter(site, .{ .expr = if_.final_else });
+                try self.push(site, false, &.{
+                    .{ .expr = GuardedList.at(branches, from.index).cond },
+                    .{ .if_split = .{ .if_ = from.if_, .index = from.index } },
+                });
+            },
+            .if_split => |split| try self.push(site, true, &.{
+                .{ .expr = GuardedList.at(p.ifBranchSpan(p.getExpr(split.if_).data.if_.branches), split.index).body },
+                .{ .if_from = .{ .if_ = split.if_, .index = split.index + 1 } },
+            }),
+            .either => |exprs| try self.push(site, true, &.{ .{ .expr = exprs[0] }, .{ .expr = exprs[1] } }),
+            .stmt => |stmt| switch (p.getStmt(stmt)) {
+                .let_ => |let_| return try self.bindValue(site, let_.pat, let_.value) orelse
+                    self.enter(site, .{ .expr = let_.value }),
+                .expr, .expect, .dbg => |expr| return self.enter(site, .{ .expr = expr }),
+                .return_ => |ret| return self.enter(site, .{ .expr = ret.value }),
+                .uninitialized => return false,
+                .crash, .checked_error => return true,
+            },
+            .expr => |expr| switch (p.getExpr(expr).data) {
+                .local, .field_access, .tuple_access, .typed_boundary, .row_widen, .nominal => switch (try self.view(site, expr)) {
+                    .unrelated => try self.pushChildren(site, expr),
+                    .holds, .inside => return true,
+                    .beside => return false,
+                },
+                .record_update => |update| {
+                    // Replacing the field that holds the part does not read it.
+                    const fields = p.fieldExprSpan(update.fields);
+                    const replaced = switch (try self.view(site, update.base)) {
+                        .holds => |path| if (self.session.firstStep(path)) |step| for (0..fields.len) |index| {
+                            if (step.isField(GuardedList.at(fields, index).name)) break true;
+                        } else false else false,
+                        .unrelated, .inside, .beside => false,
+                    };
+                    if (!replaced) {
+                        try self.pushChildren(site, expr);
+                        return null;
+                    }
+                    try self.push(site, false, &.{});
+                    for (0..fields.len) |index| try self.addNode(.{ .expr = GuardedList.at(fields, index).value });
+                },
+                .match_ => |match| {
+                    const branches = p.branchSpan(match.branches);
+                    var scrutinee_read: ?bool = null;
+                    for (0..branches.len) |index| {
+                        // Every branch's pattern is a test the match may run.
+                        const read = try self.bindValue(site, GuardedList.at(branches, index).pat, match.scrutinee) orelse break;
+                        scrutinee_read = read or (scrutinee_read orelse false);
+                    }
+                    if (scrutinee_read) |read| if (read) return true;
+                    try self.push(site, false, &.{});
+                    if (scrutinee_read == null) try self.addNode(.{ .expr = match.scrutinee });
+                    try self.addNode(.{ .match_arms = expr });
+                },
+                .if_ => return self.enter(site, .{ .if_from = .{ .if_ = expr, .index = 0 } }),
+                .let_ => |let_| {
+                    const bound = try self.bindValue(site, let_.bind, let_.value);
+                    if (bound) |read| if (read) return true;
+                    try self.push(site, false, &.{});
+                    if (bound == null) try self.addNode(.{ .expr = let_.value });
+                    try self.addNode(.{ .expr = let_.rest });
+                },
+                .if_initialized_payload => |payload| try self.push(site, false, &.{
+                    .{ .expr = payload.cond },
+                    .{ .either = .{ payload.initialized, payload.uninitialized } },
+                }),
+                // An `Err` leaves without running the rest.
+                .try_sequence => |sequence| try self.push(site, false, &.{.{ .expr = sequence.try_expr }}),
+                .try_record_sequence => |sequence| try self.push(site, false, &.{.{ .expr = sequence.try_expr }}),
+                // A path leaves through the remainder or, after a jump,
+                // through the join's body, which answers for it.
+                .join_point => |join| return self.enter(site, .{ .either = .{ join.body, join.remainder } }),
+                // A loop is left by the pass that breaks out of it, so a pass
+                // that continues answers nothing.
+                .continue_, .jump => return true,
+                .@"unreachable", .crash, .checked_error, .comptime_exhaustiveness_failed, .literal_rejected, .expect_err => return true,
+                .call_proc => |call| {
+                    const callee = Ast.localDirectCallee(call) orelse {
+                        try self.pushChildren(site, expr);
+                        return null;
+                    };
+                    try self.push(site, false, &.{});
+                    const args = p.exprSpan(call.args);
+                    for (0..args.len) |index| try self.addOperand(site, GuardedList.at(args, index), callee, .{ .kind = .arg, .index = @intCast(index) });
+                    const operands = p.captureOperandSpan(call.captures);
+                    for (0..operands.len) |index| {
+                        const operand = GuardedList.at(operands, index);
+                        try self.addOperand(site, operand.value, callee, .{ .kind = .capture, .index = captureSlot(p, callee, operand.id) });
+                    }
+                },
+                .unit,
+                .int_lit,
+                .frac_f32_lit,
+                .frac_f64_lit,
+                .dec_lit,
+                .str_lit,
+                .bytes_lit,
+                .static_data_candidate,
+                .comptime_value,
+                .uninitialized,
+                .uninitialized_payload,
+                => return false,
+                .list,
+                .tuple,
+                .record,
+                .tag,
+                .fn_ref,
+                .call_value,
+                .low_level,
+                .structural_eq,
+                .structural_hash,
+                .block,
+                .loop_,
+                .break_,
+                .return_,
+                .dbg,
+                .expect,
+                => try self.pushChildren(site, expr),
+                .lambda, .def_ref, .fn_def => Common.invariant("pre-lift function expression reached inline crossing"),
+            },
+        }
+        return null;
+    }
+
+    fn addOperand(self: *PathReads, site: Site, value: Ast.ExprId, callee: Ast.FnId, slot: Slot) Allocator.Error!void {
+        try self.addNode(switch (try self.view(site, value)) {
+            .holds => |part| .{ .passed = .{ .fn_id = callee, .slot = slot, .part = part } },
+            .unrelated, .inside, .beside => .{ .expr = value },
+        });
     }
 };
 
@@ -1874,6 +2263,136 @@ fn testConsumes(t: *TestProgram, seed: *TestSeed, callee: Ast.FnId) Allocator.Er
     var session = try Session.init(gpa, index, &t.program);
     defer session.deinit();
     return session.calleeConsumes(seed.oracle(), callee, .{ .kind = .arg, .index = 0 });
+}
+
+/// Whether every returning path of `fn_id` reads `part` of its last parameter,
+/// asked of a freshly indexed `t`.
+fn testReadsLast(t: *TestProgram, fn_id: Ast.FnId, part: []const Step) (Allocator.Error || error{TestExpectedEqual})!bool {
+    const gpa = std.testing.allocator;
+    const bodies = try t.bodies(gpa);
+    defer gpa.free(bodies);
+    const index = try Index.build(gpa, &t.program, bodies);
+    defer index.deinit();
+    var session = try Session.init(gpa, index, &t.program);
+    defer session.deinit();
+    const slot: Slot = .{ .kind = .arg, .index = @intCast(t.program.typedLocalSpan(t.program.getFn(fn_id).args).len - 1) };
+    const first = try session.readsOnEveryPath(fn_id, slot, part);
+    // The recorded answer agrees with the computed one.
+    try std.testing.expectEqual(first, try session.readsOnEveryPath(fn_id, slot, part));
+    return first;
+}
+
+test "a parameter read in one branch of a match is not read on every path" {
+    var t = try TestProgram.init(std.testing.allocator);
+    defer t.deinit();
+    const res = try t.local();
+    const old = try t.local();
+    const keep = try t.function(&.{ res, old }, &.{}, try t.matchOne(try t.ref(res), try t.tagPat("Err", &.{}), try t.ref(old)));
+    try std.testing.expect(!try testReadsLast(&t, keep, &.{}));
+
+    // Another name for the parameter is not a read of it.
+    const res2 = try t.local();
+    const old2 = try t.local();
+    const alias = try t.local();
+    const renamed = try t.function(&.{ res2, old2 }, &.{}, try t.let(
+        alias,
+        try t.ref(old2),
+        try t.matchOne(try t.ref(res2), try t.tagPat("Err", &.{}), try t.ref(alias)),
+    ));
+    try std.testing.expect(!try testReadsLast(&t, renamed, &.{}));
+}
+
+test "a parameter read before a match, or in every branch that returns, is read on every path" {
+    var t = try TestProgram.init(std.testing.allocator);
+    defer t.deinit();
+    const res = try t.local();
+    const old = try t.local();
+    const held = try t.local();
+    const before = try t.function(&.{ res, old }, &.{}, try t.let(
+        held,
+        try t.record("held", try t.ref(old)),
+        try t.matchOne(try t.ref(res), try t.tagPat("Err", &.{}), try t.unit()),
+    ));
+    try std.testing.expect(try testReadsLast(&t, before, &.{}));
+
+    const res2 = try t.local();
+    const old2 = try t.local();
+    const diverges = try t.function(&.{ res2, old2 }, &.{}, try t.expr(.{ .match_ = .{
+        .scrutinee = try t.ref(res2),
+        .branches = try t.program.addBranchSpan(&.{
+            .{ .pat = try t.tagPat("Err", &.{}), .body = try t.ref(old2) },
+            .{ .pat = try t.wildcard(), .body = try t.expr(.@"unreachable") },
+        }),
+    } }));
+    try std.testing.expect(try testReadsLast(&t, diverges, &.{}));
+}
+
+test "a parameter passed to a direct call is read as its callee reads it" {
+    var t = try TestProgram.init(std.testing.allocator);
+    defer t.deinit();
+    const res = try t.local();
+    const old = try t.local();
+    const keep = try t.function(&.{ res, old }, &.{}, try t.matchOne(try t.ref(res), try t.tagPat("Err", &.{}), try t.ref(old)));
+    const outer_res = try t.local();
+    const outer_old = try t.local();
+    const outer = try t.function(&.{ outer_res, outer_old }, &.{}, try t.call(keep, &.{ try t.ref(outer_res), try t.ref(outer_old) }));
+    try std.testing.expect(!try testReadsLast(&t, outer, &.{}));
+
+    const x = try t.local();
+    const identity = try t.function(&.{x}, &.{}, try t.ref(x));
+    const y = try t.local();
+    const caller = try t.function(&.{y}, &.{}, try t.call(identity, &.{try t.ref(y)}));
+    try std.testing.expect(try testReadsLast(&t, caller, &.{}));
+}
+
+test "a field read in one branch is not read on every path, whatever its record is" {
+    var t = try TestProgram.init(std.testing.allocator);
+    defer t.deinit();
+    const res = Step.field(try t.fieldName("res"));
+    const old = Step.field(try t.fieldName("old"));
+
+    // match s.res { Err => s.old, _ => {} }
+    const s = try t.local();
+    const reads = try t.function(&.{s}, &.{}, try t.matchOne(try t.access(try t.ref(s), "res"), try t.tagPat("Err", &.{}), try t.access(try t.ref(s), "old")));
+    try std.testing.expect(try testReadsLast(&t, reads, &.{res}));
+    try std.testing.expect(!try testReadsLast(&t, reads, &.{old}));
+
+    // { res, old } = s
+    const s2 = try t.local();
+    const res2 = try t.local();
+    const old2 = try t.local();
+    const destructure = try t.program.addPat(.{ .ty = t.ty, .data = .{ .record = try t.program.addRecordDestructSpan(&.{
+        .{ .name = try t.fieldName("res"), .pattern = try t.bind(res2) },
+        .{ .name = try t.fieldName("old"), .pattern = try t.bind(old2) },
+    }) } });
+    const destructures = try t.function(&.{s2}, &.{}, try t.expr(.{ .let_ = .{
+        .bind = destructure,
+        .value = try t.ref(s2),
+        .rest = try t.matchOne(try t.ref(res2), try t.tagPat("Err", &.{}), try t.ref(old2)),
+    } }));
+    try std.testing.expect(try testReadsLast(&t, destructures, &.{res}));
+    try std.testing.expect(!try testReadsLast(&t, destructures, &.{old}));
+
+    // The record passed on whole is read as the callee reads its field.
+    const s3 = try t.local();
+    const forwards = try t.function(&.{s3}, &.{}, try t.call(destructures, &.{try t.ref(s3)}));
+    try std.testing.expect(try testReadsLast(&t, forwards, &.{res}));
+    try std.testing.expect(!try testReadsLast(&t, forwards, &.{old}));
+
+    // Replacing a field is no read of what it held.
+    const s4 = try t.local();
+    const replaces = try t.function(&.{s4}, &.{}, try t.update(try t.ref(s4), "old", try t.unit()));
+    try std.testing.expect(try testReadsLast(&t, replaces, &.{res}));
+    try std.testing.expect(!try testReadsLast(&t, replaces, &.{old}));
+}
+
+test "a parameter only a recursive call receives is not read" {
+    var t = try TestProgram.init(std.testing.allocator);
+    defer t.deinit();
+    const x = try t.local();
+    const loop = try t.program.reserveFnSlot();
+    try t.define(loop, &.{x}, &.{}, try t.call(loop, &.{try t.ref(x)}));
+    try std.testing.expect(!try testReadsLast(&t, loop, &.{}));
 }
 
 test "a known part the callee only stores meets no consumer" {

@@ -241,13 +241,13 @@ NO CHANGE
 (inferred-types
 	(defs
 		(patt (type "Str => {}"))
-		(patt (type "List(Str) -> Try(Iter(Error) -> Html, [InvalidInterpolation(Str)])"))
+		(patt (type "List(Str) -> Try(Iter(Html) -> Html, [InvalidInterpolation(Str)])"))
 		(patt (type "_arg -> [Ok({})]")))
 	(type_decls
 		(nominal (type "Html")
 			(ty-header (name "Html"))))
 	(expressions
 		(expr (type "Str => {}"))
-		(expr (type "List(Str) -> Try(Iter(Error) -> Html, [InvalidInterpolation(Str)])"))
+		(expr (type "List(Str) -> Try(Iter(Html) -> Html, [InvalidInterpolation(Str)])"))
 		(expr (type "_arg -> [Ok({})]"))))
 ~~~

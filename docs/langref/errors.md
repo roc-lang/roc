@@ -72,7 +72,7 @@ parse : Str -> Try(U64, [BadNumStr])
 parse = |str| U64.from_str(str)
 
 parse_nonempty : Str -> Try(U64, [BadNumStr, Empty])
-parse_nonempty = |str| if str == "" Err(Empty) else parse(str)
+parse_nonempty = |str| if (str == "") Err(Empty) else parse(str)
 ```
 
 A `Try` you already have is different. A function argument, a record field, or the result of
@@ -81,7 +81,7 @@ used as a `Try` with more errors:
 
 ```roc
 or_empty : Try(U64, [BadNumStr]), Bool -> Try(U64, [BadNumStr, Empty])
-or_empty = |result, empty| if empty Err(Empty) else result # ERROR! result is a Try(U64, [BadNumStr])
+or_empty = |result, empty| if (empty) Err(Empty) else result # ERROR! result is a Try(U64, [BadNumStr])
 ```
 
 That's because `Try` works like every other [nominal type](tag-unions#nominal-tag-unions).
@@ -94,14 +94,14 @@ apart, so wrapping its result in `Ok` again gives you a `Try` with the function'
 
 ```roc
 or_empty : Try(U64, [BadNumStr]), Bool -> Try(U64, [BadNumStr, Empty])
-or_empty = |result, empty| if empty Err(Empty) else Ok(result?)
+or_empty = |result, empty| if (empty) Err(Empty) else Ok(result?)
 ```
 
 Rebuilding the error with [`map_err`](../Try#map_err) or a [`match`](pattern-matching#match) works
 too:
 
 ```roc
-or_empty = |result, empty| if empty Err(Empty) else result.map_err(|BadNumStr| BadNumStr)
+or_empty = |result, empty| if (empty) Err(Empty) else result.map_err(|BadNumStr| BadNumStr)
 ```
 
 The same goes for a function that hands back a `Try` it was given without taking it apart. A
@@ -111,7 +111,7 @@ call to `keep` gives you the very `Try` you passed in, so it has exactly that `T
 keep : Try(U64, [BadNumStr]) -> Try(U64, [BadNumStr])
 keep = |result| result
 
-or_empty = |result, empty| if empty Err(Empty) else keep(result) # ERROR! Same as before.
+or_empty = |result, empty| if (empty) Err(Empty) else keep(result) # ERROR! Same as before.
 ```
 
 ## Handling Errors

@@ -353,6 +353,8 @@ pub const Store = struct {
                     .default_constrains_type_parameter,
                     .recursive_default_value,
                     .circular_value_definition,
+                    .invalid_recursion,
+                    .recursive_value,
                     .literal_defaulted,
                     .redundant_pattern,
                     .unmatchable_pattern,
@@ -362,6 +364,8 @@ pub const Store = struct {
                     .generalization_nesting_too_deep,
                     .derived_parser_error_row,
                     .derived_codec_open_record,
+                    .row_kind_type_argument,
+                    .row_kind_conflict,
                     .associated_item_not_found,
                     .redundant_open_tag_union,
                     => unreachable, // the checker queues only non-exhaustive match and destructure problems as pending exhaustiveness diagnostics

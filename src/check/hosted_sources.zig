@@ -284,7 +284,7 @@ const MentionedFormals = struct {
     /// or a rigid of the same name, as `TypeView` substitutes it.
     fn formalMatches(source: *const types.Store, formal: Var, value: types.ResolvedVarDesc) bool {
         const resolved = source.resolveVar(formal);
-        if (value.var_ == resolved.var_) return true;
+        if (value.isRootedAt(resolved.var_)) return true;
         if (resolved.desc.content != .rigid or value.desc.content != .rigid) return false;
         return value.desc.content.rigid.name.eql(resolved.desc.content.rigid.name);
     }

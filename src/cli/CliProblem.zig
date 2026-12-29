@@ -124,6 +124,9 @@ pub const ReportedError =
         WasmOutputWriteFailed,
     };
 
+/// The setting that chose the folder a program is linked into
+pub const OutputFolderChoice = enum { output, cache, install };
+
 /// Structured CLI errors with context for helpful error messages
 pub const CliProblem = union(enum) {
     // Command Line Problems
@@ -281,6 +284,13 @@ pub const CliProblem = union(enum) {
         target: []const u8,
     },
 
+    /// The linker cannot write into a folder with a `%` in its name
+    /// (`linker.percentFolder`)
+    percent_in_output_folder: struct {
+        folder: []const u8,
+        chosen_by: OutputFolderChoice,
+    },
+
     /// The link needed symbols in the compiler's own namespace that nothing
     /// defined, which only a compiler bug can cause
     undefined_compiler_symbols: struct {
@@ -319,6 +329,13 @@ pub const CliProblem = union(enum) {
 
     /// The platform's wasm `exports:` name symbols nothing defines
     wasm_exports_undefined: struct {
+        symbols: []const []const u8,
+        target: []const u8,
+    },
+
+    /// The platform's `provides` names symbols its checked module does not
+    /// define
+    provides_undefined: struct {
         symbols: []const []const u8,
         target: []const u8,
     },
@@ -506,12 +523,14 @@ pub const CliProblem = union(enum) {
             .compilation_failed,
             .unreported_error,
             .linker_failed,
+            .percent_in_output_folder,
             .undefined_compiler_symbols,
             .missing_host_symbols,
             .provided_value_too_large,
             .dev_program_too_large,
             .wasm_engine_limit,
             .wasm_exports_undefined,
+            .provides_undefined,
             .wasm_symbols_undefined,
             .wasm_import_conflict,
             .wasm_memory_layout,
@@ -583,12 +602,14 @@ pub const CliProblem = union(enum) {
             .compilation_failed => |info| try createCompilationFailedReport(allocator, info),
             .unreported_error => |info| try createUnreportedErrorReport(allocator, info),
             .linker_failed => |info| try createLinkerFailedReport(allocator, info),
+            .percent_in_output_folder => |info| try createPercentInOutputFolderReport(allocator, info.folder, info.chosen_by),
             .undefined_compiler_symbols => |info| try createUndefinedCompilerSymbolsReport(allocator, info),
             .missing_host_symbols => |info| try createMissingHostSymbolsReport(allocator, info),
             .provided_value_too_large => |info| try createProvidedValueTooLargeReport(allocator, info),
             .dev_program_too_large => |info| try createDevProgramTooLargeReport(allocator, info),
             .wasm_engine_limit => |info| try createWasmEngineLimitReport(allocator, info),
             .wasm_exports_undefined => |info| try createWasmExportsUndefinedReport(allocator, info),
+            .provides_undefined => |info| try createProvidesUndefinedReport(allocator, info),
             .wasm_symbols_undefined => |info| try createWasmSymbolsUndefinedReport(allocator, info),
             .wasm_import_conflict => |info| try createWasmImportConflictReport(allocator, info),
             .wasm_memory_layout => |info| try createWasmMemoryLayoutReport(allocator, info),
@@ -917,6 +938,7 @@ fn createFileWriteFailedReport(allocator: Allocator, info: anytype) Allocator.Er
         error.LLVMCompilationFailed,
         error.LLVMNotAvailable,
         error.LinkFailed,
+        error.PercentInOutputFolder,
         error.LinkQuotaExceeded,
         error.LocalhostWasNotLoopback,
         error.LockViolation,
@@ -1293,6 +1315,22 @@ fn createWasmEngineLimitReport(allocator: Allocator, info: anytype) Allocator.Er
     return report;
 }
 
+fn createProvidesUndefinedReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
+    const headline = try std.fmt.allocPrint(allocator, "The platform provides these symbols to its host for target {s}, and the errors in their definitions leave them without a value.", .{info.target});
+    defer allocator.free(headline);
+    var report = try Report.init(allocator, "Undefined Provided Symbols", headline, .fatal, .build);
+    for (info.symbols) |symbol| {
+        try report.document.addLineBreak();
+        try report.document.addText("    ");
+        try report.document.addAnnotated(symbol, .emphasized);
+    }
+    try report.document.addLineBreaks(2);
+    try report.document.addText("The host cannot be linked without every name in the platform header's ");
+    try report.document.addAnnotated("provides", .emphasized);
+    try report.document.addText(" list.");
+    return report;
+}
+
 fn createWasmExportsUndefinedReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
     const headline = try std.fmt.allocPrint(allocator, "The platform's exports for target {s} name these symbols, and neither the host nor the application defines them.", .{info.target});
     defer allocator.free(headline);
@@ -1390,6 +1428,32 @@ fn createUndefinedCompilerSymbolsReport(allocator: Allocator, info: anytype) All
 
 fn createLinkerFailedReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
     return createErrorNameReport(allocator, "Linker Failed", "The linker failed while building for target {s}.", .{info.target}, .fatal, @errorName(info.err));
+}
+
+fn createPercentInOutputFolderReport(allocator: Allocator, folder: []const u8, chosen_by: OutputFolderChoice) Allocator.Error!Report {
+    var report = try Report.initWithPath(allocator, "Percent Sign in Folder Name", "I can't link a program into ", folder, " because the linker can't write into a folder with a % in its name.", .fatal, .build);
+    errdefer report.deinit();
+
+    switch (chosen_by) {
+        .output => {
+            try report.document.addText("Use ");
+            try report.document.addAnnotated("--output", .emphasized);
+            try report.document.addText(" to build into a folder whose path has no %. If you need this folder, run roc from inside it and give ");
+            try report.document.addAnnotated("--output", .emphasized);
+            try report.document.addText(" only a file name.");
+        },
+        .cache => {
+            try report.document.addText("Roc links programs in its cache folder. Set the ");
+            try report.document.addAnnotated("ROC_CACHE_DIR", .emphasized);
+            try report.document.addText(" environment variable to a folder whose path has no %.");
+        },
+        .install => {
+            try report.document.addText("Set the ");
+            try report.document.addAnnotated("ROC_INSTALL_DIR", .emphasized);
+            try report.document.addText(" environment variable to a folder whose path has no %.");
+        },
+    }
+    return report;
 }
 
 fn createObjectCompilationFailedReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
@@ -1503,6 +1567,7 @@ fn createDownloadFailedReport(allocator: Allocator, info: anytype) Allocator.Err
         error.LLVMCompilationFailed,
         error.LLVMNotAvailable,
         error.LinkFailed,
+        error.PercentInOutputFolder,
         error.LinkQuotaExceeded,
         error.LocalhostWasNotLoopback,
         error.LockViolation,
@@ -1882,6 +1947,21 @@ test "severity returns correct values" {
         Severity.runtime_error,
         (CliProblem{ .file_read_failed = .{ .path = "", .err = error.OutOfMemory } }).severity(),
     );
+}
+
+test "percent_in_output_folder names the setting that chose the folder" {
+    const allocator = std.testing.allocator;
+    const settings = [_]struct { OutputFolderChoice, []const u8 }{
+        .{ .output, "--output" },
+        .{ .cache, "ROC_CACHE_DIR" },
+        .{ .install, "ROC_INSTALL_DIR" },
+    };
+    for (settings) |setting| {
+        const rendered = try renderPlainForTest(.{ .percent_in_output_folder = .{ .folder = "p%c", .chosen_by = setting[0] } });
+        defer allocator.free(rendered);
+        try std.testing.expect(std.mem.find(u8, rendered, "p%c") != null);
+        try std.testing.expect(std.mem.find(u8, rendered, setting[1]) != null);
+    }
 }
 
 fn renderPlainForTest(problem: CliProblem) (Allocator.Error || error{WriteFailed})![]u8 {
