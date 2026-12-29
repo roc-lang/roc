@@ -6044,10 +6044,11 @@ const Inserter = struct {
     /// receipt.
     fn carriedRootRestitution(
         self: *Inserter,
-        carrier: LIR.LocalId,
+        bound: LIR.LocalId,
         root: LIR.LocalId,
         next: LIR.CFStmtId,
     ) ResourceError!?OutcomeRestitution {
+        var carrier = bound;
         var aliases: AliasSet = .empty;
         try aliases.put(self.emission_allocator, root, {});
         var cursor = next;
@@ -6059,6 +6060,13 @@ const Inserter = struct {
                     .local => {
                         if (aliases.contains(assign.op.source)) {
                             try aliases.put(self.emission_allocator, assign.target, {});
+                        }
+                        // An owned alias bound where the carrier dies takes
+                        // the unit on.
+                        if (self.unitOf(assign.op.source) == carrier and !self.isBindingBorrowed(assign.target) and
+                            !try self.groupUsedInPathExcept(assign.next, assign.op.source, assign.target))
+                        {
+                            carrier = assign.target;
                         }
                     },
                     .field => {
@@ -6072,6 +6080,9 @@ const Inserter = struct {
                     inline .list_reinterpret, .nominal => if (aliases.contains(assign.op.source)) return null,
                 }
                 cursor = assign.next;
+            } else if (stmt == .join) {
+                // A join declaration executes only its remainder.
+                cursor = stmt.join.remainder;
             } else if (stmt == .assign_literal) {
                 cursor = stmt.assign_literal.next;
             } else if (stmt == .assign_low_level) {

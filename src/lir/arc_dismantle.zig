@@ -2598,6 +2598,27 @@ fn rereadCandidate(
     };
 }
 
+/// The binding whose one operand read takes the unit `local` was bound with:
+/// `local` itself, or the last of the pure aliases that carry the unit on, each
+/// the only read of the one before. Null where some binding on the way has
+/// another read or another definition.
+fn soleOperandCarrier(
+    store: *const LirStore,
+    solution: *const arc_solve.Solution,
+    operand_read_counts: []const u32,
+    carrying_stmt: []const OptionalU32,
+    local: LIR.LocalId,
+) ?LIR.LocalId {
+    var carrier = local;
+    while (true) {
+        if (operand_read_counts[@backingInt(carrier)] != 1) return null;
+        if (solution.multiple_definitions.isSet(@backingInt(carrier)) or solution.isJoinParam(carrier)) return null;
+        const stmt = store.getCFStmtImmediate(@fromBackingInt(carrying_stmt[@backingInt(carrier)].get() orelse return null));
+        if (stmt.* != .assign_ref) return carrier;
+        carrier = stmt.assign_ref.target;
+    }
+}
+
 /// A direct call that returns the unit `projection` takes out of a field, on
 /// the outcomes that restitute the argument. The solve ends the field's
 /// observations at the restoring edges of every receipt, so a solve commits
@@ -3304,7 +3325,7 @@ fn classifyStatement(
     analysis: *Analysis,
     store: *const LirStore,
     operand_read_counts: []u32,
-    direct_call_stmt_by_arg: []OptionalU32,
+    carrying_stmt: []OptionalU32,
     direct_call_position_by_arg: *collections.WriteFirstSlice(u8),
     current: LIR.CFStmtId,
 ) Error!void {
@@ -3322,6 +3343,7 @@ fn classifyStatement(
                     }
                 },
                 .local => {
+                    carrying_stmt[@backingInt(stmt.op.source)] = .some(@backingInt(current));
                     if (stmt.target == stmt.op.source) {
                         try analysis.useWhole(current, stmt.op.source);
                     } else {
@@ -3392,7 +3414,7 @@ fn classifyStatement(
             for (0..GuardedList.borrowLen(args)) |i| {
                 const arg = GuardedList.at(args, i);
                 if (i < arc_sig.tracked_param_count) {
-                    direct_call_stmt_by_arg[@backingInt(arg)] = .some(@backingInt(current));
+                    carrying_stmt[@backingInt(arg)] = .some(@backingInt(current));
                     direct_call_position_by_arg.set(@backingInt(arg), @intCast(i));
                 }
                 try analysis.useWholeAt(arg, current);
@@ -4600,7 +4622,7 @@ fn forestHasOperandSite(
             const stmt: LIR.CFStmtId = @fromBackingInt(mention);
             const use = operandSiteUse(store, solution, analysis, owner, param_benefits, rc_local, forest_mark, root, stmt, chain) orelse continue;
             if (part) |read| {
-                if (borrower == root and read.calls.receivesSome(read.read, read.bit, stmt, use.operand)) continue;
+                if (solution.namesValueOf(@fromBackingInt(borrower), read.read.target) and read.calls.receivesSome(read.read, read.bit, stmt, use.operand)) continue;
             }
             return true;
         }
@@ -5073,7 +5095,7 @@ fn partUseReads(
     var read_slots: u64 = 0;
     var passed = false;
     for (0..GuardedList.borrowLen(args)) |position| {
-        if (GuardedList.at(args, position) != value) continue;
+        if (!solution.namesValueOf(GuardedList.at(args, position), value)) continue;
         read_slots |= read_summary.argReads(store, layouts, call, position) orelse return null;
         passed = true;
     }
@@ -5116,6 +5138,10 @@ const PartCalls = struct {
     /// The pieces in `bit`, those `read` reads out of the container, that
     /// `stmt` observes through the binding of `read`.
     fn reads(self: *const PartCalls, read: Read, bit: u64, stmt: LIR.CFStmtId) u64 {
+        const node = self.store.getCFStmtImmediate(stmt);
+        // A borrowed alias copies the representation; its own uses observe
+        // the pieces.
+        if (node.* == .assign_ref and node.assign_ref.op.kind == .local and self.solution.isBorrowed(node.assign_ref.target)) return 0;
         const slots = partUseReads(self.store, self.layouts, self.solution, self.read_summary, self.owner, read.target, stmt) orelse return bit;
         return partObservation(slots, read.slots.first, self.pieces, bit);
     }
@@ -5382,11 +5408,12 @@ fn computeInto(
     const operand_read_counts = try gpa.alloc(u32, store.localCount());
     defer gpa.free(operand_read_counts);
     @memset(operand_read_counts, 0);
-    // Every tracked argument of every direct call records its call, so the
-    // writes reach most pages of the local domain. The position is written
-    // with the call and read only where a call was recorded.
-    const direct_call_stmt_by_arg = try denseIndexColumn(gpa, store.localCount());
-    defer gpa.free(direct_call_stmt_by_arg);
+    // Every tracked argument of every direct call records its call and every
+    // source of a pure alias records the alias, so the writes reach most pages
+    // of the local domain. The position is written with the call and read only
+    // where a call was recorded.
+    const carrying_stmt = try denseIndexColumn(gpa, store.localCount());
+    defer gpa.free(carrying_stmt);
     var direct_call_position_by_arg = try collections.WriteFirstSlice(u8).init(gpa, store.localCount());
     defer direct_call_position_by_arg.deinit(gpa);
     for (0..store.procSpecCount()) |proc_index| {
@@ -5610,7 +5637,7 @@ fn computeInto(
             const stmt_index = @backingInt(current);
             if (visited.isSet(stmt_index)) continue;
             visited.set(stmt_index);
-            try classifyStatement(&analysis, store, operand_read_counts, direct_call_stmt_by_arg, &direct_call_position_by_arg, current);
+            try classifyStatement(&analysis, store, operand_read_counts, carrying_stmt, &direct_call_position_by_arg, current);
             // A restitution boundary hands each restituted parameter's exact
             // entry unit back to the caller, so it is a whole use of that
             // parameter: no field take may run before it on any path.
@@ -5840,6 +5867,10 @@ fn computeInto(
     var bounds = std.ArrayList(u32).empty;
     defer bounds.deinit(gpa);
     // What each whole use of the current candidate reads (`wholeUseReads`).
+    // The bindings that name the value of the read being cut: its target and
+    // the pure aliases of it.
+    var named = std.ArrayList(LIR.LocalId).empty;
+    defer named.deinit(gpa);
     var whole_use_reads = std.ArrayList(?u64).empty;
     defer whole_use_reads.deinit(gpa);
     var pieces = std.ArrayList(SlotRange).empty;
@@ -6396,11 +6427,20 @@ fn computeInto(
                 for (candidate.reads.items) |read| {
                     if (!solution.isBorrowed(read.target) or arc_read_slots.trackedSlotCount(store, layouts, read.target) == null) continue;
                     const reader = stmt_proc[@backingInt(read.stmt)].get() orelse continue;
-                    for (analysis.mentions.group(@backingInt(read.target))) |mention| {
-                        const slots = partUseReads(store, layouts, solution, &read_summary, @fromBackingInt(@intCast(reader)), read.target, @fromBackingInt(mention)) orelse continue;
-                        const first_bound = bounds.items.len;
-                        try appendRunBounds(gpa, slots, &bounds);
-                        for (bounds.items[first_bound..]) |*bound| bound.* += read.slots.first;
+                    named.clearRetainingCapacity();
+                    try named.append(gpa, read.target);
+                    var next_named: usize = 0;
+                    while (next_named < named.items.len) : (next_named += 1) {
+                        for (analysis.mentions.group(@backingInt(named.items[next_named]))) |mention| {
+                            const stmt = store.getCFStmtImmediate(@fromBackingInt(mention));
+                            if (stmt.* == .assign_ref and stmt.assign_ref.op.source == named.items[next_named] and solution.namesValueOf(stmt.assign_ref.target, named.items[next_named])) {
+                                try named.append(gpa, stmt.assign_ref.target);
+                            }
+                            const slots = partUseReads(store, layouts, solution, &read_summary, @fromBackingInt(@intCast(reader)), read.target, @fromBackingInt(mention)) orelse continue;
+                            const first_bound = bounds.items.len;
+                            try appendRunBounds(gpa, slots, &bounds);
+                            for (bounds.items[first_bound..]) |*bound| bound.* += read.slots.first;
+                        }
                     }
                 }
                 std.sort.pdq(u32, bounds.items, {}, std.sort.asc(u32));
@@ -6679,7 +6719,8 @@ fn computeInto(
                         });
 
                         // Initial closed field-place restitution capability. The field
-                        // binding must have exactly one operand read, and that read must
+                        // binding must have exactly one operand read, directly or
+                        // through aliases that each have one, and that read must
                         // be one represented owned position of a direct call whose
                         // result is refined by the explicit alias/discriminant/switch
                         // continuation. This is a total syntactic/metadata boundary:
@@ -6689,8 +6730,8 @@ fn computeInto(
                         // another value, which must not refill this field.
                         // A boxable field's take releases the slot's recursion
                         // box, so no slot is left for the call to refill.
-                        if (!consuming or read.boxable or operand_read_counts[@backingInt(read.target)] != 1) continue;
-                        if (solution.multiple_definitions.isSet(@backingInt(read.target)) or solution.isJoinParam(read.target)) continue;
+                        if (!consuming or read.boxable) continue;
+                        const carrier = soleOperandCarrier(store, solution, operand_read_counts, carrying_stmt, read.target) orelse continue;
                         if (declined_receipts.contains(read.stmt)) continue;
                         // A representative's rereads read its binding, so a
                         // checked call must hand a unit it restores back to
@@ -6704,13 +6745,13 @@ fn computeInto(
                         if (encodeProjection(read_op)) |projection| {
                             if (projectionOwnsAllRc(store, layouts, read_op.source, read.target, projection)) continue;
                         }
-                        const call_stmt_index = direct_call_stmt_by_arg[@backingInt(read.target)].get() orelse continue;
-                        const position = direct_call_position_by_arg.get(@backingInt(read.target));
+                        const call_stmt_index = carrying_stmt[@backingInt(carrier)].get() orelse continue;
+                        const position = direct_call_position_by_arg.get(@backingInt(carrier));
                         const call_stmt_id: LIR.CFStmtId = @fromBackingInt(call_stmt_index);
                         const call_stmt = store.getCFStmtImmediate(call_stmt_id);
                         if (call_stmt.* != .assign_call) continue;
                         const args = store.getLocalSpan(call_stmt.assign_call.args);
-                        if (position >= GuardedList.borrowLen(args) or GuardedList.at(args, position) != read.target) continue;
+                        if (position >= GuardedList.borrowLen(args) or GuardedList.at(args, position) != carrier) continue;
                         const callee_sig = solution.sigOf(call_stmt.assign_call.proc);
                         if (callee_sig.paramMode(position) != .owned) continue;
                         const outcomes = solution.outcomeSpanForCall(store, @fromBackingInt(@intCast(owner)), call_stmt.assign_call.proc);
@@ -6832,7 +6873,7 @@ fn computeInto(
                                         null;
                                     // A call passed the read value observes the
                                     // fields its callee reads.
-                                    const call_reads = if (borrower != target_index) bit else part_calls.reads(read, bit, stmt);
+                                    const call_reads = if (solution.namesValueOf(@fromBackingInt(borrower), read.target)) part_calls.reads(read, bit, stmt) else bit;
                                     if (site_use) |use| {
                                         // A callee that reads only some of the
                                         // part's fields receives only their units
@@ -7253,6 +7294,12 @@ fn computeInto(
                 }
                 var moved_mask: u64 = 0;
                 for (move_sites.items) |site| moved_mask |= site.mask;
+                if (base.dev_diagnostics.get(.lir_dump)) |name| if (std.mem.find(u8, store.procDebugName(@fromBackingInt(@intCast(owner))) orelse "", name) != null) { // DBG
+                    std.debug.print("DBG cand l{d} view={} union={} pieces={d} rc={b} taken={b} moved={b} feeding={b}\n", .{ candidate_index, entry.view, union_root != null, pieces.items.len, rc_mask, taken_mask, moved_mask, feeding_move_mask }); // DBG
+                    for (candidate.reads.items, read_masks.items, view_demand.items, reread_rep.items) |read, bit, dem, rr| std.debug.print("  DBG read l{d} bit={b} view={} thr={?d} dem={} rr={?d} consuming={?}\n", .{ @backingInt(read.target), bit, read.view, read.through.get(), dem, rr.get(), if (read_kinds.get(read.stmt)) |k| k.consuming else null }); // DBG
+                    for (move_sites.items) |site| std.debug.print("  DBG site l{d} pos={d} mask={b} part={} recv={b} ov={}\n", .{ @backingInt(site.value), site.position, site.mask, site.part != null, site.received, site.owned_variant }); // DBG
+                    for (candidate.whole_uses.items) |w| std.debug.print("  DBG whole {t}\n", .{store.getCFStmtImmediate(w).*}); // DBG
+                }; // DBG
                 if (taken_mask == 0 and moved_mask == 0 and death_sites.items.len == 0) continue;
                 // A field that dies at a read whose binding keeps it leaves
                 // that binding the field's only unit.

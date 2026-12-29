@@ -573,6 +573,20 @@ pub const Solution = struct {
         return @fromBackingInt(@intCast(cursor));
     }
 
+    /// Whether `local` names the value of `value`: it is that binding, or a
+    /// pure alias of it through any number of others.
+    pub fn namesValueOf(self: *const Solution, local: LIR.LocalId, value: LIR.LocalId) bool {
+        var cursor = @backingInt(local);
+        var steps: usize = 0;
+        while (cursor != @backingInt(value)) {
+            if (cursor >= self.alias_source.len) return false;
+            cursor = self.alias_source[cursor].get() orelse return false;
+            steps += 1;
+            if (steps > self.alias_source.len) solveInvariant("ARC alias-source chain contained a cycle");
+        }
+        return true;
+    }
+
     /// The first local of `local`'s chain of pure same-value aliases: the
     /// binding every alias in the chain names the value of.
     pub fn aliasRootOf(self: *const Solution, local: LIR.LocalId) LIR.LocalId {
