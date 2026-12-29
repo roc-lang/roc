@@ -10092,7 +10092,12 @@ a derived method, structural comparison, or hash) to the demand analysis. Demand
 polymorphic; when a callable is demanded, the checker-produced
 `SchemeUseRecord` pairs map that requirement through each concrete
 instantiation until its selected target is exact, so a `where`-clause method
-demands only the body its own instantiation selects. A resolved dispatch is an
+demands only the body its own instantiation selects. A call that maps nothing
+does not copy its callee's requirements: the caller's summary records the
+callee instead, and the next call that maps requirements reaches them through
+those recorded callees, as graph deps are reached through the summaries a
+demand names. Copying them would make each summary as large as everything
+below it. A resolved dispatch is an
 eager call, so the selected callable body's top-level demands flow into its
 caller exactly like those of any other statically known call. Checking then
 reports every non-function definition in a cyclic SCC of the relation as a
