@@ -39777,7 +39777,8 @@ own build graph, into a support image of the same format and embedded. Roc's
 build compiles them with one section per function and datum, and each section
 is one atom of the support image (in a Mach-O object, which has one section
 for all of its functions, each symbol's part of a section, as
-`MH_SUBSECTIONS_VIA_SYMBOLS` allows). Every reference between those is a
+`MH_SUBSECTIONS_VIA_SYMBOLS` allows; in an ELF object, also each string or
+constant of a section it marks `SHF_MERGE`). Every reference between those is a
 relocation, and it reaches the atom its symbol is defined in, wherever its
 addend points, so the edges are exact and a program holds only the runtime
 functions it reaches. A

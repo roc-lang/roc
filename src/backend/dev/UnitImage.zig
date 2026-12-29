@@ -701,8 +701,9 @@ pub const BuildOptions = struct {
         /// static data, with every reference between them a relocation or a
         /// patched code reference.
         symbols: SymbolAtoms,
-        /// One atom per section of the objects, or per symbol of a section
-        /// its object divides at its symbols (`Object.subsections`): the
+        /// One atom per section of the objects, per entry of a mergeable
+        /// section (`Section.entries`), or per symbol of a section its object
+        /// divides at its symbols (`Object.subsections`): the
         /// units a linker's own dead-code removal keeps or drops, between
         /// which every reference is a relocation. A reference reaches the
         /// atom its symbol is defined in, wherever its addend points.
@@ -1518,28 +1519,38 @@ const Definition = struct {
     weak: bool,
     region: Region,
     offset: u64,
-    /// The start of the atom holding the symbol when atoms are sections;
-    /// absent for the section symbol of a section divided at its symbols,
+    /// A place in the atom holding the symbol when atoms are sections;
+    /// absent for the section symbol of a section that divides into several,
     /// which names whatever atom the reference points into.
     storage: ?u64,
 };
 
 /// `Definition.storage` of `symbol` of `object`, whose section is at `place`.
 fn storageOf(object: Object, symbol: ObjectSymbol, place: Place) ?u64 {
-    if (!object.subsections) return place.offset;
+    const section = object.sections[symbol.section.?];
+    if (!object.subsections and section.entries == null) return place.offset;
     if (symbol.kind == .section) return null;
-    return place.offset + symbol.value;
+    // A symbol at the section's end belongs to its last atom.
+    return place.offset + @min(symbol.value, section.size -| 1);
 }
 
 /// Append where each atom of `region` starts when atoms are sections: every
-/// section placed there that has bytes, and every symbol starting a
-/// subsection of one.
+/// section placed there that has bytes, every entry of a mergeable one, and
+/// every symbol starting a subsection of one.
 fn appendSectionStarts(arena: Allocator, objects: []const Object, places: []const []?Place, region: Region, starts: *std.ArrayList(u32)) BuildError!void {
     for (objects, places) |object, object_places| {
         for (object.sections, object_places) |section, place_or_null| {
             const place = place_or_null orelse continue;
             if (place.region != region or section.size == 0) continue;
-            try starts.append(arena, std.math.cast(u32, place.offset) orelse return error.ImageTooLarge);
+            const end = std.math.cast(u32, place.offset + section.size) orelse return error.ImageTooLarge;
+            try starts.append(arena, @intCast(place.offset));
+            const entries = section.entries orelse continue;
+            var at: u64 = entries.size;
+            while (at < section.size) : (at += entries.size) {
+                const before = section.bytes[@intCast(at - entries.size)..][0..@intCast(entries.size)];
+                if (entries.strings and !std.mem.allEqual(u8, before, 0)) continue;
+                try starts.append(arena, end - @as(u32, @intCast(section.size - at)));
+            }
         }
         if (!object.subsections) continue;
         for (object.symbols) |symbol| {
@@ -1862,6 +1873,13 @@ pub const Section = struct {
     /// The section's address in a Mach-O object's one address space, which
     /// an unrelocated pointer field holds an address in.
     addr: u64 = 0,
+    /// The entries of an ELF `SHF_MERGE` section, each of which a linker may
+    /// keep, drop or share on its own.
+    entries: ?Entries = null,
+
+    /// How a section divides into entries: `size` bytes each, or, for
+    /// strings, up to and including a zero character of `size` bytes.
+    pub const Entries = struct { size: u64, strings: bool };
 
     /// Write the section's contents to the start of `destination`.
     pub fn writeContents(self: Section, destination: []u8) void {
@@ -2101,7 +2119,7 @@ fn parseElf(arena: Allocator, bytes: []const u8, options: BuildOptions) BuildErr
     const shstrndx = readU16(bytes, 62);
     if (shentsize != 64 or shnum == 0 or shstrndx >= shnum) return error.InvalidObject;
     if (shoff > bytes.len or (bytes.len - shoff) / 64 < shnum) return error.InvalidObject;
-    const ElfSection = struct { name: []const u8, type: u32, flags: u64, offset: u64, size: u64, link: u32, info: u32, addralign: u64 };
+    const ElfSection = struct { name: []const u8, type: u32, flags: u64, offset: u64, size: u64, link: u32, info: u32, addralign: u64, entsize: u64 };
     const raw = try arena.alloc(ElfSection, shnum);
     for (raw, 0..) |*section, index| {
         const at: usize = @intCast(shoff + index * 64);
@@ -2114,6 +2132,7 @@ fn parseElf(arena: Allocator, bytes: []const u8, options: BuildOptions) BuildErr
             .link = readU32(bytes, at + 40),
             .info = readU32(bytes, at + 44),
             .addralign = @max(1, readU64(bytes, at + 48)),
+            .entsize = readU64(bytes, at + 56),
         };
         if (!std.math.isPowerOfTwo(section.addralign)) return error.InvalidObject;
         if (section.type != SHT_NOBITS and section.type != SHT_NULL and (section.offset > bytes.len or bytes.len - section.offset < section.size)) return error.InvalidObject;
@@ -2148,7 +2167,10 @@ fn parseElf(arena: Allocator, bytes: []const u8, options: BuildOptions) BuildErr
             .bytes = if (section.type == SHT_NOBITS or section.type == SHT_NULL) &.{} else bytes[@intCast(section.offset)..][0..@intCast(section.size)],
             .size = section.size,
             .addralign = section.addralign,
+            // An entry size of zero says the section has no entries to merge.
+            .entries = if (section.type == SHT_PROGBITS and section.flags & SHF_MERGE != 0 and section.entsize != 0) .{ .size = section.entsize, .strings = section.flags & SHF_STRINGS != 0 } else null,
         };
+        if (out.entries) |entries| if (section.size % entries.size != 0) return error.InvalidObject;
     }
     var symbols: []ObjectSymbol = &.{};
     var symtab_seen = false;
@@ -3131,6 +3153,8 @@ const SHT_AARCH64_ATTRIBUTES = 0x70000003;
 const SHF_WRITE = 0x1;
 const SHF_ALLOC = 0x2;
 const SHF_EXECINSTR = 0x4;
+const SHF_MERGE = 0x10;
+const SHF_STRINGS = 0x20;
 const SHF_TLS = 0x400;
 const SHN_UNDEF = 0;
 const SHN_LORESERVE = 0xff00;
@@ -3263,6 +3287,7 @@ pub const TestObject = struct {
         bytes: []const u8 = &.{},
         size: u64 = 0,
         addralign: u64 = 16,
+        entsize: u64 = 0,
     };
     pub const TestSymbol = struct {
         name: []const u8,
@@ -3315,7 +3340,7 @@ pub const TestObject = struct {
             while (out.items.len % 16 != 0) try out.append(allocator, 0);
             const offset = out.items.len;
             try out.appendSlice(allocator, section.bytes);
-            try headers.append(allocator, .{ .name = name, .type = section.type, .flags = section.flags, .offset = offset, .size = if (section.type == SHT_NOBITS) section.size else section.bytes.len, .link = 0, .info = 0, .addralign = section.addralign, .entsize = 0 });
+            try headers.append(allocator, .{ .name = name, .type = section.type, .flags = section.flags, .offset = offset, .size = if (section.type == SHT_NOBITS) section.size else section.bytes.len, .link = 0, .info = 0, .addralign = section.addralign, .entsize = section.entsize });
         }
         // Locals first, as ELF requires.
         var ordered: std.ArrayList(u32) = .empty;
@@ -4336,6 +4361,30 @@ test "atoms by section keep what a reference's symbol is defined in" {
     try std.testing.expectEqualSlices(u32, &.{1}, view.atomEdges(view.dataAtomOf(8)));
     // Nothing is kept unless something reaches it.
     try std.testing.expectEqualSlices(u32, &.{}, view.roots());
+}
+
+test "atoms by section divide a mergeable section into its entries" {
+    const allocator = std.testing.allocator;
+    const object = try TestObject.encode(allocator, &.{
+        .{ .name = ".text.reader", .flags = SHF_ALLOC | SHF_EXECINSTR, .bytes = &@as([16]u8, @splat(0x90)) },
+        .{ .name = ".rodata.str1.1", .flags = SHF_ALLOC | SHF_MERGE | SHF_STRINGS, .bytes = "one\x00two\x00\x00six\x00", .addralign = 1, .entsize = 1 },
+        .{ .name = ".rodata.cst8", .flags = SHF_ALLOC | SHF_MERGE, .bytes = &@as([24]u8, @splat(0)), .addralign = 8, .entsize = 8 },
+    }, &.{
+        .{ .name = "reader", .section = 1, .size = 16, .global = true, .func = true },
+        .{ .name = "two", .section = 2, .value = 4, .size = 3 },
+        .{ .name = "third", .section = 3, .value = 16, .size = 8 },
+    }, &.{
+        .{ .section = 1, .offset = 0, .symbol = 2, .type = R_X86_64_PC32, .addend = -4 },
+        .{ .section = 1, .offset = 8, .symbol = 3, .type = R_X86_64_PC32, .addend = -5 },
+    });
+    defer allocator.free(object);
+    const image = try build(allocator, &.{object}, .{ .keep_debug = false, .atoms = .sections });
+    defer allocator.free(image);
+    const view = try View.init(image);
+    // The code, "one", "two", "", "six" with the padding after it, and the
+    // three constants.
+    try std.testing.expectEqualSlices(u32, &.{ 0, 16, 20, 24, 25, 32, 40, 48 }, view.atoms());
+    try std.testing.expectEqualSlices(u32, &.{ 2, 7 }, view.atomEdges(0));
 }
 
 test "atoms by section divide a Mach-O section at its symbols when the object allows it" {
