@@ -1945,7 +1945,7 @@ pub const Program = struct {
 
     /// The needs list of the worker whose procedure is `proc`: the one its
     /// lowering declared, or the one its own object exports.
-    pub fn tableNeeds(self: *Program, proc: LIR.LirProcSpecId) Allocator.Error!Tables.Needs {
+    fn tableNeeds(self: *Program, proc: LIR.LirProcSpecId) Allocator.Error!Tables.Needs {
         if (self.result.store.getProcSpecImmediate(proc).linked) {
             const imported = try self.importedTable(proc);
             if (imported.needs) |needs| return needs;
@@ -1960,6 +1960,16 @@ pub const Program = struct {
         // something called is lowered.
         if (!self.worker(id).lowered) invariant("a type table names a worker nothing lowers");
         return self.worker(id).needs orelse invariant("a type table names a worker without needs");
+    }
+
+    /// The needs list the tables of the worker whose procedure is `proc` were
+    /// filled from (`tableNeeds`). Unlike `tableNeeds`, it reads only what
+    /// this lowering keeps, so it also serves a program kept past its
+    /// lowering (`StoredFn.Retained`), whose procedures are its output's.
+    pub fn filledTableNeeds(self: *const Program, proc: LIR.LirProcSpecId) Tables.Needs {
+        if (self.imported_tables.get(proc)) |imported| return imported.needs orelse invariant("an imported worker's filled table has no decoded needs");
+        const id = self.proc_workers.get(proc) orelse invariant("a filled type table's procedure is no worker's");
+        return self.workers.items[@backingInt(id)].needs orelse invariant("a filled type table's worker has no needs");
     }
 
     /// What the object defining imported procedure `proc` exports of its

@@ -543,11 +543,11 @@ pub const StaticDescs = struct {
     }
 
     /// The type table of the worker whose procedure is `worker` at the inputs
-    /// `inputs`, reserved on first request: its words are filled once its worker's needs are known
-    /// (`fillTable`), and until then the table is one of the unfilled ones
-    /// (`nextUnfilledTable`). Tables address one another and the
-    /// dictionaries that capture them, so a table is reserved before any
-    /// table it reaches is filled.
+    /// `inputs`, reserved on first request: its words are filled once its
+    /// worker's needs are known (`fillTable`), and until then the table is
+    /// one of the unfilled ones (`nextUnfilledTable`). Tables address one
+    /// another and the dictionaries that capture them, so a table is
+    /// reserved before any table it reaches is filled.
     pub fn table(self: *StaticDescs, worker: LIR.LirProcSpecId, inputs: []const CaptureWord) Allocator.Error!Reserved {
         var key: std.ArrayList(u8) = .empty;
         defer key.deinit(self.allocator);

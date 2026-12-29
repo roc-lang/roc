@@ -557,7 +557,7 @@ pub const Retained = struct {
                 graph = metadata.graph;
             } else {
                 const table_words = switch (source) {
-                    .local => |id| (try program.tableNeeds(program.worker(id).proc)).wordCount(),
+                    .local => |id| program.filledTableNeeds(program.worker(id).proc).wordCount(),
                     .imported => |foreign| foreign.function.table_words,
                 };
                 const index = readOrdinal(address + LIR.tableEntryOffset(table_words, program.static_descs.width.bytes()));
