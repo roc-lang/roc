@@ -294,6 +294,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_13608_test.zig"));
     std.testing.refAllDecls(@import("test/boxy_descriptor_demand_test.zig"));
     std.testing.refAllDecls(@import("test/boxy_unit_dependencies_test.zig"));
+    std.testing.refAllDecls(@import("test/boxy_imported_tables_test.zig"));
     std.testing.refAllDecls(@import("test/platform_binder_rank_test.zig"));
     std.testing.refAllDecls(@import("test/issue_12745_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13481_test.zig"));

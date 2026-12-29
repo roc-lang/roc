@@ -88,6 +88,10 @@ pub const Timing = struct {
     workers_by_kind: [worker_kind_count]u64 = @splat(0),
     /// Type tables filled.
     tables_filled: u64 = 0,
+    /// Workers of other objects whose signature this lowering set up, which
+    /// a call or a function value of one needs and filling its tables does
+    /// not (`Program.linkWorker`).
+    imported_workers: u64 = 0,
 
     /// A step that detailed timing itemizes.
     pub const Step = enum {
@@ -1927,6 +1931,9 @@ pub const Program = struct {
         if (of_proc.found_existing) invariant("two workers have one procedure");
         of_proc.value_ptr.* = id;
         self.workers.appendAssumeCapacity(record);
+        if (self.input.timing) |timing| {
+            if (self.result.store.getProcSpecImmediate(record.proc).linked) timing.imported_workers += 1;
+        }
     }
 
     /// Where the scope inputs of the worker whose procedure is `proc` are

@@ -452,6 +452,7 @@ pub const Timing = struct {
     boxy_steps_ns: [BoxyTiming.step_count]TimingCounter = @splat(.{}),
     boxy_workers_by_kind: [BoxyTiming.worker_kind_count]TimingCounter = @splat(.{}),
     boxy_tables_filled: TimingCounter = .{},
+    boxy_imported_workers: TimingCounter = .{},
     /// Detailed module unit steps, summed over units (`UnitStep`).
     unit_steps_ns: [unit_step_count]TimingCounter = @splat(.{}),
     units_mutex: std.Io.Mutex = .init,
@@ -544,6 +545,7 @@ pub const Timing = struct {
         for (&self.boxy_steps_ns, boxy.steps_ns) |*counter, value| counter.add(value);
         for (&self.boxy_workers_by_kind, boxy.workers_by_kind) |*counter, value| counter.add(value);
         self.boxy_tables_filled.add(boxy.tables_filled);
+        self.boxy_imported_workers.add(boxy.imported_workers);
     }
 
     /// Keep `record` if it is among the slowest units or is the Builtin
@@ -620,6 +622,7 @@ pub const Timing = struct {
             .boxy_steps_ns = loadCounters(BoxyTiming.step_count, &self.boxy_steps_ns),
             .boxy_workers_by_kind = loadCounters(BoxyTiming.worker_kind_count, &self.boxy_workers_by_kind),
             .boxy_tables_filled = self.boxy_tables_filled.load(),
+            .boxy_imported_workers = self.boxy_imported_workers.load(),
             .unit_steps_ns = loadCounters(unit_step_count, &self.unit_steps_ns),
             .units = self.unitsSnapshot(),
             .pass_steps_ns = loadCounters(pass_step_count, &self.pass_steps_ns),
@@ -692,6 +695,7 @@ pub const Timing = struct {
         addCounters(BoxyTiming.step_count, &self.boxy_steps_ns, snapshot_value.boxy_steps_ns);
         addCounters(BoxyTiming.worker_kind_count, &self.boxy_workers_by_kind, snapshot_value.boxy_workers_by_kind);
         self.boxy_tables_filled.add(snapshot_value.boxy_tables_filled);
+        self.boxy_imported_workers.add(snapshot_value.boxy_imported_workers);
         addCounters(unit_step_count, &self.unit_steps_ns, snapshot_value.unit_steps_ns);
         addCounters(pass_step_count, &self.pass_steps_ns, snapshot_value.pass_steps_ns);
         addCounters(ArcTiming.step_count, &self.arc_steps_ns, snapshot_value.arc_steps_ns);
@@ -1136,6 +1140,7 @@ pub const TimingSnapshot = struct {
     boxy_steps_ns: [BoxyTiming.step_count]u64 = @splat(0),
     boxy_workers_by_kind: [BoxyTiming.worker_kind_count]u64 = @splat(0),
     boxy_tables_filled: u64 = 0,
+    boxy_imported_workers: u64 = 0,
     unit_steps_ns: [unit_step_count]u64 = @splat(0),
     units: UnitRecords = .{},
     pass_steps_ns: [pass_step_count]u64 = @splat(0),

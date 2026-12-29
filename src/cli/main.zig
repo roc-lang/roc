@@ -21147,11 +21147,12 @@ fn recordLoweringDetail(reporter: *progress.Reporter, snapshot: lir.CheckedPipel
         var buf: [rows.len]progress.SubTiming = undefined;
         const measured = measuredSubTimings(&buf, &rows);
         if (measured.len != 0) reporter.recordCompletedWithBreakdown(prefix ++ "Boxy Lowering Detail", snapshot.boxy_lowering_ns, measured);
-        var counters: [Pipeline.BoxyTiming.worker_kind_count + 1]progress.Counter = undefined;
+        var counters: [Pipeline.BoxyTiming.worker_kind_count + 2]progress.Counter = undefined;
         inline for (@typeInfo(std.meta.Tag(postcheck.Boxy.Lower.WorkerKey)).@"enum".field_names, 0..) |name, index| {
             counters[index] = .{ .name = "Workers lowered: " ++ name, .count = snapshot.boxy_workers_by_kind[index] };
         }
-        counters[counters.len - 1] = .{ .name = "Type tables filled", .count = snapshot.boxy_tables_filled };
+        counters[counters.len - 2] = .{ .name = "Type tables filled", .count = snapshot.boxy_tables_filled };
+        counters[counters.len - 1] = .{ .name = "Imported workers set up", .count = snapshot.boxy_imported_workers };
         if (measured.len != 0) reporter.recordCounters(prefix ++ "Boxy lowering work", &counters);
     }
     {
