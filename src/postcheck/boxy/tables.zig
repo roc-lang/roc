@@ -518,6 +518,11 @@ pub const Evaluation = struct {
     /// `readsItself` lists; scratch kept with its capacity.
     group: std.ArrayList(RecipeId) = .empty,
     own_operands: std.ArrayList(Operand) = .empty,
+    /// The scope's variables the recipes evaluated so far read, each at the
+    /// type its descriptor describes, and what their types become there.
+    instance: lower.Program.RepresentationInstance = .{},
+    /// The variables `bindVariables` lists; scratch kept with its capacity.
+    variables: std.ArrayList(u32) = .empty,
 
     const unvisited: u32 = 0;
 
@@ -553,6 +558,8 @@ pub const Evaluation = struct {
         self.frame_operands.deinit(self.allocator);
         self.group.deinit(self.allocator);
         self.own_operands.deinit(self.allocator);
+        self.instance.deinit(self.allocator);
+        self.variables.deinit(self.allocator);
     }
 
     /// The word of recipe `named` at this instantiation.
@@ -738,39 +745,28 @@ pub const Evaluation = struct {
         for (self.program.static_descs.scopeEntries(scope)) |entry| try mergeEntry(self.allocator, &self.program.static_descs, entries, entry);
     }
 
-    /// The variables of the worker's scope that `ty` and the nominal types
-    /// of `scoped` mention, ascending, with their descriptor words and the
-    /// types those describe.
-    const Instance = struct {
-        variables: std.ArrayList(u32) = .empty,
-        words: std.ArrayList(StaticDescs.CaptureWord) = .empty,
-        bindings: lower.Bindings.Map = .empty,
-
-        fn deinit(self: *Instance, allocator: Allocator) void {
-            self.variables.deinit(allocator);
-            self.words.deinit(allocator);
-            self.bindings.deinit(allocator);
+    /// The variables of the worker's scope that the representations of `ty`
+    /// and the nominal types of `scoped` read, ascending, each bound in
+    /// `instance`. Valid until the next call.
+    fn bindVariables(self: *Evaluation, ty: TypeId, scoped: []const ScopedOverride) Allocator.Error![]const u32 {
+        var variables = try self.program.representationVariables(ty);
+        if (scoped.len != 0) {
+            self.variables.clearRetainingCapacity();
+            try self.variables.appendSlice(self.allocator, variables);
+            for (scoped) |override| try self.variables.appendSlice(self.allocator, try self.program.representationVariables(override.nominal));
+            variables = lower.Program.sortedDistinct(self.variables.items);
         }
-    };
-
-    /// With `representation`, only the variables `ty`'s representation
-    /// depends on (`lower.Program.appendTypeVariables`).
-    fn instance(self: *Evaluation, ty: TypeId, scoped: []const ScopedOverride, representation: bool) Allocator.Error!Instance {
-        var result: Instance = .{};
-        errdefer result.deinit(self.allocator);
-        var found: lower.Program.TypeVariables = .{};
-        defer found.deinit(self.allocator);
-        try self.program.appendTypeVariables(self.allocator, ty, representation, &found);
-        for (scoped) |override| try self.program.appendTypeVariables(self.allocator, override.nominal, representation, &found);
-        std.mem.swap(std.ArrayList(u32), &result.variables, &found.list);
-        std.mem.sortUnstable(u32, result.variables.items, {}, std.sort.asc(u32));
-        try result.words.ensureTotalCapacity(self.allocator, result.variables.items.len);
-        for (result.variables.items) |variable| {
-            const word_ = try self.scopeWord(variable);
-            result.words.appendAssumeCapacity(word_);
-            try result.bindings.put(self.allocator, variable, describedType(word_));
+        for (variables) |variable| {
+            const bound = try self.instance.bindings.getOrPut(self.allocator, variable);
+            if (!bound.found_existing) bound.value_ptr.* = describedType(try self.scopeWord(variable));
         }
-        return result;
+        return variables;
+    }
+
+    /// `ty` at this instantiation, its variables bound (`bindVariables`),
+    /// or `ty` itself unless `substitute_inputs`.
+    fn instantiated(self: *Evaluation, ty: TypeId, substitute_inputs: bool) Allocator.Error!TypeId {
+        return if (substitute_inputs) try self.program.substituteRepresentation(ty, &self.instance) else ty;
     }
 
     /// The descriptor word of the type `ty` over the worker's variables at
@@ -779,18 +775,15 @@ pub const Evaluation = struct {
     /// those descriptors and of `scoped`.
     fn descWord(self: *Evaluation, ty: TypeId, scoped: []const ScopedOverride, substitute_inputs: bool) Allocator.Error!StaticDescs.CaptureWord {
         const program = self.program;
-        var inst: Instance = if (substitute_inputs) try self.instance(ty, scoped, true) else .{};
-        defer inst.deinit(self.allocator);
-        const bindings: lower.Bindings = .{ .sparse = &inst.bindings };
         var entries: std.ArrayList(StaticDescs.ScopedMethods) = .empty;
         defer entries.deinit(self.allocator);
-        for (inst.words.items) |input| try self.appendScope(&entries, input);
-        const closed = if (substitute_inputs) try program.substituteRepresentationIn(self.allocator, ty, bindings) else ty;
+        if (substitute_inputs) for (try self.bindVariables(ty, scoped)) |variable| try self.appendScope(&entries, try self.scopeWord(variable));
+        const closed = try self.instantiated(ty, substitute_inputs);
         if (!try program.converter().representationClosed(closed)) invariant("a table's descriptor recipe is open at its instantiation");
         for (scoped) |override| {
             var methods: [3]?StaticDescs.CaptureWord = .{ null, null, null };
             for (&methods, override.methods) |*method, maybe| method.* = if (maybe) |operand| self.operandWord(operand) else null;
-            try mergeEntry(self.allocator, &program.static_descs, &entries, .{ .nominal = if (substitute_inputs) try program.substituteRepresentationIn(self.allocator, override.nominal, bindings) else override.nominal, .methods = methods });
+            try mergeEntry(self.allocator, &program.static_descs, &entries, .{ .nominal = try self.instantiated(override.nominal, substitute_inputs), .methods = methods });
         }
         const scope = try program.static_descs.restrictScope(try program.static_descs.internScope(entries.items), closed);
         if (scope == .none) return .{ .desc = closed };
@@ -912,26 +905,23 @@ pub const Evaluation = struct {
     /// its word, and a type at this instantiation.
     fn groupKey(self: *Evaluation, order: []const RecipeId, key: *std.ArrayList(u8)) Allocator.Error!void {
         const allocator = self.allocator;
-        const program = self.program;
         for (order) |member| {
             const recipe = self.source.get(member);
             try key.append(allocator, @backingInt(std.meta.activeTag(recipe)));
             switch (recipe) {
                 .desc => |desc| {
-                    var inst: Instance = if (desc.substitute_inputs) try self.instance(desc.ty, desc.scoped, false) else .{};
-                    defer inst.deinit(allocator);
-                    const bindings: lower.Bindings = .{ .sparse = &inst.bindings };
-                    try static_descs_file.appendKeyWord(allocator, key, @backingInt(if (desc.substitute_inputs) try program.substituteIn(allocator, desc.ty, bindings) else desc.ty));
-                    // The scopes of the variables it mentions are part of
-                    // the descriptor.
-                    try static_descs_file.appendKeyWord(allocator, key, @intCast(inst.variables.items.len));
-                    for (inst.variables.items, inst.words.items) |variable, input| {
+                    // The scopes of the variables it reads are part of the
+                    // descriptor.
+                    const variables: []const u32 = if (desc.substitute_inputs) try self.bindVariables(desc.ty, desc.scoped) else &.{};
+                    try static_descs_file.appendKeyWord(allocator, key, @backingInt(try self.instantiated(desc.ty, desc.substitute_inputs)));
+                    try static_descs_file.appendKeyWord(allocator, key, @intCast(variables.len));
+                    for (variables) |variable| {
                         try static_descs_file.appendKeyWord(allocator, key, variable);
-                        try static_descs_file.appendCaptureWordKey(allocator, key, input);
+                        try static_descs_file.appendCaptureWordKey(allocator, key, try self.scopeWord(variable));
                     }
                     try static_descs_file.appendKeyWord(allocator, key, @intCast(desc.scoped.len));
                     for (desc.scoped) |override| {
-                        try static_descs_file.appendKeyWord(allocator, key, @backingInt(if (desc.substitute_inputs) try program.substituteIn(allocator, override.nominal, bindings) else override.nominal));
+                        try static_descs_file.appendKeyWord(allocator, key, @backingInt(try self.instantiated(override.nominal, desc.substitute_inputs)));
                         for (override.methods) |method| {
                             if (method) |operand| try self.operandKey(order, operand, key) else try key.append(allocator, 2);
                         }

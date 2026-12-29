@@ -270,6 +270,7 @@ pub const ExportInterfaces = struct {
         defer first.mutex.unlock(first.io);
         second.mutex.lockUncancelable(second.io);
         defer second.mutex.unlock(second.io);
+        try self.map.ensureUnusedCapacity(self.allocator, source.map.count());
         var entries = source.map.iterator();
         while (entries.next()) |entry| {
             var owned = entry.value_ptr.*;
@@ -1123,6 +1124,11 @@ pub const Program = struct {
     scope_envs: std.ArrayList(?*const types.Env) = .empty,
     /// Each type's content digest (`typeContent`), once computed.
     type_contents: collections.DenseMapUnmanaged(TypeId, [32]u8) = .empty,
+    /// `representationVariables` of each type asked about.
+    representation_variables: collections.DenseMapUnmanaged(TypeId, []const u32) = .empty,
+    /// What `substituteRepresentation` makes of each variable-free type it
+    /// met, the same at every instantiation.
+    representation_types: RewriteMap = .empty,
     /// `rowNodesAsVariables` of each worker with row nodes and type asked
     /// about. A worker's row nodes and scope never change once it exists,
     /// and interned nodes are immutable, so the rewrite of a type is the
@@ -1217,7 +1223,6 @@ pub const Program = struct {
         tags: std.ArrayList(types.TagInput) = .empty,
 
         fn clear(self: *RewriteScratch) void {
-            self.done.clearRetainingCapacity();
             self.stack.clearRetainingCapacity();
             self.ids.clearRetainingCapacity();
             self.fields.clearRetainingCapacity();
@@ -2072,6 +2077,8 @@ pub const Program = struct {
         self.worklist.deinit(self.allocator);
         self.step_slots.deinit(self.allocator);
         self.type_contents.deinit(self.allocator);
+        self.representation_variables.deinit(self.allocator);
+        self.representation_types.deinit(self.allocator);
         self.row_node_reads.deinit(self.allocator);
         self.scope_conversions.types.deinit(self.allocator);
         if (self.list_methods) |*methods| methods.deinit(self.allocator);
@@ -2684,7 +2691,7 @@ pub const Program = struct {
         const identity = try self.allocator.alloc(TypeId, target.scheme_vars.len);
         defer self.allocator.free(identity);
         for (identity, 0..) |*slot, index| slot.* = try self.store.variable(@intCast(index));
-        const read = try self.rewriteTypeWithRowNodes(self.allocator, ty, .{ .dense = identity }, null, target.row_nodes, .keep);
+        const read = try self.rewriteTypeWithRowNodes(self.allocator, ty, .{ .dense = identity }, target.row_nodes, .keep);
         try self.row_node_reads.put(self.allocator, key, read);
         return read;
     }
@@ -3484,121 +3491,88 @@ pub const Program = struct {
         }
     }
 
-    /// The indices of the variables `root`'s representation reads. A function
-    /// type's variables are not among them: every function value is an erased
-    /// callable.
-    pub fn representationVariables(self: *Program, allocator: Allocator, root: TypeId) Allocator.Error![]const u32 {
+    /// The variables `root`'s representation reads, as nodes or as fields'
+    /// kinds, ascending. A function type's variables are not among them:
+    /// every function value is an erased callable. The program owns them.
+    pub fn representationVariables(self: *Program, root: TypeId) Allocator.Error![]const u32 {
+        if (self.store.isVariableFree(root)) return &.{};
+        if (self.representation_variables.get(root)) |known| return known;
         var pending: std.ArrayList(TypeId) = .empty;
-        defer pending.deinit(allocator);
+        defer pending.deinit(self.allocator);
         var seen: collections.DenseMapUnmanaged(TypeId, void) = .empty;
-        defer seen.deinit(allocator);
+        defer seen.deinit(self.allocator);
         var found: std.ArrayList(u32) = .empty;
-        errdefer found.deinit(allocator);
-        try pending.append(allocator, root);
+        defer found.deinit(self.allocator);
+        try pending.append(self.allocator, root);
         while (pending.pop()) |ty| {
-            if ((try seen.getOrPut(allocator, ty)).found_existing) continue;
+            if (self.store.isVariableFree(ty)) continue;
+            if ((try seen.getOrPut(self.allocator, ty)).found_existing) continue;
             switch (self.store.get(ty)) {
-                .variable => |index| try found.append(allocator, index),
+                .variable => |index| try found.append(self.allocator, index),
                 .record => |record| {
                     for (self.store.fieldSpan(record.fields)) |field| {
-                        if (field.kind == .variable_slot) try found.append(allocator, field.slot_variable);
-                        try pending.append(allocator, field.ty);
+                        if (field.kind == .variable_slot) try found.append(self.allocator, field.slot_variable);
+                        try pending.append(self.allocator, field.ty);
                     }
-                    if (record.ext) |ext| try pending.append(allocator, ext);
-                    try pending.appendSlice(allocator, self.store.paddingTypes(record));
+                    if (record.ext.get()) |ext| try pending.append(self.allocator, ext);
+                    try pending.appendSlice(self.allocator, self.store.paddingTypes(record));
                 },
-                .tuple => |items| try pending.appendSlice(allocator, self.store.span(items)),
+                .tuple => |items| try pending.appendSlice(self.allocator, self.store.span(items)),
                 .tag_union => |tag_union| {
-                    for (self.store.tagSpan(tag_union.tags)) |tag| try pending.appendSlice(allocator, self.store.span(tag.payloads));
-                    if (tag_union.ext) |ext| try pending.append(allocator, ext);
+                    for (self.store.tagSpan(tag_union.tags)) |tag| try pending.appendSlice(self.allocator, self.store.span(tag.payloads));
+                    if (tag_union.ext) |ext| try pending.append(self.allocator, ext);
                 },
-                .list => |elem| try pending.append(allocator, elem),
-                .box => |payload| try pending.append(allocator, payload),
-                .nominal => |nominal| try pending.appendSlice(allocator, self.store.nominalArgs(nominal)),
+                .list, .box => |child| try pending.append(self.allocator, child),
+                .nominal => |nominal| try pending.appendSlice(self.allocator, self.store.nominalArgs(nominal)),
                 .primitive, .empty_record, .function => {},
             }
         }
-        return try found.toOwnedSlice(allocator);
+        const variables = try self.arena.allocator().dupe(u32, sortedDistinct(found.items));
+        try self.representation_variables.put(self.allocator, root, variables);
+        return variables;
+    }
+
+    /// `items` sorted ascending in place, each once.
+    pub fn sortedDistinct(items: []u32) []u32 {
+        std.mem.sortUnstable(u32, items, {}, std.sort.asc(u32));
+        var kept: usize = 0;
+        for (items) |item| {
+            if (kept != 0 and items[kept - 1] == item) continue;
+            items[kept] = item;
+            kept += 1;
+        }
+        return items[0..kept];
     }
 
     /// `ty` with each variable `i` replaced by `bound[i]`. A row whose
     /// remainder becomes a row takes that row's tags.
     pub fn substitute(self: *Program, allocator: Allocator, root: TypeId, bound: []const TypeId) Allocator.Error!TypeId {
-        return try self.rewriteType(allocator, root, .{ .dense = bound }, null);
+        return try self.rewriteType(allocator, root, .{ .dense = bound });
     }
 
-    /// `substitute` with the variables bound by `bindings`.
-    pub fn substituteIn(self: *Program, allocator: Allocator, root: TypeId, bindings: Bindings) Allocator.Error!TypeId {
-        return try self.rewriteType(allocator, root, bindings, null);
+    /// `root` with each variable its representation reads
+    /// (`representationVariables`) at its type in `instance`, for a type only
+    /// its representation matters for: each function type becomes
+    /// `anyFunction`. `instance` remembers what every type below `root`
+    /// becomes, so types read at one instantiation share the work.
+    pub fn substituteRepresentation(self: *Program, root: TypeId, instance: *RepresentationInstance) Allocator.Error!TypeId {
+        return try self.rewriteInto(self.allocator, root, .{ .sparse = &instance.bindings }, try self.anyFunction(), &.{}, .keep, &instance.types);
     }
 
-    /// `substituteRepresentation` with the variables bound by `bindings`.
-    pub fn substituteRepresentationIn(self: *Program, allocator: Allocator, root: TypeId, bindings: Bindings) Allocator.Error!TypeId {
-        return try self.rewriteType(allocator, root, bindings, try self.anyFunction());
-    }
+    /// One instantiation's variables, each at its type, and what the types
+    /// substituted at it so far become. A binding never changes once added,
+    /// so neither does what a type becomes.
+    pub const RepresentationInstance = struct {
+        bindings: Bindings.Map = .empty,
+        types: RewriteMap = .empty,
 
-    /// The variables a type mentions, as nodes or as fields' kinds, with
-    /// the types walked to find them.
-    pub const TypeVariables = struct {
-        seen: collections.DenseMapUnmanaged(TypeId, void) = .empty,
-        found: collections.DenseMapUnmanaged(u32, void) = .empty,
-        /// In the order first found.
-        list: std.ArrayList(u32) = .empty,
-
-        pub fn deinit(self: *TypeVariables, allocator: Allocator) void {
-            self.seen.deinit(allocator);
-            self.found.deinit(allocator);
-            self.list.deinit(allocator);
-        }
-
-        fn add(self: *TypeVariables, allocator: Allocator, index: u32) Allocator.Error!void {
-            if ((try self.found.getOrPut(allocator, index)).found_existing) return;
-            try self.list.append(allocator, index);
+        pub fn deinit(self: *RepresentationInstance, allocator: Allocator) void {
+            self.bindings.deinit(allocator);
+            self.types.deinit(allocator);
         }
     };
 
-    /// Add to `out` each variable `root` mentions. With `representation`, a
-    /// function type's arguments and result are not walked: its values are
-    /// erased callables whatever they are (`substituteRepresentation`).
-    pub fn appendTypeVariables(self: *Program, allocator: Allocator, root: TypeId, representation: bool, out: *TypeVariables) Allocator.Error!void {
-        var stack: std.ArrayList(TypeId) = .empty;
-        defer stack.deinit(allocator);
-        try stack.append(allocator, root);
-        while (stack.pop()) |ty| {
-            if ((try out.seen.getOrPut(allocator, ty)).found_existing) continue;
-            if (self.store.isVariableFree(ty)) continue;
-            switch (self.store.get(ty)) {
-                .record => |record| {
-                    for (self.store.fieldSpan(record.fields)) |field| {
-                        try stack.append(allocator, field.ty);
-                        if (field.kind == .variable_slot) try out.add(allocator, field.slot_variable);
-                    }
-                    if (record.ext.get()) |ext| try stack.append(allocator, ext);
-                    for (self.store.paddingTypes(record)) |padding| try stack.append(allocator, padding);
-                },
-                .tuple => |items| try stack.appendSlice(allocator, self.store.span(items)),
-                .tag_union => |tag_union| {
-                    for (self.store.tagSpan(tag_union.tags)) |tag| try stack.appendSlice(allocator, self.store.span(tag.payloads));
-                    if (tag_union.ext) |ext| try stack.append(allocator, ext);
-                },
-                .list => |elem| try stack.append(allocator, elem),
-                .box => |payload| try stack.append(allocator, payload),
-                .nominal => |nominal| try stack.appendSlice(allocator, self.store.nominalArgs(nominal)),
-                .function => |function| if (!representation) {
-                    try stack.appendSlice(allocator, self.store.span(function.args));
-                    try stack.append(allocator, function.ret);
-                },
-                .variable => |index| try out.add(allocator, index),
-                .primitive, .empty_record => {},
-            }
-        }
-    }
-
-    /// `substitute` over `representationVariables`, for a type only its
-    /// representation matters for: each function type becomes `anyFunction`.
-    pub fn substituteRepresentation(self: *Program, allocator: Allocator, root: TypeId, bound: []const TypeId) Allocator.Error!TypeId {
-        return try self.rewriteType(allocator, root, .{ .dense = bound }, try self.anyFunction());
-    }
+    const RewriteMap = collections.DenseMapUnmanaged(TypeId, TypeId);
 
     /// A function type, standing for any function value, which is an erased
     /// callable whatever its type.
@@ -3626,8 +3600,8 @@ pub const Program = struct {
         }
     }
 
-    fn rewriteType(self: *Program, allocator: Allocator, root: TypeId, bound: Bindings, function_as: ?TypeId) Allocator.Error!TypeId {
-        return try self.rewriteTypeWithRowNodes(allocator, root, bound, function_as, &.{}, .keep);
+    fn rewriteType(self: *Program, allocator: Allocator, root: TypeId, bound: Bindings) Allocator.Error!TypeId {
+        return try self.rewriteTypeWithRowNodes(allocator, root, bound, &.{}, .keep);
     }
 
     /// `ty` of worker `id`'s scope at the instantiation `bound`, each closed
@@ -3635,7 +3609,7 @@ pub const Program = struct {
     /// (`Store.tailNode`): the whole value of a use that relates nothing to
     /// the node.
     pub fn plainValue(self: *Program, ty: TypeId, bound: []const TypeId) Allocator.Error!TypeId {
-        return try self.rewriteTypeWithRowNodes(self.allocator, ty, .{ .dense = bound }, null, &.{}, .strip);
+        return try self.rewriteTypeWithRowNodes(self.allocator, ty, .{ .dense = bound }, &.{}, .strip);
     }
 
     /// Whether a rewritten closed row node keeps its position
@@ -3644,15 +3618,22 @@ pub const Program = struct {
 
     /// What each type of a rewrite in progress becomes. A binding-free type
     /// (`Store.isBindingFree`) becomes itself, unless the rewrite also
-    /// replaces function types, which such a type can contain.
+    /// replaces function types, which such a type can contain: then a
+    /// variable-free type becomes the same type at every instantiation, which
+    /// `variable_free` remembers for all of them.
     const Rewritten = struct {
         store: *const types.Store,
-        done: *const collections.DenseMapUnmanaged(TypeId, TypeId),
-        keeps_binding_free: bool,
+        done: *RewriteMap,
+        variable_free: ?*RewriteMap,
 
         fn known(self: Rewritten, ty: TypeId) ?TypeId {
-            if (self.keeps_binding_free and self.store.isBindingFree(ty)) return ty;
-            return self.done.get(ty);
+            const shared = self.variable_free orelse return if (self.store.isBindingFree(ty)) ty else self.done.get(ty);
+            return (if (self.store.isVariableFree(ty)) shared else self.done).get(ty);
+        }
+
+        fn put(self: Rewritten, allocator: Allocator, ty: TypeId, result: TypeId) Allocator.Error!void {
+            const shared = self.variable_free orelse return try self.done.put(allocator, ty, result);
+            try (if (self.store.isVariableFree(ty)) shared else self.done).put(allocator, ty, result);
         }
 
         fn of(self: Rewritten, ty: TypeId) TypeId {
@@ -3661,17 +3642,27 @@ pub const Program = struct {
     };
 
     /// `rewriteType`, reading each of `row_nodes` as its variable.
-    fn rewriteTypeWithRowNodes(self: *Program, allocator: Allocator, root: TypeId, bound: Bindings, function_as: ?TypeId, row_nodes: []const RowNode, tail_nodes: TailNodes) Allocator.Error!TypeId {
+    fn rewriteTypeWithRowNodes(self: *Program, allocator: Allocator, root: TypeId, bound: Bindings, row_nodes: []const RowNode, tail_nodes: TailNodes) Allocator.Error!TypeId {
+        const done = &self.rewrite_scratch.done;
+        std.debug.assert(done.count() == 0);
+        defer done.clearRetainingCapacity();
+        return try self.rewriteInto(allocator, root, bound, null, row_nodes, tail_nodes, done);
+    }
+
+    /// `rewriteTypeWithRowNodes`, with each function type replaced by
+    /// `function_as` when it is given. `done` holds what earlier rewrites
+    /// with the same arguments made of the types they met, and gains what
+    /// this one makes.
+    fn rewriteInto(self: *Program, allocator: Allocator, root: TypeId, bound: Bindings, function_as: ?TypeId, row_nodes: []const RowNode, tail_nodes: TailNodes, done: *RewriteMap) Allocator.Error!TypeId {
         // Nothing below calls back into the program, so one scratch serves
         // every rewrite.
         const scratch = &self.rewrite_scratch;
-        std.debug.assert(scratch.done.count() == 0 and scratch.stack.items.len == 0);
+        std.debug.assert(scratch.stack.items.len == 0);
         defer scratch.clear();
-        const done = &scratch.done;
         const stack = &scratch.stack;
         const ids = &scratch.ids;
         const gpa = self.allocator;
-        const read: Rewritten = .{ .store = &self.store, .done = done, .keeps_binding_free = function_as == null };
+        const read: Rewritten = .{ .store = &self.store, .done = done, .variable_free = if (function_as == null) null else &self.representation_types };
         try stack.append(gpa, .{ .ty = root, .expanded = false });
         while (stack.pop()) |frame| {
             if (read.known(frame.ty) != null) continue;
@@ -3681,7 +3672,7 @@ pub const Program = struct {
                     if (candidate.ty == frame.ty) break candidate;
                 } else null;
                 if (row_node) |whole| {
-                    try done.put(gpa, frame.ty, try self.store.variable(whole.index));
+                    try read.put(gpa, frame.ty, try self.store.variable(whole.index));
                     continue;
                 }
                 try stack.append(gpa, .{ .ty = frame.ty, .expanded = true });
@@ -3816,7 +3807,7 @@ pub const Program = struct {
                     } } });
                 },
             };
-            try done.put(gpa, frame.ty, result);
+            try read.put(gpa, frame.ty, result);
         }
         return read.of(root);
     }
