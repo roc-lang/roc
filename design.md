@@ -33793,19 +33793,17 @@ only partly residual as a view marked with its absent slots and releases the
 residual slots through it.
 
 A record that holds every refcounted slot of the record it is read out of
-(`s.lists` where `s : { lists : Lists, n : U64 }`) could also be an
-ownership-complete field read, which carries its root's whole unit. It is a view
-when every record read of that root is borrowed: the root's fields then leave it
-one at a time, so in `{ ..s, lists: { ..s.lists, xs: push(s) } }` the root gives
-`push` the one list it takes and keeps the others for the reads after the call.
-When some record read of the root binds a unit of its own, that binding receives
-the root's unit whole and the later reads of the same record are its aliases, so
-all of them are such reads (`dropRecordViews`). A call passed the record takes
-its slots out of the root through the view, whole or only the ones it reads, so
-a call never needs the record to carry the root's unit. A record that stores a
-single unit is always such a read: it has nothing to divide, and as such a read
-its unit still moves whole through whatever the record holds, such as one tag
-union inside another.
+(`s.lists` where `s : { lists : Lists, n : U64 }`) would also be an
+ownership-complete field read, which carries its root's whole unit. When it
+binds no unit of its own it is a view all the same (`readsRecordView`): the
+root's fields then leave it one at a time, so in `{ ..s, lists: { ..s.lists, xs:
+push(s) } }` the root gives `push` the one list it takes and keeps the others
+for the reads after the call. A call passed the record takes its slots out of
+the root through the view, whole or only the ones it reads. A read that binds a
+unit of its own receives the root's unit whole. A record that stores a single
+unit is never such a view: it has nothing to divide, and as an
+ownership-complete read its unit still moves whole through whatever the record
+holds, such as one tag union inside another.
 
 A payload struct read out of a tag union is no view of the container the union
 sits in, but as an ownership-complete projection it holds exactly the

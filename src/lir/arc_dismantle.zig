@@ -4628,17 +4628,18 @@ const ProjectionEdge = struct {
     target: LIR.LocalId,
     stmt: LIR.CFStmtId,
     is_projection: bool,
-    /// The read is a record read out of a record (`isRecordField`).
-    record_field: bool,
     /// The read's target is one of `BoxedPayloads`.
     in_box: bool,
 };
 
-/// Whether `assign` reads a record that stores several units out of a record
-/// field. Such a read can be a view of the record's slots. A record storing
-/// one unit has nothing to divide, so its unit is the whole read's.
-fn isRecordField(store: *const LirStore, layouts: *const layout_mod.Store, assign: anytype) bool {
+/// Whether `assign` binds, without a unit of its own, a record that stores
+/// several units, read out of a record's field. Such a read is a view of the
+/// slots it covers, even where those are every slot of the record it reads:
+/// each of its fields leaves or stays in that record on its own. A record
+/// storing one unit has nothing to divide, so its unit is the whole read's.
+fn readsRecordView(store: *const LirStore, layouts: *const layout_mod.Store, solution: *const arc_solve.Solution, assign: anytype) bool {
     return assign.op.kind == .field and
+        solution.isBorrowed(assign.target) and
         layouts.getLayout(store.getLocal(assign.op.source).layout_idx).tag == .struct_ and
         storesSeveralUnits(layouts, store.getLocal(assign.target).layout_idx);
 }
@@ -4675,6 +4676,7 @@ fn projectionEdgeOf(
     // the projection on this edge can still transfer its unit at this read.
     if (solution.multiple_definitions.isSet(@backingInt(assign.target))) return null;
     if (solution.isRepresentationListField(assign.target)) return null;
+    if (readsRecordView(store, layouts, solution, assign)) return null;
     const source: LIR.LocalId, const is_projection: bool = switch (assign.op.kind) {
         .local => blk: {
             if (!solution.isBorrowed(assign.target)) return null;
@@ -4692,7 +4694,7 @@ fn projectionEdgeOf(
         },
         .discriminant, .list_reinterpret, .nominal => return null,
     };
-    return .{ .source = source, .target = assign.target, .stmt = stmt_id, .is_projection = is_projection, .record_field = isRecordField(store, layouts, assign), .in_box = readsPayloadInBox(store, solution, stmt_id) };
+    return .{ .source = source, .target = assign.target, .stmt = stmt_id, .is_projection = is_projection, .in_box = readsPayloadInBox(store, solution, stmt_id) };
 }
 
 /// The root whose whole unit each projection edge's target can carry, or none.
@@ -4743,39 +4745,6 @@ fn solveProjectedRoots(
     }
 }
 
-/// Removes the borrowed record reads that carry no root's unit as one value,
-/// and reports whether there were any. Such a read is a view of the slots it
-/// covers, even where those are every slot of the record it reads: each of its
-/// fields then leaves or stays in the root on its own. Where some record read
-/// of the same root binds a unit of its own, that binding receives the root's
-/// unit whole and the root's other reads can stand for it, so they all stay
-/// projections.
-fn dropRecordViews(
-    gpa: Allocator,
-    solution: *const arc_solve.Solution,
-    projected_root: []const OptionalU32,
-    projection_edges: *std.ArrayList(ProjectionEdge),
-) Allocator.Error!bool {
-    var bound_whole = std.AutoHashMapUnmanaged(u32, void).empty;
-    defer bound_whole.deinit(gpa);
-    for (projection_edges.items) |edge| {
-        if (!edge.record_field or solution.isBorrowed(edge.target)) continue;
-        const root = projected_root[@backingInt(edge.target)].get() orelse continue;
-        try bound_whole.put(gpa, root, {});
-    }
-    var kept: usize = 0;
-    for (projection_edges.items) |edge| {
-        const is_view = edge.record_field and solution.isBorrowed(edge.target) and
-            if (projected_root[@backingInt(edge.target)].get()) |root| !bound_whole.contains(root) else true;
-        if (is_view) continue;
-        projection_edges.items[kept] = edge;
-        kept += 1;
-    }
-    const dropped = kept != projection_edges.items.len;
-    projection_edges.shrinkRetainingCapacity(kept);
-    return dropped;
-}
-
 const PlaceEdgeKind = union(enum) {
     alias,
     projection: u32,
@@ -4797,6 +4766,8 @@ fn placeLinkOf(
     assign: anytype,
 ) ?PlaceLink {
     if (solution.isRepresentationListField(assign.target)) return null;
+    // A view denotes slots of its root, never the root's unit.
+    if (readsRecordView(store, layouts, solution, assign)) return null;
     const source: LIR.LocalId, const kind: PlaceEdgeKind = switch (assign.op.kind) {
         .local => blk: {
             if (!solution.isBorrowed(assign.target)) return null;
@@ -5358,8 +5329,6 @@ fn materializedPlaceLink(
         return placeLinkOf(store, layouts, solution, read.stmt, .{ .target = assign.target, .op = LIR.RefOp.local(alias.representative) });
     }
     const target_index = @backingInt(assign.target);
-    // A view denotes slots of its root, never the root's unit.
-    if (analysis.projected_root[target_index] == .none and solution.isBorrowed(assign.target) and isRecordField(store, layouts, assign)) return null;
     const representative = projected_container[target_index].get() orelse return read.link;
     if (representative == target_index or projected_stmt[target_index].get() != read.stmt) return read.link;
     const representative_local: LIR.LocalId = @fromBackingInt(representative);
@@ -5518,11 +5487,6 @@ fn computeInto(
         if (edge.in_box) try boxed_payloads.put(gpa, @backingInt(edge.target), @backingInt(edge.source));
     }
     solveProjectedRoots(solution, is_param, &boxed_payloads, projection_edges.items, &root_ambiguous, projected_root);
-    if (try dropRecordViews(gpa, solution, projected_root, &projection_edges)) {
-        root_ambiguous.unsetAll();
-        @memset(projected_root, .none);
-        solveProjectedRoots(solution, is_param, &boxed_payloads, projection_edges.items, &root_ambiguous, projected_root);
-    }
     // Only ownership-complete projections have a source, and readers probe
     // single locals.
     var projection_source = try SparseIndexColumn.init(gpa, store.localCount());
