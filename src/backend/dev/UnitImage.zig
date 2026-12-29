@@ -3080,6 +3080,8 @@ fn classifyCoff(name: []const u8, characteristics: u32, options: BuildOptions) B
         if (std.mem.eql(u8, name, ".debug_abbrev")) return .debug_abbrev;
         return error.UnsupportedSection;
     }
+    // CodeView debug information, which an image has no region for.
+    if (std.mem.startsWith(u8, name, ".debug$")) return if (options.keep_debug) error.UnsupportedSection else .skip;
     if (characteristics & IMAGE_SCN_CNT_CODE != 0) return .text;
     if (characteristics & IMAGE_SCN_CNT_UNINITIALIZED_DATA != 0) return .bss;
     if (characteristics & IMAGE_SCN_CNT_INITIALIZED_DATA != 0) {
@@ -4361,6 +4363,46 @@ test "atoms by section keep what a reference's symbol is defined in" {
     try std.testing.expectEqualSlices(u32, &.{1}, view.atomEdges(view.dataAtomOf(8)));
     // Nothing is kept unless something reaches it.
     try std.testing.expectEqualSlices(u32, &.{}, view.roots());
+}
+
+test "atoms by section keep a COFF function apart from the next one's unwind entry" {
+    const allocator = std.testing.allocator;
+    // Two functions of 16 bytes, each with an unwind entry whose end address
+    // is where the other function or the read-only data starts.
+    var entry: [12]u8 = @splat(0);
+    std.mem.writeInt(u32, entry[4..8], 16, .little);
+    const object = try TestCoffObject.encode(allocator, IMAGE_FILE_MACHINE_AMD64, &.{
+        .{ .name = ".text", .bytes = &@as([16]u8, @splat(0x90)), .characteristics = coff_text_flags },
+        .{ .name = ".text", .bytes = &@as([16]u8, @splat(0x90)), .characteristics = coff_text_flags },
+        .{ .name = ".pdata", .bytes = &entry, .characteristics = coff_unwind_flags },
+        .{ .name = ".pdata", .bytes = &entry, .characteristics = coff_unwind_flags },
+        .{ .name = ".xdata", .bytes = "\x01\x00\x00\x00", .characteristics = coff_unwind_flags },
+        .{ .name = ".rdata", .bytes = "constant", .characteristics = coff_rdata_flags },
+        .{ .name = ".debug$S", .bytes = "\x04\x00\x00\x00", .characteristics = coff_debug_flags },
+    }, &.{
+        .{ .name = "first", .section = 1, .function = true },
+        .{ .name = "second", .section = 2, .function = true },
+        .{ .name = ".xdata", .section = 5, .class = .section },
+    }, &.{
+        .{ .section = 3, .offset = 0, .symbol = 0, .type = IMAGE_REL_AMD64_ADDR32NB },
+        .{ .section = 3, .offset = 4, .symbol = 0, .type = IMAGE_REL_AMD64_ADDR32NB },
+        .{ .section = 3, .offset = 8, .symbol = 2, .type = IMAGE_REL_AMD64_ADDR32NB },
+        .{ .section = 4, .offset = 0, .symbol = 1, .type = IMAGE_REL_AMD64_ADDR32NB },
+        .{ .section = 4, .offset = 4, .symbol = 1, .type = IMAGE_REL_AMD64_ADDR32NB },
+        .{ .section = 4, .offset = 8, .symbol = 2, .type = IMAGE_REL_AMD64_ADDR32NB },
+    });
+    defer allocator.free(object);
+    // An image has nowhere to keep CodeView debug information.
+    try std.testing.expectError(error.UnsupportedSection, build(allocator, &.{object}, .{ .keep_debug = true, .atoms = .sections }));
+    const image = try build(allocator, &.{object}, .{ .keep_debug = false, .atoms = .sections });
+    defer allocator.free(image);
+    const view = try View.init(image);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 16, 32 }, view.atoms());
+    try std.testing.expectEqual(@as(usize, 40), view.block().len);
+    for (view.localSites()) |site| {
+        if (site.target_region != @backingInt(Region.block)) continue;
+        try std.testing.expectEqual(site.offset / 12, site.target);
+    }
 }
 
 test "atoms by section divide a mergeable section into its entries" {

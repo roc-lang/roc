@@ -7870,8 +7870,26 @@ fn addMainExe(
             if (fast_dev_link_target) {
                 const convert = b.addRunArtifact(support_image_tool);
                 const image = convert.addOutputFileArg("roc_support.rbxu");
-                convert.addFileArg(cross_builtins_extern_bin);
-                convert.addFileArg(cross_boxy_runtime_bin);
+                if (os == .windows and cross_target.query.cpu_arch == .x86_64) {
+                    // LLVM puts an x86_64 COFF function's jump tables in a
+                    // section of the function's own, except that those of
+                    // every function with private linkage share one, through
+                    // which a program that reaches one such function would
+                    // keep them all. Zig gives internal functions private
+                    // linkage in a stripped object, so the image is made
+                    // from objects that are not; the converter leaves out
+                    // their debug information.
+                    const support_builtins = addBuiltinsObject(b, roc_modules, b.fmt("roc_builtins_support_{s}", .{cross_target.name}), "src/builtins/extern_static_lib.zig", cross_resolved_target, optimize, cross_bundle_compiler_rt, false);
+                    support_builtins.root_module.stack_protector = false;
+                    support_builtins.root_module.strip = false;
+                    convert.addFileArg(support_builtins.getEmittedBin());
+                    const support_boxy_runtime = addBoxyRuntimeObject(b, roc_modules, b.fmt("roc_boxy_runtime_support_{s}", .{cross_target.name}), "src/boxy_runtime/static_lib.zig", cross_resolved_target, false);
+                    support_boxy_runtime.root_module.strip = false;
+                    convert.addFileArg(support_boxy_runtime.getEmittedBin());
+                } else {
+                    convert.addFileArg(cross_builtins_extern_bin);
+                    convert.addFileArg(cross_boxy_runtime_bin);
+                }
                 _ = embedded_assets.addCopyFile(image, b.pathJoin(&.{ "targets", cross_target.name, "roc_support.rbxu" }));
             }
         }
