@@ -293,11 +293,15 @@ pub const SealedTypeView = struct {
         return self.facts(var_).uncommitted_tag_tail;
     }
 
-    /// Whether `var_`'s checked type reaches neither (`hasIdentityVariables`,
-    /// `reachesUncommittedTagTail`), from one read of its facts.
-    pub fn isOneType(self: SealedTypeView, var_: Var) bool {
+    /// What a checked type reaches (`hasIdentityVariables`,
+    /// `reachesUncommittedTagTail`).
+    pub const Reached = struct { identity_variables: bool, uncommitted_tag_tail: bool };
+
+    /// Both facts of `var_`'s checked type, from one read. `var_` is its
+    /// class's checked representative.
+    pub fn reached(self: SealedTypeView, var_: Var) Reached {
         const var_facts = self.facts(var_);
-        return !var_facts.identity_variables and !var_facts.uncommitted_tag_tail;
+        return .{ .identity_variables = var_facts.identity_variables, .uncommitted_tag_tail = var_facts.uncommitted_tag_tail };
     }
 
     /// What a scheme rooted at `var_`, its class's checked representative,

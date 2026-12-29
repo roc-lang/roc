@@ -5122,7 +5122,10 @@ pub const CheckedTypeStoreView = struct {
     /// tail may lift into a nominal type of its own, so two of one shape are
     /// two types, as two variables are (design.md "Uncommitted Tag Tails").
     pub fn isOneType(self: *const CheckedTypeStoreView, id: CheckedTypeId) Allocator.Error!bool {
-        if (!type_ids.isSynthesized(id)) return self.sealedView().isOneType(type_ids.asVar(id));
+        if (!type_ids.isSynthesized(id)) {
+            const reached = self.sealedView().reached(type_ids.asVar(id));
+            return !reached.identity_variables and !reached.uncommitted_tag_tail;
+        }
         return !try self.rootHasIdentityVariables(id) and !try self.rootReachesTagTail(id);
     }
 
@@ -6562,10 +6565,17 @@ pub const CheckedTypeStore = struct {
         return self.roots.items()[self.synthesizedIndex(id)].identity;
     }
 
-    /// The uncommitted-tag-tail fact of `id` as the store has settled it.
-    fn rootTagTail(self: *const CheckedTypeStore, id: CheckedTypeId) CheckedRootReach {
-        if (!type_ids.isSynthesized(id)) return .of(self.sealedSourceView().reachesUncommittedTagTail(type_ids.asVar(id)));
-        return self.roots.items()[self.synthesizedIndex(id)].tag_tail;
+    /// The identity-variable and uncommitted-tag-tail facts of one root.
+    const RootFacts = struct { identity: CheckedRootReach, tag_tail: CheckedRootReach };
+
+    /// Both facts of `id` as the store has settled them.
+    fn rootFacts(self: *const CheckedTypeStore, id: CheckedTypeId) RootFacts {
+        if (!type_ids.isSynthesized(id)) {
+            const reached = self.sealedSourceView().reached(type_ids.asVar(id));
+            return .{ .identity = .of(reached.identity_variables), .tag_tail = .of(reached.uncommitted_tag_tail) };
+        }
+        const row = &self.roots.items()[self.synthesizedIndex(id)];
+        return .{ .identity = row.identity, .tag_tail = row.tag_tail };
     }
 
     /// Settle the facts of `root`, whose payload was just filled. It reaches
@@ -6596,8 +6606,9 @@ pub const CheckedTypeStore = struct {
         tag_tail: CheckedRootReach.Fold = .{},
 
         pub fn add(self: *RootFactFold, child: CheckedTypeId) Allocator.Error!void {
-            self.identity.add(self.store.rootIdentity(child));
-            self.tag_tail.add(self.store.rootTagTail(child));
+            const facts = self.store.rootFacts(child);
+            self.identity.add(facts.identity);
+            self.tag_tail.add(facts.tag_tail);
         }
 
         pub fn addSlice(self: *RootFactFold, children: []const CheckedTypeId) Allocator.Error!void {
@@ -6690,11 +6701,10 @@ pub const CheckedTypeStore = struct {
         }
 
         pub fn add(self: *WaitingRootEdges, child: CheckedTypeId) Allocator.Error!void {
-            const identity = self.store.rootIdentity(child);
-            const tag_tail = self.store.rootTagTail(child);
-            if (identity == .reaches) self.reaches_identity = true;
-            if (tag_tail == .reaches) self.reaches_tag_tail = true;
-            if (identity != .unsettled and tag_tail != .unsettled) return;
+            const facts = self.store.rootFacts(child);
+            if (facts.identity == .reaches) self.reaches_identity = true;
+            if (facts.tag_tail == .reaches) self.reaches_tag_tail = true;
+            if (facts.identity != .unsettled and facts.tag_tail != .unsettled) return;
             const position = self.positions.get(@intCast(type_ids.synthesizedIndex(child))) orelse
                 checkedArtifactInvariant("a waiting checked type root reached an unsettled root that was not waiting", .{});
             try self.children.append(self.allocator, position);
