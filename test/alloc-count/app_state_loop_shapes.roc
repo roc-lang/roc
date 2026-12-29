@@ -111,12 +111,14 @@ passed_push = |s, k| if k == 0 s else {
 }
 
 only_passed : Only, U64 -> Only
-only_passed = |s, k| if k == 0 s else {
-	a = s.pair.a.append(k)
-	n = only_count(s, 1)
-	b = { pair: { a, b: s.pair.b }, n }
-	a2 = only_push(b, 1)
-	only_passed({ pair: { a: a2, b: b.pair.b.append(k) }, n: k }, k - 1)
+only_passed = |s, k| if k == 0 s else if k % 2 == 0 {
+	a = only_push(s, 1)
+	b = s.pair.b.append(only_count(s, 1))
+	only_passed({ pair: { a, b }, n: k }, k - 1)
+} else {
+	b = s.pair.b.append(k)
+	a = only_push(s, 1)
+	only_passed({ pair: { a, b }, n: k }, k - 1)
 }
 
 deep_passed : Deep, U64 -> Deep
