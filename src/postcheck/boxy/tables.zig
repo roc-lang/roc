@@ -21,9 +21,11 @@
 //! data too. A word is an address of static data, or a field's or variant's
 //! position at the instantiation (design.md "Type Tables"): a generic body
 //! reaches a component of an open row by position, never by name. Recipes
-//! name types by `TypeId` and workers by `WorkerId`, both local to one
+//! name types by `TypeId` and workers by their procedures, both local to one
 //! lowering; a needs list another unit reads is encoded with types and
-//! workers named by their checked identities.
+//! workers named by their checked identities. A worker's procedure and needs
+//! list are all that filling a table reads of it, so a table of another
+//! object's worker is filled without setting up that worker's signature.
 
 const std = @import("std");
 const collections = @import("collections");
@@ -38,7 +40,6 @@ const Allocator = std.mem.Allocator;
 const LIR = lir_core.LIR;
 const TypeId = types.TypeId;
 const NameId = types.NameId;
-const WorkerId = lower.WorkerId;
 const invariant = types.invariant;
 
 /// The byte offset of word `index` of a table whose words are `ptr_bytes`
@@ -77,10 +78,12 @@ pub const Recipe = union(enum) {
     /// `elems` are, in declared order. Capture-record purpose is explicit:
     /// only those descriptors carry producer metadata in function-storing CTFE.
     args_desc: struct { leading: u32, elems: []const Operand, capture_record: bool = false },
-    /// An immortal erased callable of worker `entry` capturing `captures`.
-    callable: struct { entry: WorkerId, captures: []const Operand },
-    /// The table of `worker` at the inputs `inputs`.
-    table: struct { worker: WorkerId, inputs: []const Operand },
+    /// An immortal erased callable of the worker whose procedure is `entry`,
+    /// capturing `captures`.
+    callable: struct { entry: LIR.LirProcSpecId, captures: []const Operand },
+    /// The table of the worker whose procedure is `worker`, at the inputs
+    /// `inputs`.
+    table: struct { worker: LIR.LirProcSpecId, inputs: []const Operand },
     /// The discriminant of the tag `name` under the tag union the
     /// descriptor `desc` describes: an integer word.
     tag_index: struct { desc: Operand, name: NameId },
@@ -693,7 +696,7 @@ pub const Evaluation = struct {
             .callable => |callable| blk: {
                 const words = try self.operandWords(callable.captures);
                 defer self.allocator.free(words);
-                break :blk .{ .callable = (try program.static_descs.dictionary(program.worker(callable.entry).proc, words)).node };
+                break :blk .{ .callable = (try program.static_descs.dictionary(callable.entry, words)).node };
             },
             .table => |table| blk: {
                 const words = try self.operandWords(table.inputs);
@@ -828,7 +831,7 @@ pub const Evaluation = struct {
             return;
         }
         for (order) |member| switch (self.source.get(member)) {
-            .callable => |callable| self.words.items[@backingInt(member)] = .{ .callable = try static_descs.reserveCallable(program.worker(callable.entry).proc, @intCast(callable.captures.len)) },
+            .callable => |callable| self.words.items[@backingInt(member)] = .{ .callable = try static_descs.reserveCallable(callable.entry, @intCast(callable.captures.len)) },
             .desc, .table => {},
             .input, .inherited, .scope_table, .args_desc, .tag_index, .field_index, .update_plan, .rest_desc, .adapt_plan, .names_block => invariant("only callables, descriptors, and tables lead back to themselves"),
         };
@@ -865,7 +868,7 @@ pub const Evaluation = struct {
             .callable => |callable| {
                 const words = try self.operandWords(callable.captures);
                 defer self.allocator.free(words);
-                try static_descs.fillCallable(self.words.items[@backingInt(member)].?.callable, program.worker(callable.entry).proc, words);
+                try static_descs.fillCallable(self.words.items[@backingInt(member)].?.callable, callable.entry, words);
             },
             .desc, .table, .input, .inherited, .scope_table, .args_desc, .tag_index, .field_index, .update_plan, .rest_desc, .adapt_plan, .names_block => {},
         };
@@ -1127,7 +1130,7 @@ test "recipes are interned by content, reserved ones included" {
     try std.testing.expect(stored != desc);
     try std.testing.expectEqual(stored, try recipes.intern(.{ .desc = .{ .ty = ty, .substitute_inputs = false } }));
     const input = try recipes.intern(.{ .input = 0 });
-    const worker: WorkerId = @fromBackingInt(3);
+    const worker: LIR.LirProcSpecId = @fromBackingInt(3);
     const table = try recipes.intern(.{ .table = .{ .worker = worker, .inputs = &.{ .{ .recipe = input }, .{ .recipe = desc } } } });
     try std.testing.expectEqual(table, try recipes.intern(.{ .table = .{ .worker = worker, .inputs = &.{ .{ .recipe = input }, .{ .recipe = desc } } } }));
     try std.testing.expect(table != try recipes.intern(.{ .table = .{ .worker = worker, .inputs = &.{ .{ .recipe = desc }, .{ .recipe = input } } } }));
@@ -1182,25 +1185,13 @@ test "a cyclic group has the same words whichever member its evaluation enters b
     const target = try store.addLocal(.{ .layout_idx = .u8 });
     const ret = try store.addCFStmt(.{ .ret = .{ .value = target } }, .test_fixture);
     const proc = try store.addProcSpec(.{ .name = .fromRaw(0), .identity = LIR.ProcIdentity.forTest(1), .args = .empty(), .frame_locals = try store.addLocalSpan(&.{target}), .body = .some(ret), .ret_layout = .u8 }, .none);
-    // The evaluation reads a callable's worker for its procedure alone.
-    const module = try program.modules.add(&test_program.view(1));
-    const entry_id: WorkerId = @fromBackingInt(@intCast(program.workers.items.len));
-    try program.workers.append(allocator, .{
-        .key = .{ .structural = .is_eq },
-        .proc = proc,
-        .module = module,
-        .scheme_vars = &.{},
-        .dictionary_params = &.{},
-        .params = &.{},
-        .ret = try program.store.primitive(.u8),
-    });
 
     // A dictionary capturing a table whose input is that dictionary.
     var recipes = Recipes.init(allocator);
     defer recipes.deinit();
     const callable = try recipes.reserve();
     const table = try recipes.intern(.{ .table = .{ .worker = @fromBackingInt(1), .inputs = &.{.{ .recipe = callable }} } });
-    try recipes.set(callable, .{ .callable = .{ .entry = entry_id, .captures = &.{.{ .recipe = table }} } });
+    try recipes.set(callable, .{ .callable = .{ .entry = proc, .captures = &.{.{ .recipe = table }} } });
 
     var from_callable = Evaluation.init(program, .{ .building = &recipes }, &.{}, .{}, null);
     defer from_callable.deinit();

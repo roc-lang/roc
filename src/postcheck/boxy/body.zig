@@ -2625,10 +2625,11 @@ pub const Builder = struct {
     /// The recipe `composeDictionary` interns.
     fn dictionaryRecipe(self: *Builder, entry: WorkerId, inputs: []const Word) Allocator.Error!Tables.Recipe {
         if (std.debug.runtime_safety and self.program.inputCount(entry) != inputs.len) invariant("a dictionary's captures differ from its entry's inputs");
-        if (inputs.len == 0) return .{ .callable = .{ .entry = entry, .captures = &.{} } };
+        const proc = self.program.worker(entry).proc;
+        if (inputs.len == 0) return .{ .callable = .{ .entry = proc, .captures = &.{} } };
         const captures = try self.program.arena.allocator().alloc(Word, 1);
         captures[0] = try self.tableWord(entry, inputs);
-        return .{ .callable = .{ .entry = entry, .captures = captures } };
+        return .{ .callable = .{ .entry = proc, .captures = captures } };
     }
 
     /// The word of `callee`'s type table at the inputs `inputs`.
@@ -2647,7 +2648,7 @@ pub const Builder = struct {
         }
         try self.program.demandBody(callee);
         if (owner != callee) try self.program.demandBody(owner);
-        return .{ .recipe = try self.recipes.intern(.{ .table = .{ .worker = owner, .inputs = inputs } }) };
+        return .{ .recipe = try self.recipes.intern(.{ .table = .{ .worker = self.program.worker(owner).proc, .inputs = inputs } }) };
     }
 
     /// Whether `callee` is this worker or shares its table: a reuse variant
@@ -3579,7 +3580,7 @@ pub const Builder = struct {
                 var captures: [2]Word = .{ dictionary, undefined };
                 const count: usize = if (descs.len == 0) 1 else 2;
                 if (descs.len != 0) captures[1] = try self.tableWord(adapter, descs);
-                return .{ .recipe = try self.recipes.intern(.{ .callable = .{ .entry = adapter, .captures = captures[0..count] } }) };
+                return .{ .recipe = try self.recipes.intern(.{ .callable = .{ .entry = self.program.worker(adapter).proc, .captures = captures[0..count] } }) };
             },
             .rows => invariant("two callable types of a dictionary differ outside the signature of the function it is"),
         }
@@ -7046,7 +7047,7 @@ pub const Builder = struct {
             word.* = try self.localProcWord(local, use_ty, null, null, &.{}, null);
         }
         if (has_table) captures[worker.captures.len] = try self.tableWord(closure.callee, inputs);
-        const callable = try self.recipes.intern(.{ .callable = .{ .entry = closure.callee, .captures = captures } });
+        const callable = try self.recipes.intern(.{ .callable = .{ .entry = self.program.worker(closure.callee).proc, .captures = captures } });
         const result = if (closure.adapt) |adapt| switch (try self.adaptDictionary(.{ .recipe = callable }, adapt.own_ty, adapt.use_ty)) {
             .recipe => |id| id,
             .static => invariant("an adapted recipe became static"),

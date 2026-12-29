@@ -1504,7 +1504,7 @@ fn pieceWorker(program: *Program, module: ModuleIndex, piece: Piece, params: []c
         .ret_layout = .zst,
         .abi = if (erased) .erased_record else .roc,
     }, base.SourceLoc.none);
-    try program.workers.append(program.allocator, .{
+    try program.appendWorker(.{
         .key = key,
         .proc = proc,
         .module = module,
@@ -1658,7 +1658,7 @@ fn constructorAt(b: *Builder, family: u32, use_id: DerivationId, actual: TypeId)
         captures[fam_.locals.items.len] = try b.tableWord(constructor, table_inputs);
         break :blk captures[0 .. fam_.locals.items.len + 1];
     };
-    const composed: Body.Word = .{ .recipe = try b.recipes.intern(.{ .callable = .{ .entry = constructor, .captures = words } }) };
+    const composed: Body.Word = .{ .recipe = try b.recipes.intern(.{ .callable = .{ .entry = b.program.worker(constructor).proc, .captures = words } }) };
     b.finishCodecComposition(composition, composed);
     return try b.adaptDictionary(composed, try b.program.substitute(b.allocator, fam_.constructor_fn, bound), actual);
 }

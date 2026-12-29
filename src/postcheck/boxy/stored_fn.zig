@@ -157,6 +157,17 @@ const CaptureWorker = union(enum) {
         return .{ .program = program, .bytes = encoded.bytes, .modules = encoded.modules, .table = @constCast(encoded.types), .templates = encoded.templates, .link_names = encoded.link_names };
     }
 
+    /// The worker whose procedure is `proc`.
+    fn ofProc(program: *const Program, proc: LIR.LirProcSpecId) CaptureWorker {
+        return if (program.proc_workers.get(proc)) |id| .{ .local = id } else linked(program, proc);
+    }
+
+    /// The worker of `proc`, which only another object's needs lists name.
+    fn linked(program: *const Program, proc: LIR.LirProcSpecId) CaptureWorker {
+        const named = program.linked_workers.get(proc) orelse invariant("a procedure no worker has was linked by no needs list");
+        return .{ .encoded = .{ .bytes = named.bytes, .modules = named.modules, .types = named.types, .templates = &.{}, .link_names = true } };
+    }
+
     fn resolve(self: *const CaptureWorker, program: *Program) Allocator.Error!WorkerId {
         return switch (self.*) {
             .local => |id| id,
@@ -202,13 +213,14 @@ const CaptureGraphBuilder = struct {
             },
             .callable => |id| blk: {
                 const callable = producer.captured_callables.get(id) orelse invariant("an immutable capture has no callable producer record");
-                const worker = self.retained.workers.get(callable.identity) orelse invariant("an immutable capture has no worker producer record");
-                break :blk .{ .callable = .{ .worker = .{ .local = worker }, .captures = try self.span(callable.words) } };
+                const worker: CaptureWorker = if (self.retained.workers.get(callable.identity)) |local| .{ .local = local } else .linked(self.retained.program, self.retained.program.imported_procs.get(callable.identity) orelse
+                    invariant("an immutable capture has no worker producer record"));
+                break :blk .{ .callable = .{ .worker = worker, .captures = try self.span(callable.words) } };
             },
             .table => |id| blk: {
                 const ordinal = producer.captured_tables.get(id) orelse invariant("an immutable capture has no table producer record");
                 const table = producer.unfilled_tables.items[ordinal];
-                break :blk .{ .table = .{ .worker = .{ .local = table.worker }, .inputs = try self.span(table.inputs) } };
+                break :blk .{ .table = .{ .worker = .ofProc(self.retained.program, table.worker), .inputs = try self.span(table.inputs) } };
             },
             .zero => .zero,
             .node, .int => invariant("a function table input captures neither a descriptor nor a callable"),
@@ -545,7 +557,7 @@ pub const Retained = struct {
                 graph = metadata.graph;
             } else {
                 const table_words = switch (source) {
-                    .local => |id| (program.worker(id).needs orelse invariant("a captured table has no declared needs")).wordCount(),
+                    .local => |id| (try program.tableNeeds(program.worker(id).proc)).wordCount(),
                     .imported => |foreign| foreign.function.table_words,
                 };
                 const index = readOrdinal(address + LIR.tableEntryOffset(table_words, program.static_descs.width.bytes()));
@@ -1686,6 +1698,24 @@ const Encoder = struct {
         }
     }
 
+    /// The worker whose procedure is `proc`, as a needs list names it: by
+    /// its procedure alone, which is all a table reads of a worker its own
+    /// object defines, then by its encoding, for a reader that lowers the
+    /// worker itself or names it in a stored function.
+    fn neededWorker(self: *Encoder, proc: LIR.LirProcSpecId) Allocator.Error!void {
+        const program = self.program;
+        const id = program.proc_workers.get(proc) orelse invariant("a needs list this lowering declared names a procedure of no worker");
+        const spec = program.result.store.getProcSpecImmediate(proc);
+        try self.bytes.appendSlice(self.allocator, &spec.identity.bytes);
+        try self.bytes.append(self.allocator, @backingInt(spec.abi));
+        try self.module(program.worker(id).module);
+        const size_at = self.bytes.items.len;
+        try self.word(0);
+        const start = self.bytes.items.len;
+        try self.worker(id);
+        std.mem.writeInt(u32, self.bytes.items[size_at..][0..4], @intCast(self.bytes.items.len - start), .little);
+    }
+
     fn worker(self: *Encoder, id: WorkerId) Allocator.Error!void {
         const program = self.program;
         const record = program.worker(id).*;
@@ -2011,6 +2041,28 @@ const Decoder = struct {
         };
     }
 
+    /// The procedure of a worker a needs list names (`Encoder.neededWorker`).
+    /// One an object this unit imports defines is linked by its identity.
+    /// Any other is set up from its encoding: a worker each unit lowers for
+    /// itself, and a literal argument or polymorphic constant instance,
+    /// whose worker is the one this lowering's own roots give it.
+    fn neededWorker(self: *Decoder) Allocator.Error!LIR.LirProcSpecId {
+        const program = self.program;
+        const unit = program.moduleUnit() orelse invariant("another object's needs list was read outside a module unit");
+        const identity: LIR.ProcIdentity = .{ .bytes = self.take(32)[0..32].* };
+        const abi: LIR.ProcAbi = @fromBackingInt(@intCast(self.byte()));
+        const module_index = self.module();
+        const len = self.word();
+        const encoded = self.take(len);
+        const linked = switch (@as(Tag, @fromBackingInt(@intCast(encoded[0])))) {
+            .template, .template_list_int, .lambda, .adapter, .default, .method_entry, .structural, .structural_map, .crash_dictionary, .codec, .callable_eval_entry, .inspect_use => unit.imports.get(identity) != null,
+            .literal_thunk, .root_slot, .constant_instance => false,
+        };
+        if (linked) return try program.linkWorker(identity, module_index, abi, .{ .bytes = encoded, .modules = self.modules, .types = self.table });
+        var reader = Decoder{ .program = program, .link_names = true, .bytes = encoded, .modules = self.modules, .table = self.table };
+        return program.worker(try reader.worker()).proc;
+    }
+
     fn worker(self: *Decoder) Allocator.Error!WorkerId {
         return try self.workerAs(.value);
     }
@@ -2197,8 +2249,8 @@ pub fn decode(b: *body.Builder, recipe: []const u8) Allocator.Error!Decoded {
                 }
                 break :blk .{ .desc = .{ .ty = desc.ty, .scoped = scoped, .substitute_inputs = false } };
             },
-            .callable => |callable| .{ .callable = .{ .entry = try callable.worker.resolve(b.program), .captures = try captureOperands(arena, words, callable.captures) } },
-            .table => |table| .{ .table = .{ .worker = try table.worker.resolve(b.program), .inputs = try captureOperands(arena, words, table.inputs) } },
+            .callable => |callable| .{ .callable = .{ .entry = b.program.worker(try callable.worker.resolve(b.program)).proc, .captures = try captureOperands(arena, words, callable.captures) } },
+            .table => |table| .{ .table = .{ .worker = b.program.worker(try table.worker.resolve(b.program)).proc, .inputs = try captureOperands(arena, words, table.inputs) } },
             .zero => continue,
         };
         try b.recipes.set(word.recipe, recipe_node);
@@ -2536,13 +2588,15 @@ pub const NeedsUse = enum { exported, compared };
 /// the encoding of a stored function's recipe: its types and workers named
 /// by module link identities, never by this lowering's ids or a checked
 /// snapshot that can change while the native object stays reusable. Caller frees.
-pub fn encodeNeeds(allocator: Allocator, program: *Program, needs: Tables.Needs, use: NeedsUse) Allocator.Error![]const u8 {
+/// `layout`, where the worker's inputs are, leads it, so a reader has it
+/// without decoding the list (`needsLayout`).
+pub fn encodeNeeds(allocator: Allocator, program: *Program, layout_: Tables.InputLayout, needs: Tables.Needs, use: NeedsUse) Allocator.Error![]const u8 {
     var encoder = Encoder{ .allocator = allocator, .program = program, .link_names = true, .proc_identities = true, .link_templates = switch (use) {
         .exported => .exported,
         .compared => null,
     } };
     defer encoder.deinit();
-    try encoder.word(needs.input_count);
+    if (needs.input_count != layout_.inputCount()) invariant("a needs list's inputs differ from its worker's");
     try encoder.word(@intCast(needs.recipes.len));
     for (needs.recipes) |recipe| {
         try encoder.bytes.append(allocator, @backingInt(std.meta.activeTag(recipe)));
@@ -2566,11 +2620,11 @@ pub fn encodeNeeds(allocator: Allocator, program: *Program, needs: Tables.Needs,
                 try encodeOperands(&encoder, args.elems);
             },
             .callable => |callable| {
-                try encoder.worker(callable.entry);
+                try encoder.neededWorker(callable.entry);
                 try encodeOperands(&encoder, callable.captures);
             },
             .table => |table| {
-                try encoder.worker(table.worker);
+                try encoder.neededWorker(table.worker);
                 try encodeOperands(&encoder, table.inputs);
             },
             .tag_index => |tag| {
@@ -2606,7 +2660,39 @@ pub fn encodeNeeds(allocator: Allocator, program: *Program, needs: Tables.Needs,
         try encoder.word(entry.word);
         try encoder.bytes.append(allocator, @intCast(entry.ops.bits.mask));
     }
-    return try encoder.finish();
+    const list = try encoder.finish();
+    defer allocator.free(list);
+    const bytes = try allocator.alloc(u8, needs_layout_len + list.len);
+    for (needsLayoutWords(layout_), 0..) |value, index| std.mem.writeInt(u32, bytes[index * 4 ..][0..4], value, .little);
+    @memcpy(bytes[needs_layout_len..], list);
+    return bytes;
+}
+
+fn needsLayoutWords(layout_: Tables.InputLayout) [7]u32 {
+    return .{
+        @intFromBool(layout_.scope_table),
+        layout_.inherited.descs,
+        layout_.inherited.dicts,
+        layout_.inherited.literals,
+        layout_.own.descs,
+        layout_.own.dicts,
+        layout_.own.literals,
+    };
+}
+
+/// The bytes of the input layout leading an encoded needs list.
+const needs_layout_len = 7 * 4;
+
+/// Where the inputs of the worker whose needs list `encodeNeeds` wrote as
+/// `bytes` are.
+pub fn needsLayout(bytes: []const u8) Tables.InputLayout {
+    var words: [7]u32 = undefined;
+    for (&words, 0..) |*value, index| value.* = std.mem.readInt(u32, bytes[index * 4 ..][0..4], .little);
+    return .{
+        .scope_table = words[0] != 0,
+        .inherited = .{ .descs = words[1], .dicts = words[2], .literals = words[3] },
+        .own = .{ .descs = words[4], .dicts = words[5], .literals = words[6] },
+    };
 }
 
 fn encodeOperands(encoder: *Encoder, operands: []const Tables.Operand) Allocator.Error!void {
@@ -2639,11 +2725,15 @@ fn encodeOperand(encoder: *Encoder, operand: Tables.Operand) Allocator.Error!voi
 /// Link identities bind the records to the current checked module graph.
 pub fn decodeNeeds(program: *Program, bytes: []const u8) Allocator.Error!Tables.Needs {
     const arena = program.arena.allocator();
-    var decoder = Decoder{ .program = program, .link_names = true, .bytes = bytes };
+    var decoder = Decoder{ .program = program, .link_names = true, .bytes = bytes[needs_layout_len..] };
     decoder.readModules();
     try decoder.readTable();
-    defer program.allocator.free(decoder.table);
-    const input_count = decoder.word();
+    // The workers the list names keep their encodings, which index the table
+    // (`lower.LinkedWorker`).
+    const type_table = decoder.table;
+    defer program.allocator.free(type_table);
+    decoder.table = try arena.dupe(TypeId, type_table);
+    const input_count = needsLayout(bytes).inputCount();
     const recipes = try arena.alloc(Tables.Recipe, decoder.word());
     for (recipes) |*recipe| {
         const tag: std.meta.Tag(Tables.Recipe) = @fromBackingInt(@intCast(decoder.byte()));
@@ -2667,11 +2757,11 @@ pub fn decodeNeeds(program: *Program, bytes: []const u8) Allocator.Error!Tables.
                 break :blk .{ .args_desc = .{ .leading = leading, .elems = try decodeOperands(&decoder), .capture_record = capture_record } };
             },
             .callable => blk: {
-                const entry = try decoder.worker();
+                const entry = try decoder.neededWorker();
                 break :blk .{ .callable = .{ .entry = entry, .captures = try decodeOperands(&decoder) } };
             },
             .table => blk: {
-                const worker = try decoder.worker();
+                const worker = try decoder.neededWorker();
                 break :blk .{ .table = .{ .worker = worker, .inputs = try decodeOperands(&decoder) } };
             },
             .tag_index => blk: {
@@ -2783,7 +2873,7 @@ fn captureSerializationScratchCase(allocator: Allocator) (Allocator.Error || err
     const desc: StaticDescs.CaptureWord = .{ .scoped_desc = .{ .ty = ty, .scope = @fromBackingInt(1) } };
     try producer.unfilled_tables.ensureUnusedCapacity(setup, 1);
     producer.unfilled_tables.appendAssumeCapacity(.{
-        .worker = worker_id,
+        .worker = program.worker(worker_id).proc,
         .inputs = try setup.dupe(StaticDescs.CaptureWord, &.{ desc, .{ .table = 5 } }),
         .reserved = .{ .slot = @fromBackingInt(5), .node = 5 },
         .index = 0,

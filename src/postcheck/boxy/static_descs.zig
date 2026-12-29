@@ -176,9 +176,10 @@ pub const StaticDescs = struct {
     /// A set of descriptor-guided operations.
     pub const OpSet = std.EnumSet(DescOp);
 
-    /// A table reserved by `table` whose words its worker's needs give.
+    /// A table reserved by `table` whose words the needs of the worker whose
+    /// procedure is `worker` give.
     /// `index` is its position among the reserved tables.
-    pub const UnfilledTable = struct { worker: WorkerId, inputs: []const CaptureWord, reserved: Reserved, index: u32 };
+    pub const UnfilledTable = struct { worker: LIR.LirProcSpecId, inputs: []const CaptureWord, reserved: Reserved, index: u32 };
 
     pub const CapturedCallable = struct { identity: LIR.ProcIdentity, words: []const CaptureWord };
     pub const CapturedRecord = struct { leading: u32, elems: []const CaptureWord, reserved: Reserved };
@@ -541,13 +542,13 @@ pub const StaticDescs = struct {
         return self.args_desc_sizes.get(node) orelse types.invariant("a step slot's capture descriptor is no argument-record descriptor");
     }
 
-    /// The type table of `worker` at the inputs `inputs`, reserved on first
-    /// request: its words are filled once its worker's needs are known
+    /// The type table of the worker whose procedure is `worker` at the inputs
+    /// `inputs`, reserved on first request: its words are filled once its worker's needs are known
     /// (`fillTable`), and until then the table is one of the unfilled ones
     /// (`nextUnfilledTable`). Tables address one another and the
     /// dictionaries that capture them, so a table is reserved before any
     /// table it reaches is filled.
-    pub fn table(self: *StaticDescs, worker: WorkerId, inputs: []const CaptureWord) Allocator.Error!Reserved {
+    pub fn table(self: *StaticDescs, worker: LIR.LirProcSpecId, inputs: []const CaptureWord) Allocator.Error!Reserved {
         var key: std.ArrayList(u8) = .empty;
         defer key.deinit(self.allocator);
         try appendKeyWord(self.allocator, &key, @backingInt(worker));
@@ -568,7 +569,7 @@ pub const StaticDescs = struct {
         return reserved;
     }
 
-    /// The worker and inputs of the table at node `node`.
+    /// The worker's procedure and inputs of the table at node `node`.
     pub fn tableRecord(self: *const StaticDescs, node: ExportIndex) UnfilledTable {
         const ordinal = self.captured_tables.get(node) orelse types.invariant("a table word names no reserved table");
         return self.unfilled_tables.items[ordinal];
@@ -984,7 +985,7 @@ pub const StaticDescs = struct {
                         self.extra_nodes += 1;
                         const structural_id = try program_.structuralWorker(modules[position], structural.method);
                         const worker = program_.worker(structural_id).*;
-                        nodes[position] = try self.staticCallableOf(owner, 16 + self.extra_nodes, worker.proc, &.{.{ .table = (try self.table(structural_id, &.{.{ .desc = structural.over }})).node }});
+                        nodes[position] = try self.staticCallableOf(owner, 16 + self.extra_nodes, worker.proc, &.{.{ .table = (try self.table(worker.proc, &.{.{ .desc = structural.over }})).node }});
                     },
                     .crash => |kind| nodes[position] = try self.crashDictionary(owner, modules[position], kind),
                     // The method needs one only a use's evidence names. A
@@ -1026,7 +1027,7 @@ pub const StaticDescs = struct {
                     var words: std.ArrayList(CaptureWord) = .empty;
                     defer words.deinit(self.allocator);
                     try words.append(self.allocator, .{ .callable = nodes[position] });
-                    if (descs.len != 0) try words.append(self.allocator, .{ .table = (try self.table(adapter, descs)).node });
+                    if (descs.len != 0) try words.append(self.allocator, .{ .table = (try self.table(program_.worker(adapter).proc, descs)).node });
                     self.extra_nodes += 1;
                     adapted_node.* = try self.staticCallableOf(owner, 16 + self.extra_nodes, program_.worker(adapter).proc, words.items);
                 },
@@ -1051,7 +1052,7 @@ pub const StaticDescs = struct {
             if (words.items.len == 0) {
                 try self.fillStaticCallable(nodes[position], proc, &.{});
             } else {
-                const entry_table = try self.table(entries[position], words.items);
+                const entry_table = try self.table(proc, words.items);
                 try self.fillStaticCallable(nodes[position], proc, &.{.{ .table = entry_table.node }});
             }
         }
@@ -2681,7 +2682,7 @@ test "type tables are reserved once per worker and inputs, then filled" {
         try fixture.init(width);
         defer fixture.deinit();
         const number = try fixture.store.primitive(.u64);
-        const worker: WorkerId = @fromBackingInt(4);
+        const worker: LIR.LirProcSpecId = @fromBackingInt(4);
         const inputs = [_]StaticDescs.CaptureWord{ .{ .desc = number }, .zero };
         const reserved = try fixture.descs.table(worker, &inputs);
         try std.testing.expectEqual(reserved, try fixture.descs.table(worker, &inputs));

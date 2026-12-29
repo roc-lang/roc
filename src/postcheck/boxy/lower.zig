@@ -800,6 +800,20 @@ pub const Worker = struct {
     }
 };
 
+/// A worker of another object that a needs list names: the list's encoding of
+/// it, which stands for the worker where a stored function's capture graph
+/// names it.
+pub const LinkedWorker = struct { bytes: []const u8, modules: []const [32]u8, types: []const TypeId };
+
+/// What filling a table reads of a worker another object defines.
+const ImportedTable = struct {
+    layout: Tables.InputLayout,
+    /// Its needs list as its object exports it (`StoredFn.encodeNeeds`).
+    encoded: []const u8,
+    /// `encoded` in this lowering, decoded when its first table is filled.
+    needs: ?Tables.Needs = null,
+};
+
 fn hashWord(hasher: *base.TypeDigestHasher, value: u32) void {
     var bytes: [4]u8 = undefined;
     std.mem.writeInt(u32, &bytes, value, .little);
@@ -1080,6 +1094,18 @@ pub const Program = struct {
     result: LirProgram.Result,
     static_descs: StaticDescs,
     workers: std.ArrayList(Worker) = .empty,
+    /// The worker each procedure is of.
+    proc_workers: collections.DenseMapUnmanaged(LIR.LirProcSpecId, WorkerId) = .empty,
+    /// The procedure of each worker another module's object defines that
+    /// this lowering names, by identity: one procedure whether a body names
+    /// the worker or only a needs list does.
+    imported_procs: std.AutoHashMapUnmanaged(LIR.ProcIdentity, LIR.LirProcSpecId) = .empty,
+    /// What another object's needs lists say of the workers they name
+    /// (`LinkedWorker`), by procedure.
+    linked_workers: collections.DenseMapUnmanaged(LIR.LirProcSpecId, LinkedWorker) = .empty,
+    /// What filling a table reads of each imported worker with a type table
+    /// (`ImportedTable`), by procedure.
+    imported_tables: collections.DenseMapUnmanaged(LIR.LirProcSpecId, ImportedTable) = .empty,
     worker_ids: std.AutoHashMapUnmanaged(WorkerKey, WorkerId) = .empty,
     /// Different roots can store the same value at the same type. In a
     /// module unit those restores name one procedure, not one per root.
@@ -1856,7 +1882,14 @@ pub const Program = struct {
     /// module's own object under its content identity, and reached with the
     /// backend's Roc convention (`LIR.LirProcSpec.linked`).
     fn addImportedProc(self: *Program, identity: LIR.ProcIdentity, module_index: ModuleIndex, abi: LIR.ProcAbi) Allocator.Error!LIR.LirProcSpecId {
-        return try self.result.store.addProcSpec(.{
+        const entry = try self.imported_procs.getOrPut(self.allocator, identity);
+        if (entry.found_existing) {
+            const known = self.result.store.getProcSpecImmediate(entry.value_ptr.*);
+            if (known.abi != abi) invariant("an imported worker's procedure was named with two calling conventions");
+            return entry.value_ptr.*;
+        }
+        errdefer _ = self.imported_procs.remove(identity);
+        entry.value_ptr.* = try self.result.store.addProcSpec(.{
             .name = self.result.store.freshSyntheticSymbol(),
             .identity = identity,
             .emission_unit = LIR.EmissionUnit.module(@backingInt(module_index)),
@@ -1866,6 +1899,75 @@ pub const Program = struct {
             .external = true,
             .linked = true,
         }, base.SourceLoc.none);
+        return entry.value_ptr.*;
+    }
+
+    /// The procedure of the worker of `identity` that a needs list of
+    /// another object names. Nothing here calls it: static data holds its
+    /// address, or a table of it is filled. So only its procedure is
+    /// declared, and `named` keeps the list's encoding of the worker for a
+    /// stored function's capture graph, which names it again.
+    pub fn linkWorker(self: *Program, identity: LIR.ProcIdentity, module_index: ModuleIndex, abi: LIR.ProcAbi, named: LinkedWorker) Allocator.Error!LIR.LirProcSpecId {
+        const proc = try self.addImportedProc(identity, module_index, abi);
+        const entry = try self.linked_workers.getOrPut(self.allocator, proc);
+        if (!entry.found_existing) entry.value_ptr.* = named;
+        return proc;
+    }
+
+    /// Append `record`, whose id is the count of workers before it.
+    pub fn appendWorker(self: *Program, record: Worker) Allocator.Error!void {
+        const id: WorkerId = @fromBackingInt(@intCast(self.workers.items.len));
+        try self.workers.ensureUnusedCapacity(self.allocator, 1);
+        const of_proc = try self.proc_workers.getOrPut(self.allocator, record.proc);
+        if (of_proc.found_existing) invariant("two workers have one procedure");
+        of_proc.value_ptr.* = id;
+        self.workers.appendAssumeCapacity(record);
+    }
+
+    /// Where the scope inputs of the worker whose procedure is `proc` are
+    /// (`inputLayout`).
+    fn tableLayout(self: *Program, proc: LIR.LirProcSpecId) Allocator.Error!Tables.InputLayout {
+        if (self.result.store.getProcSpecImmediate(proc).linked) return (try self.importedTable(proc)).layout;
+        return self.inputLayout(self.proc_workers.get(proc) orelse invariant("a type table's procedure is no worker's"));
+    }
+
+    /// The needs list of the worker whose procedure is `proc`: the one its
+    /// lowering declared, or the one its own object exports.
+    pub fn tableNeeds(self: *Program, proc: LIR.LirProcSpecId) Allocator.Error!Tables.Needs {
+        if (self.result.store.getProcSpecImmediate(proc).linked) {
+            const imported = try self.importedTable(proc);
+            if (imported.needs) |needs| return needs;
+            const needs = try StoredFn.decodeNeeds(self, imported.encoded);
+            // Decoding links the workers the list names, which can add
+            // imported tables.
+            self.imported_tables.getPtr(proc).?.needs = needs;
+            return needs;
+        }
+        const id = self.proc_workers.get(proc) orelse invariant("a type table's procedure is no worker's");
+        // Tables are filled once the worklist is empty, so every worker
+        // something called is lowered.
+        if (!self.worker(id).lowered) invariant("a type table names a worker nothing lowers");
+        return self.worker(id).needs orelse invariant("a type table names a worker without needs");
+    }
+
+    /// What the object defining imported procedure `proc` exports of its
+    /// worker's type tables, its needs list still encoded.
+    fn importedTable(self: *Program, proc: LIR.LirProcSpecId) Allocator.Error!*ImportedTable {
+        const entry = try self.imported_tables.getOrPut(self.allocator, proc);
+        if (entry.found_existing) return entry.value_ptr;
+        const unit = self.moduleUnit() orelse invariant("an imported worker outside a module unit");
+        const interface = unit.imports.get(self.result.store.getProcSpecImmediate(proc).identity) orelse
+            invariant("a type table names a worker of an imported module whose object exports no such worker");
+        if (std.debug.runtime_safety and !interface.procedure) invariant("a type table names a template its module's object names but does not emit (`recordScopeTemplates`)");
+        if (interface.table_needs.len == 0) invariant("an imported worker with inputs exports no needs");
+        if (std.debug.runtime_safety and !interface.visible) invariant("a type table names a worker its module's export digest leaves out (`recordExports`)");
+        entry.value_ptr.* = .{ .layout = StoredFn.needsLayout(interface.table_needs), .encoded = interface.table_needs };
+        if (std.debug.runtime_safety) {
+            if (self.proc_workers.get(proc)) |id| {
+                if (!std.meta.eql(self.inputLayout(id), entry.value_ptr.layout)) invariant("an imported worker's inputs differ from those its object exports");
+            }
+        }
+        return entry.value_ptr;
     }
 
     /// The immediate types whose descriptors compose `ty`'s. This is the
@@ -1959,6 +2061,10 @@ pub const Program = struct {
         self.store.deinit();
         self.modules.deinit();
         self.workers.deinit(self.allocator);
+        self.proc_workers.deinit(self.allocator);
+        self.imported_procs.deinit(self.allocator);
+        self.linked_workers.deinit(self.allocator);
+        self.imported_tables.deinit(self.allocator);
         self.worker_ids.deinit(self.allocator);
         self.restores_by_identity.deinit(self.allocator);
         self.scope_owner_tables.deinit(self.allocator);
@@ -2221,7 +2327,7 @@ pub const Program = struct {
             .args = .empty(),
             .ret_layout = .zst,
         }, self.templateLoc(module_index, template));
-        try self.workers.append(self.allocator, .{
+        try self.appendWorker(.{
             .key = key,
             .proc = proc,
             .module = module_index,
@@ -2303,7 +2409,7 @@ pub const Program = struct {
         int_worker.queued = false;
         int_worker.lowered = generic.imported;
         int_worker.needs = null;
-        try self.workers.append(self.allocator, int_worker);
+        try self.appendWorker(int_worker);
         try self.worker_ids.put(self.allocator, key, id);
         if (generic.imported) try self.declareImportedTemplateSignature(id);
         return id;
@@ -2762,7 +2868,7 @@ pub const Program = struct {
             .ret_layout = .zst,
             .abi = abi,
         }, base.SourceLoc.none);
-        try self.workers.append(self.allocator, .{
+        try self.appendWorker(.{
             .key = key,
             .proc = proc,
             .module = outer_worker.module,
@@ -2872,7 +2978,7 @@ pub const Program = struct {
         variant.lowered = false;
         variant.queued = false;
         variant.needs = null;
-        try self.workers.append(self.allocator, variant);
+        try self.appendWorker(variant);
         try self.worker_ids.put(self.allocator, key, id);
         try self.worklist.append(self.allocator, id);
         return id;
@@ -2917,7 +3023,7 @@ pub const Program = struct {
         variant.slot_fills = .empty;
         variant.lowered = true;
         variant.queued = true;
-        try self.workers.append(self.allocator, variant);
+        try self.appendWorker(variant);
         try self.worker_ids.put(self.allocator, key, id);
         try self.declareImportedTemplateSignature(id);
         // The slot follows the explicit arguments and the table.
@@ -3031,9 +3137,9 @@ pub const Program = struct {
     /// from its worker's needs at its inputs, as `fillTable` evaluated it.
     fn tableWordAt(self: *Program, table: u32, index: u32) Allocator.Error!StaticDescs.CaptureWord {
         const record = self.static_descs.tableRecord(table);
-        const needs = self.worker(record.worker).needs orelse invariant("a filled type table's worker has no needs");
+        const needs = try self.tableNeeds(record.worker);
         if (index < needs.input_count) return record.inputs[index];
-        var evaluation = Tables.Evaluation.init(self, .{ .needs = &needs }, record.inputs, self.inputLayout(record.worker), .{ .table = table });
+        var evaluation = Tables.Evaluation.init(self, .{ .needs = &needs }, record.inputs, try self.tableLayout(record.worker), .{ .table = table });
         defer evaluation.deinit();
         return try evaluation.word(needs.slots[index - needs.input_count]);
     }
@@ -4499,7 +4605,7 @@ pub const Program = struct {
             .ret_layout = .zst,
             .abi = .erased_record,
         }, base.SourceLoc.none);
-        try self.workers.append(self.allocator, .{
+        try self.appendWorker(.{
             .key = key,
             .proc = proc,
             .module = outer_worker.module,
@@ -4574,7 +4680,7 @@ pub const Program = struct {
             .args = .empty(),
             .ret_layout = .zst,
         }, base.SourceLoc.none);
-        try self.workers.append(self.allocator, .{
+        try self.appendWorker(.{
             .key = key,
             .proc = proc,
             .module = module_index,
@@ -4613,7 +4719,7 @@ pub const Program = struct {
             .args = .empty(),
             .ret_layout = .zst,
         }, base.SourceLoc.none);
-        try self.workers.append(self.allocator, .{
+        try self.appendWorker(.{
             .key = key,
             .proc = proc,
             .module = module_index,
@@ -4647,7 +4753,7 @@ pub const Program = struct {
             .ret_layout = .zst,
             .is_static_initializer = true,
         }, base.SourceLoc.none);
-        try self.workers.append(self.allocator, .{
+        try self.appendWorker(.{
             .key = key,
             .proc = proc,
             .module = module_index,
@@ -4684,7 +4790,7 @@ pub const Program = struct {
             .args = .empty(),
             .ret_layout = .zst,
         }, base.SourceLoc.none);
-        try self.workers.append(self.allocator, .{
+        try self.appendWorker(.{
             .key = key,
             .proc = proc,
             .module = module_index,
@@ -4753,7 +4859,7 @@ pub const Program = struct {
             .args = .empty(),
             .ret_layout = .zst,
         }, base.SourceLoc.none);
-        try self.workers.append(self.allocator, .{
+        try self.appendWorker(.{
             .key = key,
             .proc = proc,
             .module = module_index,
@@ -4772,7 +4878,7 @@ pub const Program = struct {
     fn addImportedErasedWorker(self: *Program, key: WorkerKey, module_index: ModuleIndex, scheme_vars: []const checked.CheckedTypeId, params: []const TypeId, ret: TypeId, identity: LIR.ProcIdentity) Allocator.Error!WorkerId {
         const id: WorkerId = @fromBackingInt(@intCast(self.workers.items.len));
         const proc = try self.addImportedProc(identity, module_index, .erased_record);
-        try self.workers.append(self.allocator, .{
+        try self.appendWorker(.{
             .key = key,
             .proc = proc,
             .module = module_index,
@@ -5011,7 +5117,7 @@ pub const Program = struct {
             .ret_layout = .zst,
             .abi = .erased_record,
         }, base.SourceLoc.none);
-        try self.workers.append(self.allocator, .{
+        try self.appendWorker(.{
             .key = key,
             .proc = proc,
             .module = module_index,
@@ -5528,9 +5634,9 @@ pub const Program = struct {
             if (original == id) continue;
             const variant_needs = self.worker(id).needs orelse continue;
             const original_needs = self.worker(original).needs orelse invariant("a lowered reuse variant's original has no needs");
-            const variant_bytes = try StoredFn.encodeNeeds(self.allocator, self, variant_needs, .compared);
+            const variant_bytes = try StoredFn.encodeNeeds(self.allocator, self, self.inputLayout(id), variant_needs, .compared);
             defer self.allocator.free(variant_bytes);
-            const original_bytes = try StoredFn.encodeNeeds(self.allocator, self, original_needs, .compared);
+            const original_bytes = try StoredFn.encodeNeeds(self.allocator, self, self.inputLayout(original), original_needs, .compared);
             defer self.allocator.free(original_bytes);
             if (!std.mem.eql(u8, variant_bytes, original_bytes)) invariant("a reuse variant's table needs differ from its original's");
         }
@@ -5541,28 +5647,12 @@ pub const Program = struct {
     /// worker's needs demand of a word is demanded of the descriptor the
     /// word holds here.
     fn fillTable(self: *Program, unfilled: StaticDescs.UnfilledTable) Allocator.Error!void {
-        // Tables are filled once the worklist is empty, so every worker
-        // something called is lowered or imported.
-        const target = self.worker(unfilled.worker);
-        if (!target.lowered) invariant("a type table names a worker nothing lowers");
-        // Another object's worker is filled from the needs its object
-        // exports.
-        if (target.imported and target.needs == null) {
-            const unit = self.moduleUnit() orelse invariant("an imported worker outside a module unit");
-            const interface = unit.imports.get(self.result.store.getProcSpecImmediate(target.proc).identity) orelse
-                invariant("a type table names a worker of an imported module whose object exports no such worker");
-            if (std.debug.runtime_safety and !interface.procedure) invariant("a type table names a template its module's object names but does not emit (`recordScopeTemplates`)");
-            if (interface.table_needs.len == 0) invariant("an imported worker with inputs exports no needs");
-            if (std.debug.runtime_safety and !interface.visible) invariant("a type table names a worker its module's export digest leaves out (`recordExports`)");
-            const decoded = try StoredFn.decodeNeeds(self, interface.table_needs);
-            self.worker(unfilled.worker).needs = decoded;
-        }
-        const needs = self.worker(unfilled.worker).needs orelse invariant("a type table names a worker without needs");
+        const needs = try self.tableNeeds(unfilled.worker);
         if (unfilled.inputs.len != needs.input_count) invariant("a type table's inputs differ from its worker's");
         const words = try self.allocator.alloc(StaticDescs.CaptureWord, needs.wordCount());
         defer self.allocator.free(words);
         @memcpy(words[0..needs.input_count], unfilled.inputs);
-        var evaluation = Tables.Evaluation.init(self, .{ .needs = &needs }, unfilled.inputs, self.inputLayout(unfilled.worker), .{ .table = unfilled.reserved.node });
+        var evaluation = Tables.Evaluation.init(self, .{ .needs = &needs }, unfilled.inputs, try self.tableLayout(unfilled.worker), .{ .table = unfilled.reserved.node });
         defer evaluation.deinit();
         for (words[needs.input_count..], needs.slots) |*slot_word, recipe| slot_word.* = try evaluation.word(recipe);
         try self.static_descs.fillTable(unfilled, words);
@@ -5691,7 +5781,7 @@ pub const Program = struct {
         var at = index;
         while (true) {
             const record = self.static_descs.tableRecord(node);
-            switch (self.inputLayout(record.worker).locate(at)) {
+            switch ((try self.tableLayout(record.worker)).locate(at)) {
                 .input => |input| return record.inputs[input],
                 .inherited => |inherited| {
                     node = try self.scopeOwnerTable(creatorTableOf(record));
@@ -5721,7 +5811,7 @@ pub const Program = struct {
         const owner = while (true) {
             if (self.scope_owner_tables.get(node)) |known| break known;
             const record = self.static_descs.tableRecord(node);
-            if (!self.inputLayout(record.worker).passesThrough()) break node;
+            if (!(try self.tableLayout(record.worker)).passesThrough()) break node;
             try pending.append(self.allocator, node);
             node = creatorTableOf(record);
         };
@@ -6100,7 +6190,8 @@ pub fn run(allocator: Allocator, input: Input) Allocator.Error!Output {
             // An importer fills the worker's tables from its needs.
             if (worker.needs) |needs| {
                 const result_allocator = program.result.store.allocator;
-                const bytes = try StoredFn.encodeNeeds(result_allocator, program, needs, .exported);
+                const id = program.proc_workers.get(worker.proc) orelse invariant("a lowered worker's procedure is no worker's");
+                const bytes = try StoredFn.encodeNeeds(result_allocator, program, program.inputLayout(id), needs, .exported);
                 errdefer result_allocator.free(bytes);
                 try program.result.boxy_table_needs.put(result_allocator, program.result.store.getProcSpecImmediate(worker.proc).identity, bytes);
             }
@@ -6435,6 +6526,11 @@ fn recordExports(program: *Program, stored_value_workers: []const WorkerId) Allo
             try self.pending.append(self.program.allocator, id);
         }
 
+        /// The worker a needs list names by its procedure.
+        fn procedure(self: @This(), proc: LIR.LirProcSpecId) Allocator.Error!void {
+            try self.worker(self.program.proc_workers.get(proc) orelse invariant("a needs list this unit's lowering declared names a procedure of no worker"));
+        }
+
         fn template(self: @This(), module_index: ModuleIndex, ref: checked_names.ProcedureTemplateRef) Allocator.Error!void {
             const owner = self.program.moduleByKey(.{ .bytes = ref.artifact.bytes });
             if (owner.index != module_index) return;
@@ -6534,8 +6630,8 @@ fn recordExports(program: *Program, stored_value_workers: []const WorkerId) Allo
     while (pending.pop()) |id| {
         const needs = program.worker(id).needs orelse continue;
         for (needs.recipes) |recipe| switch (recipe) {
-            .callable => |callable| try visit.worker(callable.entry),
-            .table => |table| try visit.worker(table.worker),
+            .callable => |callable| try visit.procedure(callable.entry),
+            .table => |table| try visit.procedure(table.worker),
             .input, .inherited, .scope_table, .desc, .args_desc, .tag_index, .field_index, .update_plan, .rest_desc, .adapt_plan, .names_block => {},
         };
     }
