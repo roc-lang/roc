@@ -258,6 +258,50 @@ pub const BuiltinFn = enum {
         .hot_reload_erased_callable_copy,
     };
 
+    /// The LLVM builds that inline a builtin at every call, whatever the size
+    /// of the caller.
+    pub const InlinePin = enum {
+        /// LLVM's cost model decides each call.
+        none,
+        /// Speed builds. The common path is a few instructions, so a call
+        /// costs more than the work, but each copy also carries the arguments
+        /// of an out-of-line slow path, which a size build does not pay for.
+        speed_build,
+        /// Every build. On the paths that run it most, with the list already
+        /// proved unique, a copy is about as small as a call.
+        every_build,
+    };
+
+    /// The `InlinePin` of every builtin, indexed by the builtin.
+    const inline_pins = blk: {
+        var result: [@typeInfo(BuiltinFn).@"enum".field_names.len]InlinePin = @splat(.none);
+        for ([_]BuiltinFn{
+            .list_append_unsafe,
+            .list_append_range_within_unsafe,
+            .list_slack_unique,
+            .list_replace,
+            .list_owned_unique,
+            // The small-into-small path is a few word operations that only
+            // pay off in registers at the call site, and every other case is
+            // a call to its never-inlined other half. `str_append`, which
+            // generated renderings join their pieces with, is only the call
+            // to that half, so a copy of it would replace a call with a call.
+            .str_concat,
+        }) |builtin| result[@backingInt(builtin)] = .every_build;
+        // A uniqueness check and the write. Copying a shared list is a call
+        // to a never-inlined function.
+        for ([_]BuiltinFn{ .list_set, .list_swap }) |builtin| result[@backingInt(builtin)] = .speed_build;
+        break :blk result;
+    };
+
+    /// The builds that inline this builtin at every call. LLVM's cost model
+    /// alone would leave a pinned builtin out of line once its caller grows,
+    /// which is exactly where a hot loop needs it inlined. A pinned builtin
+    /// does not recurse, and leaves whatever is large out of line.
+    pub fn inlinePin(self: BuiltinFn) InlinePin {
+        return inline_pins[@backingInt(self)];
+    }
+
     /// The linker symbol this builtin is exported and resolved under.
     pub fn symbolName(self: BuiltinFn) [:0]const u8 {
         return symbol_names[@backingInt(self)];

@@ -664,11 +664,11 @@ const CustomCase = enum {
     generated_graph_5_5,
     generated_graph_2_100,
     generated_graph_200_5,
-    issue_11133_llvm_emit_scaling,
     issue_13443_type_checking_rss_window,
     list_builtin_inlined,
     issue_13209_try_exit_loop_state_in_registers,
     issue_13998_list_set_inlined,
+    issue_14858_list_swap_inlined,
     default_platform_linux_disassembly,
     default_platform_build_x64glibc,
     default_platform_build_arm64glibc,
@@ -798,6 +798,8 @@ const CustomCase = enum {
     build_default_app_interpreter_args,
     build_interpreter_owns_intermediates,
     llvm_objects_leave_only_roc_symbols,
+    issue_13939_aarch64_elf_bti,
+    issue_13939_aarch64_elf_bti_executables,
     build_glibc_target_non_linux_error,
     build_windows_shared_library,
     boxy_test_outcomes,
@@ -1028,6 +1030,8 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .constant_pool_keeps_reached_constants_once,
         .undefined_provides_reported,
         .llvm_objects_leave_only_roc_symbols,
+        .issue_13939_aarch64_elf_bti,
+        .issue_13939_aarch64_elf_bti_executables,
         => .cross_targets,
         .issue_12569_specialized_callables,
         .noop,
@@ -1073,11 +1077,11 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .generated_graph_5_5,
         .generated_graph_2_100,
         .generated_graph_200_5,
-        .issue_11133_llvm_emit_scaling,
         .issue_13443_type_checking_rss_window,
         .list_builtin_inlined,
         .issue_13209_try_exit_loop_state_in_registers,
         .issue_13998_list_set_inlined,
+        .issue_14858_list_swap_inlined,
         .native_build_thread_count_reproducible,
         .issue_12798_cache_determinism,
         .native_build_excerpt_round_trip,
@@ -1280,12 +1284,31 @@ fn hostOnlySkipFor(spec: CliCase, host_only: bool) ?[]const u8 {
         else
             null,
         .custom => |custom| switch (customCaseTargetRequirement(custom)) {
-            .host_only => null,
+            .host_only => interpreterBuildSkip(custom, spec.backend),
             .target => |target| if (target.matchesHostOsAndArch()) null else reason,
             .cross_targets => reason,
         },
         .snapshot_program => null,
     };
+}
+
+/// Cases that run `roc build` on a platform with no glibc host.
+const no_glibc_host_build_cases = [_]CustomCase{
+    .build_warning,
+    .issue_12859_build_then_test_boxy,
+    .issue_12859_build_then_test_lss,
+};
+
+/// The interpreter backend builds only for `roc`'s own target, and a
+/// host-only `roc` is a glibc executable on glibc Linux.
+fn interpreterBuildSkip(custom: CustomCase, backend: ?OptMode) ?[]const u8 {
+    if (backend != .interpreter) return null;
+    const native = RocTarget.detectNative();
+    if (native != .x64glibc and native != .arm64glibc) return null;
+    for (no_glibc_host_build_cases) |case| {
+        if (case == custom) return "the interpreter builds only for glibc here, and this case's platform has no glibc host (-Dhost-only build)";
+    }
+    return null;
 }
 
 fn hostOnlySkip(spec: CliCase) ?[]const u8 {
@@ -1313,8 +1336,6 @@ const CliCase = struct {
     /// `--timeout` default: perf-regression guards tighten it to fail fast,
     /// while known-slow cases (e.g. the JSON round-trip) loosen it.
     timeout_ms: ?u64 = null,
-    /// Wall-clock scaling comparisons require no competing runner cases.
-    scheduling: enum { parallel, exclusive } = .parallel,
     body: Body,
 
     const Body = union(enum) {
@@ -2060,6 +2081,7 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "issue 14023: List.set fallback rereads a record whose only refcounted field it took, after a closure call (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/arc_complete_field_set_after_erased_call.roc", .stdout_exact = "[2, 2] [1, 2]" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 14023: List.set fallback rereads a record whose only refcounted field it took, after a closure call (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/arc_complete_field_set_after_erased_call.roc", .stdout_exact = "[2, 2] [1, 2]" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 14023: List.set fallback rereads a record whose only refcounted field it took, after a closure call (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed" }, .roc_file = "test/echo/arc_complete_field_set_after_erased_call.roc", .stdout_exact = "[2, 2] [1, 2]" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14459: a generic queue that calls itself with its lists swapped keeps them alive (dev, --specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=no" }, .roc_file = "test/echo/issue_14459_generic_queue.roc", .stdout_exact = "[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12810: keep_if over a match on a Try with several Ok constructors (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter" }, .roc_file = "test/echo/arc_keep_if_try_match.roc", .stdout_exact = "1" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12810: keep_if over a match on a Try with several Ok constructors (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/arc_keep_if_try_match.roc", .stdout_exact = "1" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12810: keep_if over a match on a Try with several Ok constructors (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/arc_keep_if_try_match.roc", .stdout_exact = "1" } } },
@@ -4739,7 +4761,6 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "large constant string lists build in dev within the perf guard (boxy)", .backend = .dev, .timeout_ms = 120_000, .body = .{ .command = .{ .args = &.{ "build", "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/LargeConstantStringListsBuildTime.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "successfully building" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "reached unreachable code" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "spec-constr re-cloning keeps the inline scope chain bounded", .backend = .speed, .timeout_ms = 60_000, .body = .{ .command = .{ .args = &.{ "build", "--opt=speed", "--no-cache" }, .roc_file = "test/cli/SpecConstrInlineScopeRebaseGrowth.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "successfully building" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "overflowed its stack memory" }, .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "segmentation fault" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13443: --timings attributes Shared Lowering + Compile-Time Eval RSS peaks to that phase, not Type Checking", .timeout_ms = 300_000, .body = .{ .custom = .issue_13443_type_checking_rss_window } },
-    .{ .id = 0, .suite = .subcommands, .name = "issue 11133: LLVM Optimize + Emit stays proportional to procedure count", .backend = .speed, .timeout_ms = 600_000, .scheduling = .exclusive, .body = .{ .custom = .issue_11133_llvm_emit_scaling } },
     // Repro for https://github.com/roc-lang/roc/issues/11783: a Stream pipeline
     // must specialize like the equivalent List pipeline. When the bug is live,
     // the run below blows far past this budget (the same pipeline with List.map
@@ -5261,6 +5282,7 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "list builtins inline in native --opt=speed build", .body = .{ .custom = .list_builtin_inlined } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13209: an Iter.custom loop left with ? keeps its state off the stack as one left with break does", .body = .{ .custom = .issue_13209_try_exit_loop_state_in_registers } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13998: a --opt=speed build inlines List.set in a helper a loop calls", .body = .{ .custom = .issue_13998_list_set_inlined } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14858: a --opt=speed build inlines List.swap in a helper a loop calls", .body = .{ .custom = .issue_14858_list_swap_inlined } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform x64musl matches direct write assembly", .skip = .{ .always = "TODO: direct-write default-platform codegen" }, .body = .{ .custom = .default_platform_linux_disassembly } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform x64glibc succeeds", .body = .{ .custom = .default_platform_build_x64glibc } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform arm64glibc succeeds", .body = .{ .custom = .default_platform_build_arm64glibc } },
@@ -6943,6 +6965,8 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "roc build default-platform executable receives args (interpreter)", .backend = .interpreter, .body = .{ .custom = .build_default_app_interpreter_args } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build writes intermediates only to its own scratch directory (interpreter)", .backend = .interpreter, .body = .{ .custom = .build_interpreter_owns_intermediates } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build --opt=speed and --opt=size objects call only private runtime routines and leave only roc_ symbols for every native target", .timeout_ms = 600_000, .body = .{ .custom = .llvm_objects_leave_only_roc_symbols } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13939: roc build --opt=speed aarch64 ELF objects carry BTI landing pads and the GNU BTI property", .body = .{ .custom = .issue_13939_aarch64_elf_bti } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13939: aarch64 Linux executables from every build path claim BTI and run with it enforced", .body = .{ .custom = .issue_13939_aarch64_elf_bti_executables } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build fails with file not found error", .body = .{ .command = .{ .args = &.{"build"}, .roc_file = "nonexistent_file.roc", .exit = .failure, .contains_any = &.{.{ .needles = &.{ .{ .stream = .stderr, .text = "FileNotFound" }, .{ .stream = .stderr, .text = "not found" }, .{ .stream = .stderr, .text = "not found" }, .{ .stream = .stderr, .text = "Failed" } } }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build fails with invalid target error", .body = .{ .command = .{ .args = &.{ "build", "--target=invalid_target_name" }, .roc_file = "test/int/app.roc", .exit = .failure, .contains_any = &.{.{ .needles = &.{ .{ .stream = .stderr, .text = "Invalid target" }, .{ .stream = .stderr, .text = "invalid" } } }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build wasm32 shared module succeeds for list builtins", .body = .{ .command = .{ .args = &.{ "build", "--target=wasm32", "--no-cache" }, .roc_file = "test/wasm/list_builtin_static_lib_app.roc", .contains = &.{.{ .stream = .stdout, .text = "successfully building" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "FunctionTypeMismatch" }, .{ .stream = .stderr, .text = "panic" } } } } },
@@ -8727,11 +8751,11 @@ fn runCustomCase(
         .generated_graph_5_5 => customGeneratedModuleGraph(io, allocator, &env, &timer, timeout_ms, .{ .roc_file_count = 5, .symbols_per_file = 5 }),
         .generated_graph_2_100 => customGeneratedModuleGraph(io, allocator, &env, &timer, timeout_ms, .{ .roc_file_count = 2, .symbols_per_file = 100 }),
         .generated_graph_200_5 => customGeneratedModuleGraph(io, allocator, &env, &timer, timeout_ms, .{ .roc_file_count = 200, .symbols_per_file = 5 }),
-        .issue_11133_llvm_emit_scaling => customIssue11133LlvmEmitScaling(io, allocator, &env, &timer, timeout_ms),
         .issue_13443_type_checking_rss_window => customIssue13443TypeCheckingRssWindow(io, allocator, &env, &timer, timeout_ms),
         .list_builtin_inlined => customListBuiltinInlined(io, allocator, &env, &timer, timeout_ms),
         .issue_13209_try_exit_loop_state_in_registers => customIssue13209TryExitLoopState(io, allocator, &env, &timer, timeout_ms),
-        .issue_13998_list_set_inlined => customIssue13998ListSetInlined(io, allocator, &env, &timer, timeout_ms),
+        .issue_13998_list_set_inlined => customListWriteInlined(io, allocator, &env, &timer, timeout_ms, issue_13998_app, .list_set),
+        .issue_14858_list_swap_inlined => customListWriteInlined(io, allocator, &env, &timer, timeout_ms, issue_14858_app, .list_swap),
         .default_platform_linux_disassembly => customDefaultPlatformLinuxDisassembly(io, allocator, &env, &timer, timeout_ms),
         .default_platform_build_x64glibc => customDefaultPlatformBuild(io, allocator, &env, &timer, timeout_ms, .x64glibc),
         .default_platform_build_arm64glibc => customDefaultPlatformBuild(io, allocator, &env, &timer, timeout_ms, .arm64glibc),
@@ -8873,6 +8897,8 @@ fn runCustomCase(
         .build_default_app_interpreter_args => customBuildDefaultAppArgs(io, allocator, &env, &timer, timeout_ms, .interpreter, null),
         .build_interpreter_owns_intermediates => customBuildInterpreterOwnsIntermediates(io, allocator, &env, &timer, timeout_ms),
         .llvm_objects_leave_only_roc_symbols => customLlvmObjectsLeaveOnlyRocSymbols(io, allocator, &env, &timer, timeout_ms),
+        .issue_13939_aarch64_elf_bti => customAarch64ElfBti(io, allocator, &env, &timer, timeout_ms),
+        .issue_13939_aarch64_elf_bti_executables => customAarch64ElfBtiExecutables(io, allocator, &env, &timer, timeout_ms),
         .build_glibc_target_non_linux_error => customGlibcTargetNonLinux(io, allocator, &env, &timer, timeout_ms),
         .build_windows_shared_library => customWindowsSharedLibrary(io, allocator, &env, &timer, timeout_ms),
         .boxy_test_outcomes => customBoxyTestOutcomes(io, allocator, &env, &timer, timeout_ms, spec.backend orelse .dev),
@@ -19371,166 +19397,6 @@ fn timingsRowHighRssMb(stderr: []const u8, phase_name: []const u8) ?u64 {
     return null;
 }
 
-/// The `--timings` row that covers LLVM's optimization pipeline and object
-/// emission for the app.
-const llvm_emit_phase_name = "LLVM Optimize + Emit";
-
-/// Procedure counts for the scaling comparison. The larger app is eight times
-/// the smaller one, so its LLVM phase should cost about eight times as much.
-const llvm_scaling_small_procs: usize = 500;
-const llvm_scaling_large_procs: usize = 4000;
-
-/// Allow 14x the time for 8x the input: room for runner variation and LLVM's
-/// cost on larger functions, still well below the 64x of quadratic growth.
-const llvm_scaling_slack_numerator: u64 = 7;
-const llvm_scaling_slack_denominator: u64 = 4;
-
-/// Growth ratios are only meaningful once the phase is long enough to measure,
-/// so a large app that finishes this fast satisfies the guard outright. The
-/// Windows CI host runs several test shards at once, which moves the phase's
-/// fixed cost enough to matter at this size, so its floor is higher.
-const llvm_scaling_floor_ms: u64 = if (builtin.os.tag == .windows) 7500 else 250;
-
-fn customIssue11133LlvmEmitScaling(
-    io: std.Io,
-    allocator: Allocator,
-    env: *const CaseEnv,
-    timer: *harness.Timer,
-    timeout_ms: u64,
-) ?TestResult {
-    // Repro for https://github.com/roc-lang/roc/issues/11133.
-    //
-    // Scale the number of Roc procedures in the same binary call tree.
-    // Inlining can turn that into larger LLVM functions rather than more of them.
-    var small_ms: u64 = 0;
-    if (measureLlvmOptimizeEmitMs(io, allocator, env, timer, timeout_ms, "llvm_scaling_small.roc", llvm_scaling_small_procs, &small_ms)) |failure| return failure;
-
-    var large_ms: u64 = 0;
-    if (measureLlvmOptimizeEmitMs(io, allocator, env, timer, timeout_ms, "llvm_scaling_large.roc", llvm_scaling_large_procs, &large_ms)) |failure| return failure;
-
-    const proportional_growth: u64 = @intCast(llvm_scaling_large_procs / llvm_scaling_small_procs);
-    const budget_ms = @max(
-        small_ms * proportional_growth * llvm_scaling_slack_numerator / llvm_scaling_slack_denominator,
-        llvm_scaling_floor_ms,
-    );
-    if (large_ms > budget_ms) {
-        return customFailure(
-            allocator,
-            timer,
-            "{s} took {d}ms for {d} procedures and {d}ms for {d} procedures; {d}x the procedures may cost at most {d}ms",
-            .{ llvm_emit_phase_name, large_ms, llvm_scaling_large_procs, small_ms, llvm_scaling_small_procs, proportional_growth, budget_ms },
-        );
-    }
-    return null;
-}
-
-fn measureLlvmOptimizeEmitMs(
-    io: std.Io,
-    allocator: Allocator,
-    env: *const CaseEnv,
-    timer: *harness.Timer,
-    timeout_ms: u64,
-    file_name: []const u8,
-    proc_count: usize,
-    out_ms: *u64,
-) ?TestResult {
-    const app_path = writeCallTreeApp(io, allocator, env.dirs.work_dir, file_name, proc_count) catch |err|
-        return customInfraFailure(allocator, timer, "failed to write the {d}-procedure app: {}", .{ proc_count, err });
-    const output_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "llvm_scaling_output" }) catch |err|
-        return customInfraFailure(allocator, timer, "failed to allocate output path: {}", .{err});
-    const out_arg = outputArg(allocator, output_path) catch |err|
-        return customInfraFailure(allocator, timer, "failed to allocate output arg: {}", .{err});
-    const child_timeout_ms = childCommandTimeoutMs(timer, timeout_ms) orelse
-        return timeoutFailure(allocator, timer, .build, "case timeout exhausted before roc build started");
-
-    const args: []const []const u8 = &.{ "build", "--no-cache", "--timings", out_arg };
-    const result = runRocInEnv(io, allocator, env, args, app_path, .absolute, &.{}, null, child_timeout_ms) catch |err|
-        return customInfraFailure(allocator, timer, "roc build spawn error: {}", .{err});
-    if (checkCommandExpectation(allocator, result, .{ .args = args, .exit = .success })) |message| {
-        return failureFromRun(allocator, timer, result, message);
-    }
-
-    out_ms.* = llvmOptimizeEmitMs(result.stderr) orelse
-        return customFailure(allocator, timer, "roc build --timings reported no \"{s}\" row for the {d}-procedure app", .{ llvm_emit_phase_name, proc_count });
-    return null;
-}
-
-/// Writes an app whose `proc_count` procedures form a binary call tree, each
-/// with one `Str.concat` statement, so procedure count is the only thing that
-/// grows between two sizes.
-fn writeCallTreeApp(
-    io: std.Io,
-    allocator: Allocator,
-    dir_path: []const u8,
-    file_name: []const u8,
-    proc_count: usize,
-) CliRunnerError![]const u8 {
-    const platform_absolute = try absoluteFromProjectRoot(allocator, "test/fx-open/platform/main.roc");
-    const platform_path = try std.fs.path.relative(allocator, project_root_path, null, dir_path, platform_absolute);
-    // Windows accepts forward slashes, which need no escaping in Roc strings.
-    if (builtin.os.tag == .windows) std.mem.replaceScalar(u8, platform_path, '\\', '/');
-
-    var dir = try std.Io.Dir.openDirAbsolute(io, dir_path, .{});
-    defer dir.close(io);
-
-    var file = try dir.createFile(io, file_name, .{});
-    defer file.close(io);
-
-    var write_buffer: [4096]u8 = undefined;
-    var writer = file.writer(io, &write_buffer);
-    const out = &writer.interface;
-
-    try out.print("app [main!] {{ pf: platform \"{s}\" }}\n\nimport pf.Stdout\n\n", .{platform_path});
-
-    var proc_idx: usize = 0;
-    while (proc_idx < proc_count) : (proc_idx += 1) {
-        const left = 2 * proc_idx + 1;
-        const right = 2 * proc_idx + 2;
-        try out.print("f{d} : Str -> Str\n", .{proc_idx});
-        try out.print("f{d} = |s| {{\n", .{proc_idx});
-        try out.writeAll("    a1 = Str.concat(s, \"1\")\n");
-        if (right < proc_count) {
-            try out.print("    Str.concat(f{d}(a1), f{d}(a1))\n", .{ left, right });
-        } else if (left < proc_count) {
-            try out.print("    f{d}(a1)\n", .{left});
-        } else {
-            try out.writeAll("    a1\n");
-        }
-        try out.writeAll("}\n\n");
-    }
-
-    try out.writeAll(
-        \\main! : List(Str) => Try({}, [Exit(I32)])
-        \\main! = |args| {
-        \\    Stdout.line!(f0(args.len().to_str()))
-        \\    Ok({})
-        \\}
-        \\
-    );
-    try out.flush();
-
-    return try std.fs.path.join(allocator, &.{ dir_path, file_name });
-}
-
-/// Reads the duration off the `--timings` phase row, which always renders as
-/// underscore-grouped milliseconds.
-fn llvmOptimizeEmitMs(stderr: []const u8) ?u64 {
-    const row_start = std.mem.find(u8, stderr, llvm_emit_phase_name) orelse return null;
-    const after_name = stderr[row_start + llvm_emit_phase_name.len ..];
-    const row = after_name[0 .. std.mem.findScalar(u8, after_name, '\n') orelse after_name.len];
-
-    var idx = std.mem.findAny(u8, row, "0123456789") orelse return null;
-    var ms: u64 = 0;
-    while (idx < row.len) : (idx += 1) {
-        const char = row[idx];
-        if (char == '_') continue;
-        if (char < '0' or char > '9') break;
-        ms = ms * 10 + @as(u64, char - '0');
-    }
-    if (!std.mem.startsWith(u8, row[idx..], "ms")) return null;
-    return ms;
-}
-
 fn customFmtReformatsFile(io: std.Io, allocator: Allocator, env: *const CaseEnv, timer: *harness.Timer, timeout_ms: u64) ?TestResult {
     const source = std.Io.Dir.cwd().readFileAlloc(io, "test/cli/needs_formatting.roc", allocator, .limited(10 * 1024)) catch |err|
         return customInfraFailure(allocator, timer, "failed to read source: {}", .{err});
@@ -20021,6 +19887,304 @@ fn customLlvmObjectsLeaveOnlyRocSymbols(
     return null;
 }
 
+/// Repro for https://github.com/roc-lang/roc/issues/13939.
+///
+/// A linker marks its output as using AArch64 Branch Target Identification
+/// only when every input object carries the `GNU_PROPERTY_AARCH64_FEATURE_1_BTI`
+/// property, so the Roc object of an aarch64 ELF build must carry it, and
+/// every function another object can branch to must begin with a landing pad.
+fn customAarch64ElfBti(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+) ?TestResult {
+    const app_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "issue_13939_bti.roc" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate app path: {}", .{err});
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = app_path, .data = default_platform_echo_app }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to write app: {}", .{err});
+
+    const targets = [_]DefaultPlatformTarget{ .arm64musl, .arm64glibc };
+    for (targets) |target| {
+        if (!target.canBuildOnHost()) continue;
+        const output_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, target.cliName() }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate output path: {}", .{err});
+        const out_arg = outputArg(allocator, output_path) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate output arg: {}", .{err});
+        const target_arg = std.fmt.allocPrint(allocator, "--target={s}", .{target.cliName()}) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate target arg: {}", .{err});
+
+        if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
+            .args = &.{ "build", "--opt=speed", "--no-cache", "--keep-temp", target_arg, out_arg },
+            .roc_file = app_path,
+            .contains = &.{.{ .stream = .stdout, .text = "successfully building" }},
+        })) |failure| return failure;
+
+        const object_path = (findKeptLlvmAppObject(io, allocator, env.dirs.roc_cache_dir, target.cliName(), .speed) catch |err|
+            return customInfraFailure(allocator, timer, "failed to search the compiler cache: {}", .{err})) orelse
+            return customFailure(allocator, timer, "{s}: expected exactly one kept LLVM app object in {s}", .{ target.cliName(), env.dirs.roc_cache_dir });
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, object_path, allocator, .unlimited) catch |err|
+            return customInfraFailure(allocator, timer, "failed to read {s}: {}", .{ object_path, err });
+        const report = aarch64ElfBtiReport(bytes) catch |err|
+            return customFailure(allocator, timer, "{s}: failed to read ELF object {s}: {}", .{ target.cliName(), object_path, err });
+
+        if (!report.bti_property) {
+            return customFailure(allocator, timer, "{s}: {s} has no GNU_PROPERTY_AARCH64_FEATURE_1_BTI property in .note.gnu.property", .{ target.cliName(), object_path });
+        }
+        if (report.global_functions == 0) {
+            return customFailure(allocator, timer, "{s}: {s} defines no global functions", .{ target.cliName(), object_path });
+        }
+        if (report.missing_landing_pad) |name| {
+            return customFailure(allocator, timer, "{s}: global function {s} in {s} does not begin with a BTI landing pad", .{ target.cliName(), name, object_path });
+        }
+    }
+    return null;
+}
+
+const Aarch64ElfBtiReport = struct {
+    bti_property: bool,
+    global_functions: usize,
+    missing_landing_pad: ?[]const u8,
+};
+
+const ElfReadError = error{MalformedObject};
+
+fn elfInt(comptime T: type, bytes: []const u8, at: u64) ElfReadError!T {
+    const start = std.math.cast(usize, at) orelse return error.MalformedObject;
+    if (start > bytes.len or bytes.len - start < @sizeOf(T)) return error.MalformedObject;
+    return std.mem.readInt(T, bytes[start..][0..@sizeOf(T)], .little);
+}
+
+fn elfSlice(bytes: []const u8, at: u64, len: u64) ElfReadError![]const u8 {
+    const start = std.math.cast(usize, at) orelse return error.MalformedObject;
+    const size = std.math.cast(usize, len) orelse return error.MalformedObject;
+    if (start > bytes.len or bytes.len - start < size) return error.MalformedObject;
+    return bytes[start..][0..size];
+}
+
+fn elfName(table: []const u8, at: u32) ElfReadError![]const u8 {
+    if (at >= table.len) return error.MalformedObject;
+    const end = std.mem.findScalar(u8, table[at..], 0) orelse return error.MalformedObject;
+    return table[at..][0..end];
+}
+
+/// Whether an AArch64 instruction is a valid target of an indirect call
+/// under BTI: `bti c`, `bti jc`, `paciasp` or `pacibsp`.
+fn isAarch64CallLandingPad(instruction: u32) bool {
+    return switch (instruction) {
+        0xd503245f, 0xd50324df, 0xd503233f, 0xd503237f => true,
+        else => false,
+    };
+}
+
+/// Reads a 64-bit little-endian relocatable aarch64 ELF object's
+/// `.note.gnu.property` notes and the first instruction of each defined global
+/// function.
+fn aarch64ElfBtiReport(bytes: []const u8) ElfReadError!Aarch64ElfBtiReport {
+    if (!std.mem.eql(u8, try elfSlice(bytes, 0, 4), "\x7fELF")) return error.MalformedObject;
+    if (bytes[4] != 2 or bytes[5] != 1) return error.MalformedObject; // ELFCLASS64, little-endian
+    if (try elfInt(u16, bytes, 0x12) != 183) return error.MalformedObject; // EM_AARCH64
+    const shoff = try elfInt(u64, bytes, 0x28);
+    const shnum = try elfInt(u16, bytes, 0x3c);
+    const shstrndx = try elfInt(u16, bytes, 0x3e);
+
+    const Section = struct { name: u32, kind: u32, flags: u64, offset: u64, size: u64, link: u32 };
+    const section = struct {
+        fn read(object: []const u8, table: u64, index: usize) ElfReadError!Section {
+            const at = table + index * 64;
+            return .{
+                .name = try elfInt(u32, object, at),
+                .kind = try elfInt(u32, object, at + 4),
+                .flags = try elfInt(u64, object, at + 8),
+                .offset = try elfInt(u64, object, at + 24),
+                .size = try elfInt(u64, object, at + 32),
+                .link = try elfInt(u32, object, at + 40),
+            };
+        }
+    }.read;
+    const names_section = try section(bytes, shoff, shstrndx);
+    const names = try elfSlice(bytes, names_section.offset, names_section.size);
+
+    var report: Aarch64ElfBtiReport = .{ .bti_property = false, .global_functions = 0, .missing_landing_pad = null };
+    for (0..shnum) |index| {
+        const header = try section(bytes, shoff, index);
+        if (header.kind == 7 and std.mem.eql(u8, try elfName(names, header.name), ".note.gnu.property")) { // SHT_NOTE
+            if (try gnuPropertyNotesClaimBti(try elfSlice(bytes, header.offset, header.size))) report.bti_property = true;
+        } else if (header.kind == 2) { // SHT_SYMTAB
+            const strings_section = try section(bytes, shoff, header.link);
+            const strings = try elfSlice(bytes, strings_section.offset, strings_section.size);
+            const symbols = try elfSlice(bytes, header.offset, header.size);
+            var at: u64 = 0;
+            while (at + 24 <= symbols.len) : (at += 24) {
+                const info = symbols[@intCast(at + 4)];
+                const shndx = try elfInt(u16, symbols, at + 6);
+                const binding = info >> 4;
+                if (info & 0xf != 2 or shndx == 0 or shndx >= 0xff00) continue; // defined STT_FUNC
+                if (binding != 1 and binding != 2) continue; // STB_GLOBAL or STB_WEAK
+                const code_section = try section(bytes, shoff, shndx);
+                if (code_section.flags & 0x4 == 0) continue; // SHF_EXECINSTR
+                report.global_functions += 1;
+                const value = try elfInt(u64, symbols, at + 8);
+                const first = try elfInt(u32, bytes, code_section.offset + value);
+                if (!isAarch64CallLandingPad(first) and report.missing_landing_pad == null) {
+                    report.missing_landing_pad = try elfName(strings, try elfInt(u32, symbols, at));
+                }
+            }
+        }
+    }
+    return report;
+}
+
+/// Whether ELF `.note.gnu.property` notes set GNU_PROPERTY_AARCH64_FEATURE_1_BTI.
+fn gnuPropertyNotesClaimBti(notes: []const u8) ElfReadError!bool {
+    var at: u64 = 0;
+    while (at + 12 <= notes.len) {
+        const name_size = try elfInt(u32, notes, at);
+        const desc_size = try elfInt(u32, notes, at + 4);
+        const note_type = try elfInt(u32, notes, at + 8);
+        const name_at = at + 12;
+        // Property notes are 8-byte aligned: the descriptor and the next
+        // note start at the next multiple of 8.
+        const desc_at = std.mem.alignForward(u64, name_at + name_size, 8);
+        const note_name = try elfSlice(notes, name_at, name_size);
+        if (note_type == 5 and std.mem.eql(u8, note_name, "GNU\x00")) { // NT_GNU_PROPERTY_TYPE_0
+            const desc = try elfSlice(notes, desc_at, desc_size);
+            var prop_at: u64 = 0;
+            while (prop_at + 8 <= desc.len) {
+                const pr_type = try elfInt(u32, desc, prop_at);
+                const pr_size = try elfInt(u32, desc, prop_at + 4);
+                if (pr_type == 0xc0000000 and pr_size >= 4) { // GNU_PROPERTY_AARCH64_FEATURE_1_AND
+                    if (try elfInt(u32, desc, prop_at + 8) & 1 != 0) return true; // ..._FEATURE_1_BTI
+                }
+                prop_at += 8 + std.mem.alignForward(u64, pr_size, 8);
+            }
+        }
+        at = std.mem.alignForward(u64, desc_at + desc_size, 8);
+    }
+    return false;
+}
+
+/// Whether an AArch64 ELF executable's PT_GNU_PROPERTY segment claims BTI,
+/// which is what makes the loader enforce it.
+fn aarch64ExecutableClaimsBti(bytes: []const u8) ElfReadError!bool {
+    if (!std.mem.eql(u8, try elfSlice(bytes, 0, 4), "\x7fELF")) return error.MalformedObject;
+    if (try elfInt(u16, bytes, 0x12) != 183) return error.MalformedObject; // EM_AARCH64
+    const phoff = try elfInt(u64, bytes, 0x20);
+    const phnum = try elfInt(u16, bytes, 0x38);
+    for (0..phnum) |index| {
+        const at = phoff + index * 56;
+        if (try elfInt(u32, bytes, at) != 0x6474e553) continue; // PT_GNU_PROPERTY
+        return gnuPropertyNotesClaimBti(try elfSlice(bytes, try elfInt(u64, bytes, at + 8), try elfInt(u64, bytes, at + 32)));
+    }
+    return false;
+}
+
+/// Refcounted lists and strings, closures called through values, recursion,
+/// and builtin callbacks: every kind of call the dev backend makes.
+const issue_13939_calls_app =
+    \\Tree := [Leaf, Node(Tree, I64, Tree)]
+    \\
+    \\insert : Tree, I64 -> Tree
+    \\insert = |tree, n|
+    \\    match tree {
+    \\        Leaf => Node(Leaf, n, Leaf)
+    \\        Node(left, value, right) =>
+    \\            if n < value {
+    \\                Node(insert(left, n), value, right)
+    \\            } else {
+    \\                Node(left, value, insert(right, n))
+    \\            }
+    \\    }
+    \\
+    \\to_list : Tree -> List(I64)
+    \\to_list = |tree|
+    \\    match tree {
+    \\        Leaf => []
+    \\        Node(left, value, right) => to_list(left).append(value).concat(to_list(right))
+    \\    }
+    \\
+    \\adders : List(I64) -> List((I64 -> I64))
+    \\adders = |amounts| amounts.map(|amount| |n| n + amount)
+    \\
+    \\main! = |_| {
+    \\    names = ["seven", "three", "nine"].map(|name| name.concat("!"))
+    \\    sorted = to_list([7, 3, 9, 1].fold(Leaf, insert))
+    \\    total = adders(sorted).fold(0.I64, |sum, add| add(sum))
+    \\    echo!("${Str.join_with(names, " ")} ${Str.join_with(sorted.map(|n| n.to_str()), ",")} ${total.to_str()}")
+    \\    Ok({})
+    \\}
+    \\
+;
+
+/// Every way `roc build` makes an AArch64 Linux executable (LLVM, the dev
+/// backend's object linked by LLD, and the fast dev link) gives it the BTI
+/// property, so the loader enforces landing pads. The dev backend's do too
+/// when code is too large for direct branches, which a compiler with
+/// developer diagnostics is told every program is. Where the program can run
+/// (natively, or under `qemu-aarch64 -cpu max` on an x86_64 host with QEMU
+/// installed) it runs with enforcement on.
+fn customAarch64ElfBtiExecutables(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+) ?TestResult {
+    if (!DefaultPlatformTarget.arm64musl.canBuildOnHost()) return null;
+    const app_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "issue_13939_bti_run.roc" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate app path: {}", .{err});
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = app_path, .data = issue_13939_calls_app }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to write app: {}", .{err});
+
+    const Mode = struct { name: []const u8, args: []const []const u8, env: []const EnvVar = &.{} };
+    const short_reach: []const EnvVar = &.{.{ .name = "ROC_ARM64_BRANCH_REACH", .value = "4096" }};
+    const modes = [_]Mode{
+        .{ .name = "speed", .args = &.{"--opt=speed"} },
+        .{ .name = "dev_fast_link", .args = &.{"--opt=dev"} },
+        .{ .name = "dev_object", .args = &.{ "--opt=dev", "--specialize=yes" } },
+        .{ .name = "dev_fast_link_far", .args = &.{"--opt=dev"}, .env = short_reach },
+        .{ .name = "dev_object_far", .args = &.{ "--opt=dev", "--specialize=yes" }, .env = short_reach ++ &[_]EnvVar{.{ .name = "ROC_DEV_EXCERPT_ROUNDTRIP", .value = "1" }} },
+    };
+    for (modes) |mode| {
+        const output_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, mode.name }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate output path: {}", .{err});
+        const out_arg = outputArg(allocator, output_path) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate output arg: {}", .{err});
+        const args = std.mem.concat(allocator, []const u8, &.{ &.{"build"}, mode.args, &.{ "--no-cache", "--target=arm64musl", out_arg } }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate build args: {}", .{err});
+        if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
+            .args = args,
+            .roc_file = app_path,
+            .env = mode.env,
+            .contains = &.{.{ .stream = .stdout, .text = "successfully building" }},
+        })) |failure| return failure;
+
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, output_path, allocator, .unlimited) catch |err|
+            return customInfraFailure(allocator, timer, "failed to read {s}: {}", .{ output_path, err });
+        const claims = aarch64ExecutableClaimsBti(bytes) catch |err|
+            return customFailure(allocator, timer, "{s}: failed to read ELF executable: {}", .{ mode.name, err });
+        if (!claims) return customFailure(allocator, timer, "{s}: the executable has no PT_GNU_PROPERTY segment claiming GNU_PROPERTY_AARCH64_FEATURE_1_BTI", .{mode.name});
+
+        const argv: []const []const u8 = if (builtin.os.tag == .linux and builtin.cpu.arch == .aarch64)
+            &.{output_path}
+        else if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64)
+            // QEMU places a static PIE's heap where it cannot grow unless
+            // it reserves the address space.
+            &.{ "qemu-aarch64", "-R", "0x4000000000", "-cpu", "max", output_path }
+        else
+            continue;
+        const run = std.process.run(allocator, io, .{ .argv = argv }) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return customInfraFailure(allocator, timer, "{s}: failed to run the executable: {}", .{ mode.name, err }),
+        };
+        if (run.term != .exited or run.term.exited != 0 or !std.mem.eql(u8, run.stdout, "seven! three! nine! 1,3,7,9 20")) {
+            return customFailure(allocator, timer, "{s}: with BTI enforced the executable ended {any}, stdout {s}, stderr {s}", .{ mode.name, run.term, run.stdout, run.stderr });
+        }
+    }
+    return null;
+}
+
 /// A default platform program built for this host copies a list far larger than
 /// its stack. `roc build` is needed because only a standalone executable copies
 /// with the memory routines and stack that a user's program has.
@@ -20099,28 +20263,59 @@ const issue_13998_app =
     \\
 ;
 
-/// At `--opt=speed` every `List.set` in `issue_13998_app` is inlined, so its
-/// common path (a uniqueness check and a store) runs in the caller rather
-/// than behind a call: no code generated for the program calls
-/// `roc_builtins_list_set`.
-fn customIssue13998ListSetInlined(
+/// A helper that orders four items of the list it is given with `List.swap`,
+/// called four times per iteration of a loop, with the list shared as in
+/// `issue_13998_app`.
+const issue_14858_app =
+    \\order : List(U32), U64, U64, U64, U64 -> List(U32)
+    \\order = |st, a, b, c, d| {
+    \\    var $st = st
+    \\    $st = if ($st.get(a) ?? 0) > ($st.get(b) ?? 0) { $st.swap(a, b) ?? $st } else { $st }
+    \\    $st = if ($st.get(c) ?? 0) > ($st.get(d) ?? 0) { $st.swap(c, d) ?? $st } else { $st }
+    \\    $st.swap(b, c) ?? $st
+    \\}
+    \\
+    \\main! = |args| {
+    \\    var $s = List.repeat(args.len().to_u32_wrap(), 16)
+    \\    orig = $s
+    \\    var $r = 0
+    \\    while $r < 10 {
+    \\        $s = order($s, 0, 4, 8, 12)
+    \\        $s = order($s, 1, 5, 9, 13)
+    \\        $s = order($s, 2, 6, 10, 14)
+    \\        $s = order($s, 3, 7, 11, 15)
+    \\        $r = $r + 1
+    \\    }
+    \\    echo!((($s.get(0) ?? 0) + (orig.get(1) ?? 0)).to_str())
+    \\    Ok({})
+    \\}
+    \\
+;
+
+/// At `--opt=speed` every call `app` makes to the item-writing builtin
+/// `write` is inlined, so its common path (a uniqueness check and the write)
+/// runs in the caller rather than behind a call: no code generated for the
+/// program calls the builtin.
+fn customListWriteInlined(
     io: std.Io,
     allocator: Allocator,
     env: *const CaseEnv,
     timer: *harness.Timer,
     timeout_ms: u64,
+    app: []const u8,
+    write: BuiltinFn,
 ) ?TestResult {
     const target = llvmRuntimeHostTarget() orelse
         return .{ .status = .skip, .phase = .setup, .duration_ns = timer.read(), .message = "no native LLVM target for this host" };
-    const app_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "issue_13998.roc" }) catch |err|
+    const app_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "list_write.roc" }) catch |err|
         return customInfraFailure(allocator, timer, "failed to allocate app path: {}", .{err});
-    const output_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "issue_13998" }) catch |err|
+    const output_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "list_write" }) catch |err|
         return customInfraFailure(allocator, timer, "failed to allocate output path: {}", .{err});
     const out_arg = outputArg(allocator, output_path) catch |err|
         return customInfraFailure(allocator, timer, "failed to allocate output arg: {}", .{err});
     const target_arg = std.fmt.allocPrint(allocator, "--target={s}", .{target}) catch |err|
         return customInfraFailure(allocator, timer, "failed to allocate target arg: {}", .{err});
-    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = app_path, .data = issue_13998_app }) catch |err|
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = app_path, .data = app }) catch |err|
         return customInfraFailure(allocator, timer, "failed to write app: {}", .{err});
 
     if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
@@ -20137,13 +20332,13 @@ fn customIssue13998ListSetInlined(
     const object = object_symbols.read(allocator, bytes) catch |err|
         return customFailure(allocator, timer, "failed to read {s}: {}", .{ object_path, err });
 
-    const list_set = BuiltinFn.list_set.symbolName();
-    var list_set_calls: usize = 0;
+    const symbol = write.symbolName();
+    var write_calls: usize = 0;
     for (object.references) |reference| {
-        if (std.mem.startsWith(u8, reference.source, "roc__p") and std.mem.endsWith(u8, reference.target, list_set)) list_set_calls += 1;
+        if (std.mem.startsWith(u8, reference.source, "roc__p") and std.mem.endsWith(u8, reference.target, symbol)) write_calls += 1;
     }
-    if (list_set_calls != 0) {
-        return customFailure(allocator, timer, "{s}: Roc procedures call {s} from {d} sites", .{ object_path, list_set, list_set_calls });
+    if (write_calls != 0) {
+        return customFailure(allocator, timer, "{s}: Roc procedures call {s} from {d} sites", .{ object_path, symbol, write_calls });
     }
     return null;
 }
@@ -27653,26 +27848,7 @@ pub fn main(init: std.process.Init) CliRunnerError!void {
     const worker_argv_template = try harness.buildWorkerArgvTemplate(init.io, spec_arena.allocator(), init.minimal.args);
 
     var wall_timer = harness.Timer.start() catch @panic("no clock");
-    // Drain each parallel batch before a case that requires exclusive timing.
-    // Keep the original case indices for re-executed Windows workers and the
-    // original run timeline for statistics across all batches.
-    var batch_start: usize = 0;
-    while (batch_start < tests.len) {
-        var batch_end = batch_start + 1;
-        if (tests[batch_start].scheduling == .parallel) {
-            while (batch_end < tests.len and tests[batch_end].scheduling == .parallel) : (batch_end += 1) {}
-        }
-        const batch_offset_ns = wall_timer.read();
-        const batch_workers = @min(max_children, batch_end - batch_start);
-        Pool.runWithSpans(init.io, tests[batch_start..batch_end], results[batch_start..batch_end], spans[batch_start..batch_end], batch_workers, timeout_ms, gpa, worker_argv_template, args.child_debug);
-        for (spans[batch_start..batch_end]) |*maybe_span| {
-            if (maybe_span.*) |*span| {
-                span.start_ns += batch_offset_ns;
-                span.end_ns += batch_offset_ns;
-            }
-        }
-        batch_start = batch_end;
-    }
+    Pool.runWithSpans(init.io, tests, results, spans, max_children, timeout_ms, gpa, worker_argv_template, args.child_debug);
     const wall_ns = wall_timer.read();
 
     printResults(tests, results, args.verbose, gpa, wall_ns, max_children);

@@ -306,6 +306,19 @@ static SanitizerCoverageOptions getSanCovOptions(ZigLLVMCoverageOptions z) {
     return o;
 }
 
+ZIG_EXTERN_C void ZigLLVMEnableBranchTargetEnforcement(LLVMModuleRef module_ref) {
+    Module &llvm_module = *unwrap(module_ref);
+    // Code generation places landing pads by each function's attribute and
+    // writes the object's GNU property note from the module flag. Each needs
+    // the other: a module flag without the attributes would mark an object
+    // whose functions have no landing pads as protected.
+    for (Function &function : llvm_module) {
+        if (function.isDeclaration()) continue;
+        function.addFnAttr("branch-target-enforcement");
+    }
+    llvm_module.setModuleFlag(Module::Min, "branch-target-enforcement", 1u);
+}
+
 ZIG_EXTERN_C void ZigLLVMRunGlobalDCE(LLVMModuleRef module_ref) {
     Module &llvm_module = *unwrap(module_ref);
 
