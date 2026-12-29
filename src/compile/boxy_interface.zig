@@ -416,11 +416,9 @@ pub const Digests = struct {
         for (digests) |digest| hasher.update(&digest);
     }
 
-    /// The names a lowering gives `artifact`'s nominal declarations: each
-    /// is its name and its position among the declarations sharing it
-    /// (`types.Converter.declName`), so this hashes each name with the
-    /// number of declarations of it, in name order. Where a declaration of
-    /// another name lies changes no name.
+    /// The module's nominal declarations in name order. Each name's count
+    /// covers its range of same-name ordinals, independent of where the
+    /// module declares types of other names.
     fn hashNominals(self: *Digests, hasher: *Sha256, artifact: *const Artifact) Allocator.Error!void {
         const checked_types = artifact.typesView();
         const names = try self.gpa.alloc(canonical.TypeNameId, checked_types.nominal_declarations.len);

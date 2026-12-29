@@ -22,18 +22,7 @@ const hash_mod = builtins.hash;
 const TypeDesc = desc_mod.TypeDesc;
 const Name = desc_mod.Name;
 
-fn name(comptime text: []const u8) Name {
-    // The id is a SHA-256 digest; computing one at compile time takes far
-    // more branches than the default quota allows.
-    @setEvalBranchQuota(200_000);
-    return .{ .id = desc_mod.labelId(text), .len = text.len, .bytes = text.ptr };
-}
-
-const name_a = name("a");
-const name_b = name("b");
-const name_c = name("c");
-const name_ok = name("Ok");
-const name_err = name("Err");
+const name = test_descs.nameLiteral;
 
 /// The errors these tests' helpers return.
 const TestError = std.mem.Allocator.Error || error{ TestExpectedEqual, TestUnexpectedResult };
@@ -96,16 +85,16 @@ fn expectInspect(env: *Env, d: *const TypeDesc, ptr: [*]u8, expected: []const u8
 }
 
 fn recordAB(env: *Env, a: *const TypeDesc, b: *const TypeDesc) *const TypeDesc {
-    return env.descs.record(&.{ .{ .name = &name_b, .desc = b }, .{ .name = &name_a, .desc = a } });
+    return env.descs.record(&.{ .{ .name = name("b"), .desc = b }, .{ .name = name("a"), .desc = a } });
 }
 
 test "a record lays out by descending alignment, then field name" {
     var env = Env.init();
     defer env.deinit();
     const record = env.descs.record(&.{
-        .{ .name = &name_c, .desc = desc_mod.scalarDesc(.u8) },
-        .{ .name = &name_a, .desc = desc_mod.scalarDesc(.u8) },
-        .{ .name = &name_b, .desc = desc_mod.scalarDesc(.u64) },
+        .{ .name = name("c"), .desc = desc_mod.scalarDesc(.u8) },
+        .{ .name = name("a"), .desc = desc_mod.scalarDesc(.u8) },
+        .{ .name = name("b"), .desc = desc_mod.scalarDesc(.u64) },
     });
     try testing.expectEqual(@as(u32, 16), record.size);
     try testing.expectEqual(@as(u32, 8), record.alignment);
@@ -135,7 +124,7 @@ test "zero-sized records keep their kind with the zero-sized shape" {
     var env = Env.init();
     defer env.deinit();
     const empty = env.descs.record(&.{});
-    const nested = env.descs.record(&.{.{ .name = &name_a, .desc = empty }});
+    const nested = env.descs.record(&.{.{ .name = name("a"), .desc = empty }});
     try testing.expectEqual(desc_mod.Kind.record, nested.kind);
     try testing.expectEqual(@as(u32, 0), nested.size);
     try testing.expectEqual(@as(u32, 1), nested.alignment);
@@ -166,8 +155,8 @@ test "inspect renders records, tuples, tag unions, lists, and boxes" {
 
     const list_desc = env.descs.list(i64_desc);
     const result = env.descs.tagUnion(&.{
-        .{ .name = &name_ok, .payloads = &.{list_desc} },
-        .{ .name = &name_err, .payloads = &.{str_desc} },
+        .{ .name = name("Ok"), .payloads = &.{list_desc} },
+        .{ .name = name("Err"), .payloads = &.{str_desc} },
     });
     try testing.expectEqual(@as(u32, 1), result.discriminant_size);
     var ok_slot: Slot = .{};
@@ -182,7 +171,7 @@ test "inspect renders records, tuples, tag unions, lists, and boxes" {
     try expectInspect(&env, result, err_slot.ptr(), "Err(\"no\")");
 
     const two_args = env.descs.tagUnion(&.{
-        .{ .name = &name_ok, .payloads = &.{ str_desc, i64_desc } },
+        .{ .name = name("Ok"), .payloads = &.{ str_desc, i64_desc } },
     });
     var two_slot: Slot = .{};
     two_slot.write(fieldOffset(two_args.variants()[0].payload, 0), RocStr, RocStr.fromSliceSmall("s"));
@@ -378,7 +367,7 @@ test "reference counting follows deep wrappers and preserves pending container r
     for (0..10_000) |_| {
         wrapped = env.descs.nominal(wrapped, null, false);
         wrapped = env.descs.tagUnion(&.{
-            .{ .name = &name_ok, .payloads = &.{wrapped} },
+            .{ .name = name("Ok"), .payloads = &.{wrapped} },
         });
         wrapped = env.descs.tuple(&.{wrapped});
         wrapped = recordAB(&env, desc_mod.zstDesc(), wrapped);
@@ -474,8 +463,8 @@ test "equality compares structure and honors is_eq overrides" {
 
     const list_desc = env.descs.list(desc_mod.scalarDesc(.i64));
     const result = env.descs.tagUnion(&.{
-        .{ .name = &name_ok, .payloads = &.{list_desc} },
-        .{ .name = &name_err, .payloads = &.{} },
+        .{ .name = name("Ok"), .payloads = &.{list_desc} },
+        .{ .name = name("Err"), .payloads = &.{} },
     });
     var ok_a: Slot = .{};
     var ok_b: Slot = .{};
@@ -560,8 +549,8 @@ test "hashing feeds the hasher builtins in structural order" {
     try testing.expectEqual(by_hand, walk.hash(record, seed, slot.ptr(), ops));
 
     const result = env.descs.tagUnion(&.{
-        .{ .name = &name_ok, .payloads = &.{desc_mod.scalarDesc(.i32)} },
-        .{ .name = &name_err, .payloads = &.{} },
+        .{ .name = name("Ok"), .payloads = &.{desc_mod.scalarDesc(.i32)} },
+        .{ .name = name("Err"), .payloads = &.{} },
     });
     var ok: Slot = .{};
     ok.write(0, i32, -1);
@@ -658,22 +647,27 @@ test "list element callbacks and C entry points reach the entered host" {
     try testing.expectEqualStrings("1.5", rendered.asSlice());
 }
 
+fn numberedTags(descs: *test_descs.Builder) (std.mem.Allocator.Error || error{NoSpaceLeft})![257]*const Name {
+    var names: [257]*const Name = undefined;
+    for (&names, 0..) |*tag_name, index| {
+        var buffer: [6]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buffer, "Tag{d:0>3}", .{index});
+        tag_name.* = try test_descs.allocName(descs.arena.allocator(), text);
+    }
+    return names;
+}
+
 test "tag construction by discriminant reaches every variant of structural and nominal descriptors" {
     var env = Env.init();
     defer env.deinit();
     const ops = env.ops();
-    var labels: [257][6]u8 = undefined;
-    var names: [257]Name = undefined;
+    const names = try numberedTags(&env.descs);
     var variants: [257]test_descs.VariantInput = undefined;
     const payloads = [_]*const TypeDesc{desc_mod.scalarDesc(.i64)};
-    for (&labels, &names, 0..) |*label, *tag_name, index| {
-        const text = try std.fmt.bufPrint(label, "Tag{d:0>3}", .{index});
-        tag_name.* = .{ .id = desc_mod.labelId(text), .len = @intCast(text.len), .bytes = text.ptr };
-    }
     for ([_]usize{ 1, 2, 3, 4, 17, 257 }) |count| {
         // Composition must establish sorted order from arbitrary input order.
         for (variants[0..count], 0..) |*variant, index| {
-            variant.* = .{ .name = &names[count - index - 1], .payloads = &payloads };
+            variant.* = .{ .name = names[count - index - 1], .payloads = &payloads };
         }
         const union_desc = env.descs.tagUnion(variants[0..count]);
         const nominal = env.descs.nominal(union_desc, null, false);
@@ -701,15 +695,12 @@ test "adapting follows a re-tag plan between a row holding False and True and Bo
     var env = Env.init();
     defer env.deinit();
     const ops = env.ops();
-    const name_false = name("False");
-    const name_true = name("True");
-    const name_maybe = name("Maybe");
-    const just_false = env.descs.tagUnion(&.{.{ .name = &name_false, .payloads = &.{} }});
-    const just_true = env.descs.tagUnion(&.{.{ .name = &name_true, .payloads = &.{} }});
+    const just_false = env.descs.tagUnion(&.{.{ .name = name("False"), .payloads = &.{} }});
+    const just_true = env.descs.tagUnion(&.{.{ .name = name("True"), .payloads = &.{} }});
     const wider = env.descs.tagUnion(&.{
-        .{ .name = &name_false, .payloads = &.{} },
-        .{ .name = &name_maybe, .payloads = &.{} },
-        .{ .name = &name_true, .payloads = &.{} },
+        .{ .name = name("False"), .payloads = &.{} },
+        .{ .name = name("Maybe"), .payloads = &.{} },
+        .{ .name = name("True"), .payloads = &.{} },
     });
     const to_false = [_]desc_mod.AdaptVariant{.{ .discriminant = .of(0), .plan = null }};
     const to_true = [_]desc_mod.AdaptVariant{.{ .discriminant = .of(1), .plan = null }};
@@ -753,16 +744,14 @@ test "adapting follows a record plan's offsets and wraps, unwraps, and fills pre
     const ops = env.ops();
     const byte = desc_mod.scalarDesc(.u8);
     const wide = desc_mod.scalarDesc(.u64);
-    const name_missing = name("#Missing");
-    const name_present = name("#Present");
-    const optional_byte = env.descs.presenceSlot(&name_missing, &name_present, byte);
+    const optional_byte = env.descs.presenceSlot(name("#Missing"), name("#Present"), byte);
     // `{ a : U8, b : U64 }` to `{ a : U8?, b : U64, c : U8? }`, laid out
     // differently.
     const from = recordAB(&env, byte, wide);
     const to = env.descs.record(&.{
-        .{ .name = &name_a, .desc = optional_byte },
-        .{ .name = &name_b, .desc = wide },
-        .{ .name = &name_c, .desc = optional_byte },
+        .{ .name = name("a"), .desc = optional_byte },
+        .{ .name = name("b"), .desc = wide },
+        .{ .name = name("c"), .desc = optional_byte },
     });
     const copy_byte: desc_mod.AdaptPlan = .{ .kind = .copy, .count = 0, .discriminant = 0, .from = null, .to = byte, .child = null, .entries = null };
     const copy_wide: desc_mod.AdaptPlan = .{ .kind = .copy, .count = 0, .discriminant = 0, .from = null, .to = wide, .child = null, .entries = null };
@@ -801,13 +790,8 @@ test "single-payload tag construction initializes the exact byte image and relea
     var env = Env.init();
     defer env.deinit();
     const ops = env.ops();
-    var labels: [257][6]u8 = undefined;
-    var names: [257]Name = undefined;
+    const names = try numberedTags(&env.descs);
     var variants: [257]test_descs.VariantInput = undefined;
-    for (&labels, &names, 0..) |*label, *tag_name, index| {
-        const text = try std.fmt.bufPrint(label, "Tag{d:0>3}", .{index});
-        tag_name.* = .{ .id = desc_mod.labelId(text), .len = @intCast(text.len), .bytes = text.ptr };
-    }
     const wide = desc_mod.scalarDesc(.i128);
     const wide_payload = [_]*const TypeDesc{wide};
     const padded_record = recordAB(&env, desc_mod.scalarDesc(.u8), desc_mod.scalarDesc(.u64));
@@ -818,7 +802,7 @@ test "single-payload tag construction initializes the exact byte image and relea
         // No discriminant, a one-byte discriminant, and a two-byte one.
         for ([_]usize{ 1, 2, 257 }) |count| {
             for (variants[0..count], 0..) |*variant, index| {
-                variant.* = .{ .name = &names[index], .payloads = if (index + 1 == count) &payloads else &wide_payload };
+                variant.* = .{ .name = names[index], .payloads = if (index + 1 == count) &payloads else &wide_payload };
             }
             const desc = env.descs.tagUnion(variants[0..count]);
             const allocations = env.allocations();
@@ -857,17 +841,17 @@ test "reference field tables select physical slots and exclude scalars and paddi
     const text = desc_mod.strDesc();
     const number = desc_mod.scalarDesc(.u64);
     const structural = env.descs.record(&.{
-        .{ .name = &name_a, .desc = text },
-        .{ .name = &name_b, .desc = number },
-        .{ .name = &name_c, .desc = text },
+        .{ .name = name("a"), .desc = text },
+        .{ .name = name("b"), .desc = number },
+        .{ .name = name("c"), .desc = text },
     });
     const tuple = env.descs.tuple(&.{ text, number, text });
     const args = env.descs.args(&.{ text, number, text });
     const declared = env.descs.declaredRecord(&.{
-        .{ .name = &name_b, .desc = number, .is_padding = false },
+        .{ .name = name("b"), .desc = number, .is_padding = false },
         .{ .name = null, .desc = text, .is_padding = true },
-        .{ .name = &name_a, .desc = text, .is_padding = false },
-        .{ .name = &name_c, .desc = text, .is_padding = false },
+        .{ .name = name("a"), .desc = text, .is_padding = false },
+        .{ .name = name("c"), .desc = text, .is_padding = false },
     });
     const cases = [_]struct { desc: *const TypeDesc, slots: []const u32 }{
         .{ .desc = structural, .slots = &.{ 1, 2 } },
@@ -925,8 +909,8 @@ test "active tag payloads preserve physical ordering, zero size, and recursive b
     const boxed = env.descs.recursiveBox(desc_mod.strDesc());
     const payloads = [_]*const TypeDesc{ desc_mod.scalarDesc(.u8), desc_mod.zstDesc(), boxed, desc_mod.scalarDesc(.u64) };
     const union_desc = env.descs.tagUnion(&.{
-        .{ .name = &name_a, .payloads = &.{} },
-        .{ .name = &name_b, .payloads = &payloads },
+        .{ .name = name("a"), .payloads = &.{} },
+        .{ .name = name("b"), .payloads = &payloads },
     });
     const desc = env.descs.nominal(union_desc, null, false);
     const baseline = env.allocations();
@@ -954,10 +938,10 @@ test "record construction initializes gaps and omitted fields without touching s
     const zero = desc_mod.zstDesc();
     const declared = env.descs.declaredRecord(&.{
         .{ .name = null, .desc = byte, .is_padding = true },
-        .{ .name = &name_c, .desc = byte, .is_padding = false },
-        .{ .name = &name_b, .desc = wide, .is_padding = false },
+        .{ .name = name("c"), .desc = byte, .is_padding = false },
+        .{ .name = name("b"), .desc = wide, .is_padding = false },
         .{ .name = null, .desc = byte, .is_padding = true },
-        .{ .name = &name_a, .desc = zero, .is_padding = false },
+        .{ .name = name("a"), .desc = zero, .is_padding = false },
         .{ .name = null, .desc = byte, .is_padding = true },
     });
     const descriptors = [_]*const TypeDesc{
@@ -1005,8 +989,6 @@ test "records and tags hold the exact bytes of a component of any size" {
     var source: Slot = .{};
     for (&source.bytes, 0..) |*at, index| at.* = @truncate(index + 1);
     const word: Slot = .{ .bytes = @splat(0xc3) };
-    const small: Name = .{ .id = desc_mod.labelId("Small"), .len = 5, .bytes = "Small" };
-    const sized: Name = .{ .id = desc_mod.labelId("Sized"), .len = 5, .bytes = "Sized" };
     for (0..bytes.len + 1) |size| {
         const component = env.descs.tuple(bytes[0..size]);
         try testing.expectEqual(size, component.size);
@@ -1024,8 +1006,8 @@ test "records and tags hold the exact bytes of a component of any size" {
         // Beside a payload of one word, so a small component leaves payload
         // bytes unused.
         const choice = env.descs.tagUnion(&.{
-            .{ .name = &sized, .payloads = &.{component} },
-            .{ .name = &small, .payloads = &.{wide} },
+            .{ .name = name("Sized"), .payloads = &.{component} },
+            .{ .name = name("Small"), .payloads = &.{wide} },
         });
         for (0..2) |index| {
             const payload: *const Slot = if (index == 0) &source else &word;
@@ -1084,8 +1066,8 @@ test "a tag payload take releases its recursion box and leaves the moved value o
     const ops = env.ops();
     const payloads = [_]*const TypeDesc{env.descs.recursiveBox(desc_mod.strDesc())};
     const desc = env.descs.nominal(env.descs.tagUnion(&.{
-        .{ .name = &name_a, .payloads = &.{} },
-        .{ .name = &name_b, .payloads = &payloads },
+        .{ .name = name("a"), .payloads = &.{} },
+        .{ .name = name("b"), .payloads = &payloads },
     }), null, false);
     const baseline = env.allocations();
     for ([_]bool{ false, true }) |shared| {
@@ -1114,8 +1096,8 @@ test "record construction and updates preserve boxed fields and initialize all p
     const boxed = env.descs.recursiveBox(desc_mod.strDesc());
     const record = env.descs.declaredRecord(&.{
         .{ .name = null, .desc = byte, .is_padding = true },
-        .{ .name = &name_b, .desc = boxed, .is_padding = false },
-        .{ .name = &name_a, .desc = byte, .is_padding = false },
+        .{ .name = name("b"), .desc = boxed, .is_padding = false },
+        .{ .name = name("a"), .desc = byte, .is_padding = false },
         .{ .name = null, .desc = byte, .is_padding = true },
     });
     const desc = env.descs.nominal(record, null, false);

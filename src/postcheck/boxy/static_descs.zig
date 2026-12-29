@@ -61,7 +61,7 @@ pub const StaticDescs = struct {
     descriptor_nodes: std.ArrayList(descriptor_graph.Node) = .empty,
     /// Type and scope reservations used until descriptor demand is complete.
     desc_slots: std.AutoHashMapUnmanaged(Key, Reserved) = .empty,
-    name_slots: collections.DenseMapUnmanaged(NameId, Reserved) = .empty,
+    name_nodes: collections.DenseMapUnmanaged(NameId, ExportIndex) = .empty,
     pending: std.ArrayList(Pending) = .empty,
     opaque_word: ?Reserved = null,
     null_word: ?LIR.StaticDataId = null,
@@ -228,7 +228,7 @@ pub const StaticDescs = struct {
         self.exports.deinit(self.allocator);
         self.descriptor_nodes.deinit(self.allocator);
         self.desc_slots.deinit(self.allocator);
-        self.name_slots.deinit(self.allocator);
+        self.name_nodes.deinit(self.allocator);
         freeKeys(self.allocator, &self.dictionaries);
         for (self.scopes.items) |entries| self.allocator.free(entries);
         self.scopes.deinit(self.allocator);
@@ -1158,24 +1158,20 @@ pub const StaticDescs = struct {
         self.exports.items[node].relocations = relocations;
     }
 
-    fn reserveName(self: *StaticDescs, name: NameId) Allocator.Error!Reserved {
-        if (self.name_slots.get(name)) |existing| return existing;
-        const name_layout = desc_format.externLayout(desc_format.Name, self.width);
-        const reserved = try self.addSlotWithNode(name_layout.size, name_layout.alignment);
+    /// Only names entries point here, so a label needs no LIR value slot.
+    fn nameNode(self: *StaticDescs, name: NameId) Allocator.Error!ExportIndex {
+        if (self.name_nodes.get(name)) |existing| return existing;
         const text = self.store.nameText(name);
-        const text_node = try self.addExport(
-            try LirProgram.staticDataNodeSymbolName(self.allocator, @backingInt(reserved.slot), 2),
-            @intCast(@max(text.len, 1)),
-            1,
+        self.extra_nodes += 1;
+        const node = try self.addExport(
+            try LirProgram.staticDataNodeSymbolName(self.allocator, 0, 16 + self.extra_nodes),
+            desc_format.Name.size(text),
+            @alignOf(desc_format.Name),
             null,
         );
-        @memcpy(@constCast(self.exports.items[text_node].bytes)[0..text.len], text);
-        const bytes = @constCast(self.exports.items[reserved.node].bytes);
-        @memcpy(bytes[name_layout.of(.id)..][0..32], &desc_format.nameIdDigest(self.store.nameContentId(name)));
-        writeU32(bytes, name_layout.of(.len), @intCast(text.len));
-        try self.setRelocations(reserved.node, &.{.{ .offset = name_layout.of(.bytes), .target = text_node }});
-        try self.name_slots.put(self.allocator, name, reserved);
-        return reserved;
+        desc_format.Name.write(@constCast(self.exports.items[node].bytes), text);
+        try self.name_nodes.put(self.allocator, name, node);
+        return node;
     }
 
     fn reserveDescriptor(self: *StaticDescs, key: Key) Allocator.Error!Reserved {
@@ -1655,7 +1651,7 @@ pub const StaticDescs = struct {
         defer pointers.deinit(self.allocator);
         for (labels, keys, 0..) |label, key, index| {
             const base_offset = @as(u32, @intCast(index)) * entry_layout.size;
-            if (label.get()) |name| try pointers.append(self.allocator, .{ .offset = base_offset + entry_layout.of(.label), .target = (try self.reserveName(name)).node });
+            if (label.get()) |name| try pointers.append(self.allocator, .{ .offset = base_offset + entry_layout.of(.label), .target = try self.nameNode(name) });
             if (try self.reserveNamesBlock(key, pending)) |block| try pointers.append(self.allocator, .{ .offset = base_offset + entry_layout.of(.names), .target = block });
         }
         try self.setRelocations(entries, pointers.items);
@@ -2477,11 +2473,15 @@ test "deep names blocks fill every nested tag without native recursion" {
         defer layouts.deinit();
         var descs = StaticDescs.init(allocator, &store, &layouts, &result, width);
         defer descs.deinit();
-        const name = try store.internName("Nested");
+        const name = try store.internName("Nésted");
         var ty = try store.primitive(.u8);
         const depth = 4096;
         for (0..depth) |_| ty = try store.intern(.{ .tag_union = .{ .tags = &.{.{ .name = name, .payloads = &.{ty} }}, .ext = null } });
         const root = (try descs.namesBlock(.{ .ty = ty, .recursive_box = false })).?;
+        const label_node = descs.name_nodes.get(name).?;
+        const label = descs.exports.items[label_node];
+        try std.testing.expectEqualSlices(u8, "\x07\x00\x00\x00Nésted", label.bytes);
+        try std.testing.expectEqual(@as(usize, 0), label.relocations.len);
         const export_count = descs.exports.items.len;
         try std.testing.expectEqual(root, (try descs.namesBlock(.{ .ty = ty, .recursive_box = false })).?);
         try std.testing.expectEqual(export_count, descs.exports.items.len);
@@ -2493,6 +2493,8 @@ test "deep names blocks fill every nested tag without native recursion" {
             try std.testing.expectEqual(desc_format.Names.layout(descs.width).of(.entries), block.relocations[0].offset);
             const entries = descs.exports.items[@backingInt(block.relocations[0].target.data_symbol)];
             try std.testing.expectEqual(@as(usize, desc_format.NamesEntry.layout(descs.width).size), entries.bytes.len);
+            try std.testing.expectEqual(desc_format.NamesEntry.layout(descs.width).of(.label), entries.relocations[0].offset);
+            try std.testing.expectEqual(label_node, @backingInt(entries.relocations[0].target.data_symbol));
             node = null;
             for (entries.relocations) |relocation| {
                 if (relocation.offset == desc_format.NamesEntry.layout(descs.width).of(.names)) {

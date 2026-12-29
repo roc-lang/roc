@@ -57,15 +57,10 @@ const TestError = std.mem.Allocator.Error || Interpreter.Error || @import("llvm_
 };
 const wasm_word_size: u32 = base.target.TargetUsize.u32.size();
 
-fn testName(comptime text: []const u8) boxy.Name {
-    @setEvalBranchQuota(200_000);
-    return .{ .id = boxy.labelId(text), .len = text.len, .bytes = text.ptr };
-}
-
-var name_a = testName("a");
-var name_b = testName("b");
-var name_err = testName("Err");
-var name_ok = testName("Ok");
+const name_a = boxy.test_descs.nameLiteral("a");
+const name_b = boxy.test_descs.nameLiteral("b");
+const name_err = boxy.test_descs.nameLiteral("Err");
+const name_ok = boxy.test_descs.nameLiteral("Ok");
 
 /// An immortal object a static-data slot addresses.
 const StaticObject = union(enum) {
@@ -289,15 +284,9 @@ const Builder = struct {
         /// The symbol of `name` and its text.
         fn name(self: *WasmObjects, value: *const Name) TestError![]const u8 {
             if (self.symbols.get(@intFromPtr(value))) |known| return known;
-            const text = try self.add(try allocator.dupe(u8, value.text()), 1, try allocator.alloc(StaticDataRelocation, 0));
-            const name_layout = boxy.desc.externLayout(Name, .u32);
-            const bytes = try allocator.alloc(u8, name_layout.size);
-            @memset(bytes, 0);
-            @memcpy(bytes[name_layout.of(.id)..][0..32], &boxy.desc.nameIdDigest(value.id));
-            std.mem.writeInt(u32, bytes[name_layout.of(.len)..][0..4], value.len, .little);
-            const relocations = try allocator.alloc(StaticDataRelocation, 1);
-            relocations[0] = .{ .offset = name_layout.of(.bytes), .target_symbol_name = text };
-            const symbol = try self.add(bytes, name_layout.alignment, relocations);
+            const bytes = try allocator.alloc(u8, Name.size(value.text()));
+            Name.write(bytes, value.text());
+            const symbol = try self.add(bytes, @alignOf(Name), try allocator.alloc(StaticDataRelocation, 0));
             try self.symbols.put(allocator, @intFromPtr(value), symbol);
             return symbol;
         }
@@ -839,7 +828,7 @@ const RecordFixture = struct {
         const fixture: RecordFixture = .{ .record_desc = record_desc, .record_names = record_names, .record = record };
         const rest = try next_after(b, fixture);
         // Fields in any order; the descriptor orders them by name.
-        const desc = b.descs.record(&.{ .{ .name = &name_b, .desc = b.descs.str() }, .{ .name = &name_a, .desc = boxy.desc.scalarDesc(.i64) } });
+        const desc = b.descs.record(&.{ .{ .name = name_b, .desc = b.descs.str() }, .{ .name = name_a, .desc = boxy.desc.scalarDesc(.i64) } });
         return b.static(record_desc, .{ .desc = desc }, try b.static(record_names, .{ .names = .{ .names = b.descs.names(desc).?, .desc = desc } }, try b.dyn(null, .frame_alloc, try b.int(x, 7, try b.str(s, "hi", try b.dyn(record, .{ .record = .{
             .desc = record_desc,
             .fields = try b.span(&.{ x, s }),
@@ -984,7 +973,7 @@ fn buildTagUnionProgram(b: *Builder) TestError![2]LirProcSpecId {
                 break :blk try b.dyn(out, .{ .tag_payload_addr = .{ .base = value, .desc = union_desc, .payload_index = 0 } }, try b.ret(out));
             },
         };
-        const desc = b.descs.tagUnion(&.{ .{ .name = &name_ok, .payloads = &.{boxy.desc.scalarDesc(.i64)} }, .{ .name = &name_err, .payloads = &.{b.descs.str()} } });
+        const desc = b.descs.tagUnion(&.{ .{ .name = name_ok, .payloads = &.{boxy.desc.scalarDesc(.i64)} }, .{ .name = name_err, .payloads = &.{b.descs.str()} } });
         // Tags are ordered by name: Err = 0, Ok = 1.
         const body = try b.int(ok, 1, try b.static(union_desc, .{ .desc = desc }, try b.dyn(null, .frame_alloc, try b.int(x, 1234, try b.dyn(value, .{ .tag = .{ .desc = union_desc, .discriminant = .{ .local = ok }, .payloads = try b.span(&.{x}) } }, tail)))));
         procs[index] = try b.proc(&.{}, body, if (which == .payload) .i64 else .u32, .{});
@@ -1151,8 +1140,8 @@ const WriteItem = enum {
             .zero_sized => boxy.desc.zstDesc(),
             .u8, .i64, .str => self.fieldDesc(b),
             .i64_pair, .str_pair => b.descs.record(&.{
-                .{ .name = &name_a, .desc = self.fieldDesc(b) },
-                .{ .name = &name_b, .desc = self.fieldDesc(b) },
+                .{ .name = name_a, .desc = self.fieldDesc(b) },
+                .{ .name = name_b, .desc = self.fieldDesc(b) },
             }),
         };
     }
@@ -1479,7 +1468,7 @@ fn buildReturnedRecordProgram(b: *Builder, in_result: bool) TestError!struct { w
     const right = try b.local(.str);
     const joined = try b.local(.str);
     const out = try b.local(.str);
-    const body = try b.static(str_desc, .{ .desc = b.descs.str() }, try b.static(desc, .{ .desc = b.descs.record(&.{.{ .name = &name_a, .desc = b.descs.str() }}) }, try b.dyn(null, .frame_alloc, try b.str(left, "a returned record containing a heap string, ", try b.str(right, "still owned after returning", try b.lowLevel(joined, .str_concat, &.{ left, right }, false, try b.decref(right, try b.call(record, worker, &.{ joined, str_desc, desc }, try b.dyn(field, .{ .field_addr = .{ .base = record, .desc = desc, .field_index = .{ .immediate = 0 } } }, try b.dyn(out, .{ .copy = .{ .src = field, .desc = str_desc } }, try b.ret(out)))))))))));
+    const body = try b.static(str_desc, .{ .desc = b.descs.str() }, try b.static(desc, .{ .desc = b.descs.record(&.{.{ .name = name_a, .desc = b.descs.str() }}) }, try b.dyn(null, .frame_alloc, try b.str(left, "a returned record containing a heap string, ", try b.str(right, "still owned after returning", try b.lowLevel(joined, .str_concat, &.{ left, right }, false, try b.decref(right, try b.call(record, worker, &.{ joined, str_desc, desc }, try b.dyn(field, .{ .field_addr = .{ .base = record, .desc = desc, .field_index = .{ .immediate = 0 } } }, try b.dyn(out, .{ .copy = .{ .src = field, .desc = str_desc } }, try b.ret(out)))))))))));
     return .{ .worker = worker, .root = try b.proc(&.{}, body, .str, .{}) };
 }
 

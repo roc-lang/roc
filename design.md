@@ -21980,6 +21980,12 @@ SCC analysis: every reached type is expanded once, and a negative answer is
 stored only after its complete component has no path to a label. Building
 nested unnamed wrappers therefore does not repeatedly traverse their suffixes.
 
+Labels are for display, not identity. Lowering interns the text of each field
+label or tag name and emits it once as a `u32` byte length followed by its
+UTF-8 bytes. No digest or pointer to separate text is needed. Nominal
+declarations remain distinct by their checked declaration keys, even when
+their names have identical text.
+
 Only code that reflects over a type reads a names block: `dyn_inspect`
 (`Str.inspect`, `dbg`, and the rendered value of a failed `expect`'s `Err`)
 takes the names block of its descriptor's type as an operand, a `names_block`
@@ -23508,8 +23514,8 @@ and Per-Module Output is the invariant that makes it possible:
   name, its registered methods (each by its owner's name and position among
   declarations of that name, its method name and its target, in an order no
   checked id decides), its defaults' count, the names of its nominal
-  declarations with the number of declarations of each, which is all their
-  runtime names depend on, and the stored values an importer restores: its
+  declarations with the number of declarations of each, and the stored
+  values an importer restores: its
   exposed constants' and its callable bindings'. A private constant is read
   only by its own module's code, whose object holds its value, so it is no
   part of the interface; a Debug compiler fails when a lowering reads a
@@ -23542,8 +23548,8 @@ and Per-Module Output is the invariant that makes it possible:
   compile-time value a module computes by running an
   import's code is part of the module's own evaluation output, so an edit that
   changes that value rebuilds the module.
-- NAMES come from the link, not from content. A worker's symbol and a nominal
-  type's runtime name digest the module's link name (`Types.ModuleNames`), so
+- NAMES come from the link, not from content. A worker's symbol digests the
+  module's link name (`Types.ModuleNames`), so
   that one object can name another across an edit to its bodies: a module's
   name digests its module name and checking interface, which such an edit
   leaves alone, so a unit needs no other module to name its own. Every checked module of the compilation is in the
