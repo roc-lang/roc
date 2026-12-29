@@ -3192,8 +3192,8 @@ const Inserter = struct {
             .local => if (self.store.getLocal(assign.op.source).layout_idx != self.store.getLocal(assign.target).layout_idx) {
                 arcInvariant("ARC attached representation-shell fields to a layout-changing alias");
             },
-            .field => if (shell_view == null) {
-                arcInvariant("ARC attached representation-shell fields to a field read that is no view");
+            .field => if (shell_view == null and !self.ownership.isProjection(assign.target)) {
+                arcInvariant("ARC attached representation-shell fields to a field read that is no view and no complete projection");
             },
             .discriminant,
             .tag_payload,
@@ -3229,7 +3229,7 @@ const Inserter = struct {
             self.viewForEmission(view) orelse arcInvariant("ARC view shell named a local that is no view")
         else
             null;
-        const container_unit = self.unitOf(if (placement) |view| view.root else self.solution.representationSourceOf(assign.op.source));
+        const container_unit = self.unitOf(if (placement) |view| view.root else if (assign.op.kind == .field) assign.target else self.solution.representationSourceOf(assign.op.source));
         const container = self.dismantleFor(container_unit) orelse
             arcInvariant("ARC residual representation-shell alias has no committed field domain");
         if ((absent_mask & ~container.everyPiece()) != 0) {
@@ -3832,6 +3832,16 @@ const Inserter = struct {
         {
             step.residual_shell_absent_mask = try self.viewShellAbsentMask(owned, shell_source);
             step.residual_shell_view = .some(shell_source);
+        } else if (assign.op.kind == .field and self.ownership.isProjection(assign.target) and self.isBindingBorrowed(assign.target)) {
+            // A complete projection of a container carries the same units as
+            // the container, less the ones gone from it or never received.
+            switch (self.layouts.getLayout(self.store.getLocal(assign.target).layout_idx).tag) {
+                .struct_, .tag_union => {},
+                else => return,
+            }
+            const source_unit = self.unitOf(assign.target);
+            const container = self.dismantleFor(source_unit) orelse return;
+            if (owned.contains(source_unit)) step.residual_shell_absent_mask = container.everyPiece() & ~owned.residualMask(source_unit);
         } else if (assign.op.kind == .local and
             self.store.getLocal(shell_source).layout_idx == self.store.getLocal(assign.target).layout_idx and
             self.layouts.getLayout(self.store.getLocal(shell_source).layout_idx).tag == .struct_ and
@@ -7907,7 +7917,7 @@ const Inserter = struct {
             if (call_stmt) |stmt_id| {
                 if (try self.applyOperandTake(owned, stmt_id, position)) {
                     // The operand carries its container's stored field unit.
-                    if (call_slots != null) try self.releaseUnreadSlots(local, null, position);
+                    if (call_slots != null) try self.releaseUnreadSlots(local, position);
                     if (outcome_admissible and position < arc_sig.tracked_param_count) {
                         if (receipts[position]) |receipt| try self.registerOutcomeRestoration(outcome_refinement.?, outcome_sig, position, receipt);
                     }
@@ -8132,25 +8142,57 @@ const Inserter = struct {
     fn moveArgument(self: *Inserter, owned: *OwnedSet, local: LIR.LocalId, partly_read: bool, position: usize) ResourceError!void {
         const owner = self.unitOf(local);
         if (partly_read) {
-            // A complete projection of the owner numbers slots of its own,
-            // and moves only while the owner is intact.
-            const same_slots = arc_read_slots.sameSlots(self.store, local, owner);
-            const full = owned.fullResidualMask(owner);
+            // The owner holds only its residual pieces: the others were taken
+            // out of it, or never arrived.
             const residual = owned.residualMask(owner);
-            if (!same_slots and residual != full) arcInvariant("ARC moved a projection of a container that gave a field away");
-            try self.releaseUnreadSlots(local, if (same_slots and full != 0) residual else null, position);
+            const container = self.dismantleFor(owner);
+            const slot_base = if (container) |committed| try self.completeProjectionBase(committed, owner, local) else null;
+            if (slot_base) |first| {
+                try self.arg_release_scratch.append(self.lane_allocator, .{ .slots = .{
+                    .source = owner,
+                    .pieces = residual,
+                    .choice = .{ .committed_pieces = true, .call = .unread, .position = @intCast(position), .slot_base = first },
+                } });
+            } else if (container == null or residual != 0) {
+                try self.releaseUnreadSlots(local, position);
+            }
         }
         try owned.unset(owner);
     }
 
-    /// Release, before the call being planned, the slots of argument `local`
-    /// that its callee never reads: all of them, or those in the committed
-    /// pieces `held`.
-    fn releaseUnreadSlots(self: *Inserter, local: LIR.LocalId, held: ?u64, position: usize) ResourceError!void {
+    /// The slot of the product `container` dismantles, `owner`'s value or the
+    /// payload of the union it is, where the slots of the product `local`
+    /// start. `local` is `owner` itself or a complete projection of it, so
+    /// the two hold the same units in the same order. Null where the product
+    /// holds one unit, which `local` can be read out of, with slots only of
+    /// its own.
+    fn completeProjectionBase(self: *Inserter, container: arc_dismantle.Container, owner: LIR.LocalId, local: LIR.LocalId) ResourceError!?@FieldType(SlotChoice, "slot_base") {
+        const product = if (container.payload_view) |payload| payload.view else owner;
+        if (arc_read_slots.sameSlots(self.store, local, product)) return 0;
+        const whole = try self.unitSlots(product);
+        if (whole.count == 1) return null;
+        const part = try self.unitSlots(local);
+        if (whole.count != part.count) arcInvariant("ARC complete projection holds other units than its owner");
+        return @intCast(whole.first - part.first);
+    }
+
+    /// The first slot of `product` that holds a stored unit, and how many do.
+    fn unitSlots(self: *Inserter, product: LIR.LocalId) ResourceError!struct { first: u32, count: usize } {
+        var slots = std.ArrayList(layout_mod.Store.RcSlot).empty;
+        defer slots.deinit(self.emission_allocator);
+        try arc_dismantle.ProductFields.of(self.store, self.layouts, product).?.appendRcSlots(self.emission_allocator, &slots);
+        var first = slots.items[0].slot;
+        for (slots.items) |slot| first = @min(first, slot.slot);
+        return .{ .first = first, .count = slots.items.len };
+    }
+
+    /// Release, before the call being planned, every slot of argument `local`
+    /// that its callee never reads.
+    fn releaseUnreadSlots(self: *Inserter, local: LIR.LocalId, position: usize) ResourceError!void {
         try self.arg_release_scratch.append(self.lane_allocator, .{ .slots = .{
             .source = local,
-            .pieces = held orelse 0,
-            .choice = .{ .committed_pieces = held != null, .call = .unread, .position = @intCast(position) },
+            .pieces = 0,
+            .choice = .{ .call = .unread, .position = @intCast(position) },
         } });
     }
 
