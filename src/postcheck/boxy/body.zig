@@ -11846,7 +11846,22 @@ pub const Builder = struct {
             else
                 try self.program.converter().sealedScheme(self.module, variable);
         }
-        try self.bindLocalRowNodes(&scheme, self.env.vars, self.env.bound, own_types, null);
+        // The containing value holds the instance checking recorded, which
+        // gives each row node its whole type.
+        const outer_count = self.env.vars.len;
+        const instance = if (scheme.row_nodes.len == 0) null else self.view.view.static_dispatch_plans.siteInstanceType(expr_id);
+        const related: ?[]lower.Related = if (instance) |instance_ty| blk: {
+            const vars = try std.mem.concat(self.allocator, checked.CheckedTypeId, &.{ self.env.vars, scheme.scheme_vars });
+            defer self.allocator.free(vars);
+            const generic_bound = try self.allocator.alloc(TypeId, vars.len);
+            defer self.allocator.free(generic_bound);
+            for (generic_bound, 0..) |*slot, index| slot.* = try self.program.store.variable(@intCast(index));
+            const env: types.Env = .{ .module = self.module, .vars = vars, .bound = generic_bound };
+            const generic_fn = try self.program.converter().convert(self.module, self.bodies().exprType(expr_id), env);
+            break :blk try self.relateLocalScheme(&scheme, generic_fn, try self.convert(instance_ty), env, outer_count);
+        } else null;
+        defer if (related) |slots| self.allocator.free(slots);
+        try self.bindLocalRowNodes(&scheme, self.env.vars, self.env.bound, own_types, if (related) |slots| slots[outer_count..] else null);
         try self.resolveOwnKinds(self.bodies().exprType(expr_id), scheme, own_types);
         return own_types;
     }

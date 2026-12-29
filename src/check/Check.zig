@@ -16208,7 +16208,11 @@ fn instantiateVarHelpFromScheme(
         try self.canonicalizeSchemeUsePairs(&self.scratch_evidence_pairs);
         // Nonempty substitutions already require a record; only an empty
         // substitution needs to query whether shared requirements need one.
-        if (self.scratch_evidence_pairs.items.len > 0 or try self.schemeHasEvidenceParams(scheme_source)) {
+        // A stored function is a scheme whatever its substitution pairs: one
+        // that quantifies only uncommitted tag tails pairs none, and its
+        // record names the instance that may lift them (design.md
+        // "Uncommitted Tag Tails").
+        if (self.scratch_evidence_pairs.items.len > 0 or evidence == .nested_function_use or try self.schemeHasEvidenceParams(scheme_source)) {
             const slot: ModuleEnv.SchemeUseRecord.Slot, const node_idx: u32, const slot_data: u32 = switch (evidence) {
                 .none => unreachable, // recordsSchemeUse is false for .none
                 .value_use => |expr| .{ .value_use, @backingInt(expr), 0 },

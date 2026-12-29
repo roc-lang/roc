@@ -26302,15 +26302,14 @@ fn publishLiteralArgumentRoots(
     // instantiates.
     var valueless_wrappers = std.ArrayListUnmanaged(u32).empty;
     defer valueless_wrappers.deinit(allocator);
-    for (roots.roots.items()) |root| {
+    for (roots.roots.items()) |*root| {
         if (root.completion == .valueless) {
             const wrapper = wrappers.lookupByRoot(root.id) orelse checkedArtifactInvariant("a valueless binding's own root has no entry wrapper", .{});
             if (wrapper.template.artifact.eql(owner_artifact)) try valueless_wrappers.append(allocator, @backingInt(wrapper.template.template));
             continue;
         }
         switch (root.kind) {
-            .constant => {},
-            .callable_binding => if (callableEvalTemplateIsAlias(callable_eval_templates, root.id)) continue,
+            .constant, .callable_binding => {},
             // A hoisted constant is a local value binding, which is weak
             // (design.md "Value Bindings Generalize By Expression"): every
             // read shares its one type, so its own root is its one value.
@@ -26329,7 +26328,17 @@ fn publishLiteralArgumentRoots(
         if (!wrapper.template.artifact.eql(owner_artifact)) continue;
         const template_index = @backingInt(wrapper.template.template);
         const template = templates.templates.items()[template_index];
-        if (template.scheme_vars.len == 0) continue;
+        // Each use copies an uncommitted tag tail and may lift its union, so a
+        // constant whose type holds one has an instance per closed type too
+        // (design.md "Uncommitted Tag Tails").
+        if (template.scheme_vars.len == 0) {
+            if (template.closed_row_nodes.len == 0) continue;
+            // Its own root is a template each use instantiates, as one whose
+            // type has a variable is, though its type is closed.
+            root.request_eligibility = .ineligible;
+        }
+        // Each use of an alias instantiates what the alias names.
+        if (root.kind == .callable_binding and callableEvalTemplateIsAlias(callable_eval_templates, root.id)) continue;
         // A platform's abstract type (`[Model : model] for main`) is the
         // type of the app it is paired with, which checking the platform
         // does not know: a constant whose type mentions one has no instance
@@ -26893,7 +26902,7 @@ fn publishLiteralArgumentRoots(
                 .key = .{ .use = site.checked_expr },
                 .callee = .{ .scope = .{ .module = self.owner, .id = site.scope } },
                 .subst = self.plans.siteSubstitution(site.checked_expr) orelse &.{},
-                .use_ty = self.bodies.exprType(site.checked_expr),
+                .use_ty = self.plans.siteInstanceType(site.checked_expr) orelse self.bodies.exprType(site.checked_expr),
                 .scope = scope,
                 .owner_expr = site.checked_expr,
             });
