@@ -39811,10 +39811,10 @@ image, its order), memory follows `linker.wasmStackLayout` with initialized
 segments first and zero-filled ones after (emitted as zeros only when memory
 may not start zeroed), as one active data segment. Only signatures of placed
 functions, imports and type sites (including indexed block types) enter the
-composed type space. A finished module needs a table only for its elements,
-instructions using it, or a host retention or export. An indirect call can
-require table zero even without a table-number relocation or any elements.
-Every section's size is known before a
+composed type space. A finished module needs a table only when a function
+takes a slot, an instruction uses the table, or the host retains or exports
+it. An indirect call can require table zero even without a table-number
+relocation or any populated slots. Every section's size is known before a
 byte is written; bodies and segments are copied and patched in place in
 parallel tasks, and with stack checks `StackRoom.programRooms` fills each
 check's room from the images' frame data over the composed call graph. A

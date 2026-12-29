@@ -14,8 +14,9 @@ pub const std_options_debug_threaded_io = runtime.std_options_debug_threaded_io;
 pub const std_options = runtime.std_options;
 
 comptime {
-    // Analyze the runtime root for its roc_desc_* exports.
-    _ = runtime.roc_host_role;
+    // Both sets of exports must leave the runtime symbols to the platform.
+    // Checking the role also analyzes the runtime root's roc_desc_* exports.
+    @import("std").debug.assert(roc_host_role == .platform);
     registry.exportOverflowWrappers();
     registry.exportWrappers(.all_linked);
 }
