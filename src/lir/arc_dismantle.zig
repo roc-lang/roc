@@ -2452,6 +2452,8 @@ const SolvedMoveSite = struct {
     /// The position is borrowed: only the callee's owned variant, which ARC
     /// demands at this site, receives the container.
     owned_variant: bool = false,
+    /// The container's fields the receiver takes a unit of.
+    received: u64 = ~@as(u64, 0),
     /// The container's fields nothing observes after the statement.
     mask: u64 = 0,
 };
@@ -3680,7 +3682,7 @@ fn holdConsumedPayload(
     defer for (forest.items) |borrower| {
         forest_mark[borrower] = false;
     };
-    const consumed = forestHasOperandSite(store, solution, owner, analysis, param_benefits, rc_local, forest.items, forest_mark, payload, .through_boxes) or
+    const consumed = forestHasOperandSite(store, solution, owner, analysis, param_benefits, rc_local, forest.items, forest_mark, payload, .through_boxes, null) or
         (solution.sigOf(owner).ret_mode == .borrowed and forestReturns(store, solution, analysis, forest.items, forest_mark, payload));
     if (consumed) try holdBoxedPayload(gpa, analysis, solution, no_hold, held, payload);
 }
@@ -4572,7 +4574,9 @@ fn collectBorrowForest(
 /// Whether any mention of a member of the marked borrow forest of `root` is a
 /// consuming operand: the forest's binding then carries its field to an owned
 /// consumer. A binding that holds its field from its read on carries it there
-/// through boxed payloads too, which then hold it in turn.
+/// through boxed payloads too, which then hold it in turn. A callee that
+/// receives only some pieces of `part` takes them where it is called, so it
+/// needs no binding to hold the rest.
 fn forestHasOperandSite(
     store: *const LirStore,
     solution: *const arc_solve.Solution,
@@ -4584,11 +4588,16 @@ fn forestHasOperandSite(
     forest_mark: []const bool,
     root: u32,
     chain: ValueChain,
+    part: ?PartRead,
 ) bool {
     for (forest) |borrower| {
         for (analysis.mentions.group(borrower)) |mention| {
             const stmt: LIR.CFStmtId = @fromBackingInt(mention);
-            if (operandSiteUse(store, solution, analysis, owner, param_benefits, rc_local, forest_mark, root, stmt, chain) != null) return true;
+            const use = operandSiteUse(store, solution, analysis, owner, param_benefits, rc_local, forest_mark, root, stmt, chain) orelse continue;
+            if (part) |read| {
+                if (borrower == root and read.calls.receivesSome(read.read, read.bit, stmt, use.operand)) continue;
+            }
+            return true;
         }
     }
     return false;
@@ -5122,6 +5131,43 @@ fn partObservation(read_slots: u64, slot_base: u32, pieces: []const SlotRange, m
     }
     return observed;
 }
+
+/// A read of a product out of the container being solved, and its pieces.
+const PartRead = struct {
+    calls: *const PartCalls,
+    read: Read,
+    bit: u64,
+};
+
+/// What the direct calls of one procedure read of the products it reads out of
+/// the container being solved.
+const PartCalls = struct {
+    store: *const LirStore,
+    layouts: *const layout_mod.Store,
+    solution: *const arc_solve.Solution,
+    read_summary: *const arc_read_slots.Summary,
+    owner: LIR.LirProcSpecId,
+    pieces: []const SlotRange,
+    /// The container is the payload of a tag union, whose fields move only as
+    /// takes.
+    in_union: bool,
+
+    /// The pieces in `bit`, those `read` reads out of the container, that
+    /// `stmt` observes through the binding of `read`.
+    fn reads(self: *const PartCalls, read: Read, bit: u64, stmt: LIR.CFStmtId) u64 {
+        const slots = partUseReads(self.store, self.layouts, self.solution, self.read_summary, self.owner, read.target, stmt) orelse return bit;
+        return partObservation(slots, read.slots.first, self.pieces, bit);
+    }
+
+    /// Whether `stmt`, which passes `operand`, the binding of `read`, to a
+    /// callee that consumes it, gives that callee units of only some of its
+    /// pieces.
+    fn receivesSome(self: *const PartCalls, read: Read, bit: u64, stmt: LIR.CFStmtId, operand: LIR.LocalId) bool {
+        if (self.in_union or read.boxable or !partMoves(self.store, self.layouts, bit, operand)) return false;
+        const received = self.reads(read, bit, stmt);
+        return received != 0 and received != bit;
+    }
+};
 
 /// The pieces a whole use reading `read_slots` (`wholeUseReads`) observes.
 /// Bits outside `rc_mask` stay set: a whole use reads the container's inline
@@ -6448,7 +6494,16 @@ fn computeInto(
                         @as(LIR.LocalId, @fromBackingInt(root))
                     else
                         local);
-                for (candidate.reads.items) |read| {
+                const part_calls: PartCalls = .{
+                    .store = store,
+                    .layouts = layouts,
+                    .solution = solution,
+                    .read_summary = &read_summary,
+                    .owner = @fromBackingInt(@intCast(owner)),
+                    .pieces = pieces.items,
+                    .in_union = union_root != null,
+                };
+                for (candidate.reads.items, read_masks.items) |read, bit| {
                     var demanded = false;
                     // An owned emission of a procedure whose parameter
                     // lends its borrowed return owns that return, so a
@@ -6471,7 +6526,7 @@ fn computeInto(
                         null;
                     if (chain) |followed| {
                         try collectBorrowForest(gpa, store, &analysis, borrow_child_heads, borrow_child_edges.items, &borrow_stack, &forest, forest_mark, @backingInt(read.target));
-                        demanded = forestHasOperandSite(store, solution, @fromBackingInt(@intCast(owner)), &analysis, operand_benefits, rc_local, forest.items, forest_mark, @backingInt(read.target), followed);
+                        demanded = forestHasOperandSite(store, solution, @fromBackingInt(@intCast(owner)), &analysis, operand_benefits, rc_local, forest.items, forest_mark, @backingInt(read.target), followed, .{ .calls = &part_calls, .read = read, .bit = bit });
                         for (forest.items) |borrower| forest_mark[borrower] = false;
                     }
                     // A tag-union view that dismantles through a payload view
@@ -6794,14 +6849,42 @@ fn computeInto(
                                         if (valuePathHoldsUnit(&analysis, solution, &result, use.operand, forest_root)) null else use
                                     else
                                         null;
-                                    // A call that only borrows the read value
-                                    // observes the fields its callee reads.
-                                    const seen_bit = if (site_use != null or borrower != target_index)
-                                        bit
-                                    else if (partUseReads(store, layouts, solution, &read_summary, @fromBackingInt(@intCast(owner)), read.target, stmt)) |slots| seen: {
-                                        const observed = partObservation(slots, read.slots.first, pieces.items, bit);
-                                        break :seen if (observed != 0) observed else if (shell_bit != 0) shell_bit else bit;
-                                    } else bit;
+                                    // A call passed the read value observes the
+                                    // fields its callee reads.
+                                    const call_reads = if (borrower != target_index) bit else part_calls.reads(read, bit, stmt);
+                                    if (site_use) |use| {
+                                        // A callee that reads only some of the
+                                        // part's fields receives only their units
+                                        // (`moveRetain`). The part is no take
+                                        // there, and the others stay with the
+                                        // container, so a caller of this
+                                        // procedure can keep them.
+                                        if (part_calls.receivesSome(read, bit, stmt, use.operand)) {
+                                            const slot = try read_kinds.getOrPut(stmt);
+                                            if (!slot.found_existing) {
+                                                slot.value_ptr.* = .{ .bit = call_reads, .consuming = false };
+                                            } else {
+                                                slot.value_ptr.union_whole_use = false;
+                                                if (slot.value_ptr.consuming and !slot.value_ptr.site) {
+                                                    forced_poison |= call_reads;
+                                                } else {
+                                                    slot.value_ptr.bit |= call_reads;
+                                                }
+                                            }
+                                            slot.value_ptr.borrow(call_reads);
+                                            try move_sites.append(gpa, .{
+                                                .stmt = stmt,
+                                                .next = use.next,
+                                                .position = use.position,
+                                                .value = use.operand,
+                                                .part = .{ .mask = bit, .base = read.slots.first },
+                                                .owned_variant = isBorrowedCallPosition(store, solution, stmt, use.position),
+                                                .received = call_reads,
+                                            });
+                                            continue;
+                                        }
+                                    }
+                                    const seen_bit = if (site_use != null) bit else if (call_reads != 0) call_reads else if (shell_bit != 0) shell_bit else bit;
                                     const slot = try read_kinds.getOrPut(stmt);
                                     if (slot.found_existing) slot.value_ptr.union_whole_use = false;
                                     if (site_use) |use| {
@@ -6956,6 +7039,7 @@ fn computeInto(
                             } else {
                                 site.mask = if (observed == 0 and kind.borrowed == 0 and shell_bit != 0) 0 else rc_mask & ~(observed | kind.borrowed);
                             }
+                            site.mask &= site.received;
                             moved_mask |= site.mask;
                         }
                         if (wants_deaths) {
