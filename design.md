@@ -8095,8 +8095,11 @@ quantifies only such tails (`table = { f: |c| match c { ... } }`) pairs no
 variable with a type, and checking still records its scheme use, so it has a
 scope and the type its construction instantiates it at. A template with no scheme of
 its own (an entry wrapper of an expression, statement, hoisted or literal
-root) records that instead (`TemplateTagTail.no_scheme`), since no scheme
-walk speaks for its signature. A template that holds one, that has no
+conversion root) records that instead (`TemplateTagTail.no_scheme`), since no
+scheme walk speaks for its signature. A literal argument root's entry wrapper
+records that it holds none, whatever its type reaches: the root is at the type
+its edge has, which no use instantiates further, so its thunk takes no hidden
+input. A template that holds one, that has no
 scheme of its own, or that seals an uncommitted record tail (Sealed Result
 Rows), has its signature walked once more at publication for its closed row
 nodes, in the order Boxy gives them scheme positions

@@ -21183,13 +21183,15 @@ pub const ProcTarget = union(enum) {
 /// Whether a procedure template's signature may hold an uncommitted tag tail
 /// (`CheckedProcedureTemplate.uncommitted_tag_tail`).
 pub const TemplateTagTail = enum(u8) {
-    /// The scheme's publication walk reached none.
+    /// The scheme's publication walk reached none, or the template is a
+    /// literal argument root's entry wrapper, at the type its edge has, which
+    /// no use instantiates further.
     none,
     /// The scheme's publication walk reached one.
     held,
     /// The template has no scheme of its own (an entry wrapper of an
-    /// expression, statement, hoisted or literal root, or a body no
-    /// definition owns), so no scheme walk says; publication walks its
+    /// expression, statement, hoisted or literal conversion root, or a body
+    /// no definition owns), so no scheme walk says; publication walks its
     /// signature for closed row nodes.
     no_scheme,
 };
