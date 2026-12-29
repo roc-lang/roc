@@ -16,6 +16,8 @@ const Value = @import("value.zig").Value;
 const frozen_graph = @import("frozen_graph.zig");
 const Allocator = std.mem.Allocator;
 const Program = lir.Program;
+const ConstImageView = @import("check").ConstStore.ConstImageView;
+const image_word_size = @import("check").ConstStore.image_word_size;
 const Error = Allocator.Error || error{RuntimeError};
 const word_size = @sizeOf(usize);
 
@@ -90,18 +92,101 @@ pub fn freezeRootIntoSlot(
             .address = @intFromPtr(value.ptr),
             .plan = root.plan,
             .layout_idx = payload_layout,
-            .count = 1,
-            .kind = .value,
+            .extent = .of(.value, 1),
         }, builder.graph.size(payload_layout), builder.graph.alignment(payload_layout), program.layouts.layoutContainsRefcounted(program.layouts.getLayout(payload_layout)), null);
         try builder.graph.relocate(.{ .symbol = root_symbol }, result.dest);
         if (result.fresh) try builder.enqueue(root.plan, payload_layout, value, result.dest, .value);
     }
-    var next: usize = 0;
-    while (next < builder.jobs.items.len) : (next += 1) {
-        const job = builder.jobs.items[next];
-        try builder.visit(job);
-    }
+    try builder.drain();
     return try builder.graph.finish();
+}
+
+/// The exports of `slot`, of layout `slot_layout`, holding the root value
+/// stored as `image`, the image of the value at that layout: the root's
+/// bytes, whose pointer words are relocated into one node holding the
+/// image's block, each of whose pointer words is relocated to the node
+/// itself, as a read of a stored image is (design.md "Stored Images").
+/// The first export is the requested slot. Release the result with
+/// static_data.deinitStaticData.
+pub fn slotFromImage(
+    allocator: Allocator,
+    program: *const Program.Result,
+    slot: lir.LIR.StaticDataId,
+    slot_layout: layout.Idx,
+    image: ConstImageView,
+) Allocator.Error![]static_data.StaticDataExport {
+    if (program.layouts.targetUsize().size() != image_word_size) invariant("a slot read an image at a width other than the image's");
+    if (program.layouts.layoutSize(program.layouts.getLayout(slot_layout)) != image.root_size) invariant("a slot's layout differs in size from its image's root");
+    if (@import("builtin").mode == .debug) {
+        var digests = layout.Digests.init(allocator, &program.layouts);
+        defer digests.deinit();
+        const digest = try digests.get(slot_layout);
+        if (!std.meta.eql(digest, image.layout_digest)) invariant("a slot's layout is not its image's layout");
+    }
+    const root_pointers = std.sort.lowerBound(u32, image.pointers, image.root_size, orderOffset);
+    const exports = try allocator.alloc(static_data.StaticDataExport, 2);
+    errdefer allocator.free(exports);
+    const root_name = try Program.staticDataSymbolName(allocator, slot);
+    errdefer allocator.free(root_name);
+    const block_name = try Program.staticDataNodeSymbolName(allocator, @backingInt(slot), 1);
+    errdefer allocator.free(block_name);
+    const root_bytes = try allocator.dupe(u8, image.rootBytes());
+    errdefer allocator.free(root_bytes);
+    const block_bytes = try allocator.dupe(u8, image.bytes);
+    errdefer allocator.free(block_bytes);
+    const root_relocations = try allocator.alloc(static_data.StaticDataRelocation, root_pointers);
+    errdefer allocator.free(root_relocations);
+    const block_relocations = try allocator.alloc(static_data.StaticDataRelocation, image.pointers.len - root_pointers);
+    errdefer allocator.free(block_relocations);
+    const names: ImageSymbols = .{ .root = root_name, .block = block_name, .root_size = image.root_size };
+    for (image.pointers[0..root_pointers], root_relocations) |offset, *relocation| relocation.* = names.relocation(root_bytes, offset);
+    for (image.pointers[root_pointers..], block_relocations) |offset, *relocation| relocation.* = names.relocation(block_bytes, offset);
+    exports[0] = .{
+        .symbol_name = root_name,
+        .value_id = slot,
+        .bytes = root_bytes,
+        .alignment = @intCast(program.layouts.getLayout(slot_layout).alignment(program.layouts.targetUsize()).toByteUnits()),
+        .is_global = false,
+        .is_exported = false,
+        .relocations = root_relocations,
+    };
+    exports[1] = .{
+        .symbol_name = block_name,
+        .bytes = block_bytes,
+        .alignment = @max(image.alignment, image_word_size),
+        .is_global = false,
+        .is_exported = false,
+        .relocations = block_relocations,
+    };
+    return exports;
+}
+
+/// The two exports of a slot read from an image (`slotFromImage`): the
+/// root, export 0, and the whole image's block, export 1.
+const ImageSymbols = struct {
+    root: []const u8,
+    block: []const u8,
+    root_size: usize,
+
+    /// The relocation of the pointer word at `offset` of `bytes`, which
+    /// holds the image offset it points at: into the root's export for a
+    /// target in the root, else into the block's. The word becomes zero,
+    /// its target the relocation's addend.
+    fn relocation(names: ImageSymbols, bytes: []u8, offset: u32) static_data.StaticDataRelocation {
+        const target: usize = @intCast(std.mem.readInt(u64, bytes[offset..][0..8], .little));
+        std.mem.writeInt(u64, bytes[offset..][0..8], 0, .little);
+        const in_root = target < names.root_size;
+        return .{
+            .offset = offset,
+            .target_symbol_name = if (in_root) names.root else names.block,
+            .target = .{ .data_symbol = @fromBackingInt(@intFromBool(!in_root)) },
+            .addend = @intCast(target),
+        };
+    }
+};
+
+fn orderOffset(context: u32, item: u32) std.math.Order {
+    return std.math.order(context, item);
 }
 
 /// A frozen root as one block (`frozen_graph.ImageGraph`), the stored image
@@ -125,8 +210,7 @@ pub fn imageRoot(
     defer builder.jobs.deinit(builder.graph.allocator);
     const dest = try builder.graph.root(builder.graph.size(root.ret_layout), builder.graph.alignment(root.ret_layout));
     try builder.enqueue(root.plan, root.ret_layout, value, dest, .value);
-    var next: usize = 0;
-    while (next < builder.jobs.items.len) : (next += 1) try builder.visit(builder.jobs.items[next]);
+    try builder.drain();
     return try builder.graph.finish();
 }
 
@@ -138,8 +222,7 @@ pub fn imagePart(graph: *ImageGraph, plan: Program.ConstPlanId, layout_idx: layo
     defer graph.* = builder.graph;
     defer builder.jobs.deinit(builder.graph.allocator);
     try builder.enqueue(plan, layout_idx, value, dest, .value);
-    var next: usize = 0;
-    while (next < builder.jobs.items.len) : (next += 1) try builder.visit(builder.jobs.items[next]);
+    try builder.drain();
 }
 
 /// The image of `value`, evaluated at shape `source`, written at shape
@@ -314,8 +397,7 @@ const StoredShapeWriter = struct {
             .address = @intFromPtr(value.ptr),
             .plan = job.stored.plan,
             .layout_idx = stored_child,
-            .count = 1,
-            .kind = .value,
+            .extent = .of(.value, 1),
         }, self.graph.size(stored_child), self.graph.alignment(stored_child), layouts.layoutContainsRefcounted(layouts.getLayout(stored_child)), null);
         try self.graph.relocate(job.dest, result.dest);
         if (result.fresh) try self.push(source, .{ .plan = job.stored.plan, .ret_layout = stored_child }, value, result.dest);
@@ -335,8 +417,7 @@ const StoredShapeWriter = struct {
             .address = address,
             .plan = stored_plan,
             .layout_idx = stored_child,
-            .count = 1,
-            .kind = .value,
+            .extent = .of(.value, 1),
         }, self.graph.size(stored_child), self.graph.alignment(stored_child), layouts.layoutContainsRefcounted(layouts.getLayout(stored_child)), null);
         try self.graph.relocate(job.dest, result.dest);
         if (result.fresh) try self.push(
@@ -369,8 +450,7 @@ const StoredShapeWriter = struct {
             .address = @intFromPtr(ptr),
             .plan = stored_element,
             .layout_idx = stored_item,
-            .count = list_value.len(),
-            .kind = .list,
+            .extent = .of(.list, list_value.len()),
         }, stored_size * list_value.len(), self.graph.alignment(stored_item), layouts.layoutContainsRefcounted(layouts.getLayout(stored_item)), list_value.len());
         try self.graph.relocate(job.dest, result.dest);
         if (!result.fresh) return;
@@ -444,12 +524,15 @@ const ImageBuilder = BuilderOf(ImageGraph);
 
 const Destination = frozen_graph.Destination;
 
+/// `count` adjacent values of one plan and layout, such as a list's items,
+/// at `source` and `dest`.
 const Job = struct {
     plan: Program.ConstPlanId,
     layout_idx: layout.Idx,
     source: Value,
     dest: Destination,
     storage: Program.CaptureSlotStorage,
+    count: usize = 1,
 };
 
 /// A typed view is explicit in the producer's plan. Reserving its destination
@@ -458,8 +541,38 @@ const AllocationKey = struct {
     address: usize,
     plan: Program.ConstPlanId,
     layout_idx: layout.Idx,
-    count: usize,
-    kind: enum { value, list, string, erased },
+    extent: Extent,
+
+    pub const Kind = enum(u2) { value, list, string, erased };
+
+    /// What kind of allocation the key names, and how many items it holds,
+    /// in one word.
+    pub const Extent = packed struct(u64) {
+        kind: Kind,
+        count: u62,
+
+        /// An allocation of `count` items, each at least one byte of the
+        /// evaluation's memory (a list of zero-sized items has no
+        /// allocation), so the count is far below 2^62.
+        pub fn of(kind: Kind, count: usize) Extent {
+            return .{ .kind = kind, .count = @intCast(count) };
+        }
+    };
+
+    pub fn isErased(key: AllocationKey) bool {
+        return key.extent.kind == .erased;
+    }
+
+    /// A mix of the key's words: an address alone nearly always tells
+    /// allocations apart, so the mix need not be a cryptographic one.
+    pub fn hash(key: AllocationKey) u64 {
+        var mixed: u64 = @as(u64, key.address) *% 0x9E3779B97F4A7C15;
+        mixed ^= ((@as(u64, @backingInt(key.plan)) << 32) | @backingInt(key.layout_idx)) *% 0xC2B2AE3D27D4EB4F;
+        mixed ^= @as(u64, @bitCast(key.extent)) *% 0x165667B19E3779F9;
+        mixed ^= mixed >> 32;
+        mixed *%= 0xD6E8FEB86659FD93;
+        return mixed ^ (mixed >> 29);
+    }
 };
 
 /// The root freezer over graph `GraphT`: a `frozen_graph.Graph` of
@@ -471,8 +584,36 @@ fn BuilderOf(comptime GraphT: type) type {
         callables: CallableResolver,
         jobs: std.ArrayList(Job) = .empty,
 
+        /// Visit a value once the values enqueued before it are visited. A
+        /// scalar reserves nothing, so it is copied at once.
         fn enqueue(self: *Self, plan: Program.ConstPlanId, idx: layout.Idx, source: Value, dest: Destination, storage: Program.CaptureSlotStorage) Allocator.Error!void {
+            if (storage == .value and self.isScalarPlan(plan)) return self.scalars(idx, source, dest, 1);
             try self.jobs.append(self.graph.allocator, .{ .plan = plan, .layout_idx = idx, .source = source, .dest = dest, .storage = storage });
+        }
+
+        /// Visit every job, each one's values in order, in the order the
+        /// jobs were enqueued.
+        fn drain(self: *Self) Error!void {
+            var next: usize = 0;
+            while (next < self.jobs.items.len) : (next += 1) {
+                const job = self.jobs.items[next];
+                if (job.count == 1) {
+                    try self.visit(job);
+                    continue;
+                }
+                // An item's size where it was evaluated and where it is
+                // written: they differ for an image written from a 32-bit
+                // evaluation.
+                const source_size = self.graph.program.layouts.layoutSize(self.graph.program.layouts.getLayout(job.layout_idx));
+                const dest_size = self.graph.size(job.layout_idx);
+                for (0..job.count) |index| {
+                    var item = job;
+                    item.count = 1;
+                    item.source = job.source.offset(index * source_size);
+                    item.dest = job.dest.offsetBy(index * dest_size);
+                    try self.visit(item);
+                }
+            }
         }
 
         fn boxed(self: *Self, job: Job, child_plan: Program.ConstPlanId, child_layout: layout.Idx) Allocator.Error!void {
@@ -483,8 +624,7 @@ fn BuilderOf(comptime GraphT: type) type {
                 .address = address,
                 .plan = child_plan,
                 .layout_idx = child_layout,
-                .count = 1,
-                .kind = .value,
+                .extent = .of(.value, 1),
             }, self.graph.size(child_layout), self.graph.alignment(child_layout), self.graph.program.layouts.layoutContainsRefcounted(self.graph.program.layouts.getLayout(child_layout)), null);
             try self.graph.relocate(job.dest, result.dest);
             if (result.fresh) try self.enqueue(child_plan, child_layout, child_value, result.dest, .value);
@@ -603,8 +743,7 @@ fn BuilderOf(comptime GraphT: type) type {
                 .address = @intFromPtr(slice.ptr),
                 .plan = job.plan,
                 .layout_idx = job.layout_idx,
-                .count = slice.len,
-                .kind = .string,
+                .extent = .of(.string, slice.len),
             }, slice.len, 1, false, null);
             if (result.fresh) @memcpy(self.graph.bytes(result.dest, slice.len), slice);
             if (@hasDecl(GraphT, "is_image")) try self.graph.copyFile(@intFromPtr(slice.ptr), result.dest, slice.len);
@@ -628,16 +767,12 @@ fn BuilderOf(comptime GraphT: type) type {
             if (physical.tag == .list_of_zst or capacity == 0) return;
             const ptr = list_value.bytes orelse invariant("a native list with capacity had a null pointer");
             const element_layout = physical.getIdx();
-            // An item's size where it was evaluated and where it is written:
-            // they differ for an image written from a 32-bit evaluation.
-            const source_size = self.graph.program.layouts.layoutSize(self.graph.program.layouts.getLayout(element_layout));
             const element_size = self.graph.size(element_layout);
             const result = try self.graph.reserveAllocation(.{
                 .address = @intFromPtr(ptr),
                 .plan = element,
                 .layout_idx = element_layout,
-                .count = list_value.len(),
-                .kind = .list,
+                .extent = .of(.list, list_value.len()),
             }, element_size * list_value.len(), self.graph.alignment(element_layout), self.graph.program.layouts.layoutContainsRefcounted(self.graph.program.layouts.getLayout(element_layout)), list_value.len());
             try self.graph.relocate(job.dest, result.dest);
             if (!result.fresh) return;
@@ -645,9 +780,7 @@ fn BuilderOf(comptime GraphT: type) type {
             // A list of scalars holds no pointer and nothing to visit: its items
             // are one run of bytes.
             if (self.isScalarPlan(element)) return self.scalars(element_layout, .{ .ptr = ptr }, result.dest, list_value.len());
-            for (0..list_value.len()) |index| {
-                try self.enqueue(element, element_layout, .{ .ptr = ptr + index * source_size }, result.dest.offsetBy(index * element_size), .value);
-            }
+            try self.jobs.append(self.graph.allocator, .{ .plan = element, .layout_idx = element_layout, .source = .{ .ptr = ptr }, .dest = result.dest, .storage = .value, .count = list_value.len() });
         }
 
         fn children(self: *Self, plans: []const Program.ConstPlanId, idx: layout.Idx, source: Value, dest: Destination, tag_payload: bool) Allocator.Error!void {
@@ -714,8 +847,7 @@ fn BuilderOf(comptime GraphT: type) type {
                     .address = address,
                     .plan = job.plan,
                     .layout_idx = job.layout_idx,
-                    .count = 1,
-                    .kind = .erased,
+                    .extent = .of(.erased, 1),
                 }, allocation_size, builtins.erased_callable.payload_alignment, builtins.erased_callable.allocation_has_refcounted_children, null);
                 try self.graph.relocate(job.dest, result.dest);
                 if (!result.fresh) return;
@@ -848,7 +980,9 @@ test "native root export owns list strings and preserves shared typed pointers" 
     const exports = try freezeRoot(allocator, &program, slot, testRoot(list_plan, list_layout), .{ .ptr = @ptrCast(&list_value) }, .{});
     defer static_data.deinitStaticData(allocator, exports);
     @memset(backing, 'x');
-    try std.testing.expectEqual(@as(usize, 3), exports.len);
+    // The root, and one block holding the list's items and the string's
+    // bytes.
+    try std.testing.expectEqual(@as(usize, 2), exports.len);
     try std.testing.expectEqual(slot, exports[0].value_id.?);
     try std.testing.expectEqual(@as(usize, 1), exports[0].relocations.len);
     const elements_relocation = exports[0].relocations[0];

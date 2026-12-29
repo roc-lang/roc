@@ -218,6 +218,17 @@ pub fn overflowMessageForLayout(op: LIR.LowLevel, layout_idx: layout.Idx) ?[]con
     return overflowMessage(op);
 }
 
+/// Returns the message `num_abs_diff` crashes with when its Dec result does
+/// not fit in a Dec.
+///
+/// Integer `abs_diff` returns an unsigned type wide enough for every
+/// difference, but Dec's returns a Dec, so a difference greater than
+/// Dec.highest has no result. The result is the larger operand minus the
+/// smaller one, so it crashes with Dec subtraction's message.
+pub fn decAbsDiffOverflowMessage() []const u8 {
+    return overflowMessageForLayout(member(.sub, .crash_on_overflow), .dec) orelse unreachable; // every add/sub/mul family member has a Dec overflow message
+}
+
 /// Returns the canonical crash message for a checked zero-denominator operation.
 pub fn zeroDenominatorMessage(op: LIR.LowLevel, layout_idx: layout.Idx) ?[]const u8 {
     if (op == .num_div_by_checked or op == .num_div_trunc_by_checked) return divisionByZeroMessage(layout_idx);
@@ -354,6 +365,7 @@ test "checked arithmetic messages are canonical and operation specific" {
     try std.testing.expectEqualStrings("Decimal negation overflow!", overflowMessageForLayout(.num_negate_checked, .dec).?);
     try std.testing.expectEqualStrings("Decimal addition overflowed!", overflowMessageForLayout(.num_int_add_crash_on_overflow, .dec).?);
     try std.testing.expectEqualStrings("Decimal subtraction overflowed!", overflowMessageForLayout(.num_int_sub_crash_on_overflow, .dec).?);
+    try std.testing.expectEqualStrings("Decimal subtraction overflowed!", decAbsDiffOverflowMessage());
     try std.testing.expectEqualStrings("Integer addition overflowed", overflowMessageForLayout(.num_int_add_crash_on_overflow, .i128).?);
     try std.testing.expectEqualStrings("Integer subtraction overflowed", overflowMessageForLayout(.num_int_sub_crash_on_overflow, .u8).?);
 

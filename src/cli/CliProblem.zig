@@ -323,6 +323,13 @@ pub const CliProblem = union(enum) {
         target: []const u8,
     },
 
+    /// The platform's `provides` names symbols its checked module does not
+    /// define
+    provides_undefined: struct {
+        symbols: []const []const u8,
+        target: []const u8,
+    },
+
     /// Parts of a wasm program need data symbols or tables nothing that
     /// may define them defines
     wasm_symbols_undefined: struct {
@@ -512,6 +519,7 @@ pub const CliProblem = union(enum) {
             .dev_program_too_large,
             .wasm_engine_limit,
             .wasm_exports_undefined,
+            .provides_undefined,
             .wasm_symbols_undefined,
             .wasm_import_conflict,
             .wasm_memory_layout,
@@ -589,6 +597,7 @@ pub const CliProblem = union(enum) {
             .dev_program_too_large => |info| try createDevProgramTooLargeReport(allocator, info),
             .wasm_engine_limit => |info| try createWasmEngineLimitReport(allocator, info),
             .wasm_exports_undefined => |info| try createWasmExportsUndefinedReport(allocator, info),
+            .provides_undefined => |info| try createProvidesUndefinedReport(allocator, info),
             .wasm_symbols_undefined => |info| try createWasmSymbolsUndefinedReport(allocator, info),
             .wasm_import_conflict => |info| try createWasmImportConflictReport(allocator, info),
             .wasm_memory_layout => |info| try createWasmMemoryLayoutReport(allocator, info),
@@ -1290,6 +1299,22 @@ fn createWasmEngineLimitReport(allocator: Allocator, info: anytype) Allocator.Er
     try report.document.addText("Build with ");
     try report.document.addAnnotated("--opt=size", .emphasized);
     try report.document.addText(", whose optimizer removes and merges code, or split the program.");
+    return report;
+}
+
+fn createProvidesUndefinedReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
+    const headline = try std.fmt.allocPrint(allocator, "The platform provides these symbols to its host for target {s}, and the errors in their definitions leave them without a value.", .{info.target});
+    defer allocator.free(headline);
+    var report = try Report.init(allocator, "Undefined Provided Symbols", headline, .fatal, .build);
+    for (info.symbols) |symbol| {
+        try report.document.addLineBreak();
+        try report.document.addText("    ");
+        try report.document.addAnnotated(symbol, .emphasized);
+    }
+    try report.document.addLineBreaks(2);
+    try report.document.addText("The host cannot be linked without every name in the platform header's ");
+    try report.document.addAnnotated("provides", .emphasized);
+    try report.document.addText(" list.");
     return report;
 }
 

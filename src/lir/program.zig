@@ -19,6 +19,11 @@ const const_store = check.ConstStore;
 /// Dense index in the export slice returned by one static-data materialization.
 pub const StaticDataSymbolId = enum(u32) { _ };
 
+/// Identifies a constant of one program whose address identifies it
+/// (`StaticDataExport.distinct`). Lowering assigns it; unlike the constant's
+/// slot and symbol names, no later pass changes it.
+pub const DistinctConstantId = enum(u32) { _ };
+
 /// Immutable data symbol materialized in the target's readonly representation.
 pub const StaticDataExport = struct {
     /// Linker-visible symbol name, for example `roc__answer`.
@@ -46,6 +51,12 @@ pub const StaticDataExport = struct {
     /// constant pool (design.md "Constant Pool"). Never set with
     /// `is_exported`.
     pool_image: bool = false,
+    /// Set when the constant's address identifies it among its program's
+    /// constants, so no other constant of the program shares its address,
+    /// whatever their contents (design.md "Function Values Of Loaded Units").
+    /// Never set with `is_exported` or `pool_image`, whose names identify
+    /// them.
+    distinct: ?DistinctConstantId = null,
     /// Pointer relocations from this symbol's bytes to other symbols.
     relocations: []const StaticDataRelocation = &.{},
 };

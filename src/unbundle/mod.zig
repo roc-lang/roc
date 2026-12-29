@@ -1,13 +1,10 @@
-//! Unbundle functionality for Roc packages using Zig's standard library
+//! Unbundle functionality for Roc packages
 //!
 //! This module provides functionality to:
 //! - Unbundle compressed tar archives (.tar.zst files)
 //! - Validate and decode base58-encoded hashes
 //! - Extract files with security and cross-platform path validation
 //! - Download and extract bundled archives from HTTPS URLs
-//!
-//! This module uses Zig's std.compress.zstandard for decompression,
-//! making it compatible with WebAssembly targets.
 
 const std = @import("std");
 

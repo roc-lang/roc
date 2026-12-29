@@ -96,6 +96,8 @@ identity = |value|
 `_ignored`, does give the value a name, but tells the compiler (and anyone reading the code) that
 you don't plan to use it, so you don't get an [unused name](naming#unused-names) warning.
 
+Each name in a pattern has to be different, so `(a, a)` and `("${a}.txt", a)` are both errors.
+
 ### Literals
 
 Number and string literals match values that are equal to them:
@@ -221,8 +223,8 @@ swap = |pair| {
 }
 ```
 
-Like tuples themselves, tuple patterns have at least two elements. See
-[Destructuring Tuples](tuples#destructuring-tuples).
+Like tuples themselves, tuple patterns have at least two elements. A single pattern in parentheses
+is just that pattern. See [Destructuring Tuples](tuples#destructuring-tuples).
 
 ### Lists {#list-patterns}
 

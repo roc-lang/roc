@@ -24,7 +24,7 @@ test "issue 13731: dbg of anonymously recursive fold result terminates checking"
     );
     defer env.deinit();
 
-    try env.assertTypeErrorTitles(&.{ "Type Mismatch", "Anonymous Recursion", "Missing Method" });
+    try env.assertTypeErrorTitles(&.{ "Type Mismatch", "Type Mismatch", "Anonymous Recursion", "Missing Method" });
 }
 
 test "issue 13731: a nominal that recurses through Try still compares structurally" {
