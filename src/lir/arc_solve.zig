@@ -2035,14 +2035,12 @@ const OutcomeBitAccum = struct {
     unit: EntryUnit,
 };
 
-/// Whether RC statements may lie between a call and the switch that refines
-/// its outcome. Insertion and field dismantling read the program before ARC
-/// places any; certification reads it after, where RC bookkeeping may sit
-/// anywhere on the way (`rcBookkeepingNext`) and changes nothing about which
-/// switch refines. The release of a partly taken container is such
-/// bookkeeping: it reads the remaining fields to release each, and for a tag
-/// union it first dispatches on the union's own discriminant, with arms that
-/// rejoin at the dispatch's continuation.
+/// Whether ARC's own statements may lie between a call and the switch that
+/// refines its outcome. Insertion and field dismantling read the program
+/// before ARC places any; certification reads it after. There, RC bookkeeping
+/// (`rcBookkeepingNext`) may sit anywhere on the way, and the release of a
+/// partly taken container the call read last sits before the result's
+/// discriminant is read. Neither changes which switch refines.
 pub const RefinementRcStatements = enum { absent, skipped };
 
 /// The statement after `stmt` when `stmt` is bookkeeping ARC places between
@@ -2092,13 +2090,37 @@ pub fn rcBookkeepingNext(store: *const LirStore, stmt: LIR.CFStmt) ?LIR.CFStmtId
     };
 }
 
+/// Whether `start` reaches `stop` through nothing but RC bookkeeping, such as
+/// the release of what a partly taken container still holds.
+fn onlyReleasesUntil(store: *const LirStore, start: LIR.CFStmtId, stop: LIR.CFStmtId) bool {
+    var cursor = start;
+    while (cursor != stop) cursor = rcBookkeepingNext(store, store.getCFStmt(cursor)) orelse return false;
+    return true;
+}
+
+/// Where control continues after the release of a partly taken tag union
+/// whose discriminant read continues at `dispatch`: ARC switches on that
+/// discriminant, and every arm only releases before reaching the switch's
+/// continuation. Null when `dispatch` is anything else.
+fn afterUnionRelease(store: *const LirStore, discriminant: LIR.LocalId, dispatch: LIR.CFStmtId) ?LIR.CFStmtId {
+    const stmt = store.getCFStmtImmediate(dispatch);
+    if (stmt.* != .switch_stmt or stmt.switch_stmt.cond != discriminant) return null;
+    const continuation = stmt.switch_stmt.continuation orelse return null;
+    const branches = store.getCFSwitchBranches(stmt.switch_stmt.branches);
+    for (0..GuardedList.borrowLen(branches)) |index| {
+        if (!onlyReleasesUntil(store, GuardedList.at(branches, index).body, continuation)) return null;
+    }
+    return if (onlyReleasesUntil(store, stmt.switch_stmt.default_branch, continuation)) continuation else null;
+}
+
 /// The switch that refines a direct call's outcome, when the result-control
 /// relation is explicit in LIR: starting at `next`, the call result `target`
 /// passes through pure same-value aliases and join declarations (a join
 /// executes only its remainder), then exactly one discriminant read of the
-/// result feeds that switch. Any other statement on the way leaves the call
-/// unrefined. Insertion, field dismantling, and certification all key
-/// restitution on this one statement.
+/// result feeds that switch. Any other statement on the way, except ARC's own
+/// where `rc_statements` skips them, leaves the call unrefined. Insertion,
+/// field dismantling, and certification all key restitution on this one
+/// statement.
 pub fn findOutcomeRefinement(
     allocator: Allocator,
     store: *const LirStore,
@@ -2120,6 +2142,9 @@ pub fn findOutcomeRefinement(
     while (true) {
         const stmt = store.getCFStmt(cursor);
         if (rc_statements == .skipped) if (rcBookkeepingNext(store, stmt)) |after| {
+            const reads_result = stmt == .assign_ref and
+                std.mem.findScalar(LIR.LocalId, aliases.items, stmt.assign_ref.op.source) != null;
+            if (reads_result) return null;
             cursor = after;
             continue;
         };
@@ -2135,19 +2160,17 @@ pub fn findOutcomeRefinement(
                 },
                 .discriminant => {
                     if (discriminant != null) return null;
-                    if (std.mem.findScalar(LIR.LocalId, aliases.items, assign.op.source) != null) {
+                    if (std.mem.findScalar(LIR.LocalId, aliases.items, assign.op.source) == null) {
+                        cursor = switch (rc_statements) {
+                            .absent => return null,
+                            .skipped => afterUnionRelease(store, assign.target, assign.next) orelse return null,
+                        };
+                    } else {
                         discriminant = assign.target;
-                    } else if (rc_statements == .absent or std.mem.findScalar(LIR.LocalId, aliases.items, assign.target) != null) {
-                        return null;
+                        cursor = assign.next;
                     }
-                    cursor = assign.next;
                 },
-                .field => {
-                    if (rc_statements == .absent or discriminant != null) return null;
-                    if (std.mem.findScalar(LIR.LocalId, aliases.items, assign.target) != null) return null;
-                    cursor = assign.next;
-                },
-                .tag_payload, .tag_payload_struct, .list_reinterpret, .nominal => return null,
+                .field, .tag_payload, .tag_payload_struct, .list_reinterpret, .nominal => return null,
             },
             .dyn => |dyn_stmt| switch (store.stmtRow(dyn_stmt.data)) {
                 // A result known by its descriptor reads its discriminant
@@ -2190,11 +2213,7 @@ pub fn findOutcomeRefinement(
                 cursor = join.remainder;
             },
             .switch_stmt => |switch_stmt| {
-                const refined = discriminant orelse {
-                    if (rc_statements == .absent) return null;
-                    cursor = switch_stmt.continuation orelse return null;
-                    continue;
-                };
+                const refined = discriminant orelse return null;
                 return if (switch_stmt.cond == refined) cursor else null;
             },
             .incref,
