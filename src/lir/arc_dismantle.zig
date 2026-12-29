@@ -5112,6 +5112,46 @@ fn wholeUseReads(
     return if (passed) read_slots else null;
 }
 
+/// The slots of `value`, a product read out of a container, that `stmt` reads
+/// where it passes the value to a direct call, or null when it may read every
+/// slot, as for `wholeUseReads`.
+fn partUseReads(
+    store: *const LirStore,
+    layouts: *const layout_mod.Store,
+    solution: *const arc_solve.Solution,
+    read_summary: *const arc_read_slots.Summary,
+    owner: LIR.LirProcSpecId,
+    value: LIR.LocalId,
+    stmt: LIR.CFStmtId,
+) ?u64 {
+    const node = store.getCFStmtImmediate(stmt);
+    if (node.* != .assign_call) return null;
+    const call = &node.assign_call;
+    if (arc_read_slots.trackedSlotCount(store, layouts, value) == null or solution.tailCallAt(owner, stmt) != null) return null;
+    const args = store.getLocalSpan(call.args);
+    var read_slots: u64 = 0;
+    var passed = false;
+    for (0..GuardedList.borrowLen(args)) |position| {
+        if (GuardedList.at(args, position) != value) continue;
+        read_slots |= read_summary.argReads(store, layouts, call, position) orelse return null;
+        passed = true;
+    }
+    return if (passed) read_slots else null;
+}
+
+/// The pieces in `mask` that hold a slot in `read_slots`, the slots of a value
+/// that start at `slot_base` among the container's.
+fn partObservation(read_slots: u64, slot_base: u32, pieces: []const SlotRange, mask: u64) u64 {
+    var observed: u64 = 0;
+    var remaining = mask;
+    while (remaining != 0) : (remaining &= remaining - 1) {
+        const index: u6 = @intCast(@ctz(remaining));
+        const piece = pieces[index];
+        if (slotRangeMask(.{ .first = piece.first - slot_base, .count = piece.count }) & read_slots != 0) observed |= @as(u64, 1) << index;
+    }
+    return observed;
+}
+
 /// The pieces a whole use reading `read_slots` (`wholeUseReads`) observes.
 /// Bits outside `rc_mask` stay set: a whole use reads the container's inline
 /// representation.
@@ -6345,6 +6385,16 @@ fn computeInto(
                         try appendRunBounds(gpa, reads orelse continue, &bounds);
                     }
                 }
+                for (candidate.reads.items) |read| {
+                    if (!solution.isBorrowed(read.target) or arc_read_slots.trackedSlotCount(store, layouts, read.target) == null) continue;
+                    const reader = stmt_proc[@backingInt(read.stmt)].get() orelse continue;
+                    for (analysis.mentions.group(@backingInt(read.target))) |mention| {
+                        const slots = partUseReads(store, layouts, solution, &read_summary, @fromBackingInt(@intCast(reader)), read.target, @fromBackingInt(mention)) orelse continue;
+                        const first_bound = bounds.items.len;
+                        try appendRunBounds(gpa, slots, &bounds);
+                        for (bounds.items[first_bound..]) |*bound| bound.* += read.slots.first;
+                    }
+                }
                 std.sort.pdq(u32, bounds.items, {}, std.sort.asc(u32));
                 pieces.clearRetainingCapacity();
                 var next_rc: usize = 0;
@@ -6750,6 +6800,14 @@ fn computeInto(
                                         if (valuePathHoldsUnit(&analysis, solution, &result, use.operand, forest_root)) null else use
                                     else
                                         null;
+                                    // A call that only borrows the read value
+                                    // observes the fields its callee reads.
+                                    const seen_bit = if (site_use != null or borrower != target_index)
+                                        bit
+                                    else if (partUseReads(store, layouts, solution, &read_summary, @fromBackingInt(@intCast(owner)), read.target, stmt)) |slots| seen: {
+                                        const observed = partObservation(slots, read.slots.first, pieces.items, bit);
+                                        break :seen if (observed != 0) observed else if (shell_bit != 0) shell_bit else bit;
+                                    } else bit;
                                     const slot = try read_kinds.getOrPut(stmt);
                                     if (slot.found_existing) slot.value_ptr.union_whole_use = false;
                                     if (site_use) |use| {
@@ -6767,15 +6825,15 @@ fn computeInto(
                                             slot.value_ptr.bit |= bit;
                                         }
                                     } else if (!slot.found_existing) {
-                                        slot.value_ptr.* = .{ .bit = bit, .consuming = false };
+                                        slot.value_ptr.* = .{ .bit = seen_bit, .consuming = false };
                                     } else if (slot.value_ptr.consuming and !slot.value_ptr.site) {
-                                        forced_poison |= bit;
+                                        forced_poison |= seen_bit;
                                     } else {
                                         slot.value_ptr.consuming = false;
                                         slot.value_ptr.site = false;
-                                        slot.value_ptr.bit |= bit;
+                                        slot.value_ptr.bit |= seen_bit;
                                     }
-                                    slot.value_ptr.borrow(bit);
+                                    slot.value_ptr.borrow(seen_bit);
                                     // Where some of a struct's fields are
                                     // observed past its consumer, the others
                                     // can still move there.

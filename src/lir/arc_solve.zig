@@ -4701,7 +4701,7 @@ fn demandConsumedMergedBorrows(
     defer lent.deinit(allocator);
     var passed = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, solver.demand.len);
     defer passed.deinit(allocator);
-    var places: OperandPlaces = .{ .solver = solver, .merged_borrows = merged_borrows, .merged_defs = merged_defs };
+    var places: OperandPlaces = .{ .solver = solver, .merged_borrows = merged_borrows, .merged_defs = merged_defs, .callee_reads = .{ .solver = solver } };
     defer places.deinit();
     var asked = std.ArrayList(OperandPlaces.Asked).empty;
     defer asked.deinit(allocator);
@@ -4829,6 +4829,7 @@ const OperandPlaces = struct {
     reads: std.ArrayList(u32) = .empty,
     /// The ownership slots of the place each of `reads` needs.
     read_slots: std.ArrayList(u64) = .empty,
+    callee_reads: CalleeReads,
     /// The statements that read the merged borrow a query asks about.
     uses: std.ArrayList(u32) = .empty,
     /// The merged borrow a query asks about and the undemanded ones its
@@ -4861,6 +4862,7 @@ const OperandPlaces = struct {
         self.read_path.deinit(allocator);
         self.reads.deinit(allocator);
         self.read_slots.deinit(allocator);
+        self.callee_reads.deinit();
         self.uses.deinit(allocator);
         self.holders.deinit(allocator);
         self.members.deinit(allocator);
@@ -5111,6 +5113,8 @@ const OperandPlaces = struct {
                         try self.members.append(allocator, .{ .local = part, .depth = depth, .slots = slots, .base = base });
                         continue;
                     }
+                } else if (stmt == .assign_call and base != null) {
+                    slots &= std.math.shl(u64, try self.callee_reads.argReads(&stmt.assign_call, local), base.?);
                 }
                 try self.reads.append(allocator, read);
                 try self.read_slots.append(allocator, slots);
@@ -5144,6 +5148,185 @@ const OperandPlaces = struct {
             .borrow_capable => |source| source == lender,
             .borrow_many, .immortal, .none, .multi, .fresh => false,
         };
+    }
+};
+
+/// The ownership slots a callee may read of a product passed at a borrowed
+/// position, by the signatures of the current round of the solve. Dismantling
+/// publishes these for the final signatures (`arc_read_slots.Summary`); the
+/// solve asks about few positions, so each is worked out on demand.
+const CalleeReads = struct {
+    solver: *const Solver,
+    /// Solved positions, by `Position.key`.
+    solved: std.AutoHashMapUnmanaged(u64, u64) = .empty,
+
+    const Position = struct {
+        proc: u32,
+        index: u32,
+
+        fn key(self: Position) u64 {
+            return @as(u64, self.proc) << 32 | self.index;
+        }
+    };
+
+    /// A call that passes the parameter, or a product read out of it whose
+    /// slots start at `base`, on to `to`.
+    const Forward = struct { to: Position, slots: arc_read_slots.ParamSlots, base: u32, within: u64 };
+
+    /// A position being solved: the slots its procedure reads itself, and
+    /// where it forwards the parameter.
+    const Fact = struct { position: Position, reads: u64, forwards_start: u32, forwards_end: u32 };
+
+    const every: u64 = ~@as(u64, 0);
+
+    fn deinit(self: *CalleeReads) void {
+        self.solved.deinit(self.solver.allocator);
+    }
+
+    /// The slots of `local`, an argument of `call`, that the call may read.
+    fn argReads(self: *CalleeReads, call: *const arc_read_slots.DirectCall, local: LIR.LocalId) Allocator.Error!u64 {
+        const solver = self.solver;
+        if (arc_read_slots.trackedSlotCount(solver.store, solver.layouts, local) == null) return every;
+        const args = solver.store.getLocalSpan(call.args);
+        var reads: u64 = 0;
+        for (0..GuardedList.borrowLen(args)) |index| {
+            if (GuardedList.at(args, index) != local) continue;
+            const slots = arc_read_slots.ParamSlots.of(solver.store, solver.layouts, call, index) orelse return every;
+            const param_reads = try self.solve(.{ .proc = @backingInt(call.proc), .index = @intCast(index) });
+            reads |= slots.read(solver.store, param_reads) orelse return every;
+        }
+        return reads;
+    }
+
+    /// The slots the procedure at `position` may read of its parameter: the
+    /// least solution over the positions it forwards the parameter to.
+    fn solve(self: *CalleeReads, position: Position) Allocator.Error!u64 {
+        const allocator = self.solver.allocator;
+        if (self.solved.get(position.key())) |reads| return reads;
+        var facts: std.ArrayList(Fact) = .empty;
+        defer facts.deinit(allocator);
+        var forwards: std.ArrayList(Forward) = .empty;
+        defer forwards.deinit(allocator);
+        // Until the facts settle, `solved` holds what is known so far.
+        try facts.append(allocator, try self.factOf(position, &forwards));
+        try self.solved.put(allocator, position.key(), facts.items[0].reads);
+        var next: usize = 0;
+        while (next < facts.items.len) : (next += 1) {
+            for (facts.items[next].forwards_start..facts.items[next].forwards_end) |index| {
+                const to = forwards.items[index].to;
+                if (self.solved.contains(to.key())) continue;
+                const fact = try self.factOf(to, &forwards);
+                try facts.append(allocator, fact);
+                try self.solved.put(allocator, to.key(), fact.reads);
+            }
+        }
+        var changed = forwards.items.len != 0;
+        while (changed) {
+            changed = false;
+            for (facts.items) |*fact| {
+                const before = fact.reads;
+                for (forwards.items[fact.forwards_start..fact.forwards_end]) |forward| {
+                    const forwarded = forward.slots.read(self.solver.store, self.solved.get(forward.to.key()).?).?;
+                    fact.reads |= std.math.shl(u64, forwarded, forward.base) & forward.within;
+                }
+                if (fact.reads == before) continue;
+                self.solved.getPtr(fact.position.key()).?.* = fact.reads;
+                changed = true;
+            }
+        }
+        return self.solved.get(position.key()).?;
+    }
+
+    /// What the procedure at `position` does with its parameter. A position it
+    /// owns, lends back, or whose signature is fixed reads every slot.
+    fn factOf(self: *const CalleeReads, position: Position, forwards: *std.ArrayList(Forward)) Allocator.Error!Fact {
+        const solver = self.solver;
+        const allocator = solver.allocator;
+        const start: u32 = @intCast(forwards.items.len);
+        var fact: Fact = .{ .position = position, .reads = every, .forwards_start = start, .forwards_end = start };
+        const bit = arc_sig.paramBit(position.index) orelse return fact;
+        const spec = solver.store.getProcSpecImmediate(@fromBackingInt(position.proc));
+        if (spec.external) {
+            fact.reads = arc_read_slots.publishedReads(solver.store, spec, position.index) orelse every;
+            return fact;
+        }
+        const sig = solver.sigs[position.proc];
+        if (spec.arcBody() == null or solver.pinned.isSet(position.proc) or sig.paramMode(position.index) == .owned) return fact;
+        if (sig.ret_mode == .borrowed and (sig.ret_lenders & bit) != 0) return fact;
+        const param = GuardedList.at(solver.store.getLocalSpan(spec.args), position.index);
+        if (arc_read_slots.trackedSlotCount(solver.store, solver.layouts, param) == null) return fact;
+
+        // The parameter and the borrows of it: the slots each reads, and where
+        // its own slots start when it is a product.
+        const Member = struct { local: LIR.LocalId, slots: u64, base: ?u32 };
+        const Named = struct {
+            members: std.ArrayList(Member) = .empty,
+            found: ?Member = null,
+
+            fn note(named: *@This(), local: LIR.LocalId) void {
+                for (named.members.items) |member| {
+                    if (member.local == local) named.found = member;
+                }
+            }
+        };
+        var named: Named = .{};
+        defer named.members.deinit(allocator);
+        try named.members.append(allocator, .{ .local = param, .slots = every, .base = 0 });
+        fact.reads = 0;
+        // Statements come in an order that visits a binding's definition
+        // before its uses.
+        for (solver.proc_stmts.of(position.proc)) |stmt_id| {
+            const stmt = solver.store.getCFStmtImmediate(stmt_id);
+            named.found = null;
+            body_clone.forEachStmtRead(solver.store, stmt.*, &named, Named.note);
+            const member = named.found orelse continue;
+            if (stmt.* == .assign_call) {
+                const call = &stmt.assign_call;
+                const args = solver.store.getLocalSpan(call.args);
+                for (0..GuardedList.borrowLen(args)) |index| {
+                    const arg = GuardedList.at(args, index);
+                    const passed = for (named.members.items) |other| {
+                        if (other.local == arg) break other;
+                    } else continue;
+                    const slots = if (passed.base != null and arc_read_slots.trackedSlotCount(solver.store, solver.layouts, arg) != null)
+                        arc_read_slots.ParamSlots.of(solver.store, solver.layouts, call, index)
+                    else
+                        null;
+                    if (slots) |held| {
+                        try forwards.append(allocator, .{ .to = .{ .proc = @backingInt(call.proc), .index = @intCast(index) }, .slots = held, .base = passed.base.?, .within = passed.slots });
+                    } else {
+                        fact.reads |= passed.slots;
+                    }
+                }
+                continue;
+            }
+            if (stmt.* == .assign_ref and stmt.assign_ref.op.kind != .discriminant) {
+                const op = stmt.assign_ref.op;
+                const part = solver.domain.indexOf(stmt.assign_ref.target) orelse continue;
+                var held: Member = .{ .local = stmt.assign_ref.target, .slots = member.slots, .base = null };
+                if (OperandPlaces.isSameValue(op)) {
+                    held.base = member.base;
+                } else if (op.kind == .field and member.base != null and arc_read_slots.trackedSlotCount(solver.store, solver.layouts, op.source) != null) {
+                    held.slots &= std.math.shl(u64, arc_read_slots.fieldSlots(solver.store, solver.layouts, op.source, op.index, stmt.assign_ref.target), member.base.?);
+                    held.base = member.base.? + arc_dismantle.ProductFields.of(solver.store, solver.layouts, op.source).?.slotBase(op.index);
+                }
+                const borrows = !solver.demand[part] and switch (solver.defs[part]) {
+                    .borrow_capable => true,
+                    .borrow_many, .immortal, .none, .multi, .fresh => false,
+                };
+                if (borrows) {
+                    try named.members.append(allocator, held);
+                } else {
+                    fact.reads |= held.slots;
+                }
+                continue;
+            }
+            for (named.members.items) |other| {
+                if (body_clone.stmtReadsLocal(solver.store, stmt.*, other.local)) fact.reads |= other.slots;
+            }
+        }
+        fact.forwards_end = @intCast(forwards.items.len);
+        return fact;
     }
 };
 

@@ -128,7 +128,7 @@ pub const ParamSlots = union(enum) {
 /// The parameter's slots the object defining `spec`, a body-less external
 /// procedure, published `position` as reading, or null when it published
 /// none unread.
-fn publishedReads(store: *const LirStore, spec: *const LIR.LirProcSpec, position: usize) ?u64 {
+pub fn publishedReads(store: *const LirStore, spec: *const LIR.LirProcSpec, position: usize) ?u64 {
     const unread = store.getU32Span(store.positionGroup(spec.rc_param_unread_slots, position) orelse return null);
     var reads = ~@as(u64, 0);
     for (0..GuardedList.borrowLen(unread)) |index| reads &= ~(@as(u64, 1) << @intCast(GuardedList.at(unread, index)));
