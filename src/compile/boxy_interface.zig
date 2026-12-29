@@ -448,7 +448,9 @@ pub const Digests = struct {
     /// value compile-time evaluation stored for an exposed constant is read
     /// whatever its template says.
     fn hashConsts(self: *Digests, hasher: *Sha256, artifact: *const Artifact) Allocator.Error!void {
-        var values = self.valuesOf(artifact, .hashed);
+        // Each exported constant is an exposed name, whose type scheme the
+        // checking interface the same digest covers publishes.
+        var values = self.valuesOf(artifact, .determined);
         defer values.deinit();
         for (artifact.exported_const_templates.templates.items()) |exported| {
             try self.hashConstTemplate(hasher, artifact, &values, exported.template);

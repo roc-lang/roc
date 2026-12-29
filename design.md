@@ -37043,9 +37043,11 @@ module imports, and a statement moves with any definition above it, so either
 would make a value change with an edit that leaves it alone (Caching Under
 `.boxy`). A module's interface and object-input digests
 (`boxy_interface.Digests`) hash values this way and never walk an imaged
-value. A module's object input hashes its images' digests alone, because it
-also covers the module's source and its imports' checking interfaces, from
-which checking computes the type of every root. Object
+value. Where a digest already covers what determines a value's type, it hashes
+the image's digest alone: a module's object input covers its source and its
+imports' checking interfaces, from which checking computes the type of every
+root, and a module's interface covers its checking interface, which publishes
+the type scheme of every constant it exposes. Object
 keys are needed without a cache manager too: a runtime unit takes the object
 compile-time evaluation built in the same compilation by its key
 (`BuildEnv.boxyObjectWithKey`).
