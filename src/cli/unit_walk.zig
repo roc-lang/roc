@@ -10,6 +10,14 @@
 //! image with the smallest content digest, whatever order the images
 //! arrive in: a procedure's name is its content-derived identity, so two
 //! units can each define the same one.
+//!
+//! Images are self-contained, so each carries its own copy of the code and
+//! constants its module needs that other modules need too. An atom with a
+//! content key (`UnitImage.Share`) is reached once for all of them: the first
+//! copy the walk comes to is the one every image's references name. The walk
+//! follows the program's references in the order the images hold them, so
+//! which copy that is depends on the program and never on the order its
+//! images arrive in.
 const std = @import("std");
 const base = @import("base");
 const backend = @import("backend");
@@ -24,6 +32,9 @@ pub const ImageInput = struct {
 
 /// A symbol of one image: the image's index and the symbol's index in it.
 pub const SymbolRef = struct { image: u32, symbol: u32 };
+
+/// An atom of one image: the image's index and the atom's index in it.
+pub const AtomRef = struct { image: u32, atom: u32 };
 
 /// Every export of a program's images, by name.
 pub const Exports = std.StringHashMapUnmanaged(SymbolRef);
@@ -221,6 +232,10 @@ pub const HostLookup = struct {
     find: *const fn (context: *const anyopaque, name: []const u8) ?u64,
 };
 
+/// An atom that other images may hold too: its index among its image's
+/// shares and the key its copies have in common.
+pub const Shared = struct { index: u32, key: UnitImage.ContentKey };
+
 /// What following an edge of an atom reaches.
 pub const Edge = union(enum) {
     /// Another atom of the same image.
@@ -243,6 +258,8 @@ pub const Edge = union(enum) {
 /// - `importCount(Image)`, `atomCount(Image)`, `roots(Image)` with
 ///   `rootEdge(Image, item) Edge` for its items, and `atomEdges(Image, atom)`
 ///   with `edge(Image, item) Edge` for its items;
+/// - `shareCount(Image)`, `share(Image, atom) ?Shared` for an atom that any
+///   image's copy can stand for, and `isCode(Image, atom)`;
 /// - `symbolAtom(Image, symbol) ?u32` and `reference(Target) ?SymbolRef`;
 /// - for `collectExportsOf`: `exportCount(Image)`, `exportAt(Image, at)
 ///   ExportEntry`, `exportWeak(Image, symbol)` and `digest(Image)`.
@@ -255,10 +272,31 @@ pub fn AtomWalk(comptime Kind: type) type {
         resolver: Kind.Resolver,
         /// Per image, once reached: its reached atoms and its import targets.
         states: []?State = &.{},
-        stack: std.ArrayList(struct { image: u32, atom: u32 }) = .empty,
+        stack: std.ArrayList(AtomRef) = .empty,
+        /// Whether code is shared as constants are. A link that could lay
+        /// a copy of a function out of a direct branch's reach places each
+        /// image's own.
+        shares_code: bool = true,
+        /// The placed copy of each shared atom reached so far.
+        placed_shares: std.HashMapUnmanaged(UnitImage.ContentKey, AtomRef, KeyContext, std.hash_map.default_max_load_percentage) = .empty,
+
+        /// A key is a digest, so any of its words is a hash of it.
+        const KeyContext = struct {
+            pub fn hash(_: KeyContext, key: UnitImage.ContentKey) u64 {
+                return std.mem.readInt(u64, key[0..8], .little);
+            }
+            pub fn eql(_: KeyContext, a: UnitImage.ContentKey, b: UnitImage.ContentKey) bool {
+                return std.mem.eql(u8, &a, &b);
+            }
+        };
 
         pub const State = struct {
+            /// The atoms the image places: the reached ones, but not one
+            /// whose content another image places.
             atoms: []bool,
+            /// For each of the image's shares, once reached, the copy
+            /// placed for it, which may be the image's own.
+            copies: []?AtomRef,
             targets: []Kind.Target,
             /// Which imports an edge of a reached atom names.
             imports_used: []bool,
@@ -274,9 +312,11 @@ pub fn AtomWalk(comptime Kind: type) type {
                 self.gpa.free(state.atoms);
                 self.gpa.free(state.targets);
                 self.gpa.free(state.imports_used);
+                self.gpa.free(state.copies);
             };
             self.gpa.free(self.states);
             self.stack.deinit(self.gpa);
+            self.placed_shares.deinit(self.gpa);
             if (@hasDecl(Kind.Resolver, "deinit")) self.resolver.deinit(self.gpa);
         }
 
@@ -294,6 +334,13 @@ pub fn AtomWalk(comptime Kind: type) type {
 
         fn reachAtom(self: *Self, image: u32, state: State, atom: u32) Allocator.Error!void {
             if (state.atoms[atom]) return;
+            if (Kind.share(self.images[image], atom)) |shared| if (self.shares_code or !Kind.isCode(self.images[image], atom)) {
+                if (state.copies[shared.index] != null) return;
+                const placed = try self.placed_shares.getOrPut(self.gpa, shared.key);
+                if (!placed.found_existing) placed.value_ptr.* = .{ .image = image, .atom = atom };
+                state.copies[shared.index] = placed.value_ptr.*;
+                if (placed.found_existing) return;
+            };
             state.atoms[atom] = true;
             try self.stack.append(self.gpa, .{ .image = image, .atom = atom });
         }
@@ -322,13 +369,25 @@ pub fn AtomWalk(comptime Kind: type) type {
             const imports_used = try self.gpa.alloc(bool, targets.len);
             errdefer self.gpa.free(imports_used);
             @memset(imports_used, false);
+            const copies = try self.gpa.alloc(?AtomRef, Kind.shareCount(view));
+            errdefer self.gpa.free(copies);
+            @memset(copies, null);
             for (targets, 0..) |*target, import| target.* = try self.resolver.resolve(self.gpa, self.images, image, @intCast(import));
             // Once recorded, the state is the walk's to free; recording it
             // before following the roots lets a cycle of imports find it.
-            const state: State = .{ .atoms = atoms, .targets = targets, .imports_used = imports_used };
+            const state: State = .{ .atoms = atoms, .targets = targets, .imports_used = imports_used, .copies = copies };
             self.states[image] = state;
             for (Kind.roots(view)) |item| try self.follow(image, state, Kind.rootEdge(view, item));
             return state;
+        }
+
+        /// How many atoms resolved to a copy another image places.
+        pub fn sharedCopies(self: *const Self) u64 {
+            var count: u64 = 0;
+            for (self.states, 0..) |state_or_null, image| if (state_or_null) |state| {
+                for (state.copies) |copy| count += @intFromBool(copy != null and copy.?.image != image);
+            };
+            return count;
         }
 
         /// Follow every reached atom's edges until nothing new is reached.
@@ -390,6 +449,16 @@ pub const Native = struct {
     }
     pub fn atomCount(image: Image) usize {
         return image.view.atomCount();
+    }
+    pub fn shareCount(image: Image) usize {
+        return image.view.shares().len;
+    }
+    pub fn share(image: Image, atom: u32) ?Shared {
+        const index = image.view.shareIndex(atom) orelse return null;
+        return .{ .index = index, .key = image.view.shares()[index].key };
+    }
+    pub fn isCode(image: Image, atom: u32) bool {
+        return image.view.atomIsCode(atom);
     }
     pub fn roots(image: Image) []const u32 {
         return image.view.roots();

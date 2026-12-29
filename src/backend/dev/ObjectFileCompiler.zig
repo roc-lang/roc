@@ -117,6 +117,11 @@ const PatchedRefs = struct {
     /// Where each veneer and stub that placement put between procedures
     /// starts in the text (`UnitImage.SymbolAtoms.stub_starts`).
     stub_starts: std.ArrayList(u64) = .empty,
+    /// The procedures and refcount helpers of the text and the constants of
+    /// the read-only data whose names say all their content
+    /// (`UnitImage.SymbolAtoms.code_keys` and `.data_keys`).
+    code_keys: std.ArrayList(UnitImage.KeyedPiece) = .empty,
+    data_keys: std.ArrayList(UnitImage.KeyedPiece) = .empty,
     /// The stored images the kept code names, which the image leaves to the
     /// constant pool and imports (`UnitImage.BuildOptions.pool_names`), in
     /// name order.
@@ -129,6 +134,8 @@ const PatchedRefs = struct {
         self.edges.deinit(allocator);
         self.data_starts.deinit(allocator);
         self.stub_starts.deinit(allocator);
+        self.code_keys.deinit(allocator);
+        self.data_keys.deinit(allocator);
         self.pool_names.deinit(allocator);
     }
 
@@ -144,6 +151,8 @@ const PatchedRefs = struct {
             .edges = self.edges.items,
             .data_starts = self.data_starts.items,
             .stub_starts = self.stub_starts.items,
+            .code_keys = self.code_keys.items,
+            .data_keys = self.data_keys.items,
         } };
     }
 };
@@ -813,7 +822,7 @@ fn compileWithCodeGen(
                 .relocations = relocations,
             };
         }
-        try appendStaticDataExports(allocator, &final.codegen.symbols, data_exports, &rodata, &zero_fill_size, &rodata_relocations, &symbols, null);
+        try appendStaticDataExports(allocator, &final.codegen.symbols, data_exports, &rodata, &zero_fill_size, &rodata_relocations, &symbols, null, null);
     }
 
     {
@@ -1242,6 +1251,9 @@ fn appendStaticDataExports(
     /// Receives the read-only data offset where each stored datum starts,
     /// when non-null.
     data_starts: ?*std.ArrayList(u64),
+    /// Receives the piece each stored datum is whose name says all its
+    /// content, as `content_named` marks the exports, when non-null.
+    data_keys: ?struct { keys: *std.ArrayList(UnitImage.KeyedPiece), content_named: []const bool },
 ) CompilationError!void {
     const data_symbols = allocator.alloc(SymbolTable.Id, exports.len) catch return CompilationError.OutOfMemory;
     defer allocator.free(data_symbols);
@@ -1250,13 +1262,16 @@ fn appendStaticDataExports(
     defer functions.deinit();
     var helpers = std.AutoHashMap(layout.RcHelperKey, SymbolTable.Id).init(allocator);
     defer helpers.deinit();
-    for (exports, data_symbols) |data_export, definition_id| {
+    for (exports, data_symbols, 0..) |data_export, definition_id, export_index| {
         const start = rodata.len;
         try appendStaticDataExport(allocator, data_export, definition_id, rodata, zero_fill_size, symbols);
         // A zero-fill export has no relocations, so this offset is only ever
         // used for exports placed in readonly data.
         const aligned_offset = std.mem.alignForward(usize, start, @intCast(data_export.alignment));
         if (data_starts) |starts| if (!isZeroFillExport(data_export)) starts.append(allocator, aligned_offset) catch return CompilationError.OutOfMemory;
+        if (data_keys) |out| if (out.content_named[export_index] and data_export.bytes.len != 0 and !isZeroFillExport(data_export)) {
+            out.keys.append(allocator, .{ .start = aligned_offset, .size = data_export.bytes.len, .key = UnitImage.contentKey(data_export.symbol_name) }) catch return CompilationError.OutOfMemory;
+        };
         // A data symbol named by the relocation before is the symbol it
         // interned: a list of copies of one value names it once per item.
         var previous_data: ?struct { name: []const u8, id: SymbolTable.Id } = null;
@@ -1374,7 +1389,7 @@ fn compileStaticDataObjectBytes(
     defer rodata_relocations.deinit(allocator);
     var zero_fill_size: u64 = 0;
 
-    try appendStaticDataExports(allocator, &table, static_data_exports, &rodata, &zero_fill_size, &rodata_relocations, &symbols, null);
+    try appendStaticDataExports(allocator, &table, static_data_exports, &rodata, &zero_fill_size, &rodata_relocations, &symbols, null, null);
 
     // This object is linked separately from generated code. LLVM constant
     // expressions can reference any backing named by a frozen relocation,
@@ -1753,6 +1768,12 @@ fn composeWithCodeGen(
         // (design.md "Constant Pool").
         var data_exports = std.ArrayList(static_data_export.StaticDataExport).initCapacity(allocator, canonical.data.len) catch return CompilationError.OutOfMemory;
         defer data_exports.deinit(allocator);
+        // Which of them are the same in every image that has one of their
+        // name: a content name says everything about a constant, except one
+        // the host can name, whose name the program chose, and one its
+        // address tells apart.
+        var content_named = std.ArrayList(bool).initCapacity(allocator, canonical.data.len) catch return CompilationError.OutOfMemory;
+        defer content_named.deinit(allocator);
         var data_relocations = std.ArrayList([]static_data_export.StaticDataRelocation).empty;
         defer {
             for (data_relocations.items) |relocations| allocator.free(relocations);
@@ -1765,6 +1786,7 @@ fn composeWithCodeGen(
                 continue;
             }
             const out = data_exports.addOneAssumeCapacity();
+            content_named.appendAssumeCapacity(!datum.host_visible and item.distinct == null);
             const relocations = allocator.alloc(static_data_export.StaticDataRelocation, item.relocations.len) catch return CompilationError.OutOfMemory;
             data_relocations.append(allocator, relocations) catch {
                 allocator.free(relocations);
@@ -1788,7 +1810,7 @@ fn composeWithCodeGen(
                 .relocations = relocations,
             };
         }
-        try appendStaticDataExports(allocator, &final.codegen.symbols, data_exports.items, &rodata, &zero_fill_size, &rodata_relocations, &symbols, if (options.unit_image) &patched_refs.data_starts else null);
+        try appendStaticDataExports(allocator, &final.codegen.symbols, data_exports.items, &rodata, &zero_fill_size, &rodata_relocations, &symbols, if (options.unit_image) &patched_refs.data_starts else null, if (options.unit_image) .{ .keys = &patched_refs.data_keys, .content_named = content_named.items } else null);
     }
     for (canonical.set.excerpts, starts) |excerpt, start| switch (excerpt.kind) {
         .proc => |identity| {
@@ -1813,6 +1835,7 @@ fn composeWithCodeGen(
                 .epilogue_offset = frame.epilogue_offset,
                 .uses_frame_pointer = frame.uses_frame_pointer,
             }) catch return CompilationError.OutOfMemory;
+            if (options.unit_image) patched_refs.code_keys.append(allocator, .{ .start = start, .size = excerpt.code.len, .key = UnitImage.contentKey(symbol_name) }) catch return CompilationError.OutOfMemory;
             dwarf_procs.append(allocator, .{
                 .name = if (excerpt.name.len != 0) excerpt.name else symbol_name,
                 .code_start = start,
@@ -1821,7 +1844,10 @@ fn composeWithCodeGen(
             }) catch return CompilationError.OutOfMemory;
         },
         .rc_helper => |name| {
-            const frame = excerpt.frame orelse continue;
+            const frame = excerpt.frame orelse {
+                patched_refs.stub_starts.append(allocator, start + excerpt.entry) catch return CompilationError.OutOfMemory;
+                continue;
+            };
             const alias = alias_of_helper.get(name);
             const symbol_name = allocator.dupe(u8, alias orelse name) catch return CompilationError.OutOfMemory;
             owned_symbol_names.append(allocator, symbol_name) catch {
@@ -1844,6 +1870,7 @@ fn composeWithCodeGen(
                 .epilogue_offset = frame.epilogue_offset,
                 .uses_frame_pointer = frame.uses_frame_pointer,
             }) catch return CompilationError.OutOfMemory;
+            if (options.unit_image) patched_refs.code_keys.append(allocator, .{ .start = start + excerpt.entry, .size = excerpt.code.len - excerpt.entry, .key = UnitImage.contentKey(name) }) catch return CompilationError.OutOfMemory;
             if (alias == null) dwarf_procs.append(allocator, .{
                 .name = symbol_name,
                 .code_start = start + excerpt.entry,
@@ -1870,7 +1897,8 @@ fn composeWithCodeGen(
             }) catch return CompilationError.OutOfMemory;
             dwarf_procs.append(allocator, .{ .name = name, .code_start = start, .code_size = excerpt.code.len, .loc = .none }) catch return CompilationError.OutOfMemory;
         },
-        .message_pool_run, .branch_island => {},
+        // No symbol names these bytes; the references that reach them do.
+        .message_pool_run, .branch_island => if (options.unit_image) patched_refs.stub_starts.append(allocator, start) catch return CompilationError.OutOfMemory,
     };
     final.finishImage() catch return CompilationError.OutOfMemory;
     if (options.unit_image) final.appendPlacedStubs(allocator, &patched_refs.edges, &patched_refs.stub_starts) catch return CompilationError.OutOfMemory;

@@ -46,7 +46,7 @@ const Allocator = std.mem.Allocator;
 
 const magic = "RBXU".*;
 /// Format version; bump whenever the encoding or its contents change.
-pub const format_version: u32 = 12;
+pub const format_version: u32 = 13;
 /// Alignment of the code block inside an image, and of every region the
 /// linker places.
 pub const page_size: u32 = 4096;
@@ -179,15 +179,18 @@ pub const OptionalAtom = enum(u32) {
 pub const Site = extern struct {
     /// Offset of the field in `region`.
     offset: u32,
-    /// The import index, for an import site; for a local site, the atom its
-    /// target is in when `target_region` is the block, else zero, which no
-    /// reader takes as an atom.
+    /// The import index, for an import site; for a local site, the atom (as
+    /// `View.atomEdges` takes it) its target is in when `target_region` is
+    /// the block or the writable data, else zero, which no reader takes as
+    /// an atom. A function table entry's end address is in the function it
+    /// ends.
     target: u32,
     /// Added to the target address; for a local site the target's offset
     /// in `target_region` is folded in.
     addend: i64,
-    /// The atom holding the field, for a field in the block; absent for a
-    /// field the link always places.
+    /// The atom (as `View.atomEdges` takes it) holding the field, for a
+    /// field in the block or the writable data; absent for a field the link
+    /// places whenever it places the image.
     atom: OptionalAtom,
     region: u8,
     kind: u8,
@@ -241,14 +244,14 @@ pub const RefKind = enum(u8) {
         };
     }
 
-    /// Whether the field changes when its own atom moves back by
-    /// `from_shift` bytes and its target's atom by `to_shift`. Atoms move
-    /// within a block placed page aligned.
-    pub fn moved(self: RefKind, from_shift: u64, to_shift: u64) bool {
+    /// Whether the field changes when its own atom lands `from_delta` bytes
+    /// from its image offset and its target's atom `to_delta` bytes from
+    /// its own.
+    pub fn moved(self: RefKind, from_delta: i64, to_delta: i64) bool {
         return switch (self) {
-            .pc32, .branch26, .pc_sequence => from_shift != to_shift,
-            .page21 => from_shift != to_shift or from_shift % page_size != 0,
-            .pageoff12 => to_shift % page_size != 0,
+            .pc32, .branch26, .pc_sequence => from_delta != to_delta,
+            .page21 => from_delta != to_delta or @mod(from_delta, page_size) != 0,
+            .pageoff12 => @mod(to_delta, page_size) != 0,
         };
     }
 };
@@ -267,6 +270,28 @@ pub const Ref = extern struct {
     /// A `RefKind`.
     kind: u8,
     reserved: [3]u8 = @splat(0),
+};
+
+/// What identifies a piece of code or a constant by its content wherever it
+/// was compiled: a digest of its content name (`contentKey`).
+pub const ContentKey = [16]u8;
+
+/// The key of the piece whose content name is `name`.
+pub fn contentKey(name: []const u8) ContentKey {
+    var key: ContentKey = undefined;
+    std.crypto.hash.Blake3.hash(name, &key, .{});
+    return key;
+}
+
+/// An atom every image that has one with its key holds the same content in,
+/// so a link places one of them for all (design.md "Fast Dev Link").
+pub const Share = extern struct {
+    /// The atom, as `View.atomEdges` takes it.
+    atom: u32,
+    /// The bytes of the content, which start the atom; what follows them in
+    /// the atom is padding.
+    size: u32,
+    key: ContentKey,
 };
 
 /// The prefix of a pool import's name: `roc__i` followed by the image
@@ -377,6 +402,14 @@ const Header = extern struct {
     /// starts one; an atom runs to the next one's start or the data's end.
     data_atoms_offset: u32,
     data_atom_count: u32,
+    /// The atoms a link may share, ascending by atom.
+    shares_offset: u32,
+    share_count: u32,
+    /// For each atom, its index among the shares, encoded like an
+    /// `OptionalAtom`.
+    atom_shares_offset: u32,
+    /// Where the string table's symbol names end (`View.symbolName`).
+    symbol_names_end: u32,
     total_size: u32,
     /// The call frame information's sites, which end the sites
     /// (`View.ehFrameSites`).
@@ -439,6 +472,9 @@ pub const View = struct {
         try checkRange(bytes.len, header.roots_offset, header.root_count, @sizeOf(u32));
         try checkRange(bytes.len, header.ref_starts_offset, ref_starts_count, @sizeOf(u32));
         try checkRange(bytes.len, header.refs_offset, header.ref_count, @sizeOf(Ref));
+        try checkRange(bytes.len, header.shares_offset, header.share_count, @sizeOf(Share));
+        try checkRange(bytes.len, header.atom_shares_offset, total_atoms, @sizeOf(u32));
+        if (header.symbol_names_end > header.strings_size) return error.InvalidImage;
         if (header.atom_count == 0 or header.data_atom_count == 0) return error.InvalidImage;
         if (header.text_size > header.block_size or header.import_site_count > header.site_count) return error.InvalidImage;
         if (header.eh_frame_site_count > header.site_count - header.import_site_count) return error.InvalidImage;
@@ -448,7 +484,8 @@ pub const View = struct {
             header.atoms_offset % @alignOf(u32) != 0 or header.symbol_atoms_offset % @alignOf(OptionalAtom) != 0 or
             header.data_atoms_offset % @alignOf(u32) != 0 or header.edge_starts_offset % @alignOf(u32) != 0 or
             header.edges_offset % @alignOf(u32) != 0 or header.roots_offset % @alignOf(u32) != 0 or
-            header.ref_starts_offset % @alignOf(u32) != 0 or header.refs_offset % @alignOf(Ref) != 0) return error.InvalidImage;
+            header.ref_starts_offset % @alignOf(u32) != 0 or header.refs_offset % @alignOf(Ref) != 0 or
+            header.shares_offset % @alignOf(Share) != 0 or header.atom_shares_offset % @alignOf(OptionalAtom) != 0) return error.InvalidImage;
     }
 
     pub fn block(self: View) []const u8 {
@@ -527,6 +564,12 @@ pub const View = struct {
         const all = self.strings();
         return std.mem.sliceTo(all[offset..], 0);
     }
+    /// The range of the string table symbol `index`'s name takes with its
+    /// terminator. The symbols' names follow one another in symbol order.
+    pub fn symbolNameRange(self: View, index: u32) struct { start: u32, end: u32 } {
+        const all = self.symbols();
+        return .{ .start = all[index].name, .end = if (index + 1 < all.len) all[index + 1].name else self.header.symbol_names_end };
+    }
     pub fn debugLine(self: View) []const u8 {
         return self.bytes[self.header.debug_line_offset..][0..self.header.debug_line_size];
     }
@@ -558,7 +601,8 @@ pub const View = struct {
         const starts = self.atoms();
         return .{ .start = starts[index], .end = if (index + 1 < starts.len) starts[index + 1] else self.header.block_size };
     }
-    /// For each symbol, the atom holding it.
+    /// For each symbol, the atom (as `atomEdges` takes it) holding it, for
+    /// a symbol in the block or the writable data.
     pub fn symbolAtoms(self: View) []const OptionalAtom {
         return table(OptionalAtom, self.bytes, self.header.symbol_atoms_offset, self.header.symbol_count);
     }
@@ -585,25 +629,27 @@ pub const View = struct {
     pub fn dataAtomOf(self: View, offset: u64) u32 {
         return self.header.atom_count + (Atoms{ .starts = self.dataAtoms() }).of(offset);
     }
-    /// The atom (as `atomEdges` takes it) holding `site`'s field, for a field
-    /// in the block or the writable data; null for a field the link places
-    /// whenever it places the image.
-    pub fn siteAtom(self: View, site: Site) ?u32 {
-        return switch (@as(Region, @fromBackingInt(site.region))) {
-            .block => site.atom.get(),
-            .data => self.dataAtomOf(site.offset),
-            .bss, .debug_line, .debug_info, .debug_abbrev, .pdata, .xdata, .eh_frame => null,
-        };
-    }
     /// The atom (as `atomEdges` takes it) holding symbol `index`, for a
     /// symbol in the block or the writable data.
     pub fn symbolAtom(self: View, index: u32) ?u32 {
-        const symbol = self.symbols()[index];
-        return switch (@as(Region, @fromBackingInt(symbol.region))) {
-            .block => self.symbolAtoms()[index].get(),
-            .data => self.dataAtomOf(symbol.value),
-            .bss, .debug_line, .debug_info, .debug_abbrev, .pdata, .xdata, .eh_frame => null,
-        };
+        return self.symbolAtoms()[index].get();
+    }
+    /// The offset of atom `atom` (as `atomEdges` takes it) in its region.
+    pub fn atomStart(self: View, atom: u32) u32 {
+        const block_atoms = self.header.atom_count;
+        return if (atom < block_atoms) self.atoms()[atom] else self.dataAtoms()[atom - block_atoms];
+    }
+    /// Whether atom `atom` (as `atomEdges` takes it) is code.
+    pub fn atomIsCode(self: View, atom: u32) bool {
+        return atom < self.header.atom_count and self.atoms()[atom] < self.header.text_size;
+    }
+    /// The atoms a link may share, ascending by atom.
+    pub fn shares(self: View) []const Share {
+        return table(Share, self.bytes, self.header.shares_offset, self.header.share_count);
+    }
+    /// The index in `shares` of atom `atom` (as `atomEdges` takes it).
+    pub fn shareIndex(self: View, atom: u32) ?u32 {
+        return table(OptionalAtom, self.bytes, self.header.atom_shares_offset, self.atomCount())[atom].get();
     }
     /// The edge entry `entry` (of `atomEdges` or `roots`) decoded: an atom
     /// index as `atomEdges` takes it, or an import index.
@@ -720,9 +766,19 @@ pub const SymbolAtoms = struct {
     /// The offset in the text of each piece of code no symbol names: the
     /// veneers and stubs of branches too far from their targets, which lie
     /// between procedures. Each is reached only through the branches that
-    /// take it.
+    /// take it. The bytes of a run of crash messages are such a piece too,
+    /// reached through the code that names a message in it.
     stub_starts: []const u64 = &.{},
+    /// The pieces of the text whose names say all their content.
+    code_keys: []const KeyedPiece = &.{},
+    /// The data among `data_starts` whose names say all their content.
+    data_keys: []const KeyedPiece = &.{},
 };
+
+/// A piece of an object's text or static data that every object holding a
+/// piece of its key holds the same: its offset in that section, its size,
+/// which is not zero, and its key.
+pub const KeyedPiece = struct { start: u64, size: u64, key: ContentKey };
 
 /// Build one image from `objects`, linking them to each other: a symbol one
 /// object references and another defines globally resolves inside the
@@ -914,7 +970,7 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
             };
             const index: u32 = @intCast(symbol_records.items.len);
             try symbol_records.append(arena, .{
-                .name = try strings.add(symbol.name),
+                .name = try strings.append(symbol.name),
                 .value = @intCast(place.offset + symbol.value),
                 .size = std.math.cast(u32, symbol.size) orelse return error.ImageTooLarge,
                 .region = @backingInt(place.region),
@@ -924,6 +980,8 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
             if (visible) try exported.append(arena, index);
         }
     }
+
+    const symbol_names_end: u32 = @intCast(strings.bytes.items.len);
 
     // Atoms: the whole block, or one per symbol start in it.
     var atom_starts: std.ArrayList(u32) = .empty;
@@ -1047,7 +1105,7 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
                     const slot_definition: Definition = .{ .object = 0, .symbol = 0, .weak = false, .region = .data, .offset = got_offset + slot * 8 };
                     try sites.noteEdge(site_place, site_offset, target, symbol, targetPoint(target, .abs64, 0, object.x86_64), &resolution.import);
                     var slot_import: ?u32 = null;
-                    try sites.add(site_place, site_offset, kind, slot_definition, "", false, reloc.addend, 0, &slot_import);
+                    try sites.add(site_place, site_offset, kind, slot_definition, "", false, reloc.addend, @intCast(slot_definition.offset), &slot_import);
                 },
                 .abs64, .pc32, .abs32, .abs32s, .branch26, .page21, .pageoff12, .rva32 => {
                     const kind = reloc.kind.siteKind();
@@ -1055,7 +1113,10 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
                     const site_offset = site_place.offset + reloc.offset;
                     // Only an instruction's displacement counts from the
                     // end of its field; a data field counts from its start.
-                    const point = targetPoint(target, kind, reloc.addend + reloc.pc_trailing, object.x86_64 and site_section.class != .eh_frame);
+                    var point = targetPoint(target, kind, reloc.addend + reloc.pc_trailing, object.x86_64 and site_section.class != .eh_frame);
+                    // The end address of an x86_64 function table entry is
+                    // the first byte past its function.
+                    if (site_section.class == .pdata and object.x86_64 and reloc.offset % 12 == 4) point -= 1;
                     try sites.noteEdge(site_place, site_offset, target, symbol, point, &resolution.import);
                     try sites.add(site_place, site_offset, kind, target, symbol.name, symbol.bind == .weak, reloc.addend, point, &resolution.import);
                 },
@@ -1187,8 +1248,14 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
     root_atoms.shrinkRetainingCapacity(roots_kept);
     const symbol_atoms = try arena.alloc(OptionalAtom, symbol_records.items.len);
     for (symbol_records.items, symbol_atoms) |symbol, *atom| {
-        atom.* = if (symbol.region == @backingInt(Region.block)) .some(atom_list.of(symbol.value)) else .none;
+        atom.* = .of(sites.fieldAtom(@fromBackingInt(symbol.region), symbol.value));
     }
+    // The atoms a link may share, by atom.
+    const atom_shares = try arena.alloc(OptionalAtom, all_atom_count);
+    @memset(atom_shares, .none);
+    const shares = try sites.keyedAtoms(parsed, places);
+    for (shares, 0..) |share, index| atom_shares[share.atom] = .some(@intCast(index));
+    if (builtin.mode == .debug) sites.checkSharedTargets(shares, atom_shares);
 
     // Exports in name order.
     std.mem.sort(u32, exported.items, Exports{ .symbols = symbol_records.items, .strings = &strings }, Exports.lessThan);
@@ -1219,6 +1286,8 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
     const ref_starts_offset = layout.reserve(ref_starts.len * @sizeOf(u32), 8);
     const refs_offset = layout.reserve(refs.len * @sizeOf(Ref), 8);
     const data_atoms_offset = layout.reserve(sites.data_atom_list.starts.len * @sizeOf(u32), 8);
+    const shares_offset = layout.reserve(shares.len * @sizeOf(Share), 8);
+    const atom_shares_offset = layout.reserve(atom_shares.len * @sizeOf(u32), 8);
     const total = std.mem.alignForward(u64, layout.end, 16);
     if (total > limit) return error.ImageTooLarge;
 
@@ -1276,6 +1345,10 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
         .ref_count = @intCast(refs.len),
         .data_atoms_offset = data_atoms_offset,
         .data_atom_count = @intCast(sites.data_atom_list.starts.len),
+        .shares_offset = shares_offset,
+        .share_count = @intCast(shares.len),
+        .atom_shares_offset = atom_shares_offset,
+        .symbol_names_end = symbol_names_end,
         .total_size = @intCast(total),
         .eh_frame_site_count = @intCast(eh_frame_site_count),
         .branch_target_identification = @intFromBool(branch_target_identification),
@@ -1322,6 +1395,8 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
     @memcpy(out[ref_starts_offset..][0 .. ref_starts.len * @sizeOf(u32)], std.mem.sliceAsBytes(ref_starts));
     @memcpy(out[refs_offset..][0 .. refs.len * @sizeOf(Ref)], std.mem.sliceAsBytes(refs));
     @memcpy(out[data_atoms_offset..][0 .. sites.data_atom_list.starts.len * @sizeOf(u32)], std.mem.sliceAsBytes(sites.data_atom_list.starts));
+    @memcpy(out[shares_offset..][0 .. shares.len * @sizeOf(Share)], std.mem.sliceAsBytes(shares));
+    @memcpy(out[atom_shares_offset..][0 .. atom_shares.len * @sizeOf(u32)], std.mem.sliceAsBytes(atom_shares));
     var content_digest: [32]u8 = undefined;
     std.crypto.hash.Blake3.hash(out, &content_digest, .{});
     @memcpy(out[@offsetOf(Header, "digest")..][0..32], &content_digest);
@@ -1638,6 +1713,61 @@ const Sites = struct {
         }
     }
 
+    /// The atoms of the keyed pieces of the object `buildObjects` divides
+    /// into atoms, ascending.
+    fn keyedAtoms(self: *const Sites, parsed: []const Object, places: []const []?Place) BuildError![]Share {
+        const symbol_atoms = switch (self.options.atoms) {
+            .whole => return &.{},
+            .symbols => |symbol_atoms| symbol_atoms,
+        };
+        const shares = try self.arena.alloc(Share, symbol_atoms.code_keys.len + symbol_atoms.data_keys.len);
+        var count: usize = 0;
+        for ([_][]const KeyedPiece{ symbol_atoms.code_keys, symbol_atoms.data_keys }, [_]?u32{ parsed[0].text_section, parsed[0].static_data_section }) |pieces, section_or_null| {
+            if (pieces.len == 0) continue;
+            const section = section_or_null orelse return error.InvalidObject;
+            const place = places[0][section] orelse return error.InvalidObject;
+            for (pieces) |piece| {
+                const offset = place.offset + piece.start;
+                const atom = self.fieldAtom(place.region, offset) orelse return error.InvalidObject;
+                std.debug.assert(piece.size != 0);
+                std.debug.assert(self.atomStartOf(atom) == offset); // a keyed piece starts an atom: a symbol names it, or it is a datum
+                shares[count] = .{ .atom = atom, .size = std.math.cast(u32, piece.size) orelse return error.ImageTooLarge, .key = piece.key };
+                count += 1;
+            }
+        }
+        std.mem.sort(Share, shares, {}, struct {
+            fn lessThan(_: void, a: Share, b: Share) bool {
+                return a.atom < b.atom;
+            }
+        }.lessThan);
+        return shares;
+    }
+
+    /// The offset of atom `atom` (as `View.atomEdges` takes it) in its region.
+    fn atomStartOf(self: *const Sites, atom: u32) u32 {
+        const block_atoms = self.atom_list.starts.len;
+        return if (atom < block_atoms) self.atom_list.starts[atom] else self.data_atom_list.starts[atom - block_atoms];
+    }
+
+    /// Check that every field naming a shared atom names its content, not
+    /// what happens to follow it in this image: a link may point the field
+    /// at another image's copy.
+    fn checkSharedTargets(self: *const Sites, shares: []const Share, atom_shares: []const OptionalAtom) void {
+        for (self.ref_entries.items) |entry| {
+            const share = shares[atom_shares[entry.ref.target].get() orelse continue];
+            const pc_bias: i64 = if (@as(RefKind, @fromBackingInt(entry.ref.kind)) == .pc32) 4 else 0;
+            std.debug.assert(entry.ref.addend + pc_bias >= 0 and entry.ref.addend + pc_bias <= share.size);
+        }
+        for (self.local_sites.items) |site| {
+            const region: Region = @fromBackingInt(site.target_region);
+            if (region != .block and region != .data) continue;
+            const share = shares[atom_shares[site.target].get() orelse continue];
+            const pc_bias: i64 = if (@as(SiteKind, @fromBackingInt(site.kind)) == .pc32 and site.region != @backingInt(Region.eh_frame)) 4 else 0;
+            const within = site.addend + pc_bias - self.atomStartOf(site.target);
+            std.debug.assert(within >= 0 and within <= share.size);
+        }
+    }
+
     /// Record the resolved reference of a field at block offset `offset`
     /// in atom `from`, encoding `value`, a block offset in atom `to`. A
     /// field whose two ends share an atom keeps its distance wherever the
@@ -1656,13 +1786,14 @@ const Sites = struct {
     }
 
     /// Resolve the field in place when its target is in the block with it,
-    /// else record it as a local or import site. `point` is the block
-    /// offset the field reaches when its target is in the block.
+    /// else record it as a local or import site. `point` is the offset in
+    /// its target's region the field reaches when its target is in the block
+    /// or the writable data.
     fn add(self: *Sites, site_place: Place, site_offset: u64, kind: SiteKind, target: ?Definition, symbol_name: []const u8, weak_reference: bool, addend: i64, point: i64, import: *?u32) BuildError!void {
-        const site_atom: ?u32 = if (site_place.region == .block) self.atom_list.of(site_offset) else null;
+        const site_atom = self.fieldAtom(site_place.region, site_offset);
         if (target) |local| {
             const total = addend + @as(i64, @intCast(local.offset));
-            const target_atom: ?u32 = if (local.region == .block) try self.atomAt(point) else null;
+            const target_atom = self.fieldAtom(local.region, std.math.cast(u64, point) orelse return error.InvalidObject);
             const relative = kind.isPcRelative() or kind == .pageoff12;
             if (relative and site_place.region == .block and local.region == .block) {
                 // The block is placed page aligned, so page and low-bit
@@ -1727,6 +1858,16 @@ const Strings = struct {
     arena: Allocator,
     bytes: std.ArrayList(u8) = .empty,
     offsets: std.StringHashMapUnmanaged(u32) = .empty,
+
+    /// Append `text` as the table's next name, whether or not the table has
+    /// one like it.
+    fn append(self: *Strings, text: []const u8) Allocator.Error!u32 {
+        const offset: u32 = @intCast(self.bytes.items.len);
+        try self.bytes.appendSlice(self.arena, text);
+        try self.bytes.append(self.arena, 0);
+        try self.offsets.put(self.arena, text, offset);
+        return offset;
+    }
 
     fn add(self: *Strings, text: []const u8) Allocator.Error!u32 {
         if (text.len == 0) return 0;

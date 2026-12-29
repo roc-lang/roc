@@ -7,7 +7,9 @@
 //!
 //! The app region is two segments: `__ROC_TEXT`, read-and-execute, holding
 //! every placed image's code block (text, then its read-only data), and
-//! `__ROC_DATA`, read-and-write, holding every image's data and zero-fill.
+//! `__ROC_DATA`, read-and-write, holding every image's data and zero-fill,
+//! each image's block and data packed to the atoms the link places
+//! (`atom_places.zig`).
 //! The executable is position independent, so every absolute word the app
 //! holds gets a rebase entry, and one holding the address of a symbol a
 //! dylib defines gets a bind entry, both appended to the host's dyld
@@ -38,6 +40,7 @@ const HostPrelink = @import("HostPrelink.zig");
 const unit_walk = @import("../unit_walk.zig");
 const fanout = @import("../patch_fanout.zig");
 const jump_window = @import("../jump_window.zig");
+const atom_places = @import("../atom_places.zig");
 const link_output = @import("../link_output.zig");
 const patch_link = @import("../patch_link.zig");
 const eh_frame_link = @import("../eh_frame_link.zig");
@@ -90,7 +93,7 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     const host = inputs.host;
     var pool: unit_walk.Pool = .{ .source = inputs.pool };
     defer pool.deinit(gpa);
-    var walk: unit_walk.Walk = .{ .gpa = gpa, .images = images.items, .resolver = .{ .exports = &exports, .host = .{ .context = &host, .find = findHostSymbol }, .host_required = inputs.host_required, .pool = &pool } };
+    var walk: unit_walk.Walk = .{ .gpa = gpa, .images = images.items, .resolver = .{ .exports = &exports, .host = .{ .context = &host, .find = findHostSymbol }, .host_required = inputs.host_required, .pool = &pool }, .shares_code = jump_window.sharesCode(host.arm64(), images.items, jump_window.branch_reach) };
     defer walk.deinit();
     try walk.init();
     for (host.provides()) |provide| {
@@ -127,6 +130,11 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     }.lessThan);
     timing.images_placed = order.items.len;
 
+    const reached_atoms = try gpa.alloc([]const bool, images.items.len);
+    defer gpa.free(reached_atoms);
+    for (walk.states, reached_atoms) |state, *atoms| atoms.* = if (state) |placed| placed.atoms else &.{};
+    timing.copies_shared = walk.sharedCopies();
+
     // The host's load commands, which the record admitted.
     var parsed: HostPrelink.Executable.Parsed = undefined;
     const exe = parsed.parse(host.host()) catch unreachable; // the host record was admitted only after these load commands parsed
@@ -140,6 +148,12 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     const places = try gpa.alloc(Place, images.items.len);
     defer gpa.free(places);
     @memset(places, .{});
+    const packed_atoms = try gpa.alloc(atom_places.AtomPlaces, images.items.len);
+    @memset(packed_atoms, .{});
+    defer {
+        for (packed_atoms) |*atoms| atoms.deinit(gpa);
+        gpa.free(packed_atoms);
+    }
 
     // The unwind tables, rebuilt at the host's unwind room, where the
     // system unwinder finds them: `__eh_frame`, the host's records moved to
@@ -185,7 +199,9 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
         const view = images.items[index].view;
         rx_size = std.mem.alignForward(u64, rx_size, block_align);
         places[index].block = text_vmaddr + rx_size;
-        rx_size += view.block().len;
+        packed_atoms[index] = try .plan(gpa, view, reached_atoms[index]);
+        timing.hole_bytes += view.block().len - packed_atoms[index].block_size + view.data().len - packed_atoms[index].data_size;
+        rx_size += packed_atoms[index].block_size;
         if (arm64) {
             rx_size = std.mem.alignForward(u64, rx_size, 4);
             places[index].veneers = text_vmaddr + rx_size;
@@ -197,12 +213,13 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     const data_vmaddr = text_vmaddr + text_segment_size;
     var rw_file_size: u64 = 0;
     for (order.items) |index| {
-        const view = images.items[index].view;
-        if (view.data().len == 0) continue;
-        rw_file_size = std.mem.alignForward(u64, rw_file_size, block_align);
+        if (packed_atoms[index].data_size == 0) continue;
+        rw_file_size = std.mem.alignForward(u64, rw_file_size, images.items[index].view.dataAlign());
         places[index].data = data_vmaddr + rw_file_size;
-        rw_file_size += view.data().len;
+        rw_file_size += packed_atoms[index].data_size;
     }
+    for (order.items) |index| packed_atoms[index].setBases(images.items[index].view, places[index].block, places[index].data);
+    atom_places.resolveCopies(images.items, walk.states, packed_atoms);
     // The constant pool follows the images' data.
     rw_file_size = std.mem.alignForward(u64, rw_file_size, pool.alignment);
     const pool_base = data_vmaddr + rw_file_size;
@@ -242,35 +259,21 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     }
     const dwarf_size = dwarf_at - dwarf_fileoff;
 
-    // Symbols of code the link leaves as a hole get no entry.
-    const reached_atoms = try gpa.alloc([]const bool, images.items.len);
-    defer gpa.free(reached_atoms);
-    for (walk.states, reached_atoms) |state, *atoms| atoms.* = if (state) |placed| placed.atoms else &.{};
-    const symbol_slots = try gpa.alloc([]collections.OptionalU32, images.items.len);
-    @memset(symbol_slots, &.{});
+    // Symbols of what the link leaves out get no entry and no name.
+    const symbol_places = try gpa.alloc(atom_places.SymbolPlaces, images.items.len);
+    @memset(symbol_places, .{});
     defer {
-        for (order.items) |index| gpa.free(symbol_slots[index]);
-        gpa.free(symbol_slots);
+        for (symbol_places) |*symbols| symbols.deinit(gpa);
+        gpa.free(symbol_places);
     }
     var app_symbol_count: u64 = 0;
     var app_strings: u64 = 0;
     for (order.items) |index| {
-        const view = images.items[index].view;
-        const slots = try gpa.alloc(collections.OptionalU32, view.symbols().len);
-        symbol_slots[index] = slots;
-        var kept: u32 = 0;
-        for (view.symbolAtoms(), slots) |atom, *slot| {
-            if (if (atom.get()) |present| !reached_atoms[index][present] else false) {
-                slot.* = .none;
-                continue;
-            }
-            slot.* = .some(kept);
-            kept += 1;
-        }
+        symbol_places[index] = try .plan(gpa, images.items[index].view, reached_atoms[index]);
         places[index].first_symbol = dysymtab.nlocalsym + app_symbol_count;
-        app_symbol_count += kept;
+        app_symbol_count += symbol_places[index].count;
         places[index].strings = symtab.strsize + app_strings;
-        app_strings += view.strings().len;
+        app_strings += symbol_places[index].names_size;
     }
 
     // Import addresses and dylib bindings, now that every image has its
@@ -289,15 +292,18 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     }
     for (order.items) |index| {
         const view = images.items[index].view;
-        const targets = walk.states[index].?.targets;
+        const state = walk.states[index].?;
+        const targets = state.targets;
         resolved[index] = try gpa.alloc(u64, targets.len);
         bindings[index] = try gpa.alloc(?HostPrelink.HostSymbol, targets.len);
-        for (targets, resolved[index], bindings[index], view.imports()) |target, *address, *binding, import| {
+        for (targets, resolved[index], bindings[index], view.imports(), state.imports_used) |target, *address, *binding, import, used| {
             binding.* = null;
             address.* = switch (target) {
                 .app => |found| app: {
-                    const symbol = images.items[found.image].view.symbols()[found.symbol];
-                    break :app places[found.image].base(@fromBackingInt(symbol.region)) + symbol.value;
+                    // An import no placed atom names may resolve to what
+                    // the link leaves out; no placed field reads it.
+                    if (!used) break :app 0;
+                    break :app packed_atoms[found.image].symbolAddress(images.items[found.image].view, found.symbol, places[found.image].bss);
                 },
                 .host => |vaddr| host: {
                     const symbol = host.findSymbol(view.name(import.name)).?; // the walk found it there
@@ -323,7 +329,7 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
         const place = places[index];
         for (view.sitesOutsideEhFrame()) |site| {
             if (@as(UnitImage.SiteKind, @fromBackingInt(site.kind)) != .abs64) continue;
-            if (view.siteAtom(site)) |atom| if (!reached_atoms[index][atom]) continue;
+            if (site.atom.get()) |atom| if (!reached_atoms[index][atom]) continue;
             const region: UnitImage.Region = @fromBackingInt(site.region);
             switch (region) {
                 .data => {},
@@ -333,7 +339,7 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
                 .eh_frame => unreachable, // call frame information holds only PC-relative fields
                 .pdata, .xdata => unreachable, // a Mach-O image carries no Windows unwind regions
             }
-            const fixup: Fixup = .{ .segment = data_segment_index, .offset = place.data - data_vmaddr + site.offset };
+            const fixup: Fixup = .{ .segment = data_segment_index, .offset = packed_atoms[index].fieldAddress(site, place.data) - data_vmaddr };
             if (site.target_region == UnitImage.import_target) {
                 if (bindings[index][site.target]) |symbol| {
                     try binds.append(gpa, .{ .fixup = fixup, .symbol = symbol, .name = host.name(symbol.name), .addend = site.addend });
@@ -435,6 +441,7 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
         .out = mapped,
         .images = images.items,
         .places = places,
+        .packed_atoms = packed_atoms,
         .resolved = resolved,
         .bindings = bindings,
         .text_fileoff = text_fileoff,
@@ -445,7 +452,7 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
         .symtab_offset = symtab_offset,
         .section_ordinals = .{ section_ordinal_base + 1, section_ordinal_base + 2, section_ordinal_base + 3 },
         .reached_atoms = reached_atoms,
-        .symbol_slots = symbol_slots,
+        .symbol_places = symbol_places,
         .signature_offset = signature_offset,
         .hashes_offset = signature_offset + signature_header_size,
         .host_page_hashes = host.pageHashes(),
@@ -471,7 +478,7 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
             images.items[index].view,
             room_out[@intCast(places[index].eh_frame - room.addr)..][0..places[index].eh_frame_size],
             places[index].eh_frame,
-            WholeBlockCode{ .block = places[index].block },
+            packed_atoms[index],
             placed_fdes[fde_at..][0..records.fde_count],
         );
         fde_at += records.fde_count;
@@ -501,29 +508,20 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     defer symbol_ranges.deinit(gpa);
     var site_ranges: std.ArrayList(fanout.Range) = .empty;
     defer site_ranges.deinit(gpa);
+    var ref_ranges: std.ArrayList(fanout.Range) = .empty;
+    defer ref_ranges.deinit(gpa);
     for (order.items) |index| {
         const view = images.items[index].view;
         const place = places[index];
-        // The block's reached atoms; the writable data is placed whole.
-        const atoms_reached = reached_atoms[index][0..view.atoms().len];
-        var atom: u32 = 0;
-        while (atom < atoms_reached.len) {
-            if (!atoms_reached[atom]) {
-                atom += 1;
-                continue;
-            }
-            const first = view.atomRange(atom).start;
-            while (atom < atoms_reached.len and atoms_reached[atom]) atom += 1;
-            const end = view.atomRange(atom - 1).end;
-            try fanout.addCopies(gpa, &copy_list, view.block()[first..end], context.fileOffsetOf(place.block) + first);
-        }
-        if (view.data().len != 0) try fanout.addCopies(gpa, &copy_list, view.data(), context.fileOffsetOf(place.data));
+        var runs = packed_atoms[index].runs(view, reached_atoms[index]);
+        while (runs.next()) |run| try fanout.addCopies(gpa, &copy_list, run.bytes, context.fileOffsetOf(run.address));
         for (debug_regions, 0..) |region, slot| {
             try fanout.addCopies(gpa, &copy_list, view.regionBytes(region), debug_offsets[slot] + place.debug[slot]);
         }
-        try fanout.addCopies(gpa, &copy_list, view.strings(), strtab_offset + place.strings);
+        try symbol_places[index].addNames(gpa, &copy_list, view, strtab_offset + place.strings);
         try fanout.addRanges(gpa, &symbol_ranges, index, view.symbols().len);
         try fanout.addRanges(gpa, &site_ranges, index, view.sitesOutsideEhFrame().len);
+        try fanout.addRanges(gpa, &ref_ranges, index, view.atoms().len);
     }
     // The host's __LINKEDIT pieces: the dyld opcode prefixes, the tables
     // kept whole, and the symbols around the app's.
@@ -552,10 +550,14 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     var patches: std.ArrayList(Task) = .empty;
     defer patches.deinit(gpa);
     for (site_ranges.items) |range| try patches.append(gpa, .{ .context = &context, .work = .{ .sites = range } });
+    for (ref_ranges.items) |range| try patches.append(gpa, .{ .context = &context, .work = .{ .refs = range } });
     try fanout.runTasks(gpa, executor, Task, copies.items);
     try fanout.runTasks(gpa, executor, Task, patches.items);
     for (copies.items) |task| timing.bytes_written += task.bytes;
-    for (patches.items) |task| timing.sites_patched += task.sites;
+    for (patches.items) |task| {
+        timing.sites_patched += task.sites;
+        timing.refs_fixed += task.refs;
+    }
     timing.fan_out_ns = elapsed(std_io, fan_out_started);
 
     // The coordinator's writes: the windows, the opcode terminators, the
@@ -571,7 +573,7 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
         const view = images.items[found.image].view;
         const symbol = view.symbols()[found.symbol];
         const region: UnitImage.Region = @fromBackingInt(symbol.region);
-        const address = places[found.image].base(region) + symbol.value;
+        const address = packed_atoms[found.image].symbolAddress(view, found.symbol, places[found.image].bss);
         switch (@as(HostPrelink.ProvideKind, @fromBackingInt(@intCast(provide.kind)))) {
             .procedure => jump_window.writeJump(arm64, window[0..16], provide.vaddr, address),
             .data => switch (region) {
@@ -730,16 +732,6 @@ fn findHostSymbol(context: *const anyopaque, name: []const u8) ?u64 {
     const symbol = host.findSymbol(name) orelse return null;
     return symbol.vaddr;
 }
-
-/// The address of the code an image's call frame site names, in its
-/// block, which the link places whole.
-const WholeBlockCode = struct {
-    block: u64,
-
-    pub fn of(self: WholeBlockCode, site: UnitImage.Site) u64 {
-        return @intCast(@as(i64, @intCast(self.block)) + site.addend);
-    }
-};
 
 const Place = struct {
     block: u64 = 0,
@@ -916,6 +908,7 @@ const Context = struct {
     out: []u8,
     images: []const ImageInput,
     places: []const Place,
+    packed_atoms: []const atom_places.AtomPlaces,
     resolved: []const []u64,
     bindings: []const []?HostPrelink.HostSymbol,
     text_fileoff: u64,
@@ -927,7 +920,7 @@ const Context = struct {
     /// Section ordinals of the app's text, data and zero-fill.
     section_ordinals: [3]u8,
     reached_atoms: []const []const bool,
-    symbol_slots: []const []const collections.OptionalU32,
+    symbol_places: []const atom_places.SymbolPlaces,
     signature_offset: u64,
     /// Where the code directory's page hashes start.
     hashes_offset: u64,
@@ -946,13 +939,17 @@ const Context = struct {
         return self.text_fileoff + (address - self.text_vmaddr);
     }
 
-    /// The output bytes of `region` of the image placed at `place`.
-    fn regionOut(self: *const Context, place: Place, view: UnitImage.View, region: UnitImage.Region) []u8 {
-        const len = view.regionBytes(region).len;
+    /// The output bytes of `region` of image `image`.
+    fn regionOut(self: *const Context, image: u32, region: UnitImage.Region) []u8 {
+        const place = self.places[image];
+        const len: usize = @intCast(switch (region) {
+            .block => self.packed_atoms[image].block_size,
+            .data => self.packed_atoms[image].data_size,
+            .bss, .debug_line, .debug_info, .debug_abbrev, .pdata, .xdata, .eh_frame => self.images[image].view.regionBytes(region).len,
+        });
         if (len == 0) return &.{};
         return switch (region) {
-            .block => self.out[@intCast(self.fileOffsetOf(place.block))..][0..len],
-            .data => self.out[@intCast(self.fileOffsetOf(place.data))..][0..len],
+            .block, .data => self.out[@intCast(self.fileOffsetOf(place.base(region)))..][0..len],
             .bss => &.{},
             .pdata, .xdata => unreachable, // a Mach-O image carries no Windows unwind regions
             .eh_frame => unreachable, // a link writes the call frame information with its records (`eh_frame_link.ImageRecords.write`)
@@ -987,8 +984,11 @@ const Task = struct {
         hashes: fanout.Range,
         /// The veneers of one placed image.
         veneers: u32,
+        /// A range of atoms whose resolved references are fixed.
+        refs: fanout.Range,
     },
     sites: u64 = 0,
+    refs: u64 = 0,
     bytes: u64 = 0,
 
     pub fn run(opaque_task: *anyopaque, _: base.post_check_task_executor.Worker) ?*anyopaque {
@@ -999,8 +999,21 @@ const Task = struct {
             .sites => |range| self.applySites(range),
             .hashes => |range| self.hashPages(range),
             .veneers => |image| self.writeVeneers(image),
+            .refs => |range| self.applyRefs(range),
         }
         return opaque_task;
+    }
+
+    fn applyRefs(self: *Task, range: fanout.Range) void {
+        const context = self.context;
+        self.refs = context.packed_atoms[range.image].fixRefs(
+            context.images[range.image].view,
+            context.reached_atoms[range.image],
+            range.first,
+            range.count,
+            context.regionOut(range.image, .block),
+            context.places[range.image].block,
+        );
     }
 
     fn writeVeneers(self: *Task, image: u32) void {
@@ -1024,15 +1037,15 @@ const Task = struct {
         const view = context.images[range.image].view;
         const place = context.places[range.image];
         const symbols = view.symbols()[range.first..][0..range.count];
-        const slots = context.symbol_slots[range.image][range.first..][0..range.count];
+        const slots = context.symbol_places[range.image].slots[range.first..][0..range.count];
         var written: u64 = 0;
-        for (symbols, slots) |symbol, symbol_slot| {
-            // A symbol of code the link left as a hole has no entry.
-            const slot = symbol_slot.get() orelse continue;
+        for (symbols, slots, 0..) |symbol, symbol_slot, at| {
+            // A symbol of what the link left out has no entry.
+            const slot = symbol_slot.entry.get() orelse continue;
             const entry = context.out[@intCast(context.symtab_offset + (place.first_symbol + slot) * nlist_size)..][0..nlist_size];
             written += nlist_size;
             const region: UnitImage.Region = @fromBackingInt(symbol.region);
-            std.mem.writeInt(u32, entry[0..4], @intCast(place.strings + symbol.name), .little);
+            std.mem.writeInt(u32, entry[0..4], @intCast(place.strings + symbol_slot.name), .little);
             entry[4] = macho.N_SECT;
             entry[5] = context.section_ordinals[
                 switch (region) {
@@ -1044,7 +1057,7 @@ const Task = struct {
                 }
             ];
             std.mem.writeInt(u16, entry[6..8], 0, .little);
-            std.mem.writeInt(u64, entry[8..16], place.base(region) + symbol.value, .little);
+            std.mem.writeInt(u64, entry[8..16], context.packed_atoms[range.image].symbolAddress(view, @intCast(range.first + at), place.bss), .little);
         }
         self.bytes = written;
     }
@@ -1056,13 +1069,13 @@ const Task = struct {
         const addresses = context.resolved[range.image];
         const bindings = context.bindings[range.image];
         const atoms_reached = context.reached_atoms[range.image];
+        const atoms = context.packed_atoms[range.image];
         for (view.sitesOutsideEhFrame()[range.first..][0..range.count]) |site| {
-            if (view.siteAtom(site)) |atom| if (!atoms_reached[atom]) continue;
+            if (site.atom.get()) |atom| if (!atoms_reached[atom]) continue;
             const region: UnitImage.Region = @fromBackingInt(site.region);
-            const offset: u64 = site.offset;
             const kind: UnitImage.SiteKind = @fromBackingInt(site.kind);
-            const out = context.regionOut(place, view, region);
-            const field = out[@intCast(offset)..][0..@intCast(UnitImage.kindWidth(kind))];
+            const site_address = atoms.fieldAddress(site, place.base(region));
+            const field = context.regionOut(range.image, region)[@intCast(site_address - place.base(region))..][0..@intCast(UnitImage.kindWidth(kind))];
             if (site.target_region == UnitImage.import_target) {
                 // A word dyld binds holds nothing until it does.
                 if (kind == .abs64 and bindings[site.target] != null) {
@@ -1071,9 +1084,15 @@ const Task = struct {
                 }
             }
             const imported = site.target_region == UnitImage.import_target;
-            const target = if (imported) addresses[site.target] else place.base(@fromBackingInt(site.target_region));
-            const site_address = place.base(region) + offset;
-            var value = @as(i64, @intCast(target)) + site.addend;
+            var value: i64 = if (imported) @as(i64, @intCast(addresses[site.target])) + site.addend else local: {
+                // Only a debug field can name code the image does not place:
+                // it gets the DWARF tombstone.
+                if (!region.isAllocated() and atom_places.namesLeftOut(site, atoms_reached)) {
+                    @memset(field, 0);
+                    continue;
+                }
+                break :local atoms.targetAddress(site, place.base(@fromBackingInt(site.target_region)));
+            };
             // A branch to an import beyond its reach takes the import's
             // veneer; the layout keeps the app region within page reach of
             // the host and of itself for every other kind, and debug

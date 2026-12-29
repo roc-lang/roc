@@ -16,6 +16,7 @@
 const std = @import("std");
 const base = @import("base");
 const backend = @import("backend");
+const unit_walk = @import("unit_walk.zig");
 
 const UnitImage = backend.dev.UnitImage;
 
@@ -41,6 +42,24 @@ pub const branch_reach: u64 = 1 << 27;
 pub fn branchReaches(site: u64, target: u64) bool {
     const delta = @as(i64, @intCast(target)) - @as(i64, @intCast(site));
     return delta & 3 == 0 and std.math.cast(i26, delta >> 2) != null;
+}
+
+/// The most bytes an arm64 image's code takes in a link beside the next
+/// one's: its block, a veneer and a landing stub for each import, and the
+/// page alignment around them.
+pub fn codeSpan(view: UnitImage.View) u64 {
+    return view.block().len + view.imports().len * (veneer_size + landing_stub_size) + 2 * UnitImage.page_size;
+}
+
+/// Whether a link of `images` places one copy of the code several of them
+/// carry. An image's own branches have no veneers in a link, so an arm64
+/// program whose code could span more than `reach` keeps each image's copy
+/// beside the code that branches to it.
+pub fn sharesCode(arm64: bool, images: []const unit_walk.ImageInput, reach: u64) bool {
+    if (!arm64) return true;
+    var span: u64 = 0;
+    for (images) |image| span += codeSpan(image.view);
+    return span < reach;
 }
 
 /// Whether `import` needs a veneer: some reached atom of the image branches

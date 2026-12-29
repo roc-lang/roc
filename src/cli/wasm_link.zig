@@ -302,6 +302,17 @@ const Kind = struct {
     pub fn atomCount(image: Image) usize {
         return image.view.functions().len + image.view.segments().len;
     }
+    /// A WebAssembly image imports by name every constant another image may
+    /// hold too, so exports resolve it to one definition and no atom is shared.
+    pub fn shareCount(_: Image) usize {
+        return 0;
+    }
+    pub fn share(_: Image, _: u32) ?unit_walk.Shared {
+        return null;
+    }
+    pub fn isCode(image: Image, atom: u32) bool {
+        return atom < image.view.functions().len;
+    }
     pub fn roots(image: Image) []const u32 {
         return image.view.roots();
     }

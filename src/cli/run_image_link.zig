@@ -22,8 +22,8 @@
 //! the table with, so they are resolved here like any other distance
 //! inside the image.
 //!
-//! Only the atoms the entrypoints reach are copied; the rest of each block
-//! is left zero. Placement is a pure function of the images: the support
+//! Only the atoms the entrypoints reach are copied, one copy of what several
+//! images carry, packed as `atom_places.zig` says. Placement is a pure function of the images: the support
 //! image first, then the units in content-digest order.
 const std = @import("std");
 const builtin = @import("builtin");
@@ -31,6 +31,8 @@ const base = @import("base");
 const collections = @import("collections");
 const backend = @import("backend");
 const unit_walk = @import("unit_walk.zig");
+const atom_places = @import("atom_places.zig");
+const jump_window = @import("jump_window.zig");
 const eh_frame_link = @import("eh_frame_link.zig");
 const ipc = @import("ipc");
 
@@ -70,6 +72,7 @@ pub const Timing = struct {
     images_placed: u64 = 0,
     bytes_written: u64 = 0,
     sites_patched: u64 = 0,
+    refs_fixed: u64 = 0,
     host_sites: u64 = 0,
     rebases: u64 = 0,
     /// Stored images the units name, the ones the composition placed, and
@@ -95,6 +98,10 @@ pub const Plan = struct {
     /// The placed images, in placement order.
     order: []u32,
     places: []Place,
+    /// Per image, where its atoms go, as offsets from the start of the run
+    /// image's code. Those in writable data are offsets in the writable
+    /// region until `write` knows where it starts.
+    packed_atoms: []atom_places.AtomPlaces,
     layout: RunImage.ComposedLayout,
     /// For each host symbol a placed site references, its import slot in
     /// the image. Written for exactly those symbols and read only through
@@ -124,11 +131,14 @@ pub const Plan = struct {
             self.gpa.free(state.atoms);
             self.gpa.free(state.targets);
             self.gpa.free(state.imports_used);
+            self.gpa.free(state.copies);
         };
         self.gpa.free(self.states);
         self.gpa.free(self.images);
         self.gpa.free(self.order);
         self.gpa.free(self.places);
+        for (self.packed_atoms) |*atoms| atoms.deinit(self.gpa);
+        self.gpa.free(self.packed_atoms);
         self.host_slots.deinit(self.gpa);
         self.gpa.free(self.slot_symbols);
         self.gpa.free(self.slot_site_starts);
@@ -191,6 +201,8 @@ pub fn plan(gpa: Allocator, std_io: std.Io, inputs: Inputs) PlanError!Plan {
             .host_required = inputs.host_symbols,
             .pool = &pool,
         },
+        // Only an arm64 image's function table entries take 8 bytes.
+        .shares_code = jump_window.sharesCode(inputs.function_table_entry_size == 8, images, jump_window.branch_reach),
     };
     defer walk.deinit();
     try walk.init();
@@ -230,22 +242,29 @@ pub fn plan(gpa: Allocator, std_io: std.Io, inputs: Inputs) PlanError!Plan {
     const places = try gpa.alloc(Place, images.len);
     errdefer gpa.free(places);
     @memset(places, .{});
+    const packed_atoms = try gpa.alloc(atom_places.AtomPlaces, images.len);
+    @memset(packed_atoms, .{});
+    errdefer {
+        for (packed_atoms) |*atoms| atoms.deinit(gpa);
+        gpa.free(packed_atoms);
+    }
     var code_len: u64 = 0;
     for (order) |index| {
         const view = images[index].view;
         code_len = std.mem.alignForward(u64, code_len, UnitImage.page_size);
         places[index].block = code_len;
-        code_len += view.block().len;
+        packed_atoms[index] = try .plan(gpa, view, walk.states[index].?.atoms);
+        code_len += packed_atoms[index].block_size;
     }
     var writable_len: u64 = 0;
     var writable_alignment: u64 = 16;
     for (order) |index| {
         const view = images[index].view;
-        if (view.data().len == 0) continue;
+        if (packed_atoms[index].data_size == 0) continue;
         writable_alignment = @max(writable_alignment, view.dataAlign());
         writable_len = std.mem.alignForward(u64, writable_len, @max(view.dataAlign(), 1));
         places[index].data = writable_len;
-        writable_len += view.data().len;
+        writable_len += packed_atoms[index].data_size;
     }
     // The constant pool follows the images' data.
     writable_alignment = @max(writable_alignment, pool.alignment);
@@ -337,7 +356,7 @@ pub fn plan(gpa: Allocator, std_io: std.Io, inputs: Inputs) PlanError!Plan {
         const view = images[index].view;
         const state = walk.states[index].?;
         for (view.sitesOutsideEhFrame()) |site| {
-            if (!placedSite(view, state, table_slots[index], entry_size, site)) continue;
+            if (!placedSite(state, table_slots[index], entry_size, site)) continue;
             const kind: UnitImage.SiteKind = @fromBackingInt(site.kind);
             const region: UnitImage.Region = @fromBackingInt(site.region);
             // The table is sorted once written, so no field in it may be
@@ -399,7 +418,7 @@ pub fn plan(gpa: Allocator, std_io: std.Io, inputs: Inputs) PlanError!Plan {
     for (entry_symbols, entry_offsets) |found, *offset| {
         const symbol = images[found.image].view.symbols()[found.symbol];
         std.debug.assert(@as(UnitImage.Region, @fromBackingInt(symbol.region)) == .block);
-        offset.* = places[found.image].block + symbol.value;
+        offset.* = places[found.image].block + packed_atoms[found.image].address(images[found.image].view.symbolAtom(found.symbol).?, symbol.value);
     }
 
     const owned_order = try gpa.dupe(u32, order);
@@ -418,6 +437,7 @@ pub fn plan(gpa: Allocator, std_io: std.Io, inputs: Inputs) PlanError!Plan {
         .states = states,
         .order = owned_order,
         .places = places,
+        .packed_atoms = packed_atoms,
         .layout = .{
             .code_len = @intCast(code_len),
             .function_table_len = @intCast(function_table_len),
@@ -459,12 +479,12 @@ fn hostTarget(state: unit_walk.Walk.State, site: UnitImage.Site) ?usize {
 /// data, in its unwind information, in a kept entry of its function table
 /// (`slots`), or in a reached atom of the block. Sites in debug fragments
 /// are never placed.
-fn placedSite(view: UnitImage.View, state: unit_walk.Walk.State, slots: []const collections.OptionalU32, entry_size: u32, site: UnitImage.Site) bool {
+fn placedSite(state: unit_walk.Walk.State, slots: []const collections.OptionalU32, entry_size: u32, site: UnitImage.Site) bool {
     const region: UnitImage.Region = @fromBackingInt(site.region);
     if (!region.isAllocated()) return false;
     std.debug.assert(region != .eh_frame);
     if (region == .pdata) return slots[site.offset / entry_size] != .none;
-    return if (view.siteAtom(site)) |atom| state.atoms[atom] else true;
+    return if (site.atom.get()) |atom| state.atoms[atom] else true;
 }
 
 fn findHostSymbol(context: *const anyopaque, name: []const u8) ?u64 {
@@ -472,7 +492,7 @@ fn findHostSymbol(context: *const anyopaque, name: []const u8) ?u64 {
     return unit_walk.findSorted(symbols.*, name);
 }
 
-/// Write the planned composition into `composed`, an image
+/// Write the planned composition, once, into `composed`, an image
 /// `RunImage.allocComposed` allocated for `self.layout` in a shared
 /// mapping. Its code and writable pages are cleared first, so what the
 /// composition leaves unwritten reads as zero however the memory was used
@@ -491,27 +511,24 @@ pub fn write(self: *const Plan, std_io: std.Io, inputs: Inputs, composed: RunIma
         .call_frames = @intFromPtr(composed.call_frames.ptr) - code_start,
     };
     const entry_size = self.function_table_entry_size;
+    // Every atom's offset from the start of the code, now that the writable
+    // region has one.
+    for (self.order) |index| {
+        const place = self.places[index];
+        self.packed_atoms[index].setBases(self.images[index].view, place.block, bases.writable + place.data);
+    }
+    atom_places.resolveCopies(self.images, self.states, self.packed_atoms);
     for (self.order) |index| {
         const view = self.images[index].view;
         const place = self.places[index];
-        // The block's reached atoms; the writable data is placed whole.
-        const atoms = self.states[index].?.atoms[0..view.atoms().len];
-        var atom: u32 = 0;
-        while (atom < atoms.len) {
-            if (!atoms[atom]) {
-                atom += 1;
-                continue;
-            }
-            const first = view.atomRange(atom).start;
-            while (atom < atoms.len and atoms[atom]) atom += 1;
-            const end = view.atomRange(atom - 1).end;
-            @memcpy(composed.code[@intCast(place.block + first)..][0 .. end - first], view.block()[first..end]);
-            timing.bytes_written += end - first;
+        const atoms = self.packed_atoms[index];
+        var runs = atoms.runs(view, self.states[index].?.atoms);
+        while (runs.next()) |run| {
+            const out = if (run.address < bases.writable) composed.code[@intCast(run.address)..] else composed.writable[@intCast(run.address - bases.writable)..];
+            @memcpy(out[0..run.bytes.len], run.bytes);
+            timing.bytes_written += run.bytes.len;
         }
-        if (view.data().len != 0) {
-            @memcpy(composed.writable[@intCast(place.data)..][0..view.data().len], view.data());
-            timing.bytes_written += view.data().len;
-        }
+        timing.refs_fixed += atoms.fixRefs(view, self.states[index].?.atoms, 0, @intCast(view.atoms().len), composed.code[@intCast(place.block)..][0..@intCast(atoms.block_size)], place.block);
         for (self.table_slots[index], 0..) |table_slot, entry| {
             const slot = table_slot.get() orelse continue;
             @memcpy(composed.function_table[slot * entry_size ..][0..entry_size], view.pdata()[entry * entry_size ..][0..entry_size]);
@@ -522,7 +539,7 @@ pub fn write(self: *const Plan, std_io: std.Io, inputs: Inputs, composed: RunIma
             timing.bytes_written += view.xdata().len;
         }
         const records = self.eh_records[index];
-        records.write(view, composed.call_frames[@intCast(place.eh_frame)..][0..records.size], bases.call_frames + place.eh_frame, ImageCode{ .block = place.block }, null);
+        records.write(view, composed.call_frames[@intCast(place.eh_frame)..][0..records.size], bases.call_frames + place.eh_frame, atoms, null);
         timing.bytes_written += records.size;
     }
     if (composed.call_frames.len != 0) @memcpy(composed.call_frames[composed.call_frames.len - eh_frame_link.terminator.len ..], &eh_frame_link.terminator);
@@ -533,17 +550,18 @@ pub fn write(self: *const Plan, std_io: std.Io, inputs: Inputs, composed: RunIma
     for (self.order) |index| {
         const view = self.images[index].view;
         const place = self.places[index];
+        const atoms = self.packed_atoms[index];
         const state = self.states[index].?;
         const slots = self.table_slots[index];
         for (view.sitesOutsideEhFrame()) |site| {
-            if (!placedSite(view, state, slots, entry_size, site)) continue;
+            if (!placedSite(state, slots, entry_size, site)) continue;
             const kind: UnitImage.SiteKind = @fromBackingInt(site.kind);
             const region: UnitImage.Region = @fromBackingInt(site.region);
             const width: usize = @intCast(UnitImage.kindWidth(kind));
             // The field's offset in its part of the image, and that part.
             const in_part: u64, const part: []u8, const part_base: u64 = switch (region) {
-                .block => .{ place.block + site.offset, composed.code, 0 },
-                .data => .{ place.data + site.offset, composed.writable, bases.writable },
+                .block => .{ atoms.fieldAddress(site, 0), composed.code, 0 },
+                .data => .{ atoms.fieldAddress(site, 0) - bases.writable, composed.writable, bases.writable },
                 .pdata => .{ @as(u64, slots[site.offset / entry_size].get().?) * entry_size + site.offset % entry_size, composed.function_table, bases.function_table },
                 .xdata => .{ place.xdata + site.offset, composed.unwind_info, bases.unwind_info },
                 .eh_frame => unreachable, // the records' writing fills their sites
@@ -552,10 +570,10 @@ pub fn write(self: *const Plan, std_io: std.Io, inputs: Inputs, composed: RunIma
             const site_offset = part_base + in_part;
             const field = part[@intCast(in_part)..][0..width];
             timing.sites_patched += 1;
-            const target_offset: u64 = if (site.target_region == UnitImage.import_target) switch (state.targets[site.target]) {
+            const value: i64 = if (site.target_region == UnitImage.import_target) switch (state.targets[site.target]) {
                 .app => |found| app: {
-                    const symbol = self.images[found.image].view.symbols()[found.symbol];
-                    break :app regionBase(self.places[found.image], bases, @fromBackingInt(symbol.region)) + symbol.value;
+                    const address = self.packed_atoms[found.image].symbolAddress(self.images[found.image].view, found.symbol, bases.writable + self.places[found.image].bss);
+                    break :app @as(i64, @intCast(address)) + site.addend;
                 },
                 .host => |symbol| {
                     const slot = self.host_slots.get(@intCast(symbol));
@@ -576,9 +594,8 @@ pub fn write(self: *const Plan, std_io: std.Io, inputs: Inputs, composed: RunIma
                     continue;
                 },
                 .missing => unreachable, // the host lookup finds every symbol the host may define
-                .pool => |entry| self.pool.address(entry, bases.writable + self.pool_offset),
-            } else regionBase(place, bases, @fromBackingInt(site.target_region));
-            const value = @as(i64, @intCast(target_offset)) + site.addend;
+                .pool => |entry| @as(i64, @intCast(self.pool.address(entry, bases.writable + self.pool_offset))) + site.addend,
+            } else atoms.targetAddress(site, regionBase(place, bases, @fromBackingInt(site.target_region)));
             switch (kind) {
                 // The image's code and data lie within 32 bits of each
                 // other, and the code is page aligned, so offsets from its
@@ -640,16 +657,6 @@ pub fn write(self: *const Plan, std_io: std.Io, inputs: Inputs, composed: RunIma
 }
 
 /// The offset from the start of the image's code of an image's region.
-/// The offset in the run image of the code an image's call frame site
-/// names, in its block, which the image places whole at `block`.
-const ImageCode = struct {
-    block: u64,
-
-    pub fn of(self: ImageCode, site: UnitImage.Site) u64 {
-        return @intCast(@as(i64, @intCast(self.block)) + site.addend);
-    }
-};
-
 fn regionBase(place: Place, bases: Bases, region: UnitImage.Region) u64 {
     return switch (region) {
         .block => place.block,
@@ -819,9 +826,11 @@ test "a run image composed from COFF images carries the placed functions' unwind
     try std.testing.expectEqualSlices(u8, &root_xdata, composed.unwind_info[@intCast(root_place.xdata)..][0..root_xdata.len]);
     // Sorted by function start, every address counted from the code.
     const Entry = struct { start: u64, end: u64, unwind: u64 };
+    // The support image's `answer` is left out, so the block starts with
+    // `call_ext`.
     const expected = [_]Entry{
-        .{ .start = support_place.block + 8, .end = support_place.block + 22, .unwind = unwind_info + support_place.xdata + 4 },
-        .{ .start = support_place.block + 24, .end = support_place.block + 30, .unwind = unwind_info + support_place.xdata },
+        .{ .start = support_place.block, .end = support_place.block + 14, .unwind = unwind_info + support_place.xdata + 4 },
+        .{ .start = support_place.block + 16, .end = support_place.block + 22, .unwind = unwind_info + support_place.xdata },
         .{ .start = root_place.block, .end = root_place.block + 19, .unwind = unwind_info + root_place.xdata },
     };
     try std.testing.expect(support_place.block < root_place.block);

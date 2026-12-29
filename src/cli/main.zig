@@ -211,6 +211,7 @@ comptime {
         std.testing.refAllDecls(coff_patch_link);
         std.testing.refAllDecls(run_image_link);
         std.testing.refAllDecls(@import("patch_fanout.zig"));
+        std.testing.refAllDecls(@import("atom_places.zig"));
         std.testing.refAllDecls(@import("link_output.zig"));
         std.testing.refAllDecls(patch_link);
         std.testing.refAllDecls(wasm_link);
@@ -12841,6 +12842,7 @@ const FastDevLink = struct {
             .{ .name = "Patch sites", .count = timing.sites_patched },
             .{ .name = "References fixed", .count = timing.refs_fixed },
             .{ .name = "Hole bytes dropped", .count = timing.hole_bytes },
+            .{ .name = "Copies shared", .count = timing.copies_shared },
             .{ .name = "Stored images named", .count = timing.pool_named },
             .{ .name = "Stored images placed", .count = timing.pool_placed },
             .{ .name = "Stored image bytes", .count = timing.pool_bytes },

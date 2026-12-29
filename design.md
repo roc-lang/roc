@@ -37152,9 +37152,9 @@ writable (an ELF object's pointer-bearing `.data.rel.ro`, Mach-O's
 `__DATA,__const`), each reached only through an edge of a reached atom, and
 roots for the rest of the writable data (the global offset table, data an
 object keeps outside its static data), which a placed image always reaches.
-A field in writable data reaches its target from its own atom. Writable
-data is still placed whole; a site in an unreached data atom is neither
-written nor given a loader relocation. So a constant is kept exactly when a
+A field in writable data reaches its target from its own atom, and neither
+an unreached data atom nor a site in one is written or given a loader
+relocation. So a constant is kept exactly when a
 kept function references it, directly or through another kept datum: the
 walk starts from the `provides`, follows every call, address and datum, and
 never consults the checked program's own reachability walk
@@ -39794,15 +39794,19 @@ inside its atom, after the header), each recording what it references and,
 for every reference the image resolved between two of its atoms (and every
 page-relative one inside an atom), where the field is and how it encodes
 its target: an x86_64 displacement, an arm64 branch, page or page offset, or
-the arm64 dev backend's PC-relative address sequence. The writable data
+the arm64 dev backend's PC-relative address sequence. A run of crash-message
+bytes, which no symbol names, is an atom of its own, reached through the code
+that names a message in it. The writable data
 divides into atoms too, one per datum of the static data a format keeps
-writable, which decide what is reached but are placed with the rest of the
-writable data (Constant Pool). An image's stored constants are no part of
+writable (Constant Pool). An image's stored constants are no part of
 it: it imports each from the constant pool. A link writes only the
-atoms the program reaches. An ELF link packs each image's reached atoms
-together in image order and fixes a resolved reference again only when the
-atoms it left out changed what the field encodes; a Mach-O or COFF link
-places each block whole and leaves the unreached atoms as zero holes. The
+atoms the program reaches: the ELF, Mach-O and COFF links and a dev run's
+composed run image pack each image's placed atoms together in image order,
+the block's and the writable data's alike, and fix a resolved reference again
+only when leaving atoms out changed what the field encodes
+(`atom_places.zig`). Symbols, names, call frame records and function table
+entries of what a link leaves out are left out with it, and debug information
+that describes it gets the DWARF tombstone. The
 compiler's builtins and Boxy runtime objects are converted once, in Roc's
 own build graph, into a support image of the same format and embedded. A
 library unit's cache entry files the image's `CodeLocations` beside it, so
@@ -39813,6 +39817,33 @@ function of code alone. Cached source tables contain source module names
 and content-derived module identities, never workspace-qualified display names.
 Compile-time failure locations and test units' expect sites bind those
 identities to the current compilation's source environments before reporting.
+
+**Shared atoms.** Each image is self-contained: it holds every constant,
+refcount helper and procedure its unit's code reaches in itself, so several
+images of a program hold the same ones (a string literal's backing, a
+descriptor, a dictionary, the helper of a common layout). Where a name says
+all of an atom's content (`roc__h`, `roc__p` and refcount helper names: Object
+Symbol Names), the image records the atom as shareable with a
+digest of the name (`UnitImage.Share`), and a link places one copy per digest
+for the whole program: the first the atom walk reaches (`unit_walk.AtomWalk`).
+The walk follows the program's references from its provides, in the order the
+images hold them, so the copy it takes is a function of the program and never
+of the order the images arrive in, and no image is placed only to supply a
+copy. Every reference, in any image, to an atom of that digest resolves to the
+placed copy, whether its image resolved it at build time (`Ref`) or left it as
+a site. The other copies are left out as unreached atoms are.
+
+A copy may stand for another only because a linked program never tells
+constants apart by address. Compile-time evaluation does (it finds a function
+value's table by its address), so the in-process loader
+(`UnitImageLoader`) shares nothing: it loads images as they are, which is why
+the images stay self-contained and the link, not the image, leaves copies
+out. A constant whose address is its identity
+(`lir.Program.StaticDataExport.distinct`) and one the host can name are never
+shareable. An image's direct branches inside itself have no veneers in a link,
+so an arm64 program whose images could span more than a branch reaches keeps
+each image's own copy of code and shares its constants alone
+(`jump_window.sharesCode`).
 
 **Wasm unit images.** Units are lowered and cached per target. A `.boxy`
 dev build of `wasm32` or `wasm32v1` restores or builds a unit per module
