@@ -25985,7 +25985,7 @@ sort_direct = |items, compare_items| {
 		sort_insertion(items, 0, len, compare_items)
 	} else {
 		ranges = sort_range(items, List.with_capacity(len), 0, len, sort_min_run(len), compare_items)
-		(sorted, _) = sort_quick(ranges.items, ranges.scratch, 0, if (ranges.sorted) 0 else len, sort_bad_pivots, compare_items)
+		(sorted, _) = sort_quick(ranges.items, ranges.scratch, 0, if (ranges.sorted) 0 else len, False, sort_bad_pivots, compare_items)
 		sorted
 	}
 }
@@ -26139,8 +26139,8 @@ sort_range = |items, scratch, start, len, min_run, compare_items| {
 		return right
 	}
 	# Quicksort has nothing to do for a half that is sorted.
-	(left_items, left_scratch) = sort_quick(right.items, right.scratch, start, if (left.sorted) 0 else half, sort_bad_pivots, compare_items)
-	(both_items, both_scratch) = sort_quick(left_items, left_scratch, mid, if (right.sorted) 0 else len - half, sort_bad_pivots, compare_items)
+	(left_items, left_scratch) = sort_quick(right.items, right.scratch, start, if (left.sorted) 0 else half, False, sort_bad_pivots, compare_items)
+	(both_items, both_scratch) = sort_quick(left_items, left_scratch, mid, if (right.sorted) 0 else len - half, False, sort_bad_pivots, compare_items)
 	var $items = both_items
 	var $scratch = both_scratch
 	if compare_items(list_get_unsafe($items, mid - 1), list_get_unsafe($items, mid)) == After {
@@ -26165,90 +26165,104 @@ sort_min_run = |len| {
 
 # ---- Quicksort -------------------------------------------------------------
 
-# Sorts `items[initial_start..][..initial_len]` with as many slots of scratch.
-# `initial_bad_pivots` is how many more badly placed pivots to put up with before
-# merge sorting instead, which keeps the worst case at `n log n` comparisons.
-sort_quick : List(item), List(item), U64, U64, U64, (item, item -> [Before, Same, After]) -> (List(item), List(item))
-sort_quick = |items, scratch, initial_start, initial_len, initial_bad_pivots, compare_items| {
+# Sorts `len` items into `items[start..][..len]`. They are there to begin with, or
+# in `scratch[0..][..len]` when `from_scratch` is set; whichever place they are
+# not in is free to use. `bad_pivots` is how many more badly placed pivots to put
+# up with before merge sorting instead, which keeps the worst case at `n log n`
+# comparisons.
+sort_quick : List(item), List(item), U64, U64, Bool, U64, (item, item -> [Before, Same, After]) -> (List(item), List(item))
+sort_quick = |items, scratch, initial_start, initial_len, initial_from_scratch, initial_bad_pivots, compare_items| {
 	var $items = items
 	var $scratch = scratch
 	var $start = initial_start
 	var $len = initial_len
+	var $from_scratch = initial_from_scratch
 	var $bad_pivots = initial_bad_pivots
-	while $len > sort_small_len {
-		if $bad_pivots == 0 {
-			merged = sort_range($items, $scratch, $start, $len, sort_small_len, compare_items)
-			return (merged.items, merged.scratch)
-		}
+	var $take_same = False
+	while $len > sort_small_len and $bad_pivots > 0 {
 		eighth = $len // 8
-		pivot = list_get_unsafe($items, sort_pivot($items, $start, $start + eighth * 4, $start + eighth * 7, eighth, compare_items))
-		parts = sort_partition($items, $scratch, $start, $len, pivot, False, compare_items)
+		pivot = if $from_scratch {
+			list_get_unsafe($scratch, sort_pivot($scratch, 0, eighth * 4, eighth * 7, eighth, compare_items))
+		} else {
+			list_get_unsafe($items, sort_pivot($items, $start, $start + eighth * 4, $start + eighth * 7, eighth, compare_items))
+		}
+		parts = sort_partition($items, $scratch, $start, $len, $from_scratch, pivot, $take_same, compare_items)
 		$items = parts.items
 		$scratch = parts.scratch
 		before_len = parts.taken
-		var $after_start = $start + before_len
-		if before_len == 0 or parts.same >= eighth {
-			# Items the same as the pivot are in place once they come first in
-			# the second part. A few of them are cheaper to leave to the next
-			# partition, but when they are all that part holds nothing else
-			# makes it shorter.
-			same_parts = sort_partition($items, $scratch, $after_start, $len - before_len, pivot, True, compare_items)
-			$items = same_parts.items
-			$scratch = same_parts.scratch
-			$after_start = $after_start + same_parts.taken
-		}
-		after_start = $after_start
-		after_len = $start + $len - after_start
-		# Recurse into the smaller part, so the recursion is never deeper than
-		# the length has binary digits.
-		(small_start, small_len, large_start, large_len) = if before_len < after_len {
-			($start, before_len, after_start, after_len)
+		after_len = $len - before_len
+		if before_len == 0 and !$take_same {
+			# The pivot is among the least items. Go through the range once more,
+			# which finds the same pivot, and take the items that are the same as
+			# it; otherwise a range of equal items would never get shorter.
+			$take_same = True
+			$from_scratch = True
 		} else {
-			(after_start, after_len, $start, before_len)
+			unsorted_len = if ($take_same or before_len < after_len) after_len else before_len
+			if unsorted_len + 1 >= $len {
+				# A comparator that never answers `Same` can put equal items all
+				# on one side, and partitioning them again would do the same.
+				$bad_pivots = 0
+			} else if unsorted_len > $len - eighth {
+				$bad_pivots = $bad_pivots - 1
+			}
+			if $take_same {
+				# The least items are in place.
+				$start = $start + before_len
+				$len = after_len
+				$take_same = False
+			} else {
+				# The second part goes first, since it takes up scratch that the
+				# first part needs. It is no longer than seven eighths of the range
+				# unless it uses up a bad pivot, which bounds the depth of the
+				# recursion.
+				(after_items, after_scratch) = sort_quick($items, $scratch, $start + before_len, after_len, True, $bad_pivots, compare_items)
+				$items = after_items
+				$scratch = after_scratch
+				$len = before_len
+				$from_scratch = False
+			}
 		}
-		if large_len + 1 >= $len {
-			# A comparator that never answers `Same` puts equal items all on
-			# one side, and partitioning them again would do the same.
-			$bad_pivots = 0
-		} else if large_len > $len - eighth {
-			$bad_pivots = $bad_pivots - 1
-		}
-		(small_items, small_scratch) = sort_quick($items, $scratch, small_start, small_len, $bad_pivots, compare_items)
-		$items = small_items
-		$scratch = small_scratch
-		$start = large_start
-		$len = large_len
 	}
-	(sort_insertion($items, $start, $len, compare_items), $scratch)
+	if $from_scratch {
+		$items = sort_copy_range($items, $start, $scratch, 0, $len)
+	}
+	if $len > sort_small_len {
+		merged = sort_range($items, $scratch, $start, $len, sort_small_len, compare_items)
+		(merged.items, merged.scratch)
+	} else {
+		(sort_insertion($items, $start, $len, compare_items), $scratch)
+	}
 }
 
-# Moves the items of `items[start..][..len]` that order before the pivot ahead of
-# the rest, keeping the order within both groups; or, when `take_same` is set and
-# no item orders before the pivot, the items that are the same as the pivot.
-# Returns how many it moved ahead, and how many of the rest were the same as the
-# pivot.
-sort_partition : List(item), List(item), U64, U64, item, Bool, (item, item -> [Before, Same, After]) -> { items : List(item), scratch : List(item), taken : U64, same : U64 }
-sort_partition = |items, scratch, start, len, pivot, take_same, compare_items| {
+# Splits the `len` items in `items[start..]`, or in `scratch[0..]` when
+# `from_scratch` is set. Those that order before the pivot end up in
+# `items[start..]` and the rest in `scratch[0..]`, both in the order they had. When
+# `take_same` is set and no item orders before the pivot, the items that are the
+# same as the pivot are taken instead. Returns how many it took.
+sort_partition : List(item), List(item), U64, U64, Bool, item, Bool, (item, item -> [Before, Same, After]) -> { items : List(item), scratch : List(item), taken : U64 }
+sort_partition = |items, scratch, start, len, from_scratch, pivot, take_same, compare_items| {
 	var $items = items
 	var $scratch = scratch
 	var $taken = 0
-	var $same = 0
 	var $seen = 0
-	# Every item is written both to the taken items, which stay in the list, and
-	# to the rest, which collect in scratch. Only the count of the group it
-	# belongs to grows, so nothing branches on the comparison, and the stray
-	# copy lands in a slot that the next item of that group overwrites. Fewer
-	# items are taken than seen, so an unseen item is never overwritten.
+	# Every item is written both to the taken items and to the rest. Only the count
+	# of the group it belongs to grows, so nothing branches on the comparison, and
+	# the stray copy lands in a slot that the next item of that group overwrites.
+	# Neither group has more items than were seen, so an unseen item is never
+	# overwritten.
 	while $seen < len {
-		item = list_move_out_unsafe($items, plus_infallible(start, $seen))
+		item = if from_scratch {
+			list_move_out_unsafe($scratch, $seen)
+		} else {
+			list_move_out_unsafe($items, plus_infallible(start, $seen))
+		}
 		take = if take_same {
 			# Not asking for `Same` lets a comparator that answers `Before` for
 			# equal items take part.
 			if (compare_items(item, pivot) == After) 0 else 1
 		} else {
-			order = compare_items(pivot, item)
-			$same = plus_infallible($same, if (order == Same) 1 else 0)
-			if (order == After) 1 else 0
+			if (compare_items(pivot, item) == After) 1 else 0
 		}
 		slot = plus_infallible(start, $taken)
 		$items = list_move_in_unsafe($items, slot, item)
@@ -26256,8 +26270,7 @@ sort_partition = |items, scratch, start, len, pivot, take_same, compare_items| {
 		$taken = plus_infallible($taken, take)
 		$seen = plus_infallible($seen, 1)
 	}
-	$items = sort_copy_range($items, plus_infallible(start, $taken), $scratch, 0, minus_infallible(len, $taken))
-	{ items: $items, scratch: $scratch, taken: $taken, same: $same }
+	{ items: $items, scratch: $scratch, taken: $taken }
 }
 
 # The slot of an item likely to order near the middle: the median of one item
