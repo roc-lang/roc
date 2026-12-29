@@ -18452,8 +18452,10 @@ fn customIssue14480WasmSizeBuiltins(
         var overflow = [_]bytebox.Val{.{ .I64 = -1 }};
         if (instance.invoke(run, &overflow, &returns, .{})) |_| {
             return customFailure(allocator, timer, "addition overflow did not trap", .{});
-        } else |err| if (err != error.TrapUnreachable)
-            return customFailure(allocator, timer, "unexpected overflow trap: {}", .{err});
+        } else |err| switch (err) {
+            error.TrapUnreachable => {},
+            else => return customFailure(allocator, timer, "unexpected overflow trap: {}", .{err}),
+        }
     }
     return null;
 }

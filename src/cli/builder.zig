@@ -396,7 +396,7 @@ fn canUseCoreBuiltins(app_decls: *const std.StringHashMap(void)) bool {
 }
 
 fn linkedPayload(comptime width: []const u8, comptime stack: []const u8, core: bool, opt: OptimizationLevel) []const u8 {
-    if (comptime !llvm_available) unreachable;
+    if (comptime !llvm_available) unreachable; // compileBitcodeToObject rejects builds without LLVM before selecting bitcode
     const full_name = "builtins" ++ width ++ "_extern" ++ stack;
     const core_name = "builtins" ++ width ++ "_core_extern" ++ stack;
     return switch (opt) {
@@ -416,8 +416,8 @@ fn selectBuiltinBitcode(ptr_width: u16, app_decls: *const std.StringHashMap(void
     }
     if (host_call_extern) {
         return switch (ptr_width) {
-            32 => if (comptime llvm_embedded.has_32bit) linkedPayload("32", "", use_core, opt) else unreachable,
-            64 => if (comptime llvm_embedded.has_64bit) linkedPayload("64", "", use_core, opt) else unreachable,
+            32 => if (comptime llvm_embedded.has_32bit) linkedPayload("32", "", use_core, opt) else unreachable, // host-only build rejects non-host targets before LLVM codegen
+            64 => if (comptime llvm_embedded.has_64bit) linkedPayload("64", "", use_core, opt) else unreachable, // host-only build rejects non-host targets before LLVM codegen
             else => "",
         };
     }
@@ -652,7 +652,7 @@ fn valueName(value: ?*anyopaque) []const u8 {
 
 /// Does the object itself supply an unconditional trap for `roc_crashed`?
 pub fn wasmCrashIsTrap(bytes: []const u8) bool {
-    if (comptime !llvm_available) unreachable;
+    if (comptime !llvm_available) unreachable; // rocBuildWasmLlvm checks LLVM availability before inspecting the host
     return llvm_externs.ZigLLVMWasmDefinesTrap(bytes.ptr, bytes.len, builtins.shim_symbols.roc_crashed);
 }
 

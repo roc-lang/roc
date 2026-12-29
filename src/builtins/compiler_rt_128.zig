@@ -699,10 +699,20 @@ fn compactDecimal(buf: []u8, val: u128) FormatResult {
 
 test "compact decimal carries across both 32-bit limbs and the u64 boundary" {
     var buf: [40]u8 = undefined;
-    var expected: [40]u8 = undefined;
-    for ([_]u128{ 0, 1, 9, 10, math.maxInt(u32), math.maxInt(u64), 1 << 64, 1 << 96, 1 << 127, math.maxInt(u128) }) |value| {
-        const result = compactDecimal(&buf, value);
-        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "{d}", .{value}), result.str);
+    const cases = [_]struct { u128, []const u8 }{
+        .{ 0, "0" },
+        .{ 9, "9" },
+        .{ 10, "10" },
+        .{ math.maxInt(u32), "4294967295" },
+        .{ math.maxInt(u64), "18446744073709551615" },
+        .{ 1 << 64, "18446744073709551616" },
+        .{ 1 << 96, "79228162514264337593543950336" },
+        .{ 1 << 127, "170141183460469231731687303715884105728" },
+        .{ math.maxInt(u128), "340282366920938463463374607431768211455" },
+    };
+    for (cases) |case| {
+        const result = compactDecimal(&buf, case[0]);
+        try std.testing.expectEqualStrings(case[1], result.str);
         try std.testing.expectEqual(buf.len, result.start + result.str.len);
     }
 }

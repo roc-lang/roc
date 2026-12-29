@@ -7192,18 +7192,14 @@ fn addLinkedBuiltins(
     files: *Step.WriteFile,
     source: *std.ArrayList(u8),
     target: ResolvedTarget,
-    comptime width: []const u8,
-    comptime stack: []const u8,
+    comptime suffix: []const u8,
+    root: []const u8,
 ) void {
-    const prefix = if (comptime std.mem.eql(u8, width, "32")) "llvm32_" else "";
-    inline for (.{ "", "_core" }) |core| {
-        const root = "src/builtins/" ++ prefix ++ "extern_static_lib" ++ core ++ stack ++ ".zig";
-        inline for (.{ OptimizeMode.fast, OptimizeMode.small }) |mode| {
-            const suffix = width ++ core ++ "_extern" ++ stack ++ (if (mode == .small) "_size" else "");
-            const file = "builtins" ++ suffix ++ ".bc";
-            _ = files.addCopyFile(addBuiltinsBitcode(b, roc_modules, suffix ++ "_bc", root, target, null, mode), file);
-            source.appendSlice(b.allocator, "pub const builtins" ++ suffix ++ "_bc = @embedFile(\"" ++ file ++ "\");\n") catch @panic("OOM");
-        }
+    inline for (.{ OptimizeMode.fast, OptimizeMode.small }) |mode| {
+        const variant = suffix ++ (if (mode == .small) "_size" else "");
+        const file = "builtins" ++ variant ++ ".bc";
+        _ = files.addCopyFile(addBuiltinsBitcode(b, roc_modules, variant ++ "_bc", root, target, null, mode), file);
+        source.appendSlice(b.allocator, "pub const builtins" ++ variant ++ "_bc = @embedFile(\"" ++ file ++ "\");\n") catch @panic("OOM");
     }
 }
 
@@ -7241,7 +7237,8 @@ fn addLlvmEmbeddedModule(
         const builtins64_target = b.resolveTargetQuery(.{ .cpu_arch = .wasm64, .os_tag = .freestanding, .abi = .none });
         _ = files.addCopyFile(addBuiltinsBitcode(b, roc_modules, "64_bc", "src/builtins/static_lib.zig", builtins64_target, false, .fast), "builtins64.bc");
         _ = files.addCopyFile(addBuiltinsBitcode(b, roc_modules, "64_core_bc", "src/builtins/static_lib_core.zig", builtins64_target, false, .fast), "builtins64_core.bc");
-        addLinkedBuiltins(b, roc_modules, files, &source, builtins64_target, "64", "");
+        addLinkedBuiltins(b, roc_modules, files, &source, builtins64_target, "64_extern", "src/builtins/extern_static_lib.zig");
+        addLinkedBuiltins(b, roc_modules, files, &source, builtins64_target, "64_core_extern", "src/builtins/extern_static_lib_core.zig");
         _ = files.addCopyFile(addSha256RoundsBitcode(b, "portable", .{ .cpu_arch = .wasm64, .os_tag = .freestanding, .abi = .none }), "sha256_portable.bc");
         _ = files.addCopyFile(addUtf8KernelBitcode(b, "dfa", .{ .cpu_arch = .wasm64, .os_tag = .freestanding, .abi = .none }), "utf8_dfa.bc");
         source.appendSlice(b.allocator,
@@ -7320,10 +7317,12 @@ fn addLlvmEmbeddedModule(
         const builtins32_target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding, .abi = .none });
         _ = files.addCopyFile(addBuiltinsBitcode(b, roc_modules, "32_bc", "src/builtins/llvm32_static_lib.zig", builtins32_target, null, .fast), "builtins32.bc");
         _ = files.addCopyFile(addBuiltinsBitcode(b, roc_modules, "32_core_bc", "src/builtins/llvm32_static_lib_core.zig", builtins32_target, null, .fast), "builtins32_core.bc");
-        addLinkedBuiltins(b, roc_modules, files, &source, builtins32_target, "32", "");
+        addLinkedBuiltins(b, roc_modules, files, &source, builtins32_target, "32_extern", "src/builtins/llvm32_extern_static_lib.zig");
+        addLinkedBuiltins(b, roc_modules, files, &source, builtins32_target, "32_core_extern", "src/builtins/llvm32_extern_static_lib_core.zig");
         // Linked instead of the unchecked variants when a wasm platform reserves low memory
         // (see src/builtins/stack_guard.zig).
-        addLinkedBuiltins(b, roc_modules, files, &source, builtins32_target, "32", "_stack_checked");
+        addLinkedBuiltins(b, roc_modules, files, &source, builtins32_target, "32_extern_stack_checked", "src/builtins/llvm32_extern_static_lib_stack_checked.zig");
+        addLinkedBuiltins(b, roc_modules, files, &source, builtins32_target, "32_core_extern_stack_checked", "src/builtins/llvm32_extern_static_lib_core_stack_checked.zig");
         _ = files.addCopyFile(addUtf8KernelBitcode(b, "dfa32", roc_target.RocTarget.wasm32v1.llvmTargetQuery()), "utf8_dfa32.bc");
         source.appendSlice(b.allocator,
             \\pub const builtins32_bc = @embedFile("builtins32.bc");
