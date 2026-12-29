@@ -37063,16 +37063,23 @@ freezer static-data slots use): a list of scalars is one copy, and a shared
 allocation is copied once. That pass writes the 64-bit layout whatever the
 width of the evaluation, reading the evaluator's memory at its own width, so
 a 32-bit compiler host (the interpreter path) stores the images a 64-bit one
-does. A Solved program's root is stored at its declaring module's rows,
-which the program's row joins can widen past (`declaredRootType`); the root's
-plan then carries the stored type's shape (`ConstRootPlan.stored`), and the
-pass writes the image at that shape (`NativeRootExport.imageRootAt`): each
-tag as the stored union's variant of the same name, at the discriminant and
-payload layout the stored type gives it, and each part at its stored
+does. A Solved program's root is stored at the type its declaring module
+gives it, which the program's row joins can change in two ways
+(`declaredRootType`): a join widens a row past its declaration, and a join
+with a named type lifts a record or tag union the declaration holds bare into
+that named type. The root's plan then carries the stored type's shape
+(`ConstRootPlan.stored`), and the pass writes the image at that shape
+(`NativeRootExport.imageRootAt`): each tag as the stored union's variant of
+the same name, at the discriminant and payload layout the stored type gives
+it, each lifted part as its named type's backing, and each part at its stored
 offsets. The declared row holds each of its labels once, and the value
 inhabits it, so a tag whose name the stored union lacks is a compiler bug. A
 part whose evaluated and stored shapes are one is copied by the ordinary
-pass. This is the inverse of a read's re-encoding below, so every image is at
+pass. A root holding a function is stored as nodes, and the writer carries
+the stored shape down beside the evaluated one
+(`ConstStoreWriter.Writer.StoredPartType`), so its tags, its lifted parts and
+the images of its data parts follow the same rules. Both are pinned by
+`test/echo/joined_constant_types.roc`. This is the inverse of a read's re-encoding below, so every image is at
 the layout of the type it is stored at, whichever program evaluated it.
 A value-form root (Value-Form Roots) is written as its image straight
 from its checked expression (`ConstStoreWriter.ValueFormImage`), part by
