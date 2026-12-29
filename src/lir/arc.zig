@@ -10235,7 +10235,7 @@ test "RC a record holding every list of its container raises only the list read 
     }
 }
 
-test "RC a function that packs a nested record and reads one of its lists later releases the other for a caller done with the record" {
+test "RC a function that packs a nested record and reads one of its lists later gives up the other for a caller done with the record" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
     const state_layout = try f.layouts.putStructFields(&.{
@@ -10296,9 +10296,77 @@ test "RC a function that packs a nested record and reads one of its lists later 
     const target = try firstCallee(&f, caller);
     try testing.expect(target != pack);
     try testing.expectEqual(@as(u64, 0), f.store.getProcSpecImmediate(target).rc_borrowed_params);
-    // The packed record gets its own units, and the parameter gives up its
-    // unit of the list nothing reads again, so `update` finds that list unique.
-    try testing.expectEqual(ListFieldRc{ .released = 0b01, .whole_raises = 1 }, try ListFieldRc.before(&f, target, .assign_call));
+    // The packed record takes the parameter's own units, and the parameter
+    // raises only the list read again, so `update` finds the other unique.
+    try testing.expectEqual(ListFieldRc{ .raised = 0b10 }, try ListFieldRc.before(&f, target, .assign_call));
+}
+
+test "RC a function that passes on a nested record leaves its caller the list its callee never reads" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const state_layout = try f.layouts.putStructFields(&.{
+        .{ .index = 0, .layout = f.pair_list },
+        .{ .index = 1, .layout = f.list_i64 },
+    });
+    // push(p) = append(p.1)
+    const pushed = try f.local(f.pair_list);
+    const pushed_list = try f.local(f.list_i64);
+    const appended = try f.local(f.list_i64);
+    const push = try f.addProc(&.{pushed}, try f.assignRefField(pushed_list, pushed, 1, try f.assignLowLevel(
+        appended,
+        &.{pushed_list},
+        LIR.LowLevel.RcEffect.runtimeUniqueness(1),
+        try f.ret(appended),
+    )), f.list_i64);
+
+    // pass(s) = push(s.0)
+    const passing = try f.local(state_layout);
+    const passed_pair = try f.local(f.pair_list);
+    const passed_result = try f.local(f.list_i64);
+    const pass = try f.addProc(&.{passing}, try f.assignRefField(passed_pair, passing, 0, try f.store.addCFStmt(.{ .assign_call = .{
+        .target = passed_result,
+        .proc = push,
+        .args = try f.span(&.{passed_pair}),
+        .next = try f.ret(passed_result),
+    } }, .test_fixture)), f.list_i64);
+
+    // caller() = { s = { { [], [] }, [] }; a = append(s.0.0); b = pass(s); { a, b } }
+    const first = try f.local(f.list_i64);
+    const second = try f.local(f.list_i64);
+    const beside = try f.local(f.list_i64);
+    const pair = try f.local(f.pair_list);
+    const state = try f.local(state_layout);
+    const read_pair = try f.local(f.pair_list);
+    const taken = try f.local(f.list_i64);
+    const updated = try f.local(f.list_i64);
+    const result = try f.local(f.list_i64);
+    const next_pair = try f.local(f.pair_list);
+    const pass_call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = result,
+        .proc = pass,
+        .args = try f.span(&.{state}),
+        .next = try f.assignStruct(next_pair, &.{ updated, result }, try f.ret(next_pair)),
+    } }, .test_fixture);
+    const update = try f.assignRefField(read_pair, state, 0, try f.assignRefField(taken, read_pair, 0, try f.assignLowLevel(
+        updated,
+        &.{taken},
+        LIR.LowLevel.RcEffect.runtimeUniqueness(1),
+        pass_call,
+    )));
+    const built = try f.assignStruct(pair, &.{ first, second }, try f.assignStruct(state, &.{ pair, beside }, update));
+    const caller = try f.addProc(&.{}, try f.assignList(first, &.{}, try f.assignList(second, &.{}, try f.assignList(beside, &.{}, built))), f.pair_list);
+
+    _ = try insert(&f.store, &f.layouts, .{});
+
+    // The caller updates the first list while it holds that list's only unit,
+    // then calls variants that take the second one.
+    const target = try firstCallee(&f, caller);
+    try testing.expect(target != pass);
+    try testing.expectEqual(@as(u64, 0), f.store.getProcSpecImmediate(target).rc_borrowed_params);
+    try testing.expect(try firstCallee(&f, target) != push);
+    try testing.expectEqual(ListFieldRc{}, try ListFieldRc.before(&f, caller, .assign_low_level));
+    try testing.expectEqual(@as(u64, 0), (try ListFieldRc.before(&f, caller, .assign_call)).raised);
+    try testing.expectEqual(@as(u64, 0), (try ListFieldRc.before(&f, target, .assign_call)).raised);
 }
 
 test "RC a call's result lent out of a parameter is the caller's only unit in a variant that owns the parameter" {
@@ -10356,9 +10424,9 @@ test "RC a call's result lent out of a parameter is the caller's only unit in a 
     try testing.expect(target != change);
     try testing.expectEqual(@as(u64, 0), f.store.getProcSpecImmediate(target).rc_borrowed_params);
 
-    // The variant gives up the record's own unit of the lent list before the
-    // update runs.
-    try testing.expectEqual(ListFieldRc{ .released = 0b10 }, try ListFieldRc.before(&f, target, .assign_low_level));
+    // The call takes the record's own unit of the lent list, and the record
+    // raises only the list read again.
+    try testing.expectEqual(ListFieldRc{ .raised = 0b01 }, try ListFieldRc.before(&f, target, .assign_low_level));
 }
 
 test "RC a list lent by a call out of a record leaves the record's other list unique" {
