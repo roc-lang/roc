@@ -768,6 +768,7 @@ const CustomCase = enum {
     issue_13195_wasm_unreached_provide,
     constant_pool_keeps_reached_constants_once,
     undefined_provides_reported,
+    issue_12864_native_units_share_constants,
     issue_11134_wasm_post_llvm_pipeline,
     macos_output_basename_reproducible,
     default_platform_crash_x64musl,
@@ -1044,6 +1045,7 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         => .cross_targets,
         .issue_12569_specialized_callables,
         .noop,
+        .issue_12864_native_units_share_constants,
         .default_app_all_syntax_checked_cache,
         .build_all_syntax_interpreter_output_runs,
         .pipeline_parity_diagnostics,
@@ -7065,6 +7067,8 @@ const subcommand_cases = [_]CliCase{
     // goes on, so the link is what has to stop, in every format.
     .{ .id = 0, .suite = .subcommands, .name = "a dev build reports the provided symbols the platform does not define", .backend = .dev, .body = .{ .custom = .undefined_provides_reported } },
     .{ .id = 0, .suite = .subcommands, .name = "a dev build keeps a stored constant only when kept code reads it, and once however many modules read it", .backend = .dev, .timeout_ms = 600_000, .body = .{ .custom = .constant_pool_keeps_reached_constants_once } },
+    // repro for https://github.com/roc-lang/roc/issues/12864
+    .{ .id = 0, .suite = .subcommands, .name = "issue 12864: a native dev build holds a constant two modules carry once", .backend = .dev, .body = .{ .custom = .issue_12864_native_units_share_constants } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 11134: wasm speed uses explicit post-LLVM passes", .backend = .speed, .body = .{ .custom = .issue_11134_wasm_post_llvm_pipeline } },
     // issue 10951: https://github.com/roc-lang/roc/issues/10951
     // The wasm32 linker exports exactly what the platform header's `exports:`
@@ -8885,6 +8889,7 @@ fn runCustomCase(
         .issue_10827_private_compiler_support => customIssue10827PrivateCompilerSupport(io, allocator, &env, &timer, timeout_ms),
         .issue_13195_wasm_unreached_provide => customIssue13195WasmUnreachedProvide(io, allocator, &env, &timer, timeout_ms),
         .constant_pool_keeps_reached_constants_once => customConstantPoolKeepsReachedConstantsOnce(io, allocator, &env, &timer, timeout_ms),
+        .issue_12864_native_units_share_constants => customIssue12864NativeUnitsShareConstants(io, allocator, &env, &timer, timeout_ms),
         .undefined_provides_reported => customUndefinedProvidesReported(io, allocator, &env, &timer, timeout_ms),
         .issue_11134_wasm_post_llvm_pipeline => customWasmPostLlvmPipeline(io, allocator, &env, &timer, timeout_ms),
         .macos_output_basename_reproducible => customMacosOutputBasenameReproducible(io, allocator, &env, &timer, timeout_ms),
@@ -18909,6 +18914,48 @@ fn customConstantPoolKeepsReachedConstantsOnce(
             })) |failure| return failure;
         }
     };
+    return null;
+}
+
+/// Two modules' functions return one string literal, so each module's unit
+/// image carries it. The fast dev link of a native executable must place one
+/// copy, which both functions return.
+/// repro for https://github.com/roc-lang/roc/issues/12864
+fn customIssue12864NativeUnitsShareConstants(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+) ?TestResult {
+    const literal = "issue 12864: this constant is carried by two modules";
+    const exe_name = if (builtin.os.tag == .windows) "issue-12864.exe" else "issue-12864";
+    const exe_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, exe_name }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate issue 12864 output path: {}", .{err});
+    defer allocator.free(exe_path);
+    const output_arg = outputArg(allocator, exe_path) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate issue 12864 output argument: {}", .{err});
+    defer allocator.free(output_arg);
+
+    if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
+        .args = &.{ "build", "--opt=dev", "--specialize=no", "--no-cache", output_arg },
+        .roc_file = "test/echo/issue_12864/main.roc",
+        .exit = .success,
+        .contains = &.{.{ .stream = .stdout, .text = "successfully building" }},
+        .not_contains = &.{.{ .stream = .stderr, .text = "panic" }},
+    })) |failure| return failure;
+    if (runRawAndCheck(io, allocator, env, timer, timeout_ms, &.{exe_path}, project_root_path, .{
+        .args = &.{},
+        .stdout_exact = literal ++ "\n" ++ literal ++ "\n",
+    })) |failure| return failure;
+
+    const binary = std.Io.Dir.cwd().readFileAlloc(io, exe_path, allocator, .unlimited) catch |err|
+        return customInfraFailure(allocator, timer, "failed to read the issue 12864 executable: {}", .{err});
+    defer allocator.free(binary);
+    const copies = std.mem.count(u8, binary, literal);
+    if (copies != 1) {
+        return customFailure(allocator, timer, "the executable holds {d} copies of a constant two modules carry (expected 1)", .{copies});
+    }
     return null;
 }
 
