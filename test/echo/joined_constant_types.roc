@@ -1,6 +1,7 @@
 # Constants whose own types a join in one program widens or lifts: each `bare`
 # constant shares `ask`'s result row with a constant declaring more tags or a
-# named type, and is stored at the type it has itself.
+# named type, and is stored at the type it has itself. So is a value a constant's
+# function captures.
 
 send : {} -> [Mid([Text])]
 send = |_| Mid(Text)
@@ -96,6 +97,52 @@ lifted_chain = if asks(True) {
 	ask(send)
 }
 
+# A function captures the value, beside data and in a box.
+bare_captured = {
+	v = if asks(True) {
+		Held(Ok("a captured string long enough for the heap"), |n| n + 7.U64)
+	} else {
+		ask(send)
+	}
+	{ go: |n| read_held(v, n), boxed: Box.box(|n| read_held(v, n + 1)) }
+}
+
+lifted_captured = {
+	v : [Alpha, Mid([Big, Text]), Held(Try(Str, U64), (U64 -> U64))]
+	v = if asks(True) {
+		Held(Err(9), |n| n + 8)
+	} else {
+		ask(send)
+	}
+	{ go: |n| read_held(v, n), boxed: Box.box(|n| read_held(v, n + 1)) }
+}
+
+# A captured tag of a row the program widens, with no named type.
+widened_captured = {
+	v = if asks(True) {
+		Zed([1.U8, 2], "a widened string long enough for the heap")
+	} else {
+		ask(send)
+	}
+	|n| show(v, n)
+}
+
+wider_captured = {
+	v : [Alpha(U64, U64, U64), Mid([Big, Text]), Beta, Zed(List(U8), Str)]
+	v = if asks(True) {
+		Alpha(1, 2, 3)
+	} else {
+		ask(send)
+	}
+	|n| show(v, n)
+}
+
+read_held = |value, n| match value {
+	Held(result, f) => Str.inspect((f(n), show(result, n)))
+	Mid(_) => "mid"
+	Alpha => "alpha"
+}
+
 follow : Chain, U64 -> U64
 follow = |chain, n| match chain {
 	End => n
@@ -132,5 +179,8 @@ main! = |args| {
 	echo!("${read_inside(bare_inside, n)} ${read_inside(lifted_inside, n)}\n")
 	echo!("${read_boxed(bare_boxed, n)} ${read_boxed(lifted_boxed, n)}\n")
 	echo!("${read_chain(bare_chain, n)} ${read_chain(lifted_chain, n)}\n")
+	echo!("${(bare_captured.go)(n)} ${(lifted_captured.go)(n)}\n")
+	echo!("${Box.unbox(bare_captured.boxed)(n)} ${Box.unbox(lifted_captured.boxed)(n)}\n")
+	echo!("${widened_captured(n)} ${wider_captured(n)}\n")
 	Ok({})
 }
