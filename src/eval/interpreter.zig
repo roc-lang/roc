@@ -1748,14 +1748,16 @@ pub const Interpreter = struct {
                     );
                 }
                 const list = valueToRocList(value);
-                if (list.len() > 0 and list.bytes == null) {
+                // A list whose length alone is ever read holds no allocation
+                // and no capacity (design.md "Unread Stores").
+                if (list.len() > 0 and list.bytes == null and list.capacity_or_alloc_ptr != 0) {
                     self.debugValueShapePanicAt(
                         proc_id,
                         stmt_id,
                         local_id,
                         layout_idx,
                         path_buf[0..path_len],
-                        "non-empty list had null bytes pointer",
+                        "non-empty list with capacity had null bytes pointer",
                     );
                 }
                 // Pure list copies preserve by-value metadata after ARC has

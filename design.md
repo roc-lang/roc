@@ -30636,10 +30636,12 @@ allocation: an empty list or string, the first variant whose payload can be
 built empty, or a record of such values. A list in a slot that is only measured
 is replaced by a list of the same length and no allocation, so the store needs
 the length, which the list still has after its last consuming use, and never
-the list. A nested record read in part is rebuilt field by field with only its
-unread slots emptied. When every use of a field read or alias stores its value
-in an unread slot, that definition is emptied instead, so it is no use of the
-record it read either.
+the list. Such a list has a length, a null buffer and no capacity, and the
+debug interpreter accepts a missing buffer in exactly that form. A nested
+record read in part is rebuilt field by field with only its unread slots
+emptied. When every use of a field read or alias stores its value in an unread
+slot, that definition is emptied instead, so it is no use of the record it read
+either.
 
 Building a record is a use of every value stored in it, so those stores are
 always replaced. A value that is itself an argument, or written to a join

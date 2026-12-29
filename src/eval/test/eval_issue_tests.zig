@@ -5269,4 +5269,119 @@ pub const tests = [_]TestCase{
         .specialization_strategy = .boxy,
         .skip = .{ .wasm = true },
     },
+    .{
+        // Each helper reads only some fields of the record it gets, so the
+        // lists, strings and tags in the others are never stored there, and a
+        // list only asked for its length is stored without its items.
+        .name = "issue 13702: helpers that never read some fields of the record they get (lss)",
+        .source_kind = .module,
+        .source =
+        \\Rec : { a : List(U64), b : List(U64), t : Str, c : [None, Some(List(U64))], n : U64 }
+        \\
+        \\Outer : { rec : Rec, n : U64 }
+        \\
+        \\list : U64 -> List(U64)
+        \\list = |n| [n, n + 1, n + 2]
+        \\
+        \\# Recursive, so they stay calls. Each reads only part of its record.
+        \\push : Rec, U64 -> List(U64)
+        \\push = |r, k| if k == 0 r.a.append(r.n) else push(r, k - 1)
+        \\
+        \\count : Rec, U64 -> U64
+        \\count = |r, k| if k == 0 r.b.len() + r.n else count(r, k - 1)
+        \\
+        \\text : Rec, U64 -> Str
+        \\text = |r, k| if k == 0 r.t.concat("!") else text(r, k - 1)
+        \\
+        \\even : Outer, U64 -> U64
+        \\even = |o, k| if k == 0 o.n else odd(o.rec, k - 1)
+        \\
+        \\odd : Rec, U64 -> U64
+        \\odd = |r, k| if k == 0 r.b.len() else even({ rec: r, n: k }, k - 1)
+        \\
+        \\size : List(U64), U64 -> U64
+        \\size = |l, k| if k == 0 l.len() else size(l, k - 1)
+        \\
+        \\# Every helper gets the record after some of its lists were updated.
+        \\step : Outer, U64 -> Outer
+        \\step = |o, k| if k == 0 o else {
+        \\    r = o.rec
+        \\    b = r.b.append(k)
+        \\    n = count({ ..r, n: k }, 1)
+        \\    a = push({ ..r, b, n: n }, 1)
+        \\    b2 = b.append(even({ rec: { ..r, b }, n: k }, 3))
+        \\    t = text({ ..r, a, b: b2 }, 1)
+        \\    c = match r.c {
+        \\        None => Some([k])
+        \\        Some(l) => if k == 2 None else Some(l.append(size(b2, 1)))
+        \\    }
+        \\    step({ rec: { a, b: b2, t, c, n }, n: o.n + size(r.b, 1) }, k - 1)
+        \\}
+        \\
+        \\main = {
+        \\    rec = { a: list(0), b: list(10), t: "a string that is stored on the heap", c: None, n: 0 }
+        \\    step({ rec, n: 0 }, 5)
+        \\}
+        ,
+        .expected = .{ .inspect_str = "{ n: 35, rec: { a: [0, 1, 2, 8, 9, 10, 11, 12], b: [10, 11, 12, 5, 4, 4, 6, 3, 8, 2, 10, 1, 12], c: Some([1]), n: 12, t: \"a string that is stored on the heap!!!!!\" } }" },
+        .specialization_strategy = .lss,
+    },
+    .{
+        // Each helper reads only some fields of the record it gets, so the
+        // lists, strings and tags in the others are never stored there, and a
+        // list only asked for its length is stored without its items.
+        .name = "issue 13702: helpers that never read some fields of the record they get (boxy)",
+        .source_kind = .module,
+        .source =
+        \\Rec : { a : List(U64), b : List(U64), t : Str, c : [None, Some(List(U64))], n : U64 }
+        \\
+        \\Outer : { rec : Rec, n : U64 }
+        \\
+        \\list : U64 -> List(U64)
+        \\list = |n| [n, n + 1, n + 2]
+        \\
+        \\# Recursive, so they stay calls. Each reads only part of its record.
+        \\push : Rec, U64 -> List(U64)
+        \\push = |r, k| if k == 0 r.a.append(r.n) else push(r, k - 1)
+        \\
+        \\count : Rec, U64 -> U64
+        \\count = |r, k| if k == 0 r.b.len() + r.n else count(r, k - 1)
+        \\
+        \\text : Rec, U64 -> Str
+        \\text = |r, k| if k == 0 r.t.concat("!") else text(r, k - 1)
+        \\
+        \\even : Outer, U64 -> U64
+        \\even = |o, k| if k == 0 o.n else odd(o.rec, k - 1)
+        \\
+        \\odd : Rec, U64 -> U64
+        \\odd = |r, k| if k == 0 r.b.len() else even({ rec: r, n: k }, k - 1)
+        \\
+        \\size : List(U64), U64 -> U64
+        \\size = |l, k| if k == 0 l.len() else size(l, k - 1)
+        \\
+        \\# Every helper gets the record after some of its lists were updated.
+        \\step : Outer, U64 -> Outer
+        \\step = |o, k| if k == 0 o else {
+        \\    r = o.rec
+        \\    b = r.b.append(k)
+        \\    n = count({ ..r, n: k }, 1)
+        \\    a = push({ ..r, b, n: n }, 1)
+        \\    b2 = b.append(even({ rec: { ..r, b }, n: k }, 3))
+        \\    t = text({ ..r, a, b: b2 }, 1)
+        \\    c = match r.c {
+        \\        None => Some([k])
+        \\        Some(l) => if k == 2 None else Some(l.append(size(b2, 1)))
+        \\    }
+        \\    step({ rec: { a, b: b2, t, c, n }, n: o.n + size(r.b, 1) }, k - 1)
+        \\}
+        \\
+        \\main = {
+        \\    rec = { a: list(0), b: list(10), t: "a string that is stored on the heap", c: None, n: 0 }
+        \\    step({ rec, n: 0 }, 5)
+        \\}
+        ,
+        .expected = .{ .inspect_str = "{ n: 35, rec: { a: [0, 1, 2, 8, 9, 10, 11, 12], b: [10, 11, 12, 5, 4, 4, 6, 3, 8, 2, 10, 1, 12], c: Some([1]), n: 12, t: \"a string that is stored on the heap!!!!!\" } }" },
+        .specialization_strategy = .boxy,
+        .skip = .{ .wasm = true },
+    },
 };
