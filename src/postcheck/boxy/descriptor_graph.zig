@@ -1,4 +1,4 @@
-//! Intern the completed Boxy descriptor graph, not the semantic types used
+//! Intern the completed Boxy descriptor graph, not the source types used
 //! to build it. Only descriptor data participates: in particular an override
 //! names an exact callable (including its captures), and a names block remains
 //! a separate operand of inspection.

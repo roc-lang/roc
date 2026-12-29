@@ -59,7 +59,7 @@ pub const StaticDescs = struct {
     width: desc_format.PointerWidth,
     exports: std.ArrayList(StaticDataExport) = .empty,
     descriptor_nodes: std.ArrayList(descriptor_graph.Node) = .empty,
-    /// Semantic reservations used until descriptor demand is complete.
+    /// Type and scope reservations used until descriptor demand is complete.
     desc_slots: std.AutoHashMapUnmanaged(Key, Reserved) = .empty,
     name_slots: collections.DenseMapUnmanaged(NameId, Reserved) = .empty,
     pending: std.ArrayList(Pending) = .empty,
