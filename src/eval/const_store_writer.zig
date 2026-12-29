@@ -401,7 +401,7 @@ pub const Writer = struct {
         ty: const_store.ConstTypeId,
         /// The shape of `ty` where the part was evaluated at another one,
         /// its program's joins having widened or lifted the type
-        /// (`ConstRootPlan.stored`). Null where the part's own plan and
+        /// (`ConstRootPlan.stored`, `CaptureSlot.stored`). Null where the part's own plan and
         /// layout are `ty`'s.
         shape: ?LirProgram.RootShape = null,
     };
@@ -1152,15 +1152,15 @@ pub const Writer = struct {
         try out.ensureUnusedCapacity(self.allocator, slots.len);
         const layout_value = self.program.layouts.getLayout(payload_layout);
         if (layout_value.tag == .zst) {
-            for (slots) |slot| out.appendAssumeCapacity(.{ .plan = slot.plan, .layout_idx = .zst, .ty = .{ .stored = .{ .ty = slot.ty } }, .value = Value.zst, .storage = slot.storage });
+            for (slots) |slot| out.appendAssumeCapacity(.{ .plan = slot.plan, .layout_idx = .zst, .ty = .{ .stored = .{ .ty = slot.ty, .shape = slot.stored } }, .value = Value.zst, .storage = slot.storage });
         } else if (layout_value.tag == .struct_) {
             for (slots) |slot| {
                 const field_layout = self.program.layouts.getStructFieldLayoutByOriginalIndex(layout_value.getStruct().idx, slot.slot);
                 const offset = self.program.layouts.getStructFieldOffsetByOriginalIndex(layout_value.getStruct().idx, slot.slot);
-                out.appendAssumeCapacity(.{ .plan = slot.plan, .layout_idx = field_layout, .ty = .{ .stored = .{ .ty = slot.ty } }, .value = payload_value.offset(offset), .storage = slot.storage });
+                out.appendAssumeCapacity(.{ .plan = slot.plan, .layout_idx = field_layout, .ty = .{ .stored = .{ .ty = slot.ty, .shape = slot.stored } }, .value = payload_value.offset(offset), .storage = slot.storage });
             }
         } else if (slots.len == 1) {
-            out.appendAssumeCapacity(.{ .plan = slots[0].plan, .layout_idx = payload_layout, .ty = .{ .stored = .{ .ty = slots[0].ty } }, .value = payload_value, .storage = slots[0].storage });
+            out.appendAssumeCapacity(.{ .plan = slots[0].plan, .layout_idx = payload_layout, .ty = .{ .stored = .{ .ty = slots[0].ty, .shape = slots[0].stored } }, .value = payload_value, .storage = slots[0].storage });
         } else {
             writerInvariant("multi-capture function did not use a struct capture layout");
         }
