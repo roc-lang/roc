@@ -18728,11 +18728,13 @@ method that recurses by dispatching on another method's result
 (`x.pred().is_odd()`) closes, because `pred`'s selected target fixes the
 receiver of `is_odd`. The edge reuses the ancestor's selected method instance; it
 does not instantiate another copy of the same requirements. Checking records
-this recursive target explicitly, and call-edge evidence analysis emits a finite
-callable-based evidence recipe; Monotype derives the target's evidence from the
-concrete callable, relating each selected requirement target to its constraint
-callable to a fixpoint, which binds the receivers reached through those
-callables. The ancestor's other requirements must still check successfully. A
+this recursive target explicitly, and call-edge evidence analysis emits a node
+over the target procedure itself, whatever alias the method is bound to, since
+the edge instantiates no alias scheme, naming the node whose evidence it
+repeats (Recursive Dispatch Evidence). Monotype derives the target's evidence
+from the concrete callable, relating each selected requirement target to its
+constraint callable to a fixpoint, which binds the receivers reached through
+those callables. The ancestor's other requirements must still check successfully. A
 state equal to an ancestor's only up to renaming holds other variables, which
 inference may yet separate from the ancestor's, so its selection waits for them
 on the deferred queue: once they resolve, it is a new state or a concrete
@@ -22867,20 +22869,39 @@ it captures their dictionaries, after them.
 
 An instantiation checking recorded no edge for (a platform's call of the
 app's binding, a stored closure restored from a constant store, a target
-derived from its callable type) derives its literal arguments from its
-types as it derives its dictionaries: a *literal thunk* worker per
-literal requirement (`WorkerKey.literal_thunk`, keyed by the worker, the types its
-scheme takes, and the literal requirement), whose body enters the worker's scopes at
-those types with dictionaries resolved from types
-(`Program.resolveRequirement`) and converts the literal there. Its frames
-compose their dictionaries at the first read too, so a derived codec or map
-requirement of a scope, which no conversion reads, is never resolved from a
-type. Generic code composes the descriptor of an open nominal type with the
-methods it carries, and a `to_inspect` among them can read a polymorphic
-constant at the type's own arguments (Polymorphic Constants). The thunk of a
+derived from its callable type) derives its literal arguments from its types
+as it derives its dictionaries (`Body.derivedLiteralArgs`). As a requirement
+on a variable of the body composing the instantiation takes the dictionary
+the body's own scope holds, a literal requirement at a type naming one takes
+the literal argument that scope has for the literal at that type, when it has
+one: a literal and a type name one literal requirement of a scheme. An
+instantiation that restates one whose edge checking recorded in the scope
+always finds it. The recursive dispatch `inner.items()` in an unannotated
+method `items` returning the polymorphic constant `empty = []` is one: a
+constant's instance adds no evidence, so the method's type determines the
+dispatch's node, whose dictionaries derive from its callable (Recursive
+Dispatch Evidence), and the edge it repeats forwarded the constant's instance
+to the scheme around it. A recursive dispatch whose method returns a number
+literal instead passes on a conversion requirement of that scheme, so its type
+does not determine it, and it reads the literal arguments of the edge it
+repeats.
+
+Any other literal requirement takes a *literal thunk* worker
+(`WorkerKey.literal_thunk`, keyed by the worker, the types its scheme takes,
+and the literal requirement), whose body enters the worker's scopes at those
+types with dictionaries resolved from types (`Program.resolveRequirement`) and
+converts the literal there. Its frames compose their dictionaries at the first
+read too, so a derived codec or map requirement of a scope, which no
+conversion reads, is never resolved from a type. The type is usually one
+naming no variable. It names one where generic code composes the descriptor of
+an open nominal type with the methods it carries: a `to_inspect` among them
+can read a polymorphic constant at the type's own arguments (Polymorphic
+Constants), an instance no edge of the body's scope forwards. The thunk of a
 value whose type is open there is generic over the worker's scheme: it is one
 worker for every such composition, and captures a type table of the
-descriptors the scheme's variables take, as any other generic entry does.
+descriptors the scheme's variables take, as any other generic entry does. A
+literal's conversion is its type's, so no thunk converts one at a type that is
+itself a variable (`Program.literalThunkWorker` asserts it).
 
 The types such an instantiation's scheme takes (`Program.instantiateTarget`)
 are first those its callable type relates, then those its own requirements
