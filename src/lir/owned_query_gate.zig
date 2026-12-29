@@ -38,7 +38,7 @@
 //! Tarjan SCC summary over the call graph to compute whether each parameter
 //! of each procedure may reach a `whole_allocation` operation inside the
 //! callee or its callees. A callee that uses only `.window` operations (such
-//! as `sort_impl` calling `sort_direct` or `quadsort`) keeps its callers'
+//! as `sort_impl` calling `sort_direct`) keeps its callers'
 //! queries admitted, while a callee that calls `list_set_len_unsafe` on an
 //! argument (such as `dict_remove_vacated_bucket_data` called by
 //! `Dict.update`) refuses queries reaching that argument. Erased calls

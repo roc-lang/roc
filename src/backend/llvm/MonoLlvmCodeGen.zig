@@ -15115,8 +15115,27 @@ pub const MonoLlvmCodeGen = struct {
         return wip.gep(.inbounds, .i8, ptr, &.{builder.intValue(.i32, offset) catch return error.OutOfMemory}, "") catch return error.OutOfMemory;
     }
 
+    /// The most words `copyBytes` copies one at a time.
+    const max_wordwise_copy_words = 4;
+
+    /// Copies `size` bytes between two places that are the same or do not
+    /// overlap. A few whole words are copied a word at a time: LLVM keeps a
+    /// value in registers one piece at a time, and a piece that is only ever
+    /// copied, such as a list's length and capacity in a loop that just moves
+    /// items, has no type but the integer its size allows. A piece wider than a
+    /// word has none, so it would stay in stack memory and be copied there.
     fn copyBytes(self: *MonoLlvmCodeGen, dst: LlvmBuilder.Value, src: LlvmBuilder.Value, size: u32, alignment: LlvmBuilder.Alignment) Error!void {
         if (size == 0) return;
+        const word = self.targetWordSize();
+        const wordwise = size % word == 0 and size / word <= max_wordwise_copy_words and (alignment.toByteUnits() orelse 1) >= word;
+        const piece = if (wordwise) word else size;
+        var offset: u32 = 0;
+        while (offset < size) : (offset += piece) {
+            try self.copyPiece(try self.offsetPtr(dst, offset), try self.offsetPtr(src, offset), piece, if (offset == 0) alignment else LlvmBuilder.Alignment.fromByteUnits(word));
+        }
+    }
+
+    fn copyPiece(self: *MonoLlvmCodeGen, dst: LlvmBuilder.Value, src: LlvmBuilder.Value, size: u32, alignment: LlvmBuilder.Alignment) Error!void {
         const builder, const wip = try self.builderAndWip();
         _ = wip.callMemCpy(dst, alignment, src, alignment, builder.intValue(self.ptrSizedIntType(), size) catch return error.OutOfMemory, .normal, false) catch return error.OutOfMemory;
     }

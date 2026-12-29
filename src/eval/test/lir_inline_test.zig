@@ -17295,12 +17295,12 @@ test "issue 13416 List.sort_with and List.map fold layout-resolved matches under
 
         const store = &lowered.lowered.lir_result.store;
         var size_checks: usize = 0;
-        var quad_swap_procs: usize = 0;
+        var sort_direct_procs: usize = 0;
         for (0..store.procSpecCount()) |i| {
             const proc: LIR.LirProcSpecId = @fromBackingInt(@as(u32, @intCast(i)));
             if (store.getProcSpecImmediate(proc).body == .none) continue;
             if (store.procDebugName(proc)) |name| {
-                if (std.mem.eql(u8, name, "quad_swap")) quad_swap_procs += 1;
+                if (std.mem.eql(u8, name, "sort_direct")) sort_direct_procs += 1;
             }
             const stmts = try procStmts(allocator, store, proc);
             defer allocator.free(stmts);
@@ -17310,7 +17310,7 @@ test "issue 13416 List.sort_with and List.map fold layout-resolved matches under
             }
         }
         try std.testing.expectEqual(@as(usize, 0), size_checks);
-        try std.testing.expectEqual(@as(usize, 1), quad_swap_procs);
+        try std.testing.expectEqual(@as(usize, 1), sort_direct_procs);
     }
 
     // `List.map` from `U64` to `Str` (non-interchangeable element layouts on

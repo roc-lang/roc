@@ -32,7 +32,7 @@ main! = |args| {
 	backup_err = List.concat($err_strs, [])
 	kept_err = ($err_strs.drop_first(1).swap(0, 0) ?? []).keep_if_try(|s| if s.starts_with("stop") Err("halted") else Ok(s.starts_with("keep")))
 
-	# 3. `List.sort_with`: < 32 (insertion), >= 32 (quadsort), >= 132 (flux_sort), and wide (> 96 bytes)
+	# 3. `List.sort_with`: < 32 (insertion), >= 32 (runs and quicksort), and wide (> 96 bytes)
 	var $small = List.with_capacity(n)
 	for i in (0.U64).until(n) {
 		key = (n - 1) - i

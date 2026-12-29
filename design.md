@@ -35526,11 +35526,20 @@ of the list would have forced the copy path through an owned capture's incref).
 
 ### List Sorting
 
-`List.sort_with` and the other sorts are Roc code in `Builtin.roc`: a port of
-Fluxsort (stable partitioning around a pivot, finished with quadsort's
-branchless parity merges) whose comparator is an ordinary function argument.
-Every call site's comparator is therefore a direct, inlinable call, and no
-comparator result ever crosses into compiler-implemented code.
+`List.sort_with` and the other sorts are Roc code in `Builtin.roc` whose
+comparator is an ordinary function argument. Every call site's comparator is
+therefore a direct, inlinable call, and no comparator result ever crosses into
+compiler-implemented code.
+
+The price is one copy of the sort for each pair of an item type and a
+comparator, so the sort is written to be small. It is a stable merge sort over
+the runs already in the list, in powersort's merge order, that hands the
+stretches between long runs to a stable quicksort, the design of Rust's
+driftsort. It calls the comparator from about a dozen places, one per loop that
+needs it, and has a single merge routine and a single partition routine; an
+unrolled or special-cased copy of either has to pay for its size in every
+program that sorts. `src/compile/test/issue_12905_test.zig` limits how much LIR
+another sorted item type may add.
 
 The sort consumes its list. It transfers the list's ownership unit with
 `list_map_prepare_reuse` and asks `list_owned_unique` whether the buffer is
@@ -35540,7 +35549,7 @@ also takes a unique seamless slice in place, which is correct because `items`
 only moves items between slots below its length, without changing its length,
 capacity, or slice tag. Lists shorter than
 32 items are insertion sorted with no scratch at all. Longer lists allocate one
-scratch list (`swap`) with capacity for every item, which stays at length zero
+scratch list with capacity for every item, which stays at length zero
 for the whole sort and is written in its spare capacity, so releasing it never
 releases an item. Items wider than 96 bytes
 are sorted through a list of their indices and permuted once at the end; the
@@ -35551,17 +35560,19 @@ Items travel between slots of the two lists through `list_move_out_unsafe` and
 `list_move_in_unsafe`, which copy an item's bytes and do no refcount work. A
 slot an item was moved out of keeps its bytes, and the algorithm, not ARC,
 decides which slot holds the live copy: pivots and median samples are extra
-bytewise copies that are never released, and the moves of a block are the
-same bytes landing in a new slot. The invariant the Roc code maintains is that
+bytewise copies that are never released. The invariant the Roc code maintains is that
 every path through the sort ends with the list holding exactly one copy of
-each item it started with, whatever the comparator answers. Merges count how
-many items each run still holds instead of trusting the comparator to stop at
-a run's end, and partitions move every item back into the list before they
-return, so a comparator that contradicts itself yields some permutation of the
+each item it started with, whatever the comparator answers. A merge works from
+both ends of its two runs at once for as many steps as the shorter run has
+items, so it never reads outside them, and when the ends turn out to have taken
+the same item it keeps the items in the order they had. Partitions move every
+item back into the list before they return. So a comparator that contradicts itself yields some permutation of the
 input rather than a duplicated or dropped refcounted item. ARC sees only
 borrowed reads for comparisons (`list_get_unsafe`) and the two lists flowing
 through the helpers as owned values; it inserts no refcount operations in the
-sort's loops.
+sort's loops. That holds in dev builds too, where a cached procedure's signature
+is all-owned, because the loops read items in place instead of passing a list to
+a helper that only reads it.
 
 ### Destination-Passing Results and Allocation Reuse
 

@@ -7306,14 +7306,18 @@ pub const tests = [_]TestCase{
         .expected = .{ .inspect_str = "[1, 0, 2]" },
     },
     .{
-        .name = "low_level - List.sort_with exercises Fluxsort partition path",
+        .name = "low_level - List.sort_with exercises quicksort partition path",
         .source =
         \\{
-        \\items = List.repeat(1.U64, 140)
-        \\List.len(List.sort_with(items, |a, b| a.order_relative_to(b)))
+        \\var $items = List.with_capacity(140)
+        \\for i in (0.U64).until(140) {
+        \\$items = List.append($items, i * 37 % 140)
+        \\}
+        \\sorted = List.sort_with($items, |a, b| a.order_relative_to(b))
+        \\(List.len(sorted), List.first(sorted) ?? 999, List.get(sorted, 100) ?? 999, List.last(sorted) ?? 999)
         \\}
         ,
-        .expected = .{ .inspect_str = "140" },
+        .expected = .{ .inspect_str = "(140, 0, 100, 139)" },
     },
     .{
         .name = "low_level - List.sort_with crosses a generic module boundary",
