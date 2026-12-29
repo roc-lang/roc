@@ -749,6 +749,10 @@ const Candidate = struct {
     /// so every mention of it, and of anything borrowed onward from it,
     /// observes every field.
     lent_results: std.ArrayList(LIR.LocalId) = .empty,
+    /// Definitions of the container's transparent aliases. Each reads the
+    /// container's inline representation, so the container is still in use
+    /// there even where nothing reads a stored unit through the alias.
+    alias_defs: std.ArrayList(LIR.CFStmtId) = .empty,
     /// Length of `reads` as classification left it. Solving appends the
     /// deferred reads whose representatives committed no plan, and truncates
     /// back first, so a recursive call-graph component can solve its
@@ -846,6 +850,7 @@ const Analysis = struct {
             candidate.join_starts.deinit(self.gpa);
             candidate.whole_uses.deinit(self.gpa);
             candidate.lent_results.deinit(self.gpa);
+            candidate.alias_defs.deinit(self.gpa);
         }
         self.candidates.deinit(self.gpa);
         var view_it = self.view_candidates.valueIterator();
@@ -855,6 +860,7 @@ const Analysis = struct {
             candidate.join_starts.deinit(self.gpa);
             candidate.whole_uses.deinit(self.gpa);
             candidate.lent_results.deinit(self.gpa);
+            candidate.alias_defs.deinit(self.gpa);
         }
         self.view_candidates.deinit(self.gpa);
         var union_roots = self.union_roots.valueIterator();
@@ -1370,6 +1376,7 @@ const Analysis = struct {
             }
             self.state[target_index] = .transparent_alias;
             self.alias_root.set(target_index, @backingInt(root));
+            try (try self.entryOf(root)).?.alias_defs.append(self.gpa, stmt);
         } else if (self.solution.isRepresentationAlias(target)) {
             self.disqualify(target);
         } else {
@@ -6791,6 +6798,12 @@ fn computeInto(
                             slot.value_ptr.* = .{ .bit = ~@as(u64, 0), .consuming = false, .union_whole_use = true };
                         }
                         slot.value_ptr.whole_use = true;
+                    }
+                    if (shell_bit != 0) {
+                        for (candidate.alias_defs.items) |stmt| {
+                            const slot = try read_kinds.getOrPut(stmt);
+                            if (slot.found_existing) slot.value_ptr.bit |= shell_bit else slot.value_ptr.* = .{ .bit = shell_bit, .consuming = false };
+                        }
                     }
                     // A result lent by the container as one value reads stored
                     // units the lender does not name, so each mention of it, and
