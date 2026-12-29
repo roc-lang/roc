@@ -26244,33 +26244,31 @@ sort_partition : List(item), List(item), U64, U64, Bool, item, Bool, (item, item
 sort_partition = |items, scratch, start, len, from_scratch, pivot, take_same, compare_items| {
 	var $items = items
 	var $scratch = scratch
-	var $taken = 0
-	var $seen = 0
-	# Every item is written both to the taken items and to the rest. Only the count
-	# of the group it belongs to grows, so nothing branches on the comparison, and
+	var $next = if (from_scratch) 0 else start
+	end = plus_infallible($next, len)
+	var $taken_end = start
+	var $rest_end = 0
+	# Every item is written both to the taken items and to the rest. Only the end
+	# of the group it belongs to moves, so nothing branches on the comparison, and
 	# the stray copy lands in a slot that the next item of that group overwrites.
 	# Neither group has more items than were seen, so an unseen item is never
 	# overwritten.
-	while $seen < len {
-		item = if from_scratch {
-			list_move_out_unsafe($scratch, $seen)
+	while $next < end {
+		item = if (from_scratch) list_move_out_unsafe($scratch, $next) else list_move_out_unsafe($items, $next)
+		# Not asking for `Same` lets a comparator that answers `Before` for equal
+		# items take part.
+		rest = if take_same {
+			if (compare_items(item, pivot) == After) 1 else 0
 		} else {
-			list_move_out_unsafe($items, plus_infallible(start, $seen))
+			if (compare_items(pivot, item) == After) 0 else 1
 		}
-		take = if take_same {
-			# Not asking for `Same` lets a comparator that answers `Before` for
-			# equal items take part.
-			if (compare_items(item, pivot) == After) 0 else 1
-		} else {
-			if (compare_items(pivot, item) == After) 1 else 0
-		}
-		slot = plus_infallible(start, $taken)
-		$items = list_move_in_unsafe($items, slot, item)
-		$scratch = list_move_in_unsafe($scratch, minus_infallible($seen, $taken), list_move_out_unsafe($items, slot))
-		$taken = plus_infallible($taken, take)
-		$seen = plus_infallible($seen, 1)
+		$items = list_move_in_unsafe($items, $taken_end, item)
+		$scratch = list_move_in_unsafe($scratch, $rest_end, list_move_out_unsafe($items, $taken_end))
+		$rest_end = plus_infallible($rest_end, rest)
+		$taken_end = plus_infallible($taken_end, minus_infallible(1, rest))
+		$next = plus_infallible($next, 1)
 	}
-	{ items: $items, scratch: $scratch, taken: $taken }
+	{ items: $items, scratch: $scratch, taken: minus_infallible(len, $rest_end) }
 }
 
 # The slot of an item likely to order near the middle: the median of one item
