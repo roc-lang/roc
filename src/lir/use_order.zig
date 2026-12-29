@@ -83,6 +83,11 @@ pub const UseOrder = struct {
     /// Only the fixed-point workspace enables this cache. Each key names
     /// an immutable ordered-use question, independent of signatures/takes.
     use_answers: ?*UseAnswers = null,
+    /// Whether entering a join gives its parameters new values. A jump that
+    /// passes a parameter on writes nothing to it, so a caller asking where one
+    /// value of a parameter is read follows it through the jump, and only an
+    /// explicit write ends it. Set before the first query.
+    join_entry: enum { redefines_params, keeps_params } = .redefines_params,
     backward_visits: usize = 0,
 
     /// Explicit compact domains for one procedure. Whole-program ARC already
@@ -1154,6 +1159,7 @@ pub const UseOrder = struct {
     /// A jump into a join that declares `local` as a parameter redefines
     /// it, so that edge carries no use of the previous value.
     fn cutEdge(self: *const UseOrder, from: u32, to: u32, local: LIR.LocalId) bool {
+        if (self.join_entry == .keeps_params) return false;
         const node = self.topology.store.getCFStmtImmediate(@fromBackingInt(@intCast(from)));
         if (node.* != .jump) return false;
         const join_stmt = self.topology.jump_join.get(self.topology.tables.stmtIndex(from)) orelse return false;

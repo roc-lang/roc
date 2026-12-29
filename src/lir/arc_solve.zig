@@ -2105,14 +2105,9 @@ fn afterUnionRelease(store: *const LirStore, discriminant: LIR.LocalId, dispatch
     return if (onlyReleasesUntil(store, stmt.switch_stmt.default_branch, continuation)) continuation else null;
 }
 
-/// The switch that refines a direct call's outcome, when the result-control
-/// relation is explicit in LIR: starting at `next`, the call result `target`
-/// passes through pure same-value aliases and join declarations (a join
-/// executes only its remainder), then exactly one discriminant read of the
-/// result feeds that switch. Any other statement on the way, except ARC's own
-/// where `rc_statements` skips them, leaves the call unrefined. Insertion,
-/// field dismantling, and certification all key restitution on this one
-/// statement.
+/// The switch that refines a direct call's outcome, when the callee has any
+/// (`findResultSwitch`). Insertion, field dismantling, and certification all
+/// key restitution on this one statement.
 pub fn findOutcomeRefinement(
     allocator: Allocator,
     store: *const LirStore,
@@ -2123,6 +2118,23 @@ pub fn findOutcomeRefinement(
     rc_statements: RefinementRcStatements,
 ) SolveError!?LIR.CFStmtId {
     if (outcomes.isEmpty()) return null;
+    return findResultSwitch(allocator, store, layouts, target, next, rc_statements);
+}
+
+/// The switch that decides a direct call's result, when the result-control
+/// relation is explicit in LIR: starting at `next`, the call result `target`
+/// passes through pure same-value aliases and join declarations (a join
+/// executes only its remainder), then exactly one discriminant read of the
+/// result feeds that switch. Any other statement on the way, except ARC's own
+/// where `rc_statements` skips them, leaves the result undecided.
+pub fn findResultSwitch(
+    allocator: Allocator,
+    store: *const LirStore,
+    layouts: *const layout_mod.Store,
+    target: LIR.LocalId,
+    next: LIR.CFStmtId,
+    rc_statements: RefinementRcStatements,
+) SolveError!?LIR.CFStmtId {
     // A descriptor-backed callee may instantiate to a scalar-only union.
     // Such a result has no tracked RC value to carry a restitution receipt.
     if (!layouts.layoutContainsRefcounted(layouts.getLayout(store.getLocal(target).layout_idx))) return null;

@@ -213,6 +213,7 @@ test "lir tests" {
     std.testing.refAllDecls(HostReach);
     std.testing.refAllDecls(SinkPure);
     std.testing.refAllDecls(UnreadStores);
+    std.testing.refAllDecls(@import("outcome_rereads.zig"));
     std.testing.refAllDecls(CheckedArithmetic);
     std.testing.refAllDecls(OverflowFusion);
     std.testing.refAllDecls(Arc);

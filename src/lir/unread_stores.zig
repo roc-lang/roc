@@ -31,6 +31,7 @@ const layout_mod = @import("layout");
 const BodyClone = @import("body_clone.zig");
 const arc_dismantle = @import("arc_dismantle.zig");
 const arc_read_slots = @import("arc_read_slots.zig");
+const outcome_rereads = @import("outcome_rereads.zig");
 const PruneProcParams = @import("prune_proc_params.zig");
 
 const LIR = core.LIR;
@@ -135,6 +136,7 @@ pub fn run(
     try pass.init();
     try pass.collect();
     try pass.solve();
+    try pass.rereadOutcomes();
     try pass.rewrite();
 }
 
@@ -158,6 +160,8 @@ const Pass = struct {
     returned: std.ArrayList(Returned) = .empty,
     /// Statements that can store a value in a slot nothing reads.
     sites: std.ArrayList(Site) = .empty,
+    /// Direct calls given a product.
+    calls: std.ArrayList(Call) = .empty,
     work: std.ArrayList(u32) = .empty,
     /// The statements that go before the one being rewritten, and its new
     /// operands.
@@ -167,6 +171,7 @@ const Pass = struct {
     added: std.ArrayList(LocalId) = .empty,
 
     const Site = struct { proc: u32, stmt: CFStmtId };
+    const Call = struct { proc: u32, stmt: CFStmtId, arg: LocalId };
     const Result = struct { target: LocalId, next: collections.OptionalU32 };
     const Returned = struct { proc: u32, value: LocalId };
 
@@ -191,6 +196,7 @@ const Pass = struct {
         self.results.deinit(self.allocator);
         self.returned.deinit(self.allocator);
         self.sites.deinit(self.allocator);
+        self.calls.deinit(self.allocator);
         self.work.deinit(self.allocator);
         self.before.deinit(self.allocator);
         self.operands.deinit(self.allocator);
@@ -399,6 +405,7 @@ const Pass = struct {
                 for (0..args.len) |position| {
                     const arg = GuardedList.at(args, position);
                     const entry = try self.entryOf(arg) orelse continue;
+                    if (self.entries.items[entry].kind == .product) try self.calls.append(self.allocator, .{ .proc = proc, .stmt = stmt_id, .arg = arg });
                     if (position >= params.len) {
                         try self.take(arg);
                         continue;
@@ -518,6 +525,28 @@ const Pass = struct {
                 try self.use(edge.source, used.map(edge, self.store));
             }
         }
+    }
+
+    /// Where a call consumes a record built for it, let the arms of its
+    /// outcome read what the record was built from back out of it
+    /// (`outcome_rereads.zig`).
+    fn rereadOutcomes(self: *Pass) Allocator.Error!void {
+        var builds = std.ArrayList(outcome_rereads.Build).empty;
+        defer builds.deinit(self.allocator);
+        for (self.calls.items) |call| {
+            const entry = self.entries.items[self.index[@backingInt(call.arg)]];
+            if (!entry.built or entry.use.taken == 0) continue;
+            const definition_stmt = self.definition(call.arg) orelse continue;
+            if (definition_stmt.* != .assign_struct) continue;
+            try builds.append(self.allocator, .{
+                .proc = @fromBackingInt(call.proc),
+                .record = call.arg,
+                .build = @fromBackingInt(self.defs[@backingInt(call.arg)]),
+                .call = call.stmt,
+                .taken = entry.use.taken,
+            });
+        }
+        try outcome_rereads.run(self.allocator, self.store, self.layouts, builds.items, .{ .by_local = self.defs, .none = no_def, .many = many_defs });
     }
 
     /// The uses of `count` slots of `target` from `first`.
