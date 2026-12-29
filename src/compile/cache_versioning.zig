@@ -120,7 +120,11 @@ const checked_reports_layout: [32]u8 = check.rootLayoutVersionHash(check.Checked
 /// the payload scheme of a destructuring alias across field-kind judgment.
 /// Version 72 marks the own root of a top-level binding that always crashes as
 /// `valueless`, and resolves its body against no evidence chain.
-const checked_envelope_version: u32 = 72;
+/// Version 73 records each scheme's closed row nodes and each edge's image of
+/// them, one constant instance per closed type of a constant holding an
+/// uncommitted tag tail, and whether each synthesized type reaches one; a call
+/// whose callable reaches one is parametric.
+const checked_envelope_version: u32 = 73;
 
 /// Version of the canonicalized-module envelope: its magic, header layout, and
 /// body order and alignment. Version 5 rejects builtin-conflicting import

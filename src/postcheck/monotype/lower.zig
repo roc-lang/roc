@@ -31526,7 +31526,7 @@ const BodyContext = struct {
         }
         switch (self.instantiation.closed_types) {
             .structure, .leaves => {},
-            .measuring => if (try self.checkedTypeIsClosed(task.scoped_ty)) {
+            .measuring => if (!try self.view.types.rootHasIdentityVariables(task.scoped_ty)) {
                 try self.instantiation.measured.append(self.allocator, .{ .checked_ty = task.scoped_ty, .node = node });
             },
         }
@@ -51530,8 +51530,10 @@ const BodyContext = struct {
         };
     }
 
+    /// Whether `ty` is one type wherever it occurs, so every occurrence can
+    /// share one cell.
     fn checkedTypeIsClosed(self: *const BodyContext, ty: checked.CheckedTypeId) Allocator.Error!bool {
-        return !try self.view.types.rootHasIdentityVariables(ty);
+        return try self.view.types.isOneType(ty);
     }
 
     /// The scheme alias task a lookup of `maybe_ref` lowers through at

@@ -287,6 +287,12 @@ pub const SealedTypeView = struct {
         return self.facts(var_).identity_variables;
     }
 
+    /// Whether `var_`'s checked type reaches an uncommitted tag tail a scheme
+    /// quantified. `var_` is its class's checked representative.
+    pub fn reachesUncommittedTagTail(self: SealedTypeView, var_: Var) bool {
+        return self.facts(var_).uncommitted_tag_tail;
+    }
+
     /// What a scheme rooted at `var_`, its class's checked representative,
     /// holds when its type reaches no flex or rigid variable: whether it
     /// reaches an uncommitted tag tail. Null for a type that reaches a

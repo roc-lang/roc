@@ -3752,22 +3752,57 @@ pub const CheckedTypeKeyRecipe = enum(u8) {
 pub const CheckedTypeRoot = struct {
     id: CheckedTypeId,
     recipe: CheckedTypeKeyRecipe = .payload,
-    identity: CheckedRootIdentity = .unsettled,
+    /// Whether the root reaches a flex or rigid variable.
+    identity: CheckedRootReach = .unsettled,
+    /// Whether the root reaches an uncommitted tag tail.
+    tag_tail: CheckedRootReach = .unsettled,
 };
 
-/// Whether a synthesized root reaches a flex or rigid variable, through the
-/// children `CheckedTypeStoreView.rootHasIdentityVariables` walks. The store
-/// settles it when the root is filled, or, for a root that reaches a root
-/// still reserved, once no reserved root remains (`CheckedTypeStore.settleRoot`).
-/// A settled fact never changes: a filled payload is never replaced by one
-/// that reaches different variables.
-pub const CheckedRootIdentity = enum(u8) {
+/// Whether a synthesized root reaches a type of some kind, through the
+/// children `checkedTypeIdentityChildren` lists. The store settles it when
+/// the root is filled, or, for a root that reaches a root still reserved,
+/// once no reserved root remains (`CheckedTypeStore.settleRoot`). A settled
+/// fact never changes: a filled payload is never replaced by one that
+/// reaches different variables or tag tails.
+pub const CheckedRootReach = enum(u8) {
     /// The root, or a root it reaches, is still reserved.
     unsettled,
-    /// The root reaches no flex or rigid variable.
+    /// The root reaches none.
     free,
-    /// The root reaches a flex or rigid variable.
+    /// The root reaches one.
     reaches,
+
+    fn of(reached: bool) CheckedRootReach {
+        return if (reached) .reaches else .free;
+    }
+
+    /// The settled answer, or null while there is none.
+    fn settled(self: CheckedRootReach) ?bool {
+        return switch (self) {
+            .unsettled => null,
+            .free => false,
+            .reaches => true,
+        };
+    }
+
+    /// Folds one fact of a filled root's children into the root's own.
+    const Fold = struct {
+        reaches: bool = false,
+        waits: bool = false,
+
+        fn add(self: *Fold, child: CheckedRootReach) void {
+            switch (child) {
+                .unsettled => self.waits = true,
+                .free => {},
+                .reaches => self.reaches = true,
+            }
+        }
+
+        fn result(self: Fold) CheckedRootReach {
+            if (self.reaches) return .reaches;
+            return if (self.waits) .unsettled else .free;
+        }
+    };
 };
 
 comptime {
@@ -5045,11 +5080,34 @@ pub const CheckedTypeStoreView = struct {
     /// reaches a root still reserved.
     fn settledIdentity(self: *const CheckedTypeStoreView, root: CheckedTypeId) ?bool {
         if (!type_ids.isSynthesized(root)) return self.sealedView().hasIdentityVariables(type_ids.asVar(root));
-        return switch (self.roots[self.synthesizedIndex(root)].identity) {
-            .unsettled => null,
-            .free => false,
-            .reaches => true,
-        };
+        return self.roots[self.synthesizedIndex(root)].identity.settled();
+    }
+
+    /// Whether `root` reaches an uncommitted tag tail; no key is computed.
+    /// Settled and read as `rootHasIdentityVariables` is, and while its store
+    /// is built a reserved root counts as reaching one.
+    pub fn rootReachesTagTail(self: *const CheckedTypeStoreView, root: CheckedTypeId) Allocator.Error!bool {
+        if (self.settledTagTail(root)) |settled| return settled;
+        var reach = CheckedTypeReach{ .allocator = self.scanAllocator() };
+        defer reach.deinit();
+        try reach.add(root);
+        while (reach.next()) |ty| {
+            if (self.settledTagTail(ty)) |settled| {
+                if (settled) return true;
+                continue;
+            }
+            const reached = self.payload(ty);
+            if (reached == .pending) return true;
+            _ = try checkedTypeIdentityChildren(&reach, reached);
+        }
+        return false;
+    }
+
+    /// The settled uncommitted-tag-tail fact of `root`, or null while it
+    /// reaches a root still reserved.
+    fn settledTagTail(self: *const CheckedTypeStoreView, root: CheckedTypeId) ?bool {
+        if (!type_ids.isSynthesized(root)) return self.sealedView().reachesUncommittedTagTail(type_ids.asVar(root));
+        return self.roots[self.synthesizedIndex(root)].tag_tail.settled();
     }
 
     /// A thread-safe allocator owned by the module the view reads.
@@ -5059,19 +5117,27 @@ pub const CheckedTypeStoreView = struct {
         checkedArtifactInvariant("a checked type walk was requested from a store without key slots", .{});
     }
 
+    /// Whether `id` is one type wherever it occurs: it reaches no identity
+    /// variable, and no uncommitted tag tail. Each tag union ending in such a
+    /// tail may lift into a nominal type of its own, so two of one shape are
+    /// two types, as two variables are (design.md "Uncommitted Tag Tails").
+    pub fn isOneType(self: *const CheckedTypeStoreView, id: CheckedTypeId) Allocator.Error!bool {
+        return !try self.rootHasIdentityVariables(id) and !try self.rootReachesTagTail(id);
+    }
+
     /// The id that stands for `id`'s type in this view: `id` itself for a type
-    /// that reaches an identity variable, and otherwise the type `rootForKey`
-    /// finds for its key, so every root of one identity-free type shares one
-    /// id.
+    /// that is not one type wherever it occurs (`isOneType`), and otherwise
+    /// the type `rootForKey` finds for its key, so every root of one such type
+    /// shares one id.
     pub fn canonicalId(self: *const CheckedTypeStoreView, id: CheckedTypeId) Allocator.Error!CheckedTypeId {
         if (self.knownCanonical(id)) |known| return known;
-        const result = if (try self.rootHasIdentityVariables(id))
+        const result = if (!try self.isOneType(id))
             id
         else
             (try self.rootForKey(try self.rootKey(id))) orelse
                 checkedArtifactInvariant("an identity-free checked type has no root for its own key", .{});
-        // An unfinished synthesized graph has no settled identity fact.
-        if (self.settledIdentity(id) != null) {
+        // An unfinished synthesized graph has no settled facts.
+        if (self.settledIdentity(id) != null and self.settledTagTail(id) != null) {
             if (type_ids.isSynthesized(id)) {
                 self.synthesizedKeys().canonical.items[self.synthesizedIndex(id)].put(result);
             } else self.sealedKeys().recordCanonical(type_ids.asVar(id), result);
@@ -5089,13 +5155,14 @@ pub const CheckedTypeStoreView = struct {
     }
 
     /// Whether `left` and `right` are one checked type of this view: the same
-    /// id, or two types with one key that reach no identity variable. A key
-    /// with variables identifies a type only together with where its
-    /// variables come from, so such types are one type only by id.
+    /// id, or two types with one key that are each one type wherever they
+    /// occur (`isOneType`). A key with variables or uncommitted tag tails
+    /// identifies a type only together with where they come from, so such
+    /// types are one type only by id.
     pub fn sameType(self: *const CheckedTypeStoreView, left: CheckedTypeId, right: CheckedTypeId) Allocator.Error!bool {
         if (left == right) return true;
-        if (try self.rootHasIdentityVariables(left)) return false;
-        if (try self.rootHasIdentityVariables(right)) return false;
+        if (!try self.isOneType(left)) return false;
+        if (!try self.isOneType(right)) return false;
         return std.meta.eql(try self.rootKey(left), try self.rootKey(right));
     }
 
@@ -6483,61 +6550,66 @@ pub const CheckedTypeStore = struct {
         return try self.view().rootHasIdentityVariables(root);
     }
 
+    /// Whether `root` reaches an uncommitted tag tail.
+    fn rootReachesTagTail(self: *const CheckedTypeStore, root: CheckedTypeId) Allocator.Error!bool {
+        return try self.view().rootReachesTagTail(root);
+    }
+
     /// The identity-variable fact of `id` as the store has settled it.
-    fn rootIdentity(self: *const CheckedTypeStore, id: CheckedTypeId) CheckedRootIdentity {
-        if (!type_ids.isSynthesized(id)) return if (self.sealedSourceView().hasIdentityVariables(type_ids.asVar(id))) .reaches else .free;
+    fn rootIdentity(self: *const CheckedTypeStore, id: CheckedTypeId) CheckedRootReach {
+        if (!type_ids.isSynthesized(id)) return .of(self.sealedSourceView().hasIdentityVariables(type_ids.asVar(id)));
         return self.roots.items()[self.synthesizedIndex(id)].identity;
     }
 
-    /// Settle the identity-variable fact of `root`, whose payload was just
-    /// filled: it reaches a variable when it is one or when a child reaches
-    /// one, and reaches none when every child reaches none. While a child is
-    /// reserved, or waits on a reserved root itself, the root waits in
-    /// `unsettled_roots` for `settleWaitingRoots`; the caller reserved room
-    /// for it there, so settling never fails.
+    /// The uncommitted-tag-tail fact of `id` as the store has settled it.
+    fn rootTagTail(self: *const CheckedTypeStore, id: CheckedTypeId) CheckedRootReach {
+        if (!type_ids.isSynthesized(id)) return .of(self.sealedSourceView().reachesUncommittedTagTail(type_ids.asVar(id)));
+        return self.roots.items()[self.synthesizedIndex(id)].tag_tail;
+    }
+
+    /// Settle the facts of `root`, whose payload was just filled. It reaches
+    /// a variable when it is one or when a child reaches one, and reaches
+    /// none when every child reaches none; an uncommitted tag tail is always
+    /// a source type, so `root` reaches one exactly when a child does. While
+    /// a child is reserved, or waits on a reserved root itself, the root
+    /// waits in `unsettled_roots` for `settleWaitingRoots`; the caller
+    /// reserved room for it there, so settling never fails.
     fn settleRoot(self: *CheckedTypeStore, root: CheckedTypeId) void {
         const index = self.synthesizedIndex(root);
         std.debug.assert(!self.borrowed_columns.contains(.roots));
         std.debug.assert(self.payloads.items()[index] != .pending);
-        var fold = RootIdentityFold{ .store = self };
+        var fold = RootFactFold{ .store = self };
         const own = checkedTypeIdentityChildren(&fold, self.payload(root)) catch unreachable; // the fold never allocates
-        const identity: CheckedRootIdentity = if (own) |own_fact|
-            (if (own_fact) .reaches else .free)
-        else if (fold.reaches)
-            .reaches
-        else if (fold.waits)
-            .unsettled
-        else
-            .free;
-        self.roots.items()[index].identity = identity;
-        if (identity == .unsettled) self.unsettled_roots.appendAssumeCapacity(@intCast(index));
+        const identity: CheckedRootReach = if (own) |own_fact| .of(own_fact) else fold.identity.result();
+        const tag_tail = fold.tag_tail.result();
+        const row = &self.roots.items()[index];
+        row.identity = identity;
+        row.tag_tail = tag_tail;
+        if (identity == .unsettled or tag_tail == .unsettled) self.unsettled_roots.appendAssumeCapacity(@intCast(index));
     }
 
-    /// Folds the settled facts of a filled root's children.
-    const RootIdentityFold = struct {
+    /// Folds the facts of a filled root's children.
+    const RootFactFold = struct {
         store: *const CheckedTypeStore,
-        reaches: bool = false,
-        waits: bool = false,
+        identity: CheckedRootReach.Fold = .{},
+        tag_tail: CheckedRootReach.Fold = .{},
 
-        pub fn add(self: *RootIdentityFold, child: CheckedTypeId) Allocator.Error!void {
-            switch (self.store.rootIdentity(child)) {
-                .unsettled => self.waits = true,
-                .free => {},
-                .reaches => self.reaches = true,
-            }
+        pub fn add(self: *RootFactFold, child: CheckedTypeId) Allocator.Error!void {
+            self.identity.add(self.store.rootIdentity(child));
+            self.tag_tail.add(self.store.rootTagTail(child));
         }
 
-        pub fn addSlice(self: *RootIdentityFold, children: []const CheckedTypeId) Allocator.Error!void {
+        pub fn addSlice(self: *RootFactFold, children: []const CheckedTypeId) Allocator.Error!void {
             for (children) |child| try self.add(child);
         }
     };
 
     /// Settle every root waiting in `unsettled_roots`, now that no root is
     /// reserved and so every root they reach is filled. A waiting root
-    /// reaches a variable exactly when, through other waiting roots, it
-    /// reaches a child settled as reaching one; every other waiting root
-    /// reaches none. Computed backward over the waiting roots' reversed
-    /// child edges, so cycles among them are settled exactly.
+    /// reaches a variable, or an uncommitted tag tail, exactly when, through
+    /// other waiting roots, it reaches a child settled as reaching one; every
+    /// other waiting root reaches none. Computed backward over the waiting
+    /// roots' reversed child edges, so cycles among them are settled exactly.
     fn settleWaitingRoots(self: *CheckedTypeStore, allocator: Allocator) Allocator.Error!void {
         std.debug.assert(self.reserved_root_count == 0);
         const waiting = self.unsettled_roots.items;
@@ -6549,19 +6621,13 @@ pub const CheckedTypeStore = struct {
 
         var edges = WaitingRootEdges{ .allocator = allocator, .store = self, .positions = &positions };
         defer edges.deinit();
-        const reaches = try allocator.alloc(bool, waiting.len);
-        defer allocator.free(reaches);
-        @memset(reaches, false);
-        var pending: std.ArrayList(u32) = .empty;
-        defer pending.deinit(allocator);
         for (waiting, 0..) |index, position| {
             edges.parent = @intCast(position);
-            edges.reaches = false;
+            edges.reaches_identity = false;
+            edges.reaches_tag_tail = false;
             _ = try checkedTypeIdentityChildren(&edges, self.payload(type_ids.fromSynthesized(index)));
-            if (edges.reaches) {
-                reaches[position] = true;
-                try pending.append(allocator, @intCast(position));
-            }
+            if (edges.reaches_identity) try edges.identity.append(allocator, @intCast(position));
+            if (edges.reaches_tag_tail) try edges.tag_tail.append(allocator, @intCast(position));
         }
 
         // Parents of each waiting root, placed by child.
@@ -6579,46 +6645,59 @@ pub const CheckedTypeStore = struct {
             fill[child] += 1;
         }
 
-        while (pending.pop()) |child| {
-            for (parents[starts[child]..starts[child + 1]]) |parent| {
-                if (reaches[parent]) continue;
-                reaches[parent] = true;
-                try pending.append(allocator, parent);
-            }
+        const rows = self.roots.items();
+        for (waiting) |index| {
+            rows[index].identity = .free;
+            rows[index].tag_tail = .free;
         }
-        for (waiting, reaches) |index, reaches_variable| {
-            self.roots.items()[index].identity = if (reaches_variable) .reaches else .free;
+        inline for (.{ "identity", "tag_tail" }) |fact| {
+            const pending = &@field(edges, fact);
+            for (pending.items) |position| @field(rows[waiting[position]], fact) = .reaches;
+            while (pending.pop()) |child| {
+                for (parents[starts[child]..starts[child + 1]]) |parent| {
+                    const reach = &@field(rows[waiting[parent]], fact);
+                    if (reach.* == .reaches) continue;
+                    reach.* = .reaches;
+                    try pending.append(allocator, parent);
+                }
+            }
         }
         self.unsettled_roots.clearRetainingCapacity();
     }
 
-    /// Lists the edges between waiting roots, and whether a waiting root has
-    /// a child settled as reaching a variable.
+    /// Lists the edges between waiting roots, and the waiting roots with a
+    /// child settled as reaching a variable or an uncommitted tag tail.
     const WaitingRootEdges = struct {
         allocator: Allocator,
         store: *const CheckedTypeStore,
         positions: *const std.AutoHashMapUnmanaged(u32, u32),
         parent: u32 = 0,
-        reaches: bool = false,
+        reaches_identity: bool = false,
+        reaches_tag_tail: bool = false,
         children: std.ArrayList(u32) = .empty,
         parents: std.ArrayList(u32) = .empty,
+        /// Waiting roots with a child settled as reaching a variable.
+        identity: std.ArrayList(u32) = .empty,
+        /// Waiting roots with a child settled as reaching a tag tail.
+        tag_tail: std.ArrayList(u32) = .empty,
 
         fn deinit(self: *WaitingRootEdges) void {
             self.children.deinit(self.allocator);
             self.parents.deinit(self.allocator);
+            self.identity.deinit(self.allocator);
+            self.tag_tail.deinit(self.allocator);
         }
 
         pub fn add(self: *WaitingRootEdges, child: CheckedTypeId) Allocator.Error!void {
-            switch (self.store.rootIdentity(child)) {
-                .free => {},
-                .reaches => self.reaches = true,
-                .unsettled => {
-                    const position = self.positions.get(@intCast(type_ids.synthesizedIndex(child))) orelse
-                        checkedArtifactInvariant("a waiting checked type root reached an unsettled root that was not waiting", .{});
-                    try self.children.append(self.allocator, position);
-                    try self.parents.append(self.allocator, self.parent);
-                },
-            }
+            const identity = self.store.rootIdentity(child);
+            const tag_tail = self.store.rootTagTail(child);
+            if (identity == .reaches) self.reaches_identity = true;
+            if (tag_tail == .reaches) self.reaches_tag_tail = true;
+            if (identity != .unsettled and tag_tail != .unsettled) return;
+            const position = self.positions.get(@intCast(type_ids.synthesizedIndex(child))) orelse
+                checkedArtifactInvariant("a waiting checked type root reached an unsettled root that was not waiting", .{});
+            try self.children.append(self.allocator, position);
+            try self.parents.append(self.allocator, self.parent);
         }
 
         pub fn addSlice(self: *WaitingRootEdges, children: []const CheckedTypeId) Allocator.Error!void {
@@ -24581,6 +24660,9 @@ const EnclosingDispatchIdentity = struct {
 /// exactly one instantiation, which the closed path seals it to, and does
 /// not: its row default, or the empty tag union when it carries none, for a
 /// type variable, and `required` for an undetermined field kind's variable.
+/// An uncommitted tag tail is a specialization input too: only one a scheme
+/// quantified is left when a module is published, and each use of that scheme
+/// can lift the union ending in it into a nominal type.
 /// `rootContainsIdentityVariables` keeps
 /// answering the digest-identity question (is any variable reachable at
 /// all); this answers the specialization question.
@@ -24590,6 +24672,7 @@ fn callableIdentityIsSpecializationIndependent(
     callable: CheckedTypeId,
     enclosing: EnclosingDispatchIdentity,
 ) Allocator.Error!bool {
+    if (try store.rootReachesTagTail(callable)) return false;
     if (!try store.rootContainsIdentityVariables(callable)) return true;
     var visited = collections.DenseMap(CheckedTypeId, void).init(allocator);
     defer visited.deinit();
@@ -43991,7 +44074,7 @@ test "synthesized roots settle their identity facts once the last reserved root 
     try store.fillSyntheticTypeRoot(allocator, b, .{ .tuple = try allocator.dupe(CheckedTypeId, &.{ a, c }) });
     try store.fillSyntheticTypeRoot(allocator, d, .{ .tuple = try allocator.dupe(CheckedTypeId, &.{e}) });
     try store.fillSyntheticTypeRoot(allocator, e, .{ .tuple = try allocator.dupe(CheckedTypeId, &.{d}) });
-    for ([_]CheckedTypeId{ a, b, d, e }) |root| try std.testing.expectEqual(CheckedRootIdentity.unsettled, store.rootIdentity(root));
+    for ([_]CheckedTypeId{ a, b, d, e }) |root| try std.testing.expectEqual(CheckedRootReach.unsettled, store.rootIdentity(root));
     // An unsettled root is walked, and a reserved root counts as reaching a
     // variable.
     try std.testing.expect(try store.rootContainsIdentityVariables(a));
@@ -44000,20 +44083,20 @@ test "synthesized roots settle their identity facts once the last reserved root 
     try testFillSyntheticVariableRoot(allocator, &store, c, .{ .flex = .{} });
     try std.testing.expectEqual(@as(usize, 0), store.unsettled_roots.items.len);
     for ([_]CheckedTypeId{ a, b, c }) |root| {
-        try std.testing.expectEqual(CheckedRootIdentity.reaches, store.rootIdentity(root));
+        try std.testing.expectEqual(CheckedRootReach.reaches, store.rootIdentity(root));
         try std.testing.expect(try store.rootContainsIdentityVariables(root));
     }
     for ([_]CheckedTypeId{ d, e }) |root| {
-        try std.testing.expectEqual(CheckedRootIdentity.free, store.rootIdentity(root));
+        try std.testing.expectEqual(CheckedRootReach.free, store.rootIdentity(root));
         try std.testing.expect(!try store.rootContainsIdentityVariables(root));
     }
 
     // A root filled when nothing is reserved settles at once from its
     // children's facts.
     const closed = try store.appendSyntheticPayloadRoot(allocator, .{ .tuple = try allocator.dupe(CheckedTypeId, &.{d}) });
-    try std.testing.expectEqual(CheckedRootIdentity.free, store.rootIdentity(closed));
+    try std.testing.expectEqual(CheckedRootReach.free, store.rootIdentity(closed));
     const open = try store.appendSyntheticPayloadRoot(allocator, .{ .tuple = try allocator.dupe(CheckedTypeId, &.{ d, b }) });
-    try std.testing.expectEqual(CheckedRootIdentity.reaches, store.rootIdentity(open));
+    try std.testing.expectEqual(CheckedRootReach.reaches, store.rootIdentity(open));
     for (store.roots.items()) |row| {
         try std.testing.expectEqual(try store.view().walkIdentityVariablesForTest(row.id), try store.rootContainsIdentityVariables(row.id));
     }
