@@ -11,11 +11,12 @@
 # and differ in how they call and optimize them.
 #
 # To run the corpus on the auditing allocator
-# (src/default_platform/audit_allocator.zig), pass a roc built on macOS with
-# -Daudit-allocator=true. It audits the dev, size and speed runs; the
+# (src/default_platform/audit_allocator.zig), pass a roc built on macOS or Linux
+# with -Daudit-allocator=true. It audits the dev, size and speed runs; the
 # interpreter runs inside the compiler and is unchanged. The corpus passes on
 # an ordinary roc too, so pass --require-audited with such a roc: the script
 # then fails unless a program roc builds contains the auditing allocator.
+# `zig build run-test-heap-safety-differential -Daudit-allocator=true` does both.
 #
 # Usage:
 #   ci/run_heap_safety_differential.sh [--require-audited] <roc-binary> [mode mode...]
