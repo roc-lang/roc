@@ -213,6 +213,7 @@ comptime {
         std.testing.refAllDecls(@import("patch_fanout.zig"));
         std.testing.refAllDecls(@import("link_output.zig"));
         std.testing.refAllDecls(patch_link);
+        std.testing.refAllDecls(@import("packed_block.zig"));
         std.testing.refAllDecls(wasm_link);
         std.testing.refAllDecls(wasm_host_image);
         std.testing.refAllDecls(@import("test/platform_config.zig"));

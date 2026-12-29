@@ -39764,15 +39764,23 @@ page-relative one inside an atom), where the field is and how it encodes
 its target: an x86_64 displacement, an arm64 branch, page or page offset, or
 the arm64 dev backend's PC-relative address sequence. The writable data
 divides into atoms too, one per datum of the static data a format keeps
-writable, which decide what is reached but are placed with the rest of the
+writable and one per global offset table slot, which decide what is reached
+but are placed with the rest of the
 writable data (Constant Pool). An image's stored constants are no part of
 it: it imports each from the constant pool. A link writes only the
-atoms the program reaches. An ELF link packs each image's reached atoms
-together in image order and fixes a resolved reference again only when the
-atoms it left out changed what the field encodes; a Mach-O or COFF link
-places each block whole and leaves the unreached atoms as zero holes. The
+atoms the program reaches: in every format it packs each image's reached
+atoms together in image order (`packed_block.zig`) and fixes a resolved
+reference again only when the
+atoms it left out changed what the field encodes. The
 compiler's builtins and Boxy runtime objects are converted once, in Roc's
-own build graph, into a support image of the same format and embedded. A
+own build graph, into a support image of the same format and embedded. Roc's
+build compiles them with one section per function and datum, and each section
+is one atom of the support image (in a Mach-O object, which has one section
+for all of its functions, each symbol's part of a section, as
+`MH_SUBSECTIONS_VIA_SYMBOLS` allows). Every reference between those is a
+relocation, and it reaches the atom its symbol is defined in, wherever its
+addend points, so the edges are exact and a program holds only the runtime
+functions it reaches. A
 library unit's cache entry files the image's `CodeLocations` beside it, so
 compile-time evaluation loads the image itself into the compiler's process
 and reports failures in it without composing anything (Compile-Time

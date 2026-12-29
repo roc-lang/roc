@@ -767,6 +767,7 @@ const CustomCase = enum {
     issue_10827_private_compiler_support,
     issue_13195_wasm_unreached_provide,
     constant_pool_keeps_reached_constants_once,
+    issue_12777_dev_link_drops_unreached_builtins,
     undefined_provides_reported,
     issue_11134_wasm_post_llvm_pipeline,
     macos_output_basename_reproducible,
@@ -960,6 +961,7 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .default_platform_linux_disassembly,
         .default_platform_float_libcalls_x64musl,
         .default_platform_crash_x64musl,
+        .issue_12777_dev_link_drops_unreached_builtins,
         .default_platform_stack_overflow_x64musl,
         .issue_14421_backtrace_names_only_callers,
         .issue_14421_backtrace_names_failing_function_once,
@@ -7055,6 +7057,7 @@ const subcommand_cases = [_]CliCase{
     // goes on, so the link is what has to stop, in every format.
     .{ .id = 0, .suite = .subcommands, .name = "a dev build reports the provided symbols the platform does not define", .backend = .dev, .body = .{ .custom = .undefined_provides_reported } },
     .{ .id = 0, .suite = .subcommands, .name = "a dev build keeps a stored constant only when kept code reads it, and once however many modules read it", .backend = .dev, .timeout_ms = 600_000, .body = .{ .custom = .constant_pool_keeps_reached_constants_once } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 12777: a dev executable holds only the builtin functions its program reaches", .backend = .dev, .body = .{ .custom = .issue_12777_dev_link_drops_unreached_builtins } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 11134: wasm speed uses explicit post-LLVM passes", .backend = .speed, .body = .{ .custom = .issue_11134_wasm_post_llvm_pipeline } },
     // issue 10951: https://github.com/roc-lang/roc/issues/10951
     // The wasm32 linker exports exactly what the platform header's `exports:`
@@ -8874,6 +8877,7 @@ fn runCustomCase(
         .boxy_padded_records_wasm_size => customBoxyPaddedRecordsWasm(io, allocator, &env, &timer, timeout_ms, "--opt=size"),
         .issue_10827_private_compiler_support => customIssue10827PrivateCompilerSupport(io, allocator, &env, &timer, timeout_ms),
         .issue_13195_wasm_unreached_provide => customIssue13195WasmUnreachedProvide(io, allocator, &env, &timer, timeout_ms),
+        .issue_12777_dev_link_drops_unreached_builtins => customIssue12777DevLinkDropsUnreachedBuiltins(io, allocator, &env, &timer, timeout_ms),
         .constant_pool_keeps_reached_constants_once => customConstantPoolKeepsReachedConstantsOnce(io, allocator, &env, &timer, timeout_ms),
         .undefined_provides_reported => customUndefinedProvidesReported(io, allocator, &env, &timer, timeout_ms),
         .issue_11134_wasm_post_llvm_pipeline => customWasmPostLlvmPipeline(io, allocator, &env, &timer, timeout_ms),
@@ -18899,6 +18903,71 @@ fn customConstantPoolKeepsReachedConstantsOnce(
             })) |failure| return failure;
         }
     };
+    return null;
+}
+
+const issue_12777_dec_app =
+    \\main! = |args| {
+    \\    n = args.len().to_dec()
+    \\    echo!((n * n).to_str())
+    \\    Ok({})
+    \\}
+    \\
+;
+
+/// repro for https://github.com/roc-lang/roc/issues/12777
+///
+/// A `--specialize=no` dev executable holds only the builtin functions its
+/// program reaches: the function that multiplies two `Dec`s is in the
+/// executable of a program that multiplies them, and absent from that of a
+/// program that only echoes a string.
+fn customIssue12777DevLinkDropsUnreachedBuiltins(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+) ?TestResult {
+    const dec_mul = "roc_builtins_dec_mul";
+    const programs = [_]struct { name: []const u8, source: []const u8, multiplies: bool }{
+        .{ .name = "multiplies", .source = issue_12777_dec_app, .multiplies = true },
+        .{ .name = "echoes", .source = default_platform_echo_app, .multiplies = false },
+    };
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for (programs) |program| {
+        const exe_path = std.fs.path.join(arena, &.{ env.dirs.work_dir, program.name }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate issue 12777 output path: {}", .{err});
+        const app_path = std.fmt.allocPrint(arena, "{s}.roc", .{exe_path}) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate issue 12777 app path: {}", .{err});
+        const output_arg = outputArg(arena, exe_path) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate issue 12777 output argument: {}", .{err});
+        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = app_path, .data = program.source }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to write issue 12777 app: {}", .{err});
+        if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
+            .args = &.{ "build", "--opt=dev", "--specialize=no", "--no-cache", "--target=x64musl", output_arg },
+            .roc_file = app_path,
+            .exit = .success,
+            .contains = &.{.{ .stream = .stdout, .text = "successfully building" }},
+            .not_contains = &.{.{ .stream = .stderr, .text = "panic" }},
+        })) |failure| return failure;
+
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, exe_path, arena, .unlimited) catch |err|
+            return customInfraFailure(allocator, timer, "failed to read issue 12777 executable: {}", .{err});
+        const executable = object_symbols.read(arena, bytes) catch |err|
+            return customFailure(allocator, timer, "failed to read the symbols of the program that {s}: {}", .{ program.name, err });
+        if (executable.defines(dec_mul) == program.multiplies) continue;
+        if (program.multiplies) {
+            return customFailure(allocator, timer, "the executable of a program that multiplies Decs does not define {s}", .{dec_mul});
+        }
+        var builtin_functions: usize = 0;
+        for (executable.definitions) |definition| {
+            if (std.mem.startsWith(u8, definition.name, "roc_builtins_")) builtin_functions += 1;
+        }
+        return customFailure(allocator, timer, "the executable of a program that only echoes a string holds {s}, which it never reaches, among {d} builtin functions", .{ dec_mul, builtin_functions });
+    }
     return null;
 }
 

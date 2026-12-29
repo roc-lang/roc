@@ -2,7 +2,9 @@
 //! builtins and the Boxy runtime) into one unit image (`UnitImage`), which
 //! a fast dev link places beside the program's unit images. The image is a
 //! function of the objects alone, so it is made once here, in Roc's build
-//! graph, and embedded next to them.
+//! graph, and embedded next to them. Roc's build compiles the objects with
+//! one section per function and datum, each of which is one atom of the
+//! image, so a link places only the functions its program reaches.
 //!
 //! The objects must use exactly the sections, symbols and relocations
 //! `UnitImage.build` handles; anything else fails Roc's build.
@@ -28,7 +30,7 @@ pub fn main(init: std.process.Init) MainError!void {
         bytes.* = try std.Io.Dir.cwd().readFileAlloc(init.io, path, gpa, .unlimited);
         read += 1;
     }
-    const image = UnitImage.build(gpa, objects, .{ .keep_debug = false, .atoms = .whole }) catch |err| {
+    const image = UnitImage.build(gpa, objects, .{ .keep_debug = false, .atoms = .sections }) catch |err| {
         std.log.err("cannot convert support objects into a unit image: {s}", .{@errorName(err)});
         return err;
     };

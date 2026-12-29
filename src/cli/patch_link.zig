@@ -36,12 +36,14 @@ const backend = @import("backend");
 const host_prelink = @import("host_prelink.zig");
 const unit_walk = @import("unit_walk.zig");
 const fanout = @import("patch_fanout.zig");
+const packed_block = @import("packed_block.zig");
 const link_output = @import("link_output.zig");
 const jump_window = @import("jump_window.zig");
 const eh_frame_link = @import("eh_frame_link.zig");
 
 const Allocator = std.mem.Allocator;
 const UnitImage = backend.dev.UnitImage;
+const PackedBlock = packed_block.PackedBlock;
 const eh_frame = backend.dev.object.eh_frame;
 const gnu_property = backend.dev.object.gnu_property;
 const Executor = base.post_check_task_executor.Executor;
@@ -220,7 +222,7 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     const places = try gpa.alloc(Place, images.items.len);
     defer gpa.free(places);
     @memset(places, .{});
-    defer for (places) |place| if (place.atoms.len != 0) gpa.free(place.atoms);
+    defer for (places) |place| place.code.deinit(gpa);
     // The output keeps the host's Branch Target Identification claim only
     // when every placed image makes it too (design.md "Branch Target
     // Identification"). Stored pool images hold only data.
@@ -245,11 +247,9 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
         places[index].block = host_prelink.app_base + rx_size;
         places[index].landings = places[index].block - landings_size;
         places[index].veneers = places[index].landings - veneers_size;
-        const compact = try compactAtoms(gpa, view, reached_atoms[index]);
-        places[index].atoms = compact.offsets;
-        places[index].block_size = compact.size;
-        timing.hole_bytes += view.block().len - compact.size;
-        rx_size += compact.size;
+        places[index].code = try PackedBlock.init(gpa, view, reached_atoms[index]);
+        timing.hole_bytes += view.block().len - places[index].code.size;
+        rx_size += places[index].code.size;
     }
     // A position-independent image's dynamic relocation table, the host's entries then
     // one relative relocation per absolute word the app holds, follows the
@@ -527,21 +527,7 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     for (order.items) |index| {
         const view = images.items[index].view;
         const place = places[index];
-        // Only reached atoms of the block are written, each run of them to
-        // where the compacted block puts it.
-        const atoms_reached = reached_atoms[index][0..view.atoms().len];
-        var atom: u32 = 0;
-        while (atom < atoms_reached.len) {
-            if (!atoms_reached[atom]) {
-                atom += 1;
-                continue;
-            }
-            const first_atom = atom;
-            const first = view.atomRange(atom).start;
-            while (atom < atoms_reached.len and atoms_reached[atom]) atom += 1;
-            const end = view.atomRange(atom - 1).end;
-            try fanout.addCopies(gpa, &copy_list, view.block()[first..end], context.fileOffsetOf(place.block) + place.atoms[first_atom].get().?);
-        }
+        try place.code.addCopies(gpa, view, &copy_list, context.fileOffsetOf(place.block));
         if (view.data().len != 0) try fanout.addCopies(gpa, &copy_list, view.data(), context.fileOffsetOf(place.data));
         for ([_]UnitImage.Region{ .debug_abbrev, .debug_info, .debug_line }, 0..) |region, slot| {
             try fanout.addCopies(gpa, &copy_list, view.regionBytes(region), debug_offsets[slot] + place.debug[slot]);
@@ -589,7 +575,7 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
                 images.items[index].view,
                 records_out[@intCast(place.eh_frame - eh_frame_vaddr)..][0..place.eh_frame_size],
                 place.eh_frame,
-                BlockCode{ .place = &places[index], .view = images.items[index].view },
+                packed_block.BlockCode{ .block = places[index].block, .code = places[index].code, .view = images.items[index].view },
                 app_fdes[fde_at..][0..records.fde_count],
             );
             fde_at += records.fde_count;
@@ -717,17 +703,6 @@ fn findHostSymbol(context: *const anyopaque, name: []const u8) ?u64 {
     return host.findSymbol(name);
 }
 
-/// The address of the code an image's call frame site names: its block
-/// atom, where the link moved it.
-const BlockCode = struct {
-    place: *const Place,
-    view: UnitImage.View,
-
-    pub fn of(self: BlockCode, site: UnitImage.Site) u64 {
-        return @intCast(@as(i64, @intCast(self.place.block - self.place.shift(self.view, site.target))) + site.addend);
-    }
-};
-
 /// The direct branch reach the link assumes. The developer-diagnostic
 /// variable `ROC_ARM64_BRANCH_REACH` lowers it so that programs of any size
 /// link through veneers and landing stubs.
@@ -799,12 +774,8 @@ fn startsWithLandingPad(view: UnitImage.View, symbol_index: u32) bool {
 
 const Place = struct {
     block: u64 = 0,
-    /// The size of the image's compacted block: its reached atoms, in
-    /// order, without the unreached ones (`compactAtoms`).
-    block_size: u64 = 0,
-    /// For each atom, its offset in the compacted block, absent for an
-    /// atom the link leaves out.
-    atoms: []collections.OptionalU32 = &.{},
+    /// Where each atom of the block goes in it.
+    code: PackedBlock = .{},
     /// On AArch64, the image's veneers, one per import in import order.
     veneers: u64 = 0,
     /// On AArch64, the landing stubs of the image's functions (`Landings`).
@@ -835,12 +806,6 @@ const Place = struct {
         };
     }
 
-    /// How far back from its image offset the reached atom `atom` sits in
-    /// the compacted block.
-    fn shift(self: Place, view: UnitImage.View, atom: u32) u64 {
-        return view.atoms()[atom] - self.atoms[atom].get().?;
-    }
-
     /// The address of symbol `symbol_index` of the image placed here; a
     /// block symbol's atom is reached.
     fn symbolAddress(self: Place, view: UnitImage.View, symbol_index: u32) u64 {
@@ -848,49 +813,9 @@ const Place = struct {
         const region: UnitImage.Region = @fromBackingInt(symbol.region);
         if (region != .block) return self.base(region) + symbol.value;
         const atom = view.symbolAtoms()[symbol_index].get().?;
-        return self.block + symbol.value - self.shift(view, atom);
+        return self.block + symbol.value - self.code.shift(view, atom);
     }
 };
-
-/// Lay out the reached atoms of `view`'s block without the unreached ones.
-/// Each run of consecutive reached atoms keeps its bytes together and
-/// lands at the first place at or past the previous run where every atom
-/// in it keeps the alignment its image offset has (the strongest the
-/// object could have required of it, at most the block's), so a run moves
-/// back by a multiple of that alignment. Returns each atom's offset in the
-/// compacted block, absent for an unreached one, and the compacted size.
-fn compactAtoms(gpa: Allocator, view: UnitImage.View, reached: []const bool) Allocator.Error!struct { offsets: []collections.OptionalU32, size: u64 } {
-    const starts = view.atoms();
-    // One sweep writes every atom's entry, so the table needs no fill.
-    const offsets = try gpa.alloc(collections.OptionalU32, starts.len);
-    const block_align: u64 = view.blockAlign();
-    var cursor: u64 = 0;
-    var atom: usize = 0;
-    while (atom < starts.len) {
-        if (!reached[atom]) {
-            offsets[atom] = .none;
-            atom += 1;
-            continue;
-        }
-        const first = atom;
-        var run_align: u64 = 1;
-        while (atom < starts.len and reached[atom]) : (atom += 1) run_align = @max(run_align, atomAlign(starts[atom], block_align));
-        const old_start: u64 = starts[first];
-        const old_end: u64 = view.atomRange(@intCast(atom - 1)).end;
-        std.debug.assert(cursor <= old_start);
-        const new_start = cursor + (old_start - cursor) % run_align;
-        for (first..atom) |index| offsets[index] = .some(@intCast(new_start + (starts[index] - old_start)));
-        cursor = new_start + (old_end - old_start);
-    }
-    return .{ .offsets = offsets, .size = cursor };
-}
-
-/// The alignment an atom at block offset `start` has: the largest power of
-/// two dividing its offset, at most the block's alignment.
-fn atomAlign(start: u64, block_align: u64) u64 {
-    if (start == 0) return block_align;
-    return @min(block_align, start & (~start +% 1));
-}
 
 const Context = struct {
     out: []u8,
@@ -954,7 +879,7 @@ const Context = struct {
         const len = view.regionBytes(region).len;
         if (len == 0) return &.{};
         return switch (region) {
-            .block => self.out[@intCast(self.fileOffsetOf(place.block))..][0..@intCast(place.block_size)],
+            .block => self.out[@intCast(self.fileOffsetOf(place.block))..][0..@intCast(place.code.size)],
             .data => self.out[@intCast(self.fileOffsetOf(place.data))..][0..len],
             .bss => &.{},
             .pdata, .xdata => unreachable, // an ELF image carries no Windows unwind regions
@@ -1059,7 +984,7 @@ const Task = struct {
             const region: UnitImage.Region = @fromBackingInt(site.region);
             const kind: UnitImage.SiteKind = @fromBackingInt(site.kind);
             // A field in the block sits where its atom moved to.
-            const offset: u64 = if (site.atom.get()) |atom| site.offset - place.shift(view, atom) else site.offset;
+            const offset: u64 = if (site.atom.get()) |atom| site.offset - place.code.shift(view, atom) else site.offset;
             const site_address = place.base(region) + offset;
             const out = context.regionOut(place, view, region);
             const field = out[@intCast(offset)..][0..@intCast(UnitImage.kindWidth(kind))];
@@ -1075,7 +1000,7 @@ const Task = struct {
                     @memset(field, 0);
                     continue;
                 }
-                break :block @as(i64, @intCast(place.block)) - @as(i64, @intCast(place.shift(view, site.target)));
+                break :block @as(i64, @intCast(place.block)) - @as(i64, @intCast(place.code.shift(view, site.target)));
             } else @intCast(place.base(@fromBackingInt(site.target_region)));
             var value = target + site.addend;
             // A branch to an import beyond its reach takes the import's
@@ -1093,34 +1018,11 @@ const Task = struct {
         self.sites = range.count;
     }
 
-    /// Fix the resolved references of the reached atoms in `range` whose
-    /// fields the compaction changed (`UnitImage.RefKind.moved`). Two atoms
-    /// only ever come closer, so every field keeps reaching its target.
     fn applyRefs(self: *Task, range: Range) void {
         const context = self.context;
         const view = context.images[range.image].view;
         const place = context.places[range.image];
-        const atoms_reached = context.reached_atoms[range.image];
-        const out = context.regionOut(place, view, .block);
-        var fixed: u64 = 0;
-        for (range.first..range.first + range.count) |atom_index| {
-            const atom: u32 = @intCast(atom_index);
-            if (!atoms_reached[atom]) continue;
-            const from_shift = place.shift(view, atom);
-            for (view.atomRefs(atom)) |ref| {
-                std.debug.assert(atoms_reached[ref.target]); // a reached atom's edges reach every atom its references name
-                const kind: UnitImage.RefKind = @fromBackingInt(ref.kind);
-                if (!kind.moved(from_shift, place.shift(view, ref.target))) continue;
-                const offset = ref.offset - from_shift;
-                const field = out[@intCast(offset)..][0..kind.width()];
-                const value = @as(i64, @intCast(place.block + place.atoms[ref.target].get().?)) + ref.addend;
-                if (!UnitImage.applyRef(field, kind, value, place.block + offset)) {
-                    base.invariant("fast dev link invariant violated: a resolved reference no longer reaches its target", .{});
-                }
-                fixed += 1;
-            }
-        }
-        self.refs = fixed;
+        self.refs = place.code.applyRefs(view, context.regionOut(place, view, .block), place.block, range.first, range.count);
     }
 };
 
@@ -1178,7 +1080,7 @@ fn writeRelatives(table: []u8, at_start: usize, r_type: u64, view: UnitImage.Vie
         const target: u64 = if (site.target_region == UnitImage.import_target)
             resolved[site.target]
         else if (site.target_region == @backingInt(UnitImage.Region.block))
-            place.block - place.shift(view, site.target)
+            place.block - place.code.shift(view, site.target)
         else
             place.base(@fromBackingInt(site.target_region));
         const address = if (range) |bounds| window_address + (site.offset - bounds[0]) else place.data + site.offset;
@@ -1240,50 +1142,3 @@ fn elapsed(std_io: std.Io, started: i96) u64 {
 }
 
 pub const OutputFile = link_output.OutputFile;
-
-/// A one-object image whose 16-byte-aligned block holds four 8-byte
-/// functions at 0, 8, 16 and 24, each its own atom.
-fn fourAtomImage(allocator: Allocator) UnitImage.BuildError![]align(UnitImage.alignment.toByteUnits()) u8 {
-    const shf_alloc: u64 = 0x2;
-    const shf_execinstr: u64 = 0x4;
-    const text: [32]u8 = @splat(0x90);
-    const object = try UnitImage.TestObject.encode(allocator, &.{
-        .{ .name = ".text", .flags = shf_alloc | shf_execinstr, .bytes = &text, .addralign = 16 },
-    }, &.{
-        .{ .name = "a", .section = 1, .value = 0, .size = 8, .global = true, .func = true },
-        .{ .name = "b", .section = 1, .value = 8, .size = 8, .func = true },
-        .{ .name = "c", .section = 1, .value = 16, .size = 8, .func = true },
-        .{ .name = "d", .section = 1, .value = 24, .size = 8, .func = true },
-    }, &.{});
-    defer allocator.free(object);
-    return UnitImage.build(allocator, &.{object}, .{ .keep_debug = false, .atoms = .{ .symbols = .{ .edges = &.{}, .data_starts = &.{} } } });
-}
-
-test "compaction packs runs of reached atoms and keeps each run's alignment" {
-    const allocator = std.testing.allocator;
-    const image = try fourAtomImage(allocator);
-    defer allocator.free(image);
-    const view = try UnitImage.View.init(image);
-    try std.testing.expectEqual(@as(u32, 16), view.blockAlign());
-    // c is 16-aligned, so the run c,d cannot move back by the 8 bytes b
-    // leaves; the block keeps its size.
-    const held = try compactAtoms(allocator, view, &.{ true, false, true, true });
-    defer allocator.free(held.offsets);
-    try std.testing.expectEqualSlices(collections.OptionalU32, &.{ .some(0), .none, .some(16), .some(24) }, held.offsets);
-    try std.testing.expectEqual(@as(u64, 32), held.size);
-    // A run whose atoms are all 8-aligned moves back by 8.
-    const moved = try compactAtoms(allocator, view, &.{ false, true, false, true });
-    defer allocator.free(moved.offsets);
-    try std.testing.expectEqualSlices(collections.OptionalU32, &.{ .none, .some(0), .none, .some(8) }, moved.offsets);
-    try std.testing.expectEqual(@as(u64, 16), moved.size);
-    // The 16-aligned atom inside a run pins the whole run.
-    const pinned = try compactAtoms(allocator, view, &.{ false, true, true, false });
-    defer allocator.free(pinned.offsets);
-    try std.testing.expectEqualSlices(collections.OptionalU32, &.{ .none, .some(8), .some(16), .none }, pinned.offsets);
-    try std.testing.expectEqual(@as(u64, 24), pinned.size);
-    // A run moves back by a multiple of its alignment.
-    const by_sixteen = try compactAtoms(allocator, view, &.{ false, false, true, true });
-    defer allocator.free(by_sixteen.offsets);
-    try std.testing.expectEqualSlices(collections.OptionalU32, &.{ .none, .none, .some(0), .some(8) }, by_sixteen.offsets);
-    try std.testing.expectEqual(@as(u64, 16), by_sixteen.size);
-}
