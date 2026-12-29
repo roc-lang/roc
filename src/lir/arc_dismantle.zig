@@ -7294,12 +7294,6 @@ fn computeInto(
                 }
                 var moved_mask: u64 = 0;
                 for (move_sites.items) |site| moved_mask |= site.mask;
-                if (base.dev_diagnostics.get(.lir_dump)) |name| if (std.mem.find(u8, store.procDebugName(@fromBackingInt(@intCast(owner))) orelse "", name) != null) { // DBG
-                    std.debug.print("DBG cand l{d} view={} union={} pieces={d} rc={b} taken={b} moved={b} feeding={b}\n", .{ candidate_index, entry.view, union_root != null, pieces.items.len, rc_mask, taken_mask, moved_mask, feeding_move_mask }); // DBG
-                    for (candidate.reads.items, read_masks.items, view_demand.items, reread_rep.items) |read, bit, dem, rr| std.debug.print("  DBG read l{d} bit={b} view={} thr={?d} dem={} rr={?d} consuming={?}\n", .{ @backingInt(read.target), bit, read.view, read.through.get(), dem, rr.get(), if (read_kinds.get(read.stmt)) |k| k.consuming else null }); // DBG
-                    for (move_sites.items) |site| std.debug.print("  DBG site l{d} pos={d} mask={b} part={} recv={b} ov={}\n", .{ @backingInt(site.value), site.position, site.mask, site.part != null, site.received, site.owned_variant }); // DBG
-                    for (candidate.whole_uses.items) |w| std.debug.print("  DBG whole {t}\n", .{store.getCFStmtImmediate(w).*}); // DBG
-                }; // DBG
                 if (taken_mask == 0 and moved_mask == 0 and death_sites.items.len == 0) continue;
                 // A field that dies at a read whose binding keeps it leaves
                 // that binding the field's only unit.
