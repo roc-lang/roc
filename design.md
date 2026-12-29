@@ -39781,7 +39781,11 @@ for all of its functions, each symbol's part of a section, as
 constant of a section it marks `SHF_MERGE`). Every reference between those is a
 relocation, and it reaches the atom its symbol is defined in, wherever its
 addend points, so the edges are exact and a program holds only the runtime
-functions it reaches. A
+functions it reaches. The x86_64 Windows image is made from unstripped
+copies of the objects, whose debug information it leaves out: Zig gives the
+internal functions of a stripped object private linkage, and LLVM puts the
+jump tables of all of those in one section of an x86_64 COFF object, through
+which reaching one such function would reach them all. A
 library unit's cache entry files the image's `CodeLocations` beside it, so
 compile-time evaluation loads the image itself into the compiler's process
 and reports failures in it without composing anything (Compile-Time
