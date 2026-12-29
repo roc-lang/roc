@@ -1652,28 +1652,36 @@ pub fn solveWithOptions(
         var outcomes = OutcomeSolver.init(allocator, store, layouts, rc_local, consume_dead_boxes);
         defer outcomes.deinit();
         while (true) {
-            changed.clearRetainingCapacity();
-            try demandConsumedMergedBorrows(&solver, &param_graph, &binding, &merged_borrows, &merged_defs, call_of_target, &changed);
-            try demandHandedBackParams(&solver, &param_graph, &handed_back, &outcomes, &changed);
-            if (changed.items.len == 0) break;
-            try propagateDemands(&solver, &param_graph, &changed);
-            try updateBindings(&solver, &binding_updates, &binding, changed.items);
-            if (try withdrawUnlentReturns(&solver, &binding)) {
+            while (true) {
                 changed.clearRetainingCapacity();
-                try updateDirectCallResultDefs(&solver, &changed);
+                try demandConsumedMergedBorrows(&solver, &param_graph, &binding, &merged_borrows, &merged_defs, call_of_target, &changed);
+                try demandHandedBackParams(&solver, &param_graph, &handed_back, &outcomes, &changed);
+                if (changed.items.len == 0) break;
+                try propagateDemands(&solver, &param_graph, &changed);
                 try updateBindings(&solver, &binding_updates, &binding, changed.items);
+                if (try withdrawUnlentReturns(&solver, &binding)) {
+                    changed.clearRetainingCapacity();
+                    try updateDirectCallResultDefs(&solver, &changed);
+                    try updateBindings(&solver, &binding_updates, &binding, changed.items);
+                }
             }
+            try demandDeadLenderBorrows(&solver, &binding_updates, &binding);
+            try solveCheckedParams(&solver);
+            while (try demandMutationCrossingBorrows(&solver, &binding_updates, &binding) or
+                try demandLentParts(&solver, &binding_updates, &binding))
+            {
+                try demandDeadLenderBorrows(&solver, &binding_updates, &binding);
+                // A demanded slice result makes its slice consume the list, which
+                // can add checked parameters.
+                try solveCheckedParams(&solver);
+            }
+            // A demand made since the merged borrows settled can leave one
+            // without a lender, and so owned. What is written into it is then
+            // consumed, which demands the merged borrows it was read through:
+            // a borrow of the owned parameter of a loop, written back into it,
+            // would otherwise read the value its own write releases.
+            if (!anyUndemandedOwner(&solver, &binding, &merged_borrows)) break;
         }
-    }
-    try demandDeadLenderBorrows(&solver, &binding_updates, &binding);
-    try solveCheckedParams(&solver);
-    while (try demandMutationCrossingBorrows(&solver, &binding_updates, &binding) or
-        try demandLentParts(&solver, &binding_updates, &binding))
-    {
-        try demandDeadLenderBorrows(&solver, &binding_updates, &binding);
-        // A demanded slice result makes its slice consume the list, which
-        // can add checked parameters.
-        try solveCheckedParams(&solver);
     }
     try collectMergeLenders(&solver, &binding);
 
@@ -5707,6 +5715,15 @@ fn demandReturnedParam(solver: *Solver, proc_index: usize, value: u32, demanded:
     solver.demand[root] = true;
     try demanded.append(solver.allocator, root);
     return true;
+}
+
+/// Whether some merged borrow is owned although nothing demands it.
+fn anyUndemandedOwner(solver: *const Solver, binding: *const BindingResult, merged_borrows: *const std.bit_set.DynamicBitSetUnmanaged) bool {
+    var merged = merged_borrows.iterator(.{});
+    while (merged.next()) |index| {
+        if (!solver.demand[index] and !binding.borrowed.isSet(index)) return true;
+    }
+    return false;
 }
 
 /// Whether the binding at `index` consumes what it is made from. A binding no
