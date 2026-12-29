@@ -1252,6 +1252,9 @@ build leaves the last installed binary intact and reports failure. No
 build-wide lock is held through linking. Scratch object ownership remains
 independent of the public binary name.
 
+Static archives are installed the same way. roc opens the private file itself
+and has LLVM stream the archive into it.
+
 ### Deterministic Dev Images
 
 A build's executable binary is a function of its source, command line, and
@@ -8281,6 +8284,15 @@ its scheme states it. Otherwise the function depends on the type context of
 the definition around it, as one that names an enclosing type variable does, so
 it is never a promoted local procedure (`Check.LocalProcedureCandidate`), and
 its evidence comes from the enclosing scheme.
+
+A holder whose requirement is validation-only (Parked Codec Relations Validate
+A Private Instance) reads no evidence for it, so what its users take from it is
+validation-only too. A user can also reach the requirement through a member
+that does read it, and then needs the evidence. The boundary therefore follows
+the references from the holders that take evidence first, and from the
+validation-only ones after, to the members the first pass did not reach. A
+reference that carries only validation supplies nothing, so it makes nothing
+around it depend on the enclosing scheme.
 
 A method of a type declared in a function body is the exception, because a
 dispatch outside the function can select it, where there is no enclosing scheme
@@ -18025,6 +18037,16 @@ would be if the local were called.
 A relation that names none of the definition's own quantified variables is the
 enclosing scope's already, and joins that scope's scheme unchanged
 (`Check.activateSchemeDeferredCodecConstraints`).
+What the boundary gives the enclosing scheme either way is validation-only
+(`ModuleEnv.BindingSchemeCodecRequirement.validation_only`), and so is every
+copy an instantiation of the enclosing scheme makes of it. The definition's
+body reads its own scheme's requirement, and each use of the definition hands
+that on through its own copy, so no edge of the enclosing body dispatches the
+boundary's relation or hands it on. It is therefore no evidence parameter: the
+evidence schema leaves it out, no call passes a dictionary for it, and no
+caller builds its codec. A use that registers the same relation makes it one.
+`test/cli/DeadLocalCodecRequirement.roc` runs a capturing local that is called
+and ones that are not.
 A relation with an input the definition quantifies by inference (`y` in a local
 `middle = |y| encode({ x, y }, state)`) waits for a use of the definition, which
 settles the input and gives the enclosing scope its own copy, so the boundary
@@ -38709,6 +38731,16 @@ Build output preparation distinguishes a missing destination file from a missing
 parent directory. Missing parents are file-write errors that name the requested
 output path and explain the missing directory, before compilation or linking.
 User-selected output directories are not created implicitly.
+
+LLD cannot write into a directory with a `%` in its name. It writes a temporary
+file beside its output, and LLVM names that file by replacing every `%` in the
+whole path with a random digit, directory names included. No path LLD writes
+may therefore have a `%` in a directory name (`linker.percentFolder`). A build
+whose output LLVM writes reports such an output directory before it compiles; a
+link in a scratch directory reports the cache directory instead of running.
+Outputs roc writes itself, which are archives and fast dev links, have no such
+limit, and neither does a `%` in the output's own file name or in a parent of
+the working directory that a relative output path does not name.
 
 The `check`, `build`, `run`, and `test` command family resolves its final process
 status only after completing all requested independent work. Any check-phase

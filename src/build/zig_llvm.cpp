@@ -910,7 +910,8 @@ bool ZigLLVMWriteImportLibrary(const char *def_path, unsigned int coff_machine,
 
 // Like ZigLLVMWriteArchive, but inputs that are themselves archives are
 // flattened: their members are added to the output archive directly, so the
-// result never contains nested archives.
+// result never contains nested archives. The archive is written straight to
+// `archive_name`, so a failure can leave an incomplete file there.
 bool ZigLLVMWriteArchiveFlattened(const char *archive_name, const char **file_names,
     size_t file_name_count, ZigLLVMArchiveKind archive_kind)
 {
@@ -957,15 +958,24 @@ bool ZigLLVMWriteArchiveFlattened(const char *archive_name, const char **file_na
             new_members.push_back(std::move(*member));
         }
     }
-    Error err = writeArchive(archive_name, new_members,
+    // `writeArchive` would name a temporary file after `archive_name`, which
+    // changes the directories in it that have a '%' in their names. Opening
+    // the file here keeps its name exactly as the caller gave it.
+    std::error_code open_err;
+    raw_fd_ostream out(archive_name, open_err, sys::fs::OF_None);
+    if (open_err) return true;
+    Error err = writeArchiveToStream(out, new_members,
         SymtabWritingMode::NormalSymtab, static_cast<object::Archive::Kind>(archive_kind),
-        /*Deterministic=*/true, /*Thin=*/false, nullptr);
+        /*Deterministic=*/true, /*Thin=*/false);
+    out.close();
+    const bool write_failed = out.has_error();
+    out.clear_error();
 
     if (err) {
         consumeError(std::move(err));
         return true;
     }
-    return false;
+    return write_failed;
 }
 
 bool ZigLLVMWriteArchive(const char *archive_name, const char **file_names, size_t file_name_count,

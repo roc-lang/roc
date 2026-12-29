@@ -2909,6 +2909,10 @@ const SchemeDispatchRequirement = struct {
     /// Finalization validates a private instance of this scheme-only relation,
     /// whose derivation serves a procedure that runs as a root with no caller.
     validates_final_instance: bool = false,
+    /// Each use validates this relation at its own types, but nothing in the
+    /// scheme's body reads its evidence (`copyRelationToEnclosingScope`), so
+    /// it is no evidence parameter of the scheme.
+    validation_only: bool = false,
     /// This relation is one of the constraints its receiver carries, a
     /// variable the scheme quantifies and its type does not reach. The scheme
     /// holds it because its definition refers to another definition of its
@@ -2951,6 +2955,9 @@ const InstantiatedSchemeDispatchRequirement = struct {
     scheme_value: ?Var,
     constraint: StaticDispatchConstraint,
     deferred_generated_codec: bool,
+    /// `SchemeDispatchRequirement.validation_only` of the copied requirement,
+    /// which holds of its copy: the scheme takes no evidence for it.
+    validation_only: bool,
     /// The receiver's copy carries this relation among its own constraints
     /// (`SchemeDispatchRequirement.holds_unrooted_var`).
     carried_by_receiver: bool,
@@ -2965,6 +2972,8 @@ const SchemeRequirementCandidate = struct {
     failure_expr: collections.OptionalId(CIR.Expr.Idx),
     structural_origin: StructuralSchemeRequirementOrigin,
     deferred_generated_codec: bool,
+    /// See `SchemeDispatchRequirement.validation_only`.
+    validation_only: bool,
     /// The neighbouring candidates of the same owner, in arena order.
     prev_of_owner: collections.OptionalU32,
     next_of_owner: collections.OptionalU32,
@@ -3576,6 +3585,7 @@ fn recordSchemeRequirementCandidate(
     provenance: SchemeRequirementCandidate.Provenance,
     structural_origin: ?StructuralSchemeRequirementOrigin,
     deferred_generated_codec: bool,
+    validation_only: bool,
 ) Allocator.Error!void {
     const source: SchemeRequirementCandidate.Source = provenance;
     try self.recordDispatchRelationOwner(constraint.fn_var);
@@ -3608,6 +3618,7 @@ fn recordSchemeRequirementCandidate(
         }),
         .source = source,
         .deferred_generated_codec = deferred_generated_codec,
+        .validation_only = validation_only,
         .prev_of_owner = prev_of_owner,
         .next_of_owner = .none,
     });
@@ -3749,6 +3760,7 @@ fn copySchemeDispatchRequirement(
         .scheme_value = requirement.constraint.openRowValue(),
         .constraint = constraint,
         .deferred_generated_codec = requirement.deferred_generated_codec,
+        .validation_only = requirement.validation_only,
         .carried_by_receiver = requirement.holds_unrooted_var,
         .structural_origin = self.substitutedStructuralOrigin(requirement.structural_origin, instantiator.var_map),
     };
@@ -3785,6 +3797,7 @@ fn copyContextRequirements(
             .scheme_value = declared.openRowValue(),
             .constraint = constraint,
             .deferred_generated_codec = false,
+            .validation_only = false,
             .carried_by_receiver = false,
             .structural_origin = .{
                 .receiver_var = sub.copy,
@@ -3832,12 +3845,14 @@ fn appendSharedContextRequirementPairs(
 /// Append the (scheme var -> fresh var) evidence substitutions contributed by
 /// copied explicit requirements to `scratch_evidence_pairs`: the receiver
 /// pair when the copy detached from the scheme receiver, and always the
-/// callable pair keyed by the scheme-side fn var.
+/// callable pair keyed by the scheme-side fn var. A validation-only
+/// requirement takes no evidence and contributes none.
 fn appendSchemeRequirementEvidencePairs(
     self: *Self,
     requirements: []const InstantiatedSchemeDispatchRequirement,
 ) std.mem.Allocator.Error!void {
     for (requirements) |requirement| {
+        if (requirement.validation_only) continue;
         const scheme_receiver = self.types.resolveVar(requirement.scheme_receiver_var).var_;
         const fresh_receiver = self.types.resolveVar(requirement.receiver_var).var_;
         if (scheme_receiver != fresh_receiver) {
@@ -3926,6 +3941,7 @@ fn registerInstantiatedSchemeRequirement(
         .{ .scheme_copy = self.instantiation_source_expr },
         requirement.structural_origin,
         requirement.deferred_generated_codec,
+        requirement.validation_only,
     );
 }
 
@@ -3953,7 +3969,7 @@ fn registerInstantiatedAttachedDispatch(
     // settle through the open-literal worklist (callers register the receiver
     // there), so the candidate index filters them.
     for (self.types.sliceStaticDispatchConstraints(constraints)) |constraint| {
-        try self.recordSchemeRequirementCandidate(receiver_var, constraint, .creation, null, false);
+        try self.recordSchemeRequirementCandidate(receiver_var, constraint, .creation, null, false, false);
         if (instantiation_expr != null) {
             if (constraint.origin.literalKind() == null) {
                 try self.noteHoistDispatchDependency(receiver_var, constraint.fn_name, constraint.fn_var);
@@ -5589,6 +5605,7 @@ fn initAssumePrepared(
             .constraint = constraint,
             .deferred_generated_codec = isGeneratedCodecMethod(cir, constraint.fn_name),
             .pristine_codec_is_scheme_only = serialized_requirement.requires_instantiation != 0,
+            .validation_only = serialized_requirement.validation_only != 0,
             .holds_unrooted_var = !isGeneratedCodecMethod(cir, constraint.fn_name),
             .failure_expr = .none,
             .structural_origin = .{
@@ -7145,6 +7162,7 @@ fn finalizeContextualDispatches(self: *Self) Allocator.Error!void {
         try self.markContextualDispatch(instantiation.constraint_fn_var);
     }
     for (self.cir.binding_scheme_codec_requirements.items()) |requirement| {
+        if (requirement.validation_only != 0) continue;
         try self.markContextualDispatch(self.types.getStaticDispatchConstraintAt(requirement.constraint_index).fn_var);
     }
     for (self.scheme_supplied_references.items) |use| switch (use) {
@@ -16555,7 +16573,11 @@ fn enqueueLocalSchemeRequirements(self: *Self, scheme_idx: usize, env: *Env) All
 }
 
 fn schemeHasEvidenceParams(self: *Self, root: Var) std.mem.Allocator.Error!bool {
-    if (self.schemeHasExplicitRequirements(root)) return true;
+    if (self.typeSchemeIndexForRoot(root)) |scheme_idx| {
+        for (self.type_schemes.items[scheme_idx].dispatch_requirements.items) |requirement| {
+            if (!requirement.validation_only) return true;
+        }
+    }
     const params = &self.scratch_evidence_probe_params;
     params.clearRetainingCapacity();
     try dispatch_evidence.enumerateEvidenceParams(self.gpa, self.types, root, &self.scratch_evidence_probe, params);
@@ -46600,7 +46622,7 @@ fn mkBinopConstraint(
     );
 
     _ = try self.unify(constrained_var, lhs_var, env);
-    try self.recordSchemeRequirementCandidate(lhs_var, constraint, .creation, null, false);
+    try self.recordSchemeRequirementCandidate(lhs_var, constraint, .creation, null, false, false);
     try self.recordAmbiguityCandidate(lhs_var, .creation, constraintIntroExpr(constraint), .value);
     return constraint_fn_var;
 }
@@ -46700,7 +46722,7 @@ fn mkUnaryOp(
     );
 
     _ = try self.unify(constrained_var, arg_var, env);
-    try self.recordSchemeRequirementCandidate(arg_var, constraint, .creation, null, false);
+    try self.recordSchemeRequirementCandidate(arg_var, constraint, .creation, null, false, false);
     try self.recordAmbiguityCandidate(arg_var, .creation, constraintIntroExpr(constraint), .value);
 }
 
@@ -47132,7 +47154,7 @@ fn mkReceiverDispatchConstraint(
     );
 
     _ = try self.unify(constrained_var, receiver_var, env);
-    try self.recordSchemeRequirementCandidate(receiver_var, constraint, .creation, null, false);
+    try self.recordSchemeRequirementCandidate(receiver_var, constraint, .creation, null, false, false);
     try self.recordAmbiguityCandidate(receiver_var, .creation, constraintIntroExpr(constraint), .value);
     try self.linkPendingReceiverDispatch(receiver_var, constraint_fn_var);
     return constraint_fn_var;
@@ -47172,7 +47194,7 @@ fn mkTypeMethodCallConstraint(
     );
 
     _ = try self.unify(constrained_var, dispatcher_var, env);
-    try self.recordSchemeRequirementCandidate(dispatcher_var, constraint, .creation, null, false);
+    try self.recordSchemeRequirementCandidate(dispatcher_var, constraint, .creation, null, false, false);
     try self.recordAmbiguityCandidate(dispatcher_var, .creation, constraintIntroExpr(constraint), .value);
     return constraint_fn_var;
 }
@@ -47527,6 +47549,7 @@ fn copyImportedBindingSchemeCodecRequirements(
             .constraint = constraint,
             .deferred_generated_codec = is_codec,
             .pristine_codec_is_scheme_only = is_codec,
+            .validation_only = source_requirement.validation_only != 0,
             .holds_unrooted_var = !is_codec,
             .failure_expr = .none,
             .structural_origin = .{
@@ -53249,6 +53272,7 @@ fn deduplicateGeneralizedDispatchRequirements(
                 retained.deferred_generated_codec = retained.deferred_generated_codec or requirement.deferred_generated_codec;
                 retained.pristine_codec_is_scheme_only = retained.pristine_codec_is_scheme_only or requirement.pristine_codec_is_scheme_only;
                 retained.validates_final_instance = retained.validates_final_instance or requirement.validates_final_instance;
+                retained.validation_only = retained.validation_only and requirement.validation_only;
                 continue;
             }
         } else {
@@ -54337,6 +54361,7 @@ fn publishBindingSchemeCodecRequirement(
                 .constraint_index = constraint_index,
                 .requires_instantiation = @intFromBool(requirement.pristine_codec_is_scheme_only and !requirement.validates_final_instance),
                 .is_synthetic = @intFromBool(self.synthetic_binding_schemes.contains(indexed_var)),
+                .validation_only = @intFromBool(requirement.validation_only),
             });
             continue;
         }
@@ -54347,6 +54372,7 @@ fn publishBindingSchemeCodecRequirement(
             constraint_index,
             requirement.pristine_codec_is_scheme_only and !requirement.validates_final_instance,
             self.synthetic_binding_schemes.contains(indexed_var),
+            requirement.validation_only,
         );
     }
 }
@@ -54369,6 +54395,7 @@ fn finalizeTypeSchemeRequirementsAtCheckedBoundary(self: *Self) Allocator.Error!
             requirement.constraint_index,
             requirement.requires_instantiation != 0,
             requirement.is_synthetic != 0,
+            requirement.validation_only != 0,
         );
     }
 
@@ -54463,6 +54490,7 @@ fn retireNonGeneralizedTypeSchemes(self: *Self, roots: []const BoundaryRoot, env
                 .{ .scheme_copy = requirement.failure_expr.get() },
                 requirement.structural_origin,
                 requirement.deferred_generated_codec,
+                requirement.validation_only,
             );
         }
         self.removeTypeSchemeAt(scheme_idx);
@@ -54527,13 +54555,16 @@ fn activateSchemeDeferredCodecConstraint(self: *Self, requirement: *SchemeDispat
         } else if (hands_outward and try self.relationAwaitsEnclosingInference(requirement.*, env.rank())) {
             // One that names no variable of this scheme is the enclosing
             // scope's own relation, which its scheme carries whether or not
-            // anything uses this definition.
+            // anything uses this definition. As in
+            // `copyRelationToEnclosingScope`, only a use of this definition
+            // reads evidence for it there.
             try self.recordSchemeRequirementCandidate(
                 requirement.receiver_var,
                 requirement.constraint,
                 .{ .scheme_copy = requirement.failure_expr.get() },
                 requirement.structural_origin,
                 requirement.deferred_generated_codec,
+                true,
             );
         }
     }
@@ -54560,7 +54591,10 @@ fn relationAwaitsEnclosingInference(self: *Self, requirement: SchemeDispatchRequ
 /// scope receives one copy of the relation, made as a use's would be: its
 /// variables quantified here are fresh, the enclosing scope's stay shared. A
 /// definition nothing uses has no other way to reach the enclosing scheme,
-/// whose uses validate the copy at their own types.
+/// whose uses validate the copy at their own types. No edge of the enclosing
+/// body hands the copy on or dispatches it, so it is validation-only: the
+/// definition's body reads its own scheme's requirement, which each use of
+/// the definition supplies.
 ///
 /// A variable the definition's annotation declares is rigid in the copy, with
 /// its `where` clause, and belongs to no scheme: only a use of the definition
@@ -54583,7 +54617,9 @@ fn copyRelationToEnclosingScope(
     try self.collectReachableVars(requirement.constraint.fn_var, &relation_vars);
     if (!self.enclosingVarsAwaitInference(&relation_vars, rank)) return;
     const region = if (requirement.failure_expr.get()) |expr| self.cir.store.getExprRegion(expr) else self.getRegionAt(requirement.receiver_var);
-    try self.copyRelationsOutward(&.{requirement}, &.{}, &relation_vars, requirement.failure_expr.get(), region, env);
+    var validated = requirement;
+    validated.validation_only = true;
+    try self.copyRelationsOutward(&.{validated}, &.{}, &relation_vars, requirement.failure_expr.get(), region, env);
     self.scratch_evidence_pairs.clearRetainingCapacity();
 }
 
@@ -54890,9 +54926,15 @@ const RequirementSharing = struct {
     /// One row per requirement, one column per member: what the member's type
     /// says of the requirement, and whether the member needs it.
     standings: std.ArrayListUnmanaged(SharedRequirement.Standing) = .empty,
-    needed: std.ArrayListUnmanaged(bool) = .empty,
+    needed: std.ArrayListUnmanaged(Needed) = .empty,
     /// The cells of `needed` whose references have not been followed.
     pending: std.ArrayListUnmanaged(Need) = .empty,
+    /// The members whose schemes hold a requirement as validation-only.
+    /// They are followed once every need for evidence has been, so a member
+    /// that needs a requirement's evidence through any path takes it.
+    validating: std.ArrayListUnmanaged(Need) = .empty,
+    /// What the needs being followed ask for.
+    following: enum { evidence, validation } = .evidence,
 
     /// The pairs each reference's record gains.
     gained_pairs: std.AutoArrayHashMapUnmanaged(u32, std.ArrayListUnmanaged(ModuleEnv.SchemeUsePair)) = .empty,
@@ -54905,6 +54947,14 @@ const RequirementSharing = struct {
 
     const Substituted = struct { reference: u32, root: Var };
     const Need = struct { requirement: u32, member: u32 };
+    const Needed = enum {
+        no,
+        /// The member's uses supply evidence for the requirement.
+        evidence,
+        /// The member's uses only validate the requirement
+        /// (`SchemeDispatchRequirement.validation_only`).
+        validation,
+    };
     const no_reference = std.math.maxInt(u32);
 
     fn deinit(self: *RequirementSharing, gpa: Allocator) void {
@@ -54921,6 +54971,7 @@ const RequirementSharing = struct {
         self.standings.deinit(gpa);
         self.needed.deinit(gpa);
         self.pending.deinit(gpa);
+        self.validating.deinit(gpa);
         for (self.gained_pairs.values()) |*pairs| pairs.deinit(gpa);
         self.gained_pairs.deinit(gpa);
         for (self.own_copies.values()) |*requirements| requirements.deinit(gpa);
@@ -54955,8 +55006,11 @@ const RequirementSharing = struct {
 
     fn need(self: *RequirementSharing, gpa: Allocator, requirement: usize, member: usize) Allocator.Error!void {
         const needed = &self.needed.items[self.cell(requirement, member)];
-        if (needed.*) return;
-        needed.* = true;
+        if (needed.* != .no) return;
+        needed.* = switch (self.following) {
+            .evidence => .evidence,
+            .validation => .validation,
+        };
         try self.pending.append(gpa, .{ .requirement = @intCast(requirement), .member = @intCast(member) });
     }
 
@@ -54965,7 +55019,9 @@ const RequirementSharing = struct {
         for (slot.value_ptr.items) |existing| {
             if (existing.constraint.fn_var == requirement.constraint.fn_var) return;
         }
-        try slot.value_ptr.append(gpa, requirement);
+        var left = requirement;
+        left.validation_only = self.following == .validation;
+        try slot.value_ptr.append(gpa, left);
     }
 
     fn gainPairs(self: *RequirementSharing, gpa: Allocator, reference: u32, pairs: []const ModuleEnv.SchemeUsePair) Allocator.Error!void {
@@ -55056,29 +55112,29 @@ fn shareInFlightRequirements(self: *Self, group_defs: []const CIR.Def.Idx, env: 
     if (sharing.shared.items.len == 0) return;
     try self.collectReferenceSubstitutions(&sharing, frame.scheme_uses_top);
 
-    while (sharing.pending.pop()) |needed| {
-        var reference = sharing.first_to_target[needed.member];
-        while (reference != RequirementSharing.no_reference) : (reference = sharing.next_to_target[reference]) {
-            try self.shareAcrossReference(&sharing, needed.requirement, reference);
-        }
-    }
+    try self.followRequirementNeeds(&sharing);
+    sharing.following = .validation;
+    for (sharing.validating.items) |holder| try sharing.need(self.gpa, holder.requirement, holder.member);
+    try self.followRequirementNeeds(&sharing);
 
     for (sharing.shared.items, 0..) |shared, requirement| {
         for (sharing.members.keys(), 0..) |member, member_index| {
             const cell = sharing.cell(requirement, member_index);
-            const needed = sharing.needed.items[cell];
+            const needed = sharing.needed.items[cell] != .no;
+            var taken = shared.requirement;
+            taken.validation_only = sharing.needed.items[cell] == .validation;
             switch (member) {
                 .def => |def_idx| switch (sharing.standings.items[cell]) {
                     // The member's type carries an attached relation.
-                    .held => if (needed and shared.kind == .explicit) try self.addSharedRequirement(def_idx, shared.requirement),
-                    .decided_per_use => if (needed) try self.addSharedRequirement(def_idx, shared.requirement),
+                    .held => if (needed and shared.kind == .explicit) try self.addSharedRequirement(def_idx, taken),
+                    .decided_per_use => if (needed) try self.addSharedRequirement(def_idx, taken),
                     .undetermined => self.removeSharedRequirement(self.defTypeSchemeIndex(def_idx), shared),
                     .vacuous => {},
                     .enclosing => unreachable, // only a local binding has a requirement held around it
                 },
                 .local => |pattern| switch (sharing.standings.items[cell]) {
-                    .held => if (needed and shared.kind == .explicit) try self.addLocalSharedRequirement(pattern, shared.requirement),
-                    .decided_per_use => if (needed) try self.addLocalSharedRequirement(pattern, shared.requirement),
+                    .held => if (needed and shared.kind == .explicit) try self.addLocalSharedRequirement(pattern, taken),
+                    .decided_per_use => if (needed) try self.addLocalSharedRequirement(pattern, taken),
                     .undetermined => self.removeSharedRequirement(self.typeSchemeIndexForRoot(ModuleEnv.varFrom(pattern)), shared),
                     .enclosing, .vacuous => {},
                 },
@@ -55112,6 +55168,16 @@ fn shareInFlightRequirements(self: *Self, group_defs: []const CIR.Def.Idx, env: 
     for (sharing.rejected.keys()) |reference_index| try self.rejectInFlightReference(references[reference_index]);
     for (sharing.gained_pairs.keys(), sharing.gained_pairs.values()) |reference_index, *gained| {
         try self.extendReferenceUse(references[reference_index], sharing.records[reference_index], gained, sharing.own_copies.contains(reference_index));
+    }
+}
+
+/// Carry each pending need of a member to the members that refer to it.
+fn followRequirementNeeds(self: *Self, sharing: *RequirementSharing) Allocator.Error!void {
+    while (sharing.pending.pop()) |needed| {
+        var reference = sharing.first_to_target[needed.member];
+        while (reference != RequirementSharing.no_reference) : (reference = sharing.next_to_target[reference]) {
+            try self.shareAcrossReference(sharing, needed.requirement, reference);
+        }
     }
 }
 
@@ -55269,6 +55335,7 @@ fn shareAcrossReference(
                     .scheme_value = shared.requirement.constraint.openRowValue(),
                     .constraint = relation.constraint,
                     .deferred_generated_codec = relation.deferred_generated_codec,
+                    .validation_only = sharing.following == .validation,
                     .carried_by_receiver = false,
                     .structural_origin = relation.structural_origin,
                 }});
@@ -55276,7 +55343,7 @@ fn shareAcrossReference(
                 self.scratch_evidence_pairs.clearRetainingCapacity();
             }
             if (reference.binding == .none) try self.noteSharedRequirementForLocalProcedures(sharing, reference, sharing.shared.items[user_requirement], sharing.members.keys()[user_index]);
-            try self.scheme_supplied_references.append(self.gpa, reference.use);
+            if (sharing.following == .evidence) try self.scheme_supplied_references.append(self.gpa, reference.use);
             try sharing.need(self.gpa, user_requirement, user_index);
         },
         .undetermined => try sharing.leaveToReference(self.gpa, supplier, shared.requirement),
@@ -55313,6 +55380,8 @@ fn noteSharedRequirementForLocalProcedures(
     shared: SharedRequirement,
     user: ?InFlightTarget,
 ) Allocator.Error!void {
+    // A body reads no evidence for a requirement its uses only validate.
+    if (sharing.following == .validation) return;
     var current = reference.owner.get();
     while (current) |owner| {
         if (self.scheme_owner_defs.contains(owner)) return;
@@ -55588,7 +55657,7 @@ fn rejectInFlightReference(self: *Self, reference: InFlightReference) Allocator.
 /// what each member's type says of them. The members that hold one need it.
 fn collectSharedRequirements(self: *Self, sharing: *RequirementSharing) Allocator.Error!void {
     const members = sharing.members.keys();
-    var holders: std.ArrayListUnmanaged(RequirementSharing.Need) = .empty;
+    var holders: std.ArrayListUnmanaged(struct { need: RequirementSharing.Need, validation_only: bool }) = .empty;
     defer holders.deinit(self.gpa);
     var seen: collections.DenseMapUnmanaged(Var, u32) = .empty;
     defer seen.deinit(self.gpa);
@@ -55609,7 +55678,10 @@ fn collectSharedRequirements(self: *Self, sharing: *RequirementSharing) Allocato
                 slot.value_ptr.* = @intCast(sharing.shared.items.len);
                 try sharing.shared.append(self.gpa, try self.sharedExplicitRequirement(requirement, &sharing.relation_vars));
             }
-            try holders.append(self.gpa, .{ .requirement = slot.value_ptr.*, .member = @intCast(member_index) });
+            try holders.append(self.gpa, .{
+                .need = .{ .requirement = slot.value_ptr.*, .member = @intCast(member_index) },
+                .validation_only = requirement.validation_only,
+            });
         }
     }
     const explicit_count = sharing.shared.items.len;
@@ -55652,10 +55724,18 @@ fn collectSharedRequirements(self: *Self, sharing: *RequirementSharing) Allocato
     if (sharing.shared.items.len == 0) return;
     try self.judgeSharedRequirements(sharing, 0);
 
-    for (holders.items) |holder| {
+    for (holders.items) |entry| {
+        const holder = entry.need;
         switch (sharing.standings.items[sharing.cell(holder.requirement, holder.member)]) {
-            .undetermined => try sharing.undetermined.append(self.gpa, sharing.shared.items[holder.requirement].requirement),
-            .held, .decided_per_use => try sharing.need(self.gpa, holder.requirement, holder.member),
+            .undetermined => {
+                var undetermined = sharing.shared.items[holder.requirement].requirement;
+                undetermined.validation_only = entry.validation_only;
+                try sharing.undetermined.append(self.gpa, undetermined);
+            },
+            .held, .decided_per_use => if (entry.validation_only)
+                try sharing.validating.append(self.gpa, holder)
+            else
+                try sharing.need(self.gpa, holder.requirement, holder.member),
             // The relation is at a variable the local type depends on, which
             // each use of the type gives.
             .enclosing => {},
@@ -55676,7 +55756,7 @@ fn judgeSharedRequirements(self: *Self, sharing: *RequirementSharing, first: usi
     std.debug.assert(sharing.standings.items.len == first * member_count);
     const shared = sharing.shared.items;
     try sharing.standings.resize(self.gpa, shared.len * member_count);
-    try sharing.needed.appendNTimes(self.gpa, false, (shared.len - first) * member_count);
+    try sharing.needed.appendNTimes(self.gpa, .no, (shared.len - first) * member_count);
     for (sharing.members.keys(), 0..) |member, member_index| {
         const interface_var = switch (member) {
             .def => |def_idx| ModuleEnv.varFrom(self.cir.store.getDef(def_idx).expr),
@@ -55822,13 +55902,23 @@ fn defTypeSchemeIndex(self: *Self, def_idx: CIR.Def.Idx) ?usize {
     return null;
 }
 
+/// Add `requirement` to a scheme. A scheme that holds it already takes evidence
+/// for it when either one does.
+fn takeSharedRequirement(self: *Self, scheme_idx: usize, requirement: SchemeDispatchRequirement) Allocator.Error!void {
+    const requirements = &self.type_schemes.items[scheme_idx].dispatch_requirements;
+    if (self.typeSchemeRequirementIndex(scheme_idx, requirement.receiver_var, requirement.constraint)) |index| {
+        const held = &requirements.items[index];
+        held.validation_only = held.validation_only and requirement.validation_only;
+        return;
+    }
+    try requirements.append(self.gpa, requirement);
+}
+
 fn addSharedRequirement(self: *Self, member: CIR.Def.Idx, requirement: SchemeDispatchRequirement) Allocator.Error!void {
     const scheme_idx = self.defTypeSchemeIndex(member) orelse
         try self.ensureTypeScheme(ModuleEnv.varFrom(self.cir.store.getDef(member).expr), .generalized);
     const scheme_root = self.type_schemes.items[scheme_idx].root_var;
-    if (!self.typeSchemeHasRequirement(scheme_idx, requirement.receiver_var, requirement.constraint)) {
-        try self.type_schemes.items[scheme_idx].dispatch_requirements.append(self.gpa, requirement);
-    }
+    try self.takeSharedRequirement(scheme_idx, requirement);
     // A binding whose scheme holds a requirement is a scheme even when its
     // type has no variable of its own.
     try self.markBindingSchemeVar(scheme_root);
@@ -55854,9 +55944,7 @@ fn addLocalSharedRequirement(self: *Self, pattern: CIR.Pattern.Idx, requirement:
         expr_var;
     try self.markBindingSchemeVar(scheme_root);
     const scheme_idx = try self.ensureTypeScheme(scheme_root, .generalized);
-    if (!self.typeSchemeHasRequirement(scheme_idx, requirement.receiver_var, requirement.constraint)) {
-        try self.type_schemes.items[scheme_idx].dispatch_requirements.append(self.gpa, requirement);
-    }
+    try self.takeSharedRequirement(scheme_idx, requirement);
     for ([_]Var{ expr_var, pattern_var, ModuleEnv.varFrom(decl) }) |alias_var| try self.bindTypeSchemeVar(scheme_root, alias_var);
 }
 
@@ -56297,6 +56385,7 @@ fn captureSchemeDispatchRequirements(
                     const existing = &self.type_schemes.items[existing_scheme_idx].dispatch_requirements.items[requirement_idx];
                     existing.deferred_generated_codec = existing.deferred_generated_codec or scheme_codec;
                     existing.pristine_codec_is_scheme_only = existing.pristine_codec_is_scheme_only or unresolved_codec;
+                    existing.validation_only = existing.validation_only and candidate.validation_only;
                     continue;
                 }
                 break :blk existing_scheme_idx;
@@ -56306,6 +56395,7 @@ fn captureSchemeDispatchRequirements(
                 .constraint = candidate.constraint,
                 .deferred_generated_codec = scheme_codec,
                 .pristine_codec_is_scheme_only = unresolved_codec,
+                .validation_only = candidate.validation_only,
                 .failure_expr = candidate.failure_expr,
                 .structural_origin = candidate.structural_origin,
             });
@@ -67169,7 +67259,7 @@ fn mkDerivedComponentConstraint(
         self.getRegionAt(parent_constraint.fn_var),
     );
     _ = try self.runUnifyWithDispatchOwner(constrained_var, component_var, env, &.{}, owner);
-    try self.recordSchemeRequirementCandidate(component_var, constraint, .creation, null, false);
+    try self.recordSchemeRequirementCandidate(component_var, constraint, .creation, null, false, false);
     try self.recordAmbiguityCandidate(component_var, .creation, constraintIntroExpr(constraint), position);
     return constraint.fn_var;
 }
@@ -68035,7 +68125,7 @@ fn holdOnOpenRow(self: *Self, env: *Env, entry: DeferredConstraintCheck, row: Va
         const range = try self.types.appendStaticDispatchConstraints(&.{held});
         const holder = try self.freshFromContent(.{ .flex = Flex{ .name = null, .constraints = range } }, env, self.getRegionAt(row));
         _ = try self.runUnifyWithDispatchOwner(holder, row, env, &.{}, .{ .recorded = entry.owner_group_index });
-        try self.recordSchemeRequirementCandidate(row, held, .creation, null, false);
+        try self.recordSchemeRequirementCandidate(row, held, .creation, null, false, false);
     }
     try self.open_row_holders.append(self.gpa, row);
 }
