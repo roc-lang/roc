@@ -129,6 +129,8 @@ const DerivedCodecOpenRecord = problem_mod.DerivedCodecOpenRecord;
 const EffectfulDefaultValue = problem_mod.EffectfulDefaultValue;
 const RecursiveDefaultValue = problem_mod.RecursiveDefaultValue;
 const CircularValueDefinition = problem_mod.CircularValueDefinition;
+const InvalidRecursion = problem_mod.InvalidRecursion;
+const RecursiveValue = problem_mod.RecursiveValue;
 const LiteralDefaulted = problem_mod.LiteralDefaulted;
 
 // Generic errors
@@ -691,7 +693,7 @@ pub const ReportBuilder = struct {
             try report.document.addCodeBlock(expected_type_str);
         }
 
-        if (self.row_kind_refusal) |refusal| try self.appendRowKindRefusal(&report, refusal);
+        if (self.row_kind_refusal) |refusal| try self.appendRowKindRefusal(&report, refusal, &.{ expected_snapshot, actual_snapshot });
 
         // Print static hints
         for (hints, 0..) |hint, i| {
@@ -1207,6 +1209,8 @@ pub const ReportBuilder = struct {
             .default_constrains_type_parameter => |data| return self.buildDefaultConstrainsTypeParameterReport(data),
             .recursive_default_value => |data| return self.buildRecursiveDefaultValueReport(data),
             .circular_value_definition => |data| return self.buildCircularValueDefinitionReport(data),
+            .invalid_recursion => |data| return self.buildInvalidRecursionReport(data),
+            .recursive_value => |data| return self.buildRecursiveValueReport(data),
             .literal_defaulted => |data| return self.buildLiteralDefaultedReport(data),
             .non_exhaustive_match => |data| return self.buildNonExhaustiveMatchReport(data),
             .non_exhaustive_destructure => |data| return self.buildNonExhaustiveDestructureReport(data),
@@ -1536,57 +1540,73 @@ pub const ReportBuilder = struct {
 
     /// Build a report for a branch of an `if` or `match` (named by `keyword`)
     /// whose type does not match. `branch_index_0` is the 0-based branch index.
-    fn buildBranchReport(self: *Self, types: TypePair, actual_region: Region, branch_index_0: u32, keyword: []const u8, hints: []const []const Doc) Allocator.Error!Report {
+    /// `disagreement_hints` are advice for branches that disagree with each
+    /// other; they do not help a branch that has to fit the expected type.
+    fn buildBranchReport(self: *Self, types: TypePair, actual_region: Region, branch_index_0: u32, compared_with: Context.BranchComparison, keyword: []const u8, disagreement_hints: []const []const Doc) Allocator.Error!Report {
         const branch_index = branch_index_0 + 1;
-        // The first branch has no previous branches, so a mismatch there is
-        // against the type the whole expression is expected to have.
-        const is_first = branch_index_0 == 0;
+        const actual_intro: []const Doc = &.{
+            D.bytes("The"),
+            D.num_ord(branch_index),
+            D.bytes("branch is:"),
+        };
+        if (compared_with == .expected_type) {
+            return try self.makeMismatchReport(
+                .{ .direct = actual_region },
+                &.{
+                    D.bytes("The"),
+                    D.num_ord(branch_index),
+                    D.bytes("branch of this"),
+                    D.bytes(keyword).withAnnotation(.inline_code),
+                    D.bytes("does not have the type this"),
+                    D.bytes(keyword).withAnnotation(.inline_code),
+                    D.bytes("is expected to have."),
+                },
+                actual_intro,
+                types.actual_snapshot,
+                &.{
+                    D.bytes("But the"),
+                    D.bytes(keyword).withAnnotation(.inline_code),
+                    D.bytes("is expected to have the type:"),
+                },
+                types.expected_snapshot,
+                &.{},
+            );
+        }
         return try self.makeMismatchReport(
             .{ .direct = actual_region },
-            if (is_first) &.{
-                D.bytes("The first branch of this"),
-                D.bytes(keyword).withAnnotation(.inline_code),
-                D.bytes("does not have the type this"),
-                D.bytes(keyword).withAnnotation(.inline_code),
-                D.bytes("is expected to have."),
-            } else &.{
+            &.{
                 D.bytes("The"),
                 D.num_ord(branch_index),
                 D.bytes("branch of this"),
                 D.bytes(keyword).withAnnotation(.inline_code),
                 D.bytes("does not match the previous"),
-                if (branch_index_0 > 1)
-                    D.bytes("branches")
-                else
-                    D.bytes("branch"),
+                D.bytes(switch (compared_with) {
+                    .expected_type => unreachable, // the branch above returns for .expected_type
+                    .previous_branches => if (branch_index_0 > 1) "branches" else "branch",
+                    .previous_fitting_branch => "branch that fits the expected type",
+                    .previous_fitting_branches => "branches that fit the expected type",
+                }),
                 D.bytes(".").withNoPrecedingSpace(),
             },
-            &.{
-                D.bytes("The"),
-                D.num_ord(branch_index),
-                D.bytes("branch is:"),
-            },
+            actual_intro,
             types.actual_snapshot,
-            if (is_first) &.{
-                D.bytes("But the"),
-                D.bytes(keyword).withAnnotation(.inline_code),
-                D.bytes("is expected to have the type:"),
-            } else &.{
-                D.bytes("But the previous"),
-                if (branch_index_0 > 1)
-                    D.bytes("branches result")
-                else
-                    D.bytes("branch results"),
+            &.{
+                D.bytes(switch (compared_with) {
+                    .expected_type => unreachable, // the branch above returns for .expected_type
+                    .previous_branches => if (branch_index_0 > 1) "But the previous branches result" else "But the previous branch results",
+                    .previous_fitting_branch => "But that branch results",
+                    .previous_fitting_branches => "But those branches result",
+                }),
                 D.bytes("in:"),
             },
             types.expected_snapshot,
-            hints,
+            disagreement_hints,
         );
     }
 
     /// Build a report for if branch type mismatch
     fn buildIfBranchReport(self: *Self, types: TypePair, actual_region: Region, ctx: Context.IfBranchContext) Allocator.Error!Report {
-        return self.buildBranchReport(types, actual_region, ctx.branch_index, "if", &.{});
+        return self.buildBranchReport(types, actual_region, ctx.branch_index, ctx.compared_with, "if", &.{});
     }
 
     /// Build a report for match pattern type mismatch
@@ -1685,7 +1705,7 @@ pub const ReportBuilder = struct {
 
     /// Build a report for match branch type mismatch
     fn buildMatchBranchReport(self: *Self, types: TypePair, actual_region: Region, ctx: Context.MatchBranchContext) Allocator.Error!Report {
-        return self.buildBranchReport(types, actual_region, ctx.branch_index, "match", &.{
+        return self.buildBranchReport(types, actual_region, ctx.branch_index, ctx.compared_with, "match", &.{
             &.{
                 D.bytes("All branches in a"),
                 D.bytes("match").withAnnotation(.inline_code),
@@ -3169,10 +3189,9 @@ pub const ReportBuilder = struct {
         try self.addConstraintFailureHighlight(&report, data.owner_region, data.fn_region);
 
         if (data.derive_blocker) |blocker| {
-            try self.addDeriveBlockerExplanation(&report, data.dispatcher_snapshot, data.method_name, blocker);
+            const blocker_str = try self.addDeriveBlockerExplanation(&report, data.dispatcher_snapshot, data.method_name, blocker, .not_shown);
             switch (blocker.kind) {
                 .missing_method => {
-                    const blocker_str = try report.addOwnedString(try self.getFormattedString(blocker.snapshot));
                     try report.document.addLineBreaks(2);
                     try D.renderSlice(&.{
                         D.bytes("Hint:").withAnnotation(.emphasized),
@@ -3277,19 +3296,22 @@ pub const ReportBuilder = struct {
 
     /// Explain that the type `outer_snapshot` derives `method_name` from the
     /// types it contains, and show the contained type that keeps the
-    /// derivation from being built. Ends after the code block showing it.
+    /// derivation from being built. Ends after the code block showing it, and
+    /// returns that type's text for a sentence. `outer_code_block` says whether
+    /// the report has already shown `outer_snapshot`.
     fn addDeriveBlockerExplanation(
         self: *Self,
         report: *Report,
         outer_snapshot: SnapshotContentIdx,
         method_name: Ident.Idx,
         blocker: DeriveBlocker,
-    ) Allocator.Error!void {
+        outer_code_block: enum { shown, not_shown },
+    ) Allocator.Error![]const u8 {
         const outer_is_nominal = switch (self.snapshots.?.getContentUnwrapAlias(outer_snapshot)) {
             .structure => |flat| flat == .nominal_type,
             .flex, .rigid, .alias, .recursive, .err => false,
         };
-        const outer_str = try report.addOwnedString(try self.getFormattedString(outer_snapshot));
+        const outer_str = try report.addOwnedString(try self.getFormattedStringWithoutWhere(outer_snapshot));
         const subject = if (outer_is_nominal)
             D.bytes(outer_str).withAnnotation(.inline_code)
         else
@@ -3313,9 +3335,21 @@ pub const ReportBuilder = struct {
                 D.bytes(if (method_name.eql(self.can_ir.idents.is_eq)) "compared for equality:" else "hashed:"),
             }), self, report),
         }
-        const blocker_str = try report.addOwnedString(try self.getFormattedString(blocker.snapshot));
         try report.document.addLineBreaks(2);
-        try report.document.addCodeBlock(blocker_str);
+        // The contained type uses the outer type's names for their shared
+        // variables when the reader has seen the outer type.
+        const outer_is_named = outer_is_nominal or switch (outer_code_block) {
+            .shown => true,
+            .not_shown => false,
+        };
+        if (!outer_is_named) {
+            try report.document.addCodeBlock(try report.addOwnedString(try self.getFormattedString(blocker.snapshot)));
+            return report.addOwnedString(try self.getFormattedStringWithoutWhere(blocker.snapshot));
+        }
+        var names = try self.variableNames(outer_snapshot);
+        defer names.deinit(self.gpa);
+        try report.document.addCodeBlock(try self.addPartString(report, blocker.snapshot, &names, .shown));
+        return self.addPartString(report, blocker.snapshot, &names, .omitted);
     }
 
     /// Build a report for a static dispatch whose receiver's type is a type
@@ -3990,24 +4024,29 @@ pub const ReportBuilder = struct {
         try report.document.addCodeBlock(snapshot_str);
         try report.document.addLineBreaks(2);
 
+        var names = try self.variableNames(data.dispatcher_snapshot);
+        defer names.deinit(self.gpa);
+
         // Get the content and explain which parts don't support equality
         const content = self.snapshots.?.getContentUnwrapAlias(data.dispatcher_snapshot);
+        var explained_parts = false;
         if (content == .structure) {
             switch (content.structure) {
                 .record => |record| {
-                    try self.explainRecordEqualityFailure(&report, record);
+                    explained_parts = try self.explainRecordEqualityFailure(&report, record, &names);
                 },
                 .tuple => |tuple| {
-                    try self.explainTupleEqualityFailure(&report, tuple);
+                    explained_parts = try self.explainTupleEqualityFailure(&report, tuple, &names);
                 },
                 .tag_union => |tag_union| {
-                    try self.explainTagUnionEqualityFailure(&report, tag_union);
+                    explained_parts = try self.explainTagUnionEqualityFailure(&report, tag_union, &names);
                 },
                 .fn_pure, .fn_effectful, .fn_unbound => {
                     try D.renderSlice(&.{
                         D.bytes("Functions cannot be compared for equality."),
                     }, self, &report);
                     try report.document.addLineBreak();
+                    explained_parts = true;
                 },
                 .box,
                 .empty_record,
@@ -4018,7 +4057,8 @@ pub const ReportBuilder = struct {
         }
 
         if (data.derive_blocker) |blocker| {
-            try self.addDeriveBlockerExplanation(&report, data.dispatcher_snapshot, self.can_ir.idents.is_eq, blocker);
+            if (explained_parts) try report.document.addLineBreak();
+            _ = try self.addDeriveBlockerExplanation(&report, data.dispatcher_snapshot, self.can_ir.idents.is_eq, blocker, .shown);
         }
 
         return report;
@@ -4626,6 +4666,77 @@ pub const ReportBuilder = struct {
         return report;
     }
 
+    fn buildInvalidRecursionReport(self: *Self, data: InvalidRecursion) Allocator.Error!Report {
+        var report = try Report.init(self.gpa, "Invalid Recursion", "", .runtime_error, .source);
+        errdefer report.deinit();
+
+        const owned_ident = try report.addOwnedString(self.can_ir.getIdent(data.ident));
+        try report.headline.addReflowingText("The local function ");
+        try report.headline.addUnqualifiedSymbol(owned_ident);
+        try report.headline.addReflowingText(if (data.called) " calls itself" else " refers to itself");
+        try report.headline.addReflowingText(", but it is not defined using a plain lambda.");
+
+        try self.addSourceRegionOf(&report.document, data.region, .error_highlight);
+        try report.document.addLineBreak();
+        try report.document.addReflowingText("Recursive functions must always be defined either at the top level or as plain lambdas.");
+
+        if (data.wrapping) |wrapping| {
+            const definition = self.source[wrapping.definition.start.offset..wrapping.definition.end.offset];
+            // A definition of several lines is named rather than repeated.
+            const definition_lines = self.module_env.calcRegionInfo(wrapping.definition);
+            const elided = definition_lines.start_line_idx != definition_lines.end_line_idx;
+
+            var example: std.ArrayList(u8) = .empty;
+            defer example.deinit(self.gpa);
+            var arguments: std.ArrayList(u8) = .empty;
+            defer arguments.deinit(self.gpa);
+            try self.can_ir.common.appendUnusedIdents(self.gpa, &arguments, "arg", wrapping.arity);
+            const parenthesized = elided or wrapping.parenthesize;
+            try example.print(self.gpa, "{s} = |{s}| {s}{s}{s}({s})", .{
+                self.source[wrapping.name.start.offset..wrapping.name.end.offset],
+                arguments.items,
+                if (parenthesized) "(" else "",
+                if (elided) "..." else definition,
+                if (parenthesized) ")" else "",
+                arguments.items,
+            });
+
+            try report.document.addLineBreaks(2);
+            try report.document.addAnnotated("Tip:", .underline);
+            try report.document.addReflowingText(switch (wrapping.arity) {
+                0 => " Wrap the definition in a lambda that calls it, like this:",
+                1 => " Wrap the definition in a lambda that passes its argument on, like this:",
+                else => " Wrap the definition in a lambda that passes its arguments on, like this:",
+            });
+            try report.document.addLineBreaks(2);
+            try report.document.addCodeBlock(try report.addOwnedString(example.items));
+            if (elided) {
+                try report.document.addLineBreaks(2);
+                try report.document.addReflowingText("Here, ");
+                try report.document.addInlineCode("...");
+                try report.document.addReflowingText(" stands for the current definition.");
+            }
+        }
+
+        return report;
+    }
+
+    fn buildRecursiveValueReport(self: *Self, data: RecursiveValue) Allocator.Error!Report {
+        var report = try Report.init(self.gpa, "Recursive Value", "", .runtime_error, .source);
+        errdefer report.deinit();
+
+        const owned_ident = try report.addOwnedString(self.can_ir.getIdent(data.ident));
+        try report.headline.addReflowingText("The value ");
+        try report.headline.addUnqualifiedSymbol(owned_ident);
+        try report.headline.addReflowingText(" references itself, but it is not a function:");
+
+        try self.addSourceRegionOf(&report.document, data.region, .error_highlight);
+        try report.document.addLineBreak();
+        try report.document.addReflowingText("Only functions may refer to themselves.");
+
+        return report;
+    }
+
     fn buildOptionalAccessOfRequiredFieldReport(
         self: *Self,
         data: OptionalAccessOfRequiredField,
@@ -4706,13 +4817,23 @@ pub const ReportBuilder = struct {
 
     /// Explain that a row variable can only be a row of its kind, after a
     /// mismatch it refused. When the relation already settled the variable to a type of its kind,
-    /// the types shown say everything, and nothing is added.
-    fn appendRowKindRefusal(self: *Self, report: *Report, refusal: problem_mod.RowKindRefusal) Allocator.Error!void {
+    /// the types shown say everything, and nothing is added. The variable has
+    /// the name it has in the first of the `shown` types that holds it.
+    fn appendRowKindRefusal(
+        self: *Self,
+        report: *Report,
+        refusal: problem_mod.RowKindRefusal,
+        shown: []const SnapshotContentIdx,
+    ) Allocator.Error!void {
         switch (self.snapshots.?.getContent(refusal.variable)) {
             .flex, .rigid => {},
             .alias, .structure, .recursive, .err => return,
         }
-        const variable = try report.addOwnedString(try self.getFormattedString(refusal.variable));
+        const variable = for (shown) |whole| {
+            var names = try self.variableNames(whole);
+            defer names.deinit(self.gpa);
+            if (self.snapshots.?.isNamedBy(refusal.variable, &names)) break try self.addPartString(report, refusal.variable, &names, .omitted);
+        } else try report.addOwnedString(try self.getFormattedStringWithoutWhere(refusal.variable));
         try report.document.addLineBreaks(2);
         try D.renderSlice(&.{
             D.bytes(variable).withAnnotation(.inline_code),
@@ -4731,7 +4852,7 @@ pub const ReportBuilder = struct {
         try D.renderSliceInto(&.{D.bytes("This type argument can't be used here.")}, self, &report, &report.headline);
         try self.addSourceRegionOf(&report.document, data.region, .error_highlight);
         try report.document.addLineBreak();
-        const argument = try report.addOwnedString(try self.getFormattedString(data.argument));
+        const argument = try report.addOwnedString(try self.getFormattedStringWithoutWhere(data.argument));
         const type_name_text = try report.addOwnedString(self.module_env.getIdent(type_name));
         try D.renderSlice(&.{
             D.bytes(type_name_text).withAnnotation(.inline_code),
@@ -4755,7 +4876,7 @@ pub const ReportBuilder = struct {
         };
         var report = try Report.init(self.gpa, "Type Mismatch", "", .runtime_error, .source);
         errdefer report.deinit();
-        const variable = try report.addOwnedString(try self.getFormattedString(data.variable));
+        const variable = try report.addOwnedString(try self.getFormattedStringWithoutWhere(data.variable));
         try D.renderSliceInto(&.{
             D.bytes(variable).withAnnotation(.inline_code),
             D.bytes("can't be the rest of both a tag union and a record."),
@@ -5268,7 +5389,7 @@ pub const ReportBuilder = struct {
     }
 
     /// Explain which positions of a structural type don't support equality.
-    /// Nothing is added when every position does. Otherwise `intro` names
+    /// Returns false, adding nothing, when every position does. Otherwise `intro` names
     /// the type and its positions, each failing position is explained by
     /// `positions.explain`, and the hint says the type has `is_eq` only when
     /// all of its `hint_positions` do.
@@ -5279,7 +5400,7 @@ pub const ReportBuilder = struct {
         intro: []const u8,
         hint_subject: []const u8,
         hint_positions: []const u8,
-    ) Allocator.Error!void {
+    ) Allocator.Error!bool {
         var has_problem = false;
         for (0..positions.len) |index| {
             if (!positions.supportsEquality(self, index)) {
@@ -5287,7 +5408,7 @@ pub const ReportBuilder = struct {
                 break;
             }
         }
-        if (!has_problem) return;
+        if (!has_problem) return false;
 
         try report.document.addReflowingText(intro);
         try report.document.addAnnotated(Ident.IS_EQ_METHOD_NAME, .emphasized);
@@ -5305,6 +5426,7 @@ pub const ReportBuilder = struct {
         try report.document.addAnnotated(Ident.IS_EQ_METHOD_NAME, .emphasized);
         try report.document.addReflowingText(" methods.");
         try report.document.addLineBreak();
+        return true;
     }
 
     /// Explain which record fields don't support equality
@@ -5312,8 +5434,10 @@ pub const ReportBuilder = struct {
         self: *Self,
         report: *Report,
         record: snapshot.SnapshotRecord,
-    ) Allocator.Error!void {
+        type_names: *const snapshot.Store.VariableNames,
+    ) Allocator.Error!bool {
         const Fields = struct {
+            type_names: *const snapshot.Store.VariableNames,
             names: []const Ident.Idx,
             contents: []const snapshot.SnapshotContentIdx,
             len: usize,
@@ -5325,7 +5449,7 @@ pub const ReportBuilder = struct {
             fn explain(fields: @This(), builder: *Self, rep: *Report, index: usize) Allocator.Error!void {
                 const field_name = builder.can_ir.getIdentText(fields.names[index]);
 
-                const field_type_str = try rep.addOwnedString(try builder.getFormattedString(fields.contents[index]));
+                const field_type_str = try builder.addPartString(rep, fields.contents[index], fields.type_names, .omitted);
 
                 try rep.document.addText("    ");
                 try rep.document.addAnnotated(field_name, .emphasized);
@@ -5338,9 +5462,9 @@ pub const ReportBuilder = struct {
             }
         };
         const fields = self.snapshots.?.sliceRecordFields(record.fields);
-        try self.explainEqualityFailure(
+        return self.explainEqualityFailure(
             report,
-            Fields{ .names = fields.items(.name), .contents = fields.items(.content), .len = fields.len },
+            Fields{ .type_names = type_names, .names = fields.items(.name), .contents = fields.items(.content), .len = fields.len },
             "This record does not support equality because these fields have types that don't support ",
             " Anonymous records only have an ",
             " method if all of their fields have ",
@@ -5352,8 +5476,10 @@ pub const ReportBuilder = struct {
         self: *Self,
         report: *Report,
         tuple: snapshot.SnapshotTuple,
-    ) Allocator.Error!void {
+        type_names: *const snapshot.Store.VariableNames,
+    ) Allocator.Error!bool {
         const Elems = struct {
+            type_names: *const snapshot.Store.VariableNames,
             contents: []const snapshot.SnapshotContentIdx,
             len: usize,
 
@@ -5362,7 +5488,7 @@ pub const ReportBuilder = struct {
             }
 
             fn explain(elems: @This(), builder: *Self, rep: *Report, index: usize) Allocator.Error!void {
-                const elem_type_str = try rep.addOwnedString(try builder.getFormattedString(elems.contents[index]));
+                const elem_type_str = try builder.addPartString(rep, elems.contents[index], elems.type_names, .omitted);
 
                 try rep.document.addText("    element ");
                 try builder.addAnnotatedFmt(rep, "{d}", .{index}, .emphasized);
@@ -5375,9 +5501,9 @@ pub const ReportBuilder = struct {
             }
         };
         const elems = self.snapshots.?.sliceVars(tuple.elems);
-        try self.explainEqualityFailure(
+        return self.explainEqualityFailure(
             report,
-            Elems{ .contents = elems, .len = elems.len },
+            Elems{ .type_names = type_names, .contents = elems, .len = elems.len },
             "This tuple does not support equality because these elements have types that don't support ",
             " Tuples only have an ",
             " method if all of their elements have ",
@@ -5389,8 +5515,10 @@ pub const ReportBuilder = struct {
         self: *Self,
         report: *Report,
         tag_union: snapshot.SnapshotTagUnion,
-    ) Allocator.Error!void {
+        type_names: *const snapshot.Store.VariableNames,
+    ) Allocator.Error!bool {
         const Tags = struct {
+            type_names: *const snapshot.Store.VariableNames,
             names: []const Ident.Idx,
             args: []const @FieldType(snapshot.SnapshotTag, "args"),
             len: usize,
@@ -5416,7 +5544,7 @@ pub const ReportBuilder = struct {
                         if (!first) try rep.document.addText(", ");
                         first = false;
 
-                        const arg_type_str = try rep.addOwnedString(try builder.getFormattedString(arg_content_idx));
+                        const arg_type_str = try builder.addPartString(rep, arg_content_idx, tags.type_names, .omitted);
                         try rep.document.addAnnotated(arg_type_str, .type_variable);
                     }
                     try rep.document.addText(")");
@@ -5432,9 +5560,9 @@ pub const ReportBuilder = struct {
             }
         };
         const tags = self.snapshots.?.sliceTags(tag_union.tags);
-        try self.explainEqualityFailure(
+        return self.explainEqualityFailure(
             report,
-            Tags{ .names = tags.items(.name), .args = tags.items(.args), .len = tags.len },
+            Tags{ .type_names = type_names, .names = tags.items(.name), .args = tags.items(.args), .len = tags.len },
             "This tag union does not support equality because these tags have payload types that don't support ",
             " Tag unions only have an ",
             " method if all of their payload types have ",
@@ -7771,6 +7899,29 @@ pub const ReportBuilder = struct {
     /// Request only the frozen type this diagnostic displays.
     fn getFormattedString(self: *const Self, idx: SnapshotContentIdx) Allocator.Error![]const u8 {
         return @constCast(self.snapshots.?).formatType(idx);
+    }
+
+    /// The type's text for a sentence or a list item, which has no where clause.
+    fn getFormattedStringWithoutWhere(self: *const Self, idx: SnapshotContentIdx) Allocator.Error![]const u8 {
+        return @constCast(self.snapshots.?).formatTypeWithoutWhere(idx);
+    }
+
+    /// The names `whole`'s text gives its variables, for text about its parts.
+    fn variableNames(self: *const Self, whole: SnapshotContentIdx) Allocator.Error!snapshot.Store.VariableNames {
+        return @constCast(self.snapshots.?).variableNames(whole);
+    }
+
+    /// The text of a part of the type `names` came from, owned by `report`.
+    fn addPartString(
+        self: *const Self,
+        report: *Report,
+        idx: SnapshotContentIdx,
+        names: *const snapshot.Store.VariableNames,
+        where_clause: types_mod.TypeWriter.WhereClause,
+    ) Allocator.Error![]const u8 {
+        const text = try @constCast(self.snapshots.?).formatPart(idx, names, where_clause);
+        defer self.gpa.free(text);
+        return report.addOwnedString(text);
     }
 
     /// Returns the operator symbol for a given method ident, or null if not an operator method.
