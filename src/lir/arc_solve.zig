@@ -1918,10 +1918,9 @@ const EntryUnit = enum(u8) {
         return @fromBackingInt(@max(@backingInt(self), @backingInt(other)));
     }
 
-    /// Whether an outcome in this state hands the unit back, where `worst` is
-    /// the most a path may have done with a unit that goes back.
-    fn handedBack(self: EntryUnit, worst: EntryUnit) bool {
-        return @backingInt(self) <= @backingInt(worst);
+    /// Whether an outcome in this state hands the unit back.
+    fn handedBack(self: EntryUnit) bool {
+        return self == .present;
     }
 };
 
@@ -2905,22 +2904,16 @@ const OutcomeSolver = struct {
             }
             if (!valid) break;
 
-            // An outcome that leaves the unit untouched hands it back, and the
-            // paths that move components spend it. When no outcome does, each
-            // component a path moves is retained instead, and the unit goes
-            // back whole.
-            var worst_handed_back: EntryUnit = .components_spent;
             var unit_iter = bit_accum.valueIterator();
             while (unit_iter.next()) |outcome| {
-                if (outcome.unit == .present) worst_handed_back = .present;
+                if (outcome.unit.handedBack()) untouched |= param_bit;
             }
-            if (worst_handed_back == .present) untouched |= param_bit;
 
             if (solved_param_count == 0) {
                 var bit_iter = bit_accum.iterator();
                 while (bit_iter.next()) |entry| {
                     try accum.put(entry.key_ptr.*, .{
-                        .remaining_on_all_paths = if (entry.value_ptr.unit.handedBack(worst_handed_back)) param_bit else 0,
+                        .remaining_on_all_paths = if (entry.value_ptr.unit.handedBack()) param_bit else 0,
                     });
                 }
             } else {
@@ -2934,7 +2927,7 @@ const OutcomeSolver = struct {
                         valid = false;
                         break;
                     };
-                    if (bit_result.unit.handedBack(worst_handed_back)) entry.value_ptr.remaining_on_all_paths |= param_bit;
+                    if (bit_result.unit.handedBack()) entry.value_ptr.remaining_on_all_paths |= param_bit;
                 }
                 if (!valid) break;
             }
@@ -2950,7 +2943,7 @@ const OutcomeSolver = struct {
                     escape_masks[stmt_index] = 0;
                     continue;
                 }
-                if (discriminant != .ambiguous and bit_escape_units[stmt_index].handedBack(worst_handed_back)) {
+                if (discriminant != .ambiguous and bit_escape_units[stmt_index].handedBack()) {
                     escape_masks[stmt_index] |= param_bit;
                 }
             }

@@ -33010,39 +33010,36 @@ demand hole, keeps its borrowed mode, and a pinned signature is never
 changed.
 
 A borrowed position of a procedure that can hand it back is owned by the base
-signature when the components the body consumes out of it hold every unit of
-it, even though they do so only on some returning paths. `push`, whose
-`Ok({ items: queue.items.append(x), used })` consumes the record's only list and
-whose `Err(Full)` leaves the record alone, owns `queue`. On a consuming path the
+signature when the components the body consumes out of it hold every unit of it,
+even though they do so only on some returning paths. `push`, whose `Ok({ items:
+queue.items.append(x), used })` consumes the record's only list and whose
+`Err(Full)` leaves the record alone, owns `queue`. On a consuming path the
 borrowed base would retain each component where the owned body takes it, so the
 two conventions cost a caller that keeps its argument the same retains. On an
-untouched path the owned body hands the parameter back
-(Outcome-Conditioned Argument Restitution), so `push(q, x) ?? q` moves `q` in
-and gets it back instead of retaining it, and the update happens in place.
-Restitution names only owned positions, so the borrowed base would never offer
-it. The rule is part of the borrow solve, not of dismantling: owning the
-parameter is a demand on it like any other, so the callers' arguments, and the
-merged borrows they pass, are solved with it. It applies to a refcounted product
-of at most 64 ownership slots or a tag union, in a procedure without a pinned
-signature whose outcome rows, solved with the parameter owned, leave it
-untouched on at least one outcome, and whose callers can use the argument
-again. A caller can when it reads the argument's value after the call, when the
-argument is a parameter of its own, which its caller may read, and when it is in
-another module, which the solve does not see. Where every caller is done with
-the value, a record built for the call for instance, the borrowed base stands
-and the call selects the owned variant, which takes the fields on every path
-because it hands nothing back. Without an untouched outcome no caller could get
-the parameter back whole, and owning it would only put it under the rule that
-retains the components every outcome moves; a function that splits a record
-into its fields on every path keeps its borrowed base, and its owned variant
-takes the fields. The rows come from the solver that later commits them, and a
-parameter it once finds untouched on no outcome stays so, since demands only
-add consumptions. Components are counted
-through nested products and through the payload of a tag union, whose variant's
-components hold the union's one unit when they hold every unit of that payload.
-A parameter with a component nothing consumes keeps its solved mode, because
-owning it would take a unit from a caller that uses that component itself
-(Borrowed Read Slots).
+untouched path the owned body hands the parameter back (Outcome-Conditioned
+Argument Restitution), so `push(q, x) ?? q` moves `q` in and gets it back
+instead of retaining it, and the update happens in place. Restitution names only
+owned positions, so the borrowed base would never offer it. The rule is part of
+the borrow solve, not of dismantling: owning the parameter is a demand on it
+like any other, so the callers' arguments, and the merged borrows they pass, are
+solved with it. It applies to a refcounted product of at most 64 ownership slots
+or a tag union, in a procedure without a pinned signature whose outcome rows,
+solved with the parameter owned, leave it untouched on at least one outcome, and
+whose callers can use the argument again. A caller can when it reads the
+argument's value after the call, when the argument is a parameter of its own,
+which its caller may read, and when it is in another module, which the solve
+does not see. Where every caller is done with the value, a record built for the
+call for instance, the borrowed base stands and the call selects the owned
+variant, which takes the fields on every path because it hands nothing back.
+Without an untouched outcome no caller could get the parameter back whole; a
+function that splits a record into its fields on every path keeps its borrowed
+base, and its owned variant takes the fields. The rows come from the solver that
+later commits them, and a parameter it once finds untouched on no outcome stays
+so, since demands only add consumptions. Components are counted through nested
+products and through the payload of a tag union, whose variant's components hold
+the union's one unit when they hold every unit of that payload. A parameter with
+a component nothing consumes keeps its solved mode, because owning it would take
+a unit from a caller that uses that component itself (Borrowed Read Slots).
 
 A borrowed position the procedure returns whole, under any name, is owned by
 the base signature when some caller consumes the result, or when another
@@ -33385,10 +33382,10 @@ container that itself moves, since each adds a retain rather than a second
 transfer of the entry unit. Only the path that moves the component is spent, so
 a function that takes a list out of its record argument, updates it, and
 rebuilds the record on success restitutes the untouched record on failure.
-When every outcome's paths move a component, as when a function takes a field
-before it knows its outcome, no outcome could hand the container back whole that
-way; the components are then retained instead of moved, and every outcome
-restitutes the container, unless a path spends the container itself.
+When every outcome's paths move a component, no outcome hands the container
+back: a caller that uses it again retains it, and any other caller gives the
+callee the only unit of each component, so a list taken out of the container is
+updated in place.
 Same-value bindings preserve this transfer identity: a pure alias, a list
 reinterpretation, a nominal wrap, a dynamic copy, and a string-pattern capture
 view, whose owned unit retains through the match source, so moving the capture
@@ -34472,26 +34469,29 @@ the same backward observation solution that demotes takes, so a site in a loop
 that does not re-run the container's definition observes itself and gives
 nothing up, and a field read again after the call stays shared, as it must. A
 container with no observation after the site is not retained for it and has no
-site. A read of the container's scalar bytes observes no stored unit, but it
-does keep the container read; such reads are observed under one spare mask bit,
-so a container read only for a number afterwards still gives up every stored
-field, and a container whose pieces fill the mask treats every site as read
-again. Sites are solved for struct containers, held views and projected
-containers alike. A tag union's payload view has none. A container nothing takes
-from commits a plan for its sites alone only when it holds its unit in every
-emission, when one of its sites feeds a take, or when one of its fields dies at
-a read that keeps it (below): a borrowed parameter would otherwise earn an owned
-variant whose one difference is where a retained unit is released. The sites of
-an owned-only container apply only in the emissions that bind its root owned; in
-any other the operand keeps its ordinary whole retain, or its borrow at a
-borrowed position, as the container keeps its whole release. Each parameter
-position records the slots of its layout whose units an emission owning it
-takes: the pieces its own plan takes, the pieces its sites give up to a callee
-position that takes them, and, through a whole forward at the parameter's last
-use, what that callee position takes. A site feeds a take when the callee is
-solved in an earlier component and some piece its mask gives up overlaps those
-slots of the receiving position; the receiver then holds the only unit of a
-field it takes, which is what the owned variant exists for.
+site. A container needs no field read of its own to have one: a record only
+passed on, first to a helper that takes one of its lists and then to one that
+reads another, gives the first helper that list. A read of the container's
+scalar bytes observes no stored unit, but it does keep the container read; such
+reads are observed under one spare mask bit, so a container read only for a
+number afterwards still gives up every stored field, and a container whose
+pieces fill the mask treats every site as read again. Sites are solved for
+struct containers, held views and projected containers alike. A tag union's
+payload view has none. A container nothing takes from commits a plan for its
+sites alone only when it holds its unit in every emission, when one of its sites
+feeds a take, or when one of its fields dies at a read that keeps it (below): a
+borrowed parameter would otherwise earn an owned variant whose one difference is
+where a retained unit is released. The sites of an owned-only container apply
+only in the emissions that bind its root owned; in any other the operand keeps
+its ordinary whole retain, or its borrow at a borrowed position, as the
+container keeps its whole release. Each parameter position records the slots of
+its layout whose units an emission owning it takes: the pieces its own plan
+takes, the pieces its sites give up to a callee position that takes them, and,
+through a whole forward at the parameter's last use, what that callee position
+takes. A site feeds a take when the callee is solved in an earlier component and
+some piece its mask gives up overlaps those slots of the receiving position; the
+receiver then holds the only unit of a field it takes, which is what the owned
+variant exists for.
 
 A struct read out of the container has sites of its own where the container is
 still read, for some of that struct's slots, after a statement that consumes the

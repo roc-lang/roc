@@ -75,6 +75,29 @@ try_whole = |p, k| if (k > 1000) Err(Full) else if (k == 999) try_whole(p, k + 1
 try_part : Outer, U64 -> Try(List(U64), [Full])
 try_part = |o, k| if (k > 1000) Err(Full) else if (k == 999) try_part(o, k + 1) else Ok(o.pair.a.append(k))
 
+# Read no field of the pair, and only pass it on: first to a helper that takes
+# one list, then to one that reads the other.
+both : Pair, U64 -> List(U64)
+both = |p, k| if (k > 0) both(p, k - 1) else {
+	a = push_a(p, 1)
+	if count_b(p, 1) > 1000 [] else a
+}
+
+both_wrapped : Pair, U64 -> List(U64)
+both_wrapped = |p, k| if (k > 0) both_wrapped(p, k - 1) else {
+	a = push_wrapped(if (k > 1000) Nothing else Wrap(p, 1), 1)
+	if count_b(p, 1) > 1000 [] else a
+}
+
+# One branch gives away the record in the state whole, the other updates a list
+# two records deeper.
+advance : Inside, U64 -> [Done(Only), More(Inside)]
+advance = |i, k| if (k > 1000) Done(i.only) else {
+	only = i.only
+	a = only_push(only, 1)
+	More({ ..i, only: { ..only, pair: { ..only.pair, a } } })
+}
+
 nested : Outer, U64 -> Outer
 nested = |s, k| if (k == 0) s else {
 	pair = s.pair
@@ -138,6 +161,18 @@ only_passed = |s, k| if (k == 0) s else if k % 2 == 0 {
 	only_passed({ pair: { a, b }, n: k }, k - 1)
 }
 
+pair_passed : Outer, U64 -> Outer
+pair_passed = |s, k| if (k == 0) s else {
+	a = if k % 2 == 0 both(s.pair, 1) else both_wrapped(s.pair, 1)
+	pair_passed({ ..s, pair: { ..s.pair, a } }, k - 1)
+}
+
+advanced : Inside, U64 -> Inside
+advanced = |s, k| if (k == 0) s else match advance(s, k) {
+	Done(only) => { only, m: k }
+	More(next) => advanced(next, k - 1)
+}
+
 inside_passed : Inside, U64 -> Inside
 inside_passed = |s, k| if (k == 0) s else {
 	a = if k % 2 == 0 inside_push(s, 1) else inside_push_held(s, 1)
@@ -193,7 +228,8 @@ outer! = |name, case, n| {
 		4 => passed_read(s, 20)
 		5 => passed_push(s, 20)
 		6 => failed_whole(s, 20)
-		_ => failed_part(s, 20)
+		7 => failed_part(s, 20)
+		_ => pair_passed(s, 20)
 	}
 	report(name, before, Host.alloc_count!(), end.pair, end.other)
 }
@@ -218,12 +254,12 @@ only! = |n| {
 	report("only", before, Host.alloc_count!(), end.pair, [])
 }
 
-inside! : U64 => Str
-inside! = |n| {
+inside! : Str, U64, U64 => Str
+inside! = |name, case, n| {
 	s = { only: { pair: start(n).pair, n }, m: n }
 	before = Host.alloc_count!()
-	end = inside_passed(s, 20)
-	report("inside", before, Host.alloc_count!(), end.only.pair, [])
+	end = if (case == 0) inside_passed(s, 20) else advanced(s, 20)
+	report(name, before, Host.alloc_count!(), end.only.pair, [])
 }
 
 deep! : U64 => Str
@@ -246,9 +282,11 @@ run! = |input| {
 		outer!("passed push", 5, n),
 		outer!("failed whole", 6, n),
 		outer!("failed part", 7, n),
+		outer!("only passed", 8, n),
 		tagged!(n),
 		only!(n),
-		inside!(n),
+		inside!("inside", 0, n),
+		inside!("advanced", 1, n),
 		deep!(n),
 	]
 	Str.join_with(cases, ", ")

@@ -6279,7 +6279,21 @@ fn computeInto(
                         try candidate.reads.append(gpa, deferred.read);
                     }
                 }
-                if (candidate.reads.items.len == 0) continue;
+                // A container no field of which is read by name can still give
+                // some of them up where it moves whole, while a later whole
+                // use reads the others.
+                const first_use = if (candidate.reads.items.len != 0)
+                    candidate.reads.items[0].stmt
+                else if (candidate.whole_uses.items.len >= 2)
+                    candidate.whole_uses.items[0]
+                else
+                    continue;
+                if (candidate.reads.items.len == 0) {
+                    const moves = for (candidate.whole_uses.items) |stmt| {
+                        if (wholeMoveSite(store, solution, &analysis, operand_benefits, local, entry.view, stmt) != null) break true;
+                    } else false;
+                    if (!moves) continue;
+                }
 
                 // An owned canonicalized read whose representative holds a take
                 // is materialized as an owned same-value alias of that
@@ -6372,7 +6386,7 @@ fn computeInto(
                 }
                 whole_use_reads.clearRetainingCapacity();
                 if (!entry.view and union_root == null) {
-                    const reader = stmt_proc[@backingInt(candidate.reads.items[0].stmt)].get() orelse continue;
+                    const reader = stmt_proc[@backingInt(first_use)].get() orelse continue;
                     for (candidate.whole_uses.items) |stmt| {
                         const reads = wholeUseReads(store, layouts, solution, &read_summary, &analysis, @fromBackingInt(@intCast(reader)), local, stmt);
                         try whole_use_reads.append(gpa, reads);
@@ -6409,10 +6423,8 @@ fn computeInto(
                     try read_masks.append(gpa, mask);
                 }
 
-                if (candidate.reads.items.len == 0) dismantleInvariant("field-take candidate had no field projection");
-                const first_read = @backingInt(candidate.reads.items[0].stmt);
-                const owner = stmt_proc[first_read].get() orelse continue;
-                if (shared_stmts.isSet(first_read)) continue;
+                const owner = stmt_proc[@backingInt(first_use)].get() orelse continue;
+                if (shared_stmts.isSet(@backingInt(first_use))) continue;
                 if (!joins_ready[owner]) {
                     joins_ready[owner] = true;
                     try collectProcJoinBodies(gpa, store, solution.procStatements(@fromBackingInt(@intCast(owner))), &proc_joins[owner], &proc_join_param_bodies[owner]);
