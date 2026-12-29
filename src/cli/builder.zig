@@ -456,7 +456,8 @@ fn selectUtf8KernelBitcode(ptr_width: u16, kernel: builtins.utf8.Kernel) ?[]cons
 test "core builtin roots include common LLVM declarations" {
     const common_roots = [_][:0]const u8{
         BuiltinFn.int_to_str.symbolName(),
-        BuiltinFn.int_from_str.symbolName(),
+        BuiltinFn.u32_from_str.symbolName(),
+        BuiltinFn.i64_from_str.symbolName(),
         BuiltinFn.list_concat.symbolName(),
         BuiltinFn.list_incref_single_thread.symbolName(),
         BuiltinFn.list_decref_with_single_thread.symbolName(),

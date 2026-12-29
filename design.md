@@ -3845,6 +3845,13 @@ cleans up definitions and aliases whose final reachability is only visible
 after app calls have been resolved. Both passes preserve real definitions for
 builtin calls that the application can inline.
 
+Numeric parsing keeps the destination type in the builtin symbol for both
+whole strings and prefixes. A runtime width switch would make every parser
+reachable unless the optimizer inlined it at every call. Integer destinations
+share a single scan of the sign and unsigned magnitude; only the final range
+check and store depend on the destination. F32 and F64 share the unrounded
+mantissa scan but round directly to their own precision.
+
 The `Crypto` builtins' SHA-256 compresses with the target's SHA-256
 instructions exactly when the CPU features the target's builtins are compiled
 with carry them (the x86 SHA extension with SSSE3, or the ARMv8 `sha2`
