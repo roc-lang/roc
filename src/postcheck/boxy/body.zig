@@ -795,6 +795,8 @@ const AliasStep = struct {
     module: ModuleIndex,
     lookup: ExprId,
     vars: []const checked.CheckedTypeId,
+    /// The closed row nodes of the alias's type.
+    row_nodes: []const checked.CheckedTypeId = &.{},
     params: []const static_dispatch.EvidenceParamRecord,
     literal_requirements: []const checked.LiteralRequirement = &.{},
     /// The alias's function type over `vars`, which relates them to a use
@@ -5769,7 +5771,10 @@ pub const Builder = struct {
     /// `rootThunk`'s callable.
     fn composeRootThunk(self: *Builder, root: checked.ComptimeRootId) Allocator.Error!Word {
         const argument = self.view.view.compile_time_roots.root(root).literal_argument orelse invariant("a literal argument root records no literal argument");
-        return try self.composeDictionary(try self.program.rootThunkEntry(self.module, root, try self.convert(argument.ty)), &.{});
+        // The root is at a closed type of its own, whatever this body's scope
+        // binds.
+        const value_ty = try self.program.converter().convert(self.module, argument.ty, .{ .module = self.module, .vars = &.{}, .bound = &.{} });
+        return try self.composeDictionary(try self.program.rootThunkEntry(self.module, root, value_ty), &.{});
     }
 
     /// The literal arguments of `worker` whose scheme takes `bound`, for an
@@ -6165,6 +6170,7 @@ pub const Builder = struct {
                                 .through_alias => invariant("alias-scope evidence accompanies only an alias instantiation"),
                             },
                             .args = self.edgeArgs(edge),
+                            .row_nodes = self.edgeRowNodes(edge),
                         });
                     },
                     .structural => invariant("a literal argument's edge instantiates no procedure"),
@@ -6172,7 +6178,7 @@ pub const Builder = struct {
                 const callee = try self.program.templateRefScope(procedure.template);
                 const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
                 return switch (node.instantiation) {
-                    .alias => try self.enterLiteralAliasTarget(node, callee),
+                    .alias => try self.enterLiteralAliasTarget(node, callee, self.edgeRowNodeUse(edge)),
                     .monomorphic, .callable, .derived_from_callable => switch (node.nested) {
                         .resolved => try self.enterSubstitutedWorkerFrame(callee, subst, table.nestedEvidence(node), edge, switch (node.instantiation) {
                             .callable, .derived_from_callable => |callable| .{ .function = callable },
@@ -6292,10 +6298,26 @@ pub const Builder = struct {
     /// A literal frame borrows the checked substitution. It has no runtime
     /// arguments, result representation, or hidden descriptor table to build.
     fn enterSubstitutedWorkerFrame(self: *Builder, callee: WorkerId, subst: []const checked.CheckedTypeId, evidence: []const static_dispatch.CheckedEvidence, edge: checked.LiteralEdge, callable: DeferredDictionaries.Callable) Allocator.Error![]const checked.LiteralRequirement {
+        return try self.enterWorkerFrame(callee, subst, evidence, edge, callable, self.edgeRowNodeUse(edge));
+    }
+
+    /// `enterSubstitutedWorkerFrame`, the callee's closed row nodes standing
+    /// for what `row_node_use` has there.
+    fn enterWorkerFrame(self: *Builder, callee: WorkerId, subst: []const checked.CheckedTypeId, evidence: []const static_dispatch.CheckedEvidence, edge: checked.LiteralEdge, callable: DeferredDictionaries.Callable, row_node_use: RowNodeUse) Allocator.Error![]const checked.LiteralRequirement {
         const target = self.program.worker(callee).*;
         const arena = self.program.arena.allocator();
         const variables = target.scheme_vars[0 .. target.scheme_vars.len - target.row_nodes.len];
-        const env = try types.LazySubstitution.init(arena, target.module, variables, try self.program.keptSubstitution(callee, subst), self.module, self.env, .{ .module = target.module, .vars = &.{}, .bound = &.{} });
+        const row_nodes: []const checked.CheckedTypeId = switch (target.key) {
+            .template => |key| blk: {
+                const templates = self.program.module(key.module).view.checked_procedure_templates;
+                break :blk templates.templateClosedRowNodes(&templates.templates.items()[@backingInt(key.template)]);
+            },
+            // A field's declared type closes no row by inference.
+            .default => &.{},
+            .adapter, .lambda, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use => invariant("a literal argument's edge instantiates a worker with no checked scheme"),
+        };
+        const variable_env = try types.LazySubstitution.init(arena, target.module, variables, try self.program.keptSubstitution(callee, subst), self.module, self.env, .{ .module = target.module, .vars = &.{}, .bound = &.{} });
+        const env = try types.LazySubstitution.withRowNodes(arena, variable_env, target.module, row_nodes, row_node_use.actuals, row_node_use.module, row_node_use.env);
         var requirements = self.ownScopeRequirements(callee, &.{});
         requirements.env = env;
         var dictionaries = try self.deferredDictionaries(evidence, requirements, target.dictionary_params.len);
@@ -6323,8 +6345,10 @@ pub const Builder = struct {
     }
 
     /// A dispatch through an exact alias retains every lexical evidence frame,
-    /// but substitutes none of the aliases' unrelated type arguments.
-    fn enterLiteralAliasTarget(self: *Builder, node: static_dispatch.EvidenceNode, callee: WorkerId) Allocator.Error![]const checked.LiteralRequirement {
+    /// but substitutes none of the aliases' unrelated type arguments. An
+    /// alias has the type of its forwarded lookup, so the target's closed row
+    /// nodes are what the dispatch has there (`row_node_use`).
+    fn enterLiteralAliasTarget(self: *Builder, node: static_dispatch.EvidenceNode, callee: WorkerId, row_node_use: RowNodeUse) Allocator.Error![]const checked.LiteralRequirement {
         const table = self.view.view.static_dispatch_plans;
         var alias_step = self.aliasTargetFirstStep(node);
         var subst: []const checked.CheckedTypeId = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
@@ -6358,7 +6382,7 @@ pub const Builder = struct {
                     .alias => |alias| alias_step = self.callableEvalAliasStep(alias.module, alias.template),
                     .worker => |target| {
                         if (target != callee) invariant("an alias's forwarded lookup reaches another target");
-                        return try self.enterSubstitutedWorkerFrame(callee, subst, evidence, .{ .use = lookup }, .{ .function = self.bodies().exprType(lookup) });
+                        return try self.enterWorkerFrame(callee, subst, evidence, .{ .use = lookup }, .{ .function = self.bodies().exprType(lookup) }, row_node_use);
                     },
                     .callable_eval => invariant("an exact procedure alias reaches a computed callable"),
                 },
@@ -6373,7 +6397,8 @@ pub const Builder = struct {
     fn enterAliasFrame(self: *Builder, alias: AliasCallee, site: ExprId) Allocator.Error![]const checked.LiteralRequirement {
         const alias_step = self.callableEvalAliasStep(alias.module, alias.template);
         const evidence = self.view.view.static_dispatch_plans.siteEvidence(site) orelse &.{};
-        const env = try types.LazySubstitution.init(self.program.arena.allocator(), alias_step.module, alias_step.vars, self.siteSubstitution(site), self.module, self.env, .{ .module = alias_step.module, .vars = &.{}, .bound = &.{} });
+        const variable_env = try types.LazySubstitution.init(self.program.arena.allocator(), alias_step.module, alias_step.vars, self.siteSubstitution(site), self.module, self.env, .{ .module = alias_step.module, .vars = &.{}, .bound = &.{} });
+        const env = try types.LazySubstitution.withRowNodes(self.program.arena.allocator(), variable_env, alias_step.module, alias_step.row_nodes, self.edgeRowNodes(self.useEdge(site)), self.module, self.env);
         const requirements: ParamContext = .{ .module = alias_step.module, .params = alias_step.params, .env = env };
         const deferred_dicts = try self.deferredDictionaries(evidence, requirements, alias_step.params.len);
         const args = self.view.view.checked_procedure_templates.literalEdgeArgs(self.useEdge(site));
@@ -6400,6 +6425,7 @@ pub const Builder = struct {
         subst: []const checked.CheckedTypeId,
         evidence: []const static_dispatch.CheckedEvidence,
         args: []const checked.LiteralArgSource,
+        row_nodes: []const checked.CheckedTypeId,
     };
 
     /// The use or construction `site` makes of a generalized local.
@@ -6408,6 +6434,7 @@ pub const Builder = struct {
             .subst = self.siteSubstitution(site),
             .evidence = self.view.view.static_dispatch_plans.siteEvidence(site) orelse &.{},
             .args = self.view.view.checked_procedure_templates.literalEdgeArgs(self.useEdge(site)),
+            .row_nodes = self.edgeRowNodes(self.useEdge(site)),
         };
     }
 
@@ -6417,10 +6444,13 @@ pub const Builder = struct {
     fn enterLocalScopeFrame(self: *Builder, declaring: *const types.ModuleView, scope_id: checked.DispatchScopeId, use: LocalFrameUse) Allocator.Error![]const checked.LiteralRequirement {
         const arena = self.program.arena.allocator();
         const scheme = try self.localSchemeIn(declaring, scope_id);
+        const templates = declaring.view.checked_procedure_templates;
+        const row_nodes = templates.scopeClosedRowNodes(&templates.dispatch_scopes.items()[@backingInt(scope_id)]);
+        const variable_env = try types.LazySubstitution.init(arena, declaring.index, scheme.scheme_vars, use.subst, self.module, self.env, self.env);
         const context: ParamContext = .{
             .module = declaring.index,
             .params = scheme.params,
-            .env = try types.LazySubstitution.init(arena, declaring.index, scheme.scheme_vars, use.subst, self.module, self.env, self.env),
+            .env = try types.LazySubstitution.withRowNodes(arena, variable_env, declaring.index, row_nodes, use.row_nodes, self.module, self.env),
         };
         const deferred_dicts = try self.deferredDictionaries(use.evidence, context, scheme.dictionaries.len);
         if (use.args.len != scheme.literal_requirements.len) invariant("a local scope's use has no literal arguments for its literal_requirements");
@@ -10375,6 +10405,7 @@ pub const Builder = struct {
             .module = module,
             .lookup = lookup,
             .vars = lower.poolSlice(checked.CheckedTypeId, templates.scheme_vars_pool.items(), scope.scheme_vars),
+            .row_nodes = templates.scopeClosedRowNodes(&scope),
             .params = lower.poolSlice(static_dispatch.EvidenceParamRecord, templates.evidence_params_pool.items(), scope.evidence_params),
             .literal_requirements = templates.scopeLiteralRequirements(&scope),
         };
@@ -10395,6 +10426,7 @@ pub const Builder = struct {
             .module = module_index,
             .lookup = template.forwarded_lookup.get() orelse invariant("a method's alias binding is not an exact procedure alias"),
             .vars = lower.poolSlice(checked.CheckedTypeId, templates.scheme_vars_pool.items(), wrapper_template.scheme_vars),
+            .row_nodes = templates.templateClosedRowNodes(&wrapper_template),
             .params = lower.poolSlice(static_dispatch.EvidenceParamRecord, templates.evidence_params_pool.items(), wrapper_template.evidence_params),
             .literal_requirements = templates.templateLiteralRequirements(&wrapper_template),
             .fn_ty = template.checked_fn_root,
@@ -11066,6 +11098,24 @@ pub const Builder = struct {
             .literal, .node, .pattern_base, .requirement, .canonical, .omission => edge,
         };
         return self.view.view.checked_procedure_templates.literalEdgeArgs(mapped);
+    }
+
+    /// What the closed row nodes of the scheme that edge `edge` of this
+    /// body's module instantiates stand for there (`edgeArgs`).
+    fn edgeRowNodes(self: *const Builder, edge: checked.LiteralEdge) []const checked.CheckedTypeId {
+        const mapped: checked.LiteralEdge = switch (edge) {
+            .use => |expr| self.useEdge(expr),
+            .literal, .node, .pattern_base, .requirement, .canonical, .omission => edge,
+        };
+        return self.view.view.checked_procedure_templates.literalEdgeRowNodes(mapped);
+    }
+
+    /// The closed row nodes an instantiation gives its callee, read in the
+    /// scope of the site that instantiates it.
+    const RowNodeUse = struct { actuals: []const checked.CheckedTypeId, module: ModuleIndex, env: types.Env };
+
+    fn edgeRowNodeUse(self: *const Builder, edge: checked.LiteralEdge) RowNodeUse {
+        return .{ .actuals = self.edgeRowNodes(edge), .module = self.module, .env = self.env };
     }
 
     /// Redirect an immediately returned call or constructor from its fresh

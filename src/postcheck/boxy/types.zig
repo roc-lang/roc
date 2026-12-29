@@ -551,6 +551,13 @@ pub const LazySubstitution = struct {
         return .{ .module = module, .vars = &.{}, .bound = &.{}, .lazy_substitution = frame };
     }
 
+    /// `env`, where each closed row node `row_nodes` of `module` is also the
+    /// type `actuals` an instantiation gives it, read in `source_module` and
+    /// `source` (design.md "Uncommitted Tag Tails").
+    pub fn withRowNodes(arena: Allocator, env: Env, module: ModuleIndex, row_nodes: []const checked.CheckedTypeId, actuals: []const checked.CheckedTypeId, source_module: ModuleIndex, source: Env) Allocator.Error!Env {
+        return try init(arena, module, row_nodes, actuals, source_module, source, env);
+    }
+
     fn binding(converter: Converter, module: ModuleIndex, ty: checked.CheckedTypeId, original: Env) ?struct { source: Source, descend: bool = false } {
         var env = original;
         while (env.lazy_substitution) |frame| {

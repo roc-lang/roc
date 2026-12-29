@@ -2476,7 +2476,16 @@ pub const Program = struct {
         defer walk.deinit();
         var found: std.ArrayList(checked.CheckedTypeId) = .empty;
         defer found.deinit(self.allocator);
-        try walk.append(template.checked_fn_root, evidence_params, checked_scheme_vars, sealed_slots, &found);
+        // A literal argument root is at the closed type its edge has, which no
+        // use instantiates further.
+        const literal_argument = switch (template.body) {
+            .entry_wrapper => |wrapper| blk: {
+                const view = self.module(module_index).view;
+                break :blk view.compile_time_roots.root(view.entry_wrappers.get(wrapper).root).kind == .literal_argument;
+            },
+            .checked_body, .intrinsic_wrapper, .unimplemented => false,
+        };
+        if (!literal_argument) try walk.append(template.checked_fn_root, evidence_params, checked_scheme_vars, sealed_slots, &found);
         std.debug.assert(std.mem.eql(checked.CheckedTypeId, found.items, published));
     }
 
