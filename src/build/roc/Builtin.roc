@@ -26144,8 +26144,7 @@ sort_range = |items, scratch, start, len, min_run, compare_items| {
 	var $items = both_items
 	var $scratch = both_scratch
 	if compare_items(list_get_unsafe($items, mid - 1), list_get_unsafe($items, mid)) == After {
-		$scratch = sort_copy_range($scratch, 0, $items, start, len)
-		(merged, merged_scratch) = sort_merge($items, start, $scratch, 0, half, len, compare_items)
+		(merged, merged_scratch) = sort_merge($items, $scratch, start, half, len, compare_items)
 		$items = merged
 		$scratch = merged_scratch
 	}
@@ -26186,7 +26185,11 @@ sort_quick = |items, scratch, initial_start, initial_len, initial_from_scratch, 
 		} else {
 			list_get_unsafe($items, sort_pivot($items, $start, $start + eighth * 4, $start + eighth * 7, eighth, compare_items))
 		}
-		parts = sort_partition($items, $scratch, $start, $len, $from_scratch, pivot, $take_same, compare_items)
+		parts = if $take_same {
+			sort_partition($items, $scratch, $start, $len, True, pivot, True, compare_items)
+		} else {
+			sort_partition($items, $scratch, $start, $len, $from_scratch, pivot, False, compare_items)
+		}
 		$items = parts.items
 		$scratch = parts.scratch
 		before_len = parts.taken
@@ -26299,50 +26302,26 @@ sort_pivot = |items, a_start, b_start, c_start, len, compare_items| {
 
 # ---- Merging ---------------------------------------------------------------
 
-# Merges the sorted runs `src[src_start..][..left_len]` and the rest of
-# `src[src_start..][..len]` into `dest[dest_start..]`, a different list.
-sort_merge : List(item), U64, List(item), U64, U64, U64, (item, item -> [Before, Same, After]) -> (List(item), List(item))
-sort_merge = |dest, dest_start, src, src_start, left_len, len, compare_items| {
-	var $dest = dest
-	var $left = src_start
-	var $left_end = plus_infallible(src_start, left_len)
-	var $right = $left_end
-	var $right_end = plus_infallible(src_start, len)
-	var $out = dest_start
-	var $out_end = plus_infallible(dest_start, len)
-	while $left < $left_end and $right < $right_end {
-		# Each step takes the least item left and the greatest. There are no more
-		# steps than the shorter run has items, so every slot read is in its run
-		# whatever the comparator answers.
-		left_len_now = minus_infallible($left_end, $left)
-		right_len_now = minus_infallible($right_end, $right)
-		var $steps = if (left_len_now < right_len_now) left_len_now else right_len_now
-		while $steps > 0 {
-			take_right = if (compare_items(list_get_unsafe(src, $left), list_get_unsafe(src, $right)) == After) 1 else 0
-			least = if (take_right == 1) $right else $left
-			$dest = list_move_in_unsafe($dest, $out, list_move_out_unsafe(src, least))
-			$right = plus_infallible($right, take_right)
-			$left = plus_infallible($left, minus_infallible(1, take_right))
-			$out = plus_infallible($out, 1)
-			left_last = minus_infallible($left_end, 1)
-			right_last = minus_infallible($right_end, 1)
-			take_left = if (compare_items(list_get_unsafe(src, left_last), list_get_unsafe(src, right_last)) == After) 1 else 0
-			greatest = if (take_left == 1) left_last else right_last
-			$out_end = minus_infallible($out_end, 1)
-			$dest = list_move_in_unsafe($dest, $out_end, list_move_out_unsafe(src, greatest))
-			$left_end = minus_infallible($left_end, take_left)
-			$right_end = minus_infallible($right_end, minus_infallible(1, take_left))
-			$steps = minus_infallible($steps, 1)
-		}
+# Merges the sorted runs `items[start..][..left_len]` and the rest of
+# `items[start..][..len]`, with `scratch[0..][..left_len]` as scratch.
+sort_merge : List(item), List(item), U64, U64, U64, (item, item -> [Before, Same, After]) -> (List(item), List(item))
+sort_merge = |items, scratch, start, left_len, len, compare_items| {
+	var $items = items
+	left_items = sort_copy_range(scratch, 0, items, start, left_len)
+	var $left = 0
+	var $right = plus_infallible(start, left_len)
+	end = plus_infallible(start, len)
+	# The next slot to fill comes before `$right` by as many items as the left run
+	# has left, so an item of the right run is never overwritten before its turn.
+	while $left < left_len and $right < end {
+		take_right = if (compare_items(list_get_unsafe(left_items, $left), list_get_unsafe($items, $right)) == After) 1 else 0
+		least = if (take_right == 1) list_move_out_unsafe($items, $right) else list_move_out_unsafe(left_items, $left)
+		$items = list_move_in_unsafe($items, minus_infallible(plus_infallible($left, $right), left_len), least)
+		$right = plus_infallible($right, take_right)
+		$left = plus_infallible($left, minus_infallible(1, take_right))
 	}
-	if $left > $left_end or $right > $right_end {
-		# The two ends took the same item, which only a comparator that
-		# contradicts itself makes them do. Any order will do, so keep `src`'s.
-		return (sort_copy_range($dest, dest_start, src, src_start, len), src)
-	}
-	# At most one of the runs has items left.
-	rest = if ($left < $left_end) $left else $right
-	(sort_copy_range($dest, $out, src, rest, minus_infallible($out_end, $out)), src)
+	# What the right run has left is already in place.
+	(sort_copy_range($items, minus_infallible(plus_infallible($left, $right), left_len), left_items, $left, minus_infallible(left_len, $left)), left_items)
 }
 
 unsigned_plus_try : item, item -> Try(item, [Overflow])
