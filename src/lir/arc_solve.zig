@@ -799,8 +799,6 @@ pub const Solution = struct {
         return self.unique_seed_masks[index];
     }
 
-    /// Whether `proc` receives the argument at `position` owned, or could take
-    /// some of it in a variant that does.
     /// Whether `proc` owns `position` only because it consumes something read
     /// out of it, and no outcome convention hands that parameter back whole.
     /// A caller can then keep the parts the procedure never reads, as at a
@@ -815,6 +813,8 @@ pub const Solution = struct {
         return true;
     }
 
+    /// Whether `proc` receives the argument at `position` owned, or could take
+    /// some of it in a variant that does.
     pub fn couldTakeArg(self: *const Solution, proc: LIR.LirProcSpecId, position: usize) bool {
         const bit = arc_sig.paramBit(position) orelse return false;
         if (self.sigOf(proc).paramMode(position) == .owned) return true;
@@ -1646,7 +1646,7 @@ pub fn solveWithOptions(
         while (true) {
             changed.clearRetainingCapacity();
             try demandConsumedMergedBorrows(&solver, &param_graph, &binding, &merged_borrows, &merged_defs, call_of_target, &changed);
-            try demandHandedBackParams(&solver, &handed_back, &outcomes, &changed);
+            try demandHandedBackParams(&solver, &param_graph, &handed_back, &outcomes, &changed);
             if (changed.items.len == 0) break;
             try propagateDemands(&solver, &param_graph, &changed);
             try updateBindings(&solver, &binding_updates, &binding, changed.items);
@@ -5192,6 +5192,8 @@ const CalleeReads = struct {
     solver: *const Solver,
     /// Solved positions, by `Position.key`.
     solved: std.AutoHashMapUnmanaged(u64, u64) = .empty,
+    /// Built for the first position solved.
+    walk: ?arc_read_slots.ReadWalk = null,
 
     const Position = struct {
         proc: u32,
@@ -5206,6 +5208,30 @@ const CalleeReads = struct {
     /// slots start at `base`, on to `to`.
     const Forward = struct { to: Position, slots: arc_read_slots.ParamSlots, base: u32, within: u64 };
 
+    /// Receives a position's reads and forwards from the walk.
+    const Recorder = struct {
+        solver: *const Solver,
+        reads: *u64,
+        forwards: *std.ArrayList(Forward),
+
+        pub fn holds(self: Recorder, target: LIR.LocalId) arc_read_slots.ReadWalk.Holds {
+            const part = self.solver.domain.indexOf(target) orelse return .representation;
+            if (self.solver.demand[part]) return .owned;
+            return switch (self.solver.defs[part]) {
+                .borrow_capable => .borrowed,
+                .borrow_many, .immortal, .none, .multi, .fresh => .owned,
+            };
+        }
+
+        pub fn read(self: Recorder, _: u32, slots: u64) void {
+            self.reads.* |= slots;
+        }
+
+        pub fn forward(self: Recorder, _: u32, call: *const arc_read_slots.DirectCall, position: usize, slots: arc_read_slots.ParamSlots, member: arc_read_slots.ReadWalk.Member) Allocator.Error!void {
+            try self.forwards.append(self.solver.allocator, .{ .to = .{ .proc = @backingInt(call.proc), .index = @intCast(position) }, .slots = slots, .base = member.base, .within = member.slots });
+        }
+    };
+
     /// A position being solved: the slots its procedure reads itself, and
     /// where it forwards the parameter.
     const Fact = struct { position: Position, reads: u64, forwards_start: u32, forwards_end: u32 };
@@ -5214,6 +5240,7 @@ const CalleeReads = struct {
 
     fn deinit(self: *CalleeReads) void {
         self.solved.deinit(self.solver.allocator);
+        if (self.walk) |*walk| walk.deinit(self.solver.allocator);
     }
 
     /// The slots of `local`, an argument of `call`, that the call may read.
@@ -5272,7 +5299,7 @@ const CalleeReads = struct {
 
     /// What the procedure at `position` does with its parameter. A position it
     /// owns, lends back, or whose signature is fixed reads every slot.
-    fn factOf(self: *const CalleeReads, position: Position, forwards: *std.ArrayList(Forward)) Allocator.Error!Fact {
+    fn factOf(self: *CalleeReads, position: Position, forwards: *std.ArrayList(Forward)) Allocator.Error!Fact {
         const solver = self.solver;
         const allocator = solver.allocator;
         const start: u32 = @intCast(forwards.items.len);
@@ -5287,77 +5314,14 @@ const CalleeReads = struct {
         if (spec.arcBody() == null or solver.pinned.isSet(position.proc) or sig.paramMode(position.index) == .owned) return fact;
         if (sig.ret_mode == .borrowed and (sig.ret_lenders & bit) != 0) return fact;
         const param = GuardedList.at(solver.store.getLocalSpan(spec.args), position.index);
-        if (arc_read_slots.trackedSlotCount(solver.store, solver.layouts, param) == null) return fact;
-
-        // The parameter and the borrows of it: the slots each reads, and where
-        // its own slots start when it is a product.
-        const Member = struct { local: LIR.LocalId, slots: u64, base: ?u32 };
-        const Named = struct {
-            members: std.ArrayList(Member) = .empty,
-            found: ?Member = null,
-
-            fn note(named: *@This(), local: LIR.LocalId) void {
-                for (named.members.items) |member| {
-                    if (member.local == local) named.found = member;
-                }
-            }
-        };
-        var named: Named = .{};
-        defer named.members.deinit(allocator);
-        try named.members.append(allocator, .{ .local = param, .slots = every, .base = 0 });
+        const slot_count = arc_read_slots.trackedSlotCount(solver.store, solver.layouts, param) orelse return fact;
+        if (self.walk == null) self.walk = try .init(allocator, solver.store, solver.layouts);
+        const walk = &self.walk.?;
+        walk.reset();
+        try walk.follow(allocator, param, 0, slot_count);
         fact.reads = 0;
-        // Statements come in an order that visits a binding's definition
-        // before its uses.
-        for (solver.proc_stmts.of(position.proc)) |stmt_id| {
-            const stmt = solver.store.getCFStmtImmediate(stmt_id);
-            named.found = null;
-            body_clone.forEachStmtRead(solver.store, stmt.*, &named, Named.note);
-            const member = named.found orelse continue;
-            if (stmt.* == .assign_call) {
-                const call = &stmt.assign_call;
-                const args = solver.store.getLocalSpan(call.args);
-                for (0..GuardedList.borrowLen(args)) |index| {
-                    const arg = GuardedList.at(args, index);
-                    const passed = for (named.members.items) |other| {
-                        if (other.local == arg) break other;
-                    } else continue;
-                    const slots = if (passed.base != null and arc_read_slots.trackedSlotCount(solver.store, solver.layouts, arg) != null)
-                        arc_read_slots.ParamSlots.of(solver.store, solver.layouts, call, index)
-                    else
-                        null;
-                    if (slots) |held| {
-                        try forwards.append(allocator, .{ .to = .{ .proc = @backingInt(call.proc), .index = @intCast(index) }, .slots = held, .base = passed.base.?, .within = passed.slots });
-                    } else {
-                        fact.reads |= passed.slots;
-                    }
-                }
-                continue;
-            }
-            if (stmt.* == .assign_ref and stmt.assign_ref.op.kind != .discriminant) {
-                const op = stmt.assign_ref.op;
-                const part = solver.domain.indexOf(stmt.assign_ref.target) orelse continue;
-                var held: Member = .{ .local = stmt.assign_ref.target, .slots = member.slots, .base = null };
-                if (OperandPlaces.isSameValue(op)) {
-                    held.base = member.base;
-                } else if (op.kind == .field and member.base != null and arc_read_slots.trackedSlotCount(solver.store, solver.layouts, op.source) != null) {
-                    held.slots &= std.math.shl(u64, arc_read_slots.fieldSlots(solver.store, solver.layouts, op.source, op.index, stmt.assign_ref.target), member.base.?);
-                    held.base = member.base.? + arc_dismantle.ProductFields.of(solver.store, solver.layouts, op.source).?.slotBase(op.index);
-                }
-                const borrows = !solver.demand[part] and switch (solver.defs[part]) {
-                    .borrow_capable => true,
-                    .borrow_many, .immortal, .none, .multi, .fresh => false,
-                };
-                if (borrows) {
-                    try named.members.append(allocator, held);
-                } else {
-                    fact.reads |= held.slots;
-                }
-                continue;
-            }
-            for (named.members.items) |other| {
-                if (body_clone.stmtReadsLocal(solver.store, stmt.*, other.local)) fact.reads |= other.slots;
-            }
-        }
+        const context: Recorder = .{ .solver = solver, .reads = &fact.reads, .forwards = forwards };
+        for (solver.proc_stmts.of(position.proc)) |stmt| try walk.visit(allocator, solver.store.getCFStmtImmediate(stmt), context);
         fact.forwards_end = @intCast(forwards.items.len);
         return fact;
     }
@@ -5629,8 +5593,10 @@ const ReusedArguments = struct {
 /// caller that keeps its argument nothing on those outcomes, and lets a caller
 /// that needs it again only on the others move its unit in and get it back
 /// (design.md "Mode Specialization"). Appends each newly demanded parameter to
-/// `demanded`.
-fn demandHandedBackParams(solver: *Solver, params: *HandedBackParams, outcomes: *OutcomeSolver, demanded: *std.ArrayList(u32)) SolveError!void {
+/// `demanded`. A parameter the procedure already owns for the parts it consumes
+/// takes its arguments whole instead, so that each can come back whole, and
+/// each newly demanded argument is appended.
+fn demandHandedBackParams(solver: *Solver, graph: *const ParamModeGraph, params: *HandedBackParams, outcomes: *OutcomeSolver, demanded: *std.ArrayList(u32)) SolveError!void {
     const containers = params.containers.items;
     for (containers) |*container| container.consumed = 0;
     for (params.reads.items) |read| {
@@ -5645,10 +5611,12 @@ fn demandHandedBackParams(solver: *Solver, params: *HandedBackParams, outcomes: 
         switch (container.source) {
             .payload => |payload| containers[payload.container].consumed |= payload.slots,
             .param => |index| {
-                if (container.never_handed_back or solver.demand[index] or !paramIsBorrowed(solver, index)) continue;
+                if (container.never_handed_back) continue;
                 const proc_index = solver.param_proc[index].get().?;
-                if (solver.sigs[proc_index].ret_mode == .borrowed) continue;
                 const position = solver.param_position.get(index);
+                const owns_parts = solver.owned_parts[proc_index] & arc_sig.paramBit(position).? != 0;
+                if (!owns_parts and (solver.demand[index] or !paramIsBorrowed(solver, index))) continue;
+                if (solver.sigs[proc_index].ret_mode == .borrowed) continue;
                 if (params.arguments == null) params.arguments = try ReusedArguments.init(solver);
                 if (!try params.arguments.?.at(solver, proc_index, position)) {
                     container.never_handed_back = true;
@@ -5658,6 +5626,16 @@ fn demandHandedBackParams(solver: *Solver, params: *HandedBackParams, outcomes: 
                 const untouched = try outcomes.solveProc(.{ .solver = solver }, @fromBackingInt(proc_index), solver.proc_stmts.of(proc_index), bit) orelse 0;
                 if ((untouched & bit) == 0) {
                     container.never_handed_back = true;
+                    continue;
+                }
+                if (owns_parts) {
+                    solver.owned_parts[proc_index] &= ~bit;
+                    const key = proc_index * arc_sig.tracked_param_count + position;
+                    for (graph.edges[graph.offsets[key]..graph.offsets[key + 1]]) |arg| {
+                        if (solver.demand[arg]) continue;
+                        solver.demand[arg] = true;
+                        try demanded.append(solver.allocator, arg);
+                    }
                     continue;
                 }
                 solver.demand[index] = true;

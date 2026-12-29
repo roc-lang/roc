@@ -3,8 +3,9 @@
 //! For each product parameter ARC solves as borrowed, or as owned only for
 //! the parts its procedure consumes, the refcounted
 //! ownership slots the procedure's body may read: the slots of the fields it
-//! reads, and the read slots of every position it forwards the parameter to.
-//! Any other use of the parameter reads every slot. A caller may then give
+//! reads, and the read slots of every position it forwards the parameter, or a
+//! product read out of it, to. Any other use of the parameter, or of such a
+//! product, reads every slot it holds. A caller may then give
 //! away a field its callee never reads before the call, and pass the rest of
 //! the container. Where a signature owns such a parameter, the call moves
 //! only the units of the slots the callee reads.
@@ -18,8 +19,10 @@ const layout_mod = @import("layout");
 const arc_sig = @import("arc_sig.zig");
 const arc_dismantle = @import("arc_dismantle.zig");
 const arc_solve = @import("arc_solve.zig");
+const body_clone = @import("body_clone.zig");
 
 const LIR = core.LIR;
+const OptionalU32 = collections.OptionalU32;
 const LirStore = core.LirStore;
 const GuardedList = collections.GuardedList;
 const Allocator = std.mem.Allocator;
@@ -170,10 +173,137 @@ pub const Entry = struct {
     }
 };
 
+/// Follows some parameters of one procedure, and every product the procedure
+/// borrows out of them, through its statements, and reports what each
+/// statement reads of them. Statements are visited in an order that reaches a
+/// statement only after the statements that dominate it, so a binding's one
+/// definition comes before its uses.
+///
+/// `context` answers and receives, with a parameter named by its `entry`:
+/// `holds(target)`, how the procedure holds what it reads into `target`;
+/// `read(entry, slots)`, a read of the parameter's slots `slots`; and
+/// `forward(entry, call, position, slots, member)`, a call that passes
+/// `member` on, whose slots lie in the callee's parameter as `slots` says.
+pub const ReadWalk = struct {
+    store: *const LirStore,
+    layouts: *const layout_mod.Store,
+    /// The member each local is.
+    member_of: []OptionalU32,
+    members: std.ArrayList(Member) = .empty,
+
+    /// A parameter or a product borrowed out of one.
+    pub const Member = struct {
+        local: LIR.LocalId,
+        entry: u32,
+        /// The parameter's slots the product holds, and the first of them.
+        slots: u64,
+        base: u32,
+    };
+
+    pub const Holds = enum {
+        /// The target reads its source in place.
+        borrowed,
+        /// The target holds a unit of its own.
+        owned,
+        /// The target holds nothing refcounted, or only a copy of a list's
+        /// representation.
+        representation,
+    };
+
+    pub fn init(gpa: Allocator, store: *const LirStore, layouts: *const layout_mod.Store) Allocator.Error!ReadWalk {
+        const member_of = try gpa.alloc(OptionalU32, store.localCount());
+        @memset(member_of, .none);
+        return .{ .store = store, .layouts = layouts, .member_of = member_of };
+    }
+
+    pub fn deinit(self: *ReadWalk, gpa: Allocator) void {
+        gpa.free(self.member_of);
+        self.members.deinit(gpa);
+    }
+
+    /// Forget the followed parameters, before another procedure.
+    pub fn reset(self: *ReadWalk) void {
+        for (self.members.items) |member| self.member_of[@backingInt(member.local)] = .none;
+        self.members.clearRetainingCapacity();
+    }
+
+    /// Follow `param`, whose ownership slots number `slot_count`.
+    pub fn follow(self: *ReadWalk, gpa: Allocator, param: LIR.LocalId, entry: u32, slot_count: u32) Allocator.Error!void {
+        try self.add(gpa, .{ .local = param, .entry = entry, .slots = allSlots(slot_count), .base = 0 });
+    }
+
+    fn add(self: *ReadWalk, gpa: Allocator, member: Member) Allocator.Error!void {
+        try self.members.append(gpa, member);
+        self.member_of[@backingInt(member.local)] = .some(@intCast(self.members.items.len - 1));
+    }
+
+    pub fn memberOf(self: *const ReadWalk, local: LIR.LocalId) ?Member {
+        return self.members.items[self.member_of[@backingInt(local)].get() orelse return null];
+    }
+
+    pub fn visit(self: *ReadWalk, gpa: Allocator, stmt: *const LIR.CFStmt, context: anytype) Allocator.Error!void {
+        switch (stmt.*) {
+            .assign_call => |*call| {
+                const args = self.store.getLocalSpan(call.args);
+                for (0..GuardedList.borrowLen(args)) |position| {
+                    const member = self.memberOf(GuardedList.at(args, position)) orelse continue;
+                    if (ParamSlots.of(self.store, self.layouts, call, position)) |slots| {
+                        try context.forward(member.entry, call, position, slots, member);
+                    } else {
+                        context.read(member.entry, member.slots);
+                    }
+                }
+            },
+            .assign_ref => |assign| {
+                const member = self.memberOf(assign.op.source) orelse return;
+                const read = switch (assign.op.kind) {
+                    .local => if (sameSlots(self.store, assign.target, assign.op.source)) member else return context.read(member.entry, member.slots),
+                    .field => field: {
+                        const slots = fieldSlots(self.store, self.layouts, assign.op.source, assign.op.index, assign.target) << @intCast(member.base);
+                        // A field that can sit in a recursion box is read
+                        // through that box, whatever the target holds of it.
+                        const boxable = ProductFields.of(self.store, self.layouts, assign.op.source).?.at(assign.op.index).boxable;
+                        if (boxable) return context.read(member.entry, slots);
+                        break :field Member{ .local = assign.target, .entry = member.entry, .slots = slots, .base = @min(@ctz(slots), 63) };
+                    },
+                    .nominal, .discriminant, .tag_payload, .tag_payload_struct, .list_reinterpret => return context.read(member.entry, member.slots),
+                };
+                if (read.slots == 0) return;
+                switch (context.holds(assign.target)) {
+                    .representation => return,
+                    .owned => return context.read(member.entry, read.slots),
+                    .borrowed => {},
+                }
+                // A binding of another shape than the slots it holds, or one
+                // that several statements define, reads all it holds.
+                if (self.memberOf(assign.target)) |other| {
+                    context.read(other.entry, other.slots);
+                    return context.read(member.entry, read.slots);
+                }
+                if (trackedSlotCount(self.store, self.layouts, assign.target)) |count| {
+                    if (count == @popCount(read.slots)) return self.add(gpa, .{ .local = assign.target, .entry = read.entry, .slots = read.slots, .base = read.base });
+                }
+                context.read(member.entry, read.slots);
+            },
+            else => {
+                const Mentions = struct {
+                    walk: *const ReadWalk,
+                    context: @TypeOf(context),
+
+                    fn note(mentions: @This(), local: LIR.LocalId) void {
+                        const member = mentions.walk.memberOf(local) orelse return;
+                        mentions.context.read(member.entry, member.slots);
+                    }
+                };
+                body_clone.forEachStmtRead(self.store, stmt.*, Mentions{ .walk = self, .context = context }, Mentions.note);
+            },
+        }
+    }
+};
+
 /// The tracked parameters of every procedure and the positions each
-/// forwards its parameter to. A producer fills `entries[i].mask` with
-/// the slots the parameter's own reads touch and records each forwarding
-/// call (`addForward`). Signatures can still turn borrowed positions owned
+/// forwards its parameter, or a product read out of it, to. `summarize`
+/// records them from each procedure's statements. Signatures can still turn borrowed positions owned
 /// while dismantle solves call-graph components, callees first, so each
 /// component's masks are solved once its signatures are final
 /// (`publishComponent`): a caller then reads only final rows, and a call
@@ -183,19 +313,24 @@ pub const Summary = struct {
     /// First entry of each procedure; a procedure's entries are consecutive
     /// and ordered by position.
     first_entry: []u32 = &.{},
-    /// Forwarding calls, grouped by the entry that makes them.
-    forwards: std.ArrayList(Forward) = .empty,
-    /// First forward of each entry, once `finishForwards` has run.
-    forward_starts: []u32 = &.{},
+    /// Forwarding calls, by the entry that makes them.
+    forwards: collections.CsrGroups(Forward) = .{},
     /// Each procedure's progress through `publishComponent`.
     states: []ProcState = &.{},
 
     pub const Forward = struct {
-        from: u32,
         /// The callee's entry for the forwarded position.
         to: u32,
-        /// Where the forwarded parameter's slots lie in the callee's.
+        /// Where the forwarded product's slots lie in the callee's parameter.
         slots: ParamSlots,
+        /// The forwarded product's first slot in the entry's parameter.
+        base: u32,
+
+        /// The entry's slots the callee reads, where it reads `param_reads`
+        /// of its own parameter.
+        fn reads(self: Forward, store: *const LirStore, param_reads: u64) u64 {
+            return self.slots.read(store, param_reads).? << @intCast(self.base);
+        }
     };
 
     pub const ProcState = enum(u8) { pending, solving, published };
@@ -240,7 +375,6 @@ pub const Summary = struct {
         self.entries.deinit(gpa);
         self.forwards.deinit(gpa);
         gpa.free(self.first_entry);
-        gpa.free(self.forward_starts);
         gpa.free(self.states);
     }
 
@@ -258,47 +392,74 @@ pub const Summary = struct {
         return null;
     }
 
-    /// Record that entry `from` passes its parameter to `call`'s callee at
-    /// `position`. False means the call may read every slot: the position is
-    /// not a tracked parameter, or the call does not say how the two
-    /// parameters' slots correspond. Entries must record their forwards in
-    /// entry order.
-    pub fn addForward(
+    /// Record what each procedure's statements read of its entries' slots, and
+    /// where they forward them.
+    pub fn summarize(
         self: *Summary,
         gpa: Allocator,
         store: *const LirStore,
         layouts: *const layout_mod.Store,
-        from: u32,
-        call: *const DirectCall,
-        position: usize,
-    ) Allocator.Error!bool {
-        const slots = ParamSlots.of(store, layouts, call, position) orelse return false;
-        const spec = store.getProcSpecImmediate(call.proc);
-        if (spec.external) {
-            const reads = publishedReads(store, spec, position) orelse return false;
-            const entry = &self.entries.items[from];
-            entry.mask |= slots.read(store, reads).? & allSlots(entry.slot_count);
-            return true;
+        rc_local: []const bool,
+        solution: *const arc_solve.Solution,
+    ) Allocator.Error!void {
+        if (self.entries.items.len == 0) return;
+        var forwards = collections.CsrGroups(Forward).Builder.init(self.entries.items.len);
+        defer forwards.deinit(gpa);
+        var walk = try ReadWalk.init(gpa, store, layouts);
+        defer walk.deinit(gpa);
+        const context: Recorder = .{ .summary = self, .gpa = gpa, .store = store, .rc_local = rc_local, .solution = solution, .forwards = &forwards };
+        for (0..self.first_entry.len - 1) |proc_index| {
+            const entries = self.entriesOf(proc_index);
+            if (entries.len == 0) continue;
+            const proc: LIR.LirProcSpecId = @fromBackingInt(@intCast(@as(u32, @intCast(proc_index))));
+            const params = store.getLocalSpan(store.getProcSpecImmediate(proc).args);
+            walk.reset();
+            for (entries, self.first_entry[proc_index]..) |entry, index| {
+                try walk.follow(gpa, GuardedList.at(params, entry.position), @intCast(index), entry.slot_count);
+            }
+            for (solution.procStatements(proc)) |stmt| {
+                try walk.visit(gpa, store.getCFStmtImmediate(stmt), context);
+                // A restitution boundary hands each restituted parameter back
+                // to the caller whole.
+                const restituted = solution.restitutionParamsAt(stmt);
+                if (restituted == 0) continue;
+                for (entries) |*entry| {
+                    if (restituted & arc_sig.paramBit(entry.position).? != 0) entry.readsAll();
+                }
+            }
         }
-        const to = self.entryAt(@backingInt(call.proc), position) orelse return false;
-        if (self.forwards.items.len != 0 and self.forwards.items[self.forwards.items.len - 1].from > from) {
-            base.invariant("ARC read-slot forwards were recorded out of entry order", .{});
-        }
-        try self.forwards.append(gpa, .{ .from = from, .to = to, .slots = slots });
-        return true;
+        self.forwards = try forwards.build(gpa);
     }
 
-    /// Index the recorded forwards by the entry that makes them.
-    pub fn finishForwards(self: *Summary, gpa: Allocator) Allocator.Error!void {
-        self.forward_starts = try gpa.alloc(u32, self.entries.items.len + 1);
-        @memset(self.forward_starts, 0);
-        for (self.forwards.items) |forward| self.forward_starts[forward.from + 1] += 1;
-        for (1..self.forward_starts.len) |index| self.forward_starts[index] += self.forward_starts[index - 1];
-    }
+    /// Receives a procedure's reads and forwards from the walk.
+    const Recorder = struct {
+        summary: *Summary,
+        gpa: Allocator,
+        store: *const LirStore,
+        rc_local: []const bool,
+        solution: *const arc_solve.Solution,
+        forwards: *collections.CsrGroups(Forward).Builder,
 
-    fn forwardsOf(self: *const Summary, entry_index: usize) []const Forward {
-        return self.forwards.items[self.forward_starts[entry_index]..self.forward_starts[entry_index + 1]];
-    }
+        pub fn holds(self: Recorder, target: LIR.LocalId) ReadWalk.Holds {
+            if (!self.rc_local[@backingInt(target)] or self.solution.isRepresentationListField(target)) return .representation;
+            return if (self.solution.isBorrowed(target) and self.solution.mergeSourcesOf(target).len == 0) .borrowed else .owned;
+        }
+
+        pub fn read(self: Recorder, entry: u32, slots: u64) void {
+            self.summary.entries.items[entry].mask |= slots;
+        }
+
+        pub fn forward(self: Recorder, entry: u32, call: *const DirectCall, position: usize, slots: ParamSlots, member: ReadWalk.Member) Allocator.Error!void {
+            const spec = self.store.getProcSpecImmediate(call.proc);
+            if (spec.external) {
+                const reads = if (publishedReads(self.store, spec, position)) |published| slots.read(self.store, published) else null;
+                return self.read(entry, if (reads) |known| known << @intCast(member.base) & member.slots else member.slots);
+            }
+            // A position without an entry may read every slot.
+            const to = self.summary.entryAt(@backingInt(call.proc), position) orelse return self.read(entry, member.slots);
+            try self.forwards.add(self.gpa, entry, .{ .to = to, .slots = slots, .base = member.base });
+        }
+    };
 
     /// Whether the final signature of `proc` lends its borrowed `position`
     /// back through the result, whose readers read any slot of it.
@@ -352,10 +513,10 @@ pub const Summary = struct {
         for (procs) |proc_index| {
             for (self.first_entry[proc_index]..self.first_entry[proc_index + 1]) |entry_index| {
                 const entry = &self.entries.items[entry_index];
-                for (self.forwardsOf(entry_index)) |forward| {
+                for (self.forwards.group(entry_index)) |forward| {
                     const target = self.entries.items[forward.to];
                     switch (self.states[target.proc]) {
-                        .published => entry.mask |= forward.slots.read(store, target.mask).?,
+                        .published => entry.mask |= forward.reads(store, target.mask),
                         .solving => intra = true,
                         .pending => base.invariant("ARC read slots forwarded into a component solved later", .{}),
                     }
@@ -370,11 +531,11 @@ pub const Summary = struct {
             changed = false;
             for (procs) |proc_index| {
                 for (self.first_entry[proc_index]..self.first_entry[proc_index + 1]) |entry_index| {
-                    for (self.forwardsOf(entry_index)) |forward| {
+                    for (self.forwards.group(entry_index)) |forward| {
                         const target = self.entries.items[forward.to];
                         if (self.states[target.proc] != .solving) continue;
                         const entry = &self.entries.items[entry_index];
-                        const merged = entry.mask | forward.slots.read(store, target.mask).?;
+                        const merged = entry.mask | forward.reads(store, target.mask);
                         if (merged == entry.mask) continue;
                         entry.mask = merged;
                         entry.roundToPieces();

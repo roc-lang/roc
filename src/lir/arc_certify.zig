@@ -7467,18 +7467,19 @@ const Certifier = struct {
 
     /// Each read-slot row of the current signature names every refcounted
     /// slot its parameter's body reads: the slots of each field it reads,
-    /// and the read slots of each borrowed position it forwards the
-    /// parameter to, which no callee lends back. A list field read copies
-    /// only the field's saved descriptor, so the list it binds reads the
-    /// field's slots wherever it is used for more than that representation.
-    /// Any other use of the parameter or of an alias of it may read every
-    /// slot.
+    /// and the read slots of each position it forwards the parameter to,
+    /// which no callee lends back. A product read out of the parameter is
+    /// followed as the parameter is, within the slots it holds. A list field
+    /// read copies only the field's saved descriptor, so the list it binds
+    /// reads the field's slots wherever it is used for more than that
+    /// representation. Any other use of the parameter or of a part of it may
+    /// read every slot the part holds.
     fn certifyReadSlotRows(self: *Certifier, proc: LIR.LirProcSpec, proc_stmts: []const LIR.CFStmtId) CertifyError!void {
         const rows = self.sigs.readSlotsOf(self.current_proc);
         if (rows.len == 0) return;
         const params = self.store.getLocalSpan(proc.args);
-        var aliases = std.AutoHashMapUnmanaged(u32, void).empty;
-        defer aliases.deinit(self.allocator);
+        var parts = std.AutoHashMapUnmanaged(u32, ParamPart).empty;
+        defer parts.deinit(self.allocator);
         var list_reads = std.AutoHashMapUnmanaged(u32, u64).empty;
         defer list_reads.deinit(self.allocator);
         for (rows) |row| {
@@ -7488,20 +7489,27 @@ const Certifier = struct {
                 return self.fail("read-slot row named parameter position {d}, which is no tracked product", .{row.position});
             }
             const refcounted = try arc_read_slots.refcountedSlots(self.allocator, self.store, self.layouts, param);
-            aliases.clearRetainingCapacity();
-            try aliases.put(self.allocator, @backingInt(param), {});
+            parts.clearRetainingCapacity();
+            try parts.put(self.allocator, @backingInt(param), .{ .slots = ~@as(u64, 0), .first = 0 });
             while (true) {
-                var added = false;
+                var changed = false;
                 for (proc_stmts) |stmt_id| {
                     const stmt = self.store.getCFStmtImmediate(stmt_id);
-                    if (stmt.* != .assign_ref or stmt.assign_ref.op.kind != .local) continue;
-                    if (!aliases.contains(@backingInt(stmt.assign_ref.op.source))) continue;
-                    // An alias with other slots already reads every slot.
-                    if (!arc_read_slots.sameSlots(self.store, stmt.assign_ref.target, param)) continue;
-                    if ((try aliases.getOrPut(self.allocator, @backingInt(stmt.assign_ref.target))).found_existing) continue;
-                    added = true;
+                    if (stmt.* != .assign_ref) continue;
+                    const assign = stmt.assign_ref;
+                    const source = parts.get(@backingInt(assign.op.source)) orelse continue;
+                    const read = self.partRead(source, assign, row.position) orelse continue;
+                    const entry = try parts.getOrPut(self.allocator, @backingInt(assign.target));
+                    if (!entry.found_existing) {
+                        entry.value_ptr.* = read;
+                    } else {
+                        const merged = entry.value_ptr.merge(read);
+                        if (std.meta.eql(merged, entry.value_ptr.*)) continue;
+                        entry.value_ptr.* = merged;
+                    }
+                    changed = true;
                 }
-                if (!added) break;
+                if (!changed) break;
             }
             // A list field read out of the struct copies only the field's
             // saved descriptor. The list reads the field's slots where it is
@@ -7514,8 +7522,8 @@ const Certifier = struct {
                     if (stmt.* != .assign_ref) continue;
                     const assign = stmt.assign_ref;
                     if (!self.isListRepresentation(assign.target)) continue;
-                    const slots: u64 = if (aliases.contains(@backingInt(assign.op.source)) and assign.op.kind == .field)
-                        arc_read_slots.fieldSlots(self.store, self.layouts, assign.op.source, assign.op.index, assign.target)
+                    const slots: u64 = if (assign.op.kind == .field and parts.contains(@backingInt(assign.op.source)))
+                        parts.get(@backingInt(assign.op.source)).?.held(arc_read_slots.fieldSlots(self.store, self.layouts, assign.op.source, assign.op.index, assign.target))
                     else if (list_reads.get(@backingInt(assign.op.source))) |source_slots| switch (assign.op.kind) {
                         .local, .list_reinterpret, .nominal => source_slots,
                         .field, .discriminant, .tag_payload, .tag_payload_struct => continue,
@@ -7539,11 +7547,12 @@ const Certifier = struct {
                                 .field, .discriminant, .tag_payload, .tag_payload_struct => slots,
                             };
                         }
-                        if (!aliases.contains(@backingInt(assign.op.source))) continue;
+                        const source = parts.get(@backingInt(assign.op.source)) orelse continue;
+                        // The target is followed in its own right.
+                        if (self.partRead(source, assign, row.position) != null) continue;
                         break :blk switch (assign.op.kind) {
-                            .local => if (arc_read_slots.sameSlots(self.store, assign.target, param)) continue else ~@as(u64, 0),
-                            .field => if (self.isListRepresentation(assign.target)) 0 else self.viewReadSlots(assign, row.position),
-                            .discriminant, .tag_payload, .tag_payload_struct, .list_reinterpret, .nominal => ~@as(u64, 0),
+                            .field => if (self.isListRepresentation(assign.target)) 0 else source.held(self.viewReadSlots(assign, row.position)),
+                            .local, .discriminant, .tag_payload, .tag_payload_struct, .list_reinterpret, .nominal => source.slots,
                         };
                     },
                     .assign_call => |*call| blk: {
@@ -7553,13 +7562,13 @@ const Certifier = struct {
                         for (0..GuardedList.borrowLen(args)) |position| {
                             const arg = GuardedList.at(args, position);
                             if (list_reads.get(@backingInt(arg))) |slots| read |= slots;
-                            if (!aliases.contains(@backingInt(arg))) continue;
+                            const part = parts.get(@backingInt(arg)) orelse continue;
                             const bit = arc_sig.paramBit(position) orelse {
-                                read = ~@as(u64, 0);
+                                read |= part.slots;
                                 continue;
                             };
                             const lent_back = callee_sig.ret_mode == .borrowed and (callee_sig.ret_lenders & bit) != 0;
-                            read |= if (lent_back) ~@as(u64, 0) else self.directReadSlots(call, position) orelse ~@as(u64, 0);
+                            read |= if (lent_back) part.slots else if (self.directReadSlots(call, position)) |slots| part.held(slots) else part.slots;
                         }
                         break :blk read;
                     },
@@ -7570,7 +7579,7 @@ const Certifier = struct {
                         var read: u64 = 0;
                         for (0..GuardedList.borrowLen(args)) |position| {
                             const arg = GuardedList.at(args, position);
-                            if (aliases.contains(@backingInt(arg))) read = ~@as(u64, 0);
+                            if (parts.get(@backingInt(arg))) |part| read |= part.slots;
                             const slots = list_reads.get(@backingInt(arg)) orelse continue;
                             const representation_only = position < 64 and
                                 (representation & (@as(u64, 1) << @intCast(position))) != 0;
@@ -7581,11 +7590,11 @@ const Certifier = struct {
                     .dyn => |dyn| blk: {
                         // Counting one field in its slot reads that field.
                         const op = self.store.stmtRow(dyn.data);
-                        if (op == .count_field and aliases.contains(@backingInt(op.count_field.base))) {
+                        if (op == .count_field) if (parts.get(@backingInt(op.count_field.base))) |part| {
                             const base_local = op.count_field.base;
-                            break :blk arc_read_slots.fieldSlots(self.store, self.layouts, base_local, op.count_field.field, base_local);
-                        }
-                        break :blk AliasMention.readBy(self.store, stmt, &aliases, &list_reads);
+                            break :blk part.held(arc_read_slots.fieldSlots(self.store, self.layouts, base_local, op.count_field.field, base_local));
+                        };
+                        break :blk PartMention.readBy(self.store, stmt, &parts, &list_reads);
                     },
                     .init_uninitialized,
                     .assign_literal,
@@ -7614,7 +7623,7 @@ const Certifier = struct {
                     .jump,
                     .ret,
                     .crash,
-                    => AliasMention.readBy(self.store, stmt, &aliases, &list_reads),
+                    => PartMention.readBy(self.store, stmt, &parts, &list_reads),
                 };
                 if (read & refcounted & ~row.slots != 0) {
                     return self.fail("parameter position {d} reads refcounted slots its read-slot row omits", .{row.position});
@@ -7623,8 +7632,47 @@ const Certifier = struct {
         }
     }
 
-    /// The slots of a parameter at `position` that its field read `assign`
-    /// reads. An owned parameter's unread slots start out claimed, so a view
+    /// Slots of a parameter that a binding holds: the parameter itself, an
+    /// alias of it, or a product read out of it.
+    const ParamPart = struct {
+        slots: u64,
+        /// The first of them, or null when the binding holds different parts
+        /// on different paths, so that every use reads all of `slots`.
+        first: ?u32,
+
+        /// The parameter's slots that `own`, a set of the binding's, names.
+        fn held(self: ParamPart, own: u64) u64 {
+            const first = self.first orelse return self.slots;
+            return std.math.shl(u64, own, first) & self.slots;
+        }
+
+        fn merge(self: ParamPart, other: ParamPart) ParamPart {
+            return .{ .slots = self.slots | other.slots, .first = if (self.first == other.first) self.first else null };
+        }
+    };
+
+    /// What `assign`, a read of `source`, leaves in its target, when the
+    /// target is a product whose own uses decide what the read reads: an alias
+    /// of the source, or a field of it that no recursion box holds. Null for
+    /// any other read. The slots an owned view's shell names as absent are
+    /// not part of it.
+    fn partRead(self: *const Certifier, source: ParamPart, assign: @FieldType(LIR.CFStmt, "assign_ref"), position: usize) ?ParamPart {
+        switch (assign.op.kind) {
+            .local => return if (arc_read_slots.sameSlots(self.store, assign.target, assign.op.source)) source else null,
+            .field => {
+                const first = source.first orelse return null;
+                const field = arc_dismantle.ProductFields.of(self.store, self.layouts, assign.op.source).?;
+                if (field.at(assign.op.index).boxable) return null;
+                const count = arc_read_slots.trackedSlotCount(self.store, self.layouts, assign.target) orelse return null;
+                if (count != @popCount(arc_read_slots.fieldSlots(self.store, self.layouts, assign.op.source, assign.op.index, assign.target))) return null;
+                return .{ .slots = source.held(self.viewReadSlots(assign, position)), .first = first + field.slotBase(assign.op.index) };
+            },
+            .discriminant, .tag_payload, .tag_payload_struct, .list_reinterpret, .nominal => return null,
+        }
+    }
+
+    /// The slots of its source, part of a parameter at `position`, that the
+    /// field read `assign` reads. An owned parameter's unread slots start out claimed, so a view
     /// of a field holding some of them, whose shell names them, can only be
     /// read for the others.
     fn viewReadSlots(self: *const Certifier, assign: @FieldType(LIR.CFStmt, "assign_ref"), position: usize) u64 {
@@ -7637,26 +7685,26 @@ const Certifier = struct {
         return read & ~absent;
     }
 
-    /// The slots a statement reads through the aliases of a parameter and
-    /// the lists read out of its fields.
-    const AliasMention = struct {
-        aliases: *const std.AutoHashMapUnmanaged(u32, void),
+    /// The slots a statement reads through the parts of a parameter and the
+    /// lists read out of its fields.
+    const PartMention = struct {
+        parts: *const std.AutoHashMapUnmanaged(u32, ParamPart),
         list_reads: *const std.AutoHashMapUnmanaged(u32, u64),
         read: u64 = 0,
 
         fn readBy(
             store: *const LirStore,
             stmt: LIR.CFStmt,
-            aliases: *const std.AutoHashMapUnmanaged(u32, void),
+            parts: *const std.AutoHashMapUnmanaged(u32, ParamPart),
             list_reads: *const std.AutoHashMapUnmanaged(u32, u64),
         ) u64 {
-            var mention = AliasMention{ .aliases = aliases, .list_reads = list_reads };
+            var mention = PartMention{ .parts = parts, .list_reads = list_reads };
             body_clone.forEachStmtRead(store, stmt, &mention, note);
             return mention.read;
         }
 
-        fn note(self: *AliasMention, local: LIR.LocalId) void {
-            if (self.aliases.contains(@backingInt(local))) self.read = ~@as(u64, 0);
+        fn note(self: *PartMention, local: LIR.LocalId) void {
+            if (self.parts.get(@backingInt(local))) |part| self.read |= part.slots;
             if (self.list_reads.get(@backingInt(local))) |slots| self.read |= slots;
         }
     };

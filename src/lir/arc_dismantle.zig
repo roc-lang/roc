@@ -5036,44 +5036,6 @@ fn readsThroughHeldView(analysis: *const Analysis, held: *const std.AutoHashMapU
     return false;
 }
 
-/// The slots tracked parameter `param` reads directly, from its candidate's
-/// occurrences, and a forward for each call it passes the parameter to. An
-/// occurrence that is neither reads every slot.
-fn summarizeParamReads(
-    gpa: Allocator,
-    analysis: *Analysis,
-    store: *const LirStore,
-    layouts: *const layout_mod.Store,
-    summary: *arc_read_slots.Summary,
-    entry_index: u32,
-    param: LIR.LocalId,
-) Error!void {
-    const entry = &summary.entries.items[entry_index];
-    const index = @backingInt(param);
-    switch (analysis.state[index]) {
-        // Nothing mentions the parameter.
-        .unknown => return,
-        .candidate => {},
-        .ineligible, .transparent_alias, .view => return entry.readsAll(),
-    }
-    const candidate = analysis.candidates.getPtr(index).?;
-    if (candidate.disqualified or candidate.lent_results.items.len != 0) return entry.readsAll();
-    for (candidate.reads.items) |read| entry.mask |= slotRangeMask(read.slots);
-    for (candidate.equivalenced_reads.items) |deferred| entry.mask |= slotRangeMask(deferred.read.slots);
-    for (candidate.whole_uses.items) |stmt| {
-        const node = store.getCFStmtImmediate(stmt);
-        if (node.* != .assign_call) return entry.readsAll();
-        const call = &node.assign_call;
-        const args = store.getLocalSpan(call.args);
-        for (0..GuardedList.borrowLen(args)) |position| {
-            const arg = GuardedList.at(args, position);
-            if (analysis.isView(arg) or analysis.resolveRoot(arg) != param) continue;
-            if (!arc_read_slots.sameSlots(store, arg, param) or
-                !try summary.addForward(gpa, store, layouts, entry_index, call, position)) return entry.readsAll();
-        }
-    }
-}
-
 fn slotRangeMask(range: SlotRange) u64 {
     if (range.count == 0 or range.first >= 64) return 0;
     const width = @min(range.count, 64 - range.first);
@@ -5689,24 +5651,12 @@ fn computeInto(
         candidate.own_read_count = @intCast(candidate.reads.items.len);
     }
 
-    // Classification recorded every occurrence of each borrowed product
-    // parameter on its candidate, which is all its read slots need (design.md
-    // "Borrowed Read Slots"). Each component's slots are solved once its
-    // signatures are final, before any caller is solved, so a whole use by a
-    // borrowed call observes only what its callee reads.
+    // Each component's read slots (design.md "Borrowed Read Slots") are
+    // solved once its signatures are final, before any caller is solved, so a
+    // call that borrows a container observes only what its callee reads.
     var read_summary = try arc_read_slots.Summary.init(gpa, store, layouts, rc_local, solution);
     defer read_summary.deinit(gpa);
-    for (0..read_summary.first_entry.len - 1) |proc_index| {
-        const first = read_summary.first_entry[proc_index];
-        const count = read_summary.first_entry[proc_index + 1] - first;
-        if (count == 0) continue;
-        const params = store.getLocalSpan(store.getProcSpecImmediate(@fromBackingInt(@intCast(@as(u32, @intCast(proc_index))))).args);
-        for (first..first + count) |entry_index| {
-            const param = GuardedList.at(params, read_summary.entries.items[entry_index].position);
-            try summarizeParamReads(gpa, &analysis, store, layouts, &read_summary, @intCast(entry_index), param);
-        }
-    }
-    try read_summary.finishForwards(gpa);
+    try read_summary.summarize(gpa, store, layouts, rc_local, solution);
 
     // Second phase: verify the surviving candidates' read shapes and spines,
     // and build the output.
