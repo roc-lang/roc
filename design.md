@@ -38378,6 +38378,15 @@ recursive binding that owns it. Acyclic nodes allocate no such local. This is
 graph materialization, not recovery of a discarded source binding: the checked
 module data already contains every value edge needed by the operation.
 
+LIR lowering gives a recursive binding's local a zeroed slot before its
+initializer runs, and stores the value into the slot once the initializer
+completes. The slot is an allocation of its own, reserved before the value
+exists. A value that is a `Box` with its own allocation has a slot of its own
+type, and every other value's slot is a `Box` of it. `Box(function)` is the
+erased callable itself ("Sealed Roc Object Boundary"), so it is no slot: a value
+that is an erased callable has a slot of type `Box(Box(function))`, and so does
+one that is a `Box(function)`. Both are a box whose payload is the callable.
+
 Nodes of a `ConstStore` value can be shared, and its restore keeps them shared
 without breaking the Monotype sharing invariant. Each restore owns a binding
 scope that memoizes the nodes it completed, keyed by `(module, ConstNodeId,
