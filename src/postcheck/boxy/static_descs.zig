@@ -1,9 +1,8 @@
 //! Static descriptors and names blocks (design.md "Type Descriptors", "Names
 //! Blocks").
 //!
-//! Every closed type a body needs a descriptor for gets one static
-//! descriptor, interned by the type's join-set representative, emitted as
-//! readonly static data in the runtime's descriptor format at the target's
+//! Closed types reserve descriptors by type and override scope. After demand
+//! settles, equal descriptor graphs share readonly static data at the target's
 //! pointer width. A descriptor holds no names: a type's labels and tag names
 //! are its names block, a separate node only an inspection reads, so a
 //! program that prints no value of a type emits none of its names. Each
@@ -30,6 +29,7 @@ const types = @import("types.zig");
 const Common = @import("../common.zig");
 const Layouts = @import("layouts.zig").Layouts;
 const lower = @import("lower.zig");
+const descriptor_graph = @import("descriptor_graph.zig");
 
 const Allocator = std.mem.Allocator;
 const LIR = lir_core.LIR;
@@ -58,7 +58,8 @@ pub const StaticDescs = struct {
     result: *LirProgram.Result,
     width: desc_format.PointerWidth,
     exports: std.ArrayList(StaticDataExport) = .empty,
-    /// Descriptor slot and node of each closed type, by representative.
+    descriptor_nodes: std.ArrayList(descriptor_graph.Node) = .empty,
+    /// Semantic reservations used until descriptor demand is complete.
     desc_slots: std.AutoHashMapUnmanaged(Key, Reserved) = .empty,
     name_slots: collections.DenseMapUnmanaged(NameId, Reserved) = .empty,
     pending: std.ArrayList(Pending) = .empty,
@@ -152,7 +153,7 @@ pub const StaticDescs = struct {
     /// the slots of its `Methods` node (`writeMethods`).
     method_callables: std.AutoArrayHashMapUnmanaged(Key, [3]?ExportIndex) = .empty,
 
-    /// A descriptor's identity: a type, or the recursion box around one, and
+    /// A descriptor request: a type, or the recursion box around one, and
     /// the override scope that supplies the overrides of the nominal types
     /// in its reach that no static descriptor holds on its own.
     const Key = struct { ty: TypeId, recursive_box: bool, scope: ScopeId = .none };
@@ -165,7 +166,7 @@ pub const StaticDescs = struct {
     /// whose overrides a body supplies (a method declared in a function body,
     /// or one whose requirements the body's own dictionaries discharge).
     /// Scopes are interned by content and restricted to the nominal types a
-    /// descriptor's reach names, so equal descriptors share one key.
+    /// descriptor's reach names, so unrelated overrides do not fork a request.
     pub const ScopeId = enum(u32) { none = 0, _ };
 
     /// The override callables a scope gives the closed nominal type
@@ -225,6 +226,7 @@ pub const StaticDescs = struct {
             self.allocator.free(item.relocations);
         }
         self.exports.deinit(self.allocator);
+        self.descriptor_nodes.deinit(self.allocator);
         self.desc_slots.deinit(self.allocator);
         self.name_slots.deinit(self.allocator);
         freeKeys(self.allocator, &self.dictionaries);
@@ -352,7 +354,18 @@ pub const StaticDescs = struct {
     /// (`writeMethods`). The caller owns them after.
     pub fn takeExports(self: *StaticDescs) Allocator.Error![]StaticDataExport {
         try self.writeMethods();
+        try descriptor_graph.intern(self.allocator, &self.exports, self.descriptor_nodes.items);
         return try self.exports.toOwnedSlice(self.allocator);
+    }
+
+    /// All descriptor headers, including rest and argument records. A
+    /// capture record can carry its producer's ordinal after the header.
+    fn addDescriptor(self: *StaticDescs, ends_with_ordinal: bool) Allocator.Error!Reserved {
+        const header = desc_format.TypeDesc.layout(self.width);
+        const size = header.size + @as(u32, if (ends_with_ordinal) @sizeOf(u32) else 0);
+        const reserved = try self.addSlotWithNode(size, header.alignment);
+        try self.descriptor_nodes.append(self.allocator, .{ .index = reserved.node, .kind = .descriptor });
+        return reserved;
     }
 
     /// The static-data slot holding the descriptor of closed type `ty`.
@@ -365,7 +378,7 @@ pub const StaticDescs = struct {
     fn opaqueWord(self: *StaticDescs) Allocator.Error!Reserved {
         if (self.opaque_word) |reserved| return reserved;
         const desc_layout = desc_format.TypeDesc.layout(self.width);
-        const reserved = try self.addSlotWithNode(desc_layout.size, desc_layout.alignment);
+        const reserved = try self.addDescriptor(false);
         const bytes = @constCast(self.exports.items[reserved.node].bytes);
         writeU32(bytes, desc_layout.of(.size), self.ptrSize());
         writeU32(bytes, desc_layout.of(.alignment), self.ptrSize());
@@ -497,7 +510,7 @@ pub const StaticDescs = struct {
         };
         const committed = try self.result.layouts.putNominalStructFields(fields);
         const desc_layout = desc_format.TypeDesc.layout(self.width);
-        const reserved = try self.addSlotWithNode(desc_layout.size + @as(u32, if (ends_with_ordinal) @sizeOf(u32) else 0), desc_layout.alignment);
+        const reserved = try self.addDescriptor(ends_with_ordinal);
         // A stored function's capture record names this descriptor by address.
         self.exports.items[reserved.node].distinct = if (capture_record) distinctId(reserved) else null;
         if (capture_record) if (try self.retainCaptureRecord(reserved, leading, elems, scope_id)) |ordinal| {
@@ -848,6 +861,7 @@ pub const StaticDescs = struct {
         while (entries.next()) |entry| {
             const reserved = self.desc_slots.get(entry.key_ptr.*).?;
             const methods = try self.addExport(try LirProgram.staticDataNodeSymbolName(self.allocator, @backingInt(reserved.slot), 3), methods_layout.size, self.ptrSize(), null);
+            try self.descriptor_nodes.append(self.allocator, .{ .index = methods, .kind = .methods });
             pointers.clearRetainingCapacity();
             inline for (fields, 0..) |field, index| {
                 if (entry.value_ptr[index]) |node| try pointers.append(self.allocator, .{ .offset = methods_layout.of(field), .target = node, .addend = static_callable_header });
@@ -1166,8 +1180,7 @@ pub const StaticDescs = struct {
 
     fn reserveDescriptor(self: *StaticDescs, key: Key) Allocator.Error!Reserved {
         if (self.desc_slots.get(key)) |existing| return existing;
-        const desc_layout = desc_format.TypeDesc.layout(self.width);
-        const reserved = try self.addSlotWithNode(desc_layout.size, desc_layout.alignment);
+        const reserved = try self.addDescriptor(false);
         try self.desc_slots.put(self.allocator, key, reserved);
         try self.pending.append(self.allocator, .{ .key = key, .node = reserved.node });
         return reserved;
@@ -1209,8 +1222,7 @@ pub const StaticDescs = struct {
         try appendKeyWord(self.allocator, &key, @backingInt(scope));
         for (names) |name| try appendKeyWord(self.allocator, &key, @backingInt(name));
         if (self.rest_descs.get(key.items)) |existing| return existing;
-        const desc_layout = desc_format.TypeDesc.layout(self.width);
-        const reserved = try self.addSlotWithNode(desc_layout.size, desc_layout.alignment);
+        const reserved = try self.addDescriptor(false);
         const pending_key: Key = .{ .ty = ty, .recursive_box = false, .scope = try self.restrictScope(scope, ty) };
         const omit = try self.allocator.dupe(NameId, names);
         self.pending.append(self.allocator, .{ .key = pending_key, .node = reserved.node, .omit = omit }) catch |err| {
@@ -1450,6 +1462,7 @@ pub const StaticDescs = struct {
             field_layout.alignment,
             null,
         );
+        try self.descriptor_nodes.append(self.allocator, .{ .index = entries, .kind = .fields });
         var entry_pointers: std.ArrayList(Pointer) = .empty;
         defer entry_pointers.deinit(self.allocator);
         if (refcounted_count != 0) writeU32(@constCast(self.exports.items[entries].bytes), fields_size, refcounted_count);
@@ -1529,6 +1542,7 @@ pub const StaticDescs = struct {
             variant_layout.alignment,
             null,
         );
+        try self.descriptor_nodes.append(self.allocator, .{ .index = entries, .kind = .variants });
         var entry_pointers: std.ArrayList(Pointer) = .empty;
         defer entry_pointers.deinit(self.allocator);
         const zst = try self.store.emptyRecord();
@@ -2621,6 +2635,104 @@ const TestFixture = struct {
         return self.descs.exports.items[node].bytes[desc_layout.of(field)];
     }
 };
+
+test "issue 15255: one descriptor per runtime shape, including wrappers and their entry tables" {
+    for ([_]base.target.TargetUsize{ .u32, .u64 }) |width| {
+        var fixture: TestFixture = undefined;
+        try fixture.init(width);
+        defer fixture.deinit();
+        const store = &fixture.store;
+        const descs = &fixture.descs;
+        const result = try store.primitive(.u64);
+        var roots: [2]LIR.StaticDataId = undefined;
+        for ([_]types.Primitive{ .u8, .str }, [_][]const u8{ "one", "two" }, &roots) |arg, label, *root| {
+            const function = try store.intern(.{ .function = .{ .args = &.{try store.primitive(arg)}, .ret = result, .effectful = false } });
+            const list = try store.intern(.{ .list = function });
+            const boxed = try store.intern(.{ .box = function });
+            const tuple = try store.intern(.{ .tuple = &.{ list, boxed } });
+            const name = try store.internName(label);
+            const record = try store.intern(.{ .record = .{ .fields = &.{.{ .name = name, .ty = tuple, .kind = .inline_slot }}, .ext = null } });
+            const union_ty = try store.intern(.{ .tag_union = .{ .tags = &.{.{ .name = name, .payloads = &.{record} }}, .ext = null } });
+            root.* = try descs.descriptorSlot(union_ty);
+        }
+        var data = LirProgram.FrozenStaticData{ .allocator = std.testing.allocator, .exports = try descs.takeExports() };
+        defer data.deinit();
+        // Six descriptors (Box(function) has an inspection child, unlike
+        // function), two field tables with trailers and one variant table.
+        var headers: usize = 0;
+        var tables: usize = 0;
+        var targets: [2]?LirProgram.StaticDataSymbolId = .{ null, null };
+        for (data.exports) |item| {
+            if (item.value_id) |slot| {
+                for (roots, &targets) |root, *target| {
+                    if (slot == root) target.* = item.relocations[0].target.data_symbol;
+                }
+            } else if (item.bytes.len == desc_format.TypeDesc.layout(descs.width).size) {
+                headers += 1;
+            } else {
+                tables += 1;
+            }
+            for (item.relocations) |rel| {
+                try std.testing.expectEqualStrings(data.exports[@backingInt(rel.target.data_symbol)].symbol_name, rel.target_symbol_name);
+            }
+        }
+        try std.testing.expectEqual(6, headers);
+        try std.testing.expectEqual(3, tables);
+        try std.testing.expect(targets[0] != null and targets[0] == targets[1]);
+    }
+}
+
+test "issue 15255: field indices still distinguish identical physical offsets" {
+    var fixture: TestFixture = undefined;
+    try fixture.init(.u32);
+    defer fixture.deinit();
+    const store = &fixture.store;
+    const text = try store.primitive(.str);
+    const flag = try store.primitive(.bool);
+    const number = try store.primitive(.u64);
+    for ([_][3]TypeId{ .{ number, text, flag }, .{ number, flag, text } }) |order| {
+        const record = try store.intern(.{ .record = .{ .fields = &.{
+            .{ .name = try store.internName("a"), .ty = order[0], .kind = .inline_slot },
+            .{ .name = try store.internName("b"), .ty = order[1], .kind = .inline_slot },
+            .{ .name = try store.internName("c"), .ty = order[2], .kind = .inline_slot },
+        }, .ext = null } });
+        _ = try fixture.descs.descriptorSlot(try store.intern(.{ .list = record }));
+    }
+    const count = fixture.descs.exports.items.len;
+    var data = LirProgram.FrozenStaticData{ .allocator = std.testing.allocator, .exports = try fixture.descs.takeExports() };
+    defer data.deinit();
+    // Nothing merges: the tables have different semantic-to-memory maps,
+    // and that difference reaches both records and the lists above them.
+    try std.testing.expectEqual(count, data.exports.len);
+}
+
+test "issue 15255: equal-size scalar children and distinct capture identities survive descriptor sharing" {
+    var fixture: TestFixture = undefined;
+    try fixture.init(.u32);
+    defer fixture.deinit();
+    const descs = &fixture.descs;
+    const store = &fixture.store;
+    for ([_]types.Primitive{ .i64, .u64 }) |scalar| {
+        const ty = try store.primitive(scalar);
+        _ = try descs.descriptorSlot(try store.intern(.{ .list = ty }));
+        const function = try store.intern(.{ .function = .{ .args = &.{ty}, .ret = ty, .effectful = false } });
+        // A descriptor may first be reserved as an ordinary argument record.
+        _ = try descs.argsDescriptor(1, &.{function}, .none, false);
+        _ = try descs.argsDescriptor(1, &.{function}, .none, true);
+    }
+    var data = LirProgram.FrozenStaticData{ .allocator = std.testing.allocator, .exports = try descs.takeExports() };
+    defer data.deinit();
+    var captures: usize = 0;
+    var headers: usize = 0;
+    for (data.exports) |item| {
+        if (item.distinct != null) captures += 1;
+        if (item.bytes.len == desc_format.TypeDesc.layout(descs.width).size) headers += 1;
+    }
+    try std.testing.expectEqual(2, captures);
+    // Two captures, two lists, two scalar leaves, one opaque word and one
+    // shared erased callable.
+    try std.testing.expectEqual(8, headers);
+}
 
 test "issue 14481: linked entry points follow descriptor demand, not descriptor presence" {
     var fixture: TestFixture = undefined;

@@ -21952,6 +21952,17 @@ closed. No code compares a field or tag name at runtime, and a descriptor
 holds no names at all: a type's labels and tag names are its names block
 ("Names Blocks"), which only printing a value reads.
 
+Descriptor addresses do not identify source types. Construction and demand
+use the closed type, recursion box and override scope until all methods are
+known. Within one lowering, the completed descriptors, field tables (including
+reference slots), variant tables and method tables share by their target
+bytes, alignment and ordered relocations. Children compare by infinite
+unfolding ("Recursive Type Digests"); an override must name the very same
+callable, including its captures. Inspection still takes the original type's
+names block. Type tables and capture-record descriptors carry separate
+producer identities and never participate in this sharing ("Function Values
+Of Loaded Units").
+
 #### Names Blocks
 
 A type's field labels and tag names are its names block
