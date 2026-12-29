@@ -2118,11 +2118,14 @@ pub const ConstStore = struct {
             scratch: Allocator,
             context: Context,
             image_types: ImageTypes,
-            /// The digest of each image type hashed so far.
-            types: std.AutoHashMapUnmanaged(ConstTypeId, [32]u8) = .empty,
+            /// The digest of each stored type hashed so far.
+            types: collections.DenseMapUnmanaged(ConstTypeId, [32]u8) = .empty,
+            /// The bytes of the type node being hashed.
+            type_bytes: std.ArrayList(u8) = .empty,
 
             pub fn deinit(self: *Self) void {
                 self.types.deinit(self.scratch);
+                self.type_bytes.deinit(self.scratch);
             }
 
             /// Feed the value of `root` into `hasher`, shared nodes once each.
@@ -2212,67 +2215,93 @@ pub const ConstStore = struct {
             /// each named type by its declaring module, its name, its
             /// position among that module's declarations of the name, and
             /// its arguments. A named type's backing is its declaration's,
-            /// which its declaring module's identity covers.
+            /// which its declaring module's identity covers. Each node is
+            /// hashed once, over its children's digests, however many types
+            /// share it.
             fn typeDigest(self: *Self, root: ConstTypeId) Allocator.Error![32]u8 {
                 if (self.types.get(root)) |known| return known;
-                const type_store = &self.store.type_store;
-                const scratch = self.scratch;
-                var hasher = base.Sha256.init(.{});
-                hasher.update("roc.const.type.v2");
                 var pending: std.ArrayList(ConstTypeId) = .empty;
-                defer pending.deinit(scratch);
-                try pending.append(scratch, root);
-                while (pending.pop()) |id| {
-                    const ty = type_store.get(id);
-                    hasher.update(@tagName(std.meta.activeTag(ty)));
-                    hasher.update(&[_]u8{0});
-                    // Children are pushed in reverse, so they are hashed in order.
-                    const start = pending.items.len;
-                    switch (ty) {
-                        .zst => {},
-                        .primitive => |primitive| hasher.update(@tagName(primitive)),
-                        .erased => |digest| hasher.update(std.mem.asBytes(&digest)),
-                        .list, .box => |item| try pending.append(scratch, item),
-                        .tuple => |items| {
-                            hasher.update(std.mem.asBytes(&items.len));
-                            try pending.appendSlice(scratch, type_store.typeSpan(items));
-                        },
-                        .func => |func| {
-                            try pending.appendSlice(scratch, type_store.typeSpan(func.args));
-                            try pending.append(scratch, func.ret);
-                            hasher.update(std.mem.asBytes(&func.args.len));
-                        },
-                        .record => |fields| {
-                            hasher.update(std.mem.asBytes(&fields.len));
-                            for (type_store.fieldSpan(fields)) |field| {
-                                hashBytes(&hasher, self.type_names.recordFieldLabelText(field.name));
-                                try pending.append(scratch, field.ty);
-                            }
-                        },
-                        .tag_union => |tags| {
-                            hasher.update(std.mem.asBytes(&tags.len));
-                            for (type_store.tagSpan(tags)) |tag| {
-                                hashBytes(&hasher, self.type_names.tagLabelText(tag.name));
-                                const payloads = type_store.typeSpan(tag.payloads);
-                                hasher.update(std.mem.asBytes(&payloads.len));
-                                try pending.appendSlice(scratch, payloads);
-                            }
-                        },
-                        .named => |named| {
-                            const source_decl = named.def.source_decl.get() orelse constStoreInvariant("a hashed value's nominal type names no declaring statement");
-                            hasher.update(&self.context.moduleDigest(named.named_type.module));
-                            hashBytes(&hasher, self.type_names.typeNameText(named.def.type_name));
-                            hasher.update(std.mem.asBytes(&@as(u32, self.context.declarationOrdinal(named.named_type.module, source_decl))));
-                            const args = type_store.typeSpan(named.args);
-                            hasher.update(std.mem.asBytes(&args.len));
-                            try pending.appendSlice(scratch, args);
-                        },
+                defer pending.deinit(self.scratch);
+                try pending.append(self.scratch, root);
+                while (pending.items.len > 0) {
+                    const id = pending.items[pending.items.len - 1];
+                    // A type two pending ones share is hashed by the first
+                    // to reach it.
+                    if (!self.types.contains(id)) {
+                        const waiting = pending.items.len;
+                        try self.writeTypeNode(&pending, id);
+                        if (pending.items.len > waiting) continue;
+                        var hasher = base.Sha256.init(.{});
+                        hasher.update(self.type_bytes.items);
+                        try self.types.put(self.scratch, id, hasher.finalResult());
                     }
-                    std.mem.reverse(ConstTypeId, pending.items[start..]);
+                    pending.items.len -= 1;
                 }
-                const digest = hasher.finalResult();
-                try self.types.put(scratch, root, digest);
-                return digest;
+                return self.types.get(root).?;
+            }
+
+            /// Write what names type node `id` to `type_bytes`, pushing onto
+            /// `pending` each child whose digest that still lacks.
+            fn writeTypeNode(self: *Self, pending: *std.ArrayList(ConstTypeId), id: ConstTypeId) Allocator.Error!void {
+                const type_store = &self.store.type_store;
+                const ty = type_store.get(id);
+                self.type_bytes.clearRetainingCapacity();
+                try self.type_bytes.appendSlice(self.scratch, "roc.const.type.v2");
+                try self.writeTypeText(@tagName(std.meta.activeTag(ty)));
+                switch (ty) {
+                    .zst => {},
+                    .primitive => |primitive| try self.writeTypeText(@tagName(primitive)),
+                    .erased => |digest| try self.type_bytes.appendSlice(self.scratch, std.mem.asBytes(&digest)),
+                    .list, .box => |item| try self.writeChildType(pending, item),
+                    .tuple => |items| try self.writeChildTypes(pending, items),
+                    .func => |func| {
+                        try self.writeChildTypes(pending, func.args);
+                        try self.writeChildType(pending, func.ret);
+                    },
+                    .record => |fields| {
+                        try self.writeTypeCount(fields.len);
+                        for (type_store.fieldSpan(fields)) |field| {
+                            try self.writeTypeText(self.type_names.recordFieldLabelText(field.name));
+                            try self.writeChildType(pending, field.ty);
+                        }
+                    },
+                    .tag_union => |tags| {
+                        try self.writeTypeCount(tags.len);
+                        for (type_store.tagSpan(tags)) |tag| {
+                            try self.writeTypeText(self.type_names.tagLabelText(tag.name));
+                            try self.writeChildTypes(pending, tag.payloads);
+                        }
+                    },
+                    .named => |named| {
+                        const source_decl = named.def.source_decl.get() orelse constStoreInvariant("a hashed value's nominal type names no declaring statement");
+                        try self.type_bytes.appendSlice(self.scratch, &self.context.moduleDigest(named.named_type.module));
+                        try self.writeTypeText(self.type_names.typeNameText(named.def.type_name));
+                        try self.writeTypeCount(self.context.declarationOrdinal(named.named_type.module, source_decl));
+                        try self.writeChildTypes(pending, named.args);
+                    },
+                }
+            }
+
+            fn writeTypeCount(self: *Self, count: u32) Allocator.Error!void {
+                try self.type_bytes.appendSlice(self.scratch, std.mem.asBytes(&count));
+            }
+
+            fn writeTypeText(self: *Self, text: []const u8) Allocator.Error!void {
+                try self.writeTypeCount(@intCast(text.len));
+                try self.type_bytes.appendSlice(self.scratch, text);
+            }
+
+            fn writeChildTypes(self: *Self, pending: *std.ArrayList(ConstTypeId), children: ConstRange) Allocator.Error!void {
+                try self.writeTypeCount(children.len);
+                for (self.store.type_store.typeSpan(children)) |child| try self.writeChildType(pending, child);
+            }
+
+            fn writeChildType(self: *Self, pending: *std.ArrayList(ConstTypeId), child: ConstTypeId) Allocator.Error!void {
+                if (self.types.getPtrConst(child)) |digest| {
+                    try self.type_bytes.appendSlice(self.scratch, digest);
+                } else {
+                    try pending.append(self.scratch, child);
+                }
             }
         };
     }
@@ -2766,6 +2795,22 @@ test "a hashed image covers its type: equal blocks at other tag names, nominal t
     var edited_key: [32]u8 = @splat(0x33);
     edited_key[0] = 0x11;
     try std.testing.expectEqual(celsius, try fixture.hash(try fixture.nominal(edited_key, "Celsius", 13)));
+
+    // A tuple's items count in order, and whether two items share a node
+    // does not: pairs of pairs 64 deep hash one node a level.
+    const types = &store.type_store;
+    const byte = try types.append(.{ .primitive = .u8 });
+    const other_byte = try types.append(.{ .primitive = .u8 });
+    const word = try types.append(.{ .primitive = .u16 });
+    const shared = try types.append(.{ .tuple = try types.appendTypeSpan(&.{ byte, byte }) });
+    const apart = try types.append(.{ .tuple = try types.appendTypeSpan(&.{ byte, other_byte }) });
+    const byte_first = try types.append(.{ .tuple = try types.appendTypeSpan(&.{ byte, word }) });
+    const word_first = try types.append(.{ .tuple = try types.appendTypeSpan(&.{ word, byte }) });
+    try std.testing.expectEqual(try fixture.hash(shared), try fixture.hash(apart));
+    try std.testing.expect(!std.meta.eql(try fixture.hash(byte_first), try fixture.hash(word_first)));
+    var deep = shared;
+    for (0..64) |_| deep = try types.append(.{ .tuple = try types.appendTypeSpan(&.{ deep, deep }) });
+    try std.testing.expect(!std.meta.eql(try fixture.hash(shared), try fixture.hash(deep)));
 }
 
 test "ConstTypeStore: one translation copies each shared type once and the copies survive serialization" {
