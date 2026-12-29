@@ -1,6 +1,7 @@
 //! Borrowed read slots (design.md "Borrowed Read Slots").
 //!
-//! For each product parameter ARC solves as borrowed, the refcounted
+//! For each product parameter ARC solves as borrowed, or as owned only for
+//! the parts its procedure consumes, the refcounted
 //! ownership slots the procedure's body may read: the slots of the fields it
 //! reads, and the read slots of every position it forwards the parameter to.
 //! Any other use of the parameter reads every slot. A caller may then give
@@ -135,13 +136,15 @@ pub fn publishedReads(store: *const LirStore, spec: *const LIR.LirProcSpec, posi
     return reads;
 }
 
-/// One tracked parameter: a product position, solved borrowed, of a
-/// procedure whose signature is not pinned. `mask` holds the slots it reads
-/// directly.
+/// One tracked parameter: a product position, solved borrowed or owned only
+/// for the parts its procedure consumes, of a procedure whose signature is not
+/// pinned. `mask` holds the slots it reads directly.
 pub const Entry = struct {
     proc: u32,
     position: u32,
     slot_count: u32,
+    /// Every emission owns the parameter (`Solution.ownsConsumedParts`).
+    owns_consumed: bool = false,
     mask: u64 = 0,
     /// The field places dismantling committed for the parameter, when it
     /// takes any. An owned emission moves and releases whole pieces, so a
@@ -197,8 +200,9 @@ pub const Summary = struct {
 
     pub const ProcState = enum(u8) { pending, solving, published };
 
-    /// Every borrowed position of a procedure without a pinned signature
-    /// whose parameter is a refcounted product of at most 64 slots.
+    /// Every position of a procedure without a pinned signature that borrows
+    /// its parameter, or owns only the parts it consumes, and whose parameter
+    /// is a refcounted product of at most 64 slots.
     pub fn init(
         gpa: Allocator,
         store: *const LirStore,
@@ -220,11 +224,12 @@ pub const Summary = struct {
             const sig = solution.sigs[proc_index];
             const params = store.getLocalSpan(spec.args);
             for (0..@min(GuardedList.borrowLen(params), arc_sig.tracked_param_count)) |position| {
-                if (sig.paramMode(position) != .borrowed) continue;
+                const owns_consumed = solution.ownsConsumedParts(proc, position);
+                if (sig.paramMode(position) != .borrowed and !owns_consumed) continue;
                 const param = GuardedList.at(params, position);
                 if (!rc_local[@backingInt(param)]) continue;
                 const slot_count = trackedSlotCount(store, layouts, param) orelse continue;
-                try summary.entries.append(gpa, .{ .proc = @intCast(proc_index), .position = @intCast(position), .slot_count = slot_count });
+                try summary.entries.append(gpa, .{ .proc = @intCast(proc_index), .position = @intCast(position), .slot_count = slot_count, .owns_consumed = owns_consumed });
             }
         }
         summary.first_entry[proc_count] = @intCast(summary.entries.items.len);

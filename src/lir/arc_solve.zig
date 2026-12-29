@@ -270,6 +270,9 @@ pub const Solution = struct {
     /// Each proc's borrowed parameter positions whose unit, or a part of it, a
     /// consumer in an owned variant could take (`Solver.takeable`).
     takeable_params: []arc_sig.ParamMask = &.{},
+    /// Per procedure, the products its base signature owns only because it
+    /// consumes something read out of them (`Solver.owned_parts`).
+    own_consumed_params: []arc_sig.ParamMask = &.{},
     /// Same-SCC tail-call lifetime facts, partitioned by source proc. These
     /// preserve the exact SCC-entry lender for each represented argument so
     /// variants can re-evaluate the constraint under their demanded ABI.
@@ -378,6 +381,7 @@ pub const Solution = struct {
         self.allocator.free(self.restitution_params_by_stmt);
         self.allocator.free(self.unique_seed_masks);
         self.allocator.free(self.takeable_params);
+        self.allocator.free(self.own_consumed_params);
         self.allocator.free(self.tail_call_offsets);
         self.allocator.free(self.tail_call_lens);
         self.allocator.free(self.tail_calls);
@@ -797,6 +801,20 @@ pub const Solution = struct {
 
     /// Whether `proc` receives the argument at `position` owned, or could take
     /// some of it in a variant that does.
+    /// Whether `proc` owns `position` only because it consumes something read
+    /// out of it, and no outcome convention hands that parameter back whole.
+    /// A caller can then keep the parts the procedure never reads, as at a
+    /// borrowed position.
+    pub fn ownsConsumedParts(self: *const Solution, proc: LIR.LirProcSpecId, position: usize) bool {
+        const bit = arc_sig.paramBit(position) orelse return false;
+        const index = @backingInt(proc);
+        if (index >= self.own_consumed_params.len or (self.own_consumed_params[index] & bit) == 0) return false;
+        for (self.outcomes[self.available_outcome_spans[index].start..][0..self.available_outcome_spans[index].len]) |outcome| {
+            if ((outcome.restituted_params & bit) != 0) return false;
+        }
+        return true;
+    }
+
     pub fn couldTakeArg(self: *const Solution, proc: LIR.LirProcSpecId, position: usize) bool {
         const bit = arc_sig.paramBit(position) orelse return false;
         if (self.sigOf(proc).paramMode(position) == .owned) return true;
@@ -1262,6 +1280,12 @@ const Solver = struct {
     /// it a consumer could take, as `demandConsumedMergedBorrows` last found
     /// them.
     takeable: std.bit_set.DynamicBitSetUnmanaged,
+    /// Per procedure, the parameters `demandConsumedParam` demanded that hold
+    /// several refcounted units. An argument at such a position is not
+    /// demanded: it can hold parts the procedure never reads, which its caller
+    /// may still use, so the call takes the units it needs from whatever the
+    /// argument borrows, as at a borrowed position with an owned variant.
+    owned_parts: []arc_sig.ParamMask,
     maybe_uninitialized_condition_mask: WriteFirstSlice(u64),
     /// Exact reverse dependencies from one callee parameter position to the
     /// caller argument locals whose ownership demand changes when that
@@ -1395,6 +1419,7 @@ pub fn solveWithOptions(
         .checked_consumes = .empty,
         .component_borrow = .{},
         .takeable = .{},
+        .owned_parts = &.{},
         .capture_records = .empty,
         .visibility_facts = .empty,
         .unique_facts = .empty,
@@ -1432,6 +1457,7 @@ pub fn solveWithOptions(
         solver.checked_consumes.deinit(allocator);
         solver.component_borrow.deinit(allocator);
         solver.takeable.deinit(allocator);
+        allocator.free(solver.owned_parts);
         solver.capture_records.deinit(allocator);
         solver.visibility_facts.deinit(allocator);
         solver.unique_facts.deinit(allocator);
@@ -1476,6 +1502,8 @@ pub fn solveWithOptions(
     solver.join_param = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, arc_local_count);
     solver.component_borrow = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, arc_local_count);
     solver.takeable = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, arc_local_count);
+    solver.owned_parts = try allocator.alloc(arc_sig.ParamMask, proc_count);
+    @memset(solver.owned_parts, 0);
     solver.maybe_uninitialized_join_param = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, arc_local_count);
     solver.maybe_uninitialized_condition = try .init(allocator, arc_local_count);
     solver.maybe_uninitialized_condition_mask = try .init(allocator, arc_local_count);
@@ -1798,6 +1826,8 @@ pub fn solveWithOptions(
             const proc = solver.param_proc[index].get() orelse continue;
             takeable_params[proc] |= arc_sig.paramBit(solver.param_position.get(index)) orelse continue;
         }
+        const own_consumed_params = try allocator.dupe(arc_sig.ParamMask, solver.owned_parts);
+        errdefer allocator.free(own_consumed_params);
 
         const available_outcome_spans = try allocator.alloc(arc_sig.OutcomeSpan, proc_count);
         errdefer allocator.free(available_outcome_spans);
@@ -1825,6 +1855,7 @@ pub fn solveWithOptions(
             .restitution_params_by_stmt = restitution_params_by_stmt,
             .unique_seed_masks = unique_seed_masks,
             .takeable_params = takeable_params,
+            .own_consumed_params = own_consumed_params,
             .tail_call_offsets = tail_call_table.offsets,
             .tail_call_lens = tail_call_table.lens,
             .tail_calls = tail_call_table.facts,
@@ -4547,6 +4578,8 @@ fn propagateDemands(solver: *Solver, graph: *const ParamModeGraph, demanded: *st
         changed_params.clearRetainingCapacity();
         try flipParamIfRequired(solver, local, &changed_params);
         for (changed_params.items) |key| {
+            const bit = arc_sig.paramBit(key % arc_sig.tracked_param_count).?;
+            if ((solver.owned_parts[key / arc_sig.tracked_param_count] & bit) != 0) continue;
             for (graph.edges[graph.offsets[key]..graph.offsets[key + 1]]) |arg| {
                 if (solver.demand[arg]) continue;
                 solver.demand[arg] = true;
@@ -4679,7 +4712,7 @@ fn demandConsumedMergedBorrows(
         try demanded.append(allocator, target);
     }
     for (solver.direct_calls.items) |call| {
-        const mask = openWorkerParams(solver, call.callee);
+        const mask = openWorkerParams(solver, call.callee) | solver.owned_parts[@backingInt(call.callee)];
         if (mask == 0) continue;
         const args = solver.store.getLocalSpan(call.args);
         for (0..@min(GuardedList.borrowLen(args), arc_sig.tracked_param_count)) |position| {
@@ -5729,6 +5762,12 @@ fn demandConsumedParam(solver: *Solver, source: u32, demanded: *std.ArrayList(u3
     if (solver.demand[source] or !paramIsBorrowed(solver, source)) return false;
     if (solver.pinned.isSet(solver.param_proc[source].get().?)) return false;
     solver.demand[source] = true;
+    const param: LIR.LocalId = @fromBackingInt(@intCast(solver.domain.localAt(source)));
+    if (arc_read_slots.trackedSlotCount(solver.store, solver.layouts, param) != null and
+        @popCount(try arc_read_slots.refcountedSlots(solver.allocator, solver.store, solver.layouts, param)) > 1)
+    {
+        if (arc_sig.paramBit(solver.param_position.get(source))) |bit| solver.owned_parts[solver.param_proc[source].get().?] |= bit;
+    }
     try demanded.append(solver.allocator, source);
     return true;
 }

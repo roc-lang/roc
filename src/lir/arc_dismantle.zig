@@ -5170,24 +5170,25 @@ fn appendRunBounds(gpa: Allocator, slots: u64, bounds: *std.ArrayList(u32)) Erro
     while (edges != 0) : (edges &= edges - 1) try bounds.append(gpa, @ctz(edges));
 }
 
-/// Commit `param` as a container that arrives holding only its slots
-/// `held`, in the emissions its procedure owns it in.
+/// Commit `param` to `containers` as a container that arrives holding only
+/// its slots `held`, in the emissions its procedure owns it in.
 fn dismantleArrivingParam(
     gpa: Allocator,
-    result: *Dismantles,
+    arena: Allocator,
+    containers: *collections.DenseMap(LIR.LocalId, Container),
     store: *const LirStore,
     layouts: *const layout_mod.Store,
     param: LIR.LocalId,
     held: u64,
 ) Error!void {
-    if (result.owned_only_containers.getPtr(param)) |container| {
+    if (containers.getPtr(param)) |container| {
         for (container.pieces, 0..) |piece, index| {
             if (slotRangeMask(piece) & held == 0) container.full_mask &= ~(@as(u64, 1) << @intCast(index));
         }
         return;
     }
     const refcounted = try arc_read_slots.refcountedSlots(gpa, store, layouts, param);
-    const pieces = try result.arena.allocator().alloc(SlotRange, @popCount(refcounted));
+    const pieces = try arena.alloc(SlotRange, @popCount(refcounted));
     var full_mask: u64 = 0;
     var remaining = refcounted;
     for (pieces, 0..) |*piece, index| {
@@ -5195,7 +5196,7 @@ fn dismantleArrivingParam(
         if (slotRangeMask(piece.*) & held != 0) full_mask |= @as(u64, 1) << @intCast(index);
         remaining &= remaining - 1;
     }
-    try result.owned_only_containers.put(param, .{ .layout_idx = store.getLocal(param).layout_idx, .pieces = pieces, .full_mask = full_mask });
+    try containers.put(param, .{ .layout_idx = store.getLocal(param).layout_idx, .pieces = pieces, .full_mask = full_mask });
 }
 
 /// A reachable statement naming the candidate, which places it in its
@@ -7806,7 +7807,8 @@ fn computeInto(
         for (scc_procs) |proc_index| {
             const params = store.getLocalSpan(store.getProcSpecImmediate(@fromBackingInt(proc_index)).args);
             for (read_summary.entriesOf(proc_index)) |*entry| {
-                if (result.owned_only_containers.get(GuardedList.at(params, entry.position))) |container| entry.pieces = container.pieces;
+                const param = GuardedList.at(params, entry.position);
+                if (if (entry.owns_consumed) result.containers.get(param) else result.owned_only_containers.get(param)) |container| entry.pieces = container.pieces;
             }
         }
         read_summary.publishComponent(store, solution, scc_procs);
@@ -7816,7 +7818,8 @@ fn computeInto(
             const params = store.getLocalSpan(store.getProcSpecImmediate(@fromBackingInt(proc_index)).args);
             for (read_summary.entriesOf(proc_index)) |*entry| {
                 if (!try entry.leavesSlots(gpa, store, layouts, GuardedList.at(params, entry.position))) continue;
-                try dismantleArrivingParam(gpa, &result, store, layouts, GuardedList.at(params, entry.position), entry.mask);
+                const containers = if (entry.owns_consumed) &result.containers else &result.owned_only_containers;
+                try dismantleArrivingParam(gpa, result.arena.allocator(), containers, store, layouts, GuardedList.at(params, entry.position), entry.mask);
             }
         }
     }
