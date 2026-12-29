@@ -25520,6 +25520,17 @@ would join the caller's entirely; the call uses the caller's instance directly.
 A curried chain of nested lambdas therefore costs each level work proportional to
 its own arguments, not to the remaining depth of its function type.
 
+There is also a more local equality: a lambda passed at the very same checked
+type as its formal, and a nested body requested at the enclosing instance's
+own function cell, relate every ordinary structural component to that same
+cell in the enclosing instance. Under the same lexical evidence, Monotype can
+install these bindings directly for functions, tuples and closed-tail records
+over primitives. This includes the slot, value and kind of an undetermined
+field, not merely its current runtime type. No other enclosing binding is
+imported. A scheme variable, representation-bearing nominal, optional or
+defaulted field, or independently requested function still needs its own
+instantiation and relations.
+
 A body relates the binders of its environment to their locals once, in a base
 context shared by every nested context it creates. Each nested context forks
 those relations and joins every variable node the base instantiated with its
@@ -25631,8 +25642,9 @@ distinct draft entries because they have no checked literal identity.
 Checked roots explicitly record whether their graph contains identity
 variables, but closure does not authorize reuse across instantiation scopes.
 Specialization relations may still refine representation-bearing nominal
-backings below a closed public type. Every checked graph therefore instantiates
-fresh relation-production cells in its exact scope. Immutable `TypeId` imports
+backings below a closed public type. Each instantiation therefore owns fresh
+relation-production cells except where an explicit relation, such as the
+structural lambda argument relation above, identifies them. Immutable `TypeId` imports
 are reserved for types explicitly completed by an earlier Monotype stage.
 Function roots and their components remain scope-local request-interface
 identities even when the complete checked graph is closed, so distinct
@@ -25702,9 +25714,10 @@ procedure template reference, preserving reuse through different checked roots
 without scanning unrelated templates. Nested lookup visits each current
 interface class once and probes its permanent members. Candidate inspection
 does not merge classes, and evidence, capture, recursive-edge, and exact
-interface checks remain authoritative. The index interns the exact family and
-evidence-digest prefix once per request, using an append-only index-local ID in
-each interface key. Growing the index during recursive lowering does not
+interface checks remain authoritative. Open requests intern the exact family
+and evidence-digest prefix; resolved template keys use the procedure template
+across checked spellings and compare evidence in the bucket. Each prefix has
+an append-only index-local ID. Growing the index during recursive lowering does not
 invalidate those IDs. Request
 kinds remain disjoint, and interning a prefix does not replace exact candidate
 validation. Permanent-node requests use the prefix ID and node ID directly in
@@ -25863,7 +25876,8 @@ relating. Whether a type holds another is answered from per-type heights,
 since a type holds only types no taller than itself, and from each type's
 held-type list once a scope has checked a class against enough cells to pay
 for building it. Sealing
-an unread leaf yields its type, and containment, resolvedness and
+an unread leaf yields its type, and containment (including whether the result
+still has a public codec interface), resolvedness and
 uninhabitedness questions about one are answered from per-type answers that
 outlive graph resets, because store types are immutable. A specialization
 therefore pays only for the parts of its imported types that it reads, not
@@ -26441,6 +26455,16 @@ family proves a miss without enumerating interface aliases, regardless of the
 size of the enclosing graph. Existing families retain exact interface, evidence,
 capture, and recursive-reference checks; no mutable union-root key is treated
 as an immutable specialization identity.
+
+For an ordinary template use, the equality digest of the interface indexes
+candidates across checked spellings of that template. A miss rules out earlier
+requests only while all are deferred and have current lookup views. These
+views admit one default: undetermined field kinds read as required. Choosing
+required cannot stale such a key, and no strictly resolved snapshot could
+have contained that open field. A different selection or any mutation that
+invalidates snapshots retires the index's coverage proof. Partial recursive
+edges and requests with no lookup view still require live comparisons. A
+digest hit never replaces exact comparison.
 
 Draft commit indexes sealed specialization records by their explicit draft
 function ids, and indexes prior retained identities by the same digest bucket

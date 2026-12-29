@@ -2477,6 +2477,9 @@ pub const InstGraph = struct {
     /// each binding environment.
     pure_instances: std.AutoHashMapUnmanaged(PureInstanceKey, NodeId) = .empty,
     resolved_epoch: u32,
+    /// A lookup view also defaults open field kinds to required. Besides
+    /// snapshot invalidations, selecting a different kind can stale that key.
+    lookup_epoch: u64 = 0,
     /// Advances on every union and every content change, so an equal epoch
     /// proves no class in the graph has changed since.
     structure_epoch: u32,
@@ -2494,6 +2497,9 @@ pub const InstGraph = struct {
     /// While zero, no class can reach one and the containment query answers
     /// at once.
     generated_private_nodes: u32,
+    /// Includes public codec interfaces inside unread leaves. A graph
+    /// without any cannot need eager codec-result completion.
+    has_public_codec: bool = false,
     /// Interned type per class root sealed in final mode, kept and dropped
     /// together with `current_snapshots`: the same relation changes that
     /// leave an active view current leave a committed type current.
@@ -2618,8 +2624,10 @@ pub const InstGraph = struct {
         self.pure_instances.clearRetainingCapacity();
         self.never_uninhabited.clearRetainingCapacity();
         self.resolved_epoch = 0;
+        self.lookup_epoch = 0;
         self.structure_epoch = 0;
         self.generated_private_nodes = 0;
+        self.has_public_codec = false;
         self.current_durable.clearRetainingCapacity();
         _ = self.arena_impl.reset(.retain_capacity);
     }
@@ -2831,6 +2839,7 @@ pub const InstGraph = struct {
         const node = &self.field_kinds.items[@backingInt(root)];
         const previous = node.resolved;
         const merged = if (previous) |existing| mergeResolvedFieldKinds(existing, resolved) else resolved;
+        if (!std.meta.eql(previous orelse .required, merged)) self.lookup_epoch += 1;
         node.resolved = merged;
         if (merged.isInline() and !resolvedIsInline(previous)) {
             try self.queueFieldKindClassCommits(root, commits);
@@ -2895,6 +2904,7 @@ pub const InstGraph = struct {
             (if (right_state) |right_kind| mergeResolvedFieldKinds(left_kind, right_kind) else left_kind)
         else
             right_state;
+        if (!std.meta.eql(left_state orelse .required, right_state orelse .required)) self.lookup_epoch += 1;
         // A side whose kind was not yet inline has uncommitted members; the
         // other side's members were committed when it selected its kind.
         if (resolvedIsInline(merged)) {
@@ -3369,7 +3379,7 @@ pub const InstGraph = struct {
         // Reserve every per-node column before appending a permanent identity.
         try self.reserveNode();
         const id: NodeId = @fromBackingInt(@as(u32, @intCast(self.nodes.items.len)));
-        if (contentHasGeneratedPrivateBacking(node_content)) self.generated_private_nodes += 1;
+        self.noteRepresentation(node_content);
         self.nodes.appendAssumeCapacity(node_content);
         self.parents.appendAssumeCapacity(id);
         self.versions.appendAssumeCapacity(0);
@@ -3689,7 +3699,7 @@ pub const InstGraph = struct {
         // Components only reconnect to existing nodes and never read them, so
         // the root still holds its leaf.
         std.debug.assert(self.nodes.items[@backingInt(root)] == .leaf);
-        if (contentHasGeneratedPrivateBacking(expanded)) self.generated_private_nodes += 1;
+        self.noteRepresentation(expanded);
         self.nodes.items[@backingInt(root)] = expanded;
         self.markOwnedComponents(expanded);
         self.versions.items[@backingInt(root)] +%= 1;
@@ -3737,6 +3747,7 @@ pub const InstGraph = struct {
         // The containment guard counts generated-private backings a class
         // can reach, including ones still inside an unread leaf.
         if (try self.types.containsGeneratedPrivateBacking(leaf.ty)) self.generated_private_nodes += 1;
+        if (!self.has_public_codec) self.has_public_codec = try self.types.containsPublicCodecInterface(leaf.ty);
         return node;
     }
 
@@ -4952,6 +4963,7 @@ pub const InstGraph = struct {
     /// a position whose value is a generated representation that only its
     /// producer has related to it.
     pub fn containsPublicCodecInterface(self: *InstGraph, root: NodeId) Allocator.Error!bool {
+        if (!self.has_public_codec) return false;
         var pending = std.ArrayList(NodeId).empty;
         defer pending.deinit(self.allocator);
         var seen = self.node_set_pool.acquire();
@@ -4960,8 +4972,9 @@ pub const InstGraph = struct {
         while (pending.pop()) |raw_node| {
             const node = self.find(raw_node);
             if ((try seen.getOrPut(node)).found_existing) continue;
-            switch (try self.rootContent(node)) {
-                .redirect, .leaf => unreachable, // rootContent of a find root expands a leaf
+            switch (self.nodes.items[@backingInt(node)]) {
+                .redirect => unreachable, // find returns a class root
+                .leaf => |leaf| if (try self.types.containsPublicCodecInterface(leaf.ty)) return true,
                 .unresolved, .primitive, .empty_tag_union, .empty_record, .erased, .zst, .hole => {},
                 .list, .box => |child| try pending.append(self.allocator, child),
                 .tuple => |items| try pending.appendSlice(self.allocator, items),
@@ -6461,6 +6474,7 @@ pub const InstGraph = struct {
     /// coalesced: the next inspection clears the cache once before reading it.
     /// Observed snapshots remain immutable and valid as historical values.
     fn invalidateActiveSnapshots(self: *InstGraph, _: NodeId) void {
+        self.lookup_epoch += 1;
         self.countDiagnostic("active_snapshot_invalidations");
         if (!self.current_snapshots_dirty) {
             self.countDiagnosticBy("active_snapshot_entries_invalidated", self.current_snapshots.count());
@@ -6623,7 +6637,7 @@ pub const InstGraph = struct {
     fn replaceContentWithoutSnapshotInvalidation(self: *InstGraph, raw_root: NodeId, new_content: InstNode) Allocator.Error!bool {
         const root = self.find(raw_root);
         if (instNodeEql(self.nodes.items[@backingInt(root)], new_content)) return false;
-        if (contentHasGeneratedPrivateBacking(new_content)) self.generated_private_nodes += 1;
+        self.noteRepresentation(new_content);
         self.nodes.items[@backingInt(root)] = new_content;
         self.markOwnedComponents(new_content);
         self.versions.items[@backingInt(root)] +%= 1;
@@ -7051,6 +7065,21 @@ pub const InstGraph = struct {
             .unresolved => |variable| variable.origin == .field_slot,
             .redirect, .leaf, .primitive, .list, .box, .tuple, .func, .tag_union, .record, .empty_tag_union, .empty_record, .named, .erased, .zst, .hole => false,
         };
+    }
+
+    fn noteRepresentation(self: *InstGraph, node_content: InstNode) void {
+        if (node_content != .named) return;
+        const backing = node_content.named.backing.get() orelse return;
+        if (backing.authority == .generated_private) {
+            self.generated_private_nodes += 1;
+        } else if (isCodecRepresentation(node_content.named)) {
+            self.has_public_codec = true;
+        }
+    }
+
+    /// Check representation authority without forcing a leaf's children.
+    pub fn isGeneratedPrivateRoot(self: *InstGraph, node: NodeId) bool {
+        return self.generated_private_nodes != 0 and self.contentIsGeneratedPrivateRoot(self.nodes.items[@backingInt(self.find(node))]);
     }
 
     /// Whether class content is a named type whose backing is generated-
@@ -8062,7 +8091,9 @@ pub const InstGraph = struct {
                 const right_field = flat_right.fields[right_index];
                 const left_kind = self.resolvedFieldKind(left_field.kind);
                 const merged_kind = try self.unifyFieldKinds(left_field, right_field, pending);
-                try pushPair(pending, self.allocator, left_field.value_ty.get() orelse left_field.ty, right_field.value_ty.get() orelse right_field.ty, row_width);
+                if (left_field.value_ty != .none or right_field.value_ty != .none) {
+                    try pushPair(pending, self.allocator, left_field.value_ty.get() orelse left_field.ty, right_field.value_ty.get() orelse right_field.ty, row_width);
+                }
                 try pushPair(pending, self.allocator, left_field.ty, right_field.ty, row_width);
                 const resolved_default = if (self.resolvedFieldKind(merged_kind)) |resolved|
                     resolved.defaultIdentity()
@@ -8075,9 +8106,13 @@ pub const InstGraph = struct {
                     .kind = merged_kind,
                     .default = .of(resolved_default),
                 };
-                left_type_kept = left_type_kept and merged_field.value_ty == left_field.value_ty and
-                    std.meta.eql(merged_field.default, left_field.default) and
-                    std.meta.eql(self.resolvedFieldKind(merged_kind), left_kind);
+                // A strict snapshot cannot have reached an unselected kind.
+                // Learning its first selection therefore invalidates no view.
+                if (left_field.kind != .undetermined or left_kind != null) {
+                    left_type_kept = left_type_kept and merged_field.value_ty == left_field.value_ty and
+                        std.meta.eql(merged_field.default, left_field.default) and
+                        std.meta.eql(self.resolvedFieldKind(merged_kind), left_kind);
+                }
                 try merged.append(row_allocator, merged_field);
                 shared = true;
             }
@@ -8565,12 +8600,7 @@ pub const InstGraph = struct {
         return isCodecOwner(named.builtin_owner.get());
     }
 
-    fn isCodecOwner(owner: ?static_dispatch.BuiltinOwner) bool {
-        return switch (owner orelse return false) {
-            .fields, .field, .parse_tag_union_spec => true,
-            .list, .box, .dict, .set, .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .crypto_sha256_digest, .crypto_sha256_hasher, .crypto_blake3_digest, .crypto_blake3_hasher, .iter, .stream => false,
-        };
-    }
+    const isCodecOwner = Type.isCodecOwner;
 
     fn isGeneratedPrivateRootContent(node_content: InstNode) bool {
         if (node_content != .named) return false;
@@ -9942,12 +9972,6 @@ fn instTagLessThan(name_store: *const names.NameStore, lhs: InstTag, rhs: InstTa
     return name_store.tagLabelTextLessThan(lhs.name, rhs.name);
 }
 
-fn contentHasGeneratedPrivateBacking(content: InstNode) bool {
-    if (content != .named) return false;
-    const backing = content.named.backing.get() orelse return false;
-    return backing.authority == .generated_private;
-}
-
 fn instNodeEql(left: InstNode, right: InstNode) bool {
     return switch (left) {
         .redirect => |left_next| right == .redirect and left_next == right.redirect,
@@ -10551,6 +10575,28 @@ test "provisional Monotype view preserves an undetermined record field" {
     try std.testing.expectEqual(@as(usize, 1), provisional_fields.len);
     const provisional_value_ty = GuardedList.at(provisional_fields, 0).value_ty.get() orelse return error.TestExpectedEqual;
     try std.testing.expectEqual(Type.Content{ .primitive = .u64 }, type_store.get(provisional_value_ty));
+}
+
+test "specialization lookup keys survive required selection but not optional selection or joins" {
+    const allocator = std.testing.allocator;
+    var types = Type.Store.init(allocator);
+    defer types.deinit();
+    var ns = names.NameStore.init(allocator);
+    defer ns.deinit();
+    const graph = try InstGraph.create(allocator, &types, &ns);
+    defer graph.destroy();
+    const initial = graph.lookup_epoch;
+    try graph.selectUndeterminedFieldKind(try graph.newUndeterminedFieldKind(), .required);
+    try std.testing.expectEqual(initial, graph.lookup_epoch);
+
+    const optional = try graph.newUndeterminedFieldKind();
+    try graph.selectUndeterminedFieldKind(optional, .optional);
+    const selected = graph.lookup_epoch;
+    try std.testing.expect(selected != initial);
+    var commits: std.ArrayList(NodePair) = .empty;
+    defer commits.deinit(allocator);
+    _ = try graph.unionUndeterminedFieldKinds(try graph.newUndeterminedFieldKind(), optional, &commits);
+    try std.testing.expect(graph.lookup_epoch != selected);
 }
 
 test "provisional Monotype views share resolved argument subtrees" {
@@ -11832,6 +11878,41 @@ test "finished Monotype detection includes imported structural descendants" {
     const fresh_item = try graph.newNode(.{ .primitive = .u64 });
     const entirely_fresh = try graph.newNode(.{ .list = fresh_item });
     try std.testing.expect(!try graph.containsFinishedMono(entirely_fresh));
+}
+
+test "public codec detection on nested imports leaves each context unread" {
+    const allocator = std.testing.allocator;
+    var types = Type.Store.init(allocator);
+    defer types.deinit();
+    var ns = names.NameStore.init(allocator);
+    defer ns.deinit();
+    const graph = try InstGraph.create(allocator, &types, &ns);
+    defer graph.destroy();
+    var diagnostics: GraphDiagnostics = .{};
+    graph.setDiagnostics(&diagnostics);
+
+    const field = try ns.internRecordFieldLabel("outer");
+    var ty = try types.internZst(&ns);
+    for (0..32) |_| {
+        ty = try types.internRecord(&ns, &.{.{ .name = field, .ty = ty, .default = .none }});
+        const imported = try graph.importMonoIndependent(ty);
+        try std.testing.expect(!try graph.containsPublicCodecInterface(imported));
+        try std.testing.expectEqual(ty, graph.leafType(imported).?);
+    }
+    // A different leaf in this graph can contain a codec. The first
+    // context must still answer negatively without expanding either leaf.
+    const module = try ns.internModuleIdentity(&(@as([32]u8, @splat(0x31))));
+    const codec = try types.internNamed(&ns, .{
+        .named_type = .{ .module = .{} },
+        .def = .{ .module = module, .type_name = try ns.internTypeName("FieldName") },
+        .kind = .@"opaque",
+        .builtin_owner = .field,
+        .backing = .{ .ty = ty, .use = .runtime_layout_only },
+    });
+    const wrapped = try graph.importMono(try types.internList(&ns, codec));
+    try std.testing.expect(try graph.containsPublicCodecInterface(wrapped));
+    try std.testing.expect(!try graph.containsPublicCodecInterface(try graph.importMono(ty)));
+    try std.testing.expectEqual(@as(u64, 0), diagnostics.leaf_expansions);
 }
 
 test "finished Monotype detection reads an unread checked leaf as containing none" {
@@ -13752,10 +13833,11 @@ test "joining equal records through different field-kind cells keeps active snap
     var commits = std.ArrayList(NodePair).empty;
     defer commits.deinit(allocator);
     var records: [4]NodeId = undefined;
-    for (&records) |*record| {
+    for (&records, 0..) |*record, index| {
         const value = try graph.newNode(.{ .primitive = .u64 });
         const kind = try graph.newUndeterminedFieldKind();
-        try graph.constrainUndeterminedFieldKind(kind, .required, &commits);
+        // The last join selects the fresh row's kind for the first time.
+        if (index != records.len - 1) try graph.constrainUndeterminedFieldKind(kind, .required, &commits);
         record.* = try graph.newNode(.{ .record = .{
             .fields = try graph.arena().dupe(InstField, &.{.{
                 .name = field,

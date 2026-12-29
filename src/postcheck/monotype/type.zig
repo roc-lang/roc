@@ -234,13 +234,19 @@ pub const StoredNode = union(enum(u8)) {
     hole,
 };
 
-/// Cached answers about one type: its containment walk (whether it contains a
-/// named type whose backing is generated-private representation evidence, at
-/// any structural depth), and which digest columns hold its digest.
+/// The builtin owners whose public interfaces acquire codec representations.
+pub fn isCodecOwner(owner: ?static_dispatch.BuiltinOwner) bool {
+    return switch (owner orelse return false) {
+        .fields, .field, .parse_tag_union_spec => true,
+        .list, .box, .dict, .set, .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .crypto_sha256_digest, .crypto_sha256_hasher, .crypto_blake3_digest, .crypto_blake3_hasher, .iter, .stream => false,
+    };
+}
+
+/// Immutable containment answers for graph leaves and digest column presence.
 pub const TypeCache = packed struct(u8) {
     generated_private: Answer = .unknown,
     digests: DigestPresence = .{},
-    _: u2 = 0,
+    public_codec: Answer = .unknown,
 
     pub const Answer = enum(u2) { unknown, no, yes };
 
@@ -795,7 +801,13 @@ pub const Store = struct {
         return try self.containsAt(root, .producer_interface);
     }
 
-    pub const ContainmentQuery = enum { generated_private, producer_interface };
+    /// The same question as InstGraph.containsPublicCodecInterface, without
+    /// turning the components of a finished type into mutable graph cells.
+    pub fn containsPublicCodecInterface(self: *Store, root: TypeId) std.mem.Allocator.Error!bool {
+        return try self.containsAt(root, .public_codec);
+    }
+
+    pub const ContainmentQuery = enum { generated_private, public_codec, producer_interface };
 
     fn cachedContainment(self: *const Store, index: usize, comptime query: ContainmentQuery) ?bool {
         if (comptime query == .producer_interface) return null;
@@ -874,11 +886,12 @@ pub const Store = struct {
                 .named => |named| {
                     const found = switch (query) {
                         .generated_private => if (named.backing.get()) |backing| backing.authority == .generated_private else false,
+                        .public_codec => if (named.backing.get()) |backing|
+                            backing.authority != .generated_private and isCodecOwner(named.builtin_owner.get())
+                        else
+                            false,
                         .producer_interface => (if (named.backing.get()) |backing| backing.authority == .generated_private else false) or
-                            (if (named.builtin_owner.get()) |owner| switch (owner) {
-                                .fields, .field, .parse_tag_union_spec => true,
-                                .iter, .stream, .list, .box, .dict, .set, .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .crypto_sha256_digest, .crypto_sha256_hasher, .crypto_blake3_digest, .crypto_blake3_hasher => false,
-                            } else false),
+                            isCodecOwner(named.builtin_owner.get()),
                     };
                     if (found) {
                         self.setCachedContainment(ty_index, query, true);
@@ -890,6 +903,8 @@ pub const Store = struct {
                         try self.containment_pending.append(self.allocator, GuardedList.at(args, index));
                     }
                     if (named.backing.get()) |backing| try self.containment_pending.append(self.allocator, backing.ty);
+                    // Codec results flow through arguments and backings, not padding.
+                    if (comptime query == .public_codec) continue;
                     const declared_fields = self.declaredFieldSpan(named.declared_order);
                     for (0..GuardedList.borrowLen(declared_fields)) |index| {
                         switch (GuardedList.at(declared_fields, index)) {
@@ -4931,6 +4946,7 @@ test "producer interface containment includes nested codecs and private backings
             try std.testing.expectEqual(expected, try store.containsProducerInterface(shape));
             // Only cached queries need a second list of nodes to stamp.
             try std.testing.expectEqual(visited_capacity, store.containment_visited.capacity);
+            try std.testing.expectEqual(expected, try store.containsPublicCodecInterface(shape));
         }
 
         const transaction = store.beginTransaction();
@@ -4939,6 +4955,7 @@ test "producer interface containment includes nested codecs and private backings
         var committed = try store.commitTransaction(&name_store, transaction, recursive);
         defer committed.deinit();
         try std.testing.expectEqual(expected, try store.containsProducerInterface(committed.root));
+        try std.testing.expectEqual(expected, try store.containsPublicCodecInterface(committed.root));
     }
     const private = try store.internNamed(&name_store, .{
         .named_type = .{ .module = .{} },
@@ -4947,6 +4964,7 @@ test "producer interface containment includes nested codecs and private backings
         .backing = .{ .ty = unit, .use = .runtime_layout_only, .authority = .generated_private },
     });
     try std.testing.expect(try store.containsProducerInterface(private));
+    try std.testing.expect(!try store.containsPublicCodecInterface(private));
     try std.testing.expectEqual(@as(usize, 1), @sizeOf(TypeCache));
 }
 

@@ -2510,14 +2510,10 @@ test "issue 9802 same-type map2 specialization counters are bounded" {
         .max_specialization_type_digest_cache_misses = 160,
         .max_specialization_type_digest_nodes_visited = 160,
         .exact_type_checks = 0,
-        // A template miss relates its open interface through a summarized
-        // expansion, which instantiates the template's root on detached
-        // copies of the request.
-        .nominal_backing_reuses = 10,
-        // Each direct call instantiates its callee's checked type once per
-        // body and shares that request across its result-type queries and
-        // its own lowering.
-        .nominal_backing_instantiations = 25,
+        // Each map2 call uses the lambda's existing scalar cells, so its
+        // Boxed argument finds the backing already built for that scalar.
+        .nominal_backing_reuses = 18,
+        .nominal_backing_instantiations = 17,
     });
 }
 
@@ -3005,8 +3001,10 @@ test "issue 9802 growing-structural map2 specialization counters are bounded" {
         // substitution adds one nominal backing instantiation. `const` and
         // `map2` are not shaped: a scalar is its own representative, and
         // `map2`'s function argument demands all of every variable.
-        .nominal_backing_reuses = 31,
-        .nominal_backing_instantiations = 59,
+        // The lambda's structural components are shared with their exact
+        // formals, so repeated Boxed arguments find those backings directly.
+        .nominal_backing_reuses = 41,
+        .nominal_backing_instantiations = 49,
     });
 }
 
@@ -3228,6 +3226,77 @@ test "issue 11144 nested lambdas in one large body specialize in linear work" {
         if (!linear) std.debug.print("issue 11144 {s} grew nonlinearly: {d}->{d}->{d}\n", .{ field_name, small, medium, large });
         try std.testing.expect(linear);
     }
+}
+
+/// Each call has a distinct record context, but reads only its own local.
+/// Unlike the issue's `.outer.outer...` accesses, this input is linear.
+fn nestedViewSource(allocator: Allocator, depth: usize) Allocator.Error![]u8 {
+    var source: std.ArrayList(u8) = .empty;
+    errdefer source.deinit(allocator);
+    try source.appendSlice(allocator,
+        \\In(outer, local) : { outer : outer, local : local }
+        \\View(ctx) := [Val(ctx -> U64), Pair(View(ctx), View(ctx))]
+        \\
+        \\eval : View(ctx), ctx -> U64
+        \\eval = |View.(v), ctx| match v {
+        \\    Val(f) => f(ctx)
+        \\    Pair(a, b) => eval(a, ctx) + eval(b, ctx)
+        \\}
+        \\
+        \\with_local : (ctx -> local), View(In(ctx, local)) -> View(ctx)
+        \\with_local = |mk, child| View.(Val(|ctx| eval(child, { outer: ctx, local: mk(ctx) })))
+        \\
+        \\widget : (ctx -> U64) -> View(ctx)
+        \\widget = |get| View.(Val(|c| get(c)))
+        \\
+        \\main : U64 -> U64
+        \\main = |n| eval(
+    );
+    for (0..depth) |index| {
+        try source.print(allocator, "with_local(|_| {{ tag_{d}: {d}, v: n }}, ", .{ index, index });
+        if (index + 1 < depth) try source.appendSlice(allocator, "View.(Pair(");
+        try source.appendSlice(allocator, "widget(|c| c.local.v)");
+        if (index + 1 < depth) try source.appendSlice(allocator, ", ");
+    }
+    try source.appendSlice(allocator, ")");
+    for (1..depth) |_| try source.appendSlice(allocator, ")))");
+    try source.appendSlice(allocator, ", { n })\n");
+    return try source.toOwnedSlice(allocator);
+}
+
+test "issue 15258: nested polymorphic views share resolved context graphs" {
+    const allocator = std.testing.allocator;
+    const Counts = struct { nodes: u64, snapshots: u64, requests: u64, finds: u64 };
+    var counts: [3]Counts = undefined;
+    for ([_]usize{ 8, 16, 32 }, &counts) |depth, *out| {
+        const source = try nestedViewSource(allocator, depth);
+        defer allocator.free(source);
+        var diagnostics: MonoLower.Diagnostics = .{};
+        var lowered = try lowerMonotypeModuleWithOptions(allocator, source, .{ .diagnostics = &diagnostics });
+        defer lowered.deinit(allocator);
+        out.* = .{
+            .nodes = diagnostics.graph.nodes_created,
+            .finds = diagnostics.graph.union_find_resolutions,
+            .snapshots = diagnostics.graph.active_snapshot_nodes_materialized,
+            .requests = diagnostics.graph.active_type_requests,
+        };
+    }
+    var linear = true;
+    inline for (@typeInfo(Counts).@"struct".field_names) |name| {
+        const small = @field(counts[0], name);
+        const medium = @field(counts[1], name);
+        const large = @field(counts[2], name);
+        // Remove fixed module work. Linear growth doubles the delta;
+        // copying or comparing all earlier contexts quadruples it.
+        if (!(small < medium and medium < large)) {
+            std.debug.print("issue 15258: expected increasing {s}\n", .{name});
+            linear = false;
+        } else if (large - medium > (medium - small) * 5 / 2) {
+            std.debug.print("issue 15258: nonlinear {s}\n", .{name});
+            linear = false;
+        }
+    }
+    try std.testing.expect(linear);
 }
 
 test "closed direct method calls reuse specialization before durable key construction" {

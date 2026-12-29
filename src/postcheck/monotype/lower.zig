@@ -3165,8 +3165,8 @@ fn requestComponentRelation(
     left_node: NodeId,
     right_node: NodeId,
 ) Allocator.Error!enum { unify, public_private, private_public, matching_containers } {
-    const left_root_private = (try isGeneratedPrivateRootNode(graph, left_node));
-    const right_root_private = (try isGeneratedPrivateRootNode(graph, right_node));
+    const left_root_private = graph.isGeneratedPrivateRoot(left_node);
+    const right_root_private = graph.isGeneratedPrivateRoot(right_node);
     if (left_root_private and right_root_private) return .unify;
     if (right_root_private) return .public_private;
     if (left_root_private) return .private_public;
@@ -3361,6 +3361,9 @@ fn deferredTemplateTypeArgumentsStep(
     if (entry.found_existing) return;
 
     const checked_content = (try graph.content(checked_root));
+    // A variable has no constructor arguments to transfer. Its subsequent
+    // relation can bind it to an unread request without expanding it.
+    if (checked_content == .unresolved) return;
     const request_content = (try graph.content(request_root));
 
     // A transparent alias names its backing without adding structure, and
@@ -3478,16 +3481,6 @@ fn deferredTemplateTypeArgumentsStep(
         .primitive, .empty_tag_union, .empty_record, .erased, .zst, .hole => {},
         .redirect, .leaf => unreachable, // graph.content reads a class root and expands its leaf, so it never returns redirect or leaf content
     }
-}
-
-fn isGeneratedPrivateRootNode(graph: *InstGraph, node: NodeId) Allocator.Error!bool {
-    return switch ((try graph.content(node))) {
-        .named => |named| if (named.backing.get()) |backing|
-            backing.authority == .generated_private
-        else
-            false,
-        .redirect, .leaf, .unresolved, .primitive, .list, .box, .tuple, .func, .tag_union, .record, .empty_tag_union, .empty_record, .erased, .zst, .hole => false,
-    };
 }
 
 /// Choose producer-authored generated-private evidence for a live draft result
@@ -4004,6 +3997,11 @@ fn beginCheckedMonoRequestPair(
     };
 
     const roots: CheckedMonoRequestPair = .{ .checked = checked_root, .request = request_root };
+    const checked_content = try graph.content(checked_root);
+    if (checked_content == .unresolved) {
+        try unifyRequestComponentAtWidth(graph, checked_root, request_root, row_width);
+        return;
+    }
     const entry = try seen.getOrPut(roots);
     if (entry.found_existing) return;
     try frames.ensureUnusedCapacity(allocator, 1);
@@ -4013,8 +4011,7 @@ fn beginCheckedMonoRequestPair(
         _ = seen.remove(roots);
     }
 
-    const checked_content = (try graph.content(checked_root));
-    const request_content = (try graph.content(request_root));
+    const request_content = try graph.content(request_root);
     const structural = structural: switch (checked_content) {
         .named => |checked_named| switch (request_content) {
             .named => |request_named| {
@@ -11937,7 +11934,10 @@ const Builder = struct {
         const existing_template_chain = source_ctx.draft.template_specs_by_template.getPtr(template_ref);
         if (existing_template_chain) |chain| {
             if (!chain.indexed) {
-                try self.indexDraftTemplateSpecLookup(source_ctx, chain.head);
+                if (try self.indexDraftTemplateSpecLookup(source_ctx, chain.head)) {
+                    chain.closed_epoch = source_ctx.graph.lookup_epoch;
+                    chain.last_closed = .some(chain.head);
+                }
                 chain.indexed = true;
             }
             resolved_request_ty = try source_ctx.specializationLookupTypeForNode(request_fn_node);
@@ -11948,18 +11948,27 @@ const Builder = struct {
             // interfaces below.
             const prefix = try source_ctx.draft.template_spec_lookup.internPrefix(family, evidence_digest.bytes);
             lookup_prefix = prefix;
-            resolved_lookup_address = if (resolved_request_ty) |request_fn_ty| .{
-                .digest = .{
-                    .prefix = prefix,
-                    .kind = .closed,
-                    .digest = source_ctx.builder.specializationTypeDigestIn(source_ctx.typeStore(), source_ctx.nameStore(), request_fn_ty).bytes,
-                },
-            } else null;
+            resolved_lookup_address = if (resolved_request_ty) |request_fn_ty|
+                try self.closedTemplateAddress(source_ctx, template_ref, request_fn_ty)
+            else
+                null;
+            // A non-recursive use needs an exact interface. When every
+            // candidate has a current closed key, equal interfaces must be
+            // in this bucket, even across different checked source roots.
+            const complete = request_edge == .instantiation and resolved_lookup_address != null and
+                try self.indexResolvedTemplateRequests(source_ctx, chain);
             if (resolved_lookup_address) |address| {
                 if (source_ctx.draft.template_spec_lookup.get(address)) |candidate_iterator| {
                     var candidates = candidate_iterator;
                     while (candidates.next()) |raw_spec| {
                         const spec = &source_ctx.draft.template_specs.items[raw_spec];
+                        if (!complete) {
+                            // While keys can be stale, only the original
+                            // family/evidence prefix authorizes a direct hit.
+                            const source = source_ctx.draft.fns.items[@backingInt(spec.fn_id)].source;
+                            if (!std.meta.eql(spec.source_fn_key, source_fn_key) or
+                                !std.meta.eql(source.evidence_digest, evidence_digest)) continue;
+                        }
                         // Cheapest comparisons first; all four are pure.
                         if (!optionalTypeDigestEql(spec.lexical_context_key, lexical_context_key)) continue;
                         if (!draftCodecContractSpecializationEql(spec.codec_contract, codec_contract)) continue;
@@ -11971,7 +11980,7 @@ const Builder = struct {
                     }
                 }
             }
-            if (selection.selected() == null) {
+            if (!complete and selection.selected() == null) {
                 const open_pairs = source_ctx.draft.template_spec_lookup.openPairs(prefix);
                 // A fresh prefix has no registrations. Avoid even collecting its
                 // interface: no open candidate can exist for this exact family.
@@ -12166,6 +12175,10 @@ const Builder = struct {
         lexical_needs_cleanup = false;
         const template_chain = try source_ctx.draft.template_specs_by_template.getOrPut(template_ref);
         if (template_chain.found_existing) {
+            const chain = template_chain.value_ptr;
+            if (!local_context_dependent and resolved_lookup_address != null and chain.last_closed.get() == chain.tail) {
+                chain.last_closed = .some(@intCast(spec_index));
+            }
             source_ctx.draft.template_specs.items[template_chain.value_ptr.tail].next_in_template = .some(@intCast(spec_index));
             template_chain.value_ptr.tail = @intCast(spec_index);
         } else {
@@ -12316,13 +12329,51 @@ const Builder = struct {
         return .{ .local = .{ .draft = fn_id } };
     }
 
+    /// A closed key covers the entire template, not one spelling of its
+    /// checked type. Evidence, lexical visibility and type equality are
+    /// checked on the candidates, never inferred from the digest.
+    fn closedTemplateAddress(
+        self: *Builder,
+        ctx: *BodyContext,
+        template_ref: names.ProcTemplate,
+        ty: Type.TypeId,
+    ) Allocator.Error!DraftTemplateLookupAddress {
+        return .{ .digest = .{
+            .prefix = try ctx.draft.template_spec_lookup.internPrefix(DraftTemplateFamilyAddress.interfaceSummary(template_ref), @splat(0)),
+            .kind = .closed,
+            .digest = self.specializationTypeDigestIn(ctx.typeStore(), ctx.nameStore(), ty).bytes,
+        } };
+    }
+
+    /// A request can be open at registration and settled by the time the
+    /// next call arrives. Advance the indexed prefix over those requests
+    /// once. Only changes that can stale their lookup views restart the walk.
+    fn indexResolvedTemplateRequests(self: *Builder, ctx: *BodyContext, chain: *TemplateSpecChain) Allocator.Error!bool {
+        if (chain.closed_epoch != ctx.graph.lookup_epoch) {
+            chain.closed_epoch = ctx.graph.lookup_epoch;
+            chain.last_closed = .none;
+        }
+        const specs = ctx.draft.template_specs.items;
+        var next = if (chain.last_closed.get()) |last| specs[last].next_in_template else collections.OptionalU32.some(chain.head);
+        while (next.get()) |index| {
+            const spec = &specs[index];
+            if (spec.state != .deferred) return false;
+            const ty = (try ctx.specializationLookupTypeForNode(spec.request_fn_node)) orelse return false;
+            try registerTemplateSpecLookup(ctx.draft, try self.closedTemplateAddress(ctx, spec.template_ref, ty), index);
+            chain.last_closed = next;
+            next = spec.next_in_template;
+        }
+        return true;
+    }
+
     /// Lazily populate `template_spec_lookup` for a draft template's initial
     /// specialization when a second request for the same template arrives.
+    /// Returns whether the entry is covered by the closed index.
     fn indexDraftTemplateSpecLookup(
         self: *Builder,
         source_ctx: *BodyContext,
         raw_spec: u32,
-    ) Allocator.Error!void {
+    ) Allocator.Error!bool {
         const spec = source_ctx.draft.template_specs.items[raw_spec];
         const source = source_ctx.draft.fns.items[@backingInt(spec.fn_id)].source;
         const prefix = try source_ctx.draft.template_spec_lookup.internPrefix(
@@ -12351,25 +12402,15 @@ const Builder = struct {
         }
         const lookup_node = draftTemplateSpecLookupRequestNode(&spec);
         if (try source_ctx.specializationLookupTypeForNode(lookup_node)) |spec_fn_ty| {
-            try registerTemplateSpecLookup(source_ctx.draft, .{
-                .digest = .{
-                    .prefix = prefix,
-                    .kind = .closed,
-                    .digest = source_ctx.builder.specializationTypeDigestIn(source_ctx.typeStore(), source_ctx.nameStore(), spec_fn_ty).bytes,
-                },
-            }, raw_spec);
+            try registerTemplateSpecLookup(source_ctx.draft, try self.closedTemplateAddress(source_ctx, spec.template_ref, spec_fn_ty), raw_spec);
+            if (spec.state == .deferred) return true;
         }
         if (spec.lookup_request_fn_node.get() != null and spec.request_fn_node != lookup_node) {
             if (try source_ctx.specializationLookupTypeForNode(spec.request_fn_node)) |completed_ty| {
-                try registerTemplateSpecLookup(source_ctx.draft, .{
-                    .digest = .{
-                        .prefix = prefix,
-                        .kind = .closed,
-                        .digest = source_ctx.builder.specializationTypeDigestIn(source_ctx.typeStore(), source_ctx.nameStore(), completed_ty).bytes,
-                    },
-                }, raw_spec);
+                try registerTemplateSpecLookup(source_ctx.draft, try self.closedTemplateAddress(source_ctx, spec.template_ref, completed_ty), raw_spec);
             }
         }
+        return false;
     }
 
     /// Lower one already-registered context-free specialization into the
@@ -14928,13 +14969,15 @@ const Builder = struct {
         // under the nested evidence is the nested body's instance itself:
         // instantiating the checked function afresh and relating it to the
         // request would add nothing to the request's class.
-        const reuses_request = owned_scope == null and codec_contract == null and
-            !try nested_ctx.graph.containsGeneratedPrivate(request_fn_node) and
-            nested_ctx.holdsPureInstance(source_fn_ty, request_fn_node);
-        const root_node = if (reuses_request) blk: {
+        const ordinary = owned_scope == null and codec_contract == null and
+            !try nested_ctx.graph.containsGeneratedPrivate(request_fn_node);
+        const root_node = if (ordinary and nested_ctx.holdsPureInstance(source_fn_ty, request_fn_node)) blk: {
             try nested_ctx.adoptPureInstance(source_fn_ty, request_fn_node);
             break :blk request_fn_node;
-        } else try nested_ctx.instNode(source_fn_ty);
+        } else if (ordinary and try nested_ctx.adoptStructuralRequest(source_ctx, source_fn_ty, request_fn_node))
+            request_fn_node
+        else
+            try nested_ctx.instNode(source_fn_ty);
         if (owned_scope) |scope| {
             try nested_ctx.graph.unify(root_node, try nested_ctx.lowerExprTypeNode(expr_id));
             const raw_site = @backingInt(nested.site);
@@ -18813,6 +18856,10 @@ const TemplateSpecChain = struct {
     /// Single-call templates defer indexing (and sealing/digesting their request
     /// type) until a second request for the same template arrives in the draft.
     indexed: bool = false,
+    /// Through `last_closed` every deferred request was indexed in this
+    /// lookup epoch (including the required field-kind default).
+    closed_epoch: ?u64 = null,
+    last_closed: collections.OptionalU32 = .none,
 };
 
 const DraftTemplateSpec = struct {
@@ -27848,8 +27895,8 @@ const BodyContext = struct {
         expected_node: NodeId,
     ) Allocator.Error!DraftExprId {
         const source_node = try source_cell.toGraphNode(self.graph);
-        const source_root_private = (try isGeneratedPrivateRootNode(self.graph, source_node));
-        const expected_root_private = (try isGeneratedPrivateRootNode(self.graph, expected_node));
+        const source_root_private = self.graph.isGeneratedPrivateRoot(source_node);
+        const expected_root_private = self.graph.isGeneratedPrivateRoot(expected_node);
         const preserves_distinct_interface = if (source_root_private or expected_root_private)
             source_root_private != expected_root_private
         else
@@ -31616,6 +31663,91 @@ const BodyContext = struct {
         try self.instantiation.pure_nodes.put(self.allocator, node, {});
     }
 
+    /// A lambda at its enclosing instance's own function cell relates every
+    /// structural component to that same instance, including each field-kind
+    /// variable. This applies both when passing it to a call whose formal is
+    /// the very same checked type and when lowering it at that request.
+    /// Install precisely those bindings, never the whole enclosing scope.
+    fn adoptStructuralRequest(
+        self: *BodyContext,
+        parent: *BodyContext,
+        checked_fn: checked.CheckedTypeId,
+        request: ?NodeId,
+    ) Allocator.Error!bool {
+        if (!self.evidence.sameInstance(parent.evidence)) return false;
+        const root = try self.nodeMapType(checked_fn);
+        const parent_map = &parent.instantiation.node_map.completed;
+        if (request) |node| {
+            const source = parent_map.get(root) orelse return false;
+            if (!self.graph.sameClass(source, node)) return false;
+        }
+        var bindings: std.ArrayList(checked.CheckedTypeId) = .empty;
+        defer bindings.deinit(self.allocator);
+        var kinds: std.ArrayList(checked.CheckedTypeId) = .empty;
+        defer kinds.deinit(self.allocator);
+        var seen = collections.DenseMap(checked.CheckedTypeId, void).init(self.allocator);
+        defer seen.deinit();
+        var pending: std.ArrayList(checked.CheckedTypeId) = .empty;
+        defer pending.deinit(self.allocator);
+        try pending.append(self.allocator, checked_fn);
+        while (pending.pop()) |raw| {
+            const ty = try self.nodeMapType(raw);
+            if ((try seen.getOrPut(ty)).found_existing) continue;
+            switch (checkedPayload(self.view, raw)) {
+                .function => |function| {
+                    try pending.appendSlice(self.allocator, function.args);
+                    try pending.append(self.allocator, function.ret);
+                },
+                .tuple => |items| try pending.appendSlice(self.allocator, items),
+                .nominal => |nominal| if (nominal.representation != .builtin or
+                    checked.builtinRuntimeEncoding(nominal.representation.builtin) != .primitive) return false,
+                .record => |record| {
+                    // A row tail is owned by the occurrence, not a binding.
+                    if (self.view.types.payloadTag(record.ext) != .empty_record) return false;
+                    for (0..record.fields.len()) |i| {
+                        const field = record.fields.get(i);
+                        switch (field.kind.tag) {
+                            .required => {},
+                            .undetermined => {
+                                const variable = field.kind.undeterminedVariable().?;
+                                if (self.instantiation.field_kind_map.get(variable)) |existing| {
+                                    const other = parent.instantiation.field_kind_map.get(variable) orelse return false;
+                                    if (other.id != existing.id) return false;
+                                }
+                                try kinds.append(self.allocator, variable);
+                            },
+                            .optional, .defaulted, .err => return false,
+                        }
+                        try pending.append(self.allocator, field.ty);
+                    }
+                },
+                .empty_record, .empty_tag_union => {},
+                .alias, .tag_union, .flex, .rigid, .field_kind, .pending, .err => return false,
+            }
+            try bindings.append(self.allocator, ty);
+        }
+        if (request == null) {
+            const source = try parent.instNode(checked_fn);
+            if (try self.graph.containsGeneratedPrivate(source)) return false;
+        }
+        // A scope may have bound only the root (e.g. a pure instance).
+        // Only a complete instantiation supplies the component relations.
+        for (bindings.items) |ty| if (!parent_map.contains(ty)) return false;
+        for (kinds.items) |variable| if (!parent.instantiation.field_kind_map.contains(variable)) return false;
+        for (bindings.items) |ty| {
+            const node = parent_map.get(ty).?;
+            if (self.instantiation.node_map.completed.get(ty)) |existing| {
+                if (existing != node) try self.graph.unify(existing, node);
+            } else {
+                try self.instantiation.node_map.putCompletedOnly(ty, node);
+            }
+        }
+        for (kinds.items) |variable| {
+            try self.putScopedFieldKind(variable, parent.instantiation.field_kind_map.get(variable).?);
+        }
+        return true;
+    }
+
     const InstSliceTask = struct {
         checked_tys: []const checked.CheckedTypeId,
         out: []NodeId = &.{},
@@ -34118,8 +34250,8 @@ const BodyContext = struct {
         };
 
         if (try self.producedRuntimeValueIsProvenUninhabited(produced_root)) return produced_node;
-        const checked_private_root = (try isGeneratedPrivateRootNode(self.graph, checked_root));
-        const produced_private_root = (try isGeneratedPrivateRootNode(self.graph, produced_root));
+        const checked_private_root = self.graph.isGeneratedPrivateRoot(checked_root);
+        const produced_private_root = self.graph.isGeneratedPrivateRoot(produced_root);
         if (checked_private_root or produced_private_root) {
             // The structural witness records the representation of the value
             // that was actually produced. Generated-private roots are explicit
@@ -36392,6 +36524,17 @@ const BodyContext = struct {
             const function = self.checkedFunctionType(task.source_fn_ty);
             if (function.args.len != task.checked_args.len) {
                 Common.invariant("checked direct call arity differs from its function type");
+            }
+            // These operands supply no separate call-result evidence. Their
+            // checked cells are exactly what unifyFormalWithCallerArgNode
+            // will relate to the corresponding components of the call.
+            if (!task.callee_value) {
+                for (function.args, task.checked_args) |formal, arg| {
+                    const actual = checkedExpr(caller.view, ExprSite.read(arg));
+                    if (formal == actual.ty and (actual.data == .lambda or actual.data == .closure)) {
+                        _ = try self.adoptStructuralRequest(caller, formal, null);
+                    }
+                }
             }
             task.fn_node = (try self.calleeValueInstance(task)) orelse try self.instNode(task.source_fn_ty);
             const fn_graph = switch ((try self.graph.content(task.fn_node))) {
@@ -42544,7 +42687,7 @@ const BodyContext = struct {
             // A function value rendered after its evaluation.
             else => return loweredExprStep(try self.finishCallExprAtNode(expected_node, input.?.exprValue())),
         }
-        const producer_request = if ((try isGeneratedPrivateRootNode(self.graph, expected_node))) expected_node else null;
+        const producer_request = if (self.graph.isGeneratedPrivateRoot(expected_node)) expected_node else null;
         if (try self.inspectOnlyCallStep(
             expr.ty,
             call,
@@ -52147,6 +52290,7 @@ const BodyContext = struct {
         // own ownership range, so ordered commit can retain or discard it
         // independently of the caller and map recursive references in one pass.
         self.draft.template_specs.items[spec_index].state = .lowering;
+        self.draft.template_specs_by_template.getPtr(spec.template_ref).?.closed_epoch = null;
         self.builder.countBodyDiagnostic("eager_codec_template_bodies_lowered");
         const completed_node = try self.builder.lowerDraftTemplateSpecBody(
             self,
@@ -52191,13 +52335,7 @@ const BodyContext = struct {
                     completed_node,
                     @intCast(spec_index),
                 );
-                try registerTemplateSpecLookup(self.draft, .{
-                    .digest = .{
-                        .prefix = lookup_prefix,
-                        .kind = .closed,
-                        .digest = self.builder.specializationTypeDigestIn(self.typeStore(), self.nameStore(), completed_ty).bytes,
-                    },
-                }, raw_spec);
+                try registerTemplateSpecLookup(self.draft, try self.builder.closedTemplateAddress(self, completed_spec.template_ref, completed_ty), raw_spec);
             }
         }
         return completed_node;
