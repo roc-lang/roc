@@ -10059,6 +10059,31 @@ test "undecided tag tails are alike as written and distinct as types" {
     try std.testing.expect(!try graph.equalAsWritten(tail_list, other_tail_list));
 }
 
+test "a tag row that ends in an undecided tag tail is closed" {
+    const gpa = std.testing.allocator;
+
+    var type_store = Type.Store.init(gpa);
+    defer type_store.deinit();
+    var name_store = names.NameStore.init(gpa);
+    defer name_store.deinit();
+    const graph = try InstGraph.create(gpa, &type_store, &name_store);
+    defer graph.destroy();
+
+    const label = try name_store.internTagLabel("A");
+    const tags = [_]InstTag{.{ .name = label, .checked_name = label, .payloads = &.{} }};
+    const undecided = try graph.newNode(.{ .tag_union = .{
+        .tags = try graph.arena().dupe(InstTag, &tags),
+        .ext = try graph.newNode(.{ .unresolved = InstVariable.tagTail() }),
+    } });
+    const open = try graph.newNode(.{ .tag_union = .{
+        .tags = try graph.arena().dupe(InstTag, &tags),
+        .ext = try graph.newNode(.{ .unresolved = InstVariable.row(.empty_tag_union) }),
+    } });
+
+    try std.testing.expect(try graph.tagRowIsClosed(undecided));
+    try std.testing.expect(!try graph.tagRowIsClosed(open));
+}
+
 test "monotype solve declarations are referenced" {
     std.testing.refAllDecls(@This());
 }
