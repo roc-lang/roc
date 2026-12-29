@@ -26218,7 +26218,7 @@ sort_next_run = |items, scratch, start, end, min_run, eager, compare_items| {
 			$run_end = plus_infallible($run_end, 1)
 		}
 		if $run_end - start >= min_run {
-			run_items = if reversed sort_reverse(items, start, $run_end) else items
+			run_items = if (reversed) sort_reverse(items, start, $run_end) else items
 			return { items: run_items, scratch, run_len: $run_end - start, sorted: True }
 		}
 	}
@@ -26269,10 +26269,10 @@ sort_quick = |items, scratch, initial_start, initial_len, initial_bad_pivots, co
 		# Recurse into the smaller part, so the recursion is never deeper than
 		# the length has binary digits.
 		before_is_smaller = before_len < after_len
-		small_start = if before_is_smaller $start else after_start
-		small_len = if before_is_smaller before_len else after_len
-		large_start = if before_is_smaller after_start else $start
-		large_len = if before_is_smaller after_len else before_len
+		small_start = if (before_is_smaller) $start else after_start
+		small_len = if (before_is_smaller) before_len else after_len
+		large_start = if (before_is_smaller) after_start else $start
+		large_len = if (before_is_smaller) after_len else before_len
 		if large_len + 1 >= $len {
 			# A comparator that never answers `Same` puts equal items all on
 			# one side, and partitioning them again would do the same.
