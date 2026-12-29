@@ -200,9 +200,7 @@ pub const RetiredCheckedArtifact = struct {
 };
 
 /// Thread-safe allocator for worker-thread allocations and shared coordinator
-/// buffers (channels, per-package maps) in multi-threaded mode. base.defaultGpa
-/// resolves per target to a thread-safe, non-page_allocator choice: libc's
-/// malloc, smp_allocator on musl, or wasm_allocator on freestanding (no threads).
+/// buffers (channels, per-package maps) in multi-threaded mode.
 const thread_safe_allocator: Allocator = base.defaultGpa();
 
 const StageTimer = if (threads_available) std.Io.Timestamp else void;
@@ -4025,9 +4023,9 @@ pub const Coordinator = struct {
             }
         }
         // A finalized artifact whose requested roots earlier compilations
-        // left unevaluated joins this evaluation, which evaluates the ones
-        // this compilation demands against that same checked artifact
-        // (design.md "Demand-Driven Compile-Time Evaluation").
+        // left unevaluated joins this evaluation, which evaluates them
+        // against that same checked artifact
+        // (design.md "Every Requested Root Is Evaluated").
         var reopen = self.packages.iterator();
         while (reopen.next()) |package| {
             const reopen_pkg = package.value_ptr.*;
@@ -4215,8 +4213,6 @@ pub const Coordinator = struct {
                 try discovery_sources.appendSlice(self.gpa, configured.source_modules);
             }
         }
-        // Explicit tests retain check-like validation of every initializer.
-        options.validate_every_comptime_root = explicit_runtime;
         options.discovery_roots = .{ .requests = discovery_requests.items, .source_modules = discovery_sources.items };
         options.defer_debug_replay = !replay_cached_debug;
         options.debug_observer = self.debug_observer;
