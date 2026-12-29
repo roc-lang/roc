@@ -86,8 +86,11 @@ pub const PackedBlock = struct {
     /// Fix the resolved references of the reached atoms among the `count`
     /// from `first` whose fields the packing changed
     /// (`UnitImage.RefKind.moved`), in `out`, the packed block's bytes, which
-    /// sit at `address`. Two atoms only ever come closer, so every field
-    /// keeps reaching its target. Returns how many it fixed.
+    /// sit at `address`. Keeping a run's alignment can put two atoms further
+    /// apart than their image offsets by less than the block's alignment,
+    /// which is far inside the margin code generation keeps to a branch's
+    /// reach, so every field keeps reaching its target. Returns how many it
+    /// fixed.
     pub fn applyRefs(self: PackedBlock, view: UnitImage.View, out: []u8, address: u64, first: u32, count: u32) u64 {
         var fixed: u64 = 0;
         for (first..first + count) |atom_index| {
