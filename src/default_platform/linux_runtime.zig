@@ -18,9 +18,20 @@ const page_heap = @import("page_heap.zig");
 const proc_record = @import("proc_record");
 const runtime_shared = @import("runtime_shared.zig");
 const stack_walk = @import("stack_walk.zig");
+const audit_allocator = @import("audit_allocator.zig");
 const SourceFrame = runtime_shared.SourceFrame;
 
 pub const panic = std.debug.no_panic;
+
+/// Whether `-Daudit-allocator` replaces the page heap with the auditing
+/// allocator.
+const use_audit_allocator = default_platform_options.audit_allocator;
+
+/// The allocator behind both the exported symbols and the runtime's own
+/// allocations, so whichever one allocated a pointer also frees it.
+const allocFn = if (use_audit_allocator) audit_allocator.rocAlloc else rocAlloc;
+const reallocFn = if (use_audit_allocator) audit_allocator.rocRealloc else rocRealloc;
+const deallocFn = if (use_audit_allocator) audit_allocator.rocDealloc else rocDealloc;
 
 const stdout_fd: i32 = 1;
 const stderr_fd: i32 = 2;
@@ -48,9 +59,9 @@ comptime {
     @export(&rocDefaultCrashedWithFrames, .{ .name = shim_symbols.roc_default_crashed_with_frames });
     @export(&defaultEchoLine, .{ .name = shim_symbols.roc_default_echo_line });
     @export(&defaultExit, .{ .name = shim_symbols.roc_default_exit });
-    @export(&rocAlloc, .{ .name = shim_symbols.roc_alloc });
-    @export(&rocRealloc, .{ .name = shim_symbols.roc_realloc });
-    @export(&rocDealloc, .{ .name = shim_symbols.roc_dealloc });
+    @export(&allocFn, .{ .name = shim_symbols.roc_alloc });
+    @export(&reallocFn, .{ .name = shim_symbols.roc_realloc });
+    @export(&deallocFn, .{ .name = shim_symbols.roc_dealloc });
 
     if (default_platform_options.include_process_entrypoint) {
         switch (linux_arch) {
@@ -149,7 +160,7 @@ fn linuxStartMain(argc: usize, argv: [*][*:0]u8) callconv(.c) noreturn {
     @disableInstrumentation();
     linuxRelocate(argc, argv);
     runtimeInit();
-    const args = roc_args.fromPosixArgv(argc, argv, &rocAlloc) orelse {
+    const args = roc_args.fromPosixArgv(argc, argv, &allocFn) orelse {
         writeLiteral(stderr_fd, "Unable to allocate command-line arguments\n");
         exitFailure();
     };
@@ -226,7 +237,7 @@ fn defaultEchoLine(str: RocStr) callconv(.c) void {
     var owned = str;
     const message = owned.asSlice();
     writeAll(stdout_fd, message);
-    owned.decref(rocDealloc);
+    owned.decref(deallocFn);
 }
 
 fn defaultExit(code: u8) callconv(.c) noreturn {
@@ -308,7 +319,13 @@ fn signalHandler(sig: linux.SIG, info: *const linux.siginfo_t, ctx: ?*anyopaque)
         // the fault is classified by its distance from the interrupted stack
         // pointer alone.
         const stack_pointer: ?usize = if (interrupted) |registers| registers.stackPointer() else null;
-        switch (memory_fault.classifyFault(fault_addr, stack_pointer, null)) {
+        // A fault in the auditing allocator's reservation is a heap fault
+        // however close to the stack pointer it is.
+        const kind: memory_fault.FaultKind = if (use_audit_allocator and audit_allocator.ownsAddress(fault_addr))
+            .access_violation
+        else
+            memory_fault.classifyFault(fault_addr, stack_pointer, null);
+        switch (kind) {
             .stack_overflow => writeLiteral(stderr_fd, runtime_shared.stack_overflow_message),
             .access_violation => {
                 var address_buf: [2 + 2 * @sizeOf(usize)]u8 = undefined;

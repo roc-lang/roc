@@ -1,6 +1,6 @@
-//! A guard-page auditing allocator for the macOS default platform runtime
-//! (`c_runtime.zig`), selected when the compiler is built with
-//! `-Daudit-allocator`. It trades speed and address space for making heap
+//! A guard-page auditing allocator for the macOS and Linux default platform
+//! runtimes (`c_runtime.zig` and `linux_runtime.zig`), selected when the
+//! compiler is built with `-Daudit-allocator`. It trades speed and address space for making heap
 //! misuse in a compiled Roc program visible.
 //!
 //! Every allocation is its own run of pages inside one reservation of
@@ -35,12 +35,21 @@
 //! read of memory the program never wrote gives a value that is neither zero
 //! nor stable between runs.
 //!
-//! What it costs: every live allocation occupies at least one page of memory,
-//! and every allocation the process has ever made leaves an entry in the
-//! kernel's map of the address space, which the kernel frees only when the
-//! process exits. It suits test programs, not long-running ones.
+//! What it costs: every live allocation occupies at least one page of memory
+//! and an entry in the kernel's map of the address space.
 //!
-//! The runtime it serves is single-threaded, and so is this allocator.
+//!   * On macOS every allocation the process has ever made keeps its entry
+//!     until the process exits.
+//!   * Linux joins the entries of neighbouring released allocations, but allows
+//!     a process only so many entries (`vm.max_map_count`, 65530 unless the
+//!     system changes it). A live allocation takes two, one for its own pages
+//!     and one for the inaccessible page after them, so a program with more
+//!     than about 32,000 live allocations is stopped.
+//!
+//! It suits test programs, not long-running ones or ones with large heaps of
+//! small values.
+//!
+//! The runtimes it serves are single-threaded, and so is this allocator.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -49,10 +58,15 @@ const normalizedAlignment = runtime_shared.normalizedAlignment;
 const alignForward = runtime_shared.alignForward;
 
 /// Whether the allocator exists for this target. `c_runtime.zig` is also the
-/// runtime for Windows and OpenBSD programs, which keep the ordinary allocator.
-pub const supported = builtin.os.tag.isDarwin();
+/// runtime for Windows and OpenBSD programs, which keep the ordinary allocator,
+/// as do FreeBSD and NetBSD programs (`bsd_runtime.zig`).
+pub const supported = builtin.os.tag.isDarwin() or builtin.os.tag == .linux;
 
-const posix = struct {
+/// The kernel's part of the allocator. Every address and length passed to it is
+/// a multiple of `pageSize()`.
+const os = if (builtin.os.tag == .linux) linux_os else darwin_os;
+
+const darwin_os = struct {
     extern fn mmap(addr: ?*anyopaque, length: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) ?*anyopaque;
     extern fn mprotect(addr: *anyopaque, length: usize, prot: c_int) c_int;
     extern fn getpagesize() c_int;
@@ -68,6 +82,87 @@ const posix = struct {
     const MAP_FIXED: c_int = 0x10;
     const MAP_ANON: c_int = 0x1000;
     const MAP_FAILED: usize = ~@as(usize, 0);
+
+    fn pageSize() usize {
+        return @intCast(getpagesize());
+    }
+
+    fn processId() u32 {
+        return @bitCast(getpid());
+    }
+
+    /// Reserves `length` bytes of inaccessible address space, or returns null.
+    fn reserveInaccessible(length: usize) ?usize {
+        const raw = mmap(null, length, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (raw == null or @intFromPtr(raw) == MAP_FAILED) return null;
+        return @intFromPtr(raw);
+    }
+
+    /// Makes reserved pages readable and writable.
+    fn makeAccessible(start: usize, length: usize) bool {
+        return mprotect(@ptrFromInt(start), length, PROT_READ | PROT_WRITE) == 0;
+    }
+
+    /// Gives the memory of accessible pages back and leaves their addresses
+    /// reserved and inaccessible.
+    fn releasePages(start: usize, length: usize) bool {
+        const raw = mmap(@ptrFromInt(start), length, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+        return @intFromPtr(raw) == start;
+    }
+
+    fn writeStderr(message: []const u8) void {
+        _ = write(2, message.ptr, message.len);
+    }
+
+    fn exit(status: u8) noreturn {
+        _exit(status);
+    }
+};
+
+/// The Linux runtime links no C library, so these are system calls.
+const linux_os = struct {
+    const linux = std.os.linux;
+
+    /// The largest page a kernel for this architecture uses. An arm64 kernel is
+    /// built for pages of 4, 16 or 64 KiB, and a multiple of the largest is a
+    /// multiple of each. Only the pages a program touches take memory, so the
+    /// larger unit costs address space on a kernel with smaller pages.
+    fn pageSize() usize {
+        return std.heap.page_size_max;
+    }
+
+    fn processId() u32 {
+        return @bitCast(linux.getpid());
+    }
+
+    /// Reserves `length` bytes of inaccessible address space, or returns null.
+    fn reserveInaccessible(length: usize) ?usize {
+        // The kernel aligns a mapping to its own page size, so reserve enough
+        // to start at a multiple of this allocator's.
+        const raw = linux.mmap(null, length + pageSize(), .{}, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .NORESERVE = true }, -1, 0);
+        if (linux.errno(raw) != .SUCCESS) return null;
+        return alignForward(raw, pageSize());
+    }
+
+    /// Makes reserved pages readable and writable.
+    fn makeAccessible(start: usize, length: usize) bool {
+        return linux.errno(linux.mprotect(@ptrFromInt(start), length, .{ .READ = true, .WRITE = true })) == .SUCCESS;
+    }
+
+    /// Gives the memory of accessible pages back and leaves their addresses
+    /// reserved and inaccessible.
+    fn releasePages(start: usize, length: usize) bool {
+        const raw = linux.mmap(@ptrFromInt(start), length, .{}, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .NORESERVE = true, .FIXED = true }, -1, 0);
+        return raw == start;
+    }
+
+    fn writeStderr(message: []const u8) void {
+        _ = linux.write(2, message.ptr, message.len);
+    }
+
+    fn exit(status: u8) noreturn {
+        linux.exit_group(status);
+    }
 };
 
 /// Address space reserved for the life of the process. Each allocation takes
@@ -123,20 +218,16 @@ fn checkedHeader(user: [*]u8) AuditHeader {
 
 /// The status a shell reports for an aborted process.
 fn fail(message: []const u8) noreturn {
-    _ = posix.write(2, message.ptr, message.len);
-    posix._exit(134);
+    os.writeStderr(message);
+    os.exit(134);
 }
 
 fn reserve() void {
-    const raw = posix.mmap(null, reservation_size, posix.PROT_NONE, posix.MAP_PRIVATE | posix.MAP_ANON, -1, 0);
-    if (@intFromPtr(raw) == posix.MAP_FAILED or raw == null) {
-        fail("audit allocator: could not reserve address space\n");
-    }
-    reservation_start = @intFromPtr(raw);
+    reservation_start = os.reserveInaccessible(reservation_size) orelse fail("audit allocator: could not reserve address space\n");
     reservation_next = reservation_start;
-    page_size = @intCast(posix.getpagesize());
+    page_size = os.pageSize();
 
-    const pid: u32 = @bitCast(posix.getpid());
+    const pid = os.processId();
     const mixed: u8 = @truncate((pid *% 2654435761) >> 24);
     junk_byte = if (mixed == 0 or mixed == canary_byte) 0x3C else mixed;
 }
@@ -165,8 +256,8 @@ pub fn rocAlloc(length: usize, alignment: usize) callconv(.c) *anyopaque {
     const accessible_start = (user_addr - @sizeOf(AuditHeader)) & ~(page_size - 1);
     const accessible_size = accessible_end - accessible_start;
     reservation_next = accessible_end + page_size;
-    if (posix.mprotect(@ptrFromInt(accessible_start), accessible_size, posix.PROT_READ | posix.PROT_WRITE) != 0) {
-        fail("audit allocator: out of memory\n");
+    if (!os.makeAccessible(accessible_start, accessible_size)) {
+        fail("audit allocator: out of memory, or too many live allocations\n");
     }
 
     const user: [*]u8 = @ptrFromInt(user_addr);
@@ -206,10 +297,7 @@ pub fn rocDealloc(ptr: *anyopaque, _: usize) callconv(.c) void {
         if (byte != canary_byte) fail("audit allocator: write past the end of an allocation\n");
     }
 
-    // Mapping over the pages gives their memory back and keeps the addresses
-    // reserved.
-    const released = posix.mmap(@ptrFromInt(header.accessible_start), header.accessible_size, posix.PROT_NONE, posix.MAP_PRIVATE | posix.MAP_ANON | posix.MAP_FIXED, -1, 0);
-    if (@intFromPtr(released) != header.accessible_start) {
+    if (!os.releasePages(header.accessible_start, header.accessible_size)) {
         fail("audit allocator: could not release an allocation\n");
     }
 }

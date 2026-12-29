@@ -2539,7 +2539,7 @@ pub fn build(b: *std.Build) void {
     const build_test_serialization_sizes_step = b.step("build-test-serialization-sizes", "Build serialization size checks");
     const run_test_serialization_sizes_step = b.step("run-test-serialization-sizes", "Verify Serialized types have platform-independent sizes");
     const build_test_audit_allocator_step = b.step("build-test-audit-allocator", "Build the probe for the default platform runtime's auditing allocator");
-    const run_test_audit_allocator_step = b.step("run-test-audit-allocator", "Check that the macOS default platform runtime built with the auditing allocator faults on heap misuse");
+    const run_test_audit_allocator_step = b.step("run-test-audit-allocator", "Check that the macOS or Linux default platform runtime built with the auditing allocator faults on heap misuse");
     const run_test_heap_safety_differential_step = b.step("run-test-heap-safety-differential", "Run the heap-safety corpus under every --opt mode and require identical output");
     const build_test_builtin_bake_reproducible_step = b.step("build-test-builtin-bake-reproducible", "Build the builtin compiler the bake reproducibility check runs");
     const run_test_builtin_bake_reproducible_step = b.step("run-test-builtin-bake-reproducible", "Bake the builtins in three separate processes and compare every output byte");
@@ -2620,11 +2620,13 @@ pub fn build(b: *std.Build) void {
     const test_progress_interval_ms = b.option(u64, "test-progress-interval-ms", "Print non-TTY parallel test progress every N milliseconds; 0 disables it") orelse 0;
     const eval_no_fork = b.option(bool, "eval-no-fork", "Run eval tests in-process instead of through fork isolation") orelse false;
     const eval_time_worker = b.option(bool, "eval-time-worker", "Print eval worker startup timing instrumentation") orelse false;
-    const audit_allocator = b.option(bool, "audit-allocator", "Build the macOS default platform runtime with the guard-page auditing allocator, so heap misuse in a compiled Roc program faults (default: off)") orelse false;
-    // The allocator exists only in the macOS runtime. A compiler for another
-    // host would audit nothing in the programs it runs, so the flag is refused.
-    if (audit_allocator and !target.result.os.tag.isDarwin()) {
-        std.log.err("-Daudit-allocator needs a macOS target: only the macOS default platform runtime has the auditing allocator", .{});
+    const audit_allocator = b.option(bool, "audit-allocator", "Build the macOS and Linux default platform runtimes with the guard-page auditing allocator, so heap misuse in a compiled Roc program faults (default: off)") orelse false;
+    // The allocator exists only in the macOS and Linux runtimes. A compiler for
+    // another host would audit nothing in the programs it runs, so the flag is
+    // refused.
+    const audit_allocator_supported = target.result.os.tag.isDarwin() or target.result.os.tag == .linux;
+    if (audit_allocator and !audit_allocator_supported) {
+        std.log.err("-Daudit-allocator needs a macOS or Linux target: only those default platform runtimes have the auditing allocator", .{});
         std.process.exit(1);
     }
     const glue_release_tag = b.option([]const u8, "glue-release-tag", "Nightly release tag used in generated glue release metadata");
@@ -4889,13 +4891,14 @@ pub fn build(b: *std.Build) void {
         });
     }
 
-    // The runtime object `roc` embeds for macOS programs, built for this host
-    // by the same function and with the auditing allocator on, linked into a
-    // probe that calls its `roc_alloc`, `roc_realloc` and `roc_dealloc`. Only
-    // the macOS runtime has that allocator. The probe has its own `main`, so it
+    // The runtime object `roc` embeds for this host's programs, built by the
+    // same function and with the auditing allocator on, linked into a probe that
+    // calls its `roc_alloc`, `roc_realloc` and `roc_dealloc`. Only the macOS and
+    // Linux runtimes have that allocator. The probe has its own `main`, so it
     // links the object without the process entrypoint.
-    if (target.result.os.tag.isDarwin()) {
-        const audited_runtime_obj = addDefaultPlatformObject(b, roc_modules, "roc_default_c_runtime_audited", b.path("src/default_platform/c_runtime.zig"), target, false, true);
+    if (audit_allocator_supported) {
+        const audited_runtime_source = b.path(if (target.result.os.tag == .linux) "src/default_platform/linux_runtime.zig" else "src/default_platform/c_runtime.zig");
+        const audited_runtime_obj = addDefaultPlatformObject(b, roc_modules, "roc_default_runtime_audited", audited_runtime_source, target, false, true);
 
         const audit_allocator_probe = b.addExecutable(.{
             .name = "audit-allocator-probe",
@@ -4908,17 +4911,25 @@ pub fn build(b: *std.Build) void {
         });
         audit_allocator_probe.root_module.addObject(audited_runtime_obj);
         configureBackend(audit_allocator_probe, target);
+        if (target.result.os.tag == .linux) {
+            // `roc` links the runtime with LLD, whose unwind table layout and weak
+            // symbols the runtime depends on.
+            audit_allocator_probe.use_llvm = true;
+            audit_allocator_probe.use_lld = true;
+        }
         const run_audit_allocator_probe = b.addRunArtifact(audit_allocator_probe);
         run_audit_allocator_probe.expectExitCode(0);
         build_test_audit_allocator_step.dependOn(&audit_allocator_probe.step);
         run_test_audit_allocator_step.dependOn(&run_audit_allocator_probe.step);
     } else {
-        run_test_audit_allocator_step.dependOn(&b.addFail("The auditing allocator is part of the macOS default platform runtime, so its probe needs a macOS host").step);
+        run_test_audit_allocator_step.dependOn(&b.addFail("The auditing allocator is part of the macOS and Linux default platform runtimes, so its probe needs one of those hosts").step);
     }
 
     // The corpus programs use the built-in default platform, so the runner
-    // needs no test host.
+    // needs no test host. With `-Daudit-allocator` it also requires that the
+    // programs `roc` builds contain the auditing allocator.
     const run_heap_safety_differential = b.addSystemCommand(&.{ "bash", "ci/run_heap_safety_differential.sh" });
+    if (audit_allocator) run_heap_safety_differential.addArg("--require-audited");
     run_heap_safety_differential.addFileArg(fixture_roc);
     run_test_heap_safety_differential_step.dependOn(&run_heap_safety_differential.step);
 
@@ -6681,8 +6692,8 @@ fn compilerRtModule(b: *std.Build, options: CompilerRtOptions) *std.Build.Module
 }
 
 /// A default platform's runtime object for `target`, with or without the
-/// process entry point. `audit_allocator` selects the auditing allocator in
-/// `c_runtime.zig`, which only the macOS runtime has. Every such object `roc`
+/// process entry point. `audit_allocator` selects the auditing allocator, which
+/// only the macOS and Linux runtimes have. Every such object `roc`
 /// embeds and the one the auditing allocator's probe links come from here, so
 /// what the probe checks is compiled the way the embedded objects are.
 fn addDefaultPlatformObject(

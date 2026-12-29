@@ -399,7 +399,7 @@ const jobs = [_]Job{
     .{ .name = "run-test-eval-host-effects", .kind = .harness },
     .{
         .name = "run-test-audit-allocator",
-        .skip_reason = if (builtin.os.tag == .macos) null else "the auditing allocator is part of the macOS default platform runtime\n",
+        .skip_reason = if (builtin.os.tag == .macos or builtin.os.tag == .linux) null else "the auditing allocator is part of the macOS and Linux default platform runtimes\n",
     },
     .{
         .name = "run-test-heap-safety-differential",

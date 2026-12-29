@@ -20,9 +20,9 @@ const normalizedAlignment = runtime_shared.normalizedAlignment;
 const alignForward = runtime_shared.alignForward;
 
 /// Whether `-Daudit-allocator` replaces the malloc-backed allocator with the
-/// auditing one. Only the macOS runtime has it: a compiler built with the flag
-/// also builds this file for Windows and OpenBSD programs, which keep the
-/// ordinary allocator.
+/// auditing one. Of the systems this file serves only macOS has it: a compiler
+/// built with the flag also builds this file for Windows and OpenBSD programs,
+/// which keep the ordinary allocator.
 const use_audit_allocator = default_platform_options.audit_allocator and audit_allocator.supported;
 
 /// The allocator behind both the exported symbols and the runtime's own
