@@ -22100,7 +22100,7 @@ ownership, construction, or matching therefore roots none of its overrides,
 and their procedures are emitted only where something else calls them.
 
 The only readers of a `Methods` slot are the runtime walkers behind
-`roc_desc_eq`, `roc_desc_hash`, and `roc_desc_inspect`, reached only through
+`roc_desc_eq`, `roc_desc_hash`, and the `roc_desc_inspect` family, reached only through
 LIR `dyn` `eq`, `hash`, and `inspect` operations. The descriptor operand of each
 such operation is a word of the executing worker: a static descriptor, one of
 its inputs, or a slot of its type table. Nothing else produces a descriptor at
@@ -22147,6 +22147,21 @@ followed once. Only after that fixed point are the `Methods` nodes written,
 each holding exactly its demanded overrides. A descriptor's bytes and
 relocations are therefore a function of the whole lowering's demand, and
 each unit's static descriptors are its own static data.
+
+Whole-program lowering also uses this closure to select the linked runtime
+entry points (`Program.BoxyCalls`). Inspection reaching an `F32` or `F64`
+demands the binary float formatter; reaching `Dec` demands the independent
+scaled-integer formatter. Neither a descriptor used for layout alone nor
+the backing of an inspection override demands either formatter.
+
+A descriptor list operation that takes element callbacks demands `list_item`
+of its item descriptor by the same static-word and table-word rules. This
+demand stops at the item's committed layout, without reading any `Methods`.
+When none of these layouts contains references, lowering names the plain
+list entry points. Otherwise the general entry points choose callbacks from
+the actual descriptor. A separately compiled worker can receive tables
+from other units and uses the general ABI. No backend examines ownership
+to make this choice, and no explicit ARC operation changes.
 
 #### Type Tables
 
@@ -22338,7 +22353,9 @@ descriptor explicitly as an operand:
 - `dyn_eq`, `dyn_hash`, and `dyn_inspect` call the descriptor-guided runtime
   walkers, which honor nominal method overrides recorded in the descriptor.
 - The list low-level operations a generic body emits pass the item
-  descriptor where their monomorphic forms pass a static item layout; the
+  descriptor where their monomorphic forms pass a static item layout. Each
+  has a separate `roc_desc_list_*` entry point, so uncalled operations
+  are dead at link time. The request holds operands, not an opcode. The
   builtin list runtime is already layout-polymorphic (item width,
   alignment, and refcount callbacks are runtime arguments), so no second set
   of list builtins exists.

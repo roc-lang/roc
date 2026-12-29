@@ -20537,8 +20537,6 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             const req = self.codegen.allocStackSlot(runtimeStructSize(Request));
             const reg = try self.allocTempGeneral();
             defer self.codegen.freeGeneral(reg);
-            try self.emitLoadImm(widths.word_width, reg, @backingInt(list_op));
-            try self.emitStore(.w32, frame_ptr, req + runtimeFieldOffset(Request, .op), reg);
             try self.emitLoadImm(widths.word_width, reg, @intCast(extra.unique_args & 3));
             try self.emitStore(.w32, frame_ptr, req + runtimeFieldOffset(Request, .unique_args), reg);
             try self.emitLoad(widths.word_width, reg, frame_ptr, try self.localSlot(elem_desc));
@@ -20624,7 +20622,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
             defer builder.deinit();
             try builder.addLeaArg(frame_ptr, req);
-            try self.callBoxyRuntime(&builder, "roc_desc_list_op");
+            switch (list_op) {
+                inline else => |operation| try self.callBoxyRuntime(&builder, comptime operation.symbol(.general)),
+            }
 
             if (!direct and dynamic_target) {
                 // A list result of a dynamic target: move the list's words into

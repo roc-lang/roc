@@ -109,6 +109,18 @@ pub fn roc_desc_inspect(out: *RocStr, desc: *const TypeDesc, names: ?*const desc
     out.* = walk.inspect(desc, names, valuePtr(ptr), ops());
 }
 
+pub fn roc_desc_inspect_basic(out: *RocStr, desc: *const TypeDesc, names: ?*const desc_mod.Names, ptr: ?[*]u8) callconv(.c) void {
+    out.* = walk.inspectWith(desc, names, valuePtr(ptr), ops(), .{});
+}
+
+pub fn roc_desc_inspect_dec(out: *RocStr, desc: *const TypeDesc, names: ?*const desc_mod.Names, ptr: ?[*]u8) callconv(.c) void {
+    out.* = walk.inspectWith(desc, names, valuePtr(ptr), ops(), .{ .dec = &builtins.dec.RocDec.format_to_buf });
+}
+
+pub fn roc_desc_inspect_float(out: *RocStr, desc: *const TypeDesc, names: ?*const desc_mod.Names, ptr: ?[*]u8) callconv(.c) void {
+    out.* = walk.inspectWith(desc, names, valuePtr(ptr), ops(), .{ .float = &builtins.str.floatToStrBytes });
+}
+
 /// The `Payload.on_drop` of an erased callable whose capture record is
 /// dynamic. Compiled code passes no ops in the second slot, so it is ignored.
 pub fn roc_desc_capture_drop(capture: ?[*]u8, _: ?*RocOps) callconv(.c) void {
@@ -190,9 +202,75 @@ pub fn roc_desc_build_box(desc: *const TypeDesc, dst: *usize, payload: ?[*]u8) c
     compiled.buildBox(desc, dst, valuePtr(payload), ops());
 }
 
-/// The C-ABI form of `compiled.listOp`.
-pub fn roc_desc_list_op(request: *const compiled.ListOpRequest) callconv(.c) void {
-    compiled.listOp(request, ops());
+fn listEntry(comptime op: compiled.ListOp, comptime family: compiled.ListFamily) fn (*const compiled.ListOpRequest) callconv(.c) void {
+    return struct {
+        fn call(request: *const compiled.ListOpRequest) callconv(.c) void {
+            compiled.listOp(op, family, request, ops());
+        }
+    }.call;
+}
+
+// As with the other exports, the static object, dev resolver and wasm
+// signature table all consume these same declarations.
+pub const roc_desc_list_capacity = listEntry(.capacity, .general);
+pub const roc_desc_list_slack_unique = listEntry(.slack_unique, .general);
+pub const roc_desc_list_owned_unique = listEntry(.owned_unique, .general);
+pub const roc_desc_list_get_unsafe = listEntry(.get_unsafe, .general);
+pub const roc_desc_list_append_unsafe = listEntry(.append_unsafe, .general);
+pub const roc_desc_list_concat = listEntry(.concat, .general);
+pub const roc_desc_list_append_range_within = listEntry(.append_range_within, .general);
+pub const roc_desc_list_copy_range_within = listEntry(.copy_range_within, .general);
+pub const roc_desc_list_append_range_within_unsafe = listEntry(.append_range_within_unsafe, .general);
+pub const roc_desc_list_append_sublist = listEntry(.append_sublist, .general);
+pub const roc_desc_list_prepend = listEntry(.prepend, .general);
+pub const roc_desc_list_swap = listEntry(.swap, .general);
+pub const roc_desc_list_map_can_reuse = listEntry(.map_can_reuse, .general);
+pub const roc_desc_list_item_size_at_most = listEntry(.item_size_at_most, .general);
+pub const roc_desc_list_map_cast_unsafe = listEntry(.map_cast_unsafe, .general);
+pub const roc_desc_list_map_extract_unsafe = listEntry(.map_extract_unsafe, .general);
+pub const roc_desc_list_map_write_unsafe = listEntry(.map_write_unsafe, .general);
+pub const roc_desc_list_set_len_unsafe = listEntry(.set_len_unsafe, .general);
+pub const roc_desc_list_sublist = listEntry(.sublist, .general);
+pub const roc_desc_list_sublist_borrowed = listEntry(.sublist_borrowed, .general);
+pub const roc_desc_list_drop_at = listEntry(.drop_at, .general);
+pub const roc_desc_list_replace_unsafe = listEntry(.replace_unsafe, .general);
+pub const roc_desc_list_set = listEntry(.set, .general);
+pub const roc_desc_list_set_in_place_unsafe = listEntry(.set_in_place_unsafe, .general);
+pub const roc_desc_list_with_capacity = listEntry(.with_capacity, .general);
+pub const roc_desc_list_reserve = listEntry(.reserve, .general);
+pub const roc_desc_list_reserve_for_append = listEntry(.reserve_for_append, .general);
+pub const roc_desc_list_clear = listEntry(.clear, .general);
+pub const roc_desc_list_release_excess_capacity = listEntry(.release_excess_capacity, .general);
+pub const roc_desc_list_reverse = listEntry(.reverse, .general);
+
+pub const roc_desc_list_plain_concat = listEntry(.concat, .plain);
+pub const roc_desc_list_plain_append_range_within = listEntry(.append_range_within, .plain);
+pub const roc_desc_list_plain_copy_range_within = listEntry(.copy_range_within, .plain);
+pub const roc_desc_list_plain_append_range_within_unsafe = listEntry(.append_range_within_unsafe, .plain);
+pub const roc_desc_list_plain_append_sublist = listEntry(.append_sublist, .plain);
+pub const roc_desc_list_plain_prepend = listEntry(.prepend, .plain);
+pub const roc_desc_list_plain_swap = listEntry(.swap, .plain);
+pub const roc_desc_list_plain_sublist = listEntry(.sublist, .plain);
+pub const roc_desc_list_plain_drop_at = listEntry(.drop_at, .plain);
+pub const roc_desc_list_plain_replace_unsafe = listEntry(.replace_unsafe, .plain);
+pub const roc_desc_list_plain_set = listEntry(.set, .plain);
+pub const roc_desc_list_plain_set_in_place_unsafe = listEntry(.set_in_place_unsafe, .plain);
+pub const roc_desc_list_plain_reserve = listEntry(.reserve, .plain);
+pub const roc_desc_list_plain_reserve_for_append = listEntry(.reserve_for_append, .plain);
+pub const roc_desc_list_plain_clear = listEntry(.clear, .plain);
+pub const roc_desc_list_plain_release_excess_capacity = listEntry(.release_excess_capacity, .plain);
+pub const roc_desc_list_plain_reverse = listEntry(.reverse, .plain);
+
+test "issue 14481: each descriptor list symbol enters exactly its compiled operation" {
+    const std = @import("std");
+    try std.testing.expect(!@hasDecl(@This(), "roc_desc_list_op"));
+    inline for (comptime std.enums.values(compiled.ListOp)) |op| {
+        inline for (comptime std.enums.values(compiled.ListFamily)) |family| {
+            const entry = @field(@This(), op.symbol(family));
+            const expected = listEntry(op, if (op.usesCallbacks()) family else .general);
+            try std.testing.expect(&entry == &expected);
+        }
+    }
 }
 
 /// Storage for the dynamic arguments a frame-replacing call moves out of the

@@ -152,6 +152,12 @@ pub fn copy(desc: *const TypeDesc, dst: [*]u8, src: [*]const u8) void {
 /// 8-, 16-, or 24-byte value is loaded whole and then stored; other sizes
 /// move through `@memmove`.
 pub inline fn copyBytes(dst: [*]u8, src: [*]const u8, size: usize) void {
+    // Keep the width switch out of each copy and swap in a size build.
+    const mode = if (@import("builtin").mode == .small) .never_inline else .always_inline;
+    @call(mode, copyByWidth, .{ dst, src, size });
+}
+
+fn copyByWidth(dst: [*]u8, src: [*]const u8, size: usize) void {
     switch (size) {
         0 => {},
         1 => dst[0] = src[0],
@@ -903,7 +909,14 @@ const Output = struct {
     }
 };
 
-fn appendPrimitive(out: *Output, named: Named, ops: *RocOps) void {
+/// The binary float converter carries Ryu's power tables. Dec formats its
+/// scaled integer independently, so neither formatter should root the other.
+pub const Formatters = struct {
+    float: ?*const @TypeOf(builtins.str.floatToStrBytes) = null,
+    dec: ?*const @TypeOf(RocDec.format_to_buf) = null,
+};
+
+fn appendPrimitive(out: *Output, named: Named, ops: *RocOps, formatters: Formatters) void {
     const value = named.value;
     const d = value.desc;
     if (d.kind == .str) return out.appendOwned(builtins.str.strEscapeAndQuote(value.rocStr().*, ops), ops);
@@ -920,9 +933,9 @@ fn appendPrimitive(out: *Output, named: Named, ops: *RocOps) void {
         .i64 => intText(i64, &buffer, ptr),
         .u128 => intText(u128, &buffer, ptr),
         .i128 => intText(i128, &buffer, ptr),
-        .f32 => builtins.str.floatToStrBytes(&buffer, readScalar(u32, ptr), true),
-        .f64 => builtins.str.floatToStrBytes(&buffer, readScalar(u64, ptr), false),
-        .dec => (RocDec{ .num = readScalar(i128, ptr) }).format_to_buf(buffer[0..RocDec.max_str_length]),
+        .f32 => formatters.float.?(&buffer, readScalar(u32, ptr), true),
+        .f64 => formatters.float.?(&buffer, readScalar(u64, ptr), false),
+        .dec => formatters.dec.?(.{ .num = readScalar(i128, ptr) }, buffer[0..RocDec.max_str_length]),
         .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => invariant(ops, "a SIMD vector renders through its to_inspect"),
         .opaque_ptr => invariant(ops, "an opaque pointer reached descriptor-guided inspection"),
     };
@@ -937,6 +950,12 @@ fn intText(comptime T: type, buffer: []u8, ptr: [*]const u8) []const u8 {
 /// labels and tag names `names` holds (null for a type with neither),
 /// honoring nominal `to_inspect` overrides.
 pub fn inspect(desc: *const TypeDesc, names: ?*const Names, ptr: [*]u8, ops: *RocOps) RocStr {
+    return inspectWith(desc, names, ptr, ops, .{ .float = &builtins.str.floatToStrBytes, .dec = &RocDec.format_to_buf });
+}
+
+/// One walker for all inspection entry points. Its callers supply exactly
+/// the formatters reachable through the program's inspection demands.
+pub noinline fn inspectWith(desc: *const TypeDesc, names: ?*const Names, ptr: [*]u8, ops: *RocOps, formatters: Formatters) RocStr {
     // A custom `to_inspect` can inspect its own components through here.
     builtins.stack_guard.check();
     const ctx: InspectCtx = .{ .ops = ops };
@@ -965,7 +984,7 @@ pub fn inspect(desc: *const TypeDesc, names: ?*const Names, ptr: [*]u8, ops: *Ro
             const value = named.value;
             switch (Spec.action(ctx, named)) {
                 .literal => |text| out.append(text, ops),
-                .primitive => |primitive| appendPrimitive(&out, primitive, ops),
+                .primitive => |primitive| appendPrimitive(&out, primitive, ops, formatters),
                 .bool => out.append(Spec.boolText(value.ptr[0] == 1), ops),
                 .record => |record| Spec.recordParts(ctx, record, &sink) catch |err| switch (err) {},
                 .tuple => |tuple| Spec.tupleParts(ctx, tuple, &sink) catch |err| switch (err) {},

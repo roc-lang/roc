@@ -6167,6 +6167,7 @@ pub fn run(allocator: Allocator, input: Input) Allocator.Error!Output {
     errdefer runtime_schemas.deinit();
     if (input.timing) |timing| step_started = timing.lap(step_started, .finish);
     const static_data = try program.static_descs.takeExports();
+    if (input.unit == .program) program.result.boxy_calls = program.static_descs.linkedCalls();
     if (input.timing) |timing| _ = timing.lap(step_started, .static_descriptors);
     const kept = if (input.stored_functions or input.function_metadata) try StoredFn.retain(allocator, program) else null;
     retained = kept != null;
