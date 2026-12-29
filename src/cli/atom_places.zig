@@ -419,7 +419,7 @@ fn linkSharing(allocator: Allocator, case: SharingCase, first: UnitImage.View, s
     // Bases with different low bits, so a page offset that is not fixed
     // again reads the wrong address.
     const blocks: [2]u64 = if (reversed) .{ 0x24000, 0x11000 } else .{ 0x11000, 0x24000 };
-    const datas: [2]u64 = if (reversed) .{ 0x40010, 0x30008 } else .{ 0x30008, 0x40010 };
+    const data_starts: [2]u64 = if (reversed) .{ 0x40010, 0x30008 } else .{ 0x30008, 0x40010 };
     var exports = try unit_walk.collectExports(allocator, &images);
     defer exports.deinit(allocator);
     var walk: unit_walk.Walk = .{ .gpa = allocator, .images = &images, .resolver = .{ .exports = &exports, .host = .{ .context = &exports, .find = noHostSymbol }, .host_required = &.{} } };
@@ -432,7 +432,7 @@ fn linkSharing(allocator: Allocator, case: SharingCase, first: UnitImage.View, s
 
     var places: [2]AtomPlaces = .{ .{}, .{} };
     defer for (&places) |*place| place.deinit(allocator);
-    for (&places, images, walk.states, blocks, datas) |*place, image, state, block, data| {
+    for (&places, images, walk.states, blocks, data_starts) |*place, image, state, block, data| {
         place.* = try .plan(allocator, image.view, state.?.atoms);
         place.setBases(image.view, block, data);
     }
