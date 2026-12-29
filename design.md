@@ -35569,9 +35569,9 @@ list. So a comparator that contradicts itself yields some permutation of the
 input rather than a duplicated or dropped refcounted item. ARC sees only
 borrowed reads for comparisons (`list_get_unsafe`) and the two lists flowing
 through the helpers as owned values; it inserts no refcount operations in the
-sort's loops. That holds in dev builds too, where a cached procedure's
-signature is all-owned, because the loops read items in place instead of
-passing a list to a helper that only reads it.
+loops that run once per item. That holds in dev builds too, where a cached
+procedure's signature is all-owned, because the loops read items in place
+instead of passing a list to a helper that only reads it.
 
 ### Destination-Passing Results and Allocation Reuse
 
