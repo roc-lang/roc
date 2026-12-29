@@ -23408,7 +23408,7 @@ Nothing a module emits depends on a module that imports it:
   passes it a frame callable changes nothing in the worker's object;
 - the slots of its product parameters an exported worker never reads
   (`rc_param_unread_slots`, Borrowed Read Slots) are a function of its body
-  and its callees' published ones;
+  and its callees' recorded ones;
 - whether an exported worker takes a tail carry (`tail_carry`,
   Frame-Replacing Calls) is a function of its signature and of the same-SCC
   tail calls among its own module's bodies, none of which another module can
@@ -30624,7 +30624,7 @@ an argument of a direct call (the slots of the callee's parameter that hold
 them, as in "Borrowed Read Slots"), a write of a join parameter, and a returned
 value into the results of the calls that return it, when only direct calls
 enter the procedure. Every other use reads the whole value. A body-less
-procedure of another object uses the slots its object published as read, and
+procedure of another object uses the slots its object records as read, and
 may measure the others. Uses only grow along those flows, so a work list solves
 the least fixed point, and a helper that only passes its record to itself, or
 around a group of helpers that call each other, reads what the group's other
@@ -30648,7 +30648,7 @@ position lends it. The pass replaces it only where something consumes the value
 or the field it was read out of; for a join parameter, a caller of the
 procedure counts, since it can consume what it passed. Parameters keep their
 positions and types here, so the pass changes no signature. Procedures a module
-exports read their published slots only from their own bodies and their
+exports read their recorded slots only from their own bodies and their
 callees', so a caller's stores depend on the callee and never the other way
 around, except that what a procedure returns is followed only where every
 caller is known.
@@ -33792,17 +33792,17 @@ residual slots through it.
 
 A record that holds every refcounted slot of the record it is read out of
 (`s.lists` where `s : { lists : Lists, n : U64 }`) could also be an
-ownership-complete projection, which carries its root's whole unit. It is a view
+ownership-complete field read, which carries its root's whole unit. It is a view
 when every record read of that root is borrowed: the root's fields then leave it
 one at a time, so in `{ ..s, lists: { ..s.lists, xs: push(s) } }` the root gives
 `push` the one list it takes and keeps the others for the reads after the call.
 When some record read of the root binds a unit of its own, that binding receives
 the root's unit whole and the later reads of the same record are its aliases, so
-all of them are projections (`dropRecordViews`). So are they when some record
+all of them are such reads (`dropRecordViews`). So are they when some record
 read of the root is passed to a call that owns the position or could take part
 of it in an owned variant (`Solution.couldTakeArg`), so that the call can
 receive the root's unit through it. A record that stores a single unit is always
-a projection: it has nothing to divide, and as a projection its unit still moves
+such a read: it has nothing to divide, and as such a read its unit still moves
 whole through whatever the record holds, such as one tag union inside another.
 
 A payload struct read out of a tag union is no view of the container the union
@@ -34742,7 +34742,7 @@ or source names:
   unchanged
 - a whole move, whole release, call argument, aggregate insertion, or return
   requires `R(a) = F(a)`; it removes the aggregate resource exactly as before
-- a direct-call position whose callee publishes read slots `S` (see "Borrowed
+- a direct-call position whose callee records read slots `S` (see "Borrowed
   Read Slots") requires only `S intersect F(a) subseteq R(a)`; a borrowed one
   leaves `R(a)` unchanged, and an owned one receives a unit of each field in
   `S intersect F(a)` and no other
@@ -34949,8 +34949,8 @@ Dismantling may still turn borrowed positions owned while it solves call-graph
 components, callees first (owned-only benefits of exported procedures and module
 workers, and parameters every return forwards whole), and it commits their field
 places as it goes. So the rows of a component are solved right after that
-component publishes its signatures: a forward into an earlier component takes
-the callee's published row, and forwards within the component are the least
+component records its signatures: a forward into an earlier component takes
+the callee's recorded row, and forwards within the component are the least
 fixed point of those equations, so a recursive helper that only forwards the
 parameter reads only what its non-recursive paths read. While a component is
 being solved, a call to one of its own procedures reads every slot. A procedure
@@ -34962,9 +34962,9 @@ owned from the start is moved, stored or returned whole somewhere, or has every
 unit consumed through its components (Mode Specialization), so it has no row;
 outcome restitution names only such parameters, and the two never meet. Pinned
 procedures (roots, hosted, erased-callable, and stable-signature procedures)
-publish none, since a caller compiled against one body could otherwise be paired
-with another ("Procedure Signatures And Edits"). A dev build publishes rows as
-an optimized build does. An exported worker's object publishes the slots its
+record none, since a caller compiled against one body could otherwise be paired
+with another ("Procedure Signatures And Edits"). A dev build records rows as
+an optimized build does. An exported worker's object records the slots its
 body never reads with the rest of its solved signature
 (`LirProcSpec.rc_param_unread_slots`, Per-Module Output), and they are the rows
 of the body-less external procedure an importer calls.
