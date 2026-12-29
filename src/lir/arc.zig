@@ -10513,6 +10513,66 @@ test "RC a function that passes on a nested record leaves its caller the list it
     try testing.expectEqual(@as(u64, 0), (try ListFieldRc.before(&f, target, .assign_call)).raised);
 }
 
+test "RC a call that reads one list of a record holding every list of its container receives only that list" {
+    for ([_]bool{ false, true }) |updates_first| {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
+        const state_layout = try f.layouts.putStructFields(&.{
+            .{ .index = 0, .layout = .i64 },
+            .{ .index = 1, .layout = f.pair_list },
+        });
+        // push(p) = append(p.1)
+        const pushed = try f.local(f.pair_list);
+        const pushed_list = try f.local(f.list_i64);
+        const appended = try f.local(f.list_i64);
+        const push = try f.addProc(&.{pushed}, try f.assignRefField(pushed_list, pushed, 1, try f.assignLowLevel(
+            appended,
+            &.{pushed_list},
+            LIR.LowLevel.RcEffect.runtimeUniqueness(1),
+            try f.ret(appended),
+        )), f.list_i64);
+
+        // s = { 7, { [], [] } }; p = s.1; a = append(p.0) or []; b = push(p);
+        // n = s.0; { n, { a, b } }
+        const number = try f.local(.i64);
+        const first = try f.local(f.list_i64);
+        const second = try f.local(f.list_i64);
+        const pair = try f.local(f.pair_list);
+        const state = try f.local(state_layout);
+        const read_pair = try f.local(f.pair_list);
+        const taken = try f.local(f.list_i64);
+        const updated = try f.local(f.list_i64);
+        const result = try f.local(f.list_i64);
+        const read_number = try f.local(.i64);
+        const next_pair = try f.local(f.pair_list);
+        const next_state = try f.local(state_layout);
+        const call = try f.store.addCFStmt(.{ .assign_call = .{
+            .target = result,
+            .proc = push,
+            .args = try f.span(&.{read_pair}),
+            .next = try f.assignRefField(read_number, state, 0, try f.assignStruct(next_pair, &.{ updated, result }, try f.assignStruct(next_state, &.{ read_number, next_pair }, try f.ret(next_state)))),
+        } }, .test_fixture);
+        const update = if (updates_first) try f.assignRefField(taken, read_pair, 0, try f.assignLowLevel(
+            updated,
+            &.{taken},
+            LIR.LowLevel.RcEffect.runtimeUniqueness(1),
+            call,
+        )) else try f.assignList(updated, &.{}, call);
+        const built = try f.assignStruct(pair, &.{ first, second }, try f.assignStruct(state, &.{ number, pair }, try f.assignRefField(read_pair, state, 1, update)));
+        const caller = try f.addProc(&.{}, try f.assignI64(number, 7, try f.assignList(first, &.{}, try f.assignList(second, &.{}, built))), state_layout);
+
+        _ = try insert(&f.store, &f.layouts, .{});
+
+        // The call gets the record's own unit of the list it reads. The other
+        // list left for its update, or is released before the call, and the
+        // state's number is read afterwards out of bytes that hold no unit.
+        try testing.expect(try firstCallee(&f, caller) != push);
+        const expected: ListFieldRc = if (updates_first) .{} else .{ .released = 0b01 };
+        try testing.expectEqual(expected, try ListFieldRc.before(&f, caller, .assign_call));
+        try testing.expectEqual(expected, try ListFieldRc.before(&f, caller, .ret));
+    }
+}
+
 test "RC a call's result lent out of a parameter is the caller's only unit in a variant that owns the parameter" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
@@ -26393,6 +26453,43 @@ test "RC interprocedural: mutual tail calls preserve an SCC-entry borrow" {
     try f.expectRc(left_text, 0, 0, 0);
     try f.expectRc(right_text, 0, 0, 0);
     try f.expectRc(value, 0, 1, 0);
+}
+
+test "RC interprocedural: a recursive tail argument whose lists are never read stays borrowed" {
+    for ([_]bool{ false, true }) |reads_list| {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
+        // recurse(pair, n) = if n { 0 } else recurse({ [], [] }, 0), where the
+        // first path may read a list of the pair.
+        const pair = try f.local(f.pair_list);
+        const counter = try f.local(.i64);
+        const list = try f.local(f.list_i64);
+        const base_result = try f.local(.i64);
+        const first = try f.local(f.list_i64);
+        const second = try f.local(f.list_i64);
+        const next_pair = try f.local(f.pair_list);
+        const next_counter = try f.local(.i64);
+        const tail_result = try f.local(.i64);
+        const recurse = try f.addProcPendingBody(&.{ pair, counter }, .i64);
+        const base_return = try f.assignI64(base_result, 0, try f.ret(base_result));
+        const base_body = if (reads_list) try f.assignRefField(list, pair, 1, try f.readFirstElement(list, base_return)) else base_return;
+        const tail_call = try f.store.addCFStmt(.{ .assign_call = .{
+            .target = tail_result,
+            .proc = recurse,
+            .args = try f.span(&.{ next_pair, next_counter }),
+            .next = try f.ret(tail_result),
+        } }, .test_fixture);
+        const recursive_body = try f.assignI64(next_counter, 0, try f.assignList(first, &.{}, try f.assignList(second, &.{}, try f.assignStruct(next_pair, &.{ first, second }, tail_call))));
+        f.store.setProcSpecBody(recurse, try f.switchStmt(counter, base_body, recursive_body, null));
+        try f.run();
+
+        // The tail call replaces the frame that holds the new pair. Where no
+        // path reads a list of it, the pair's bytes are all the callee needs,
+        // so the pair is released first and the position keeps borrowing.
+        const solved: arc_sig.RcSig = .{ .borrowed_params = @intCast(f.store.getProcSpecImmediate(recurse).rc_borrowed_params) };
+        try testing.expectEqual(if (reads_list) arc_sig.Mode.owned else arc_sig.Mode.borrowed, solved.paramMode(0));
+        for ([_]LIR.LocalId{ first, second, next_pair }) |local| try testing.expectEqual(@as(usize, 0), f.countRc(local, .incref));
+    }
 }
 
 test "RC interprocedural: tail call matches the caller return ownership" {
