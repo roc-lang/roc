@@ -400,7 +400,7 @@ test "Monotype generated-private selection cannot become ordinary or reopen fini
     const dispatch_instantiation = sourceSliceBetween(
         lower_source,
         "fn instantiateCallableDispatchPlanCallNodeFromCallerAtNode(",
-        "fn instantiateTargetFromPlanNode(",
+        "fn instantiateTargetCallTypeFromMonoArgs(",
     );
     try expectContains(dispatch_instantiation, "callable_plan: CallableDispatchPlan");
     const dispatch_instantiation_step = sourceSliceBetween(
