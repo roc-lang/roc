@@ -1064,9 +1064,10 @@ pub const TemplateKey = struct { module: ModuleIndex, template: checked_names.Ch
 /// table, or null when the platform's hosted section omits it.
 pub const HostedEntry = struct { symbol: []const u8, dispatch_index: ?u32 };
 
-/// A worker and a type of its scope, keying `Program.row_node_reads`.
-/// A generalized-local scope of a module.
+/// A generalized-local scope of a module, keying `Program.local_schemes`.
 const LocalScopeKey = struct { module: ModuleIndex, scope: checked.DispatchScopeId };
+
+/// A worker and a type of its scope, keying `Program.row_node_reads`.
 const RowNodeRead = struct { worker: WorkerId, ty: TypeId };
 
 /// The conversion of each checked type of `module` asked about under the

@@ -8071,8 +8071,15 @@ it.
 Post-check stages read an uncommitted tag tail as the empty tag union it
 is (`CheckedTypeStoreView.payload`); the checked read form exposes the mark
 separately (`CheckedTypeStoreView.uncommittedTagTail`), and type keys ignore
-it, so `.lss` specializes nothing for it. It is no identity variable of a
-scheme, so a worker takes no descriptor for the tail under `.boxy`; each tag
+it, so a key alone does not identify a type that reaches one. Each union
+ending in such a tail is a type of its own, as each variable is: two of one
+shape in one signature (`two = |a, b| ...`, matching `[Red, Green]` on both)
+lift apart, one into `Light` and the other into `Lamp` or into nothing.
+Monotype therefore gives each its own node in an instantiation and shares
+none by key (`CheckedTypeStoreView.isOneType`, Synthesized Types), and a
+dispatch whose callable reaches one is `direct_parametric`, since the use
+that instantiates its body decides the type (Static Dispatch In Monotype).
+The tail is no identity variable of a scheme, so a worker takes no descriptor for the tail under `.boxy`; each tag
 union of its signature with a tag whose row ends in one is a row node instead
 (Methods On Open Rows), described by one hidden descriptor of the whole value
 as each use has it, so printing it renders the nominal type a use lifted it
@@ -8083,15 +8090,20 @@ publishes a scheme (its identity variables and evidence parameters) visits
 every node of the scheme's type, so it notes an uncommitted tag tail as it
 passes one; each procedure template and each generalized local scope records
 the result (`CheckedProcedureTemplate.uncommitted_tag_tail`,
-`DispatchRefScope.holds_uncommitted_tag_tail`). A template with no scheme of
+`DispatchRefScope.holds_uncommitted_tag_tail`). A stored function that
+quantifies only such tails (`table = { f: |c| match c { ... } }`) pairs no
+variable with a type, and checking still records its scheme use, so it has a
+scope and the type its construction instantiates it at. A template with no scheme of
 its own (an entry wrapper of an expression, statement, hoisted or literal
 root) records that instead (`TemplateTagTail.no_scheme`), since no scheme
 walk speaks for its signature. A template that holds one, that has no
 scheme of its own, or that seals an uncommitted record tail (Sealed Result
 Rows), has its signature walked once more at publication for its closed row
 nodes, in the order Boxy gives them scheme positions
-(`CheckedProcedureTemplate.closed_row_nodes`, by `ClosedRowNodeWalk`); no
-other template's signature is walked for them. Boxy reads the list, and an
+(`CheckedProcedureTemplate.closed_row_nodes`, by `ClosedRowNodeWalk`), and so
+has a generalized local scope that holds one or quantifies a sealed record
+tail (`DispatchRefScope.closed_row_nodes`); no other signature is walked for
+them. Boxy reads the list, and an
 importing unit reads the imported artifact's list, so both derive a worker's
 hidden inputs from the same checked data, and the Boxy interface digest
 hashes the list's length beside the scheme's variable count. A scheme alias
@@ -8138,9 +8150,12 @@ printed with `Str.inspect`, `dbg`, and `?` inside `expect` as each use has
 them: directly, through a generic helper, inside a `List`, taken apart with
 `as`, from another module, at a use that does not lift, through a function
 whose only hidden input is a row node called directly, as a function value
-and in a compile-time constant, with a capture-free lambda inside, and with a
-nominal that has no inspect override). The CLI tests run under both lowering
-strategies and both backends.
+and in a compile-time constant, with a capture-free lambda inside, with a
+nominal that has no inspect override, through local functions, aliases,
+stored lambdas and polymorphic constants, and with two unions of one shape in
+one function), and `test/cli/literals_follow_use/` (a literal whose type names
+such a union, converted at the type each use gives it). The CLI tests run
+under both lowering strategies and both backends.
 
 ### Scheme Relations Through Unrooted Variables
 
@@ -8659,6 +8674,15 @@ Pinned on both sides by `value_binding_generalization_test.zig`,
 `type_checking_integration.zig`, `issue_13011_test.zig`,
 `issue_11246_test.zig`, `test/echo/polymorphic_constant_empty.roc` and
 `test/echo/polymorphic_constant_parser.roc`.
+
+**An uncommitted tag tail makes a constant polymorphic.** The constant
+quantifies it, and each use copies the union and may lift it (Uncommitted Tag
+Tails), so a constant holding a function that matches a tag union
+exhaustively (`picked = pick(Bool.True)`, choosing between two such
+functions) is an instance per closed type, as one with a type variable is,
+although its type names no variable. Such a constant's own root is evaluated
+at no use's type, so it is no compile-time request
+(`CompileTimeRoot.request_eligibility`).
 
 Only a binding checking generalized is a polymorphic constant: literal
 argument publication reads that decision from the binding's solved
@@ -9256,18 +9280,18 @@ are equal keep two ids, and creating a synthesized type computes no key, so
 two synthesized entries may hold one type too. Creation shares an entry only
 by in-workspace identity: an immediate payload over the same child ids, or
 the same imported type (importing module and imported id) projected again.
-A type that reaches no identity variable is one type wherever it occurs, so a
-consumer that needs one entry per type asks the module's view for the one id
-its key index holds for the type's key (`canonicalId`) or compares two ids
-with `sameType`. A type that reaches an identity variable is identified by
-its id alone, because its key names its variables only by position. Whether
-a type reaches an identity variable is stored with the type, never read
-through its key: publication marks it on each source type when it first
-reaches that type (`SealedVarFacts.identity_variables`), and a synthesized
-type settles it from its children once its payload is filled
-(`CheckedTypeRoot.identity`).
-Publication marks in the same pass whether a source type reaches an
-uncommitted tag tail (`SealedVarFacts.uncommitted_tag_tail`). A scheme whose
+A type that reaches no identity variable and no uncommitted tag tail is one
+type wherever it occurs (`isOneType`), so a consumer that needs one entry per
+type asks the module's view for the one id its key index holds for the type's
+key (`canonicalId`) or compares two ids with `sameType`. Any other type is
+identified by its id alone: its key names its variables only by position, and
+does not name its uncommitted tag tails, each of which ends a union that may
+lift into a nominal type of its own (Uncommitted Tag Tails). Whether a type
+reaches either is stored with the type, never read through its key:
+publication marks both on each source type when it first reaches that type
+(`SealedVarFacts.identity_variables`, `SealedVarFacts.uncommitted_tag_tail`),
+and a synthesized type settles both from its children once its payload is
+filled (`CheckedTypeRoot.identity`, `CheckedTypeRoot.tag_tail`). A scheme whose
 type reaches no variable quantifies nothing and carries no dispatch
 requirement, so evidence publication reads both facts instead of walking it.
 
@@ -18258,8 +18282,9 @@ whatever the body does with them: a worker's hidden inputs stay a function of
 its checked signature alone, which importing and defining units read alike,
 and no analysis of a body decides them. Checking publishes each template's
 closed row nodes in the order they take positions
-(`CheckedProcedureTemplate.closed_row_nodes`), and Boxy reads that list
-rather than searching the signature. A closed row node stores its values
+(`CheckedProcedureTemplate.closed_row_nodes`), and each generalized local
+scope's (`DispatchRefScope.closed_row_nodes`), and Boxy reads those lists
+rather than searching a signature. A closed row node stores its values
 exactly as the plain record or tag union does: its scheme position holds the
 checked record or tag union itself, which the worker's scope converts to its
 closed type marked with the position (`Store.tailNode`, a distinct type only
@@ -18291,8 +18316,11 @@ tag positions are those of its closed type, which a nominal it lifts into
 shares, so they stay immediates. The body's own types keep an open node's
 written fields and row variable, whose descriptor stays an input for types
 the body writes over the row variable alone. The nodes' scheme positions are
-hidden inputs after the worker's variables, the closed ones first; lambdas
-and generalized local functions of the worker share them. A worker whose only
+hidden inputs after the worker's variables, the closed ones first; lambdas of
+the worker share them. A generalized local function shares them too, and has
+the row nodes of its own signature besides (`LocalScheme.row_nodes`), after
+its own variables and in the same order, so each of its uses, and each
+construction of a stored lambda, supplies the whole value it has there. A worker whose only
 hidden inputs are closed row nodes takes a type table like any other: a root
 reaches it through its root wrapper, which supplies the plain values' static
 descriptors.
@@ -22568,7 +22596,11 @@ A literal in a generic body whose type mentions a variable of the enclosing
 scheme (`0` in `|xs| xs.fold(0, Num.plus)`, where `0 : item` and `item` is
 quantified) cannot be converted where it is written: its `from_numeral`,
 `from_quote`, or `from_interpolation` conversion exists only once the
-variable is fixed. The rule is the same under both strategies: **a literal is
+variable is fixed. A closed row node of the scheme's signature (Uncommitted
+Tag Tails) stands for whatever type a use has there, so a literal whose type
+mentions one (`p : Printer(_)`, `p = "it is "`, `p.print(c)`, where a match on
+`c` closed its tag union) is such a literal too, and everything below that
+says *variable* holds for the node. The rule is the same under both strategies: **a literal is
 converted where its type first becomes concrete, at compile time.** Under
 `.lss` that place is the specialization that fixes the variable, which hoists
 the conversion as a literal root ("Demand-Driven Compile-Time
@@ -22620,8 +22652,15 @@ is filed per strategy only because of its stored images, Stored Images).
   an instance of it, since an importing module substitutes the scheme's
   variables at its uses. Literal requirements are
   computed to a fixpoint over the module's schemes and deduplicated by
-  literal, type key, and the type's variables, so a recursive call at the same
-  types adds nothing, however many roots its instantiations produce.
+  literal, type key, the type's variables and the closed row nodes it reaches,
+  so a recursive call at the same types adds nothing, however many roots its instantiations produce.
+- What each closed row node of the instantiated scheme stands for at each edge
+  with literal arguments (`literalEdgeRowNodes`): the type at the node's first
+  position in the type the use instantiates the signature at
+  (`ClosedRowNodeRelation`), a nominal type where the use lifted the row, or,
+  where the use has no type there, the node over the edge's other types. The
+  recorded types after the edge's substitution replace each node with it, and
+  Boxy enters a frame along a literal chain with it.
 - Each edge's *literal arguments* (`literalEdgeArgs`): for every literal requirement
   of the instantiated scheme, where the body gets the value from. An
   instantiation at a closed type is a `literal_argument` compile-time root
@@ -27142,7 +27181,9 @@ its plan:
   the plan closed exactly when it is a decided variable ("Decided
   Variables", below): it has one instantiation, which the closed path gives
   it (`lowerCheckedTypeVariable`). Every other variable the callable reaches
-  makes the plan parametric.
+  makes the plan parametric, and so does an uncommitted tag tail: only one a
+  scheme quantified is left when a module is published, and each use of that
+  scheme can lift the union ending in it ("Uncommitted Tag Tails").
 - `direct_parametric(direct_call)`—checking proved the same exact target, but
   the callable or its nested evidence still consumes an explicit enclosing
   specialization identity.
@@ -27963,8 +28004,8 @@ construction asks whether a type depends on an instance:
 
 - Direct-dispatch classification
   (`callableIdentityIsSpecializationIndependent`): a resolved direct call is
-  `direct_closed` when every variable its callable reaches is decided and
-  its nested evidence is closed. The variables a callable reaches are those
+  `direct_closed` when every variable its callable reaches is decided, it
+  reaches no uncommitted tag tail, and its nested evidence is closed. The variables a callable reaches are those
   of its structure, the kind variables of its record fields among them; the
   signatures of the constraints a variable carries are not structure. This
   holds for every plan: method calls, type dispatches,
