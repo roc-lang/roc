@@ -61037,7 +61037,7 @@ const BodyContext = struct {
             }
             try self.by_address.append(body.allocator, address, id);
             const signature = try ctx.instNode(lookup.target.callable_ty);
-            try body.relateEvidenceTargetRootToRequest(lookup.view, lookup.target.callable_ty, signature, callable);
+            _ = try relateRootToRequest(body.graph, lookup.view, lookup.target.callable_ty, signature, callable);
             const determined = try InterfaceConstraints.captureRequest(body.graph, arena, &.{callable});
             const instance = &self.instances.items[id];
             instance.determined = determined;
