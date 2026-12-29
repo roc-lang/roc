@@ -369,6 +369,24 @@ pub const FieldDeathPoint = struct {
     pub const Edge = enum(u8) { after, entry };
 };
 
+/// A move of a container, or of one struct field of it, that leaves the
+/// container read again afterwards.
+pub const MoveSite = struct {
+    root: LIR.LocalId,
+    /// The container's fields the move gives up: those it covers that nothing
+    /// observes after the statement.
+    field_mask: u64,
+    /// Set when the moved value is a struct read out of the container.
+    part: ?Part = null,
+
+    pub const Part = struct {
+        /// The container's fields the moved struct holds.
+        mask: u64,
+        /// The container slot where the moved struct's slots start.
+        base: u32,
+    };
+};
+
 /// Per-procedure dismantling decisions consumed while emitting ARC operations.
 pub const Dismantles = struct {
     arena: base.SingleThreadArena,
@@ -411,16 +429,16 @@ pub const Dismantles = struct {
     /// `operand_takes` on containers solved borrowed, valid only in
     /// emissions whose demand vector overrides the root to owned.
     owned_only_operand_takes: std.AutoHashMapUnmanaged(CallArg, Take) = .empty,
-    /// Whole moves of a container that is read again afterwards: an owned
-    /// direct-call position, keyed by the call and the argument position, or
-    /// an owned same-value binding, keyed by the binding at position zero.
-    /// The mask names the container's fields nothing observes after the
-    /// statement on any path. Where emission would retain the container for
-    /// such a move, the receiver takes the container's unit instead and the
-    /// container raises only its other fields, so the receiver holds the
-    /// only unit of the masked ones, and the container keeps the rest as its
-    /// residual.
-    whole_move_sites: std.AutoHashMapUnmanaged(CallArg, Take) = .empty,
+    /// Moves of a container, or of one struct field of it, that is read again
+    /// afterwards: a direct-call position, keyed by the call and the argument
+    /// position, or an owned binding of the value, keyed by the binding at
+    /// position zero. The mask names the moved fields nothing observes after
+    /// the statement on any path. Where emission would retain the moved value,
+    /// the receiver takes the container's unit of it instead and the container
+    /// raises only the moved fields outside the mask, so the receiver holds
+    /// the only unit of the masked ones, and the container keeps the rest as
+    /// its residual.
+    move_sites: std.AutoHashMapUnmanaged(CallArg, MoveSite) = .empty,
     /// Points past which some refcounted field of a container is observed on
     /// no path, while the container is still read afterwards: right after a
     /// statement that observes the container (or defines it), or where a
@@ -461,7 +479,7 @@ pub const Dismantles = struct {
         self.field_restitution_args.deinit(gpa);
         self.operand_takes.deinit(gpa);
         self.owned_only_operand_takes.deinit(gpa);
-        self.whole_move_sites.deinit(gpa);
+        self.move_sites.deinit(gpa);
         self.field_deaths.deinit(gpa);
         self.projection_units.deinit();
         self.complete_takes.deinit();
@@ -489,9 +507,9 @@ pub const Dismantles = struct {
         return self.owned_only_operand_takes.get(.{ .stmt = stmt, .position = position8 });
     }
 
-    pub fn wholeMoveSiteAt(self: *const Dismantles, stmt: LIR.CFStmtId, position: usize) ?Take {
+    pub fn moveSiteAt(self: *const Dismantles, stmt: LIR.CFStmtId, position: usize) ?MoveSite {
         const position8 = std.math.cast(u8, position) orelse return null;
-        return self.whole_move_sites.get(.{ .stmt = stmt, .position = position8 });
+        return self.move_sites.get(.{ .stmt = stmt, .position = position8 });
     }
 
     /// The containers whose fields die right after `stmt`.
@@ -1999,6 +2017,17 @@ const ReadKind = struct {
     /// candidate's stored units: field-read forests and lent results. At a
     /// whole-move site these are the fields its other operands read.
     borrowed: u64 = 0,
+    /// The fields in `borrowed` that more than one such mention reads. Where a
+    /// struct read out of the candidate moves, its operand is one of them, so
+    /// these are the fields of it another operand reads.
+    shared: u64 = 0,
+    /// The statement uses the candidate, or the union it views, whole.
+    whole_use: bool = false,
+
+    fn borrow(self: *ReadKind, bit: u64) void {
+        self.shared |= self.borrowed & bit;
+        self.borrowed |= bit;
+    }
 };
 
 /// Records that `stmt` observes the fields in `bit` without consuming them.
@@ -2013,9 +2042,10 @@ fn observeFields(
 ) Error!void {
     const slot = try read_kinds.getOrPut(stmt);
     if (!slot.found_existing) {
-        slot.value_ptr.* = .{ .bit = bit, .consuming = false };
+        slot.value_ptr.* = .{ .bit = bit, .consuming = false, .borrowed = bit };
         return;
     }
+    slot.value_ptr.borrow(bit);
     slot.value_ptr.union_whole_use = false;
     if (slot.value_ptr.consuming and !slot.value_ptr.site) {
         forced_poison.* |= bit;
@@ -2402,14 +2432,20 @@ fn appendBodyFieldDeath(
 }
 
 /// A statement that gives a receiver one unit of every field of the
-/// container being solved: an owned direct-call position, a borrowed one
-/// whose callee's owned variant takes a field, or an owned same-value
-/// binding (at position zero).
-const WholeMoveSite = struct {
+/// container being solved, or of a struct read out of it: an owned
+/// direct-call position, a borrowed one whose callee's owned variant takes a
+/// field, or an owned binding of the value (at position zero).
+const SolvedMoveSite = struct {
     stmt: LIR.CFStmtId,
     /// The statement after it.
     next: LIR.CFStmtId,
     position: u8,
+    /// The local whose value moves.
+    value: LIR.LocalId,
+    /// Set when that value is a struct read out of the container.
+    part: ?MoveSite.Part = null,
+    /// The part moves at its read, whose binding owns it.
+    at_read: bool = false,
     /// The position is borrowed: only the callee's owned variant, which ARC
     /// demands at this site, receives the container.
     owned_variant: bool = false,
@@ -2443,13 +2479,13 @@ fn wholeMoveSite(
     local: LIR.LocalId,
     view: bool,
     stmt_id: LIR.CFStmtId,
-) ?WholeMoveSite {
+) ?SolvedMoveSite {
     const whole_use = store.getCFStmtImmediate(stmt_id);
     if (whole_use.* == .assign_ref) {
         const bind = whole_use.assign_ref;
         if (bind.op.kind != .local or bind.target == local or solution.isBorrowed(bind.target)) return null;
         if (!namesContainer(analysis, local, view, bind.op.source)) return null;
-        return .{ .stmt = stmt_id, .next = bind.next, .position = 0 };
+        return .{ .stmt = stmt_id, .next = bind.next, .position = 0, .value = local };
     }
     if (whole_use.* == .assign_struct) {
         // A fresh aggregate owns what it stores, so the field holding the
@@ -2457,11 +2493,11 @@ fn wholeMoveSite(
         const build = whole_use.assign_struct;
         if (build.target == local) return null;
         const fields = store.getLocalSpan(build.fields);
-        var found: ?WholeMoveSite = null;
+        var found: ?SolvedMoveSite = null;
         for (0..GuardedList.borrowLen(fields)) |position| {
             if (!namesContainer(analysis, local, view, GuardedList.at(fields, position))) continue;
             if (found != null) return null;
-            found = .{ .stmt = stmt_id, .next = build.next, .position = std.math.cast(u8, position) orelse return null };
+            found = .{ .stmt = stmt_id, .next = build.next, .position = std.math.cast(u8, position) orelse return null, .value = local };
         }
         return found;
     }
@@ -2470,16 +2506,30 @@ fn wholeMoveSite(
     if (stmt.target == local) return null;
     const args = store.getLocalSpan(stmt.args);
     const sig = solution.sigOf(stmt.proc);
-    var found: ?WholeMoveSite = null;
+    var found: ?SolvedMoveSite = null;
     for (0..GuardedList.borrowLen(args)) |position| {
         const arg = GuardedList.at(args, position);
         if (!namesContainer(analysis, local, view, arg)) continue;
         if (found != null or position >= arc_sig.tracked_param_count) return null;
         const owned_variant = sig.paramMode(position) != .owned;
         if (owned_variant and (solution.isPinnedProc(stmt.proc) or (param_benefits[@backingInt(stmt.proc)] & arc_sig.paramBit(position).?) == 0)) return null;
-        found = .{ .stmt = stmt_id, .next = stmt.next, .position = @intCast(position), .owned_variant = owned_variant };
+        found = .{ .stmt = stmt_id, .next = stmt.next, .position = @intCast(position), .value = local, .owned_variant = owned_variant };
     }
     return found;
+}
+
+/// Whether the struct `value`, which holds the container's fields in `mask`,
+/// can give some of them up where it moves while the container keeps others.
+fn partMoves(store: *const LirStore, layouts: *const layout_mod.Store, mask: u64, value: LIR.LocalId) bool {
+    return @popCount(mask) > 1 and ProductFields.of(store, layouts, value) != null;
+}
+
+/// Whether `stmt` is a direct call whose solved signature borrows `position`.
+fn isBorrowedCallPosition(store: *const LirStore, solution: *const arc_solve.Solution, stmt: LIR.CFStmtId, position: u8) bool {
+    return switch (store.getCFStmtImmediate(stmt).*) {
+        .assign_call => |call| solution.sigOf(call.proc).paramMode(position) == .borrowed,
+        else => false,
+    };
 }
 
 const OperandSite = struct {
@@ -3593,7 +3643,7 @@ const UndoEntry = union(enum) {
     restitution: CallArg,
     operand_take: CallArg,
     owned_only_operand_take: CallArg,
-    whole_move_site: CallArg,
+    move_site: CallArg,
     field_death: FieldDeathPoint,
     container: LIR.LocalId,
     owned_only_container: LIR.LocalId,
@@ -4356,18 +4406,20 @@ fn edgeIsLastUse(
 /// and still do so); a parameter of any other ownership structure, such as
 /// one that boxes fields the container stores inline, is fed nothing the
 /// caller can name.
-fn wholeMoveFeedsTakes(
+fn moveFeedsTakes(
     gpa: Allocator,
     store: *const LirStore,
     layouts: *const layout_mod.Store,
     benefit_slots: *const std.AutoHashMapUnmanaged(u32, []const SlotRange),
     component_of_proc: []const u32,
     component: usize,
-    container: LIR.LocalId,
     pieces: []const SlotRange,
-    site: WholeMoveSite,
+    site: SolvedMoveSite,
 ) Error!u64 {
     if (site.mask == 0) return 0;
+    // An owned binding of a part holds the only unit of what the part gives
+    // up, as a take's does.
+    if (site.at_read) return site.mask;
     const stmt = store.getCFStmtImmediate(site.stmt);
     if (stmt.* != .assign_call) return 0;
     const call = stmt.assign_call;
@@ -4376,8 +4428,9 @@ fn wholeMoveFeedsTakes(
     const params = store.getLocalSpan(store.getProcSpecImmediate(call.proc).args);
     const param_fields = ProductFields.of(store, layouts, GuardedList.at(params, site.position)) orelse
         dismantleInvariant("ARC dismantle whole move passed a container to a parameter that is no product");
-    const container_fields = ProductFields.of(store, layouts, container).?;
+    const container_fields = ProductFields.of(store, layouts, site.value).?;
     if (param_fields.slotCount() != container_fields.slotCount()) return 0;
+    const slot_base = if (site.part) |part| part.base else 0;
     var param_rc = std.ArrayList(layout_mod.Store.RcSlot).empty;
     defer param_rc.deinit(gpa);
     var container_rc = std.ArrayList(layout_mod.Store.RcSlot).empty;
@@ -4395,7 +4448,7 @@ fn wholeMoveFeedsTakes(
         const bit = @as(u64, 1) << @intCast(index);
         if ((site.mask & bit) == 0) continue;
         for (slots) |range| {
-            if (range.first < piece.end() and piece.first < range.end()) {
+            if (slot_base + range.first < piece.end() and piece.first < slot_base + range.end()) {
                 mask |= bit;
                 break;
             }
@@ -5740,8 +5793,8 @@ fn computeInto(
     defer alias_observers.deinit(gpa);
     var queued_observers = std.AutoHashMapUnmanaged(u32, void).empty;
     defer queued_observers.deinit(gpa);
-    var whole_move_sites = std.ArrayList(WholeMoveSite).empty;
-    defer whole_move_sites.deinit(gpa);
+    var move_sites = std.ArrayList(SolvedMoveSite).empty;
+    defer move_sites.deinit(gpa);
     var death_sites = std.ArrayList(FieldDeathSite).empty;
     defer death_sites.deinit(gpa);
     var keeping_reads = std.ArrayList(LIR.CFStmtId).empty;
@@ -6128,7 +6181,7 @@ fn computeInto(
                         .restitution => |call_arg| _ = result.field_restitution_args.remove(call_arg),
                         .operand_take => |call_arg| _ = result.operand_takes.remove(call_arg),
                         .owned_only_operand_take => |call_arg| _ = result.owned_only_operand_takes.remove(call_arg),
-                        .whole_move_site => |call_arg| _ = result.whole_move_sites.remove(call_arg),
+                        .move_site => |call_arg| _ = result.move_sites.remove(call_arg),
                         .field_death => |point| _ = result.field_deaths.remove(point),
                         .container => |local| _ = result.containers.remove(local),
                         .owned_only_container => |local| _ = result.owned_only_containers.remove(local),
@@ -6428,10 +6481,10 @@ fn computeInto(
                 // that unit there, so the container can release them at
                 // once and the receiver then holds their only unit. A
                 // payload view addresses its union's unit instead.
-                whole_move_sites.clearRetainingCapacity();
+                move_sites.clearRetainingCapacity();
                 if (union_root == null) {
                     for (candidate.whole_uses.items) |stmt| {
-                        if (wholeMoveSite(store, solution, &analysis, operand_benefits, local, entry.view, stmt)) |site| try whole_move_sites.append(gpa, site);
+                        if (wholeMoveSite(store, solution, &analysis, operand_benefits, local, entry.view, stmt)) |site| try move_sites.append(gpa, site);
                     }
                 }
                 // A read of the container's scalar bytes observes no stored
@@ -6462,7 +6515,8 @@ fn computeInto(
                 } else false;
                 const death_eligible = union_root == null and !entry.view and !passes_unit_on and
                     (!solution.isBorrowed(local) or !solution.isBorrowed(holding_root) or keeping_reads.items.len != 0) and pieces.items.len < 64;
-                const shell_bit: u64 = if ((whole_move_sites.items.len != 0 or death_eligible) and pieces.items.len < 64) @as(u64, 1) << 63 else 0;
+                const shell_bit: u64 = if ((move_sites.items.len != 0 or death_eligible) and pieces.items.len < 64) @as(u64, 1) << 63 else 0;
+                const whole_site_count = move_sites.items.len;
                 var ret_must: u64 = ~@as(u64, 0);
                 var saw_ret = false;
                 const taken_mask: u64 = attempt: while (true) {
@@ -6525,7 +6579,8 @@ fn computeInto(
                     deferred_takes.clearRetainingCapacity();
                     read_kinds.clearRetainingCapacity();
                     field_restitutions.clearRetainingCapacity();
-                    for (whole_move_sites.items) |*site| site.mask = 0;
+                    move_sites.shrinkRetainingCapacity(whole_site_count);
+                    for (move_sites.items) |*site| site.mask = 0;
                     for (candidate.reads.items, read_masks.items, 0..) |read, bit, read_index| {
                         if (readsThroughHeldView(&analysis, &held_views, read.through, reads_stop)) continue;
                         if (bit == 0) {
@@ -6625,6 +6680,7 @@ fn computeInto(
                         } else {
                             slot.value_ptr.* = .{ .bit = observed, .consuming = false };
                         }
+                        slot.value_ptr.whole_use = true;
                     }
                     for (union_whole_uses) |stmt| {
                         const slot = try read_kinds.getOrPut(stmt);
@@ -6635,6 +6691,7 @@ fn computeInto(
                         } else {
                             slot.value_ptr.* = .{ .bit = ~@as(u64, 0), .consuming = false, .union_whole_use = true };
                         }
+                        slot.value_ptr.whole_use = true;
                     }
                     // A result lent by the container as one value reads stored
                     // units the lender does not name, so each mention of it, and
@@ -6648,7 +6705,7 @@ fn computeInto(
                             for (analysis.mentions.group(borrower)) |mention| {
                                 const slot = try read_kinds.getOrPut(@fromBackingInt(mention));
                                 const only_union = lent_by_union and (!slot.found_existing or slot.value_ptr.union_whole_use);
-                                slot.value_ptr.* = .{ .bit = ~@as(u64, 0), .consuming = false, .union_whole_use = only_union, .borrowed = ~@as(u64, 0) };
+                                slot.value_ptr.* = .{ .bit = ~@as(u64, 0), .consuming = false, .union_whole_use = only_union, .borrowed = ~@as(u64, 0), .shared = ~@as(u64, 0) };
                             }
                         }
                     };
@@ -6718,7 +6775,22 @@ fn computeInto(
                                         slot.value_ptr.site = false;
                                         slot.value_ptr.bit |= bit;
                                     }
-                                    slot.value_ptr.borrowed |= bit;
+                                    slot.value_ptr.borrow(bit);
+                                    // Where some of a struct's fields are
+                                    // observed past its consumer, the others
+                                    // can still move there.
+                                    if (site_use) |use| {
+                                        if (union_root == null and partMoves(store, layouts, bit, use.operand)) {
+                                            try move_sites.append(gpa, .{
+                                                .stmt = stmt,
+                                                .next = use.next,
+                                                .position = use.position,
+                                                .value = use.operand,
+                                                .part = .{ .mask = bit, .base = read.slots.first },
+                                                .owned_variant = isBorrowedCallPosition(store, solution, stmt, use.position),
+                                            });
+                                        }
+                                    }
                                 }
                             }
                             try observeProjectionAliases(gpa, store, layouts, &analysis, &result, &path_takes, forest.items, forest_mark, if (entry.view) null else .{ .representative = target_index, .container = local }, bit, &read_kinds, &forced_poison, &alias_observers, &queued_observers);
@@ -6772,7 +6844,7 @@ fn computeInto(
                     const wants_deaths = death_eligible and held_views.count() == 0 and
                         field_restitutions.items.len == 0 and read_kinds.count() != 0;
                     const solved_mask: u64 = solve: {
-                        if (candidate_mask == 0 and whole_move_sites.items.len == 0 and !wants_deaths) break :solve 0;
+                        if (candidate_mask == 0 and move_sites.items.len == 0 and !wants_deaths) break :solve 0;
                         var poison: u64 = 0;
                         // A borrowed payload view supplies no unit of its own. Only producing
                         // its union root again restores fresh fields across a loop back edge;
@@ -6788,6 +6860,16 @@ fn computeInto(
                             const definition = store.getCFStmtImmediate(read.stmt).assign_ref;
                             if (future_fields.observed(definition.next) & kind.bit != 0) {
                                 kind.consuming = false;
+                                if (!solution.isBorrowed(read.target) and !read.boxable and union_root == null and partMoves(store, layouts, kind.bit, read.target)) {
+                                    try move_sites.append(gpa, .{
+                                        .stmt = read.stmt,
+                                        .next = definition.next,
+                                        .position = 0,
+                                        .value = read.target,
+                                        .part = .{ .mask = kind.bit, .base = read.slots.first },
+                                        .at_read = true,
+                                    });
+                                }
                             }
                         }
                         // An operand takes the field only as the last observation of
@@ -6802,8 +6884,8 @@ fn computeInto(
                         while (demoted_it.next()) |kind| {
                             if (kind.consuming) candidate_mask |= kind.bit;
                         }
-                        var whole_move_mask: u64 = 0;
-                        for (whole_move_sites.items) |*site| {
+                        var moved_mask: u64 = 0;
+                        for (move_sites.items) |*site| {
                             // A container nothing reads after the move or
                             // beside it is not retained for it: its whole
                             // unit moves. A field another operand of the
@@ -6812,9 +6894,17 @@ fn computeInto(
                             // the receiver's unit of it is never the only one
                             // that borrow relies on.
                             const observed = future_fields.observed(site.next);
-                            const beside = (read_kinds.get(site.stmt) orelse dismantleInvariant("ARC dismantle lost a whole use's observation")).borrowed;
-                            site.mask = if (observed == 0 and beside == 0 and shell_bit != 0) 0 else rc_mask & ~(observed | beside);
-                            whole_move_mask |= site.mask;
+                            const kind = read_kinds.get(site.stmt) orelse dismantleInvariant("ARC dismantle lost a move's observation");
+                            if (site.part) |part| {
+                                // A part nothing observes any more is a take.
+                                // Beside a use of the whole container, the
+                                // container's own unit is that use's.
+                                const beside = if (site.at_read) kind.borrowed else kind.shared;
+                                site.mask = if (kind.whole_use or kind.consuming) 0 else rc_mask & part.mask & ~(observed | beside);
+                            } else {
+                                site.mask = if (observed == 0 and kind.borrowed == 0 and shell_bit != 0) 0 else rc_mask & ~(observed | kind.borrowed);
+                            }
+                            moved_mask |= site.mask;
                         }
                         if (wants_deaths) {
                             // A parameter receives its value where its
@@ -6842,7 +6932,7 @@ fn computeInto(
                             const join_param_bodies: ?*const JoinParamBodies = if (is_join_param) &proc_join_param_bodies[owner] else null;
                             try collectFieldDeaths(gpa, store, &future_fields, proc_graphs[owner], local, &read_kinds, prologue_after, param_prologue_start, param_body, join_param_bodies, rc_mask, &death_sites);
                         }
-                        if (candidate_mask == 0 and whole_move_mask == 0) break :solve 0;
+                        if (candidate_mask == 0 and moved_mask == 0) break :solve 0;
                         body_states.clearRetainingCapacity();
                         flow_frames.clearRetainingCapacity();
                         try flow_frames.append(gpa, .{ .cursor = spine_start, .state = .{ .may = 0, .must = 0 } });
@@ -6983,8 +7073,8 @@ fn computeInto(
                         // A call the flow never reached sits outside the
                         // verified region, and a poisoned field keeps its
                         // ordinary retain and residual release.
-                        for (whole_move_sites.items) |*site| {
-                            const kind = read_kinds.get(site.stmt) orelse dismantleInvariant("ARC dismantle lost a whole use's observation");
+                        for (move_sites.items) |*site| {
+                            const kind = read_kinds.get(site.stmt) orelse dismantleInvariant("ARC dismantle lost a move's observation");
                             site.mask = if (kind.visited) site.mask & ~poison else 0;
                         }
                         break :solve candidate_mask & ~poison;
@@ -7029,14 +7119,14 @@ fn computeInto(
                 // container only in its owned variant, which ARC demands at
                 // the site, so a site there that feeds no take is none.
                 var feeding_move_mask: u64 = 0;
-                for (whole_move_sites.items) |*site| {
-                    const feeds = try wholeMoveFeedsTakes(gpa, store, layouts, &param_benefit_slots, component_of_proc, component, local, pieces.items, site.*);
+                for (move_sites.items) |*site| {
+                    const feeds = try moveFeedsTakes(gpa, store, layouts, &param_benefit_slots, component_of_proc, component, pieces.items, site.*);
                     if (site.owned_variant and feeds == 0) site.mask = 0;
                     feeding_move_mask |= feeds;
                 }
-                var whole_move_mask: u64 = 0;
-                for (whole_move_sites.items) |site| whole_move_mask |= site.mask;
-                if (taken_mask == 0 and whole_move_mask == 0 and death_sites.items.len == 0) continue;
+                var moved_mask: u64 = 0;
+                for (move_sites.items) |site| moved_mask |= site.mask;
+                if (taken_mask == 0 and moved_mask == 0 and death_sites.items.len == 0) continue;
                 // A field that dies at a read whose binding keeps it leaves
                 // that binding the field's only unit.
                 var kept_death_mask: u64 = 0;
@@ -7241,11 +7331,11 @@ fn computeInto(
                     try result.containers.put(local, .{ .layout_idx = local_layout_idx, .pieces = stored_pieces, .full_mask = rc_mask });
                     try undo.append(gpa, .{ .container = local });
                 }
-                for (whole_move_sites.items) |site| {
+                for (move_sites.items) |site| {
                     if (site.mask == 0) continue;
                     const key = CallArg{ .stmt = site.stmt, .position = site.position };
-                    try result.whole_move_sites.put(gpa, key, .{ .root = local, .field_mask = site.mask });
-                    try undo.append(gpa, .{ .whole_move_site = key });
+                    try result.move_sites.put(gpa, key, .{ .root = local, .field_mask = site.mask, .part = site.part });
+                    try undo.append(gpa, .{ .move_site = key });
                 }
                 if (is_param[candidate_index] and !entry.view and !projected and union_root == null) {
                     if (param_info.get(candidate_index)) |info| if (!info.ambiguous) {

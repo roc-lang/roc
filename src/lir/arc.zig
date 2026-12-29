@@ -2442,7 +2442,9 @@ const SlotChoice = packed struct(u32) {
     call: enum(u2) { any, read, unread } = .any,
     /// The argument position, unless `call` is `any`.
     position: u8 = 0,
-    _: u21 = 0,
+    /// The slot of the product where the argument's slots start, unless `call`
+    /// is `any`.
+    slot_base: u21 = 0,
 
     const every: SlotChoice = .{};
 };
@@ -2452,14 +2454,14 @@ const SlotSet = struct {
     /// Every slot when null.
     pieces: ?struct { container: arc_dismantle.Container, mask: u64 } = null,
     /// Every slot when null.
-    call: ?struct { position: CallSlots, read: bool } = null,
+    call: ?struct { position: CallSlots, read: bool, slot_base: u32 } = null,
 
     fn has(self: SlotSet, store: *const LirStore, slot: u32) bool {
         if (self.pieces) |pieces| {
             const piece = pieces.container.pieceOf(slot) orelse arcInvariant("ARC container pieces missed a refcounted slot");
             if ((pieces.mask & (@as(u64, 1) << piece)) == 0) return false;
         }
-        if (self.call) |call| return call.position.reads(store, slot) == call.read;
+        if (self.call) |call| return call.position.reads(store, slot - call.slot_base) == call.read;
         return true;
     }
 };
@@ -3910,7 +3912,7 @@ const Inserter = struct {
                                     // where the source keeps only some
                                     // fields.
                                     if (transfer.retain_target) {
-                                        if (try self.wholeMoveRetain(&segment.owned, segment.cursor, 0, null, assign.op.source, null)) |retain| {
+                                        if (try self.moveRetain(&segment.owned, segment.cursor, 0, null, assign.op.source, null)) |retain| {
                                             transfer.retain_target = false;
                                             try self.appendStepRetain(step, retain);
                                         }
@@ -3949,6 +3951,16 @@ const Inserter = struct {
                                 step.take_assign_ref_target = true;
                                 try segment.owned.takeResidualField(take_root, take.field_mask);
                             }
+                        }
+                    }
+                    // An owned field read that retains takes the field's unit
+                    // instead where its container keeps only some of the
+                    // field's own fields.
+                    if (transfer.retain_target and assign.op.kind == .field) {
+                        if (try self.moveRetain(&segment.owned, segment.cursor, 0, null, assign.target, null)) |retain| {
+                            transfer.retain_target = false;
+                            step.take_assign_ref_target = true;
+                            try self.appendStepRetain(step, retain);
                         }
                     }
                     step.pre_release = if (transfer.release_old_target) self.releaseDecision(assign.target) else null;
@@ -4129,7 +4141,7 @@ const Inserter = struct {
                             const position8 = std.math.cast(u8, position) orelse break;
                             if (std.mem.findScalar(u32, self.transfer_position_scratch.items[0..transferred], position8) != null) continue;
                             const local = GuardedList.at(fields, position);
-                            if (try self.wholeMoveRetain(&segment.owned, segment.cursor, position, assign.fields, local, null)) |retain| {
+                            if (try self.moveRetain(&segment.owned, segment.cursor, position, assign.fields, local, null)) |retain| {
                                 try self.appendStepRetain(step, retain);
                                 try self.transfer_position_scratch.append(self.lane_allocator, position8);
                             }
@@ -7961,7 +7973,7 @@ const Inserter = struct {
                 // the container raises only the fields still read.
                 if (enables_field_take and !can_transfer and !requires_tail_transfer and tail_call == null) {
                     if (call_stmt) |stmt_id| {
-                        if (try self.wholeMoveRetain(owned, stmt_id, position, span, local, call_slots)) |retain| {
+                        if (try self.moveRetain(owned, stmt_id, position, span, local, call_slots)) |retain| {
                             demanded.borrowed_params &= ~bit;
                             if (return_borrows_param) {
                                 demanded.ret_mode = .owned;
@@ -8062,7 +8074,7 @@ const Inserter = struct {
             } else {
                 const kept: ?PreRetain = if (call_stmt) |stmt_id|
                     if (tail_call == null and restitution == null and field_receipt == null and root_receipt == null)
-                        try self.wholeMoveRetain(owned, stmt_id, position, span, local, call_slots)
+                        try self.moveRetain(owned, stmt_id, position, span, local, call_slots)
                     else
                         null
                 else
@@ -8109,6 +8121,7 @@ const Inserter = struct {
                 .position = self.callSlotsAt(stmt, self.store.getCFStmtImmediate(stmt).assign_call.proc, choice.position) orelse
                     arcInvariant("ARC partial argument reached a position its callee reads whole"),
                 .read = choice.call == .read,
+                .slot_base = choice.slot_base,
             },
         };
     }
@@ -8897,7 +8910,7 @@ const Inserter = struct {
     /// raises none of the others. Returns that retain and removes the
     /// given-up fields from the aggregate's residual mask, or null when the
     /// operand keeps its ordinary retain.
-    fn wholeMoveRetain(
+    fn moveRetain(
         self: *Inserter,
         owned: *OwnedSet,
         stmt: LIR.CFStmtId,
@@ -8906,9 +8919,9 @@ const Inserter = struct {
         local: LIR.LocalId,
         call_slots: ?CallSlots,
     ) ResourceError!?PreRetain {
-        const plan = self.dismantles.wholeMoveSiteAt(stmt, position) orelse return null;
+        const plan = self.dismantles.moveSiteAt(stmt, position) orelse return null;
         const root = self.unitOf(plan.root);
-        if (root != self.unitOf(local)) return null;
+        if (plan.part == null and root != self.unitOf(local)) return null;
         if (!owned.contains(root)) return null;
         // Dismantle analysis commits a whole-move site's root as a container
         // in the same step that records the site. An owned-only container
@@ -8929,32 +8942,41 @@ const Inserter = struct {
             if (self.otherOperandBorrowsThroughExtraAnchor(operands, position)) return null;
         }
         const residual = owned.residualMask(root);
+        const moved = if (plan.part) |part| part.mask & container.full_mask else container.full_mask;
         const slots = call_slots orelse {
-            if (residual != container.full_mask) return null;
-            if (container.payload_view != null) arcInvariant("ARC whole-move site was solved for a tag union payload view");
-            try owned.takeResidualField(root, plan.field_mask);
+            if ((residual & moved) != moved or (plan.part == null and residual != moved)) return null;
+            if (container.payload_view != null) arcInvariant("ARC move site was solved for a tag union payload view");
+            try owned.takeResidualField(root, plan.field_mask & moved);
             return .{
                 .local = root,
                 .reason = .moved_aggregate_kept_fields,
                 .choice = .{ .committed_pieces = true },
-                .pieces = container.full_mask & ~plan.field_mask,
+                .pieces = moved & ~plan.field_mask,
             };
         };
+        // The callee numbers the slots of the value it receives.
+        const slot_base = if (plan.part) |part| part.base else 0;
+        const choice_base = std.math.cast(@FieldType(SlotChoice, "slot_base"), slot_base) orelse return null;
         var read_pieces: u64 = 0;
         for (container.pieces, 0..) |piece, index| {
+            if ((moved & (@as(u64, 1) << @intCast(index))) == 0) continue;
             for (piece.first..piece.end()) |slot| {
-                if (slots.reads(self.store, @intCast(slot))) read_pieces |= @as(u64, 1) << @intCast(index);
+                if (slots.reads(self.store, @intCast(slot - slot_base))) read_pieces |= @as(u64, 1) << @intCast(index);
             }
         }
         if ((residual & read_pieces) != read_pieces) return null;
         const given = plan.field_mask & read_pieces;
         try owned.takeResidualField(root, given);
         // A given piece can hold slots the callee never reads.
-        try self.releaseUnreadSlots(root, given, position);
+        try self.arg_release_scratch.append(self.lane_allocator, .{ .slots = .{
+            .source = root,
+            .pieces = given,
+            .choice = .{ .committed_pieces = true, .call = .unread, .position = @intCast(position), .slot_base = choice_base },
+        } });
         return .{
             .local = root,
             .reason = .moved_aggregate_kept_fields,
-            .choice = .{ .committed_pieces = true, .call = .read, .position = @intCast(position) },
+            .choice = .{ .committed_pieces = true, .call = .read, .position = @intCast(position), .slot_base = choice_base },
             .pieces = read_pieces & ~given,
         };
     }

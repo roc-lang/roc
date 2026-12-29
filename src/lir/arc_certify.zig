@@ -2720,6 +2720,9 @@ const Certifier = struct {
         claim: ClaimSet,
         existing: ClaimSet,
         settles_spent: bool = false,
+        /// Earlier claims took some of the same fields from the container's
+        /// other units.
+        repeats: bool = false,
     };
 
     /// A range of a struct's ownership slots.
@@ -2895,17 +2898,24 @@ const Certifier = struct {
                     // another explicit unit the container holds, which starts
                     // or continues a dismantle of its own.
                     if (state.conditionalConditionOf(container) != null) break :walk false;
+                    // A projected container's own unit can still be counted
+                    // in its parent while the container holds a further one
+                    // it raised for itself; the walk then goes on to the
+                    // parent's.
                     if (mode == .observe and (!existing.eql(required) or state.balanceOf(container) >= 2)) {
-                        const balance = state.balanceOf(container);
-                        if (balance < 2) return false;
-                        for (range.first..range.first + range.count) |slot| {
-                            const field: u32 = @intCast(slot);
-                            if (required.contains(field) and state.claimCount(container, field) >= @as(u32, @intCast(balance))) return false;
-                        }
-                        return true;
+                        if (mostClaimed(state, container, required, range) < state.balanceOf(container)) return true;
+                        value = container;
+                        continue :walk;
                     }
                     if (!existing.eql(required)) {
-                        break :walk try self.claimRepeatedFields(state, container, required, claim, mutations);
+                        const most_claimed = mostClaimed(state, container, required, range);
+                        if (most_claimed < state.balanceOf(container)) {
+                            break :walk try self.claimRepeatedFields(state, container, required, claim, mutations);
+                        }
+                        if (most_claimed != state.balanceOf(container)) break :walk false;
+                        if (mode == .consume) try pending.append(self.allocator, .{ .container = container, .claim = claim, .existing = existing, .repeats = true });
+                        value = container;
+                        continue :walk;
                     }
                     // A complete earlier claim set spent a whole unit, and
                     // settles against it. The field is then spent from an
@@ -2971,6 +2981,11 @@ const Certifier = struct {
                 .after = before + 1,
             } });
             if (claim.settles_spent) try self.settleSpentClaims(state, claim.container, state.claimsOf(claim.container), mutations);
+            if (claim.repeats) {
+                const required = (try self.requiredClaims(claim.container)).?;
+                claimed = try self.claimRepeatedFields(state, claim.container, required, claim.claim, mutations);
+                continue;
+            }
             try self.claimContainerField(state, claim.container, claim.claim, claim.existing, mutations);
             claimed = true;
         }
@@ -3200,6 +3215,17 @@ const Certifier = struct {
         // they are the first to complete; a complete set has spent its unit.
         if (after_claims.eql(required)) try self.settleSpentClaims(state, container, after_claims, mutations);
         return true;
+    }
+
+    /// The most units of `container` that already gave away one same slot of
+    /// `range`, among its refcounted ones in `required`.
+    fn mostClaimed(state: *const State, container: ValueId, required: ClaimSet, range: SlotRange) i64 {
+        var most: i64 = 0;
+        for (range.first..range.first + range.count) |slot| {
+            const field: u32 = @intCast(slot);
+            if (required.contains(field)) most = @max(most, state.claimCount(container, field));
+        }
+        return most;
     }
 
     fn claimContainerField(

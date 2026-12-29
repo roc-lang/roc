@@ -374,9 +374,9 @@ pub const RcReason = enum(u8) {
     /// that stays live after the call. Where the callee reads only some of
     /// the argument's stored units, only those are raised.
     owned_param_demand,
-    /// `ArcPlanStep.pre_retain` of a whole-move site (`wholeMoveRetain`): the
-    /// fields an aggregate keeps across the call, struct, or binding its
-    /// original unit moves into, raised through supply reads.
+    /// `ArcPlanStep.pre_retain` of a move site (`moveRetain`): the fields an
+    /// aggregate keeps of what it moves into the call, struct, or binding,
+    /// raised through supply reads.
     moved_aggregate_kept_fields,
     /// `ArcPlanStep.pre_retain` of the closure of a deferred erased call that
     /// does not transfer it: the pending call's own reference.
