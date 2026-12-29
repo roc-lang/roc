@@ -6152,16 +6152,19 @@ pub const InstGraph = struct {
     /// Return whether a tag row's explicit extension is proven closed. This
     /// preserves the extension as graph-owned evidence while allowing callers
     /// to distinguish a closed marker union from an open row with the same
-    /// currently known tags.
+    /// currently known tags. A quantified tag tail closes its row: a use can
+    /// lift the union it ends into a nominal type, but adds no tag to it
+    /// (design.md "Uncommitted Tag Tails").
     pub fn tagRowIsClosed(self: *InstGraph, raw_row: NodeId) Allocator.Error!bool {
         const structural = try self.shapeRoot(raw_row, "tag row closure", .inspectable);
         const structural_content = (try self.content(structural));
         if (structural_content == .empty_tag_union) return true;
         if (structural_content != .tag_union) Common.invariant("instantiation tag-row closure read had a non-tag-union node");
-        const ext = (try self.content((try self.flattenTagRow(structural)).ext));
-        if (ext == .empty_tag_union) return true;
-        if (ext == .unresolved) return false;
-        Common.invariant("flattened tag row had an invalid extension");
+        return switch ((try self.content((try self.flattenTagRow(structural)).ext))) {
+            .empty_tag_union => true,
+            .unresolved => |variable| variable.tag_tail,
+            .redirect, .leaf, .primitive, .list, .box, .tuple, .func, .tag_union, .record, .empty_record, .named, .erased, .zst, .hole => Common.invariant("flattened tag row had an invalid extension"),
+        };
     }
 
     fn tagPayloadNodeWithAccess(
