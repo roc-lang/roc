@@ -518,7 +518,8 @@ pub fn writeImportLibrary(
 /// Write a static archive containing the given input files. Inputs that are
 /// themselves archives are flattened into the output, so the result never
 /// nests archives. The archive gets a normal symbol table, so linkers can
-/// resolve members lazily.
+/// resolve members lazily. A failure can leave an incomplete file at
+/// `output_path`, so callers give it a private one.
 pub fn writeStaticArchive(
     gpa: Allocator,
     output_path: []const u8,
