@@ -30557,6 +30557,59 @@ is not live is deleted by routing its incoming edges to its successor: among
 them the definitions that only fed a removed argument and those that read a
 removed parameter.
 
+### Unread Stores
+
+Storing a value in a record is a use of the value, whether or not anything
+reads it out of the record again. In `b = s.b.append(k)` followed by `push({
+..s, b, n: k }, 1)`, where `push` reads only `a`, the new record holds `b`
+beside `s.a`. When the loop keeps `b` too, ARC must retain it for the store,
+and the next round's append copies a list nobody but the loop will ever read.
+Which fields the helper reads is known from its body, so the store is not a use
+the program needs.
+
+After the last rewrite that decides which records are built (`SinkPure`), and
+before ARC, one whole-program pass (`unread_stores.zig`) finds how every
+refcounted local is used, slot by slot, and stores a value that holds nothing
+wherever nothing reads the slot. It runs in every mode, because each lowers
+record updates to whole new records. A local's use has three parts: the
+ownership slots whose value is *read*, the ones whose list is only asked for
+its length or capacity (*measured*), and the read ones whose value is
+*consumed*, or goes where the pass does not follow it. One walk over every body
+records the flows from local to local: an alias, a field read (the slots of
+that field), a record construction (the slots of the field the operand fills),
+an argument of a direct call (the slots of the callee's parameter that hold
+them, as in "Borrowed Read Slots"), a write of a join parameter, and a returned
+value into the results of the calls that return it, when only direct calls
+enter the procedure. Every other use reads the whole value. A body-less
+procedure of another object uses the slots its object published as read, and
+may measure the others. Uses only grow along those flows, so a work list solves
+the least fixed point, and a helper that only passes its record to itself, or
+around a group of helpers that call each other, reads what the group's other
+paths read.
+
+The uses then decide every stored value. A list, string, tag union or record
+stored in a slot nothing reads or measures is replaced by a value without an
+allocation: an empty list or string, the first variant whose payload can be
+built empty, or a record of such values. A list in a slot that is only measured
+is replaced by a list of the same length and no allocation, so the store needs
+the length, which the list still has after its last consuming use, and never
+the list. A nested record read in part is rebuilt field by field with only its
+unread slots emptied. When every use of a field read or alias stores its value
+in an unread slot, that definition is emptied instead, so it is no use of the
+record it read either.
+
+Building a record is a use of every value stored in it, so those stores are
+always replaced. A value that is itself an argument, or written to a join
+parameter, costs nothing where it is not consumed elsewhere: a borrowed
+position lends it. The pass replaces it only where something consumes the value
+or the field it was read out of; for a join parameter, a caller of the
+procedure counts, since it can consume what it passed. Parameters keep their
+positions and types here, so the pass changes no signature. Procedures a module
+exports read their published slots only from their own bodies and their
+callees', so a caller's stores depend on the callee and never the other way
+around, except that what a procedure returns is followed only where every
+caller is known.
+
 ### List.prefetched
 
 `List.prefetched : List(item), U64 -> List(item)` returns its list unchanged,
@@ -31873,6 +31926,14 @@ generates constraints per statement:
   take something from it, unless the procedure's own borrowed return lends it.
   These demands settle to a fixpoint with the two above and, like them, never
   reach a parameter signature.
+  Any of these demands can leave a merged borrow without a lender it can rely on,
+  and so owned. What is written into it is then consumed, and the merged borrows
+  that value was read through must be demanded as well: a value read out of a
+  loop cell, passed through an inner join and written back into the cell would
+  otherwise be read after the write released it. So while some merged borrow is
+  owned that nothing demands, the merged-borrow demands and then these settle
+  again. Each repeat demands at least one more binding, and a demand is never
+  withdrawn, so the repeats end.
   Every post-ARC statement therefore contains
   the exact concrete operation and effect the backend executes. The variant
   mapping is static low-level-op data, and only ARC may select from it.
@@ -34311,31 +34372,37 @@ operand is a take only where the field cannot have been taken yet—a take where
 gone would double-consume its unit on that path. A borrow of the field, and
 any whole use of the container, must likewise run where no take can have
 happened: after a take, the container's bytes for that field can alias the
-taker's mutation rather than the original value. A borrowing read binds a
-name that keeps reading the field's stored unit without holding a unit of its
-own, and so does every binding the solver anchors as a borrow through that
-name (its pure aliases, its own field and payload reads, and call results
-lent from it). Every operand mention of any of those bindings other than a
-use-point take candidate is therefore a borrow observation of the field at
-that statement, so a take the mention could follow is rejected exactly like a
-borrowing read placed there. Binding an owned alias of one of them is such a
-mention, since the alias retains through it. A call or low-level result
-anchored as a borrow of the container itself, such as the list a callee lends
-back out of a record it was passed, reads stored units no field read names,
-so every operand mention of it, and of every binding borrowed onward from it,
-is a borrow observation of every field. An explicit outcome field
-receipt changes the matching edge state from taken back to available before
-that edge is walked. An explicit join-cell reinitialization starts a new
-definition after observing its value operand and clears that definition's
-take state. Merges meet pointwise, and a loop poisons its own takes: a
-take inside one reaches itself as possibly-taken unless an exact receipt
-dominates every repeated entry. Exclusive branches may leave different
-residual masks; the ARC join equations below normalize their exact
-differences. A read the flow never reaches keeps its field residual. A field that fails
-any rule simply stays residual—its reads keep their retains and its stored
-unit is released at the death point—and a container whose take set comes
-out empty, and whose whole moves give nothing up, keeps today's whole release
-exactly.
+taker's mutation rather than the original value. The definition of a borrowed
+struct read out of the container copies bytes and nothing else: it observes the
+container's representation, and only the uses of what it binds observe the
+fields. A number read out of `s.pair` after a call took the list beside it is
+therefore no use of that list. The definition of a projected container (below)
+is the exception, because the container's unit moves into it there. An owned
+alias of the container observes its representation as well, so the container
+stays present, as a shell when every unit is gone, until its last alias is
+defined. A borrowing read binds a name that keeps reading the field's stored
+unit without holding a unit of its own, and so does every binding the solver
+anchors as a borrow through that name (its pure aliases, its own field and
+payload reads, and call results lent from it). Every operand mention of any of
+those bindings other than a use-point take candidate is therefore a borrow
+observation of the field at that statement, so a take the mention could follow
+is rejected exactly like a borrowing read placed there. Binding an owned alias
+of one of them is such a mention, since the alias retains through it. A call or
+low-level result anchored as a borrow of the container itself, such as the list
+a callee lends back out of a record it was passed, reads stored units no field
+read names, so every operand mention of it, and of every binding borrowed
+onward from it, is a borrow observation of every field. An explicit outcome
+field receipt changes the matching edge state from taken back to available
+before that edge is walked. An explicit join-cell reinitialization starts a new
+definition after observing its value operand and clears that definition's take
+state. Merges meet pointwise, and a loop poisons its own takes: a take inside
+one reaches itself as possibly-taken unless an exact receipt dominates every
+repeated entry. Exclusive branches may leave different residual masks; the ARC
+join equations below normalize their exact differences. A read the flow never
+reaches keeps its field residual. A field that fails any rule simply stays
+residual—its reads keep their retains and its stored unit is released at the
+death point—and a container whose take set comes out empty, and whose whole
+moves give nothing up, keeps today's whole release exactly.
 
 A whole use can give fields up too. An owned direct-call position, or an owned
 same-value binding, that receives the container while the container is read
@@ -34391,6 +34458,13 @@ site gives up the struct's slots that nothing observes past it and raises the
 others, exactly as a site for the whole container does, and it applies only
 while the container still holds every slot the receiver gets. A payload view has
 none of these either.
+
+A callee that reads only some of the struct's slots receives only the units of
+those ("Borrowed Read Slots"), so passing the struct is no take of the whole
+part (`PartCalls.receivesSome`). The site records the pieces the callee
+receives and gives up only the ones nothing observes past it; the slots the
+callee never reads stay with the container without a retain, and a sibling list
+the caller consumed before the call is no obstacle.
 
 A fresh struct that stores the container whole is a site too, at the field
 holding it: the aggregate owns what it stores, so the field is an owned
@@ -34483,33 +34557,38 @@ normalization settles a field one path released and another did not exactly
 as it settles a take. Points are solved for struct containers that hold
 their unit in every emission and have no view holding slots and no outcome
 receipt. A projected container holds its unit in every emission when its root
-is solved owned. Points are also solved for a borrowed parameter where a read
-of it binds an owned value: a field read, or a call that lends an owned result
-out of it (`collectKeepingReads`). A field that dies at such a read leaves the
-binding the field's only unit, so it earns the parameter an owned variant as a
-take does, and its points apply only in the emissions that own the parameter.
-Held views, tag-union payload views and containers with an outcome receipt keep
-their ordinary release, since a receipt's restoring edges hide observations
-that only a committed take makes right. Where the
+is solved owned. It has no points when another struct read out of it takes its
+unit in turn, since that one places them, and none when its reads observe no
+stored unit: taking its root's unit only to release it would make its
+definition keep the root's fields alive. Points are also solved for a borrowed
+parameter where a read of it binds an owned value: a field read, or a call that
+lends an owned result out of it (`collectKeepingReads`). A field that dies at
+such a read leaves the binding the field's only unit, so it earns the parameter
+an owned variant as a take does, and its points apply only in the emissions
+that own the parameter. Held views, tag-union payload views and containers with
+an outcome receipt keep their ordinary release, since a receipt's restoring
+edges hide observations that only a committed take makes right. Where the
 container's definition retains the value it reads, a field that dies right
 there is not raised at all: the definition raises only the fields something
 reads, one by one (`retainBoundTarget`). A container whose only plan is its
 field-death points still commits its field domain, so its eventual death
 dismantles whatever residual remains.
 
-Emission changes in exactly four places. A take emits no retain at its read or
+Emission changes in exactly five places. A take emits no retain at its read or
 operand: the value's unit is the container's stored unit for that field,
 moved rather than duplicated. A use-point operand whose path no longer holds
-the field retains instead. A whole-move site that retains releases its masked
-fields right after the retain. A field-death point releases its masked fields
-the path still holds. The container's release becomes its dismantling: at the
-point its whole-value `decref` would have been placed, emission instead reads
-each refcounted field that was not taken into a fresh temporary and releases
-that temporary, using the field layout's helper and the container's
-atomicity. Fields that were taken need nothing: their units continue in the
-take targets, which are ordinary owned locals, or in the consumers of the
-use-point operands. Liveness, the container's own death placement, and path
-balancing are untouched.
+the field retains instead. A whole-move site that retains gives up its masked
+fields: the receiver gets the container's original unit, and only the kept
+fields are raised. A site for a part of the container does the same with the
+part's pieces, and only with those its callee receives. A field-death point
+releases its masked fields the path still holds. The container's release
+becomes its dismantling: at the point its whole-value `decref` would have been
+placed, emission instead reads each refcounted field that was not taken into a
+fresh temporary and releases that temporary, using the field layout's helper
+and the container's atomicity. Fields that were taken need nothing: their units
+continue in the take targets, which are ordinary owned locals, or in the
+consumers of the use-point operands. Liveness, the container's own death
+placement, and path balancing are untouched.
 
 Like precise lifetimes, take solving is order-sensitive and therefore runs in
 the ARC stage against the solved modes rather than inside the mode fixpoint.
@@ -34867,6 +34946,24 @@ reads, and no unit of the others:
   (`Container.full_mask`), so the callee neither releases nor moves them, and so
   does a projected container that receives the parameter's unit. A parameter the
   callee reads nothing refcounted of arrives as a bare shell.
+
+An argument can be the one struct of its owner that holds any unit, such as
+`o.pair` where `o` is `{ pair, n }`. The two then hold the same units in the
+same order, at slots that differ by a constant (`completeProjectionBase`), and
+the owner is the one whose residual is tracked. The caller releases the unread
+slots the owner still holds by that correspondence, and the call empties the
+owner, whose bytes stay readable as a shell.
+
+A same-component tail call may borrow an argument only when what the argument
+names outlives the frame the call replaces. A position none of whose refcounted
+slots the callee reads needs the argument's bytes and no allocation, so any
+argument outlives the call there (`TailCallLifetime.bytes_only_params`), and
+the caller releases it before its frame goes. Which positions those are is
+settled for a component before its signatures are final
+(`Summary.settleUnread`): owning a position later only adds the slots stored
+beside one already read, so a position that reads nothing keeps reading
+nothing. Two helpers that call each other with rebuilt records therefore keep
+borrowing the records whose lists neither reads.
 
 A call that passes a record nested in a container is treated the same way for
 the slots that record holds: the call observes only the container pieces holding

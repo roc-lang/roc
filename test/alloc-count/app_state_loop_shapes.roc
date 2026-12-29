@@ -18,55 +18,55 @@ Deep : { outer : Outer, last : List(U64) }
 
 # Recursive, so no optimization level inlines these.
 push_a : Pair, U64 -> List(U64)
-push_a = |p, k| if k == 0 p.a.append(k) else push_a(p, k - 1)
+push_a = |p, k| if (k == 0) p.a.append(k) else push_a(p, k - 1)
 
 count_b : Pair, U64 -> U64
-count_b = |p, k| if k == 0 List.len(p.b) else count_b(p, k - 1)
+count_b = |p, k| if (k == 0) List.len(p.b) else count_b(p, k - 1)
 
 push_wrapped : [Wrap(Pair, U64), Nothing], U64 -> List(U64)
 push_wrapped = |w, k| match w {
-	Wrap(p, n) => if k == 0 p.a.append(n) else push_wrapped(w, k - 1)
+	Wrap(p, n) => if (k == 0) p.a.append(n) else push_wrapped(w, k - 1)
 	Nothing => []
 }
 
 push_with : Pair, List(U64), U64 -> List(U64)
-push_with = |p, b, k| if k == 0 p.a.append(List.len(b)) else push_with(p, b, k - 1)
+push_with = |p, b, k| if (k == 0) p.a.append(List.len(b)) else push_with(p, b, k - 1)
 
 # Each of these only passes the nested record on.
 outer_count : Outer, U64 -> U64
-outer_count = |o, k| if k == 0 count_b(o.pair, 1) else outer_count(o, k - 1)
+outer_count = |o, k| if (k == 0) count_b(o.pair, 1) else outer_count(o, k - 1)
 
 outer_push : Outer, U64 -> List(U64)
-outer_push = |o, k| if k == 0 push_a(o.pair, 1) else outer_push(o, k - 1)
+outer_push = |o, k| if (k == 0) push_a(o.pair, 1) else outer_push(o, k - 1)
 
 only_count : Only, U64 -> U64
-only_count = |o, k| if k == 0 count_b(o.pair, 1) + o.n else only_count(o, k - 1)
+only_count = |o, k| if (k == 0) count_b(o.pair, 1) + o.n else only_count(o, k - 1)
 
 only_push : Only, U64 -> List(U64)
-only_push = |o, k| if k == 0 push_a(o.pair, 1) else only_push(o, k - 1)
+only_push = |o, k| if (k == 0) push_a(o.pair, 1) else only_push(o, k - 1)
 
 deep_count : Deep, U64 -> U64
-deep_count = |d, k| if k == 0 outer_count(d.outer, 1) else deep_count(d, k - 1)
+deep_count = |d, k| if (k == 0) outer_count(d.outer, 1) else deep_count(d, k - 1)
 
 deep_push : Deep, U64 -> List(U64)
-deep_push = |d, k| if k == 0 outer_push(d.outer, 1) else deep_push(d, k - 1)
+deep_push = |d, k| if (k == 0) outer_push(d.outer, 1) else deep_push(d, k - 1)
 
 # These leave their argument alone when they fail.
 try_whole : Pair, U64 -> Try(Pair, [Full])
-try_whole = |p, k| if k > 1000 Err(Full) else if k == 999 try_whole(p, k + 1) else Ok({ ..p, a: p.a.append(k) })
+try_whole = |p, k| if (k > 1000) Err(Full) else if (k == 999) try_whole(p, k + 1) else Ok({ ..p, a: p.a.append(k) })
 
 try_part : Outer, U64 -> Try(List(U64), [Full])
-try_part = |o, k| if k > 1000 Err(Full) else if k == 999 try_part(o, k + 1) else Ok(o.pair.a.append(k))
+try_part = |o, k| if (k > 1000) Err(Full) else if (k == 999) try_part(o, k + 1) else Ok(o.pair.a.append(k))
 
 nested : Outer, U64 -> Outer
-nested = |s, k| if k == 0 s else {
+nested = |s, k| if (k == 0) s else {
 	pair = s.pair
 	a = push_a(pair, 1)
 	nested({ pair: { a, b: s.pair.b }, other: s.other }, k - 1)
 }
 
 tagged : [Full(Outer), Empty(U64)], U64 -> [Full(Outer), Empty(U64)]
-tagged = |t, k| if k == 0 t else match t {
+tagged = |t, k| if (k == 0) t else match t {
 	Full(s) => {
 		pair = s.pair
 		a = push_a(pair, 1)
@@ -76,42 +76,42 @@ tagged = |t, k| if k == 0 t else match t {
 }
 
 wrapped : Outer, U64 -> Outer
-wrapped = |s, k| if k == 0 s else {
-	a = push_wrapped(if k > 1000 Nothing else Wrap(s.pair, k), 1)
+wrapped = |s, k| if (k == 0) s else {
+	a = push_wrapped(if (k > 1000) Nothing else Wrap(s.pair, k), 1)
 	wrapped({ pair: { a, b: s.pair.b }, other: s.other }, k - 1)
 }
 
 beside : Outer, U64 -> Outer
-beside = |s, k| if k == 0 s else {
+beside = |s, k| if (k == 0) s else {
 	pair = s.pair
 	a = push_with(pair, s.pair.b, 1)
 	beside({ pair: { a, b: s.pair.b }, other: s.other }, k - 1)
 }
 
 later : Outer, U64 -> Outer
-later = |s, k| if k == 0 s else {
+later = |s, k| if (k == 0) s else {
 	pair = s.pair
 	a = push_wrapped(Wrap(pair, 1), 1)
 	n = count_b(pair, 1)
-	later({ ..s, pair: { ..pair, a: if n > 1000 [] else a } }, k - 1)
+	later({ ..s, pair: { ..pair, a: if (n > 1000) [] else a } }, k - 1)
 }
 
 passed_read : Outer, U64 -> Outer
-passed_read = |s, k| if k == 0 s else {
+passed_read = |s, k| if (k == 0) s else {
 	a = s.pair.a.append(k)
 	n = outer_count(s, 1)
-	passed_read({ ..s, pair: { a: if n > 1000 [] else a, b: s.pair.b } }, k - 1)
+	passed_read({ ..s, pair: { a: if (n > 1000) [] else a, b: s.pair.b } }, k - 1)
 }
 
 passed_push : Outer, U64 -> Outer
-passed_push = |s, k| if k == 0 s else {
+passed_push = |s, k| if (k == 0) s else {
 	b = s.pair.b.append(k)
 	a = outer_push(s, 1)
 	passed_push({ ..s, pair: { a, b } }, k - 1)
 }
 
 only_passed : Only, U64 -> Only
-only_passed = |s, k| if k == 0 s else if k % 2 == 0 {
+only_passed = |s, k| if (k == 0) s else if k % 2 == 0 {
 	a = only_push(s, 1)
 	b = s.pair.b.append(only_count(s, 1))
 	only_passed({ pair: { a, b }, n: k }, k - 1)
@@ -122,7 +122,7 @@ only_passed = |s, k| if k == 0 s else if k % 2 == 0 {
 }
 
 deep_passed : Deep, U64 -> Deep
-deep_passed = |s, k| if k == 0 s else {
+deep_passed = |s, k| if (k == 0) s else {
 	last = s.last.append(k)
 	n = deep_count(s, 1)
 	b = s.outer.pair.b.append(n)
@@ -131,7 +131,7 @@ deep_passed = |s, k| if k == 0 s else {
 }
 
 failed_whole : Outer, U64 -> Outer
-failed_whole = |s, k| if k == 0 s else {
+failed_whole = |s, k| if (k == 0) s else {
 	next = match try_whole(s.pair, k) {
 		Ok(pair) => { ..s, pair }
 		Err(_) => s
@@ -140,7 +140,7 @@ failed_whole = |s, k| if k == 0 s else {
 }
 
 failed_part : Outer, U64 -> Outer
-failed_part = |s, k| if k == 0 s else {
+failed_part = |s, k| if (k == 0) s else {
 	next = match try_part(s, k) {
 		Ok(a) => { ..s, pair: { ..s.pair, a } }
 		Err(_) => { ..s, pair: { a: [], b: s.pair.b } }
@@ -176,7 +176,7 @@ outer! = |name, case, n| {
 
 tagged! : U64 => Str
 tagged! = |n| {
-	s = if n > 1000 Empty(n) else Full(start(n))
+	s = if (n > 1000) Empty(n) else Full(start(n))
 	before = Host.alloc_count!()
 	end = tagged(s, 20)
 	after = Host.alloc_count!()

@@ -10175,25 +10175,16 @@ const UpdatedBeside = enum {
 
 /// `s = { pair, 1 }; r = update(s)` reads the other list out of `s.pair`,
 /// whose record holds every list of `s`, where `update(s)` appends to the
-/// first list of `s.pair`. Returns what the caller raises and releases before
-/// the call.
-fn listRcBesideUpdate(shape: UpdatedBeside, specialize: bool) (Allocator.Error || error{ MissingProcBody, TestUnexpectedResult })!ListFieldRc {
+/// first list of `s.pair`, and also reads the other when `reads_both`. Returns
+/// what the caller raises and releases before the call.
+fn listRcBesideUpdate(shape: UpdatedBeside, reads_both: bool, specialize: bool) (Allocator.Error || error{ MissingProcBody, TestUnexpectedResult })!ListFieldRc {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
     const state_layout = try f.layouts.putStructFields(&.{
         .{ .index = 0, .layout = f.pair_list },
         .{ .index = 1, .layout = .i64 },
     });
-    const updated = try f.local(state_layout);
-    const updated_pair = try f.local(f.pair_list);
-    const updated_list = try f.local(f.list_i64);
-    const appended = try f.local(f.list_i64);
-    const update = try f.addProc(&.{updated}, try f.assignRefField(updated_pair, updated, 0, try f.assignRefField(updated_list, updated_pair, 0, try f.assignLowLevel(
-        appended,
-        &.{updated_list},
-        LIR.LowLevel.RcEffect.runtimeUniqueness(1),
-        try f.ret(appended),
-    ))), f.list_i64);
+    const update = try f.updateFirstOfPair(state_layout, reads_both);
 
     const first = try f.local(f.list_i64);
     const second = try f.local(f.list_i64);
@@ -10269,12 +10260,131 @@ fn firstCallee(f: *const ArcTest, proc: LIR.LirProcSpecId) error{ MissingProcBod
     }
 }
 
-test "RC a record holding every list of its container raises only the list read beside an update of the other" {
+test "RC a record holding every list of its container raises only a list both the caller and an update of the other read" {
     for (std.enums.values(UpdatedBeside)) |shape| {
         for ([_]bool{ false, true }) |specialize| {
-            try testing.expectEqual(ListFieldRc{ .raised = 0b10 }, try listRcBesideUpdate(shape, specialize));
+            try testing.expectEqual(ListFieldRc{ .raised = 0b10 }, try listRcBesideUpdate(shape, true, specialize));
+            // The update receives only the list it reads.
+            try testing.expectEqual(ListFieldRc{}, try listRcBesideUpdate(shape, false, specialize));
         }
     }
+}
+
+test "RC a number read out of a nested record after a call takes the record does not raise its list" {
+    for ([_]bool{ false, true }) |specialize| {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
+        const inner_layout = try f.layouts.putStructFields(&.{
+            .{ .index = 0, .layout = .i64 },
+            .{ .index = 1, .layout = f.list_i64 },
+        });
+        const outer_layout = try f.layouts.putStructFields(&.{.{ .index = 0, .layout = inner_layout }});
+        const state_layout = try f.layouts.putStructFields(&.{
+            .{ .index = 0, .layout = f.list_i64 },
+            .{ .index = 1, .layout = outer_layout },
+        });
+        // push(p) = append(p.0.1)
+        const pushed = try f.local(outer_layout);
+        const pushed_inner = try f.local(inner_layout);
+        const pushed_list = try f.local(f.list_i64);
+        const appended = try f.local(f.list_i64);
+        const push = try f.addProc(&.{pushed}, try f.assignRefField(pushed_inner, pushed, 0, try f.assignRefField(pushed_list, pushed_inner, 1, try f.assignLowLevel(
+            appended,
+            &.{pushed_list},
+            LIR.LowLevel.RcEffect.runtimeUniqueness(1),
+            try f.ret(appended),
+        ))), f.list_i64);
+
+        // s = { [], { { 7, [] } } }; o = s.1; r = push(o);
+        // { s.0, { { o.0.0, r } } }
+        const kept = try f.local(f.list_i64);
+        const number = try f.local(.i64);
+        const list = try f.local(f.list_i64);
+        const inner = try f.local(inner_layout);
+        const outer = try f.local(outer_layout);
+        const state = try f.local(state_layout);
+        const read_outer = try f.local(outer_layout);
+        const result = try f.local(f.list_i64);
+        const read_inner = try f.local(inner_layout);
+        const read_number = try f.local(.i64);
+        const next_inner = try f.local(inner_layout);
+        const next_outer = try f.local(outer_layout);
+        const read_kept = try f.local(f.list_i64);
+        const next_state = try f.local(state_layout);
+        const build_next = try f.assignStruct(next_inner, &.{ read_number, result }, try f.assignStruct(next_outer, &.{next_inner}, try f.assignRefField(
+            read_kept,
+            state,
+            0,
+            try f.assignStruct(next_state, &.{ read_kept, next_outer }, try f.ret(next_state)),
+        )));
+        const call = try f.store.addCFStmt(.{ .assign_call = .{
+            .target = result,
+            .proc = push,
+            .args = try f.span(&.{read_outer}),
+            .next = try f.assignRefField(read_inner, read_outer, 0, try f.assignRefField(read_number, read_inner, 0, build_next)),
+        } }, .test_fixture);
+        const built = try f.assignStruct(inner, &.{ number, list }, try f.assignStruct(outer, &.{inner}, try f.assignStruct(state, &.{ kept, outer }, try f.assignRefField(read_outer, state, 1, call))));
+        const caller = try f.addProc(&.{}, try f.assignList(kept, &.{}, try f.assignI64(number, 7, try f.assignList(list, &.{}, built))), state_layout);
+
+        _ = try insert(&f.store, &f.layouts, .{ .specialize = specialize });
+
+        // Only the list moved out of the record owns anything: the number is
+        // copied out of the record's bytes.
+        try testing.expect((try ListFieldRc.before(&f, caller, .ret)).whole_raises == 0);
+        try testing.expectEqual(@as(usize, 0), f.countRc(list, .incref) + f.countRc(read_outer, .incref) + f.countRc(read_inner, .incref));
+    }
+}
+
+test "RC a value passed around a loop through an inner join is not released before it is written back" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const tag_layout = try f.layouts.putTagUnion(&[_]layout_mod.Idx{ .zst, f.list_i64 });
+    // list = []; again = 1
+    // join outer(cell) {
+    //     switch again { 1 =>
+    //         join inner(passed) { back = passed; cell = back; jump outer }
+    //         remainder: switch again { 1 => { one = cell; passed = one } default => { two = cell; passed = two } }; jump inner
+    //     default => ret again }
+    // }
+    // remainder: tag = Some(list); cell = tag; jump outer
+    const list = try f.local(f.list_i64);
+    const again = try f.local(.i64);
+    const tag = try f.local(tag_layout);
+    const cell = try f.local(tag_layout);
+    const passed = try f.local(tag_layout);
+    const one = try f.local(tag_layout);
+    const two = try f.local(tag_layout);
+    const back = try f.local(tag_layout);
+    const outer_id = f.freshJoinPointId();
+    const inner_id = f.freshJoinPointId();
+    const jump_outer = try f.store.addCFStmt(.{ .jump = .{ .target = outer_id } }, .test_fixture);
+    const write_back = try f.assignRefLocal(back, passed, try f.setLocal(cell, back, .initialize_join_param, jump_outer));
+    const pass_one = try f.assignRefLocal(one, cell, try f.setLocal(passed, one, .initialize_join_param, try f.store.addCFStmt(.{ .jump = .{ .target = inner_id } }, .test_fixture)));
+    const pass_two = try f.assignRefLocal(two, cell, try f.setLocal(passed, two, .initialize_join_param, try f.store.addCFStmt(.{ .jump = .{ .target = inner_id } }, .test_fixture)));
+    const inner_join = try f.store.addCFStmt(.{ .join = .{
+        .id = inner_id,
+        .params = try f.span(&.{passed}),
+        .body = write_back,
+        .remainder = try f.switchStmt(again, pass_one, pass_two, null),
+    } }, .test_fixture);
+    const enter_jump = try f.store.addCFStmt(.{ .jump = .{ .target = outer_id } }, .test_fixture);
+    const outer_join = try f.store.addCFStmt(.{ .join = .{
+        .id = outer_id,
+        .params = try f.span(&.{cell}),
+        .body = try f.switchStmt(again, inner_join, try f.ret(again), null),
+        .remainder = try f.assignTag(tag, 1, list, try f.setLocal(cell, tag, .initialize_join_param, enter_jump)),
+    } }, .test_fixture);
+    _ = try f.addProc(&.{}, try f.assignList(list, &.{}, try f.assignI64(again, 1, outer_join)), .i64);
+    try f.run();
+
+    // The loop owns the tag, so the inner join takes its unit and hands it
+    // back: nothing is raised or released on the way around.
+    var releases: usize = 0;
+    for ([_]LIR.LocalId{ list, tag, cell, passed, one, two, back }) |local| {
+        try testing.expectEqual(@as(usize, 0), f.countRc(local, .incref));
+        releases += f.countRc(local, .decref);
+    }
+    try testing.expectEqual(@as(usize, 1), releases);
 }
 
 test "RC a function that packs a nested record and reads one of its lists later gives up the other for a caller done with the record" {
@@ -10288,17 +10398,8 @@ test "RC a function that packs a nested record and reads one of its lists later 
         .{ .index = 0, .layout = f.pair_list },
         .{ .index = 1, .layout = .i64 },
     });
-    // update(p) = append(p.0.0)
-    const updated = try f.local(packed_layout);
-    const updated_pair = try f.local(f.pair_list);
-    const updated_list = try f.local(f.list_i64);
-    const appended = try f.local(f.list_i64);
-    const update = try f.addProc(&.{updated}, try f.assignRefField(updated_pair, updated, 0, try f.assignRefField(updated_list, updated_pair, 0, try f.assignLowLevel(
-        appended,
-        &.{updated_list},
-        LIR.LowLevel.RcEffect.runtimeUniqueness(1),
-        try f.ret(appended),
-    ))), f.list_i64);
+    // update(p) = { p.0.1[0]; append(p.0.0) }
+    const update = try f.updateFirstOfPair(packed_layout, true);
 
     // pack(s) = { r = update({ s.0, 1 }); { r, s.0.1 } }
     const packing = try f.local(state_layout);
@@ -10401,12 +10502,13 @@ test "RC a function that passes on a nested record leaves its caller the list it
     _ = try insert(&f.store, &f.layouts, .{});
 
     // The caller updates the first list while it holds that list's only unit,
-    // then calls variants that take the second one.
+    // having released the list beside the pair that nothing reads, then calls
+    // variants that take the second one.
     const target = try firstCallee(&f, caller);
     try testing.expect(target != pass);
     try testing.expectEqual(@as(u64, 0), f.store.getProcSpecImmediate(target).rc_borrowed_params);
     try testing.expect(try firstCallee(&f, target) != push);
-    try testing.expectEqual(ListFieldRc{}, try ListFieldRc.before(&f, caller, .assign_low_level));
+    try testing.expectEqual(ListFieldRc{ .released = 0b10 }, try ListFieldRc.before(&f, caller, .assign_low_level));
     try testing.expectEqual(@as(u64, 0), (try ListFieldRc.before(&f, caller, .assign_call)).raised);
     try testing.expectEqual(@as(u64, 0), (try ListFieldRc.before(&f, target, .assign_call)).raised);
 }
@@ -11540,6 +11642,24 @@ const ArcTest = struct {
             .value = .{ .str_literal = try self.store.insertStringView(text, 0, @intCast(text.len)) },
             .next = next,
         } }, .test_fixture);
+    }
+
+    /// A procedure of a record whose first field is a `pair_list`: it appends
+    /// to that pair's first list and, when `reads_both`, reads the second too.
+    fn updateFirstOfPair(self: *ArcTest, param_layout: layout_mod.Idx, reads_both: bool) Allocator.Error!LIR.LirProcSpecId {
+        const param = try self.local(param_layout);
+        const pair = try self.local(self.pair_list);
+        const first = try self.local(self.list_i64);
+        const second = try self.local(self.list_i64);
+        const appended = try self.local(self.list_i64);
+        const append = try self.assignRefField(first, pair, 0, try self.assignLowLevel(
+            appended,
+            &.{first},
+            LIR.LowLevel.RcEffect.runtimeUniqueness(1),
+            try self.ret(appended),
+        ));
+        const body = if (reads_both) try self.assignRefField(second, pair, 1, try self.readFirstElement(second, append)) else append;
+        return try self.addProc(&.{param}, try self.assignRefField(pair, param, 0, body), self.list_i64);
     }
 
     fn assignList(self: *ArcTest, target: LIR.LocalId, elems: []const LIR.LocalId, next: LIR.CFStmtId) Allocator.Error!LIR.CFStmtId {
