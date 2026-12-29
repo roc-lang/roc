@@ -17470,6 +17470,7 @@ const EvidencePass = struct {
         try explicit.ensureTotalCapacity(self.allocator, requirements.len);
         try relation_roots.ensureTotalCapacity(self.allocator, requirements.len * 2);
         for (requirements) |requirement| {
+            if (requirement.validation_only != 0) continue;
             const receiver: Var = @fromBackingInt(@intCast(requirement.receiver_var));
             const constraint = self.types.getStaticDispatchConstraintAt(requirement.constraint_index);
             explicit.appendAssumeCapacity(.{
