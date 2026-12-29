@@ -1666,7 +1666,7 @@ pub const Program = struct {
                 return context.modules.byKey(digest).types().sourceDeclarationOrdinal(source_decl);
             }
         };
-        var values: check.ConstStore.ConstStore.ValueHasher(Context) = .{ .store = view.view.const_store, .type_names = view.nameStore(), .scratch = self.allocator, .context = .{ .modules = &self.modules } };
+        var values: check.ConstStore.ConstStore.ValueHasher(Context) = .{ .store = view.view.const_store, .type_names = view.nameStore(), .scratch = self.allocator, .context = .{ .modules = &self.modules }, .image_types = .hashed };
         defer values.deinit();
         var value_hasher = base.Sha256.init(.{});
         try values.hashNode(&value_hasher, node);

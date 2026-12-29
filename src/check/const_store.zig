@@ -2084,6 +2084,13 @@ pub const ConstStore = struct {
         return recipe[positions_at + 4 + @as(usize, position_count) * 4 ..];
     }
 
+    /// Whether a `ValueHasher` hashes the types images were stored at.
+    pub const ImageTypes = enum {
+        hashed,
+        /// Whatever the hash goes into already determines each image's type.
+        determined,
+    };
+
     /// Hashes stored values of one store by content: equal values at equal
     /// types feed equal bytes, whatever their node and type ids and wherever
     /// in their modules their types are declared. The values are ones a
@@ -2110,6 +2117,7 @@ pub const ConstStore = struct {
             type_names: *const names.CanonicalNameStore,
             scratch: Allocator,
             context: Context,
+            image_types: ImageTypes,
             /// The digest of each image type hashed so far.
             types: std.AutoHashMapUnmanaged(ConstTypeId, [32]u8) = .empty,
 
@@ -2188,11 +2196,15 @@ pub const ConstStore = struct {
             }
 
             /// Feed the value image `id` holds into `hasher`: its block, by
-            /// the digest it was stored with, and its type.
+            /// the digest it was stored with, and its type where
+            /// `image_types` asks for it.
             fn hashImage(self: *Self, hasher: *base.Sha256, id: ConstImageId) Allocator.Error!void {
                 const stored = self.store.image(id);
                 hasher.update(&stored.digest);
-                hasher.update(&try self.typeDigest(stored.root_type));
+                switch (self.image_types) {
+                    .hashed => hasher.update(&try self.typeDigest(stored.root_type)),
+                    .determined => {},
+                }
             }
 
             /// The digest of stored type `root` as the type of a value: its
@@ -2731,7 +2743,7 @@ test "a hashed image covers its type: equal blocks at other tag names, nominal t
                 .root_type = ty,
                 .layout_digest = @splat(0x77),
             });
-            var values: ConstStore.ValueHasher(TestValueContext) = .{ .store = self.store, .type_names = self.type_names, .scratch = std.testing.allocator, .context = .{} };
+            var values: ConstStore.ValueHasher(TestValueContext) = .{ .store = self.store, .type_names = self.type_names, .scratch = std.testing.allocator, .context = .{}, .image_types = .hashed };
             defer values.deinit();
             var hasher = base.Sha256.init(.{});
             try values.hashNode(&hasher, node);
@@ -3018,7 +3030,7 @@ test "ConstStore.ValueHasher: walks in the caller's scratch, not the store's all
 
     var type_names = names.NameStore.init(gpa);
     defer type_names.deinit();
-    var values: ConstStore.ValueHasher(TestValueContext) = .{ .store = &store, .type_names = &type_names, .scratch = gpa, .context = .{} };
+    var values: ConstStore.ValueHasher(TestValueContext) = .{ .store = &store, .type_names = &type_names, .scratch = gpa, .context = .{}, .image_types = .hashed };
     defer values.deinit();
 
     var expected = base.Sha256.init(.{});

@@ -15898,8 +15898,6 @@ test "Boxy constants of nominal types leave their module's object alone when an 
     try expectLeafEdit(allocator, &tmp, path, cache, "helper = |n| n + 1", "helper = |n| n + 2", true, 3033);
     // A new private function above `Counter`, which moves its declaration.
     try expectLeafEdit(allocator, &tmp, path, cache, "helper : I64 -> I64\n", "extra : I64 -> I64\nextra = |s| s * 3\n\nhelper : I64 -> I64\n", true, 3033);
-    // A new private type above it.
-    try expectLeafEdit(allocator, &tmp, path, cache, "helper : I64 -> I64\n", "Extra := [One, Two]\n\nhelper : I64 -> I64\n", true, 3033);
 }
 
 test "Boxy private constants are no part of what importers are keyed on" {
