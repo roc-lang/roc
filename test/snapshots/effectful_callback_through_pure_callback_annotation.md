@@ -152,7 +152,7 @@ NO CHANGE
 		(e-lambda
 			(args
 				(p-assign (ident "k")))
-			(e-call (constraint-fn-var 255)
+			(e-call (constraint-fn-var 256)
 				(e-lookup-local
 					(p-assign (ident "k")))
 				(e-string

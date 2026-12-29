@@ -82,10 +82,6 @@ pub const Options = struct {
     /// Runtime outcomes already supplied by the caller. Only their literal
     /// conversion obligations may specialize; these roots never execute.
     discovery_roots: lir.CheckedPipeline.RootRequestSet = .{},
-    /// Validate every compile-time root, as an explicit test run does. Such a
-    /// program lowers its compile-time roots on demand (design.md
-    /// "Demand-Driven Compile-Time Evaluation").
-    validate_every_comptime_root: bool = false,
     max_threads: usize = 0,
     /// Borrow the coordinator's workers after all frontend tasks have finished.
     /// Standalone finalizers without a coordinator lower on their calling thread.
@@ -267,8 +263,7 @@ const DebugEvents = struct {
     }
 
     /// Replay the observations an earlier compilation stored for the roots
-    /// this compilation demands: every root, or, for a demand-driven
-    /// compilation, the stored roots its program demands.
+    /// this compilation restores.
     fn appendStored(self: *DebugEvents, module: *const checked.CheckedModuleArtifact) Allocator.Error!void {
         for (module.compile_time_debug.entries.items()) |entry| {
             if (self.fresh_roots.contains(.{ .module = module.key.digest().bytes, .root = entry.root })) continue;
@@ -1069,7 +1064,6 @@ pub fn finalizeProgram(
     defer debug_events.deinit();
 
     const lss_runtime = if (runtime_target) |target| target.specialization_strategy == .lss else false;
-    const demand_driven = options.validate_every_comptime_root;
     const owned_imports = try allocator.dupe(checked.ImportedModuleView, lowering_modules.imports);
     errdefer allocator.free(owned_imports);
     const owned_relations = try allocator.dupe(checked.ImportedModuleView, lowering_modules.root.relation_modules);
@@ -1085,7 +1079,7 @@ pub fn finalizeProgram(
     var evaluated_literals: LiteralRootIdentities = .empty;
     defer evaluated_literals.deinit(allocator);
     const verify_literals = builtin.mode == .debug and lss_runtime and !plan.continued;
-    var specialized = try specializeAndEvaluate(allocator, modules, lowering_modules, program_roots, &plan, runtime_target, options, &debug_events, demand_driven, if (verify_literals) .{ .record = &evaluated_literals } else .none);
+    var specialized = try specializeAndEvaluate(allocator, modules, lowering_modules, program_roots, &plan, runtime_target, options, &debug_events, if (verify_literals) .{ .record = &evaluated_literals } else .none);
     errdefer specialized.deinit();
     try evaluateBoxyValidationRoots(allocator, modules, lowering_modules, options, &debug_events);
     var runtime_stages: ProgramSession.RuntimeStages = .evaluation;
@@ -1097,7 +1091,7 @@ pub fn finalizeProgram(
     specialized.prepared = null;
     errdefer if (runtime_prepared) |*prepared| prepared.deinit();
     if (lss_runtime and !plan.continued) {
-        // Every compile-time root this program demands has completed and is
+        // Every compile-time root this program requests has completed and is
         // stored in its module, which is where a compilation finding the
         // modules in the checked cache reads it from. The runtime consumer
         // must not depend on which of the two this compilation is, so it
@@ -1135,7 +1129,6 @@ pub fn finalizeProgram(
             runtime_target,
             quiet_options,
             &quiet_events,
-            demand_driven,
             if (verify_literals) .{ .verify = &evaluated_literals } else .none,
         );
         runtime_prepared = respecialized.prepared;
@@ -1143,7 +1136,7 @@ pub fn finalizeProgram(
         runtime_stages = .{ .respecialized = respecialized.completed };
         respecialized.completed = null;
     }
-    sealUndemandedRoots(modules);
+    sealUnevaluatedRoots(modules);
     const runtime_positions = try runtimeRootPositions(allocator, program_roots, runtime_roots, lss_runtime);
     var positions_owned = true;
     errdefer if (positions_owned) allocator.free(runtime_positions);
@@ -1436,7 +1429,6 @@ fn specializeAndEvaluate(
     runtime_target: ?lir.CheckedPipeline.TargetConfig,
     options: Options,
     debug_events: *DebugEvents,
-    demand_driven: bool,
     literal_check: LiteralRootCheck,
 ) FinalizeError!SpecializedProgram {
     const requests = &plan.requests;
@@ -1454,10 +1446,7 @@ fn specializeAndEvaluate(
         return result;
     }
     // The compile-time roots the specialized program publishes, ahead of its
-    // program roots: every requested one, or, for a demand-driven program,
-    // the ones it demands.
-    var demand: ?lir.CheckedPipeline.ComptimeDemand = null;
-    defer if (demand) |*owned| owned.deinit();
+    // program roots.
     var published = PublishedRequests{};
     defer published.deinit(allocator);
 
@@ -1485,8 +1474,6 @@ fn specializeAndEvaluate(
     // made under the runtime's Solved policy.
     const solved_policy = if (continued) lir.CheckedPipeline.SolvedPolicy.fromTarget(runtime_target.?) else check_solved_policy;
     var host_target = compileTimeTarget(options, solved_policy);
-    host_target.demand_driven_comptime_roots = demand_driven;
-    host_target.validate_every_comptime_root = options.validate_every_comptime_root;
     const host_lir_policy = lir.CheckedPipeline.LirPolicy.fromTarget(host_target);
     if (runtime_target) |target| {
         host_target.work_metrics = target.work_metrics;
@@ -1513,26 +1500,22 @@ fn specializeAndEvaluate(
             }
         },
     }
-    demand = monotype.takeComptimeDemand();
-    const compile_time_root_count = demand.?.root_reads.len;
-    result.compile_time_root_count = compile_time_root_count;
-    if (!demand_driven and compile_time_root_count != requested_root_count)
-        finalizationInvariant("compile-time evaluation published a different count of compile-time roots than it requested");
-    if (options.timing) |timing| timing.recordRoots(demand.?);
-    try published.init(allocator, modules, monotype.program.rootsView()[0..compile_time_root_count], monotype.program.view().lowering_modules);
+    result.compile_time_root_count = requested_root_count;
+    if (options.timing) |timing| timing.roots_evaluated.add(requested_root_count);
+    try published.init(allocator, modules, monotype.program.rootsView()[0..requested_root_count], monotype.program.view().lowering_modules);
     // An LSS runtime consumer continues this Solved program.
     const shares_solved = continued;
     // Function values this program evaluates are stored, and a stored
     // function holds its declared captures. A program with compile-time
     // roots is never a runtime program: `finalizeProgram` specializes the
     // runtime program again, without them.
-    monotype.program.retains_declared_captures = compile_time_root_count != 0;
+    monotype.program.retains_declared_captures = requested_root_count != 0;
     monotype_owned = false;
     var prepared = try lir.CheckedPipeline.prepareMonotypeToSolved(monotype);
     var prepared_owned = true;
     errdefer if (prepared_owned) prepared.deinit();
 
-    if (compile_time_root_count != 0 or prepared.literalRootCount() != 0) {
+    if (requested_root_count != 0 or prepared.literalRootCount() != 0) {
         try options.checkCancelRequest();
         // The compile-time roots are published first, so compile-time
         // evaluation's own share of the root plan is the positions before
@@ -1545,7 +1528,7 @@ fn specializeAndEvaluate(
             .inline_expects = host_target.inline_expects,
             .observers = lir.CheckedPipeline.Observers.fromTarget(host_target),
             .lir_policy = host_lir_policy,
-        }, compile_time_root_count, evaluation_options);
+        }, requested_root_count, evaluation_options);
     } else {
         for (modules) |entry| {
             if (entry.problem_store) |store| try finishPendingExhaustiveness(entry.module, store);
@@ -1558,7 +1541,6 @@ fn specializeAndEvaluate(
     } else {
         prepared.deinit();
     }
-    try recordEvaluatedRootReads(allocator, modules, &published, demand.?);
     return result;
 }
 
@@ -2471,7 +2453,7 @@ fn evaluateRootsBoxy(
     function_types: *checked_root_graph.FunctionTypeMemo,
 ) FinalizeError!void {
     if (roots.len == 0) return;
-    if (options.timing) |timing| timing.recordBoxyRoots(roots.len);
+    if (options.timing) |timing| timing.roots_evaluated.add(roots.len);
     var evaluation_options = options;
     evaluation_options.debug_events = debug_events;
     // A module's program reads each root it completes from the root's
@@ -2751,7 +2733,7 @@ pub const EarlyEvaluation = struct {
             allocator.free(specialized);
             return false;
         };
-        if (options.timing) |timing| timing.recordBoxyRoots(roots.items.len);
+        if (options.timing) |timing| timing.roots_evaluated.add(roots.items.len);
 
         const entry = try allocator.create(Module);
         errdefer allocator.destroy(entry);
@@ -3798,7 +3780,7 @@ fn runBoxyPasses(
 }
 
 /// The compile-time requests each finalized module's roots publish, in
-/// request order: all of them, or the ones a demand-driven program demands.
+/// request order: those the program evaluates.
 const PublishedRequests = struct {
     by_module: [][]checked.RootRequest = &.{},
 
@@ -3836,48 +3818,6 @@ const PublishedRequests = struct {
         self.* = .{};
     }
 };
-
-/// Record, for every root this compilation evaluated, the checked roots its
-/// body reads, beside the reads earlier compilations recorded for roots they
-/// evaluated.
-fn recordEvaluatedRootReads(
-    allocator: Allocator,
-    modules: []const ProgramModule,
-    published: *const PublishedRequests,
-    demand: lir.CheckedPipeline.ComptimeDemand,
-) Allocator.Error!void {
-    var refs = std.ArrayList(checked.CompileTimeRootReadTable.Ref).empty;
-    defer refs.deinit(allocator);
-    var inputs = std.ArrayList(checked.CompileTimeRootReadTable.Input).empty;
-    defer inputs.deinit(allocator);
-    var ranges = std.ArrayList(struct { start: usize, len: usize }).empty;
-    defer ranges.deinit(allocator);
-    var position: usize = 0;
-    for (modules, published.by_module) |entry, requests| {
-        refs.clearRetainingCapacity();
-        inputs.clearRetainingCapacity();
-        ranges.clearRetainingCapacity();
-        for (requests) |_| {
-            const start = refs.items.len;
-            for (demand.rootReads(position)) |read| try refs.append(allocator, .{ .module = read.module.bytes, .root = read.root });
-            try ranges.append(allocator, .{ .start = start, .len = refs.items.len - start });
-            position += 1;
-        }
-        for (requests, ranges.items) |request, range| {
-            try inputs.append(allocator, .{ .root = compileTimeRootForRequest(entry.module, request), .reads = refs.items[range.start..][0..range.len] });
-        }
-        if (inputs.items.len == 0) continue;
-        const merged = try checked.CompileTimeRootReadTable.merge(
-            entry.module.evaluationAllocator(),
-            entry.module.compile_time_root_reads,
-            entry.module.compile_time_roots.roots.items().len,
-            inputs.items,
-        );
-        if (entry.module.freesReplacedEvaluationColumns()) entry.module.compile_time_root_reads.deinit(entry.module.evaluationAllocator());
-        entry.module.compile_time_root_reads = merged;
-    }
-    if (position != demand.root_reads.len) finalizationInvariant("published compile-time roots did not match the finalized modules' demanded requests");
-}
 
 /// The requests of `set` without the literal argument roots of the program's
 /// modules, which a Solved program never specializes. The requests and their
@@ -3932,9 +3872,9 @@ fn isLiteralArgumentRequest(
     return false;
 }
 
-/// A requested root nothing demanded stays unevaluated: the explicit state a
-/// later compilation that demands it evaluates it from.
-fn sealUndemandedRoots(modules: []const ProgramModule) void {
+/// A requested root this compilation did not evaluate stays unevaluated: the
+/// explicit state a later compilation evaluates it from.
+fn sealUnevaluatedRoots(modules: []const ProgramModule) void {
     for (modules) |entry| {
         for (entry.module.root_requests.compile_time_schedule.items()) |request_order| {
             const request = entry.module.root_requests.requests.items()[request_order];
@@ -4774,10 +4714,8 @@ pub const Timing = struct {
     unit_load_ns: TimingCounter = .{},
     specialization_passes: TimingCounter = .{},
     respecialization_passes: TimingCounter = .{},
-    /// Compile-time roots a Solved program declared, and how many of them it
-    /// published for evaluation, plus every root the `.boxy` evaluator
-    /// evaluated, which it both declares and evaluates.
-    roots_declared: TimingCounter = .{},
+    /// Compile-time roots a Solved program published for evaluation, plus
+    /// every root the `.boxy` evaluator evaluated.
     roots_evaluated: TimingCounter = .{},
     /// Roots the checked-value writer completed, which no evaluator ran
     /// (design.md "Value-Form Roots").
@@ -4917,7 +4855,6 @@ pub const Timing = struct {
             .unit_load_ns = self.unit_load_ns.load(),
             .specialization_passes = self.specialization_passes.load(),
             .respecialization_passes = self.respecialization_passes.load(),
-            .roots_declared = self.roots_declared.load(),
             .roots_evaluated = self.roots_evaluated.load(),
             .roots_completed_directly = self.roots_completed_directly.load(),
             .native_emission = self.native_emission,
@@ -4951,7 +4888,6 @@ pub const Timing = struct {
         self.unit_load_ns.add(snapshot_value.unit_load_ns);
         self.specialization_passes.add(snapshot_value.specialization_passes);
         self.respecialization_passes.add(snapshot_value.respecialization_passes);
-        self.roots_declared.add(snapshot_value.roots_declared);
         self.roots_evaluated.add(snapshot_value.roots_evaluated);
         self.roots_completed_directly.add(snapshot_value.roots_completed_directly);
         for (&self.steps_ns, snapshot_value.steps_ns) |*counter, value| counter.add(value);
@@ -4961,17 +4897,6 @@ pub const Timing = struct {
 
     fn start(self: *Timing) i64 {
         return nowNs(self.std_io);
-    }
-
-    fn recordRoots(self: *Timing, demand: lir.CheckedPipeline.ComptimeDemand) void {
-        self.roots_declared.add(demand.declared_root_count);
-        self.roots_evaluated.add(demand.root_reads.len);
-    }
-
-    /// The `.boxy` evaluator evaluates every root it is handed.
-    fn recordBoxyRoots(self: *Timing, count: usize) void {
-        self.roots_declared.add(count);
-        self.roots_evaluated.add(count);
     }
 
     fn finishExecution(self: *Timing, started_ns: i64) void {
@@ -5012,7 +4937,6 @@ pub const TimingSnapshot = struct {
     unit_load_ns: u64 = 0,
     specialization_passes: u64 = 0,
     respecialization_passes: u64 = 0,
-    roots_declared: u64 = 0,
     roots_evaluated: u64 = 0,
     roots_completed_directly: u64 = 0,
     native_emission: NativeProcCompiler.Metrics = .{},
@@ -5615,7 +5539,7 @@ const EmbeddedReport = enum {
 fn reportEmbeddedFailure(
     maybe_problem_store: ?*check.problem.Store,
     module: *const checked.CheckedModuleArtifact,
-    root_region: base.Region,
+    root_source: RootSource,
     owners: *const ModuleOwners,
     lir_result: *const lir.Program.Result,
     failed_at: FailedAt,
@@ -5652,7 +5576,7 @@ fn reportEmbeddedFailure(
         // failure, so the report stays with that result, which a later
         // compilation restores without converting the literal again.
         if (!artifactMatches(loweredModuleOfKey(lir_result, failed_at.meaning.?.literal_rejection.module), module.key)) {
-            return try reportForeignLiteralRejection(maybe_problem_store, module, root_region, owners, site, message);
+            return try reportForeignLiteralRejection(maybe_problem_store, module, root_source.body, owners, site, message);
         }
         if (!owners.report_sites) return .reported_elsewhere;
         try reportLiteralRejection(owners, site, message);
@@ -5662,7 +5586,7 @@ fn reportEmbeddedFailure(
     // The literal root's failure is decided again by every compilation that
     // makes the root, not by this module alone.
     store.unreproducible_reports = true;
-    const site = comptimeFailureSiteFromLoc(module, &lir_result.store, root_region, embedded.region, embedded.loc);
+    const site = comptimeFailureSiteFromLoc(module, &lir_result.store, root_source, embedded.region, embedded.loc);
     if (embedded.kind) |kind| {
         if (literalRejectionReported(store, kind, site.region)) return .reported;
         const message_idx = try store.putExtraString(embedded.message);
@@ -5676,7 +5600,8 @@ fn reportEmbeddedFailure(
         const message_idx = try store.putExtraString(embedded.message);
         _ = try store.appendProblem(.{ .comptime_crash = .{
             .message = message_idx,
-            .region = site.region,
+            .region = site.definitionRegion(),
+            .failure_region = site.failureRegion(),
             .origin = try comptimeFailureOrigin(store, site),
         } });
     }
@@ -5707,7 +5632,7 @@ fn reportForeignLiteralRejection(
         display_ident.eql(env.display_module_name_idx)
     else
         false;
-    const failure_site: ComptimeFailureSite = .{ .region = root_region, .foreign = .{
+    const failure_site: ComptimeFailureSite = .{ .region = root_region, .root = .single(root_region), .foreign = .{
         .module_name = if (bare_name_collides) literal_env.qualifiedModuleName() else literal_env.module_name,
         .qualified = bare_name_collides,
         .line = info.start_line_idx + 1,
@@ -5915,11 +5840,12 @@ fn reportLiteralRootFailure(
     while (targets.nextTarget()) |owner| {
         const store = owner.problem_store orelse continue;
         const literal_region = literalSourceRegion(owner.module, plan.site.node);
-        const site = comptimeFailureSiteFromLoc(owner.module, &lowered.lir_result.store, literal_region, failure.region, failure.loc);
+        const site = comptimeFailureSiteFromLoc(owner.module, &lowered.lir_result.store, .single(literal_region), failure.region, failure.loc);
         const message_idx = try store.putExtraString(failure.message);
         _ = try store.appendProblem(.{ .comptime_crash = .{
             .message = message_idx,
-            .region = site.region,
+            .region = site.definitionRegion(),
+            .failure_region = site.failureRegion(),
             .origin = try comptimeFailureOrigin(store, site),
         } });
     }
@@ -5937,11 +5863,12 @@ fn reportLiteralRootExpectFailure(
     while (targets.nextTarget()) |owner| {
         const store = owner.problem_store orelse continue;
         const literal_region = literalSourceRegion(owner.module, plan.site.node);
-        const site = comptimeFailureSiteFromLoc(owner.module, &lowered.lir_result.store, literal_region, region, loc);
+        const site = comptimeFailureSiteFromLoc(owner.module, &lowered.lir_result.store, .single(literal_region), region, loc);
         const message_idx = try store.putExtraString(message);
         _ = try store.appendProblem(.{ .comptime_expect_failed = .{
             .message = message_idx,
-            .region = site.region,
+            .region = site.definitionRegion(),
+            .failure_region = site.failureRegion(),
             .origin = try comptimeFailureOrigin(store, site),
         } });
     }
@@ -7701,6 +7628,37 @@ fn rootBodySourceRegion(
     };
 }
 
+/// The source a compile-time root evaluates, in its module.
+const RootSource = struct {
+    /// The root's `rootBodySourceRegion`, where a failure without a place in
+    /// this module's source is reported.
+    body: base.Region,
+    /// The expression the root evaluates. For a hoisted pattern root this is
+    /// the expression its pattern matches, which lies outside `body`.
+    evaluated: base.Region,
+
+    fn of(module: *const checked.CheckedModuleArtifact, root: checked.CompileTimeRoot) RootSource {
+        const body = rootBodySourceRegion(module, root);
+        const hoisted_body = root.hoisted_body orelse return .single(body);
+        return switch (hoisted_body) {
+            .expr, .valueless_binding, .pattern_error => .single(body),
+            .pattern_extraction, .pattern_validation => .{
+                .body = body,
+                .evaluated = module.moduleEnvConst().store.getExprRegion(root.rootExpr()),
+            },
+        };
+    }
+
+    /// A root whose whole source is `region`.
+    fn single(region: base.Region) RootSource {
+        return .{ .body = region, .evaluated = region };
+    }
+
+    fn contains(self: RootSource, region: base.Region) bool {
+        return regionWithin(region, self.body) or regionWithin(region, self.evaluated);
+    }
+};
+
 /// The source region of a literal's CIR node: an expression, or a custom
 /// literal pattern.
 fn literalSourceRegion(module: *const checked.CheckedModuleArtifact, node: u32) base.Region {
@@ -7766,7 +7724,8 @@ fn devCrashedRootPayload(
     had_problem: *bool,
 ) FinalizeError!checked.CompileTimeRootPayload {
     const lir_store = &lir_result.store;
-    switch (try reportEmbeddedFailure(problem_store, module, devRootSourceRegion(module, root), owners, lir_result, failed_at, message)) {
+    const root_source = RootSource.of(module, root);
+    switch (try reportEmbeddedFailure(problem_store, module, root_source, owners, lir_result, failed_at, message)) {
         .reported => {
             had_problem.* = true;
             return try failedRootPayload(module, root, message, RootFailure.of(failed_at.meaning));
@@ -7782,16 +7741,11 @@ fn devCrashedRootPayload(
         finalizationInvariant("compile-time root crashed without a checking problem store");
     };
     const message_idx = try store.putExtraString(message);
-    const site = comptimeFailureSiteFromLoc(
-        module,
-        lir_store,
-        devRootSourceRegion(module, root),
-        failed_at.region,
-        failed_at.loc,
-    );
+    const site = comptimeFailureSiteFromLoc(module, lir_store, root_source, failed_at.region, failed_at.loc);
     _ = try store.appendProblem(.{ .comptime_crash = .{
         .message = message_idx,
-        .region = site.region,
+        .region = site.definitionRegion(),
+        .failure_region = site.failureRegion(),
         .origin = try comptimeFailureOrigin(store, site),
     } });
     had_problem.* = true;
@@ -7810,7 +7764,7 @@ fn reportDevHostEvents(
 ) FinalizeError!bool {
     var had_problem = false;
     if (!reportsObservations(root)) return false;
-    const root_region = rootBodySourceRegion(module, root);
+    const root_source = RootSource.of(module, root);
     for (events) |event| {
         switch (event) {
             .dbg => |msg| try reportDebugMessage(allocator, options, module.key.digest(), root, msg),
@@ -7820,13 +7774,14 @@ fn reportDevHostEvents(
                 const site = comptimeFailureSiteFromLoc(
                     module,
                     lir_store,
-                    root_region,
+                    root_source,
                     failed_at.region,
                     failed_at.loc,
                 );
                 _ = try store.appendProblem(.{ .comptime_expect_failed = .{
                     .message = message_idx,
-                    .region = site.region,
+                    .region = site.definitionRegion(),
+                    .failure_region = site.failureRegion(),
                     .origin = try comptimeFailureOrigin(store, site),
                 } });
                 had_problem = true;
@@ -7906,7 +7861,7 @@ fn reportLiteralRejection(
         const store = owner.problem_store orelse continue;
         const region = literalSourceRegion(owner.module, site.node);
         if (literalRejectionReported(store, site.kind, region)) continue;
-        const failure_site = comptimeFailureSiteFrom(owner.module, region, null, null, null);
+        const failure_site = comptimeFailureSiteFrom(owner.module, .single(region), null, null, null);
         const message_idx = try store.putExtraString(message);
         switch (site.kind) {
             .numeral => _ = try store.appendProblem(.{ .comptime_invalid_numeral = .{
@@ -7990,19 +7945,20 @@ fn reportCompileTimeExpectFailures(
     if (failures.len == 0) return false;
     if (!reportsObservations(root)) return false;
     const problem_store = maybe_problem_store orelse return false;
-    const root_region = rootBodySourceRegion(module, root);
+    const root_source = RootSource.of(module, root);
     for (failures) |failure| {
         const message_idx = try problem_store.putExtraString(failure.message);
         const site = comptimeFailureSiteFromLoc(
             module,
             lir_store,
-            root_region,
+            root_source,
             failure.region,
             failure.loc,
         );
         _ = try problem_store.appendProblem(.{ .comptime_expect_failed = .{
             .message = message_idx,
-            .region = site.region,
+            .region = site.definitionRegion(),
+            .failure_region = site.failureRegion(),
             .origin = try comptimeFailureOrigin(problem_store, site),
         } });
     }
@@ -8140,8 +8096,9 @@ fn appendCompileTimeExhaustivenessProblem(
             };
         }
         // More than one root can evaluate one site: each instance root of a
-        // polymorphic constant runs the constant's body, and each pattern
-        // root of a destructure runs its right-hand side and pattern. The
+        // polymorphic constant runs the constant's body, each pattern root
+        // of a destructure runs its right-hand side and pattern, and a root
+        // may hold another root's destructure. The
         // first failure reports the site; the diagnostic stays pending, marked
         // reported, so each later root's identical failure matches it
         // without reporting it again. `finishPendingExhaustiveness` drops it.
@@ -8230,8 +8187,8 @@ fn reportCompileTimeCrash(
     lir_result: *const lir.Program.Result,
     message: []const u8,
 ) FinalizeError!checked.CompileTimeRootPayload {
-    const root_region = rootBodySourceRegion(module, root);
-    switch (try reportEmbeddedFailure(maybe_problem_store, module, root_region, owners, lir_result, failed_at, message)) {
+    const root_source = RootSource.of(module, root);
+    switch (try reportEmbeddedFailure(maybe_problem_store, module, root_source, owners, lir_result, failed_at, message)) {
         .reported, .reported_elsewhere => return try failedRootPayload(module, root, message, RootFailure.of(failed_at.meaning)),
         .none => {},
     }
@@ -8240,10 +8197,11 @@ fn reportCompileTimeCrash(
         finalizationInvariant("compile-time root crashed without a checking problem store");
     };
     const message_idx = try problem_store.putExtraString(message);
-    const site = comptimeFailureSiteFromLoc(module, &lir_result.store, root_region, failed_at.region, failed_at.loc);
+    const site = comptimeFailureSiteFromLoc(module, &lir_result.store, root_source, failed_at.region, failed_at.loc);
     _ = try problem_store.appendProblem(.{ .comptime_crash = .{
         .message = message_idx,
-        .region = site.region,
+        .region = site.definitionRegion(),
+        .failure_region = site.failureRegion(),
         .origin = try comptimeFailureOrigin(problem_store, site),
     } });
     return try failedRootPayload(module, root, message, RootFailure.of(failed_at.meaning));
@@ -8332,6 +8290,9 @@ const ComptimeFailureSite = struct {
     /// A region in the finalized module's source: the failed statement when
     /// it belongs to this module, otherwise the consuming compile-time root.
     region: base.Region,
+    /// The source of the consuming compile-time root: the definition whose
+    /// evaluation failed.
+    root: RootSource,
     /// The failed statement's declaring module when it is not the finalized
     /// module (source inlined across modules, e.g. a `??` field default
     /// materialized per specialization).
@@ -8343,6 +8304,22 @@ const ComptimeFailureSite = struct {
         line: u32,
         column: u32,
     },
+
+    /// The region a crash or failed expect report leads with: the failed
+    /// statement when it lies inside the definition's source, otherwise the
+    /// definition.
+    fn definitionRegion(self: ComptimeFailureSite) base.Region {
+        return if (self.failureRegion() == null) self.region else self.root.evaluated;
+    }
+
+    /// The failed statement's region when it is in this module but outside
+    /// the definition's source (in a helper function the definition called),
+    /// which the report shows after the definition.
+    fn failureRegion(self: ComptimeFailureSite) ?base.Region {
+        if (self.foreign != null) return null;
+        if (self.root.contains(self.region)) return null;
+        return self.region;
+    }
 };
 
 /// Resolve a compile-time failure's report site from the failed LIR
@@ -8369,20 +8346,20 @@ fn fileIsModule(file: base.SourceFileEntry, module: *const checked.CheckedModule
 
 fn comptimeFailureSiteFrom(
     module: *const checked.CheckedModuleArtifact,
-    root_region: base.Region,
+    root: RootSource,
     failed_region: ?base.Region,
     failed_loc: ?base.SourceLoc,
     failed_file: ?base.SourceFileEntry,
 ) ComptimeFailureSite {
-    const loc = failed_loc orelse return .{ .region = root_region, .foreign = null };
-    const file = failed_file orelse return .{ .region = root_region, .foreign = null };
+    const loc = failed_loc orelse return .{ .region = root.body, .root = root, .foreign = null };
+    const file = failed_file orelse return .{ .region = root.body, .root = root, .foreign = null };
     const env = module.moduleEnvConst();
-    if (fileIsModule(file, module)) return .{ .region = failed_region orelse root_region, .foreign = null };
+    if (fileIsModule(file, module)) return .{ .region = failed_region orelse root.body, .root = root, .foreign = null };
     const bare_name_collides = if (env.common.idents.lookup(base.Ident.for_text(file.name))) |display_ident|
         display_ident.eql(env.display_module_name_idx)
     else
         false;
-    return .{ .region = root_region, .foreign = .{
+    return .{ .region = root.body, .root = root, .foreign = .{
         .module_name = if (bare_name_collides) file.qualified_name else file.name,
         .qualified = bare_name_collides,
         .line = loc.line,
@@ -8395,7 +8372,7 @@ fn comptimeFailureSiteFrom(
 fn comptimeFailureSiteFromLoc(
     module: *const checked.CheckedModuleArtifact,
     lir_store: *const lir.LirStore,
-    root_region: base.Region,
+    root: RootSource,
     failed_region: ?base.Region,
     failed_loc: ?base.SourceLoc,
 ) ComptimeFailureSite {
@@ -8407,7 +8384,7 @@ fn comptimeFailureSiteFromLoc(
         } else null)
     else
         null;
-    return comptimeFailureSiteFrom(module, root_region, failed_region, failed_loc, failed_file);
+    return comptimeFailureSiteFrom(module, root, failed_region, failed_loc, failed_file);
 }
 
 fn comptimeFailureOrigin(
@@ -8457,6 +8434,11 @@ fn appendUniqueImport(
 
 fn sameModuleIdentity(a: *const checked.ImportedModuleView, b: *const checked.ImportedModuleView) bool {
     return std.meta.eql(a.module_identity.stable_hash, b.module_identity.stable_hash);
+}
+
+/// Whether `inner` lies entirely inside `outer`.
+fn regionWithin(inner: base.Region, outer: base.Region) bool {
+    return outer.start.offset <= inner.start.offset and inner.end.offset <= outer.end.offset;
 }
 
 fn regionsEqual(a: base.Region, b: base.Region) bool {

@@ -81,7 +81,7 @@ pub fn captureShape(program: *Program, id: WorkerId) Allocator.Error!CaptureShap
     const values: []const TypeId, const composed = switch (worker.key) {
         .lambda, .adapter => .{ worker.capture_types, false },
         .codec => |index| .{ worker.capture_types, program.codec.pieces.items[index].kind == .constructor },
-        .method_entry, .structural, .structural_map, .crash_dictionary, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => .{ &.{}, true },
+        .method_entry, .structural, .structural_map, .crash_dictionary, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use => .{ &.{}, true },
         .template, .default, .root, .static_data, .inline_literal, .convert => invariant("a worker that is no function value reached a stored function"),
     };
     // A procedure whose calls pass its table captures none.
@@ -996,7 +996,7 @@ const MetadataReader = struct {
                 try self.typeRef();
                 _ = try self.word();
             },
-            .root_slot, .root_restore => {
+            .root_slot, .constant_instance => {
                 try self.module();
                 _ = try self.word();
                 try self.typeRef();
@@ -1004,6 +1004,11 @@ const MetadataReader = struct {
             },
             .callable_eval_entry => {
                 try self.module();
+                try self.module();
+                _ = try self.word();
+                return;
+            },
+            .inspect_use => {
                 try self.module();
                 _ = try self.word();
                 return;
@@ -1134,7 +1139,7 @@ const ImportedMetadata = struct {
 fn isFunctionValueWorker(key: lower.WorkerKey) bool {
     return switch (key) {
         .template, .default, .root, .static_data, .inline_literal, .convert => false,
-        .lambda, .adapter, .method_entry, .structural, .structural_map, .crash_dictionary, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .codec => true,
+        .lambda, .adapter, .method_entry, .structural, .structural_map, .crash_dictionary, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use, .codec => true,
     };
 }
 
@@ -1282,9 +1287,19 @@ const Tag = enum(u8) {
     /// the module and template, then one byte naming the item type
     /// (`lower.ListIntItem`).
     template_list_int,
-    /// A polymorphic constant instance's restore thunk
-    /// (`lower.WorkerKey.root_restore`): the module, the root, the type.
-    root_restore,
+    /// Inspection's use of a method (`lower.WorkerKey.inspect_use`): the
+    /// module, then the method's entry in its method registry.
+    inspect_use,
+    /// A polymorphic constant's instance: the constant's module, its
+    /// compile-time root there, and the instance's type. It names the
+    /// constant rather than an instance root, which can lie in any module
+    /// reading the constant at that type, outside the import closure of the
+    /// module storing the recipe. A lowering reading it takes the instance
+    /// root its own modules hold (`Program.constantInstance`), as any read
+    /// whose instance no edge names does. Written for a root restore thunk
+    /// (`lower.WorkerKey.root_restore`) and for a root slot thunk of an
+    /// instance root.
+    constant_instance,
 };
 
 fn appendWord(allocator: Allocator, list: *std.ArrayList(u8), value: u32) Allocator.Error!void {
@@ -1377,6 +1392,16 @@ const Encoder = struct {
 
     fn tag(self: *Encoder, value: Tag) Allocator.Error!void {
         try self.bytes.append(self.allocator, @backingInt(value));
+    }
+
+    /// Polymorphic constant `site`'s instance at `ty`, by the constant
+    /// (`Tag.constant_instance`).
+    fn constantInstance(self: *Encoder, site: checked.LiteralSite, ty: TypeId) Allocator.Error!void {
+        std.debug.assert(site.kind == .constant_instance);
+        try self.tag(.constant_instance);
+        try self.module(self.program.moduleByKey(site.module).index);
+        try self.word(site.node);
+        try self.typeOf(ty);
     }
 
     fn module(self: *Encoder, index: types.ModuleIndex) Allocator.Error!void {
@@ -1609,13 +1634,17 @@ const Encoder = struct {
                 try self.word(input.word());
                 try self.importWorker(input);
             },
-            .root_slot, .root_restore => {
+            .root_slot, .constant_instance => {
                 try self.module(input.module());
                 try self.word(input.word());
                 try self.typeOf(input.typeOf());
             },
             .callable_eval_entry => {
                 try self.module(input.module());
+                try self.module(input.module());
+                try self.word(input.word());
+            },
+            .inspect_use => {
                 try self.module(input.module());
                 try self.word(input.word());
             },
@@ -1704,16 +1733,21 @@ const Encoder = struct {
                 try self.worker(key.target);
             },
             .root_slot => |key| {
-                try self.tag(.root_slot);
-                try self.module(key.module);
-                try self.word(@backingInt(key.root));
-                try self.typeOf(record.ret);
+                const argument = program.module(key.module).view.compile_time_roots.root(key.root).literal_argument orelse
+                    invariant("a root slot thunk's root records no literal argument");
+                if (argument.site.kind == .constant_instance) {
+                    try self.constantInstance(argument.site, record.ret);
+                } else {
+                    try self.tag(.root_slot);
+                    try self.module(key.module);
+                    try self.word(@backingInt(key.root));
+                    try self.typeOf(record.ret);
+                }
             },
             .root_restore => |key| {
-                try self.tag(.root_restore);
-                try self.module(key.module);
-                try self.word(@backingInt(key.root));
-                try self.typeOf(record.ret);
+                const argument = program.module(key.module).view.compile_time_roots.root(key.root).literal_argument orelse
+                    invariant("a root restore thunk's root records no literal argument");
+                try self.constantInstance(argument.site, record.ret);
             },
             .structural => |method| {
                 try self.tag(.structural);
@@ -1738,6 +1772,11 @@ const Encoder = struct {
                 try self.module(self.store_module orelse record.module);
                 try self.module(binding.module);
                 try self.word(@backingInt(binding.template));
+            },
+            .inspect_use => |use| {
+                try self.tag(.inspect_use);
+                try self.module(use.module);
+                try self.word(use.entry);
             },
             .codec => |index| {
                 try self.tag(.codec);
@@ -2035,27 +2074,31 @@ const Decoder = struct {
                 };
                 return try program.literalThunkWorker(try self.workerAs(.scope), try program.arena.allocator().dupe(TypeId, bound), requirement);
             },
-            // The compile-time program read the root's slot. A polymorphic
-            // constant's instance is read as any reader of it reads it
-            // (`rootThunkEntry`): restored once stored, read from its slot
-            // where this program evaluates it again because the program
-            // that read its slot did not complete it, and computed by its
-            // wrapper otherwise. Any other root is restored by its wrapper.
+            // The compile-time program read the root's slot; the root is
+            // no polymorphic constant's instance, which is written as one
+            // (`Tag.constant_instance`). It is restored by its wrapper.
             .root_slot => {
                 const module_index = self.module();
                 const root: checked.ComptimeRootId = @fromBackingInt(self.word());
-                const ty = self.typeOf();
-                const compile_time_root = program.module(module_index).view.compile_time_roots.root(root);
-                const argument = compile_time_root.literal_argument orelse invariant("a root slot thunk's root records no literal argument");
-                if (argument.site.kind == .constant_instance) return try program.rootThunkEntry(module_index, root, ty);
+                _ = self.typeOf();
                 const wrapper = program.wrapper_by_root.get(.{ .module = module_index, .root = root }) orelse
                     invariant("a literal argument root has no entry wrapper");
                 return try program.methodEntryWorker(try program.templateRefScopeWorker(wrapper));
             },
-            .root_restore => {
+            // A polymorphic constant's instance is read as any reader of it
+            // reads it (`rootThunkEntry`) through the instance root this
+            // lowering's modules hold: restored once stored, read from its
+            // slot where this program evaluates it again because the
+            // program that read its slot did not complete it, and computed
+            // by its wrapper otherwise.
+            .constant_instance => {
                 const module_index = self.module();
-                const root: checked.ComptimeRootId = @fromBackingInt(self.word());
-                return try program.rootRestoreWorker(module_index, root, self.typeOf());
+                const node = self.word();
+                const ty = self.typeOf();
+                const site: checked.LiteralSite = .{ .module = program.module(module_index).key, .node = node, .kind = .constant_instance };
+                const instance = try program.constantInstance(site, ty) orelse
+                    invariant("a stored polymorphic constant instance has no instance root in the lowering reading it");
+                return try program.rootThunkEntry(instance.module, instance.root, ty);
             },
             .structural => {
                 const module_index = self.module();
@@ -2077,6 +2120,10 @@ const Decoder = struct {
                 const binding_module = self.module();
                 const binding_template: checked.CallableEvalTemplateId = @fromBackingInt(self.word());
                 return try program.callableEvalEntryWorker(module_index, .{ .module = binding_module, .template = binding_template });
+            },
+            .inspect_use => {
+                const module_index = self.module();
+                return try program.inspectUseWorker(.{ .module = module_index, .entry = self.word() });
             },
             .codec => {
                 const module_index = self.module();
@@ -2359,6 +2406,21 @@ test "Debug builds check function unit metadata for both callable eval entry mod
         try std.testing.expectError(error.InvalidMetadata, invalid.worker());
         bytes[offset] = original;
     }
+}
+
+test "Debug builds check function unit metadata for an inspection use's module reference" {
+    if (!base.checks_cache_contents) return error.SkipZigTest;
+    var bytes = [_]u8{ @backingInt(Tag.inspect_use), 1, 0, 0, 0, 23, 0, 0, 0 };
+    var reader = MetadataReader{ .bytes = &bytes, .modules = 2 };
+    try reader.worker();
+    try std.testing.expectEqual(@as(usize, 0), reader.remaining());
+    for (0..bytes.len) |len| {
+        var truncated = MetadataReader{ .bytes = bytes[0..len], .modules = 2 };
+        try std.testing.expectError(error.InvalidMetadata, truncated.worker());
+    }
+    bytes[1] = 2;
+    var invalid = MetadataReader{ .bytes = &bytes, .modules = 2 };
+    try std.testing.expectError(error.InvalidMetadata, invalid.worker());
 }
 
 test "function unit metadata reads its callables, and Debug builds reject truncated records and invalid type and module references" {

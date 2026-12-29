@@ -18,6 +18,7 @@ const NodeStore = @import("NodeStore.zig");
 const CIR = @import("CIR.zig");
 const HoistRoots = @import("hoist_roots.zig");
 const DependencyGraph = @import("DependencyGraph.zig");
+const ModuleInterface = @import("ModuleInterface.zig");
 
 const TypeWriter = types_mod.TypeWriter;
 const CompactWriter = collections.CompactWriter;
@@ -91,8 +92,16 @@ pub const ModuleKind = union(enum) {
 
 /// Module role known before header canonicalization.
 pub const ModuleRole = enum(u8) {
+    /// The developer's own source: a module of the root package, or of a
+    /// package reached from it through filesystem paths alone.
     user,
+    /// The compiler's own builtin source.
     builtin,
+    /// A module of a package whose tests are its author's: one downloaded
+    /// from a URL, or one the compiler carries. No command runs its top-level
+    /// `expect`s, so canonicalization leaves them out of the module
+    /// (design.md "Test Root Ownership").
+    dependency,
 };
 
 /// Which top-level `expect`s of a module canonicalization rewrites to record
@@ -696,10 +705,11 @@ pub const SchemeUseRecord = extern struct {
         /// The edge shares the definition's vars, so its record has no copy
         /// pairs but still names the exact scheme root used by checking.
         shared_value_use,
-        /// A fully concrete recursive dispatch reuses an ancestor's selected
-        /// method instance. `slot_data` identifies this constraint, and
-        /// `scheme_root` names the reused instance; no fresh pairs are minted.
-        /// Its requirements are determined by the target's callable paths.
+        /// A recursive dispatch restates the obligation of the dispatch it was
+        /// derived from, and reuses that ancestor's selected method instance.
+        /// `slot_data` identifies this constraint, and `scheme_root` names the
+        /// raw fn `Var` of the ancestor's constraint, whose `dispatch_target`
+        /// record holds the evidence of both; no fresh pairs are minted.
         recursive_dispatch_target,
         /// Producer-authored provenance for a reference to a definition in an
         /// on-stack recursive binding group. This record carries no evidence
@@ -711,12 +721,6 @@ pub const SchemeUseRecord = extern struct {
         /// the platform solution owns this record, not an expression-use table.
         /// `slot_data` is the instantiated callable's raw type variable.
         platform_requirement,
-        /// A reference to a block-local value binding from inside that
-        /// binding's own value. Canonicalization rejects an eager
-        /// self-reference, so the reference is delayed through a function and
-        /// the binding is a recursive value. The record carries no evidence or
-        /// substitution.
-        recursive_value_reference,
         /// One body dispatch's per-use instantiation of its where-method
         /// signature. `slot_data` is the body's constraint callable and
         /// `scheme_root` is the pristine where-method signature callable.
@@ -835,6 +839,23 @@ pub const GeneratedCodecRecurrence = extern struct {
     constraint_fn_var: u32,
     /// The `source_constraint_fn_var` of the derivation it recurs (`Var`).
     derivation_source_fn_var: u32,
+
+    pub const SafeList = collections.SafeList(@This());
+};
+
+/// One component comparison of a derived `is_eq` or `to_hash`: the dispatch
+/// checking resolved for it, exactly as if the program compared or hashed the
+/// component itself (design.md "Derived Comparison Evidence").
+pub const StructuralComponent = extern struct {
+    /// The raw constraint function variable of the derived relation (`Var`).
+    parent_fn_var: u32,
+    /// The raw constraint function variable of the component's own relation,
+    /// whose first argument is the component (`Var`).
+    child_fn_var: u32,
+    /// Which method both relations are of (`Method`).
+    method: u32,
+
+    pub const Method = enum(u32) { is_eq, to_hash };
 
     pub const SafeList = collections.SafeList(@This());
 };
@@ -1140,8 +1161,15 @@ pub const CheckingDependency = struct {
     /// Producer-owned interface slot to current source node.
     references: collections.SafeList(u32) = .{},
     published: bool = false,
+    /// The types importers read. Builtin has none: it is complete before any
+    /// module that imports it is checked, so importers read its own store.
+    interface: ?*ModuleInterface = null,
 
     pub fn deinit(self: *CheckingDependency, allocator: Allocator) void {
+        if (self.interface) |interface| {
+            interface.deinit(allocator);
+            allocator.destroy(interface);
+        }
         self.owners.deinit(allocator);
         self.references.deinit(allocator);
     }
@@ -1151,26 +1179,44 @@ pub const CheckingDependency = struct {
         owners: collections.SafeList(base.ModuleIdentity.Hash).Serialized,
         references: collections.SafeList(u32).Serialized,
         published: u64,
+        interface: ModuleInterface.Serialized,
+        has_interface: u64,
 
         pub fn serialize(self: *@This(), value: *const CheckingDependency, allocator: Allocator, writer: *CompactWriter) Allocator.Error!void {
             self.digest = value.digest;
             self.published = @intFromBool(value.published);
             try self.owners.serialize(&value.owners, allocator, writer);
             try self.references.serialize(&value.references, allocator, writer);
+            self.has_interface = @intFromBool(value.interface != null);
+            if (value.interface) |interface| {
+                try self.interface.serialize(interface, allocator, writer);
+            } else {
+                self.interface = std.mem.zeroes(ModuleInterface.Serialized);
+            }
         }
 
-        pub fn deserializeInto(self: *const @This(), address: usize) CheckingDependency {
-            return .{ .digest = self.digest, .owners = self.owners.deserializeInto(address), .references = self.references.deserializeInto(address), .published = self.published != 0 };
+        pub fn deserializeInto(self: *const @This(), address: usize, gpa: Allocator, access: types_mod.LoadedAccess) Allocator.Error!CheckingDependency {
+            const interface = if (self.has_interface != 0) try gpa.create(ModuleInterface) else null;
+            if (interface) |loaded| loaded.* = self.interface.deserializeInto(address, gpa, access);
+            return .{
+                .digest = self.digest,
+                .owners = self.owners.deserializeInto(address),
+                .references = self.references.deserializeInto(address),
+                .published = self.published != 0,
+                .interface = interface,
+            };
         }
     };
 };
 
 /// One dispatch relation that remains part of a binding's scheme across
 /// checked-module boundaries: a generated-codec relation, which every later
-/// specialization revalidates, or a relation of a function-body binding's
-/// scheme whose callable reaches a variable the scheme quantifies but its type
-/// does not, which evidence reads that variable through (design.md "Scheme
-/// Relations Through Unrooted Variables"). `scheme_root` preserves alias
+/// specialization revalidates, or a relation whose callable reaches a variable
+/// the scheme quantifies but its type does not, which evidence reads that
+/// variable through. A function-body binding holds the latter for its own
+/// relations (design.md "Scheme Relations Through Unrooted Variables"), and a
+/// definition for those of the definitions it generalizes with (design.md
+/// "Requirements Of A Recursive Group"). `scheme_root` preserves alias
 /// identity when a cached checked environment is rechecked, and
 /// `constraint_index` names the exact `StaticDispatchConstraint` in this
 /// environment's serialized `TypeStore`; import copying therefore preserves
@@ -1188,6 +1234,10 @@ pub const BindingSchemeCodecRequirement = extern struct {
     requires_instantiation: u32,
     /// Persist the producer's classification for checked-environment rechecks.
     is_synthetic: u32,
+    /// Each use validates this relation at its own types, but nothing in the
+    /// binding's body reads its evidence, so it is no evidence parameter of
+    /// the scheme and no caller supplies it.
+    validation_only: u32,
 
     pub const SafeList = collections.SafeList(@This());
 };
@@ -1237,6 +1287,12 @@ value_binding_defs: CIR.Def.Span,
 /// Every definition whose value is a hosted lambda: the annotation-only
 /// declarations the hosted transform rewrote, or a default app's `echo!`.
 hosted_defs: CIR.Def.Span,
+/// Every declaration in a function body that has no implementation: an
+/// annotation-only declaration, or a compiler-derived method of a type
+/// declared there. Each is also a statement of its enclosing block, and none
+/// is in `all_defs`. It has no value, so nothing captures it, and checking
+/// consults this list to report or resolve a reference to one.
+bodyless_local_defs: collections.SafeList(CIR.Def.Idx),
 /// Diagnostic-only host origins of callable results, indexed by definition node.
 /// Names are owned by this module; NONE means no established origin.
 diagnostic_hosted_returns: collections.SafeList(Ident.Idx),
@@ -1316,6 +1372,9 @@ module_identity_displays: collections.SafeList(Ident.Idx),
 /// content identity has been computed (after import resolution, before
 /// type-checking).
 self_module_identity: collections.OptionalId(base.ModuleIdentity.Idx),
+/// The hash `self_module_identity` names. Kept outside the table, which this
+/// module's checking still adds to while importers read this.
+content_identity: base.ModuleIdentity.Hash = @splat(0),
 /// The digest of `common.source`, taken once where the source bytes were
 /// first in hand. Every identity and cache key that depends on the source
 /// text reads this instead of hashing the text: the content identity above,
@@ -1428,6 +1487,10 @@ generated_codec_calls: GeneratedCodecCall.SafeList,
 generated_codec_renamings: GeneratedCodecRenaming.SafeList,
 /// Generated codec relations that resolve to a derivation they recur.
 generated_codec_recurrences: GeneratedCodecRecurrence.SafeList,
+/// The component comparisons of derived `is_eq`s and `to_hash`es whose
+/// evidence a type alone may not determine, in the order checking derived
+/// them.
+structural_components: StructuralComponent.SafeList,
 /// Static-dispatch obligations explicitly rejected by checking. Publication
 /// consumes these records instead of inferring rejection from erroneous types.
 rejected_static_dispatches: RejectedStaticDispatch.SafeList,
@@ -1578,6 +1641,12 @@ pub const DeferredRefKind = enum(u8) {
     /// `item_name` is the public name the entry makes, `module_name` its
     /// qualifier, and `path` the nested type it names.
     header_exposure,
+    /// An alias declaration whose name shadows a type bound by an import and
+    /// whose annotation, reached through an import too, may name that same
+    /// type. `node_idx` is the annotation, whose own entry precedes this one,
+    /// `item_name` the alias's name, and the path the shadowed type. The alias
+    /// shadows it unless both resolve to one declaration.
+    shadowed_type,
 };
 
 /// The diagnostic a deferred import reference produces when resolution cannot
@@ -1664,6 +1733,9 @@ pub const DeferredImportRef = extern struct {
     /// For `exposed_item`, the exposed item this entry checks; the drain
     /// records the declaration it resolves to on that item.
     exposed_item: u32 = 0,
+    /// For `shadowed_type`, where the shadowed type's import is written.
+    shadowed_region_start: u32 = 0,
+    shadowed_region_end: u32 = 0,
 
     /// Bit flags recording source-local facts the drain needs.
     pub const Flags = struct {
@@ -1804,6 +1876,7 @@ pub fn initWithSourceDigest(
         .top_level_value_defs = .{ .span = .{ .start = 0, .len = 0 } },
         .value_binding_defs = .{ .span = .{ .start = 0, .len = 0 } },
         .hosted_defs = .{ .span = .{ .start = 0, .len = 0 } },
+        .bodyless_local_defs = .{},
         .diagnostic_hosted_returns = .{},
         .all_statements = .{ .span = .{ .start = 0, .len = 0 } },
         .type_decls = .{ .span = .{ .start = 0, .len = 0 } },
@@ -1862,6 +1935,7 @@ pub fn initWithSourceDigest(
         .generated_codec_calls = try GeneratedCodecCall.SafeList.initCapacity(gpa, 16),
         .generated_codec_renamings = try GeneratedCodecRenaming.SafeList.initCapacity(gpa, 4),
         .generated_codec_recurrences = try GeneratedCodecRecurrence.SafeList.initCapacity(gpa, 0),
+        .structural_components = try StructuralComponent.SafeList.initCapacity(gpa, 0),
         .rejected_static_dispatches = try RejectedStaticDispatch.SafeList.initCapacity(gpa, 4),
         .record_omitted_defaults = try RecordOmittedDefault.SafeList.initCapacity(gpa, 4),
         .inspect_override_instances = try InspectOverrideInstance.SafeList.initCapacity(gpa, 0),
@@ -1900,6 +1974,7 @@ pub fn deinit(self: *Self) void {
     self.for_clause_aliases.deinit(self.gpa);
     self.provides_entries.deinit(self.gpa);
     self.hosted_entries.deinit(self.gpa);
+    self.bodyless_local_defs.deinit(self.gpa);
     self.diagnostic_hosted_returns.deinit(self.gpa);
     self.imports.deinit(self.gpa);
     self.file_dependencies.deinit(self.gpa);
@@ -1931,6 +2006,7 @@ pub fn deinit(self: *Self) void {
     self.generated_codec_calls.deinit(self.gpa);
     self.generated_codec_renamings.deinit(self.gpa);
     self.generated_codec_recurrences.deinit(self.gpa);
+    self.structural_components.deinit(self.gpa);
     self.rejected_static_dispatches.deinit(self.gpa);
     self.record_omitted_defaults.deinit(self.gpa);
     self.inspect_override_instances.deinit(self.gpa);
@@ -2448,6 +2524,8 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
 
             break :blk report;
         },
+        // Checking reports it, once it knows whether the value is a function.
+        .recursive_value => base.invariant("canonicalization reported a recursive value itself", .{}),
         .circular_value_definition => |data| blk: {
             const region_info = self.calcRegionInfo(data.region);
             const ident_name = self.getIdent(data.ident);
@@ -2621,11 +2699,8 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
                     try report.document.addUnqualifiedSymbol(ident_with_underscore);
                 },
                 .shorthand_record_field => {
-                    // A shorthand field's binder is immutable, so its
-                    // underscore name drops any `$` the field label has.
                     try report.document.addReflowingText("If this field's value is intentionally unused, write the field as ");
-                    const binder_name = std.mem.trimStart(u8, owned_ident, "$");
-                    const field_with_underscore = try std.fmt.allocPrint(allocator, "{s}: _{s}", .{ owned_ident, binder_name });
+                    const field_with_underscore = try std.fmt.allocPrint(allocator, "{s}: _{s}", .{ owned_ident, owned_ident });
                     defer allocator.free(field_with_underscore);
                     try report.document.addInlineCode(field_with_underscore);
                 },
@@ -3074,7 +3149,11 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
                     try report.headline.addInlineCode("$");
                     try report.headline.addReflowingText(".");
 
-                    const suggested = try std.fmt.allocPrint(allocator, "${s}", .{ident_name});
+                    // An intentionally unused `var` keeps its leading `_` before the `$`.
+                    const suggested = if (std.mem.startsWith(u8, ident_name, "_"))
+                        try std.fmt.allocPrint(allocator, "_${s}", .{ident_name[1..]})
+                    else
+                        try std.fmt.allocPrint(allocator, "${s}", .{ident_name});
                     defer allocator.free(suggested);
                     const owned_suggested = try report.addOwnedString(suggested);
                     try report.document.addReflowingText("Rename this binding and all of its uses to ");
@@ -3092,7 +3171,12 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
                     try report.headline.addKeyword("var");
                     try report.headline.addReflowingText(".");
 
-                    const suggested = if (ident_name.len > 0) ident_name[1..] else ident_name;
+                    // Drop the `$`, keeping the leading `_` of an intentionally unused name.
+                    const suggested = if (std.mem.startsWith(u8, ident_name, "_$"))
+                        try std.fmt.allocPrint(allocator, "_{s}", .{ident_name[2..]})
+                    else
+                        try allocator.dupe(u8, ident_name[1..]);
+                    defer allocator.free(suggested);
                     const owned_suggested = try report.addOwnedString(suggested);
                     try report.document.addReflowingText("Either rename this binding and all of its uses to ");
                     try report.document.addUnqualifiedSymbol(owned_suggested);
@@ -3174,6 +3258,35 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             try report.document.addReflowingText("Variables declared with ");
             try report.document.addKeyword("var");
             try report.document.addReflowingText(" can only be reassigned within the same function scope.");
+
+            break :blk report;
+        },
+        inline .var_captured_by_function, .var_captured_by_method => |data, tag| blk: {
+            const region_info = self.calcRegionInfo(data.region);
+
+            var report = try Report.init(allocator, "Closing Over A Var", "", .runtime_error, .source);
+            const ident_name = try report.addOwnedString(self.getIdent(data.ident));
+            try report.headline.addReflowingText("This function can't use ");
+            try report.headline.addUnqualifiedSymbol(ident_name);
+            try report.headline.addReflowingText(", because it is a ");
+            try report.headline.addKeyword("var");
+            try report.headline.addReflowingText(" declared outside the function.");
+
+            try self.addOwnedSourceRegionTo(&report, region_info, .error_highlight, filename);
+            try report.document.addLineBreak();
+            if (tag == .var_captured_by_method) {
+                try report.document.addReflowingText("Methods can't capture values from the function body around them. Pass ");
+                try report.document.addUnqualifiedSymbol(ident_name);
+                try report.document.addReflowingText(" to the method as an argument instead.");
+                break :blk report;
+            }
+            try report.document.addReflowingText("Functions can't close over a ");
+            try report.document.addKeyword("var");
+            try report.document.addReflowingText(", because it might be reassigned after the function is defined. Instead, you can assign its value to a constant outside the function, and use that constant inside the function:");
+            try report.document.addLineBreaks(2);
+            const example = try std.fmt.allocPrint(allocator, "{s} = {s}", .{ self.getIdent(data.constant), ident_name });
+            defer allocator.free(example);
+            try report.document.addCodeBlock(try report.addOwnedString(example));
 
             break :blk report;
         },
@@ -4528,6 +4641,7 @@ pub const Serialized = extern struct {
     top_level_value_defs: CIR.Def.Span,
     value_binding_defs: CIR.Def.Span,
     hosted_defs: CIR.Def.Span,
+    bodyless_local_defs: collections.SafeList(CIR.Def.Idx).Serialized,
     diagnostic_hosted_returns: collections.SafeList(Ident.Idx).Serialized,
     all_statements: CIR.Statement.Span,
     type_decls: CIR.Statement.Span,
@@ -4592,6 +4706,7 @@ pub const Serialized = extern struct {
     generated_codec_calls: GeneratedCodecCall.SafeList.Serialized,
     generated_codec_renamings: GeneratedCodecRenaming.SafeList.Serialized,
     generated_codec_recurrences: GeneratedCodecRecurrence.SafeList.Serialized,
+    structural_components: StructuralComponent.SafeList.Serialized,
     rejected_static_dispatches: RejectedStaticDispatch.SafeList.Serialized,
     record_omitted_defaults: RecordOmittedDefault.SafeList.Serialized,
     inspect_override_instances: InspectOverrideInstance.SafeList.Serialized,
@@ -4604,6 +4719,7 @@ pub const Serialized = extern struct {
         .owner_only_fields = &.{
             "qualified_module_name", // Workspace information, recorded by the coordinator.
             "staged_source_map", // Workspace information, recorded by the coordinator.
+            "content_identity", // The self entry of `module_identities`, read back from it.
             "loaded_entry", // The process-local mapping or buffer a loaded environment lives in.
         },
         .serialized_only_fields = &.{
@@ -4619,6 +4735,12 @@ pub const Serialized = extern struct {
             .{ .owner = "import_mapping", .serialized = "import_mapping_reserved" },
         },
     };
+
+    fn contentIdentity(self: *const Serialized, base_addr: usize) base.ModuleIdentity.Hash {
+        const own: @FieldType(Self, "self_module_identity") = @fromBackingInt(@intCast(self.self_module_identity_reserved));
+        const identities = self.module_identities.deserialize(base_addr);
+        return identities.getText(@backingInt(own.get() orelse return @splat(0)))[0..@sizeOf(base.ModuleIdentity.Hash)].*;
+    }
 
     comptime {
         collections.serde_validation.assertSerializedRelocatable(Serialized);
@@ -4648,6 +4770,7 @@ pub const Serialized = extern struct {
         self.top_level_value_defs = env.top_level_value_defs;
         self.value_binding_defs = env.value_binding_defs;
         self.hosted_defs = env.hosted_defs;
+        try self.bodyless_local_defs.serialize(&env.bodyless_local_defs, allocator, writer);
         try self.diagnostic_hosted_returns.serialize(&env.diagnostic_hosted_returns, allocator, writer);
         self.all_statements = env.all_statements;
         self.type_decls = env.type_decls;
@@ -4730,6 +4853,7 @@ pub const Serialized = extern struct {
         try self.generated_codec_calls.serialize(&env.generated_codec_calls, allocator, writer);
         try self.generated_codec_renamings.serialize(&env.generated_codec_renamings, allocator, writer);
         try self.generated_codec_recurrences.serialize(&env.generated_codec_recurrences, allocator, writer);
+        try self.structural_components.serialize(&env.structural_components, allocator, writer);
         try self.rejected_static_dispatches.serialize(&env.rejected_static_dispatches, allocator, writer);
         try self.record_omitted_defaults.serialize(&env.record_omitted_defaults, allocator, writer);
         try self.inspect_override_instances.serialize(&env.inspect_override_instances, allocator, writer);
@@ -4795,6 +4919,7 @@ pub const Serialized = extern struct {
             .top_level_value_defs = self.top_level_value_defs,
             .value_binding_defs = self.value_binding_defs,
             .hosted_defs = self.hosted_defs,
+            .bodyless_local_defs = self.bodyless_local_defs.deserializeInto(base_addr),
             .diagnostic_hosted_returns = self.diagnostic_hosted_returns.deserializeInto(base_addr),
             .all_statements = self.all_statements,
             .type_decls = self.type_decls,
@@ -4816,6 +4941,7 @@ pub const Serialized = extern struct {
             .module_identities = self.module_identities.deserialize(base_addr),
             .module_identity_displays = self.module_identity_displays.deserializeInto(base_addr),
             .self_module_identity = @fromBackingInt(@intCast(self.self_module_identity_reserved)),
+            .content_identity = self.contentIdentity(base_addr),
             .source_digest = .{ .bytes = self.source_digest },
             .diagnostics = self.diagnostics,
             .store = self.store.deserializeInto(base_addr, gpa),
@@ -4824,7 +4950,7 @@ pub const Serialized = extern struct {
             .invoking_defs = self.invoking_defs.deserializeInto(base_addr),
             .callable_checking_facts = self.callable_checking_facts.deserializeInto(base_addr),
             .top_level_def_owners = self.top_level_def_owners.deserializeInto(base_addr),
-            .checking_dependency = self.checking_dependency.deserializeInto(base_addr),
+            .checking_dependency = try self.checking_dependency.deserializeInto(base_addr, gpa, access),
             .runtime_prepared = self.runtime_prepared,
             .idents = self.idents,
             .import_mapping = types_mod.import_mapping.ImportMapping.init(gpa),
@@ -4853,10 +4979,12 @@ pub const Serialized = extern struct {
             .generated_codec_calls = self.generated_codec_calls.deserializeInto(base_addr),
             .generated_codec_renamings = self.generated_codec_renamings.deserializeInto(base_addr),
             .generated_codec_recurrences = self.generated_codec_recurrences.deserializeInto(base_addr),
+            .structural_components = self.structural_components.deserializeInto(base_addr),
             .rejected_static_dispatches = self.rejected_static_dispatches.deserializeInto(base_addr),
             .record_omitted_defaults = self.record_omitted_defaults.deserializeInto(base_addr),
             .inspect_override_instances = self.inspect_override_instances.deserializeInto(base_addr),
         };
+        errdefer env.checking_dependency.deinit(gpa);
         if (access == .writable) try env.store.ensureScratch();
 
         env.debugAssertModuleBasename();
@@ -5174,7 +5302,7 @@ pub fn visitSealHolders(self: *Self, visitor: anytype) void {
         visitor.rawVar(&use.scheme_root);
         switch (@as(SchemeUseRecord.Slot, @fromBackingInt(use.slot_kind))) {
             .nested_function_use, .dispatch_target, .recursive_dispatch_target, .platform_requirement, .where_method_use => visitor.rawVar(&use.slot_data),
-            .value_use, .shared_value_use, .recursive_reference, .recursive_value_reference => {},
+            .value_use, .shared_value_use, .recursive_reference => {},
         }
     }
     for (self.scheme_use_pairs.items()) |*pair| {
@@ -5207,6 +5335,10 @@ pub fn visitSealHolders(self: *Self, visitor: anytype) void {
         visitor.rawVar(&recurrence.constraint_fn_var);
         visitor.rawVar(&recurrence.derivation_source_fn_var);
     }
+    for (self.structural_components.items()) |*component| {
+        visitor.rawVar(&component.parent_fn_var);
+        visitor.rawVar(&component.child_fn_var);
+    }
     for (self.rejected_static_dispatches.items()) |*rejected| visitor.rawVar(&rejected.constraint_fn_var);
     for (self.inspect_override_instances.items()) |*instance| visitor.rawVar(&instance.callable_var);
     for (self.row_coerced_results.items()) |*result| visitor.rawVar(&result.wide_var);
@@ -5234,6 +5366,7 @@ pub fn recordBindingSchemeCodecRequirement(
     constraint_index: u32,
     requires_instantiation: bool,
     is_synthetic: bool,
+    validation_only: bool,
 ) std.mem.Allocator.Error!void {
     const entry = BindingSchemeCodecRequirement{
         .node_idx = @backingInt(node_idx),
@@ -5242,6 +5375,7 @@ pub fn recordBindingSchemeCodecRequirement(
         .constraint_index = constraint_index,
         .requires_instantiation = @intFromBool(requires_instantiation),
         .is_synthetic = @intFromBool(is_synthetic),
+        .validation_only = @intFromBool(validation_only),
     };
     const entries = self.binding_scheme_codec_requirements.items();
     const start = sortedNodeSlot(BindingSchemeCodecRequirement, entries, entry.node_idx);
@@ -5251,7 +5385,7 @@ pub fn recordBindingSchemeCodecRequirement(
             existing.receiver_var == entry.receiver_var and
             existing.constraint_index == entry.constraint_index)
         {
-            std.debug.assert(existing.requires_instantiation == entry.requires_instantiation and existing.is_synthetic == entry.is_synthetic);
+            std.debug.assert(existing.requires_instantiation == entry.requires_instantiation and existing.is_synthetic == entry.is_synthetic and existing.validation_only == entry.validation_only);
             return;
         }
     }
@@ -5386,6 +5520,23 @@ pub fn recordSchemeUse(
     });
 }
 
+/// The substitution of the scheme use at `record_index`.
+pub fn schemeUsePairs(self: *const Self, record_index: u32) []const SchemeUsePair {
+    const record = self.scheme_uses.items()[record_index];
+    return self.scheme_use_pairs.items()[record.pairs_start..][0..record.pairs_len];
+}
+
+/// Give the scheme use at `record_index` the substitution `pairs`.
+pub fn replaceSchemeUsePairs(self: *Self, record_index: u32, pairs: []const SchemeUsePair) std.mem.Allocator.Error!void {
+    const pairs_start: u32 = @intCast(self.scheme_use_pairs.items().len);
+    for (pairs) |pair| {
+        _ = try self.scheme_use_pairs.append(self.gpa, pair);
+    }
+    const record = &self.scheme_uses.items()[record_index];
+    record.pairs_start = pairs_start;
+    record.pairs_len = @intCast(pairs.len);
+}
+
 /// Record one successfully checked generated codec derivation and its exact
 /// internal method callables.
 pub fn recordGeneratedCodecDerivation(
@@ -5491,6 +5642,20 @@ pub fn recordInspectOverrideInstance(self: *Self, def_idx: CIR.Def.Idx, callable
         .def_idx = @backingInt(def_idx),
         .callable_var = @backingInt(callable_var),
     });
+}
+
+/// The operand the comparison or hash with the callable `fn_var` compares or
+/// hashes: its first argument.
+pub fn comparedOperandVar(self: *const Self, fn_var: TypeVar) TypeVar {
+    const func = self.types.resolveThroughAliases(fn_var).desc.content.unwrapFunc() orelse
+        base.invariant("a comparison's relation was not a function", .{});
+    return self.types.sliceVars(func.args)[0];
+}
+
+/// The component a derived comparison or hash compares or hashes in
+/// `component`.
+pub fn structuralComponentVar(self: *const Self, component: StructuralComponent) TypeVar {
+    return self.comparedOperandVar(@fromBackingInt(@intCast(component.child_fn_var)));
 }
 
 /// The use inspection makes of the `to_inspect` method `def_idx`, or null
@@ -6238,7 +6403,7 @@ pub fn moduleIdentityDisplayText(self: *const Self, idx: base.ModuleIdentity.Idx
 
 /// This module's own deep content identity hash; null until finalized.
 pub fn contentIdentityHash(self: *const Self) ?*const base.ModuleIdentity.Hash {
-    return self.moduleIdentityHash(self.self_module_identity.get() orelse return null);
+    return if (self.self_module_identity == .none) null else &self.content_identity;
 }
 
 /// This module's own identity table entry. Panics if not yet finalized:
@@ -6257,7 +6422,17 @@ pub fn setContentIdentity(self: *Self, hash: base.ModuleIdentity.Hash) std.mem.A
         }
         return;
     }
-    self.self_module_identity = .some(try self.internModuleIdentity(&hash, self.display_module_name_idx));
+    const identity = try self.internModuleIdentity(&hash, self.display_module_name_idx);
+    self.content_identity = hash;
+    self.self_module_identity = .some(identity);
+}
+
+/// Replace the identity table with one whose entries name the same modules at
+/// the same indices, by their current hashes.
+pub fn rebindModuleIdentities(self: *Self, identities: base.SerialStringInterner) void {
+    self.module_identities.deinit(self.gpa);
+    self.module_identities = identities;
+    if (self.self_module_identity.get()) |own| self.content_identity = self.moduleIdentityHash(own).*;
 }
 
 /// Compute and record this module's deep content identity from its resolved

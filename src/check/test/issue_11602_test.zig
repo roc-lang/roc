@@ -2,9 +2,9 @@
 //!
 //! A where alias is generated once every type declaration's validity is final,
 //! so a where-method signature that names an invalid nominal declaration holds
-//! the error type, exactly like a where clause written inline. A signature that
-//! references the where alias then never carries an application of a
-//! declaration the checked module omits.
+//! the error type, exactly like a where clause written inline. The where alias
+//! then declares nothing, so a signature that references it is erroneous and
+//! never carries an application of a declaration the checked module omits.
 
 const TestEnv = @import("./TestEnv.zig");
 
@@ -22,7 +22,7 @@ test "issue 11602 - where alias naming a nominal with an undeclared type variabl
     defer test_env.deinit();
 
     try test_env.assertNominalDeclValidity("Thing", false);
-    try test_env.assertDefTypeOptions("map", "input -> Str where [input.to_things : input -> Error]", .{ .allow_type_errors = true, .allow_can_errors = true });
+    try test_env.assertDefTypeOptions("map", "Error -> Str", .{ .allow_type_errors = true, .allow_can_errors = true });
 }
 
 test "issue 11602 - where alias naming a nominal whose recursion grows its arguments" {
@@ -39,5 +39,5 @@ test "issue 11602 - where alias naming a nominal whose recursion grows its argum
     defer test_env.deinit();
 
     try test_env.assertNominalDeclValidity("Thing", false);
-    try test_env.assertDefTypeOptions("map", "input -> Str where [input.to_things : input -> Error]", .{ .allow_type_errors = true });
+    try test_env.assertDefTypeOptions("map", "Error -> Str", .{ .allow_type_errors = true });
 }

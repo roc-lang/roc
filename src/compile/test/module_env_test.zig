@@ -92,12 +92,13 @@ test "ModuleEnv.Serialized roundtrip" {
     try original.recordBindingScheme(@fromBackingInt(@intCast(42)));
     try original.recordBindingScheme(@fromBackingInt(@intCast(7)));
     try original.recordBindingScheme(@fromBackingInt(@intCast(42)));
-    try original.recordBindingSchemeCodecRequirement(@fromBackingInt(@intCast(42)), @fromBackingInt(@intCast(90)), @fromBackingInt(@intCast(12)), 34, false, false);
-    try original.recordBindingSchemeCodecRequirement(@fromBackingInt(@intCast(7)), @fromBackingInt(@intCast(91)), @fromBackingInt(@intCast(56)), 78, true, true);
-    try original.recordBindingSchemeCodecRequirement(@fromBackingInt(@intCast(42)), @fromBackingInt(@intCast(90)), @fromBackingInt(@intCast(13)), 35, false, false);
-    try original.recordBindingSchemeCodecRequirement(@fromBackingInt(@intCast(42)), @fromBackingInt(@intCast(90)), @fromBackingInt(@intCast(12)), 34, false, false);
+    try original.recordBindingSchemeCodecRequirement(@fromBackingInt(@intCast(42)), @fromBackingInt(@intCast(90)), @fromBackingInt(@intCast(12)), 34, false, false, false);
+    try original.recordBindingSchemeCodecRequirement(@fromBackingInt(@intCast(7)), @fromBackingInt(@intCast(91)), @fromBackingInt(@intCast(56)), 78, true, true, true);
+    try original.recordBindingSchemeCodecRequirement(@fromBackingInt(@intCast(42)), @fromBackingInt(@intCast(90)), @fromBackingInt(@intCast(13)), 35, false, false, false);
+    try original.recordBindingSchemeCodecRequirement(@fromBackingInt(@intCast(42)), @fromBackingInt(@intCast(90)), @fromBackingInt(@intCast(12)), 34, false, false, false);
     original.top_level_value_defs = .{ .span = .{ .start = 17, .len = 2 } };
     original.value_binding_defs = .{ .span = .{ .start = 23, .len = 4 } };
+    _ = try original.bodyless_local_defs.append(gpa, @fromBackingInt(29));
     _ = try original.provided_low_level_defs.append(gpa, .{
         .def_idx = 7,
         .op = .num_int_add_wrap,
@@ -182,16 +183,19 @@ test "ModuleEnv.Serialized roundtrip" {
     try std.testing.expectEqual(@as(u32, 78), codec_requirements_7[0].constraint_index);
     try std.testing.expectEqual(@as(u32, 1), codec_requirements_7[0].requires_instantiation);
     try std.testing.expectEqual(@as(u32, 1), codec_requirements_7[0].is_synthetic);
+    try std.testing.expectEqual(@as(u32, 1), codec_requirements_7[0].validation_only);
     const codec_requirements_42 = env.bindingSchemeCodecRequirementsForNode(@fromBackingInt(@intCast(42)));
     try std.testing.expectEqual(@as(usize, 2), codec_requirements_42.len);
     try std.testing.expectEqual(@as(u32, 90), codec_requirements_42[0].scheme_root);
     try std.testing.expectEqual(@as(u32, 12), codec_requirements_42[0].receiver_var);
     try std.testing.expectEqual(@as(u32, 34), codec_requirements_42[0].constraint_index);
+    try std.testing.expectEqual(@as(u32, 0), codec_requirements_42[0].validation_only);
     try std.testing.expectEqual(@as(u32, 13), codec_requirements_42[1].receiver_var);
     try std.testing.expectEqual(@as(u32, 35), codec_requirements_42[1].constraint_index);
     try std.testing.expectEqual(@as(usize, 0), env.bindingSchemeCodecRequirementsForNode(@fromBackingInt(@intCast(41))).len);
     try std.testing.expectEqual(original.top_level_value_defs.span, env.top_level_value_defs.span);
     try std.testing.expectEqual(original.value_binding_defs.span, env.value_binding_defs.span);
+    try std.testing.expectEqualSlices(CIR.Def.Idx, &.{@fromBackingInt(29)}, env.bodyless_local_defs.items());
     try std.testing.expectEqual(base.LowLevel.num_int_add_wrap, env.providedLowLevelForDef(@fromBackingInt(@intCast(7))).?);
     try std.testing.expectEqual(base.LowLevel.num_bitwise_xor, env.providedLowLevelForDef(@fromBackingInt(@intCast(11))).?);
     try std.testing.expect(env.providedLowLevelForDef(@fromBackingInt(@intCast(9))) == null);
