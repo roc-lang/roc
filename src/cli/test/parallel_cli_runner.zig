@@ -643,6 +643,12 @@ const CustomCase = enum {
     watch_completed_run_refresh_reruns,
     watch_missing_inputs_rest,
     issue_13420_watch_leaves_no_zig_cache_in_cwd,
+    issue_14418_percent_in_output_folder,
+    issue_14418_percent_in_cache_folder,
+    issue_14418_percent_in_output_folder_arm64musl,
+    issue_14418_percent_in_output_folder_x64win,
+    issue_14418_percent_in_output_folder_x64mac,
+    issue_14418_percent_in_output_folder_builds,
     issue_14415_signal_ends_app_dev,
     issue_14415_signal_ends_app_speed,
     issue_14415_signal_ends_watch_child,
@@ -992,6 +998,9 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .default_platform_stack_overflow_arm64win,
         => .{ .target = .arm64win },
         .issue_13338_coff_host_dwarf_sections_contiguous => .{ .target = .x64mingw },
+        .issue_14418_percent_in_output_folder_arm64musl => .{ .target = .arm64musl },
+        .issue_14418_percent_in_output_folder_x64win => .{ .target = .x64win },
+        .issue_14418_percent_in_output_folder_x64mac => .{ .target = .x64mac },
         .issue_12569_wasm_callables,
         .default_platform_build_wasm32,
         .default_platform_wasm32_archive_reproducible,
@@ -1056,6 +1065,9 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .watch_completed_run_refresh_reruns,
         .watch_missing_inputs_rest,
         .issue_13420_watch_leaves_no_zig_cache_in_cwd,
+        .issue_14418_percent_in_output_folder,
+        .issue_14418_percent_in_cache_folder,
+        .issue_14418_percent_in_output_folder_builds,
         .issue_14415_signal_ends_app_dev,
         .issue_14415_signal_ends_app_speed,
         .issue_14415_signal_ends_watch_child,
@@ -4100,6 +4112,12 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "roc check --watch reruns when completed child snapshot is stale", .skip = .{ .windows = "watch refresh race test uses a POSIX wrapper script" }, .body = .{ .custom = .watch_completed_run_refresh_reruns } },
     .{ .id = 0, .suite = .subcommands, .name = "roc check --watch rests while its missing imports stay missing", .body = .{ .custom = .watch_missing_inputs_rest } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13420: roc check --watch leaves no .zig-cache in the working directory", .body = .{ .custom = .issue_13420_watch_leaves_no_zig_cache_in_cwd } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14418: roc build --opt=speed reports an output folder with a percent sign in its name", .body = .{ .custom = .issue_14418_percent_in_output_folder } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14418: roc reports a cache folder with a percent sign in its name", .body = .{ .custom = .issue_14418_percent_in_cache_folder } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14418: roc build --target=arm64musl reports an output folder with a percent sign in its name", .body = .{ .custom = .issue_14418_percent_in_output_folder_arm64musl } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14418: roc build --target=x64win reports an output folder with a percent sign in its name", .body = .{ .custom = .issue_14418_percent_in_output_folder_x64win } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14418: roc build --target=x64mac reports an output folder with a percent sign in its name", .body = .{ .custom = .issue_14418_percent_in_output_folder_x64mac } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14418: roc writes its own outputs to a folder with a percent sign in its name", .body = .{ .custom = .issue_14418_percent_in_output_folder_builds } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 14415: the app ends when roc is ended by a signal (dev)", .backend = .dev, .skip = .{ .windows = "Windows has no SIGTERM or SIGHUP" }, .body = .{ .custom = .issue_14415_signal_ends_app_dev } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 14415: the app ends when roc is ended by a signal (speed)", .backend = .speed, .skip = .{ .windows = "Windows has no SIGTERM or SIGHUP" }, .body = .{ .custom = .issue_14415_signal_ends_app_speed } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 14415: the running check ends when roc check --watch is ended by a signal", .skip = .{ .windows = "Windows has no SIGTERM or SIGHUP" }, .body = .{ .custom = .issue_14415_signal_ends_watch_child } },
@@ -8730,6 +8748,12 @@ fn runCustomCase(
         .watch_completed_run_refresh_reruns => customWatchCompletedRunRefreshReruns(io, allocator, &env, &timer, timeout_ms),
         .watch_missing_inputs_rest => customWatchMissingInputsRest(io, allocator, &env, &timer, timeout_ms),
         .issue_13420_watch_leaves_no_zig_cache_in_cwd => customIssue13420WatchLeavesNoZigCacheInCwd(io, allocator, &env, &timer, timeout_ms),
+        .issue_14418_percent_in_output_folder => customIssue14418PercentInOutputFolderRejected(io, allocator, &env, &timer, timeout_ms, null),
+        .issue_14418_percent_in_cache_folder => customIssue14418PercentInCacheFolder(io, allocator, &env, &timer, timeout_ms),
+        .issue_14418_percent_in_output_folder_arm64musl => customIssue14418PercentInOutputFolderRejected(io, allocator, &env, &timer, timeout_ms, .arm64musl),
+        .issue_14418_percent_in_output_folder_x64win => customIssue14418PercentInOutputFolderRejected(io, allocator, &env, &timer, timeout_ms, .x64win),
+        .issue_14418_percent_in_output_folder_x64mac => customIssue14418PercentInOutputFolderRejected(io, allocator, &env, &timer, timeout_ms, .x64mac),
+        .issue_14418_percent_in_output_folder_builds => customIssue14418PercentInOutputFolderBuilds(io, allocator, &env, &timer, timeout_ms),
         .issue_14415_signal_ends_app_dev => customIssue14415SignalEndsChild(io, allocator, &env, &timer, timeout_ms, .{ .run = "--opt=dev" }),
         .issue_14415_signal_ends_app_speed => customIssue14415SignalEndsChild(io, allocator, &env, &timer, timeout_ms, .{ .run = "--opt=speed" }),
         .issue_14415_signal_ends_watch_child => customIssue14415SignalEndsChild(io, allocator, &env, &timer, timeout_ms, .watch_check),
@@ -9563,6 +9587,177 @@ fn customIssue13420WatchLeavesNoZigCacheInCwd(
         return customFailure(allocator, timer, "roc check --watch created {s} in its working directory", .{zig_cache_path});
     } else |_| {}
 
+    return null;
+}
+
+// Repro for https://github.com/roc-lang/roc/issues/14418
+// The linker cannot write into a folder with a `%` in its name, so an
+// optimized build into one must say so and write nothing, for the host (a null
+// `target`) and for every cross target.
+fn customIssue14418PercentInOutputFolderRejected(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+    target: ?DefaultPlatformTarget,
+) ?TestResult {
+    const folder = createWorkSubdir(io, allocator, env, "p%c") catch |err|
+        return customInfraFailure(allocator, timer, "failed to create output folder: {}", .{err});
+    if (issue14418Build(io, allocator, env, timer, timeout_ms, folder, "--opt=speed", target, .{
+        .args = &.{},
+        .exit = .{ .code = 1 },
+        .stdout_exact = "",
+        .contains = &.{
+            .{ .stream = .stderr, .text = "percent sign in folder name" },
+            .{ .stream = .stderr, .text = "p%c" },
+            .{ .stream = .stderr, .text = "--output" },
+        },
+        .not_contains = &.{
+            .{ .stream = .stderr, .text = "ROC_CACHE_DIR" },
+            .{ .stream = .stderr, .text = "linker failed" },
+        },
+    })) |failure| return failure;
+
+    var dir = std.Io.Dir.cwd().openDir(io, folder, .{ .iterate = true }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to open output folder: {}", .{err});
+    defer dir.close(io);
+    var entries = dir.iterate();
+    const entry = entries.next(io) catch |err|
+        return customInfraFailure(allocator, timer, "failed to read output folder: {}", .{err});
+    if (entry) |left| return customFailure(allocator, timer, "the rejected build left {s} in its output folder", .{left.name});
+    return null;
+}
+
+// Repro for https://github.com/roc-lang/roc/issues/14418
+// Where roc itself writes the output, or the linker is given a path without
+// the folder's name, a build into a folder with a `%` in its name must work.
+fn customIssue14418PercentInOutputFolderBuilds(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+) ?TestResult {
+    const folder = createWorkSubdir(io, allocator, env, "p%c") catch |err|
+        return customInfraFailure(allocator, timer, "failed to create output folder: {}", .{err});
+    const builds: CommandCase = .{ .args = &.{}, .contains = &.{.{ .stream = .stdout, .text = "successfully building" }} };
+
+    // The default platform's wasm32 output is a static archive.
+    if (issue14418Build(io, allocator, env, timer, timeout_ms, folder, "--opt=speed", .wasm32, builds)) |failure| return failure;
+    const archive_path = std.fs.path.join(allocator, &.{ folder, "app" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate archive path: {}", .{err});
+    const archive = std.Io.Dir.cwd().readFileAlloc(io, archive_path, allocator, .unlimited) catch |err|
+        return customFailure(allocator, timer, "roc build did not write {s}: {}", .{ archive_path, err });
+    if (!std.mem.startsWith(u8, archive, "!<arch>\n")) return customFailure(allocator, timer, "{s} is not an archive", .{archive_path});
+
+    if (issue14418Build(io, allocator, env, timer, timeout_ms, folder, "--opt=dev", null, builds)) |failure| return failure;
+    if (issue14418RunBuilt(io, allocator, env, timer, timeout_ms, folder, "app")) |failure| return failure;
+
+    if (runRawAndCheck(io, allocator, env, timer, timeout_ms, &.{ roc_binary_path, "build", "--opt=speed", "--no-cache", "--output=inside", "../app.roc" }, folder, builds)) |failure| return failure;
+    return issue14418RunBuilt(io, allocator, env, timer, timeout_ms, folder, "inside");
+}
+
+/// Write `app.roc` in the case's folder and build it to `app` in `folder`.
+fn issue14418Build(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+    folder: []const u8,
+    opt_arg: []const u8,
+    target: ?DefaultPlatformTarget,
+    expected: CommandCase,
+) ?TestResult {
+    const app_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "app.roc" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate app path: {}", .{err});
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = app_path, .data = default_platform_echo_app }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to write app: {}", .{err});
+    const output_path = std.fs.path.join(allocator, &.{ folder, "app" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate output path: {}", .{err});
+    const out_arg = outputArg(allocator, output_path) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate output arg: {}", .{err});
+
+    var args: std.ArrayList([]const u8) = .empty;
+    args.appendSlice(allocator, &.{ "build", opt_arg, "--no-cache", out_arg }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate build args: {}", .{err});
+    if (target) |cross_target| {
+        const target_arg = std.fmt.allocPrint(allocator, "--target={s}", .{cross_target.cliName()}) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate target arg: {}", .{err});
+        args.append(allocator, target_arg) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate build args: {}", .{err});
+    }
+
+    var command = expected;
+    command.args = args.items;
+    command.roc_file = app_path;
+    return runRocAndCheck(io, allocator, env, timer, timeout_ms, command);
+}
+
+fn issue14418RunBuilt(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+    folder: []const u8,
+    name: []const u8,
+) ?TestResult {
+    const output_path = std.fs.path.join(allocator, &.{ folder, name }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate output path: {}", .{err});
+    const built_path = runnableOutputPath(io, allocator, output_path) catch |err|
+        return customFailure(allocator, timer, "roc build did not write {s}: {}", .{ output_path, err });
+    return runRawAndCheck(io, allocator, env, timer, timeout_ms, &.{built_path}, env.dirs.work_dir, .{
+        .args = &.{},
+        .stdout_exact = "Hello, World!",
+        .stderr_exact = "",
+    });
+}
+
+// Repro for https://github.com/roc-lang/roc/issues/14418
+// `roc app.roc` links the app's host in the cache folder, so a `%` in that
+// folder's path must be reported with the setting that moves the cache. The
+// cache starts empty, so the host is not in it yet.
+fn customIssue14418PercentInCacheFolder(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+) ?TestResult {
+    const app_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "app.roc" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate app path: {}", .{err});
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = app_path, .data = default_platform_echo_app }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to write app: {}", .{err});
+
+    const cache_home = createWorkSubdir(io, allocator, env, "h%2Fx") catch |err|
+        return customInfraFailure(allocator, timer, "failed to create cache folder: {}", .{err});
+    var isolated: CaseEnv = .{
+        .dirs = env.dirs,
+        .env_map = env.env_map.clone(allocator) catch |err|
+            return customInfraFailure(allocator, timer, "environment clone failed: {}", .{err}),
+    };
+    defer isolated.env_map.deinit();
+    for ([_][]const u8{ "ROC_CACHE_DIR", "XDG_CACHE_HOME" }) |key| {
+        isolated.env_map.put(key, cache_home) catch |err|
+            return customInfraFailure(allocator, timer, "cache environment setup failed: {}", .{err});
+    }
+
+    for ([_][]const u8{ "--opt=dev", "--opt=speed" }) |opt_arg| {
+        if (runRocAndCheck(io, allocator, &isolated, timer, timeout_ms, .{
+            .args = &.{opt_arg},
+            .roc_file = app_path,
+            .exit = .{ .code = 1 },
+            .stdout_exact = "",
+            .contains = &.{
+                .{ .stream = .stderr, .text = "percent sign in folder name" },
+                .{ .stream = .stderr, .text = "h%2Fx" },
+                .{ .stream = .stderr, .text = "ROC_CACHE_DIR" },
+            },
+            .not_contains = &.{.{ .stream = .stderr, .text = "--output" }},
+        })) |failure| return failure;
+    }
     return null;
 }
 
