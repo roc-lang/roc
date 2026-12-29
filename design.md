@@ -391,12 +391,18 @@ policy remain measurement decisions, not guarantees of a speedup.
 
 `base.defaultGpa()` is the compiler's general-purpose allocator. It is two
 layers. `base.LargeBlockAllocator` owns requests above 32 KiB: it keeps them
-in power-of-two classes and recycles freed blocks through a bounded cache, so
-a list that grows by doubling reuses pages that are already faulted in.
-Smaller requests go to `base.SmallBlockAllocator` on musl, the default ABI of
-every Linux build of the compiler, and on targets without libc; with any other libc they
-go to libc's malloc, so ASan, Valgrind and `LD_PRELOAD` allocators keep
-working there. Freestanding targets use `std.heap.wasm_allocator`. A Debug
+in classes that step by a quarter of each power of two and recycles freed
+blocks through a bounded cache, so a growing list reuses pages that are already
+faulted in. Kept blocks are idle resident memory, so the bound is small, and
+past it the block freed longest ago is unmapped first: the sizes being freed
+now are the ones about to be requested again, while a finished pass's sizes may
+never be. The bound is a measured engineering constant, not a correctness
+property.
+Smaller requests go to `base.SmallBlockAllocator` on macOS, on musl (the
+default ABI of every Linux build of the compiler) and on targets without libc;
+with any other libc they go to libc's malloc. ASan, Valgrind and `LD_PRELOAD`
+allocators see small requests only where libc's malloc serves them.
+Freestanding targets use `std.heap.wasm_allocator`. A Debug
 compiler wraps `defaultGpa()` in `base.StaleBorrowAllocator`, and its CLI
 uses the leak-checking `DebugAllocator` (also wrapped) instead, as does a
 compiler built with `-Ddebug-gpa`; under Valgrind the CLI uses libc's malloc.
@@ -415,7 +421,9 @@ class in each thread slot keeps most requests off the class lock, and is
 bounded so that idle threads hold little. A span whose slots are all free
 returns to a buddy page heap shared by all classes, which releases pages to
 the operating system once the free memory it keeps resident passes a fixed
-bound. Size classes step by a quarter of each power of two, bounding rounding
+bound. A released page must really leave the process, or the bound counts
+nothing: Linux takes `MADV_DONTNEED`, macOS, which only treats that as a hint,
+has fresh pages mapped over the block, and Windows decommits it. Size classes step by a quarter of each power of two, bounding rounding
 at a quarter and averaging about a tenth. The size-class table, the cache
 bounds and the resident bound are measured engineering constants, each
 documented where it is defined; none is a correctness property.
@@ -827,9 +835,13 @@ A symbol's scope says whether its name means the same thing in every program,
 which decides whether code referring to it can be cached and linked into
 another program. Code generation declares the scope of every symbol it refers
 to when it interns it (`SymbolTable.Scope`): `shared` for procedures, refcount
-helpers, builtins, host and hosted functions, and content-named data; `program` for slot values. Symbols
-only object emission names declare no scope, and reading the scope of a
-relocation target no reference declared is an invariant violation. Relocations lifted from generated code retain this explicit scope.
+helpers, host and hosted functions, and content-named data; `support` for
+builtins and Boxy runtime entry points, whose names mean the same everywhere
+too and whose code is known to start with a landing pad where that matters
+("Branch Target Identification"); `program` for slot values. Symbols only
+object emission names declare no scope, and reading the scope of a relocation
+target no reference declared is an invariant violation. Relocations lifted
+from generated code retain this explicit scope.
 
 A `ProcIdentity` names the same code in every program only because everything
 that decides a procedure's code is digested into it: its checked source, its
@@ -3917,7 +3929,17 @@ several times is not a chain of wrappers: each call site of a wrapper
 duplicates at most a few expanded statements. A leaf emits no calls only when
 it contains no runtime-calling low-level operations, refcount helper calls,
 allocating list literals, erased or dynamic calls, or diagnostic calls, and
-every procedure it calls is always-inline and emits no calls itself; it is
+every procedure it calls is always-inline and emits no calls itself. A builtin
+that is pinned inline at every call (`BuiltinFn.inlinePin`) and whose common
+path neither calls nor loops is not a call to a leaf: the uniqueness probes,
+`list_replace_unsafe`, `list_set` of an item without refcounts, and
+`list_swap` of an item narrow enough to move in one step. It counts as the
+statements its inlined body adds. Its only call copies a shared list, off the
+common path, and LLVM's cost model charges that call at full price, so left
+to LLVM a helper that writes a few items would stay out of line in the loop
+that calls it. `list_set` of a refcounted item releases the item it
+overwrites, which is a call on every write. To a wrapper a pinned builtin is
+still the one operation wrapped. A leaf is
 loop-free only when neither it nor any always-inline callee contains a loop;
 and its size counts a copy of each such callee at each of its call sites, so
 the leaf budget bounds what every call site of a leaf duplicates. A helper is
@@ -3937,8 +3959,9 @@ A size build (`--opt=size`) selects nothing: every function the module
 defines, including the linked builtins and the private runtime, carries
 LLVM's `optsize` and `minsize` and no `inlinehint`, so LLVM's size cost model
 is the one measure of every inlining decision, exactly as it is for a C or
-Zig module built for minimum size. The pinned leaf builtins keep
-`alwaysinline` in every mode.
+Zig module built for minimum size. The builtins pinned in every
+build keep `alwaysinline`; those pinned only in speed builds, `list_set` and
+`list_swap`, leave the decision to the size cost model.
 
 A size build for a WebAssembly target with bulk memory (`wasm32`, not
 `wasm32v1`) also lowers every `llvm.memcpy`, `llvm.memmove` and
@@ -14937,6 +14960,21 @@ solver. Filling newly allocated presentation nodes is diagnostic construction,
 not a solver-mutating rewrite. Rendered strings have stable owned storage:
 requesting another root cannot invalidate a string already borrowed by a report.
 
+A type in a code block is shown with its where clause. A type named in a sentence,
+or in the list of parts that keep a type from supporting equality, is shown
+without it, because a where clause there separates the type from the rest of its
+line. Both forms name one type's variables the same way, so a sentence and a code
+block that show the same type agree.
+
+Text about part of a type the report also shows names variables as the whole type
+does: a variable the two share has one name, and a variable only the part has
+gets a name the whole type does not use. This covers the list of parts that keep
+a type from supporting equality, the contained type that keeps a method from
+being derived, and the row variable a mismatch refused. A contained type found in
+a nominal declaration's backing is shown with the receiver's arguments in place of
+the declaration's formal parameters, because the formals are no part of the
+receiver's type.
+
 Constraint collection visits each receiver once per rendering and deduplicates
 exact callable identities before formatting. Equal displayed signatures are
 deduplicated without rescanning the accumulated list. These are presentation
@@ -18069,7 +18107,9 @@ that type, so either answers a call on it, and a call one of them already
 answered keeps that one (`recordedWhereMethodSignature`). Pinned by
 `test/cli/methods_on_open_rows/TwoRowRecordsMadeOne.roc`.
 A requirement on `ρ` therefore never depends on which of those records the
-body called the method on.
+body called the method on. It is a requirement about the record wherever `ρ`
+occurs in the type, including where `ρ` is a type of its own (`f : T(r) ->
+Str` with `T(v) : { a : U64, ..v }`, or `f : r, { a : U64, ..r } -> Str`).
 
 A requirement is decided once, when the receiver's type is known, never
 twice and never field by field at the call site of the method:
@@ -27967,7 +28007,7 @@ evaluates", with their rejected counterparts; and by the CLI tests named
 #### Diagnostics About Defaulted Types
 
 A default is a type the checker chose, not one the program wrote, so no
-diagnostic ever names it. When a requirement fails on a class that a
+diagnostic names it, apart from the exceptions this section states. When a requirement fails on a class that a
 defaulting decision chose—literal defaulting or a specialization default
 materialization—the checker
 reports one `undetermined_type` problem for that class instead of a
@@ -28002,12 +28042,10 @@ show it as the program wrote it. Unification and mismatch poisoning preserve the
 `static_dispatch_rejected`. A record whose class the decision left flex is
 withdrawn along with its flag, since a later relation can still determine it.
 The dispatch failure paths consult only the flag; the record list is read on
-the diagnostic path alone. The dispatch pass reads a receiver's flag once
-for each queued entry, before checking the entry's requirements: a
-requirement the default satisfies can merge the receiver's class into a
-frozen class shared with other uses of the same type (see "Shared Ground
-Types"), which carries no flag, and the entry's remaining requirements are
-still requirements of the default. A default-decided receiver's dispatch
+the diagnostic path alone. A flagged class never joins a frozen class, which
+is shared with other uses of the same type, some of whose types the program
+wrote: relating the two leaves them apart as equal types (Shared Ground Types).
+A default-decided receiver's dispatch
 replays like any other. A replay shares an instance whose relation to an equal
 callable already succeeded, so it cannot reject the default and runs outside
 the probe that brackets the receiver's other requirements.
@@ -28031,6 +28069,30 @@ literal and a number literal reports that pairing directly, with no
 requirement listing, at the literal whose own conversion failed. Reporting
 does not change rejection: the failing use is still poisoned and the exact
 dispatch requirement is still rejected, exactly as for any other dispatch failure.
+
+A report about some other type can hold a defaulted number inside it: a
+missing method on `{ z: 2 }`, a record that does not support equality, a
+pattern that does not cover its value. Such a report shows the number as the
+program wrote it too, but keeps its literal conversion
+(`{ z: a } where [a.from_numeral : ...]`), since nothing else in the type says
+that the field is a number. These reports take their types through
+`Check.snapshotVarForError`, which does this for each class that carries the
+`default_decided` flag and whose type is `Dec`; a type holding no flagged class
+never reads the record list. The unifier's own mismatch reports take their
+types through it as well (`unify.Env.error_snapshots`). The same number type written by the program, as in
+`1.5.Dec`, carries no flag and is shown by name.
+
+These reports do name a default:
+
+- A defaulted string literal inside another type is shown as `Str`. A quoted
+  literal is a `Str` unless the program says otherwise, so the name is the
+  clearest description of it.
+- A type that a selected method's signature determined is shown as it is, even
+  when the method was selected on a default: `{ s: 2.abs() }` is `{ s: Dec }`,
+  because `abs` returns `Dec`.
+- A report about the default itself names it
+  (`Check.snapshotVarNamingDefaults`): the warning that a literal was
+  defaulted, and the error for a number literal that does not fit its type.
 
 Requirements instantiated from a candidate method target are conditional on
 that exact parent edge being selected. If checking rejects the parent, its
@@ -31834,8 +31896,10 @@ branches.
   every anchor of those definitions is a borrowed parameter of the
   procedure, or an owned local bound once outside the join (no path reaches
   its definition inside the join's body or remainder, since statements can
-  be shared between paths inside different joins; the parameters of an
-  enclosing join count as bound at that join). The parameter's anchors are the union
+  be shared between paths inside different joins). A join binds its
+  parameters: a join parameter counts as bound at its join, even when a
+  statement before the join writes its entry value, and where several joins
+  bind one parameter the rule holds for each of them. The parameter's anchors are the union
   of its definitions' anchors, found as the least fixpoint over back edges;
   a definition whose anchor is bound inside the join, or a definition that
   is a fresh allocation, leaves the parameter owned, as before. Likewise a
@@ -32172,7 +32236,11 @@ releases its carry after writing the result.
   is staged in the dying frame and moved into place after everything else in
   the frame has been read, because the two overlap when the callee's block is
   the larger. The part of the teardown that depends on the final callee-saved
-  set and frame size is emitted once per procedure, after its body.
+  set and frame size is emitted after the procedure's body: on x86_64 once,
+  as a restore every frame-replacing call calls before its register jump to
+  the callee; on AArch64 once per callee and stack delta, ending in a direct
+  `B` to the callee, so a callee entered this way needs no landing pad
+  (Branch Target Identification).
 - The LLVM backend emits `musttail` calls between `tailcc` functions. An
   argument passed in memory cannot point into the caller's frame, so each tail
   group whose members take such arguments shares one block of storage for
@@ -37034,7 +37102,11 @@ Every consumer of unit images places the images their atoms name:
   the loader's lifetime (`UnitImageLoader.Pool`).
 
 What a link keeps is decided by the atoms of the images, built with each
-unit's image in parallel and exact. A unit's writable data divides into
+unit's image in parallel and exact. In code, each procedure is an atom, and
+so is each veneer and stub that placement put between procedures
+(`UnitImage.SymbolAtoms.stub_starts`), reached only through the branches that
+take it, so that one keeps neither the procedure that happens to precede it
+nor what that procedure calls. A unit's writable data divides into
 atoms like its block: one per datum of the static data a format keeps
 writable (an ELF object's pointer-bearing `.data.rel.ro`, Mach-O's
 `__DATA,__const`), each reached only through an edge of a reached atom, and
@@ -39865,19 +39937,23 @@ An ELF link of an AArch64 program binary places its two segments on 64 KiB
 boundaries, which load under a kernel of 4, 16 or 64 KiB pages, as LLD's
 own AArch64 layout does; the images inside a segment stay page aligned.
 
-Every link of arm64 code reserves, after each placed image's block, one
-veneer slot per import (`jump_window.zig`: `ADRP`, `ADD`, `BR x16`,
-reaching 4 GiB), and the image's own task writes the veneers of the imports
-its reached atoms branch to; an import only unreached atoms name may
-resolve to an image the link does not place. A `B` or `BL` site to an
+Every link of arm64 code reserves, beside each placed image's block, one
+veneer slot per import (`jump_window.zig`: `ADRP`, `ADD`, a register branch
+through `x16`, reaching 4 GiB), and the image's own task writes the veneers of
+the imports its reached atoms branch to; an import only unreached atoms name
+may resolve to an image the link does not place. A `B` or `BL` site to an
 import within its 128 MiB reach takes the import's address; one beyond it
-takes the veneer. In an ELF link the app region sits a fixed 1 GiB from the host,
-so every branch from the app into the host is veneered; in a Mach-O or COFF
-link the app follows the host and a veneer is taken only past 128 MiB. The
-dev backend's own code reaches other images through its page-relative stubs
-and never through a veneer; only the Zig-compiled support image branches to
-its imports directly. A procedure window holds the same sequence and a trap
-(`BRK`), or on x86_64 a `jmp rel32` and `int3`s.
+takes the veneer. In an ELF link the app region sits a fixed 1 GiB from the
+host, so every branch from the app into the host is veneered, and an image's
+veneers sit right before its block, whose code comes first, so that no amount
+of read-only data puts them out of reach; in a Mach-O or COFF link the app
+follows the host, a veneer is taken only past 128 MiB, and the veneers follow
+the block. In an ELF link that keeps the program's Branch Target
+Identification claim, how a veneer enters its target follows "Branch Target
+Identification"; every other veneer ends in `BR x16`. An image longer than
+the reach calls its imports through page-relative stubs of its own, as its
+veneers would be too far from some of its calls. A procedure window holds the
+same sequence and a trap (`BRK`), or on x86_64 a `jmp rel32` and `int3`s.
 
 A Windows link appends sections after the host's loaded ones: `.roctext`,
 read-and-execute, holding every placed image's code block; `.rocdata`,
@@ -40014,6 +40090,106 @@ marks its return address undefined, which ends a walk of the stack. Zig's self-h
 backend omits `.eh_frame` from a stripped object, so those objects never use
 it. The interpreter's hosted-call trampoline is assembly, and states its
 frame with CFI directives, or SEH directives on Windows.
+
+## Branch Target Identification
+
+On 64-bit ARM ELF targets (`RocTarget.usesBranchTargetIdentification`,
+`target.usesBranchTargetIdentification` for a `std.Target`) every piece of
+code Roc emits or links carries Branch Target Identification (BTI), always,
+with no option. A CPU that enforces BTI faults when an indirect branch (`BR`,
+`BLR`) lands anywhere but a `BTI` landing pad in a page the loader mapped
+guarded, and a loader guards a program's pages only when the program's
+`.note.gnu.property` sets `GNU_PROPERTY_AARCH64_FEATURE_1_BTI`. A linker sets
+it in its output only when every input object sets it, so one object without
+it switches the protection off for the whole program a Roc library is linked
+into. Each producer therefore claims BTI, and a program is never marked
+protected while any of its code lacks a landing pad where an indirect branch
+can land: that program would crash on BTI hardware. `BTI` is a hint, a no-op
+on CPUs without the feature.
+
+Landing pads go only where an indirect branch can land, read from explicit
+data:
+
+- The LLVM backend sets the `branch-target-enforcement` function attribute
+  on every function it defines and the module flag of the same name
+  (`ZigLLVMEnableBranchTargetEnforcement`). LLVM then pads exactly the
+  functions with external linkage or whose address is taken, pads jump-table
+  targets with `BTI j`, and emits the property note. The module flag alone
+  emits the note without the pads.
+- The dev backend pads a procedure's entry with `BTI c` when the procedure
+  is exported (`LirProcSpec.exported`) or has the erased-callable ABI, the
+  only procedures whose address is ever taken ("Erased Callables Are
+  Separate Specializations"); every platform entrypoint wrapper and the
+  evaluator's root, which their callers reach through a pointer; and every
+  refcount helper whose address is taken (a builtin callback, a static-data
+  helper slot, an erased callable's drop function). That variant
+  (`layout.rc_helper.Entry`), named apart from the direct-only helper the
+  same key also names, is a frameless thunk of `BTI c` and a direct `B` to
+  the direct-only helper, so the helper's body is emitted once. A procedure
+  only called directly gets no pad. The dev backend emits no jump tables, and
+  its frame-replacing calls end in a direct `B` (Frame-Replacing Calls).
+- The fast dev link writes provide windows, which the host may call through
+  a pointer, to start with `BTI c` (`jump_window.writeJump`), and the host
+  prelink's generated objects claim BTI.
+
+A branch beyond the 128 MiB reach of `B`/`BL` (less a page, by which a link
+that drops unreached code may move the two apart) goes through a register, so
+code that large branches indirectly to procedures that are only ever called
+directly. They still get no landing pad. One rule keeps every such branch
+sound: a register branch is `BR x16` when its target is known to start with a
+landing pad, and `RET x16` otherwise. BTI does not check `RET`, so it may
+enter anywhere, but a CPU predicts it as a return, so it costs mispredicted
+returns. Where there are such branches, therefore, the compiler gives their
+targets landing stubs: `BTI c` and a direct `B`, 8 bytes, near the target
+without being part of it. Calls within reach stay direct and never run one.
+
+- Placing an arranged image (`CodeExcerpt.assembleArranged`) knows every size
+  and every reference before it places anything. `CodeExcerpt.FarPlan` sums
+  them once; an image whose code, with every veneer and stub it could need,
+  is shorter than the reach is placed as if none of this existed. In any
+  other image, each procedure or helper that some branch may be too far from
+  gets a landing stub right before it, and a veneer to it lands there. Calls
+  by symbol to a procedure of the same image are resolved during placement
+  too, rather than left to a linker that could only be told of them through
+  a stub per call.
+- A branch inside one procedure that is itself longer than the reach has a
+  target that was placed before anyone knew it would be far, so its veneer
+  ends in `RET x16`. So does the veneer of a call the code generator emits
+  directly to code already behind it by more than the reach.
+- A call to another object from an image longer than the reach goes through
+  an extern stub (`ADRP`, `ADD`, register branch). Builtins and Boxy runtime
+  entry points are compiled for the target with a landing pad each, which
+  their symbols' scope states (`SymbolTable.Scope.support`), so their stubs
+  end in `BR x16`; the stubs for hosted functions and for procedures of other
+  objects, which may have none, end in `RET x16`.
+- The fast dev link writes the veneers of imports, and reads the first
+  instruction of each one's target, in the host or in the image that defines
+  it, to know whether it starts with a landing pad. When the images together
+  are longer than the reach, each procedure without one that another image
+  branches to gets a landing stub beside its image's block
+  (`patch_link.Landings`).
+
+No branch is left out, so every dev backend object for such a target claims
+BTI (`ObjectWriter.BranchTargets`), however long. The developer-diagnostic
+variable `ROC_ARM64_BRANCH_REACH` lowers the reach code generation and the
+fast dev link assume, so programs of any size exercise all of this.
+
+Claims are combined and produced this way:
+
+- An object with no code, such as the static data object, claims BTI.
+- The fast dev link keeps the host's claim only when every placed unit image
+  claims it (`UnitImage.View.branchTargetIdentification`, the AND of its
+  objects' notes); it clears the host's feature bit otherwise.
+- Zig has no branch-protection option, so the build compiles the support
+  objects it links into Roc programs (builtins, runtimes, compiler-rt, the
+  default platform, the shims) to bitcode and turns them into objects with
+  a host tool (`src/build/bti_object.zig`, `BtiObjects` in `build.zig`)
+  that calls `ZigLLVMEnableBranchTargetEnforcement` before LLVM's code
+  generation. A shim archive is rebuilt from its module's bitcode and the
+  files its modules link, with C and assembly sources compiled under
+  `-mbranch-protection=bti`; hand-written assembly claims the property
+  itself when `__ARM_FEATURE_BTI_DEFAULT` is defined, and pads any entry an
+  indirect branch can reach.
 
 ## Watch Mode For Check And Test
 
