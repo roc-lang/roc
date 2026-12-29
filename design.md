@@ -8277,6 +8277,15 @@ the definition around it, as one that names an enclosing type variable does, so
 it is never a promoted local procedure (`Check.LocalProcedureCandidate`), and
 its evidence comes from the enclosing scheme.
 
+A holder whose requirement is validation-only (Parked Codec Relations Validate
+A Private Instance) reads no evidence for it, so what its users take from it is
+validation-only too. A user can also reach the requirement through a member
+that does read it, and then needs the evidence. The boundary therefore follows
+the references from the holders that take evidence first, and from the
+validation-only ones after, to the members the first pass did not reach. A
+reference that carries only validation supplies nothing, so it makes nothing
+around it depend on the enclosing scheme.
+
 A method of a type declared in a function body is the exception, because a
 dispatch outside the function can select it, where there is no enclosing scheme
 to ask. In
@@ -18020,6 +18029,16 @@ would be if the local were called.
 A relation that names none of the definition's own quantified variables is the
 enclosing scope's already, and joins that scope's scheme unchanged
 (`Check.activateSchemeDeferredCodecConstraints`).
+What the boundary gives the enclosing scheme either way is validation-only
+(`ModuleEnv.BindingSchemeCodecRequirement.validation_only`), and so is every
+copy an instantiation of the enclosing scheme makes of it. The definition's
+body reads its own scheme's requirement, and each use of the definition hands
+that on through its own copy, so no edge of the enclosing body dispatches the
+boundary's relation or hands it on. It is therefore no evidence parameter: the
+evidence schema leaves it out, no call passes a dictionary for it, and no
+caller builds its codec. A use that registers the same relation makes it one.
+`test/cli/DeadLocalCodecRequirement.roc` runs a capturing local that is called
+and ones that are not.
 A relation with an input the definition quantifies by inference (`y` in a local
 `middle = |y| encode({ x, y }, state)`) waits for a use of the definition, which
 settles the input and gives the enclosing scope its own copy, so the boundary
