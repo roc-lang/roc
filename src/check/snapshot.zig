@@ -360,9 +360,9 @@ pub const Store = struct {
     scratch_record_fields: base.Scratch(SnapshotRecordField),
     scratch_static_dispatch_constraints: base.Scratch(SnapshotStaticDispatchConstraint),
 
-    /// Formatted type strings, indexed by SnapshotContentIdx
-    formatted_strings: std.AutoHashMapUnmanaged(SnapshotContentIdx, []const u8),
-    formatted_log: std.ArrayList(SnapshotContentIdx) = .empty,
+    /// Formatted type strings, one for each requested form of a node.
+    formatted_strings: std.AutoHashMapUnmanaged(FormattedKey, []const u8),
+    formatted_log: std.ArrayList(FormattedKey) = .empty,
     node_formats: std.ArrayList(NodeFormat) = .empty,
     captures: std.ArrayList(Capture) = .empty,
     render_graphs: std.ArrayList(?*RenderGraph) = .empty,
@@ -371,10 +371,37 @@ pub const Store = struct {
     /// Classes the capture in progress shows as undetermined variables
     /// instead of their solved content (`snapshotVarForErrorWithFlexViews`).
     flex_views: ?*const FlexViews = null,
+    /// The arguments the capture in progress shows in place of declarations'
+    /// formal parameters, for a capture of part of a declaration's backing.
+    formal_args: ?*const FormalArgs = null,
+    /// Whether the latest capture read a class a defaulting decision chose.
+    met_default_decided: bool = false,
     test_capture_steps: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
     test_format_work: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
 
     const CaptureKey = struct { var_: Var, polarity: types.Polarity };
+
+    /// A node's text, with or without its where clause.
+    pub const FormattedKey = struct {
+        idx: SnapshotContentIdx,
+        where_clause: TypeWriter.WhereClause,
+    };
+
+    /// The names one type's text gives its variables, by source variable, for
+    /// text about a part of that type.
+    pub const VariableNames = struct {
+        by_source: std.AutoArrayHashMapUnmanaged(Var, []const u8) = .empty,
+
+        pub fn deinit(self: *VariableNames, gpa: Allocator) void {
+            for (self.by_source.values()) |name| gpa.free(name);
+            self.by_source.deinit(gpa);
+        }
+    };
+
+    /// The arguments standing for declarations' formal parameters, by the
+    /// formal's root. An argument may itself mention formals of a declaration
+    /// around it, which are arguments here too.
+    pub const FormalArgs = std.AutoHashMapUnmanaged(Var, Var);
 
     /// How a capture shows a class as an undetermined variable.
     pub const FlexView = struct {
@@ -402,7 +429,7 @@ pub const Store = struct {
             .scratch_record_fields = try base.Scratch(SnapshotRecordField).init(gpa),
             .scratch_static_dispatch_constraints = try base.Scratch(SnapshotStaticDispatchConstraint).init(gpa),
             .formatted_strings = blk: {
-                var map = std.AutoHashMapUnmanaged(SnapshotContentIdx, []const u8){};
+                var map = std.AutoHashMapUnmanaged(FormattedKey, []const u8){};
                 try map.ensureTotalCapacity(gpa, 32);
                 break :blk map;
             },
@@ -467,17 +494,73 @@ pub const Store = struct {
 
     /// Render only a requested node, from its immutable capture.
     pub fn formatType(self: *Self, idx: SnapshotContentIdx) Allocator.Error![]const u8 {
-        if (self.formatted_strings.get(idx)) |text| return text;
+        return self.formatNode(.{ .idx = idx, .where_clause = .shown });
+    }
+
+    /// `formatType` without the where clause, for a type named inside a
+    /// sentence. Its variables have the names `formatType` gives them.
+    pub fn formatTypeWithoutWhere(self: *Self, idx: SnapshotContentIdx) Allocator.Error![]const u8 {
+        return self.formatNode(.{ .idx = idx, .where_clause = .omitted });
+    }
+
+    /// The names `formatType` gives the variables of `whole`.
+    pub fn variableNames(self: *Self, whole: SnapshotContentIdx) Allocator.Error!VariableNames {
+        const info = self.node_formats.items[@backingInt(whole)];
+        const graph = try self.renderGraph(info.capture);
+        graph.writer.writeIntoAtPolarity(&graph.writer.buf, graph.nodeVar(whole), .wrap, info.polarity) catch return error.OutOfMemory;
+        var names: VariableNames = .{};
+        errdefer names.deinit(self.gpa);
+        var sources = graph.sources.iterator();
+        while (sources.next()) |entry| {
+            const written = graph.writer.writtenName(entry.value_ptr.*) orelse continue;
+            try names.by_source.ensureUnusedCapacity(self.gpa, 1);
+            names.by_source.putAssumeCapacityNoClobber(entry.key_ptr.*, try self.gpa.dupe(u8, written));
+        }
+        return names;
+    }
+
+    /// Whether `idx` is a variable the type `names` came from holds.
+    pub fn isNamedBy(self: *const Self, idx: SnapshotContentIdx, names: *const VariableNames) bool {
+        const source = self.node_formats.items[@backingInt(idx)].source_var orelse return false;
+        return names.by_source.contains(source);
+    }
+
+    /// The text of a part of the type `names` came from, which the caller
+    /// owns. A variable the two share has the same name in both, and a
+    /// variable only the part has gets a name the whole type does not use.
+    pub fn formatPart(
+        self: *Self,
+        idx: SnapshotContentIdx,
+        names: *const VariableNames,
+        where_clause: TypeWriter.WhereClause,
+    ) Allocator.Error![]const u8 {
         const info = self.node_formats.items[@backingInt(idx)];
         const graph = try self.renderGraph(info.capture);
+        const taken = try self.gpa.alloc(TypeWriter.TakenName, names.by_source.count());
+        defer self.gpa.free(taken);
+        for (taken, names.by_source.keys(), names.by_source.values()) |*entry, source, name| {
+            entry.* = .{ .var_ = graph.sources.get(source), .name = name };
+        }
+        graph.writer.writeWithTakenNames(graph.nodeVar(idx), where_clause, info.polarity, taken) catch return error.OutOfMemory;
+        return self.gpa.dupe(u8, graph.writer.get());
+    }
+
+    fn formatNode(self: *Self, key: FormattedKey) Allocator.Error![]const u8 {
+        if (self.formatted_strings.get(key)) |text| return text;
+        const info = self.node_formats.items[@backingInt(key.idx)];
+        const graph = try self.renderGraph(info.capture);
         const before = if (@import("builtin").is_test) graph.writer.test_work + graph.writer.test_constraint_comparisons else {};
-        graph.writer.writeIntoAtPolarity(&graph.writer.buf, graph.nodeVar(idx), .wrap, info.polarity) catch return error.OutOfMemory;
+        const node = graph.nodeVar(key.idx);
+        switch (key.where_clause) {
+            .shown => graph.writer.writeIntoAtPolarity(&graph.writer.buf, node, .wrap, info.polarity) catch return error.OutOfMemory,
+            .omitted => graph.writer.writeWithoutConstraints(node, info.polarity) catch return error.OutOfMemory,
+        }
         if (@import("builtin").is_test) self.test_format_work += graph.writer.test_work + graph.writer.test_constraint_comparisons - before;
         const text = try self.gpa.dupe(u8, graph.writer.get());
         errdefer self.gpa.free(text);
         try self.formatted_log.ensureUnusedCapacity(self.gpa, 1);
-        try self.formatted_strings.put(self.gpa, idx, text);
-        self.formatted_log.appendAssumeCapacity(idx);
+        try self.formatted_strings.put(self.gpa, key, text);
+        self.formatted_log.appendAssumeCapacity(key);
         return text;
     }
 
@@ -536,8 +619,8 @@ pub const Store = struct {
             }
         }
 
-        for (self.formatted_log.items[m.formatted_log_len..]) |idx| {
-            self.gpa.free(self.formatted_strings.fetchRemove(idx).?.value);
+        for (self.formatted_log.items[m.formatted_log_len..]) |key| {
+            self.gpa.free(self.formatted_strings.fetchRemove(key).?.value);
         }
         self.formatted_log.shrinkRetainingCapacity(m.formatted_log_len);
         for (self.render_graphs.items[m.captures_len..]) |graph| if (graph) |owned| owned.deinit();
@@ -566,6 +649,7 @@ pub const Store = struct {
         const values_base = self.pending_values.top();
         self.effects.reset();
         self.captured_nodes.clearRetainingCapacity();
+        self.met_default_decided = false;
         const capture_mark = self.mark();
         errdefer self.truncateToMark(capture_mark);
         self.setFormatContext(type_writer);
@@ -636,6 +720,16 @@ pub const Store = struct {
         return self.snapshotVarForError(store, type_writer, var_);
     }
 
+    /// The class a capture shows for `resolved`: the argument standing for it
+    /// when it is a formal parameter `formal_args` has one for. An argument
+    /// mentions only formals recorded before it, so this ends.
+    fn withFormalArg(self: *const Self, store: *const TypesStore, resolved: types.ResolvedVarDesc) types.ResolvedVarDesc {
+        const args = self.formal_args orelse return resolved;
+        var shown = resolved;
+        while (args.get(shown.var_)) |arg| shown = store.resolveVar(arg);
+        return shown;
+    }
+
     /// The content a capture reads for a resolved class: its solved content,
     /// or the undetermined variable a flex view shows it as.
     fn viewedContent(self: *const Self, resolved: types.ResolvedVarDesc) ViewedContent {
@@ -657,11 +751,12 @@ pub const Store = struct {
     /// the value stack; false when a frame was pushed.
     fn requestVar(self: *Self, store: *const TypesStore, var_: types.Var, polarity: types.Polarity) std.mem.Allocator.Error!bool {
         if (@import("builtin").is_test) self.test_capture_steps += 1;
-        const resolved = store.resolveVar(var_);
+        const resolved = self.withFormalArg(store, store.resolveVar(var_));
         if (self.captured_nodes.get(.{ .var_ = resolved.var_, .polarity = polarity })) |idx| {
             try self.pending_values.append(idx);
             return true;
         }
+        if (resolved.desc.flags.default_decided) self.met_default_decided = true;
 
         // If we've already reached this variable on the current path, then
         // return it as a recursive type. Try to extract the name from the
@@ -1575,6 +1670,9 @@ test "diagnostic snapshots render frozen identities after poisoning and naming s
     defer writer.deinit();
     const expected = try gpa.dupe(u8, try writer.writeGet(root, .wrap));
     defer gpa.free(expected);
+    try writer.writeWithoutConstraints(root, .pos);
+    const expected_without_where = try gpa.dupe(u8, writer.get());
+    defer gpa.free(expected_without_where);
     var snapshots = try Store.initCapacity(gpa, 16);
     defer snapshots.deinit();
     const captured = try snapshots.snapshotVarForError(&store, &writer, root);
@@ -1589,6 +1687,10 @@ test "diagnostic snapshots render frozen identities after poisoning and naming s
     try std.testing.expectEqual(@as(usize, 0), snapshots.formatted_strings.count());
     const first_text = try snapshots.formatType(captured);
     try std.testing.expectEqualStrings(expected, first_text);
+    const without_where = try snapshots.formatTypeWithoutWhere(captured);
+    try std.testing.expectEqualStrings(expected_without_where, without_where);
+    try std.testing.expectStringStartsWith(expected, without_where);
+    try std.testing.expect(without_where.len < expected.len);
 
     // Formatting a later, large capture cannot relocate an earlier string or
     // change which version of the solver graph that string describes.
