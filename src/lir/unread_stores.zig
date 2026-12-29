@@ -96,6 +96,8 @@ const Kind = enum(u8) {
     opaque_rc,
     list,
     str,
+    /// A tag union some variant of which can be built holding nothing.
+    tag,
     /// A product of at most 64 ownership slots.
     product,
     unknown,
@@ -199,6 +201,12 @@ const Pass = struct {
             const layout = self.layouts.getLayout(layout_idx);
             kind.* = switch (layout.tag) {
                 .list => .list,
+                .tag_union => if (!self.layouts.layoutContainsRefcounted(layout))
+                    .plain
+                else if (self.emptyVariant(layout) != null)
+                    .tag
+                else
+                    .opaque_rc,
                 .struct_ => if (!self.layouts.layoutContainsRefcounted(layout))
                     .plain
                 else if (self.layouts.ownershipSlotCount(layout_idx) > 64)
@@ -229,7 +237,7 @@ const Pass = struct {
         const kind = self.localKind(local);
         const slot_count: u32 = switch (kind) {
             .plain, .opaque_rc => return null,
-            .list, .str => 1,
+            .list, .str, .tag => 1,
             .product => ProductFields.of(self.store, self.layouts, local).?.slotCount(),
             .unknown => unreachable,
         };
@@ -568,20 +576,7 @@ const Pass = struct {
             },
             else => unreachable,
         }
-        const origin = self.store.stmtOrigin(stmt_id);
-        var next = try self.store.addCFStmt(stmt, origin);
-        var index = self.before.items.len;
-        while (index != 0) {
-            index -= 1;
-            const added = &self.before.items[index];
-            switch (added.*) {
-                inline .assign_ref, .assign_list, .assign_literal, .assign_low_level, .assign_struct => |*assign| assign.next = next,
-                else => unreachable,
-            }
-            if (index == 0) {
-                try self.store.replaceCFStmt(stmt_id, added.*, origin);
-            } else next = try self.store.addCFStmt(added.*, origin);
-        }
+        try self.splice(@backingInt(stmt_id), stmt);
     }
 
     fn copyOperands(self: *Pass, span: LIR.LocalSpan) Allocator.Error!void {
@@ -621,16 +616,65 @@ const Pass = struct {
         try self.before.append(self.allocator, stmt);
     }
 
+    /// Read nothing into `local` where every use of it stores it in a slot
+    /// nothing reads: its definition is no longer a use of what it read.
+    fn emptyDefinition(self: *Pass, local: LocalId) Allocator.Error!void {
+        switch (self.localKind(local)) {
+            .list, .str, .tag => {},
+            .plain, .opaque_rc, .product => return,
+            .unknown => unreachable,
+        }
+        const own = self.entries.items[self.index[@backingInt(local)]].use;
+        if (own.read | own.measured != 0) return;
+        const def = self.definition(local) orelse return;
+        if (def.* != .assign_ref) return;
+        const next = def.assign_ref.next;
+        const outer = self.before;
+        self.before = .empty;
+        defer {
+            self.before.deinit(self.allocator);
+            self.before = outer;
+        }
+        try self.emptyInto(local);
+        var last = self.before.pop().?;
+        setNext(&last, next);
+        try self.splice(self.defs[@backingInt(local)], last);
+    }
+
+    /// Put the statements in `before`, then `stmt`, in the place of `stmt_id`.
+    fn splice(self: *Pass, stmt_id: u32, stmt: LIR.CFStmt) Allocator.Error!void {
+        const place: CFStmtId = @fromBackingInt(stmt_id);
+        const origin = self.store.stmtOrigin(place);
+        if (self.before.items.len == 0) return self.store.replaceCFStmt(place, stmt, origin);
+        var next = try self.store.addCFStmt(stmt, origin);
+        var index = self.before.items.len;
+        while (index != 0) {
+            index -= 1;
+            const added = &self.before.items[index];
+            setNext(added, next);
+            if (index == 0) {
+                try self.store.replaceCFStmt(place, added.*, origin);
+            } else next = try self.store.addCFStmt(added.*, origin);
+        }
+    }
+
+    fn setNext(stmt: *LIR.CFStmt, next: CFStmtId) void {
+        switch (stmt.*) {
+            inline .assign_ref, .assign_list, .assign_literal, .assign_low_level, .assign_struct, .assign_tag => |*assign| assign.next = next,
+            else => unreachable,
+        }
+    }
+
     /// A value for `local` to be stored as, whose slots `uses` does not read
     /// hold nothing, defined in `before`. Null when every slot is read.
     fn stripped(self: *Pass, local: LocalId, uses: Use) Allocator.Error!?LocalId {
         const store = self.store;
+        if (@backingInt(local) < self.defs.len) try self.emptyDefinition(local);
         const value = store.getLocal(local);
         switch (self.localKind(local)) {
             .list => {
                 if (uses.read != 0 or self.holdsNothing(local)) return null;
-                const empty = try self.addLocal(value);
-                try self.define(.{ .assign_list = .{ .target = empty, .elems = .empty(), .next = undefined } });
+                const empty = try self.emptyValue(value.layout_idx);
                 if (uses.measured == 0) return empty;
                 const len = try self.addLocal(.{ .layout_idx = .u64 });
                 try self.define(try self.lowLevel(len, .list_len, &.{local}));
@@ -638,15 +682,9 @@ const Pass = struct {
                 try self.define(try self.lowLevel(sized, .list_set_len_unsafe, &.{ empty, len }));
                 return sized;
             },
-            .str => {
+            .str, .tag => {
                 if (uses.read | uses.measured != 0 or self.holdsNothing(local)) return null;
-                const empty = try self.addLocal(value);
-                try self.define(.{ .assign_literal = .{
-                    .target = empty,
-                    .value = .{ .str_literal = .{ .backing = try store.insertString(""), .offset = 0, .len = 0 } },
-                    .next = undefined,
-                } });
-                return empty;
+                return try self.emptyValue(value.layout_idx);
             },
             .product => {
                 const product = ProductFields.of(store, self.layouts, local).?;
@@ -668,20 +706,12 @@ const Pass = struct {
                 }
                 for (0..count) |field_index| {
                     const field_layout = self.layouts.getStructFieldLayoutByOriginalIndex(struct_idx, @intCast(field_index));
-                    const field = try self.addLocal(.{ .layout_idx = field_layout });
                     const stored = self.narrowed(needed, product, @intCast(field_index), field_layout);
                     if (self.emptyFor(field_layout, stored)) {
-                        try self.define(if (self.layoutKind(field_layout) == .list)
-                            .{ .assign_list = .{ .target = field, .elems = .empty(), .next = undefined } }
-                        else
-                            .{ .assign_literal = .{
-                                .target = field,
-                                .value = .{ .str_literal = .{ .backing = try store.insertString(""), .offset = 0, .len = 0 } },
-                                .next = undefined,
-                            } });
-                        try fields.append(self.allocator, field);
+                        try fields.append(self.allocator, try self.emptyValue(field_layout));
                         continue;
                     }
+                    const field = try self.addLocal(.{ .layout_idx = field_layout });
                     try self.define(.{ .assign_ref = .{ .target = field, .op = .field(local, @intCast(field_index)), .next = undefined } });
                     try fields.append(self.allocator, try self.stripped(field, stored) orelse field);
                 }
@@ -719,10 +749,97 @@ const Pass = struct {
         return uses.map(&edge, self.store);
     }
 
-    /// Whether a list or string that nothing reads or measures is stored.
+    /// Whether a value of its own that nothing reads or measures is stored.
     fn emptyFor(self: *Pass, field_layout: layout_mod.Idx, uses: Use) bool {
-        const kind = self.layoutKind(field_layout);
-        return (kind == .list or kind == .str) and uses.read == 0 and uses.measured == 0;
+        return switch (self.layoutKind(field_layout)) {
+            .list, .str, .tag => uses.read | uses.measured == 0,
+            .plain, .opaque_rc, .product => false,
+            .unknown => unreachable,
+        };
+    }
+
+    /// Whether `emptyValue` can build a value of this layout.
+    fn canBeEmpty(self: *const Pass, layout_idx: layout_mod.Idx) bool {
+        const layout = self.layouts.getLayout(layout_idx);
+        return switch (layout.tag) {
+            .list => true,
+            .tag_union => self.emptyVariant(layout) != null,
+            .struct_ => {
+                const fields = self.layouts.getStructInfo(layout).fields;
+                for (0..fields.len) |position| {
+                    const field = fields.get(position);
+                    if (!field.is_padding and !self.canBeEmpty(field.layout)) return false;
+                }
+                return true;
+            },
+            .scalar => switch (layout.getScalar().tag) {
+                .str, .int, .frac => true,
+                .opaque_ptr, .vector => false,
+            },
+            .box, .box_of_zst, .list_of_zst, .closure, .erased_callable, .zst, .ptr, .hole, .dynamic => false,
+        };
+    }
+
+    /// The first variant of a tag union layout that has no payload, or whose
+    /// payload `emptyValue` can build.
+    fn emptyVariant(self: *const Pass, layout: layout_mod.Layout) ?u32 {
+        const variants = self.layouts.getTagUnionInfo(layout).variants;
+        for (0..variants.len) |variant| {
+            if (self.layouts.isZeroSized(self.layouts.getLayout(variants.get(variant).payload_layout))) return @intCast(variant);
+        }
+        for (0..variants.len) |variant| {
+            if (self.canBeEmpty(variants.get(variant).payload_layout)) return @intCast(variant);
+        }
+        return null;
+    }
+
+    /// Define, in `before`, a value of this layout that holds no allocation.
+    fn emptyValue(self: *Pass, layout_idx: layout_mod.Idx) Allocator.Error!LocalId {
+        const target = try self.addLocal(.{ .layout_idx = layout_idx });
+        try self.emptyInto(target);
+        return target;
+    }
+
+    fn emptyInto(self: *Pass, target: LocalId) Allocator.Error!void {
+        const layout_idx = self.store.getLocal(target).layout_idx;
+        const layout = self.layouts.getLayout(layout_idx);
+        switch (layout.tag) {
+            .list => try self.define(.{ .assign_list = .{ .target = target, .elems = .empty(), .next = undefined } }),
+            .tag_union => {
+                const variant = self.emptyVariant(layout).?;
+                const payload_layout = self.layouts.getTagUnionInfo(layout).variants.get(variant).payload_layout;
+                const payload: ?LocalId = if (self.layouts.isZeroSized(self.layouts.getLayout(payload_layout))) null else try self.emptyValue(payload_layout);
+                try self.define(.{ .assign_tag = .{ .target = target, .variant_index = variant, .discriminant = variant, .payload = payload, .next = undefined } });
+            },
+            .struct_ => {
+                const struct_idx = layout.getStruct().idx;
+                const all = self.layouts.getStructInfo(layout).fields;
+                var count: u32 = 0;
+                for (0..all.len) |position| count += @intFromBool(!all.get(position).is_padding);
+                const fields = try self.allocator.alloc(LocalId, count);
+                defer self.allocator.free(fields);
+                for (fields, 0..) |*field, index| field.* = try self.emptyValue(self.layouts.getStructFieldLayoutByOriginalIndex(struct_idx, @intCast(index)));
+                try self.define(.{ .assign_struct = .{ .target = target, .fields = try self.store.addLocalSpan(fields), .next = undefined } });
+            },
+            .scalar => try self.define(.{ .assign_literal = .{ .target = target, .value = try self.emptyScalar(layout_idx, layout.getScalar()), .next = undefined } }),
+            .box, .box_of_zst, .list_of_zst, .closure, .erased_callable, .zst, .ptr, .hole, .dynamic => unreachable,
+        }
+    }
+
+    fn emptyScalar(self: *Pass, layout_idx: layout_mod.Idx, scalar: layout_mod.Scalar) Allocator.Error!LIR.LiteralValue {
+        return switch (scalar.tag) {
+            .str => .{ .str_literal = .{ .backing = try self.store.insertString(""), .offset = 0, .len = 0 } },
+            .int => switch (scalar.getInt()) {
+                .u128, .i128 => .{ .i128_literal = try self.store.addStmtRow(LIR.I128Literal, .{ .value = 0, .layout_idx = layout_idx }) },
+                .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64 => .{ .i64_literal = .{ .value = 0, .layout_idx = layout_idx } },
+            },
+            .frac => switch (scalar.getFrac()) {
+                .f32 => .{ .f32_literal = 0 },
+                .f64 => .{ .f64_literal = 0 },
+                .dec => .{ .dec_literal = 0 },
+            },
+            .opaque_ptr, .vector => unreachable,
+        };
     }
 
     /// Whether `stripped` would leave some slot of `product` empty.
@@ -733,7 +850,7 @@ const Pass = struct {
             const stored = self.narrowed(uses, product, field.index, field.layout);
             switch (self.layoutKind(field.layout)) {
                 .list => if (stored.read == 0) return true,
-                .str => if (stored.read | stored.measured == 0) return true,
+                .str, .tag => if (stored.read | stored.measured == 0) return true,
                 .product => {
                     const nested = ProductFields{ .store = self.store, .layouts = self.layouts, .layout_idx = field.layout, .shape = null };
                     if (self.hasStrippable(nested, stored)) return true;
@@ -751,9 +868,17 @@ const Pass = struct {
         const def = self.definition(local) orelse return false;
         return switch (def.*) {
             .assign_list => |assign| assign.elems.isEmpty(),
+            .assign_tag => |assign| assign.payload == null or self.emptied(local),
             .assign_literal => true,
             else => false,
         };
+    }
+
+    /// Whether every use of `local` leaves it unread, so that
+    /// `emptyDefinition` defined it as holding nothing.
+    fn emptied(self: *const Pass, local: LocalId) bool {
+        const own = self.entries.items[self.index[@backingInt(local)]].use;
+        return own.read | own.measured == 0;
     }
 
     fn lowLevel(self: *Pass, target: LocalId, op: LIR.LowLevel, args: []const LocalId) Allocator.Error!LIR.CFStmt {
