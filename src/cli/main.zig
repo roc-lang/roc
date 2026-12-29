@@ -680,6 +680,9 @@ const EmbeddedTargetObjects = struct {
     /// they recurse (`builtins.stack_guard`).
     builtins_extern_stack_checked: ?[]const u8 = null,
     boxy_runtime_stack_checked: ?[]const u8 = null,
+    /// The wasm fast dev link's joint builtins and Boxy runtime object,
+    /// without stack checks, then with them.
+    wasm_dev: ?[2][]const u8 = null,
     /// The builtins and the Boxy runtime as one unit image
     /// (`backend.dev.UnitImage`, converted by src/build/support_image.zig),
     /// for the targets a fast dev link serves.
@@ -722,6 +725,7 @@ const EmbeddedTargetObjects = struct {
         if (target.toCpuArch() == .wasm32) {
             objects.builtins_extern_stack_checked = embedded(dir ++ "roc_builtins_extern_stack_checked.o");
             objects.boxy_runtime_stack_checked = embedded(dir ++ "roc_boxy_runtime_stack_checked.o");
+            objects.wasm_dev = .{ embedded(dir ++ "roc_wasm_dev.o"), embedded(dir ++ "roc_wasm_dev_stack_checked.o") };
         }
         switch (default_platform) {
             .none => {},
@@ -12007,15 +12011,12 @@ const WasmFastLink = struct {
             return error.UnsupportedTarget;
         }
 
-        // The compiler's embedded support objects, in the order today's
-        // link composes them, for each stack-check mode.
-        const embedded = EmbeddedTargetObjects.forTarget(target);
+        const runtime = EmbeddedTargetObjects.forTarget(target).wasm_dev.?;
         var variants: [2][]const wasm_host_image.SupportObject = undefined;
-        for (&variants, [_]bool{ false, true }) |*variant, stack_checks| {
-            const objects = try ctx.arena.alloc(wasm_host_image.SupportObject, 3);
+        for (&variants, runtime) |*variant, bytes| {
+            const objects = try ctx.arena.alloc(wasm_host_image.SupportObject, 2);
             objects[0] = .{ .name = "roc_compiler_rt_support.o", .bytes = WasmCompilerRtObject.forTarget(target) };
-            objects[1] = .{ .name = "roc_builtins.o", .bytes = if (stack_checks) embedded.builtins_extern_stack_checked.? else embedded.builtins_extern };
-            objects[2] = .{ .name = "roc_boxy_runtime.o", .bytes = (if (stack_checks) embedded.boxy_runtime_stack_checked else embedded.boxy_runtime) orelse return error.UnsupportedTarget };
+            objects[1] = .{ .name = "roc_wasm_dev.o", .bytes = bytes };
             variant.* = objects;
         }
 

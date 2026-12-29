@@ -41,7 +41,7 @@ const Allocator = std.mem.Allocator;
 
 const magic = "RBWU".*;
 /// Format version; bump whenever the encoding or its contents change.
-pub const format_version: u32 = 5;
+pub const format_version: u32 = 6;
 
 /// The alignment an image's bytes need in memory for `View`.
 pub const alignment: std.mem.Alignment = .@"16";
@@ -50,7 +50,7 @@ pub const alignment: std.mem.Alignment = .@"16";
 pub const SiteKind = enum(u8) {
     /// A function index in `call` (`R_WASM_FUNCTION_INDEX_LEB`).
     function_index_leb = 0,
-    /// A type index in `call_indirect` (`R_WASM_TYPE_INDEX_LEB`).
+    /// A signature in an indirect call or block type (`R_WASM_TYPE_INDEX_LEB`).
     type_index_leb = 1,
     /// A table slot in `i32.const` (`R_WASM_TABLE_INDEX_SLEB`).
     table_index_sleb = 2,
@@ -115,6 +115,9 @@ pub const ImportKind = enum(u8) {
 /// `Function.flags` bit: the function runs a stack check before anything
 /// else, so the check covers every call chain it starts.
 pub const function_checked: u32 = 1;
+/// `Function.flags` bit: an instruction needs the indirect function table,
+/// even if no function in this module has its address taken.
+pub const function_uses_table: u32 = 2;
 /// `FunctionExport.flags`, `DataExport.flags` and `Global.flags` bit: the
 /// definition is weak, so a strong definition of the same name wins.
 pub const definition_weak: u32 = 2;
@@ -134,6 +137,8 @@ pub const segment_zero_fill: u32 = 1;
 /// `Header.flags` bit: the unit's code checks stack bounds, and every
 /// function carries its stack frame facts.
 pub const image_stack_checks: u32 = 1;
+/// `Header.flags` bit: a host object explicitly keeps the table.
+pub const image_retains_table: u32 = 2;
 
 /// An optional signature index in four bytes: zero is absent, and any other
 /// word stores the index plus one. This file depends on `std` alone, so it
@@ -181,7 +186,7 @@ pub const Function = extern struct {
     frame_depth: u32,
     first_call: u32,
     call_count: u32,
-    /// `function_checked`.
+    /// `function_checked`, `function_uses_table`.
     flags: u32,
 };
 
@@ -362,7 +367,7 @@ pub const View = struct {
         if (!std.mem.eql(u8, &header.magic, &magic)) return error.InvalidImage;
         if (header.version != format_version) return error.InvalidImage;
         if (header.total_size != bytes.len) return error.InvalidImage;
-        if (header.flags & ~image_stack_checks != 0) return error.InvalidImage;
+        if (header.flags & ~(image_stack_checks | image_retains_table) != 0) return error.InvalidImage;
         try checkTable(bytes.len, header.types_offset, header.type_count, @sizeOf(Type));
         try checkRange(bytes.len, header.valtypes_offset, header.valtypes_size, 1);
         try checkTable(bytes.len, header.functions_offset, header.function_count, @sizeOf(Function));
@@ -399,7 +404,7 @@ pub const View = struct {
         for (self.functions()) |function| {
             try checkRange(code_bytes.len, function.body_offset, function.body_size, 1);
             if (function.type >= self.header.type_count) return error.InvalidImage;
-            if (function.flags & ~function_checked != 0) return error.InvalidImage;
+            if (function.flags & ~(function_checked | function_uses_table) != 0) return error.InvalidImage;
             try self.checkName(function.name);
             if (function.first_site != next_site) return error.InvalidImage;
             try checkRange(all_sites.len, function.first_site, function.site_count, 1);
@@ -539,6 +544,9 @@ pub const View = struct {
     /// Whether the unit's code checks stack bounds (`image_stack_checks`).
     pub fn stackChecks(self: View) bool {
         return self.header.flags & image_stack_checks != 0;
+    }
+    pub fn retainsTable(self: View) bool {
+        return self.header.flags & image_retains_table != 0;
     }
     pub fn types(self: View) []const Type {
         return table(Type, self.bytes, self.header.types_offset, self.header.type_count);
@@ -697,6 +705,7 @@ pub const Input = struct {
     /// Whether the unit's code checks stack bounds; every function then
     /// carries its frame facts.
     stack_checks: bool,
+    retains_table: bool = false,
     types: []const InputType,
     functions: []const InputFunction,
     segments: []const InputSegment,
@@ -849,7 +858,16 @@ pub fn encode(allocator: Allocator, input: Input) EncodeError![]align(alignment.
             .flags = if (function.checked) function_checked else 0,
         };
         try code_out.appendSlice(arena, function.body);
-        for (function.sites) |site| try sites_out.append(arena, siteRecord(site));
+        for (function.sites) |site| {
+            try sites_out.append(arena, siteRecord(site));
+            // MVP objects encode table zero literally: only the signature
+            // is relocated. The type immediate directly follows its opcode,
+            // so distinguish indirect calls from indexed block types here.
+            if (site.kind == .table_number_leb or (site.kind == .type_index_leb and switch (function.body[site.offset - 1]) {
+                0x11, 0x13 => true, // call_indirect, return_call_indirect
+                else => false,
+            })) out.flags |= function_uses_table;
+        }
         for (function.calls) |call| try calls_out.append(arena, .{ .target = call.target, .depth = call.depth, .target_kind = @backingInt(call.target_kind) });
         if (function.export_name) |export_name| {
             try exports_out.append(arena, .{ .name = try strings.add(export_name), .function = @intCast(index), .flags = 0 });
@@ -956,7 +974,8 @@ pub fn encode(allocator: Allocator, input: Input) EncodeError![]align(alignment.
     const header: Header = .{
         .magic = magic,
         .version = format_version,
-        .flags = if (input.stack_checks) image_stack_checks else 0,
+        .flags = (if (input.stack_checks) image_stack_checks else 0) |
+            (if (input.retains_table) image_retains_table else 0),
         .types_offset = types_offset,
         .type_count = try count32(types_out.len),
         .valtypes_offset = valtypes_offset,

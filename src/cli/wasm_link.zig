@@ -594,17 +594,26 @@ fn namesSynthetic(program: *const Program, synthetic: Synthetic) bool {
 }
 
 /// The composed module's signatures: each distinct shape once, in the
-/// order placed images first name them.
+/// order the layout first needs them. A placed image can have many more
+/// signatures than its reached code uses, particularly the support image.
 const Types = struct {
     arena: Allocator,
     by_shape: std.StringHashMapUnmanaged(u32) = .empty,
     shapes: std.ArrayList([]const u8) = .empty,
-    /// Per image of the walk, its types' composed indices.
-    maps: [][]u32,
+    /// Per image of the walk, the composed indices of its live types.
+    maps: [][]collections.OptionalU32,
 
-    fn add(self: *Types, view: View, local: u32) Allocator.Error!u32 {
+    fn intern(self: *Types, image: u32, view: View, local: u32) Allocator.Error!u32 {
+        const slot = &self.maps[image][local];
+        if (slot.get()) |index| return index;
         const signature = view.types()[local];
-        return self.addShape(view.params(signature), view.results(signature));
+        const index = try self.addShape(view.params(signature), view.results(signature));
+        slot.* = .some(index);
+        return index;
+    }
+
+    fn indexOf(self: *const Types, image: u32, local: u32) u32 {
+        return self.maps[image][local].get().?;
     }
 
     fn addShape(self: *Types, params: []const u8, results: []const u8) Allocator.Error!u32 {
@@ -779,6 +788,8 @@ const Layout = struct {
     /// Table slot of each composed function, or 0.
     slots: []u32 = &.{},
     table_size: u32 = 1,
+    /// A reference or export can require the table even without elements.
+    table_required: bool = false,
     /// The functions in the table, in slot order from slot 1.
     elements: std.ArrayList(u32) = .empty,
     /// The defined globals, in index order after the imported ones.
@@ -986,7 +997,10 @@ fn exportEntry(plan: *Layout, name: []const u8, target: Resolved) Allocator.Erro
             .memory_base => .{ .name = name, .kind = 3, .index = try baseGlobal(plan, &plan.memory_base_global, memory_base) },
             .table_base => .{ .name = name, .kind = 3, .index = try baseGlobal(plan, &plan.table_base_global, table_base) },
             .call_ctors => .{ .name = name, .kind = 0, .index = plan.ctors_function.get().? },
-            .indirect_function_table => .{ .name = name, .kind = 1, .index = 0 },
+            .indirect_function_table => blk: {
+                plan.table_required = true;
+                break :blk .{ .name = name, .kind = 1, .index = 0 };
+            },
             .stack_low, .stack_high, .heap_base, .heap_end, .data_end, .global_base, .dso_handle => .{ .name = name, .kind = 3, .index = try plan.defineGlobal(.{ .valtype = 0x7f, .mutable = false, .init = syntheticAddress(plan, synthetic) }) },
         },
         .external, .weak_undefined, .missing => unreachable, // `reachExport` resolves an export to a definition or a synthetic symbol only
@@ -1026,14 +1040,14 @@ fn planLayout(arena: Allocator, program: *Program, mode: Mode, config: ?ModuleCo
         .arena = arena,
         .mode = mode,
         .program = program,
-        .types = .{ .arena = arena, .maps = try arena.alloc([]u32, items.len) },
+        .types = .{ .arena = arena, .maps = try arena.alloc([]collections.OptionalU32, items.len) },
         .placements = try arena.alloc(Placement, items.len),
     };
     for (program.order) |image| {
         const view = items[image].view;
-        const map = try arena.alloc(u32, view.types().len);
-        for (map, 0..) |*slot, local| slot.* = try plan.types.add(view, @intCast(local));
-        plan.types.maps[image] = map;
+        plan.types.maps[image] = try arena.alloc(collections.OptionalU32, view.types().len);
+        @memset(plan.types.maps[image], .none);
+        if (view.retainsTable()) plan.table_required = true;
         plan.placements[image] = .{
             .functions = try arena.alloc(collections.OptionalU32, view.functions().len),
             .segments = try arena.alloc(collections.OptionalU32, view.segments().len),
@@ -1060,7 +1074,7 @@ fn planLayout(arena: Allocator, program: *Program, mode: Mode, config: ?ModuleCo
                 const field = view.name(import.field);
                 const type_index: u32 = if (wanted == .function) blk: {
                     const import_type = import.type.get() orelse base.invariant("wasm fast dev link invariant violated: the embedder import {s} has no signature", .{field});
-                    break :blk plan.types.maps[image][import_type];
+                    break :blk try plan.types.intern(image, view, import_type);
                 } else 0;
                 const key = try std.fmt.allocPrint(arena, "{d}\x00{s}\x00{s}", .{ @backingInt(wanted), module_name, field });
                 const weak = import.flags & WasmUnitImage.import_weak != 0;
@@ -1096,11 +1110,21 @@ fn planLayout(arena: Allocator, program: *Program, mode: Mode, config: ?ModuleCo
     // in its order, then the constructor caller, then a stub for each weak
     // function nothing defines, by name in placement order.
     for (program.order) |image| {
-        for (plan.placements[image].functions, 0..) |*slot, local| {
+        const view = items[image].view;
+        for (plan.placements[image].functions, view.functions(), 0..) |*slot, function, local| {
             if (!program.reached(image, @intCast(local))) {
                 slot.* = .none;
                 continue;
             }
+            _ = try plan.types.intern(image, view, function.type);
+            // Both indirect calls and indexed block types have type sites.
+            // Their signatures need not occur on any function or import.
+            for (view.functionSites(function)) |site| {
+                if (site.kind == @backingInt(WasmUnitImage.SiteKind.type_index_leb)) {
+                    _ = try plan.types.intern(image, view, site.target);
+                }
+            }
+            if (function.flags & WasmUnitImage.function_uses_table != 0) plan.table_required = true;
             slot.* = .some(plan.functionCount());
             try plan.defined.append(arena, .{ .image = .{ .image = image, .local = @intCast(local) } });
         }
@@ -1124,7 +1148,7 @@ fn planLayout(arena: Allocator, program: *Program, mode: Mode, config: ?ModuleCo
             const gop = try stubs.getOrPut(arena, name);
             if (!gop.found_existing) {
                 gop.value_ptr.* = plan.functionCount();
-                try plan.defined.append(arena, .{ .stub = .{ .type = plan.types.maps[image][import_type], .name = try std.fmt.allocPrint(arena, "undefined_weak:{s}", .{name}) } });
+                try plan.defined.append(arena, .{ .stub = .{ .type = try plan.types.intern(image, view, import_type), .name = try std.fmt.allocPrint(arena, "undefined_weak:{s}", .{name}) } });
             }
             slot.* = .some(gop.value_ptr.*);
         }
@@ -1349,7 +1373,7 @@ fn stackRooms(arena: Allocator, plan: *const Layout) Allocator.Error![]u64 {
         };
         if (program.items[ref.image].side() != .app) continue;
         const view = program.items[ref.image].view;
-        const type_index = plan.types.maps[ref.image][view.functions()[ref.local].type];
+        const type_index = plan.types.indexOf(ref.image, view.functions()[ref.local].type);
         const gop = try table_by_type.getOrPut(arena, type_index);
         if (!gop.found_existing) gop.value_ptr.* = .empty;
         try gop.value_ptr.append(arena, function - first);
@@ -1377,7 +1401,7 @@ fn stackRooms(arena: Allocator, plan: *const Layout) Allocator.Error![]u64 {
                     // weak function's stub traps.
                     .synthetic, .external, .weak_undefined, .missing => {},
                 },
-                .type => if (table_by_type.get(plan.types.maps[ref.image][call.target])) |targets| {
+                .type => if (table_by_type.get(plan.types.indexOf(ref.image, call.target))) |targets| {
                     for (targets.items) |callee| try edges.append(arena, .{ .callee = callee, .depth = call.depth });
                 },
                 .data, .global => unreachable, // `View` admits only function, import and signature callees
@@ -1514,7 +1538,10 @@ fn moduleSections(arena: Allocator, plan: *Layout, exports: []const ExportEntry,
     const defined_count = plan.defined.items.len;
     var function_payload: u64 = if (defined_count == 0) 0 else lebSize(defined_count);
     for (plan.defined.items) |ref| function_payload += lebSize(definedType(plan, ref));
-    const table_payload: u64 = 1 + 1 + 1 + lebSize(plan.table_size) + lebSize(plan.table_size);
+    const table_payload: u64 = if (plan.table_required or plan.elements.items.len != 0)
+        1 + 1 + 1 + lebSize(plan.table_size) + lebSize(plan.table_size)
+    else
+        0;
     const memory_payload: u64 = if (config.import_memory) 0 else 1 + memoryLimitsSize(plan.memory);
     var global_payload: u64 = if (plan.globals.items.len == 0) 0 else lebSize(plan.globals.items.len);
     for (plan.globals.items) |global| global_payload += 2 + initExprSize(global);
@@ -1616,13 +1643,15 @@ fn moduleSections(arena: Allocator, plan: *Layout, exports: []const ExportEntry,
         out.leb(defined_count);
         for (plan.defined.items) |ref| out.leb(definedType(plan, ref));
     }
-    out.byte(4);
-    out.leb(table_payload);
-    out.leb(1);
-    out.byte(0x70);
-    out.byte(1);
-    out.leb(plan.table_size);
-    out.leb(plan.table_size);
+    if (table_payload != 0) {
+        out.byte(4);
+        out.leb(table_payload);
+        out.leb(1);
+        out.byte(0x70);
+        out.byte(1);
+        out.leb(plan.table_size);
+        out.leb(plan.table_size);
+    }
     if (memory_payload != 0) {
         out.byte(5);
         out.leb(memory_payload);
@@ -1766,7 +1795,7 @@ fn writeInitExpr(out: *Writer, global: Layout.GlobalDef) void {
 
 fn definedType(plan: *const Layout, ref: Layout.DefinedRef) u32 {
     return switch (ref) {
-        .image => |found| plan.types.maps[found.image][plan.program.items[found.image].view.functions()[found.local].type],
+        .image => |found| plan.types.indexOf(found.image, plan.program.items[found.image].view.functions()[found.local].type),
         .ctors => plan.types.find(&.{}, &.{}).?,
         .stub => |stub| stub.type,
         .wrapper => |wrapper| wrapper.type,
@@ -1974,7 +2003,7 @@ fn siteValue(plan: *const Layout, image: u32, site: WasmUnitImage.Site, room: u6
         .function_index_leb => functionTarget(placement, target_kind, site.target),
         .table_index_sleb, .table_index_i32 => if (weak_undefined) 0 else plan.slots[functionTarget(placement, target_kind, site.target)],
         .table_index_rel_sleb => (if (weak_undefined) 0 else plan.slots[functionTarget(placement, target_kind, site.target)]) -% table_base,
-        .type_index_leb => plan.types.maps[image][site.target],
+        .type_index_leb => plan.types.indexOf(image, site.target),
         .global_index_leb => switch (target_kind) {
             .global => placement.globals[site.target],
             .import => placement.imports[site.target].get().?,
@@ -2478,7 +2507,7 @@ fn objectReloc(plan: *const Layout, image: u32, site: WasmUnitImage.Site, room: 
         .data => symbols.segments[image][site.target].get().?,
         .import => symbols.imports[image][site.target].get().?,
         .global => symbols.global_base + (placement.globals[site.target] - plan.global_externals),
-        .type => plan.types.maps[image][site.target],
+        .type => plan.types.indexOf(image, site.target),
     };
     return switch (kind) {
         .function_index_leb => .{ .type = 0, .offset = 0, .index = symbol, .addend = null },
@@ -2508,7 +2537,7 @@ fn objectFieldValue(plan: *const Layout, image: u32, site: WasmUnitImage.Site) u
             .import => placement.imports[site.target].get().?,
             .data, .type, .global => unreachable, // `View` admits only function targets for function sites
         },
-        .type_index_leb => plan.types.maps[image][site.target],
+        .type_index_leb => plan.types.indexOf(image, site.target),
         .global_index_leb => switch (target_kind) {
             .global => placement.globals[site.target],
             .import => placement.imports[site.target].get().?,
@@ -2692,9 +2721,12 @@ test "a composed module places the reached code and data and patches every site"
     var module = try WasmModule.preload(allocator, outputs[0], .executable);
     defer module.deinit();
     // The canary only dead host code names is not imported, and the
-    // support code nothing reaches is not placed.
+    // support code nothing reaches is not placed. The canary's void
+    // signature is dead too.
     try std.testing.expectEqual(@as(usize, 0), module.imports.items.len);
     try std.testing.expectEqual(@as(usize, 2), module.function_offsets.items.len);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 0x60, 0, 1, 0x7f }, try testSection(outputs[0], 1));
+    try std.testing.expect(!module.has_table);
     var exported_main = false;
     for (module.exports.items) |entry| {
         if (std.mem.eql(u8, entry.name, "wasm_main")) exported_main = true;
@@ -2781,6 +2813,79 @@ fn testExportIndex(module: *const WasmModule, name: []const u8) error{TestUnexpe
     return error.TestUnexpectedResult;
 }
 
+test "live imports, definitions, block types and implicit-table calls share the compact type space" {
+    const allocator = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // `run` takes the result of `seed` through a typed block. `invoke`
+    // calls slot zero with an i64 argument. Neither site's type appears
+    // on a function. The host also carries an unused signature.
+    const host = try WasmUnitImage.encode(arena, .{
+        .stack_checks = false,
+        .types = &.{
+            .{ .params = &.{0x7f}, .results = &.{0x7f} },
+            .{ .params = &.{0x7e}, .results = &.{} },
+            .{ .params = &.{0x7c}, .results = &.{} },
+            .{ .params = &.{}, .results = &.{} },
+            .{ .params = &.{}, .results = &.{0x7f} },
+        },
+        .functions = &.{
+            .{
+                .body = try testBody(arena, &.{ &.{0x10}, &test_zero_leb, &.{0x02}, &test_zero_leb, &.{ 0x0b, 0x1a, 0x0b } }),
+                .type = 3,
+                .export_name = "run",
+                .sites = &.{
+                    .{ .offset = 2, .kind = .function_index_leb, .target_kind = .import, .target = 0, .addend = 0 },
+                    .{ .offset = 8, .kind = .type_index_leb, .target_kind = .type, .target = 0, .addend = 0 },
+                },
+            },
+            .{
+                .body = try testBody(arena, &.{ &.{ 0x42, 0, 0x41, 0, 0x11 }, &test_zero_leb, &.{ 0, 0x0b } }),
+                .type = 3,
+                .export_name = "invoke",
+                .sites = &.{.{ .offset = 6, .kind = .type_index_leb, .target_kind = .type, .target = 1, .addend = 0 }},
+            },
+        },
+        .segments = &.{},
+        .data_exports = &.{},
+        .table_requests = &.{},
+        .imports = &.{.{ .module = "env", .name = "seed", .kind = .function, .type = .some(4) }},
+    });
+    const units = [_]View{try View.init(try testIdleImage(arena, arena, "unused"))};
+    const inputs: Inputs = .{
+        .host = try View.init(host),
+        .support = try View.init(try testIdleImage(arena, arena, "support")),
+        .units = &units,
+        .root = 0,
+        .app_public = &.{},
+        .provides = &.{},
+        .hosted = &.{},
+    };
+    const run = try testComposeModule(allocator, arena, inputs, &.{"run"});
+    try std.testing.expectError(error.TestUnexpectedResult, testSection(run, 4));
+    try std.testing.expectEqualSlices(u8, &.{ 3, 0x60, 0, 1, 0x7f, 0x60, 0, 0, 0x60, 1, 0x7f, 1, 0x7f }, try testSection(run, 1));
+
+    const exported = try testComposeModule(allocator, arena, inputs, &.{ "run", "__indirect_function_table" });
+    try std.testing.expectEqualSlices(u8, &.{ 1, 0x70, 1, 1, 1 }, try testSection(exported, 4));
+    try std.testing.expectError(error.TestUnexpectedResult, testSection(exported, 9));
+
+    const both = try testComposeModule(allocator, arena, inputs, &.{ "run", "invoke" });
+    var module = try WasmModule.preload(allocator, both, .executable);
+    defer module.deinit();
+    try std.testing.expect(module.has_table);
+    try std.testing.expectError(error.TestUnexpectedResult, testSection(both, 9));
+    try std.testing.expectEqual(4, module.func_types.items.len);
+    try std.testing.expectEqual(0, module.imports.items[0].type_idx);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 1 }, module.func_type_indices.items);
+    var cursor: usize = 8;
+    try std.testing.expectEqual(2, try WasmModule.readI32(try testFunctionBody(&module, 0), &cursor));
+    cursor = 6;
+    try std.testing.expectEqual(3, try WasmModule.readU32(try testFunctionBody(&module, 1), &cursor));
+    try std.testing.expectEqualSlices(WasmModule.ValType, &.{.i64}, module.func_types.items[3].params);
+}
+
 test "__table_base is 1 wherever it appears, and a relative table index is the slot minus it" {
     if (comptime @import("builtin").os.tag != .linux) return error.SkipZigTest;
     const allocator = std.testing.allocator;
@@ -2847,6 +2952,7 @@ test "__table_base is 1 wherever it appears, and a relative table index is the s
     try std.testing.expectEqual(@as(i32, @intCast(table_base)), try WasmModule.readI32(globals, &cursor));
     // `target` takes the first slot after the null one: its relative index
     // plus the base is its absolute index.
+    try std.testing.expectEqualSlices(u8, &.{ 1, 0x70, 1, 2, 2 }, try testSection(bytes, 4));
     cursor = 8;
     const relative = try WasmModule.readI32(body, &cursor);
     cursor = 16;
@@ -3087,6 +3193,10 @@ test "a composed object relocates every site and does not depend on the units' o
     var module = try WasmModule.preload(allocator, objects[0], .relocatable_for_image);
     defer module.deinit();
     const symbols = module.linking.symbol_table.items;
+    // Archives leave the table to the final linker, which must not strip
+    // its symbol even if no indirect call takes its number (#14646).
+    const table = module.findSymbolByNameAndKind("__indirect_function_table", .table).?;
+    try std.testing.expect(symbols[table].flags & WasmLinking.SymFlag.NO_STRIP != 0);
     // Only `roc_main` is global; `helper` and the segments are local.
     var globals: usize = 0;
     for (symbols) |symbol| {

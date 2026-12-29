@@ -39783,7 +39783,8 @@ by composing images, with no LLD on the module path (`wasm_link.zig`). Two
 images join the units, each converted once from a `wasm-ld -r` composition
 (`backend.wasm.ObjectImage`) and filed under the `prelinked_host` family as
 a wasm record (`wasm_host_image.zig`): the support image (compiler-rt, the
-builtins, the Boxy runtime and the stack support functions for the target
+builtins and Boxy runtime compiled together so their private helpers and
+host operations have one identity, and the stack support functions for the target
 and stack-check mode, keyed by those and the objects' digests) and, for a
 module, the host image (the platform's link inputs, keyed by the target, the
 link items, the inputs' digests or bundle hash and the platform's declared
@@ -39808,8 +39809,12 @@ code names. Index spaces
 follow placement order (host, support, units by content digest; within an
 image, its order), memory follows `linker.wasmStackLayout` with initialized
 segments first and zero-filled ones after (emitted as zeros only when memory
-may not start zeroed), as one active data segment, and the table holds every
-reached function a table site names. Every section's size is known before a
+may not start zeroed), as one active data segment. Only signatures of placed
+functions, imports and type sites (including indexed block types) enter the
+composed type space. A finished module needs a table only for its elements,
+instructions using it, or a host retention or export. An indirect call can
+require table zero even without a table-number relocation or any elements.
+Every section's size is known before a
 byte is written; bodies and segments are copied and patched in place in
 parallel tasks, and with stack checks `StackRoom.programRooms` fills each
 check's room from the images' frame data over the composed call graph. A

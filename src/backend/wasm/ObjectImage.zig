@@ -133,6 +133,7 @@ pub fn convert(gpa: Allocator, bytes: []const u8, options: Options, unsupported:
             const entry = code_relocs[reloc_index];
             if (entry.getOffset() < body_start) return error.InvalidSection;
             const site = try siteOf(entry, entry.getOffset() - body_start, false, symbols, import_count, global_import_count, &types, &imports, check_relocs.contains(reloc_index), unsupported);
+            if (site.kind == .type_index_leb and site.offset == 0) return error.InvalidSection;
             if (site.offset + 5 > body.len or !paddedLeb(body[site.offset..][0..5])) {
                 unsupported.* = .unpadded_site;
                 return error.UnsupportedObject;
@@ -201,11 +202,15 @@ pub fn convert(gpa: Allocator, bytes: []const u8, options: Options, unsupported:
     var aliases: std.ArrayList(WasmUnitImage.InputFunctionExport) = .empty;
     var data_exports: std.ArrayList(WasmUnitImage.InputDataExport) = .empty;
     var roots: std.AutoArrayHashMapUnmanaged(u32, void) = .empty;
+    var retains_table = false;
     for (symbols) |symbol| {
-        if (symbol.isUndefined()) continue;
-        const weak = symbol.flags & WasmLinking.SymFlag.BINDING_WEAK != 0;
         const exported = symbol.flags & WasmLinking.SymFlag.EXPORTED != 0;
         const retained = exported or symbol.flags & WasmLinking.SymFlag.NO_STRIP != 0;
+        // The linker supplies the table, so its symbol may be undefined
+        // even when a host explicitly requires it.
+        if (options.retain and symbol.kind == .table and retained) retains_table = true;
+        if (symbol.isUndefined()) continue;
+        const weak = symbol.flags & WasmLinking.SymFlag.BINDING_WEAK != 0;
         switch (symbol.kind) {
             .function => {
                 if (symbol.index < import_count or symbol.index - import_count >= function_count) return error.InvalidSection;
@@ -299,6 +304,7 @@ pub fn convert(gpa: Allocator, bytes: []const u8, options: Options, unsupported:
 
     return WasmUnitImage.encode(gpa, .{
         .stack_checks = options.stack_checks,
+        .retains_table = retains_table,
         .types = types.list.items,
         .functions = functions,
         .segments = segments,
@@ -634,6 +640,22 @@ test "a relocatable object converts to an image of its functions, exports and si
         const again = try convert(allocator, object, .{ .stack_checks = stack_checks, .retain = false }, &unsupported);
         defer allocator.free(again);
         try std.testing.expectEqualSlices(u8, image, again);
+    }
+}
+
+test "only a host's retained table is a root without any references" {
+    const allocator = std.testing.allocator;
+    var module = WasmModule.init(allocator);
+    defer module.deinit();
+    const table = try module.addTableImportWithSymbol();
+    module.linking.symbol_table.items[table.raw()].flags |= WasmLinking.SymFlag.NO_STRIP;
+    const object = try module.encodeRelocatable(allocator);
+    defer allocator.free(object);
+    for ([_]bool{ false, true }) |retain| {
+        var unsupported: ?Unsupported = null;
+        const image = try convert(allocator, object, .{ .stack_checks = false, .retain = retain }, &unsupported);
+        defer allocator.free(image);
+        try std.testing.expectEqual(retain, (try WasmUnitImage.View.init(image)).retainsTable());
     }
 }
 

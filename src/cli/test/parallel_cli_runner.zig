@@ -734,6 +734,7 @@ const CustomCase = enum {
     issue_12294_cached_capturing_closures,
     issue_11627_static_data_names_cache,
     issue_10733_wasm_boxy_dev_sealed_object,
+    issue_14483_wasm_shared_support,
     issue_12029_wasm_boxy_tail_calls,
     wasm_units_warm,
     wasm_fast_link_parity,
@@ -998,6 +999,7 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .wasm32v1_vector_lowering,
         .wasm32_mask_compare_nonconstant,
         .issue_10733_wasm_boxy_dev_sealed_object,
+        .issue_14483_wasm_shared_support,
         .issue_12029_wasm_boxy_tail_calls,
         .wasm_units_warm,
         .wasm_fast_link_parity,
@@ -6999,6 +7001,7 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "issue 13542: a program that needs a 4 GiB memory above a global_base is reported (dev, wasm-ld link)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "build", "--target=wasm32", "--opt=dev", "--no-cache", "--wasm-stack-size=4294901760" }, .roc_file = "test/wasm/reserved_low_memory_no_maximum/app.roc", .exit = .{ .code = 1 }, .contains = &.{ .{ .stream = .stderr, .text = "wasm memory configuration" }, .{ .stream = .stderr, .text = "memory_too_large (needs 4294967296, configured 4294901760)" } }, .not_contains = &.{ .{ .stream = .stdout, .text = "successfully building" }, .{ .stream = .stderr, .text = "linker failed" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13542: a program that needs a 4 GiB memory above a global_base is reported (dev, composed link)", .backend = .dev, .skip = wasm_composed_link_skip, .body = .{ .command = .{ .args = &.{ "build", "--target=wasm32", "--opt=dev", "--specialize=no", "--wasm-stack-size=4294901760" }, .roc_file = "test/wasm/reserved_low_memory_no_maximum/app.roc", .exit = .{ .code = 1 }, .contains = &.{ .{ .stream = .stderr, .text = "wasm memory configuration" }, .{ .stream = .stderr, .text = "memory_too_large (needs 4294967296, configured 4294901760)" } }, .not_contains = &.{ .{ .stream = .stdout, .text = "successfully building" }, .{ .stream = .stderr, .text = "linker failed" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 10733: dev wasm32 emits a valid sealed Boxy object", .backend = .dev, .body = .{ .custom = .issue_10733_wasm_boxy_dev_sealed_object } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14483: wasm32 dev builtins and Boxy share private helpers", .backend = .dev, .body = .{ .custom = .issue_14483_wasm_shared_support } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12029: boxy tail calls run in constant stack on wasm32 (dev)", .timeout_ms = 600_000, .backend = .dev, .body = .{ .custom = .issue_12029_wasm_boxy_tail_calls } },
     .{ .id = 0, .suite = .subcommands, .name = "a warm wasm32 build of test/wasm/boxy_generic_tail_calls_app.roc restores every wasm unit (dev)", .timeout_ms = 600_000, .backend = .dev, .body = .{ .custom = .wasm_units_warm } },
     .{ .id = 0, .suite = .subcommands, .name = "test/wasm apps linked by composing images run as the LLD-linked builds do (dev)", .timeout_ms = 1_800_000, .backend = .dev, .body = .{ .custom = .wasm_fast_link_parity } },
@@ -8818,6 +8821,7 @@ fn runCustomCase(
         .ctfe_cached_needs_dependencies => customCtfeCachedNeedsDependencies(io, allocator, &env, &timer, timeout_ms),
         .literal_root_rejected_every_build => customLiteralRootRejectedEveryBuild(io, allocator, &env, &timer, timeout_ms),
         .issue_10733_wasm_boxy_dev_sealed_object => customIssue10733WasmBoxyDevSealedObject(io, allocator, &env, &timer, timeout_ms),
+        .issue_14483_wasm_shared_support => customIssue14483WasmSharedSupport(io, allocator, &env, &timer, timeout_ms),
         .issue_12029_wasm_boxy_tail_calls => customIssue12029WasmBoxyTailCalls(io, allocator, &env, &timer, timeout_ms),
         .wasm_units_warm => customWasmUnitsWarm(io, allocator, &env, &timer, timeout_ms),
         .wasm_fast_link_parity => customWasmFastLinkParity(io, allocator, &env, &timer, timeout_ms),
@@ -17229,6 +17233,48 @@ fn customIssue10733WasmBoxyDevSealedObject(
     return null;
 }
 
+/// The fast dev link's only custom section is the debug name section. Count
+/// definitions here, not calls: both sets of entry points use these helpers.
+fn customIssue14483WasmSharedSupport(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+) ?TestResult {
+    const path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "shared-support.wasm" }) catch |err|
+        return customInfraFailure(allocator, timer, "allocate wasm path: {}", .{err});
+    const output_arg = outputArg(allocator, path) catch |err|
+        return customInfraFailure(allocator, timer, "allocate wasm output argument: {}", .{err});
+    if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
+        .args = &.{ "build", "--target=wasm32", "--opt=dev", "--specialize=no", "--debug", "--no-cache", output_arg },
+        .roc_file = "test/wasm/issue_14483_shared_support.roc",
+    })) |failure| return failure;
+    if (validateWasmOutput(io, allocator, timer, path)) |failure| return failure;
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .unlimited) catch |err|
+        return customInfraFailure(allocator, timer, "read wasm module: {}", .{err});
+    const names = wasmSectionPayload(bytes, 0) catch |err|
+        return customFailure(allocator, timer, "failed to read wasm names: {}", .{err});
+    const section = names orelse return customFailure(allocator, timer, "missing wasm name section", .{});
+    for ([_][]const u8{
+        "in_process_host.symbolAlloc",
+        "in_process_host.symbolRealloc",
+        "in_process_host.symbolDealloc",
+        "in_process_host.symbolCrashed",
+        "in_process_host.symbolDbg",
+        "in_process_host.symbolExpectFailed",
+        "in_process_host.missingHostedFn",
+        "utils.crashAllocationTooLarge",
+        "erased_callable.decrefFrameOrSlot",
+        "list.RocList.reallocate",
+        "list.RocList.cloneShared",
+    }) |helper| {
+        const copies = std.mem.count(u8, section, helper);
+        if (copies != 1) return customFailure(allocator, timer, "expected one wasm support helper {s}, found {d}", .{ helper, copies });
+    }
+    return null;
+}
+
 /// The payload of the first section with id `wanted`, or null when the
 /// module has none.
 fn wasmSectionPayload(bytes: []const u8, wanted: u8) (std.Io.Reader.TakeLeb128Error || error{InvalidWasmHeader})!?[]const u8 {
@@ -17429,6 +17475,7 @@ const wasm_parity_apps = [_]WasmParityApp{
     .{ .app = "test/wasm/issue_12782_i128_narrow_static_lib_app.roc" },
     .{ .app = "test/wasm/issue_12785_big_record_match_static_lib_app.roc" },
     .{ .app = "test/wasm/issue_12787_derived_parser_static_lib_app.roc" },
+    .{ .app = "test/wasm/issue_14483_shared_support.roc" },
     .{ .app = "test/wasm/iter_for_noiter_static_lib_app.roc" },
     .{ .app = "test/wasm/iter_for_static_lib_app.roc" },
     .{ .app = "test/wasm/iter_list_hoist_static_lib_app.roc" },

@@ -7887,6 +7887,18 @@ fn addMainExe(
         // linked instead of them when a platform reserves low memory (see
         // `src/builtins/stack_guard.zig`).
         if (cross_is_wasm) {
+            // Only the fast dev link needs both sets of entry points.
+            // Compiling them together gives them one copy of each local
+            // definition, which wasm-ld -r cannot share across objects.
+            for ([_]bool{ false, true }) |stack_checks| {
+                const name = if (stack_checks) "roc_wasm_dev_stack_checked" else "roc_wasm_dev";
+                const support = addBoxyRuntimeObject(b, roc_modules, b.fmt("{s}_{s}", .{ name, cross_target.name }), "src/boxy_runtime/wasm_dev.zig", cross_resolved_target, stack_checks);
+                const options = b.addOptions();
+                options.addOption(bool, "stack_checks", stack_checks);
+                support.root_module.addOptions("wasm_dev_options", options);
+                _ = embedded_assets.addCopyFile(support.getEmittedBin(), b.pathJoin(&.{ "targets", cross_target.name, b.fmt("{s}.o", .{name}) }));
+            }
+
             const checked_builtins_obj = addBuiltinsObject(b, roc_modules, b.fmt("roc_builtins_extern_stack_checked_{s}", .{cross_target.name}), "src/builtins/extern_static_lib_stack_checked.zig", cross_resolved_target, optimize, cross_bundle_compiler_rt, true);
             embedded_digests.addArg(b.fmt("builtins_extern_stack_checked_{s}", .{cross_target.name}));
             embedded_digests.addFileArg(checked_builtins_obj.getEmittedBin());
