@@ -422,7 +422,7 @@ const SharedPlaces = struct { help: u64, table: u64 };
 /// `second`'s, arriving in that order or the other way around, each unit's
 /// regions at the same addresses either way. Check that every reference in
 /// both reaches one copy of what they share, and return where those are.
-fn linkSharing(allocator: Allocator, case: SharingCase, first: UnitImage.View, second: UnitImage.View, reversed: bool) !SharedPlaces {
+fn linkSharing(allocator: Allocator, case: SharingCase, first: UnitImage.View, second: UnitImage.View, reversed: bool) (Allocator.Error || error{ TestExpectedEqual, TestUnexpectedResult })!SharedPlaces {
     const images: [2]unit_walk.ImageInput = if (reversed) .{ .{ .view = second }, .{ .view = first } } else .{ .{ .view = first }, .{ .view = second } };
     // Bases with different low bits, so a page offset that is not fixed
     // again reads the wrong address.
