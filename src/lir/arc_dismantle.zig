@@ -5172,7 +5172,7 @@ const PartCalls = struct {
     fn receivesSome(self: *const PartCalls, read: Read, bit: u64, stmt: LIR.CFStmtId, operand: LIR.LocalId) bool {
         if (self.in_union or read.boxable or !partMoves(self.store, self.layouts, bit, operand)) return false;
         const received = self.reads(read, bit, stmt);
-        return received != 0 and received != bit;
+        return received != bit;
     }
 };
 
@@ -7854,6 +7854,17 @@ fn computeInto(
         // reaches the base. Owning a caller's parameter can end the borrowed
         // entry lifetime its own tail arguments rely on, so this runs to a
         // fixpoint; positions only ever become owned.
+        // A position no refcounted slot of which is read needs only the
+        // argument's bytes, so the frame it lives in can go first.
+        read_summary.settleUnread(solution, scc_procs);
+        for (scc_procs) |proc_index| {
+            for (solution.tailCallsOfMut(@fromBackingInt(proc_index))) |*tail_call| {
+                const callee = @backingInt(store.getCFStmtImmediate(tail_call.stmt).assign_call.proc);
+                for (read_summary.entriesOf(callee)) |entry| {
+                    if (!entry.reads_some) tail_call.bytes_only_params |= arc_sig.paramBit(entry.position).?;
+                }
+            }
+        }
         var tail_owned_changed = true;
         while (tail_owned_changed) {
             tail_owned_changed = false;

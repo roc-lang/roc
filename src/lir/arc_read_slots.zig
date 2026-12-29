@@ -152,6 +152,9 @@ pub const Entry = struct {
     /// The slots an owned emission moves or releases together, as dismantling
     /// committed them, so that it reads all of a set holding a slot it reads.
     joined: std.ArrayList(u64) = .empty,
+    /// Whether the procedure, or one it forwards the parameter to, may read
+    /// some refcounted slot of it (`settleUnread`).
+    reads_some: bool = true,
 
     /// Whether the procedure never reads some refcounted slot of `param`,
     /// the entry's parameter.
@@ -510,6 +513,32 @@ pub const Summary = struct {
             return null;
         const slots = ParamSlots.of(store, layouts, call, position) orelse return null;
         return slots.read(store, reads);
+    }
+
+    /// Decide which parameters of one call-graph component no emission reads a
+    /// refcounted slot of (`Entry.reads_some`), before the component's
+    /// signatures are final. Owning a position only adds the slots stored
+    /// beside one already read, so a position that reads none here reads none
+    /// in its published mask.
+    pub fn settleUnread(self: *Summary, solution: *const arc_solve.Solution, procs: []const u32) void {
+        for (procs) |proc_index| {
+            for (self.entriesOf(proc_index)) |*entry| entry.reads_some = entry.mask != 0 or lentBack(solution, proc_index, entry.position);
+        }
+        var changed = true;
+        while (changed) {
+            changed = false;
+            for (procs) |proc_index| {
+                for (self.first_entry[proc_index]..self.first_entry[proc_index + 1]) |entry_index| {
+                    const entry = &self.entries.items[entry_index];
+                    if (entry.reads_some) continue;
+                    for (self.forwards.group(entry_index)) |forward| {
+                        const target = &self.entries.items[forward.to];
+                        if (if (self.states[target.proc] == .published) target.mask != 0 else target.reads_some) entry.reads_some = true;
+                    }
+                    if (entry.reads_some) changed = true;
+                }
+            }
+        }
     }
 
     /// Solve the masks of the procedures of one call-graph component, whose

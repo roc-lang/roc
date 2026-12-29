@@ -176,9 +176,10 @@ pub const TailCallLifetime = struct {
     /// Each argument's anchoring parameter position, absent when the
     /// argument has no anchor.
     anchor_params: [arc_sig.tracked_param_count]collections.OptionalU8 = @splat(.none),
-    /// The callee positions that hold a demand hole. The callee reads only
-    /// the bytes it is passed there, never an allocation they name, so the
-    /// caller may release the argument before its frame is replaced
+    /// The callee positions that hold a demand hole, or no refcounted slot of
+    /// which the callee reads (design.md "Borrowed Read Slots"). The callee
+    /// reads only the bytes it is passed there, never an allocation they name,
+    /// so the caller may release the argument before its frame is replaced
     /// (design.md "Specialization By Demand").
     bytes_only_params: arc_sig.ParamMask = 0,
 
@@ -833,6 +834,13 @@ pub const Solution = struct {
         const offset = self.tail_call_offsets[index];
         const len = self.tail_call_lens[index];
         return self.tail_calls[offset..][0..len];
+    }
+
+    /// `tailCallsOf`, for dismantling to record what it learns of each call.
+    pub fn tailCallsOfMut(self: *Solution, proc: LIR.LirProcSpecId) []TailCallLifetime {
+        const index = @backingInt(proc);
+        if (index >= self.tail_call_offsets.len) return &.{};
+        return self.tail_calls[self.tail_call_offsets[index]..][0..self.tail_call_lens[index]];
     }
 
     pub fn tailCallAt(self: *const Solution, proc: LIR.LirProcSpecId, stmt: LIR.CFStmtId) ?*const TailCallLifetime {

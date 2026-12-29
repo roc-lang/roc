@@ -62,6 +62,7 @@ pub const PureTotal = @import("pure_total.zig");
 pub const HostReach = @import("host_reach.zig");
 /// Exact single-arm `PureTotal` sinking before ARC.
 pub const SinkPure = @import("sink_pure.zig");
+pub const UnreadStores = @import("unread_stores.zig");
 /// Demand-driven proc compaction before ARC and backend emission.
 pub const LiteralBackings = @import("literal_backings.zig");
 pub const ReachableProcs = @import("reachable_procs.zig");
@@ -211,6 +212,7 @@ test "lir tests" {
     std.testing.refAllDecls(PureTotal);
     std.testing.refAllDecls(HostReach);
     std.testing.refAllDecls(SinkPure);
+    std.testing.refAllDecls(UnreadStores);
     std.testing.refAllDecls(CheckedArithmetic);
     std.testing.refAllDecls(OverflowFusion);
     std.testing.refAllDecls(Arc);

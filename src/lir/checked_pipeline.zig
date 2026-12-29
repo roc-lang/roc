@@ -32,6 +32,7 @@ pub const LiteralDemand = postcheck.LiteralDemand;
 const TagReachability = @import("tag_reachability.zig");
 const ScopedGvn = @import("scoped_gvn.zig");
 const SinkPure = @import("sink_pure.zig");
+const UnreadStores = @import("unread_stores.zig");
 const ReachableProcs = @import("reachable_procs.zig");
 const StableSignatures = @import("stable_signatures.zig");
 const PruneProcParams = @import("prune_proc_params.zig");
@@ -962,6 +963,7 @@ pub const PassStep = enum {
     scoped_gvn,
     /// Sinking `PureTotal` chains into single switch arms before ARC.
     sink_pure,
+    unread_stores,
     /// Solving which function parameters never outlive their call, and
     /// building the callables passed only to them in their frames.
     frame_callables,
@@ -2435,6 +2437,13 @@ fn finishLoweredOutput(
         sink_pure_scope.end();
         PassDump.program(&lowered.lir_result, "after_sink_pure");
     }
+    // Every mode: storing a value in a record is a use of it even when nothing
+    // reads it out again (design.md "Unread Stores"). It runs after every
+    // rewrite that decides which records are built.
+    var unread_stores_scope = PassStepScope.begin(target.timing, .unread_stores);
+    try UnreadStores.run(allocator, &lowered.lir_result.store, &lowered.lir_result.layouts, &entered.entered);
+    unread_stores_scope.end();
+    PassDump.program(&lowered.lir_result, "after_unread_stores");
     // Every erased call names the allocation root its closure's unit belongs
     // to, reached through the representation-transparent aliases of the
     // final body: rewrites above (inlining, join forwarding and pruning) can
