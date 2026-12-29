@@ -10503,9 +10503,7 @@ fn generateDynElemLowLevel(self: *Self, assign: anytype) Allocator.Error!void {
     }
 
     try self.emitLocalGet(request);
-    try self.emitBoxyRuntimeCall(switch (list_op) {
-        inline else => |operation| @field(BoxyRuntimeSignatures.Entry, "list_" ++ @tagName(operation)),
-    });
+    try self.emitBoxyRuntimeCall(BoxyRuntimeSignatures.list_entries.get(list_op));
 
     if (!direct and dynamic_target) {
         // A list result of a dynamic target: move the list's words into its

@@ -22165,7 +22165,7 @@ demands the binary float formatter; reaching `Dec` demands the independent
 scaled-integer formatter. Neither a descriptor used for layout alone nor
 the backing of an inspection override demands either formatter.
 
-A descriptor list operation that takes element callbacks demands `list_item`
+A descriptor list operation that takes item callbacks demands `list_item`
 of its item descriptor by the same static-word and table-word rules. This
 demand stops at the item's committed layout, without reading any `Methods`.
 When none of these layouts contains references, lowering names the plain

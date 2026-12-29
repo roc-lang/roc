@@ -13375,6 +13375,16 @@ pub const MonoLlvmCodeGen = struct {
         args: []const LlvmBuilder.Value,
     ) Error!LlvmBuilder.Value {
         comptime std.debug.assert(@hasDecl(boxy_runtime.exports, name));
+        return self.callBoxySymbol(name, ret_ty, param_types, args);
+    }
+
+    fn callBoxySymbol(
+        self: *MonoLlvmCodeGen,
+        name: []const u8,
+        ret_ty: LlvmBuilder.Type,
+        param_types: []const LlvmBuilder.Type,
+        args: []const LlvmBuilder.Value,
+    ) Error!LlvmBuilder.Value {
         const builder, const wip = try self.builderAndWip();
         const fn_ty = builder.fnType(ret_ty, param_types, .normal) catch return error.OutOfMemory;
         const func = try self.declareExternSymbol(name, fn_ty);
@@ -13732,7 +13742,7 @@ pub const MonoLlvmCodeGen = struct {
                 _ = wip.store(.normal, hashed, try self.targetAddress(target), LlvmBuilder.Alignment.fromByteUnits(8)) catch return error.OutOfMemory;
             },
             .inspect => |i| switch (self.boxy_calls.inspect) {
-                inline else => |entry| _ = try self.callBoxyRuntime(@tagName(entry), .void, &.{ ptr_ty, ptr_ty, ptr_ty, ptr_ty }, &.{
+                inline .roc_desc_inspect, .roc_desc_inspect_basic, .roc_desc_inspect_float, .roc_desc_inspect_dec => |entry| _ = try self.callBoxyRuntime(@tagName(entry), .void, &.{ ptr_ty, ptr_ty, ptr_ty, ptr_ty }, &.{
                     try self.targetAddress(target),
                     try self.wordValue(i.desc),
                     try self.wordValue(i.names),
@@ -13994,11 +14004,10 @@ pub const MonoLlvmCodeGen = struct {
             }
         }
 
-        switch (list_op) {
-            inline else => |operation| switch (self.boxy_calls.list) {
-                inline else => |family| _ = try self.callBoxyRuntime(comptime operation.symbol(family), .void, &.{try self.ptrType()}, &.{req}),
-            },
-        }
+        const name = switch (self.boxy_calls.list) {
+            inline .general, .plain => |family| (comptime boxy_runtime.exports.listEntries(family)).get(list_op).symbol,
+        };
+        _ = try self.callBoxySymbol(name, .void, &.{try self.ptrType()}, &.{req});
 
         const result = staged orelse return;
         if (dynamic_target) {

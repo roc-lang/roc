@@ -550,6 +550,7 @@ pub const ListOp = enum(u32) {
     }
 };
 
+/// Plain-item implementations need no descriptor-guided item callbacks.
 pub const ListFamily = enum { general, plain };
 
 /// One list operation's operands, which compiled code lays out in its frame.
