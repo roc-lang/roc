@@ -1118,7 +1118,8 @@ test "a list the callee never reads is left out of the record built for it" {
         const caller = try program.proc(&.{ first, second }, try program.build(built, &.{ first, second }, try program.call(result, helper, &.{built}, try program.ret(result))), program.list);
         try program.run(&.{caller});
 
-        const read, const unread: usize = if (reads_second) .{ 1, 0 } else .{ 0, 1 };
+        const read: usize = @intFromBool(reads_second);
+        const unread = 1 - read;
         try std.testing.expectEqual(if (reads_second) second else first, try program.storedAt(caller, built, read));
         try program.expectEmptyList(caller, try program.storedAt(caller, built, unread));
     }

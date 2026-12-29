@@ -268,9 +268,6 @@ pub const Solution = struct {
     /// Parameter positions whose values can reach a consuming low-level
     /// runtime uniqueness check in this proc's ownership-neutral body.
     unique_seed_masks: []arc_sig.ParamMask,
-    /// Each proc's borrowed parameter positions whose unit, or a part of it, a
-    /// consumer in an owned variant could take (`Solver.takeable`).
-    takeable_params: []arc_sig.ParamMask = &.{},
     /// Per procedure, the products its base signature owns only because it
     /// consumes something read out of them (`Solver.owned_parts`).
     own_consumed_params: []arc_sig.ParamMask = &.{},
@@ -381,7 +378,6 @@ pub const Solution = struct {
         self.allocator.free(self.available_outcome_spans);
         self.allocator.free(self.restitution_params_by_stmt);
         self.allocator.free(self.unique_seed_masks);
-        self.allocator.free(self.takeable_params);
         self.allocator.free(self.own_consumed_params);
         self.allocator.free(self.tail_call_offsets);
         self.allocator.free(self.tail_call_lens);
@@ -812,14 +808,6 @@ pub const Solution = struct {
             if ((outcome.restituted_params & bit) != 0) return false;
         }
         return true;
-    }
-
-    /// Whether `proc` receives the argument at `position` owned, or could take
-    /// some of it in a variant that does.
-    pub fn couldTakeArg(self: *const Solution, proc: LIR.LirProcSpecId, position: usize) bool {
-        const bit = arc_sig.paramBit(position) orelse return false;
-        if (self.sigOf(proc).paramMode(position) == .owned) return true;
-        return !self.isPinnedProc(proc) and (self.takeable_params[@backingInt(proc)] & bit) != 0;
     }
 
     pub fn restitutionParamsAt(self: *const Solution, stmt: LIR.CFStmtId) arc_sig.ParamMask {
@@ -1834,14 +1822,6 @@ pub fn solveWithOptions(
         const merge_source_items = try merge_source_items_list.toOwnedSlice(allocator);
         errdefer allocator.free(merge_source_items);
 
-        const takeable_params = try allocator.alloc(arc_sig.ParamMask, proc_count);
-        errdefer allocator.free(takeable_params);
-        @memset(takeable_params, 0);
-        var takeable = solver.takeable.iterator(.{});
-        while (takeable.next()) |index| {
-            const proc = solver.param_proc[index].get() orelse continue;
-            takeable_params[proc] |= arc_sig.paramBit(solver.param_position.get(index)) orelse continue;
-        }
         const own_consumed_params = try allocator.dupe(arc_sig.ParamMask, solver.owned_parts);
         errdefer allocator.free(own_consumed_params);
 
@@ -1870,7 +1850,6 @@ pub fn solveWithOptions(
             .available_outcome_spans = available_outcome_spans,
             .restitution_params_by_stmt = restitution_params_by_stmt,
             .unique_seed_masks = unique_seed_masks,
-            .takeable_params = takeable_params,
             .own_consumed_params = own_consumed_params,
             .tail_call_offsets = tail_call_table.offsets,
             .tail_call_lens = tail_call_table.lens,

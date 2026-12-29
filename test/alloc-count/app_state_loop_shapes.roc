@@ -14,6 +14,9 @@ Outer : { pair : Pair, other : List(U64) }
 # The nested record holds every list.
 Only : { pair : Pair, n : U64 }
 
+# Two records around the lists, neither with a list of its own.
+Inside : { only : Only, m : U64 }
+
 Deep : { outer : Outer, last : List(U64) }
 
 # Recursive, so no optimization level inlines these.
@@ -44,6 +47,20 @@ only_count = |o, k| if (k == 0) count_b(o.pair, 1) + o.n else only_count(o, k - 
 
 only_push : Only, U64 -> List(U64)
 only_push = |o, k| if (k == 0) push_a(o.pair, 1) else only_push(o, k - 1)
+
+inside_push : Inside, U64 -> List(U64)
+inside_push = |i, k| if (k == 0) push_a(i.only.pair, 1) else inside_push(i, k - 1)
+
+# Reads the record around the pair before every round, and the pair's other list
+# after the call that takes the first.
+inside_push_held : Inside, U64 -> List(U64)
+inside_push_held = |i, k| {
+	only = i.only
+	if (k == 0) {
+		a = push_a(only.pair, 1)
+		if List.len(only.pair.b) > 1000 [] else a
+	} else inside_push_held(i, k - 1)
+}
 
 deep_count : Deep, U64 -> U64
 deep_count = |d, k| if (k == 0) outer_count(d.outer, 1) else deep_count(d, k - 1)
@@ -121,6 +138,13 @@ only_passed = |s, k| if (k == 0) s else if k % 2 == 0 {
 	only_passed({ pair: { a, b }, n: k }, k - 1)
 }
 
+inside_passed : Inside, U64 -> Inside
+inside_passed = |s, k| if (k == 0) s else {
+	a = if k % 2 == 0 inside_push(s, 1) else inside_push_held(s, 1)
+	b = s.only.pair.b.append(k)
+	inside_passed({ ..s, only: { ..s.only, pair: { a, b } } }, k - 1)
+}
+
 deep_passed : Deep, U64 -> Deep
 deep_passed = |s, k| if (k == 0) s else {
 	last = s.last.append(k)
@@ -194,6 +218,14 @@ only! = |n| {
 	report("only", before, Host.alloc_count!(), end.pair, [])
 }
 
+inside! : U64 => Str
+inside! = |n| {
+	s = { only: { pair: start(n).pair, n }, m: n }
+	before = Host.alloc_count!()
+	end = inside_passed(s, 20)
+	report("inside", before, Host.alloc_count!(), end.only.pair, [])
+}
+
 deep! : U64 => Str
 deep! = |n| {
 	s = { outer: start(n), last: list(n) }
@@ -216,6 +248,7 @@ run! = |input| {
 		outer!("failed part", 7, n),
 		tagged!(n),
 		only!(n),
+		inside!(n),
 		deep!(n),
 	]
 	Str.join_with(cases, ", ")
