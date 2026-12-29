@@ -6701,10 +6701,19 @@ fn computeInto(
                         const demanded = view_demand.items[read_index];
                         const consuming = !solution.isBorrowed(read.target) or (demanded and !declined_takes.contains(target_index));
                         if (demanded and consuming) try deferred_takes.append(gpa, @intCast(read_index));
-                        // A borrowed view's definition copies only the
+                        // The definition of a borrowed view, or of a borrowed
+                        // struct projection of the container, copies only the
                         // representation; its reads and other uses observe the
-                        // slots themselves.
-                        if (read.view and !consuming) continue;
+                        // slots themselves. A projection that dismantles, which
+                        // is solved before this container, is where the
+                        // container's unit moves into it.
+                        const copies_representation = read.view or
+                            (layouts.getLayout(store.getLocal(read.target).layout_idx).tag == .struct_ and
+                                result.complete_takes.get(read.stmt) == null);
+                        if (!consuming and copies_representation) {
+                            if (shell_bit != 0) try read_kinds.put(read.stmt, .{ .bit = shell_bit, .consuming = false });
+                            continue;
+                        }
                         try read_kinds.put(read.stmt, .{
                             .bit = bit,
                             .consuming = consuming,
@@ -6989,8 +6998,18 @@ fn computeInto(
                     // receipt hides the observations past its restoring
                     // edges, which only a committed take makes right, so a
                     // container with one keeps its ordinary release.
+                    // A projected container whose reads observe no unit has
+                    // nothing to release early: taking its root's unit would
+                    // only make its definition keep the root alive.
+                    const observes_a_unit = holding_root == local or observes: {
+                        var kinds = read_kinds.valueIterator();
+                        while (kinds.next()) |kind| {
+                            if (kind.bit & rc_mask != 0) break :observes true;
+                        }
+                        break :observes false;
+                    };
                     const wants_deaths = death_eligible and held_views.count() == 0 and
-                        field_restitutions.items.len == 0 and read_kinds.count() != 0;
+                        field_restitutions.items.len == 0 and read_kinds.count() != 0 and observes_a_unit;
                     const solved_mask: u64 = solve: {
                         if (candidate_mask == 0 and move_sites.items.len == 0 and !wants_deaths) break :solve 0;
                         var poison: u64 = 0;
