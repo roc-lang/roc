@@ -38948,10 +38948,11 @@ The output that static archives previously stood in for on wasm (a linked,
 loadable, no-entry module) is `Shared`, not `Archive`; `Archive` is never a
 linked module.
 
-For wasm targets, `exports:` is the complete final host-visible function ABI.
+For wasm targets, `exports:` is the complete list of platform functions to export,
+separate from the compiler's stack recovery ABI.
 Every named function is a link root and is emitted in the module export
 section; no other host function becomes public. An explicitly empty list means
-that the final module has no exported functions. Every linked wasm target
+that the final module has no exported platform functions. Every linked wasm target
 (`Exe` or `Shared`) must declare the field; omitting it is an invalid target
 configuration. `Archive` targets are exempt because they do not produce a
 final linked module. Every declared export must resolve to a defined function
@@ -39043,12 +39044,20 @@ a check's bound from; position-independent code would load that address from
 a GOT global instead.
 
 A failed check calls `roc_wasm_stack_overflow`, which sets the stack pointer
-below `__stack_low` and traps. Every wasm module exports `__stack_pointer`,
+below `__stack_low` and traps. By default a wasm module exports `__stack_pointer`,
 `__stack_low`, and `__stack_high` (WebAssembly 1.0 cannot export a mutable
 global, so `wasm32v1` exports `roc_wasm_stack_pointer` and
 `roc_wasm_set_stack_pointer` instead), so in either layout a host tells a stack
 overflow from any other trap the same way: the stack pointer is outside
 `[__stack_low + 128, __stack_high]`.
+
+`export_stack: No` opts a wasm target out of this recovery ABI. Only the
+platform can declare that its embedder never needs these exports: an embedder
+can use them without a single reference from a linked host object. The
+default is `Yes`; like `import_memory`, the setting can name a constant.
+Neither the stack layout nor overflow protection depends on visibility.
+An opt-out omits the WebAssembly 1.0 accessors, including in archives, but
+a checked stack still needs its private overflow function.
 
 After the final wasm link, LLVM speed builds run an explicit Binaryen cleanup
 pipeline: directize, remove-unused-brs, optimize-instructions, dce, vacuum,
@@ -39063,12 +39072,17 @@ Lowering Binaryen's optimize level is not a way to select this pipeline:
 even level zero runs local coalescing through `BinaryenModuleOptimize`.
 
 Size builds run Binaryen's default pipeline at optimize level 2 and
-shrink level 2, validate the resulting module, and remove debug, producer, and
-target-feature custom sections from non-debug output. Removing the
-target-feature custom section does not alter the wasm code section; Binaryen
-validates the module after the metadata is removed. The removed custom section
-is not part of the runtime ABI. Debug builds retain debugging and
-target-feature metadata.
+shrink level 2. Non-debug size builds strip metadata once, then optimize
+the same module while its validated binary encoding strictly shrinks. A
+round can expose more dead code to the next round. The smallest encoding
+wins, including when the last round grows it. The binary writer generates
+and optimizes StackIR for each measurement so the comparison includes the
+operand-stack optimizations. Debug builds keep one round, the ordinary
+writer, names and debug metadata.
+
+`wasm32v1` has no bulk memory. For `--opt=size` it links a separate
+size-built compiler-rt so its memory routines are compact loops, independent
+of how the compiler was built. Speed and dev builds keep their own object.
 
 Validation and metadata stripping are independent of optimization pass
 selection. Both speed and size builds validate the final module, preserve
@@ -39783,8 +39797,8 @@ by composing images, with no LLD on the module path (`wasm_link.zig`). Two
 images join the units, each converted once from a `wasm-ld -r` composition
 (`backend.wasm.ObjectImage`) and filed under the `prelinked_host` family as
 a wasm record (`wasm_host_image.zig`): the support image (compiler-rt, the
-builtins, the Boxy runtime and the stack support functions for the target
-and stack-check mode, keyed by those and the objects' digests) and, for a
+builtins, the Boxy runtime and the stack support functions for the target,
+stack-check mode and accessor choice, keyed by those and the objects' digests) and, for a
 module, the host image (the platform's link inputs, keyed by the target, the
 link items, the inputs' digests or bundle hash and the platform's declared
 link configuration). Object images may define globals with constant initial

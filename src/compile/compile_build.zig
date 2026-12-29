@@ -1593,6 +1593,7 @@ pub const BuildEnv = struct {
     ) Allocator.Error!void {
         for (specs) |spec| {
             const wasm = spec.wasm orelse continue;
+            try self.appendTargetConfigRootIdentName(names, seen, wasm.export_stack_ident);
             try self.appendTargetConfigRootIdentName(names, seen, wasm.import_memory_ident);
             try self.appendTargetConfigRootIdentName(names, seen, wasm.minimum_memory_ident);
             try self.appendTargetConfigRootIdentName(names, seen, wasm.maximum_memory_ident);

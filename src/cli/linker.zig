@@ -54,6 +54,8 @@ const RocBinaryenOptimizeConfig = extern struct {
     strip_debug: u8,
     strip_producers: u8,
     strip_target_features: u8,
+    optimize_stack_ir: u8,
+    converge: u8,
     webassembly_1_0: u8,
     validate: u8,
 };
@@ -161,11 +163,9 @@ pub fn declaredMaximumMemory(stack_layout: WasmStackLayout, configured: ?u64, st
 /// `[__stack_low + 128, __stack_high]` overflowed the stack. WebAssembly 1.0
 /// cannot export a mutable global, so there the stack pointer is read and
 /// reset through functions the compiler defines instead.
-pub fn wasmStackExports(cpu_level: roc_target.CpuLevel) []const []const u8 {
-    return switch (cpu_level) {
-        .v1 => &.{ "__stack_low", "__stack_high", shim_symbols.roc_wasm_stack_pointer, shim_symbols.roc_wasm_set_stack_pointer },
-        .default => &.{ "__stack_pointer", "__stack_low", "__stack_high" },
-    };
+pub fn wasmStackExports(cpu_level: roc_target.CpuLevel, enabled: bool) []const []const u8 {
+    if (!enabled) return &.{};
+    return @import("compile").targets_config.WasmTargetConfig.stackExportNames(cpu_level);
 }
 
 /// Sequential wall times, not summed LLD worker time.
@@ -258,6 +258,7 @@ pub const LinkConfig = struct {
     /// Stack size for WASM targets (bytes). This is the amount of memory reserved for the
     /// call stack within the WASM linear memory. Must be a multiple of 16 (stack alignment).
     wasm_stack_size: u64 = DEFAULT_WASM_STACK_SIZE,
+    wasm_export_stack: bool = true,
 
     /// Whether the final WASM module imports `env.memory` instead of defining memory.
     wasm_import_memory: bool = false,
@@ -1039,7 +1040,7 @@ pub fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.
             // Hosts read the stack bounds and the stack pointer after a trap
             // to tell a stack overflow from any other trap, and reset the
             // stack pointer before calling in again.
-            for (wasmStackExports(config.wasm_cpu_level)) |export_name| {
+            for (wasmStackExports(config.wasm_cpu_level, config.wasm_export_stack)) |export_name| {
                 const export_arg = std.fmt.allocPrint(ctx.arena, "--export={s}", .{export_name}) catch return LinkError.OutOfMemory;
                 try args.append(export_arg);
             }
@@ -1348,6 +1349,7 @@ fn binaryenConfig(config: LinkConfig) RocBinaryenOptimizeConfig {
         .size => .{ .optimize = 2, .shrink = 2 },
         .speed => .{ .optimize = 3, .shrink = 0 },
     };
+    const final_size = config.wasm_optimize == .size and !config.wasm_debug_info;
     return .{
         .optimize_level = levels.optimize,
         .shrink_level = levels.shrink,
@@ -1357,7 +1359,9 @@ fn binaryenConfig(config: LinkConfig) RocBinaryenOptimizeConfig {
         .debug_info = @intFromBool(config.wasm_debug_info),
         .strip_debug = @intFromBool(!config.wasm_debug_info),
         .strip_producers = 1,
-        .strip_target_features = @intFromBool(config.wasm_optimize == .size and !config.wasm_debug_info),
+        .strip_target_features = @intFromBool(final_size),
+        .optimize_stack_ir = @intFromBool(final_size),
+        .converge = @intFromBool(final_size),
         .webassembly_1_0 = @intFromBool(config.wasm_cpu_level == .v1),
         .validate = 1,
     };
@@ -1456,15 +1460,21 @@ fn hasArgPair(args: []const []const u8, flag: []const u8, value: []const u8) boo
     return false;
 }
 
-test "size wasm strips final target feature metadata" {
+test "only non-debug size wasm converges with StackIR and strips target features" {
     const size = binaryenConfig(.{ .output_path = "out.wasm", .object_files = &.{}, .wasm_optimize = .size });
     try std.testing.expectEqual(@as(u8, 1), size.strip_target_features);
+    try std.testing.expectEqual(@as(u8, 1), size.optimize_stack_ir);
+    try std.testing.expectEqual(@as(u8, 1), size.converge);
 
     const size_debug = binaryenConfig(.{ .output_path = "out.wasm", .object_files = &.{}, .wasm_optimize = .size, .wasm_debug_info = true });
     try std.testing.expectEqual(@as(u8, 0), size_debug.strip_target_features);
+    try std.testing.expectEqual(@as(u8, 0), size_debug.optimize_stack_ir);
+    try std.testing.expectEqual(@as(u8, 0), size_debug.converge);
 
     const speed = binaryenConfig(.{ .output_path = "out.wasm", .object_files = &.{}, .wasm_optimize = .speed });
     try std.testing.expectEqual(@as(u8, 0), speed.strip_target_features);
+    try std.testing.expectEqual(@as(u8, 0), speed.optimize_stack_ir);
+    try std.testing.expectEqual(@as(u8, 0), speed.converge);
     try std.testing.expectEqual(@as(u8, 0), speed.webassembly_1_0);
 
     const v1 = binaryenConfig(.{ .output_path = "out.wasm", .object_files = &.{}, .wasm_optimize = .speed, .wasm_cpu_level = .v1 });

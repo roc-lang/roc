@@ -689,6 +689,7 @@ const CustomCase = enum {
     native_build_thread_count_reproducible,
     issue_12798_cache_determinism,
     wasm32v1_vector_lowering,
+    wasm_stack_exports,
     wasm32_mask_compare_nonconstant,
     native_build_excerpt_round_trip,
     demand_ctfe_diagnostics,
@@ -996,6 +997,7 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .default_platform_build_wasm32,
         .default_platform_wasm32_archive_reproducible,
         .wasm32v1_vector_lowering,
+        .wasm_stack_exports,
         .wasm32_mask_compare_nonconstant,
         .issue_10733_wasm_boxy_dev_sealed_object,
         .issue_12029_wasm_boxy_tail_calls,
@@ -5303,6 +5305,7 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "roc build native dev output is identical across thread counts and repeated builds", .timeout_ms = 600_000, .body = .{ .custom = .native_build_thread_count_reproducible } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12798: specialized output is identical without caching and with cold or warm caches", .timeout_ms = 600_000, .body = .{ .custom = .issue_12798_cache_determinism } },
     .{ .id = 0, .suite = .subcommands, .name = "wasm32v1 builds lower vector code to WebAssembly 1.0 at every optimization level", .timeout_ms = 900_000, .backend = .size, .body = .{ .custom = .wasm32v1_vector_lowering } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14482: wasm stack recovery exports follow the platform on both link paths", .backend = .size, .body = .{ .custom = .wasm_stack_exports } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13579: wasm32 builds compile a lane mask compared against a run-time value", .timeout_ms = 600_000, .backend = .size, .body = .{ .custom = .wasm32_mask_compare_nonconstant } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build native dev output assembled from its own procedure excerpts is identical", .timeout_ms = 600_000, .body = .{ .custom = .native_build_excerpt_round_trip } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 11673: imported callable identity survives cold warm and sibling builds", .timeout_ms = 600_000, .body = .{ .custom = .issue_11673_callable_cache } },
@@ -8771,6 +8774,7 @@ fn runCustomCase(
         .issue_12798_cache_determinism => customIssue12798CacheDeterminism(io, allocator, &env, &timer, timeout_ms),
         .native_build_thread_count_reproducible => customNativeBuildThreadCountReproducible(io, allocator, &env, &timer, timeout_ms),
         .wasm32v1_vector_lowering => customWasm32v1VectorLowering(io, allocator, &env, &timer, timeout_ms),
+        .wasm_stack_exports => customWasmStackExports(io, allocator, &env, &timer, timeout_ms),
         .wasm32_mask_compare_nonconstant => customWasm32MaskCompareNonconstant(io, allocator, &env, &timer, timeout_ms),
         .native_build_excerpt_round_trip => customNativeBuildExcerptRoundTrip(io, allocator, &env, &timer, timeout_ms),
         .issue_11673_callable_cache => customIssue11673CallableCache(io, allocator, &env, &timer, timeout_ms),
@@ -17093,6 +17097,56 @@ fn wasm10Violation(module_def: anytype) ?[]const u8 {
     return null;
 }
 
+/// Exercise both linkers with the default recovery ABI and an explicit
+/// opt-out. Reuse the cache across platforms: only MVP needs accessors.
+fn customWasmStackExports(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+) ?TestResult {
+    const path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "stack.wasm" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate wasm path: {}", .{err});
+    const output = outputArg(allocator, path) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate wasm output argument: {}", .{err});
+    const apps = [_]struct { file: []const u8, expected: []const u8, recovery: bool }{
+        .{ .file = "test/wasm/issue_14482_stack_exports/app.roc", .expected = "8192", .recovery = false },
+        .{ .file = "test/wasm/str_concat_join_static_lib_app.roc", .expected = "X:1Y:2", .recovery = true },
+    };
+    for ([_][]const u8{ "--target=wasm32", "--target=wasm32v1" }) |target| {
+        const mvp = std.mem.eql(u8, target, "--target=wasm32v1");
+        for ([_][]const u8{ "--opt=size", "--opt=dev" }) |opt| {
+            for (apps) |app| {
+                if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
+                    .args = &.{ "build", target, opt, "--specialize=no", output },
+                    .roc_file = app.file,
+                })) |failure| return failure;
+                const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .unlimited) catch |err|
+                    return customInfraFailure(allocator, timer, "failed to read wasm: {}", .{err});
+                defer allocator.free(bytes);
+                for ([_][]const u8{ "__stack_low", "__stack_high", "__stack_pointer", shim_symbols.roc_wasm_stack_pointer, shim_symbols.roc_wasm_set_stack_pointer }, [_]bool{ true, true, !mvp, mvp, mvp }) |name, supported| {
+                    const exported = wasmHasExport(bytes, name) catch |err|
+                        return customFailure(allocator, timer, "failed to read wasm exports: {}", .{err});
+                    if (exported != (app.recovery and supported)) {
+                        return customFailure(allocator, timer, "{s} {s} {s}: wrong export state for {s}", .{ target, opt, app.file, name });
+                    }
+                }
+                var wasm = setupGlueRuntimeWasm(io, allocator, path) catch |err|
+                    return customFailure(allocator, timer, "failed to load {s} {s}: {}", .{ target, opt, err });
+                defer wasm.deinit();
+                if (mvp) {
+                    if (wasm10Violation(wasm.module_def)) |violation| return customFailure(allocator, timer, "not WebAssembly 1.0: {s}", .{violation});
+                }
+                const result = callGlueRuntimeWasmMain(&wasm, allocator) catch |err|
+                    return customFailure(allocator, timer, "{s} {s} failed: {}", .{ target, opt, err });
+                if (!std.mem.eql(u8, result, app.expected)) return customFailure(allocator, timer, "expected {s}, got {s}", .{ app.expected, result });
+            }
+        }
+    }
+    return null;
+}
+
 fn customWasmPostLlvmPipeline(
     io: std.Io,
     allocator: Allocator,
@@ -17148,13 +17202,25 @@ fn customWasmPostLlvmPipeline(
             .{ .stream = .stderr, .text = "running pass: strip-producers", .count = 1 },
             .{ .stream = .stderr, .text = "running pass: strip-target-features", .count = @intFromBool(!speed and !mode.debug) },
         };
-        if (runRocAndCheck(io, allocator, &trace_env, timer, timeout_ms, .{
+        const command = CommandCase{
             .args = args[0..if (mode.debug) args.len else args.len - 1],
             .roc_file = "test/wasm/str_concat_join_static_lib_app.roc",
             .contains = &contains,
             .not_contains = if (speed) &not_contains else &.{},
             .occurrences = &occurrences,
-        })) |failure| return failure;
+        };
+        const timeout = childCommandTimeoutMs(timer, timeout_ms) orelse
+            return timeoutFailure(allocator, timer, .run, "case timeout exhausted before wasm build");
+        const result = runCommandInEnv(io, allocator, &trace_env, command, timeout) catch |err|
+            return customInfraFailure(allocator, timer, "failed to trace wasm build: {}", .{err});
+        if (checkCommandExpectation(allocator, result, command)) |message| return failureFromRun(allocator, timer, result, message);
+        const strip = std.mem.find(u8, result.stderr, "running pass: strip-producers").?;
+        const packing = "running pass: memory-packing";
+        if (strip > std.mem.find(u8, result.stderr, packing).?) return failureFromRun(allocator, timer, result, "metadata stripped after optimization");
+        // Both pipelines pack memory once per round. A converging build
+        // always runs at least one more round to measure the result.
+        const rounds = std.mem.count(u8, result.stderr, packing);
+        if ((rounds > 1) != (!speed and !mode.debug)) return failureFromRun(allocator, timer, result, "unexpected number of Binaryen rounds");
         if (validateWasmOutput(io, allocator, timer, wasm_path)) |failure| return failure;
     }
     return null;

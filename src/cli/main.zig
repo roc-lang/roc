@@ -838,16 +838,28 @@ const EmbeddedTargetObjects = struct {
 /// participates in symbol resolution; it is never linked as a public archive
 /// member.
 const WasmCompilerRtObject = struct {
-    fn forTarget(target: RocTarget) []const u8 {
+    fn useSmall(target: RocTarget, opt: cli_args.OptLevel) bool {
+        return target == .wasm32v1 and opt == .size;
+    }
+
+    fn forTarget(target: RocTarget, opt: cli_args.OptLevel) []const u8 {
         if (builtin.is_test) return &[_]u8{};
         if (comptime host_only_targets) {
             unreachable; // host-only compiler rejects wasm targets before reading embedded wasm compiler-rt
         }
         std.debug.assert(target == .wasm32 or target == .wasm32v1);
+        if (useSmall(target, opt)) return @import("embedded_assets").file("targets/wasm32v1/roc_compiler_rt_size.o");
         if (target == .wasm32v1) return @import("embedded_assets").file("targets/wasm32v1/roc_compiler_rt.o");
         return @import("embedded_assets").file("targets/wasm32/roc_compiler_rt.o");
     }
 };
+
+test "wasm only selects compact compiler-rt for size builds without bulk memory" {
+    try std.testing.expect(WasmCompilerRtObject.useSmall(.wasm32v1, .size));
+    try std.testing.expect(!WasmCompilerRtObject.useSmall(.wasm32v1, .speed));
+    try std.testing.expect(!WasmCompilerRtObject.useSmall(.wasm32v1, .dev));
+    try std.testing.expect(!WasmCompilerRtObject.useSmall(.wasm32, .size));
+}
 
 // Workaround for Zig standard library compilation issue on macOS ARM64.
 //
@@ -9126,13 +9138,13 @@ fn writeDefaultPlatformCompilerRtObject(ctx: *CliCtx, artifact_dir: []const u8, 
 
 fn writeSealedWasmObject(
     ctx: *CliCtx,
-    target: RocTarget,
+    compiler_rt: []const u8,
     artifact_dir: []const u8,
     output_filename: []const u8,
     module: *backend.wasm.WasmModule,
     public_definitions: []const []const u8,
     allowed_undefined_functions: []const []const u8,
-    stack_checks: bool,
+    stack_support: backend.wasm.StackSupport.Contents,
     timing: ?*WasmBuildTiming,
 ) CliMainError![]const u8 {
     var encode_started = WasmBuildTiming.now(ctx);
@@ -9142,16 +9154,12 @@ fn writeSealedWasmObject(
     backend.writeFileWindowsAvSafe(ctx.io.std_io, unsealed_path, unsealed_bytes) catch return error.WasmOutputWriteFailed;
 
     const compiler_rt_path = try std.fs.path.join(ctx.arena, &.{ artifact_dir, "roc_compiler_rt_support.o" });
-    backend.writeFileWindowsAvSafe(ctx.io.std_io, compiler_rt_path, WasmCompilerRtObject.forTarget(target)) catch return error.WasmOutputWriteFailed;
+    backend.writeFileWindowsAvSafe(ctx.io.std_io, compiler_rt_path, compiler_rt) catch return error.WasmOutputWriteFailed;
 
     var compiler_inputs = try std.array_list.Managed([]const u8).initCapacity(ctx.arena, 2);
     try compiler_inputs.append(unsealed_path);
     try compiler_inputs.append(compiler_rt_path);
     var sealed_public_definitions = public_definitions;
-    const stack_support = backend.wasm.StackSupport.Contents{
-        .accessors = target.cpuLevel() == .v1,
-        .overflow = stack_checks,
-    };
     if (stack_support.accessors or stack_support.overflow) {
         const support_bytes = try backend.wasm.StackSupport.encodeObject(ctx.gpa, stack_support);
         defer ctx.gpa.free(support_bytes);
@@ -9174,7 +9182,7 @@ fn writeSealedWasmObject(
     defer ctx.gpa.free(composed_bytes);
     // Every compiler-owned definition is composed now, so every frame size a
     // stack-bound check depends on is known.
-    if (stack_checks) {
+    if (stack_support.overflow) {
         if (try backend.wasm.StackRoom.fillCheckRooms(ctx.gpa, composed_bytes)) |filled| {
             ctx.gpa.free(composed_bytes);
             composed_bytes = filled;
@@ -9492,9 +9500,10 @@ fn writeDevWasmObject(
     static_data_exports: []const backend.StaticDataExport,
     target: RocTarget,
     executor: ?base.post_check_task_executor.Executor,
-    stack_checks: bool,
+    stack_support: backend.wasm.StackSupport.Contents,
     timing: *WasmBuildTiming,
 ) CliMainError![]const u8 {
+    const stack_checks = stack_support.overflow;
     if (entrypoints.len == 0) {
         base.invariant("wasm object invariant violated: no exported platform entrypoints", .{});
     }
@@ -9598,13 +9607,13 @@ fn writeDevWasmObject(
     timing.merge_ns += WasmBuildTiming.since(ctx, &started);
     return writeSealedWasmObject(
         ctx,
-        target,
+        WasmCompilerRtObject.forTarget(target, .dev),
         artifact_dir,
         "roc_app_wasm32.o",
         &codegen.module,
         try sharedLibraryAppExports(ctx, entrypoints, static_data_exports),
         pack_imports.items,
-        stack_checks,
+        stack_support,
         timing,
     );
 }
@@ -9615,6 +9624,22 @@ fn writeDevWasmObject(
 fn wasmStackChecks(wasm: ?roc_target.WasmTargetConfig) bool {
     const config = wasm orelse return false;
     return config.reservesLowMemory();
+}
+
+fn wasmStackSupport(target: RocTarget, wasm: ?roc_target.WasmTargetConfig) backend.wasm.StackSupport.Contents {
+    return .{
+        .accessors = target.cpuLevel() == .v1 and (wasm orelse roc_target.WasmTargetConfig{}).export_stack,
+        .overflow = wasmStackChecks(wasm),
+    };
+}
+
+test "wasm stack recovery is independent of overflow checks" {
+    const Contents = backend.wasm.StackSupport.Contents;
+    for ([_]RocTarget{ .wasm32, .wasm32v1 }) |target| {
+        try std.testing.expectEqual(Contents{ .accessors = target == .wasm32v1, .overflow = false }, wasmStackSupport(target, null));
+        try std.testing.expectEqual(Contents{ .accessors = false, .overflow = false }, wasmStackSupport(target, .{ .export_stack = false }));
+        try std.testing.expectEqual(Contents{ .accessors = false, .overflow = true }, wasmStackSupport(target, .{ .export_stack = false, .global_base = 1024 }));
+    }
 }
 
 /// The functions static data calls through the function table, by symbol.
@@ -9692,6 +9717,7 @@ fn linkWasmOutput(
         .wasm_maximum_memory = maximum_memory,
         .wasm_memory_problem = &memory_problem,
         .wasm_stack_size = stack_size,
+        .wasm_export_stack = link_inputs.wasm.?.export_stack,
         .wasm_import_memory = if (link_inputs.wasm) |wasm| wasm.import_memory.importsMemory() else false,
         .wasm_zero_filled_memory = configuredWasmZeroFilledMemory(link_inputs.wasm),
         .wasm_debug_info = args.debug,
@@ -9791,7 +9817,7 @@ fn rocBuildWasm(
     try rejectWasmHostParameterOverflow(ctx, target, lowered, entrypoints);
 
     const link_inputs = try collectPlatformLinkInputs(ctx, platform_dir, targets_config, target, link_type);
-    const stack_checks = wasmStackChecks(link_inputs.wasm);
+    const stack_support = wasmStackSupport(target, link_inputs.wasm);
 
     // The intermediate objects have fixed names, so concurrent builds sharing
     // one directory would link each other's half-written files.
@@ -9803,7 +9829,7 @@ fn rocBuildWasm(
     if (link_type == .archive) {
         // Archives package whatever inputs the platform declared (possibly
         // just the app); no platform wasm file is required.
-        const obj_path = try writeDevWasmObject(ctx, scratch_dir, lowered, entrypoints, static_data_exports, target, executor, stack_checks, timing);
+        const obj_path = try writeDevWasmObject(ctx, scratch_dir, lowered, entrypoints, static_data_exports, target, executor, stack_support, timing);
         try writeArchiveOutput(ctx, .wasm32, final_output_path, link_inputs, &.{obj_path});
         return;
     }
@@ -9824,7 +9850,7 @@ fn rocBuildWasm(
         static_data_exports,
         target,
         executor,
-        stack_checks,
+        stack_support,
         timing,
     );
 
@@ -10481,7 +10507,7 @@ fn writeCombinedLlvmWasmObject(
     static_data_exports: []const backend.StaticDataExport,
     opt: cli_args.OptLevel,
     owned_inputs: *std.ArrayList([]u8),
-    stack_checks: bool,
+    stack_support: backend.wasm.StackSupport.Contents,
 ) CliMainError![]const u8 {
     var wasm_module = backend.wasm.WasmModule.init(ctx.gpa);
     defer wasm_module.deinit();
@@ -10498,7 +10524,7 @@ fn writeCombinedLlvmWasmObject(
     // `roc_desc_*` entry points, which this object then defines.
     if (lir_result.store.runtime_contract == .boxy) {
         const target_objects = EmbeddedTargetObjects.forTarget(target);
-        const runtime_bytes = (if (stack_checks) target_objects.boxy_runtime_stack_checked else target_objects.boxy_runtime) orelse return error.UnsupportedTarget;
+        const runtime_bytes = (if (stack_support.overflow) target_objects.boxy_runtime_stack_checked else target_objects.boxy_runtime) orelse return error.UnsupportedTarget;
         var runtime_module = backend.wasm.WasmModule.preload(ctx.gpa, runtime_bytes, .relocatable_for_merge) catch |err| {
             std.log.err("Failed to preload the wasm Boxy runtime: {}", .{err});
             return err;
@@ -10512,13 +10538,13 @@ fn writeCombinedLlvmWasmObject(
     const obj_filename = try std.fmt.allocPrint(ctx.arena, "roc_app_llvm_wasm32_{s}.o", .{@tagName(opt)});
     return writeSealedWasmObject(
         ctx,
-        target,
+        WasmCompilerRtObject.forTarget(target, opt),
         artifact_dir,
         obj_filename,
         &wasm_module,
         try sharedLibraryAppExports(ctx, entrypoints, static_data_exports),
         try wasmRocHostRequirements(ctx.arena, &lir_result.store),
-        stack_checks,
+        stack_support,
         null,
     );
 }
@@ -10541,7 +10567,7 @@ fn rocBuildWasmLlvm(
     }
     try rejectWasmHostParameterOverflow(ctx, target, lowered, entrypoints);
 
-    const stack_checks = wasmStackChecks(if (targets_config.getLinkSpec(target)) |spec| spec.wasm else null);
+    const stack_support = wasmStackSupport(target, targets_config.getLinkSpec(target).?.wasm);
     const app_object = try compileLlvmAppObject(
         ctx,
         args,
@@ -10551,7 +10577,7 @@ fn rocBuildWasmLlvm(
         static_data_exports,
         false,
         false,
-        stack_checks,
+        stack_support.overflow,
         reporter,
     );
     defer if (!args.keep_temp) std.Io.Dir.cwd().deleteTree(ctx.io.std_io, app_object.artifact_dir) catch {};
@@ -10566,7 +10592,7 @@ fn rocBuildWasmLlvm(
     if (link_type == .archive) {
         // Archives package whatever inputs the platform declared (possibly
         // just the app); no platform wasm file is required.
-        const combined_obj = try writeCombinedLlvmWasmObject(ctx, target, app_object.artifact_dir, app_object.object_path, &lowered.lir_result, entrypoints, static_data_exports, args.opt, &owned_inputs, stack_checks);
+        const combined_obj = try writeCombinedLlvmWasmObject(ctx, target, app_object.artifact_dir, app_object.object_path, &lowered.lir_result, entrypoints, static_data_exports, args.opt, &owned_inputs, stack_support);
         try writeArchiveOutput(ctx, target, final_output_path, link_inputs, &.{combined_obj});
         return;
     }
@@ -10576,7 +10602,7 @@ fn rocBuildWasmLlvm(
         return error.UnsupportedTarget;
     }
 
-    const combined_obj = try writeCombinedLlvmWasmObject(ctx, target, app_object.artifact_dir, app_object.object_path, &lowered.lir_result, entrypoints, static_data_exports, args.opt, &owned_inputs, stack_checks);
+    const combined_obj = try writeCombinedLlvmWasmObject(ctx, target, app_object.artifact_dir, app_object.object_path, &lowered.lir_result, entrypoints, static_data_exports, args.opt, &owned_inputs, stack_support);
     try linkWasmOutput(ctx, args, target, link_inputs, final_output_path, combined_obj, app_object.artifact_dir);
 }
 
@@ -12007,17 +12033,14 @@ const WasmFastLink = struct {
             return error.UnsupportedTarget;
         }
 
-        // The compiler's embedded support objects, in the order today's
-        // link composes them, for each stack-check mode.
+        // The presence of global_base fixes the stack layout even before
+        // checking resolves the value of a named constant.
+        const stack_checks = wasmStackChecks(link_inputs.wasm);
         const embedded = EmbeddedTargetObjects.forTarget(target);
-        var variants: [2][]const wasm_host_image.SupportObject = undefined;
-        for (&variants, [_]bool{ false, true }) |*variant, stack_checks| {
-            const objects = try ctx.arena.alloc(wasm_host_image.SupportObject, 3);
-            objects[0] = .{ .name = "roc_compiler_rt_support.o", .bytes = WasmCompilerRtObject.forTarget(target) };
-            objects[1] = .{ .name = "roc_builtins.o", .bytes = if (stack_checks) embedded.builtins_extern_stack_checked.? else embedded.builtins_extern };
-            objects[2] = .{ .name = "roc_boxy_runtime.o", .bytes = (if (stack_checks) embedded.boxy_runtime_stack_checked else embedded.boxy_runtime) orelse return error.UnsupportedTarget };
-            variant.* = objects;
-        }
+        const objects = try ctx.arena.alloc(wasm_host_image.SupportObject, 3);
+        objects[0] = .{ .name = "roc_compiler_rt_support.o", .bytes = WasmCompilerRtObject.forTarget(target, .dev) };
+        objects[1] = .{ .name = "roc_builtins.o", .bytes = if (stack_checks) embedded.builtins_extern_stack_checked.? else embedded.builtins_extern };
+        objects[2] = .{ .name = "roc_boxy_runtime.o", .bytes = (if (stack_checks) embedded.boxy_runtime_stack_checked else embedded.boxy_runtime) orelse return error.UnsupportedTarget };
 
         const link_spec = targets_config.getLinkSpec(target) orelse base.invariant("roc build invariant violated: a selected target has no link spec", .{});
         var link_items: std.ArrayList([]const u8) = .empty;
@@ -12037,7 +12060,8 @@ const WasmFastLink = struct {
         self.* = .{
             .spec = .{
                 .target = target,
-                .support_objects = variants,
+                .support_objects = objects,
+                .stack_checks = stack_checks,
                 .platform_files = platform_files,
                 .link_items = link_items.items,
                 .bundle_hash = build_env.getPlatformBundleHash(),
@@ -12082,14 +12106,14 @@ const WasmFastLink = struct {
         self: *WasmFastLink,
         ctx: *CliCtx,
         comptime kind: enum { support, host },
-        stack_checks: bool,
+        accessors: bool,
         target_name: []const u8,
         scratch_dir: []const u8,
         owned: *?[]align(backend.wasm.WasmUnitImage.alignment.toByteUnits()) u8,
         convert_ns: *u64,
     ) CliMainError!backend.wasm.WasmUnitImage.View {
         const lookup = switch (kind) {
-            .support => self.job.support[@intFromBool(stack_checks)],
+            .support => self.job.support[@intFromBool(accessors)],
             .host => self.job.host,
         };
         switch (lookup) {
@@ -12101,9 +12125,9 @@ const WasmFastLink = struct {
                 const manager = self.job.manager;
                 const bytes = (switch (kind) {
                     .support => support: {
-                        const variant = self.spec.support_objects[@intFromBool(stack_checks)];
+                        const variant = self.spec.support_objects;
                         const objects = try std.mem.concat(ctx.arena, wasm_host_image.SupportObject, &.{ variant, if (self.stack_support) |bytes| &.{.{ .name = "roc_stack_support.o", .bytes = bytes }} else &.{} });
-                        break :support wasm_host_image.convertSupport(ctx, objects, stack_checks, self.job.support_keys[@intFromBool(stack_checks)], manager, scratch_dir, &unsupported);
+                        break :support wasm_host_image.convertSupport(ctx, objects, self.spec.stack_checks, self.job.support_keys[@intFromBool(accessors)], manager, scratch_dir, &unsupported);
                     },
                     .host => wasm_host_image.convertHost(ctx, &self.spec, self.job.host_key, manager, scratch_dir, &unsupported),
                 }) catch |err| switch (err) {
@@ -12148,7 +12172,7 @@ const WasmFastLink = struct {
         // The link configuration of the checked platform.
         const link_inputs = try collectPlatformLinkInputs(ctx, self.platform_dir, targets_config, self.target, self.link_type);
         const module_output = self.output != null;
-        const stack_checks = wasmStackChecks(link_inputs.wasm);
+        const stack_contents = wasmStackSupport(self.target, link_inputs.wasm);
         const stack_size = configuredWasmStackBytes(args, link_inputs.wasm);
         const global_base = if (link_inputs.wasm) |wasm| wasm.global_base else null;
         const maximum_memory = if (link_inputs.wasm) |wasm| wasm.maximum_memory else null;
@@ -12166,7 +12190,7 @@ const WasmFastLink = struct {
         };
         const config: wasm_link.ModuleConfig = .{
             .exports = if (module_output) requiredWasmPlatformExports(link_inputs) else &.{},
-            .stack_exports = linker.wasmStackExports(self.target.cpuLevel()),
+            .stack_exports = if (module_output) linker.wasmStackExports(self.target.cpuLevel(), link_inputs.wasm.?.export_stack) else &.{},
             .stack_size = stack_size,
             .global_base = global_base,
             .initial_memory = if (configuredWasmMinimumMemory(args, link_inputs.wasm)) |bytes| bytes else null,
@@ -12175,7 +12199,6 @@ const WasmFastLink = struct {
             .zero_filled_memory = configuredWasmZeroFilledMemory(link_inputs.wasm),
             .names = args.debug,
         };
-        const stack_contents = backend.wasm.StackSupport.Contents{ .accessors = self.target.cpuLevel() == .v1, .overflow = stack_checks };
         if (stack_contents.accessors or stack_contents.overflow) self.stack_support = try backend.wasm.StackSupport.encodeObject(ctx.gpa, stack_contents);
 
         reporter.begin("Fast Dev Link");
@@ -12198,11 +12221,11 @@ const WasmFastLink = struct {
         defer if (owned_host) |bytes| ctx.gpa.free(bytes);
         var support_convert_ns: u64 = 0;
         var host_convert_ns: u64 = 0;
-        const support = self.image(ctx, .support, stack_checks, target_name, scratch_dir, &owned_support, &support_convert_ns) catch |err| {
+        const support = self.image(ctx, .support, stack_contents.accessors, target_name, scratch_dir, &owned_support, &support_convert_ns) catch |err| {
             reporter.fail();
             return err;
         };
-        const host: ?backend.wasm.WasmUnitImage.View = if (self.spec.needs_host) self.image(ctx, .host, stack_checks, target_name, scratch_dir, &owned_host, &host_convert_ns) catch |err| {
+        const host: ?backend.wasm.WasmUnitImage.View = if (self.spec.needs_host) self.image(ctx, .host, stack_contents.accessors, target_name, scratch_dir, &owned_host, &host_convert_ns) catch |err| {
             reporter.fail();
             return err;
         } else null;
@@ -12215,7 +12238,7 @@ const WasmFastLink = struct {
         }
         unit_views[library.images.len] = backend.wasm.WasmUnitImage.View.init(units.root_image) catch base.invariant("roc build invariant violated: the root wasm unit image does not read", .{});
         const accessors = [_][]const u8{ shim_symbols.roc_wasm_stack_pointer, shim_symbols.roc_wasm_set_stack_pointer };
-        const app_public = try fast_dev_link.sortedUnion(ctx.arena, &.{ units.app_export_symbols, if (self.target.cpuLevel() == .v1) &accessors else &.{} });
+        const app_public = try fast_dev_link.sortedUnion(ctx.arena, &.{ units.app_export_symbols, if (stack_contents.accessors) &accessors else &.{} });
         const inputs: wasm_link.Inputs = .{
             .host = host,
             .support = support,
@@ -13453,6 +13476,7 @@ fn rocBuildEmbedded(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildRe
             .wasm_initial_memory = configuredWasmMinimumMemory(args, link_inputs.wasm),
             .wasm_maximum_memory = if (link_inputs.wasm) |wasm| wasm.maximum_memory else null,
             .wasm_stack_size = configuredWasmStackBytes(args, link_inputs.wasm),
+            .wasm_export_stack = if (link_inputs.wasm) |wasm| wasm.export_stack else true,
             .wasm_import_memory = if (link_inputs.wasm) |wasm| wasm.import_memory.importsMemory() else false,
             .wasm_zero_filled_memory = configuredWasmZeroFilledMemory(link_inputs.wasm),
             .wasm_debug_info = args.debug,

@@ -8,9 +8,8 @@
 //!   `wasm-ld -r` (compiler-rt, the builtins, the Boxy runtime, each in its
 //!   plain or stack-checked variant, and the stack support functions when
 //!   the target or the platform needs them). Its key is the target, the
-//!   stack-check mode and the embedded objects' content digests; the stack
-//!   support object is generated from the target and the mode, which the
-//!   key holds.
+//!   stack-check mode, whether it defines stack accessors and the embedded
+//!   objects' content digests.
 //! - The host image: the platform's link inputs, composed by `wasm-ld -r`
 //!   the way the final link includes them (every archive member). Its key
 //!   is the target, the platform's link items, and its inputs' content
@@ -22,8 +21,8 @@
 //! No key names a path. A background job (`ImageJob`) hashes the inputs and
 //! looks the records up while the program compiles, as the Linux fast dev
 //! link's `fast_dev_link.HostJob` does for its host: the host image and
-//! both stack-check variants of the support image, since the mode is
-//! settled only after checking. A miss converts on the main thread when the
+//! both accessor variants of the MVP support image, since `export_stack`
+//! can name a constant. A miss converts on the main thread when the
 //! link needs the image.
 const std = @import("std");
 const base = @import("base");
@@ -57,9 +56,8 @@ pub const SupportObject = struct {
 /// What the images are made from.
 pub const Spec = struct {
     target: RocTarget,
-    /// The embedded objects of each support image variant: without stack
-    /// checks, then with them.
-    support_objects: [2][]const SupportObject,
+    support_objects: []const SupportObject,
+    stack_checks: bool,
     /// The platform's host inputs, in link order.
     platform_files: []const []const u8,
     /// The platform's link items as its header names them, with the app's
@@ -73,15 +71,15 @@ pub const Spec = struct {
 };
 
 /// The support image's cache key.
-pub fn supportKey(target: RocTarget, stack_checks: bool, object_digests: []const [32]u8) [32]u8 {
+pub fn supportKey(target: RocTarget, stack_checks: bool, accessors: bool, object_digests: []const [32]u8) [32]u8 {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    hasher.update("roc-wasm-support-image-v1");
+    hasher.update("roc-wasm-support-image-v2");
     const compat_hash = compiler_identity.compatibilityHash();
     hasher.update(&compat_hash);
     hashU64(&hasher, record_version);
     hashU64(&hasher, WasmUnitImage.format_version);
     hashBytes(&hasher, @tagName(target));
-    hasher.update(&.{@intFromBool(stack_checks)});
+    hasher.update(&.{ @intFromBool(stack_checks), @intFromBool(accessors) });
     hashU64(&hasher, object_digests.len);
     for (object_digests) |digest| hasher.update(&digest);
     return hasher.finalResult();
@@ -151,7 +149,7 @@ pub const ImageJob = struct {
     manager: ?*CacheManager,
     spec: *const Spec,
     thread: ?std.Thread = null,
-    /// By stack-check mode: without checks, then with them.
+    /// Without stack accessors, then with them (MVP only).
     support_keys: [2][32]u8 = undefined,
     host_key: [32]u8 = undefined,
     support: [2]Lookup = .{ .pending, .pending },
@@ -184,11 +182,13 @@ pub const ImageJob = struct {
 
     fn run(self: *ImageJob) void {
         const hash_started = now(self.std_io);
-        for (self.spec.support_objects, &self.support_keys, [_]bool{ false, true }) |objects, *key, stack_checks| {
-            const object_digests = self.gpa.alloc([32]u8, objects.len) catch return self.fail(error.OutOfMemory);
-            defer self.gpa.free(object_digests);
-            for (objects, object_digests) |object, *digest| std.crypto.hash.Blake3.hash(object.bytes, digest, .{});
-            key.* = supportKey(self.spec.target, stack_checks, object_digests);
+        const objects = self.spec.support_objects;
+        const object_digests = self.gpa.alloc([32]u8, objects.len) catch return self.fail(error.OutOfMemory);
+        defer self.gpa.free(object_digests);
+        for (objects, object_digests) |object, *digest| std.crypto.hash.Blake3.hash(object.bytes, digest, .{});
+        const variants: usize = if (self.spec.target.cpuLevel() == .v1) 2 else 1;
+        for (self.support_keys[0..variants], 0..) |*key, index| {
+            key.* = supportKey(self.spec.target, self.spec.stack_checks, index != 0, object_digests);
         }
         if (self.spec.needs_host) {
             var digests: []const [32]u8 = &.{};
@@ -209,7 +209,7 @@ pub const ImageJob = struct {
         self.hash_ns = elapsed(self.std_io, hash_started);
 
         const lookup_started = now(self.std_io);
-        for (&self.support, self.support_keys) |*found, key| found.* = self.lookup(key);
+        for (self.support[0..variants], self.support_keys[0..variants]) |*found, key| found.* = self.lookup(key);
         if (self.spec.needs_host) self.host = self.lookup(self.host_key);
         self.lookup_ns = elapsed(self.std_io, lookup_started);
     }
