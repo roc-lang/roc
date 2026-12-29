@@ -4901,7 +4901,7 @@ pub fn build(b: *std.Build) void {
                 "roc_default_linux_runtime_heap_test",
                 b.path("src/default_platform/linux_runtime.zig"),
                 target,
-                false,
+                .runtime,
             ));
         }
         test_suites.register(.{
@@ -6632,22 +6632,28 @@ fn compilerRtModule(b: *std.Build, options: CompilerRtOptions) *std.Build.Module
     });
 }
 
-/// A default platform's runtime object for `target`, with or without the
-/// process entry point.
+/// Only standalone Linux size links specialize the process entry point.
+const DefaultPlatformObject = enum { runtime, executable, size, size_no_args };
+
 fn addDefaultPlatformObject(
     b: *std.Build,
     roc_modules: modules.RocModules,
     name: []const u8,
     root_source: std.Build.LazyPath,
     target: ResolvedTarget,
-    include_process_entrypoint: bool,
+    kind: DefaultPlatformObject,
 ) *Step.Compile {
     const obj = b.addObject(.{
         .name = name,
         .root_module = b.createModule(.{
             .root_source_file = root_source,
             .target = target,
-            .optimize = .fast,
+            .optimize = switch (kind) {
+                .runtime, .executable => .fast,
+                // LLVM omits asynchronous unwind rows on arm64 for minsize
+                // functions, even with -fasync-unwind-tables (#15166).
+                .size, .size_no_args => if (target.result.cpu.arch == .aarch64) .fast else .small,
+            },
             .strip = program_object_strip,
             .omit_frame_pointer = false,
             .unwind_tables = programObjectUnwindTables(target),
@@ -6669,7 +6675,8 @@ fn addDefaultPlatformObject(
         .root_source_file = b.path("src/builtins/static_pie.zig"),
     }));
     const options = b.addOptions();
-    options.addOption(bool, "include_process_entrypoint", include_process_entrypoint);
+    options.addOption(bool, "include_process_entrypoint", kind != .runtime);
+    options.addOption(bool, "pass_process_args", kind != .size_no_args);
     root.addOptions("default_platform_options", options);
     obj.bundle_compiler_rt = false;
     obj.link_function_sections = true;
@@ -7913,7 +7920,7 @@ fn addMainExe(
             else
                 b.path("src/default_platform/c_runtime.zig");
 
-            const default_platform_runtime_obj = addDefaultPlatformObject(b, roc_modules, b.fmt("roc_default_runtime_{s}", .{cross_target.name}), default_platform_root_source, cross_resolved_target, false);
+            const default_platform_runtime_obj = addDefaultPlatformObject(b, roc_modules, b.fmt("roc_default_runtime_{s}", .{cross_target.name}), default_platform_root_source, cross_resolved_target, .runtime);
             const default_platform_runtime_bin = bti_objects.bin(default_platform_runtime_obj);
 
             const copy_default_platform_runtime = embedded_assets;
@@ -7940,29 +7947,34 @@ fn addMainExe(
             // that input's code, so they would be copied into every
             // executable whether or not it calls anything here.
             if (default_platform_os == .linux or default_platform_os == .freebsd or default_platform_os == .netbsd or default_platform_os == .openbsd) {
-                const default_platform_compiler_rt_obj = b.addObject(.{
-                    .name = b.fmt("roc_default_compiler_rt_{s}", .{cross_target.name}),
-                    .root_module = compilerRtModule(b, .{
-                        .target = cross_resolved_target,
-                        .optimize = .fast,
-                        .strip = true,
-                        .omit_frame_pointer = false,
-                        .unwind_tables = programObjectUnwindTables(cross_resolved_target),
-                    }),
-                });
-                default_platform_compiler_rt_obj.bundle_compiler_rt = false;
-                default_platform_compiler_rt_obj.link_function_sections = true;
-                default_platform_compiler_rt_obj.link_data_sections = true;
-                configureProgramObject(default_platform_compiler_rt_obj, cross_resolved_target);
-                const default_platform_compiler_rt_bin = bti_objects.bin(default_platform_compiler_rt_obj);
+                const size_rt = default_platform_os == .linux and cross_resolved_target.result.cpu.arch == .x86_64;
+                for ([_]OptimizeMode{ .fast, .small }) |mode| {
+                    if (mode == .small and !size_rt) continue;
+                    const stem = if (mode == .small) "default_compiler_rt_size" else "default_compiler_rt";
+                    const default_platform_compiler_rt_obj = b.addObject(.{
+                        .name = b.fmt("roc_{s}_{s}", .{ stem, cross_target.name }),
+                        .root_module = compilerRtModule(b, .{
+                            .target = cross_resolved_target,
+                            .optimize = mode,
+                            .strip = true,
+                            .omit_frame_pointer = false,
+                            .unwind_tables = programObjectUnwindTables(cross_resolved_target),
+                        }),
+                    });
+                    default_platform_compiler_rt_obj.bundle_compiler_rt = false;
+                    default_platform_compiler_rt_obj.link_function_sections = true;
+                    default_platform_compiler_rt_obj.link_data_sections = true;
+                    configureProgramObject(default_platform_compiler_rt_obj, cross_resolved_target);
+                    const default_platform_compiler_rt_bin = bti_objects.bin(default_platform_compiler_rt_obj);
 
-                const copy_default_platform_compiler_rt = embedded_assets;
-                _ = copy_default_platform_compiler_rt.addCopyFile(
-                    default_platform_compiler_rt_bin,
-                    b.pathJoin(&.{ "targets", cross_target.name, "roc_default_compiler_rt.o" }),
-                );
-                embedded_digests.addArg(b.fmt("default_compiler_rt_{s}", .{cross_target.name}));
-                embedded_digests.addFileArg(default_platform_compiler_rt_bin);
+                    const copy_default_platform_compiler_rt = embedded_assets;
+                    _ = copy_default_platform_compiler_rt.addCopyFile(
+                        default_platform_compiler_rt_bin,
+                        b.pathJoin(&.{ "targets", cross_target.name, b.fmt("roc_{s}.o", .{stem}) }),
+                    );
+                    embedded_digests.addArg(b.fmt("{s}_{s}", .{ stem, cross_target.name }));
+                    embedded_digests.addFileArg(default_platform_compiler_rt_bin);
+                }
             }
 
             // OpenBSD only lets libc make system calls, so its default
@@ -7983,17 +7995,18 @@ fn addMainExe(
                 }
             }
 
-            const default_platform_executable_obj = addDefaultPlatformObject(b, roc_modules, b.fmt("roc_default_platform_{s}", .{cross_target.name}), default_platform_root_source, cross_resolved_target, true);
-            const default_platform_executable_bin = bti_objects.bin(default_platform_executable_obj);
-
-            const copy_default_platform_executable = embedded_assets;
-            embedded_digests.addArg(b.fmt("default_platform_{s}", .{cross_target.name}));
-            embedded_digests.addFileArg(default_platform_executable_bin);
-            const default_platform_ext = if (cross_target.query.os_tag == .windows) "roc_default_platform.obj" else "roc_default_platform.o";
-            _ = copy_default_platform_executable.addCopyFile(
-                default_platform_executable_bin,
-                b.pathJoin(&.{ "targets", cross_target.name, default_platform_ext }),
-            );
+            for ([_]DefaultPlatformObject{ .executable, .size, .size_no_args }) |kind| {
+                if (kind != .executable and default_platform_os != .linux) continue;
+                if (kind == .size and cross_resolved_target.result.cpu.arch == .aarch64) continue;
+                const stem = if (kind == .executable) "default_platform" else b.fmt("default_platform_{s}", .{@tagName(kind)});
+                const name = b.fmt("{s}_{s}", .{ stem, cross_target.name });
+                const obj = addDefaultPlatformObject(b, roc_modules, b.fmt("roc_{s}", .{name}), default_platform_root_source, cross_resolved_target, kind);
+                const bin = bti_objects.bin(obj);
+                embedded_digests.addArg(name);
+                embedded_digests.addFileArg(bin);
+                const ext = if (default_platform_os == .windows) ".obj" else ".o";
+                _ = embedded_assets.addCopyFile(bin, b.pathJoin(&.{ "targets", cross_target.name, b.fmt("roc_{s}{s}", .{ stem, ext }) }));
+            }
         }
     }
 

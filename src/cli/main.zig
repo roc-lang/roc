@@ -657,6 +657,12 @@ const EmbeddedTargetObjects = struct {
     default_runtime: ?[]const u8 = null,
     /// The default platform's executable object.
     default_platform: ?[]const u8 = null,
+    /// Standalone Linux size links. Never used for a cached dev prelink.
+    default_size: ?struct {
+        with_args: []const u8,
+        without_args: []const u8,
+        compiler_rt: []const u8,
+    } = null,
     default_platform_link_digest: ?[32]u8 = null,
     default_runtime_digest: ?[32]u8 = null,
     /// The default platform's compiler-rt carrier: compiler-rt and the C math
@@ -738,6 +744,15 @@ const EmbeddedTargetObjects = struct {
                 objects.default_compiler_rt = embedded(dir ++ "roc_default_compiler_rt.o");
                 objects.default_compiler_rt_digest = embeddedDigest("default_compiler_rt_" ++ name);
                 objects.default_compiler_rt_link_digest = embeddedBlake3("default_compiler_rt_" ++ name);
+                if (target.toOsTag() == .linux) {
+                    // Keep asynchronous unwind rows in arm64 objects (#15166).
+                    const small = target.toCpuArch() == .x86_64;
+                    objects.default_size = .{
+                        .with_args = if (small) embedded(dir ++ "roc_default_platform_size.o") else objects.default_platform.?,
+                        .without_args = embedded(dir ++ "roc_default_platform_size_no_args.o"),
+                        .compiler_rt = if (small) embedded(dir ++ "roc_default_compiler_rt_size.o") else objects.default_compiler_rt.?,
+                    };
+                }
             },
         }
         switch (default_platform) {
@@ -759,6 +774,7 @@ const EmbeddedTargetObjects = struct {
         var objects = musl;
         objects.default_runtime = null;
         objects.default_platform = null;
+        objects.default_size = null;
         objects.default_platform_link_digest = null;
         objects.default_runtime_digest = null;
         objects.default_compiler_rt = null;
@@ -2758,7 +2774,7 @@ const RunShimHost = struct {
 
         var default_inputs = std.array_list.Managed([]const u8).init(ctx.arena);
         if (self.default_platform) {
-            try appendDefaultPlatformLinkInputs(ctx, &default_inputs, temp_dir_path, selected_target);
+            try appendDefaultPlatformLinkInputs(ctx, &default_inputs, temp_dir_path, selected_target, .standard);
             try object_files.append(default_inputs.items[0]);
             try host_input_paths.appendSlice(ctx.arena, default_inputs.items);
         }
@@ -9116,12 +9132,7 @@ fn writeBoxyRuntimeObject(ctx: *CliCtx, artifact_dir: []const u8, target: RocTar
 
 fn writeDefaultPlatformCompilerRtObject(ctx: *CliCtx, artifact_dir: []const u8, target: RocTarget) CliMainError!?[]const u8 {
     const bytes = EmbeddedTargetObjects.forTarget(target).default_compiler_rt orelse return null;
-    const object_path = try std.fs.path.join(ctx.arena, &.{ artifact_dir, "roc_default_compiler_rt.o" });
-    backend.writeFileWindowsAvSafe(ctx.io.std_io, object_path, bytes) catch |err| {
-        std.log.err("Failed to write default platform compiler-rt object {s}: {}", .{ object_path, err });
-        return err;
-    };
-    return object_path;
+    return try writeDefaultPlatformInput(ctx, artifact_dir, "roc_default_compiler_rt.o", bytes);
 }
 
 fn writeSealedWasmObject(
@@ -9194,16 +9205,6 @@ fn writeSealedWasmObject(
     return output_path;
 }
 
-fn writeDefaultPlatformExecutableObject(ctx: *CliCtx, artifact_dir: []const u8, target: RocTarget) CliMainError!?[]const u8 {
-    const bytes = EmbeddedTargetObjects.forTarget(target).default_platform orelse return null;
-    const runtime_path = try std.fs.path.join(ctx.arena, &.{ artifact_dir, EmbeddedTargetObjects.filename("roc_default_platform", target) });
-    backend.writeFileWindowsAvSafe(ctx.io.std_io, runtime_path, bytes) catch |err| {
-        std.log.err("Failed to write default platform executable object {s}: {}", .{ runtime_path, err });
-        return err;
-    };
-    return runtime_path;
-}
-
 fn writeDefaultPlatformInput(ctx: *CliCtx, artifact_dir: []const u8, filename: []const u8, bytes: []const u8) CliMainError![]const u8 {
     const path = try std.fs.path.join(ctx.arena, &.{ artifact_dir, filename });
     backend.writeFileWindowsAvSafe(ctx.io.std_io, path, bytes) catch |err| {
@@ -9212,6 +9213,8 @@ fn writeDefaultPlatformInput(ctx: *CliCtx, artifact_dir: []const u8, filename: [
     };
     return path;
 }
+
+const DefaultPlatformBuild = enum { standard, linux_size, linux_size_no_args };
 
 /// Add the default platform's own inputs to a standalone link, in order: its
 /// process startup object; on OpenBSD, roc's `crt0.o`; where the platform is
@@ -9234,16 +9237,22 @@ fn appendDefaultPlatformLinkInputs(
     object_files: *std.array_list.Managed([]const u8),
     artifact_dir: []const u8,
     target: RocTarget,
+    variant: DefaultPlatformBuild,
 ) CliMainError!void {
     const embedded = EmbeddedTargetObjects.forTarget(target);
-    const runtime_path = (try writeDefaultPlatformExecutableObject(ctx, artifact_dir, target)) orelse
-        return error.UnsupportedTarget;
-    try object_files.append(runtime_path);
+    const platform = switch (variant) {
+        .standard => embedded.default_platform orelse return error.UnsupportedTarget,
+        .linux_size => embedded.default_size.?.with_args,
+        .linux_size_no_args => embedded.default_size.?.without_args,
+    };
+    const filename = EmbeddedTargetObjects.filename("roc_default_platform", target);
+    try object_files.append(try writeDefaultPlatformInput(ctx, artifact_dir, filename, platform));
     if (embedded.default_crt0) |bytes| {
         try object_files.append(try writeDefaultPlatformInput(ctx, artifact_dir, "crt0.o", bytes));
     }
-    if (try writeDefaultPlatformCompilerRtObject(ctx, artifact_dir, target)) |compiler_rt_path| {
-        try object_files.append(compiler_rt_path);
+    const compiler_rt = if (variant == .standard) embedded.default_compiler_rt else embedded.default_size.?.compiler_rt;
+    if (compiler_rt) |bytes| {
+        try object_files.append(try writeDefaultPlatformInput(ctx, artifact_dir, "roc_default_compiler_rt.o", bytes));
     }
     if (embedded.default_libc) |bytes| {
         try object_files.append(try writeDefaultPlatformInput(ctx, artifact_dir, "libc.so", bytes));
@@ -11826,8 +11835,15 @@ fn rocBuildLlvm(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResult
         if (lowered.lir_result.store.runtime_contract == .boxy) {
             try object_files.append(try writeBoxyRuntimeObject(ctx, app_object.artifact_dir, target));
         }
+        const size_linux_default = enable_default_platform_runtime and target_os == .linux and args.opt == .size;
         if (enable_default_platform_runtime) {
-            try appendDefaultPlatformLinkInputs(ctx, &object_files, app_object.artifact_dir, target);
+            const variant: DefaultPlatformBuild = if (!size_linux_default)
+                .standard
+            else if (default_app.ignoresProcessArgs(root_artifact, build_env.rootModuleCheckedArtifact().?))
+                .linux_size_no_args
+            else
+                .linux_size;
+            try appendDefaultPlatformLinkInputs(ctx, &object_files, app_object.artifact_dir, target, variant);
         }
         reporter.end();
 
@@ -11852,8 +11868,10 @@ fn rocBuildLlvm(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResult
             // host archive the hosted symbols can silently resolve to null. Root
             // every hosted symbol the app uses so the link must resolve it from
             // the platform inputs. wasm hosted functions are imports, not archive
-            // members, so they are left alone.
-            const force_undefined_symbols = if (target_format == .wasm)
+            // members. The default ELF host is a direct object, not an
+            // archive: its live relocations (after LLVM optimization) alone
+            // determine which hosted functions --gc-sections should keep.
+            const force_undefined_symbols = if (target_format == .wasm or (target_format == .elf and enable_default_platform_runtime))
                 static_data_roots
             else
                 try std.mem.concat(ctx.arena, []const u8, &.{ static_data_roots, hosted_symbols });
@@ -11867,6 +11885,8 @@ fn rocBuildLlvm(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResult
                 .target_arch = target_arch,
                 .output_path = final_output_path,
                 .output_kind = linkerOutputKind(link_type),
+                .strip_elf = args.opt == .size and !args.debug,
+                .file_backed_linux_data = size_linux_default,
                 // LLVM output uses the symbol ABI, so host archives resolve
                 // by symbol reference and unused host code can be stripped.
                 .lazy_platform_archives = true,
@@ -12469,7 +12489,7 @@ const FastDevLink = struct {
         var platform_files_post: std.ArrayList([]const u8) = .empty;
         if (args.synthetic_default_platform) {
             var default_inputs = try std.array_list.Managed([]const u8).initCapacity(ctx.arena, 2);
-            try appendDefaultPlatformLinkInputs(ctx, &default_inputs, build_scratch_dir, target);
+            try appendDefaultPlatformLinkInputs(ctx, &default_inputs, build_scratch_dir, target, .standard);
             try platform_files_pre.append(ctx.arena, default_inputs.items[0]);
             try platform_files_post.appendSlice(ctx.arena, default_inputs.items[1..]);
             for (default_inputs.items) |path| try link_items.append(ctx.arena, std.fs.path.basename(path));
@@ -13428,7 +13448,7 @@ fn rocBuildEmbedded(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildRe
         try object_files.append(path);
     }
     if (args.synthetic_default_platform) {
-        try appendDefaultPlatformLinkInputs(ctx, &object_files, build_scratch_dir, target);
+        try appendDefaultPlatformLinkInputs(ctx, &object_files, build_scratch_dir, target, .standard);
     }
     reporter.end();
 

@@ -829,11 +829,30 @@ test "Linux executable builds use static PIE with platform-owned and default sta
             const phoff: usize = @intCast(std.mem.readInt(u64, bytes[32..40], .little));
             const phsize = std.mem.readInt(u16, bytes[54..56], .little);
             const phnum = std.mem.readInt(u16, bytes[56..58], .little);
+            const size_build = std.mem.eql(u8, case.opt, "--opt=size");
+            if (size_build) {
+                try testing.expect(std.mem.find(u8, bytes, ".symtab\x00") == null);
+                try testing.expect(std.mem.find(u8, bytes, ".note.gnu.build-id\x00") != null);
+                try testing.expect(std.mem.find(u8, bytes, ".eh_frame_hdr\x00") != null);
+                if (default_platform) {
+                    try testing.expect(std.mem.find(u8, bytes, "Unable to allocate command-line arguments") == null);
+                    // One page of headers, three of code, then the packed data
+                    // and section table. The speed runtime alone exceeds this
+                    // code budget, even without argv conversion (#14484).
+                    if (builtin.cpu.arch == .x86_64) try testing.expect(bytes.len < 5 * 4096);
+                }
+            }
             var has_pie_flag = false;
             for (0..phnum) |index| {
                 const at = phoff + index * phsize;
                 const kind = std.mem.readInt(u32, bytes[at..][0..4], .little);
                 try testing.expect(kind != 3); // No PT_INTERP
+                if (kind == 1 and size_build and default_platform and builtin.cpu.arch == .x86_64) {
+                    // No zero-file-size LOAD starting mid-page (Rosetta, #9571).
+                    const offset = std.mem.readInt(u64, bytes[at + 8 ..][0..8], .little);
+                    const filesz = std.mem.readInt(u64, bytes[at + 32 ..][0..8], .little);
+                    try testing.expect(filesz != 0 or offset % 4096 == 0);
+                }
                 if (kind == 2) { // PT_DYNAMIC
                     const offset: usize = @intCast(std.mem.readInt(u64, bytes[at + 8 ..][0..8], .little));
                     const size: usize = @intCast(std.mem.readInt(u64, bytes[at + 32 ..][0..8], .little));
@@ -855,6 +874,43 @@ test "Linux executable builds use static PIE with platform-owned and default sta
             try testing.expectEqualStrings("", run.stderr);
         }
     }
+}
+
+test "Linux size debug keeps symbols and captured argv but not an optimized-away hosted call" {
+    if (builtin.os.tag != .linux or (builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64)) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const io = testing.io;
+    var tmp = util.tmpDir(io);
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "app.roc", .data =
+        \\main! = |args| {
+        \\    count = || args.len()
+        \\    if count() != count() { echo!("unreachable") }
+        \\    if count() == 2 { Ok({}) } else { Err(Exit(3)) }
+        \\}
+    });
+    const source = try tmp.dir.realPathFileAlloc(io, "app.roc", allocator);
+    defer allocator.free(source);
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(dir);
+    const output = try std.fs.path.join(allocator, &.{ dir, "program" });
+    defer allocator.free(output);
+    const output_arg = try std.fmt.allocPrint(allocator, "--output={s}", .{output});
+    defer allocator.free(output_arg);
+    const build = try util.runRocCommand(io, allocator, &.{ "build", "--opt=size", "--specialize=yes", "--debug", output_arg, source });
+    defer allocator.free(build.stdout);
+    defer allocator.free(build.stderr);
+    try util.checkTestSuccess(build);
+    const bytes = try tmp.dir.readFileAlloc(io, "program", allocator, .unlimited);
+    defer allocator.free(bytes);
+    try testing.expect(std.mem.find(u8, bytes, ".symtab\x00") != null);
+    try testing.expect(std.mem.find(u8, bytes, ".debug_info\x00") != null);
+    try testing.expect(std.mem.find(u8, bytes, "roc_default_echo_line\x00") == null);
+    const run = try util.runChildWithTimeout(io, allocator, &.{ output, "one", "two" }, .{ .max_output_bytes = 1024 * 1024 });
+    defer allocator.free(run.stdout);
+    defer allocator.free(run.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, run.term);
+    try testing.expectEqualStrings("", run.stdout);
 }
 
 test "macOS and Windows executable builds retain ASLR flags and pointer fixups" {
