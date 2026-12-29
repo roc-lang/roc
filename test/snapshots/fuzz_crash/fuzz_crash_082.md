@@ -127,7 +127,7 @@ o = || {
 (can-ir
 	(d-let
 		(p-assign (ident "i"))
-		(e-runtime-error (tag "erroneous_value_expr"))
+		(e-anno-only)
 		(annotation
 			(ty-malformed)))
 	(d-let

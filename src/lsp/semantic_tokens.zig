@@ -1232,6 +1232,11 @@ const Classifier = struct {
                 try self.push(.{ .set = .{ .token = m.method_token, .class = .function } });
                 try self.push(.{ .expr = m.receiver });
             },
+            .var_update_call => |v| {
+                try self.pushExprs(self.ast.store.exprSlice(v.args));
+                try self.push(.{ .set = .{ .token = v.method_token, .class = .function } });
+                try self.push(.{ .expr = v.target });
+            },
             .tuple_access => |t| try self.push(.{ .expr = t.expr }),
             .incomplete_access => |access| try self.push(.{ .expr = access.expr }),
             .arrow_call => |a| {

@@ -372,7 +372,7 @@ fn expectPaddedPatternRefusal(comptime source: []const u8, omits: bool) TestEnv.
     const refusal = test_env.checker.problems.problems.items[0].type_mismatch.record_tail_refusal orelse return error.TestUnexpectedResult;
     const padded = switch (refusal) {
         .padded_nominal => |padded| padded,
-        .added_field, .compared_plain, .compared_plain_tags, .plain_record, .plain_tag_union => return error.TestUnexpectedResult,
+        .added_field, .compared_plain, .compared_plain_tags, .plain_record, .plain_tag_union, .closed_tags_non_exhaustive => return error.TestUnexpectedResult,
     };
     try std.testing.expect(padded.taken_apart);
     try std.testing.expectEqual(omits, padded.omits_omittable_field);
@@ -544,7 +544,7 @@ fn expectPlainRowRefusal(comptime source: []const u8, kind: Refusal.Kind, plain_
     try std.testing.expectEqual(kind, std.meta.activeTag(refusal));
     const plain_row = switch (refusal) {
         .plain_record, .plain_tag_union => |plain_row| plain_row,
-        .padded_nominal, .added_field, .compared_plain, .compared_plain_tags => return error.TestUnexpectedResult,
+        .padded_nominal, .added_field, .compared_plain, .compared_plain_tags, .closed_tags_non_exhaustive => return error.TestUnexpectedResult,
     };
     try std.testing.expectEqual(plain_side, plain_row.plain_side);
     try std.testing.expectEqual(padded, plain_row.nominal_padded);
@@ -724,4 +724,134 @@ test "a returned callback's tag pattern parameter lifts into its nominal type in
     , "Wrap", &wrap);
     defer main.deinit();
     try main.assertNoErrors();
+}
+
+test "a match-closed var returned directly or through branches/id lifts into nominal Try" {
+    try expectOk(
+        \\choose : List(Str) -> Try(Str, [IterWasEmpty])
+        \\choose = |items| {
+        \\    var $best = Err(IterWasEmpty)
+        \\    for item in items {
+        \\        match $best {
+        \\            Err(_) => {
+        \\                $best = Ok(item)
+        \\            }
+        \\            Ok(_) => {}
+        \\        }
+        \\    }
+        \\    $best
+        \\}
+    );
+    try expectOk(
+        \\id = |x| x
+        \\choose : Bool, List(Str) -> Try(Str, [IterWasEmpty])
+        \\choose = |flag, items| {
+        \\    var $best = Err(IterWasEmpty)
+        \\    for item in items {
+        \\        match $best {
+        \\            Err(_) => {
+        \\                $best = Ok(item)
+        \\            }
+        \\            Ok(_) => {}
+        \\        }
+        \\    }
+        \\    if flag {
+        \\        id($best)
+        \\    } else {
+        \\        Err(IterWasEmpty)
+        \\    }
+        \\}
+    );
+}
+
+test "an annotated plain tag union returned directly where a nominal is expected is refused as plain_tag_union" {
+    try expectPlainRowRefusal(
+        \\Color := [Red, Green]
+        \\make : [Red, Green] -> Color
+        \\make = |t| t
+    , .plain_tag_union, .actual, false);
+}
+
+test "an annotated plain tag union returned from an if branch where a nominal is expected is rejected" {
+    try expectOneMismatch(
+        \\Color := [Red, Green]
+        \\make : Bool, [Red, Green] -> Color
+        \\make = |flag, t| if flag { t } else { Red }
+    );
+}
+
+test "an annotated plain tag union forwarded through id where a nominal is expected is refused as plain_tag_union" {
+    try expectPlainRowRefusal(
+        \\Color := [Red, Green]
+        \\id = |x| x
+        \\make : Bool, [Red, Green] -> Color
+        \\make = |flag, t| id(if flag { t } else { Red })
+    , .plain_tag_union, .actual, false);
+}
+
+test "outer kept-tail row widened into two-arg nominal does not leak rank when an inner lambda generalizes" {
+    try expectOk(
+        \\Choice(a, b) := [One(a), Two(b)]
+        \\make_choice : [A] -> Choice([A], b)
+        \\make_choice = |a| One(a)
+        \\outer : Bool, [A] -> _
+        \\outer = |flag, closed| {
+        \\    v = One(closed)
+        \\    if flag {
+        \\        return v
+        \\    }
+        \\    c = make_choice(closed)
+        \\    if !flag {
+        \\        return c
+        \\    }
+        \\    inner = |z| z
+        \\    _ = inner(1)
+        \\    _ = inner("ok")
+        \\    u : Choice([A], U64)
+        \\    u = v
+        \\    u
+        \\}
+        \\use_outer = outer(True, A)
+    );
+}
+
+test "widened tag union lifts before literal defaulting and plain-row dispatch" {
+    try expectOk(
+        \\Boxed := [Wrap(U8)].{
+        \\    unwrap_u8 : Boxed -> U8
+        \\    unwrap_u8 = |Wrap(n)| n
+        \\}
+        \\make_box : () -> Boxed
+        \\make_box = || Wrap(2)
+        \\read_wrapped : Bool -> _
+        \\read_wrapped = |flag| {
+        \\    var $v = Wrap(1)
+        \\    _ = match $v {
+        \\        Wrap(_) => flag
+        \\    }
+        \\    if flag {
+        \\        return $v
+        \\    }
+        \\    _ = $v.unwrap_u8()
+        \\    make_box()
+        \\}
+    );
+}
+
+test "a match-closed var with an error payload inside an if branch does not hang" {
+    var test_env = try TestEnv.init("Test",
+        \\Choice(a, b) := [One(a), Two(b)]
+        \\id = |x| x
+        \\bad : Bool -> Choice(U64, Str)
+        \\bad = |flag| {
+        \\    var $v = One(if True { 1 } else { "nope" })
+        \\    _ = match $v {
+        \\        One(_) => flag
+        \\        Two(_) => False
+        \\    }
+        \\    id(if flag { $v } else { Two("ok") })
+        \\}
+    );
+    defer test_env.deinit();
+    try test_env.assertHasTypeError("Type Mismatch");
 }

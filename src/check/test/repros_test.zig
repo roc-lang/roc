@@ -847,18 +847,18 @@ test "check - repro - issue 9491 - distinct type param names still unify" {
         \\        delRBTree = |inner| {
         \\            match inner {
         \\                RBTree.Node(Empty) => Empty
-        \\                RBTree.Node(RBTree.Node(x)) => RBTree.Node(x)->delRBTree()
+        \\                RBTree.Node(RBTree.Node(x)) => RBTree.Node(x) |> delRBTree()
         \\                Empty => Empty
         \\            }
         \\        }
         \\        delCurr : RBTree(j) -> RBTree(j)
         \\        delCurr = |t| {
         \\            match t {
-        \\                RBTree.Node(inner) => inner->delRBTree()
+        \\                RBTree.Node(inner) => inner |> delRBTree()
         \\                _ => t
         \\            }
         \\        }
-        \\        tree->delCurr()
+        \\        tree |> delCurr()
         \\    }
         \\}
     ;
@@ -906,20 +906,20 @@ test "check - repro - issue 9491 - nested self-recursive local fns generalize" {
         \\            delRBTree = |inner| {
         \\                match inner {
         \\                    RBTree.Node(Empty) => Empty
-        \\                    RBTree.Node(RBTree.Node(x)) => RBTree.Node(x)->delRBTree()
+        \\                    RBTree.Node(RBTree.Node(x)) => RBTree.Node(x) |> delRBTree()
         \\                    Empty => Empty
         \\                }
         \\            }
         \\            delCurr : RBTree(k) -> RBTree(k)
         \\            delCurr = |t| {
         \\                match t {
-        \\                    RBTree.Node(i2) => i2->delRBTree()
+        \\                    RBTree.Node(i2) => i2 |> delRBTree()
         \\                    _ => t
         \\                }
         \\            }
-        \\            o->delCurr()
+        \\            o |> delCurr()
         \\        }
-        \\        tree->outer()
+        \\        tree |> outer()
         \\    }
         \\}
     ;
@@ -1086,13 +1086,13 @@ test "check - repro - issue 9491 follow-up - top-level mutually recursive parame
         \\
         \\delA : RBMut(k) -> RBMut(k)
         \\delA = |inner| match inner {
-        \\    RBMut.Node(x) => x->delB()
+        \\    RBMut.Node(x) => x |> delB()
         \\    Empty => Empty
         \\}
         \\
         \\delB : RBMut(k) -> RBMut(k)
         \\delB = |t| match t {
-        \\    RBMut.Node(inner) => inner->delA()
+        \\    RBMut.Node(inner) => inner |> delA()
         \\    _ => t
         \\}
     ;

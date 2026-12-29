@@ -7,6 +7,7 @@
 //! - Only the coordinator mutates state
 
 const std = @import("std");
+const base = @import("base");
 const can = @import("can");
 const check = @import("check");
 const parse = @import("parse");
@@ -28,6 +29,8 @@ pub const DiscoveredLocalImport = struct {
     import_name: []const u8,
     /// The single outcome lexical resolution selected for this import.
     target: Target,
+    /// Source span of the import, for reports about it.
+    region: base.Region,
 
     /// Lexical import resolution produces exactly one of these per import, so
     /// the coordinator never re-derives a rejected target from an absent entry.
@@ -52,6 +55,8 @@ pub const DiscoveredLocalImport = struct {
 pub const DiscoveredExternalImport = struct {
     /// The qualified import name (e.g., "pf.Stdout")
     import_name: []const u8,
+    /// Source span of the import, for reports about it.
+    region: base.Region,
 };
 
 /// The outcome import resolution selected for one import identity, passed into
@@ -121,6 +126,9 @@ pub const ParseTask = struct {
     /// Post-canonicalization validation this module receives. A
     /// canonicalization input, so the parse task's cache probe keys on it.
     validation: can.Can.Validation,
+    /// Which top-level `expect`s record their intermediate values. A
+    /// canonicalization input, so the parse task's cache probe keys on it.
+    expect_diagrams: ModuleEnv.ExpectDiagrams,
     /// True only for the module the compiler was pointed at. A
     /// canonicalization input, so the parse task's cache probe keys on it.
     /// See `Can.ModuleInitContext.is_entry_module`.
@@ -151,6 +159,8 @@ pub const CanonicalizeTask = struct {
     cached_ast: *AST,
     /// Post-canonicalization validation this module receives.
     validation: can.Can.Validation,
+    /// Which top-level `expect`s record their intermediate values.
+    expect_diagrams: ModuleEnv.ExpectDiagrams,
     /// True only for the module the compiler was pointed at. Gates the
     /// `default_app` classification, and with it the synthetic `echo!` hosted
     /// lambda, so a module inside a package cannot reach the host by defining
@@ -177,6 +187,19 @@ pub const TypeCheckTask = struct {
     module_env: *ModuleEnv,
     /// Imported module environments (read-only pointers to completed modules)
     imported_envs: []const *ModuleEnv,
+    /// The modules in reach of the check, borrowed from the coordinator's
+    /// module state.
+    owner_envs: []const *const ModuleEnv,
+    /// Which part of the check the task does.
+    part: union(enum) {
+        /// All of it: every import is completely checked.
+        whole,
+        /// Everything that reads imports only through their interfaces.
+        bodies,
+        /// What `bodies` left, once every import is completely checked. The
+        /// task owns the check.
+        finish: *@import("compile_package.zig").ModuleCheck,
+    } = .whole,
     /// Each import's resolution outcome, which `can`'s import-resolution drain
     /// consumes to settle this module's deferred references before checking.
     deferred_imports: []const CanonicalizeImport,
@@ -268,6 +291,16 @@ pub const ParsedResult = struct {
     canonicalized_cache_key: [32]u8,
 };
 
+/// A module's source text, borrowed from the environment that owns it.
+pub const SourceText = struct {
+    text: []const u8,
+    line_starts: []const u32,
+
+    pub fn of(common: *const base.CommonEnv) SourceText {
+        return .{ .text = common.source, .line_starts = common.line_starts.items() };
+    }
+};
+
 /// The parse stage of a canonicalized-module cache hit: the reports and
 /// discovered imports the entry's parse-stage record holds. The parse task
 /// delivers it as soon as the record is read, before it relocates the
@@ -290,6 +323,11 @@ pub const CachedParseResult = struct {
     /// The reports the parse stage produced, rendered from the entry's
     /// recorded tokenizer and parser diagnostics, then its rejected imports.
     reports: std.ArrayList(Report),
+    /// The module's source, for reports about its imports. The task's own
+    /// result owns the memory: the environment of a `canonicalized_cached`
+    /// result, or the `UnfinishedLoad` of a `worker_oom` one. That result is
+    /// always handled after this one.
+    source: SourceText,
 };
 
 /// Result of a canonicalized-module cache hit: the parse task loaded this
@@ -368,6 +406,23 @@ pub const OwnedSemanticModuleData = struct {
     }
 };
 
+/// A module being checked has published its interface, so its importers can
+/// start. Its own check goes on.
+pub const InterfaceReadyResult = struct {
+    package_name: []const u8,
+    module_id: ModuleId,
+    module_name: []const u8,
+};
+
+/// A module's check up to what waits for its imports to be completely checked.
+pub const BodiesCheckedResult = struct {
+    package_name: []const u8,
+    module_id: ModuleId,
+    module_name: []const u8,
+    /// Owned by the result until the coordinator takes it.
+    module_check: ?*@import("compile_package.zig").ModuleCheck,
+};
+
 /// Result of successfully type-checking a module
 pub const TypeCheckedResult = struct {
     /// Package this module belongs to
@@ -444,6 +499,36 @@ pub const WorkerOom = struct {
     module_id: ModuleId,
     /// Module name
     module_name: []const u8,
+    /// Set when the task had already delivered a `cached_parse` result, which
+    /// borrows this memory.
+    unfinished_load: ?UnfinishedLoad = null,
+};
+
+/// The memory of a canonicalized-module cache hit whose environment could not
+/// be completed.
+pub const UnfinishedLoad = struct {
+    /// Allocated everything here.
+    allocator: Allocator,
+    source: []const u8,
+    entry: Entry,
+
+    pub const Entry = union(enum) {
+        /// The loaded cache entry, which no environment owns.
+        bytes: ModuleEnv.LoadedEntry,
+        /// The environment that owns the loaded cache entry.
+        env: *ModuleEnv,
+    };
+
+    pub fn deinit(self: UnfinishedLoad) void {
+        switch (self.entry) {
+            .bytes => |entry| entry.release(entry.bytes, self.allocator),
+            .env => |env| {
+                env.deinit();
+                self.allocator.destroy(env);
+            },
+        }
+        if (self.source.len > 0) self.allocator.free(self.source);
+    }
 };
 
 /// Result sent from workers - contains ALL outputs from the operation
@@ -457,6 +542,10 @@ pub const WorkerResult = union(enum) {
     canonicalized: CanonicalizedResult,
     /// Module's canonicalization output was loaded from the canonicalized cache
     canonicalized_cached: CanonicalizedCachedResult,
+    /// A module's importers can start, delivered while its check goes on
+    interface_ready: InterfaceReadyResult,
+    /// Module was checked except for what waits for its imports
+    bodies_checked: BodiesCheckedResult,
     /// Module was successfully type-checked
     type_checked: TypeCheckedResult,
     /// A worker could not complete the compilation operation.
@@ -483,7 +572,7 @@ pub const WorkerResult = union(enum) {
                 var storage: CheckedArtifact.ModuleEnvStorage = .{ .checked_source = r.module_env };
                 storage.deinit();
             },
-            .cached_parse, .canonicalized, .type_checked, .operation_failed, .worker_oom, .wake => {},
+            .cached_parse, .canonicalized, .interface_ready, .bodies_checked, .type_checked, .operation_failed, .worker_oom, .wake => {},
         }
         self.deinit(gpa);
     }
@@ -520,8 +609,10 @@ pub const WorkerResult = union(enum) {
                 for (r.reports.items) |*rep| rep.deinit();
                 r.reports.deinit(gpa);
             },
+            .interface_ready => {},
+            .bodies_checked => |*r| if (r.module_check) |module_check| module_check.abandon(),
             .operation_failed => {},
-            .worker_oom => {},
+            .worker_oom => |r| if (r.unfinished_load) |load| load.deinit(),
             .wake => {},
         }
     }

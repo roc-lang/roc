@@ -198,7 +198,7 @@ const UnifyFinishAction = union(enum) {
         lhs: Type.TypeVarId,
         rhs: Type.TypeVarId,
     },
-    link_structural_to_inspectable_named: struct {
+    link_structural_to_lifted_named: struct {
         structural: Type.TypeVarId,
         named: Type.TypeVarId,
     },
@@ -594,9 +594,10 @@ const Solver = struct {
     /// uses can read one clone; giving each use its own would make every
     /// meeting of two uses unify the whole type again.
     shared_leaf_context: ?u32,
-    /// The first type the next finished binding group scans for boxes: every
-    /// type before it was scanned when an earlier group finished.
-    group_erasure_scan_start: usize = 0,
+    /// The first entry in `program.types.boxes` the next finished binding
+    /// group scans: every box written before it was scanned when an earlier
+    /// group finished.
+    group_erasure_box_start: usize = 0,
     body_order: BodyOrder = .binding_groups,
     /// Whether finished binding groups are generalized: only when bodies
     /// are solved group by group, callee groups first, and not for the
@@ -980,9 +981,10 @@ const Solver = struct {
     }
 
     /// Apply the erasure requirements a binding group's own types carry once
-    /// its bodies are solved: the signatures of its hosted functions, every
-    /// callable a `Box` holds, for the types created since the previous group finished (for the
-    /// first group, registration's types too).
+    /// its bodies are solved: the signatures of its hosted functions, and every
+    /// callable a `Box` holds for the boxes written or materialized since the
+    /// previous group finished (including pre-allocated leaves and images
+    /// expanded in place; for the first group, registration's types too).
     ///
     /// A later group can still bring new callables under one of these
     /// boundaries: a row join adds tags (and their payloads) to a row the
@@ -998,8 +1000,8 @@ const Solver = struct {
                 try self.markErasedCallablesAtFunctionBoundary(self.program.fn_tys.items[@backingInt(fn_id)]);
             }
         }
-        try self.eraseCallablesHeldByBoxesFrom(self.group_erasure_scan_start);
-        self.group_erasure_scan_start = self.program.types.varCount();
+        try self.eraseCallablesHeldByBoxes(self.group_erasure_box_start);
+        self.group_erasure_box_start = self.program.types.boxes.items.len;
     }
 
     // Lambda set generalization (design.md "Lambda Set Generalization").
@@ -1258,7 +1260,13 @@ const Solver = struct {
             if (poly.images.get(key)) |existing| return existing;
             try poly.images.ensureUnusedCapacity(self.allocator, 1);
             try poly.entries.ensureUnusedCapacity(self.allocator, 1);
-            const image = try types.add(.{ .image = .{ .inst = chain, .node = node } });
+            // A scheme leaf stands for a fresh clone of its Monotype that
+            // nothing else references (`leafStandsAlone`), so its image is
+            // another such leaf.
+            const image = if (types.get(node) == .mono)
+                try self.monoLeaf(types.get(node).mono.id)
+            else
+                try types.add(.{ .image = .{ .inst = chain, .node = node } });
             const row = &poly.instantiations.items[@backingInt(chain)];
             types.owners.items[@backingInt(image)] = groupOwner(row.home);
             poly.entries.appendAssumeCapacity(.{ .node = node, .image = image, .next = row.last_entry });
@@ -1306,7 +1314,7 @@ const Solver = struct {
         return switch (content) {
             .link => Common.invariant("a scheme node was not a class root"),
             .unbound, .primitive, .zst, .hole => content,
-            .mono => Common.invariant("a scheme node was an unexpanded leaf"),
+            .mono => Common.invariant("a delayed image stood for a scheme leaf"),
             .image => Common.invariant("a delayed image stood for another delayed image"),
             .list => |elem| .{ .list = try self.imageUnder(elem, inst) },
             .box => |elem| .{ .box = try self.imageUnder(elem, inst) },
@@ -1456,7 +1464,9 @@ const Solver = struct {
         }
 
         // The group's function types, with every leaf whose expansion ties
-        // it to another var expanded, so a copy reproduces those ties.
+        // it to another var expanded, so a copy reproduces those ties. A
+        // callable-bearing leaf left unexpanded is a scheme node whose images
+        // are fresh leaves.
         self.gen_index.clearRetainingCapacity();
         self.gen_nodes.clearRetainingCapacity();
         self.gen_seed.clearRetainingCapacity();
@@ -1475,10 +1485,10 @@ const Solver = struct {
             if (Type.ownerOlder(types.owners.items[@backingInt(root)], owner)) continue;
             if (self.gen_env.contains(root)) continue;
             const content = types.get(root);
-            // `prepareGroupSignatures` left only callable-free leaves.
             if (content == .mono) {
-                std.debug.assert(self.isCallableFree(content.mono.id));
-                continue;
+                if (self.isCallableFree(content.mono.id)) continue;
+                // `prepareGroupSignatures` expanded every other leaf.
+                std.debug.assert(try self.leafStandsAlone(root, content.mono));
             }
             const entry = try self.gen_index.getOrPut(self.allocator, root);
             if (entry.found_existing) {
@@ -1492,7 +1502,7 @@ const Solver = struct {
             if (parent) |parent_index| try self.gen_edges.append(self.allocator, .{ parent_index, index });
             // A delayed image stands for a scheme node of the group it
             // instantiates, and every scheme node reaches a callable slot.
-            const seed = content == .unbound or content == .lambda_set or content == .erased or content == .image;
+            const seed = content == .unbound or content == .lambda_set or content == .erased or content == .image or content == .mono;
             try self.gen_seed.append(self.allocator, seed);
             self.gen_children.clearRetainingCapacity();
             try self.appendGeneralizationChildren(root, .made_images);
@@ -1583,11 +1593,12 @@ const Solver = struct {
         }
     }
 
-    /// Expand every callable-bearing leaf the group's function types reach,
-    /// so the scheme holds none: a copy must reproduce the ties a leaf's
-    /// expansion makes, and finalization would give an untouched one a clone
-    /// every untouched leaf shares. This runs before the group's boundaries
-    /// are erased, so erasure sees the expanded types. Claim unowned classes
+    /// Expand every callable-bearing leaf the group's function types reach
+    /// whose expansion ties it to another var, since a copy must reproduce
+    /// those ties. A leaf that stands alone (`leafStandsAlone`) stays a leaf,
+    /// so a type that reaches a function type along many paths costs its
+    /// graph, not its paths. This runs before the group's boundaries are
+    /// erased, so erasure sees the expanded types. Claim unowned classes
     /// here, even for groups that won't generalize: a monomorphic callee's
     /// signature is part of its callers' environment, not theirs to copy.
     fn prepareGroupSignatures(self: *Solver, fns: []const Lifted.FnId) Allocator.Error!void {
@@ -1606,7 +1617,7 @@ const Solver = struct {
                 types.owners.items[@backingInt(root)] = groupOwner(self.current_group.?);
             var content = types.get(root);
             while (content == .mono) {
-                if (self.isCallableFree(content.mono.id)) break;
+                if (self.isCallableFree(content.mono.id) or try self.leafStandsAlone(root, content.mono)) break;
                 _ = try self.expandMonoRoot(root, content.mono);
                 root = types.rootCompressed(root);
                 content = types.get(root);
@@ -1620,6 +1631,16 @@ const Solver = struct {
             try self.appendGeneralizationChildren(root, .made_images);
             try self.gen_stack.appendSlice(self.allocator, self.gen_children.items);
         }
+    }
+
+    /// Whether the unexpanded leaf at `root` stands for a fresh clone of its
+    /// Monotype that nothing else references: it is in no clone context, and
+    /// its expansion reads no binding of an argument scope it inherited.
+    /// Every such leaf of one Monotype expands to its own copy of one graph.
+    fn leafStandsAlone(self: *Solver, root: Type.TypeVarId, leaf: MonoLeaf) Allocator.Error!bool {
+        if (leaf.ctx != .none) return false;
+        const scope = self.leaf_arg_scopes.get(root) orelse return true;
+        return !try self.expansionReadsArgScope(leaf.id, scope);
     }
 
     /// Whether `root` is a callable naming one of `group`'s own lambdas.
@@ -1802,7 +1823,7 @@ const Solver = struct {
 
         try self.expandOpenImages();
         try self.finalizeMonoLeaves();
-        try self.eraseCallablesHeldByBoxesFrom(0);
+        try self.eraseCallablesHeldByBoxes(0);
         // After finalization so the materialized clones' callable slots close
         // exactly as their eager counterparts always did.
         try self.closeUnfilledCallableSlots();
@@ -3089,21 +3110,21 @@ const Solver = struct {
         }
     }
 
-    /// Erase every function held by a box among the types from `start` on,
-    /// including a box whose type no operation of this program touches and
-    /// whose callable slots would otherwise close as empty lambda sets. A
-    /// specialization request whose
-    /// function types all sit inside a `Box` is closed, so its key must name
-    /// the same solved types in every program. One traversal covers every box:
-    /// marking a root twice changes nothing, and a callable-free leaf ends
-    /// the walk where it stands. Expanding a leaf appends fresh vars, so the
-    /// bound is re-read every iteration.
-    fn eraseCallablesHeldByBoxesFrom(self: *Solver, start: usize) Allocator.Error!void {
+    /// Erase every function held by a box written from `start` on in
+    /// `program.types.boxes`, including a box whose type no operation of this
+    /// program touches and whose callable slots would otherwise close as empty
+    /// lambda sets. A specialization request whose function types all sit
+    /// inside a `Box` is closed, so its key must name the same solved types in
+    /// every program. One traversal covers every box: marking a root twice
+    /// changes nothing, and a callable-free leaf ends the walk where it
+    /// stands. Expanding a leaf may materialize more boxes, so the bound is
+    /// re-read every iteration.
+    fn eraseCallablesHeldByBoxes(self: *Solver, start: usize) Allocator.Error!void {
         var visited = self.solved_set_pool.acquire();
         defer self.solved_set_pool.release(&visited);
         var index: usize = start;
-        while (index < self.program.types.varCount()) : (index += 1) {
-            const ty: Type.TypeVarId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
+        while (index < self.program.types.boxes.items.len) : (index += 1) {
+            const ty = self.program.types.boxes.items[index];
             const content = self.program.types.get(ty);
             if (std.meta.activeTag(content) == .box) try self.markErasedCallablesReachedByTypeInner(content.box, &visited);
         }
@@ -3362,7 +3383,12 @@ const Solver = struct {
     fn resolvedContentAt(self: *Solver, root: Type.TypeVarId) Allocator.Error!Type.Content {
         const content = self.program.types.get(root);
         return switch (content) {
-            .mono => |leaf| try self.expandMonoRoot(root, leaf),
+            // A scheme leaf is read through a fresh leaf of its own, as an
+            // instantiation reads it, for the same reason.
+            .mono => |leaf| if (self.isSealedSchemeNode(root)) blk: {
+                const copy = try self.monoLeaf(leaf.id);
+                break :blk try self.expandMonoRoot(copy, self.program.types.get(copy).mono);
+            } else try self.expandMonoRoot(root, leaf),
             // A reader of a generalized group's types must leave them as
             // generalization found them, so it reads a delayed image there
             // without storing what it read.
@@ -3386,6 +3412,14 @@ const Solver = struct {
         return self.program.poly.schemes.items[home].isGeneric();
     }
 
+    /// Whether `root` is a scheme node of a generalized group that has
+    /// finished, which nothing expands or relates.
+    fn isSealedSchemeNode(self: *const Solver, root: Type.TypeVarId) bool {
+        const owner = self.program.types.ownerOf(root);
+        if (owner < Type.first_group_owner or owner >= Type.first_group_owner + self.program.poly.scheme_positions.items.len) return false;
+        return self.program.poly.scheme_positions.items[owner - Type.first_group_owner].contains(root);
+    }
+
     fn resolvedContent(self: *Solver, ty: Type.TypeVarId) Allocator.Error!Type.Content {
         return try self.resolvedContentAt(self.program.types.rootCompressed(ty));
     }
@@ -3394,7 +3428,9 @@ const Solver = struct {
     /// clone so program views never observe one. A leaf that survived solving
     /// was never unified: its clone's callable slots are erased under a box
     /// and otherwise close empty, so every untouched leaf of one Monotype
-    /// shares one clone, callable-bearing or not.
+    /// shares one clone, callable-bearing or not. A scheme leaf takes the
+    /// clone's content in place: a scheme node is named by its var, so two of
+    /// them are never one class.
     fn finalizeMonoLeaves(self: *Solver) Allocator.Error!void {
         var visited = collections.DenseMap(Type.TypeVarId, void).init(self.allocator);
         defer visited.deinit();
@@ -3408,6 +3444,12 @@ const Solver = struct {
         try work.appendSlice(self.allocator, self.program.pat_tys.items);
         for (self.program.layout_requests.items) |request| try work.append(self.allocator, request.ty);
         for (self.program.runtime_schema_requests.items) |request| try work.append(self.allocator, request.ty);
+        // Instance discovery reads every scheme node and image, whether or
+        // not a program view reaches it.
+        for (self.program.poly.scheme_nodes.items) |node| {
+            if (self.program.types.get(node) == .mono) try work.append(self.allocator, node);
+        }
+        for (self.program.poly.entries.items) |entry| try work.append(self.allocator, entry.image);
 
         while (work.pop()) |ty| {
             const root = self.program.types.rootCompressed(ty);
@@ -3416,8 +3458,14 @@ const Solver = struct {
             switch (self.program.types.get(root)) {
                 .link => Common.invariant("Lambda Solved root returned a link"),
                 .mono => |leaf| {
-                    const clone = try self.finalMonoClone(leaf.id);
-                    try self.program.types.setLink(root, self.program.types.rootCompressed(clone));
+                    const clone = self.program.types.rootCompressed(try self.finalMonoClone(leaf.id));
+                    if (self.isSealedSchemeNode(root)) {
+                        const content = self.program.types.get(clone);
+                        try self.program.types.set(root, content);
+                        self.registerNamedBacking(content);
+                    } else {
+                        try self.program.types.setLink(root, clone);
+                    }
                 },
                 .unbound, .primitive, .zst, .hole, .image => {},
                 .list, .box => |elem| try work.append(self.allocator, elem),
@@ -3642,12 +3690,12 @@ const Solver = struct {
             // unification relates through the named type's backing when it
             // may read that backing, and not at all otherwise.
             if (left_tag == .named and right_tag != .named) {
-                const backing = liftedPairBacking(left_content) orelse return self.rejectCompatibility(UnifyPair.init(root_a, root_b), epoch, committable);
+                const backing = liftedPairBacking(left_content, right_tag) orelse return self.rejectCompatibility(UnifyPair.init(root_a, root_b), epoch, committable);
                 try work.append(self.allocator, .{ .first = backing, .second = right });
                 continue;
             }
             if (right_tag == .named and left_tag != .named) {
-                const backing = liftedPairBacking(right_content) orelse return self.rejectCompatibility(UnifyPair.init(root_a, root_b), epoch, committable);
+                const backing = liftedPairBacking(right_content, left_tag) orelse return self.rejectCompatibility(UnifyPair.init(root_a, root_b), epoch, committable);
                 try work.append(self.allocator, .{ .first = left, .second = backing });
                 continue;
             }
@@ -3907,6 +3955,7 @@ const Solver = struct {
             .list_slack_unique,
             .list_set_in_place_unsafe,
             .list_sublist_borrowed,
+            .str_from_parts_borrowed,
             .box_unbox_borrowed,
             .box_prepare_update,
             .box_alloc_zeroed,
@@ -4680,7 +4729,7 @@ const Solver = struct {
 
     /// Whether `root`'s class is nominal while `id` is a structural Monotype.
     /// A structural instance joins a nominal class only through
-    /// `link_structural_to_inspectable_named`, which lifts it into that
+    /// `link_structural_to_lifted_named`, which lifts it into that
     /// nominal type: the class is then an instance of the nominal type, though
     /// its structural vars keep their `leaf_origins` entry. A leaf of the
     /// structural Monotype linked there would resolve to the nominal type, and
@@ -4969,8 +5018,8 @@ const Solver = struct {
             try self.pushUnifyPair(stack, a, backing);
             return;
         }
-        if (try self.unifyInspectableNamedBacking(stack, finish_index, a, b, left, right, structural_isolated)) return;
-        if (try self.unifyInspectableNamedBacking(stack, finish_index, b, a, right, left, structural_isolated)) return;
+        if (try self.unifyLiftedNamedBacking(stack, finish_index, a, b, left, right, structural_isolated)) return;
+        if (try self.unifyLiftedNamedBacking(stack, finish_index, b, a, right, left, structural_isolated)) return;
         if (try self.unifyPublicNamedBacking(a, b, right)) return;
         if (try self.unifyPublicNamedBacking(b, a, left)) return;
 
@@ -5130,7 +5179,7 @@ const Solver = struct {
     /// as opposed to settling a callable slot or an alias's own backing.
     fn joinsTypeRoots(action: UnifyFinishAction) bool {
         return switch (action) {
-            .link_rhs_to_lhs, .link_structural_to_inspectable_named, .merge_root_slot_tags => true,
+            .link_rhs_to_lhs, .link_structural_to_lifted_named, .merge_root_slot_tags => true,
             .none, .link_var_to_root => false,
         };
     }
@@ -5186,7 +5235,7 @@ const Solver = struct {
                 }
                 try self.reunifyMovedPair(stack, link.var_, link.target, structural_isolated);
             },
-            .link_structural_to_inspectable_named => |link| {
+            .link_structural_to_lifted_named => |link| {
                 const structural_root = self.program.types.rootCompressed(link.structural);
                 const named_root = self.program.types.rootCompressed(link.named);
                 if (structural_root == named_root or self.program.types.isOwnedNamedBacking(structural_root)) return;
@@ -5302,7 +5351,7 @@ const Solver = struct {
         return true;
     }
 
-    fn unifyInspectableNamedBacking(
+    fn unifyLiftedNamedBacking(
         self: *Solver,
         stack: *std.ArrayList(UnifyFrame),
         finish_index: usize,
@@ -5315,10 +5364,8 @@ const Solver = struct {
         const structural_tag = std.meta.activeTag(structural_content);
         if (structural_tag == .named or structural_tag == .link or structural_tag == .unbound) return false;
         if (std.meta.activeTag(named_content) != .named) return false;
-        const named = named_content.named;
-        if (named.kind == .alias) return false;
-        const backing = named.backing.get() orelse return false;
-        if (backing.use != .inspectable) return false;
+        if (named_content.named.kind == .alias) return false;
+        const backing_ty = liftedPairBacking(named_content, structural_tag) orelse return false;
 
         const working_structural = if (structural_isolated)
             structural_ty
@@ -5326,12 +5373,12 @@ const Solver = struct {
             try self.program.types.add(structural_content);
         if (!structural_isolated) {
             self.lift_count += 1;
-            stack.items[finish_index].finish.action = .{ .link_structural_to_inspectable_named = .{
+            stack.items[finish_index].finish.action = .{ .link_structural_to_lifted_named = .{
                 .structural = structural_ty,
                 .named = named_ty,
             } };
         }
-        try self.pushIsolatedStructuralPair(stack, working_structural, backing.ty);
+        try self.pushIsolatedStructuralPair(stack, working_structural, backing_ty);
         return true;
     }
 
@@ -5586,16 +5633,28 @@ const Solver = struct {
         try self.program.types.set(private_root, .{ .tag_union = try self.addLabelOrderedTags(joined.items) });
     }
 
-    /// The backing `unifyRoots` relates a bare structure to when it meets
-    /// this named type: an alias's backing (`transparentAliasBacking`) and an
-    /// inspectable backing (`unifyInspectableNamedBacking`). A named type
-    /// whose backing only fixes its runtime layout relates to no bare
-    /// structure.
-    fn liftedPairBacking(named_content: Type.Content) ?Type.TypeVarId {
+    /// The backing `unifyRoots` relates a bare structure of kind
+    /// `structural` to when it meets this named type: an alias's backing
+    /// (`transparentAliasBacking`), an inspectable backing, and an opaque
+    /// type's checked public backing when the structure is a record or a tag
+    /// union (both `unifyLiftedNamedBacking`). Those are the structures
+    /// checking lifts into a named type, an opaque one included in its own
+    /// module, and a lift changes no layout (design.md "Uncommitted Record
+    /// Tails"). An opaque type relates to no other bare structure.
+    fn liftedPairBacking(named_content: Type.Content, structural: std.meta.Tag(Type.Content)) ?Type.TypeVarId {
         const named = named_content.named;
         const backing = named.backing.get() orelse return null;
-        if (named.kind != .alias and backing.use != .inspectable) return null;
-        return backing.ty;
+        if (named.kind == .alias) return backing.ty;
+        return switch (backing.use) {
+            .inspectable => backing.ty,
+            .runtime_layout_only => switch (structural) {
+                .record, .tag_union => switch (backing.authority) {
+                    .checked_public => backing.ty,
+                    .generated_private => null,
+                },
+                .link, .mono, .image, .unbound, .primitive, .hole, .zst, .named, .tuple, .list, .box, .func, .lambda_set, .erased => null,
+            },
+        };
     }
 
     fn transparentAliasBacking(content: Type.Content) ?Type.TypeVarId {
@@ -7448,6 +7507,74 @@ test "uninhabited types unify structurally and join their callable slots" {
     try std.testing.expectEqual(@as(usize, 2), members.len);
 }
 
+test "an opaque type relates to a bare record or tag union, the structures checking lifts, and to no other" {
+    const allocator = std.testing.allocator;
+    var lifted = emptyLiftedProgramForTest(allocator);
+    const field_name = try lifted.names.internRecordFieldLabel("run");
+    const tag_name = try lifted.names.internTagLabel("Run");
+    const module = try lifted.names.internModuleIdentity(&(@as([32]u8, @splat(0x3D))));
+    const type_name = try lifted.names.internTypeName("Show");
+    var program = Ast.Program.init(allocator, lifted);
+    lifted = undefined;
+    defer program.deinit();
+    var solver = try Solver.init(allocator, &program);
+    defer solver.deinit();
+
+    const Shape = enum { record, tag_union };
+    const Fixture = struct {
+        program: *Ast.Program,
+        field: @TypeOf(field_name),
+        tag: @TypeOf(tag_name),
+        def: MonoType.TypeDef,
+
+        /// `shape` holding a function whose callable slot is `callable`.
+        fn structure(self: @This(), shape: Shape, callable: Type.TypeVarId) Allocator.Error!Type.TypeVarId {
+            const types = &self.program.types;
+            const func = try types.add(.{ .func = .{ .args = .empty(), .callable = callable, .ret = try types.add(.zst) } });
+            return switch (shape) {
+                .record => try types.add(.{ .record = try types.addFields(&.{.{ .name = self.field, .ty = func, .default = .none }}) }),
+                .tag_union => try types.add(.{ .tag_union = try types.addTags(&.{.{ .name = self.tag, .checked_name = self.tag, .payloads = try types.addSpan(&.{func}) }}) }),
+            };
+        }
+
+        fn opaqueOver(self: @This(), backing: Type.TypeVarId, authority: MonoType.BackingAuthority) Allocator.Error!Type.TypeVarId {
+            return try self.program.types.add(.{ .named = .{
+                .named_type = .{ .module = .{} },
+                .def = self.def,
+                .kind = .@"opaque",
+                .args = .empty(),
+                .backing = .some(.{ .ty = backing, .use = .runtime_layout_only, .authority = authority }),
+            } });
+        }
+    };
+    const fixture: Fixture = .{ .program = &program, .field = field_name, .tag = tag_name, .def = .{ .module = module, .type_name = type_name } };
+
+    for ([_]Shape{ .record, .tag_union }, 1..) |shape, lambda| {
+        const bare_callable = try program.types.add(.{ .lambda_set = try program.types.addMembers(&.{.{
+            .lambda = @fromBackingInt(@intCast(lambda)),
+            .captures = .empty(),
+            .inst = Ast.Polymorphism.identity(0),
+        }}) });
+        const opaque_callable = try program.types.add(.unbound);
+        const bare = try fixture.structure(shape, bare_callable);
+        const opaque_ty = try fixture.opaqueOver(try fixture.structure(shape, opaque_callable), .checked_public);
+
+        try std.testing.expect(try solver.typesCompatible(opaque_ty, bare));
+        try std.testing.expect(try solver.typesCompatible(bare, opaque_ty));
+        try solver.unify(opaque_ty, bare);
+        try std.testing.expectEqual(program.types.rootCompressed(opaque_ty), program.types.rootCompressed(bare));
+        try std.testing.expectEqual(program.types.rootCompressed(opaque_callable), program.types.rootCompressed(bare_callable));
+        try std.testing.expect(program.types.rootContent(bare) == .named);
+    }
+
+    const u64_ty = try program.types.add(.{ .primitive = .u64 });
+    const opaque_u64 = try fixture.opaqueOver(try program.types.add(.{ .primitive = .u64 }), .checked_public);
+    try std.testing.expect(!try solver.typesCompatible(opaque_u64, u64_ty));
+    const record = try fixture.structure(.record, try program.types.add(.unbound));
+    const private = try fixture.opaqueOver(try fixture.structure(.record, try program.types.add(.unbound)), .generated_private);
+    try std.testing.expect(!try solver.typesCompatible(private, record));
+}
+
 test "root-slot read unification shares callables without joining a lifted pair" {
     const allocator = std.testing.allocator;
     var lifted = emptyLiftedProgramForTest(allocator);
@@ -7954,7 +8081,9 @@ test "issue 13197: a monomorphic group's function type stays its group's when a 
     try std.testing.expect(program.binding_groups.shares_exprs[shared_group]);
     try std.testing.expect(program.poly.schemes.items[pass_group].isGeneric());
     const shared_fn = program.types.rootContentCompressed(program.fn_tys.items[@backingInt(shared_a)]).func;
-    try std.testing.expectEqual(Solver.groupOwner(shared_group), program.types.ownerOf(program.types.spanItem(shared_fn.args, 0)));
+    const argument = program.types.rootCompressed(program.types.spanItem(shared_fn.args, 0));
+    try std.testing.expect(Type.ownerOlder(program.types.ownerOf(argument), Solver.groupOwner(pass_group)));
+    try std.testing.expect(!program.poly.scheme_positions.items[pass_group].contains(argument));
 }
 
 test "lambda solved compact record updates relate only unchanged field representations" {
@@ -8909,4 +9038,91 @@ test "erasure reachability skips completed subgraphs and revisits changed childr
     const after_cycle = counts.erasure_nodes;
     try solver.markErasedCallablesReachedByType(cycle);
     try std.testing.expectEqual(after_cycle, counts.erasure_nodes);
+}
+
+test "pre-allocated box holding a delayed image erases when its group finishes before sealing" {
+    const allocator = std.testing.allocator;
+    var lifted = emptyLiftedProgramForTest(allocator);
+    var lifted_owned = true;
+    errdefer if (lifted_owned) lifted.deinit();
+    var symbols: Common.SymbolGen = .{};
+    const int = try lifted.types.add(.{ .primitive = .i64 });
+    const callback = try lifted.types.add(.{ .func = .{ .args = try lifted.types.addSpan(&.{int}), .ret = int } });
+    const box_callback = try lifted.types.add(.{ .box = callback });
+    const callback2 = try lifted.types.add(.{ .func = .{ .args = try lifted.types.addSpan(&.{int}), .ret = int } });
+    const box_callback2 = try lifted.types.add(.{ .box = callback2 });
+
+    // Solved in group 0 so later groups have `group_erasure_scan_start > 0`,
+    // below the pre-allocated `fn_tys` and `local_tys` slots.
+    const lam_param = try lifted.addLocal(symbols.fresh(), int);
+    const lam_ret = try lifted.addExpr(.{ .ty = int, .data = .{ .local = lam_param } });
+    const lam_fn = try lifted.addFn(.{
+        .symbol = symbols.fresh(),
+        .args = try lifted.addTypedLocalSpan(&.{.{ .local = lam_param, .ty = int }}),
+        .captures = .empty(),
+        .body = .{ .roc = lam_ret },
+        .ret = int,
+    });
+
+    // Reserve `make_box` before `stub_box` (just as callers often precede
+    // callees in `FnId` order), so `make_box`'s `fn_ty.ret` precedes `stub_box`'s
+    // in `Type.Store`, while `bindingGroups` still solves `stub_box` first.
+    const make_box = try lifted.reserveFnSlot();
+    const stub_box = try lifted.reserveFnSlot();
+
+    const stub_arg = try lifted.addLocal(symbols.fresh(), callback);
+    const crash_msg = try lifted.addStringLiteral("stub");
+    const stub_body = try lifted.addExpr(.{ .ty = box_callback, .data = .{ .crash = crash_msg } });
+    lifted.setFn(stub_box, .{
+        .symbol = symbols.fresh(),
+        .args = try lifted.addTypedLocalSpan(&.{.{ .local = stub_arg, .ty = callback }}),
+        .captures = .empty(),
+        .body = .{ .roc = stub_body },
+        .ret = box_callback,
+    });
+
+    const make_arg = try lifted.addLocal(symbols.fresh(), callback2);
+    const make_arg_expr = try lifted.addExpr(.{ .ty = callback2, .data = .{ .local = make_arg } });
+    const make_body = try lifted.addExpr(.{ .ty = box_callback2, .data = .{ .call_proc = .{
+        .callee = .{ .lifted = stub_box },
+        .args = try lifted.addExprSpan(&.{make_arg_expr}),
+    } } });
+    lifted.setFn(make_box, .{
+        .symbol = symbols.fresh(),
+        .args = try lifted.addTypedLocalSpan(&.{.{ .local = make_arg, .ty = callback2 }}),
+        .captures = .empty(),
+        .body = .{ .roc = make_body },
+        .ret = box_callback2,
+    });
+
+    const lam_expr = try lifted.addExpr(.{ .ty = callback2, .data = .{ .fn_ref = .{
+        .fn_id = lam_fn,
+    } } });
+    const call_make = try lifted.addExpr(.{ .ty = box_callback2, .data = .{ .call_proc = .{
+        .callee = .{ .lifted = make_box },
+        .args = try lifted.addExprSpan(&.{lam_expr}),
+    } } });
+    _ = try lifted.addFn(.{
+        .symbol = symbols.fresh(),
+        .args = .empty(),
+        .captures = .empty(),
+        .body = .{ .roc = call_make },
+        .ret = box_callback2,
+    });
+
+    var program = Ast.Program.init(allocator, lifted);
+    lifted_owned = false;
+    lifted = undefined;
+    defer program.deinit();
+    program.binding_groups = try program.lifted.bindingGroups(allocator);
+    var solver = try solveProgram(allocator, &program, .binding_groups, null, null);
+    defer solver.deinit();
+    const stub_group = program.poly.fn_groups.items[@backingInt(stub_box)];
+    const make_group = program.poly.fn_groups.items[@backingInt(make_box)];
+    try std.testing.expect(program.poly.schemes.items[stub_group].isGeneric());
+    try std.testing.expect(program.poly.schemes.items[make_group].isGeneric());
+    const make_fn_ty = program.types.rootContentCompressed(program.fn_tys.items[@backingInt(make_box)]).func;
+    const ret_elem = program.types.rootContentCompressed(make_fn_ty.ret).box;
+    const elem_fn = program.types.rootContentCompressed(ret_elem).func;
+    try std.testing.expect(program.types.rootContentCompressed(elem_fn.callable) == .erased);
 }

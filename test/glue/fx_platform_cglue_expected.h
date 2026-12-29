@@ -1106,7 +1106,7 @@ extern void roc_host_store_boxed(RocErasedCallable arg0);
 /* Host.store_seed!: Box(rigid) => {} */
 extern void roc_host_store_seed(RocBox arg0);
 
-/* Host.take_seed!: {} => Box(rigid) */
+/* Host.take_seed!: Host.SeedType(rigid) => Box(rigid) */
 extern RocBox roc_host_take_seed(void);
 
 /* Host.stored_boxed_call!: I64 => I64 */

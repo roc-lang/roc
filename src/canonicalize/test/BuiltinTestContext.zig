@@ -15,10 +15,7 @@ pub const BuiltinTestContext = struct {
     pub fn init(gpa: std.mem.Allocator) Allocator.Error!BuiltinTestContext {
         return .{
             .builtin_indices = compiled_builtins.builtinIndices(CIR),
-            .builtin_module = builtin_static.moduleView(gpa, compiled_builtins.builtin_bin[0..], "Builtin", compiled_builtins.builtin_source) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.CorruptEmbeddedBuiltins => @panic("embedded Builtin.bin is corrupt"),
-            },
+            .builtin_module = try builtin_static.moduleView(gpa, compiled_builtins.builtin_bin[0..], "Builtin", compiled_builtins.builtin_source),
         };
     }
 

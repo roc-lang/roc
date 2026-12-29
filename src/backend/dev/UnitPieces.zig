@@ -25,7 +25,7 @@ const Allocator = std.mem.Allocator;
 
 const magic = "RUPC";
 /// Format version; bump whenever the encoding or its contents change.
-pub const format_version: u32 = 9;
+pub const format_version: u32 = 11;
 
 /// One source file the pieces' lines name, in the order the set indexes them.
 pub const SourceFile = struct {
@@ -62,6 +62,10 @@ pub const Pieces = struct {
     /// retained once.
     data_owners: []const *CodeExcerpt.DataOwner = &.{},
     helper_aliases: []const HelperAlias,
+    /// The content name of each `distinct` constant the pieces the backend
+    /// produced hold, which naming what the unit's image holds reads. Empty
+    /// for decoded pieces, whose image is already described.
+    distinct_data: []const CodeExcerpt.DistinctDatum = &.{},
 
     pub fn deinit(self: *Pieces) void {
         self.set.deinit();
@@ -417,7 +421,7 @@ fn formByte(form: CodeExcerpt.Form) u8 {
     return switch (form) {
         .call => 0,
         .addr => 1,
-        .inline_call => 2,
+        .jump => 2,
     };
 }
 
@@ -425,7 +429,7 @@ fn readForm(reader: *Reader) ReadError!CodeExcerpt.Form {
     return switch (try reader.byte()) {
         0 => .call,
         1 => .addr,
-        2 => .inline_call,
+        2 => .jump,
         else => if (checks) error.MalformedPieces else unreachable, // only this compiler writes these bytes, which only Debug builds check
     };
 }

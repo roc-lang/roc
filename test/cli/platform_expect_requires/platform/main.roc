@@ -18,10 +18,10 @@ fn_alias = helper
 plain : I64
 plain = 40
 
-# `roc test` pairs no platform with an app, so only the first expect can run.
-expect plain + 2 == 42
-
+# `roc test` pairs no platform with an app, so only the second expect can run.
 expect answer == 42
+
+expect plain + 2 == 42
 
 expect helper({}) == 43
 

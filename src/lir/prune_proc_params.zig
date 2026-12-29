@@ -26,8 +26,8 @@
 //!   via `assign_ref(.field)` on a strict subset of its fields with per-field
 //!   parameters (when either a single field survives, or an unused field
 //!   contains refcounted data and at most `max_narrowed_fields` fields survive,
-//!   while keeping the callee's total parameter count within ARC's 64-bit
-//!   signature bitmask limit). Call sites project the live fields immediately
+//!   while keeping the callee's total parameter count within the positions
+//!   whose ownership ARC solves, `LIR.tracked_param_count`). Call sites project the live fields immediately
 //!   before the call.
 //! - After each rewriting round, `ScopedGvn.runProcs` cleans up touched
 //!   procedures—deleting dead copies of dropped arguments, beta-reducing
@@ -58,10 +58,6 @@ const max_struct_fields = 64;
 /// Maximum surviving field parameters when narrowing a multi-field struct
 /// parameter that drops at least one refcounted field.
 const max_narrowed_fields = 16;
-
-/// Maximum total parameter count ARC's 64-bit `rc_borrowed_params` /
-/// `rc_ret_lenders` bitmasks can represent.
-const max_arc_sig_params = 64;
 
 /// Aggregate counters returned by `run` for tests and diagnostics.
 pub const Stats = struct {
@@ -284,7 +280,7 @@ fn runRound(
                         const target = @backingInt(c.proc);
                         if (target < proc_count) eligible[target] = false;
                     },
-                    .frame_alloc, .table_entry, .copy, .field_addr, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record, .record_update, .tag, .list, .box, .slot_alloc, .slot_store, .eq, .hash, .inspect, .call_erased, .view, .adapt => {},
+                    .frame_alloc, .table_entry, .copy, .field_addr, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record, .record_update, .tag, .list, .box, .eq, .hash, .inspect, .call_erased, .view, .adapt, .erased_slot => {},
                 },
                 .assign_call => |call| {
                     const callee_idx = @backingInt(call.proc);
@@ -638,7 +634,10 @@ fn runRound(
                     }
                 }
                 if (used_count > 1 and (!drops_rc_field or used_count > max_narrowed_fields)) continue;
-                if (projected_arg_count - 1 + used_count > max_arc_sig_params) continue;
+                // ARC owns every refcounted parameter past the ones it tracks, so
+                // spreading a struct over later positions could turn a borrowed
+                // parameter into one the caller must retain for.
+                if (used_count > 1 and projected_arg_count - 1 + used_count > LIR.tracked_param_count) continue;
 
                 const new_locals_start: u32 = @intCast(narrow_field_locals.items.len);
                 var mask = check.used_mask;

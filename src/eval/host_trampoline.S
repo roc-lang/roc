@@ -7,13 +7,19 @@
  * argument register (x0 / rdi). `Call`'s extern layout fixes the byte offsets (8 bytes per
  * field): target@0 gp@8 sse@16 stack@24 stack_size@32 sret@40 res_gp@48 res_sse@56.
  *
- * Both the bare and underscore-prefixed symbols are defined so the Zig `extern` resolves on
- * ELF (no prefix) and Mach-O (leading underscore) alike.
+ * The symbol is the C name of the Zig `extern`: underscore-prefixed on Mach-O and bare
+ * elsewhere, so an archive defines exactly the one name its object format's C code reaches.
  *
  * Unwinders walk through the trampoline by its unwind entry: DWARF call frame information
  * (`.cfi_*`) on ELF and Mach-O, and Windows unwind codes (`.seh_*`) on Windows. After its
  * prologue the frame register holds the canonical frame address's base, so the stack
  * pointer may move freely below it. */
+
+#if defined(__APPLE__)
+#define TRAMPOLINE _rocCallTrampoline
+#else
+#define TRAMPOLINE rocCallTrampoline
+#endif
 
 #if defined(_WIN32)
 #define CFI(...)
@@ -25,12 +31,10 @@
 
 #if defined(__aarch64__)
 
-.global rocCallTrampoline
-.global _rocCallTrampoline
-rocCallTrampoline:
-_rocCallTrampoline:
+.global TRAMPOLINE
+TRAMPOLINE:
 	CFI(.cfi_startproc)
-	SEH(.seh_proc rocCallTrampoline)
+	SEH(.seh_proc TRAMPOLINE)
 	stp x29, x30, [sp, #-32]!
 	CFI(.cfi_def_cfa_offset 32)
 	CFI(.cfi_offset x29, -32)
@@ -92,14 +96,29 @@ _rocCallTrampoline:
 	CFI(.cfi_endproc)
 	SEH(.seh_endproc)
 
+#if defined(__ARM_FEATURE_BTI_DEFAULT) && defined(__ELF__)
+/* Compiled for Branch Target Identification (design.md "Branch Target Identification"):
+ * only direct calls reach the trampoline, so it needs no landing pad, and the object
+ * claims the property so a program that links it can still enforce BTI. */
+	.pushsection .note.gnu.property, "a"
+	.p2align 3
+	.word 4
+	.word 16
+	.word 5
+	.asciz "GNU"
+	.word 0xc0000000
+	.word 4
+	.word 1
+	.word 0
+	.popsection
+#endif
+
 #elif defined(__x86_64__)
 
-.global rocCallTrampoline
-.global _rocCallTrampoline
-rocCallTrampoline:
-_rocCallTrampoline:
+.global TRAMPOLINE
+TRAMPOLINE:
 #if defined(_WIN64)
-	.seh_proc rocCallTrampoline
+	.seh_proc TRAMPOLINE
 	push %rbp
 	.seh_pushreg %rbp
 	push %rbx

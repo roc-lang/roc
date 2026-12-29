@@ -159,7 +159,8 @@ pub const tests = [_]TestCase{
         .source =
         \\{
         \\    s = Set.with_capacity(10).insert({}).insert({})
-        \\    s.len() == 1 and s.contains({}) and s.to_list() == [{}] and s.remove({}).is_empty() and s.clear().capacity() == s.capacity()
+        \\    capacity = s.capacity()
+        \\    s.len() == 1 and s.contains({}) and s.to_list() == [{}] and s.remove({}).is_empty() and s.clear().capacity() == 0 and s.len() == 1 and s.clear().capacity() == capacity
         \\}
         ,
         .expected = .{ .inspect_str = "True" },
@@ -170,5 +171,37 @@ pub const tests = [_]TestCase{
         \\Set.from_list([1.U64, 2, 3, 4]).insert(2).remove(1).to_list()
         ,
         .expected = .{ .inspect_str = "[4, 2, 3]" },
+    },
+    .{
+        .name = "Set.reserve preserves excess capacity on unique colliding set",
+        .source_kind = .module,
+        .source =
+        \\Key := { raw : U8, payload : Str, nested : List(Str) }.{
+        \\    is_eq : Key, Key -> Bool
+        \\    is_eq = |a, b| a.raw % 32 == b.raw % 32
+        \\    to_hash : Key, Hasher -> Hasher
+        \\    to_hash = |_, hasher| Hasher.write_u64(hasher, 0)
+        \\}
+        \\make : U8 -> Key
+        \\make = |raw| {
+        \\    payload = "a heap allocated Set key representative: ${raw.to_str()}"
+        \\    Key.{ raw, payload, nested: [payload, payload] }
+        \\}
+        \\apply_op : Set(Key), [Reserve(U64), ReserveAgain(U64), Insert(Key)] -> Set(Key)
+        \\apply_op = |set, op| match op {
+        \\    Reserve(extra) => set.reserve(extra)
+        \\    ReserveAgain(extra) => set.reserve(extra)
+        \\    Insert(k) => set.insert(k)
+        \\}
+        \\main = {
+        \\    var $set = Set.with_capacity(50).insert(make(1)).insert(make(2))
+        \\    before = $set.capacity()
+        \\    for op in [Insert(make(3)), Reserve(1), ReserveAgain(1)] {
+        \\        $set = apply_op($set, op)
+        \\    }
+        \\    $set.capacity() >= before
+        \\}
+        ,
+        .expected = .{ .inspect_str = "True" },
     },
 };

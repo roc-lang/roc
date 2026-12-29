@@ -115,7 +115,7 @@ pub const WasmOptimizeMode = enum {
 /// Default WASM stack size: 8MB
 pub const DEFAULT_WASM_STACK_SIZE: u64 = 8 * 1024 * 1024;
 
-const wasm_memory_limit = roc_target.wasm_memory.limit;
+const wasm_address_space = roc_target.wasm_memory.address_space;
 const wasm_page_size = roc_target.wasm_memory.page_size;
 
 /// Where a linked wasm module's stack sits relative to its static data.
@@ -141,8 +141,19 @@ pub fn wasmStackLayout(global_base: ?u32) WasmStackLayout {
 /// pointer that wraps below 0 lands at most `stack_size` bytes below 4 GiB, so
 /// memory must never reach those addresses for the first write to trap.
 pub fn stackFirstMaximumMemory(stack_size: u64) u64 {
-    const usable = wasm_memory_limit - @min(stack_size, wasm_memory_limit);
+    const usable = wasm_address_space - @min(stack_size, wasm_address_space);
     return usable - usable % wasm_page_size;
+}
+
+/// The maximum memory a linked wasm module declares: the platform's, or the
+/// largest its layout allows. Every module declares one, so a program that
+/// does not fit is a reported error rather than a 4 GiB memory, whose end no
+/// 32-bit pointer holds.
+pub fn declaredMaximumMemory(stack_layout: WasmStackLayout, configured: ?u64, stack_size: u64) u64 {
+    return configured orelse switch (stack_layout) {
+        .stack_first => stackFirstMaximumMemory(stack_size),
+        .data_first => roc_target.wasm_memory.limit,
+    };
 }
 
 /// The names a linked wasm module exports so its host can tell a stack
@@ -480,7 +491,7 @@ test "wasm-ld's memory diagnostics are read into the size the program needs" {
     try std.testing.expectEqual(@as(?WasmMemoryProblem, null), wasmMemoryProblem(""));
 }
 
-/// Prints the linker's diagnostics and classifies a failed link.
+/// Prints the diagnostics of a link `run` made and classifies a failed one.
 ///
 /// A compiler bug is normally caught by a debug-only assertion: release builds
 /// trust the compiler's invariants rather than pay to re-check them. An
@@ -489,7 +500,7 @@ test "wasm-ld's memory diagnostics are read into the size the program needs" {
 /// the work of finding and describing it, so one scan of its diagnostics per
 /// link is the entire cost of telling the user whose bug this is and where to
 /// report it. That is worth paying in release builds.
-fn finishLldLink(ctx: *CliCtx, target_format: TargetFormat, outcome: embedded_lld.Outcome, wasm_memory_problem: ?*?WasmMemoryProblem) LinkError!void {
+pub fn report(ctx: *CliCtx, target_format: TargetFormat, outcome: embedded_lld.Outcome, wasm_memory_problem: ?*?WasmMemoryProblem) LinkError!void {
     ctx.io.stderr().writeAll(outcome.diagnostics) catch {};
     if (outcome.succeeded) return;
     if (wasm_memory_problem) |problem| {
@@ -996,7 +1007,12 @@ pub fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.
                 try args.append(initial_memory_str);
             }
 
-            switch (wasmStackLayout(config.wasm_global_base)) {
+            const stack_layout = wasmStackLayout(config.wasm_global_base);
+            const maximum_memory = declaredMaximumMemory(stack_layout, config.wasm_maximum_memory, config.wasm_stack_size);
+            const maximum_memory_str = std.fmt.allocPrint(ctx.arena, "--max-memory={d}", .{maximum_memory}) catch return LinkError.OutOfMemory;
+            try args.append(maximum_memory_str);
+
+            switch (stack_layout) {
                 // The stack occupies the lowest addresses and grows down
                 // toward 0, with static data and the heap above it. An
                 // overflow wraps the stack pointer below 0 and the first write
@@ -1005,12 +1021,9 @@ pub fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.
                 // wrapped stack pointer reaches outside memory.
                 .stack_first => {
                     try args.append("--stack-first");
-                    const maximum_memory = config.wasm_maximum_memory orelse stackFirstMaximumMemory(config.wasm_stack_size);
                     if (maximum_memory > stackFirstMaximumMemory(config.wasm_stack_size)) {
                         base.invariant("wasm link invariant violated: maximum memory {d} lets a wrapped stack pointer address memory", .{maximum_memory});
                     }
-                    const maximum_memory_str = std.fmt.allocPrint(ctx.arena, "--max-memory={d}", .{maximum_memory}) catch return LinkError.OutOfMemory;
-                    try args.append(maximum_memory_str);
                 },
                 // The host owns every address below the global base, so
                 // static data starts there and the stack sits above it.
@@ -1020,10 +1033,6 @@ pub fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.
                     try args.append("--no-stack-first");
                     const global_base_str = std.fmt.allocPrint(ctx.arena, "--global-base={d}", .{global_base}) catch return LinkError.OutOfMemory;
                     try args.append(global_base_str);
-                    if (config.wasm_maximum_memory) |maximum_memory| {
-                        const maximum_memory_str = std.fmt.allocPrint(ctx.arena, "--max-memory={d}", .{maximum_memory}) catch return LinkError.OutOfMemory;
-                        try args.append(maximum_memory_str);
-                    }
                 },
             }
 
@@ -1183,8 +1192,30 @@ pub fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.
     return args;
 }
 
-/// Link object files into an executable using LLD
+/// Link object files into an executable using LLD, reporting the linker's
+/// messages.
 pub fn link(ctx: *CliCtx, config: LinkConfig) LinkError!void {
+    const outcome = try run(ctx, config);
+    defer ctx.gpa.free(outcome.diagnostics);
+    try report(ctx, config.target_format, outcome, config.wasm_memory_problem);
+
+    if (config.target_format == .wasm and config.wasm_optimize != .none and !config.disable_output) {
+        const optimize_start = now(ctx.io.std_io);
+        defer if (config.timing) |timing| {
+            timing.finalization_ns += @intCast(now(ctx.io.std_io) - optimize_start);
+        };
+        optimizeWasmOutput(ctx, config) catch |err| {
+            std.log.warn("Failed to optimize wasm output {s}: {}", .{ config.output_path, err });
+            return LinkError.LinkFailed;
+        };
+    }
+}
+
+/// Run LLD and complete the file it wrote, without reporting anything: the
+/// outcome carries the linker's messages for `report`. It reads only the
+/// allocators and the I/O of `ctx`, so a thread with a context of its own
+/// can run it. The caller frees the outcome's diagnostics.
+pub fn run(ctx: *CliCtx, config: LinkConfig) LinkError!embedded_lld.Outcome {
     // Check if LLVM is available at compile time
     if (comptime !llvm_available) {
         return LinkError.LLVMNotAvailable;
@@ -1211,39 +1242,32 @@ pub fn link(ctx: *CliCtx, config: LinkConfig) LinkError!void {
     defer if (config.timing) |timing| {
         timing.finalization_ns += @intCast(now(ctx.io.std_io) - finalization_start);
     };
-    defer ctx.gpa.free(outcome.diagnostics);
-    try finishLldLink(ctx, config.target_format, outcome, config.wasm_memory_problem);
+    if (outcome.succeeded and config.target_format == .macho and config.output_kind == .exe) completeMachoExecutable(ctx, config);
+    return outcome;
+}
 
-    if (config.target_format == .wasm and config.wasm_optimize != .none and !config.disable_output) {
-        optimizeWasmOutput(ctx, config) catch |err| {
-            std.log.warn("Failed to optimize wasm output {s}: {}", .{ config.output_path, err });
-            return LinkError.LinkFailed;
+/// On macOS, ld64.lld does not write LC_MAIN.stacksize from a `-stack_size`
+/// arg (zig's own MachO linker does, but we link via the LLVM ld64.lld C
+/// API). Patch it ourselves so the main thread gets 64 MiB instead of the
+/// 8 MiB default. The host's embedded interpreter shim recurses one Zig
+/// frame per Roc call (max_call_depth = 1024), and with Zig 0.16 frame
+/// sizes 1024 frames overflows 8 MiB before the interpreter's depth check
+/// can crash cleanly. Matches /stack:67108864 used for Windows above.
+fn completeMachoExecutable(ctx: *CliCtx, config: LinkConfig) void {
+    patchMachoStackSize(config.output_path, 64 * 1024 * 1024, ctx.io.std_io) catch |err| {
+        std.log.warn("Failed to patch LC_MAIN stacksize for {s}: {}", .{ config.output_path, err });
+    };
+    if (config.macho_dwarf_object) |dwarf_object| {
+        DwarfSplice.spliceDwarf(ctx.gpa, ctx.io.std_io, config.output_path, dwarf_object) catch |err| {
+            std.log.warn("Failed to splice DWARF into {s}: {}", .{ config.output_path, err });
         };
     }
-
-    // On macOS, ld64.lld does not write LC_MAIN.stacksize from a `-stack_size`
-    // arg (zig's own MachO linker does, but we link via the LLVM ld64.lld C
-    // API). Patch it ourselves so the main thread gets 64 MiB instead of the
-    // 8 MiB default. The host's embedded interpreter shim recurses one Zig
-    // frame per Roc call (max_call_depth = 1024), and with Zig 0.16 frame
-    // sizes 1024 frames overflows 8 MiB before the interpreter's depth check
-    // can crash cleanly. Matches /stack:67108864 used for Windows above.
-    if (config.target_format == .macho and config.output_kind == .exe) {
-        patchMachoStackSize(config.output_path, 64 * 1024 * 1024, ctx.io.std_io) catch |err| {
-            std.log.warn("Failed to patch LC_MAIN stacksize for {s}: {}", .{ config.output_path, err });
-        };
-        if (config.macho_dwarf_object) |dwarf_object| {
-            DwarfSplice.spliceDwarf(ctx.gpa, ctx.io.std_io, config.output_path, dwarf_object) catch |err| {
-                std.log.warn("Failed to splice DWARF into {s}: {}", .{ config.output_path, err });
-            };
-        }
-        // Patching invalidated the ad-hoc code signature ld64.lld wrote; on
-        // macOS 14+ the kernel SIGKILLs (137) binaries with bad signatures,
-        // so rewrite the signature in place.
-        AdHocResign.resign(ctx.io.std_io, ctx.gpa, ctx.arena, config.output_path) catch |err| {
-            std.log.warn("Failed to re-sign {s} after stacksize patch: {}", .{ config.output_path, err });
-        };
-    }
+    // Patching invalidated the ad-hoc code signature ld64.lld wrote; on
+    // macOS 14+ the kernel SIGKILLs (137) binaries with bad signatures,
+    // so rewrite the signature in place.
+    AdHocResign.resign(ctx.io.std_io, ctx.gpa, ctx.arena, config.output_path) catch |err| {
+        std.log.warn("Failed to re-sign {s} after stacksize patch: {}", .{ config.output_path, err });
+    };
 }
 
 /// How `linkWasmObjectsRelocatable` composes its inputs.
@@ -1286,7 +1310,7 @@ pub fn linkWasmObjectsRelocatable(
         .disable_output = false,
     });
     defer ctx.gpa.free(outcome.diagnostics);
-    try finishLldLink(ctx, .wasm, outcome, null);
+    try report(ctx, .wasm, outcome, null);
 }
 
 fn binaryenStatusName(status: c_int) []const u8 {
@@ -1480,6 +1504,37 @@ test "wasm initial memory reaches wasm-ld only when configured" {
     const sized_args = try buildLinkArgs(&ctx, sized_config);
     const idx = findArgWithPrefix(sized_args.items, "--initial-memory=") orelse return error.MissingInitialMemory;
     try std.testing.expectEqualStrings("--initial-memory=1114112", sized_args.items[idx]);
+}
+
+test "every wasm link declares a maximum memory below 4 GiB" {
+    var arena_instance = collections.SingleThreadArena.init(std.testing.allocator);
+    defer arena_instance.deinit();
+
+    var io = Io.create(std.testing.io);
+    var ctx = CliCtx.init(std.testing.allocator, arena_instance.allocator(), &io, .build);
+    ctx.initIo();
+    defer ctx.deinit();
+
+    const cases = [_]struct { global_base: ?u32, maximum: ?u64, expected: []const u8 }{
+        .{ .global_base = null, .maximum = null, .expected = "--max-memory=4286578688" },
+        .{ .global_base = null, .maximum = 16777216, .expected = "--max-memory=16777216" },
+        .{ .global_base = 1024, .maximum = null, .expected = "--max-memory=4294901760" },
+        .{ .global_base = 1024, .maximum = 16777216, .expected = "--max-memory=16777216" },
+    };
+    for (cases) |case| {
+        const args = try buildLinkArgs(&ctx, .{
+            .target_format = .wasm,
+            .target_os = .freestanding,
+            .target_arch = .wasm32,
+            .output_path = "test_output.wasm",
+            .object_files = &.{"app.o"},
+            .wasm_global_base = case.global_base,
+            .wasm_maximum_memory = case.maximum,
+        });
+        const at = findArgWithPrefix(args.items, "--max-memory=") orelse return error.MissingMaximumMemory;
+        try std.testing.expectEqualStrings(case.expected, args.items[at]);
+        try std.testing.expectEqual(@as(?usize, null), findArgWithPrefix(args.items[at + 1 ..], "--max-memory="));
+    }
 }
 
 test "wasm links import undefined functions without ignoring missing exports" {

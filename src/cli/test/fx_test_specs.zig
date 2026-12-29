@@ -79,8 +79,24 @@ pub const join_param_release_test = TestSpec{
 /// places the read at its use, for a number.
 pub const record_field_release_test = TestSpec{
     .roc_file = "test/fx/record_field_release.roc",
-    .io_spec = "1>first 1: released|1>second 1: released|1>captured 1: released|1>tag 50",
+    .io_spec = "1>first 1: released|1>second 1: released|1>captured 1: released|1>tag 50|1>for_loop first 4: released|1>for_loop second 1: released",
     .description = "Regression test: a record's field is released right after its last read, not at the record's last read",
+};
+
+/// A returned record that stores a value both directly and inside a nested
+/// record keeps the nested record's other fields.
+pub const result_shares_nested_part_test = TestSpec{
+    .roc_file = "test/fx/result_shares_nested_part.roc",
+    .io_spec = "1>{ name: \"Sam+1+2+3\", rival: \"Sam+1+2\", tag: (\"Sam+1+2+3\", \"level 3\") }|1>{ a: { x: 1, y: 2 }, b: 100, c: { p: { x: 1, y: 2 }, q: 7 } }|1>{ a: { x: 0, y: 0 }, b: 0, c: { p: { x: 1, y: 2 }, q: 7 } }",
+    .description = "Regression test: a returned record stores a value directly and inside a nested record",
+};
+
+/// A tail call that passes a constant list for an argument keeps the count of
+/// the list the caller passed.
+pub const constant_loop_argument_test = TestSpec{
+    .roc_file = "test/fx/constant_loop_argument.roc",
+    .io_spec = "1>[7, 8] [7, 8, 100] [57, 60]|1>[0] [0, 100] [57, 60]|1>long enough to be on the heap 7",
+    .description = "Regression test: a tail call with a constant argument keeps the reference count of the caller's argument",
 };
 
 /// A loop whose only operation on its list is `append_le_bytes_to`: the
@@ -170,6 +186,11 @@ pub const io_spec_tests = [_]TestSpec{
         .roc_file = "test/fx/boxy_boxable_field_take.roc",
         .io_spec = "0<seed|1>unique: seed tag 2|1>shared: seed kept tag 1 seed kept tag 2|1>items only: 2|1>tag only: seed taken tag|1>nested: seed inner/1 1|1>payload: 3 0|1>plain: seed plain 2",
         .description = "Generic functions move fields and tag payloads out of slots that are recursion boxes, releasing the boxes",
+    },
+    .{
+        .roc_file = "test/fx/pattern_in_parentheses.roc",
+        .io_spec = "1>parameter: 6|1>branch: 1 14|1>loop: 6|1>top level: 9",
+        .description = "A single pattern in parentheses is just that pattern",
     },
     .{
         .roc_file = "test/fx/var_reassign_in_nested_block_expr.roc",
@@ -418,6 +439,11 @@ pub const io_spec_tests = [_]TestSpec{
         .roc_file = "test/fx/boxy_procedure_aliases.roc",
         .io_spec = "1>direct|1>passed|1>42|1>computed!",
         .description = "Exact procedure aliases forward across modules while computed callables retain their evaluated values",
+    },
+    .{
+        .roc_file = "test/fx/reexported_closure_constant/app.roc",
+        .io_spec = "1>spec: 3 40 5|1>scaled: 24|1>via_function: 24|1>add_one: 12|1>adder: 13|1>chained spec: 10 110 12|1>chained scaled: 40|1>boxed: boxed 12|1>boxed_f: 13|1>tagged: 30|1>applied: 34|1>app scaled: 40|1>app boxed: boxed 14|1>app tagged: 50|1>app applied: 36",
+        .description = "Regression test: constants re-exporting another module's constants whose stored function values hold lambdas written in those constants' bodies (bare, in a record field, in a tag payload, or a callable-binding method reached through a where-clause dictionary), read by compile-time evaluation through the defining module's object, in a module and in the app",
     },
     .{
         .roc_file = "test/fx/issue_10038_top_level_dict.roc",

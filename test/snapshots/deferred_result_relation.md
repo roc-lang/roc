@@ -898,13 +898,13 @@ not_polymorphic = |x| {
 													(p-assign (ident "step"))))))
 									(e-lookup-local
 										(p-assign (ident "r"))))
-								(e-call (constraint-fn-var 620)
+								(e-call (constraint-fn-var 571)
 									(e-lookup-local
 										(p-assign (ident "step"))))))))
 				(e-match
 					(match
 						(cond
-							(e-call (constraint-fn-var 625)
+							(e-call (constraint-fn-var 576)
 								(e-lookup-local
 									(p-assign (ident "inner")))
 								(e-empty_record)))
@@ -959,7 +959,7 @@ not_polymorphic = |x| {
 						(e-lambda
 							(args
 								(p-underscore))
-							(e-call (constraint-fn-var 652)
+							(e-call (constraint-fn-var 587)
 								(e-field-access
 									(receiver
 										(e-lookup-local
@@ -969,7 +969,7 @@ not_polymorphic = |x| {
 				(e-match
 					(match
 						(cond
-							(e-call (constraint-fn-var 658)
+							(e-call (constraint-fn-var 593)
 								(e-lookup-local
 									(p-assign (ident "inner")))
 								(e-empty_record)))
@@ -1018,7 +1018,7 @@ not_polymorphic = |x| {
 				(e-match
 					(match
 						(cond
-							(e-call (constraint-fn-var 682)
+							(e-call (constraint-fn-var 603)
 								(e-lookup-local
 									(p-assign (ident "inner")))
 								(e-empty_record)))
@@ -1071,7 +1071,7 @@ not_polymorphic = |x| {
 									(pattern (degenerate false)
 										(p-applied-tag)))
 								(value
-									(e-call (constraint-fn-var 717)
+									(e-call (constraint-fn-var 624)
 										(e-lookup-local
 											(p-assign (ident "inner")))
 										(e-empty_record))))
@@ -1109,7 +1109,7 @@ not_polymorphic = |x| {
 				(e-match
 					(match
 						(cond
-							(e-call (constraint-fn-var 743)
+							(e-call (constraint-fn-var 633)
 								(e-lookup-local
 									(p-assign (ident "inner")))
 								(e-empty_record)))
@@ -1173,12 +1173,12 @@ not_polymorphic = |x| {
 									(p-assign (ident "step")))))))
 				(s-let
 					(p-underscore)
-					(e-call (constraint-fn-var 798)
+					(e-call (constraint-fn-var 656)
 						(e-lookup-local
 							(p-assign (ident "optional")))
 						(e-lookup-local
 							(p-assign (ident "r")))))
-				(e-call (constraint-fn-var 807)
+				(e-call (constraint-fn-var 665)
 					(e-lookup-local
 						(p-assign (ident "inner")))
 					(e-empty_record))))
@@ -1214,64 +1214,10 @@ not_polymorphic = |x| {
 				(ty-lookup (name "U64") (builtin)))))
 	(d-let
 		(p-assign (ident "widened_later"))
-		(e-lambda
-			(args
-				(p-assign (ident "x")))
-			(e-block
-				(s-let
-					(p-assign (ident "inner"))
-					(e-closure
-						(captures
-							(capture (ident "x")))
-						(e-lambda
-							(args
-								(p-underscore))
-							(e-runtime-error (tag "erroneous_value_use")))))
-				(e-match
-					(match
-						(cond
-							(e-runtime-error (tag "erroneous_value_use")))
-						(branches
-							(branch
-								(patterns
-									(pattern (degenerate false)
-										(p-applied-tag)))
-								(value
-									(e-call (constraint-fn-var 829)
-										(e-lookup-local
-											(p-assign (ident "inner")))
-										(e-empty_record))))
-							(branch
-								(patterns
-									(pattern (degenerate false)
-										(p-applied-tag)))
-								(value
-									(e-tag (name "B"))))
-							(branch
-								(patterns
-									(pattern (degenerate false)
-										(p-applied-tag)))
-								(value
-									(e-tag (name "C"))))))))))
+		(e-runtime-error (tag "erroneous_value_expr")))
 	(d-let
 		(p-assign (ident "not_polymorphic"))
-		(e-lambda
-			(args
-				(p-assign (ident "x")))
-			(e-block
-				(s-let
-					(p-assign (ident "inner"))
-					(e-closure
-						(captures
-							(capture (ident "x")))
-						(e-lambda
-							(args
-								(p-underscore))
-							(e-runtime-error (tag "erroneous_value_expr")))))
-				(e-call (constraint-fn-var 862)
-					(e-lookup-local
-						(p-assign (ident "inner")))
-					(e-empty_record)))))
+		(e-runtime-error (tag "erroneous_value_expr")))
 	(s-nominal-decl
 		(ty-header (name "Stepper"))
 		(ty-record

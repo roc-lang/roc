@@ -1,0 +1,24 @@
+--- a/Reduce.roc
++++ b/Reduce.roc
+@@ -66,7 +66,8 @@
+             }
+             $c = $c + 2 + size
+         }
+-        ranked = $candidates.sort_with(|a, b| worse_first($arena, a, b))
++        current_arena = $arena
++        ranked = $candidates.sort_with(|a, b| worse_first(current_arena, a, b))
+         target = if ranked.is_empty() { 0 } else { (ranked.len() / 2).max(1) }
+         var $deletions = []
+         var $i = 0
+--- a/Rocsat.roc
++++ b/Rocsat.roc
+@@ -469,7 +469,8 @@
+     var $ok = Bool.True
+     while $seed <= 100 {
+         cnf = Brute.random_cnf($seed, 12, 4 * ($seed % 12))
+-        clauses = signed_clauses(cnf).map_with_index(|clause, i| clause.take_first(1 + (i + $seed) % 3))
++        seed = $seed
++        clauses = signed_clauses(cnf).map_with_index(|clause, i| clause.take_first(1 + (i + seed) % 3))
+         bulk = Rocsat.add_clauses(Rocsat.new({}), clauses)
+         var $single = Ok(Rocsat.new({}))
+         var $flat = []

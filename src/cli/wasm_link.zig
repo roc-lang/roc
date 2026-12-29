@@ -133,6 +133,20 @@ pub const MemoryProblem = struct {
     configured: u64,
 };
 
+/// The problem of a program that needs more than the maximum memory its module
+/// declares (`linker.declaredMaximumMemory`). A data-first module without a
+/// configured maximum declares the largest memory there is, so the program is
+/// too large for any configuration; in every other case the configuration
+/// decided the maximum: the platform's, or the stack size of a stack-first
+/// layout.
+pub fn maximumMemoryProblem(stack_layout: linker.WasmStackLayout, configured: ?u64, declared: u64, needed: u64) MemoryProblem {
+    return .{
+        .what = if (configured == null and stack_layout == .data_first) .memory_too_large else .maximum_memory_too_small,
+        .needed = needed,
+        .configured = declared,
+    };
+}
+
 /// A symbol an image needs that nothing it may resolve to defines.
 pub const MissingSymbol = struct {
     name: []const u8,
@@ -821,7 +835,7 @@ const Memory = struct {
     stack_high: u64 = 0,
     heap_base: u64 = 0,
     initial_pages: u64 = 0,
-    maximum_pages: ?u64 = null,
+    maximum_pages: u64 = 0,
     /// The range one active data segment covers, when any bytes need one.
     emit_start: u64 = 0,
     emit_end: u64 = 0,
@@ -988,15 +1002,18 @@ fn baseGlobal(plan: *Layout, global: *collections.OptionalU32, value: u32) Alloc
     return index;
 }
 
-fn syntheticAddress(plan: *const Layout, synthetic: Synthetic) u64 {
+/// A synthetic data symbol's address as the program's 32-bit pointers hold
+/// it. `planMemory` keeps every address, the end of memory included, within
+/// `memory_limit`.
+fn syntheticAddress(plan: *const Layout, synthetic: Synthetic) u32 {
     const memory = plan.memory;
     return switch (synthetic) {
-        .stack_low => memory.stack_low,
-        .stack_high => memory.stack_high,
-        .heap_base => memory.heap_base,
-        .heap_end => memory.initial_pages * page_size,
-        .data_end => memory.data_end,
-        .global_base, .dso_handle => memory.data_start,
+        .stack_low => @intCast(memory.stack_low),
+        .stack_high => @intCast(memory.stack_high),
+        .heap_base => @intCast(memory.heap_base),
+        .heap_end => @intCast(memory.initial_pages * page_size),
+        .data_end => @intCast(memory.data_end),
+        .global_base, .dso_handle => @intCast(memory.data_start),
         .stack_pointer, .memory_base, .table_base, .indirect_function_table, .call_ctors => unreachable, // only data symbols have addresses
     };
 }
@@ -1136,7 +1153,7 @@ fn planLayout(arena: Allocator, program: *Program, mode: Mode, config: ?ModuleCo
     }
 
     // Memory.
-    if (config) |module_config| try planMemory(&plan, module_config, outcome) else planObjectMemory(&plan);
+    if (config) |module_config| try planMemory(&plan, module_config, outcome) else try planObjectMemory(&plan, outcome);
     if (mode == .module) plan.globals.items[plan.stack_pointer_global.get().? - plan.global_externals].init = plan.memory.stack_high;
 
     // Every reached import's value, and the table slots.
@@ -1162,7 +1179,7 @@ fn planLayout(arena: Allocator, program: *Program, mode: Mode, config: ?ModuleCo
                     .table_base => plan.table_base_global,
                     .indirect_function_table => .some(0),
                     .call_ctors => plan.ctors_function,
-                    .stack_low, .stack_high, .heap_base, .heap_end, .data_end, .global_base, .dso_handle => .some(@intCast(syntheticAddress(&plan, synthetic))),
+                    .stack_low, .stack_high, .heap_base, .heap_end, .data_end, .global_base, .dso_handle => .some(syntheticAddress(&plan, synthetic)),
                 },
                 // Functions and globals were numbered with the externals
                 // above; an object leaves data and its table undefined.
@@ -1211,11 +1228,12 @@ fn definedValue(plan: *const Layout, found: SymbolRef) collections.OptionalU32 {
 /// zero-filled ones, each at its alignment.
 fn planMemory(plan: *Layout, config: ModuleConfig, outcome: *Outcome) LinkError!void {
     const program = plan.program;
+    const stack_layout = linker.wasmStackLayout(config.global_base);
     var memory: Memory = .{};
     // Configured sizes are ones `roc_target.wasm_memory` accepts, so each is
     // already a whole number of its unit.
     std.debug.assert(config.stack_size % stack_alignment == 0);
-    var at: u64 = switch (linker.wasmStackLayout(config.global_base)) {
+    var at: u64 = switch (stack_layout) {
         .stack_first => blk: {
             memory.stack_low = 0;
             memory.stack_high = config.stack_size;
@@ -1237,10 +1255,7 @@ fn planMemory(plan: *Layout, config: ModuleConfig, outcome: *Outcome) LinkError!
                 if ((segment.flags & WasmUnitImage.segment_zero_fill != 0) != zero_fill_pass) continue;
                 at = std.mem.alignForward(u64, at, @as(u64, 1) << @intCast(segment.alignment_log2));
                 if (!zero_fill_pass and first_initialized == null) first_initialized = at;
-                if (at + segment.size > memory_limit) {
-                    outcome.memory = .{ .what = .memory_too_large, .needed = at + segment.size, .configured = memory_limit };
-                    return error.MemoryLayout;
-                }
+                try checkSegmentEnd(at + segment.size, outcome);
                 slot.* = .some(@intCast(at));
                 at += segment.size;
             }
@@ -1248,7 +1263,7 @@ fn planMemory(plan: *Layout, config: ModuleConfig, outcome: *Outcome) LinkError!
         if (!zero_fill_pass) memory.init_end = at;
     }
     memory.data_end = at;
-    switch (linker.wasmStackLayout(config.global_base)) {
+    switch (stack_layout) {
         .stack_first => {},
         .data_first => {
             memory.stack_low = std.mem.alignForward(u64, at, stack_alignment);
@@ -1257,10 +1272,6 @@ fn planMemory(plan: *Layout, config: ModuleConfig, outcome: *Outcome) LinkError!
         },
     }
     memory.heap_base = std.mem.alignForward(u64, at, stack_alignment);
-    if (memory.heap_base > memory_limit) {
-        outcome.memory = .{ .what = .memory_too_large, .needed = memory.heap_base, .configured = memory_limit };
-        return error.MemoryLayout;
-    }
     var initial = std.mem.alignForward(u64, memory.heap_base, page_size);
     if (config.initial_memory) |configured| {
         std.debug.assert(configured % page_size == 0);
@@ -1271,18 +1282,13 @@ fn planMemory(plan: *Layout, config: ModuleConfig, outcome: *Outcome) LinkError!
         initial = configured;
     }
     memory.initial_pages = initial / page_size;
-    const maximum: ?u64 = switch (linker.wasmStackLayout(config.global_base)) {
-        .stack_first => config.maximum_memory orelse linker.stackFirstMaximumMemory(config.stack_size),
-        .data_first => config.maximum_memory,
-    };
-    if (maximum) |bytes| {
-        std.debug.assert(bytes % page_size == 0);
-        if (bytes < initial) {
-            outcome.memory = .{ .what = .maximum_memory_too_small, .needed = initial, .configured = bytes };
-            return error.MemoryLayout;
-        }
-        memory.maximum_pages = bytes / page_size;
+    const maximum = linker.declaredMaximumMemory(stack_layout, config.maximum_memory, config.stack_size);
+    std.debug.assert(maximum % page_size == 0 and maximum <= memory_limit);
+    if (maximum < initial) {
+        outcome.memory = maximumMemoryProblem(stack_layout, config.maximum_memory, maximum, initial);
+        return error.MemoryLayout;
     }
+    memory.maximum_pages = maximum / page_size;
     if (first_initialized) |start| {
         memory.emit_start = start;
         memory.emit_end = if (config.zero_filled_memory) memory.init_end else memory.data_end;
@@ -1293,9 +1299,17 @@ fn planMemory(plan: *Layout, config: ModuleConfig, outcome: *Outcome) LinkError!
     plan.memory = memory;
 }
 
+/// Report static data that ends past the largest memory.
+fn checkSegmentEnd(end: u64, outcome: *Outcome) LinkError!void {
+    if (end <= memory_limit) return;
+    outcome.memory = .{ .what = .memory_too_large, .needed = std.mem.alignForward(u64, end, page_size), .configured = memory_limit };
+    return error.MemoryLayout;
+}
+
 /// An object's segments sit in a virtual address space from 0, each at its
-/// alignment, in placement order; the platform's linker places them.
-fn planObjectMemory(plan: *Layout) void {
+/// alignment, in placement order; the platform's linker places them. Data no
+/// module's memory holds is reported here, before that link.
+fn planObjectMemory(plan: *Layout, outcome: *Outcome) LinkError!void {
     const program = plan.program;
     var at: u64 = 0;
     for (program.order) |image| {
@@ -1307,6 +1321,7 @@ fn planObjectMemory(plan: *Layout) void {
                 continue;
             }
             at = std.mem.alignForward(u64, at, @as(u64, 1) << @intCast(segment.alignment_log2));
+            try checkSegmentEnd(at + segment.size, outcome);
             slot.* = .some(@intCast(at));
             at += segment.size;
         }
@@ -1703,18 +1718,13 @@ fn moduleSections(arena: Allocator, plan: *Layout, exports: []const ExportEntry,
 }
 
 fn memoryLimitsSize(memory: Memory) u64 {
-    return 1 + lebSize(memory.initial_pages) + if (memory.maximum_pages) |pages| lebSize(pages) else 0;
+    return 1 + lebSize(memory.initial_pages) + lebSize(memory.maximum_pages);
 }
 
 fn writeMemoryLimits(out: *Writer, memory: Memory) void {
-    if (memory.maximum_pages) |pages| {
-        out.byte(1);
-        out.leb(memory.initial_pages);
-        out.leb(pages);
-    } else {
-        out.byte(0);
-        out.leb(memory.initial_pages);
-    }
+    out.byte(1); // a maximum follows the initial size
+    out.leb(memory.initial_pages);
+    out.leb(memory.maximum_pages);
 }
 
 fn initExprSize(global: Layout.GlobalDef) u64 {
@@ -3200,4 +3210,181 @@ test "the first engine limit a module exceeds is reported" {
     const limit = exceededLimit(body).?;
     try std.testing.expectEqualStrings("bytes in one function body", limit.what);
     try std.testing.expectEqual(@as(u64, max_body_size + 1), limit.count);
+}
+
+test "the end of the largest memory is an address a pointer holds" {
+    if (comptime @import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // `roc_main` takes the address of `__heap_end`, the end of the largest
+    // memory a platform or `--wasm-memory` configures; a data-first layout
+    // declares that size as its maximum.
+    const main_body = try testBody(arena, &.{ &.{0x41}, &test_zero_leb, &.{ 0x1a, 0x0b } });
+    const root = try WasmUnitImage.encode(allocator, .{
+        .stack_checks = false,
+        .types = &.{.{ .params = &.{}, .results = &.{} }},
+        .functions = &.{.{ .body = main_body, .type = 0, .export_name = "roc_main", .sites = &.{
+            .{ .offset = 2, .kind = .memory_addr_sleb, .target_kind = .import, .target = 0, .addend = 0 },
+        } }},
+        .segments = &.{},
+        .data_exports = &.{},
+        .table_requests = &.{},
+        .imports = &.{.{ .module = "env", .name = "__heap_end", .kind = .data }},
+    });
+    defer allocator.free(root);
+    const support = try testIdleImage(allocator, arena, "roc_builtins_unused");
+    defer allocator.free(support);
+    const host = try testIdleImage(allocator, arena, "host_unused");
+    defer allocator.free(host);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena);
+    const path = try std.fmt.allocPrint(arena, "{s}/out.wasm", .{dir});
+    var output = try OutputFile.create(arena, path);
+    var timing: Timing = .{};
+    var outcome: Outcome = .{};
+    const units = [_]View{try View.init(root)};
+    try std.testing.expect(roc_target.wasm_memory.memory_size.accepts(memory_limit));
+    try composeModule(allocator, arena, std.testing.io, .{
+        .host = try View.init(host),
+        .support = try View.init(support),
+        .units = &units,
+        .root = 0,
+        .app_public = &.{"roc_main"},
+        .provides = &.{"roc_main"},
+        .hosted = &.{},
+    }, .{
+        .exports = &.{"roc_main"},
+        .stack_exports = &.{},
+        .stack_size = 64 * 1024,
+        .global_base = 1024,
+        .initial_memory = memory_limit,
+        .maximum_memory = null,
+        .import_memory = false,
+        .zero_filled_memory = true,
+        .names = false,
+    }, &output, null, &timing, &outcome);
+    try output.publish(arena);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, arena, .unlimited);
+    var module = try WasmModule.preload(allocator, bytes, .executable);
+    defer module.deinit();
+    try std.testing.expectEqual(@as(usize, 0), module.imports.items.len);
+    const body = try testFunctionBody(&module, 0);
+    var cursor: usize = 2;
+    try std.testing.expectEqual(@as(i32, @bitCast(@as(u32, memory_limit))), try WasmModule.readI32(body, &cursor));
+}
+
+test "a program that needs a 4 GiB memory is reported" {
+    if (comptime @import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // From the global base, zero-filled data and then the stack end just
+    // past the largest memory, so a memory of whole pages would be 4 GiB.
+    const global_base = 1024;
+    const stack_size = 64 * 1024;
+    const main_body = try testBody(arena, &.{ &.{0x41}, &test_zero_leb, &.{0x1a}, &.{0x41}, &test_zero_leb, &.{ 0x1a, 0x0b } });
+    const root = try WasmUnitImage.encode(allocator, .{
+        .stack_checks = false,
+        .types = &.{.{ .params = &.{}, .results = &.{} }},
+        .functions = &.{.{ .body = main_body, .type = 0, .export_name = "roc_main", .sites = &.{
+            .{ .offset = 2, .kind = .memory_addr_sleb, .target_kind = .import, .target = 0, .addend = 0 },
+            .{ .offset = 9, .kind = .memory_addr_sleb, .target_kind = .data, .target = 0, .addend = 0 },
+        } }},
+        .segments = &.{.{ .bytes = null, .size = memory_limit - global_base - stack_size + stack_alignment, .alignment_log2 = 4, .sites = &.{} }},
+        .data_exports = &.{},
+        .table_requests = &.{},
+        .imports = &.{.{ .module = "env", .name = "__heap_base", .kind = .data }},
+    });
+    defer allocator.free(root);
+    const support = try testIdleImage(allocator, arena, "roc_builtins_unused");
+    defer allocator.free(support);
+    const host = try testIdleImage(allocator, arena, "host_unused");
+    defer allocator.free(host);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena);
+    const path = try std.fmt.allocPrint(arena, "{s}/out.wasm", .{dir});
+    var output = try OutputFile.create(arena, path);
+    var timing: Timing = .{};
+    var outcome: Outcome = .{};
+    const units = [_]View{try View.init(root)};
+    try std.testing.expectError(error.MemoryLayout, composeModule(allocator, arena, std.testing.io, .{
+        .host = try View.init(host),
+        .support = try View.init(support),
+        .units = &units,
+        .root = 0,
+        .app_public = &.{"roc_main"},
+        .provides = &.{"roc_main"},
+        .hosted = &.{},
+    }, .{
+        .exports = &.{"roc_main"},
+        .stack_exports = &.{},
+        .stack_size = stack_size,
+        .global_base = global_base,
+        .initial_memory = null,
+        .maximum_memory = null,
+        .import_memory = false,
+        .zero_filled_memory = true,
+        .names = false,
+    }, &output, null, &timing, &outcome));
+    const problem = outcome.memory.?;
+    try std.testing.expectEqual(.memory_too_large, problem.what);
+    try std.testing.expectEqual(roc_target.wasm_memory.address_space, problem.needed);
+    try std.testing.expectEqual(memory_limit, problem.configured);
+}
+
+test "an object whose data no memory holds is reported" {
+    const allocator = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Each segment fits in a 32-bit address space, and together they do not.
+    const main_body = try testBody(arena, &.{ &.{0x41}, &test_zero_leb, &.{ 0x1a, 0x41 }, &test_zero_leb, &.{ 0x1a, 0x41 }, &test_zero_leb, &.{ 0x1a, 0x0b } });
+    const segment_size = 3 << 30;
+    const root = try WasmUnitImage.encode(allocator, .{
+        .stack_checks = false,
+        .types = &.{.{ .params = &.{}, .results = &.{} }},
+        .functions = &.{.{ .body = main_body, .type = 0, .export_name = "roc_main", .sites = &.{
+            .{ .offset = 2, .kind = .memory_addr_sleb, .target_kind = .data, .target = 0, .addend = 0 },
+            .{ .offset = 9, .kind = .memory_addr_sleb, .target_kind = .data, .target = 1, .addend = 0 },
+            .{ .offset = 16, .kind = .memory_addr_sleb, .target_kind = .data, .target = 2, .addend = 0 },
+        } }},
+        .segments = &.{
+            .{ .bytes = null, .size = segment_size, .alignment_log2 = 4, .sites = &.{} },
+            .{ .bytes = null, .size = segment_size, .alignment_log2 = 4, .sites = &.{} },
+            .{ .bytes = null, .size = segment_size, .alignment_log2 = 4, .sites = &.{} },
+        },
+        .data_exports = &.{},
+        .table_requests = &.{},
+        .imports = &.{},
+    });
+    defer allocator.free(root);
+    const support = try testIdleImage(allocator, arena, "roc_builtins_unused");
+    defer allocator.free(support);
+
+    const units = [_]View{try View.init(root)};
+    var timing: Timing = .{};
+    var outcome: Outcome = .{};
+    try std.testing.expectError(error.MemoryLayout, composeObject(allocator, arena, std.testing.io, .{
+        .host = null,
+        .support = try View.init(support),
+        .units = &units,
+        .root = 0,
+        .app_public = &.{"roc_main"},
+        .provides = &.{"roc_main"},
+        .hosted = &.{},
+    }, &timing, &outcome));
+    const problem = outcome.memory.?;
+    try std.testing.expectEqual(.memory_too_large, problem.what);
+    try std.testing.expectEqual(@as(u64, 2 * segment_size), problem.needed);
+    try std.testing.expectEqual(memory_limit, problem.configured);
 }

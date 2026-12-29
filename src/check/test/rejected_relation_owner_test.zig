@@ -44,7 +44,7 @@ test "a nested record destructure missing a field rejects its binding statement"
     try std.testing.expectEqual(@as(usize, 0), liveRecordDestructureStatements(&test_env));
 }
 
-test "a destructured binder whose use demands another type rejects its binding statement" {
+test "a destructured binder whose use demands another type is reported at that use" {
     const source =
         \\first_tag : { name : Str, tags : List(Str) } -> Str
         \\first_tag = |item| {
@@ -61,12 +61,14 @@ test "a destructured binder whose use demands another type rejects its binding s
     var test_env = try TestEnv.init("Test", source);
     defer test_env.deinit();
 
+    // The binder is bound to its field where the destructure meets `item`, so
+    // the mismatch is the call's argument, and both destructures stay live.
     try test_env.assertOneTypeError("Type Mismatch");
-    // Only `first_tag`'s destructure is rejected; `name_of`'s stays live.
-    try std.testing.expectEqual(@as(usize, 1), liveRecordDestructureStatements(&test_env));
+    try std.testing.expectEqual(@as(usize, 2), liveRecordDestructureStatements(&test_env));
     try std.testing.expect(try lambdaBody(&test_env, "name_of") == .e_block);
-    // The rejected relation poisoned neither the destructured field nor the
-    // binder's uses, so the annotation keeps its type.
+    try std.testing.expect(try lambdaBody(&test_env, "first_tag") == .e_block);
+    // The mismatch poisoned neither the destructured field nor the binder, so
+    // the annotation keeps its type.
     try test_env.assertDefTypeOptions("first_tag", "{ name: Str, tags: List(Str) } -> Str", .{ .allow_type_errors = true });
 }
 
@@ -111,13 +113,7 @@ test "an instantiated method constraint fails at its instantiating use, not insi
         const stmt = env.store.getStatement(stmt_idx);
         if (stmt != .s_expect) continue;
         found_expect = true;
-        // The expect diagrams its call, so the call is the condition of the
-        // expect's capture `if`.
-        const root = env.store.getExpr(stmt.s_expect.body).e_block;
-        const capture_if = env.store.getExpr(root.final_expr).e_if;
-        try std.testing.expect(capture_if.origin == .expect_capture);
-        const condition = env.store.getIfBranch(env.store.sliceIfBranches(capture_if.branches)[0]).cond;
-        const body = env.store.getExpr(condition);
+        const body = env.store.getExpr(stmt.s_expect.body);
         const retired = body == .e_runtime_error or
             (body == .e_call and env.store.getExpr(body.e_call.func) == .e_runtime_error);
         try std.testing.expect(retired);

@@ -457,6 +457,11 @@ pub const Tag = enum {
     /// A pipe whose final target-owned postfix is a method call.
     /// Uses the same payload layout as arrow_call.
     arrow_method_call,
+    /// Var update call `$x->method(...)`.
+    /// * main_token - method name token, directly after the `->`
+    /// * lhs - target expr
+    /// * rhs - extra_data index storing [args_start, args_len]
+    var_update_call,
     /// DESCRIPTION
     /// Example: EXAMPLE
     /// * lhs - node index of left expression
