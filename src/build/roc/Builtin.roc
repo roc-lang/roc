@@ -26111,7 +26111,10 @@ sort_reverse = |items, start, end| {
 # makes this a merge sort.
 sort_range : List(item), List(item), U64, U64, Bool, (item, item -> [Before, Same, After]) -> (List(item), List(item))
 sort_range = |items, scratch, start, len, eager, compare_items| {
-	tree = sort_run_tree(items, scratch, start, start + len, sort_min_run(len), eager, start, 0, True, 0, compare_items)
+	# An eager sort moves on by a small piece when it finds no long run, so it must
+	# not look further than that for one.
+	min_run = if (eager) sort_small_len else sort_min_run(len)
+	tree = sort_run_tree(items, scratch, start, start + len, min_run, eager, start, 0, True, 0, compare_items)
 	if tree.sorted {
 		(tree.items, tree.scratch)
 	} else {
