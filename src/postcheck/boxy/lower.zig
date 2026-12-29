@@ -848,7 +848,7 @@ pub fn listIntTemplateWorkerIdentity(link_name: [32]u8, template: checked.Templa
 /// within its module, whatever names the module: a stored function's recipe
 /// names a template's module by an entry of its module table, which the
 /// constant store renames as the reading lowering names modules
-/// (`ConstStore.hashGraph`), so the recipe's bytes after that table name
+/// (`ConstStore.ValueHasher`), so the recipe's bytes after that table name
 /// no module themselves.
 pub fn templateNameDigest(template: checked.TemplateName, binding: TemplateBinding) [32]u8 {
     var hasher = base.TypeDigestHasher.init();
