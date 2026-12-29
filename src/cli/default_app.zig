@@ -40,13 +40,17 @@ pub fn ignoresProcessArgs(platform: *const check.CheckedArtifact.Module, app: *c
     const root = switch (app.checked_procedure_templates.get(template.template).body) {
         .checked_body => |expr| expr,
         .unimplemented => return false,
-        .entry_wrapper, .intrinsic_wrapper => unreachable,
+        .entry_wrapper, .intrinsic_wrapper => unreachable, // Echo requires a direct app procedure here, not a value entry wrapper or a builtin intrinsic
     };
     const bodies = app.bodies();
     const args = switch (bodies.exprData(root)) {
         .lambda => |lambda| lambda.args,
         .closure => |closure| bodies.exprDataOf(closure.lambda, .lambda).args,
-        else => return false,
+        .hosted_lambda, .runtime_error, .anno_only, .ellipsis => return false,
+        .numeral, .str, .str_segment, .bytes_literal, .list, .empty_list, .tuple, .record, .empty_record, .tag, .nominal, .zero_argument_tag => return false,
+        .lookup_local, .lookup_external, .lookup_required, .field_access, .tuple_access => return false,
+        .match_, .if_, .block, .crash, .dbg, .expect_err, .expect, .break_, .return_, .for_ => return false,
+        .call, .binop, .unary_minus, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .run_low_level => return false,
     };
     std.debug.assert(args.len == 1);
     const param = args[0];
@@ -59,7 +63,7 @@ pub fn ignoresProcessArgs(platform: *const check.CheckedArtifact.Module, app: *c
             }
             return true;
         },
-        else => return false,
+        .as, .applied_tag, .nominal, .record_destructure, .list, .tuple, .numeral_literal, .str_literal, .str_interpolation, .runtime_error => return false,
     }
 }
 
