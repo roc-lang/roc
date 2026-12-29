@@ -4808,8 +4808,11 @@ fn demandConsumedMergedBorrows(
 /// that the same call or an earlier read uses last can be handed over too,
 /// where a borrow would keep the container live and shared past its own last
 /// read. When the place is read after every use, it keeps its unit
-/// throughout, and owning would only add a retain. Reads of the container's
-/// other parts need neither.
+/// throughout, and owning would only add a retain. When it is a record and
+/// only some of its fields are read after a use, the units of the others are
+/// free there: a move of the record gives those up and keeps the rest
+/// (`arc_dismantle.MoveSite`). Reads of the container's other parts need
+/// neither.
 const OperandPlaces = struct {
     solver: *const Solver,
     merged_borrows: *const std.bit_set.DynamicBitSetUnmanaged,
@@ -4824,6 +4827,8 @@ const OperandPlaces = struct {
     read_root: OptionalU32 = .none,
     read_path: std.ArrayList(LIR.RefOp) = .empty,
     reads: std.ArrayList(u32) = .empty,
+    /// The ownership slots of the place each of `reads` needs.
+    read_slots: std.ArrayList(u64) = .empty,
     /// The statements that read the merged borrow a query asks about.
     uses: std.ArrayList(u32) = .empty,
     /// The merged borrow a query asks about and the undemanded ones its
@@ -4843,8 +4848,9 @@ const OperandPlaces = struct {
 
     /// A binding that reads part of a place's root: `depth` of the path's
     /// parts lead to it, or it is at or inside the place (or may overlap it)
-    /// when `depth` is the path's length.
-    const Member = struct { local: u32, depth: u32 };
+    /// when `depth` is the path's length. A binding inside the place reads
+    /// `slots` of it, which start at `base` where its own fields address them.
+    const Member = struct { local: u32, depth: u32, slots: u64 = ~@as(u64, 0), base: ?u32 = 0 };
 
     const Overlap = enum { same, disjoint, partial };
 
@@ -4854,6 +4860,7 @@ const OperandPlaces = struct {
         self.path.deinit(allocator);
         self.read_path.deinit(allocator);
         self.reads.deinit(allocator);
+        self.read_slots.deinit(allocator);
         self.uses.deinit(allocator);
         self.holders.deinit(allocator);
         self.members.deinit(allocator);
@@ -4870,7 +4877,7 @@ const OperandPlaces = struct {
     /// either way on the second.
     ///
     /// A unit is free where some use of `local` is the last read of the
-    /// operand's place. An operand without a place never hands a unit over,
+    /// operand's place, or of one of the fields the place holds. An operand without a place never hands a unit over,
     /// and neither does one that is read after every use. An operand that is
     /// itself an undemanded merged borrow holds no unit of its own, so the
     /// question passes to each of its own operands. A capture record has no
@@ -4898,7 +4905,7 @@ const OperandPlaces = struct {
                     continue;
                 };
                 if (self.holders.contains(root)) continue;
-                if (try self.readAfterEveryUse(root)) {
+                if (try self.readAfterEveryUse(root) and !try self.fieldFreeAfterUse(root, source)) {
                     retains = true;
                     continue;
                 }
@@ -5030,6 +5037,37 @@ const OperandPlaces = struct {
         return true;
     }
 
+    /// Whether the place at `path` of `root`, which `operand` reads and every
+    /// one of `uses` is followed by a read of, is a record holding a
+    /// refcounted field that is not read after one of them.
+    fn fieldFreeAfterUse(self: *OperandPlaces, root: u32, operand: u32) SolveError!bool {
+        const solver = self.solver;
+        const place: LIR.LocalId = @fromBackingInt(@intCast(solver.domain.localAt(operand)));
+        if (arc_read_slots.trackedSlotCount(solver.store, solver.layouts, place) == null) return false;
+        const refcounted = try arc_read_slots.refcountedSlots(solver.allocator, solver.store, solver.layouts, place);
+        if (@popCount(refcounted) < 2) return false;
+        var always_read = refcounted;
+        for (self.read_slots.items) |slots| always_read &= slots;
+        const local: LIR.LocalId = @fromBackingInt(@intCast(solver.domain.localAt(root)));
+        var among: std.ArrayList(u32) = .empty;
+        defer among.deinit(solver.allocator);
+        var remaining = refcounted & ~always_read;
+        while (remaining != 0) : (remaining &= remaining - 1) {
+            const slot = remaining & (~remaining + 1);
+            among.clearRetainingCapacity();
+            for (self.reads.items, self.read_slots.items) |read, slots| {
+                if ((slots & slot) != 0) try among.append(solver.allocator, read);
+            }
+            // The marks no longer describe the whole place.
+            self.read_root = .none;
+            try self.order.?.markAmong(local, among.items);
+            for (self.uses.items) |use| {
+                if (!self.order.?.after(use, local)) return true;
+            }
+        }
+        return false;
+    }
+
     /// Collects the statements that need the unit of the place at `path` of
     /// `root`. Reading a part out of a value into a borrow needs nothing;
     /// the reads of that borrow do. The reads of another merged borrow of
@@ -5039,6 +5077,7 @@ const OperandPlaces = struct {
         const allocator = solver.allocator;
         const place: u32 = @intCast(self.path.items.len);
         self.reads.clearRetainingCapacity();
+        self.read_slots.clearRetainingCapacity();
         self.members.clearRetainingCapacity();
         try self.members.append(allocator, .{ .local = root, .depth = 0 });
         while (self.members.pop()) |member| {
@@ -5046,6 +5085,8 @@ const OperandPlaces = struct {
             for (self.order.?.topology.reads_of.row(local)) |read| {
                 const stmt = solver.store.getCFStmtImmediate(@fromBackingInt(@intCast(read))).*;
                 var depth = place;
+                var slots = member.slots;
+                var base = member.base;
                 if (stmt == .assign_ref and stmt.assign_ref.op.kind != .discriminant) {
                     const op = stmt.assign_ref.op;
                     // A part that holds no counted data is a copy of bytes.
@@ -5056,17 +5097,25 @@ const OperandPlaces = struct {
                         switch (overlap(op, self.path.items[member.depth])) {
                             .same => depth = member.depth + 1,
                             .disjoint => continue,
-                            .partial => {},
+                            // What it holds of the place is not a range of
+                            // the place's own slots.
+                            .partial => base = null,
                         }
+                    } else if (op.kind == .field and base != null and arc_read_slots.trackedSlotCount(solver.store, solver.layouts, local) != null) {
+                        slots &= std.math.shl(u64, arc_read_slots.fieldSlots(solver.store, solver.layouts, local, op.index, stmt.assign_ref.target), base.?);
+                        base = base.? + arc_dismantle.ProductFields.of(solver.store, solver.layouts, local).?.slotBase(op.index);
+                    } else {
+                        base = null;
                     }
                     if (self.borrowsFrom(part, member.local)) {
-                        try self.members.append(allocator, .{ .local = part, .depth = depth });
+                        try self.members.append(allocator, .{ .local = part, .depth = depth, .slots = slots, .base = base });
                         continue;
                     }
                 }
                 try self.reads.append(allocator, read);
+                try self.read_slots.append(allocator, slots);
                 const result = self.borrowBuiltBy(read, member.local) orelse continue;
-                try self.members.append(allocator, .{ .local = result, .depth = place });
+                try self.members.append(allocator, .{ .local = result, .depth = place, .slots = slots, .base = null });
             }
         }
     }
