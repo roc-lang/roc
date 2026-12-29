@@ -267,6 +267,9 @@ pub const Solution = struct {
     /// Parameter positions whose values can reach a consuming low-level
     /// runtime uniqueness check in this proc's ownership-neutral body.
     unique_seed_masks: []arc_sig.ParamMask,
+    /// Each proc's borrowed parameter positions whose unit, or a part of it, a
+    /// consumer in an owned variant could take (`Solver.takeable`).
+    takeable_params: []arc_sig.ParamMask = &.{},
     /// Same-SCC tail-call lifetime facts, partitioned by source proc. These
     /// preserve the exact SCC-entry lender for each represented argument so
     /// variants can re-evaluate the constraint under their demanded ABI.
@@ -374,6 +377,7 @@ pub const Solution = struct {
         self.allocator.free(self.available_outcome_spans);
         self.allocator.free(self.restitution_params_by_stmt);
         self.allocator.free(self.unique_seed_masks);
+        self.allocator.free(self.takeable_params);
         self.allocator.free(self.tail_call_offsets);
         self.allocator.free(self.tail_call_lens);
         self.allocator.free(self.tail_calls);
@@ -789,6 +793,14 @@ pub const Solution = struct {
         const index = @backingInt(proc);
         if (index >= self.unique_seed_masks.len) solveInvariant("ARC uniqueness-seed lookup exceeded the solved proc table");
         return self.unique_seed_masks[index];
+    }
+
+    /// Whether `proc` receives the argument at `position` owned, or could take
+    /// some of it in a variant that does.
+    pub fn couldTakeArg(self: *const Solution, proc: LIR.LirProcSpecId, position: usize) bool {
+        const bit = arc_sig.paramBit(position) orelse return false;
+        if (self.sigOf(proc).paramMode(position) == .owned) return true;
+        return !self.isPinnedProc(proc) and (self.takeable_params[@backingInt(proc)] & bit) != 0;
     }
 
     pub fn restitutionParamsAt(self: *const Solution, stmt: LIR.CFStmtId) arc_sig.ParamMask {
@@ -1778,6 +1790,15 @@ pub fn solveWithOptions(
         const merge_source_items = try merge_source_items_list.toOwnedSlice(allocator);
         errdefer allocator.free(merge_source_items);
 
+        const takeable_params = try allocator.alloc(arc_sig.ParamMask, proc_count);
+        errdefer allocator.free(takeable_params);
+        @memset(takeable_params, 0);
+        var takeable = solver.takeable.iterator(.{});
+        while (takeable.next()) |index| {
+            const proc = solver.param_proc[index].get() orelse continue;
+            takeable_params[proc] |= arc_sig.paramBit(solver.param_position.get(index)) orelse continue;
+        }
+
         const available_outcome_spans = try allocator.alloc(arc_sig.OutcomeSpan, proc_count);
         errdefer allocator.free(available_outcome_spans);
         const restitution_params_by_stmt = try allocator.alloc(arc_sig.ParamMask, store.cfStmtCount());
@@ -1803,6 +1824,7 @@ pub fn solveWithOptions(
             .available_outcome_spans = available_outcome_spans,
             .restitution_params_by_stmt = restitution_params_by_stmt,
             .unique_seed_masks = unique_seed_masks,
+            .takeable_params = takeable_params,
             .tail_call_offsets = tail_call_table.offsets,
             .tail_call_lens = tail_call_table.lens,
             .tail_calls = tail_call_table.facts,

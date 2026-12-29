@@ -4677,12 +4677,15 @@ fn solveProjectedRoots(
 /// and reports whether there were any. Such a read is a view of the slots it
 /// covers, even where those are every slot of the record it reads: each of its
 /// fields then leaves or stays in the root on its own. Where some record read
-/// of the same root binds a unit of its own, that binding receives the root's
-/// unit whole and the root's other reads can stand for it, so they all stay
-/// projections.
+/// of the same root binds a unit of its own, or is passed to a call that could
+/// take some of it, that binding or call receives the root's unit whole and
+/// the root's other reads can stand for it, so they all stay projections.
 fn dropRecordViews(
     gpa: Allocator,
+    store: *const LirStore,
+    layouts: *const layout_mod.Store,
     solution: *const arc_solve.Solution,
+    fact_ranges: []const StatementFacts,
     projected_root: []const OptionalU32,
     projection_edges: *std.ArrayList(ProjectionEdge),
 ) Allocator.Error!bool {
@@ -4692,6 +4695,18 @@ fn dropRecordViews(
         if (!edge.record_field or solution.isBorrowed(edge.target)) continue;
         const root = projected_root[@backingInt(edge.target)].get() orelse continue;
         try bound_whole.put(gpa, root, {});
+    }
+    for (fact_ranges) |range| {
+        for (range.calls.items) |stmt| {
+            const call = &store.getCFStmtImmediate(stmt).assign_call;
+            const args = store.getLocalSpan(call.args);
+            for (0..GuardedList.borrowLen(args)) |position| {
+                const arg = GuardedList.at(args, position);
+                const root = projected_root[@backingInt(arg)].get() orelse continue;
+                if (layouts.getLayout(store.getLocal(arg).layout_idx).tag != .struct_) continue;
+                if (solution.couldTakeArg(call.proc, position)) try bound_whole.put(gpa, root, {});
+            }
+        }
     }
     var kept: usize = 0;
     for (projection_edges.items) |edge| {
@@ -5370,7 +5385,7 @@ fn computeInto(
         if (edge.in_box) try boxed_payloads.put(gpa, @backingInt(edge.target), @backingInt(edge.source));
     }
     solveProjectedRoots(solution, is_param, &boxed_payloads, projection_edges.items, &root_ambiguous, projected_root);
-    if (try dropRecordViews(gpa, solution, projected_root, &projection_edges)) {
+    if (try dropRecordViews(gpa, store, layouts, solution, fact_ranges, projected_root, &projection_edges)) {
         root_ambiguous.unsetAll();
         @memset(projected_root, .none);
         solveProjectedRoots(solution, is_param, &boxed_payloads, projection_edges.items, &root_ambiguous, projected_root);
