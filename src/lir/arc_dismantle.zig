@@ -299,6 +299,9 @@ pub const Container = struct {
     /// that a parameter arrives without the pieces its procedure never reads
     /// (design.md "Borrowed Read Slots").
     full_mask: u64,
+    /// For a parameter, the ranges of several pieces that some read or operand
+    /// takes in one move. Such a move needs every piece of its range held.
+    moved_ranges: []const SlotRange = &.{},
     /// Set for a tag-union container, whose fields belong to this view.
     payload_view: ?PayloadView = null,
 
@@ -5036,6 +5039,12 @@ fn readsThroughHeldView(analysis: *const Analysis, held: *const std.AutoHashMapU
     return false;
 }
 
+/// The slots from the first piece in `mask` to the last.
+fn maskRange(pieces: []const SlotRange, mask: u64) SlotRange {
+    const first = pieces[@ctz(mask)].first;
+    return .{ .first = first, .count = pieces[63 - @clz(mask)].end() - first };
+}
+
 fn slotRangeMask(range: SlotRange) u64 {
     if (range.count == 0 or range.first >= 64) return 0;
     const width = @min(range.count, 64 - range.first);
@@ -5130,6 +5139,38 @@ fn wholeUseObservation(read_slots: ?u64, pieces: []const SlotRange, rc_mask: u64
 fn appendRunBounds(gpa: Allocator, slots: u64, bounds: *std.ArrayList(u32)) Error!void {
     var edges = slots ^ (slots << 1);
     while (edges != 0) : (edges &= edges - 1) try bounds.append(gpa, @ctz(edges));
+}
+
+/// A container that receives the unit of a parameter of its procedure, whose
+/// slots start at `slot_base` in the parameter.
+const CarriedParam = struct {
+    local: LIR.LocalId,
+    entry: *arc_read_slots.Entry,
+    slot_base: u32,
+};
+
+/// Where the slots of `local`, read out of `root` through some number of field
+/// reads, start in `root`, or null when a read on the way is no field read.
+fn slotsReadFrom(
+    store: *const LirStore,
+    layouts: *const layout_mod.Store,
+    projected_stmt: []const OptionalU32,
+    local: LIR.LocalId,
+    root: LIR.LocalId,
+) ?u32 {
+    var slot_base: u32 = 0;
+    var cursor = local;
+    while (cursor != root) {
+        const stmt = store.getCFStmtImmediate(@fromBackingInt(projected_stmt[@backingInt(cursor)].get() orelse return null));
+        const op = stmt.assign_ref.op;
+        switch (op.kind) {
+            .field => slot_base += (ProductFields.of(store, layouts, op.source) orelse return null).slotBase(op.index),
+            .local => {},
+            .nominal, .discriminant, .tag_payload, .tag_payload_struct, .list_reinterpret => return null,
+        }
+        cursor = op.source;
+    }
+    return slot_base;
 }
 
 /// Commit `param` to `containers` as a container that arrives holding only
@@ -6044,6 +6085,8 @@ fn computeInto(
 
     // The procedure a parameter belongs to and its position, `ambiguous`
     // when it is a parameter of several procedures.
+    var arriving = std.ArrayList(CarriedParam).empty;
+    defer arriving.deinit(gpa);
     var param_info = std.AutoHashMapUnmanaged(u32, ParamInfo).empty;
     defer param_info.deinit(gpa);
     for (0..proc_count) |proc_index| {
@@ -7230,6 +7273,7 @@ fn computeInto(
                     }
                 }
                 const stored_pieces = try result.arena.allocator().dupe(SlotRange, pieces.items);
+                var moved_ranges = std.ArrayList(SlotRange).empty;
                 for (candidate.reads.items, read_masks.items) |read, bit| {
                     if (bit == 0 or (taken_mask & bit) != bit) continue;
                     // A read consumes at the read only when its target is solved
@@ -7237,6 +7281,7 @@ fn computeInto(
                     // the target would pay.
                     if (!(read_kinds.get(read.stmt) orelse continue).consuming) continue;
                     const take = Take{ .root = take_root, .field_mask = bit };
+                    if (is_param[candidate_index] and @popCount(bit) > 1) try moved_ranges.append(result.arena.allocator(), read.slots);
                     if (owned_only) {
                         try result.owned_only_takes.put(read.stmt, take);
                         try undo.append(gpa, .{ .owned_only_take = read.stmt });
@@ -7265,6 +7310,7 @@ fn computeInto(
                     const kind = read_kinds.get(site.stmt) orelse continue;
                     if (!kind.consuming) continue;
                     const take = Take{ .root = take_root, .field_mask = site.bit };
+                    if (is_param[candidate_index] and @popCount(site.bit) > 1) try moved_ranges.append(result.arena.allocator(), maskRange(pieces.items, site.bit));
                     const key = CallArg{ .stmt = site.stmt, .position = site.position };
                     if (owned_only) {
                         try result.owned_only_operand_takes.put(gpa, key, take);
@@ -7334,10 +7380,10 @@ fn computeInto(
                         try undo.append(gpa, .{ .container = root_local });
                     }
                 } else if (owned_only) {
-                    try result.owned_only_containers.put(local, .{ .layout_idx = local_layout_idx, .pieces = stored_pieces, .full_mask = rc_mask });
+                    try result.owned_only_containers.put(local, .{ .layout_idx = local_layout_idx, .pieces = stored_pieces, .full_mask = rc_mask, .moved_ranges = moved_ranges.items });
                     try undo.append(gpa, .{ .owned_only_container = local });
                 } else {
-                    try result.containers.put(local, .{ .layout_idx = local_layout_idx, .pieces = stored_pieces, .full_mask = rc_mask });
+                    try result.containers.put(local, .{ .layout_idx = local_layout_idx, .pieces = stored_pieces, .full_mask = rc_mask, .moved_ranges = moved_ranges.items });
                     try undo.append(gpa, .{ .container = local });
                 }
                 for (move_sites.items) |site| {
@@ -7757,9 +7803,28 @@ fn computeInto(
         for (scc_procs) |proc_index| {
             const params = store.getLocalSpan(store.getProcSpecImmediate(@fromBackingInt(proc_index)).args);
             for (read_summary.entriesOf(proc_index)) |*entry| {
-                const param = GuardedList.at(params, entry.position);
-                if (if (entry.owns_consumed) result.containers.get(param) else result.owned_only_containers.get(param)) |container| entry.pieces = container.pieces;
+                const containers = if (entry.owns_consumed) &result.containers else &result.owned_only_containers;
+                if (containers.get(GuardedList.at(params, entry.position))) |container| try entry.addContainer(gpa, container, 0);
             }
+        }
+        // A read of all a parameter holds can carry the parameter's unit into
+        // a container of its own, which then takes and releases the pieces.
+        arriving.clearRetainingCapacity();
+        for (scc_candidates) |candidate_index| {
+            const local: LIR.LocalId = @fromBackingInt(candidate_index);
+            const def_stmt = projected_stmt[candidate_index].get() orelse continue;
+            const param = result.complete_takes.get(@fromBackingInt(def_stmt)) orelse continue;
+            const info = param_info.get(@backingInt(param)) orelse continue;
+            if (info.ambiguous) continue;
+            const entry = read_summary.entryOf(info.proc, info.position) orelse continue;
+            const containers = if (entry.owns_consumed) &result.containers else &result.owned_only_containers;
+            const container = containers.get(local) orelse continue;
+            const slot_base = slotsReadFrom(store, layouts, projected_stmt, local, param) orelse {
+                entry.readsAll();
+                continue;
+            };
+            try entry.addContainer(gpa, container, slot_base);
+            try arriving.append(gpa, .{ .local = local, .entry = entry, .slot_base = slot_base });
         }
         read_summary.publishComponent(store, solution, scc_procs);
         // An owned emission receives such a parameter without the slots its
@@ -7771,6 +7836,10 @@ fn computeInto(
                 const containers = if (entry.owns_consumed) &result.containers else &result.owned_only_containers;
                 try dismantleArrivingParam(gpa, result.arena.allocator(), containers, store, layouts, GuardedList.at(params, entry.position), entry.mask);
             }
+        }
+        for (arriving.items) |carried| {
+            const containers = if (carried.entry.owns_consumed) &result.containers else &result.owned_only_containers;
+            try dismantleArrivingParam(gpa, result.arena.allocator(), containers, store, layouts, carried.local, carried.entry.mask >> @intCast(carried.slot_base));
         }
     }
     try read_summary.writeRows(gpa, store, layouts, solution);

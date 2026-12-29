@@ -149,10 +149,9 @@ pub const Entry = struct {
     /// Every emission owns the parameter (`Solution.ownsConsumedParts`).
     owns_consumed: bool = false,
     mask: u64 = 0,
-    /// The field places dismantling committed for the parameter, when it
-    /// takes any. An owned emission moves and releases whole pieces, so a
-    /// piece holding a read slot is read whole.
-    pieces: []const arc_dismantle.SlotRange = &.{},
+    /// The slots an owned emission moves or releases together, as dismantling
+    /// committed them, so that it reads all of a set holding a slot it reads.
+    joined: std.ArrayList(u64) = .empty,
 
     /// Whether the procedure never reads some refcounted slot of `param`,
     /// the entry's parameter.
@@ -161,10 +160,24 @@ pub const Entry = struct {
         return self.mask & refcounted != refcounted;
     }
 
-    fn roundToPieces(self: *Entry) void {
-        for (self.pieces) |piece| {
-            const slots = allSlots(piece.count) << @intCast(piece.first);
-            if (self.mask & slots != 0) self.mask |= slots;
+    /// Add the pieces and moves of `container`, which holds the parameter's
+    /// unit and whose slots start at `slot_base` in the parameter.
+    pub fn addContainer(self: *Entry, gpa: Allocator, container: arc_dismantle.Container, slot_base: u32) Allocator.Error!void {
+        for ([_][]const arc_dismantle.SlotRange{ container.pieces, container.moved_ranges }) |ranges| {
+            for (ranges) |range| {
+                if (range.count > 1) try self.joined.append(gpa, allSlots(range.count) << @intCast(slot_base + range.first));
+            }
+        }
+    }
+
+    /// Read all of each joined set holding a slot already read.
+    fn joinSlots(self: *Entry) void {
+        while (true) {
+            const before = self.mask;
+            for (self.joined.items) |slots| {
+                if (self.mask & slots != 0) self.mask |= slots;
+            }
+            if (self.mask == before) return;
         }
     }
 
@@ -372,6 +385,7 @@ pub const Summary = struct {
     }
 
     pub fn deinit(self: *Summary, gpa: Allocator) void {
+        for (self.entries.items) |*entry| entry.joined.deinit(gpa);
         self.entries.deinit(gpa);
         self.forwards.deinit(gpa);
         gpa.free(self.first_entry);
@@ -382,6 +396,12 @@ pub const Summary = struct {
     pub fn entriesOf(self: *Summary, proc_index: usize) []Entry {
         if (proc_index + 1 >= self.first_entry.len) return &.{};
         return self.entries.items[self.first_entry[proc_index]..self.first_entry[proc_index + 1]];
+    }
+
+    /// The entry of procedure `proc_index`'s parameter at `position`, if it is
+    /// tracked.
+    pub fn entryOf(self: *Summary, proc_index: usize, position: usize) ?*Entry {
+        return &self.entries.items[self.entryAt(proc_index, position) orelse return null];
     }
 
     fn entryAt(self: *const Summary, proc_index: usize, position: usize) ?u32 {
@@ -506,7 +526,7 @@ pub const Summary = struct {
             self.states[proc_index] = .solving;
             for (self.entriesOf(proc_index)) |*entry| {
                 if (lentBack(solution, proc_index, entry.position)) entry.readsAll();
-                entry.roundToPieces();
+                entry.joinSlots();
             }
         }
         var intra = false;
@@ -521,7 +541,7 @@ pub const Summary = struct {
                         .pending => base.invariant("ARC read slots forwarded into a component solved later", .{}),
                     }
                 }
-                entry.roundToPieces();
+                entry.joinSlots();
             }
         }
         // Masks only grow, so sweeping the component's own forwards until
@@ -538,7 +558,7 @@ pub const Summary = struct {
                         const merged = entry.mask | forward.reads(store, target.mask);
                         if (merged == entry.mask) continue;
                         entry.mask = merged;
-                        entry.roundToPieces();
+                        entry.joinSlots();
                         changed = true;
                     }
                 }

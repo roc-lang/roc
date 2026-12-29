@@ -32025,38 +32025,39 @@ exactly as before these rules, when:
   the merged borrow, as before these rules;
 - it, or a borrowed binding that borrows through it, is an argument at a
   borrowed position of a procedure in the caller's emission unit that consumes
-  the parameter there. A procedure consumes a parameter that a demanded
-  binding reads through (the procedure retains a field or payload it reads out
-  of the parameter), and one that it passes on, whole or by a borrow through
-  it, at a position that is consumed in this same sense or that is a worker
-  position of the next rule. Dismantle analysis may give that call an owned
-  variant that takes the read, or forwards the unit to a variant that does
-  (see "Mode Specialization"), and that variant takes the unit its argument
-  holds. So a list wrapped in a record is appended to in place however many
-  procedures only pass the record along before one of them appends. None of
-  the borrows this rule follows is an item of a list or the payload of a box:
-  those stay in their lender's allocation, so whoever consumes one retains it
-  whether its lender is owned or not, and a loop that passes each item of a
-  list on borrows the list. This rule applies only where some use of the
-  merged borrow is the last read of its operand's place (a binding, and the
-  fields and payloads read out of it to reach the operand). There the place's
-  unit is free, and a borrow would keep the place's container live past its
-  own last read, so a call given both the container and the merged borrow
-  could not take the container. A place read after every use of the merged
-  borrow keeps its unit throughout: the procedure may consume its parameter on
-  some paths only, and only a part of it, so owning would retain more, and
-  more often, than the procedure's own retain does. Reads of the container's
-  other parts leave the place alone, so an encoder that wraps each field of a
-  record in turn hands each one over, and one that wraps the whole record once
-  per field lends it until the last. A borrowed call result cannot move out of
-  its lender, so it has the whole lender as its place. An item of a list, the
-  payload of a box, and any part of one have no place, because no unit of
-  theirs is ever free: a merged borrow of one stays borrowed here. An operand
-  that is itself a merged borrow holds no unit of its own, so what counts is
-  whether one of the values it was made from can hand one over. A capture
-  record always can: `erased_capture_take` acquires its values apart from the
-  allocation holding them. A constant has no unit to hand over, so a join
-  parameter that takes an item on one path and a constant on another stays
+  the parameter there. A procedure consumes a parameter that a demanded binding
+  reads through (the procedure retains a field or payload it reads out of the
+  parameter), and one that it passes on, whole or by a borrow through it, at a
+  position that is consumed in this same sense or that is a worker position of
+  the next rule. Dismantle analysis may give that call an owned variant that
+  takes the read, or forwards the unit to a variant that does (see "Mode
+  Specialization"), and that variant takes the unit its argument holds. So a
+  list wrapped in a record is appended to in place however many procedures only
+  pass the record along before one of them appends. None of the borrows this
+  rule follows is an item of a list or the payload of a box: those stay in their
+  lender's allocation, so whoever consumes one retains it whether its lender is
+  owned or not, and a loop that passes each item of a list on borrows the list.
+  This rule applies only where some use of the merged borrow is the last read of
+  its operand's place (a binding, and the fields and payloads read out of it to
+  reach the operand), or, when the place is a record, of one of its refcounted
+  fields (`fieldFreeAfterUse`; a call reads only the fields its callee does,
+  Borrowed Read Slots). There the place's unit is free, and a borrow would keep
+  the place's container live past its own last read, so a call given both the
+  container and the merged borrow could not take the container. A place read
+  after every use of the merged borrow keeps its unit throughout: the procedure
+  may consume its parameter on some paths only, and only a part of it, so owning
+  would retain more, and more often, than the procedure's own retain does. Reads
+  of the container's other parts leave the place alone, so an encoder that wraps
+  each field of a record in turn hands each one over, and one that wraps the
+  whole record once per field lends it until the last. A borrowed call result
+  cannot move out of its lender, so it has the whole lender as its place. An
+  item of a list, the payload of a box, and any part of one have no place,
+  because no unit of theirs is ever free: a merged borrow of one stays borrowed
+  here. An operand that is itself a merged borrow holds no unit of its own, so
+  what counts is whether one of the values it was made from can hand one over. A
+  capture record always can: `erased_capture_take` acquires its values apart
+  from the allocation holding them. A constant has no unit to hand over, so a
+  join parameter that takes an item on one path and a constant on another stays
   borrowed. A join parameter has one operand per written value and is demanded
   when any of them passes this test: the procedure takes the unit on those
   paths, and every other path pays one retain whether the parameter owns or
@@ -33112,21 +33113,27 @@ locals by position in the procedure's frame.
 
 **Owned consumed parameters.** A procedure that consumes something it read out
 of a parameter, such as a list it appends to, serves two kinds of callers: one
-that is done with its argument could hand the list over, and one that reads
-the argument again must keep it. An optimized build borrows the parameter and
-emits an owned variant for the callers that can use one. A specialized dev
-build and compile-time evaluation emit no such optional variants, so a borrowed
-parameter would leave every caller's list shared and every append a copy. They
-set `own_consumed_params` (`TargetConfig`, `LirPolicy`, `Arc.InsertOptions`):
-the base signature owns each parameter whose unit, or the unit of a value read
-out of it at any depth, the procedure consumes, and borrows a parameter the
+that is done with its argument could hand the list over, and one that reads the
+argument again must keep it. An optimized build borrows the parameter and emits
+an owned variant for the callers that can use one. A specialized dev build and
+compile-time evaluation emit no such optional variants, so a borrowed parameter
+would leave every caller's list shared and every append a copy. They set
+`own_consumed_params` (`TargetConfig`, `LirPolicy`, `Arc.InsertOptions`): the
+base signature owns each parameter whose unit, or the unit of a value read out
+of it at any depth, the procedure consumes, and borrows a parameter the
 procedure only reads. Consuming includes retaining into an owned binding no use
-demands and returning through a result some caller consumes
-(`consumesSource`, `demandConsumedParam`). A caller that reads the argument
-again retains only the parts it still reads, where it passes the argument to
-an owned position ("Field Takes From Dying Aggregates"). The policy is
-explicit input to ARC and does not depend on cache hits, source locations or
-code keys.
+demands and returning through a result some caller consumes (`consumesSource`,
+`demandConsumedParam`). Owning a record for the sake of the parts the procedure
+consumes says nothing about its other parts, so a caller's argument at such a
+position is not demanded: it stays a borrow of whatever it was read out of, and
+the call takes from there only the units the procedure reads
+(`Solution.ownsConsumedParts`, Borrowed Read Slots). The caller keeps the units
+of the rest, and retains the parts it reads again, where it passes the argument
+("Field Takes From Dying Aggregates"). When the parts the procedure consumes
+hold every unit of the record and some outcome leaves the record untouched, the
+argument is demanded whole instead, since the procedure then hands it back whole
+(`demandHandedBackParams`). The policy is explicit input to ARC and does not
+depend on cache hits, source locations or code keys.
 
 ### Procedure Signatures And Edits
 
@@ -33679,15 +33686,17 @@ residual slots through it.
 
 A record that holds every refcounted slot of the record it is read out of
 (`s.lists` where `s : { lists : Lists, n : U64 }`) could also be an
-ownership-complete projection, which carries its root's whole unit. It is a
-view when every record read of that root is borrowed: the root's fields then
-leave it one at a time, so in
-`{ ..s, lists: { ..s.lists, xs: push(s) } }` the root gives `push` the one list
-it takes and keeps the others for the reads after the call. When some record
-read of the root binds a unit of its own, that binding receives the root's unit
-whole and the later reads of the same record are its aliases, so all of them are
-projections (`dropRecordViews`). A record that stores a single unit is always a
-projection: it has nothing to divide, and as a projection its unit still moves
+ownership-complete projection, which carries its root's whole unit. It is a view
+when every record read of that root is borrowed: the root's fields then leave it
+one at a time, so in `{ ..s, lists: { ..s.lists, xs: push(s) } }` the root gives
+`push` the one list it takes and keeps the others for the reads after the call.
+When some record read of the root binds a unit of its own, that binding receives
+the root's unit whole and the later reads of the same record are its aliases, so
+all of them are projections (`dropRecordViews`). So are they when some record
+read of the root is passed to a call that owns the position or could take part
+of it in an owned variant (`Solution.couldTakeArg`), so that the call can
+receive the root's unit through it. A record that stores a single unit is always
+a projection: it has nothing to divide, and as a projection its unit still moves
 whole through whatever the record holds, such as one tag union inside another.
 
 A payload struct read out of a tag union is no view of the container the union
@@ -34330,53 +34339,65 @@ exactly.
 
 A whole use can give fields up too. An owned direct-call position, or an owned
 same-value binding, that receives the container while the container is read
-again afterwards needs a unit while the container keeps one. Retaining the
-whole container would give the receiver and the container a unit of every
-field, so a field nothing observes after that statement would stay shared until
-the container's last read, and the receiver would copy a list only it uses:
-`a2 = push_a(s, 3)` followed by a read of `s.b` would append to a copy of
-`s.a`. A borrowed call position whose callee's owned variant takes a field
-receives the container the same way in that variant: where a site there
-commits, ARC demands the owned variant at the call and passes it the
-container's unit. Such a site commits only where its mask feeds the variant's
-take (see below), since otherwise the variant would gain nothing. Each such
-statement is a whole-move site, and its mask is the container's fields with no
-later observation on any path: no field read, no mention of a borrowed read's
-forest or of a lent result, no other whole use. The mask also leaves out every
-field another operand of the same statement reads through such a borrow:
-`build(s, s.a, 0)` lends `s.a` to the callee beside `s`, so the container keeps
-its own unit of `s.a` while the callee runs, and the callee's unit is never the
-only one that borrow relies on, while `s.b`, which nothing else reads, is still
-given up. The mask comes from the same backward observation solution that
-demotes takes, so a site in a loop that does not re-run the container's
-definition observes itself and gives nothing up, and a field read again after
-the call stays shared, as it must. A container with no observation after the
-site is not retained for it and has no site. A read of the container's scalar
-bytes observes no stored unit, but it does keep the container read; such reads
-are observed under one spare mask bit, so a container read only for a number
-afterwards still gives up every stored field, and a container whose pieces fill
-the mask treats every site as read again. Sites are solved for struct
-containers, held views and projected containers alike. A tag union's payload
-view has none. A container nothing takes from commits a plan for its sites
-alone only when it holds its unit in every emission, when one of its sites
-feeds a take, or when one of its fields dies at a read that keeps it (below): a
-borrowed parameter would otherwise earn an owned variant whose one difference
-is where a retained unit is released. The sites of an owned-only
-container apply only in the emissions that bind its root owned; in any other
-the operand keeps its ordinary whole retain, or its borrow at a borrowed
-position, as the container keeps its whole release. Each parameter position
-records the slots of its layout whose units an emission owning it takes: the
-pieces its own plan takes, the pieces its sites give up to a callee position
-that takes them, and, through a whole forward at the parameter's last use, what
-that callee position takes. A site feeds a take when the callee is solved in an
-earlier component and some piece its mask gives up overlaps those slots of the
-receiving position; the receiver then holds the only unit of a field it takes,
-which is what the owned variant exists for. A fresh struct that stores the
-container whole is a site too, at the field holding it: the aggregate owns what
-it stores, so the field is an owned position, whether lowering stores the
-container itself or an owned binding of it. Low-level operands reach this rule
-through the owned binding lowering gives them; a borrowed operand retained
-directly at a low-level position keeps its whole retain.
+again afterwards needs a unit while the container keeps one. Retaining the whole
+container would give the receiver and the container a unit of every field, so a
+field nothing observes after that statement would stay shared until the
+container's last read, and the receiver would copy a list only it uses: `a2 =
+push_a(s, 3)` followed by a read of `s.b` would append to a copy of `s.a`. A
+borrowed call position whose callee's owned variant takes a field receives the
+container the same way in that variant: where a site there commits, ARC demands
+the owned variant at the call and passes it the container's unit. Such a site
+commits only where its mask feeds the variant's take (see below), since
+otherwise the variant would gain nothing. Each such statement is a whole-move
+site, and its mask is the container's fields with no later observation on any
+path: no field read, no mention of a borrowed read's forest or of a lent result,
+no other whole use. The mask also leaves out every field another operand of the
+same statement reads through such a borrow: `build(s, s.a, 0)` lends `s.a` to
+the callee beside `s`, so the container keeps its own unit of `s.a` while the
+callee runs, and the callee's unit is never the only one that borrow relies on,
+while `s.b`, which nothing else reads, is still given up. The mask comes from
+the same backward observation solution that demotes takes, so a site in a loop
+that does not re-run the container's definition observes itself and gives
+nothing up, and a field read again after the call stays shared, as it must. A
+container with no observation after the site is not retained for it and has no
+site. A read of the container's scalar bytes observes no stored unit, but it
+does keep the container read; such reads are observed under one spare mask bit,
+so a container read only for a number afterwards still gives up every stored
+field, and a container whose pieces fill the mask treats every site as read
+again. Sites are solved for struct containers, held views and projected
+containers alike. A tag union's payload view has none. A container nothing takes
+from commits a plan for its sites alone only when it holds its unit in every
+emission, when one of its sites feeds a take, or when one of its fields dies at
+a read that keeps it (below): a borrowed parameter would otherwise earn an owned
+variant whose one difference is where a retained unit is released. The sites of
+an owned-only container apply only in the emissions that bind its root owned; in
+any other the operand keeps its ordinary whole retain, or its borrow at a
+borrowed position, as the container keeps its whole release. Each parameter
+position records the slots of its layout whose units an emission owning it
+takes: the pieces its own plan takes, the pieces its sites give up to a callee
+position that takes them, and, through a whole forward at the parameter's last
+use, what that callee position takes. A site feeds a take when the callee is
+solved in an earlier component and some piece its mask gives up overlaps those
+slots of the receiving position; the receiver then holds the only unit of a
+field it takes, which is what the owned variant exists for.
+
+A struct read out of the container has sites of its own where the container is
+still read, for some of that struct's slots, after a statement that consumes the
+struct: at a call or low-level operand that receives the borrowed struct, and at
+the read itself when the read binds an owned struct (`MoveSite.part`). In `a =
+push_a(s.pair, 3)` followed by a read of `s.pair.b`, taking `s.pair` whole is
+ruled out by that read, but `push_a` can still get the only unit of `a`. Such a
+site gives up the struct's slots that nothing observes past it and raises the
+others, exactly as a site for the whole container does, and it applies only
+while the container still holds every slot the receiver gets. A payload view has
+none of these either.
+
+A fresh struct that stores the container whole is a site too, at the field
+holding it: the aggregate owns what it stores, so the field is an owned
+position, whether lowering stores the container itself or an owned binding of
+it. Low-level operands reach this rule through the owned binding lowering gives
+them; a borrowed operand retained directly at a low-level position keeps its
+whole retain.
 
 Emission applies a site only where it would otherwise retain: the container is
 in the path state with every field, the call does not replace the frame, no
@@ -34396,18 +34417,21 @@ keeps no field (it is read afterwards only for scalars) raises nothing, and its
 original unit simply moves. A struct site's position is stored without a
 retain, like a dying operand's.
 
-The certifier credits each supply retain to the container its supply chain
-was read from, never to the read. The retain is a real unit of exactly the
-slots the read reaches, so the container gains a further unit with every other
-slot claimed. Those claims count against the container's units like any others,
-so a dismantling unit that gave the supplied slots away gets them back, and a
-record with several owners (`x = record` binds the record's own value) can be
-at a site of each one: every owner raises the fields it keeps, whether or not
-another owner gave the same fields away. After a site's
-supply retains the container therefore holds its original unit intact and a
-second unit missing exactly the masked fields. The receiver consumes the
-intact unit (an intact surplus unit consumed whole), and the second unit is
-the container's residual, released field by field at its death like any other
+The certifier credits each supply retain to the container its supply chain was
+read from, never to the read. The retain is a real unit of exactly the slots the
+read reaches, so the container gains a further unit with every other slot
+claimed. When the receiver gets only a struct read out of the container, the
+supply chain is read from that struct, whose original unit is still part of the
+container's: a claim on the struct that repeats one already made is charged to
+the container's own unit of those slots. Those claims count against the
+container's units like any others, so a dismantling unit that gave the supplied
+slots away gets them back, and a record with several owners (`x = record` binds
+the record's own value) can be at a site of each one: every owner raises the
+fields it keeps, whether or not another owner gave the same fields away. After a
+site's supply retains the container therefore holds its original unit intact and
+a second unit missing exactly the masked fields. The receiver consumes the
+intact unit (an intact surplus unit consumed whole), and the second unit is the
+container's residual, released field by field at its death like any other
 dismantled unit. A supply retain is valid only as a retain of one unit, on a
 struct field of a container that is not conditional. One that nothing consumes
 is a leak, which the terminal check finds in the container's remaining units.
@@ -34744,31 +34768,41 @@ already split the record into one parameter per field, the field the helper
 never reads is a parameter nothing reads, which unread procedure-parameter
 pruning removes before ARC (see "Unread Procedure-Parameter Pruning").
 
-Dismantling solves, for each parameter that is solved borrowed, of a procedure
-whose signature is not pinned, that is a product with refcounted fields and at most
-64 ownership slots, the ownership slots its body may read
-(`arc_read_slots.zig`). A product is a plain struct, or a dynamic local whose
-shape names its fields (`LIR.ProductShape`), as unspecialized code holds a
-record whose row or field types are open. It reads them off the candidate its one
-classification scan builds for the parameter, which already records each of
-its field reads with its slots, each whole use, each result lent from it, and
-any occurrence that disqualifies it, so no further walk over any body runs:
+Dismantling solves the ownership slots a procedure's body may read of each
+parameter that is solved borrowed, or that the base signature owns only for the
+parts the procedure consumes ("Owned consumed parameters"), of a procedure whose
+signature is not pinned, that is a product with refcounted fields and at most 64
+ownership slots (`arc_read_slots.zig`). A product is a plain struct, or a
+dynamic local whose shape names its fields (`LIR.ProductShape`), as
+unspecialized code holds a record whose row or field types are open. One walk
+over the procedure's statements (`ReadWalk`) follows each such parameter and
+every product the procedure borrows out of it, each with the parameter's slots
+it holds:
 
-- a field read of the parameter, or of a borrowed `ref.local` alias of it with
-  the same slots, reads the slots of that field, except that a
-  representation-only list field read copies only the saved descriptor and
-  reads none;
-- passing it to a direct call reads that position's read slots, when the
-  callee has a row for it and the slots of the two parameters correspond
-  (below);
-- any other use, a lent result included, reads every slot. A descriptor
-  operation on a dynamic parameter is such a use. A position the final
-  signature lends back through a borrowed return reads every slot too, since
-  its caller reads the result.
+- an alias with the same slots, or a field read of a product, that the procedure
+  only borrows reads nothing itself. What it binds is followed in turn and reads
+  what its own uses do, so a helper that reads `s.lists.ys` reads one slot,
+  however many records the list is nested in;
+- any other field read reads the slots of that field, except that a
+  representation-only list field read copies only the saved descriptor and reads
+  none. A field that can sit in a recursion box is read whole at the read, which
+  goes through the box;
+- passing a followed product to a direct call reads that position's read slots,
+  when the callee has a row for it and the slots of the two correspond (below),
+  so a helper that only passes a nested record on reads what the last helper
+  does;
+- any other use, a lent result included, reads every slot the product holds. A
+  descriptor operation on a dynamic product is such a use, and so is a binding
+  that several statements define. A position the final signature lends back
+  through a borrowed return reads every slot too, since its caller reads the
+  result.
 
 An owned emission takes and releases whole field places, so where dismantling
-commits field places for a parameter, reading one slot of a place reads all
-of that place.
+commits field places for a parameter, reading one slot of a place reads all of
+that place, and where a read or an operand takes several places in one move
+(`Container.moved_ranges`), reading one of them reads them all. When the
+parameter's unit moves whole into a container read out of it (a projected
+container, below), that container's places count the same way.
 
 A row counts the slots of the callee's parameter. An argument of the same
 struct layout has the same slots. A dynamic parameter's slots need not be its
@@ -34787,30 +34821,29 @@ any other argument of a dynamic parameter reads every slot there. A pass that
 moves or drops a call's arguments moves or drops their records with them
 (`LirStore.movePositionGroups`).
 
-Dismantling may still turn borrowed positions owned while it solves
-call-graph components, callees first (owned-only benefits of exported
-procedures and module workers, and parameters every return forwards whole),
-and it commits their field places as it goes. So the rows of
-a component are solved right after that component publishes its signatures:
-a forward into an earlier component takes the callee's published row, and
-forwards within the component are the least fixed point of those
-equations, so a recursive helper that only forwards the parameter reads only
-what its non-recursive paths read. While a component is being solved, a call
-to one of its own procedures reads every slot. A procedure records a row only for a position
-that reads fewer than all of its refcounted slots, in its signature table
-(`SigTable.read_slot_spans`); a position without a row reads every slot.
-Ownership variants share their source's body, and with it its rows, whether
-they own the position or borrow it. A parameter solved owned from the start is
-moved, stored or returned whole somewhere, or has every unit consumed through
-its components (Mode Specialization), so it has no row; outcome
-restitution names only such parameters, and the two never meet. Pinned
+Dismantling may still turn borrowed positions owned while it solves call-graph
+components, callees first (owned-only benefits of exported procedures and module
+workers, and parameters every return forwards whole), and it commits their field
+places as it goes. So the rows of a component are solved right after that
+component publishes its signatures: a forward into an earlier component takes
+the callee's published row, and forwards within the component are the least
+fixed point of those equations, so a recursive helper that only forwards the
+parameter reads only what its non-recursive paths read. While a component is
+being solved, a call to one of its own procedures reads every slot. A procedure
+records a row only for a position that reads fewer than all of its refcounted
+slots, in its signature table (`SigTable.read_slot_spans`); a position without a
+row reads every slot. Ownership variants share their source's body, and with it
+its rows, whether they own the position or borrow it. Any other parameter solved
+owned from the start is moved, stored or returned whole somewhere, or has every
+unit consumed through its components (Mode Specialization), so it has no row;
+outcome restitution names only such parameters, and the two never meet. Pinned
 procedures (roots, hosted, erased-callable, and stable-signature procedures)
-publish none, since a caller compiled against one body could otherwise be
-paired with another ("Procedure Signatures And Edits"). A dev build publishes
-rows as an optimized build does. An exported worker's object publishes the slots its body
-never reads with the rest of its solved signature
-(`LirProcSpec.rc_param_unread_slots`, Per-Module Output), and they are the
-rows of the body-less external procedure an importer calls.
+publish none, since a caller compiled against one body could otherwise be paired
+with another ("Procedure Signatures And Edits"). A dev build publishes rows as
+an optimized build does. An exported worker's object publishes the slots its
+body never reads with the rest of its solved signature
+(`LirProcSpec.rc_param_unread_slots`, Per-Module Output), and they are the rows
+of the body-less external procedure an importer calls.
 
 Field-take dismantling uses the rows at a whole use of a container by a
 direct call: the call observes the container pieces holding the slots it
@@ -34831,8 +34864,14 @@ reads, and no unit of the others:
   slots, or keeps the units of the unread ones and gives up the read ones
   when only the unread ones are used later;
 - the owned parameter arrives as a container without its unread pieces
-  (`Container.full_mask`), so the callee neither releases nor moves them. A
-  parameter the callee reads nothing refcounted of arrives as a bare shell.
+  (`Container.full_mask`), so the callee neither releases nor moves them, and so
+  does a projected container that receives the parameter's unit. A parameter the
+  callee reads nothing refcounted of arrives as a bare shell.
+
+A call that passes a record nested in a container is treated the same way for
+the slots that record holds: the call observes only the container pieces holding
+the slots the callee reads (`partUseReads`), so a sibling field of the nested
+record may be taken before the call or updated after it.
 
 This is what keeps an update in place in unspecialized code. A helper such as
 `|s| { tick: s.tick + 1 }` over an open record holds `tick` as a dynamic value
@@ -34842,31 +34881,38 @@ the row says the worker never reads, and updates it in place. Borrowing the
 position instead would keep `bytes` too, but would make a helper that updates
 a field of its own copy that field.
 
+The borrow solve asks the same question of a callee before any row exists: when
+it decides whether a merged borrow takes a unit of its operand (see the
+merged-borrow rules), a place read afterwards only in some of its fields leaves
+the units of the others free. It answers with the same walk over the callee,
+solved on demand as a least fixed point over the positions the callee forwards
+its parameter to (`arc_solve.CalleeReads`), and only for the callees such a
+place reaches.
+
 The certifier checks both halves independently. For every procedure it
-recomputes its parameters' reads from the emitted body and rejects a row
-that omits a refcounted slot the body reads, using the callees' rows for
-forwarded positions, so the rows hold by induction over the call graph. It
-follows each list read out of a field through its descriptor copies, and
-charges the field's slots at every use that needs more than the descriptor.
-An owned parameter with a row starts with its unread slots already claimed,
-so a body that takes, releases or moves one of them claims it twice and is
-rejected. At every call position it rejects a taken slot of the argument's
-container that the callee's row (or every slot, without a row) names, and an
-owned position consumes exactly the units of the slots its row names: a
-caller that also gives up or forgets the others is unbalanced. A row at a
-position whose slots the call does not record is rejected, since neither
-side could say which units move. A
-position whose row names none of an inline aggregate argument's refcounted
-slots reads only the argument's inline bytes, like a scalar field read, so it
-needs the argument's representation rather than a live unit: the container
-may have given every stored unit away. A dynamic view is such an aggregate
-when its one definition reads a field stored in place in a record whose bytes
-the procedure itself holds, as a captured value is a view into the capture
-record its procedure took into its frame. A view into an allocation needs a
-live unit, since the bytes go with the allocation. The
-debug interpreter validates a parameter's value without the slots
-its procedure never reads (`LirProcSpec.rc_param_unread_slots`), which may
-hold stale bytes of a field its caller gave away; ARC names the same slots
+recomputes its parameters' reads from the emitted body and rejects a row that
+omits a refcounted slot the body reads, using the callees' rows for forwarded
+positions, so the rows hold by induction over the call graph. It follows each
+product read out of the parameter within the slots it holds, and each list read
+out of a field through its descriptor copies, and charges the field's slots at
+every use that needs more than the descriptor. An owned parameter with a row
+starts with its unread slots already claimed, so a body that takes, releases or
+moves one of them claims it twice and is rejected. At every call position it
+rejects a taken slot of the argument's container that the callee's row (or every
+slot, without a row) names, and an owned position consumes exactly the units of
+the slots its row names: a caller that also gives up or forgets the others is
+unbalanced. A row at a position whose slots the call does not record is
+rejected, since neither side could say which units move. A position whose row
+names none of an inline aggregate argument's refcounted slots reads only the
+argument's inline bytes, like a scalar field read, so it needs the argument's
+representation rather than a live unit: the container may have given every
+stored unit away. A dynamic view is such an aggregate when its one definition
+reads a field stored in place in a record whose bytes the procedure itself
+holds, as a captured value is a view into the capture record its procedure took
+into its frame. A view into an allocation needs a live unit, since the bytes go
+with the allocation. The debug interpreter validates a parameter's value without
+the slots its procedure never reads (`LirProcSpec.rc_param_unread_slots`), which
+may hold stale bytes of a field its caller gave away; ARC names the same slots
 on the residual shell of a borrowed same-layout alias of a struct parameter. A
 dynamic value's bytes are opaque to the interpreter's validation.
 
