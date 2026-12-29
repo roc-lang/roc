@@ -92,6 +92,18 @@ pub const Memo = struct {
     }
 };
 
+/// Byte size and alignment of a capture record.
+pub const CaptureShape = struct { size: u32, alignment: u32 };
+
+/// The erased-callable allocation a procedure may repack as its result.
+pub const ReturnReuse = union(enum) {
+    none,
+    /// The shape of the capture the allocation holds, null when it holds none.
+    /// The procedure packs a closure into the allocation only when that
+    /// closure's capture has this shape, so the shape is part of its code.
+    erased_callable: ?CaptureShape,
+};
+
 /// Renders specialization identities over one solved program, whose types
 /// it reads under the instance each reference names.
 pub const Renderer = struct {
@@ -115,13 +127,23 @@ pub const Renderer = struct {
         captures: []const SolvedType.Capture,
         captures_env: Instances.Env,
         capture_abi: []const u8,
-        return_reuse: []const u8,
+        return_reuse: ReturnReuse,
     ) Allocator.Error!Identity {
         var hasher = TypeDigestHasher.init();
         writeBytes(&hasher, domain);
         hasher.update(&self.sourceDigest(source));
         writeBytes(&hasher, capture_abi);
-        writeBytes(&hasher, return_reuse);
+        writeBytes(&hasher, @tagName(return_reuse));
+        switch (return_reuse) {
+            .none => {},
+            .erased_callable => |maybe_shape| {
+                writeBytes(&hasher, if (maybe_shape == null) "no captures" else "captures");
+                if (maybe_shape) |shape| {
+                    writeU32(&hasher, shape.size);
+                    writeU32(&hasher, shape.alignment);
+                }
+            },
+        }
         const fn_ref = self.renderedRef(solved_fn_ty);
         const signature = switch (self.types().get(fn_ref.ty)) {
             .func => |func| func,
@@ -489,26 +511,41 @@ test "procedure identity excludes outer callable sets but retains nested callabl
         .source_digests = &.{ @splat(1), @splat(2) },
         .memo = &memo,
     };
-    const identity = try renderer.specIdentity(first_fn, .global(alone), &.{}, .global, "finite", "none");
-    try std.testing.expectEqual(identity, try renderer.specIdentity(first_fn, .global(beside_lambda), &.{}, .global, "finite", "none"));
+    const identity = try renderer.specIdentity(first_fn, .global(alone), &.{}, .global, "finite", .none);
+    try std.testing.expectEqual(identity, try renderer.specIdentity(first_fn, .global(beside_lambda), &.{}, .global, "finite", .none));
     // Function values still distinguish the members their dispatch can select.
     try std.testing.expect(!std.mem.eql(u8, &try renderer.typeDigest(.global(alone)), &try renderer.typeDigest(.global(beside_lambda))));
     for ([_][2]SolvedType.TypeVarId{ .{ takes_alone, takes_joined }, .{ returns_alone, returns_joined } }) |pair| {
-        const left = try renderer.specIdentity(first_fn, .global(pair[0]), &.{}, .global, "finite", "none");
-        const right = try renderer.specIdentity(first_fn, .global(pair[1]), &.{}, .global, "finite", "none");
+        const left = try renderer.specIdentity(first_fn, .global(pair[0]), &.{}, .global, "finite", .none);
+        const right = try renderer.specIdentity(first_fn, .global(pair[1]), &.{}, .global, "finite", .none);
         try std.testing.expect(!std.mem.eql(u8, &left, &right));
     }
     var mono = @import("monotype/ast.zig").ProgramBuilder.init(allocator);
     defer mono.deinit();
     const capture_local = try mono.addLocal(first, try mono.types.add(.{ .primitive = .i64 }));
     var capture = SolvedType.Capture{ .local = capture_local, .symbol = first, .binder = .none, .ty = alone };
-    const captures_alone = try renderer.specIdentity(first_fn, .global(alone), &.{capture}, .global, "finite", "none");
+    const captures_alone = try renderer.specIdentity(first_fn, .global(alone), &.{capture}, .global, "finite", .none);
     capture.ty = beside_lambda;
-    const captures_joined = try renderer.specIdentity(first_fn, .global(alone), &.{capture}, .global, "finite", "none");
+    const captures_joined = try renderer.specIdentity(first_fn, .global(alone), &.{capture}, .global, "finite", .none);
     try std.testing.expect(!std.mem.eql(u8, &captures_alone, &captures_joined));
-    try std.testing.expect(!std.mem.eql(u8, &identity, &try renderer.specIdentity(second_fn, .global(alone), &.{}, .global, "finite", "none")));
-    try std.testing.expect(!std.mem.eql(u8, &identity, &try renderer.specIdentity(first_fn, .global(alone), &.{}, .global, "erased", "none")));
-    try std.testing.expect(!std.mem.eql(u8, &identity, &try renderer.specIdentity(first_fn, .global(alone), &.{}, .global, "finite", "reuse")));
+    try std.testing.expect(!std.mem.eql(u8, &identity, &try renderer.specIdentity(second_fn, .global(alone), &.{}, .global, "finite", .none)));
+    try std.testing.expect(!std.mem.eql(u8, &identity, &try renderer.specIdentity(first_fn, .global(alone), &.{}, .global, "erased", .none)));
+    // A procedure that may repack a transferred allocation is distinct for
+    // every capture shape that allocation can hold.
+    const reuses = [_]ReturnReuse{
+        .none,
+        .{ .erased_callable = null },
+        .{ .erased_callable = .{ .size = 8, .alignment = 8 } },
+        .{ .erased_callable = .{ .size = 64, .alignment = 8 } },
+        .{ .erased_callable = .{ .size = 64, .alignment = 16 } },
+    };
+    for (reuses, 0..) |left, i| {
+        const left_identity = try renderer.specIdentity(first_fn, .global(alone), &.{}, .global, "finite", left);
+        for (reuses, 0..) |right, j| {
+            const right_identity = try renderer.specIdentity(first_fn, .global(alone), &.{}, .global, "finite", right);
+            try std.testing.expectEqual(i == j, std.mem.eql(u8, &left_identity, &right_identity));
+        }
+    }
 
     // An erased callable's members are whatever closures the program puts
     // in it; a procedure that takes one is the same code whichever they are.
@@ -535,14 +572,14 @@ test "procedure identity excludes outer callable sets but retains nested callabl
         .memo = &memo,
     };
     try std.testing.expectEqual(
-        try erased_renderer.specIdentity(first_fn, .global(takes_boxed_first), &.{}, .global, "finite", "none"),
-        try erased_renderer.specIdentity(first_fn, .global(takes_boxed_both), &.{}, .global, "finite", "none"),
+        try erased_renderer.specIdentity(first_fn, .global(takes_boxed_first), &.{}, .global, "finite", .none),
+        try erased_renderer.specIdentity(first_fn, .global(takes_boxed_both), &.{}, .global, "finite", .none),
     );
     // The erased function type is still part of the identity.
     try std.testing.expect(!std.mem.eql(
         u8,
-        &try erased_renderer.specIdentity(first_fn, .global(takes_boxed_first), &.{}, .global, "finite", "none"),
-        &try erased_renderer.specIdentity(first_fn, .global(takes_boxed_other), &.{}, .global, "finite", "none"),
+        &try erased_renderer.specIdentity(first_fn, .global(takes_boxed_first), &.{}, .global, "finite", .none),
+        &try erased_renderer.specIdentity(first_fn, .global(takes_boxed_other), &.{}, .global, "finite", .none),
     ));
 }
 

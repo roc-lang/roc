@@ -5806,9 +5806,10 @@ const Lowerer = struct {
         return .{ .bytes = hasher.finalResult() };
     }
 
-    /// Identity of a specialization procedure, from its lifted source and the
-    /// solved function type it was specialized at.
-    fn specIdentity(self: *Lowerer, spec: FnSpec) std.mem.Allocator.Error!LIR.ProcIdentity {
+    /// Identity of a specialization procedure, from its lifted source, the
+    /// solved function type it was specialized at, and the shape of the
+    /// erased-callable allocation it may repack as its result.
+    fn specIdentity(self: *Lowerer, spec: FnSpec) Common.LowerError!LIR.ProcIdentity {
         const renderer = proc_identity.Renderer{
             .allocator = self.allocator,
             .program = self.solved,
@@ -5816,9 +5817,12 @@ const Lowerer = struct {
             .source_digests = self.source_digests,
             .memo = &self.identity_memo,
         };
-        const return_reuse: []const u8 = switch (spec.return_reuse) {
-            .none => "no-return-reuse",
-            .erased_callable => "erased-return-reuse",
+        const return_reuse: proc_identity.ReturnReuse = switch (spec.return_reuse) {
+            .none => .none,
+            .erased_callable => |capture_ty| .{ .erased_callable = if (capture_ty) |ty|
+                self.capturePayloadShape(try self.layoutOfType(ty))
+            else
+                null },
         };
         return .{ .bytes = try renderer.specIdentity(spec.source, spec.solved_fn_ty, self.captureSpan(spec.captures), spec.captures.env, @tagName(spec.abi), return_reuse) };
     }
@@ -10697,10 +10701,14 @@ const Lowerer = struct {
         };
         const old_layout = if (old_capture_ty) |capture_ty| try self.layoutOfType(capture_ty) else null;
         if (old_layout == null or new_layout == null) return old_layout == null and new_layout == null;
-        const old_size_align = self.result.layouts.layoutSizeAlign(self.result.layouts.getLayout(old_layout.?));
-        const new_size_align = self.result.layouts.layoutSizeAlign(self.result.layouts.getLayout(new_layout.?));
-        return old_size_align.size == new_size_align.size and
-            old_size_align.alignment.toByteUnits() == new_size_align.alignment.toByteUnits();
+        return std.meta.eql(self.capturePayloadShape(old_layout.?), self.capturePayloadShape(new_layout.?));
+    }
+
+    /// The payload shape of a capture record: all that decides whether one
+    /// erased-callable allocation can be repacked with another capture.
+    fn capturePayloadShape(self: *Lowerer, capture_layout: layout.Idx) proc_identity.CaptureShape {
+        const size_align = self.result.layouts.layoutSizeAlign(self.result.layouts.getLayout(capture_layout));
+        return .{ .size = size_align.size, .alignment = @intCast(size_align.alignment.toByteUnits()) };
     }
 
     /// Classify whether a result has one statically selected erased-callable

@@ -35509,12 +35509,15 @@ proc:
   by appending into a caller-provided unique accumulator.
 
 These variants are keyed by proc id, result demand, and committed layouts.
-Identical keys share one variant. Except for erased-callable entrypoints, root
-procs and ABI-pinned procs keep their ordinary signature; wrappers may call an
-internal destination variant. An erased-callable entrypoint always has the
-uniform `(ops, ret, args, capture, reuse)` ABI described below, so every host and
-compiled caller can explicitly opt into or out of the erased-callable result
-destination without specializing the function-pointer type.
+Identical keys share one variant. A `reuse_erased_callable` variant's procedure
+identity includes the size and alignment of the capture its allocation holds,
+because those decide which closures its body packs into that allocation. Except
+for erased-callable entrypoints, root procs and ABI-pinned procs keep their
+ordinary signature; wrappers may call an internal destination variant. An
+erased-callable entrypoint always has the uniform `(ops, ret, args, capture,
+reuse)` ABI described below, so every host and compiled caller can explicitly
+opt into or out of the erased-callable result destination without specializing
+the function-pointer type.
 
 `return_slot(T)` is selected by layout representation, not by source syntax.
 Scalar, pointer, and zero-sized result layouts keep ordinary returns.
