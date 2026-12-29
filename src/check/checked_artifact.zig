@@ -9715,6 +9715,14 @@ fn checkedTypeIdentityChildren(children: anytype, payload: CheckedTypePayload) A
     return null;
 }
 
+/// The first position of the type `ty` in `ids`, compared by id.
+fn checkedTypeIndex(ids: []const CheckedTypeId, ty: CheckedTypeId) ?usize {
+    for (ids, 0..) |id, index| {
+        if (id == ty) return index;
+    }
+    return null;
+}
+
 /// The types one checked type reaches, each visited once.
 const CheckedTypeReach = struct {
     allocator: Allocator,
@@ -9820,7 +9828,7 @@ pub const CheckedTypeSubstitution = struct {
 
     /// The type `source` stands for, when it is one of `row_nodes`.
     fn rowNodeActual(self: *const CheckedTypeSubstitution, source: CheckedTypeId) ?CheckedTypeId {
-        const index = std.mem.findScalar(CheckedTypeId, self.row_nodes, source) orelse return null;
+        const index = checkedTypeIndex(self.row_nodes, source) orelse return null;
         return self.row_node_actuals[index];
     }
 
@@ -25293,7 +25301,10 @@ fn literalRequirementTypeIdentity(
         const origin: u32 = @backingInt(store.identityOrigin(variable));
         hasher.update(std.mem.asBytes(&origin));
     };
-    hasher.update(std.mem.sliceAsBytes(row_nodes));
+    for (row_nodes) |node| {
+        const id: u32 = @backingInt(node);
+        hasher.update(std.mem.asBytes(&id));
+    }
     return hasher.finalResult();
 }
 
@@ -25311,7 +25322,7 @@ fn reachedRowNodes(
     defer walk.deinit();
     try walk.add(ty);
     while (walk.next()) |reached| {
-        if (std.mem.findScalar(CheckedTypeId, row_nodes, reached) != null) {
+        if (checkedTypeIndex(row_nodes, reached) != null) {
             try out.append(allocator, reached);
             continue;
         }
@@ -25369,7 +25380,7 @@ const ClosedRowNodeRelation = struct {
                 .pending => checkedArtifactInvariant("a use's type is pending", .{}),
                 .alias, .record, .tuple, .nominal, .function, .empty_record, .tag_union, .empty_tag_union, .field_kind => {},
             }
-            if (std.mem.findScalar(CheckedTypeId, row_nodes, pair.formal)) |index| {
+            if (checkedTypeIndex(row_nodes, pair.formal)) |index| {
                 if (out[index] == .none) {
                     out[index] = .some(pair.actual);
                     missing -= 1;
@@ -27520,7 +27531,7 @@ fn publishLiteralArgumentRoots(
             // node of a scheme around the edge, which the edge leaves as it
             // is, like that scheme's variables.
             if (edge.callee == .scope) for (enclosing_nodes.items) |node| {
-                if (std.mem.findScalar(CheckedTypeId, callee_nodes.items, node) != null) continue;
+                if (checkedTypeIndex(callee_nodes.items, node) != null) continue;
                 try callee_nodes.append(allocator, node);
                 try callee_node_actuals.append(allocator, node);
             };
@@ -45937,27 +45948,31 @@ test "a literal requirement's instantiation is closed exactly when every variabl
     const over_quantified_and_rigid = try store.appendSyntheticFunctionRoot(allocator, .pure, &.{quantified}, rigid);
     const over_numeric = try store.appendSyntheticFunctionRoot(allocator, .pure, &.{unit}, numeric);
 
-    try std.testing.expectEqual(LiteralRequirementInstance.decided, try literalRequirementInstance(&store, &orderer, &templates, in_scope, over_decided));
-    try std.testing.expectEqual(LiteralRequirementInstance.open, try literalRequirementInstance(&store, &orderer, &templates, in_scope, over_quantified));
-    try std.testing.expectEqual(LiteralRequirementInstance.open, try literalRequirementInstance(&store, &orderer, &templates, in_scope, over_both));
-    try std.testing.expectEqual(LiteralRequirementInstance.unbound, try literalRequirementInstance(&store, &orderer, &templates, in_scope, over_rigid));
+    try std.testing.expectEqual(LiteralRequirementInstance.decided, try literalRequirementInstance(&store, &orderer, &templates, in_scope, over_decided, false));
+    try std.testing.expectEqual(LiteralRequirementInstance.open, try literalRequirementInstance(&store, &orderer, &templates, in_scope, over_quantified, false));
+    try std.testing.expectEqual(LiteralRequirementInstance.open, try literalRequirementInstance(&store, &orderer, &templates, in_scope, over_both, false));
+    try std.testing.expectEqual(LiteralRequirementInstance.unbound, try literalRequirementInstance(&store, &orderer, &templates, in_scope, over_rigid, false));
     // A quantified variable makes the instance the enclosing scheme's, with
     // the unbound variable beside it left for the edge that fixes the
     // quantified one to seal.
-    try std.testing.expectEqual(LiteralRequirementInstance.open, try literalRequirementInstance(&store, &orderer, &templates, in_scope, over_quantified_and_rigid));
-    try std.testing.expectEqual(LiteralRequirementInstance.unbound, try literalRequirementInstance(&store, &orderer, &templates, in_scope, over_numeric));
+    try std.testing.expectEqual(LiteralRequirementInstance.open, try literalRequirementInstance(&store, &orderer, &templates, in_scope, over_quantified_and_rigid, false));
+    try std.testing.expectEqual(LiteralRequirementInstance.unbound, try literalRequirementInstance(&store, &orderer, &templates, in_scope, over_numeric, false));
     // Where no scheme encloses the edge, the scope's variable is one
     // nothing quantifies.
-    try std.testing.expectEqual(LiteralRequirementInstance.decided, try literalRequirementInstance(&store, &orderer, &templates, no_scheme, over_quantified));
+    try std.testing.expectEqual(LiteralRequirementInstance.decided, try literalRequirementInstance(&store, &orderer, &templates, no_scheme, over_quantified, false));
+    // A closed row node of the edge's scheme makes the instance that
+    // scheme's, whatever variables the type reaches beside it.
+    try std.testing.expectEqual(LiteralRequirementInstance.open, try literalRequirementInstance(&store, &orderer, &templates, in_scope, unit, true));
+    try std.testing.expectEqual(LiteralRequirementInstance.open, try literalRequirementInstance(&store, &orderer, &templates, in_scope, over_rigid, true));
 
     // An undetermined field kind's variable follows the same rule: decided
     // where nothing quantifies it, and open where the edge's scheme does.
     const decided_kind = try testRowTail(allocator, &store, .{ .flex = .{} });
     const over_decided_kind = try testCallableWithFieldKind(allocator, &names, &store, decided_kind);
     const over_quantified_kind = try testCallableWithFieldKind(allocator, &names, &store, quantified);
-    try std.testing.expectEqual(LiteralRequirementInstance.decided, try literalRequirementInstance(&store, &orderer, &templates, in_scope, over_decided_kind));
-    try std.testing.expectEqual(LiteralRequirementInstance.open, try literalRequirementInstance(&store, &orderer, &templates, in_scope, over_quantified_kind));
-    try std.testing.expectEqual(LiteralRequirementInstance.decided, try literalRequirementInstance(&store, &orderer, &templates, no_scheme, over_quantified_kind));
+    try std.testing.expectEqual(LiteralRequirementInstance.decided, try literalRequirementInstance(&store, &orderer, &templates, in_scope, over_decided_kind, false));
+    try std.testing.expectEqual(LiteralRequirementInstance.open, try literalRequirementInstance(&store, &orderer, &templates, in_scope, over_quantified_kind, false));
+    try std.testing.expectEqual(LiteralRequirementInstance.decided, try literalRequirementInstance(&store, &orderer, &templates, no_scheme, over_quantified_kind, false));
 }
 
 test "direct dispatch classification follows instantiation clones to the scheme that quantifies them" {
