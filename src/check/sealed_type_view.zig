@@ -293,6 +293,13 @@ pub const SealedTypeView = struct {
         return self.facts(var_).uncommitted_tag_tail;
     }
 
+    /// Whether `var_`'s checked type reaches neither (`hasIdentityVariables`,
+    /// `reachesUncommittedTagTail`), from one read of its facts.
+    pub fn isOneType(self: SealedTypeView, var_: Var) bool {
+        const var_facts = self.facts(var_);
+        return !var_facts.identity_variables and !var_facts.uncommitted_tag_tail;
+    }
+
     /// What a scheme rooted at `var_`, its class's checked representative,
     /// holds when its type reaches no flex or rigid variable: whether it
     /// reaches an uncommitted tag tail. Null for a type that reaches a

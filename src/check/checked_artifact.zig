@@ -5122,6 +5122,7 @@ pub const CheckedTypeStoreView = struct {
     /// tail may lift into a nominal type of its own, so two of one shape are
     /// two types, as two variables are (design.md "Uncommitted Tag Tails").
     pub fn isOneType(self: *const CheckedTypeStoreView, id: CheckedTypeId) Allocator.Error!bool {
+        if (!type_ids.isSynthesized(id)) return self.sealedView().isOneType(type_ids.asVar(id));
         return !try self.rootHasIdentityVariables(id) and !try self.rootReachesTagTail(id);
     }
 
