@@ -28079,6 +28079,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     self.shiftPendingPatches(body_start, body_end, prologue_size_val);
                     self.shiftPendingMessageAddrs(body_start, body_end, prologue_size_val);
                     self.shiftPendingRcRefs(body_start, body_end, prologue_size_val);
+                    try self.codegen.shiftBranchSites(body_start, body_end, prologue_size_val);
                     try self.repatchInternalCalls(body_start, body_end, prologue_size_val, body_start);
                     self.repatchInternalAddrPatches(body_start, body_end, prologue_size_val, body_start);
 
@@ -36175,6 +36176,48 @@ test "an arm32 entrypoint wrapper calls its procedure at any distance" {
         const proc = try arm32WrapperAfter(&cg, &store, fill);
         _ = try cg.generateEntrypointWrapper("wrapper", proc, &.{}, .u32);
         try std.testing.expectEqual(@as(usize, @intFromBool(fill >= 8192)), try expectArm32CallsArrive(&cg));
+    }
+}
+
+test "an AArch64 entrypoint wrapper calls its procedure at any distance" {
+    const allocator = std.testing.allocator;
+    const CG = LirCodeGen(abiOf(.arm64linux));
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var layouts = try TestLayoutState.init(allocator);
+    defer layouts.deinit();
+    const proc = try addLiteralProc(&store, .{ .i64_literal = .{ .value = 7, .layout_idx = .u64 } }, .u64);
+    for ([_]usize{ 64, 8192, 16384 }) |fill| {
+        var cg = try CG.init(allocator, &store, &layouts.layout_store, .{}, .default);
+        defer cg.deinit();
+        cg.codegen.branches.reach_limit = 8192;
+        try cg.compileAllProcSpecs(store.getProcSpecs());
+        try cg.codegen.emit.buf.appendNTimes(allocator, 0, fill);
+        _ = try cg.generateEntrypointWrapper("wrapper", proc, &.{}, .u64);
+        try cg.finishImage();
+
+        const refs = cg.codeRefs();
+        try std.testing.expectEqual(1, refs.len);
+        const target = cg.proc_registry.get(@backingInt(proc)).?.code_start.get().?;
+        const call = refs[0].site;
+        const code = cg.getGeneratedCode();
+        const bl: i32 = @bitCast(std.mem.readInt(u32, code[call..][0..4], .little) << 6);
+        const arrival: usize = @intCast(@as(i64, @intCast(call)) + (bl >> 4));
+        if (fill < 8192) {
+            try std.testing.expectEqual(target, arrival);
+            continue;
+        }
+        // The call goes to a veneer, whose first instructions compute the
+        // procedure's address from the veneer's own.
+        const parts = @TypeOf(cg.codegen).pcRelParts(arrival, target);
+        const Emit = @TypeOf(cg.codegen.emit);
+        const want = [_]u32{
+            Emit.encodeAdrZero(.IP0),
+            Emit.encodeMovz64(.IP1, parts.lo16, 0),
+            Emit.encodeMovk64(.IP1, parts.hi16, 1),
+            Emit.encodeAddSubRegRegReg64(.IP0, .IP0, .IP1, parts.subtract),
+        };
+        for (want, 0..) |inst, index| try std.testing.expectEqual(inst, std.mem.readInt(u32, code[arrival + index * 4 ..][0..4], .little));
     }
 }
 
