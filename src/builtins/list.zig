@@ -575,7 +575,25 @@ pub const RocList = extern struct {
         if (self.isUnique(roc_ops)) {
             return self;
         }
+        // The copy stays out of line so that a caller which inlines this
+        // check grows only by the check, and the uniqueness test plus the
+        // in-place write of an op like `List.set` stay small enough for LLVM
+        // to inline into the loops that perform them.
+        return @call(.never_inline, cloneShared, .{ self, alignment, element_width, elements_refcounted, inc_context, inc, dec_context, dec, roc_ops });
+    }
 
+    /// The copy `makeUnique` makes of a list another reference also holds.
+    fn cloneShared(
+        self: RocList,
+        alignment: u32,
+        element_width: usize,
+        elements_refcounted: bool,
+        inc_context: ?*anyopaque,
+        inc: Inc,
+        dec_context: ?*anyopaque,
+        dec: Dec,
+        roc_ops: *RocOps,
+    ) RocList {
         const capacity = self.copyCapacity(roc_ops);
         if (capacity == 0) {
             // Empty is not necessarily unique on it's own.
@@ -622,7 +640,8 @@ pub const RocList = extern struct {
         dec: Dec,
         roc_ops: *RocOps,
     ) RocList {
-        if (self.isExclusive(update_mode, roc_ops)) return self;
+        // `makeUnique` makes the runtime check itself.
+        if (update_mode == .InPlace and self.isExclusive(.InPlace, roc_ops)) return self;
         return self.makeUnique(alignment, element_width, elements_refcounted, inc_context, inc, dec_context, dec, roc_ops);
     }
 
@@ -1852,13 +1871,17 @@ pub fn listDropAt(
 
 // SWAP ELEMENTS
 
+/// The widest element a swap moves in one step through a buffer. Swapping
+/// wider elements loops over chunks of this many bytes.
+pub const max_single_step_swap_width: usize = 64;
+
 fn swap(
     element_width: usize,
     p1: [*]u8,
     p2: [*]u8,
     copy: CopyFallbackFn,
 ) void {
-    const threshold: usize = 64;
+    const threshold = max_single_step_swap_width;
 
     var buffer_actual: [threshold]u8 = undefined;
     const buffer: [*]u8 = buffer_actual[0..];

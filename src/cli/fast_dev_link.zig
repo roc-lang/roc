@@ -9,16 +9,17 @@
 //! the system calls the output file is written with (`link_output.zig`).
 //!
 //! The output file is created when the build starts, and a background job
-//! hashes the platform's host inputs. For a fixed ELF executable it computes the
-//! host's key and on a cache hit copies the host into the output while the
-//! program compiles. An ELF PIE/shared, Mach-O or COFF host's key also covers the kinds and
-//! sizes of the `provides` symbols, which the program's images tell, so its
-//! lookup waits for them; on macOS the copy is a clone where the filesystem
-//! has them. On a miss the link step prelinks the host with LLD, files it,
-//! and writes it into the output.
+//! (`HostJob`) hashes the platform's host inputs, finds the host in the cache
+//! or links it with LLD and files it, and copies it into the output, all while
+//! the program compiles; on macOS the copy is a clone where the filesystem has
+//! them. An ELF PIE/shared, Mach-O or COFF host's key also covers the kinds and
+//! sizes of the `provides` symbols, so the job waits for them: the checked
+//! platform tells them when every one is a procedure, before the app is
+//! checked, and the program's images tell the size of a data value.
 const std = @import("std");
 const base = @import("base");
 const compile = @import("compile");
+const embedded_lld = @import("embedded_lld");
 const linker = @import("linker.zig");
 const host_prelink = @import("host_prelink.zig");
 const HostPrelink = @import("macho/HostPrelink.zig");
@@ -70,52 +71,77 @@ pub const HostSpec = struct {
     /// host inputs' own exports. Sorted and distinct; empty for an
     /// executable.
     exports: []const []const u8,
+
+    /// Whether the host's windows for the provides are sections sized by
+    /// their layouts. A fixed ELF executable's are fixed addresses.
+    pub fn windowsNeedLayouts(self: *const HostSpec) bool {
+        return self.format != .elf or self.shared or self.pie;
+    }
 };
 
-/// The background job that hashes the host inputs and, for an ELF host,
-/// finds the host and copies it into the output.
+/// The background job that puts the host into the output: it hashes the host
+/// inputs, waits for the provides' layouts, finds the host in the cache, links
+/// it when it is not there, and copies it. It reports nothing; the link step
+/// waits for it and reports what it found.
 pub const HostJob = struct {
     gpa: Allocator,
     std_io: std.Io,
+    /// The context the job links the host with, which nothing else uses
+    /// while the job runs.
+    ctx: CliCtx,
     /// Null for a build without a cache, whose lookup misses and whose
     /// prelink files nothing.
     manager: ?*CacheManager,
     spec: *const HostSpec,
     output: *OutputFile,
+    /// Holds the files a link of the host makes.
+    scratch_dir: []const u8,
     thread: ?std.Thread = null,
+    /// The provides' layouts, sorted as `HostSpec.provides`, once
+    /// `provides_known` is set.
+    provides: []const host_prelink.Provide = &.{},
+    provides_known: std.Io.Event = .unset,
+    /// Set with `provides_known` when the build ends without a link.
+    abandoned: bool = false,
     key: [32]u8 = undefined,
-    /// The content digests of the host inputs, for a key computed after
-    /// the job ran.
+    /// The content digests of the host inputs.
     digests: std.ArrayList([32]u8) = .empty,
     outcome: Outcome = .pending,
-    /// What a Mach-O host's unwind room must hold of the program's tables
-    /// beside the host's own (`PatchLink.Program.unwind_need`); 0 for any
-    /// other host.
-    unwind_need: u64 = 0,
+    /// What the linker said when the job linked the host, until the link
+    /// step takes it to report (`takeLinkerOutcome`).
+    linker_outcome: ?embedded_lld.Outcome = null,
     hash_ns: u64 = 0,
     lookup_ns: u64 = 0,
+    link_ns: u64 = 0,
     copy_ns: u64 = 0,
 
     pub const Outcome = union(enum) {
         pending,
-        /// The inputs are hashed; the lookup waits for the provides'
-        /// layouts (`lookupWithLayouts`).
-        hashed,
-        /// The cached record, mapped, with the host already in the output.
-        hit: Hit,
-        miss,
-        /// A Mach-O host was cached under the key, but its own unwind
-        /// tables, which take this much of its room, leave too little for
-        /// the program's (`unwind_need`).
-        outgrown: u64,
-        /// A host input could not be read; the link reports it.
+        /// The host's record, with the host already in the output.
+        placed: Record,
+        /// A host input could not be read.
         unreadable_input: []const u8,
+        /// The host could not be linked.
+        unlinked: PrelinkError,
         failed: OutputFile.Error,
     };
 
-    pub const Hit = struct {
-        artifact: compile.manager.AcquiredArtifact,
+    /// A host record, mapped from the file that holds it.
+    pub const Record = struct {
         mapping: []align(std.heap.page_size_min) const u8,
+        source: union(enum) {
+            cached: compile.manager.AcquiredArtifact,
+            /// The scratch file a link of this build wrote.
+            linked: std.Io.File,
+        },
+
+        fn deinit(self: *Record, std_io: std.Io) void {
+            link_output.unmapReadOnly(self.mapping);
+            switch (self.source) {
+                .cached => |*artifact| artifact.deinit(),
+                .linked => |file| file.close(std_io),
+            }
+        }
     };
 
     /// Start the job on its own thread.
@@ -123,26 +149,40 @@ pub const HostJob = struct {
         self.thread = try std.Thread.spawn(.{}, run, .{self});
     }
 
-    /// Wait for the job to finish.
+    /// Give the job the provides' layouts, sorted as `HostSpec.provides`.
+    /// They outlive the job.
+    pub fn giveProvides(self: *HostJob, provides: []const host_prelink.Provide) void {
+        std.debug.assert(!self.provides_known.isSet());
+        self.provides = provides;
+        self.provides_known.set(self.std_io);
+    }
+
+    /// Wait for the job to finish. It has its provides.
     pub fn wait(self: *HostJob) void {
+        std.debug.assert(self.provides_known.isSet());
         if (self.thread) |thread| thread.join();
         self.thread = null;
     }
 
     pub fn deinit(self: *HostJob) void {
+        if (!self.provides_known.isSet()) {
+            self.abandoned = true;
+            self.provides_known.set(self.std_io);
+        }
         self.wait();
         switch (self.outcome) {
-            .hit => |*hit| {
-                link_output.unmapReadOnly(hit.mapping);
-                hit.artifact.deinit();
-            },
-            .pending, .hashed, .miss, .outgrown, .unreadable_input, .failed => {},
+            .placed => |*record| record.deinit(self.std_io),
+            .pending, .unreadable_input, .unlinked, .failed => {},
         }
+        if (self.takeLinkerOutcome()) |said| self.gpa.free(said.diagnostics);
         self.digests.deinit(self.gpa);
     }
 
-    fn fail(self: *HostJob, err: OutputFile.Error) void {
-        self.outcome = .{ .failed = err };
+    /// What the linker said when the job linked the host, if it did.
+    /// The caller frees the diagnostics.
+    pub fn takeLinkerOutcome(self: *HostJob) ?embedded_lld.Outcome {
+        defer self.linker_outcome = null;
+        return self.linker_outcome;
     }
 
     fn run(self: *HostJob) void {
@@ -160,19 +200,72 @@ pub const HostJob = struct {
             }
         }
         self.hash_ns = elapsed(self.std_io, hash_started);
-        // An ELF executable's windows are fixed; every other host's are
-        // sized by the provides' layouts, which its key waits for.
-        if (self.spec.format == .elf and !self.spec.shared and !self.spec.pie) {
-            self.key = self.keyFor(&.{}, 0);
-            self.lookup();
-        } else {
-            self.outcome = .hashed;
-        }
+        self.provides_known.waitUncancelable(self.std_io);
+        if (!self.abandoned) self.placeHost();
     }
 
-    /// The host's key, from the hashed inputs, the provides' layouts and a
-    /// Mach-O host's unwind room class.
-    pub fn keyFor(self: *HostJob, provides: []const host_prelink.Provide, unwind_class: HostPrelink.UnwindClass) [32]u8 {
+    fn fail(self: *HostJob, err: OutputFile.Error) void {
+        self.outcome = .{ .failed = err };
+    }
+
+    /// Find or link the host whose windows are known, and put it into the
+    /// output.
+    fn placeHost(self: *HostJob) void {
+        self.key = self.keyFor();
+        const lookup_started = now(self.std_io);
+        const cached = self.lookup();
+        self.lookup_ns = elapsed(self.std_io, lookup_started);
+        if (cached) |record| {
+            const artifact = record.source.cached;
+            return self.place(record, artifact.file.handle, artifact.path);
+        }
+        const link_started = now(self.std_io);
+        const path = std.fs.path.join(self.ctx.arena, &.{ self.scratch_dir, "roc_fast_dev_host.record" }) catch return self.fail(error.OutOfMemory);
+        const record = self.linkRecord(path) catch |err| {
+            self.outcome = .{ .unlinked = err };
+            return;
+        };
+        self.link_ns = elapsed(self.std_io, link_started);
+        self.place(record, record.source.linked.handle, path);
+    }
+
+    /// Link the host and map its record from the file at `path`, so the
+    /// build holds none of it in memory while the program compiles.
+    fn linkRecord(self: *HostJob, path: []const u8) PrelinkError!Record {
+        {
+            const bytes = try prelink(&self.ctx, self.spec, self.scratch_dir, self.provides, &self.linker_outcome);
+            defer self.gpa.free(bytes);
+            if (self.manager) |manager| manager.storeFamilyBytes(.prelinked_host, self.key, bytes, host_scope, "prelinked host");
+            std.Io.Dir.cwd().writeFile(self.std_io, .{ .sub_path = path, .data = bytes }) catch return error.LinkFailed;
+        }
+        const file = std.Io.Dir.cwd().openFile(self.std_io, path, .{}) catch return error.ReadFailed;
+        errdefer file.close(self.std_io);
+        const stat = file.stat(self.std_io) catch return error.ReadFailed;
+        const mapping = mapReadOnly(file.handle, std.math.cast(usize, stat.size) orelse return error.HostTooLarge) catch return error.ReadFailed;
+        return .{ .mapping = mapping, .source = .{ .linked = file } };
+    }
+
+    /// Begin the output as the host's bytes `record` holds: an ELF record
+    /// holds the host after its header page, a Mach-O record's host leads, a
+    /// COFF record's up to its symbol table.
+    fn place(self: *HostJob, record: Record, handle: std.Io.File.Handle, path: []const u8) void {
+        const host: HostStart = switch (self.spec.format) {
+            .elf => .{ .offset = host_prelink.host_offset, .bytes = (host_prelink.View.init(record.mapping) catch notRecord()).host() },
+            .macho => .{ .offset = 0, .bytes = (HostPrelink.View.init(record.mapping) catch notRecord()).segments() },
+            .coff => .{ .offset = 0, .bytes = (CoffHostPrelink.View.init(record.mapping) catch notRecord()).sections() },
+        };
+        const copy_started = now(self.std_io);
+        self.output.copyHost(self.gpa, .{ .handle = handle, .path = path, .offset = host.offset }, host.bytes) catch |err| {
+            var unplaced = record;
+            unplaced.deinit(self.std_io);
+            return self.fail(err);
+        };
+        self.copy_ns = elapsed(self.std_io, copy_started);
+        self.outcome = .{ .placed = record };
+    }
+
+    /// The host's key, from the hashed inputs and the provides' layouts.
+    fn keyFor(self: *const HostJob) [32]u8 {
         return host_prelink.key(.{
             .record_version = switch (self.spec.format) {
                 .elf => host_prelink.format_version,
@@ -182,58 +275,33 @@ pub const HostJob = struct {
             .target = @tagName(self.spec.target),
             .link_abi = @tagName(self.spec.link_abi),
             .provides = self.spec.provides,
-            .provide_layouts = provides,
+            .provide_layouts = self.provides,
             .keep = self.spec.keep,
             .shared = self.spec.shared,
             .pie = self.spec.pie,
             .exports = self.spec.exports,
-            .unwind_class = unwind_class,
             .link_items = self.spec.link_items,
             .bundle_hash = self.spec.bundle_hash,
             .input_digests = self.digests.items,
         });
     }
 
-    /// Look a host whose windows are sized by layouts up once the provides'
-    /// layouts are known, after the job ran, with a Mach-O host's unwind
-    /// room class and what its room must hold of the program's tables (0
-    /// for any other host). The host goes into the output on a hit.
-    pub fn lookupWithLayouts(self: *HostJob, provides: []const host_prelink.Provide, unwind_class: HostPrelink.UnwindClass, unwind_need: u64) void {
-        std.debug.assert(self.thread == null and (self.outcome == .hashed or self.outcome == .outgrown));
-        std.debug.assert(self.spec.format == .macho or (unwind_class == 0 and unwind_need == 0));
-        self.unwind_need = unwind_need;
-        self.key = self.keyFor(provides, unwind_class);
-        self.lookup();
-    }
-
-    /// Find the host under `key` and put it into the output.
-    fn lookup(self: *HostJob) void {
-        const lookup_started = now(self.std_io);
-        const manager = self.manager orelse {
-            self.outcome = .miss;
-            return;
-        };
-        var artifact = manager.acquireFamily(.prelinked_host, self.key, host_scope) orelse {
-            self.outcome = .miss;
-            return;
-        };
+    /// The host's record in the cache under `key`, if it is there.
+    fn lookup(self: *HostJob) ?Record {
+        const manager = self.manager orelse return null;
+        var artifact = manager.acquireFamily(.prelinked_host, self.key, host_scope) orelse return null;
         const size = std.math.cast(usize, artifact.size) orelse {
             artifact.deinit();
-            self.outcome = .miss;
-            return;
+            return null;
         };
         const mapping = mapReadOnly(artifact.file.handle, size) catch {
             artifact.deinit();
-            self.outcome = .miss;
-            return;
+            return null;
         };
         // A record that is not the length it records is a miss. The key
         // names the target and the record format, so the entry is a record
         // of this format; only Debug builds check that (design.md "Cache
-        // storage"). The host's bytes the output begins with: an ELF
-        // record holds the host after its header page, a Mach-O record's
-        // host leads, a COFF record's up to its symbol
-        // table.
+        // storage").
         const length_matches = switch (self.spec.format) {
             .elf => host_prelink.View.lengthMatches(mapping),
             .macho => HostPrelink.View.lengthMatches(mapping),
@@ -243,34 +311,9 @@ pub const HostJob = struct {
             link_output.unmapReadOnly(mapping);
             manager.rejectEntry(.checked, .prelinked_host, self.key, host_scope, artifact.stamp(), "the length it records is not its length of {d} bytes", .{mapping.len});
             artifact.deinit();
-            self.outcome = .miss;
-            return;
+            return null;
         }
-        const host_bytes: HostStart = switch (self.spec.format) {
-            .elf => .{ .offset = host_prelink.host_offset, .bytes = (host_prelink.View.init(mapping) catch notRecord()).host() },
-            .macho => macho: {
-                const view = HostPrelink.View.init(mapping) catch notRecord();
-                if (view.unwindCapacity() < self.unwind_need) {
-                    const host_need = view.hostUnwindNeed();
-                    link_output.unmapReadOnly(mapping);
-                    artifact.deinit();
-                    self.outcome = .{ .outgrown = host_need };
-                    return;
-                }
-                break :macho .{ .offset = 0, .bytes = view.segments() };
-            },
-            .coff => .{ .offset = 0, .bytes = (CoffHostPrelink.View.init(mapping) catch notRecord()).sections() },
-        };
-        self.lookup_ns = elapsed(self.std_io, lookup_started);
-        const copy_started = now(self.std_io);
-        self.output.copyHost(self.gpa, .{ .handle = artifact.file.handle, .path = artifact.path, .offset = host_bytes.offset }, host_bytes.bytes) catch |err| {
-            link_output.unmapReadOnly(mapping);
-            artifact.deinit();
-            self.outcome = .{ .failed = err };
-            return;
-        };
-        self.copy_ns = elapsed(self.std_io, copy_started);
-        self.outcome = .{ .hit = .{ .artifact = artifact, .mapping = mapping } };
+        return .{ .mapping = mapping, .source = .{ .cached = artifact } };
     }
 };
 
@@ -360,108 +403,121 @@ pub fn contentDigests(gpa: Allocator, std_io: std.Io, paths: []const []const u8,
 
 pub const PrelinkError = linker.LinkError || host_prelink.FinishError || HostPrelink.FinishError || CoffHostPrelink.FinishError || error{ReadFailed};
 
-/// Link the platform's host with LLD into a host record (cold path) and
-/// file it in the cache, when there is one. The caller owns the record.
+/// Link the platform's host with LLD into a host record, which the caller
+/// owns. What the linker said goes to `said`, for the caller to report.
 /// `provides` carries the layouts for section-backed windows (ELF PIE/shared,
-/// Mach-O and COFF); `unwind_class` is a Mach-O host's unwind room class,
-/// and 0 for any other.
-pub fn prelink(ctx: *CliCtx, spec: *const HostSpec, key: [32]u8, manager: ?*CacheManager, scratch_dir: []const u8, provides: []const host_prelink.Provide, unwind_class: HostPrelink.UnwindClass) PrelinkError![]align(16) u8 {
+/// Mach-O and COFF).
+fn prelink(ctx: *CliCtx, spec: *const HostSpec, scratch_dir: []const u8, provides: []const host_prelink.Provide, said: *?embedded_lld.Outcome) PrelinkError![]align(16) u8 {
     std.debug.assert(!spec.pie or (spec.format == .elf and !spec.shared));
-    std.debug.assert(spec.format == .macho or unwind_class == 0);
     const arm64 = spec.target.toCpuArch() == .aarch64;
     const elf_kind: host_prelink.Kind = if (spec.shared) .shared else if (spec.pie) .pie else .executable;
     const object_path = try std.fs.path.join(ctx.arena, &.{ scratch_dir, if (spec.format == .coff) "roc_fast_dev_host.obj" else "roc_fast_dev_host.o" });
     const exe_path = try std.fs.path.join(ctx.arena, &.{ scratch_dir, "roc_fast_dev_host" });
-    const exe: []u8 = switch (spec.format) {
-        .elf => elf: {
-            const object = if (elf_kind.positionIndependent()) try host_prelink.linkPositionIndependentObject(ctx.gpa, arm64, provides) else try host_prelink.linkObject(ctx.gpa, arm64, spec.provides);
-            defer ctx.gpa.free(object);
-            std.Io.Dir.cwd().writeFile(ctx.io.std_io, .{ .sub_path = object_path, .data = object }) catch return error.LinkFailed;
-            try linker.link(ctx, elfLinkConfig(spec, &.{object_path}, exe_path, scratch_dir));
-            break :elf try readLinkedHost(ctx, exe_path);
-        },
-        .macho => try linkMachOHost(ctx, spec, provides, HostPrelink.unwindClassSize(unwind_class), object_path, exe_path, scratch_dir),
-        .coff => coff: {
-            const object = try CoffHostPrelink.linkObject(ctx.gpa, arm64, provides, spec.keep);
-            defer ctx.gpa.free(object);
-            std.Io.Dir.cwd().writeFile(ctx.io.std_io, .{ .sub_path = object_path, .data = object }) catch return error.LinkFailed;
-            try linkCoffHost(ctx, spec, object_path, exe_path, scratch_dir);
-            break :coff try readLinkedHost(ctx, exe_path);
-        },
+    const object = switch (spec.format) {
+        .elf => if (elf_kind.positionIndependent()) try host_prelink.linkPositionIndependentObject(ctx.gpa, arm64, provides) else try host_prelink.linkObject(ctx.gpa, arm64, spec.provides),
+        .macho => try HostPrelink.linkObject(ctx.gpa, arm64, provides, spec.keep),
+        .coff => try CoffHostPrelink.linkObject(ctx.gpa, arm64, provides, spec.keep),
     };
-    defer ctx.gpa.free(exe);
-    const record = switch (spec.format) {
-        .elf => try host_prelink.finish(ctx.gpa, exe, spec.provides, spec.keep, elf_kind, provides),
-        .macho => try HostPrelink.finish(ctx.gpa, exe, provides, spec.keep, unwind_class),
+    {
+        defer ctx.gpa.free(object);
+        std.Io.Dir.cwd().writeFile(ctx.io.std_io, .{ .sub_path = object_path, .data = object }) catch return error.LinkFailed;
+    }
+    if (spec.format == .macho) try writeUnwindRoom(ctx, scratch_dir, arm64);
+    const outcome = try linker.run(ctx, switch (spec.format) {
+        .elf => elfLinkConfig(spec, &.{object_path}, exe_path, scratch_dir),
+        .macho => try machoLinkConfig(ctx.arena, spec, &.{object_path}, exe_path, scratch_dir),
+        .coff => try coffLinkConfig(ctx.arena, spec, &.{object_path}, exe_path, scratch_dir),
+    });
+    std.debug.assert(said.* == null);
+    said.* = outcome;
+    if (!outcome.succeeded) return error.LinkFailed;
+    if (spec.format == .elf) {
+        // `finish` moves the program header table in these bytes.
+        const exe = std.Io.Dir.cwd().readFileAlloc(ctx.io.std_io, exe_path, ctx.gpa, .unlimited) catch return error.ReadFailed;
+        defer ctx.gpa.free(exe);
+        return host_prelink.finish(ctx.gpa, exe, spec.provides, spec.keep, elf_kind, provides);
+    }
+    const exe = try mapLinkedHost(ctx.io.std_io, exe_path);
+    defer link_output.unmapReadOnly(exe);
+    return switch (spec.format) {
+        .elf => unreachable, // returned above
+        .macho => try HostPrelink.finish(ctx.gpa, exe, provides, spec.keep),
         .coff => try CoffHostPrelink.finish(ctx.gpa, exe, provides, spec.keep),
     };
-    if (manager) |cache| cache.storeFamilyBytes(.prelinked_host, key, record, host_scope, "prelinked host");
-    return record;
 }
 
-fn readLinkedHost(ctx: *CliCtx, exe_path: []const u8) PrelinkError![]u8 {
-    return std.Io.Dir.cwd().readFileAlloc(ctx.io.std_io, exe_path, ctx.gpa, .unlimited) catch return error.ReadFailed;
+/// Put the object that holds a Mach-O host's unwind room where the link finds
+/// the framework the generated object names.
+fn writeUnwindRoom(ctx: *CliCtx, scratch_dir: []const u8, arm64: bool) PrelinkError!void {
+    const dir = try std.fs.path.join(ctx.arena, &.{ scratch_dir, HostPrelink.unwind_room_framework ++ ".framework" });
+    const path = try std.fs.path.join(ctx.arena, &.{ dir, HostPrelink.unwind_room_framework });
+    std.Io.Dir.cwd().createDirPath(ctx.io.std_io, dir) catch return error.LinkFailed;
+    std.Io.Dir.cwd().writeFile(ctx.io.std_io, .{ .sub_path = path, .data = &HostPrelink.unwindRoomObject(arm64) }) catch return error.LinkFailed;
 }
 
-/// Link a Mach-O host whose unwind room is `room` bytes, and read it.
-fn linkMachOHost(ctx: *CliCtx, spec: *const HostSpec, provides: []const host_prelink.Provide, room: u64, object_path: []const u8, exe_path: []const u8, scratch_dir: []const u8) PrelinkError![]u8 {
-    const object = try HostPrelink.linkObject(ctx.gpa, spec.target.toCpuArch() == .aarch64, provides, spec.keep, room);
-    defer ctx.gpa.free(object);
-    std.Io.Dir.cwd().writeFile(ctx.io.std_io, .{ .sub_path = object_path, .data = object }) catch return error.LinkFailed;
+fn mapLinkedHost(std_io: std.Io, exe_path: []const u8) PrelinkError![]align(std.heap.page_size_min) const u8 {
+    const file = std.Io.Dir.cwd().openFile(std_io, exe_path, .{}) catch return error.ReadFailed;
+    defer file.close(std_io);
+    const stat = file.stat(std_io) catch return error.ReadFailed;
+    return mapReadOnly(file.handle, std.math.cast(usize, stat.size) orelse return error.HostTooLarge) catch return error.ReadFailed;
+}
+
+/// The Mach-O host's link contract. The generated object comes after every
+/// input of the platform, wherever the platform places the app, so the unwind
+/// room it links is the last section of `__TEXT` before the unwind tables
+/// (`HostPrelink.unwind_room_size`).
+fn machoLinkConfig(arena: Allocator, spec: *const HostSpec, objects: []const []const u8, output_path: []const u8, scratch_dir: []const u8) Allocator.Error!linker.LinkConfig {
     // Every kept symbol is left to dynamic lookup when nothing defines it,
     // so a host lacking one still links; the patch link reports it when
     // the app imports it.
     var extra_args: std.ArrayList([]const u8) = .empty;
-    defer extra_args.deinit(ctx.gpa);
-    try extra_args.appendSlice(ctx.gpa, &.{ "-headerpad", headerpad_arg, "-S", "-no_fixup_chains", "-no_adhoc_codesign" });
+    try extra_args.appendSlice(arena, &.{ "-headerpad", headerpad_arg, "-S", "-no_fixup_chains", "-no_adhoc_codesign", "-F", scratch_dir });
     for (spec.keep) |name| {
-        try extra_args.append(ctx.gpa, "-U");
-        try extra_args.append(ctx.gpa, try std.fmt.allocPrint(ctx.arena, "_{s}", .{name}));
+        try extra_args.append(arena, "-U");
+        try extra_args.append(arena, try std.fmt.allocPrint(arena, "_{s}", .{name}));
     }
-    try linker.link(ctx, .{
+    return .{
         .target_format = .macho,
         .target_abi = spec.link_abi,
         .target_os = .macos,
         .target_arch = spec.target.toCpuArch(),
-        .output_path = exe_path,
+        .output_path = output_path,
         .output_kind = if (spec.shared) .shared_lib else .exe,
         .export_symbols = spec.exports,
         .lazy_platform_archives = true,
-        .object_files = &.{object_path},
-        .platform_files_pre = spec.platform_files_pre,
-        .platform_files_post = spec.platform_files_post,
+        .object_files = objects,
+        .platform_files_pre = try std.mem.concat(arena, []const u8, &.{ spec.platform_files_pre, spec.platform_files_post }),
         .extra_args = extra_args.items,
         .platform_files_dir = spec.platform_files_dir,
         .scratch_dir = scratch_dir,
-    });
-    return readLinkedHost(ctx, exe_path);
+    };
 }
 
-/// Link a COFF host. Every kept symbol and every provide is named to the
+/// The COFF host's link contract. Every kept symbol and every provide is named to the
 /// link (`/include`), which keeps the provides' windows and gives a DLL's
 /// symbol its import thunk; a kept symbol nothing defines is left
 /// unresolved, so a host lacking one still links, and the patch link
 /// reports it when the app imports it. The page file alignment leaves the
 /// header page room for the section headers the patch link appends.
-fn linkCoffHost(ctx: *CliCtx, spec: *const HostSpec, object_path: []const u8, exe_path: []const u8, scratch_dir: []const u8) PrelinkError!void {
-    const included = try sortedUnion(ctx.arena, &.{ spec.keep, spec.provides });
-    try linker.link(ctx, .{
+fn coffLinkConfig(arena: Allocator, spec: *const HostSpec, objects: []const []const u8, output_path: []const u8, scratch_dir: []const u8) Allocator.Error!linker.LinkConfig {
+    const included = try sortedUnion(arena, &.{ spec.keep, spec.provides });
+    return .{
         .target_format = .coff,
         .target_abi = spec.link_abi,
         .target_os = .windows,
         .target_arch = spec.target.toCpuArch(),
-        .output_path = exe_path,
+        .output_path = output_path,
         .output_kind = if (spec.shared) .shared_lib else .exe,
         .export_symbols = spec.exports,
         .lazy_platform_archives = true,
-        .object_files = &.{object_path},
+        .object_files = objects,
         .platform_files_pre = spec.platform_files_pre,
         .platform_files_post = spec.platform_files_post,
         .force_undefined_symbols = included,
         .extra_args = &.{ "/filealign:4096", "/force:unresolved" },
         .platform_files_dir = spec.platform_files_dir,
         .scratch_dir = scratch_dir,
-    });
+    };
 }
 
 /// The ELF host's link contract, shared by embedded-LLD linking and tests

@@ -240,7 +240,7 @@ main! = |_args| {
 										(capture (ident "b")))
 									(e-lambda
 										(args)
-										(e-dispatch-call (method "plus") (constraint-fn-var 310)
+										(e-dispatch-call (method "plus") (constraint-fn-var 308)
 											(receiver
 												(e-lookup-local
 													(p-assign (ident "a"))))

@@ -125,10 +125,10 @@ main = {
 (inferred-types
 	(defs
 		(patt (type "c -> c"))
-		(patt (type "(c -> c, d -> d)"))
+		(patt (type "((c -> c), (d -> d))"))
 		(patt (type "(Dec, Str, Dec)")))
 	(expressions
 		(expr (type "c -> c"))
-		(expr (type "(c -> c, d -> d)"))
+		(expr (type "((c -> c), (d -> d))"))
 		(expr (type "(Dec, Str, Dec)"))))
 ~~~

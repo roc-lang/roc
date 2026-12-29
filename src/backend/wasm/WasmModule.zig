@@ -531,6 +531,9 @@ stack_pointer_init: u32,
 /// Surgical merging therefore rejects them, while sealed-boundary inspection
 /// may accept them because it never re-encodes the object.
 preloaded_defined_global_count: u32,
+/// Whether the binary being preloaded has a `linking` section, which marks it
+/// as relocatable whether or not the section lists any symbols.
+preloaded_linking_section: bool = false,
 /// The defined globals of an object preloaded for an image, in index order.
 preloaded_globals: std.ArrayList(PreloadedGlobal) = .empty,
 /// Whether the module has a funcref table (for call_indirect).
@@ -2611,7 +2614,9 @@ pub fn patchRelocatableSymbolFlags(self: *const Self, object_bytes: []u8) ParseE
             if (linking_cursor != subsection_end) return error.InvalidSection;
             return;
         }
-        return error.InvalidSection;
+        // An object without symbols can leave the symbol table out.
+        if (self.linking.symbol_table.items.len != 0) return error.InvalidSection;
+        return;
     }
     return error.MissingLinkingSection;
 }
@@ -3177,8 +3182,7 @@ pub fn preload(allocator: Allocator, bytes: []const u8, mode: PreloadMode) Parse
 
     // Validate relocatable requirements
     if (mode != .executable) {
-        if (module.linking.symbol_table.items.len == 0)
-            return error.MissingLinkingSection;
+        if (!module.preloaded_linking_section) return error.MissingLinkingSection;
         if (mode == .relocatable_for_merge and module.preloaded_defined_global_count != 0)
             return error.HasInternalGlobals;
     }
@@ -3572,6 +3576,7 @@ fn parseCustomSection(self: *Self, bytes: []const u8, cursor: *usize) ParseError
             cursor,
             section_end,
         );
+        self.preloaded_linking_section = true;
     } else if (std.mem.eql(u8, name, "reloc.CODE")) {
         self.reloc_code = try WasmLinking.RelocationSection.parse(
             self.allocator,
@@ -4924,6 +4929,28 @@ test "preload—require_relocatable rejects module without linking section" {
     // A minimal valid module with no custom sections
     const bytes = [_]u8{ 0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00 };
     try std.testing.expectError(error.MissingLinkingSection, preload(std.testing.allocator, &bytes, .relocatable_for_merge));
+}
+
+test "preload—accepts a relocatable module whose linking section lists no symbols" {
+    const allocator = std.testing.allocator;
+    // A `linking` section holding only its version, and one holding a symbol
+    // table of zero symbols.
+    const objects = [_][]const u8{
+        "\x00asm\x01\x00\x00\x00" ++ "\x00\x09" ++ "\x07linking" ++ "\x02",
+        "\x00asm\x01\x00\x00\x00" ++ "\x00\x0c" ++ "\x07linking" ++ "\x02" ++ "\x08\x01\x00",
+    };
+    for (objects) |object| {
+        for ([_]PreloadMode{ .relocatable_for_merge, .relocatable_for_sealing, .relocatable_for_image }) |mode| {
+            var module = try preload(allocator, object, mode);
+            defer module.deinit();
+            try std.testing.expectEqual(@as(usize, 0), module.linking.symbol_table.items.len);
+
+            const patched = try allocator.dupe(u8, object);
+            defer allocator.free(patched);
+            try module.patchRelocatableSymbolFlags(patched);
+            try std.testing.expectEqualSlices(u8, object, patched);
+        }
+    }
 }
 
 test "preload—accepts relocatable module without code relocations" {

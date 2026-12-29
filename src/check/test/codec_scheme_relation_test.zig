@@ -3,6 +3,10 @@
 //! instance, so the definition's scheme is exactly what its uses instantiated,
 //! and every use owns its own state and error row (design.md "Parked Codec
 //! Relations Validate A Private Instance").
+const std = @import("std");
+const can = @import("can");
+const ModuleEnv = can.ModuleEnv;
+
 const TestEnv = @import("TestEnv.zig");
 
 const prelude =
@@ -185,4 +189,170 @@ test "a local nothing calls accepts the enclosing variable at the format's state
     );
     defer env.deinit();
     try env.assertNoErrors();
+}
+
+const forwarding_prelude =
+    \\
+    \\Fields := [Default].{
+    \\    rename_field : Fields, Str -> Str
+    \\    rename_field = |_, name| name
+    \\
+    \\    encode_record = |state, _, write_fields| write_fields(state, |field_state, _name, write_value| write_value(field_state))
+    \\
+    \\    encode_str : Str, s -> Try(s, []) where [s.add : s, Str -> s]
+    \\    encode_str = |value, state| Ok(state.add(value))
+    \\}
+    \\
+    \\Log := [Log(Str)].{
+    \\    add : Log, Str -> Log
+    \\    add = |log, _| log
+    \\}
+    \\
+    \\encode : v, s -> Try(s, []) where [v.encoder_for : Fields -> (v, s -> Try(s, []))]
+    \\encode = |v, st| {
+    \\    V : v
+    \\    V.encoder_for(Fields.Default)(v, st)
+    \\}
+    \\
+    \\unused_encoder = |start| {
+    \\    _inner = |_| encode({ z: "k" }, start)
+    \\    3.U64
+    \\}
+    \\
+    \\nested_unused_encoder = |start| {
+    \\    middle : b -> U64 where [b.encoder_for : Fields -> (b, Log -> Try(Log, []))]
+    \\    middle = |y| {
+    \\        _inner = |_| encode({ y, z: "k" }, start)
+    \\        3
+    \\    }
+    \\    middle("a")
+    \\}
+    \\
+;
+
+test "a local nothing calls relates the enclosing variable through a helper's requirement" {
+    var accepted = try TestEnv.init("Test", forwarding_prelude ++
+        \\main = unused_encoder(Log.Log("s"))
+    );
+    defer accepted.deinit();
+    try accepted.assertNoErrors();
+
+    var rejected = try TestEnv.init("Test", forwarding_prelude ++
+        \\main = unused_encoder(5.U64)
+    );
+    defer rejected.deinit();
+    try rejected.assertOneTypeError("Missing Method");
+}
+
+test "a local nothing calls relates an enclosing variable around an annotated function" {
+    var accepted = try TestEnv.init("Test", forwarding_prelude ++
+        \\main = nested_unused_encoder(Log.Log("s"))
+    );
+    defer accepted.deinit();
+    try accepted.assertNoErrors();
+
+    var rejected = try TestEnv.init("Test", forwarding_prelude ++
+        \\main = nested_unused_encoder(5.U64)
+    );
+    defer rejected.deinit();
+    // `y`'s declared encoder writes a `Log`, not the `U64`. `z` needs the
+    // `U64` to have `add` in `middle` itself and again in its one use.
+    try rejected.assertTypeErrorTitles(&.{ "Missing Method", "Missing Method", "Missing Method" });
+}
+
+const inferred_input =
+    \\describe = |x| {
+    \\    middle = |y| encode({ x, y }, Log.Log("s"))
+    \\    match middle(Str.concat("m", "n")) { Ok(_) => 3.U64 }
+    \\}
+    \\
+;
+
+test "a local whose input is inferred relates the enclosing variable at each of its uses" {
+    var accepted = try TestEnv.init("Test", forwarding_prelude ++ inferred_input ++
+        \\main = describe("x")
+    );
+    defer accepted.deinit();
+    try accepted.assertNoErrors();
+
+    var rejected = try TestEnv.init("Test", forwarding_prelude ++ inferred_input ++
+        \\main = describe(5.U64)
+    );
+    defer rejected.deinit();
+    try rejected.assertOneTypeError("Missing Method");
+}
+
+/// The codec requirements of the definition `name` that its uses only validate,
+/// and those they supply evidence for.
+const Requirements = struct { validation_only: usize = 0, evidence: usize = 0 };
+
+fn requirementsOf(env: *const TestEnv, name: []const u8) error{TestUnexpectedResult}!Requirements {
+    const module_env = env.module_env;
+    const pattern = for (module_env.store.sliceDefs(module_env.all_defs)) |def_idx| {
+        const pattern = module_env.store.getDef(def_idx).pattern;
+        const ident = module_env.store.getPattern(pattern).assign.ident;
+        if (std.mem.eql(u8, module_env.getIdent(ident), name)) break pattern;
+    } else return error.TestUnexpectedResult;
+    var found: Requirements = .{};
+    for (module_env.bindingSchemeCodecRequirementsForNode(ModuleEnv.nodeIdxFrom(pattern))) |requirement| {
+        if (requirement.validation_only != 0) found.validation_only += 1 else found.evidence += 1;
+    }
+    return found;
+}
+
+test "an enclosing scheme takes evidence only for the relation a use hands on" {
+    var env = try TestEnv.init("Test", prelude ++
+        \\unused_local = |state| {
+        \\    _local = |_| U64.parser_for(Format.Default)(state)
+        \\    1
+        \\}
+        \\
+        \\used_local = |state| {
+        \\    local = |_| U64.parser_for(Format.Default)(state)
+        \\    local({})
+        \\}
+    );
+    defer env.deinit();
+    try env.assertNoErrors();
+    try std.testing.expectEqual(Requirements{ .validation_only = 1, .evidence = 0 }, try requirementsOf(&env, "unused_local"));
+    try std.testing.expectEqual(Requirements{ .validation_only = 1, .evidence = 1 }, try requirementsOf(&env, "used_local"));
+}
+
+const recursive_locals =
+    \\ping = |n, state| {
+    \\    _local = |_| U64.parser_for(Format.Default)(state)
+    \\    if n == 0 0.U64 else pong(n - 1, state)
+    \\}
+    \\
+    \\pong = |n, state| ping(n, state) + 1
+    \\
+    \\tick = |n, state| {
+    \\    local = |_| U64.parser_for(Format.Default)(state)
+    \\    if n == 0 local({}) else tock(n - 1, state)
+    \\}
+    \\
+    \\tock = |n, state| tick(n, state)
+    \\
+;
+
+test "recursive definitions share evidence only for a relation one of them reads" {
+    var env = try TestEnv.init("Test", prelude ++ recursive_locals);
+    defer env.deinit();
+    try env.assertNoErrors();
+    for ([_][]const u8{ "ping", "pong" }) |name| {
+        const found = try requirementsOf(&env, name);
+        try std.testing.expectEqual(0, found.evidence);
+        try std.testing.expect(found.validation_only > 0);
+    }
+    for ([_][]const u8{ "tick", "tock" }) |name| {
+        try std.testing.expect((try requirementsOf(&env, name)).evidence > 0);
+    }
+}
+
+test "a use of a recursive definition validates a relation only another member holds" {
+    var env = try TestEnv.init("Test", prelude ++ recursive_locals ++
+        \\main = pong(2.U64, "text")
+    );
+    defer env.deinit();
+    try env.assertOneTypeError("Type Mismatch");
 }

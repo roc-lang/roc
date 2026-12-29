@@ -31,7 +31,19 @@ TYPE DOES NOT SUPPORT EQUALITY - tag_union_multiple_ineligible.md:6:8:6:24
 			(line-break)
 			(annotation-start code-block)
 			(indent 1)
-			(text "[Err(Str), Ok(Str), Transform(a -> a), Validate(Dec -> Bool)]")
+			(text "[Err(Str), Ok(Str), Transform(a -> a), Validate(b -> Bool)]")
+			(line-break)
+			(indent 1)
+			(text "  where [")
+			(line-break)
+			(indent 1)
+			(text "    b.from_numeral : Numeral -> Try(b, [InvalidNumeral(Str)]),")
+			(line-break)
+			(indent 1)
+			(text "    b.is_gt : b, b -> Bool,")
+			(line-break)
+			(indent 1)
+			(text "  ]")
 			(annotation-end)
 			(line-break)
 			(line-break)
@@ -52,7 +64,7 @@ TYPE DOES NOT SUPPORT EQUALITY - tag_union_multiple_ineligible.md:6:8:6:24
 			(text "    ")
 			(annotated emphasis "Validate")
 			(text " (")
-			(annotated type "Dec -> Bool")
+			(annotated type "b -> Bool")
 			(text ")")
 			(line-break)
 			(text "        ")
@@ -173,7 +185,7 @@ expect result == result
 				(e-lambda
 					(args
 						(p-assign (ident "n")))
-					(e-dispatch-call (method "is_gt") (constraint-fn-var 307)
+					(e-dispatch-call (method "is_gt") (constraint-fn-var 251)
 						(receiver
 							(e-lookup-local
 								(p-assign (ident "n"))))
@@ -218,94 +230,11 @@ expect result == result
 					(e-lookup-local
 						(p-assign (ident "w")))))))
 	(s-expect
-		(e-block
-			(s-var
-				(p-var-assign (ident "#expect_slot_0"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(s-var
-				(p-var-assign (ident "#expect_slot_1"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(s-var
-				(p-var-assign (ident "#expect_slot_2"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(e-if
-				(if-branches
-					(if-branch
-						(e-block
-							(s-let
-								(p-assign (ident "#expect_value_2"))
-								(e-runtime-error (tag "erroneous_value_expr")
-									(e-block
-										(s-let
-											(p-assign (ident "#expect_value_0"))
-											(e-lookup-local
-												(p-assign (ident "result"))))
-										(s-reassign
-											(p-var-assign (ident "#expect_slot_0"))
-											(e-nominal-external
-												(builtin)
-												(e-tag (name "Ok")
-													(args
-														(e-lookup-local
-															(p-assign (ident "#expect_value_0")))))))
-										(e-lookup-local
-											(p-assign (ident "#expect_value_0"))))
-									(e-block
-										(s-let
-											(p-assign (ident "#expect_value_1"))
-											(e-lookup-local
-												(p-assign (ident "result"))))
-										(s-reassign
-											(p-var-assign (ident "#expect_slot_1"))
-											(e-nominal-external
-												(builtin)
-												(e-tag (name "Ok")
-													(args
-														(e-lookup-local
-															(p-assign (ident "#expect_value_1")))))))
-										(e-lookup-local
-											(p-assign (ident "#expect_value_1"))))))
-							(s-reassign
-								(p-var-assign (ident "#expect_slot_2"))
-								(e-nominal-external
-									(builtin)
-									(e-tag (name "Ok")
-										(args
-											(e-lookup-local
-												(p-assign (ident "#expect_value_2")))))))
-							(e-lookup-local
-								(p-assign (ident "#expect_value_2"))))
-						(e-nominal-external
-							(builtin)
-							(e-tag (name "True")))))
-				(if-else
-					(e-expect-err (snippet "expect result == result")
-						(e-list
-							(elems
-								(e-call (constraint-fn-var 361)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 364)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_1"))))
-								(e-call (constraint-fn-var 368)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_2"))))))))))))
+		(e-runtime-error (tag "erroneous_value_expr")
+			(e-lookup-local
+				(p-assign (ident "result")))
+			(e-lookup-local
+				(p-assign (ident "result"))))))
 ~~~
 # TYPES
 ~~~clojure

@@ -168,6 +168,7 @@ const rc_effect_rules = base.rc_effect_rules;
 const arc_sig = @import("arc_sig.zig");
 const body_clone = @import("body_clone.zig");
 const arc_dismantle = @import("arc_dismantle.zig");
+const arc_read_slots = @import("arc_read_slots.zig");
 const arc_solve = @import("arc_solve.zig");
 const ArcSnapshot = @import("arc_state.zig").Snapshot;
 const arc_liveness = @import("arc_liveness.zig");
@@ -1127,6 +1128,14 @@ const ValueInfo = struct {
     /// The read was stamped a take: the value claims its stored unit from
     /// `payload_source` and is never a view of the container's slots.
     payload_taken: bool = false,
+    /// The slot read can be a recursion box and the read was not stamped a
+    /// take: the value is in the box, so no later consumption of it moves
+    /// the slot's unit, which only a take that releases the box does.
+    payload_in_box: bool = false,
+    /// The read was stamped a supply (`LIR.TakeKind.supply`): an incref of
+    /// the value gives the container it was read from, through any chain of
+    /// supply reads, one more unit of the slots it reaches.
+    payload_supply: bool = false,
     /// A tag union view whose residual shell names its one slot. It copies
     /// only its container's inline representation, and of that only the
     /// discriminant is readable: no payload is read through it.
@@ -1195,6 +1204,8 @@ const State = struct {
     /// along this exact path. The initial restitution capability consumes it
     /// before a terminal jump/return, so it never crosses a join summary.
     result_discriminant: OptionalU32 = .none,
+    /// The returned local `result_discriminant` describes.
+    result_witness: ?LIR.LocalId = null,
     /// Producer-declared maybe-uninitialized payload conditions not yet
     /// refined by an explicit initialized-payload switch on this path. The
     /// declaration is an exact LIR scope boundary: nested joins preserve its
@@ -1239,6 +1250,7 @@ const State = struct {
             .known_variants = ArcSnapshot(collections.OptionalU32, .none).init(proc_local_count),
             .variant_discriminants = ArcSnapshot(ValueId, no_value).init(local_dense.len),
             .result_discriminant = .none,
+            .result_witness = null,
             .maybe_uninitialized_unresolved = ArcSnapshot(bool, false).init(proc_local_count),
             .maybe_uninitialized_released = ArcSnapshot(bool, false).init(proc_local_count),
             .negative_balance = ArcSnapshot(u64, 0).init((proc_local_count + 63) / 64),
@@ -1577,6 +1589,7 @@ const SummaryProvenance = struct {
     payload_source: OptionalU32 = .none,
     payload_projection: arc_dismantle.Projection = .none,
     payload_taken: bool = false,
+    payload_in_box: bool = false,
 };
 
 fn summaryProvenanceEql(a: ?*const SummaryProvenance, b: ?*const SummaryProvenance) bool {
@@ -1586,7 +1599,8 @@ fn summaryProvenanceEql(a: ?*const SummaryProvenance, b: ?*const SummaryProvenan
         std.mem.eql(u32, a.?.holder_reprs, b.?.holder_reprs) and
         a.?.payload_source == b.?.payload_source and
         a.?.payload_projection.eql(b.?.payload_projection) and
-        a.?.payload_taken == b.?.payload_taken;
+        a.?.payload_taken == b.?.payload_taken and
+        a.?.payload_in_box == b.?.payload_in_box;
 }
 
 /// Whether two proofs can join to one: they are the same proof, or they differ
@@ -1600,7 +1614,8 @@ fn summaryProofsJoinable(a: ?*const SummaryProvenance, b: ?*const SummaryProvena
         std.mem.eql(u32, a.?.holder_reprs, b.?.holder_reprs) and
         a.?.payload_source == b.?.payload_source and
         a.?.payload_projection.eql(b.?.payload_projection) and
-        a.?.payload_taken == b.?.payload_taken;
+        a.?.payload_taken == b.?.payload_taken and
+        a.?.payload_in_box == b.?.payload_in_box;
 }
 
 const SummaryProvenanceContext = struct {
@@ -1615,6 +1630,7 @@ const SummaryProvenanceContext = struct {
         hasher.update(std.mem.asBytes(&provenance.payload_source));
         hasher.update(std.mem.asBytes(&provenance.payload_projection));
         hasher.update(std.mem.asBytes(&provenance.payload_taken));
+        hasher.update(std.mem.asBytes(&provenance.payload_in_box));
         return hasher.final();
     }
 
@@ -1623,7 +1639,8 @@ const SummaryProvenanceContext = struct {
             std.mem.eql(u32, a.holder_reprs, b.holder_reprs) and
             a.payload_source == b.payload_source and
             a.payload_projection.eql(b.payload_projection) and
-            a.payload_taken == b.payload_taken;
+            a.payload_taken == b.payload_taken and
+            a.payload_in_box == b.payload_in_box;
     }
 };
 
@@ -2220,7 +2237,9 @@ const Certifier = struct {
     current_proc: LIR.LirProcSpecId = undefined,
     current_sig: arc_sig.RcSig = arc_sig.RcSig.all_owned,
     current_proc_body: LIR.CFStmtId = undefined,
-    current_return_local: ?LIR.LocalId = null,
+    /// The locals an outcome-specialized procedure returns, whose
+    /// constructors are its discriminant witnesses. Empty for any other.
+    returned_locals: collections.DenseMapUnmanaged(LIR.LocalId, void) = .empty,
     current_stmt: LIR.CFStmtId = undefined,
     /// Join whose body the current segment certifies, for diagnostics.
     current_origin_join: ?LIR.JoinPointId = null,
@@ -2333,6 +2352,7 @@ const Certifier = struct {
         self.erased_owners.deinit();
         self.erased_call_owner_checks.deinit(self.allocator);
         self.seen_outcomes.deinit();
+        self.returned_locals.deinit(self.allocator);
         self.value_walk_scratch.deinit(self.allocator);
         self.proven_live.deinit(self.allocator);
     }
@@ -2802,6 +2822,9 @@ const Certifier = struct {
             if (info.payload_source == no_value) break :walk false;
             const container = info.payload_source;
             if (info.payload_projection.isNone()) break :walk false;
+            // Consuming a value still in its slot's recursion box would leave
+            // the box behind.
+            if (mode == .consume and info.payload_in_box) break :walk false;
             const container_origin = self.values.items[container].origin;
             const container_layout_idx = self.store.getLocal(container_origin).layout_idx;
             const container_layout = self.layouts.getLayout(container_layout_idx);
@@ -2874,7 +2897,7 @@ const Certifier = struct {
                         return true;
                     }
                     if (!existing.eql(required)) {
-                        break :walk try self.claimRepeatedFields(state, container, required, range, mutations);
+                        break :walk try self.claimRepeatedFields(state, container, required, claim, mutations);
                     }
                     // A complete earlier claim set spent a whole unit, and
                     // settles against it. The field is then spent from an
@@ -2884,7 +2907,7 @@ const Certifier = struct {
                         try self.settleSpentClaims(state, container, existing, mutations);
                         const remaining = state.claimsOf(container);
                         if (remaining.intersects(claim)) {
-                            break :walk try self.claimRepeatedFields(state, container, required, range, mutations);
+                            break :walk try self.claimRepeatedFields(state, container, required, claim, mutations);
                         }
                         try self.claimContainerField(state, container, claim, remaining, mutations);
                         break :walk true;
@@ -2946,6 +2969,53 @@ const Certifier = struct {
         return claimed;
     }
 
+    /// Credits the incref of a supply read's result to the container the
+    /// supply chain was read from (`LIR.TakeKind.supply`). The incref is a
+    /// real unit of exactly the slots the read reaches, so the container
+    /// gains a further unit with every other slot claimed. Those claims join
+    /// the claims of the units already being dismantled (`RepeatClaims`), so
+    /// a unit that gave the supplied slots away gets them back, and several
+    /// owners of one value can each raise the fields they keep. A supply that
+    /// nothing consumes stays in the balance and claims, where the leak check
+    /// finds it.
+    ///
+    /// A whole-move site raises the fields its container keeps this way, so
+    /// the receiver takes the container's original unit and the container
+    /// keeps a unit missing exactly the fields it gives up, which is the
+    /// state an incref of the whole container followed by a residual release
+    /// of those fields reaches.
+    fn supplyContainerUnit(self: *Certifier, state: *State, value: ValueId, count: u32) CertifyError!void {
+        const origin = self.values.items[value].origin;
+        if (count != 1) return self.fail("supply incref of local {d} raised {d} units", .{ @backingInt(origin), count });
+        var range: SlotRange = .{ .first = 0, .count = self.layouts.ownershipSlotCount(self.store.getLocal(origin).layout_idx) };
+        var container = value;
+        while (self.values.items[container].payload_supply) {
+            const info = self.values.items[container];
+            if (info.payload_projection.kind != .field) return self.fail("supply read local {d} is not a field read", .{@backingInt(info.origin)});
+            const fields = arc_dismantle.ProductFields.of(self.store, self.layouts, self.values.items[info.payload_source].origin) orelse
+                return self.fail("supply read local {d} reads a container with no ownership shape", .{@backingInt(info.origin)});
+            range.first += fields.slotBase(info.payload_projection.first);
+            container = info.payload_source;
+        }
+        const container_origin = self.values.items[container].origin;
+        const required = try self.requiredClaims(container) orelse
+            return self.fail("supply incref of local {d} reached local {d}, which has no fields to claim", .{ @backingInt(origin), @backingInt(container_origin) });
+        const supplied = try self.claimsInRange(required, range);
+        if (supplied.isEmpty()) return self.fail("supply incref of local {d} reached no refcounted slot", .{@backingInt(origin)});
+        if (state.conditionalConditionOf(container) != null) {
+            return self.fail("supply incref of local {d} reached conditional local {d}", .{ @backingInt(origin), @backingInt(container_origin) });
+        }
+        const given_up = try required.withoutAll(self.state_arena.allocator(), supplied);
+        try state.addBalance(container, 1);
+        if (state.claimsOf(container).isEmpty()) {
+            try state.setClaims(container, given_up);
+            return;
+        }
+        if (!try self.claimRepeatedFields(state, container, required, given_up, null)) {
+            return self.fail("supply incref of local {d} raised local {d}, whose units already gave away more fields than they held", .{ @backingInt(origin), @backingInt(container_origin) });
+        }
+    }
+
     /// Settles a claim set that spent one whole unit of `container` while it
     /// holds another: the spent unit and its claims are both gone, and the
     /// claims of the next partly dismantled unit, if any, take their place.
@@ -2982,10 +3052,10 @@ const Certifier = struct {
         }
     }
 
-    /// Claims the fields `required` names within `range` of `container`,
-    /// some of which an earlier claim already took from one of its units:
-    /// each field is taken from the first unit that still holds it, so it
-    /// joins the first claim layer missing it (`RepeatClaims`). Declines,
+    /// Claims the fields `claim` of `container`, whose refcounted fields are
+    /// `required`, when earlier claims already took fields from one of its
+    /// units: each field is taken from the first unit that still holds it, so
+    /// it joins the first claim layer missing it (`RepeatClaims`). Declines,
     /// changing nothing, when some field would need more units than the
     /// container holds: every unit has already given it away.
     fn claimRepeatedFields(
@@ -2993,7 +3063,7 @@ const Certifier = struct {
         state: *State,
         container: ValueId,
         required: ClaimSet,
-        range: SlotRange,
+        claim: ClaimSet,
         mutations: ?*std.ArrayList(OwnershipMutation),
     ) Allocator.Error!bool {
         const balance = state.balanceOf(container);
@@ -3006,14 +3076,15 @@ const Certifier = struct {
         try layers.append(self.allocator, before_claims);
         var layer = before_repeat;
         while (layer) |repeat| : (layer = repeat.next) try layers.append(self.allocator, repeat.set);
-        var slot = range.first;
-        while (slot < range.first + range.count) : (slot += 1) {
-            if (!required.contains(slot)) continue;
-            var index: usize = 0;
-            while (index < layers.items.len and layers.items[index].contains(slot)) index += 1;
-            if (index == layers.items.len) try layers.append(self.allocator, .{});
-            layers.items[index] = try layers.items[index].withField(arena, slot);
+        // Each layer absorbs the fields it is missing and passes on the ones
+        // it already holds.
+        var unplaced = claim;
+        for (layers.items) |*held| {
+            const missing = try unplaced.withoutAll(arena, held.*);
+            held.* = try held.withAll(arena, missing);
+            unplaced = try unplaced.withoutAll(arena, missing);
         }
+        if (!unplaced.isEmpty()) try layers.append(self.allocator, unplaced);
         if (layers.items.len > @as(usize, @intCast(balance))) return false;
 
         var after_repeat: ?*const RepeatClaims = null;
@@ -3312,9 +3383,10 @@ const Certifier = struct {
         return arc_sig.outcomeMaskForValue(self.sigs.outcomesOf(self.current_sig), discriminant);
     }
 
-    fn applyOutcomeRestitution(self: *Certifier, state: *State) CertifyError!void {
+    fn applyOutcomeRestitution(self: *Certifier, state: *State, returned: LIR.LocalId) CertifyError!void {
         if (self.current_sig.outcomes.isEmpty()) return;
-        const discriminant: u32 = state.result_discriminant.get() orelse {
+        const discriminant: u32 = witness: {
+            if (state.result_witness == returned) if (state.result_discriminant.get()) |witnessed| break :witness witnessed;
             return self.fail("outcome-specialized return lacked an exact current result discriminant witness", .{});
         };
         const mask = self.restitutedParamsForDiscriminant(discriminant) orelse {
@@ -3798,6 +3870,7 @@ const Certifier = struct {
             else
                 info.payload_projection,
             .payload_taken = payload_source != .none and info.payload_taken,
+            .payload_in_box = payload_source != .none and info.payload_in_box,
         });
         return .{ .provenance = provenance, .uncarried_live_lender = uncarried_live_lender };
     }
@@ -3827,6 +3900,7 @@ const Certifier = struct {
             .payload_source = candidate.payload_source,
             .payload_projection = candidate.payload_projection,
             .payload_taken = candidate.payload_taken,
+            .payload_in_box = candidate.payload_in_box,
         };
         interned.key_ptr.* = provenance.*;
         interned.value_ptr.* = provenance;
@@ -3862,6 +3936,7 @@ const Certifier = struct {
                 hasher.update(std.mem.asBytes(&provenance.payload_source));
                 hasher.update(std.mem.asBytes(&provenance.payload_projection));
                 hasher.update(std.mem.asBytes(&provenance.payload_taken));
+                hasher.update(std.mem.asBytes(&provenance.payload_in_box));
             }
             hasher.update(std.mem.asBytes(&entry.abi_live));
             hasher.update(std.mem.asBytes(&entry.immortal));
@@ -3978,6 +4053,7 @@ const Certifier = struct {
                 self.values.items[value].payload_source = container;
                 self.values.items[value].payload_projection = provenance.payload_projection;
                 self.values.items[value].payload_taken = provenance.payload_taken;
+                self.values.items[value].payload_in_box = provenance.payload_in_box;
             }
         }
 
@@ -4468,10 +4544,16 @@ const Certifier = struct {
         }
     }
 
+    /// Every erased call's closure and reuse source denote one allocation: both
+    /// resolve to the same root. The reuse source need not be that root, because
+    /// a committed reread (design.md "Field Takes From Dying Aggregates") is an
+    /// alias that holds a unit of its own; the ledger walk checks which local
+    /// has the unit a transfer moves.
     fn certifyErasedCallOwnerUses(self: *Certifier) CertifyError!void {
         for (self.erased_call_owner_checks.items) |check| {
-            const expected = self.erased_owners.reuseSource(self.store, self.layouts, check.closure);
-            if (check.reuse_source == expected) continue;
+            const closure_root = self.erased_owners.reuseSource(self.store, self.layouts, check.closure);
+            const source_root = self.erased_owners.reuseSource(self.store, self.layouts, check.reuse_source);
+            if (closure_root == source_root) continue;
             self.current_stmt = check.stmt;
             return self.fail(
                 "erased call closure local {d} and reuse source local {d} do not denote the same allocation",
@@ -4526,6 +4608,8 @@ const Certifier = struct {
 
         // A take must be the only observation of the hidden capture address:
         // on the unique path its bytes no longer own the values they encode.
+        // A borrowed load of words that own nothing (a dynamic record's
+        // descriptor and table words) observes none of those values.
         const CaptureReads = struct {
             arg: LIR.LocalId,
             count: usize = 0,
@@ -4558,7 +4642,10 @@ const Certifier = struct {
             }
             if (first_visit) try self.erased_owners.noteStmt(self.store, self.layouts, current_stmt.*);
             if (first_visit) if (capture_reads) |*reads| {
-                body_clone.forEachStmtRead(self.store, current_stmt.*, reads, CaptureReads.note);
+                const owns_nothing = current_stmt.* == .assign_low_level and
+                    current_stmt.assign_low_level.op == .erased_capture_load_borrowed and
+                    !self.isRc(current_stmt.assign_low_level.target);
+                if (!owns_nothing) body_clone.forEachStmtRead(self.store, current_stmt.*, reads, CaptureReads.note);
             };
             switch (current_stmt.*) {
                 .assign_ref => |assign| {
@@ -5857,7 +5944,7 @@ const Certifier = struct {
         self.current_sig = self.sigs.get(proc_id);
         self.current_proc_body = body;
         _ = self.state_arena.reset(.retain_capacity);
-        self.current_return_local = null;
+        self.returned_locals.clearRetainingCapacity();
         self.values.clearRetainingCapacity();
         self.provenance_interner.clearRetainingCapacity();
         _ = self.lender_arena.reset(.retain_capacity);
@@ -5870,27 +5957,19 @@ const Certifier = struct {
         var proc_stmts = std.ArrayList(LIR.CFStmtId).empty;
         defer proc_stmts.deinit(self.allocator);
         try arc_solve.collectProcStatements(self.allocator, self.store, body, &proc_stmts);
-        var return_local_mismatch = false;
-        for (proc_stmts.items) |stmt_id| {
-            const stmt = self.store.getCFStmtImmediate(stmt_id);
-            if (stmt.* != .ret) continue;
-            if (self.current_return_local) |expected| {
-                if (expected != stmt.ret.value) {
-                    return_local_mismatch = true;
-                    break;
-                }
-            } else {
-                self.current_return_local = stmt.ret.value;
-            }
-        }
-        if (return_local_mismatch) self.current_return_local = null;
+        try self.certifyReadSlotRows(proc, proc_stmts.items);
         const published_outcomes = self.sigs.outcomesOf(self.current_sig);
         if (published_outcomes.len != 0) {
             self.current_stmt = body;
-            const return_local = self.current_return_local orelse
-                return self.fail("outcome-specialized proc did not have one exact return local", .{});
-            if (!self.isRc(return_local) or (self.layouts.getLayout(proc.ret_layout).tag != .tag_union and proc.dyn_result.get() != return_local)) {
-                return self.fail("outcome-specialized proc did not return an RC-bearing top-level tag union", .{});
+            const returns_tag_union = self.layouts.getLayout(proc.ret_layout).tag == .tag_union;
+            for (proc_stmts.items) |stmt_id| {
+                const stmt = self.store.getCFStmtImmediate(stmt_id);
+                if (stmt.* != .ret) continue;
+                const returned = stmt.ret.value;
+                if (!self.isRc(returned) or (!returns_tag_union and proc.dyn_result.get() != returned)) {
+                    return self.fail("outcome-specialized proc did not return an RC-bearing top-level tag union", .{});
+                }
+                try self.returned_locals.put(self.allocator, returned, {});
             }
             const params = self.store.getLocalSpan(proc.args);
             var previous: ?u32 = null;
@@ -6136,8 +6215,12 @@ const Certifier = struct {
     /// value they reach, and every value still holding a unit or claims (so
     /// an uncarried one is still found).
     fn mergeFrameRecord(self: *Certifier, frame: *const State, region: u32, record_state: *const State) Allocator.Error!State {
-        // Frames are stored forked, so a copy shares their tree.
+        // Frames are stored forked, so a copy shares their tree. The copy
+        // takes one record's facts about its values, which other records of
+        // the same walk may not share, so it is no fork of the frame and
+        // what it proves live must not be cached under the frame's id.
         var merged = frame.*;
+        merged.mayEndLives();
         self.value_reach_seen.clearRetainingCapacity();
         self.value_reach_stack.clearRetainingCapacity();
         var bound = record_state.local_value.iterator();
@@ -6179,6 +6262,7 @@ const Certifier = struct {
             }
         }
         merged.result_discriminant = record_state.result_discriminant;
+        merged.result_witness = record_state.result_witness;
         merged.unique = false;
         return merged;
     }
@@ -6380,9 +6464,17 @@ const Certifier = struct {
             }
             // Check the constructor on the emitted path, never the solver's
             // witness. Any other write invalidates the previous tag.
-            if (self.current_return_local) |return_local| {
+            if (self.returned_locals.count() != 0) {
                 if (body_clone.writtenLocal(stmt.*)) |target| {
-                    if (target == return_local) state.result_discriminant = .of(body_clone.constructedDiscriminant(self.store, stmt.*));
+                    if (self.returned_locals.contains(target)) {
+                        if (body_clone.constructedDiscriminant(self.store, stmt.*)) |discriminant| {
+                            state.result_discriminant = .of(discriminant);
+                            state.result_witness = target;
+                        } else if (state.result_witness == target) {
+                            state.result_discriminant = .none;
+                            state.result_witness = null;
+                        }
+                    }
                 }
             }
             if (state.outcomeDiscriminantCount() != 0) {
@@ -6406,6 +6498,7 @@ const Certifier = struct {
             switch (stmt.*) {
                 .assign_ref => |assign| {
                     try self.validateResidualShellFields(&state, assign);
+                    try self.rejectHoleRead(assign.target, body_clone.refOpSource(assign.op));
                     switch (assign.op.kind) {
                         .local => {
                             if (assign.target != assign.op.source) {
@@ -6423,7 +6516,7 @@ const Certifier = struct {
                             try state.setVariantDiscriminant(assign.target, source_value);
                         },
                         .field => {
-                            try self.requireBoxReleaseStamp(assign.target, assign.op, self.store.stmtRowOrDefault(assign.extra));
+                            const in_box = try self.checkBoxReleaseStamp(assign.target, assign.op, self.store.stmtRowOrDefault(assign.extra));
                             try self.bindPayloadReadWithShell(
                                 &state,
                                 assign.target,
@@ -6431,6 +6524,7 @@ const Certifier = struct {
                                 arc_dismantle.encodeProjection(assign.op).?,
                                 self.store.stmtRowOrDefault(assign.extra).take_kind,
                                 null,
+                                in_box,
                                 self.store.getU32Span(self.store.stmtRowOrDefault(assign.extra).residual_shell_absent_fields),
                             );
                         },
@@ -6441,9 +6535,10 @@ const Certifier = struct {
                             arc_dismantle.encodeProjection(assign.op).?,
                             self.store.stmtRowOrDefault(assign.extra).take_kind,
                             assign.op.tag_discriminant,
+                            false,
                         ),
                         .tag_payload_struct => {
-                            try self.requireBoxReleaseStamp(assign.target, assign.op, self.store.stmtRowOrDefault(assign.extra));
+                            const in_box = try self.checkBoxReleaseStamp(assign.target, assign.op, self.store.stmtRowOrDefault(assign.extra));
                             try self.bindPayloadRead(
                                 &state,
                                 assign.target,
@@ -6451,6 +6546,7 @@ const Certifier = struct {
                                 arc_dismantle.encodeProjection(assign.op).?,
                                 self.store.stmtRowOrDefault(assign.extra).take_kind,
                                 assign.op.tag_discriminant,
+                                in_box,
                             );
                         },
                         inline .list_reinterpret, .nominal => try self.bindSameValue(&state, assign.target, assign.op.source),
@@ -6477,7 +6573,7 @@ const Certifier = struct {
                 .assign_call => |assign| {
                     const plan = self.store.stmtRowOrDefault(assign.extra).frame_call;
                     if (plan != .ordinary) try self.checkFrameCall(plan, assign);
-                    try self.applyCall(&state, assign.target, self.sigs.get(assign.proc), assign.args, assign.next);
+                    try self.applyCall(&state, assign.target, assign.proc, self.sigs.get(assign.proc), assign.args, assign.next);
                     cursor = assign.next;
                 },
                 .assign_call_erased => |assign_stmt| {
@@ -6491,7 +6587,7 @@ const Certifier = struct {
                     if (pending_borrow) try self.consumeUnit(&state, closure_value, assign.closure);
                     // A transferring call moves one unit of its closure's
                     // allocation into the callee; any other call borrows it.
-                    try self.applyCall(&state, assign_stmt.target, arc_sig.RcSig.all_owned, assign.args, assign_stmt.next);
+                    try self.applyCall(&state, assign_stmt.target, null, arc_sig.RcSig.all_owned, assign.args, assign_stmt.next);
                     if (assign.reuse_closure) try self.consumeUnit(&state, owner_value, owner);
                     cursor = assign_stmt.next;
                 },
@@ -6567,14 +6663,19 @@ const Certifier = struct {
                         if (assign.mode == .initialize_join_param and
                             value != no_value and
                             state.balanceOf(value) == 0 and
-                            !assign.borrowed and
+                            switch (assign.param_unit) {
+                                .moved => true,
+                                .retained => self.values.items[value].payload_taken,
+                                .borrowed => false,
+                            } and
                             try self.tryClaim(&state, value))
                         {
-                            // A take crossing into its explicit join cell
+                            // A field moving into its explicit join cell
                             // settles here, so later residual releases cannot
-                            // claim the transferred field first. A write ARC
-                            // stamped borrowed takes nothing: the parameter
-                            // borrows through its container.
+                            // claim the transferred field first, and so does
+                            // a retained one that a take already moved out of
+                            // its container. Any other field a retained or
+                            // borrowed write reads stays in its container.
                             try state.addBalance(value, 1);
                         }
                         if (self.isRc(assign.target)) {
@@ -6601,7 +6702,11 @@ const Certifier = struct {
                     }
                     try self.checkDynamicRcHelper(rc.value, rc.rc);
                     const value = try self.requireLive(&state, rc.value);
-                    try state.addBalance(value, std.math.cast(i32, rc.count) orelse return error.OutOfMemory);
+                    if (value != no_value and self.values.items[value].payload_supply) {
+                        try self.supplyContainerUnit(&state, value, rc.count);
+                    } else {
+                        try state.addBalance(value, std.math.cast(i32, rc.count) orelse return error.OutOfMemory);
+                    }
                     cursor = rc.next;
                 },
                 .decref => |rc| {
@@ -6619,7 +6724,43 @@ const Certifier = struct {
                     cursor = rc.next;
                 },
                 .dyn => |dyn_stmt| {
-                    try self.applyDyn(&state, dyn_stmt.target, self.store.stmtRow(dyn_stmt.data));
+                    const op = self.store.stmtRow(dyn_stmt.data);
+                    try self.applyDyn(&state, dyn_stmt.target, op);
+                    switch (op) {
+                        // A descriptor read of a call result's discriminant
+                        // refines that call's outcomes, as a layout read does.
+                        .tag_discriminant => |read| {
+                            const target = dyn_stmt.target.?;
+                            const source_value = try self.requireAggregateRepresentation(&state, read.base);
+                            try state.removeOutcomeDiscriminant(target);
+                            if (source_value != no_value and
+                                !self.values.items[source_value].call_outcomes.isEmpty())
+                            {
+                                try state.setOutcomeDiscriminant(target, source_value);
+                            }
+                        },
+                        .frame_alloc,
+                        .erased_slot,
+                        .table_entry,
+                        .copy,
+                        .field_addr,
+                        .list_item_addr,
+                        .box_payload_addr,
+                        .tag_payload_addr,
+                        .record,
+                        .record_update,
+                        .tag,
+                        .list,
+                        .box,
+                        .eq,
+                        .hash,
+                        .inspect,
+                        .call_erased,
+                        .closure,
+                        .view,
+                        .adapt,
+                        => {},
+                    }
                     cursor = dyn_stmt.next;
                 },
                 .decref_if_initialized => |rc| {
@@ -6843,12 +6984,8 @@ const Certifier = struct {
                     const record = self.records.getPtr(jump_stmt.target) orelse {
                         return self.fail("jump to join {d} before its definition", .{@backingInt(jump_stmt.target)});
                     };
-                    if (self.current_return_local) |return_local| {
-                        const target_stmt = self.store.getCFStmtImmediate(record.body);
-                        if (target_stmt.* == .ret and target_stmt.ret.value == return_local) {
-                            try self.applyOutcomeRestitution(&state);
-                        }
-                    }
+                    const target_stmt = self.store.getCFStmtImmediate(record.body);
+                    if (target_stmt.* == .ret) try self.applyOutcomeRestitution(&state, target_stmt.ret.value);
                     try self.processJump(work, segment.walk, &state, jump_stmt.target);
                     return;
                 },
@@ -6859,14 +6996,12 @@ const Certifier = struct {
                     {
                         if (self.current_origin_join) |join_id| {
                             if (self.records.getPtr(join_id)) |record| {
-                                restitution_applied_at_terminal_join = record.body == cursor and
-                                    self.current_return_local != null and
-                                    ret_stmt.value == self.current_return_local.?;
+                                restitution_applied_at_terminal_join = record.body == cursor;
                             }
                         }
                     }
                     if (!restitution_applied_at_terminal_join) {
-                        try self.applyOutcomeRestitution(&state);
+                        try self.applyOutcomeRestitution(&state, ret_stmt.value);
                     }
                     if (self.isRc(ret_stmt.value)) {
                         const value = try self.requireLive(&state, ret_stmt.value);
@@ -6912,8 +7047,10 @@ const Certifier = struct {
     /// A take releases the slot it leaves exactly when that slot is boxable
     /// (a field its source's product shape marks, or a `payload_boxable` tag
     /// payload), and then moves the value into storage of the target's own:
-    /// the slot's box does not outlive the take.
-    fn requireBoxReleaseStamp(self: *Certifier, target: LIR.LocalId, op: LIR.RefOp, extra: LIR.RefExtra) CertifyError!void {
+    /// the slot's box does not outlive the take. A supply read of such a slot
+    /// would raise the value in the box and not the box, which is what the
+    /// slot holds. Returns whether the read leaves its value in such a slot.
+    fn checkBoxReleaseStamp(self: *Certifier, target: LIR.LocalId, op: LIR.RefOp, extra: LIR.RefExtra) CertifyError!bool {
         const boxable = switch (op.kind) {
             .field => self.store.getLocal(op.source).product != .none and
                 arc_dismantle.ProductFields.of(self.store, self.layouts, op.source).?.at(op.index).boxable,
@@ -6925,7 +7062,12 @@ const Certifier = struct {
             self.diag.context_proc = self.current_proc;
             return self.fail("read {d} of dynamic value {d} disagrees with its slot on releasing a recursion box", .{ op.index, @backingInt(op.source) });
         }
-        if (!extra.releases_recursion_box) return;
+        if (boxable and extra.take_kind == .supply) {
+            self.diag.context_local = op.source;
+            self.diag.context_proc = self.current_proc;
+            return self.fail("supply read of boxable slot {d} of dynamic value {d} raises no recursion box", .{ op.index, @backingInt(op.source) });
+        }
+        if (!extra.releases_recursion_box) return boxable;
         if (self.store.getLocal(target).dyn) |dyn| {
             if (dyn.storage == .view) {
                 self.diag.context_local = target;
@@ -6933,14 +7075,16 @@ const Certifier = struct {
                 return self.fail("take of boxable slot {d} of dynamic value {d} binds a view of the box it releases", .{ op.index, @backingInt(op.source) });
             }
         }
+        return false;
     }
 
-    fn bindPayloadRead(self: *Certifier, state: *State, target: LIR.LocalId, source: LIR.LocalId, projection: arc_dismantle.Projection, take_kind: LIR.TakeKind, tag_discriminant: ?u32) CertifyError!void {
-        return self.bindPayloadReadWithShell(state, target, source, projection, take_kind, tag_discriminant, self.store.getU32Span(LIR.U32Span.empty()));
+    fn bindPayloadRead(self: *Certifier, state: *State, target: LIR.LocalId, source: LIR.LocalId, projection: arc_dismantle.Projection, take_kind: LIR.TakeKind, tag_discriminant: ?u32, in_box: bool) CertifyError!void {
+        return self.bindPayloadReadWithShell(state, target, source, projection, take_kind, tag_discriminant, in_box, self.store.getU32Span(LIR.U32Span.empty()));
     }
 
-    /// `shell` names the target's ownership slots a struct or tag union view
-    /// no longer holds; see `validateResidualShellFields`.
+    /// `in_box` is `ValueInfo.payload_in_box`. `shell` names the target's
+    /// ownership slots a struct or tag union view no longer holds; see
+    /// `validateResidualShellFields`.
     fn bindPayloadReadWithShell(
         self: *Certifier,
         state: *State,
@@ -6949,6 +7093,7 @@ const Certifier = struct {
         projection: arc_dismantle.Projection,
         take_kind: LIR.TakeKind,
         tag_discriminant: ?u32,
+        in_box: bool,
         shell: anytype,
     ) CertifyError!void {
         if (!self.isRc(target) and self.isRc(source)) {
@@ -7025,7 +7170,7 @@ const Certifier = struct {
             }
         }
         if (!self.isRc(target)) return;
-        if (source_value != no_value and take_kind == .none) try self.requireFieldUntaken(state, source_value, source, target, projection, shell);
+        if (source_value != no_value and take_kind != .take) try self.requireFieldUntaken(state, source_value, source, target, projection, shell);
         const value = if (source_value == no_value)
             try self.bindBorrowedFromImplicitLive(state, target)
         else
@@ -7034,6 +7179,8 @@ const Certifier = struct {
         info.payload_source = source_value;
         info.payload_projection = projection;
         info.payload_taken = take_kind == .take;
+        info.payload_supply = take_kind == .supply;
+        info.payload_in_box = in_box;
     }
 
     /// A default edge proves a variant when the explicit arms name every
@@ -7083,6 +7230,301 @@ const Certifier = struct {
         }
         return listed.eql(required);
     }
+
+    /// Whether a direct call's borrowed position `index` reads none of the
+    /// refcounted slots of `arg`, an inline aggregate: the callee's row names
+    /// none of them. Such a position reads only the argument's inline bytes,
+    /// like a scalar field read, so it needs the argument's representation
+    /// rather than a live unit (design.md "Borrowed Read Slots").
+    fn lendsOnlyRepresentation(
+        self: *Certifier,
+        callee: ?LIR.LirProcSpecId,
+        callee_sig: arc_sig.RcSig,
+        index: usize,
+        arg: LIR.LocalId,
+    ) Allocator.Error!bool {
+        const direct = callee orelse return false;
+        if (index >= arc_sig.tracked_param_count or callee_sig.paramMode(index) != .borrowed) return false;
+        std.debug.assert(!self.paramHoldsHole(direct, index));
+        if (!self.isRc(arg) or !self.isInlineAggregateRepresentation(arg)) return false;
+        const slots = self.directReadSlots(direct, index, arg) orelse return false;
+        const refcounted = try arc_read_slots.refcountedSlots(self.allocator, self.layouts, self.store.getLocal(arg).layout_idx);
+        return slots & refcounted == 0;
+    }
+
+    /// Whether a direct callee's parameter `index` holds a demand hole. The
+    /// callee reads only the bytes it is passed there, never an allocation
+    /// they name (`rejectHoleRead` checks its body), so the argument needs to
+    /// be bound but not live (design.md "Specialization By Demand").
+    fn paramHoldsHole(self: *const Certifier, callee: LIR.LirProcSpecId, index: usize) bool {
+        const params = self.store.getLocalSpan(self.store.getProcSpecImmediate(callee).args);
+        if (index >= GuardedList.borrowLen(params)) return false;
+        return self.layouts.layoutHoldsHole(self.store.getLocal(GuardedList.at(params, index)).layout_idx);
+    }
+
+    /// The value of an argument whose bytes the callee reads and whose
+    /// allocations it never does.
+    fn requireBoundBytes(self: *Certifier, state: *const State, local: LIR.LocalId) CertifyError!ValueId {
+        if (!self.isRc(local)) return no_value;
+        const value = state.valueOf(local);
+        if (value == no_value) return self.fail("use of unbound demand hole argument {d}", .{@backingInt(local)});
+        return value;
+    }
+
+    /// The allocations a value holding a demand hole names may already be
+    /// released, so no counted value may be read out of one.
+    fn rejectHoleRead(self: *Certifier, target: LIR.LocalId, source: LIR.LocalId) CertifyError!void {
+        if (!self.isRc(target) or !self.layouts.layoutHoldsHole(self.store.getLocal(source).layout_idx)) return;
+        self.diag.context_local = source;
+        self.diag.context_proc = self.current_proc;
+        self.diag.context_stmt = self.current_stmt;
+        return self.fail("refcounted local {d} was read out of local {d}, which holds a demand hole", .{ @backingInt(target), @backingInt(source) });
+    }
+
+    /// The read-slot row of a direct callee's borrowed position `index`, in
+    /// the slot coordinates of `arg`. A row counts the slots of the callee's
+    /// parameter layout, so an argument of any other layout lends every
+    /// slot.
+    fn directReadSlots(self: *Certifier, callee: LIR.LirProcSpecId, index: usize, arg: LIR.LocalId) ?u64 {
+        const params = self.store.getLocalSpan(self.store.getProcSpecImmediate(callee).args);
+        if (index >= GuardedList.borrowLen(params)) return null;
+        if (self.store.getLocal(GuardedList.at(params, index)).layout_idx != self.store.getLocal(arg).layout_idx) return null;
+        return self.sigs.paramReadSlots(callee, index);
+    }
+
+    /// A borrowed call position lends the callee the stored units of every
+    /// slot it may read: `read_slots`, or every slot when null. A slot whose
+    /// unit the caller has already taken must be one the callee never reads
+    /// (design.md "Borrowed Read Slots").
+    fn requireLentSlotsHeld(
+        self: *Certifier,
+        state: *State,
+        arg: LIR.LocalId,
+        value: ValueId,
+        read_slots: ?u64,
+        position: usize,
+    ) CertifyError!void {
+        if (value == no_value) return;
+        const count = self.layouts.ownershipSlotCount(self.store.getLocal(arg).layout_idx);
+        if (count == 0) return;
+        try self.settleNegativeClaims(state);
+        var container = value;
+        var first: u32 = 0;
+        var steps: usize = 0;
+        while (self.viewParent(state, container) orelse self.unionViewParent(state, container)) |view| {
+            steps += 1;
+            if (steps > self.values.items.len) return self.fail("struct view chain contained a cycle", .{});
+            first += view.first;
+            container = view.parent;
+        }
+        if (state.claimsOf(container).isEmpty()) return;
+        const required = try self.requiredClaims(container) orelse return;
+        if (state.balanceOf(container) == 1 and state.conditionalConditionOf(container) == null and
+            self.values.items[container].payload_source != no_value and
+            try self.parentUnit(state, container, try self.valueWalkScratch(), null, .observe)) return;
+        const units: u32 = @intCast(@max(state.balanceOf(container), 1));
+        var slot = first;
+        while (slot < first + count) : (slot += 1) {
+            if (!required.contains(slot)) continue;
+            if (state.claimCount(container, slot) < units) continue;
+            const relative = slot - first;
+            if (read_slots) |slots| {
+                if (relative < 64 and (slots & (@as(u64, 1) << @intCast(relative))) == 0) continue;
+            }
+            self.diag.context_local = arg;
+            self.diag.context_proc = self.current_proc;
+            self.diag.context_stmt = self.current_stmt;
+            return self.fail(
+                "borrowed call position {d} may read slot {d} of local {d} after its stored unit was taken",
+                .{ position, relative, @backingInt(arg) },
+            );
+        }
+    }
+
+    /// Each read-slot row of the current signature names every refcounted
+    /// slot its parameter's body reads: the slots of each field it reads,
+    /// and the read slots of each borrowed position it forwards the
+    /// parameter to, which no callee lends back. A list field read copies
+    /// only the field's saved descriptor, so the list it binds reads the
+    /// field's slots wherever it is used for more than that representation.
+    /// Any other use of the parameter or of an alias of it may read every
+    /// slot.
+    fn certifyReadSlotRows(self: *Certifier, proc: LIR.LirProcSpec, proc_stmts: []const LIR.CFStmtId) CertifyError!void {
+        const rows = self.sigs.readSlotsOf(self.current_proc);
+        if (rows.len == 0) return;
+        const params = self.store.getLocalSpan(proc.args);
+        var aliases = std.AutoHashMapUnmanaged(u32, void).empty;
+        defer aliases.deinit(self.allocator);
+        var list_reads = std.AutoHashMapUnmanaged(u32, u64).empty;
+        defer list_reads.deinit(self.allocator);
+        for (rows) |row| {
+            if (self.current_sig.paramMode(row.position) != .borrowed) continue;
+            if (row.position >= GuardedList.borrowLen(params)) return self.fail("read-slot row named absent parameter position {d}", .{row.position});
+            const param = GuardedList.at(params, row.position);
+            if (arc_read_slots.trackedSlotCount(self.store, self.layouts, param) == null) {
+                return self.fail("read-slot row named parameter position {d}, which is no tracked struct", .{row.position});
+            }
+            const param_layout = self.store.getLocal(param).layout_idx;
+            const refcounted = try arc_read_slots.refcountedSlots(self.allocator, self.layouts, param_layout);
+            aliases.clearRetainingCapacity();
+            try aliases.put(self.allocator, @backingInt(param), {});
+            while (true) {
+                var added = false;
+                for (proc_stmts) |stmt_id| {
+                    const stmt = self.store.getCFStmtImmediate(stmt_id);
+                    if (stmt.* != .assign_ref or stmt.assign_ref.op.kind != .local) continue;
+                    if (!aliases.contains(@backingInt(stmt.assign_ref.op.source))) continue;
+                    // An alias of another layout already reads every slot.
+                    if (self.store.getLocal(stmt.assign_ref.target).layout_idx != param_layout) continue;
+                    if ((try aliases.getOrPut(self.allocator, @backingInt(stmt.assign_ref.target))).found_existing) continue;
+                    added = true;
+                }
+                if (!added) break;
+            }
+            // A list field read out of the struct copies only the field's
+            // saved descriptor. The list reads the field's slots where it is
+            // used for more than that representation.
+            list_reads.clearRetainingCapacity();
+            while (true) {
+                var added = false;
+                for (proc_stmts) |stmt_id| {
+                    const stmt = self.store.getCFStmtImmediate(stmt_id);
+                    if (stmt.* != .assign_ref) continue;
+                    const assign = stmt.assign_ref;
+                    if (!self.isListRepresentation(assign.target)) continue;
+                    const slots: u64 = if (aliases.contains(@backingInt(assign.op.source)) and assign.op.kind == .field)
+                        arc_read_slots.fieldSlots(
+                            self.layouts,
+                            self.store.getLocal(assign.op.source).layout_idx,
+                            assign.op.index,
+                            self.store.getLocal(assign.target).layout_idx,
+                        )
+                    else if (list_reads.get(@backingInt(assign.op.source))) |source_slots| switch (assign.op.kind) {
+                        .local, .list_reinterpret, .nominal => source_slots,
+                        .field, .discriminant, .tag_payload, .tag_payload_struct => continue,
+                    } else continue;
+                    const entry = try list_reads.getOrPut(self.allocator, @backingInt(assign.target));
+                    if (!entry.found_existing) entry.value_ptr.* = 0;
+                    if (entry.value_ptr.* | slots == entry.value_ptr.*) continue;
+                    entry.value_ptr.* |= slots;
+                    added = true;
+                }
+                if (!added) break;
+            }
+            for (proc_stmts) |stmt_id| {
+                self.current_stmt = stmt_id;
+                const stmt = self.store.getCFStmtImmediate(stmt_id).*;
+                const read: u64 = switch (stmt) {
+                    .assign_ref => |assign| blk: {
+                        if (list_reads.get(@backingInt(assign.op.source))) |slots| {
+                            break :blk switch (assign.op.kind) {
+                                .local, .list_reinterpret, .nominal => if (self.isListRepresentation(assign.target)) 0 else slots,
+                                .field, .discriminant, .tag_payload, .tag_payload_struct => slots,
+                            };
+                        }
+                        if (!aliases.contains(@backingInt(assign.op.source))) continue;
+                        break :blk switch (assign.op.kind) {
+                            .local => if (self.store.getLocal(assign.target).layout_idx == param_layout) continue else ~@as(u64, 0),
+                            .field => if (self.isListRepresentation(assign.target)) 0 else arc_read_slots.fieldSlots(
+                                self.layouts,
+                                self.store.getLocal(assign.op.source).layout_idx,
+                                assign.op.index,
+                                self.store.getLocal(assign.target).layout_idx,
+                            ),
+                            .discriminant, .tag_payload, .tag_payload_struct, .list_reinterpret, .nominal => ~@as(u64, 0),
+                        };
+                    },
+                    .assign_call => |call| blk: {
+                        const args = self.store.getLocalSpan(call.args);
+                        const callee_sig = self.sigs.get(call.proc);
+                        const callee_params = self.store.getLocalSpan(self.store.getProcSpecImmediate(call.proc).args);
+                        var read: u64 = 0;
+                        for (0..GuardedList.borrowLen(args)) |position| {
+                            const arg = GuardedList.at(args, position);
+                            if (list_reads.get(@backingInt(arg))) |slots| read |= slots;
+                            if (!aliases.contains(@backingInt(arg))) continue;
+                            const bit = arc_sig.paramBit(position) orelse {
+                                read = ~@as(u64, 0);
+                                continue;
+                            };
+                            const lent_back = callee_sig.ret_mode == .borrowed and (callee_sig.ret_lenders & bit) != 0;
+                            const same_layout = position < GuardedList.borrowLen(callee_params) and
+                                self.store.getLocal(GuardedList.at(callee_params, position)).layout_idx == param_layout;
+                            read |= if (lent_back or !same_layout)
+                                ~@as(u64, 0)
+                            else
+                                self.sigs.paramReadSlots(call.proc, position) orelse ~@as(u64, 0);
+                        }
+                        break :blk read;
+                    },
+                    .assign_low_level => |assign| blk: {
+                        const args = self.store.getLocalSpan(assign.args);
+                        const consumes = self.store.stmtRow(assign.rc_effect).consume_args;
+                        const representation = assign.op.representationArgs() & ~consumes;
+                        var read: u64 = 0;
+                        for (0..GuardedList.borrowLen(args)) |position| {
+                            const arg = GuardedList.at(args, position);
+                            if (aliases.contains(@backingInt(arg))) read = ~@as(u64, 0);
+                            const slots = list_reads.get(@backingInt(arg)) orelse continue;
+                            const representation_only = position < 64 and
+                                (representation & (@as(u64, 1) << @intCast(position))) != 0;
+                            if (!representation_only) read |= slots;
+                        }
+                        break :blk read;
+                    },
+                    .init_uninitialized,
+                    .assign_literal,
+                    .assign_call_erased,
+                    .assign_packed_erased_fn,
+                    .assign_list,
+                    .assign_struct,
+                    .assign_tag,
+                    .store_struct,
+                    .store_tag,
+                    .set_local,
+                    .debug,
+                    .expect,
+                    .expect_err,
+                    .dyn,
+                    .runtime_error,
+                    .comptime_exhaustiveness_failed,
+                    .incref,
+                    .decref,
+                    .decref_if_initialized,
+                    .free,
+                    .switch_stmt,
+                    .switch_initialized_payload,
+                    .str_match,
+                    .str_match_set,
+                    .join,
+                    .jump,
+                    .ret,
+                    .crash,
+                    => blk: {
+                        var probe = AliasMention{ .aliases = &aliases, .list_reads = &list_reads };
+                        body_clone.forEachStmtRead(self.store, stmt, &probe, AliasMention.note);
+                        break :blk probe.read;
+                    },
+                };
+                if (read & refcounted & ~row.slots != 0) {
+                    return self.fail("parameter position {d} reads refcounted slots its read-slot row omits", .{row.position});
+                }
+            }
+        }
+    }
+
+    /// The slots a statement reads through the aliases of a parameter and
+    /// the lists read out of its fields.
+    const AliasMention = struct {
+        aliases: *const std.AutoHashMapUnmanaged(u32, void),
+        list_reads: *const std.AutoHashMapUnmanaged(u32, u64),
+        read: u64 = 0,
+
+        fn note(self: *AliasMention, local: LIR.LocalId) void {
+            if (self.aliases.contains(@backingInt(local))) self.read = ~@as(u64, 0);
+            if (self.list_reads.get(@backingInt(local))) |slots| self.read |= slots;
+        }
+    };
 
     /// An RC-bearing projection read observes the stored unit behind the
     /// projected field. Once a take has spent that unit on this path (settled,
@@ -7356,6 +7798,7 @@ const Certifier = struct {
         self: *Certifier,
         state: *State,
         target: LIR.LocalId,
+        callee: ?LIR.LirProcSpecId,
         callee_sig: arc_sig.RcSig,
         args: LIR.LocalSpan,
         next: LIR.CFStmtId,
@@ -7376,8 +7819,7 @@ const Certifier = struct {
         // while it still reads its borrowed ones.
         for (0..GuardedList.borrowLen(arg_locals)) |index| {
             if (callee_sig.paramMode(index) != .owned) continue;
-            const arg = GuardedList.at(arg_locals, index);
-            const value = try self.requireLive(state, arg);
+            const value = try self.requireLive(state, GuardedList.at(arg_locals, index));
             if (index < arg_values_buffer.len) arg_values_buffer[index] = value;
         }
         if (restitutable_mask != 0) {
@@ -7395,32 +7837,44 @@ const Certifier = struct {
         for (0..GuardedList.borrowLen(arg_locals)) |index| {
             const arg = GuardedList.at(arg_locals, index);
             if (!self.isRc(arg)) continue;
-            switch (callee_sig.paramMode(index)) {
-                .owned => {
-                    const value = if (index < arg_values_buffer.len)
-                        arg_values_buffer[index]
-                    else
-                        state.valueOf(arg);
-                    const bit = arc_sig.paramBit(index);
-                    if (bit != null and (restitutable_mask & bit.?) != 0) {
-                        var mutations = std.ArrayList(OwnershipMutation).empty;
-                        defer mutations.deinit(self.allocator);
-                        try self.consumeUnitRecording(state, value, arg, &mutations);
-                        receipts_buffer[index] = .{
-                            .value = value,
-                            .mutations = try self.lender_arena.allocator().dupe(OwnershipMutation, mutations.items),
-                        };
-                    } else {
-                        try self.consumeUnit(state, value, arg);
-                    }
-                },
-                .borrowed => {},
+            if (callee_sig.paramMode(index) != .owned) continue;
+            const value = if (index < arg_values_buffer.len)
+                arg_values_buffer[index]
+            else
+                state.valueOf(arg);
+            const bit = arc_sig.paramBit(index);
+            if (bit != null and (restitutable_mask & bit.?) != 0) {
+                var mutations = std.ArrayList(OwnershipMutation).empty;
+                defer mutations.deinit(self.allocator);
+                try self.consumeUnitRecording(state, value, arg, &mutations);
+                receipts_buffer[index] = .{
+                    .value = value,
+                    .mutations = try self.lender_arena.allocator().dupe(OwnershipMutation, mutations.items),
+                };
+            } else {
+                try self.consumeUnit(state, value, arg);
             }
         }
         // Positions past the tracked count are always owned.
         for (0..@min(GuardedList.borrowLen(arg_locals), arg_values_buffer.len)) |index| {
             if (callee_sig.paramMode(index) != .borrowed) continue;
-            arg_values_buffer[index] = try self.requireLive(state, GuardedList.at(arg_locals, index));
+            const arg = GuardedList.at(arg_locals, index);
+            if (callee) |direct| if (self.paramHoldsHole(direct, index)) {
+                arg_values_buffer[index] = try self.requireBoundBytes(state, arg);
+                continue;
+            };
+            arg_values_buffer[index] = if (try self.lendsOnlyRepresentation(callee, callee_sig, index, arg))
+                try self.requireAggregateRepresentation(state, arg)
+            else
+                try self.requireLive(state, arg);
+            if (!self.isRc(arg)) continue;
+            try self.requireLentSlotsHeld(
+                state,
+                arg,
+                arg_values_buffer[index],
+                if (callee) |direct| self.directReadSlots(direct, index, arg) else null,
+                index,
+            );
         }
 
         var target_value: ValueId = no_value;
@@ -7472,6 +7926,22 @@ const Certifier = struct {
                 receipts_buffer[0..receipt_len],
             );
             const refinement = try arc_solve.findOutcomeRefinement(self.allocator, self.store, self.layouts, target, next, callee_sig.outcomes, .skipped);
+            if (refinement) |switch_stmt| {
+                // A unit only some outcomes of the default arm hand back is
+                // lost on the paths that do.
+                const branches = self.store.getCFSwitchBranches(self.store.getCFStmtImmediate(switch_stmt).switch_stmt.branches);
+                var conflict = arc_sig.defaultOutcomeConflict(outcomes, branches);
+                while (conflict != 0) : (conflict &= conflict - 1) {
+                    const position: usize = @ctz(conflict);
+                    if (!receipts[position].unitless) {
+                        return self.fail("outcomes reaching one switch arm disagree on returning argument position {d}", .{position});
+                    }
+                }
+            } else for (receipts, 0..) |receipt, position| {
+                if ((restitutable_mask & arc_sig.paramBit(position).?) != 0 and !receipt.unitless) {
+                    return self.fail("no switch refines the outcome that returns argument position {d}", .{position});
+                }
+            }
             const info = &self.values.items[target_value];
             info.call_outcomes = callee_sig.outcomes;
             info.call_restitution = receipts;
@@ -8016,7 +8486,7 @@ const CertifyTest = struct {
         defer self.allocator.free(rc_local);
         for (0..self.store.localCount()) |index| {
             const lir_local = self.store.getLocal(@fromBackingInt(@intCast(@as(u32, @intCast(index)))));
-            rc_local[index] = self.layouts.layoutContainsRefcounted(self.layouts.getLayout(lir_local.layout_idx));
+            rc_local[index] = self.layouts.layoutIsCounted(lir_local.layout_idx);
         }
         return certifyUniqueArgs(self.allocator, &self.store, &self.layouts, rc_local, arc_sig.SigTable.all_owned, &self.diag);
     }
@@ -8835,6 +9305,52 @@ test "certify rejects a second acquisition from an empty erased shell" {
     try testing.expect(std.mem.find(u8, f.diag.message(), "only be taken once") != null);
 }
 
+/// An erased worker that reads its capture pointer twice: a borrowed load
+/// into a local of `first_layout`, then a take of a string record.
+fn certifyCaptureTakeAfterBorrowedLoad(f: *CertifyTest, first_layout: layout_mod.Idx) (Allocator.Error || CertifyError)!void {
+    const owner = try f.local(try f.layouts.insertErasedCallable());
+    const capture = try f.local(.opaque_ptr);
+    const args = try f.store.addLocalSpan(&.{ capture, owner });
+    const first = try f.local(first_layout);
+    const record = try f.local(.str);
+    const take_op = LIR.LowLevel.erased_capture_take;
+    const take = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = record,
+        .op = take_op,
+        .args = args,
+        .rc_effect = try f.store.addRcEffect(take_op.rcEffect()),
+        .next = try f.decrefStmt(owner, f.store.getLocal(owner).layout_idx, try f.ret(record)),
+    } }, .test_fixture);
+    const load_op = LIR.LowLevel.erased_capture_load_borrowed;
+    const body = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = first,
+        .op = load_op,
+        .args = args,
+        .rc_effect = try f.store.addRcEffect(load_op.rcEffect()),
+        .next = take,
+    } }, .test_fixture);
+    const plan = try f.store.internErasedCallArgsPlan(&f.layouts, &.{});
+    const proc = f.store.getProcSpecPtr(try f.addProc(&.{ capture, owner }, body, .str));
+    proc.abi = .erased_callable;
+    proc.erased_capture_arg = .of(capture);
+    proc.erased_reuse_arg = .of(owner);
+    proc.erased_call_args = .of(plan);
+    try f.certify();
+}
+
+test "certify accepts a capture take beside a borrowed load of words that own nothing" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try certifyCaptureTakeAfterBorrowedLoad(&f, .opaque_ptr);
+}
+
+test "certify rejects a capture take beside a borrowed load of refcounted captures" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try testing.expectError(error.Certification, certifyCaptureTakeAfterBorrowedLoad(&f, .str));
+    try testing.expect(std.mem.find(u8, f.diag.message(), "exclusive use of the capture pointer") != null);
+}
+
 test "certify rejects releasing a transferred deferred call's owner again" {
     var f = try CertifyTest.init(testing.allocator);
     defer f.deinit();
@@ -8943,6 +9459,63 @@ test "certify accepts erased call reuse from a transparent outer owner" {
     try f.certify();
 }
 
+/// Certify a procedure that calls its closure parameter through an alias and
+/// then calls the parameter itself, transferring a unit at each call. The
+/// alias holds a unit of its own only when `retained`.
+fn certifyAliasThenOwnerTransfers(f: *CertifyTest, retained: bool) CertifyError!void {
+    const erased_callable = try f.layouts.insertErasedCallable();
+    const owner = try f.local(erased_callable);
+    const alias = try f.local(erased_callable);
+    const first = try f.local(erased_callable);
+    const result = try f.local(erased_callable);
+    const arg_plan = try f.store.internErasedCallArgsPlan(&f.layouts, &.{});
+    var next = try f.ret(result);
+    next = try f.store.addCFStmt(.{ .assign_call_erased = .{
+        .target = result,
+        .data = try f.store.addStmtRow(LIR.ErasedCallData, .{
+            .closure = owner,
+            .args = LIR.LocalSpan.empty(),
+            .arg_plan = arg_plan,
+            .reuse_closure = true,
+            .reuse_source = .some(owner),
+        }),
+        .next = next,
+    } }, .test_fixture);
+    next = try f.decrefStmt(first, erased_callable, next);
+    next = try f.store.addCFStmt(.{ .assign_call_erased = .{
+        .target = first,
+        .data = try f.store.addStmtRow(LIR.ErasedCallData, .{
+            .closure = alias,
+            .args = LIR.LocalSpan.empty(),
+            .arg_plan = arg_plan,
+            .reuse_closure = true,
+            .reuse_source = .some(alias),
+        }),
+        .next = next,
+    } }, .test_fixture);
+    if (retained) next = try f.increfStmt(alias, erased_callable, next);
+    const body = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = alias,
+        .op = .local(owner),
+        .next = next,
+    } }, .test_fixture);
+    _ = try f.addProc(&.{owner}, body, erased_callable);
+    try f.certify();
+}
+
+test "certify accepts an erased call transferring an alias's own unit" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try certifyAliasThenOwnerTransfers(&f, true);
+}
+
+test "certify rejects an erased call transferring a unit its alias does not hold" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try testing.expectError(error.Certification, certifyAliasThenOwnerTransfers(&f, false));
+    try testing.expect(std.mem.find(u8, f.diag.message(), "do not denote the same allocation") == null);
+}
+
 test "erased owner resolution re-derives a reuse source that became an alias" {
     var f = try CertifyTest.init(testing.allocator);
     defer f.deinit();
@@ -8977,7 +9550,6 @@ test "erased owner resolution re-derives a reuse source that became an alias" {
         .next = closure_assign,
     } }, .test_fixture);
     const proc_id = try f.addProc(&.{owner}, body, erased_callable);
-    try testing.expectError(error.Certification, f.certify());
 
     var scratch = erased_owner.Scratch.init(f.allocator);
     defer scratch.deinit();
@@ -10230,6 +10802,62 @@ test "certify rejects dismantling a payload view in a join after its only unit w
     try testing.expect(std.mem.find(u8, f.diag.message(), "use of dead refcounted local") != null);
 }
 
+/// A payload view of `tag_value` enters a join with a retain after the write,
+/// and the join's body releases both the parameter and the whole tag.
+fn buildPayloadViewEnteringJoin(f: *CertifyTest, param_unit: LIR.JoinParamUnit) Allocator.Error!void {
+    const tag_layout = try f.layouts.putTagUnion(&[_]layout_mod.Idx{
+        try f.layouts.ensureZstLayout(),
+        f.pair_str,
+    });
+    const tag_value = try f.local(tag_layout);
+    const view = try f.local(f.pair_str);
+    const state = try f.local(f.pair_str);
+    const result = try f.local(.i64);
+
+    const join_id = f.freshJoinPointId();
+    const ret = try f.ret(result);
+    const assign_result = try f.assignI64(result, ret);
+    const release_tag = try f.decrefStmt(tag_value, tag_layout, assign_result);
+    const release_state = try f.decrefStmt(state, f.pair_str, release_tag);
+    const jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const retain = try f.increfStmt(state, f.pair_str, jump);
+    const initialize = try f.store.addCFStmt(.{ .set_local = .{
+        .target = state,
+        .value = view,
+        .mode = .initialize_join_param,
+        .param_unit = param_unit,
+        .next = retain,
+    } }, .test_fixture);
+    const join_stmt = try f.store.addCFStmt(.{ .join = .{
+        .id = join_id,
+        .params = try f.store.addLocalSpan(&.{state}),
+        .body = release_state,
+        .remainder = initialize,
+    } }, .test_fixture);
+    const body = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = view,
+        .op = .tagPayloadStruct(tag_value, 1, 1),
+        .next = join_stmt,
+    } }, .test_fixture);
+    _ = try f.addProc(&.{tag_value}, body, .i64);
+}
+
+test "certify keeps a tag whole when a view of its payload enters a join retained" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try buildPayloadViewEnteringJoin(&f, .retained);
+    errdefer std.debug.print("{s}\n", .{f.diag.message()});
+    try f.certify();
+}
+
+test "certify rejects releasing a tag whole after its payload moved into a join" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try buildPayloadViewEnteringJoin(&f, .moved);
+    try testing.expectError(error.Certification, f.certify());
+    try testing.expect(std.mem.find(u8, f.diag.message(), "whole release of partially dismantled") != null);
+}
+
 test "certify a field borrow after dismantling one of a projected record's two units" {
     try checkProjectedRecordBorrow(false);
 }
@@ -11459,6 +12087,142 @@ test "certify rejects a dismantled record moved whole without a retained surplus
     try testing.expect(std.mem.find(u8, f.diag.message(), "partially dismantled") != null);
 }
 
+fn supplyFieldStmt(f: *CertifyTest, target: LIR.LocalId, source: LIR.LocalId, field_idx: u32, next: LIR.CFStmtId) Allocator.Error!LIR.CFStmtId {
+    return try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = target,
+        .op = .field(source, field_idx),
+        .extra = try f.store.addOptionalStmtRow(LIR.RefExtra, .{
+            .take_kind = .supply,
+        }),
+        .next = next,
+    } }, .test_fixture);
+}
+
+const KeptFieldShape = enum {
+    /// The container raises its kept field, moves its original unit into
+    /// the holder, reads the kept field again, and releases its residual.
+    sound,
+    /// The container also releases the field it gave up.
+    releases_given_up,
+    /// The kept field is supplied twice.
+    supplied_twice,
+    /// The kept field is retained through an ordinary read.
+    unstamped,
+};
+
+/// `holder = { pair }` while `pair.0` is read afterwards: a whole-move site
+/// that keeps field 0 and gives field 1 up (design.md "Field Takes From
+/// Dying Aggregates").
+fn keptFieldSite(shape: KeptFieldShape) (CertifyError || error{ TestExpectedError, TestUnexpectedError, TestUnexpectedResult })!void {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    const holder_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = f.pair_str },
+    });
+    const pair = try f.local(f.pair_str);
+    const kept = try f.local(.str);
+    const again = try f.local(.str);
+    const residual = try f.local(.str);
+    const given_up = try f.local(.str);
+    const holder = try f.local(holder_layout);
+
+    var body = try f.ret(holder);
+    if (shape == .releases_given_up) {
+        body = try f.decrefStmt(given_up, .str, body);
+        body = try takeFieldStmt(&f, given_up, pair, 1, body);
+    }
+    body = try f.decrefStmt(residual, .str, body);
+    body = try takeFieldStmt(&f, residual, pair, 0, body);
+    body = try fieldReadStmt(&f, again, pair, 0, body);
+    body = try f.store.addCFStmt(.{ .assign_struct = .{
+        .target = holder,
+        .fields = try f.store.addLocalSpan(&.{pair}),
+        .next = body,
+    } }, .test_fixture);
+    body = try f.increfStmt(kept, .str, body);
+    body = if (shape == .unstamped) try fieldReadStmt(&f, kept, pair, 0, body) else try supplyFieldStmt(&f, kept, pair, 0, body);
+    if (shape == .supplied_twice) {
+        const kept_again = try f.local(.str);
+        body = try f.increfStmt(kept_again, .str, body);
+        body = try supplyFieldStmt(&f, kept_again, pair, 0, body);
+    }
+    _ = try f.addProc(&.{pair}, body, holder_layout);
+
+    switch (shape) {
+        .sound => try f.certify(),
+        .releases_given_up, .supplied_twice, .unstamped => try testing.expectError(error.Certification, f.certify()),
+    }
+}
+
+test "certify a whole-move site that raises only the field its container keeps" {
+    try keptFieldSite(.sound);
+}
+
+test "certify rejects a whole-move site whose container also releases the field it gave up" {
+    try keptFieldSite(.releases_given_up);
+}
+
+test "certify rejects a field supplied twice and released once" {
+    try keptFieldSite(.supplied_twice);
+}
+
+test "certify rejects a kept field raised through an ordinary read" {
+    try keptFieldSite(.unstamped);
+}
+
+/// Two owners of one record each raise field 0, move their original unit into
+/// a holder of their own, and release field 0. `owned_units` is how many whole
+/// units the record starts with, and `releases` how often field 0 is released.
+fn twoKeptFieldSites(owned_units: u16, releases: usize) (CertifyError || error{ TestExpectedError, TestUnexpectedError })!void {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    const holder_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = f.pair_str },
+    });
+    const pair = try f.local(f.pair_str);
+    const returned = try f.local(holder_layout);
+
+    var body = try f.ret(returned);
+    for (0..releases) |_| {
+        const residual = try f.local(.str);
+        body = try f.decrefStmt(residual, .str, body);
+        body = try takeFieldStmt(&f, residual, pair, 0, body);
+    }
+    const dropped = try f.local(holder_layout);
+    body = try f.decrefStmt(dropped, holder_layout, body);
+    for ([_]LIR.LocalId{ returned, dropped }) |holder| {
+        const kept = try f.local(.str);
+        body = try f.store.addCFStmt(.{ .assign_struct = .{
+            .target = holder,
+            .fields = try f.store.addLocalSpan(&.{pair}),
+            .next = body,
+        } }, .test_fixture);
+        body = try f.increfStmt(kept, .str, body);
+        body = try supplyFieldStmt(&f, kept, pair, 0, body);
+    }
+    for (1..owned_units) |_| body = try f.increfStmt(pair, f.pair_str, body);
+    _ = try f.addProc(&.{pair}, body, holder_layout);
+
+    if (owned_units == 2 and releases == 2) {
+        try f.certify();
+    } else {
+        try testing.expectError(error.Certification, f.certify());
+    }
+}
+
+test "certify two owners of one record that each raise the same kept field" {
+    try twoKeptFieldSites(2, 2);
+}
+
+test "certify rejects two whole moves of a record that owns one unit" {
+    try twoKeptFieldSites(1, 2);
+}
+
+test "certify rejects a kept field two owners raise unless it is released exactly twice" {
+    try twoKeptFieldSites(2, 1);
+    try twoKeptFieldSites(2, 3);
+}
+
 test "certify complete projections spend exactly the retained units" {
     for ([_]bool{ false, true }) |tagged| {
         for (0..3) |retains| {
@@ -12299,6 +13063,120 @@ test "certify rejects an outcome-specialized return without an exact discriminan
         f.diag.message(),
         "outcome-specialized return lacked an exact current result discriminant witness",
     ) != null);
+}
+
+test "certify rejects an outcome-specialized return witnessed only through another returned local" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+
+    const result_layout = try f.layouts.putTagUnion(&[_]layout_mod.Idx{ .str, .str });
+    const choose = try f.local(.i64);
+    const text = try f.local(.str);
+    const witnessed = try f.local(result_layout);
+    const unwitnessed = try f.local(result_layout);
+
+    const returns_witnessed = try f.store.addCFStmt(.{ .assign_tag = .{
+        .target = witnessed,
+        .variant_index = 0,
+        .discriminant = 0,
+        .payload = text,
+        .next = try f.ret(witnessed),
+    } }, .test_fixture);
+    const returns_other = try f.store.addCFStmt(.{ .assign_tag = .{
+        .target = witnessed,
+        .variant_index = 0,
+        .discriminant = 0,
+        .payload = text,
+        .next = try f.ret(unwitnessed),
+    } }, .test_fixture);
+    const body = try f.store.addCFStmt(.{ .switch_stmt = .{
+        .cond = choose,
+        .branches = try f.store.addCFSwitchBranches(&.{.{ .value = 1, .body = returns_witnessed }}),
+        .default_branch = returns_other,
+        .continuation = null,
+    } }, .test_fixture);
+    _ = try f.addProc(&.{ choose, unwitnessed }, try f.assignStr(text, body), result_layout);
+
+    const sigs = [_]arc_sig.RcSig{.{ .outcomes = .{ .start = 0, .len = 1 } }};
+    const outcomes = [_]arc_sig.Outcome{.{ .discriminant = 0, .restituted_params = 0 }};
+    try testing.expectError(error.Certification, f.certifyWith(.{
+        .sigs = &sigs,
+        .outcomes = &outcomes,
+    }));
+    try testing.expect(std.mem.find(
+        u8,
+        f.diag.message(),
+        "outcome-specialized return lacked an exact current result discriminant witness",
+    ) != null);
+}
+
+test "certify rejects an arm whose outcomes disagree on returning an argument" {
+    // The callee returns its string on outcomes 0 and 2 and consumes it on
+    // outcome 1. The caller names only outcome 0, so its default arm would
+    // lose the string whenever outcome 2 reaches it.
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    const result_layout = try f.layouts.putTagUnion(&[_]layout_mod.Idx{
+        try f.layouts.ensureZstLayout(),
+        .str,
+        try f.layouts.ensureZstLayout(),
+    });
+
+    const text = try f.local(.str);
+    const select = try f.local(.i64);
+    const returned = try f.local(result_layout);
+    var arms: [3]LIR.CFStmtId = undefined;
+    for (&arms, [_]?LIR.LocalId{ null, text, null }, 0..) |*arm, payload, discriminant| {
+        arm.* = try f.store.addCFStmt(.{ .assign_tag = .{
+            .target = returned,
+            .variant_index = @intCast(discriminant),
+            .discriminant = @intCast(discriminant),
+            .payload = payload,
+            .next = try f.ret(returned),
+        } }, .test_fixture);
+    }
+    const callee_body = try f.store.addCFStmt(.{ .switch_stmt = .{
+        .cond = select,
+        .branches = try f.store.addCFSwitchBranches(&.{ .{ .value = 0, .body = arms[0] }, .{ .value = 1, .body = arms[1] } }),
+        .default_branch = arms[2],
+    } }, .test_fixture);
+    const callee = try f.addProc(&.{ text, select }, callee_body, result_layout);
+
+    const argument = try f.local(.str);
+    const caller_select = try f.local(.i64);
+    const result = try f.local(result_layout);
+    const discriminant = try f.local(.u8);
+    const output = try f.local(.i64);
+    const restored = try f.decrefStmt(result, result_layout, try f.assignI64(output, try f.ret(output)));
+    const restored_arm = try f.decrefStmt(argument, .str, restored);
+    const default_arm = try f.decrefStmt(result, result_layout, try f.assignI64(output, try f.ret(output)));
+    const refine = try f.store.addCFStmt(.{ .switch_stmt = .{
+        .cond = discriminant,
+        .branches = try f.store.addCFSwitchBranches(&.{.{ .value = 0, .body = restored_arm }}),
+        .default_branch = default_arm,
+    } }, .test_fixture);
+    const read_discriminant = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = discriminant,
+        .op = .discriminant(result),
+        .next = refine,
+    } }, .test_fixture);
+    const call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = result,
+        .proc = callee,
+        .args = try f.store.addLocalSpan(&.{ argument, caller_select }),
+        .next = read_discriminant,
+    } }, .test_fixture);
+    _ = try f.addProc(&.{ argument, caller_select }, call, .i64);
+
+    const sigs = [_]arc_sig.RcSig{ .{ .outcomes = .{ .start = 0, .len = 3 } }, .{} };
+    const text_bit = arc_sig.paramBit(0).?;
+    const outcomes = [_]arc_sig.Outcome{
+        .{ .discriminant = 0, .restituted_params = text_bit },
+        .{ .discriminant = 1, .restituted_params = 0 },
+        .{ .discriminant = 2, .restituted_params = text_bit },
+    };
+    try testing.expectError(error.Certification, f.certifyWith(.{ .sigs = &sigs, .outcomes = &outcomes }));
+    try testing.expect(std.mem.find(u8, f.diag.message(), "disagree on returning argument position 0") != null);
 }
 
 // Outcome reachability is checked per procedure: a discriminant returned by an
@@ -13506,6 +14384,54 @@ test "certify dynamic product scalar reads preserve representation but not relea
     }
 }
 
+/// Reads the only refcounted slot of an owned dynamic parameter (a record's
+/// field, or a tag union's only payload) and releases the value read.
+fn certifySlotRelease(comptime slot: enum { field, payload }, boxable: bool, extra: LIR.RefExtra) CertifyError!void {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    const dynamic = try f.layouts.dynamicLayout();
+    const desc = try f.local(.opaque_ptr);
+    const container = try f.store.addLocal(.{
+        .layout_idx = dynamic,
+        .dyn = .{ .desc = desc, .storage = .param },
+        .product = if (slot == .payload) .none else try f.store.addStmtRow(LIR.ProductShape, .{
+            .layouts = try f.store.addU32Span(&.{@backingInt(dynamic)}),
+            .slots = try f.store.addU32Span(&.{ 0, 1 }),
+            .descriptors = try f.store.addLocalSpan(&.{desc}),
+            .boxable = try f.store.addU32Span(&.{@intFromBool(boxable)}),
+        }),
+    });
+    const value = try f.store.addLocal(.{ .layout_idx = dynamic, .dyn = .{ .desc = desc, .storage = .frame } });
+    const result = try f.local(.i64);
+    var read_extra = extra;
+    read_extra.payload_boxable = slot == .payload and boxable;
+    const release = try f.decrefStmt(value, dynamic, try f.assignI64(result, try f.ret(result)));
+    const read = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = value,
+        .op = if (slot == .field) .field(container, 0) else .tagPayloadStruct(container, 1, 1),
+        .extra = try f.store.addOptionalStmtRow(LIR.RefExtra, read_extra),
+        .next = release,
+    } }, .test_fixture);
+    _ = try f.addProc(&.{ desc, container }, read, .i64);
+    f.certify() catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        error.Certification => {
+            if (!boxable) std.debug.print("certification failed: {s}\n", .{f.diag.message()});
+            return err;
+        },
+    };
+}
+
+test "certify moves a boxable slot's unit only through the read that releases its recursion box" {
+    inline for (.{ .field, .payload }) |slot| {
+        try certifySlotRelease(slot, false, .{});
+        try certifySlotRelease(slot, true, .{ .take_kind = .take, .releases_recursion_box = true });
+        try testing.expectError(error.Certification, certifySlotRelease(slot, true, .{}));
+        try testing.expectError(error.Certification, certifySlotRelease(slot, true, .{ .take_kind = .take }));
+        try testing.expectError(error.Certification, certifySlotRelease(slot, true, .{ .take_kind = .supply }));
+    }
+}
+
 test "certify dynamic erased call retains the explicit ownership source across a join" {
     var f = try CertifyTest.init(testing.allocator);
     defer f.deinit();
@@ -13539,4 +14465,213 @@ test "certify dynamic erased call retains the explicit ownership source across a
     } }, .test_fixture);
     _ = try f.addProc(&.{owner}, body, callable);
     try f.certify();
+}
+
+test "certify rejects a refcounted read out of a value holding a demand hole" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+
+    const hole = try f.layouts.insertLayout(layout_mod.Layout.hole());
+    const shaped = try f.layouts.putStructFields(&.{
+        .{ .index = 0, .layout = try f.layouts.insertList(hole) },
+        .{ .index = 1, .layout = .str },
+    });
+    const param = try f.local(shaped);
+    const name = try f.local(.str);
+    const count = try f.local(.i64);
+    const one = try f.assignI64(count, try f.ret(count));
+    _ = try f.addProc(&.{param}, try fieldReadStmt(&f, name, param, 1, one), .i64);
+
+    const sigs = [_]arc_sig.RcSig{.{ .borrowed_params = 1 }};
+    try testing.expectError(error.Certification, f.certifyWith(.{ .sigs = &sigs }));
+    try testing.expect(std.mem.find(u8, f.diag.message(), "which holds a demand hole") != null);
+}
+
+/// Certifies `caller() { pair = {a, b}; x = take pair.0; release x;
+/// n = helper(pair); y = take pair.1; release y; n }`, where `helper`
+/// borrows the pair and reads field `helper_reads`, under a signature
+/// table that gives `helper` the read-slot row `row_slots`, if any.
+fn certifyBorrowedCallAfterTake(f: *CertifyTest, helper_reads: u32, row_slots: ?u64) CertifyError!void {
+    const param = try f.local(f.pair_str);
+    const read = try f.local(.str);
+    const read_count = try f.local(.i64);
+    const helper_ret = try f.ret(read_count);
+    const helper_one = try f.assignI64(read_count, helper_ret);
+    const helper_body = try fieldReadStmt(f, read, param, helper_reads, helper_one);
+    const helper = try f.addProc(&.{param}, helper_body, .i64);
+
+    const a = try f.local(.str);
+    const b = try f.local(.str);
+    const pair = try f.local(f.pair_str);
+    const x = try f.local(.str);
+    const y = try f.local(.str);
+    const count = try f.local(.i64);
+    const ret = try f.ret(count);
+    const release_y = try f.decrefStmt(y, .str, ret);
+    const take_y = try takeFieldStmt(f, y, pair, 1, release_y);
+    const call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = count,
+        .proc = helper,
+        .args = try f.store.addLocalSpan(&.{pair}),
+        .next = take_y,
+    } }, .test_fixture);
+    const release_x = try f.decrefStmt(x, .str, call);
+    const take_x = try takeFieldStmt(f, x, pair, 0, release_x);
+    const make_pair = try f.store.addCFStmt(.{ .assign_struct = .{
+        .target = pair,
+        .fields = try f.store.addLocalSpan(&.{ a, b }),
+        .next = take_x,
+    } }, .test_fixture);
+    const assign_b = try f.assignStr(b, make_pair);
+    const body = try f.assignStr(a, assign_b);
+    _ = try f.addProc(&.{}, body, .i64);
+
+    var sigs: [2]arc_sig.RcSig = .{ .{}, .{} };
+    sigs[@backingInt(helper)] = .{ .borrowed_params = 1 };
+    const rows = [_]arc_sig.ParamReadSlots{.{ .position = 0, .slots = row_slots orelse 0 }};
+    var spans: [2]arc_sig.ReadSlotSpan = .{ .empty, .empty };
+    if (row_slots != null) spans[@backingInt(helper)] = .{ .start = 0, .len = 1 };
+    return certifyStore(f.allocator, &f.store, &f.layouts, .{
+        .sigs = &sigs,
+        .read_slots = &rows,
+        .read_slot_spans = &spans,
+    }, &.{}, &f.diag);
+}
+
+test "certify accepts a borrowed call after a take of a field its callee never reads" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try certifyBorrowedCallAfterTake(&f, 1, 0b10);
+}
+
+test "certify flags a borrowed call after a take of a field its callee's row names" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try testing.expectError(error.Certification, certifyBorrowedCallAfterTake(&f, 0, 0b01));
+    try testing.expect(std.mem.find(u8, f.diag.message(), "may read slot 0") != null);
+}
+
+test "certify flags a borrowed call after a take when the callee has no read-slot row" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try testing.expectError(error.Certification, certifyBorrowedCallAfterTake(&f, 1, null));
+    try testing.expect(std.mem.find(u8, f.diag.message(), "may read slot 0") != null);
+}
+
+/// pair = {a, b}; x = pair.0 (take); release x; y = pair.1 (take); release y;
+/// helper(pair), whose body reads no field of its borrowed parameter.
+fn certifyBorrowedCallAfterEveryTake(f: *CertifyTest, row_slots: ?u64) CertifyError!void {
+    const param = try f.local(f.pair_str);
+    const read_count = try f.local(.i64);
+    const helper_ret = try f.ret(read_count);
+    const helper_body = try f.assignI64(read_count, helper_ret);
+    const helper = try f.addProc(&.{param}, helper_body, .i64);
+
+    const a = try f.local(.str);
+    const b = try f.local(.str);
+    const pair = try f.local(f.pair_str);
+    const x = try f.local(.str);
+    const y = try f.local(.str);
+    const count = try f.local(.i64);
+    const ret = try f.ret(count);
+    const call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = count,
+        .proc = helper,
+        .args = try f.store.addLocalSpan(&.{pair}),
+        .next = ret,
+    } }, .test_fixture);
+    const release_y = try f.decrefStmt(y, .str, call);
+    const take_y = try takeFieldStmt(f, y, pair, 1, release_y);
+    const release_x = try f.decrefStmt(x, .str, take_y);
+    const take_x = try takeFieldStmt(f, x, pair, 0, release_x);
+    const make_pair = try f.store.addCFStmt(.{ .assign_struct = .{
+        .target = pair,
+        .fields = try f.store.addLocalSpan(&.{ a, b }),
+        .next = take_x,
+    } }, .test_fixture);
+    const assign_b = try f.assignStr(b, make_pair);
+    const body = try f.assignStr(a, assign_b);
+    _ = try f.addProc(&.{}, body, .i64);
+
+    var sigs: [2]arc_sig.RcSig = .{ .{}, .{} };
+    sigs[@backingInt(helper)] = .{ .borrowed_params = 1 };
+    const rows = [_]arc_sig.ParamReadSlots{.{ .position = 0, .slots = row_slots orelse 0 }};
+    var spans: [2]arc_sig.ReadSlotSpan = .{ .empty, .empty };
+    if (row_slots != null) spans[@backingInt(helper)] = .{ .start = 0, .len = 1 };
+    return certifyStore(f.allocator, &f.store, &f.layouts, .{
+        .sigs = &sigs,
+        .read_slots = &rows,
+        .read_slot_spans = &spans,
+    }, &.{}, &f.diag);
+}
+
+test "certify accepts a borrowed call reading no stored slot of a container that gave every one away" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try certifyBorrowedCallAfterEveryTake(&f, 0);
+}
+
+test "certify flags a borrowed call without a read-slot row on a container that gave every stored slot away" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try testing.expectError(error.Certification, certifyBorrowedCallAfterEveryTake(&f, null));
+}
+
+test "certify flags a read-slot row that omits a slot its body reads" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try testing.expectError(error.Certification, certifyBorrowedCallAfterTake(&f, 0, 0b10));
+    try testing.expect(std.mem.find(u8, f.diag.message(), "read-slot row omits") != null);
+}
+
+/// Certifies `helper(pair) { r = pair.0; s = r; n = op(s); n }`, which borrows
+/// a pair of lists, under a read-slot row naming only slot 1.
+fn certifyListFieldUseOutsideRow(f: *CertifyTest, comptime op: LIR.LowLevel) CertifyError!void {
+    const list = try f.layouts.insertList(.i64);
+    const pair_list = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = list },
+        .{ .index = 1, .layout = list },
+    });
+    const param = try f.local(pair_list);
+    const read = try f.local(list);
+    const copy = try f.local(list);
+    const index = try f.local(.i64);
+    const result = try f.local(.i64);
+    const use = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = result,
+        .op = op,
+        .rc_effect = try f.store.addRcEffect(op.rcEffect()),
+        .args = try f.store.addLocalSpan(if (op == .list_get_unsafe) &.{ copy, index } else &.{copy}),
+        .next = try f.ret(result),
+    } }, .test_fixture);
+    const copy_list = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = copy,
+        .op = .local(read),
+        .next = use,
+    } }, .test_fixture);
+    const body = try f.assignI64(index, try fieldReadStmt(f, read, param, 0, copy_list));
+    const helper = try f.addProc(&.{param}, body, .i64);
+
+    var sigs: [1]arc_sig.RcSig = .{.{}};
+    sigs[@backingInt(helper)] = .{ .borrowed_params = 1 };
+    const rows = [_]arc_sig.ParamReadSlots{.{ .position = 0, .slots = 0b10 }};
+    const spans = [_]arc_sig.ReadSlotSpan{.{ .start = 0, .len = 1 }};
+    return certifyStore(f.allocator, &f.store, &f.layouts, .{
+        .sigs = &sigs,
+        .read_slots = &rows,
+        .read_slot_spans = &spans,
+    }, &.{}, &f.diag);
+}
+
+test "certify accepts a read-slot row that omits a list field its body only measures" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try certifyListFieldUseOutsideRow(&f, .list_len);
+}
+
+test "certify flags a read-slot row that omits a list field whose elements its body reads" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try testing.expectError(error.Certification, certifyListFieldUseOutsideRow(&f, .list_get_unsafe));
+    try testing.expect(std.mem.find(u8, f.diag.message(), "read-slot row omits") != null);
 }

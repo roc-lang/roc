@@ -188,6 +188,7 @@ pub const LirLoweringOptions = struct {
     target_usize: base.target.TargetUsize = base.target.TargetUsize.native,
     inline_mode: lir.CheckedPipeline.InlineMode = .none,
     spec_constr_clone_inlining: lir.CheckedPipeline.SpecConstrCloneInlining = .all_calls,
+    spec_constr_call_pattern_copies: lir.CheckedPipeline.SpecConstrCallPatternCopies = .beside_original,
     consume_dead_boxes: bool = false,
     /// Restore eligible stored constants as internal readonly static values,
     /// the way a linked output does.
@@ -197,6 +198,10 @@ pub const LirLoweringOptions = struct {
     /// enable: ARC mode specialization, scoped GVN, pure sinking, tag
     /// reachability, thread-confined counts and immortal string literals.
     optimized_lir: bool = false,
+    /// Use the LIR settings particular to `--opt=dev`: ownership signatures
+    /// independent of caller demand, stable site code keys and a zero `Dict`
+    /// seed, without uniqueness proofs, box reuse or branch expectations.
+    dev_lir: bool = false,
     /// Include backend symbol identities, which the compact LIR printer omits.
     dump_proc_identities: bool = false,
     prove_ranges: bool = false,
@@ -211,6 +216,9 @@ pub const LirLoweringOptions = struct {
     /// With `expected_report_title`, require exactly this many reports with
     /// that title, rather than at least one.
     expected_report_count: ?usize = null,
+    /// Receives everything the compile writes to stderr, such as compile-time
+    /// `dbg` output, in place of the test process's stderr.
+    stderr_out: ?*std.Io.Writer.Allocating = null,
     /// Receives the expression count of the lifted program handed to lambda-set
     /// solving, for tests that assert on post-check program growth.
     lifted_expr_count_out: ?*usize = null,
@@ -1276,8 +1284,14 @@ fn loweringTarget(opts: LirLoweringOptions) lir.CheckedPipeline.TargetConfig {
         .target_usize = opts.target_usize,
         .inline_mode = opts.inline_mode,
         .spec_constr_clone_inlining = opts.spec_constr_clone_inlining,
-        .prove_uniqueness = true,
+        .spec_constr_call_pattern_copies = opts.spec_constr_call_pattern_copies,
+        .prove_uniqueness = !opts.dev_lir,
         .specialize_arc_modes = opts.optimized_lir,
+        .owned_proc_signatures = opts.dev_lir,
+        .site_code_keys = opts.dev_lir,
+        .zero_dict_seed = opts.dev_lir,
+        .reuse_boxes = !opts.dev_lir,
+        .reads_branch_expectations = !opts.dev_lir,
         .scoped_gvn = opts.optimized_lir,
         .sink_pure = opts.optimized_lir,
         .tag_reachability = opts.optimized_lir,
@@ -1296,6 +1310,13 @@ fn loweringTarget(opts: LirLoweringOptions) lir.CheckedPipeline.TargetConfig {
     };
 }
 
+/// `CoreCtx.VTable.writeStderr` for a context whose `ctx` is the
+/// `LirLoweringOptions.stderr_out` writer.
+fn captureStderr(raw: ?*anyopaque, _: std.Io, data: []const u8) CoreCtx.StdioError!void {
+    const out: *std.Io.Writer.Allocating = @ptrCast(@alignCast(raw.?));
+    out.writer.writeAll(data) catch return error.IoError;
+}
+
 fn lowerAppPathToLir(
     gpa: std.mem.Allocator,
     app_path: []const u8,
@@ -1310,6 +1331,12 @@ fn lowerAppPathToLir(
 
     const builtin_modules = try sharedBuiltinModules();
 
+    var roc_ctx = CoreCtx.default(gpa, arena, std.testing.io);
+    if (opts.stderr_out) |out| {
+        roc_ctx.ctx = out;
+        roc_ctx.vtable.writeStderr = captureStderr;
+    }
+
     var coord = try Coordinator.init(
         gpa,
         if (opts.specialization_workers > 1) .multi_threaded else .single_threaded,
@@ -1318,7 +1345,7 @@ fn lowerAppPathToLir(
         builtin_modules,
         compiler_identity.compiler_compatibility_id,
         null,
-        CoreCtx.default(gpa, arena, std.testing.io),
+        roc_ctx,
         opts.specialization_strategy,
     );
     defer coord.deinit();

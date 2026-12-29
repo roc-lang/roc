@@ -1000,3 +1000,25 @@ test "a long operator chain and deeply nested lists are classified on a small st
     try expectTokenAt(tokens, first_use + 4, .parameter);
     try expectTokenAt(tokens, first_use + 4 * nesting_depth, .parameter);
 }
+
+test "extractSemanticTokens highlights header words as keywords only in the header" {
+    const allocator = std.testing.allocator;
+    const source = "app [main] {}\n\nmain = { app: platform }";
+
+    const info = try LineOffsets.init(allocator, source);
+    defer info.deinit();
+
+    const tokens = try semantic_tokens.extractSemanticTokens(allocator, source, &info);
+    defer allocator.free(tokens);
+
+    var header_app: ?u32 = null;
+    var body_platform: ?u32 = null;
+    for (tokens) |token| {
+        if (token.line == 0 and token.start_char == 0) header_app = token.token_type;
+        if (token.line == 2 and token.start_char == 14) body_platform = token.token_type;
+    }
+
+    try std.testing.expectEqual(@as(?u32, @backingInt(SemanticType.keyword)), header_app);
+    try std.testing.expect(body_platform != null);
+    try std.testing.expect(body_platform.? != @backingInt(SemanticType.keyword));
+}
