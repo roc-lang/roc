@@ -1234,6 +1234,10 @@ pub const BindingSchemeCodecRequirement = extern struct {
     requires_instantiation: u32,
     /// Persist the producer's classification for checked-environment rechecks.
     is_synthetic: u32,
+    /// Each use validates this relation at its own types, but nothing in the
+    /// binding's body reads its evidence, so it is no evidence parameter of
+    /// the scheme and no caller supplies it.
+    validation_only: u32,
 
     pub const SafeList = collections.SafeList(@This());
 };
@@ -5362,6 +5366,7 @@ pub fn recordBindingSchemeCodecRequirement(
     constraint_index: u32,
     requires_instantiation: bool,
     is_synthetic: bool,
+    validation_only: bool,
 ) std.mem.Allocator.Error!void {
     const entry = BindingSchemeCodecRequirement{
         .node_idx = @backingInt(node_idx),
@@ -5370,6 +5375,7 @@ pub fn recordBindingSchemeCodecRequirement(
         .constraint_index = constraint_index,
         .requires_instantiation = @intFromBool(requires_instantiation),
         .is_synthetic = @intFromBool(is_synthetic),
+        .validation_only = @intFromBool(validation_only),
     };
     const entries = self.binding_scheme_codec_requirements.items();
     const start = sortedNodeSlot(BindingSchemeCodecRequirement, entries, entry.node_idx);
@@ -5379,7 +5385,7 @@ pub fn recordBindingSchemeCodecRequirement(
             existing.receiver_var == entry.receiver_var and
             existing.constraint_index == entry.constraint_index)
         {
-            std.debug.assert(existing.requires_instantiation == entry.requires_instantiation and existing.is_synthetic == entry.is_synthetic);
+            std.debug.assert(existing.requires_instantiation == entry.requires_instantiation and existing.is_synthetic == entry.is_synthetic and existing.validation_only == entry.validation_only);
             return;
         }
     }
