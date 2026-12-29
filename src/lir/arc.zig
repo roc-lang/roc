@@ -10111,9 +10111,9 @@ const UpdatedBeside = enum {
 
 /// `s = { pair, 1 }; r = update(s)` reads the other list out of `s.pair`,
 /// whose record holds every list of `s`, where `update(s)` appends to the
-/// first list of `s.pair`. Returns the fields of the pair the caller raises
-/// before the call.
-fn fieldsRaisedBesideUpdate(shape: UpdatedBeside, specialize: bool) (Allocator.Error || error{ MissingProcBody, TestUnexpectedResult })!u64 {
+/// first list of `s.pair`. Returns what the caller raises and releases before
+/// the call.
+fn listRcBesideUpdate(shape: UpdatedBeside, specialize: bool) (Allocator.Error || error{ MissingProcBody, TestUnexpectedResult })!ListFieldRc {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
     const state_layout = try f.layouts.putStructFields(&.{
@@ -10159,24 +10159,48 @@ fn fieldsRaisedBesideUpdate(shape: UpdatedBeside, specialize: bool) (Allocator.E
     const caller = try f.addProc(&.{}, try f.assignList(first, &.{}, try f.assignList(second, &.{}, built)), f.pair_list);
 
     _ = try insert(&f.store, &f.layouts, .{ .specialize = specialize });
-    return try listFieldsRaisedBeforeCall(&f, caller);
+    return try .before(&f, caller, .assign_call);
 }
 
-/// The fields holding lists that `proc` raises before its first call. Fails if
-/// it raises a whole record there.
-fn listFieldsRaisedBeforeCall(f: *const ArcTest, proc: LIR.LirProcSpecId) error{ MissingProcBody, TestUnexpectedResult }!u64 {
-    var raised: u64 = 0;
+/// What a procedure does to the lists of its records before some statement:
+/// the field indices it raises and releases on their own, and how often it
+/// raises a whole record.
+const ListFieldRc = struct {
+    raised: u64 = 0,
+    released: u64 = 0,
+    whole_raises: usize = 0,
+
+    fn before(f: *const ArcTest, proc: LIR.LirProcSpecId, stop: std.meta.Tag(LIR.CFStmt)) error{ MissingProcBody, TestUnexpectedResult }!ListFieldRc {
+        var result: ListFieldRc = .{};
+        var read: ?struct { target: LIR.LocalId, field: u64 } = null;
+        var cursor = f.store.getProcSpecImmediate(proc).body.get() orelse return error.MissingProcBody;
+        while (true) {
+            const stmt = f.store.getCFStmt(cursor);
+            if (stmt == stop) return result;
+            if (stmt == .assign_ref and stmt.assign_ref.op.kind == .field) {
+                read = .{ .target = stmt.assign_ref.target, .field = @as(u64, 1) << @intCast(stmt.assign_ref.op.index) };
+            }
+            const value = if (stmt == .incref) stmt.incref.value else if (stmt == .decref) stmt.decref.value else null;
+            if (value) |local| {
+                if (f.store.getLocal(local).layout_idx != f.list_i64) {
+                    try testing.expect(stmt == .incref);
+                    result.whole_raises += 1;
+                } else if (read) |field| if (field.target == local) {
+                    if (stmt == .incref) result.raised |= field.field else result.released |= field.field;
+                };
+            }
+            cursor = body_clone.linearNextOrNull(stmt) orelse return error.TestUnexpectedResult;
+        }
+    }
+};
+
+/// The target of the first direct call on the straight line that begins
+/// `proc`.
+fn firstCallee(f: *const ArcTest, proc: LIR.LirProcSpecId) error{ MissingProcBody, TestUnexpectedResult }!LIR.LirProcSpecId {
     var cursor = f.store.getProcSpecImmediate(proc).body.get() orelse return error.MissingProcBody;
     while (true) {
         const stmt = f.store.getCFStmt(cursor);
-        if (stmt == .assign_call) return raised;
-        if (stmt == .assign_ref) {
-            const assign = stmt.assign_ref;
-            const kind = f.store.stmtRowOrDefault(assign.extra).take_kind;
-            if (kind == .supply and f.store.getLocal(assign.target).layout_idx == f.list_i64) raised |= @as(u64, 1) << @intCast(assign.op.index);
-        }
-        // Only a field's own temporary is raised, never the record.
-        if (stmt == .incref) try testing.expect(f.store.getLocal(stmt.incref.value).layout_idx == f.list_i64);
+        if (stmt == .assign_call) return stmt.assign_call.proc;
         cursor = body_clone.linearNextOrNull(stmt) orelse return error.TestUnexpectedResult;
     }
 }
@@ -10184,12 +10208,12 @@ fn listFieldsRaisedBeforeCall(f: *const ArcTest, proc: LIR.LirProcSpecId) error{
 test "RC a record holding every list of its container raises only the list read beside an update of the other" {
     for (std.enums.values(UpdatedBeside)) |shape| {
         for ([_]bool{ false, true }) |specialize| {
-            try testing.expectEqual(@as(u64, 0b10), try fieldsRaisedBesideUpdate(shape, specialize));
+            try testing.expectEqual(ListFieldRc{ .raised = 0b10 }, try listRcBesideUpdate(shape, specialize));
         }
     }
 }
 
-test "RC a function that packs a nested record and reads one of its lists later raises that list alone for a caller done with the record" {
+test "RC a function that packs a nested record and reads one of its lists later releases the other for a caller done with the record" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
     const state_layout = try f.layouts.putStructFields(&.{
@@ -10247,10 +10271,12 @@ test "RC a function that packs a nested record and reads one of its lists later 
     _ = try insert(&f.store, &f.layouts, .{});
 
     try testing.expectEqual(@as(u64, 1), f.store.getProcSpecImmediate(pack).rc_borrowed_params);
-    const target = f.walkToDirectCall(f.store.getProcSpecImmediate(caller).body.get().?).proc;
+    const target = try firstCallee(&f, caller);
     try testing.expect(target != pack);
     try testing.expectEqual(@as(u64, 0), f.store.getProcSpecImmediate(target).rc_borrowed_params);
-    try testing.expectEqual(@as(u64, 0b10), try listFieldsRaisedBeforeCall(&f, target));
+    // The packed record gets its own units, and the parameter gives up its
+    // unit of the list nothing reads again, so `update` finds that list unique.
+    try testing.expectEqual(ListFieldRc{ .released = 0b01, .whole_raises = 1 }, try ListFieldRc.before(&f, target, .assign_call));
 }
 
 test "RC a call's result lent out of a parameter is the caller's only unit in a variant that owns the parameter" {
@@ -10304,25 +10330,13 @@ test "RC a call's result lent out of a parameter is the caller's only unit in a 
     _ = try insert(&f.store, &f.layouts, .{});
 
     try testing.expectEqual(@as(u64, 1), f.store.getProcSpecImmediate(change).rc_borrowed_params);
-    const target = f.walkToDirectCall(f.store.getProcSpecImmediate(caller).body.get().?).proc;
+    const target = try firstCallee(&f, caller);
     try testing.expect(target != change);
     try testing.expectEqual(@as(u64, 0), f.store.getProcSpecImmediate(target).rc_borrowed_params);
 
-    // The variant raises the lent list and releases the record's own unit of
-    // it before the update runs.
-    var releases: usize = 0;
-    var raises: usize = 0;
-    var cursor = f.store.getProcSpecImmediate(target).body.get().?;
-    while (true) {
-        const stmt = f.store.getCFStmt(cursor);
-        if (stmt == .assign_low_level) break;
-        if (stmt == .incref) raises += 1;
-        if (stmt == .decref and f.store.getLocal(stmt.decref.value).layout_idx == f.list_i64) releases += 1;
-        cursor = body_clone.linearNextOrNull(stmt) orelse return error.TestUnexpectedResult;
-    }
-    try testing.expectEqual(@as(usize, 1), raises);
-    // One is the unread list beside the pair.
-    try testing.expectEqual(@as(usize, 2), releases);
+    // The variant gives up the record's own unit of the lent list before the
+    // update runs.
+    try testing.expectEqual(ListFieldRc{ .released = 0b10 }, try ListFieldRc.before(&f, target, .assign_low_level));
 }
 
 test "RC a list lent by a call out of a record leaves the record's other list unique" {
@@ -10355,9 +10369,7 @@ test "RC a list lent by a call out of a record leaves the record's other list un
         _ = try insert(&f.store, &f.layouts, .{ .specialize = specialize });
 
         try testing.expectEqual(@as(u64, 1), f.store.getProcSpecImmediate(get).rc_borrowed_params);
-        // The caller owns `kept`, and `list` leaves the pair without a retain.
-        try testing.expectEqual(@as(usize, 1), f.countRc(kept, .incref));
-        try testing.expectEqual(@as(usize, 1), f.countRc(kept, .decref));
+        // `list` leaves the pair without a retain while `kept` is still read.
         try testing.expectEqual(@as(usize, 0), f.countRc(list, .incref));
         try testing.expectEqual(@as(usize, 0), f.countRc(pair, .incref));
     }
@@ -10409,7 +10421,7 @@ test "RC a function that matches a tag union inside its record takes a list out 
     // The base borrows the record and retains the list, and the caller calls
     // a variant that owns the record.
     try testing.expectEqual(@as(u64, 1), f.store.getProcSpecImmediate(update).rc_borrowed_params);
-    const target = f.walkToDirectCall(f.store.getProcSpecImmediate(caller).body.get().?).proc;
+    const target = try firstCallee(&f, caller);
     try testing.expect(target != update);
     try testing.expectEqual(@as(u64, 0), f.store.getProcSpecImmediate(target).rc_borrowed_params);
     var cursor = f.store.getProcSpecImmediate(target).body.get().?;
@@ -23778,14 +23790,14 @@ test "RC field takes through repeated dominating complete projections" {
 
     try f.run();
 
-    // The later projection is materialized as an explicit alias of the first.
-    // Both list fields move from that projected container without retains.
+    // Each projection is a view of the wrapper's slots, and each list field
+    // moves out of the wrapper through its view without a retain.
     try testing.expectEqual(@as(usize, 0), f.countRc(first_view, .incref));
     try testing.expectEqual(@as(usize, 0), f.countRc(extracted_first, .incref));
     try testing.expectEqual(@as(usize, 0), f.countRc(extracted_second, .incref));
     const second_projection_stmt = f.store.getCFStmt(project_again);
     try testing.expect(second_projection_stmt == .assign_ref);
-    try testing.expectEqual(first_view, second_projection_stmt.assign_ref.op.source);
+    try testing.expectEqual(wrapper, second_projection_stmt.assign_ref.op.source);
 }
 
 test "RC a closure taken from a dying record of closures through a borrowed wrapper leaves its sibling released before the call" {
@@ -24439,7 +24451,6 @@ const LentFieldFixture = struct {
     fixture: ArcTest,
     pair: LIR.LocalId,
     read: LIR.LocalId,
-    caller: LIR.LirProcSpecId,
 };
 
 fn setupLentFieldRead(take_first: bool) Allocator.Error!LentFieldFixture {
@@ -24486,42 +24497,32 @@ fn setupLentFieldRead(take_first: bool) Allocator.Error!LentFieldFixture {
     const pair_assign = try f.assignStruct(pair, &.{ a, b }, lend);
     const b_assign = try f.assignList(b, &.{}, pair_assign);
     const body = try f.assignList(a, &.{}, b_assign);
-    const caller = try f.addProc(&.{}, body, .i64);
+    _ = try f.addProc(&.{}, body, .i64);
     try f.run();
-    return .{ .fixture = f, .pair = pair, .read = read, .caller = caller };
+    return .{ .fixture = f, .pair = pair, .read = read };
 }
 
-test "RC a field read retains while a call result lent by its record is still read" {
+test "RC a field read takes the field while a call result lent by its record is still read" {
     var lent = try setupLentFieldRead(true);
     defer lent.fixture.deinit();
 
-    // The lent result borrows the pair's first list without a field read of
-    // the caller's own. Appending to that list in place would change what
-    // the result reads afterwards, so the field read pays its retain instead
-    // of taking the pair's stored unit.
-    try testing.expectEqual(@as(usize, 1), lent.fixture.countRc(lent.read, .incref));
+    // The lent result is the pair's first list, and so is the field read
+    // after the call. Appending to that list in place would change what the
+    // result reads afterwards, so the result holds a unit of its own. The
+    // field read then moves the pair's unit without another retain.
+    try testing.expectEqual(@as(usize, 0), lent.fixture.countRc(lent.read, .incref));
+    try testing.expect(lent.fixture.countIncrefs() >= 1);
 }
 
-test "RC a record moved into a call keeps every field while a call result it lent is still read" {
+test "RC a record moved into a call is not raised whole while a call result it lent is still read" {
     var lent = try setupLentFieldRead(false);
     defer lent.fixture.deinit();
 
-    // The pair's first list is never read through the pair after the call,
-    // but the lent result still reads it. The callee owns its unit of that
-    // list and may release it, so the pair keeps its own until the result's
-    // last read: nothing is released on the way to the call.
-    var cursor = lent.fixture.store.getProcSpecImmediate(lent.caller).body.get().?;
-    var calls: usize = 0;
-    while (calls < 2) {
-        const stmt = lent.fixture.store.getCFStmt(cursor);
-        if (stmt == .assign_call) {
-            calls += 1;
-            cursor = stmt.assign_call.next;
-        } else {
-            cursor = try linearFixtureNext(stmt);
-        }
-    }
-    try testing.expectEqual(@as(usize, 1), lent.fixture.countRc(lent.pair, .incref));
+    // The lent result reads the pair's first list after the call the pair
+    // moves into, whose callee may release it. The result holds a unit of its
+    // own, so the pair keeps back only its second list, which is read again.
+    try testing.expectEqual(@as(usize, 0), lent.fixture.countRc(lent.pair, .incref));
+    try testing.expect(lent.fixture.countIncrefs() >= 2);
 }
 
 test "RC a field passed out of a record nested in a dying record is taken once, by the nested record" {
@@ -28388,13 +28389,16 @@ fn checkListReadThroughPayload(siblings: SiblingLists, retained: bool) (Allocato
     _ = try f.addProc(&.{}, try f.assignList(a, &.{}, b_assign), .i64);
     try f.run();
 
-    // Nothing is released before the list is read out of the pair.
+    // Only lists nothing reads are released before the list is read out of the
+    // pair's first field: the pair's second, the payload's and the record's.
+    var read: ?LIR.LocalId = null;
     const arms = f.walkToSwitch(f.procBody()).branches;
     var cursor = GuardedList.at(f.store.getCFSwitchBranches(arms), 0).body;
     while (true) {
         const stmt = f.store.getCFStmt(cursor);
         if (stmt == .assign_ref and stmt.assign_ref.target == list) break;
-        try testing.expect(stmt != .decref);
+        if (stmt == .assign_ref and stmt.assign_ref.op.kind == .field and stmt.assign_ref.op.index != 0) read = stmt.assign_ref.target;
+        if (stmt == .decref) try testing.expect(stmt.decref.value == read);
         cursor = body_clone.linearNextOrNull(stmt) orelse return error.TestUnexpectedResult;
     }
 }

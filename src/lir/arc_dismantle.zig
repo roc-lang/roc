@@ -6427,8 +6427,10 @@ fn computeInto(
                 // release a field nothing observes any more while it is still
                 // read, which needs those scalar reads observed too. A
                 // projected container holds the unit its root gives it, so it
-                // qualifies where its root is owned. Views and tag-union
-                // payload views keep their ordinary releases.
+                // qualifies where its root is owned, unless one of its reads
+                // is a projection of the same root, which the unit moves on
+                // to. Views and tag-union payload views keep their ordinary
+                // releases.
                 const holding_root: LIR.LocalId = if (materialized_as_alias)
                     local
                 else if (analysis.projected_root[@backingInt(local)].get()) |root|
@@ -6440,7 +6442,10 @@ fn computeInto(
                 // what it read is a field's last.
                 keeping_reads.clearRetainingCapacity();
                 if (is_param[candidate_index]) try collectKeepingReads(gpa, store, solution, &analysis, rc_local, local, candidate.reads.items, &keeping_reads);
-                const death_eligible = union_root == null and !entry.view and
+                const passes_unit_on = holding_root != local and for (candidate.reads.items) |read| {
+                    if (analysis.projected_root[@backingInt(read.target)].get() == @backingInt(holding_root)) break true;
+                } else false;
+                const death_eligible = union_root == null and !entry.view and !passes_unit_on and
                     (!solution.isBorrowed(local) or !solution.isBorrowed(holding_root) or keeping_reads.items.len != 0) and pieces.items.len < 64;
                 const shell_bit: u64 = if ((whole_move_sites.items.len != 0 or death_eligible) and pieces.items.len < 64) @as(u64, 1) << 63 else 0;
                 var ret_must: u64 = ~@as(u64, 0);
