@@ -3835,10 +3835,8 @@ const Inserter = struct {
         } else if (assign.op.kind == .field and self.ownership.isProjection(assign.target) and self.isBindingBorrowed(assign.target)) {
             // A complete projection of a container carries the same units as
             // the container, less the ones gone from it or never received.
-            switch (self.layouts.getLayout(self.store.getLocal(assign.target).layout_idx).tag) {
-                .struct_, .tag_union => {},
-                else => return,
-            }
+            const target_tag = self.layouts.getLayout(self.store.getLocal(assign.target).layout_idx).tag;
+            if (target_tag != .struct_ and target_tag != .tag_union) return;
             const source_unit = self.unitOf(assign.target);
             const container = self.dismantleFor(source_unit) orelse return;
             if (owned.contains(source_unit)) step.residual_shell_absent_mask = container.everyPiece() & ~owned.residualMask(source_unit);

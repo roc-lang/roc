@@ -2538,10 +2538,8 @@ fn partMoves(store: *const LirStore, layouts: *const layout_mod.Store, mask: u64
 
 /// Whether `stmt` is a direct call whose solved signature borrows `position`.
 fn isBorrowedCallPosition(store: *const LirStore, solution: *const arc_solve.Solution, stmt: LIR.CFStmtId, position: u8) bool {
-    return switch (store.getCFStmtImmediate(stmt).*) {
-        .assign_call => |call| solution.sigOf(call.proc).paramMode(position) == .borrowed,
-        else => false,
-    };
+    const node = store.getCFStmtImmediate(stmt);
+    return node.* == .assign_call and solution.sigOf(node.assign_call.proc).paramMode(position) == .borrowed;
 }
 
 const OperandSite = struct {

@@ -213,7 +213,17 @@ const Pass = struct {
                     .opaque_rc
                 else
                     .product,
-                else => if (layout_idx == .str)
+                .scalar,
+                .box,
+                .box_of_zst,
+                .list_of_zst,
+                .closure,
+                .erased_callable,
+                .zst,
+                .ptr,
+                .hole,
+                .dynamic,
+                => if (layout_idx == .str)
                     .str
                 else if (self.layouts.layoutContainsRefcounted(layout))
                     .opaque_rc
@@ -239,7 +249,7 @@ const Pass = struct {
             .plain, .opaque_rc => return null,
             .list, .str, .tag => 1,
             .product => ProductFields.of(self.store, self.layouts, local).?.slotCount(),
-            .unknown => unreachable,
+            .unknown => unreachable, // layoutKind settles every kind it returns
         };
         const entry: u32 = @intCast(self.entries.items.len);
         try self.entries.append(self.allocator, .{ .slot_count = @intCast(slot_count), .kind = kind });
@@ -459,7 +469,31 @@ const Pass = struct {
                 try self.takeSpan(extra.maybe_uninitialized_params);
                 try self.takeSpan(extra.maybe_uninitialized_conditions);
             },
-            else => try BodyClone.tryForEachStmtRead(store, stmt.*, self, Pass.take),
+            .init_uninitialized,
+            .assign_literal,
+            .assign_call_erased,
+            .assign_packed_erased_fn,
+            .assign_list,
+            .assign_tag,
+            .store_struct,
+            .store_tag,
+            .debug,
+            .expect,
+            .expect_err,
+            .dyn,
+            .runtime_error,
+            .comptime_exhaustiveness_failed,
+            .incref,
+            .decref,
+            .decref_if_initialized,
+            .free,
+            .switch_stmt,
+            .switch_initialized_payload,
+            .str_match,
+            .str_match_set,
+            .jump,
+            .crash,
+            => try BodyClone.tryForEachStmtRead(store, stmt.*, self, Pass.take),
         }
     }
 
@@ -468,10 +502,7 @@ const Pass = struct {
     /// queries answer zero for it, which states nothing: their answers only
     /// choose how a later operation on the list runs.
     fn measures(op: LIR.LowLevel) bool {
-        return switch (op) {
-            .list_len, .list_slack_unique, .list_owned_unique => true,
-            else => false,
-        };
+        return op == .list_len or op == .list_slack_unique or op == .list_owned_unique;
     }
 
     fn solve(self: *Pass) Allocator.Error!void {
@@ -574,7 +605,34 @@ const Pass = struct {
                 if (!changed) return;
                 assign.args = try self.store.addLocalSpan(self.operands.items);
             },
-            else => unreachable,
+            .init_uninitialized,
+            .assign_ref,
+            .assign_literal,
+            .assign_call_erased,
+            .assign_packed_erased_fn,
+            .assign_list,
+            .assign_tag,
+            .store_struct,
+            .store_tag,
+            .debug,
+            .expect,
+            .expect_err,
+            .dyn,
+            .runtime_error,
+            .comptime_exhaustiveness_failed,
+            .incref,
+            .decref,
+            .decref_if_initialized,
+            .free,
+            .switch_stmt,
+            .switch_initialized_payload,
+            .str_match,
+            .str_match_set,
+            .join,
+            .jump,
+            .ret,
+            .crash,
+            => unreachable, // `note` records only these four as sites
         }
         try self.splice(@backingInt(stmt_id), stmt);
     }
@@ -622,7 +680,7 @@ const Pass = struct {
         switch (self.localKind(local)) {
             .list, .str, .tag => {},
             .plain, .opaque_rc, .product => return,
-            .unknown => unreachable,
+            .unknown => unreachable, // layoutKind settles every kind it returns
         }
         const own = self.entries.items[self.index[@backingInt(local)]].use;
         if (own.read | own.measured != 0) return;
@@ -661,7 +719,32 @@ const Pass = struct {
     fn setNext(stmt: *LIR.CFStmt, next: CFStmtId) void {
         switch (stmt.*) {
             inline .assign_ref, .assign_list, .assign_literal, .assign_low_level, .assign_struct, .assign_tag => |*assign| assign.next = next,
-            else => unreachable,
+            .init_uninitialized,
+            .assign_call,
+            .assign_call_erased,
+            .assign_packed_erased_fn,
+            .store_struct,
+            .store_tag,
+            .set_local,
+            .debug,
+            .expect,
+            .expect_err,
+            .dyn,
+            .runtime_error,
+            .comptime_exhaustiveness_failed,
+            .incref,
+            .decref,
+            .decref_if_initialized,
+            .free,
+            .switch_stmt,
+            .switch_initialized_payload,
+            .str_match,
+            .str_match_set,
+            .join,
+            .jump,
+            .ret,
+            .crash,
+            => unreachable, // `define` splices only the pure definitions above
         }
     }
 
@@ -720,7 +803,7 @@ const Pass = struct {
                 return rebuilt;
             },
             .plain, .opaque_rc => return null,
-            .unknown => unreachable,
+            .unknown => unreachable, // layoutKind settles every kind it returns
         }
     }
 
@@ -754,7 +837,7 @@ const Pass = struct {
         return switch (self.layoutKind(field_layout)) {
             .list, .str, .tag => uses.read | uses.measured == 0,
             .plain, .opaque_rc, .product => false,
-            .unknown => unreachable,
+            .unknown => unreachable, // layoutKind settles every kind it returns
         };
     }
 
@@ -822,7 +905,7 @@ const Pass = struct {
                 try self.define(.{ .assign_struct = .{ .target = target, .fields = try self.store.addLocalSpan(fields), .next = undefined } });
             },
             .scalar => try self.define(.{ .assign_literal = .{ .target = target, .value = try self.emptyScalar(layout_idx, layout.getScalar()), .next = undefined } }),
-            .box, .box_of_zst, .list_of_zst, .closure, .erased_callable, .zst, .ptr, .hole, .dynamic => unreachable,
+            .box, .box_of_zst, .list_of_zst, .closure, .erased_callable, .zst, .ptr, .hole, .dynamic => unreachable, // `canBeEmpty` rejects these layouts
         }
     }
 
@@ -838,7 +921,7 @@ const Pass = struct {
                 .f64 => .{ .f64_literal = 0 },
                 .dec => .{ .dec_literal = 0 },
             },
-            .opaque_ptr, .vector => unreachable,
+            .opaque_ptr, .vector => unreachable, // `canBeEmpty` rejects these scalars
         };
     }
 
@@ -856,7 +939,7 @@ const Pass = struct {
                     if (self.hasStrippable(nested, stored)) return true;
                 },
                 .plain, .opaque_rc => {},
-                .unknown => unreachable,
+                .unknown => unreachable, // layoutKind settles every kind it returns
             }
         }
         return false;
@@ -870,7 +953,35 @@ const Pass = struct {
             .assign_list => |assign| assign.elems.isEmpty(),
             .assign_tag => |assign| assign.payload == null or self.emptied(local),
             .assign_literal => true,
-            else => false,
+            .init_uninitialized,
+            .assign_ref,
+            .assign_call,
+            .assign_call_erased,
+            .assign_packed_erased_fn,
+            .assign_low_level,
+            .assign_struct,
+            .store_struct,
+            .store_tag,
+            .set_local,
+            .debug,
+            .expect,
+            .expect_err,
+            .dyn,
+            .runtime_error,
+            .comptime_exhaustiveness_failed,
+            .incref,
+            .decref,
+            .decref_if_initialized,
+            .free,
+            .switch_stmt,
+            .switch_initialized_payload,
+            .str_match,
+            .str_match_set,
+            .join,
+            .jump,
+            .ret,
+            .crash,
+            => false,
         };
     }
 
