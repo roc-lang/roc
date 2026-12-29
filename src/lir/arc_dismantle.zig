@@ -6740,10 +6740,12 @@ fn computeInto(
                         // A structurally ownership-complete read transfers its
                         // root's unit, which a root receipt returns; it never
                         // records a partial-field receipt for the same call
-                        // position.
-                        const read_op = store.getCFStmtImmediate(read.stmt).assign_ref.op;
-                        if (encodeProjection(read_op)) |projection| {
-                            if (projectionOwnsAllRc(store, layouts, read_op.source, read.target, projection)) continue;
+                        // position. A view and a read through one only name
+                        // the container's slots, and transfer no root's unit.
+                        const read_assign = store.getCFStmtImmediate(read.stmt).assign_ref;
+                        if (read.through == .none and !readsRecordView(store, layouts, solution, read_assign)) {
+                            const projection = encodeProjection(read_assign.op);
+                            if (projection != null and projectionOwnsAllRc(store, layouts, read_assign.op.source, read.target, projection.?)) continue;
                         }
                         const call_stmt_index = carrying_stmt[@backingInt(carrier)].get() orelse continue;
                         const position = direct_call_position_by_arg.get(@backingInt(carrier));
@@ -7667,6 +7669,19 @@ fn computeInto(
                         slot.value_ptr.* = arrival;
                         try component_place_keys.append(gpa, edge.target);
                         try place_work.append(gpa, edge.target);
+                    } else if (slot.value_ptr.root != .none and slot.value_ptr.root != arrival.root and
+                        slot.value_ptr.owner != .none and slot.value_ptr.owner == arrival.owner and
+                        (slot.value_ptr.root == slot.value_ptr.owner or arrival.root == arrival.owner))
+                    {
+                        // Both name the unit one take binding holds. It starts
+                        // its place itself until the place it was read out of
+                        // reaches it, which names the root for every place of
+                        // that unit.
+                        if (slot.value_ptr.root == slot.value_ptr.owner) {
+                            slot.value_ptr.root = arrival.root;
+                            slot.value_ptr.projected = slot.value_ptr.projected or arrival.projected;
+                            try place_work.append(gpa, edge.target);
+                        }
                     } else if (slot.value_ptr.root != .none and slot.value_ptr.root != arrival.root) {
                         slot.value_ptr.* = .{ .root = .none, .owner = .none, .projected = false };
                         try place_work.append(gpa, edge.target);

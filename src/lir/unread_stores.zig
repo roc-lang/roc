@@ -111,6 +111,8 @@ const Entry = struct {
     queued: bool = false,
     /// Some statement here builds the product.
     built: bool = false,
+    /// The local's one definition was replaced by one that holds nothing.
+    emptied: bool = false,
     /// The flows into this local.
     edges: collections.OptionalU32 = .none,
 };
@@ -674,19 +676,53 @@ const Pass = struct {
         try self.before.append(self.allocator, stmt);
     }
 
-    /// Read nothing into `local` where every use of it stores it in a slot
-    /// nothing reads: its definition is no longer a use of what it read.
+    /// Define `local` as holding nothing where every use of it stores it in a
+    /// slot nothing reads: its definition is no longer a use of what it read or
+    /// was built from.
     fn emptyDefinition(self: *Pass, local: LocalId) Allocator.Error!void {
         switch (self.localKind(local)) {
             .list, .str, .tag => {},
             .plain, .opaque_rc, .product => return,
             .unknown => unreachable, // layoutKind settles every kind it returns
         }
-        const own = self.entries.items[self.index[@backingInt(local)]].use;
-        if (own.read | own.measured != 0) return;
+        const entry = &self.entries.items[self.index[@backingInt(local)]];
+        if (entry.emptied or entry.use.read | entry.use.measured != 0) return;
         const def = self.definition(local) orelse return;
-        if (def.* != .assign_ref) return;
-        const next = def.assign_ref.next;
+        const next = switch (def.*) {
+            .assign_ref => |assign| assign.next,
+            .assign_tag => |assign| if (assign.payload == null) return else assign.next,
+            .init_uninitialized,
+            .assign_literal,
+            .assign_call,
+            .assign_call_erased,
+            .assign_packed_erased_fn,
+            .assign_low_level,
+            .assign_list,
+            .assign_struct,
+            .store_struct,
+            .store_tag,
+            .set_local,
+            .debug,
+            .expect,
+            .expect_err,
+            .dyn,
+            .runtime_error,
+            .comptime_exhaustiveness_failed,
+            .incref,
+            .decref,
+            .decref_if_initialized,
+            .free,
+            .switch_stmt,
+            .switch_initialized_payload,
+            .str_match,
+            .str_match_set,
+            .join,
+            .jump,
+            .ret,
+            .crash,
+            => return,
+        };
+        entry.emptied = true;
         const outer = self.before;
         self.before = .empty;
         defer {
@@ -951,7 +987,7 @@ const Pass = struct {
         const def = self.definition(local) orelse return false;
         return switch (def.*) {
             .assign_list => |assign| assign.elems.isEmpty(),
-            .assign_tag => |assign| assign.payload == null or self.emptied(local),
+            .assign_tag => |assign| assign.payload == null or self.entries.items[self.index[@backingInt(local)]].emptied,
             .assign_literal => true,
             .init_uninitialized,
             .assign_ref,
@@ -983,13 +1019,6 @@ const Pass = struct {
             .crash,
             => false,
         };
-    }
-
-    /// Whether every use of `local` leaves it unread, so that
-    /// `emptyDefinition` defined it as holding nothing.
-    fn emptied(self: *const Pass, local: LocalId) bool {
-        const own = self.entries.items[self.index[@backingInt(local)]].use;
-        return own.read | own.measured == 0;
     }
 
     fn lowLevel(self: *Pass, target: LocalId, op: LIR.LowLevel, args: []const LocalId) Allocator.Error!LIR.CFStmt {
@@ -1193,6 +1222,36 @@ test "a string and a tag union nothing reads are left out, whole records field b
     const kept = (try program.definitionOf(caller, try program.storedAt(caller, rebuilt, 2))).assign_ref;
     try std.testing.expectEqual(nested, kept.op.source);
     try std.testing.expectEqual(@as(u32, 2), kept.op.index);
+}
+
+test "a tag union built only to be stored where nothing reads it holds nothing" {
+    var program = try TestProgram.init();
+    defer program.deinit();
+    const maybe = try program.layouts.putTagUnion(&.{ .zst, program.list });
+    const pair = try program.layouts.putStructFields(&.{
+        .{ .index = 0, .layout = program.list },
+        .{ .index = 1, .layout = maybe },
+    });
+    const param = try program.local(pair);
+    const taken = try program.local(program.list);
+    const helper = try program.proc(&.{param}, try program.field(taken, param, 0, try program.ret(taken)), program.list);
+
+    const first = try program.local(program.list);
+    const second = try program.local(program.list);
+    const held = try program.local(maybe);
+    const built = try program.local(pair);
+    const result = try program.local(program.list);
+    const caller = try program.proc(&.{ first, second }, try program.add(.{ .assign_tag = .{
+        .target = held,
+        .variant_index = 1,
+        .discriminant = 1,
+        .payload = second,
+        .next = try program.build(built, &.{ first, held }, try program.call(result, helper, &.{built}, try program.ret(result))),
+    } }), program.list);
+    try program.run(&.{caller});
+
+    try std.testing.expectEqual(held, try program.storedAt(caller, built, 1));
+    try std.testing.expect((try program.definitionOf(caller, held)).assign_tag.payload == null);
 }
 
 test "a list read only to be stored where nothing reads it is not read at all" {
