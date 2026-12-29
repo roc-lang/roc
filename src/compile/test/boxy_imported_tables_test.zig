@@ -77,86 +77,87 @@ fn appendAfterDependencies(allocator: std.mem.Allocator, coord: *Coordinator, ar
     try order.append(allocator, artifact);
 }
 
-/// The work of lowering the unit of an app that calls `Chain.<callee>`.
-fn appUnitWork(comptime callee: []const u8) !boxy.Lower.Timing {
-    const allocator = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-    for (echo_platform) |file| {
-        if (std.fs.path.dirname(file.path)) |dir| try tmp_dir.dir.createDirPath(io, dir);
-        try tmp_dir.dir.writeFile(io, .{ .sub_path = file.path, .data = file.source });
-    }
-    try tmp_dir.dir.writeFile(io, .{ .sub_path = "Chain.roc", .data = chain_module });
-    try tmp_dir.dir.writeFile(io, .{ .sub_path = "main.roc", .data =
-        \\app [main!] { pf: platform "./.roc_echo_platform/main.roc" }
-        \\import pf.Echo
-        \\import Chain
-        \\main! = |args| {
-        \\    Echo.line!(Chain.
-    ++ callee ++
-        \\(args.len()))
-        \\    Ok({})
-        \\}
-    });
-    const app_path = try tmp_dir.dir.realPathFileAlloc(io, "main.roc", allocator);
-    defer allocator.free(app_path);
-    var builtin_modules = try eval.BuiltinModules.init(allocator, io);
-    defer builtin_modules.deinit();
-    var coord = try Coordinator.init(allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), &builtin_modules, compiler_identity.compatibilityId(), null, CoreCtx.os(allocator, allocator, io), .boxy);
-    defer coord.deinit();
-    coord.enable_hosted_transform = true;
-    var arena = base.SingleThreadArena.init(allocator);
-    defer arena.deinit();
-    try coord.start();
-    try coord.discoverAppFromPath(arena.allocator(), .{ .entry_path = app_path });
-    try coord.coordinatorLoop();
-    try coord.finishCheckedProgram(.executable_artifacts);
-    try std.testing.expect(!coord.hasUserErrors());
-
-    const app = coord.appRootCheckedArtifact();
-    var placed: std.AutoHashMapUnmanaged([32]u8, void) = .empty;
-    defer placed.deinit(allocator);
-    var order: std.ArrayList(*const Artifact) = .empty;
-    defer order.deinit(allocator);
-    try appendAfterDependencies(allocator, &coord, app, &placed, &order);
-    try std.testing.expect(order.items[order.items.len - 1] == app);
-
-    const views = try allocator.alloc(check.CheckedArtifact.ImportedModuleView, order.items.len);
-    defer allocator.free(views);
-    for (order.items, views) |artifact, *view| view.* = check.CheckedArtifact.importedView(artifact);
-    var names = try lir.CheckedPipeline.BoxyModuleNames.fromViews(allocator, views);
-    defer names.deinit(allocator);
-    var interfaces = lir.CheckedPipeline.BoxyExportInterfaces.init(allocator, io);
-    defer interfaces.deinit();
-    var timing: boxy.Lower.Timing = undefined;
-    for (order.items) |artifact| {
-        timing = .{ .std_io = io };
-        var unit = try boxy.run(allocator, .{
-            .modules = .{ .root = check.CheckedArtifact.loweringView(artifact), .imports = try coord.collectImportedArtifactViews(arena.allocator(), artifact) },
-            .roots = .{ .requests = &.{} },
-            .target_usize = base.target.TargetUsize.native,
-            .unit = .{ .module = .{
-                .imports = &interfaces,
-                .root = false,
-                .names = &names,
-                .hosted_bindings = try coord.libraryHostedBindings(artifact, arena.allocator()),
-            } },
-            .timing = &timing,
-        });
-        defer unit.lir_result.deinit();
-        defer unit.runtime_schemas.deinit();
-        defer static_data_exports.deinitStaticData(allocator, unit.static_data);
-        defer if (unit.retained) |retained| retained.deinit();
-        try interfaces.putUnit(&unit.lir_result);
-    }
-    return timing;
-}
+/// The app under test, which calls the function of `chain_module` named in
+/// place of `CALLEE`.
+const app_module =
+    \\app [main!] { pf: platform "./.roc_echo_platform/main.roc" }
+    \\import pf.Echo
+    \\import Chain
+    \\main! = |args| {
+    \\    Echo.line!(Chain.CALLEE(args.len()))
+    \\    Ok({})
+    \\}
+;
 
 test "a unit sets up no signature of an imported worker that only type tables name" {
     if (is_freestanding) return error.SkipZigTest;
-    const deep = try appUnitWork("deep");
-    const shallow = try appUnitWork("shallow");
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var deep: boxy.Lower.Timing = undefined;
+    var shallow: boxy.Lower.Timing = undefined;
+    for ([_][]const u8{ "deep", "shallow" }, [_]*boxy.Lower.Timing{ &deep, &shallow }) |callee, timing| {
+        var tmp_dir = std.testing.tmpDir(.{});
+        defer tmp_dir.cleanup();
+        for (echo_platform) |file| {
+            if (std.fs.path.dirname(file.path)) |dir| try tmp_dir.dir.createDirPath(io, dir);
+            try tmp_dir.dir.writeFile(io, .{ .sub_path = file.path, .data = file.source });
+        }
+        try tmp_dir.dir.writeFile(io, .{ .sub_path = "Chain.roc", .data = chain_module });
+        const app_source = try std.mem.replaceOwned(u8, allocator, app_module, "CALLEE", callee);
+        defer allocator.free(app_source);
+        try tmp_dir.dir.writeFile(io, .{ .sub_path = "main.roc", .data = app_source });
+        const app_path = try tmp_dir.dir.realPathFileAlloc(io, "main.roc", allocator);
+        defer allocator.free(app_path);
+        var builtin_modules = try eval.BuiltinModules.init(allocator, io);
+        defer builtin_modules.deinit();
+        var coord = try Coordinator.init(allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), &builtin_modules, compiler_identity.compatibilityId(), null, CoreCtx.os(allocator, allocator, io), .boxy);
+        defer coord.deinit();
+        coord.enable_hosted_transform = true;
+        var arena = base.SingleThreadArena.init(allocator);
+        defer arena.deinit();
+        try coord.start();
+        try coord.discoverAppFromPath(arena.allocator(), .{ .entry_path = app_path });
+        try coord.coordinatorLoop();
+        try coord.finishCheckedProgram(.executable_artifacts);
+        try std.testing.expect(!coord.hasUserErrors());
+
+        const app = coord.appRootCheckedArtifact();
+        var placed: std.AutoHashMapUnmanaged([32]u8, void) = .empty;
+        defer placed.deinit(allocator);
+        var order: std.ArrayList(*const Artifact) = .empty;
+        defer order.deinit(allocator);
+        try appendAfterDependencies(allocator, &coord, app, &placed, &order);
+        try std.testing.expect(order.items[order.items.len - 1] == app);
+
+        const views = try allocator.alloc(check.CheckedArtifact.ImportedModuleView, order.items.len);
+        defer allocator.free(views);
+        for (order.items, views) |artifact, *view| view.* = check.CheckedArtifact.importedView(artifact);
+        var names = try lir.CheckedPipeline.BoxyModuleNames.fromViews(allocator, views);
+        defer names.deinit(allocator);
+        var interfaces = lir.CheckedPipeline.BoxyExportInterfaces.init(allocator, io);
+        defer interfaces.deinit();
+        for (order.items) |artifact| {
+            // The app's unit is the last one lowered.
+            timing.* = .{ .std_io = io };
+            var unit = try boxy.run(allocator, .{
+                .modules = .{ .root = check.CheckedArtifact.loweringView(artifact), .imports = try coord.collectImportedArtifactViews(arena.allocator(), artifact) },
+                .roots = .{ .requests = &.{} },
+                .target_usize = base.target.TargetUsize.native,
+                .unit = .{ .module = .{
+                    .imports = &interfaces,
+                    .root = false,
+                    .names = &names,
+                    .hosted_bindings = try coord.libraryHostedBindings(artifact, arena.allocator()),
+                } },
+                .timing = timing,
+            });
+            defer unit.lir_result.deinit();
+            defer unit.runtime_schemas.deinit();
+            defer static_data_exports.deinitStaticData(allocator, unit.static_data);
+            defer if (unit.retained) |retained| retained.deinit();
+            try interfaces.putUnit(&unit.lir_result);
+        }
+    }
     // `deep` leads to a table for each function of the chain.
     try std.testing.expect(deep.tables_filled >= shallow.tables_filled + 4);
     // The app calls one function of the chain in either case.

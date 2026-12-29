@@ -22258,9 +22258,11 @@ evaluated where the body reads it, into static data. A table is reserved,
 keyed by its worker and its input words, when a word naming it is evaluated,
 and filled once its worker's needs list exists: lowering alternates between
 lowering queued workers and filling reserved tables until neither has work.
-Evaluating a descriptor recipe substitutes, for each variable its type
-mentions, the type that variable's descriptor describes, in the override
-scope of those descriptors and its own overrides. An `inherited` word is read
+Evaluating a descriptor recipe substitutes, for each variable its type's
+representation reads, the type that variable's descriptor describes, in the
+override scope of those descriptors and its own overrides. A table's recipes
+are evaluated at one instantiation, so what each type becomes is worked out
+once for all of them (`Program.RepresentationInstance`). An `inherited` word is read
 from the creator's table, and from that table's creator's in turn until a
 table holds it; a table whose worker's scope is its creator's scope unchanged
 is passed over in one step, so the read costs one step per scope that adds
@@ -22277,7 +22279,17 @@ many tables.
 An imported worker's tables are filled in the importing unit, from the needs
 list the worker's object exports (`ExportRecord.table_needs`), in which types
 and workers name their modules by the link's content-derived identities, bound
-to the current checked graph when read. A dependency implementation edit can
+to the current checked graph when read. The list leads with the worker's
+input layout (`Tables.InputLayout`), so the list, the worker's procedure and
+the table's inputs are all that filling a table reads: recipes name the
+procedures of callables and tables, not workers. A worker another object
+defines is named by its identity, which an importer links to a procedure
+(`Program.linkWorker`) without setting up the worker's signature, and the key
+that follows the identity is kept encoded for a stored function's capture
+graph. A generated worker that every unit reaching it lowers for itself is
+named by its key, from which the importer sets up its own. So the cost of
+filling a unit's tables follows the tables' words, not the signatures of the
+imported workers they lead to. A dependency implementation edit can
 change a module's checked key without changing its native object, so that
 object must not retain the old checked key in its needs list. The exports digest covers
 it, so an importer of a changed needs list is lowered again. This digest
