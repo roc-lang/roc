@@ -33,7 +33,6 @@
 //! load commands and the file tail belonging to the coordinating thread.
 const std = @import("std");
 const base = @import("base");
-const collections = @import("collections");
 const backend = @import("backend");
 const macho = std.macho;
 const HostPrelink = @import("HostPrelink.zig");
