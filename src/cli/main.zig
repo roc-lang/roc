@@ -7909,6 +7909,9 @@ fn rocInstall(ctx: *CliCtx, args: cli_args.InstallArgs) CliMainError!void {
 
     switch (install_kind) {
         .executable => {
+            if (linker.percentFolder(staging.exe_path)) |folder| {
+                return failPercentFolder(ctx, folder, .install);
+            }
             try ctx.io.stdout().print("Building {s} with --opt=speed ...\n", .{args.shorthand});
             ctx.io.flush();
 
@@ -9285,6 +9288,7 @@ fn buildLinkAbi(target: RocTarget, synthetic_default_platform: bool) linker.Targ
 
 /// Write an Archive output: a static archive of the platform's pre inputs,
 /// the compiled objects, and the post inputs, with input archives flattened.
+/// It is written beside its destination and installed whole.
 fn writeArchiveOutput(
     ctx: *CliCtx,
     target: RocTarget,
@@ -9299,13 +9303,16 @@ fn writeArchiveOutput(
     inputs.appendSliceAssumeCapacity(link_inputs.platform_files_pre);
     inputs.appendSliceAssumeCapacity(object_files);
     inputs.appendSliceAssumeCapacity(link_inputs.platform_files_post);
-    builder.writeStaticArchive(ctx.gpa, final_output_path, inputs.items, target) catch |err| switch (err) {
+    var publication = try BuildOutputPublication.init(ctx, final_output_path);
+    defer publication.deinit();
+    builder.writeStaticArchive(ctx.gpa, publication.path, inputs.items, target) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ArchiveWriteFailed, error.LLVMNotAvailable => return ctx.fail(.{ .linker_failed = .{
             .err = err,
             .target = link_inputs.target_name,
         } }),
     };
+    try publication.publish();
 }
 
 fn rejectRequiredExecutableOutput(ctx: *CliCtx, selected: target_selection.SelectedTarget) error{ UnsupportedTarget, WriteFailed } {
@@ -10590,33 +10597,61 @@ fn buildOutputBasePath(ctx: *CliCtx, args: cli_args.BuildArgs) Allocator.Error![
 }
 
 /// Records a failed link as a CLI problem. A link that failed on undefined
-/// compiler symbols has already recorded the compiler bug it is.
+/// compiler symbols has already recorded the compiler bug it is. A build's own
+/// output folder is checked before it compiles (`prepareBuildOutput`), so a
+/// folder the linker cannot write into is one of the cache's.
 fn failLink(ctx: *CliCtx, err: linker.LinkError, target: []const u8) CliError {
     return switch (err) {
         error.UndefinedCompilerSymbols => error.CliError,
+        error.PercentInOutputFolder => for (ctx.scratch.items) |*scratch| {
+            // The scratch directory's own name is a random hex number.
+            const folder = linker.percentFolder(scratch.path()) orelse continue;
+            // The report outlives the scratch directory.
+            const owned = ctx.arena.dupe(u8, folder) catch |oom| break ctx.fail(.{ .linker_failed = .{ .err = oom, .target = target } });
+            break failPercentFolder(ctx, owned, .cache);
+        } else base.invariant("link invariant violated: an output folder with a percent sign in its name was not rejected before the build", .{}),
         error.LinkFailed,
         error.OutOfMemory,
         error.InvalidArguments,
         error.LLVMNotAvailable,
-        => ctx.fail(.{ .linker_failed = .{
-            .err = err,
+        => |link_err| ctx.fail(.{ .linker_failed = .{
+            .err = link_err,
             .target = target,
         } }),
     };
 }
 
+fn failPercentFolder(ctx: *CliCtx, folder: []const u8, chosen_by: cli_problem.OutputFolderChoice) CliError {
+    return ctx.fail(.{ .percent_in_output_folder = .{ .folder = folder, .chosen_by = chosen_by } });
+}
+
+/// Who writes a build's output: LLVM, which cannot write into every folder
+/// (`linker.percentFolder`), or roc itself.
+const OutputWriter = enum { llvm, roc };
+
 /// Validate the destination without deleting another invocation's completed
 /// output. Failed builds report failure and leave the last publication intact.
-fn prepareBuildOutput(ctx: *CliCtx, final_output_path: []const u8) CliError!void {
+fn prepareBuildOutput(ctx: *CliCtx, final_output_path: []const u8, writer: OutputWriter) CliError!void {
     const parent = std.fs.path.dirname(final_output_path) orelse ".";
     var dir = std.Io.Dir.cwd().openDir(ctx.io.std_io, parent, .{}) catch |err|
         return ctx.fail(.{ .file_write_failed = .{ .path = final_output_path, .err = err } });
     dir.close(ctx.io.std_io);
+    switch (writer) {
+        .roc => {},
+        .llvm => if (linker.percentFolder(final_output_path)) |folder| {
+            // A program built only to be run is linked in a scratch directory.
+            for (ctx.scratch.items) |*scratch| {
+                if (std.mem.startsWith(u8, final_output_path, scratch.path())) return failPercentFolder(ctx, folder, .cache);
+            }
+            return failPercentFolder(ctx, folder, .output);
+        },
+    }
 }
 
-/// A private link destination on the output filesystem. Rename is the only
-/// operation that modifies the user-visible name; the last complete publisher
-/// wins. The linker never opens a competing build's executable for writing.
+/// A private destination on the output filesystem for a linked binary or a
+/// static archive. Rename is the only operation that modifies the user-visible
+/// name; the last complete publisher wins. No build opens a competing build's
+/// output for writing.
 const BuildOutputPublication = struct {
     ctx: *CliCtx,
     destination: []const u8,
@@ -10661,17 +10696,17 @@ test "build output preparation reports a missing parent directory" {
 
     // https://github.com/roc-lang/roc/issues/12476: an absent parent must be
     // reported as an output-path failure before compilation or linking.
-    try testing.expectError(error.CliError, prepareBuildOutput(&ctx, output_path));
+    try testing.expectError(error.CliError, prepareBuildOutput(&ctx, output_path, .roc));
     try testing.expectEqual(@as(usize, 1), ctx.problems.items.len);
     const problem = ctx.problems.items[0].file_write_failed;
     try testing.expectEqualStrings(output_path, problem.path);
     try testing.expectEqual(error.FileNotFound, problem.err);
 
     try tmp.dir.createDir(testing.io, "missing", .default_dir);
-    try prepareBuildOutput(&ctx, output_path);
+    try prepareBuildOutput(&ctx, output_path, .roc);
 
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "missing/app", .data = "old output" });
-    try prepareBuildOutput(&ctx, output_path);
+    try prepareBuildOutput(&ctx, output_path, .roc);
     try tmp.dir.access(testing.io, "missing/app", .{});
     try testing.expectEqual(@as(usize, 1), ctx.problems.items.len);
 }
@@ -10695,7 +10730,7 @@ test "native output publication isolates concurrent writers and preserves comple
     try testing.expect(!std.mem.eql(u8, first.path, second.path));
     try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = first.path, .data = "first complete" });
     try first.publish();
-    try prepareBuildOutput(&ctx, destination);
+    try prepareBuildOutput(&ctx, destination, .roc);
     try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = second.path, .data = "second partial" });
     const before = try std.Io.Dir.cwd().readFileAlloc(testing.io, destination, arena.allocator(), .limited(128));
     try testing.expectEqualStrings("first complete", before);
@@ -11731,7 +11766,7 @@ fn rocBuildLlvm(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResult
     }
 
     const final_output_path = try buildFinalOutputPath(ctx, args, output_path, link_type, target);
-    try prepareBuildOutput(ctx, final_output_path);
+    try prepareBuildOutput(ctx, final_output_path, if (link_type == .archive) .roc else .llvm);
 
     build_env.setTarget(target);
     build_env.setRuntimeLowering(checkedRuntimeLoweringConfig(
@@ -12109,7 +12144,7 @@ const WasmFastLink = struct {
                     .host => wasm_host_image.convertHost(ctx, &self.spec, self.job.host_key, manager, scratch_dir, &unsupported),
                 }) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    error.LinkFailed, error.InvalidArguments, error.LLVMNotAvailable, error.UndefinedCompilerSymbols => |link_err| return failLink(ctx, link_err, target_name),
+                    error.LinkFailed, error.InvalidArguments, error.LLVMNotAvailable, error.UndefinedCompilerSymbols, error.PercentInOutputFolder => |link_err| return failLink(ctx, link_err, target_name),
                     error.UnsupportedObject => switch (kind) {
                         .host => return ctx.fail(.{ .wasm_host_unsupported = .{ .reason = unsupported.?.describe(), .target = target_name } }),
                         .support => base.invariant("wasm fast dev link invariant violated: the compiler's support objects do not convert: {s}", .{unsupported.?.describe()}),
@@ -12651,7 +12686,7 @@ const FastDevLink = struct {
                 reporter.fail();
                 return switch (err) {
                     error.OutOfMemory => error.OutOfMemory,
-                    error.LinkFailed, error.InvalidArguments, error.LLVMNotAvailable, error.UndefinedCompilerSymbols => |link_err| failLink(ctx, link_err, target_name),
+                    error.LinkFailed, error.InvalidArguments, error.LLVMNotAvailable, error.UndefinedCompilerSymbols, error.PercentInOutputFolder => |link_err| failLink(ctx, link_err, target_name),
                 };
             };
         }
@@ -12667,7 +12702,7 @@ const FastDevLink = struct {
                 reporter.fail();
                 return switch (err) {
                     error.OutOfMemory => error.OutOfMemory,
-                    error.LinkFailed, error.InvalidArguments, error.LLVMNotAvailable, error.UndefinedCompilerSymbols => |link_err| failLink(ctx, link_err, target_name),
+                    error.LinkFailed, error.InvalidArguments, error.LLVMNotAvailable, error.UndefinedCompilerSymbols, error.PercentInOutputFolder => |link_err| failLink(ctx, link_err, target_name),
                     error.UnexpectedHostLayout, error.HostTooLarge, error.ReadFailed => |host_err| failed: {
                         std.log.err("Preparing the platform's host for a dev build failed: {s}", .{@errorName(host_err)});
                         break :failed failLink(ctx, error.LinkFailed, target_name);
@@ -12858,7 +12893,14 @@ fn rocBuildNative(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResu
     const code_generation_phase_name = devBackendPhaseName(target);
 
     const final_output_path = try buildFinalOutputPath(ctx, args, output_path, link_type, target);
-    try prepareBuildOutput(ctx, final_output_path);
+    const links_fast = fastDevLinkApplies(target, link_type, args);
+    const links_wasm_fast = wasmFastLinkApplies(target, args);
+    try prepareBuildOutput(ctx, final_output_path, switch (link_type) {
+        .archive => .roc,
+        .exe => if (links_fast or links_wasm_fast) .roc else .llvm,
+        // LLVM writes the import library beside a DLL.
+        .shared => if (links_wasm_fast or (links_fast and target.toOsTag() != .windows)) .roc else .llvm,
+    });
     const build_scratch_dir = createUniqueTempDir(ctx) catch |err| {
         return ctx.fail(.{ .temp_dir_failed = .{ .err = err } });
     };
@@ -12867,14 +12909,14 @@ fn rocBuildNative(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResu
     // A dev executable of a `.boxy` program for a target with a fast dev
     // link format is linked by a fast dev link, whose output file and host
     // job start before any compile work.
-    const fast_link: ?*FastDevLink = if (fastDevLinkApplies(target, link_type, args))
+    const fast_link: ?*FastDevLink = if (links_fast)
         try FastDevLink.start(ctx, args, &build_env, platform_dir, target, link_type, final_output_path, build_scratch_dir)
     else
         null;
     defer if (fast_link) |fast| fast.deinit(ctx.gpa);
     // A `.boxy` dev build of a wasm target is linked by composing images,
     // whose output file and image job start before any compile work too.
-    const wasm_fast_link: ?*WasmFastLink = if (wasmFastLinkApplies(target, args))
+    const wasm_fast_link: ?*WasmFastLink = if (links_wasm_fast)
         try WasmFastLink.start(ctx, &build_env, platform_dir, target, link_type, final_output_path, args.no_cache)
     else
         null;
@@ -13329,7 +13371,7 @@ fn rocBuildEmbedded(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildRe
     const target_arch = target.toCpuArch();
     const target_os = target.toOsTag();
     const final_output_path = try buildFinalOutputPath(ctx, args, output_path, link_type, target);
-    try prepareBuildOutput(ctx, final_output_path);
+    try prepareBuildOutput(ctx, final_output_path, if (link_type == .archive) .roc else .llvm);
 
     build_env.setTarget(target);
     build_env.setRuntimeLowering(checkedRuntimeLoweringConfig(
