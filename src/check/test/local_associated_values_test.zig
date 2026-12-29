@@ -71,8 +71,19 @@ test "local associated values: two values whose functions call each other are ci
     , &.{ circular, circular });
 }
 
-test "local associated values: a value whose function calls that value is accepted" {
-    var env = try TestEnv.init("Test",
+test "local associated values: a value whose function calls that value refers to itself" {
+    try expectTitles(
+        \\offset = |m| {
+        \\    C := [C(U64)].{
+        \\        a = { f: |n| if n == 0 { m } else { (C.a.f)(n - 1) } }
+        \\    }
+        \\    (C.a.f)(3)
+        \\}
+    , &.{"Recursive Value"});
+}
+
+test "local associated values: a value whose function calls that value through an alias refers to itself" {
+    try expectTitles(
         \\offset = |m| {
         \\    C := [C(U64)].{
         \\        Self : C
@@ -80,9 +91,20 @@ test "local associated values: a value whose function calls that value is accept
         \\    }
         \\    (C.a.f)(3)
         \\}
-    );
-    defer env.deinit();
-    try env.assertNoErrors();
+    , &.{"Recursive Value"});
+}
+
+test "local associated values: a function made by a call that calls itself through an alias is invalid recursion" {
+    try expectTitles(
+        \\same = |f| f
+        \\offset = |m| {
+        \\    C := [C(U64)].{
+        \\        Self : C
+        \\        a = same(|n| if n == 0 { m } else { Self.a(n - 1) })
+        \\    }
+        \\    C.a(3)
+        \\}
+    , &.{"Invalid Recursion"});
 }
 
 test "local associated values: a value that dispatches to a method declared after it is accepted" {
