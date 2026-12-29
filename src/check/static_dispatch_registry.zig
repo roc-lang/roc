@@ -2659,10 +2659,6 @@ pub const StaticDispatchPlanTable = struct {
         return self.evidence_refs.items()[span.start .. span.start + span.len];
     }
 
-    /// The substitution recorded for the scheme used at `expr`: one checked
-    /// type per quantified variable of that scheme, in the scheme's
-    /// `scheme_vars` order. Null when the expression has no site entry at
-    /// all; empty when its entry recorded no instantiation.
     /// The checked type of the instance a stored nested-function use at
     /// `expr` places into its containing value.
     pub fn siteInstanceType(self: *const StaticDispatchPlanTable, expr: CIR.Expr.Idx) ?CheckedTypeId {
@@ -2670,6 +2666,10 @@ pub const StaticDispatchPlanTable = struct {
         return found.instance_ty.get();
     }
 
+    /// The substitution recorded for the scheme used at `expr`: one checked
+    /// type per quantified variable of that scheme, in the scheme's
+    /// `scheme_vars` order. Null when the expression has no site entry at
+    /// all; empty when its entry recorded no instantiation.
     pub fn siteSubstitution(self: *const StaticDispatchPlanTable, expr: CIR.Expr.Idx) ?[]const CheckedTypeId {
         const found = artifact_serialize.binarySearchByKey(SiteEvidenceEntry, u32, self.site_evidence.items(), @backingInt(expr), siteEvidenceOrder) orelse return null;
         return self.site_substitutions.items()[found.subst_start .. found.subst_start + found.subst_len];

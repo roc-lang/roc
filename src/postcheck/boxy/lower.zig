@@ -1166,7 +1166,6 @@ pub const Program = struct {
     /// Body metadata is indexed only when a consumer asks about that module.
     /// Imported code called only by symbol needs no local body lookup tables.
     body_indexed: []bool = &.{},
-    /// Types explicitly named by emitted compile-time descriptor notes.
     /// The generalized-local scope a lambda or closure expression owns.
     local_scopes: std.AutoHashMapUnmanaged(ExprKey, checked.DispatchScopeId) = .empty,
     /// The own scheme of each generalized-local scope asked for
