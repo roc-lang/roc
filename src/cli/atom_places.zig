@@ -403,6 +403,14 @@ fn sharingUnit(allocator: Allocator, case: SharingCase, entry: []const u8, next:
     } } });
 }
 
+/// The index of the symbol of `view` named `name`.
+fn symbolNamed(view: UnitImage.View, name: []const u8) u32 {
+    for (view.symbols(), 0..) |symbol, index| {
+        if (std.mem.eql(u8, view.name(symbol.name), name)) return @intCast(index);
+    }
+    unreachable; // every unit of a sharing test has the symbols its test asks for
+}
+
 fn noHostSymbol(_: *const anyopaque, _: []const u8) ?u64 {
     return null;
 }
@@ -438,17 +446,17 @@ fn linkSharing(allocator: Allocator, case: SharingCase, first: UnitImage.View, s
     }
     resolveCopies(&images, walk.states, &places);
 
-    const help_symbol = 2;
-    const table_symbol = 4;
     const shared: SharedPlaces = .{
-        .help = places[0].symbolAddress(images[0].view, help_symbol, 0),
-        .table = places[0].symbolAddress(images[0].view, table_symbol, 0),
+        .help = places[0].symbolAddress(images[0].view, symbolNamed(images[0].view, "help"), 0),
+        .table = places[0].symbolAddress(images[0].view, symbolNamed(images[0].view, "table"), 0),
     };
     var helps: u32 = 0;
     var tables: u32 = 0;
     for (images, walk.states, places, blocks) |image, state, place, block_start| {
         const view = image.view;
         const placed = state.?.atoms;
+        const help_symbol = symbolNamed(view, "help");
+        const table_symbol = symbolNamed(view, "table");
         try std.testing.expectEqual(shared.help, place.symbolAddress(view, help_symbol, 0));
         try std.testing.expectEqual(shared.table, place.symbolAddress(view, table_symbol, 0));
         helps += @intFromBool(placed[view.symbolAtom(help_symbol).?]);
@@ -476,7 +484,7 @@ fn linkSharing(allocator: Allocator, case: SharingCase, first: UnitImage.View, s
         }
 
         // What the entry's instructions name, as the processor reads them.
-        const at: i64 = @intCast(place.symbolAddress(view, 0, 0));
+        const at: i64 = @intCast(place.symbolAddress(view, view.exports()[0], 0));
         const code = block[@intCast(at - @as(i64, @intCast(block_start)))..];
         const help: i64, const table: i64 = if (case.arm64) arm64: {
             const bl = std.mem.readInt(u32, code[0..4], .little);
@@ -528,7 +536,7 @@ test "issue 12864: a walk that does not share code places each image's helper an
     try walk.reachSymbol(0, exports.get("first").?.symbol);
     try walk.run();
     try std.testing.expectEqual(@as(u64, 1), walk.sharedCopies());
-    for (images, walk.states) |image, state| try std.testing.expect(state.?.atoms[image.view.symbolAtom(2).?]);
+    for (images, walk.states) |image, state| try std.testing.expect(state.?.atoms[image.view.symbolAtom(symbolNamed(image.view, "help")).?]);
 }
 
 test "issue 12864: the symbols of a copy another image places take no entry and no name" {
@@ -545,8 +553,9 @@ test "issue 12864: the symbols of a copy another image places take no entry and 
     try symbols.addNames(allocator, &copies, view, 1);
     var out: [7]u8 = @splat(0xff);
     _ = fanout.runCopies(&out, copies.items);
-    try std.testing.expectEqualStrings("\xffa\x00c\x00d\x00", &out);
-    for ([_]?[]const u8{ "a", null, "c", "d" }, symbols.slots) |name, slot| {
+    // The object's symbol table has its local symbols first.
+    try std.testing.expectEqualStrings("\xffc\x00d\x00a\x00", &out);
+    for ([_]?[]const u8{ null, "c", "d", "a" }, symbols.slots) |name, slot| {
         try std.testing.expectEqual(name != null, slot.entry != .none);
         if (name) |expected| try std.testing.expectEqualStrings(expected, std.mem.sliceTo(out[1 + slot.name ..], 0));
     }

@@ -4356,8 +4356,8 @@ test "atoms by symbol record every reference between them" {
     try std.testing.expectEqualSlices(u32, &.{edge_data | 0}, view.roots());
     try std.testing.expectEqualSlices(u32, &.{2}, view.atomEdges(view.dataAtomOf(0)));
     try std.testing.expectEqual(@as(?u32, 1), view.importSites(view.imports()[0])[0].atom.get());
-    try std.testing.expectEqual(@as(?u32, null), view.localSites()[0].atom.get());
-    // The data word refers into third's atom.
+    // The data word is in the writable data's atom and refers into third's.
+    try std.testing.expectEqual(@as(?u32, view.dataAtomOf(0)), view.localSites()[0].atom.get());
     try std.testing.expectEqual(@as(u32, 2), view.localSites()[0].target);
     try std.testing.expectEqual(@as(u32, 24), view.atomRange(3).start);
     try std.testing.expectEqual(@as(u32, 32), view.atomRange(3).end);
