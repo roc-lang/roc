@@ -948,7 +948,15 @@ const Lowerer = struct {
     /// compares only candidates whose shapes can be equivalent.
     representation_shapes: collections.DenseMap(Type.TypeId, RepresentationShape),
     layout_owner_types: collections.DenseMap(Type.TypeId, Type.TypeId),
+    /// The plan of each type stored at its own rows (`planAtOwnRows`).
     const_plan_map: collections.DenseMap(Type.TypeId, LirProgram.ConstPlanId),
+    /// The plan of each type stored at the rows a declaration gives it.
+    declared_plan_map: std.AutoHashMapUnmanaged(DeclaredTypePair, LirProgram.ConstPlanId) = .empty,
+    /// Whether any lowered row holds one label twice.
+    has_repeated_label: bool = false,
+    /// Whether each type asked about reaches a row holding one label twice.
+    /// Asked only once such a row exists.
+    repeated_label_reach: collections.DenseMap(Type.TypeId, bool),
     const_type_map: collections.DenseMap(Type.TypeId, const_store.ConstTypeId),
     const_mono_type_map: collections.DenseMap(MonoType.TypeId, const_store.ConstTypeId),
     callable_source_fn_map: collections.DenseMap(Type.TypeId, Ref),
@@ -1413,6 +1421,7 @@ const Lowerer = struct {
             .representation_shapes = collections.DenseMap(Type.TypeId, RepresentationShape).init(allocator),
             .layout_owner_types = collections.DenseMap(Type.TypeId, Type.TypeId).init(allocator),
             .const_plan_map = collections.DenseMap(Type.TypeId, LirProgram.ConstPlanId).init(allocator),
+            .repeated_label_reach = collections.DenseMap(Type.TypeId, bool).init(allocator),
             .const_type_map = collections.DenseMap(Type.TypeId, const_store.ConstTypeId).init(allocator),
             .const_mono_type_map = collections.DenseMap(MonoType.TypeId, const_store.ConstTypeId).init(allocator),
             .callable_source_fn_map = collections.DenseMap(Type.TypeId, Ref).init(allocator),
@@ -1552,6 +1561,9 @@ const Lowerer = struct {
         self.local_types.deinit();
         self.local_map.deinit();
         self.const_plan_map.deinit();
+        self.declared_plan_map.deinit(self.allocator);
+        self.declared_plan_map = .empty;
+        self.repeated_label_reach.deinit();
         self.const_type_map.deinit();
         self.const_mono_type_map.deinit();
         self.callable_source_fn_map.deinit();
@@ -2512,7 +2524,7 @@ const Lowerer = struct {
                         const ty = try l.lowerLocalTy(id);
                         try self.add(.{ .ty = ty });
                         if (l.recursive_value_locals.contains(id)) {
-                            try self.add(.{ .ty = try l.boxedRecursiveSlotTypeOfType(ty) });
+                            try self.add(.{ .ty = try l.recursiveSlotTypeOfType(ty) });
                             // Binding the local also names its slot at the
                             // runtime backing; see `rememberRecursiveSlotLocalForType`.
                             const runtime_ty = l.runtimeBackingType(ty);
@@ -3585,8 +3597,7 @@ const Lowerer = struct {
 
     fn captureFieldStorageType(self: *Lowerer, capture: SolvedType.Capture, env: Env, ty: Type.TypeId) Common.LowerError!Type.TypeId {
         if (!self.captureUsesRecursiveSlotStorage(capture)) return ty;
-        if (try self.solvedTypeAlreadyHasRecursiveSlotStorage(.{ .ty = capture.ty, .env = env })) return ty;
-        return try self.boxedRecursiveSlotTypeOfType(ty);
+        return try self.recursiveSlotTypeForStorage(ty, try self.solvedRecursiveSlotStorage(.{ .ty = capture.ty, .env = env }));
     }
 
     fn captureUsesRecursiveSlotStorage(self: *Lowerer, capture: SolvedType.Capture) bool {
@@ -4018,6 +4029,7 @@ const Lowerer = struct {
             if (index > 0 and tags[index - 1].name == tag.name) repeated = true;
         }
         if (!repeated) return;
+        self.has_repeated_label = true;
         const Keyed = struct { tag: Type.Tag, digest: [32]u8 };
         const keyed = try self.allocator.alloc(Keyed, tags.len);
         defer self.allocator.free(keyed);
@@ -4384,7 +4396,8 @@ const Lowerer = struct {
             try self.result.root_metadata.append(self.allocator, metadata);
             if (root.request.abi == .compile_time) {
                 const ret_layout = try self.layoutOfType(entry.ret);
-                const stored_ty = try self.declaredRootType(entry.ret, self.solved.lifted.getFn(self.solved.lifted.rootsView()[root.request_index].fn_id).ret);
+                const declared_ret = self.solved.lifted.getFn(self.solved.lifted.rootsView()[root.request_index].fn_id).ret;
+                const stored_ty = try self.declaredRootType(entry.ret, declared_ret);
                 try self.result.const_roots.append(self.allocator, .{
                     .root_order = root.request.order,
                     .owner = root.owner,
@@ -4392,13 +4405,13 @@ const Lowerer = struct {
                     .proc = proc,
                     .ret_layout = ret_layout,
                     .ret_type = try self.constTypeOfType(stored_ty),
-                    .plan = try self.constPlanOfType(entry.ret),
+                    .plan = try self.constPlanOfType(entry.ret, declared_ret),
                     .stored = if (stored_ty == entry.ret) null else .{
                         .ret_layout = try self.layoutOfType(stored_ty),
-                        .plan = try self.constPlanOfType(stored_ty),
+                        .plan = try self.constPlanOfType(stored_ty, declared_ret),
                     },
                     .value_slot = if (completed_values.get(root.request_index)) |value_root|
-                        try self.comptimeValueSlot(value_root, entry.ret, ret_layout)
+                        try self.comptimeValueSlot(value_root, entry.ret, declared_ret, ret_layout)
                     else
                         null,
                 });
@@ -4410,6 +4423,7 @@ const Lowerer = struct {
         for (self.literal_roots.items) |root| {
             const entry = self.fn_entries.items[@backingInt(root.fn_id)];
             const ret_layout = try self.layoutOfType(entry.ret);
+            const declared_ret = self.solved.lifted.getFn(entry.spec.source).ret;
             const id = root.id;
             try self.result.literal_roots.append(self.allocator, .{
                 .module = root.module,
@@ -4418,12 +4432,12 @@ const Lowerer = struct {
                 .proc = try self.markReachableFn(root.fn_id),
                 .ret_layout = ret_layout,
                 .ret_type = try self.constTypeOfType(entry.ret),
-                .plan = try self.constPlanOfType(entry.ret),
-                .value_slot = try self.comptimeValueSlot(.{ .module = root.module, .root = .{ .literal = id }, .const_locator = null }, entry.ret, ret_layout),
+                .plan = try self.constPlanOfType(entry.ret, declared_ret),
+                .value_slot = try self.comptimeValueSlot(.{ .module = root.module, .root = .{ .literal = id }, .const_locator = null }, entry.ret, declared_ret, ret_layout),
             });
         }
 
-        for (self.layout_requests.items) |request| {
+        for (self.layout_requests.items, self.solved.lifted.layoutRequestsView()) |request, declared| {
             const initializer = if (request.initializer.get()) |initializer_fn| blk: {
                 const proc = try self.markReachableFn(initializer_fn);
                 self.result.store.getProcSpecPtr(proc).is_static_initializer = true;
@@ -4437,7 +4451,7 @@ const Lowerer = struct {
                 .plan = if (initializer != null)
                     try self.layoutOnlyConstPlan()
                 else if (self.layout_request_const_plans)
-                    try self.constPlanOfType(request.ty)
+                    try self.constPlanOfType(request.ty, if (declared.fn_id) |fn_id| self.solved.lifted.getFn(fn_id).ret else declared.ty)
                 else
                     try self.layoutOnlyConstPlan(),
                 .initializer = .of(initializer),
@@ -4548,8 +4562,102 @@ const Lowerer = struct {
         return id;
     }
 
-    fn constPlanOfType(self: *Lowerer, ty: Type.TypeId) Common.LowerError!LirProgram.ConstPlanId {
-        return (try self.runConstSchema(.{ .plan = .{ .ty = ty } })).get(.plan);
+    /// The plan of a value of program type `ty` whose static type is
+    /// `declared_ty`. A joined row may hold one label at two payload types,
+    /// and a value inhabits only the variants its static type lists (design.md
+    /// "Row Joins"), so such a row's plan lists exactly those, each at its
+    /// discriminant in the joined row: a plan names each label once.
+    fn constPlanOfType(self: *Lowerer, ty: Type.TypeId, declared_ty: MonoType.TypeId) Common.LowerError!LirProgram.ConstPlanId {
+        return (try self.runConstSchema(.{ .plan = .{ .ty = ty, .declared = declared_ty } })).get(.plan);
+    }
+
+    /// Whether a value of `root` is stored at the row its type lists: no part
+    /// of it is of a row holding one label twice. A callable's captures are
+    /// planned at their own static types, so a callable is one such part.
+    fn planAtOwnRows(self: *Lowerer, root: Type.TypeId) Common.LowerError!bool {
+        if (!self.has_repeated_label) return true;
+        if (self.repeated_label_reach.get(root)) |reaches| return !reaches;
+        const allocator = self.allocator;
+        var visited = collections.DenseMap(Type.TypeId, void).init(allocator);
+        defer visited.deinit();
+        var pending = std.ArrayList(Type.TypeId).empty;
+        defer pending.deinit(allocator);
+        try pending.append(allocator, root);
+        const reached = reach: while (pending.pop()) |ty| {
+            if (self.repeated_label_reach.get(ty)) |reaches| {
+                if (reaches) break :reach true;
+                continue;
+            }
+            if ((try visited.getOrPut(ty)).found_existing) continue;
+            switch (self.types.get(ty)) {
+                .primitive, .zst, .hole, .callable, .erased_fn, .capture_record, .erased_capture_ptr => {},
+                .list, .box => |elem| try pending.append(allocator, elem),
+                .tuple => |items| try self.appendTypeSpan(&pending, items),
+                .record => |fields| for (0..fields.len) |index| try pending.append(allocator, self.types.fieldAt(fields, index).ty),
+                .tag_union => |tags| {
+                    for (0..tags.len) |index| {
+                        const tag = self.types.tagAt(tags, index);
+                        if (index > 0 and self.types.tagAt(tags, index - 1).name == tag.name) break :reach true;
+                        try self.appendTypeSpan(&pending, tag.payloads);
+                    }
+                },
+                .named => |named| if (named.backing.get()) |backing| try pending.append(allocator, backing.ty),
+            }
+        } else false;
+        if (reached) {
+            try self.repeated_label_reach.put(root, true);
+        } else {
+            // Every type this query reached reaches only types it reached.
+            var types = visited.keyIterator();
+            while (types.next()) |ty| try self.repeated_label_reach.put(ty.*, false);
+        }
+        return !reached;
+    }
+
+    /// `declared` without the named types around its structure, for a program
+    /// type that is that structure itself.
+    fn declaredStructure(self: *Lowerer, declared: MonoType.TypeId) MonoType.Content {
+        const types = self.solved.lifted.types.view();
+        var current = types.get(declared);
+        while (current == .named) {
+            const backing = current.named.backing.get() orelse Common.invariant("a stored value's declared type hid the structure its program type has");
+            current = types.get(backing.ty);
+        }
+        return current;
+    }
+
+    /// The declared type of `named`'s backing where the type itself is
+    /// declared as `declared`: the same declaration's backing, or `declared`
+    /// when it is the structure `named` wraps.
+    fn declaredBacking(self: *Lowerer, named: @FieldType(Type.Content, "named"), declared: MonoType.TypeId) MonoType.TypeId {
+        const content = self.solved.lifted.types.view().get(declared);
+        if (content != .named or !std.meta.eql(content.named.def, named.def)) return declared;
+        const backing = content.named.backing.get() orelse Common.invariant("a stored value's declared type has no backing where its program type has one");
+        return backing.ty;
+    }
+
+    /// The variant of the joined row `row` that `declared_tag` is. A label is
+    /// two variants only where their payloads conflict, so exactly one
+    /// variant fits the declared payloads; a label the row holds once is that
+    /// variant.
+    fn declaredVariantIndex(self: *Lowerer, row: Type.Span, declared_tag: MonoType.Tag) Common.LowerError!u32 {
+        var only: ?u32 = null;
+        var repeated = false;
+        for (0..row.len) |index| {
+            if (self.types.tagAt(row, index).name != declared_tag.name) continue;
+            repeated = only != null;
+            only = @intCast(index);
+        }
+        if (!repeated) return only orelse Common.invariant("a stored value's declared tag has no variant in its program row");
+        var chosen: ?u32 = null;
+        for (0..row.len) |index| {
+            const program_tag = self.types.tagAt(row, index);
+            if (program_tag.name != declared_tag.name) continue;
+            if (!try self.fitsDeclaredPayloads(program_tag.payloads, declared_tag.payloads)) continue;
+            if (chosen != null) Common.invariant("two variants of one label both fit a stored value's declared payloads");
+            chosen = @intCast(index);
+        }
+        return chosen orelse Common.invariant("no variant of a repeated label fits a stored value's declared payloads");
     }
 
     fn constTypeOfType(self: *Lowerer, ty: Type.TypeId) Common.LowerError!const_store.ConstTypeId {
@@ -4787,18 +4895,7 @@ const Lowerer = struct {
                     .primitive, .named, .record, .tuple, .list, .box, .func, .erased, .zst, .hole => Common.invariant("a compile-time root's tag union was declared as another kind of type"),
                 };
                 for (declared_tags) |declared_tag| {
-                    // A label is two variants only where their payloads
-                    // conflict, so exactly one variant fits the declared
-                    // payloads.
-                    var chosen: ?Type.Tag = null;
-                    for (0..span.len) |index| {
-                        const program_tag = self.types.tagAt(span, index);
-                        if (program_tag.name != declared_tag.name) continue;
-                        if (!try self.fitsDeclaredPayloads(program_tag.payloads, declared_tag.payloads)) continue;
-                        if (chosen != null) Common.invariant("two variants of one label both fit a compile-time root's declared payloads");
-                        chosen = program_tag;
-                    }
-                    const tag = chosen orelse Common.invariant("a compile-time root's declared tag has no variant in its program row");
+                    const tag = self.types.tagAt(span, try self.declaredVariantIndex(span, declared_tag));
                     try walk.frame_tags.append(allocator, tag);
                     for (declared_types.span(declared_tag.payloads), 0..) |declared_payload, index| {
                         try walk.frame_pairs.append(allocator, .{ .program = self.types.typeAt(tag.payloads, index), .declared = declared_payload });
@@ -5209,7 +5306,10 @@ const Lowerer = struct {
         switch (task.*) {
             .plan => |*plan| {
                 if (plan.reserved) |id| {
-                    if (self.const_plan_map.get(plan.ty) == id) _ = self.const_plan_map.remove(plan.ty);
+                    if (plan.declared) |declared| {
+                        const pair: DeclaredTypePair = .{ .program = plan.ty, .declared = declared };
+                        if (self.declared_plan_map.get(pair) == id) _ = self.declared_plan_map.remove(pair);
+                    } else if (self.const_plan_map.get(plan.ty) == id) _ = self.const_plan_map.remove(plan.ty);
                 }
                 self.allocator.free(plan.plans);
                 for (plan.variants[0..plan.variants_initialized]) |variant| {
@@ -5252,6 +5352,9 @@ const Lowerer = struct {
 
     const ConstPlanTask = struct {
         ty: Type.TypeId,
+        /// The value's static type, or null once the task starts for a type
+        /// planned at its own rows (`planAtOwnRows`).
+        declared: ?MonoType.TypeId,
         /// The plan this task reserved for `ty`.
         reserved: ?LirProgram.ConstPlanId = null,
         started: bool = false,
@@ -5266,36 +5369,77 @@ const Lowerer = struct {
         variant_name: []const u8 = &.{},
         payloads: []LirProgram.ConstPlanId = &.{},
         payload_index: usize = 0,
+        /// The current variant's index in the type's row, its discriminant.
+        variant_index: u32 = 0,
         /// Whether the current variant's name and payloads are allocated.
         variant_started: bool = false,
     };
+
+    fn putConstPlan(self: *Lowerer, task: *const ConstPlanTask, id: LirProgram.ConstPlanId) std.mem.Allocator.Error!void {
+        if (task.declared) |declared| {
+            try self.declared_plan_map.put(self.allocator, .{ .program = task.ty, .declared = declared }, id);
+        } else {
+            try self.const_plan_map.put(task.ty, id);
+        }
+    }
+
+    /// The static type of part `index` of a list, box, tuple or record being
+    /// planned, when it is planned at declared rows.
+    fn declaredPart(self: *Lowerer, task: *const ConstPlanTask, index: usize) ?MonoType.TypeId {
+        const types = self.solved.lifted.types.view();
+        return switch (self.declaredStructure(task.declared orelse return null)) {
+            .list, .box => |elem| elem,
+            .tuple => |items| types.span(items)[index],
+            .record => |fields| types.fieldSpan(fields)[index].ty,
+            .primitive, .named, .tag_union, .func, .erased, .zst, .hole => Common.invariant("a stored aggregate was declared as another kind of type"),
+        };
+    }
+
+    /// The tags the static type of a stored tag union lists.
+    fn declaredTags(self: *Lowerer, declared: MonoType.TypeId) []const MonoType.Tag {
+        return switch (self.declaredStructure(declared)) {
+            .tag_union => |tags| self.solved.lifted.types.view().tagSpan(tags),
+            .primitive, .named, .record, .tuple, .list, .box, .func, .erased, .zst, .hole => Common.invariant("a stored tag union was declared as another kind of type"),
+        };
+    }
 
     fn stepConstPlan(self: *Lowerer, task: *ConstPlanTask, input: ?ConstResult) Common.LowerError!ConstStep {
         const content = self.types.get(task.ty);
         if (!task.started) {
             task.started = true;
             if (self.const_plan_map.get(task.ty)) |existing| return .{ .ret = .{ .plan = existing } };
+            if (task.declared) |declared| if (try self.planAtOwnRows(task.ty)) {
+                task.declared = null;
+            } else if (self.declared_plan_map.get(.{ .program = task.ty, .declared = declared })) |existing| {
+                return .{ .ret = .{ .plan = existing } };
+            };
             if (content == .named and content.named.kind == .alias) {
                 // Aliases are transparent values. Reuse the backing plan so
                 // ConstStore never records an alias as a nominal wrapper.
                 const backing = content.named.backing.get() orelse Common.invariant("alias without backing reached ConstStore plan output");
-                return .{ .call = .{ .plan = .{ .ty = backing.ty } } };
+                return .{ .call = .{ .plan = .{
+                    .ty = backing.ty,
+                    .declared = if (task.declared) |declared| self.declaredBacking(content.named, declared) else null,
+                } } };
             }
 
             const id: LirProgram.ConstPlanId = @fromBackingInt(@intCast(@as(u32, @intCast(self.result.const_plans.items.len))));
             try self.result.const_plans.append(self.allocator, .pending);
-            try self.const_plan_map.put(task.ty, id);
+            try self.putConstPlan(task, id);
             task.reserved = id;
             switch (content) {
                 .tuple => |items| task.plans = try self.allocator.alloc(LirProgram.ConstPlanId, items.len),
                 .record => |fields| task.plans = try self.allocator.alloc(LirProgram.ConstPlanId, fields.len),
-                .tag_union => |tags| task.variants = try self.allocator.alloc(LirProgram.ConstTagVariant, tags.len),
+                .tag_union => |tags| task.variants = try self.allocator.alloc(LirProgram.ConstTagVariant, if (task.declared) |declared|
+                    self.declaredTags(declared).len
+                else
+                    tags.len),
                 .primitive, .zst, .hole, .list, .box, .named, .callable, .erased_fn, .capture_record, .erased_capture_ptr => {},
             }
         } else if (task.reserved == null) {
             // The alias's backing plan.
             const backing_plan = input.?.get(.plan);
-            try self.const_plan_map.put(task.ty, backing_plan);
+            try self.putConstPlan(task, backing_plan);
             return .{ .ret = .{ .plan = backing_plan } };
         }
 
@@ -5328,8 +5472,8 @@ const Lowerer = struct {
             },
             .zst => .zst,
             .hole => Common.invariant("a demand hole reached a constant plan"),
-            .list => |elem| if (input) |elem_plan| .{ .list = elem_plan.get(.plan) } else return .{ .call = .{ .plan = .{ .ty = elem } } },
-            .box => |elem| if (input) |elem_plan| .{ .box = elem_plan.get(.plan) } else return .{ .call = .{ .plan = .{ .ty = elem } } },
+            .list => |elem| if (input) |elem_plan| .{ .list = elem_plan.get(.plan) } else return .{ .call = .{ .plan = .{ .ty = elem, .declared = self.declaredPart(task, 0) } } },
+            .box => |elem| if (input) |elem_plan| .{ .box = elem_plan.get(.plan) } else return .{ .call = .{ .plan = .{ .ty = elem, .declared = self.declaredPart(task, 0) } } },
             .tuple, .record => blk: {
                 if (input) |component| {
                     task.plans[task.index] = component.get(.plan);
@@ -5343,6 +5487,7 @@ const Lowerer = struct {
                                 .record => |fields| self.types.fieldAt(fields, task.index).ty,
                                 .primitive, .named, .capture_record, .tag_union, .callable, .list, .box, .erased_fn, .erased_capture_ptr, .zst, .hole => unreachable, // this switch is inside the .tuple, .record prong
                             },
+                            .declared = self.declaredPart(task, task.index),
                         },
                     },
                 };
@@ -5356,17 +5501,24 @@ const Lowerer = struct {
                     task.payload_index += 1;
                 }
                 while (task.variants_initialized < task.variants.len) {
-                    const tag = self.types.tagAt(tags, task.variants_initialized);
+                    const declared_tag: ?MonoType.Tag = if (task.declared) |declared| self.declaredTags(declared)[task.variants_initialized] else null;
+                    if (!task.variant_started) {
+                        task.variant_index = if (declared_tag) |wanted| try self.declaredVariantIndex(tags, wanted) else @intCast(task.variants_initialized);
+                    }
+                    const tag = self.types.tagAt(tags, task.variant_index);
                     if (!task.variant_started) {
                         task.variant_name = try self.allocator.dupe(u8, self.solved.lifted.names.tagLabelText(tag.name));
                         task.payloads = try self.allocator.alloc(LirProgram.ConstPlanId, tag.payloads.len);
                         task.variant_started = true;
                     }
-                    if (task.payload_index < tag.payloads.len) return .{ .call = .{ .plan = .{ .ty = self.types.typeAt(tag.payloads, task.payload_index) } } };
+                    if (task.payload_index < tag.payloads.len) return .{ .call = .{ .plan = .{
+                        .ty = self.types.typeAt(tag.payloads, task.payload_index),
+                        .declared = if (declared_tag) |wanted| self.solved.lifted.types.view().span(wanted.payloads)[task.payload_index] else null,
+                    } } };
                     task.variants[task.variants_initialized] = .{
                         .name = task.variant_name,
                         .checked_name = tag.checked_name,
-                        .discriminant = @intCast(task.variants_initialized),
+                        .discriminant = task.variant_index,
                         .payloads = task.payloads,
                     };
                     task.variants_initialized += 1;
@@ -5382,7 +5534,10 @@ const Lowerer = struct {
             },
             .named => |named| blk: {
                 const backing = named.backing.get() orelse Common.invariant("named type without backing reached ConstStore plan output");
-                const backing_plan = input orelse return .{ .call = .{ .plan = .{ .ty = backing.ty } } };
+                const backing_plan = input orelse return .{ .call = .{ .plan = .{
+                    .ty = backing.ty,
+                    .declared = if (task.declared) |declared| self.declaredBacking(named, declared) else null,
+                } } };
                 break :blk .{ .named = .{
                     .named_type = .{ .module = named.named_type.module },
                     .backing = backing_plan.get(.plan),
@@ -5639,7 +5794,7 @@ const Lowerer = struct {
             const index = task.index;
             const variant = GuardedList.at(type_variants, index);
             if (variant.capture_ty.get()) |capture_ty| {
-                if (waiting) return .{ .call = .{ .capture_slots = .{ .ty = capture_ty } } };
+                if (waiting) return .{ .call = .{ .capture_slots = .{ .ty = capture_ty, .fn_id = variant.target } } };
             }
             task.variants[index] = .{
                 .id = @fromBackingInt(@intCast(@as(u32, @intCast(index)))),
@@ -5692,7 +5847,7 @@ const Lowerer = struct {
         while (task.index < members.len) {
             const member = GuardedList.at(members, task.index);
             if (member.capture_ty.get()) |capture_ty| {
-                if (waiting) return .{ .call = .{ .capture_slots = .{ .ty = capture_ty } } };
+                if (waiting) return .{ .call = .{ .capture_slots = .{ .ty = capture_ty, .fn_id = member.target } } };
             }
             const template = try constFnTemplateForFn(self, member.target);
             errdefer freeConstCallableEntry(self.allocator, &.{}, template);
@@ -5725,43 +5880,42 @@ const Lowerer = struct {
 
     const CaptureSlotsTask = struct {
         ty: Type.TypeId,
+        /// The function whose captures these are.
+        fn_id: Type.FnId,
         /// Owned until returned.
         slots: []LirProgram.CaptureSlot = &.{},
         index: usize = 0,
-        /// Whether the current slot's const type is built and its plan is next.
-        typed: bool = false,
     };
 
     fn stepCaptureSlots(self: *Lowerer, task: *CaptureSlotsTask, input: ?ConstResult) Common.LowerError!ConstStep {
         const content = self.types.get(task.ty);
         if (content != .capture_record) Common.invariant("function result capture slot output expected capture record type");
         const fields = self.types.captureFieldSpan(content.capture_record);
+        // A capture is stored at its function's own static type for it, as a
+        // root is at its declared one: rows this program joined into it are
+        // no part of the stored value's type.
+        const captures = self.captureSpan(self.fn_specs.items[@backingInt(task.fn_id)].captures);
+        if (captures.len != fields.len) Common.invariant("a function's capture record differed from its captures");
         if (input) |result| {
-            if (task.typed) {
-                task.slots[task.index].plan = result.get(.plan);
-                task.index += 1;
-                task.typed = false;
-            } else {
-                task.slots[task.index].ty = result.get(.ty);
-                task.typed = true;
-                return .{ .call = .{ .plan = .{ .ty = GuardedList.at(fields, task.index).ty } } };
-            }
+            task.slots[task.index].plan = result.get(.plan);
+            task.index += 1;
         } else {
             task.slots = try self.allocator.alloc(LirProgram.CaptureSlot, fields.len);
         }
         if (task.index < fields.len) {
             const field = GuardedList.at(fields, task.index);
+            const declared_ty = self.solved.lifted.getLocal(captures[task.index].local).ty;
             const checked_capture_id = field.checked_capture_id.get() orelse
                 Common.invariant("ConstStore capture field had no checked capture identity");
             task.slots[task.index] = .{
                 .id = checked_capture_id,
                 .kind = field.capture_kind,
                 .slot = @intCast(task.index),
-                .ty = undefined,
+                .ty = try self.constTypeOfMono(declared_ty),
                 .plan = undefined,
                 .storage = if (field.storage_ty == field.ty) .value else .recursive_box,
             };
-            return .{ .call = .{ .ty = .{ .ty = field.ty } } };
+            return .{ .call = .{ .plan = .{ .ty = field.ty, .declared = declared_ty } } };
         }
         const slots = task.slots;
         task.slots = &.{};
@@ -5908,11 +6062,12 @@ const Lowerer = struct {
     /// first demand there. A value's bytes follow its layout and its type's
     /// representation, callable members included, so two demands share a slot
     /// exactly when their layouts are the same and their types are equivalent
-    /// as representations.
+    /// as representations. `declared_ty` is the candidate's static type.
     fn lirStaticDataFor(
         self: *Lowerer,
         candidate: Mono.StaticDataCandidate,
         ty: Type.TypeId,
+        declared_ty: MonoType.TypeId,
         layout_idx: layout.Idx,
     ) Common.LowerError!LIR.StaticDataId {
         const request = StaticInitializerRequest{
@@ -5955,7 +6110,7 @@ const Lowerer = struct {
                     .stored_image => |image| .{ image.module, image.node },
                     .inline_literal => Common.invariant("a stored list's static data request named a value-form expression"),
                 };
-                const plan = try self.constPlanOfType(ty);
+                const plan = try self.constPlanOfType(ty, declared_ty);
                 std.debug.assert(self.result.static_data_values.items.len == @backingInt(result_id));
                 try self.result.static_data_values.append(self.allocator, .{
                     .initializer = .none,
@@ -6261,10 +6416,12 @@ const Lowerer = struct {
     /// The slot holding one evaluated root's completed value, created on its
     /// first demand. A root's value has one representation, so every read of
     /// it and the root's own completed-value materialization share one slot.
+    /// `declared_ty` is the root's static type.
     fn comptimeValueSlot(
         self: *Lowerer,
         value_root: Common.ComptimeValueRoot,
         ty: Type.TypeId,
+        declared_ty: MonoType.TypeId,
         layout_idx: layout.Idx,
     ) Common.LowerError!LIR.StaticDataId {
         const request = ComptimeValueRequest{
@@ -6307,7 +6464,7 @@ const Lowerer = struct {
                 .module = value_root.module,
                 .root = value_root.root,
                 .const_locator = value_root.const_locator,
-                .role = .{ .value = .{ .failure_slot = failure_slot, .plan = try self.constPlanOfType(ty) } },
+                .role = .{ .value = .{ .failure_slot = failure_slot, .plan = try self.constPlanOfType(ty, declared_ty) } },
             },
         });
         try self.comptime_value_map.put(request, id);
@@ -6352,29 +6509,31 @@ const Lowerer = struct {
         // A use may require a different layout. The completed
         // data writer converts it once; the read never executes a conversion.
         const root_ty = try self.lowerExprTy(value.initializer);
+        const declared_ty = self.solved.lifted.getExpr(value.initializer).ty;
         if (root_ty != ty and !try self.comptimeReadSharesRoot(root_ty, ty)) {
             const root = self.solved.lifted.getComptimeValueRoot(value.root);
-            const source_slot = try self.comptimeValueSlot(root, root_ty, try self.layoutOfType(root_ty));
-            const slot = try self.comptimeRepresentationSlot(source_slot, ty, self.result.store.getLocal(target).layout_idx, .value);
+            const source_slot = try self.comptimeValueSlot(root, root_ty, declared_ty, try self.layoutOfType(root_ty));
+            const slot = try self.comptimeRepresentationSlot(source_slot, ty, declared_ty, self.result.store.getLocal(target).layout_idx, .value);
             return try self.result.store.addCFStmt(.{ .assign_literal = .{
                 .target = target,
                 .value = .{ .static_data = .{ .id = slot } },
                 .next = next,
             } }, where.source());
         }
-        return try self.lowerRootSlotReadInto(where, target, value, root_ty, next);
+        return try self.lowerRootSlotReadInto(where, target, value, root_ty, declared_ty, next);
     }
 
     const ComptimeRepresentation = struct { source: LIR.StaticDataId, ty: Type.TypeId, layout_idx: layout.Idx, storage: LirProgram.CaptureSlotStorage };
 
     /// A second representation is explicitly linked to the root's original
     /// producer slot. Source lookup stays unambiguous; failure is shared.
-    fn comptimeRepresentationSlot(self: *Lowerer, source: LIR.StaticDataId, ty: Type.TypeId, layout_idx: layout.Idx, storage: LirProgram.CaptureSlotStorage) Common.LowerError!LIR.StaticDataId {
+    /// `declared_ty` is the root's static type.
+    fn comptimeRepresentationSlot(self: *Lowerer, source: LIR.StaticDataId, ty: Type.TypeId, declared_ty: MonoType.TypeId, layout_idx: layout.Idx, storage: LirProgram.CaptureSlotStorage) Common.LowerError!LIR.StaticDataId {
         const key = ComptimeRepresentation{ .source = source, .ty = ty, .layout_idx = layout_idx, .storage = storage };
         if (self.comptime_representations.get(key)) |slot| return slot;
         if (self.worker_callback) self.missingWorkerPreparation("Solved-LIR worker referenced an unprepared completed representation");
         var root = self.result.static_data_values.items[@backingInt(source)].compile_time_root.?;
-        root.role.value.plan = try self.constPlanOfType(ty);
+        root.role.value.plan = try self.constPlanOfType(ty, declared_ty);
         const slot: LIR.StaticDataId = @fromBackingInt(@intCast(self.result.static_data_values.items.len));
         try self.result.static_data_values.append(self.allocator, .{
             .initializer = .none,
@@ -6405,14 +6564,15 @@ const Lowerer = struct {
         return shares;
     }
 
-    /// Read a root's slot into `target` at the root's own type. The read's
-    /// proof call is not consulted here.
+    /// Read a root's slot into `target` at the root's own type, whose static
+    /// type is `declared_ty`. The read's proof call is not consulted here.
     fn lowerRootSlotReadInto(
         self: *Lowerer,
         where: LowerSite,
         target: LIR.LocalId,
         value: Mono.ComptimeValue,
         ty: Type.TypeId,
+        declared_ty: MonoType.TypeId,
         next: LIR.CFStmtId,
     ) Common.LowerError!LIR.CFStmtId {
         const root = self.solved.lifted.getComptimeValueRoot(value.root);
@@ -6453,8 +6613,8 @@ const Lowerer = struct {
                 } }, where.source());
             };
         };
-        const source_slot = try self.comptimeValueSlot(root, ty, layout_idx);
-        const id = if (destination_layout == layout_idx) source_slot else try self.comptimeRepresentationSlot(source_slot, ty, destination_layout, .recursive_box);
+        const source_slot = try self.comptimeValueSlot(root, ty, declared_ty, layout_idx);
+        const id = if (destination_layout == layout_idx) source_slot else try self.comptimeRepresentationSlot(source_slot, ty, declared_ty, destination_layout, .recursive_box);
         return try self.result.store.addCFStmt(.{ .assign_literal = .{
             .target = target,
             .value = .{ .static_data = .{
@@ -7553,7 +7713,7 @@ const Lowerer = struct {
                 .comptime_site = let_.comptime_site,
                 .next = next,
             } } },
-            .static_data_candidate => |candidate| try self.staticDataCandidateStep(where, target, candidate, ty, next),
+            .static_data_candidate => |candidate| try self.staticDataCandidateStep(where, target, candidate, ty, expr_data.ty, next),
             .comptime_value => |value| .{ .ret = try self.lowerComptimeValueInto(where, target, value, ty, next) },
             .typed_boundary => |boundary| try self.typedBoundaryStep(where, target, ty, boundary, next),
             .row_widen => |widen| try self.rowWidenStep(where, target, ty, widen.value, next),
@@ -7659,7 +7819,7 @@ const Lowerer = struct {
             // A loop initial value never reaches here: the loop records the
             // slot's initialization condition and writes nothing for it.
             .uninitialized_payload => Common.invariant("uninitialized_payload reached LIR lowering outside a direct loop initial value"),
-            .static_data_candidate => |candidate| try self.staticDataCandidateStep(where, target, candidate, expr_ty, next),
+            .static_data_candidate => |candidate| try self.staticDataCandidateStep(where, target, candidate, expr_ty, expr_data.ty, next),
             .comptime_value => |value| .{ .ret = try self.lowerComptimeValueInto(where, target, value, expr_ty, next) },
             .typed_boundary => |boundary| try self.typedBoundaryStep(where, target, expr_ty, boundary, next),
             // A row coercion lowers its value straight into the destination:
@@ -7819,6 +7979,7 @@ const Lowerer = struct {
         target: LIR.LocalId,
         candidate: Mono.StaticDataCandidate,
         ty: Type.TypeId,
+        declared_ty: MonoType.TypeId,
         next: LIR.CFStmtId,
     ) Common.LowerError!LowerStep {
         const layout_idx = self.result.store.getLocal(target).layout_idx;
@@ -7836,7 +7997,7 @@ const Lowerer = struct {
         return .{ .ret = try self.result.store.addCFStmt(.{ .assign_literal = .{
             .target = target,
             .value = .{ .static_data = .{
-                .id = try self.lirStaticDataFor(candidate, ty, layout_idx),
+                .id = try self.lirStaticDataFor(candidate, ty, declared_ty, layout_idx),
                 .copies = .none,
             } },
             .next = next,
@@ -13801,6 +13962,14 @@ const Lowerer = struct {
                 !try self.result.layouts.acceptsAtHoles(self.allocator, source_layout, target_layout) and
                 !try self.layoutsEquivalent(target_layout, source_layout))
             {
+                // `Box(function)` is the callable itself, so it has no payload
+                // to convert: the other side is the slot of a recursive value
+                // of that type, which boxes the callable once more.
+                if (self.result.layouts.getLayout(target_layout).tag == .erased_callable or
+                    self.result.layouts.getLayout(source_layout).tag == .erased_callable)
+                {
+                    return .{ .tail = .{ .box = .{ .target = target, .source = source, .source_layout = source_layout, .next = next } } };
+                }
                 return .{ .tail = if (target_content == .list)
                     .{ .list = .{ .conversion = task, .target_elem_ty = target_content.list, .source_elem_ty = source_content.list } }
                 else
@@ -14714,43 +14883,92 @@ const Lowerer = struct {
         try gop.value_ptr.append(self.allocator, ty);
     }
 
-    fn solvedTypeAlreadyHasRecursiveSlotStorage(self: *Lowerer, ty: Ref) Common.LowerError!bool {
+    /// Which type a recursive value's slot has. A slot is always a `Box`
+    /// allocation of its own, reserved before the value exists.
+    const RecursiveSlotStorage = enum {
+        /// The value is a `Box` with an allocation of its own, whose type the
+        /// slot takes.
+        value,
+        /// The slot is a `Box` of the value.
+        boxed,
+        /// The value is an erased callable. A `Box` of one is the callable
+        /// itself, so the slot is a `Box` of that `Box`.
+        boxed_erased_callable,
+    };
+
+    /// The slot storage of a value of type `ty`, which may still be lowering.
+    /// Agrees with `recursiveSlotStorage` of the lowered type.
+    fn solvedRecursiveSlotStorage(self: *Lowerer, ty: Ref) Common.LowerError!RecursiveSlotStorage {
+        if (try self.solvedIsErasedCallable(ty)) return .boxed_erased_callable;
         var visited: std.AutoHashMapUnmanaged(Ref, void) = .empty;
         defer visited.deinit(self.allocator);
         var current = ty;
         while (true) {
             const root = self.resolveRef(current);
-            if ((try visited.getOrPut(self.allocator, root)).found_existing) return false;
+            if ((try visited.getOrPut(self.allocator, root)).found_existing) return .boxed;
 
             const content = self.solved.types.get(root.ty);
-            if (content == .box) return true;
-            if (content != .named) return false;
-            const backing = content.named.backing.get() orelse return false;
+            if (content == .box) {
+                return if (try self.solvedIsErasedCallable(.{ .ty = content.box, .env = root.env })) .boxed else .value;
+            }
+            if (content != .named) return .boxed;
+            const backing = content.named.backing.get() orelse return .boxed;
             current = .{ .ty = backing.ty, .env = root.env };
         }
     }
 
-    fn typeAlreadyHasRecursiveSlotStorage(self: *Lowerer, ty: Type.TypeId) Common.LowerError!bool {
-        var visited = collections.DenseMap(Type.TypeId, void).init(self.allocator);
-        defer visited.deinit();
-        return try self.typeAlreadyHasRecursiveSlotStorageInner(ty, &visited);
-    }
-
-    fn typeAlreadyHasRecursiveSlotStorageInner(
-        self: *Lowerer,
-        ty: Type.TypeId,
-        visited: *collections.DenseMap(Type.TypeId, void),
-    ) Common.LowerError!bool {
+    /// Whether `ty`, through transparent aliases, lowers to an erased callable.
+    fn solvedIsErasedCallable(self: *Lowerer, ty: Ref) Common.LowerError!bool {
+        var visited: std.AutoHashMapUnmanaged(Ref, void) = .empty;
+        defer visited.deinit(self.allocator);
         var current = ty;
         while (true) {
-            if (visited.contains(current)) return false;
+            const root = self.resolveRef(current);
+            if ((try visited.getOrPut(self.allocator, root)).found_existing) Common.invariant("transparent alias chain reached slot selection as a cycle");
+            const content = self.solved.types.get(root.ty);
+            if (content == .erased) return true;
+            if (content == .func) {
+                return self.solved.types.get(self.resolveRef(.{ .ty = content.func.callable, .env = root.env }).ty) == .erased;
+            }
+            if (content != .named or content.named.kind != .alias) return false;
+            const backing = content.named.backing.get() orelse Common.invariant("transparent alias reached slot selection without a backing type");
+            current = .{ .ty = backing.ty, .env = root.env };
+        }
+    }
+
+    fn recursiveSlotStorage(self: *Lowerer, ty: Type.TypeId) Common.LowerError!RecursiveSlotStorage {
+        if (try self.isErasedCallableValueType(ty)) return .boxed_erased_callable;
+        var visited = collections.DenseMap(Type.TypeId, void).init(self.allocator);
+        defer visited.deinit();
+        var current = ty;
+        while (true) {
+            if (visited.contains(current)) return .boxed;
             try visited.put(current, {});
 
             const content = self.types.get(current);
-            if (content == .box) return true;
-            if (content != .named) return false;
-            const backing = content.named.backing.get() orelse return false;
+            if (content == .box) return if (try self.isErasedCallableValueType(content.box)) .boxed else .value;
+            if (content != .named) return .boxed;
+            const backing = content.named.backing.get() orelse return .boxed;
             current = backing.ty;
+        }
+    }
+
+    /// Whether `ty`, through transparent aliases, is an erased callable.
+    fn isErasedCallableValueType(self: *Lowerer, ty: Type.TypeId) Common.LowerError!bool {
+        var seen = collections.DenseMap(Type.TypeId, void).init(self.allocator);
+        defer seen.deinit();
+        var current = ty;
+        while (true) {
+            if ((try seen.getOrPut(current)).found_existing) Common.invariant("transparent alias chain reached layout lowering as a cycle");
+            switch (self.types.get(current)) {
+                .erased_fn => return true,
+                .named => |named| {
+                    if (named.kind != .alias) return false;
+                    const backing = named.backing.get() orelse Common.invariant("transparent alias reached layout lowering without a backing type");
+                    current = backing.ty;
+                },
+                .primitive, .record, .capture_record, .tuple, .tag_union, .callable, .list, .box, .erased_capture_ptr, .zst, .hole => return false,
+            }
         }
     }
 
@@ -14759,16 +14977,21 @@ const Lowerer = struct {
     }
 
     fn recursiveSlotTypeOfType(self: *Lowerer, ty: Type.TypeId) Common.LowerError!Type.TypeId {
-        if (try self.typeAlreadyHasRecursiveSlotStorage(ty)) return ty;
-        return try self.boxedRecursiveSlotTypeOfType(ty);
+        return try self.recursiveSlotTypeForStorage(ty, try self.recursiveSlotStorage(ty));
     }
 
-    fn boxedRecursiveSlotTypeOfType(self: *Lowerer, ty: Type.TypeId) Common.LowerError!Type.TypeId {
+    fn recursiveSlotTypeForStorage(self: *Lowerer, ty: Type.TypeId, storage: RecursiveSlotStorage) Common.LowerError!Type.TypeId {
+        if (storage == .value) return ty;
         if (self.recursive_slot_types.get(ty)) |existing| return existing;
         if (self.worker_callback) {
             self.missingWorkerPreparation("Solved-LIR worker referenced an unprepared recursive slot type");
         }
-        const slot_ty = try self.types.add(.{ .box = ty });
+        const payload_ty = switch (storage) {
+            .value => unreachable, // returned above
+            .boxed => ty,
+            .boxed_erased_callable => try self.types.add(.{ .box = ty }),
+        };
+        const slot_ty = try self.types.add(.{ .box = payload_ty });
         try self.recursive_slot_types.put(ty, slot_ty);
         return slot_ty;
     }
@@ -15521,7 +15744,7 @@ const Lowerer = struct {
                 },
                 .list => |elem| return .{ .child = elem },
                 .box => |elem| {
-                    if (!try self.isErasedCallableValueType(elem)) return .{ .child = elem };
+                    if (!try self.lowerer.isErasedCallableValueType(elem)) return .{ .child = elem };
                     self.graph.setNode(node, .erased_callable);
                     return .{ .done = .{ .input = layout.localGraphInput(node) } };
                 },
@@ -15567,25 +15790,6 @@ const Lowerer = struct {
             const payloads = try allocator.alloc(RefPayload, len);
             @memset(payloads, .zst);
             return .{ .kind = .{ .refs = .{ .refs = refs, .payloads = payloads } } };
-        }
-
-        /// Whether `ty`, through transparent aliases, is an erased callable.
-        fn isErasedCallableValueType(self: *LayoutGraphBuilder, ty: Type.TypeId) Common.LowerError!bool {
-            var seen = collections.DenseMap(Type.TypeId, void).init(self.lowerer.allocator);
-            defer seen.deinit();
-            var current = ty;
-            while (true) {
-                if ((try seen.getOrPut(current)).found_existing) Common.invariant("transparent alias chain reached layout lowering as a cycle");
-                switch (self.lowerer.types.get(current)) {
-                    .erased_fn => return true,
-                    .named => |named| {
-                        if (named.kind != .alias) return false;
-                        const backing = named.backing.get() orelse Common.invariant("transparent alias reached layout lowering without a backing type");
-                        current = backing.ty;
-                    },
-                    .primitive, .record, .capture_record, .tuple, .tag_union, .callable, .list, .box, .erased_capture_ptr, .zst, .hole => return false,
-                }
-            }
         }
 
         fn declaredOrderHasPadding(self: *LayoutGraphBuilder, declared_order: Type.Span) bool {
@@ -16214,7 +16418,7 @@ test "compact comptime root descriptors survive solved teardown and direct LIR l
         for (roots, 0..) |root, index| {
             const id: Common.ComptimeValueRootId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
             // Representation witnesses are not consulted by root-slot lowering.
-            _ = try lowerer.lowerRootSlotReadInto(test_site, target, .{ .root = id, .initializer = undefined }, ty, next);
+            _ = try lowerer.lowerRootSlotReadInto(test_site, target, .{ .root = id, .initializer = undefined }, ty, bool_ty, next);
             const slot = lowerer.result.static_data_values.items[index * 2 + 1].compile_time_root.?;
             try std.testing.expectEqualDeep(root.module, slot.module);
             try std.testing.expectEqual(root.root, slot.root);
@@ -16222,17 +16426,17 @@ test "compact comptime root descriptors survive solved teardown and direct LIR l
         }
         // A second table entry for the same descriptor must reuse the semantic slot.
         const duplicate = try solved.lifted.addComptimeValueRoot(roots[1]);
-        _ = try lowerer.lowerRootSlotReadInto(test_site, target, .{ .root = duplicate, .initializer = undefined }, ty, next);
+        _ = try lowerer.lowerRootSlotReadInto(test_site, target, .{ .root = duplicate, .initializer = undefined }, ty, bool_ty, next);
         try std.testing.expectEqual(@as(usize, 4), lowerer.result.static_data_values.items.len);
         const boxed_layout = try lowerer.result.layouts.insertBox(.u8);
         const boxed_target = try lowerer.result.store.addLocal(.{ .layout_idx = boxed_layout });
-        const boxed_read = try lowerer.lowerRootSlotReadInto(test_site, boxed_target, .{ .root = duplicate, .initializer = undefined }, ty, next);
+        const boxed_read = try lowerer.lowerRootSlotReadInto(test_site, boxed_target, .{ .root = duplicate, .initializer = undefined }, ty, bool_ty, next);
         const literal = lowerer.result.store.getCFStmt(boxed_read).assign_literal;
         try std.testing.expectEqual(next, literal.next);
         const boxed_slot = literal.value.static_data.id;
         try std.testing.expectEqual(boxed_layout, lowerer.result.static_data_values.items[@backingInt(boxed_slot)].layout_idx);
         try std.testing.expectEqual(roots[1].root, lowerer.result.static_data_values.items[@backingInt(boxed_slot)].compile_time_root.?.root);
-        _ = try lowerer.lowerRootSlotReadInto(test_site, boxed_target, .{ .root = duplicate, .initializer = undefined }, ty, next);
+        _ = try lowerer.lowerRootSlotReadInto(test_site, boxed_target, .{ .root = duplicate, .initializer = undefined }, ty, bool_ty, next);
         try std.testing.expectEqual(@as(usize, 5), lowerer.result.static_data_values.items.len);
         try std.testing.expectEqual(@as(LIR.StaticDataId, @fromBackingInt(3)), lowerer.result.static_data_values.items[@backingInt(boxed_slot)].representation_of.?.slot);
         try std.testing.expectEqual(LirProgram.CaptureSlotStorage.recursive_box, lowerer.result.static_data_values.items[@backingInt(boxed_slot)].representation_of.?.storage);
