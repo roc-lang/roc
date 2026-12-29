@@ -27,7 +27,7 @@ NON EXHAUSTIVE DESTRUCTURE - for_loop_refutable_tag_pattern.md:2:9:2:19
 			(reflow "The value being destructured has type:")
 			(line-break)
 			(text "        ")
-			(annotated type "[Err(Str), Ok(Dec)]")
+			(annotated type "[Err(Str), Ok(a)]\n  where [a.from_numeral : Numeral -> Try(a, [InvalidNumeral(Str)])]")
 			(line-break)
 			(line-break)
 			(reflow "Missing patterns:")

@@ -134,6 +134,10 @@ ZIG_EXTERN_C void ZigLLVMFreeEmittedObject(char *bytes);
 
 ZIG_EXTERN_C void ZigLLVMRunGlobalDCE(LLVMModuleRef module_ref);
 
+/// Give every function `module_ref` defines a BTI landing pad wherever an
+/// indirect branch can enter it, and mark the module's object as using BTI.
+ZIG_EXTERN_C void ZigLLVMEnableBranchTargetEnforcement(LLVMModuleRef module_ref);
+
 ZIG_EXTERN_C LLVMTargetMachineRef ZigLLVMCreateTargetMachine(LLVMTargetRef T, const char *Triple,
     const char *CPU, const char *Features, LLVMCodeGenOptLevel Level, LLVMRelocMode Reloc,
     LLVMCodeModel CodeModel, bool function_sections, bool data_sections, ZigLLVMFloatABI float_abi,
