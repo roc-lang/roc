@@ -33249,13 +33249,15 @@ itself. After ARC materialization, explicit `incref`, `decref`, conditional
 `decref`, and `free` bookkeeping may appear between the discriminant read and
 its switch. These statements cannot rebind the scalar discriminant relation,
 so certification preserves its explicit provenance across them while still
-validating their balance effects against the exact restitution receipt. The
-residual release of a container that dies at the call precedes the discriminant
-read: it reads the container's remaining fields, after a dispatch on the
-container's own discriminant when it is a tag union, whose arms rejoin at its
-continuation. None of these statements reads or writes the call result, so
-certification finds the refinement past them. Every other intervening statement
-kills the refinement provenance.
+validating their balance effects against the exact restitution receipt. When
+the call is the last to read a container some of whose fields were already
+taken (Field Takes From Dying Aggregates), the release of what the container
+still holds also lands between the call and the discriminant read. That
+release reads each field still held and releases it, and for a tag union first
+dispatches on the union's own discriminant, with every arm continuing at the
+dispatch's continuation. It touches neither the call's result nor its
+discriminant, so certification follows it to the refining switch. Every other
+intervening statement kills the refinement provenance.
 
 When the proof holds, call transfer removes the argument unit exactly as for
 an ordinary owned call and targets the outcome-specialized variant. The
@@ -37919,6 +37921,15 @@ local; once the node is complete, Monotype lowering emits the ordinary
 recursive binding that owns it. Acyclic nodes allocate no such local. This is
 graph materialization, not recovery of a discarded source binding: the checked
 module data already contains every value edge needed by the operation.
+
+LIR lowering gives a recursive binding's local a zeroed slot before its
+initializer runs, and stores the value into the slot once the initializer
+completes. The slot is an allocation of its own, reserved before the value
+exists. A value that is a `Box` with its own allocation has a slot of its own
+type, and every other value's slot is a `Box` of it. `Box(function)` is the
+erased callable itself ("Sealed Roc Object Boundary"), so it is no slot: a value
+that is an erased callable has a slot of type `Box(Box(function))`, and so does
+one that is a `Box(function)`. Both are a box whose payload is the callable.
 
 Nodes of a `ConstStore` value can be shared, and its restore keeps them shared
 without breaking the Monotype sharing invariant. Each restore owns a binding
