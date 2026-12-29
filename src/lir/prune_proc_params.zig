@@ -23,12 +23,13 @@
 //!   forwarded to dead callee parameters (including across mutual or self
 //!   recursion) is dead and removed from both the callee and every call site.
 //! - Struct-parameter narrowing replaces a struct-typed parameter read solely
-//!   via `assign_ref(.field)` on a strict subset of its fields with per-field
-//!   parameters (when either a single field survives, or an unused field
-//!   contains refcounted data and at most `max_narrowed_fields` fields survive,
-//!   while keeping the callee's total parameter count within the positions
-//!   whose ownership ARC solves, `LIR.tracked_param_count`). Call sites project the live fields immediately
-//!   before the call.
+//!   via `assign_ref(.field)` on a strict subset of its fields, none of them
+//!   refcounted, with per-field parameters (when either a single field
+//!   survives, or an unused field contains refcounted data and at most
+//!   `max_narrowed_fields` fields survive, while keeping the callee's total
+//!   parameter count within the positions whose ownership ARC solves,
+//!   `LIR.tracked_param_count`). Call sites project the live fields
+//!   immediately before the call.
 //! - After each rewriting round, `ScopedGvn.runProcs` cleans up touched
 //!   procedures—deleting dead copies of dropped arguments, beta-reducing
 //!   newly projected `assign_struct` arguments, and pruning newly dead join
@@ -625,14 +626,16 @@ fn runRound(
                 if (used_count >= cand.field_count) continue;
 
                 var drops_rc_field = false;
+                var keeps_rc_field = false;
                 for (0..cand.field_count) |fi| {
-                    if ((check.used_mask & (@as(u64, 1) << @intCast(fi))) != 0) continue;
                     const fl = layouts.getStructFieldLayoutByOriginalIndex(cand.struct_idx, @intCast(fi));
-                    if (layouts.layoutContainsRefcounted(layouts.getLayout(fl))) {
-                        drops_rc_field = true;
-                        break;
-                    }
+                    if (!layouts.layoutContainsRefcounted(layouts.getLayout(fl))) continue;
+                    if ((check.used_mask & (@as(u64, 1) << @intCast(fi))) != 0) keeps_rc_field = true else drops_rc_field = true;
                 }
+                // A borrowed struct lets the callee retain a field only on the
+                // paths that consume it. As its own parameter the field would be
+                // owned, and every caller would retain it before every call.
+                if (keeps_rc_field) continue;
                 if (used_count > 1 and (!drops_rc_field or used_count > max_narrowed_fields)) continue;
                 // ARC owns every refcounted parameter past the ones it tracks, so
                 // spreading a struct over later positions could turn a borrowed
@@ -1191,6 +1194,59 @@ test "PruneProcParams narrows struct parameter dropping unused refcounted field 
     const call_args = result.store.getLocalSpan(result.store.getCFStmt(m_call).assign_call.args);
     try testing.expectEqual(@as(usize, 1), GuardedList.borrowLen(call_args));
     try testing.expectEqual(m_n, GuardedList.at(call_args, 0));
+}
+
+test "PruneProcParams keeps a struct parameter whole when a refcounted field is read" {
+    const gpa = testing.allocator;
+    var result = try LirProgram.Result.init(gpa, base.target.TargetUsize.native);
+    defer result.deinit();
+
+    const list_layout = try result.layouts.insertList(.u8);
+    const state_layout = try result.layouts.putCaptureStruct(&.{ list_layout, list_layout });
+
+    // Callee: proc second(s: { List(U8), List(U8) }) -> List(U8) { b = ref.field s[1]; ret b }
+    const c_s = try result.store.addLocal(.{ .layout_idx = state_layout });
+    const c_b = try result.store.addLocal(.{ .layout_idx = list_layout });
+    const c_ret = try result.store.addCFStmt(.{ .ret = .{ .value = c_b } }, .test_fixture);
+    const c_proj = try result.store.addCFStmt(.{ .assign_ref = .{
+        .target = c_b,
+        .op = .{ .kind = .field, .source = c_s, .index = 1 },
+        .next = c_ret,
+    } }, .test_fixture);
+    const callee = try result.store.addProcSpec(.{
+        .name = LIR.Symbol.fromRaw(1),
+        .identity = LIR.ProcIdentity.forTest(1),
+        .args = try result.store.addLocalSpan(&.{c_s}),
+        .frame_locals = try result.store.addLocalSpan(&.{ c_s, c_b }),
+        .body = .some(c_proj),
+        .ret_layout = list_layout,
+    }, .none);
+
+    // Caller (root): proc main(s) { r = call second(s); ret r }
+    const m_s = try result.store.addLocal(.{ .layout_idx = state_layout });
+    const m_res = try result.store.addLocal(.{ .layout_idx = list_layout });
+    const m_ret = try result.store.addCFStmt(.{ .ret = .{ .value = m_res } }, .test_fixture);
+    const m_call = try result.store.addCFStmt(.{ .assign_call = .{
+        .target = m_res,
+        .proc = callee,
+        .args = try result.store.addLocalSpan(&.{m_s}),
+        .next = m_ret,
+    } }, .test_fixture);
+    const main_proc = try result.store.addProcSpec(.{
+        .name = LIR.Symbol.fromRaw(2),
+        .identity = LIR.ProcIdentity.forTest(2),
+        .args = try result.store.addLocalSpan(&.{m_s}),
+        .frame_locals = try result.store.addLocalSpan(&.{ m_s, m_res }),
+        .body = .some(m_call),
+        .ret_layout = list_layout,
+    }, .none);
+    try result.root_procs.append(gpa, main_proc);
+
+    const stats = try run(gpa, &result, null, null);
+    try testing.expectEqual(@as(usize, 0), stats.narrowed_struct_params);
+    const callee_args = result.store.getLocalSpan(result.store.getProcSpecImmediate(callee).args);
+    try testing.expectEqual(@as(usize, 1), GuardedList.borrowLen(callee_args));
+    try testing.expectEqual(c_s, GuardedList.at(callee_args, 0));
 }
 
 test "PruneProcParams skips escaping proc_ref and root procedures" {

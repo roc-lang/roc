@@ -30521,14 +30521,18 @@ procedures:
   every direct call site.
 - **Struct-parameter field narrowing**: a live, unpinned static struct-typed
   parameter (`2..=64` fields) read exclusively via `assign_ref(.field)` on a
-  strict subset of its fields is replaced by per-field parameters when either a
-  single field survives or at least one dropped field contains refcounted data
-  (with at most `16` surviving fields and total callee parameters kept within
-  the positions whose ownership ARC solves, `LIR.tracked_param_count`). Call sites project only the live fields
+  strict subset of its fields, none of them refcounted, is replaced by per-field
+  parameters when either a single field survives or at least one dropped field
+  contains refcounted data (with at most `16` surviving fields and total callee
+  parameters kept within the positions whose ownership ARC solves,
+  `LIR.tracked_param_count`). Call sites project only the live fields
   immediately before the call, and `ScopedGvn.runProcs` cleans up touched
   procedures after each round (deleting dead copies of dropped arguments,
   beta-reducing projected `assign_struct` arguments, and pruning newly dead join
-  parameters) until a fixed point is reached.
+  parameters) until a fixed point is reached. A struct with a live refcounted
+  field stays whole: a borrowed struct lets the callee retain that field only on
+  the paths that consume it, while a parameter of its own would be owned and
+  retained by every caller before every call.
 
 
 ### List.prefetched
