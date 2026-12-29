@@ -23,8 +23,9 @@
 //! inside the image.
 //!
 //! Only the atoms the entrypoints reach are copied, one copy of what several
-//! images carry, packed as `atom_places.zig` says. Placement is a pure function of the images: the support
-//! image first, then the units in content-digest order.
+//! images carry, packed as `atom_places.zig` says. Placement is a pure
+//! function of the images: the support image first, then the units in
+//! content-digest order.
 const std = @import("std");
 const builtin = @import("builtin");
 const base = @import("base");

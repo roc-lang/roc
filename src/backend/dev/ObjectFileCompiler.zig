@@ -1845,7 +1845,7 @@ fn composeWithCodeGen(
         },
         .rc_helper => |name| {
             const frame = excerpt.frame orelse {
-                patched_refs.stub_starts.append(allocator, start + excerpt.entry) catch return CompilationError.OutOfMemory;
+                if (options.unit_image) patched_refs.stub_starts.append(allocator, start + excerpt.entry) catch return CompilationError.OutOfMemory;
                 continue;
             };
             const alias = alias_of_helper.get(name);
