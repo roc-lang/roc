@@ -108,21 +108,38 @@ pub const Atomicity = enum {
     single_thread,
 };
 
+/// Which calls reach a generated refcount helper (design.md "Branch Target
+/// Identification").
+pub const Entry = enum(u1) {
+    /// Calls through its address may reach it, and so may direct calls. Its
+    /// name is the one a constant holding the helper's address names.
+    any,
+    /// Only direct calls reach it. A target that uses AArch64 Branch Target
+    /// Identification compiles such a helper apart from the one whose
+    /// address is taken, whose entry is a landing pad.
+    direct_only,
+};
+
 /// Symbol name of a generated refcount helper. It depends only on the
-/// operation, the atomicity, and the content digest of the layout, never on a
-/// program-local layout index, so objects compiled separately name and share
-/// the same helper.
-pub fn symbolName(allocator: std.mem.Allocator, store: *const Store, key: HelperKey, atomicity: Atomicity) std.mem.Allocator.Error![]u8 {
-    return symbolNameForDigest(allocator, key.op, try store.contentDigest(key.layout_idx), atomicity);
+/// operation, the atomicity, the entry, and the content digest of the layout,
+/// never on a program-local layout index, so objects compiled separately name
+/// and share the same helper.
+pub fn symbolName(allocator: std.mem.Allocator, store: *const Store, key: HelperKey, atomicity: Atomicity, entry: Entry) std.mem.Allocator.Error![]u8 {
+    return symbolNameForDigest(allocator, key.op, try store.contentDigest(key.layout_idx), atomicity, entry);
 }
 
 /// `symbolName` for a layout whose digest is already known.
-pub fn symbolNameForDigest(allocator: std.mem.Allocator, op: RcOp, layout_digest: digest_mod.Digest, atomicity: Atomicity) std.mem.Allocator.Error![]u8 {
+pub fn symbolNameForDigest(allocator: std.mem.Allocator, op: RcOp, layout_digest: digest_mod.Digest, atomicity: Atomicity, entry: Entry) std.mem.Allocator.Error![]u8 {
     const hex = digest_mod.symbolHex(layout_digest);
-    return switch (atomicity) {
-        .atomic => std.fmt.allocPrint(allocator, "roc__rc_{s}_{s}", .{ @tagName(op), &hex }),
-        .single_thread => std.fmt.allocPrint(allocator, "roc__rc_{s}_single_{s}", .{ @tagName(op), &hex }),
+    const atomicity_part = switch (atomicity) {
+        .atomic => "",
+        .single_thread => "single_",
     };
+    const entry_part = switch (entry) {
+        .any => "",
+        .direct_only => "direct_",
+    };
+    return std.fmt.allocPrint(allocator, "roc__rc_{s}_{s}{s}{s}", .{ @tagName(op), atomicity_part, entry_part, &hex });
 }
 
 /// RC plan for a struct-like layout whose children all use the same nested op.

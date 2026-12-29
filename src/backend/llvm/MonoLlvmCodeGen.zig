@@ -249,6 +249,19 @@ const max_wrapper_inline_stmts: usize = 32;
 /// everywhere.
 const max_leaf_inline_stmts: usize = 400;
 
+/// What one inlined copy of a pinned builtin adds to a proc, in LIR
+/// statements: the LLVM instructions of the builtin's body with the constant
+/// arguments codegen passes folded in, over the 2.3 instructions an LIR
+/// statement emits on average.
+const InlinedBuiltinStmts = struct {
+    /// 14 to 16 instructions.
+    const uniqueness_probe: usize = 7;
+    /// 53 to 57 instructions.
+    const element_write: usize = 25;
+    /// 95 instructions.
+    const element_swap: usize = 41;
+};
+
 /// The longest literal a string equality compares inline against constants,
 /// which reads every byte of a string of the literal's length. A longer
 /// literal is compared by the general loop, which stops at the first
@@ -4245,6 +4258,9 @@ pub const MonoLlvmCodeGen = struct {
         /// low-level operations, allocating list literals, erased and
         /// dynamic calls, closure packing, and diagnostic calls.
         operations: usize = 0,
+        /// Statements the pinned builtins this body runs add to it once
+        /// inlined (`LowLevelExpansion.inlined`).
+        inlined_builtin_stmts: usize = 0,
         application_entry: bool = false,
         callees: std.ArrayList(LirProcSpecId) = .empty,
     };
@@ -4285,7 +4301,8 @@ pub const MonoLlvmCodeGen = struct {
     /// than its LIR is. Two shapes are inlined everywhere, because their
     /// per-call cost in their callers' loops exceeds the work they do: a
     /// wrapper (no loop, few statements, at most one call other than
-    /// refcount helpers) and a leaf (moderate size, no loop, no calls).
+    /// refcount helpers) and a leaf (moderate size, no loop, no calls on its
+    /// common path).
     /// Larger, looping, or runtime-calling bodies remain ordinary
     /// calls, so LLVM can simplify them before deciding whether to duplicate
     /// them into their callers. That is a speed policy: a size build selects
@@ -4302,9 +4319,15 @@ pub const MonoLlvmCodeGen = struct {
     /// neither it nor any always-inline callee contains a loop. A leaf calls
     /// nothing only when it emits no runtime, builtin, RC, erased, dynamic,
     /// or diagnostic calls and every proc it calls is inlined everywhere and
-    /// calls nothing itself. A helper is a leaf whether an earlier stage
-    /// inlined its callees into it or this selection does. A proc on a cycle
-    /// of direct calls always keeps a call, so it is never a leaf.
+    /// calls nothing itself. A builtin that is itself inlined at every call,
+    /// like an element write that only calls out to copy a shared list, is
+    /// no call to a leaf: it counts as the statements it adds. LLVM's cost
+    /// model cannot make that distinction, because it charges the copy's
+    /// call at full price although it is never on the common path. To a
+    /// wrapper it is the one operation wrapped, like any other builtin. A
+    /// helper is a leaf whether an earlier stage inlined its callees into it
+    /// or this selection does. A proc on a cycle of direct calls always keeps
+    /// a call, so it is never a leaf.
     fn computeInlineEverywhere(self: *MonoLlvmCodeGen, procs: []const LirProcSpec, entrypoints: []const Entrypoint) Error!void {
         self.inline_everywhere.clearRetainingCapacity();
         try self.inline_everywhere.appendNTimes(self.allocator, false, procs.len);
@@ -4328,6 +4351,9 @@ pub const MonoLlvmCodeGen = struct {
             /// Statements once every always-inline callee is expanded,
             /// saturating.
             size: usize = 0,
+            /// Statements the pinned builtins in that body add to it,
+            /// saturating.
+            inlined_builtin_stmts: usize = 0,
             /// Whether a call remains once every always-inline callee is
             /// expanded.
             calls: bool = false,
@@ -4350,6 +4376,7 @@ pub const MonoLlvmCodeGen = struct {
             expansions[root] = .{
                 .state = .active,
                 .size = shapes[root].count,
+                .inlined_builtin_stmts = shapes[root].inlined_builtin_stmts,
                 .calls = shapes[root].opaque_call,
                 .has_loop = shapes[root].has_loop,
                 .operations = shapes[root].operations,
@@ -4372,6 +4399,7 @@ pub const MonoLlvmCodeGen = struct {
                             expansions[callee] = .{
                                 .state = .active,
                                 .size = shapes[callee].count,
+                                .inlined_builtin_stmts = shapes[callee].inlined_builtin_stmts,
                                 .calls = shapes[callee].opaque_call,
                                 .has_loop = shapes[callee].has_loop,
                                 .operations = shapes[callee].operations,
@@ -4388,6 +4416,7 @@ pub const MonoLlvmCodeGen = struct {
                         .done => {
                             if (self.inline_everywhere.items[callee]) {
                                 expansions[frame.proc].size +|= expansions[callee].size;
+                                expansions[frame.proc].inlined_builtin_stmts +|= expansions[callee].inlined_builtin_stmts;
                                 expansions[frame.proc].calls = expansions[frame.proc].calls or expansions[callee].calls;
                                 expansions[frame.proc].has_loop = expansions[frame.proc].has_loop or expansions[callee].has_loop;
                                 expansions[frame.proc].operations +|= expansions[callee].operations;
@@ -4416,7 +4445,7 @@ pub const MonoLlvmCodeGen = struct {
                 // it after simplification. Forcing transitive leaves in early
                 // pessimizes that code; retain the original direct-leaf rule.
                 const eligible_leaf = !shape.application_entry or shape.callees.items.len == 0;
-                const leaf = eligible_leaf and expansion.size <= max_leaf_inline_stmts and !expansion.calls and !expansion.has_loop;
+                const leaf = eligible_leaf and expansion.size +| expansion.inlined_builtin_stmts <= max_leaf_inline_stmts and !expansion.calls and !expansion.has_loop;
                 self.inline_everywhere.items[finished] = wrapper or leaf;
             }
         }
@@ -4543,7 +4572,7 @@ pub const MonoLlvmCodeGen = struct {
                     // A dictionary's entry is called through the address
                     // its composition takes.
                     .dyn => |dyn_stmt| switch (self.store.stmtRow(dyn_stmt.data)) {
-                        .frame_alloc, .erased_slot, .table_entry, .copy, .field_addr, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record, .record_update, .tag, .list, .box, .slot_alloc, .slot_store, .eq, .hash, .inspect, .call_erased, .closure, .view, .adapt => {},
+                        .frame_alloc, .erased_slot, .table_entry, .copy, .field_addr, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record, .record_update, .tag, .list, .box, .eq, .hash, .inspect, .call_erased, .closure, .view, .adapt => {},
                     },
                     .init_uninitialized, .assign_ref, .assign_call_erased, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => {},
                 }
@@ -4564,16 +4593,43 @@ pub const MonoLlvmCodeGen = struct {
         }
     }
 
-    /// Whether `emitLowLevel` lowers a `LowLevel` op to a runtime/builtin call.
+    /// How `emitLowLevel` lowers a `LowLevel` op, for the always-inline
+    /// decision (`lowLevelExpansion`).
     const LowLevelCallKind = enum {
         inline_only,
         runtime_call,
         int128_mul_overflow,
         dec_or_int128_div_rem,
         dec_sqrt,
+        list_slack_unique,
         list_owned_unique,
+        list_set,
+        list_replace,
+        list_swap,
         list_map_can_reuse,
     };
+
+    /// What a low-level op leaves in the body that runs it.
+    const LowLevelExpansion = union(enum) {
+        /// Instructions alone.
+        instructions,
+        /// A builtin inlined at every call (`BuiltinFn.inlinePin`) whose
+        /// common path calls nothing and does not loop, with the statements
+        /// it adds.
+        inlined: usize,
+        /// A runtime or builtin call.
+        call,
+    };
+
+    comptime {
+        for ([_]BuiltinSymbol{
+            LowLevelBuiltins.listOp(.list_slack_unique),
+            LowLevelBuiltins.listOp(.list_owned_unique),
+            LowLevelBuiltins.listOp(.list_set),
+            LowLevelBuiltins.listOp(.list_replace_unsafe),
+            LowLevelBuiltins.listOp(.list_swap),
+        }) |inlined| std.debug.assert(inlined.inlinePin() != .none);
+    }
 
     fn conversionCallKind(comptime spec: numeric_conversion.Conversion) LowLevelCallKind {
         return switch (spec.src.class()) {
@@ -4672,16 +4728,16 @@ pub const MonoLlvmCodeGen = struct {
         .list_append_sublist = .runtime_call,
         .list_append_le_bytes = .runtime_call,
         .list_append_le_bytes_unsafe = .inline_only,
-        .list_slack_unique = .runtime_call,
+        .list_slack_unique = .list_slack_unique,
         .list_owned_unique = .list_owned_unique,
-        .list_set_in_place_unsafe = .runtime_call,
+        .list_set_in_place_unsafe = .list_set,
         .list_with_capacity = .runtime_call,
         .list_drop_at = .runtime_call,
         .list_sublist = .runtime_call,
         .list_sublist_borrowed = .runtime_call,
-        .list_set = .runtime_call,
-        .list_replace_unsafe = .runtime_call,
-        .list_swap = .runtime_call,
+        .list_set = .list_set,
+        .list_replace_unsafe = .list_replace,
+        .list_swap = .list_swap,
         .list_prepend = .runtime_call,
         .list_reverse = .runtime_call,
         .list_reserve = .runtime_call,
@@ -4933,10 +4989,10 @@ pub const MonoLlvmCodeGen = struct {
         break :blk table;
     };
 
-    fn lowLevelEmitsCall(self: *const MonoLlvmCodeGen, assign: @FieldType(lir.LIR.CFStmt, "assign_low_level")) bool {
+    fn lowLevelExpansion(self: *const MonoLlvmCodeGen, assign: @FieldType(lir.LIR.CFStmt, "assign_low_level")) LowLevelExpansion {
         const extra = self.store.stmtRowOrDefault(assign.extra);
-        if (extra.dyn_elem_desc or self.localDyn(assign.target) != null) return true;
-        return switch (low_level_call_kind[@backingInt(assign.op)]) {
+        if (extra.dyn_elem_desc or self.localDyn(assign.target) != null) return .call;
+        const emits_call = switch (low_level_call_kind[@backingInt(assign.op)]) {
             .inline_only => false,
             .runtime_call => true,
             .int128_mul_overflow => blk: {
@@ -4949,12 +5005,37 @@ pub const MonoLlvmCodeGen = struct {
                 break :blk target_layout == .dec or target_layout == .i128 or target_layout == .u128;
             },
             .dec_sqrt => self.store.getLocal(assign.target).layout_idx == .dec,
-            .list_owned_unique => (extra.unique_args & 1) == 0,
+            .list_slack_unique => return .{ .inlined = InlinedBuiltinStmts.uniqueness_probe },
+            // A list ARC proved unique answers with a constant.
+            .list_owned_unique => return if ((extra.unique_args & 1) != 0)
+                .instructions
+            else
+                .{ .inlined = InlinedBuiltinStmts.uniqueness_probe },
+            // Overwriting a refcounted element releases it, which is a call
+            // on every write. A replacement hands the element back instead.
+            .list_set => return if (self.lowLevelListAbi(assign)) |abi|
+                if (abi.contains_refcounted) .call else .{ .inlined = InlinedBuiltinStmts.element_write }
+            else
+                .call,
+            .list_replace => return .{ .inlined = InlinedBuiltinStmts.element_write },
+            // A swap of wide elements loops.
+            .list_swap => return if (self.lowLevelListAbi(assign)) |abi|
+                if (abi.elem_size > builtins.list.max_single_step_swap_width) .call else .{ .inlined = InlinedBuiltinStmts.element_swap }
+            else
+                .call,
             .list_map_can_reuse => if (self.layout_store) |layout_store|
                 extra.interchangeable.get(layout_store.targetUsize())
             else
                 true,
         };
+        return if (emits_call) .call else .instructions;
+    }
+
+    /// The element ABI of the list a list operation's first argument holds.
+    fn lowLevelListAbi(self: *const MonoLlvmCodeGen, assign: @FieldType(lir.LIR.CFStmt, "assign_low_level")) ?layout.Store.BuiltinListAbi {
+        const layout_store = self.layout_store orelse return null;
+        const list = GuardedList.at(self.store.getLocalSpan(assign.args), 0);
+        return layout_store.builtinListAbi(self.store.getLocal(list).layout_idx);
     }
 
     fn assignListEmitsCall(self: *const MonoLlvmCodeGen, list: @FieldType(lir.LIR.CFStmt, "assign_list")) bool {
@@ -4994,9 +5075,16 @@ pub const MonoLlvmCodeGen = struct {
                 .decref_if_initialized,
                 .free,
                 => shape.opaque_call = true,
-                .assign_low_level => |assign| if (self.lowLevelEmitsCall(assign)) {
-                    shape.opaque_call = true;
-                    shape.operations += 1;
+                .assign_low_level => |assign| switch (self.lowLevelExpansion(assign)) {
+                    .instructions => {},
+                    .inlined => |stmts| {
+                        shape.inlined_builtin_stmts += stmts;
+                        shape.operations += 1;
+                    },
+                    .call => {
+                        shape.opaque_call = true;
+                        shape.operations += 1;
+                    },
                 },
                 .assign_list => |list| if (self.assignListEmitsCall(list)) {
                     shape.opaque_call = true;
@@ -13642,16 +13730,6 @@ pub const MonoLlvmCodeGen = struct {
                     elems,
                 });
             },
-            .slot_alloc => |s| _ = try self.callBoxyRuntime("roc_desc_slot_alloc", .void, &.{ ptr_ty, ptr_ty }, &.{
-                try self.wordValue(s.desc),
-                try self.targetAddress(target),
-            }),
-            .slot_store => |s| _ = try self.callBoxyRuntime("roc_desc_slot_store", .void, &.{ ptr_ty, ptr_ty, ptr_ty, ptr_ty }, &.{
-                try self.wordValue(s.desc),
-                try self.bytesAddress(s.slot),
-                try self.bytesAddress(s.value),
-                try self.targetAddress(target),
-            }),
             .box => |b| _ = try self.callBoxyRuntime("roc_desc_build_box", .void, &.{ ptr_ty, ptr_ty, ptr_ty }, &.{
                 try self.wordValue(b.desc),
                 try self.targetAddress(target),
@@ -14130,7 +14208,7 @@ pub const MonoLlvmCodeGen = struct {
         const is_static_data_helper = self.proc_symbol_mode == .lir_symbol and
             self.staticDataRequiresRcHelper(helper_key, atomicity);
         const fn_name = if (is_static_data_helper) blk: {
-            const symbol = layout.rc_helper.symbolName(self.allocator, self.layout_store.?, helper_key, .atomic) catch return error.OutOfMemory;
+            const symbol = layout.rc_helper.symbolName(self.allocator, self.layout_store.?, helper_key, .atomic, .any) catch return error.OutOfMemory;
             defer self.allocator.free(symbol);
             break :blk builder.strtabStringFmt("{s}{s}", .{ self.static_symbol_prefix, symbol }) catch return error.OutOfMemory;
         } else builder.strtabStringFmt("roc_llvm_rc_{s}_{d}{s}", .{
@@ -17979,6 +18057,38 @@ test "only loop-free, call-free helpers qualify as always-inline leaves" {
             return self.procWithLayout(arg, .str, ll_stmt, &.{res});
         }
 
+        /// `|list| { list' = op(list, 0, ..); ..; list' }`: `writes` element
+        /// writes to a list of `elem`, with a `decref` too if `has_decref`.
+        fn elementWrites(self: *@This(), layouts_: *layout.Store, elem: layout.Idx, op: lir.LowLevel, writes: usize, has_decref: bool) Allocator.Error!LirProcSpecId {
+            const list_layout = try layouts_.insertList(elem);
+            var locals: std.ArrayList(LocalId) = .empty;
+            defer locals.deinit(self.gpa);
+            const arg = try self.store.addLocal(.{ .layout_idx = list_layout });
+            const index = try self.store.addLocal(.{ .layout_idx = .u64 });
+            const item = try self.store.addLocal(.{ .layout_idx = elem });
+            const result = try self.store.addLocal(.{ .layout_idx = list_layout });
+            try locals.appendSlice(self.gpa, &.{ index, item, result });
+            const operands = if (op == .list_swap) [_]LocalId{ arg, index, index } else [_]LocalId{ arg, index, item };
+            const rc_effect = try self.store.addRcEffect(op.rcEffect());
+            var body = try self.store.addCFStmt(.{ .ret = .{ .value = result } }, .test_fixture);
+            for (0..writes) |_| {
+                body = try self.store.addCFStmt(.{ .assign_low_level = .{
+                    .target = result,
+                    .op = op,
+                    .rc_effect = rc_effect,
+                    .args = try self.store.addLocalSpan(&operands),
+                    .next = body,
+                } }, .test_fixture);
+            }
+            if (has_decref) {
+                const str_local = try self.store.addLocal(.{ .layout_idx = .str });
+                try locals.append(self.gpa, str_local);
+                const rc = try self.store.addRcHelperRef(.{ .concrete = .{ .op = .decref, .layout_idx = .str } });
+                body = try self.store.addCFStmt(.{ .decref = .{ .value = str_local, .rc = rc, .next = body } }, .test_fixture);
+            }
+            return self.procWithLayout(arg, list_layout, body, locals.items);
+        }
+
         /// `|s| { _ = callee(s); callee(s) }`, with `str` argument and result:
         /// a few statements of its own that expand to two copies of `callee`.
         fn callsTwice(self: *@This(), callee: LirProcSpecId) Allocator.Error!LirProcSpecId {
@@ -18156,11 +18266,34 @@ test "only loop-free, call-free helpers qualify as always-inline leaves" {
         level.* = try fixture.callsTwice(below);
     }
 
+    // Element writes of a pinned builtin are statements to a leaf, up to its
+    // budget, and calls where the write itself calls or loops.
+    const wide = try layouts.putRecord(&@as([5]layout.Layout, @splat(layouts.getLayout(.dec))));
+    const sets = try fixture.elementWrites(&layouts, .u32, .list_set, 4, false);
+    const swaps = try fixture.elementWrites(&layouts, .u32, .list_swap, 4, false);
+    const sets_past_budget = try fixture.elementWrites(&layouts, .u32, .list_set, max_leaf_inline_stmts / InlinedBuiltinStmts.element_write, false);
+    const sets_and_decref = try fixture.elementWrites(&layouts, .u32, .list_set, 4, true);
+    const refcounted_sets = try fixture.elementWrites(&layouts, .str, .list_set, 4, false);
+    const refcounted_swaps = try fixture.elementWrites(&layouts, .str, .list_swap, 4, false);
+    const wide_sets = try fixture.elementWrites(&layouts, wide, .list_set, 4, false);
+    const wide_swaps = try fixture.elementWrites(&layouts, wide, .list_swap, 4, false);
+    // To a wrapper a pinned builtin is the one operation it may wrap.
+    const one_set_and_decref = try fixture.elementWrites(&layouts, .u32, .list_set, 1, true);
+
     var codegen = MonoLlvmCodeGen.init(gpa, &store);
     defer codegen.deinit();
     codegen.layout_store = &layouts;
     try codegen.computeInlineEverywhere(store.getProcSpecs(), &.{});
 
+    try std.testing.expect(codegen.inlineEverywhere(sets));
+    try std.testing.expect(codegen.inlineEverywhere(swaps));
+    try std.testing.expect(!codegen.inlineEverywhere(sets_past_budget));
+    try std.testing.expect(!codegen.inlineEverywhere(sets_and_decref));
+    try std.testing.expect(!codegen.inlineEverywhere(refcounted_sets));
+    try std.testing.expect(codegen.inlineEverywhere(refcounted_swaps));
+    try std.testing.expect(codegen.inlineEverywhere(wide_sets));
+    try std.testing.expect(!codegen.inlineEverywhere(wide_swaps));
+    try std.testing.expect(codegen.inlineEverywhere(one_set_and_decref));
     try std.testing.expect(codegen.inlineEverywhere(wrapper));
     try std.testing.expect(codegen.inlineEverywhere(direct_leaf));
     try std.testing.expect(codegen.inlineEverywhere(over_wrapper));
